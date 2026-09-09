@@ -354,7 +354,7 @@ struct HydrangeaStoreSnapshotTests {
         #expect(decoded.role == nil)
         #expect(decoded.bytesUsed == 0)
         #expect(decoded.bytesCountedAgainstCap == 0)
-        #expect(decoded.capBytes == nil)
+        expectEqual(decoded.capBytes, nil)
         #expect(!decoded.overCap)
         #expect(decoded.acceptsNewPlacements == nil)
         #expect(decoded.declinedForCap.isEmpty)

@@ -127,7 +127,11 @@ final class MainThreadHangReporter: @unchecked Sendable {
             guard let self else { return }
             self.queue.async {
                 if process.terminationStatus == 0 {
-                    self.log.error("Hang sample written to \(file.path, privacy: .public)")
+                    let signatures = HangSignature.annotate(reportAt: file)
+                    let suffix = signatures.isEmpty
+                        ? "" : " — signatures: " + signatures.map(\.rawValue).joined(separator: ", ")
+                    self.log.error(
+                        "Hang sample written to \(file.path, privacy: .public)\(suffix, privacy: .public)")
                 } else {
                     self.log.error("Hang sample failed (exit \(process.terminationStatus))")
                 }
@@ -165,5 +169,50 @@ final class MainThreadHangReporter: @unchecked Sendable {
         for stale in sorted.dropFirst(maxReportsOnDisk) {
             try? FileManager.default.removeItem(at: stale)
         }
+    }
+}
+
+/// The main-thread shapes this app has actually stalled on, named so a hang report says which one
+/// it is on its first line instead of after someone has read a `sample` call graph by hand. Each
+/// case is a signature that was diagnosed from a real report; add one when a new class of stall
+/// is understood, never speculatively.
+enum HangSignature: String, CaseIterable, Sendable {
+    /// A Security-framework keychain read on the main thread. The 0.8.1 (996) sidebar stall:
+    /// `castOriginID` fell through to `SecItemCopyMatching` once per projection row per render.
+    case keychainOnMainThread = "keychain-on-main-thread"
+    /// A synthesized `==` running inside a property setter — the `@Observable` macro comparing an
+    /// `Equatable` value to decide whether to notify. 0.8.1 (996) paid it on every projection
+    /// publish; large observed values want hand-rolled accessors (see `AppStore.projection`).
+    case equalityInSetter = "synthesized-equality-in-setter"
+    /// The 2026-07-28 lock reconcile hang: quadratic path overlap under `reconcileLocks`.
+    case lockReconcile = "reconcile-locks"
+
+    /// Which signatures a `sample` report exhibits. Pure text matching on symbol names, so it is
+    /// cheap, deterministic and testable without a live process.
+    static func classify(sampleReport text: String) -> [HangSignature] {
+        var found: [HangSignature] = []
+        if text.contains("SecItemCopyMatching") || text.contains("SecItemAdd")
+            || text.contains("SecItemUpdate")
+        {
+            found.append(.keychainOnMainThread)
+        }
+        if text.contains("__derived_struct_equals"), text.contains(".setter") {
+            found.append(.equalityInSetter)
+        }
+        if text.contains("reconcileLocks") { found.append(.lockReconcile) }
+        return found
+    }
+
+    /// Reads a written report, classifies it, and rewrites it with a one-line verdict on top so
+    /// the signature is the first thing anyone opening the file sees. Returns what it found.
+    @discardableResult
+    static func annotate(reportAt file: URL) -> [HangSignature] {
+        guard let text = try? String(contentsOf: file, encoding: .utf8) else { return [] }
+        let signatures = classify(sampleReport: text)
+        guard !signatures.isEmpty else { return [] }
+        let header = "Nucleic signatures: "
+            + signatures.map(\.rawValue).joined(separator: ", ") + "\n\n"
+        try? (header + text).write(to: file, atomically: true, encoding: .utf8)
+        return signatures
     }
 }

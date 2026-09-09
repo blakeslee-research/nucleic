@@ -215,13 +215,13 @@ struct HydrangeaDurabilityRuntimeFactory: Sendable {
             root: root,
             escrow: escrow.escrow,
             recover: escrow.recover,
-            ownerDeviceID: {
-                guard let value = ownerDeviceID.value() else {
-                    preconditionFailure(
-                        "Hydrangea production bypassed the resolved owner-device gate")
-                }
-                return value
-            })
+            // Non-trapping on purpose. The box installs and warms the service before the server
+            // generation has resolved the identity — `reconcileServerIfNeeded` starts durability
+            // first and installs the provider only after loading the identity — and the first
+            // Optimized build trapped here on every launch that found an existing store. The
+            // service reads the provider live, fails closed on nil, and keeps the gate itself on
+            // its owner-stamping paths (`HydrangeaService.requireOwnerDeviceID()`).
+            ownerDeviceID: { ownerDeviceID.value() })
     }
 }
 

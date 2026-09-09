@@ -71,7 +71,7 @@ struct HydrangeaStorageBudgetTests {
             countedMiB: 9_999,
             freeMiB: 700,
             previouslyAccepting: false)
-        #expect(snapshot.capBytes == nil)
+        expectEqual(snapshot.capBytes, nil)
         #expect(snapshot.effectiveRemainingBytes == 700 * Self.mib)
         #expect(snapshot.advertisedRemainingBytes == 512 * Self.mib)
         #expect(snapshot.acceptsNewPlacements)

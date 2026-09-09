@@ -660,7 +660,24 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// ``forceCancelMacVMBaseWork()`` can cancel a wedged pass instead of waiting out its timeouts.
     @ObservationIgnored private var macVMBaseWorkTask: Task<Void, Error>?
 
-    public private(set) var summaries: [SessionSummary] = []
+    /// Every local session's summary row. Observed through hand-rolled accessors (see
+    /// `projection`): the macro's synthesized comparison would walk every summary on every upsert.
+    public private(set) var summaries: [SessionSummary] {
+        get {
+            access(keyPath: \.summaries)
+            return summariesStorage
+        }
+        set {
+            withMutation(keyPath: \.summaries) { summariesStorage = newValue }
+        }
+        _modify {
+            access(keyPath: \.summaries)
+            _$observationRegistrar.willSet(self, keyPath: \.summaries)
+            defer { _$observationRegistrar.didSet(self, keyPath: \.summaries) }
+            yield &summariesStorage
+        }
+    }
+    @ObservationIgnored private var summariesStorage: [SessionSummary] = []
 
     /// Every local turn that must keep executing continuously, including provisioning, approval
     /// waits, workers, and Scratch chats. The app's Smart Sleep policy observes this count and
@@ -909,7 +926,25 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// so selecting a PR costs nothing until the view asks. Written by
     /// `openPullRequestDetail(root:number:)`, cleared by `closePullRequestDetail()` and `goHome()`.
     public var openPullRequestDetail: PullRequestSelection?
-    public private(set) var openTranscript: [AgentEvent] = []
+    /// The open chat's raw event list. Observed through hand-rolled accessors (see `projection`):
+    /// streamed increments append to it many times a second, and the macro's comparison would
+    /// re-walk the whole transcript on each one.
+    public private(set) var openTranscript: [AgentEvent] {
+        get {
+            access(keyPath: \.openTranscript)
+            return openTranscriptStorage
+        }
+        set {
+            withMutation(keyPath: \.openTranscript) { openTranscriptStorage = newValue }
+        }
+        _modify {
+            access(keyPath: \.openTranscript)
+            _$observationRegistrar.willSet(self, keyPath: \.openTranscript)
+            defer { _$observationRegistrar.didSet(self, keyPath: \.openTranscript) }
+            yield &openTranscriptStorage
+        }
+    }
+    @ObservationIgnored private var openTranscriptStorage: [AgentEvent] = []
     /// Optional P5 display seed for the selected local transcript. Its event-shaped rows are a
     /// lossy, bounded derived cache through `watermarkSequence`; `openTranscript` remains the
     /// canonical source for replay, actions, advanced detail, export, search, and sync.
@@ -1886,10 +1921,47 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// `Welcome.host.hostID` — rename-proof, unlike `syncHostName`. Set when the sync
     /// server loads the host identity.
     public internal(set) var syncHostID: String?
+    /// This device's keychain-backed identity, memoised for the process — host id and key
+    /// fingerprint only, never the key. `castOriginID` sits on the projection's render path (every
+    /// `projectionLocalHostID` read goes through it), and until the sync server commits a lease
+    /// each read was a `SecItemCopyMatching` round trip: hundreds per sidebar body evaluation in
+    /// the 0.8.1 (996) hang samples, which is what stalled the app on every interaction. `checked`
+    /// makes an *absent* identity a memo too, so a first launch does not re-probe per row until
+    /// the node mints one; the node's `.identityResolved` event fills the host id the moment it
+    /// loads, and the Hydrangea reset path — the one place the app replaces the identity — clears
+    /// the memo. Shadowed by `syncHostID` once a lease commits.
+    @ObservationIgnored var verifiedHydrangeaIdentityMemo = VerifiedHydrangeaIdentityMemo()
+    /// How many times the identity was actually read from the secret store. Tests pin this at one
+    /// across any number of host-id reads; a regression here is the 996 stall coming back.
+    @ObservationIgnored var hydrangeaIdentityLoadCount = 0
+
+    struct VerifiedHydrangeaIdentityMemo {
+        var checked = false
+        var hostID: String?
+        var fingerprintChecked = false
+        var fingerprint: String?
+    }
+
     /// The merged fleet feed (mesh casting), oldest-first — every origin's activity casts this
     /// host holds (its own and mirrored peers'). Seeded from the durable cast table at launch
     /// (`seedActivityFeed`), appended live from publish/ingest. The bell renders it reversed.
-    public internal(set) var activityFeed: [ActivityFeedItem] = []
+    /// Observed through hand-rolled accessors (see `projection`) because it is replaced wholesale.
+    public internal(set) var activityFeed: [ActivityFeedItem] {
+        get {
+            access(keyPath: \.activityFeed)
+            return activityFeedStorage
+        }
+        set {
+            withMutation(keyPath: \.activityFeed) { activityFeedStorage = newValue }
+        }
+        _modify {
+            access(keyPath: \.activityFeed)
+            _$observationRegistrar.willSet(self, keyPath: \.activityFeed)
+            defer { _$observationRegistrar.didSet(self, keyPath: \.activityFeed) }
+            yield &activityFeedStorage
+        }
+    }
+    @ObservationIgnored private var activityFeedStorage: [ActivityFeedItem] = []
     /// When the user last opened the feed — rows newer than this count as unread.
     public internal(set) var feedLastSeenAt: Date =
         UserDefaults.standard.object(forKey: "nucleic.feed.lastSeenAt") as? Date ?? .distantPast
@@ -1983,7 +2055,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// The node-gated identity is never regenerated by this projection. While startup import is
     /// closed, the responder label remains explicitly unavailable rather than minting a new key.
     private var localDeviceFingerprint: String {
-        verifiedHydrangeaIdentity()?.fingerprint
+        if !verifiedHydrangeaIdentityMemo.fingerprintChecked {
+            // The node reported an identity the memo has not fingerprinted yet: one read.
+            verifiedHydrangeaIdentityMemo.fingerprintChecked = true
+            if let identity = verifiedHydrangeaIdentity() {
+                verifiedHydrangeaIdentityMemo.checked = true
+                verifiedHydrangeaIdentityMemo.hostID = identity.hostID
+                verifiedHydrangeaIdentityMemo.fingerprint = identity.fingerprint
+            }
+        }
+        return verifiedHydrangeaIdentityMemo.fingerprint
             ?? syncHostID.map { String($0.prefix(16)) }
             ?? "unavailable"
     }
@@ -2089,11 +2170,56 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     /// L2: the whole viewer surface — every host's projects, session rows, worker trees,
     /// approvals and update-required entries. Written only by `projectionPublish()`.
-    public internal(set) var projection: NucleicProjection = .empty(localHostID: "")
+    ///
+    /// Hand-rolled accessors rather than a macro-tracked stored property, on purpose. `@Observable`
+    /// compares the old and new value of an `Equatable` property on every set to decide whether to
+    /// notify, and a whole-mesh projection's synthesized `==` walks every host, project, row,
+    /// worker tree and open session — 300–450 ms on the main thread per publish in the 0.8.1
+    /// (996) hang samples, several times a second while a turn streams. Redundant publishes are
+    /// caught upstream instead, by `ProjectionFoldInputs`, at O(hosts) rather than O(rows). The
+    /// `_modify` accessor keeps in-place mutation (`append`, subscript set) from copying the value.
+    public internal(set) var projection: NucleicProjection {
+        get {
+            access(keyPath: \.projection)
+            return projectionStorage
+        }
+        set {
+            withMutation(keyPath: \.projection) { projectionStorage = newValue }
+        }
+        _modify {
+            access(keyPath: \.projection)
+            _$observationRegistrar.willSet(self, keyPath: \.projection)
+            defer { _$observationRegistrar.didSet(self, keyPath: \.projection) }
+            yield &projectionStorage
+        }
+    }
+    @ObservationIgnored private var projectionStorage: NucleicProjection = .empty(localHostID: "")
+    /// The inputs of the newest fold published — by `projectionPublish()` or a rebind's staged
+    /// fold; a publish whose inputs are unchanged is skipped before folding.
+    @ObservationIgnored var projectionLastFoldInputs: ProjectionFoldInputs?
+    /// Folds actually performed. Tests pin a redundant publish at zero additional folds.
+    @ObservationIgnored var projectionFoldCount = 0
 
     /// The open chat's folded transcript, or `nil` when nothing is open. Fed incrementally from
-    /// the content store for local and remote chats alike.
-    public internal(set) var openContent: NucleicSessionContentProjection?
+    /// the content store for local and remote chats alike. Same hand-rolled accessors as
+    /// `projection`, for the same reason: its `events` array is the whole transcript, and the
+    /// macro's equality check would re-compare all of it on every streamed increment.
+    public internal(set) var openContent: NucleicSessionContentProjection? {
+        get {
+            access(keyPath: \.openContent)
+            return openContentStorage
+        }
+        set {
+            withMutation(keyPath: \.openContent) { openContentStorage = newValue }
+        }
+        _modify {
+            access(keyPath: \.openContent)
+            _$observationRegistrar.willSet(self, keyPath: \.openContent)
+            defer { _$observationRegistrar.didSet(self, keyPath: \.openContent) }
+            yield &openContentStorage
+        }
+    }
+    @ObservationIgnored private var openContentStorage: NucleicSessionContentProjection?
 
     /// The Hydrangea mesh diagnostics event log (MeshDiagnostics.swift): a capped in-memory ring
     /// of structural mesh events (peer churn, presence folds, dispatch/rebalance decisions,
@@ -10567,7 +10693,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         func participant(
             _ id: SessionID, deviceID: String? = nil
         ) -> LockParticipant {
-            let localHostID = syncHostID ?? verifiedHydrangeaIdentity()?.hostID
+            let localHostID = localHydrangeaHostID
             let isLocalOrigin = deviceID == nil || deviceID == localHostID
             if isLocalOrigin, let s = localSessions[id] ?? persistedSessionRecords[id] {
                 let task = [s.title, s.summary]
@@ -18376,7 +18502,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     }
 
     private func verifiedHydrangeaIdentity() -> DeviceIdentity? {
-        try? HostIdentityStore.load(
+        hydrangeaIdentityLoadCount += 1
+        return try? HostIdentityStore.load(
             from: hydrangeaPersistenceRuntime.identitySecretStore)
     }
 
@@ -18959,7 +19086,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// during window layout (spin report, Jul 13) — so the Keychain work hops off the main
     /// actor and only the result comes back.
     public func credentialKindsSharedWithRunners() async -> [CredentialKind] {
-        guard let hostID = syncHostID ?? verifiedHydrangeaIdentity()?.hostID else { return [] }
+        guard let hostID = localHydrangeaHostID else { return [] }
         guard let tombstones = await credentialTombstones() else { return [] }
         return await Task.detached(priority: .userInitiated) {
             CredentialProvider(deviceID: hostID, tombstones: tombstones)
@@ -19602,6 +19729,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public func resetHydrangeaMeshConfig() async {
         let node = hydrangeaNodeForStart(additionalListeners: [])
         let devicesToClear = pairedDevices
+        // The node deletes the identity before anything else it does, and can still fail after
+        // that; the memo is stale from this point whatever the outcome.
+        verifiedHydrangeaIdentityMemo = VerifiedHydrangeaIdentityMemo()
         do {
             try await node.resetIdentityAndPairings()
         } catch {
@@ -19614,6 +19744,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
         pairedDevices = []
         syncHostID = nil
+        verifiedHydrangeaIdentityMemo = VerifiedHydrangeaIdentityMemo()
         // The node already cleared identity, pairing, room material, and both import markers in
         // one serialized operation before this app-side projection cleanup became observable.
         await node.start()
@@ -22046,7 +22177,26 @@ extension AppStore: SyncHostBridge {
     /// up (a cast published while sync is off must still be durably sequenced so late joiners
     /// catch up on it once the server returns).
     var castOriginID: String {
-        syncHostID ?? verifiedHydrangeaIdentity()?.hostID ?? ""
+        if let syncHostID { return syncHostID }
+        memoiseVerifiedHydrangeaIdentity()
+        return verifiedHydrangeaIdentityMemo.hostID ?? ""
+    }
+
+    /// `castOriginID` as an optional: the host id when any source knows it, else nil.
+    var localHydrangeaHostID: String? {
+        let id = castOriginID
+        return id.isEmpty ? nil : id
+    }
+
+    /// One secret-store read fills the whole memo. Re-probes only while nothing is known: an
+    /// absent identity stays memoised until the node reports one or a reset clears the memo.
+    private func memoiseVerifiedHydrangeaIdentity() {
+        guard !verifiedHydrangeaIdentityMemo.checked else { return }
+        verifiedHydrangeaIdentityMemo.checked = true
+        verifiedHydrangeaIdentityMemo.fingerprintChecked = true
+        guard let identity = verifiedHydrangeaIdentity() else { return }
+        verifiedHydrangeaIdentityMemo.hostID = identity.hostID
+        verifiedHydrangeaIdentityMemo.fingerprint = identity.fingerprint
     }
 
     /// Publish one cast onto the mesh as this host: durably assign its per-(origin, channel)
@@ -22170,7 +22320,13 @@ extension AppStore: SyncHostBridge {
 
     /// Fold freshly stored casts into the in-memory feed (identity-deduped, capped).
     private func appendToActivityFeed(_ casts: [WireCast]) {
-        activityFeed = ActivityFeedItem.merged(activityFeed, adding: casts)
+        let merged = ActivityFeedItem.merged(activityFeed, adding: casts)
+        // `merged` hands the feed back unchanged for every cast that carries no activity item —
+        // each typing flush, presence and message cast included. The feed's accessors no longer
+        // compare on set (see `activityFeed`), so the no-op is caught here, or the bell and the
+        // feed sheet would re-render once per cast on the mesh.
+        if merged.count == activityFeed.count, merged == activityFeed { return }
+        activityFeed = merged
     }
 
     // MARK: Mesh dispatch — presence + routing (the "runner.presence" channel)

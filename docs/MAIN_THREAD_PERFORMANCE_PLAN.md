@@ -350,3 +350,20 @@ approvals, and aggregate framebuffer grabs. Optimize for p95/max frame time rath
 - Every cross-actor result must be `Sendable` or an explicitly reviewed single-owner handoff.
 - Preserve `dev`'s queued mouse-gesture path; synchronous `window.sendEvent` for down/up sequences can
   reintroduce the AppKit tracking-loop deadlock.
+
+## Known stall signatures (2026-09-08)
+
+The app samples its own main thread into `~/Library/Application Support/Nucleic/hang-reports/`
+and now stamps each report with a first-line verdict (`HangSignature` in
+`MainThreadHangReporter.swift`) when it matches a shape that has stalled the app before. Check
+that line first; the call graph is for the cases it does not name.
+
+| Signature | What it means | What fixed it last time |
+| --- | --- | --- |
+| `keychain-on-main-thread` | `SecItemCopyMatching` under a SwiftUI body or window layout. 0.8.1 (996): `castOriginID` fell through to the keychain on every read while `syncHostID` was nil, and `projectionRecentRows` read it once per row. | Memoise the identity in `AppStore.verifiedHydrangeaIdentityMemo`; the node's `.identityResolved` event fills it. Hoist host-id reads out of per-row closures. The projection viewer tests pin `hydrangeaIdentityLoadCount` at one. |
+| `synthesized-equality-in-setter` | `__derived_struct_equals` under a `.setter`. The `@Observable` macro compares old and new values of every `Equatable` stored property to decide whether to notify; on a whole-mesh value that is hundreds of milliseconds per set. | Hand-rolled `access`/`withMutation`/`_modify` accessors over `@ObservationIgnored` storage (`AppStore.projection`, `openContent`, `summaries`, `openTranscript`, `activityFeed`), and `ProjectionFoldInputs` to skip a redundant fold at O(hosts) instead of comparing its output at O(rows). |
+| `reconcile-locks` | Quadratic path overlap under `reconcileLocks` (2026-07-28). | See the container debugging notes. |
+
+Rule for new observed state on `AppStore`: a stored `Equatable` property whose value is an array
+or dictionary of structs gets the hand-rolled accessor shape, not the macro's. The macro is fine for
+scalars and small values; it is the wrong default for anything sized by the mesh or a transcript.

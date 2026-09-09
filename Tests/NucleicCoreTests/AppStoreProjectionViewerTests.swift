@@ -794,6 +794,99 @@ struct AppStoreProjectionViewerTests {
         #expect(store.projectionMeshLockWaiters.isEmpty)
         #expect(store.projectionMeshDeadlocks.isEmpty)
     }
+
+    // MARK: - 0.8.1 (996) stall regressions
+
+    @Test("A publish whose inputs did not change skips the fold entirely")
+    func redundantPublishSkipsFold() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeViewerStore(repo: repo)
+        store.startUnifiedProjection()
+        await fold(store, [peer("peer-mac", label: "Studio", sessions: [wireSession("one")])]) {
+            store.projectionRows.contains { $0.sessionID.rawValue == "one" }
+        }
+
+        // A peer fold leaves list refreshes in flight that legitimately move the store; the
+        // property under test is about a *quiet* store, so wait for one first.
+        await settleUntilProjectionStoreIsQuiet(store)
+        // One publish primes the fingerprint against the quiet store; the two after it are the
+        // redundant ones under test.
+        await store.projectionPublish()
+
+        let folds = store.projectionFoldCount
+        let before = store.projectionLastFoldInputs
+        await store.projectionPublish()
+        await store.projectionPublish()
+        let after = store.projectionLastFoldInputs
+        #expect(
+            store.projectionFoldCount == folds,
+            """
+            redundant publish folded: revision \(String(describing: before?.revision)) → \
+            \(String(describing: after?.revision)); hosts \(String(describing: before?.hostRevisions)) → \
+            \(String(describing: after?.hostRevisions)); overlaysEqual \(before?.overlays == after?.overlays); \
+            talliesEqual \(before?.workerTokenTallies == after?.workerTokenTallies); \
+            localHostID \(String(describing: before?.localHostID)) → \(String(describing: after?.localHostID))
+            """)
+
+        let connection = try #require(
+            await store.projectionStore.currentConnection(for: "peer-mac"))
+        await store.projectionStore.upsertSession(
+            wireSession("two"), for: "peer-mac", connection: connection)
+        await store.projectionPublish()
+        #expect(store.projectionFoldCount > folds)
+        #expect(store.projectionRows.contains { $0.sessionID.rawValue == "two" })
+    }
+
+    /// Polls until the projection store's revision has held still for a stretch and no fold is
+    /// scheduled — the quiet state the redundant-publish property is stated for.
+    private func settleUntilProjectionStoreIsQuiet(_ store: AppStore) async {
+        var last = await store.projectionStore.snapshot().revision
+        var stableSince = ContinuousClock.now
+        let deadline = ContinuousClock.now + .seconds(8)
+        while ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(50))
+            let revision = await store.projectionStore.snapshot().revision
+            if revision != last {
+                last = revision
+                stableSince = ContinuousClock.now
+                continue
+            }
+            if ContinuousClock.now - stableSince > .milliseconds(400), !store.projectionFoldScheduled {
+                return
+            }
+        }
+    }
+
+    @Test("Reading the local host id never re-reads the identity from the secret store")
+    func localHostIDIsMemoised() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeViewerStore(repo: repo)
+        for _ in 0..<200 { _ = store.projectionLocalHostID }
+        for _ in 0..<200 { _ = store.castOriginID }
+        _ = store.projectionRecentRows()
+        #expect(store.hydrangeaIdentityLoadCount <= 1)
+    }
+
+    @Test("Publishing the projection does not compare it")
+    func projectionSetterIsCheap() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeViewerStore(repo: repo)
+        store.startUnifiedProjection()
+        let sessions = (0..<300).map { wireSession("s\($0)", project: "p\($0 % 10)") }
+        await fold(store, [peer("peer-mac", label: "Studio", sessions: sessions)]) {
+            store.projectionRows.count >= 300
+        }
+
+        let value = store.projection
+        let started = ContinuousClock.now
+        for _ in 0..<50 { store.projection = value }
+        let elapsed = ContinuousClock.now - started
+        let underBudget = elapsed < .milliseconds(200)
+        #expect(underBudget, "50 projection sets took \(elapsed)")
+    }
 }
 
 /// Watches the host broadcast stream for one session's note text. An actor because the stream is
