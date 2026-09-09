@@ -243,6 +243,7 @@ extension AppStore {
         guard projectionLocalRebindToken == token else {
             if projectionRebindPublicationToken == token {
                 projectionRebindPublicationToken = nil
+                projectionResumeDeferredFold()
             }
             return
         }
@@ -291,15 +292,24 @@ extension AppStore {
 
         if projectionRebindPublicationToken == token {
             let stagedSnapshot = await projectionStore.snapshot()
-            let stagedProjection = projectionEngine.fold(
-                store: stagedSnapshot,
+            let stagedInputs = ProjectionFoldInputs(
+                snapshot: stagedSnapshot,
                 localHostID: hostID,
                 overlays: projectionOverlaySnapshot(),
                 workerTokenTallies: projectionWorkerTokenTallies())
+            let stagedProjection = projectionEngine.fold(
+                store: stagedSnapshot,
+                localHostID: stagedInputs.localHostID,
+                overlays: stagedInputs.overlays,
+                workerTokenTallies: stagedInputs.workerTokenTallies)
             guard projectionRebindPublicationToken == token else { return }
             projection = stagedProjection
+            // The staged fold is now the newest publication, so a scheduled fold that finds the
+            // same inputs is redundant and skips — the same rule `projectionPublish` applies.
+            projectionLastFoldInputs = stagedInputs
+            projectionFoldCount += 1
             projectionRebindPublicationToken = nil
-            projectionFoldDeferred = false
+            projectionResumeDeferredFold()
         }
 
         if let previousOpenKey, previousOpenKey != projectionOpenContentKey {
@@ -327,6 +337,15 @@ extension AppStore {
     /// Coalesce a burst into one fold. The store publishes `.replaced(snapshot)` per mutation, and
     /// a streaming turn mutates it many times per second; one scheduled fold per main-actor turn
     /// re-reads the newest snapshot, so a burst costs one fold and never folds a stale state.
+    /// A publish that arrived while a rebind held publication set `projectionFoldDeferred` and
+    /// returned. Once the hold lifts, that fold is owed: schedule it, and let the input
+    /// fingerprint decide whether the rebind's own staged fold already covered it.
+    private func projectionResumeDeferredFold() {
+        guard projectionFoldDeferred else { return }
+        projectionFoldDeferred = false
+        projectionScheduleFold()
+    }
+
     func projectionScheduleFold() {
         if projectionRebindPublicationToken != nil {
             projectionFoldDeferred = true
@@ -350,11 +369,22 @@ extension AppStore {
             return
         }
         let snapshot = await projectionStore.snapshot()
-        projection = projectionEngine.fold(
-            store: snapshot,
+        let inputs = ProjectionFoldInputs(
+            snapshot: snapshot,
             localHostID: projectionLocalHostID,
             overlays: projectionOverlaySnapshot(),
             workerTokenTallies: projectionWorkerTokenTallies())
+        // The store refuses to bump a host whose rows did not change, so equal inputs mean an
+        // equal fold: skip the fold and the publish, instead of folding and then comparing two
+        // whole-mesh values — the comparison the `projection` accessors deliberately dropped.
+        guard inputs != projectionLastFoldInputs else { return }
+        projectionLastFoldInputs = inputs
+        projectionFoldCount += 1
+        projection = projectionEngine.fold(
+            store: snapshot,
+            localHostID: inputs.localHostID,
+            overlays: inputs.overlays,
+            workerTokenTallies: inputs.workerTokenTallies)
     }
 
     /// Viewer-only state the wire never carries. Sourced from this Mac's own records (which the
@@ -688,11 +718,12 @@ extension AppStore {
         _ peers: [PeerClient.PeerPresence], transportGeneration: UInt64? = nil
     ) async {
         projectionEnsureStarted()
-        var seen: Set<String> = [projectionLocalHostID]
+        let selfHostID = projectionLocalHostID
+        var seen: Set<String> = [selfHostID]
 
         for peer in peers {
             let hostID = peer.deviceID
-            guard !hostID.isEmpty, hostID != projectionLocalHostID else { continue }
+            guard !hostID.isEmpty, hostID != selfHostID else { continue }
             seen.insert(hostID)
 
             let label = peer.label.isEmpty ? hostID : peer.label
@@ -1010,8 +1041,9 @@ extension AppStore {
     func projectionRecentRows() -> [NucleicSessionRow] {
         var seen: Set<SessionID> = []
         var result: [NucleicSessionRow] = []
-        let local = projection.sessionRows.filter { $0.hostID == projectionLocalHostID }
-        let remote = projection.sessionRows.filter { $0.hostID != projectionLocalHostID }
+        let localHostID = projectionLocalHostID
+        let local = projection.sessionRows.filter { $0.hostID == localHostID }
+        let remote = projection.sessionRows.filter { $0.hostID != localHostID }
         for row in local + remote where !row.archived && !row.isWorker {
             guard seen.insert(row.sessionID).inserted else { continue }
             result.append(row)
@@ -1684,5 +1716,32 @@ extension AppStore {
         guard let body = try? request.jsonValue() else { return false }
         return await projectionSendPeerCommand(
             .appRequest(namespace: NucleicFacetNamespace.command, body: body), to: hostID)
+    }
+}
+
+/// Everything a fold reads, in a shape that is cheap to compare: the store's global revision and
+/// each host's own (a forgotten host changes the set), this Mac's id, the viewer overlays and the
+/// worker token tallies. The store already declines to advance a host whose rows are unchanged,
+/// so equal inputs guarantee an equal fold — and comparing this is O(hosts + overlays), where
+/// comparing two folded projections was O(every row, several times over).
+struct ProjectionFoldInputs: Equatable {
+    let revision: UInt64
+    let hostRevisions: [HydrangeaProjectionHostID: UInt64]
+    let localHostID: String
+    let overlays: NucleicViewerOverlays
+    let workerTokenTallies: [NucleicProjectionSessionKey: Int]
+
+    init(
+        snapshot: HydrangeaProjectionSnapshot,
+        localHostID: String,
+        overlays: NucleicViewerOverlays,
+        workerTokenTallies: [NucleicProjectionSessionKey: Int]
+    ) {
+        revision = snapshot.revision
+        hostRevisions = Dictionary(
+            snapshot.hosts.map { ($0.id, $0.revision) }, uniquingKeysWith: { _, new in new })
+        self.localHostID = localHostID
+        self.overlays = overlays
+        self.workerTokenTallies = workerTokenTallies
     }
 }

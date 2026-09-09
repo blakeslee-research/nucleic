@@ -21,7 +21,7 @@ struct HydrangeaNodeStorageAdvertisementTests {
         #expect(!absent.isPlacementEligible)
         #expect(!absent.isPinned)
         #expect(!absent.acceptsNewPlacements)
-        #expect(absent.advertisedRemainingBytes == nil)
+        expectEqual(absent.advertisedRemainingBytes, nil)
 
         let all = MeshPeer(
             deviceID: "all-peer",
@@ -75,7 +75,7 @@ struct HydrangeaNodeStorageAdvertisementTests {
         #expect(optimize.isPlacementEligible)
         #expect(!optimize.isPinned)
         #expect(optimize.acceptsNewPlacements)
-        #expect(optimize.advertisedRemainingBytes == 768 * 1_048_576)
+        expectEqual(optimize.advertisedRemainingBytes, 768 * 1_048_576)
     }
 
     @Test("Presence delivers the placement roster before replication reconcile")
@@ -155,8 +155,8 @@ struct HydrangeaNodeStorageAdvertisementTests {
         await service.tick(sessions: [], projects: [], now: .distantPast)
         let advertisements = await recorder.snapshot()
         #expect(advertisements.count == 2)
-        #expect(advertisements[0].advertisedRemainingBytes
-            != advertisements[1].advertisedRemainingBytes)
+        expectNotEqual(
+            advertisements[0].advertisedRemainingBytes, advertisements[1].advertisedRemainingBytes)
     }
 
     @Test("Server provider and change publisher follow the committed generation")

@@ -40,6 +40,10 @@ public actor HydrangeaNode {
         case lockLedgerAdvanced(HydrangeaHead)
         case transferClaimsChanged(HydrangeaTransferClaimSnapshot)
         case settingsChanged(HydrangeaSettingsSnapshot)
+        /// The node loaded this device's identity and installed it as the owner-device id — ahead
+        /// of durability start-up, before any lease commits. The app memoises the host id from
+        /// here instead of re-reading the keychain on every projection access.
+        case identityResolved(hostID: String)
     }
 
     public nonisolated let diagnostics: HydrangeaDiagnostics

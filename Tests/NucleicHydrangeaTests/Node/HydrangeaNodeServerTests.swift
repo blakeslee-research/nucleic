@@ -191,6 +191,45 @@ struct HydrangeaNodeServerTests {
         #expect(stopped.supplementalStopCalls == 1)
         #expect(stopped.relaySocketCloseCalls == 1)
     }
+
+    /// A load that returns after the world moved must not install what it loaded. Here the first
+    /// start parks inside the identity load with identity A about to come back; a stop and a new
+    /// start (the revision bump an identity reset also makes) mean identity B is what the node
+    /// must run as. Before the fix the parked load installed A, cached it, and the generation
+    /// committed under it — the deleted identity after a real reset.
+    @Test("A parked identity load cannot install a superseded identity")
+    func parkedIdentityLoadCannotInstallASupersededIdentity() async throws {
+        let identities = IdentityBox(DeviceIdentity())
+        let a = identities.current
+        let provider = HydrangeaOwnerDeviceIDProvider()
+        let durability = await MainActor.run { NodeTestDurabilityRuntime(ownerDeviceID: provider) }
+        // Only the FIRST load parks: the second start must run all the way to a committed
+        // generation while the stale load is still held, so that the stale load resumes last —
+        // the ordering in which the old code overwrote the fresh identity.
+        let runtime = NodeTestRuntime(
+            suspension: .identityLoad,
+            durabilityRuntimeFactory: HydrangeaDurabilityRuntimeFactory { _, _, _ in durability },
+            ownerDeviceIDProvider: provider,
+            identityOverride: { identities.current },
+            identityLoadSuspensionLimit: 1)
+        let node = runtime.makeNode(enabled: [.lan])
+
+        let staleStart = Task { await node.start() }
+        await runtime.gate.waitUntilReached()
+        await node.stop()
+        let b = DeviceIdentity()
+        identities.current = b
+        await node.start()
+        await runtime.clientCommitSignal.waitUntilCount()
+        #expect(provider.value() == b.hostID)
+
+        await runtime.gate.release()
+        await staleStart.value
+
+        #expect(provider.value() == b.hostID)
+        #expect(provider.value() != a.hostID)
+        await node.stop()
+    }
 }
 
 /// A host bridge witness that still owns one session's transcript. Tiers 1 and 2 stay app-side,
@@ -1067,5 +1106,16 @@ private final class FullModeAuthorizationDateProbe: @unchecked Sendable {
         lock.lock()
         self.value = value
         lock.unlock()
+    }
+}
+
+/// A mutable identity a test can swap while a load is parked, read by the harness at call time.
+private final class IdentityBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: DeviceIdentity
+    init(_ value: DeviceIdentity) { self.value = value }
+    var current: DeviceIdentity {
+        get { lock.withLock { value } }
+        set { lock.withLock { value = newValue } }
     }
 }

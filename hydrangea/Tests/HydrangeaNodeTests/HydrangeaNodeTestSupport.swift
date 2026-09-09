@@ -1424,6 +1424,14 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
     private let hostBridge: (any SyncHostBridge)?
     private let dispatchDelegate: (any HydrangeaDispatchDelegate)?
     let ownerDeviceIDProvider: HydrangeaOwnerDeviceIDProvider
+    /// When set, the identity loader answers with this instead of the fixed harness identity,
+    /// sampled at the moment the load is CALLED (before any suspension) — so a test can change
+    /// what the next load returns while an earlier load is still parked, the shape of a reset.
+    private let identityOverride: (@Sendable () -> DeviceIdentity)?
+    /// Under `.identityLoad`, only the first N loads park on the gate; later ones return at once.
+    /// Lets a test hold ONE stale load while a fresh start runs to commit past it.
+    private let identityLoadSuspensionLimit: Int
+    private var identityLoads = 0
     /// The engine the harness injects and the tests assert against — the SAME instance, which is
     /// what lets a test check reference identity with `===` after the node has started.
     let lockEngine: HydrangeaLockManager
@@ -1470,6 +1478,8 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
         persistenceRuntime: HydrangeaPersistenceRuntime = .nodeTest,
         ownerDeviceIDProvider: HydrangeaOwnerDeviceIDProvider =
             HydrangeaOwnerDeviceIDProvider(),
+        identityOverride: (@Sendable () -> DeviceIdentity)? = nil,
+        identityLoadSuspensionLimit: Int = .max,
         lockEngine: HydrangeaLockManager = HydrangeaLockManager(),
         hostBridge: (any SyncHostBridge)? = nil,
         pairingRace: NodeTestPairingRace = .cancellationWins,
@@ -1493,6 +1503,8 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
         self.now = now
         self.persistenceRuntime = persistenceRuntime
         self.ownerDeviceIDProvider = ownerDeviceIDProvider
+        self.identityOverride = identityOverride
+        self.identityLoadSuspensionLimit = identityLoadSuspensionLimit
         self.lockEngine = lockEngine
         self.hostBridge = hostBridge
         self.pairingRace = pairingRace
@@ -1507,8 +1519,12 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
         var dependencies = HydrangeaNodeServerDependencies(
             identityLoader: HydrangeaNodeIdentityLoader(
                 load: { [self, identity] in
-                    if suspension == .identityLoad { await gate.wait() }
-                    return identity
+                    let loaded = identityOverride?() ?? identity
+                    let ordinal = lock.withLock { identityLoads += 1; return identityLoads }
+                    if suspension == .identityLoad, ordinal <= identityLoadSuspensionLimit {
+                        await gate.wait()
+                    }
+                    return loaded
                 }),
             pairedStoreFactory: HydrangeaPairedStoreFactory(
                 makeStore: { [self] url in makeStore(url: url) },

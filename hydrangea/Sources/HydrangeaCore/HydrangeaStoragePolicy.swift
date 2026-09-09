@@ -106,19 +106,27 @@ public struct HydrangeaPlacementRosterSnapshot: Sendable, Equatable {
 /// Verified manifest owners are retained independently of roster updates; unknown ownership and
 /// absent rosters fail closed rather than trusting the sender of a head advertisement.
 public actor HydrangeaStoragePolicy {
-    private let selfDeviceID: String
+    /// This device's id, resolved at decision time rather than captured at construction. The
+    /// service that owns this policy is built and warmed before the node has loaded the host
+    /// identity, so an unresolved self is a normal early-lifetime state: every decision that
+    /// needs it answers `.unknown` (or nil), which is the fail-closed shape — never a trap.
+    private let resolveSelfDeviceID: @Sendable () -> String?
     private var roster: HydrangeaPlacementRosterSnapshot?
     private var ownersByProject: [UUID: Set<String>] = [:]
 
     public init(selfDeviceID: String) {
-        self.selfDeviceID = selfDeviceID
+        self.init(resolvingSelfDeviceID: { selfDeviceID })
+    }
+
+    public init(resolvingSelfDeviceID: @escaping @Sendable () -> String?) {
+        resolveSelfDeviceID = resolvingSelfDeviceID
     }
 
     public func replaceRoster(
         _ roster: HydrangeaPlacementRosterSnapshot,
         selfAdvertisement: HydrangeaPlacementPeerAdvertisement
     ) {
-        let peers = roster.members.filter { $0.deviceID != selfDeviceID }
+        let peers = roster.members.filter { $0.deviceID != selfAdvertisement.deviceID }
         self.roster = HydrangeaPlacementRosterSnapshot(members: peers + [selfAdvertisement])
     }
 
@@ -138,7 +146,7 @@ public actor HydrangeaStoragePolicy {
         projectUUID: UUID,
         ownerDeviceID: String
     ) -> HydrangeaHoldDecision {
-        guard let roster else { return .unknown }
+        guard let roster, let selfDeviceID = resolveSelfDeviceID() else { return .unknown }
         if selfDeviceID == ownerDeviceID { return .owner }
 
         let placementMembers = Self.placementMembers(from: roster.members)
@@ -170,7 +178,7 @@ public actor HydrangeaStoragePolicy {
     public func holdDecision(projectUUID: UUID) -> HydrangeaHoldDecision {
         let owners = knownOwners(projectUUID: projectUUID)
         guard !owners.isEmpty else { return .unknown }
-        guard roster != nil else { return .unknown }
+        guard roster != nil, let selfDeviceID = resolveSelfDeviceID() else { return .unknown }
 
         let decisions = owners.filter { $0 != selfDeviceID }.map {
             holdDecision(projectUUID: projectUUID, ownerDeviceID: $0)

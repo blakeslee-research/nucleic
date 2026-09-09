@@ -767,4 +767,36 @@ struct HydrangeaServiceTests {
         #expect(after.retention?.v == HydrangeaHeadRetention.version)
         #expect(announced.contains(wtKey))
     }
+
+    /// A producing pass that finds the owner identity unresolved skips and counts; it never traps.
+    /// The node guards on the provider, but a transports restart can invalidate it between that
+    /// guard and the stamp — 0.8.1 (996) trapped there.
+    @MainActor
+    @Test func unresolvedOwnerSkipsProductionUntilResolved() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let resolver = ProductionOwnerResolver()
+        let service = HydrangeaService(root: f.hydrangeaRoot, ownerDeviceID: { resolver.value() })
+        let session = try await makeSession(f)
+
+        await service.tick(sessions: [session])
+        #expect(await service.store.heads(projectUUID: projectUUID).isEmpty)
+        #expect(service.productionSkippedWithoutOwner == 1)
+        #expect(service.lastProductionSkip?.entry == "tick")
+        #expect(await service.produceBaseHistoryNow(session.project) == nil)
+        #expect(service.productionSkippedWithoutOwner == 2)
+
+        resolver.install("host-A")
+        await service.tickSession(session)
+        #expect(!(await service.store.heads(projectUUID: projectUUID)).isEmpty)
+        #expect(service.productionSkippedWithoutOwner == 2)
+    }
+}
+
+/// A thread-safe owner-device seam a test can leave unresolved and resolve mid-test.
+private final class ProductionOwnerResolver: @unchecked Sendable {
+    private let lock = NSLock()
+    private var id: String?
+    func value() -> String? { lock.withLock { id } }
+    func install(_ id: String) { lock.withLock { self.id = id } }
 }
