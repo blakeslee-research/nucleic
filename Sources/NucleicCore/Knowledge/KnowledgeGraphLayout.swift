@@ -36,11 +36,17 @@ public struct KnowledgeGraphPoint: Sendable, Equatable {
 /// is a small force-directed layout instead: seed nodes over a sphere grouped by type, then relax
 /// in three dimensions with node-node repulsion and edge springs.
 ///
-/// It relaxes **one connected component at a time** and then packs the results, rather than
-/// relaxing the whole graph as a single blob. Two groups that share no relation have nothing to say
-/// to each other, and letting them find their place in the same force field only interleaves them
-/// around a common center; laying each out on its own and then giving it a ball of its own is what
-/// makes discrete clusters read as discrete. `KnowledgeGraphSimulation` keeps them apart from there.
+/// It relaxes **one cluster at a time** and then packs the results, rather than relaxing the whole
+/// graph as a single blob. Two groups that share no relation have nothing to say to each other, and
+/// letting them find their place in the same force field only interleaves them around a common
+/// center; laying each out on its own and then giving it a ball of its own is what makes discrete
+/// clusters read as discrete. `KnowledgeGraphSimulation` keeps them apart from there.
+///
+/// A cluster is a **community**, not a connected component — see `KnowledgeGraphCommunities`. It was
+/// a component until a real project's graph grew into a single one, at which point every separating
+/// force in the picture had exactly one group to separate and the viewer drew a featureless ball.
+/// Communities subdivide a component by modularity, so the packing has lobes to place and the reader
+/// has parts to name; a component small enough to read whole is still left whole.
 ///
 /// Entities nothing relates to are gathered into one **loose cloud** and packed beside the connected
 /// groups as if they were a group of their own. The plane layout this replaced parked them on a ring
@@ -93,28 +99,61 @@ public enum KnowledgeGraphLayout {
 
     // MARK: - Clusters
 
-    /// The graph's connected components: those with more than one node, largest first, and the
-    /// degree-0 remainder separately. A self-relation is not connectivity — it leaves its entity
-    /// isolated, which is what it is.
+    /// The graph's communities — each a group the packer gives a ball of its own — and the degree-0
+    /// remainder separately. A self-relation is not connectivity: it leaves its entity isolated,
+    /// which is what it is.
+    ///
+    /// The split between a group and the loose remainder is **degree**, not group size. A community
+    /// can legitimately be one node — a hub's lone satellite that modularity would not put in either
+    /// neighbouring group — and that node is part of the structure, not part of the margin.
     private static func components(of snapshot: KnowledgeGraphSnapshot) -> (
-        clusters: [[KnowledgeGraphSnapshot.Node]], isolated: [KnowledgeGraphSnapshot.Node]
+        clusters: [Group], isolated: [KnowledgeGraphSnapshot.Node]
     ) {
         let ordered = seedOrder(snapshot.nodes)
         guard !ordered.isEmpty else { return ([], []) }
         let index = Dictionary(uniqueKeysWithValues: ordered.enumerated().map { ($1.name, $0) })
-        let ids = clusterIDs(
-            count: ordered.count, springs: springIndices(snapshot.edges, index: index))
-
-        var groups = [[KnowledgeGraphSnapshot.Node]](
-            repeating: [], count: (ids.max() ?? -1) + 1)
-        for (i, node) in ordered.enumerated() { groups[ids[i]].append(node) }
-        // Largest first, so the packer puts the graph's main structure in the middle. Ties broken by
-        // name, because "whichever the union-find rooted first" is not something the picture should
-        // be able to depend on.
-        let clusters = groups.filter { $0.count > 1 }.sorted { lhs, rhs in
-            lhs.count == rhs.count ? lhs[0].name < rhs[0].name : lhs.count > rhs.count
+        let springs = springIndices(snapshot.edges, index: index)
+        let ids = KnowledgeGraphCommunities.partition(count: ordered.count, springs: springs)
+        let parts = clusterIDs(count: ordered.count, springs: springs)
+        var degrees = [Int](repeating: 0, count: ordered.count)
+        for (a, b) in springs {
+            degrees[a] += 1
+            degrees[b] += 1
         }
-        return (clusters, groups.filter { $0.count == 1 }.map { $0[0] })
+
+        var groups = [Group](
+            repeating: Group(component: 0, nodes: []), count: (ids.max() ?? -1) + 1)
+        var isolated: [KnowledgeGraphSnapshot.Node] = []
+        var componentSizes = [Int](repeating: 0, count: (parts.max() ?? -1) + 1)
+        for (i, node) in ordered.enumerated() {
+            guard degrees[i] > 0 else {
+                isolated.append(node)
+                continue
+            }
+            groups[ids[i]].component = parts[i]
+            groups[ids[i]].nodes.append(node)
+            componentSizes[parts[i]] += 1
+        }
+        // Communities of one component are placed consecutively, biggest component first, so a
+        // component reads as a ring of touching lobes rather than as pieces scattered among another
+        // component's. Within a component, the biggest community first — it keeps the middle and the
+        // rest settle around it. Ties by name, because "whichever the community pass numbered first"
+        // is not something the picture should be able to depend on.
+        let clusters = groups.filter { !$0.nodes.isEmpty }.sorted { lhs, rhs in
+            let (l, r) = (componentSizes[lhs.component], componentSizes[rhs.component])
+            if l != r { return l > r }
+            if lhs.component != rhs.component { return lhs.component < rhs.component }
+            if lhs.nodes.count != rhs.nodes.count { return lhs.nodes.count > rhs.nodes.count }
+            return lhs.nodes[0].name < rhs.nodes[0].name
+        }
+        return (clusters, isolated)
+    }
+
+    /// One community, with the component it subdivides — the packer places a component's
+    /// communities around each other rather than around the whole picture's middle.
+    private struct Group {
+        var component: Int
+        var nodes: [KnowledgeGraphSnapshot.Node]
     }
 
     /// Edges as index pairs, self-relations dropped: a spring from a node to itself is a no-op that
@@ -169,30 +208,36 @@ public enum KnowledgeGraphLayout {
         return ids
     }
 
-    /// The grouping `KnowledgeGraphSimulation` positions by: every connected component of two or
-    /// more nodes is a cluster of its own, and every degree-0 node shares one **cloud** cluster,
-    /// numbered last. Returned with the member count per cluster, since that is what sizes the
-    /// ball each is held in.
+    /// The grouping `KnowledgeGraphSimulation` positions by: every community is a cluster of its
+    /// own, and every degree-0 node shares one **cloud** cluster, numbered last. Returned with the
+    /// member count per cluster, since that is what sizes the ball each is held in.
     ///
     /// Gathering the loose entities into one group is what lets the physics treat them like any
     /// other: the cloud is pulled toward the middle as a whole, held in a ball of its own, and kept
     /// off the connected groups — so a loose entity can never drift through the middle of a group
     /// it has nothing to do with, and the loose ones never surround the picture.
     static func clusterAssignment(count: Int, springs: [(a: Int, b: Int)]) -> (ids: [Int], sizes: [Int]) {
-        let raw = clusterIDs(count: count, springs: springs)
-        var rawSizes = [Int](repeating: 0, count: (raw.max() ?? -1) + 1)
-        for id in raw { rawSizes[id] += 1 }
-        var remap = [Int](repeating: -1, count: rawSizes.count)
+        let raw = KnowledgeGraphCommunities.partition(count: count, springs: springs)
+        // Degree, not community size, decides what is loose: a community of one is still part of the
+        // structure if something relates to it, and the cloud is for what nothing relates to.
+        var degrees = [Int](repeating: 0, count: count)
+        for (a, b) in springs {
+            degrees[a] += 1
+            degrees[b] += 1
+        }
+        var connected = [Bool](repeating: false, count: (raw.max() ?? -1) + 1)
+        for i in 0..<count where degrees[i] > 0 { connected[raw[i]] = true }
+        var remap = [Int](repeating: -1, count: connected.count)
         var next = 0
-        for id in rawSizes.indices where rawSizes[id] > 1 {
+        for id in connected.indices where connected[id] {
             remap[id] = next
             next += 1
         }
-        let hasCloud = rawSizes.contains(1)
+        let hasCloud = (0..<count).contains { degrees[$0] == 0 }
         var ids = [Int](repeating: 0, count: count)
         var sizes = [Int](repeating: 0, count: next + (hasCloud ? 1 : 0))
         for i in 0..<count {
-            let id = remap[raw[i]] >= 0 ? remap[raw[i]] : next
+            let id = degrees[i] > 0 ? remap[raw[i]] : next
             ids[i] = id
             sizes[id] += 1
         }
@@ -220,7 +265,7 @@ public enum KnowledgeGraphLayout {
     /// Relaxes each cluster on its own, packs them so none overlaps, and scales the result into the
     /// ball.
     private static func packed(
-        _ clusters: [[KnowledgeGraphSnapshot.Node]], loose: [KnowledgeGraphSnapshot.Node],
+        _ clusters: [Group], loose: [KnowledgeGraphSnapshot.Node],
         edges: [KnowledgeGraphSnapshot.Edge]
     ) -> [String: KnowledgeGraphPoint] {
         guard !clusters.isEmpty || !loose.isEmpty else { return [:] }
@@ -228,9 +273,9 @@ public enum KnowledgeGraphLayout {
         // Node → (cluster, place within it), so the edge list is bucketed in one pass instead of
         // being scanned once per cluster.
         var location: [String: (cluster: Int, local: Int)] = [:]
-        location.reserveCapacity(clusters.reduce(0) { $0 + $1.count })
+        location.reserveCapacity(clusters.reduce(0) { $0 + $1.nodes.count })
         for (c, cluster) in clusters.enumerated() {
-            for (i, node) in cluster.enumerated() { location[node.name] = (c, i) }
+            for (i, node) in cluster.nodes.enumerated() { location[node.name] = (c, i) }
         }
         var springs = [[(a: Int, b: Int)]](repeating: [], count: clusters.count)
         for edge in edges {
@@ -244,14 +289,35 @@ public enum KnowledgeGraphLayout {
         }
 
         var laid = clusters.indices.map {
-            relaxed(names: clusters[$0].map(\.name), springs: springs[$0])
+            relaxed(names: clusters[$0].nodes.map(\.name), springs: springs[$0])
         }
+        // Which component each laid-out ball belongs to; the cloud gets one of its own, so it is
+        // packed around everything rather than into a component's lobes.
+        var componentOf = clusters.map(\.component)
         // The loose cloud goes last, so it takes the first free spot *around* the connected groups
         // rather than the middle — what is linked is the structure, what is not is the margin.
-        if !loose.isEmpty { laid.append(cloud(names: seedOrder(loose).map(\.name))) }
-        // The largest keeps the middle; the rest take the first free spot around it.
+        if !loose.isEmpty {
+            laid.append(cloud(names: seedOrder(loose).map(\.name)))
+            componentOf.append((componentOf.max() ?? -1) + 1)
+        }
+        // The largest keeps the middle; the rest take the first free spot around the part of the
+        // picture they belong to — the middle for the first ball of a component, and the centroid of
+        // its siblings for the ones after, so a component's communities land as touching lobes and
+        // the live simulation's cross-community springs only have to close the gap.
         for i in laid.indices where i > 0 {
-            let spot = freeSpot(radius: laid[i].radius, among: laid[0..<i])
+            let siblings = laid[0..<i].indices.filter { componentOf[$0] == componentOf[i] }
+            var anchor = (x: 0.0, y: 0.0, z: 0.0)
+            if !siblings.isEmpty {
+                for s in siblings {
+                    anchor.x += laid[s].x
+                    anchor.y += laid[s].y
+                    anchor.z += laid[s].z
+                }
+                anchor.x /= Double(siblings.count)
+                anchor.y /= Double(siblings.count)
+                anchor.z /= Double(siblings.count)
+            }
+            let spot = freeSpot(radius: laid[i].radius, among: laid[0..<i], around: anchor)
             laid[i].x = spot.x
             laid[i].y = spot.y
             laid[i].z = spot.z
@@ -413,9 +479,11 @@ public enum KnowledgeGraphLayout {
     }
 
     /// The first spot a cluster of `radius` fits without touching any already placed, searched
-    /// outward from the middle in shells so the packing stays compact.
+    /// outward in shells from `around` — the middle by default, or the middle of the communities
+    /// this one belongs beside.
     private static func freeSpot(
-        radius: Double, among placed: ArraySlice<Cluster>
+        radius: Double, among placed: ArraySlice<Cluster>,
+        around anchor: (x: Double, y: Double, z: Double) = (0, 0, 0)
     ) -> (x: Double, y: Double, z: Double) {
         let step = max(0.5, radius * 0.6)
         var budget = 6000
@@ -430,9 +498,9 @@ public enum KnowledgeGraphLayout {
             for slot in 0..<slots {
                 budget -= 1
                 let direction = KnowledgeGraphGeometry.sphereDirection(index: slot, count: slots)
-                let x = distance * (direction.x * cos(turn) - direction.z * sin(turn))
-                let y = distance * direction.y
-                let z = distance * (direction.x * sin(turn) + direction.z * cos(turn))
+                let x = anchor.x + distance * (direction.x * cos(turn) - direction.z * sin(turn))
+                let y = anchor.y + distance * direction.y
+                let z = anchor.z + distance * (direction.x * sin(turn) + direction.z * cos(turn))
                 let fits = placed.allSatisfy {
                     let vx = x - $0.x, vy = y - $0.y, vz = z - $0.z
                     return (vx * vx + vy * vy + vz * vz).squareRoot()

@@ -419,6 +419,37 @@ struct KnowledgeGraphSimulationTests {
         #expect(try #require(sim.radius(of: "Big")) > #require(sim.radius(of: "Small")))
     }
 
+    /// And **degree** counts for more than volume of text. On a relation graph the thing everything
+    /// points at is the landmark a reader navigates by, so a hub has to be the bigger sphere even
+    /// when a quieter entity has more written about it — that is what lets the shape of a dense
+    /// picture be read before a single name is resolved.
+    @Test func aHubIsDrawnLargerThanAWellDocumentedLeaf() throws {
+        var sim = KnowledgeGraphSimulation()
+        sim.sync(with: snapshot(
+            [node("Leaf", observations: 12), node("Hub", observations: 1, relations: 12)]))
+        #expect(try #require(sim.radius(of: "Hub")) > #require(sim.radius(of: "Leaf")))
+    }
+
+    /// Sizes are normalized by their *cubic* mean, so however the sizing rule spreads them the nodes
+    /// claim the same total room. That invariant is what lets `Tuning.clusterRadius(size:)` predict a
+    /// cluster's extent from its node count alone — change the weighting and the tuning stays valid.
+    @Test func theMeanVolumeIsTheSameHoweverSizesAreSpread() {
+        let names = (0..<24).map { "n\($0)" }
+        let meanCube = { (sim: KnowledgeGraphSimulation) -> Double in
+            let radii = names.map { sim.radius(of: $0) ?? 0 }
+            return radii.reduce(0) { $0 + $1 * $1 * $1 } / Double(radii.count)
+        }
+        var flat = KnowledgeGraphSimulation()
+        flat.sync(with: snapshot(names.map { node($0) }))
+        var spread = KnowledgeGraphSimulation()
+        spread.sync(with: snapshot(names.enumerated().map {
+            node($1, observations: $0 * 3 + 1, relations: $0)
+        }))
+        let one = meanCube(flat), other = meanCube(spread)
+        #expect(one > 0)
+        #expect(abs(one - other) < 0.02 * max(one, other), "\(one) vs \(other)")
+    }
+
     /// A graph of one shape and size settles at about the same extent as any other, so the ratio the
     /// reader actually sees — node size against picture size — is this layout's to set rather than a
     /// side effect of how much the project happens to have recorded.

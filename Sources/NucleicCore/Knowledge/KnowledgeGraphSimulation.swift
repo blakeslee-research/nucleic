@@ -12,9 +12,10 @@ import Foundation
 /// node happened to draw last. The renderer's job is to make that turning cheap; this layout's job is
 /// to give it something worth turning.
 ///
-/// The picture is organized around **clusters** — the graph's connected components. Gravity acts on
-/// a cluster's centroid rather than on each of its nodes, each cluster is held inside a ball of its
-/// own, and those balls are kept off one another. So a connected group is placed as a whole and
+/// The picture is organized around **clusters** — the graph's communities, which
+/// `KnowledgeGraphCommunities` subdivides out of its connected components. Gravity acts on a
+/// cluster's centroid rather than on each of its nodes, each cluster is held inside a ball of its
+/// own, and those balls are kept off one another. So a related group is placed as a whole and
 /// keeps its own ground, instead of every node being drawn to one central pit where unrelated groups
 /// interleave into a hairball. Entities nothing relates to are gathered into one **loose cloud** and
 /// positioned the same way — a ball of their own, kept off the connected groups — rather than being
@@ -194,6 +195,8 @@ public struct KnowledgeGraphSimulation: Sendable {
     /// `tuning.clusterRadius(size:)` per cluster, precomputed so the hot loop doesn't take a cube
     /// root per node per frame.
     private var clusterRadii: [Double] = []
+    /// The cluster the loose entities share, when there are any. Always the last id.
+    private var cloudCluster: Int?
     private var tuning = Tuning.forNodeCount(0)
     /// The deepest overlap the last step found, in unit space. Keeps the layout stepping past the
     /// end of the cooling schedule until nothing is overlapping — see ``isSettled``.
@@ -244,6 +247,21 @@ public struct KnowledgeGraphSimulation: Sendable {
         return pinned.contains(i)
     }
 
+    /// Which group this node was laid out in — a community, or the loose cloud, which is always the
+    /// last id. The viewer reads it to caption the groups: a picture of separated lobes is only
+    /// readable if the reader can be told what each lobe is.
+    public func cluster(of name: String) -> Int? {
+        guard let i = index[name], i < clusters.count else { return nil }
+        return clusters[i]
+    }
+
+    /// How many groups the nodes fall into, the loose cloud included.
+    public var clusterCount: Int { clusterSizes.count }
+
+    /// True for the loose cloud — the entities nothing relates to, which share the last cluster.
+    /// It is a bag rather than a group, so it gets no caption.
+    public func isCloud(_ cluster: Int) -> Bool { cluster == cloudCluster }
+
     /// The radius of a typical node at this graph's size — what ``radius(of:)`` is a multiple of.
     /// A renderer that caps how big a node may be drawn keeps the *ratio* between nodes by
     /// scaling its cap with `radius(of:) / typicalNodeRadius`.
@@ -269,14 +287,24 @@ public struct KnowledgeGraphSimulation: Sendable {
 
     // MARK: - Graph changes
 
-    /// How much bigger than a typical node an entity with `observationCount` facts is drawn.
+    /// How much bigger than a typical node an entity is drawn.
     ///
-    /// Square-root flattened — a 40-fact entity is bigger than a 4-fact one without being ten times
-    /// the size — so the space a node claims tracks how much a reader would want to look at it.
-    /// Normalized to a mean of 1 by `sync`, which is what lets ``Tuning/clusterRadius(size:)``
-    /// predict a component's extent from its node count alone.
-    private static func sizeScale(observationCount: Int) -> Double {
-        1 + min(0.47, Double(observationCount).squareRoot() * 0.094)
+    /// **Degree first, then how much is recorded.** A hub is what a reader navigates a relation
+    /// graph by — the entity everything points at is the landmark, and the same rank order already
+    /// decides which nodes keep their captions (see `KnowledgeGraphLabels`). Drawing hubs bigger is
+    /// what lets a dense picture be read at a glance: the shape of the graph is legible from the
+    /// sizes alone, before a single name is resolved. Observation count still counts, at about half
+    /// the weight, so a well-documented leaf is not invisible next to a bare connector.
+    ///
+    /// Both terms are square-root flattened — a 40-relation hub is bigger than a 4-relation one
+    /// without being ten times the size — and the sum is capped, or one outlier would claim a
+    /// quarter of the picture. Normalized to a mean of 1 by `sync`, which is what lets
+    /// ``Tuning/clusterRadius(size:)`` predict a cluster's extent from its node count alone.
+    private static func sizeScale(observationCount: Int, relationCount: Int) -> Double {
+        1 + min(
+            0.62,
+            Double(relationCount).squareRoot() * 0.13
+                + Double(observationCount).squareRoot() * 0.055)
     }
 
     /// Adopt a new snapshot, keeping as much of the current picture as still applies.
@@ -330,7 +358,9 @@ public struct KnowledgeGraphSimulation: Sendable {
         // nodes claim, and volume goes as the cube of the radius. Without that, a graph whose
         // entities are all well documented would silently settle at a wider extent than a graph of
         // the same size whose entities are stubs.
-        let scales = ordered.map { Self.sizeScale(observationCount: $0.observationCount) }
+        let scales = ordered.map {
+            Self.sizeScale(observationCount: $0.observationCount, relationCount: $0.relationCount)
+        }
         let meanCube = scales.reduce(0) { $0 + $1 * $1 * $1 } / Double(max(scales.count, 1))
         let normalize = meanCube > 0 ? 1 / cbrt(meanCube) : 1
 
@@ -363,6 +393,14 @@ public struct KnowledgeGraphSimulation: Sendable {
         clusters = assignment.ids
         clusterSizes = assignment.sizes
         clusterRadii = clusterSizes.map { tuning.clusterRadius(size: $0) }
+        // Loose entities share the last cluster, and only exist when something has no relation at
+        // all — the one group the viewer must not caption, since it is a remainder and not a topic.
+        var related = [Bool](repeating: false, count: names.count)
+        for (a, b) in springs {
+            related[a] = true
+            related[b] = true
+        }
+        cloudCluster = related.contains(false) ? clusterSizes.count - 1 : nil
 
         // A poll can introduce an overlap without adding a node: an entity that grew an observation
         // is drawn bigger, and claims more room, than it did two seconds ago. Nothing is known about
