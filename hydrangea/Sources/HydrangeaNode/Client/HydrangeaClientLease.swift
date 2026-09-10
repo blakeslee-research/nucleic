@@ -78,6 +78,20 @@ actor HydrangeaNodeClientLease {
             generationID: generationID)
     }
 
+    /// Resolve or clone a project on a peer while retaining the lease's generation fence.
+    func createRemoteProject(
+        _ request: WireCreateProjectRequest,
+        on deviceID: String,
+        options: HydrangeaRequestOptions
+    ) async throws -> WireProjectCreated {
+        guard let node else { throw HydrangeaRemoteRequestError.meshOffline }
+        return try await node.createRemoteProject(
+            request,
+            on: deviceID,
+            options: options,
+            generationID: generationID)
+    }
+
     func hydrangeaLockAcquire(
         projectUUID: UUID,
         domainRef: String,
@@ -213,6 +227,18 @@ extension HydrangeaNode {
             throw HydrangeaRemoteRequestError.meshOffline
         }
         return try await startDirectChat(request, on: deviceID, options: options)
+    }
+
+    func createRemoteProject(
+        _ request: WireCreateProjectRequest,
+        on deviceID: String,
+        options: HydrangeaRequestOptions,
+        generationID: UInt64
+    ) async throws -> WireProjectCreated {
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else {
+            throw HydrangeaRemoteRequestError.meshOffline
+        }
+        return try await createRemoteProject(request, on: deviceID, options: options)
     }
 
     func hydrangeaLockAcquire(

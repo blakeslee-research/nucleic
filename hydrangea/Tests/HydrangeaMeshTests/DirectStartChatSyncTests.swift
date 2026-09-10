@@ -140,19 +140,23 @@ import HydrangeaProtocol
             {"canModifyToolInput": true, "allowAlwaysScopes": []}
             """.utf8))
         #expect(old.canStartChatDirect == false)
+        #expect(old.canStartChatOnRequestingDevice == false)
         // …and it's independent of the dispatch gate: same reply frame, different feature.
         #expect(old.canAcknowledgeDispatch == false)
 
         let advertised = WireCapabilities(
-            canModifyToolInput: true, allowAlwaysScopes: [], canStartChatDirect: true)
+            canModifyToolInput: true, allowAlwaysScopes: [], canStartChatDirect: true,
+            canStartChatOnRequestingDevice: true)
         let round = try JSONDecoder().decode(
             WireCapabilities.self, from: JSONEncoder().encode(advertised))
         #expect(round.canStartChatDirect)
+        #expect(round.canStartChatOnRequestingDevice)
     }
 
     @Test func directStartRoundTripsThroughTheEnvelope() throws {
         let request = StartChatRequest(
-            projectID: ProjectID(rawValue: "p1"), message: "go", requestID: "req-4")
+            projectID: ProjectID(rawValue: "p1"), message: "go", requestID: "req-4",
+            startOnRequestingDevice: true)
         let msg = ClientMsg.startChatDirect(request)
         for dialect in HydrangeaWireDialect.allCases {
             let cbor = try CBOREncoder(wireDialect: dialect).encode(msg)

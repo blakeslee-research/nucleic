@@ -134,9 +134,10 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
         try await hostBridge.startChat(request)
     }
     func startChatDirect(
-        _ request: StartChatRequest, requestID: String
+        _ request: StartChatRequest, requestID: String, from requestingDeviceID: String
     ) async -> WireChatStarted {
-        await hostBridge.startChatDirect(request, requestID: requestID)
+        await hostBridge.startChatDirect(
+            request, requestID: requestID, from: requestingDeviceID)
     }
     func captureTodo(_ request: CaptureTodoRequest) async throws {
         try await hostBridge.captureTodo(request)
@@ -598,6 +599,7 @@ extension WireCapabilities {
             canMarkSessionDone: canMarkSessionDone,
             canRouteIntelligence: canRouteIntelligence,
             canStartChatDirect: canStartChatDirect,
+            canStartChatOnRequestingDevice: canStartChatOnRequestingDevice,
             // Forced, not carried through, and this is the one field in the overlay that is.
             //
             // `canOpenSealedV2` is a fact about the *binary serving this Welcome*, not a policy the

@@ -388,7 +388,9 @@ public protocol SyncHostBridge: Sendable {
     /// Defaulted to `startChat` with its throw mapped into the outcome, so every existing bridge
     /// gets the verb for free — a bridge only needs its own implementation to report the created
     /// `sessionID`.
-    func startChatDirect(_ request: StartChatRequest, requestID: String) async -> WireChatStarted
+    func startChatDirect(
+        _ request: StartChatRequest, requestID: String, from requestingDeviceID: String
+    ) async -> WireChatStarted
 
     // MARK: Remote agent sign-in (docs/REMOTE_AGENT_LOGIN.md)
     // All defaulted so bridges that don't broker sign-in keep compiling — they just shouldn't
@@ -579,7 +581,7 @@ extension SyncHostBridge {
     }
 
     public func startChatDirect(
-        _ request: StartChatRequest, requestID: String
+        _ request: StartChatRequest, requestID: String, from requestingDeviceID: String
     ) async -> WireChatStarted {
         do {
             try await startChat(request)

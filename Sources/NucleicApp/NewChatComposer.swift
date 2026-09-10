@@ -88,6 +88,10 @@ struct NewChatComposer: View {
     /// free — the last host went away after the pick — and then the dispatch parks and starts
     /// itself when one reappears rather than silently falling back to this Mac.
     @State private var runOnMesh = false
+    /// For a project owned by a peer, run explicitly on this Mac. Kept separate from
+    /// `runOnMesh`: a remote selection has three destinations (owner, Here, Hydrangea), while a
+    /// local project still has the original two. Ignored whenever the selected project is local.
+    @State private var runRemoteProjectHere = false
     /// Chat mode: when on, this composer starts an ephemeral, out-of-project (Scratch) chat instead
     /// of a project chat — the project/branch/worktree/ship/attach affordances are hidden and the
     /// chat opens in its own popup window. Toggled by the "Ephemeral" button.
@@ -317,10 +321,9 @@ struct NewChatComposer: View {
             : "Start a throwaway, out-of-project chat in a scratch workspace instead of a project.")
     }
 
-    /// Destination selector (Hydrangea mesh work queue): "Here" runs the new chat on this Mac —
-    /// its glyph tracks this Mac's form factor so it reads as *this* machine; "Hydrangea" routes
-    /// it to the best OTHER host on the Hydrangea mesh (never this Mac) with an acknowledged,
-    /// idempotent start, and keeps it on the optimal host between turns.
+    /// Destination selector. A local project offers Here/Hydrangea. A peer-owned project offers
+    /// On <host>/Here/Hydrangea: the owner remains the default, Here asks it to resolve or clone the
+    /// repository on this Mac, and Hydrangea auto-routes away from the owner.
     ///
     /// Two gates, deliberately distinct:
     ///
@@ -340,14 +343,33 @@ struct NewChatComposer: View {
             Menu {
                 // Buttons rather than a Picker: only a Button reliably renders as disabled inside a
                 // menu, and the greyed-out Hydrangea row is the whole point when no host is free.
-                Button { runOnMesh = false } label: {
-                    if runOnMesh {
+                Button {
+                    runOnMesh = false
+                    runRemoteProjectHere = false
+                } label: {
+                    if runOnMesh || runsRemoteProjectHere {
                         Text(localDestinationLabel)
                     } else {
                         Label(localDestinationLabel, systemImage: "checkmark")
                     }
                 }
-                Button { runOnMesh = true } label: {
+                if isRemoteProject {
+                    Button {
+                        runOnMesh = false
+                        runRemoteProjectHere = true
+                    } label: {
+                        if runsRemoteProjectHere {
+                            Label("Here", systemImage: "checkmark")
+                        } else {
+                            Text("Here")
+                        }
+                    }
+                    .disabled(!remoteProjectHereAvailable)
+                }
+                Button {
+                    runRemoteProjectHere = false
+                    runOnMesh = true
+                } label: {
                     if runOnMesh { Label("Hydrangea", systemImage: "checkmark") } else { Text("Hydrangea") }
                 }
                 .disabled(!meshDispatchLandsNow)
@@ -365,8 +387,9 @@ struct NewChatComposer: View {
                 HStack(spacing: 4) {
                     Image(systemName: runOnMesh
                         ? "circle.dotted.and.circle"
-                        : (isRemoteProject ? "globe" : LocalMachine.symbolName))
-                    Text(runOnMesh ? "Hydrangea" : localDestinationLabel)
+                        : (runsRemoteProjectHere || !isRemoteProject
+                            ? LocalMachine.symbolName : "globe"))
+                    Text(selectedDestinationLabel)
                     Image(systemName: "chevron.down").font(.caption2)
                 }
             }
@@ -381,6 +404,9 @@ struct NewChatComposer: View {
     /// is picked but nothing is free any more" and "it will land, on a host that has to clone the
     /// repo first" all mean different things to the user.
     private var destinationHelp: String {
+        if runsRemoteProjectHere {
+            return "Where the new chat runs: Here (this Mac). \(localDestinationLabel) resolves or clones the repository here before the chat starts."
+        }
         // For a peer Mac's project the named machine is the owner, and Hydrangea means "on the
         // mesh, but not there" — the owner does the routing, since it's the one with the repo.
         let home = isRemoteProject
@@ -395,7 +421,8 @@ struct NewChatComposer: View {
         if case .cloner(let host) = destinationOutlook {
             return "Where the new chat runs: \(home), or Hydrangea — no host holds this repository yet, so \(host) clones it before the chat starts."
         }
-        return "Where the new chat runs: \(home), or Hydrangea — auto-routed to the best other host on your Hydrangea mesh and moved between hosts as availability changes."
+        let alternatives = isRemoteProject ? "Here, or Hydrangea" : "Hydrangea"
+        return "Where the new chat runs: \(home), \(alternatives) — Hydrangea auto-routes to the best other host and moves between hosts as availability changes."
     }
 
     /// The composer proper — the project/branch row, the text field with its send button,
@@ -670,10 +697,11 @@ struct NewChatComposer: View {
     /// Whether the destination selector is offered for the current selection: a project, and a mesh
     /// with somewhere other than the machine that owns it to run the chat. Single source of truth
     /// for the selector's presence in both presentations, and for whether the send path honours
-    /// `runOnMesh`. Offered for a peer Mac's project on the same terms — the first option names
-    /// that Mac instead of reading "Here", and the choice means the same thing either way.
+    /// `runOnMesh`. A peer project also offers the explicit requester-targeted Here path when its
+    /// owner advertises that capability, even if no abstract Hydrangea destination is available.
     private var showsMeshSelector: Bool {
         guard !ephemeralMode, let summary = selectedSummary else { return false }
+        if summary.isRemote, store.canStartRemoteChatHere(in: summary) { return true }
         return store.meshDispatchOfferable(for: summary)
     }
 
@@ -696,6 +724,21 @@ struct NewChatComposer: View {
     private var localDestinationLabel: String {
         guard let host = selectedSummary?.hostLabel, isRemoteProject else { return "Here" }
         return "On \(host)"
+    }
+
+    private var runsRemoteProjectHere: Bool {
+        isRemoteProject && runRemoteProjectHere && !runOnMesh
+    }
+
+    private var remoteProjectHereAvailable: Bool {
+        guard let summary = selectedSummary, summary.isRemote else { return false }
+        return store.canStartRemoteChatHere(in: summary)
+    }
+
+    private var selectedDestinationLabel: String {
+        if runOnMesh { return "Hydrangea" }
+        if runsRemoteProjectHere { return "Here" }
+        return localDestinationLabel
     }
 
     // Effective concrete values for the chat about to be started: the user's
@@ -1502,6 +1545,7 @@ struct NewChatComposer: View {
             auto: effectiveAuto,
             ship: ephemeralMode ? nil : effectiveShip,
             runOnMesh: showsMeshSelector ? runOnMesh : nil,
+            runHere: isRemoteProject && showsMeshSelector ? runsRemoteProjectHere : nil,
             ephemeral: ephemeralMode ? true : nil)
     }
 
@@ -1564,7 +1608,14 @@ struct NewChatComposer: View {
         }
         if let auto = settings.auto { autoOverride = auto }
         if let ship = settings.ship { shipOverride = ship }
-        if let mesh = settings.runOnMesh { runOnMesh = mesh }
+        if let mesh = settings.runOnMesh {
+            runOnMesh = mesh
+            if mesh { runRemoteProjectHere = false }
+        }
+        if let here = settings.runHere {
+            runRemoteProjectHere = here
+            if here { runOnMesh = false }
+        }
     }
 
     /// Close the floating (⌘N/⌘⇧N) panel by retiring its presentation request. The floating
@@ -1665,6 +1716,7 @@ struct NewChatComposer: View {
             let mode = branchChoiceApplies ? worktreeMode : .always
             let ship = effectiveShip
             let mesh = runOnMesh && showsMeshSelector
+            let here = runsRemoteProjectHere && remoteProjectHereAvailable
             let orchestra = orchestraSelected
             let level = intelligenceRoutingActive ? intelligenceLevel : nil
             let reveal = !floating || !background
@@ -1688,7 +1740,7 @@ struct NewChatComposer: View {
                     in: summary, message: text, model: resolved.model, effort: resolved.effort,
                     intelligence: level?.rawValue, auto: auto,
                     base: base, useWorktree: mode == .always, worktreeMode: mode,
-                    ship: ship, runOnMesh: mesh,
+                    ship: ship, runOnMesh: mesh, runHere: here,
                     attachments: pending, reveal: reveal)
             }
             if floating { closeFloatingPanel(holdingDraft: false) }

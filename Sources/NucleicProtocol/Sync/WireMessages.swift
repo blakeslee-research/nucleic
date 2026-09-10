@@ -323,6 +323,9 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// `canAcknowledgeDispatch`, which gates *dispatch* — the same reply frame, a different
     /// feature and delegate. Omitted ⇒ `false`.
     public let canStartChatDirect: Bool
+    /// Whether `startChatDirect` honors `StartChatRequest.startOnRequestingDevice` by resolving the
+    /// project on the authenticated requester and forwarding the start there. Omitted ⇒ `false`.
+    public let canStartChatOnRequestingDevice: Bool
     /// Whether this device can *open* a v2-sealed Hydrangea blob (SDK design §7.1.1, §7.4 step 5).
     /// Unlike every capability above it this gates **no verb** — nothing is sent or withheld on
     /// account of it, so do not go looking for the message it unlocks. It is a fleet-readiness
@@ -391,6 +394,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canMarkSessionDone: Bool = false,
         canRouteIntelligence: Bool = false,
         canStartChatDirect: Bool = false,
+        canStartChatOnRequestingDevice: Bool = false,
         canOpenSealedV2: Bool = false,
         maxDecodableWireDialect: Int = SyncProtocol.version,
         canRestoreHydrangeaRetainedRootsV1: Bool = false,
@@ -431,6 +435,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canMarkSessionDone = canMarkSessionDone
         self.canRouteIntelligence = canRouteIntelligence
         self.canStartChatDirect = canStartChatDirect
+        self.canStartChatOnRequestingDevice = canStartChatOnRequestingDevice
         self.canOpenSealedV2 = canOpenSealedV2
         self.maxDecodableWireDialect = maxDecodableWireDialect
         self.canRestoreHydrangeaRetainedRootsV1 = canRestoreHydrangeaRetainedRootsV1
@@ -463,6 +468,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canMarkSessionDone
         case canRouteIntelligence
         case canStartChatDirect
+        case canStartChatOnRequestingDevice
         // Must stay spelled exactly as `HydrangeaCryptoFloor.capabilityKey`.
         case canOpenSealedV2
         case maxDecodableWireDialect
@@ -527,6 +533,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canRouteIntelligence) ?? false
         self.canStartChatDirect =
             try c.decodeIfPresent(Bool.self, forKey: .canStartChatDirect) ?? false
+        self.canStartChatOnRequestingDevice =
+            try c.decodeIfPresent(Bool.self, forKey: .canStartChatOnRequestingDevice) ?? false
         self.canOpenSealedV2 =
             try c.decodeIfPresent(Bool.self, forKey: .canOpenSealedV2) ?? false
         self.maxDecodableWireDialect =
@@ -581,6 +589,9 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         try c.encode(canMarkSessionDone, forKey: .canMarkSessionDone)
         try c.encode(canRouteIntelligence, forKey: .canRouteIntelligence)
         try c.encode(canStartChatDirect, forKey: .canStartChatDirect)
+        if canStartChatOnRequestingDevice {
+            try c.encode(true, forKey: .canStartChatOnRequestingDevice)
+        }
         try c.encode(canOpenSealedV2, forKey: .canOpenSealedV2)
         try c.encode(maxDecodableWireDialect, forKey: .maxDecodableWireDialect)
         try c.encode(

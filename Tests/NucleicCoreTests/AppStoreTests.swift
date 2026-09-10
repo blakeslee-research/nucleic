@@ -317,7 +317,7 @@ struct AppStoreTests {
 
         let started = await store.startChatDirect(
             StartChatRequest(projectID: project.id, message: "Start from the phone"),
-            requestID: "req-1")
+            requestID: "req-1", from: "phone-1")
 
         #expect(started.requestID == "req-1")
         #expect(started.error == nil)
@@ -334,7 +334,7 @@ struct AppStoreTests {
 
         let started = await store.startChatDirect(
             StartChatRequest(projectID: ProjectID(rawValue: "gone"), message: "Start from the phone"),
-            requestID: "req-2")
+            requestID: "req-2", from: "phone-1")
 
         #expect(started.requestID == "req-2")
         #expect(started.sessionID == nil)

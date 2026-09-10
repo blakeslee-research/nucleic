@@ -270,6 +270,7 @@ struct HydrangeaFleetGateSummaryTests {
         let advertised = WireCapabilities(
             canModifyToolInput: true, allowAlwaysScopes: [],
             hydrangeaStorage: posture,
+            canStartChatOnRequestingDevice: true,
             canOpenSealedV2: true, maxDecodableWireDialect: HydrangeaWireDialect.v2.rawValue)
         let overlaid = advertised.replacingNodeCapabilities(
             directPathEnabled: true, transferEnabled: true)
@@ -277,6 +278,7 @@ struct HydrangeaFleetGateSummaryTests {
         // overlay's job is the transport flags, and a caller that says nothing about storage must
         // not retract a posture the durability runtime is actively publishing.
         #expect(overlaid.hydrangeaStorage == advertised.hydrangeaStorage)
+        #expect(overlaid.canStartChatOnRequestingDevice)
         #expect(overlaid.canOpenSealedV2)
         #expect(overlaid.maxDecodableWireDialect == HydrangeaWireDialect.v2.rawValue)
 

@@ -13775,6 +13775,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// prompt and the envelope around it.
     static let remoteStartAttachmentBudget = 12 * 1024 * 1024
 
+    /// Whether the owner of a peer project understands the composer's requester-targeted “Here”
+    /// start. The explicit capability matters: an older owner ignores the additive request field
+    /// and would otherwise run the chat on itself while the menu promised this Mac.
+    public func canStartRemoteChatHere(in project: ProjectSummary) -> Bool {
+        guard let hostID = project.hostID else { return false }
+        return meshPeers.first(where: { $0.deviceID == hostID && $0.connected })?
+            .canStartChatOnRequestingDevice == true
+    }
+
     /// Start a new chat in a project that lives on a peer Mac (mesh session sync). The chat runs
     /// on the project's owner and appears in everyone's sidebar through the owner's broadcasts
     /// (with a list/dashboard pull as the convergence backstop for owners that don't broadcast
@@ -13793,12 +13802,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         model: String? = nil, effort: String? = nil, intelligence: Int? = nil,
         auto: Bool = false,
         base: GitRef? = nil, useWorktree: Bool = true, worktreeMode: WorktreeMode? = nil,
-        ship: Bool? = nil, runOnMesh: Bool = false,
+        ship: Bool? = nil, runOnMesh: Bool = false, runHere: Bool = false,
         attachments: [PendingAttachment] = [],
         reveal: Bool = false
     ) async -> SessionID? {
         guard let hostID = project.hostID else { return nil }
         let hostLabel = project.hostLabel ?? "That Mac"
+        if runHere, !canStartRemoteChatHere(in: project) {
+            failRemoteStart(
+                "\(hostLabel) needs a newer Nucleic build before it can start this chat Here.")
+            return nil
+        }
         let wireAttachments = attachments.map {
             WireAttachment(filename: $0.filename, data: $0.data)
         }
@@ -13826,7 +13840,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 // verb the local path uses with this Mac in that role.
                 hydrangeaOriginDeviceID: runOnMesh ? hostID : nil,
                 intelligence: intelligence,
-                ship: ship, worktreeMode: worktreeMode?.rawValue)
+                ship: ship, worktreeMode: worktreeMode?.rawValue,
+                startOnRequestingDevice: runHere)
         }
         guard meshPeers.first(where: { $0.deviceID == hostID })?.canStartChatDirect == true else {
             // A peer from before the direct verb: the legacy arm starts the chat and reports
@@ -13876,7 +13891,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
         _ = await hydrangeaNodeClientLease?.sendCommand(.listSessions, to: hostID)
         _ = await hydrangeaNodeClientLease?.sendCommand(.listDashboard, to: hostID)
-        if reveal { revealRemoteSession(sessionID, on: hostID, in: project) }
+        if reveal {
+            if runHere {
+                clearPendingNewChat()
+                openSessionID = sessionID
+            } else {
+                revealRemoteSession(sessionID, on: hostID, in: project)
+            }
+        }
         return sessionID
     }
 
@@ -20318,6 +20340,10 @@ extension AppStore: SyncHostBridge {
             // gate's `regressed` list. The memberwise default stays `false` for the mirror-image
             // reason: on a build that truly cannot open v2 (iOS, `nucleic-smoke`) silence is true.
             canStartChatDirect: true,
+            // A peer Mac's remote-project composer can explicitly choose itself (“Here”). This
+            // host resolves/clones its project on that authenticated requester, then forwards the
+            // direct start there without turning it into a managed Hydrangea placement.
+            canStartChatOnRequestingDevice: true,
             // The generic session verbs a remote transcript needs to be more than a reader
             // (SDK §10.5). Every AppStore-backed host runs them against its own controller:
             // `skipToolCall` abandons a stuck exec call, `revert` rewinds to a seq, and
@@ -21608,8 +21634,12 @@ extension AppStore: SyncHostBridge {
     }
 
     public func startChatDirect(
-        _ request: StartChatRequest, requestID: String
+        _ request: StartChatRequest, requestID: String, from requestingDeviceID: String
     ) async -> WireChatStarted {
+        if request.startOnRequestingDevice {
+            return await startChatOnRequestingDevice(
+                request, requestID: requestID, deviceID: requestingDeviceID)
+        }
         do {
             return WireChatStarted(
                 requestID: requestID, sessionID: try await remoteStartChat(request))
@@ -21617,6 +21647,89 @@ extension AppStore: SyncHostBridge {
             return WireChatStarted(requestID: requestID, error: wire.message)
         } catch {
             return WireChatStarted(requestID: requestID, error: "New chat failed: \(error)")
+        }
+    }
+
+    /// Fulfil a remote-project composer's explicit “Here” choice. This host owns the selected
+    /// project and therefore the clone authority; the authenticated requester names the target,
+    /// so the payload cannot redirect work to an arbitrary third device. Project creation is
+    /// idempotent by normalized origin, then the ordinary direct-start verb preserves all composer
+    /// choices while bypassing the Hydrangea acceptance policy (this is an explicit destination).
+    private func startChatOnRequestingDevice(
+        _ request: StartChatRequest, requestID: String, deviceID: String
+    ) async -> WireChatStarted {
+        guard let project = projectsByID[request.projectID] else {
+            return WireChatStarted(requestID: requestID, error: "No such project on this host.")
+        }
+        guard meshPeers.contains(where: {
+            $0.deviceID == deviceID && $0.connected && $0.canStartChatDirect
+        }) else {
+            return WireChatStarted(
+                requestID: requestID, error: "The requesting Mac isn't reachable right now.")
+        }
+        guard let cloneURL = await projectCloneURL(project) else {
+            return WireChatStarted(
+                requestID: requestID,
+                error: "This repository has no cloneable origin, so it can't run Here yet.")
+        }
+        guard let lease = hydrangeaNodeClientLease else {
+            return WireChatStarted(requestID: requestID, error: "The mesh is offline.")
+        }
+
+        let created: WireProjectCreated
+        do {
+            created = try await lease.createRemoteProject(
+                WireCreateProjectRequest(
+                    gitURL: cloneURL,
+                    branch: project.defaultBranch.value,
+                    name: project.name,
+                    requestID: UUID().uuidString),
+                on: deviceID,
+                options: HydrangeaRequestOptions(timeoutSeconds: 180))
+        } catch HydrangeaRemoteRequestError.timedOut {
+            return WireChatStarted(
+                requestID: requestID, error: "The requesting Mac didn't finish cloning in time.")
+        } catch {
+            return WireChatStarted(
+                requestID: requestID, error: "The requesting Mac couldn't clone this repository.")
+        }
+        if let error = created.error {
+            return WireChatStarted(requestID: requestID, error: error)
+        }
+        guard let targetProjectID = created.projectID else {
+            return WireChatStarted(
+                requestID: requestID, error: "The requesting Mac couldn't resolve this project.")
+        }
+
+        let forwarded = StartChatRequest(
+            projectID: targetProjectID,
+            message: request.message,
+            model: request.model,
+            effort: request.effort,
+            baseBranch: request.baseBranch,
+            useWorktree: request.useWorktree,
+            auto: request.auto,
+            attachments: request.attachments,
+            requestID: UUID().uuidString,
+            intelligence: request.intelligence,
+            ship: request.ship,
+            worktreeMode: request.worktreeMode,
+            sshOverCloudflared: request.sshOverCloudflared
+                ?? project.effectiveSandbox?.sshOverCloudflared)
+        do {
+            let outcome = try await lease.startDirectChat(
+                forwarded,
+                on: deviceID,
+                options: HydrangeaRequestOptions(timeoutSeconds: 120))
+            return WireChatStarted(
+                requestID: requestID, sessionID: outcome.sessionID, error: outcome.error)
+        } catch HydrangeaRemoteRequestError.timedOut {
+            return WireChatStarted(
+                requestID: requestID,
+                error: "The requesting Mac didn't answer; the chat may have started Here.")
+        } catch {
+            return WireChatStarted(
+                requestID: requestID, error: "The requesting Mac isn't reachable right now.")
         }
     }
 

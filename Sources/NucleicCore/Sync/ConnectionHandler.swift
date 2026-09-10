@@ -728,7 +728,8 @@ actor ConnectionHandler {
                     code: .malformed, message: "startChatDirect requires a requestID")))
                 return
             }
-            send(.chatStarted(await bridge.startChatDirect(request, requestID: requestID)))
+            send(.chatStarted(await bridge.startChatDirect(
+                request, requestID: requestID, from: deviceID)))
         case .captureTodo(let request):
             guard requireControl() else { return }
             await guardedCall { try await self.bridge.captureTodo(request) }

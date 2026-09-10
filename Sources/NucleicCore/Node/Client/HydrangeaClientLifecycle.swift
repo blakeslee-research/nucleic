@@ -606,6 +606,7 @@ extension MeshPeer {
             canAcknowledgeDispatch: presence.canAcknowledgeDispatch,
             canTransferOnRequest: presence.canTransferOnRequest,
             canStartChatDirect: presence.canStartChatDirect,
+            canStartChatOnRequestingDevice: presence.canStartChatOnRequestingDevice,
             canResolveProcessStall: presence.canResolveProcessStall,
             canSkipToolCall: presence.canSkipToolCall,
             canRevertSession: presence.canRevertSession,

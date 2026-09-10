@@ -780,6 +780,7 @@ private extension PeerClient.PeerPresence {
             // "the peer can't do it" everywhere — which is what silently pushed every remote
             // start onto the legacy `startChat` arm even against a peer that answers directly.
             canStartChatDirect: peer.canStartChatDirect,
+            canStartChatOnRequestingDevice: peer.canStartChatOnRequestingDevice,
             canResolveProcessStall: peer.canResolveProcessStall,
             // Same argument, one capability at a time: each of these gates a verb the viewer
             // offers on a peer-owned chat, and `canServeUnifiedProjection` is the generic half of

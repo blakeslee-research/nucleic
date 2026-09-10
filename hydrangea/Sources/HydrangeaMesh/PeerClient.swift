@@ -256,6 +256,9 @@ public actor PeerClient {
         /// back, so the send can reveal it. Learned from the welcome; a peer that predates it
         /// falls back to the silent legacy `startChat`.
         public var canStartChatDirect: Bool
+        /// Whether this owner can route a direct start back onto the authenticated requester —
+        /// the remote-project composer's explicit “Here” destination.
+        public var canStartChatOnRequestingDevice: Bool
         /// Whether this peer answers `ClientMsg.resolveProcessStall` — what lets a viewer press
         /// Kill / Keep waiting on a hung-command card in one of *this peer's* chats instead of
         /// reading an alert it can't answer. Learned from the welcome; a peer that predates it
@@ -282,6 +285,7 @@ public actor PeerClient {
             canAcknowledgeDispatch: Bool = false,
             canTransferOnRequest: Bool = false,
             canStartChatDirect: Bool = false,
+            canStartChatOnRequestingDevice: Bool = false,
             canResolveProcessStall: Bool = false,
             canSkipToolCall: Bool = false,
             canRevertSession: Bool = false,
@@ -307,6 +311,7 @@ public actor PeerClient {
             self.canAcknowledgeDispatch = canAcknowledgeDispatch
             self.canTransferOnRequest = canTransferOnRequest
             self.canStartChatDirect = canStartChatDirect
+            self.canStartChatOnRequestingDevice = canStartChatOnRequestingDevice
             self.canResolveProcessStall = canResolveProcessStall
             self.canSkipToolCall = canSkipToolCall
             self.canRevertSession = canRevertSession
@@ -1431,6 +1436,8 @@ public actor PeerClient {
                     $0.canAcknowledgeDispatch = welcome.capabilities.canAcknowledgeDispatch
                     $0.canTransferOnRequest = welcome.capabilities.canTransferOnRequest
                     $0.canStartChatDirect = welcome.capabilities.canStartChatDirect
+                    $0.canStartChatOnRequestingDevice =
+                        welcome.capabilities.canStartChatOnRequestingDevice
                     $0.canResolveProcessStall = welcome.capabilities.canResolveProcessStall
                     $0.canSkipToolCall = welcome.capabilities.canSkipToolCall
                     $0.canRevertSession = welcome.capabilities.canRevertSession
