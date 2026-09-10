@@ -21722,8 +21722,24 @@ extension AppStore: SyncHostBridge {
             return WireChatStarted(
                 requestID: requestID, error: "This host isn't accepting mesh dispatches.")
         }
-        guard let project = projectsByID[request.projectID] else {
+        guard var project = projectsByID[request.projectID] else {
             return WireChatStarted(requestID: requestID, error: "No such project on this host.")
+        }
+        // "SSH over cloudflared" describes the project's origin, not one Mac, so the dispatching
+        // device is authoritative: adopt its value onto our own project row before the session is
+        // built, so `SessionController.cloudflaredSSHHost()` sees it on the very first turn. A
+        // sender that says nothing (`nil` — a pre-field peer, or `startChatDirect` from a phone)
+        // leaves our value alone. Persisted rather than treated as a per-session override, so it
+        // survives container restarts and this host's Projects UI shows the truth.
+        // Compared against the *persisted* flag, not the effective one, so the write is idempotent
+        // even for a project with no sandbox row of its own — otherwise every dispatch would
+        // rewrite a value the effective sandbox can't reflect.
+        if let want = request.sshOverCloudflared,
+           (project.sandbox?.sshOverCloudflared ?? false) != want {
+            var sandbox = project.sandbox ?? ProjectSandbox(enabled: project.effectiveSandbox != nil)
+            sandbox.sshOverCloudflared = want
+            project.sandbox = sandbox
+            await updateProject(project)
         }
         let attachments = request.attachments.map {
             PendingAttachment(filename: $0.filename, data: $0.data)
@@ -22963,7 +22979,13 @@ extension AppStore: SyncHostBridge {
             model: model,
             effort: effort,
             auto: auto,
-            reveal: reveal)
+            reveal: reveal,
+            // Whether this project's `origin` is only reachable through a Cloudflare tunnel is a
+            // fact about the user's infrastructure, not about this Mac, so state it for the host
+            // that ends up running the session (`CloudflaredSSH`). Concrete, never nil: nil on the
+            // wire means "sender said nothing", which would leave the accepting host's own value
+            // alone — but we do know the answer, including when it's `false`.
+            sshOverCloudflared: project.effectiveSandbox?.sshOverCloudflared ?? false)
     }
 
     private func foldNodeDispatchLanding(

@@ -24,6 +24,15 @@ import Foundation
 ///
 /// **Container only.** The Mac host is deliberately untouched: no cloudflared is installed there and
 /// host-side git (autoship push, clone, PR) keeps its existing route.
+///
+/// **It follows the work across the mesh.** Whether `origin` is only reachable through a tunnel is a
+/// fact about the user's infrastructure, not about the Mac the toggle was ticked on, so the
+/// dispatching device is authoritative: it states its value on ``StartChatRequest/sshOverCloudflared``
+/// and the accepting host adopts it onto its own copy of the project (`AppStore
+/// .startChatAcknowledged`) *before* building the session, so a chat dispatched to a peer Mac or a
+/// cloud runner gets the same stanza and the same install. A sender that says nothing — a peer that
+/// predates the field, or a phone's `startChatDirect` — leaves the accepting host's own value alone.
+/// A session that arrives by transfer/rebalance rather than dispatch keeps that host's value.
 public enum CloudflaredSSH {
     /// Where the binary is installed in the container, and what the generated `ProxyCommand` names.
     /// `/usr/local/bin` leads the container PATH, so a bare `cloudflared` would also resolve — the

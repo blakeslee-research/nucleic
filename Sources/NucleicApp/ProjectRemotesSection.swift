@@ -282,7 +282,8 @@ struct ProjectRemotesSection: View {
                         Text("Sessions reach `\(host)` through a Cloudflare tunnel: both git and the "
                             + "agent's own `ssh` get `ProxyCommand cloudflared access ssh`. "
                             + "cloudflared is installed in the sandbox container the first time a "
-                            + "chat runs; your Mac isn't touched.")
+                            + "chat runs; your Mac isn't touched. Travels with the chat: dispatch "
+                            + "to another Mac or a cloud runner and that host tunnels too.")
                     } else if loaded {
                         Text("Nothing to tunnel to yet — this needs an SSH `origin` "
                             + "(`git@host:org/repo.git`). Turn it on now and it applies as soon as "

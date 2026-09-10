@@ -53,6 +53,12 @@ public struct HydrangeaChatDispatch: Codable, Sendable, Equatable {
     public let effort: String?
     public let auto: Bool?
     public let reveal: Bool
+    /// The origin device's "SSH over cloudflared" setting for this project, passed straight to
+    /// `StartChatRequest.sshOverCloudflared` so the session tunnels wherever it lands. Optional
+    /// with the same meaning as on the wire — `nil` says nothing and leaves the accepting host's
+    /// own value alone — which is also what a dispatch record parked before this field existed
+    /// decodes to, since synthesized `Codable` reads an optional with `decodeIfPresent`.
+    public let sshOverCloudflared: Bool?
     public let context: HydrangeaDispatchContext?
 
     public init(
@@ -66,6 +72,7 @@ public struct HydrangeaChatDispatch: Codable, Sendable, Equatable {
         effort: String? = nil,
         auto: Bool? = nil,
         reveal: Bool = true,
+        sshOverCloudflared: Bool? = nil,
         context: HydrangeaDispatchContext? = nil
     ) {
         self.projectID = projectID
@@ -78,6 +85,7 @@ public struct HydrangeaChatDispatch: Codable, Sendable, Equatable {
         self.effort = effort
         self.auto = auto
         self.reveal = reveal
+        self.sshOverCloudflared = sshOverCloudflared
         self.context = context
     }
 }
@@ -292,7 +300,8 @@ extension HydrangeaNode {
                 effort: chat.effort,
                 auto: chat.auto,
                 requestID: requestID,
-                hydrangeaOriginDeviceID: originDeviceID)
+                hydrangeaOriginDeviceID: originDeviceID,
+                sshOverCloudflared: chat.sshOverCloudflared)
             var outcome = try? await startDispatchedChat(
                 request,
                 on: pick.hostID,
