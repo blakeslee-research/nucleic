@@ -200,6 +200,8 @@ struct ProjectSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let project: Project
+    /// Keep the sheet within the project window; content beyond this height scrolls.
+    let maximumHeight: CGFloat?
 
     @State private var defaultBranch: String
     @State private var autoShipBranch: String
@@ -235,8 +237,9 @@ struct ProjectSettingsSheet: View {
     /// primary container), so the sandbox toggle is forced on and locked.
     private var controlled: Bool { project.isNucleicControlled }
 
-    init(project: Project) {
+    init(project: Project, maximumHeight: CGFloat? = nil) {
         self.project = project
+        self.maximumHeight = maximumHeight
         _defaultBranch = State(initialValue: project.defaultBranch.value)
         let shipDestination = project.autoShipBranch.map { ShipDestination(stored: $0.value) }
         _autoShipBranch = State(initialValue: shipDestination?.branch?.value ?? "")
@@ -263,6 +266,12 @@ struct ProjectSettingsSheet: View {
     }
 
     var body: some View {
+        ScrollView { settingsContent }
+            .frame(width: 480)
+            .frame(maxHeight: maximumHeight)
+    }
+
+    private var settingsContent: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("\(project.name) Settings").font(.title2).bold()
 
@@ -539,7 +548,6 @@ struct ProjectSettingsSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 480)
         .task { canPublishToGitHub = !(await store.githubHasOrigin(root: project.rootPath)) }
         .sheet(isPresented: $showMove) { MoveProjectSheet(project: project) }
         .sheet(isPresented: $showingPublish) {
