@@ -105,6 +105,9 @@ public actor SyncHost {
     private var liveActivityPushTask: Task<Void, Never>?
 
     private var listener: (any SyncListener)?
+    /// Reserves the lifecycle while `start` awaits bridge subscription. Identity, rather than a
+    /// Boolean, prevents an older start from resuming after stop + a newer start and stealing it.
+    private var startingListener: (any SyncListener)?
     private var handlers: Set<ConnectionHandler> = []
     /// The newest authenticated connection per device (mesh P4 dedup).
     private var handlersByDevice: [String: ConnectionHandler] = [:]
@@ -139,24 +142,46 @@ public actor SyncHost {
 
     // MARK: - Lifecycle
 
-    public func start(listener: any SyncListener) throws {
-        guard self.listener == nil else { return }
+    public func start(listener: any SyncListener) async throws {
+        guard self.listener == nil, startingListener == nil else { return }
+        startingListener = listener
+
+        // Register for host changes before starting the listener. The old implementation acquired
+        // this stream inside `broadcastTask`, leaving a scheduler-sized gap after the listener was
+        // already reachable where a newly-created session (or any other broadcast) had no consumer.
+        // Losing the edge is much worse than a small transport delay: peers only healed on their
+        // next list pull/reconnect or an unrelated update, which made new chats appear arbitrarily
+        // late. The stream buffers while the listener and pump task are installed, so every event
+        // emitted once a peer can connect has a receiver.
+        let broadcasts = await bridge.broadcasts()
+        // `start` is re-entrant at the subscription await. A concurrent stop — or a newer start
+        // after that stop — owns the lifecycle; do not resurrect this attempt when the bridge resumes.
+        guard startingListener === listener, self.listener == nil else { return }
+
+        let connections: AsyncStream<any FrameChannel>
+        do {
+            connections = try listener.start()
+        } catch {
+            if startingListener === listener { startingListener = nil }
+            throw error
+        }
         self.listener = listener
-        let connections = try listener.start()
+        startingListener = nil
 
         acceptTask = Task { [weak self] in
             for await connection in connections {
                 await self?.accept(connection)
             }
         }
-        broadcastTask = Task { [weak self, bridge] in
-            for await broadcast in await bridge.broadcasts() {
+        broadcastTask = Task { [weak self] in
+            for await broadcast in broadcasts {
                 await self?.fanout(broadcast)
             }
         }
     }
 
     public func stop() async {
+        startingListener = nil
         acceptTask?.cancel(); acceptTask = nil
         broadcastTask?.cancel(); broadcastTask = nil
         listener?.stop(); listener = nil
