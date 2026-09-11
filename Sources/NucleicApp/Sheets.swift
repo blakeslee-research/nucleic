@@ -236,6 +236,10 @@ struct ProjectSettingsSheet: View {
     /// agent, so the per-project "Allow host build/run" toggle below has no effect and is disabled.
     @AppStorage(ContainerServiceSettings.hostExecEnabledKey) private var hostExecEnabled = true
 
+    /// App-wide Auto extension (Settings → Sandbox): when on, chats in Auto run host commands
+    /// without a prompt, so the caption below must not promise an approval that won't appear.
+    @AppStorage(ContainerServiceSettings.hostExecAutoApproveKey) private var hostExecAutoApprove = false
+
     /// Nucleic Control projects are sandboxed project-wide by default (in Nucleic's shared
     /// primary container), so the sandbox toggle is forced on and locked.
     private var controlled: Bool { project.isNucleicControlled }
@@ -389,8 +393,13 @@ struct ProjectSettingsSheet: View {
                             Text("Allow host build/run")
                             Text("Lets the sandboxed agent request to build and run executables "
                                 + "on the host machine (outside the container) — e.g. compiling "
-                                + "and running a macOS binary. Every host command needs your "
-                                + "explicit approval and is never auto-approved.")
+                                + "and running a macOS binary. "
+                                + (hostExecAutoApprove
+                                    ? "Chats in Auto run host commands without asking (Settings → "
+                                        + "Sandbox); every other chat needs your explicit approval "
+                                        + "for each one."
+                                    : "Every host command needs your explicit approval and is "
+                                        + "never auto-approved."))
                                 .font(.caption).foregroundStyle(.secondary)
                             if !hostExecEnabled {
                                 Text("The host_exec tool is turned off app-wide in "

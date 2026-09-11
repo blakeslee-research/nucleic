@@ -716,6 +716,7 @@ private struct SandboxSettingsTab: View {
 
     @AppStorage(ContainerServiceSettings.sandboxByDefaultKey) private var sandboxByDefault = false
     @AppStorage(ContainerServiceSettings.hostExecEnabledKey) private var hostExecEnabled = true
+    @AppStorage(ContainerServiceSettings.hostExecAutoApproveKey) private var hostExecAutoApprove = false
     @AppStorage(ContainerServiceSettings.sessionContainerCPUsKey)
     private var sessionCPUs = ContainerServiceSettings.defaultContainerCPUs
     @AppStorage(ContainerServiceSettings.sessionContainerMemoryGiBKey)
@@ -803,6 +804,33 @@ private struct SandboxSettingsTab: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
+
+                Toggle(isOn: $hostExecAutoApprove) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Auto-approve host commands in Auto chats")
+                        Text("Auto normally stops at the sandbox boundary: even an Auto chat asks "
+                             + "before every host command. Turn this on and a chat running in Auto "
+                             + "runs them unprompted — useful for a long Swift/Xcode build loop, or "
+                             + "an unwatched chat that would otherwise stall waiting on you. Chats "
+                             + "not in Auto keep asking.")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("The command still has to earn it: reading a .env file is refused "
+                             + "outright, anything that plainly belongs in the container (npm, "
+                             + "python3, cargo, git, …) is sent back there, and every call must "
+                             + "state why the container can't do the work.")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if hostExecAutoApprove && hostExecEnabled {
+                            Label(
+                                "An Auto chat can run commands on your Mac without asking.",
+                                systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption).foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .disabled(!hostExecEnabled)
             }
 
             // Per-session sandbox resource controls aren't wired up yet; show them disabled and

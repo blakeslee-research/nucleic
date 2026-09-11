@@ -87,11 +87,12 @@ normal host-exec approval and right before the command runs:
 ```
 handleHostExecCall:
     …normal host-exec approval (unchanged)…            # independent of this gate
+    autoApproved = HostExecPolicy.autoApproves(…)      # Auto chat + the Settings opt-in
     override = false
     loop:
         switch beginHostCommand(session, command, override):
             case .clear:        reply = runOnHost(); endHostCommand(session); return reply
-            case .conflict(cs): switch surfaceOverridePrompt(cs):
+            case .conflict(cs): switch (autoApproved ? wait : surfaceOverridePrompt(cs)):
                 case runAnyway: override = true; continue                    # "Run anyway"
                 case wait:      return waitForHostCommandSlot(session)       # "Wait" (FIFO §4.1)
                 case skip:      return denied(cs)                            # "Cancel"
@@ -108,6 +109,13 @@ waitForHostCommandSlot:                                # after "Wait"
 - The conflict gate is **independent of host-exec trust**: it fires even when the user has chosen
   "Allow for Session," because "do I trust host exec" and "is the host busy with a twin" are
   different questions.
+- **Auto-approved calls answer the card themselves — with Wait.** When the call was auto-approved
+  (an Auto chat plus Settings ▸ Sandbox ▸ *Auto-approve host commands in Auto chats*), nobody is
+  watching to pick Run anyway / Wait / Cancel, so surfacing the card would park the run indefinitely
+  on a question about *scheduling*. The gate takes the card's conservative answer — **Wait** — which
+  keeps the host-thrash protection intact and still lands the command once the twin finishes. Stop
+  still breaks the wait (`interruptRequested`, §4.1). Nothing else about the gate changes: the slot
+  registry, the fuzzy comparison, and the FIFO ordering are the same for auto-approved calls.
 - **Skip message.** On Cancel the agent's tool result names the session and frames it as *wait and
   retry*, not a hard failure — so the agent coordinates rather than gives up.
 - **Wait (FIFO).** On Wait the session joins a per-project FIFO queue (`hostCommandWaitQueue`) and

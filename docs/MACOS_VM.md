@@ -391,7 +391,10 @@ registered in `MCPApprovalServer` (`registerMacVMExec` / `MacVMExecCall` / `MacV
 - **Always approval-gated, never auto-approved.** Like `host_exec`, it's pre-allowed so the call
   reaches Nucleic's handler directly (bypassing Claude's permission path, so `auto` mode can't
   auto-approve it), and the handler is the **sole gate**: every call surfaces an explicit approval
-  unless the user chose "Allow for this session". It **requires a `reason`** (the schema demands it;
+  unless the user chose "Allow for this session". (The pre-allow *mechanism* is what it shares with
+  `host_exec`; the policy has since diverged — `host_exec`'s handler also consults an app-wide
+  opt-in, Settings ▸ Sandbox ▸ *Auto-approve host commands in Auto chats*, which has no VM
+  equivalent.) It **requires a `reason`** (the schema demands it;
   empty/vague is refused at the choke point) that's shown on the approval.
 - **On approval** (`ClaudeCodeBackend.handleMacVMExecCall`): boot or reuse **this session's own** VM
   (`MacVMManager.ensureRunning`, sharing the worktree in as `workspace`), run the command through the native vsock agent,

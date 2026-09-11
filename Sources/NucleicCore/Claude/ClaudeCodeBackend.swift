@@ -3961,9 +3961,11 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
     }
 
-    /// Gate + run a `host_exec` call. This path NEVER consults the auto-approve blanket or
-    /// the always-rule cache: it surfaces an explicit approval every time, unless the user
-    /// previously chose "Allow for this session" (which only an explicit choice can set).
+    /// Gate + run a `host_exec` call. This path never consults the always-rule cache, and consults
+    /// Auto only when the user has explicitly extended Auto over host execution in Settings
+    /// (``ContainerServiceSettings/hostExecAutoApprove``, off by default). Otherwise it surfaces an
+    /// explicit approval every time, unless the user previously chose "Allow for this session"
+    /// (which only an explicit choice can set).
     private func handleHostExecCall(_ call: MCPApprovalServer.HostExecCall, workdir: String) async
         -> MCPApprovalServer.HostExecReply
     {
@@ -4003,7 +4005,16 @@ public actor ClaudeCodeBackend: AgentBackend {
             forceFreshPrompt = false
         }
 
-        if forceFreshPrompt || !hostExecSessionGranted {
+        // Auto normally stops at the sandbox boundary, so host_exec asks even in an Auto chat. The
+        // user can extend Auto over it in Settings ▸ Sandbox ▸ Host access; that explicit, app-wide
+        // opt-in outranks `forceFreshPrompt` (which exists to stop a *session grant* from blanketing
+        // commands the user never saw — not to override a standing decision). The hard denials above
+        // are unaffected: they returned before this point.
+        let autoApproved = HostExecPolicy.autoApproves(
+            decision, chatIsAuto: autoApprove,
+            settingEnabled: ContainerServiceSettings.hostExecAutoApprove)
+
+        if !autoApproved, forceFreshPrompt || !hostExecSessionGranted {
             let request = ApprovalRequest(
                 id: .generate(),
                 sessionID: sessionID ?? SessionID(rawValue: "unknown"),
@@ -4061,7 +4072,16 @@ public actor ClaudeCodeBackend: AgentBackend {
                 await coordinator.endHostCommand(sessionID: sid)
                 return reply
             case .conflict(let conflicts):
-                switch await surfaceHostCommandConflict(command: call.command, conflicts: conflicts) {
+                // An auto-approved call has nobody watching to answer the three-way conflict card, so
+                // asking would park the run indefinitely on a question about *scheduling*, not about
+                // whether the command may run. Take the conservative answer the card offers — wait —
+                // which keeps the host-thrash protection and still lands the command once the twin
+                // finishes. Stop still breaks the wait.
+                let resolution =
+                    autoApproved
+                    ? HostConflictResolution.wait
+                    : await surfaceHostCommandConflict(command: call.command, conflicts: conflicts)
+                switch resolution {
                 case .runAnyway:
                     override = true  // user dismissed it as a false positive — re-claim, forcing past it
                     continue

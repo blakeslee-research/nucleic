@@ -547,6 +547,15 @@ public actor SessionController {
         return sandbox.allowHostExec
     }
 
+    /// Whether this session's `host_exec` calls run without an approval prompt: the chat is in Auto
+    /// AND the user extended Auto over host execution app-wide. Used only to keep the system prompt
+    /// honest about who authorizes a call — the gate itself lives in
+    /// `ClaudeCodeBackend.handleHostExecCall`, which re-reads both conditions per call. Recomputed
+    /// on every start/resume, so toggling Auto mid-chat is reflected on the next turn.
+    private var autoApprovesHostExec: Bool {
+        allowsHostExec && session.auto && ContainerServiceSettings.hostExecAutoApprove
+    }
+
     /// macOS-VM opt-in: exposes the `mac_vm_exec` tool (an isolated per-session macOS VM) only when the
     /// user has opted sandboxed sessions in (`MacVMSettings.exposeByDefault`, which itself requires the
     /// service enabled), the session is sandboxed (so the agent otherwise lacks the Mac toolchain), and
@@ -612,6 +621,7 @@ public actor SessionController {
             allowMacVMComputer: allowsMacVMComputer,
             allowLinuxVMExec: allowsLinuxVMExec, allowLinuxVMComputer: allowsLinuxVMComputer,
             allowAgentContainers: allowsAgentContainers,
+            hostExecAutoApproved: autoApprovesHostExec,
             defaultComputerUseVMType: MacVMSettings.defaultComputerUseVMType,
             maxConcurrentVMs: MacVMSettings.maxConcurrentVMs)
     }
@@ -909,10 +919,14 @@ public actor SessionController {
     /// `xcodebuild`, `codesign`) to the host via `host_exec` when that's permitted. The Swift split
     /// is the point: pure-Swift packages build in-container, anything importing an Apple framework
     /// cannot, because Linux has no Apple SDKs.
+    ///
+    /// `hostExecAutoApproved` only changes *how the host_exec paragraph describes authorization* —
+    /// whether a call surfaces an approval or just runs. It grants nothing; the gate itself is
+    /// `ClaudeCodeBackend.handleHostExecCall`.
     static func sandboxBuildGuidance(
         allowHostExec: Bool, allowMacVMExec: Bool = false, allowMacVMComputer: Bool = false,
         allowLinuxVMExec: Bool = false, allowLinuxVMComputer: Bool = false,
-        allowAgentContainers: Bool = false,
+        allowAgentContainers: Bool = false, hostExecAutoApproved: Bool = false,
         defaultComputerUseVMType: ComputerUseVMType = .linux,
         maxConcurrentVMs: Int = MacVMSettings.defaultMaxConcurrentVMs
     ) -> String {
@@ -1177,28 +1191,57 @@ public actor SessionController {
         let tail = macVM + computer + macVMControl + container + linuxVM + linuxComputer
             + linuxVMControl + ladder
         if allowHostExec {
+            // How the call is authorized, which is the one thing that differs between an ordinary
+            // chat (every call surfaces an approval) and one where the user has extended Auto over
+            // host execution (calls just run). Both land in the same place — CALL the tool, don't
+            // ask in prose — but promising an approval prompt that won't appear would teach the
+            // agent to treat host_exec as reviewed when nobody is reviewing it.
+            let authorization =
+                hostExecAutoApproved
+                ? """
+                    The one thing to remember: nothing gates these calls. This chat runs in Auto \
+                    and the user has extended Auto over host execution, so a host_exec call runs on \
+                    their real Mac immediately, with no approval prompt and nobody necessarily \
+                    watching. That makes the tool cheap to call, not free: keep each command scoped \
+                    to the build or test you actually need, never reach for the host for work the \
+                    container can do, and don't run something you wouldn't be willing to have run \
+                    unattended on someone's laptop. Give a clear `reason` on every call — it is \
+                    recorded in the transcript the user reads afterwards — and prefer one combined \
+                    command, e.g. `swift build && swift test` (or the project's Makefile targets, \
+                    e.g. `make` / `make test`, which invoke swift). Some commands are still refused \
+                    outright by policy; when one is, adapt rather than re-running the same thing.
+                    """
+                : """
+                    The one thing to remember: calling host_exec IS how you request permission. The \
+                    call itself surfaces the approval prompt to the user — nothing runs on the host \
+                    until they approve. So when the task needs the host, just CALL host_exec. Never \
+                    end your turn by asking in prose for permission or for the user to run the \
+                    command themselves; that stalls the task, because the tool call is the only \
+                    thing that actually asks. Give a clear `reason` on the call (the user sees it \
+                    when approving) and prefer one combined command, e.g. `swift build && swift \
+                    test` (or the project's Makefile targets, e.g. `make` / `make test`, which \
+                    invoke swift). If the user denies a call, adapt rather than re-requesting the \
+                    same command.
+                    """
+            let safeToCall =
+                hostExecAutoApproved
+                ? "calling it is never the wrong move when the task needs the host toolchain"
+                : "the tool is safe to call because the user approves each invocation before it "
+                    + "runs, so calling it is never the wrong move when the task needs the host "
+                    + "toolchain"
             return base + " " + """
                 A `host_exec` tool runs a command on the macOS host (in this session's worktree) \
                 where Swift and Xcode live. This is the normal, expected way to do Swift/macOS work \
                 — building or running a Swift package, a SwiftUI/AppKit app, or an \
-                `xcodebuild`/`codesign`/`xcrun` step. Use it freely for that: the tool is safe to \
-                call because the user approves each invocation before it runs, so calling it is \
-                never the wrong move when the task needs the host toolchain. Don't run \
+                `xcodebuild`/`codesign`/`xcrun` step. Use it freely for that: \(safeToCall). \
+                Don't run \
                 `xcodebuild`, or a `swift`/`make` build of an app or package that imports Apple \
                 frameworks, directly in the container: the container's Swift is a Linux \
                 toolchain with no Apple SDKs, so those fail on missing imports (or a missing \
                 `xcodebuild`) rather than building. Run them via host_exec instead — and keep \
                 using the container for Swift that really is portable.
 
-                The one thing to remember: calling host_exec IS how you request permission. The \
-                call itself surfaces the approval prompt to the user — nothing runs on the host \
-                until they approve. So when the task needs the host, just CALL host_exec. Never end \
-                your turn by asking in prose for permission or for the user to run the command \
-                themselves; that stalls the task, because the tool call is the only thing that \
-                actually asks. Give a clear `reason` on the call (the user sees it when approving) \
-                and prefer one combined command, e.g. `swift build && swift test` (or the \
-                project's Makefile targets, e.g. `make` / `make test`, which invoke swift). If the \
-                user denies a call, adapt rather than re-requesting the same command.
+                \(authorization)
 
                 For everything else, Linux is already equipped and faster: it builds and \
                 tests JavaScript/TypeScript, Python, and C/C++, and handles all ordinary shell, \
