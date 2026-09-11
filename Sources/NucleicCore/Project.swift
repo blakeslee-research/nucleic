@@ -1395,6 +1395,20 @@ public enum RunnerIntelligenceMode: String, CaseIterable, Sendable {
     }
 }
 
+/// Project-local overrides applied after the registry's global MCP-server overrides.
+public struct ProjectMCPConfiguration: Codable, Sendable, Equatable, Hashable {
+    public var overrides: [MCPServerOverride]
+
+    public init(overrides: [MCPServerOverride] = []) {
+        self.overrides = overrides
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        overrides = try container.decodeIfPresent([MCPServerOverride].self, forKey: .overrides) ?? []
+    }
+}
+
 /// A registered git repository plus per-project configuration.
 public struct Project: Identifiable, Sendable, Codable, Equatable {
     public let id: ProjectID
@@ -1423,6 +1437,8 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
     public var nvrsion: ProjectNvrsion?
     /// Optional project-local Obsidian vault and knowledge-sync folder overrides.
     public var obsidian: ProjectObsidianConfiguration?
+    /// Optional project-local overrides for registered and imported MCP servers.
+    public var mcp: ProjectMCPConfiguration?
     public var createdAt: Date
     /// When the project was archived, or `nil` if it's active. Archiving hides the project
     /// from the active list and stops its live sessions, but leaves all files and records in
@@ -1443,6 +1459,7 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
         sandbox: ProjectSandbox? = nil,
         nvrsion: ProjectNvrsion? = nil,
         obsidian: ProjectObsidianConfiguration? = nil,
+        mcp: ProjectMCPConfiguration? = nil,
         createdAt: Date = Date(),
         archivedAt: Date? = nil
     ) {
@@ -1459,6 +1476,7 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
         self.sandbox = sandbox
         self.nvrsion = nvrsion
         self.obsidian = obsidian
+        self.mcp = mcp
         self.createdAt = createdAt
         self.archivedAt = archivedAt
     }

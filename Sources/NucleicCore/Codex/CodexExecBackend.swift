@@ -69,8 +69,11 @@ public actor CodexExecBackend: AgentBackend {
     /// **observe/release** side (merges → release + autoship + the activity feed).
     private let conflictCoordinator: ConflictCoordinator?
     private let approvalServerRegistry: ApprovalServerRegistry?
+    /// Dedicated loopback server used only when a host Codex run has bridged user MCP servers.
+    private let hostApprovalServer: MCPApprovalServer
     private var interceptorServer: MCPApprovalServer?
     private var interceptorToken: String?
+    private var ownsInterceptorServer = false
     /// The directory the agent's shell + patches run in (the container workdir when sandboxed, else
     /// the host worktree) — the root the edit gate resolves a patch's relative paths against.
     private var agentShellWorkdir: String?
@@ -91,6 +94,7 @@ public actor CodexExecBackend: AgentBackend {
         containerManager: ContainerManager? = nil,
         macVMManager: MacVMManager? = nil,
         conflictCoordinator: ConflictCoordinator? = nil,
+        approvalServer: MCPApprovalServer = MCPApprovalServer(),
         approvalServerRegistry: ApprovalServerRegistry? = nil
     ) {
         self.configuration = configuration
@@ -103,6 +107,7 @@ public actor CodexExecBackend: AgentBackend {
             conflictCoordinator: conflictCoordinator,
             approvalServerRegistry: approvalServerRegistry)
         self.conflictCoordinator = conflictCoordinator
+        self.hostApprovalServer = approvalServer
         self.approvalServerRegistry = approvalServerRegistry
     }
 
@@ -146,6 +151,7 @@ public actor CodexExecBackend: AgentBackend {
             orchestraUpdateWorkerHandler: resume.orchestraUpdateWorkerHandler,
             orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
             meshMessaging: resume.meshMessaging,
+            mcp: resume.mcp,
             appendSystemPrompt: resume.appendSystemPrompt)
     }
 
@@ -172,6 +178,20 @@ public actor CodexExecBackend: AgentBackend {
         // Platform tools are served by a provider-neutral helper. Reap any host command it launched
         // too, so Stop has the same whole-turn semantics as it does for Claude.
         await platformToolRuntime.interruptPlatformToolProcesses()
+    }
+
+    /// Gate for a tool call arriving over a bridged user MCP server. The prompt itself is the shared
+    /// one the Claude-side runtime owns; only the cancel action is ours, because "cancel the run"
+    /// has to reach *this* backend's `codex exec` process rather than the nested runtime's.
+    private func gateBridgedTool(_ call: MCPBridgedToolCall) async -> MCPBridgedToolDecision {
+        await platformToolRuntime.handleBridgedToolApproval(call) { [weak self] in
+            await self?.cancelForBridgedTool()
+        }
+    }
+
+    private func cancelForBridgedTool() async {
+        interruptRequested = true
+        handle?.interruptThenKill()
     }
 
     /// Host commands run through the nested Nucleic tool runtime, so a hang alert (and its Kill) is
@@ -363,7 +383,12 @@ public actor CodexExecBackend: AgentBackend {
                         [weak self] kind, nativeType in
                         Task { await self?.emit(kind, nativeType: nativeType) }
                     }
-                    await platformToolRuntime.registerNucleicTools(on: server, token: token, run: run)
+                    let registration = await platformToolRuntime.registerNucleicTools(
+                        on: server, token: token, run: run
+                    ) { [weak self] call in
+                        guard let self else { return .deny(reason: "Session ended") }
+                        return await self.gateBridgedTool(call)
+                    }
                     // Point Codex at our MCP server (streamable HTTP over the in-guest control
                     // bridge, bearer token via env var so it stays off disk) with the server's tools
                     // pre-approved, and strip Codex's own review layer: Nucleic owns these gates, and
@@ -372,6 +397,28 @@ public actor CodexExecBackend: AgentBackend {
                     mcpArgs =
                         CodexGateOwnership.launchArgs
                         + CodexGateOwnership.nucleicMCPArgs(port: ContainerSpec.controlBridgePort)
+                    // Inside the binding on purpose: a bridged entry is a URL on *this* server
+                    // authenticated by *this* token, so without the server there is nothing for it to
+                    // point at and no token to name.
+                    if let mcp = registration.advertised(in: run.mcp) {
+                        let servers = CodexGateOwnership.mcpServerArgs(
+                            spec: mcp,
+                            port: ContainerSpec.controlBridgePort,
+                            tokenEnvVar: CodexGateOwnership.tokenEnvVar,
+                            exec: true)
+                        mcpArgs += servers.args
+                        env.merge(servers.harnessEnv) { _, new in new }
+                    }
+                } else if let mcp = run.mcp, !mcp.containerLocal.isEmpty {
+                    // No control server: no proxy endpoint and no bearer token, so only the stdio
+                    // servers Codex launches itself can be advertised.
+                    let servers = CodexGateOwnership.mcpServerArgs(
+                        spec: MCPLaunchSpec(containerLocal: mcp.containerLocal),
+                        port: ContainerSpec.controlBridgePort,
+                        tokenEnvVar: CodexGateOwnership.tokenEnvVar,
+                        exec: true)
+                    mcpArgs += servers.args
+                    env.merge(servers.harnessEnv) { _, new in new }
                 }
                 handle = try await containerManager.exec(
                     name: name, workdir: cspec.workdir, env: env,
@@ -384,12 +431,40 @@ public actor CodexExecBackend: AgentBackend {
                     uid: cspec.runAsUID, gid: cspec.runAsGID)
                 handle.closeStdin()  // single-shot; no stdin (matches the host .closed mode)
             } else {
+                var env = run.extraEnv.merging(hostManagedGitEnv) { _, new in new }
+                var mcpArgs: [String] = []
+                if let mcp = run.mcp, !mcp.bridged.isEmpty {
+                    let token = UUID().uuidString
+                    let port = try await hostApprovalServer.start(host: "127.0.0.1")
+                    interceptorServer = hostApprovalServer
+                    interceptorToken = token
+                    ownsInterceptorServer = true
+                    await platformToolRuntime.configurePlatformToolRuntime(for: run) {
+                        [weak self] kind, nativeType in
+                        Task { await self?.emit(kind, nativeType: nativeType) }
+                    }
+                    let registration = await platformToolRuntime.registerNucleicTools(
+                        on: hostApprovalServer, token: token, run: run
+                    ) { [weak self] call in
+                        guard let self else { return .deny(reason: "Session ended") }
+                        return await self.gateBridgedTool(call)
+                    }
+                    env[CodexGateOwnership.tokenEnvVar] = token
+                    let advertisedBridged = registration.advertised(in: mcp)?.bridged ?? []
+                    let servers = CodexGateOwnership.mcpServerArgs(
+                        spec: MCPLaunchSpec(bridged: advertisedBridged),
+                        port: port,
+                        tokenEnvVar: CodexGateOwnership.tokenEnvVar,
+                        exec: true)
+                    mcpArgs = CodexGateOwnership.launchArgs + servers.args
+                    env.merge(servers.harnessEnv) { _, new in new }
+                }
                 let spec = ProcessSpec(
                     executable: configuration.executable,
-                    args: externalMCPArgs + contextWindowArgs + isolationArgs + nativeSubagentArgs
-                        + ["-C", run.worktree] + execArgs,
+                    args: externalMCPArgs + contextWindowArgs + mcpArgs + isolationArgs
+                        + nativeSubagentArgs + ["-C", run.worktree] + execArgs,
                     cwd: run.worktree,
-                    env: run.extraEnv.merging(hostManagedGitEnv) { _, new in new }, stdinMode: .closed)
+                    env: env, stdinMode: .closed)
                 handle = try await processHost.launch(spec)
             }
             self.handle = handle
@@ -522,8 +597,10 @@ public actor CodexExecBackend: AgentBackend {
         if let token = interceptorToken {
             await interceptorServer?.unregister(token: token)
             interceptorToken = nil
-            interceptorServer = nil
         }
+        if ownsInterceptorServer { await interceptorServer?.stop() }
+        ownsInterceptorServer = false
+        interceptorServer = nil
         if let name = activeContainerName {
             await containerManager?.finished(name: name)
             activeContainerName = nil

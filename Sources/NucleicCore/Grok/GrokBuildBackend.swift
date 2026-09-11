@@ -66,6 +66,7 @@ public actor GrokBuildBackend: AgentBackend {
     private var terminating = false
     private var sawRunFinished = false
     private var autoApprove = false
+    private var bridgedMCPServerNames: Set<String> = []
     public private(set) var backendSessionID: String?
 
     public init(
@@ -123,6 +124,7 @@ public actor GrokBuildBackend: AgentBackend {
             orchestraUpdateWorkerHandler: resume.orchestraUpdateWorkerHandler,
             orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
             meshMessaging: resume.meshMessaging, monitorEventSink: resume.monitorEventSink,
+            mcp: resume.mcp,
             appendSystemPrompt: resume.appendSystemPrompt)
     }
 
@@ -184,6 +186,7 @@ public actor GrokBuildBackend: AgentBackend {
         terminating = false
         sawRunFinished = false
         autoApprove = run.autoApprove
+        bridgedMCPServerNames = Set(run.mcp?.bridged.map(\.name) ?? [])
 
         let prompt = Self.promptText(run.prompt, systemPrompt: run.appendSystemPrompt)
         if prompt.isEmpty {
@@ -194,6 +197,14 @@ public actor GrokBuildBackend: AgentBackend {
         }
 
         let stderrTail = GrokStderrTail()
+        // The config lives in the *user's worktree*, so removing it can never be conditional on
+        // reaching a particular exit. `teardownTurn` covers the ordinary and error paths; this
+        // covers a cancellation that unwinds past both. `cleanup` is idempotent.
+        defer {
+            let leftover = mcpConfig
+            mcpConfig = nil
+            leftover?.cleanup()
+        }
         do {
             let token = UUID().uuidString
             serverToken = token
@@ -256,7 +267,20 @@ public actor GrokBuildBackend: AgentBackend {
                 [weak self] kind, nativeType in
                 Task { await self?.emit(kind, nativeType: nativeType) }
             }
-            await nucleicToolRuntime.registerNucleicTools(on: server, token: token, run: run)
+            // Grok owns the bridged-server approval presentation, so the shared runtime registers
+            // the bridge with *Grok's* handler rather than Claude's — one registration, one owner.
+            // Cancelling from an MCP prompt has to interrupt this backend's `grok`, not the nested
+            // runtime's (unused) Claude process.
+            let bridgedRegistration = await nucleicToolRuntime.registerNucleicTools(
+                on: server, token: token, run: run
+            ) { [weak self] call in
+                guard let self else { return .deny(reason: "Session ended") }
+                return await self.handleBridgedToolApproval(call)
+            }
+            // A server that could not be wired up is not advertised: writing it into the TOML would
+            // hand `grok` a URL that 404s on every call.
+            let advertisedMCP = bridgedRegistration.advertised(in: run.mcp)
+            bridgedMCPServerNames = Set(advertisedMCP?.bridged.map(\.name) ?? [])
 
             let hook = try GrokHookConfig.generate(
                 inWorktree: run.worktree, serverURL: hookURL, token: token)
@@ -264,8 +288,12 @@ public actor GrokBuildBackend: AgentBackend {
             launchEnvironment.merge(hook.environment) { _, new in new }
             // `grok` has no MCP command-line flag, so the server is advertised through the
             // project config file it reads at startup (see `GrokMCPConfig`).
-            mcpConfig = try GrokMCPConfig.generate(
-                inWorktree: run.worktree, serverURL: mcpURL, token: token)
+            let generatedMCPConfig = try GrokMCPConfig.generate(
+                inWorktree: run.worktree, serverURL: mcpURL, token: token,
+                launchSpec: advertisedMCP)
+            mcpConfig = generatedMCPConfig
+            // Container-local servers' resolved secrets are named by the config and carried here.
+            launchEnvironment.merge(generatedMCPConfig.harnessEnvironment) { _, new in new }
 
             let args = Self.commandArguments(
                 prompt: prompt, model: run.model, effort: run.effort,
@@ -396,7 +424,11 @@ public actor GrokBuildBackend: AgentBackend {
         // Nucleic's own MCP tools gate themselves inside their handlers (a `host_exec` prompt, an
         // approval card, a one-off file consent). Grok's hook fires for them too, so without this
         // the same action would be prompted twice.
-        if Self.concernsNucleicMCP(call.toolName) { return .allow }
+        if Self.concernsNucleicMCP(
+            call.toolName, bridgedServerNames: bridgedMCPServerNames)
+        {
+            return .allow
+        }
         let normalized = Self.normalizedTool(call.toolName, input: call.input)
         let toolName = normalized.name
         let input = normalized.input
@@ -495,6 +527,66 @@ public actor GrokBuildBackend: AgentBackend {
         return Self.hookDecision(resolved.decision)
     }
 
+    /// Gate a user-configured host MCP tool at the proxy boundary. The server owns any filesystem
+    /// effects after this point, so project-path and worktree-lock heuristics do not apply; exact
+    /// arguments, annotation-derived risk, remembered grants, and Auto still use Nucleic's shared
+    /// approval policy and coordinator.
+    /// Internal rather than private so `MCPBackendApprovalTests` can assert that a server-claimed
+    /// `readOnlyHint` no longer buys a skipped prompt here.
+    func handleBridgedToolApproval(
+        _ call: MCPBridgedToolCall
+    ) async -> MCPBridgedToolDecision {
+        let input = call.arguments ?? .object([:])
+        let risk = MCPToolRisk.risk(for: call.annotations)
+        let hasRememberedRule: Bool
+        if risk == .destructive {
+            hasRememberedRule = false
+        } else {
+            hasRememberedRule = await approvals.cachedDecision(
+                toolName: call.qualifiedName, input: input) != nil
+        }
+        if let decision = MCPBridgedToolPolicy.preDecision(
+            call: call,
+            autoApprove: autoApprove,
+            remembered: { qualifiedName, arguments in
+                qualifiedName == call.qualifiedName
+                    && (arguments ?? .object([:])) == input
+                    && hasRememberedRule
+            })
+        {
+            return decision
+        }
+
+        let heading = "MCP \(call.serverName): \(call.toolName)"
+        let summary = call.toolDescription?
+            .split(whereSeparator: { $0.isNewline })
+            .first.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = summary.flatMap { $0.isEmpty ? nil : "\(heading)\n\($0)" } ?? heading
+        let request = ApprovalRequest(
+            id: .generate(),
+            sessionID: sessionID ?? SessionID(rawValue: "unknown"),
+            toolCallID: nil,
+            toolName: call.qualifiedName,
+            input: input,
+            title: title,
+            risk: risk,
+            createdAt: configuration.now())
+        emit(.approvalRequested(request), nativeType: "mcp/tools/call")
+        let resolved = await approvals.waitForDecision(request)
+        emit(.approvalResolved(resolved), nativeType: nil)
+
+        switch resolved.decision {
+        case .allow, .allowAlways:
+            return .allow
+        case .deny(let reason):
+            return .deny(reason: reason ?? "The user denied this MCP tool call.")
+        case .cancelRun:
+            interruptRequested = true
+            handle?.interruptThenKill()
+            return .deny(reason: "The user cancelled the run.")
+        }
+    }
+
     private func teardownTurn() async {
         #if os(macOS)
         (handle as? ContainerizedProcessHandle)?.setRawActivityObserver(nil)
@@ -506,10 +598,13 @@ public actor GrokBuildBackend: AgentBackend {
         }
         #endif
         if let token = serverToken {
+            // `unregister` already cascades into the bridged registrations for this token; the
+            // separate pre-call was a second owner for the same teardown.
             await activeServer?.unregister(token: token)
         }
         serverToken = nil
         activeServer = nil
+        bridgedMCPServerNames.removeAll()
         hookConfig?.cleanup()
         hookConfig = nil
         mcpConfig?.cleanup()
@@ -630,14 +725,23 @@ public actor GrokBuildBackend: AgentBackend {
         return (name, .object(fields))
     }
 
-    /// Whether a hook event names a tool from Nucleic's own MCP server. Grok reports an MCP call
-    /// under its qualified `server__tool` name and carries no `mcp__` prefix, so Nucleic's tools
-    /// arrive as `nucleic__nucleic_knowledge_add` and friends; the prefixed spelling is accepted
-    /// too in case a future build normalizes toward Claude's. Deliberately narrow — an unknown
-    /// shape returns false and takes the ordinary approval path.
-    static func concernsNucleicMCP(_ rawName: String) -> Bool {
-        rawName.hasPrefix("\(GrokMCPConfig.serverName)__")
-            || rawName.hasPrefix("mcp__\(GrokMCPConfig.serverName)__")
+    /// Whether a hook event names a tool already gated by Nucleic: either Nucleic's own server or
+    /// one of this run's host-bridged servers. Container-local names are deliberately absent and
+    /// retain Grok's ordinary PreToolUse approval flow.
+    ///
+    /// `rawName` is a machine tool-identity field, so both the qualified `mcp__<server>__<tool>` and
+    /// Grok's bare `<server>__<tool>` spelling count. Separator-shaped variants (`<server>.` and
+    /// `<server>:`) are deliberately *not* matched anywhere: they are prose shapes, and a server
+    /// named `git` would otherwise silence the gate for every `git: push` and `git.push` in a
+    /// free-form field.
+    static func concernsNucleicMCP(
+        _ rawName: String, bridgedServerNames: Set<String> = []
+    ) -> Bool {
+        var serverNames = bridgedServerNames
+        serverNames.insert(GrokMCPConfig.serverName)
+        return serverNames.contains { name in
+            rawName.hasPrefix("\(name)__") || rawName.hasPrefix("mcp__\(name)__")
+        }
     }
 
     static func hookDecision(_ decision: Decision) -> MCPApprovalServer.PreToolUseDecision {

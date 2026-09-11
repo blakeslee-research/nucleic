@@ -83,9 +83,12 @@ public actor CodexAppServerBackend: AgentBackend {
     /// Vends the shared, token-multiplexed Nucleic MCP server for a control container. Native
     /// command/file approvals still arrive over app-server JSON-RPC; Nucleic-owned tools use MCP.
     private let approvalServerRegistry: ApprovalServerRegistry?
+    /// Dedicated loopback server used only when a host Codex run has bridged user MCP servers.
+    private let hostApprovalServer: MCPApprovalServer
     /// The interceptor server + token for the current containerized run (for teardown unregister).
     private var interceptorServer: MCPApprovalServer?
     private var interceptorToken: String?
+    private var ownsInterceptorServer = false
     /// Edited paths announced by each `fileChange` item (id → paths), captured from the item
     /// lifecycle so the file-change approval (which carries only the item id) can arbitrate locks.
     private var fileChangePathsByItem: [String: [String]] = [:]
@@ -102,6 +105,8 @@ public actor CodexAppServerBackend: AgentBackend {
     private var interruptRequested = false
     /// Nucleic-owned auto policy for the active turn; provider auto-review is never used.
     private var autoApprove = false
+    /// User MCP server identities whose calls are already approval-gated by Nucleic's proxy.
+    private var bridgedMCPServerNames: Set<String> = []
     private var terminating = false
     private var sawRunFinished = false
     /// The open thread's id (kept across turns so `resume` reattaches the same thread).
@@ -117,6 +122,7 @@ public actor CodexAppServerBackend: AgentBackend {
         containerManager: ContainerManager? = nil,
         macVMManager: MacVMManager? = nil,
         conflictCoordinator: ConflictCoordinator? = nil,
+        approvalServer: MCPApprovalServer = MCPApprovalServer(),
         approvalServerRegistry: ApprovalServerRegistry? = nil
     ) {
         self.configuration = configuration
@@ -129,6 +135,7 @@ public actor CodexAppServerBackend: AgentBackend {
             conflictCoordinator: conflictCoordinator,
             approvalServerRegistry: approvalServerRegistry)
         self.conflictCoordinator = conflictCoordinator
+        self.hostApprovalServer = approvalServer
         self.approvalServerRegistry = approvalServerRegistry
     }
 
@@ -169,6 +176,7 @@ public actor CodexAppServerBackend: AgentBackend {
             orchestraUpdateWorkerHandler: resume.orchestraUpdateWorkerHandler,
             orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
             meshMessaging: resume.meshMessaging,
+            mcp: resume.mcp,
             appendSystemPrompt: resume.appendSystemPrompt)
     }
 
@@ -265,6 +273,7 @@ public actor CodexAppServerBackend: AgentBackend {
         self.sawRunFinished = false
         self.interruptRequested = false
         self.autoApprove = run.autoApprove
+        self.bridgedMCPServerNames = Set(run.mcp?.bridged.map(\.name) ?? [])
         let nativeSubagentArgs = NativeSubagentPolicy.codexLaunchArguments(for: run)
         let contextWindowArgs = AgentContextWindowSettings.codexLaunchArguments(for: run.model)
 
@@ -381,8 +390,12 @@ public actor CodexAppServerBackend: AgentBackend {
                         [weak self] kind, nativeType in
                         Task { await self?.emit(kind, nativeType: nativeType) }
                     }
-                    await platformToolRuntime.registerNucleicTools(
-                        on: server, token: token, run: run)
+                    let registration = await platformToolRuntime.registerNucleicTools(
+                        on: server, token: token, run: run
+                    ) { [weak self] call in
+                        guard let self else { return .deny(reason: "Session ended") }
+                        return await self.gateBridgedTool(call)
+                    }
                     env.merge(
                         CommandInterceptor.hookEnv(
                             host: "127.0.0.1", port: ContainerSpec.controlBridgePort,
@@ -397,6 +410,33 @@ public actor CodexAppServerBackend: AgentBackend {
                     mcpArgs =
                         CodexGateOwnership.launchArgs
                         + CodexGateOwnership.nucleicMCPArgs(port: ContainerSpec.controlBridgePort)
+                    // Inside the binding on purpose: a bridged entry is a URL on *this* server
+                    // authenticated by *this* token, so without the server there is nothing for it to
+                    // point at and no token to name.
+                    let advertised = registration.advertised(in: run.mcp)
+                    bridgedMCPServerNames = Set(advertised?.bridged.map(\.name) ?? [])
+                    if let mcp = advertised {
+                        let servers = CodexGateOwnership.mcpServerArgs(
+                            spec: mcp,
+                            port: ContainerSpec.controlBridgePort,
+                            tokenEnvVar: CodexGateOwnership.tokenEnvVar,
+                            exec: false)
+                        mcpArgs += servers.args
+                        env.merge(servers.harnessEnv) { _, new in new }
+                    }
+                } else if let mcp = run.mcp, !mcp.containerLocal.isEmpty {
+                    // No control server: no proxy endpoint and no bearer token, so only the stdio
+                    // servers Codex launches itself can be advertised.
+                    bridgedMCPServerNames = []
+                    let servers = CodexGateOwnership.mcpServerArgs(
+                        spec: MCPLaunchSpec(containerLocal: mcp.containerLocal),
+                        port: ContainerSpec.controlBridgePort,
+                        tokenEnvVar: CodexGateOwnership.tokenEnvVar,
+                        exec: false)
+                    mcpArgs += servers.args
+                    env.merge(servers.harnessEnv) { _, new in new }
+                } else {
+                    bridgedMCPServerNames = []
                 }
                 handle = try await containerManager.exec(
                     name: name, workdir: cspec.workdir, env: env,
@@ -408,11 +448,43 @@ public actor CodexAppServerBackend: AgentBackend {
             } else {
                 let externalMCPArgs = ExternalAgentIntegrationSettings.allows(.mcp, model: run.model)
                     ? [] : ["-c", "mcp_servers={}"]
+                var env = run.extraEnv.merging(hostManagedGitEnv) { _, new in new }
+                var mcpArgs: [String] = []
+                if let mcp = run.mcp, !mcp.bridged.isEmpty {
+                    let token = UUID().uuidString
+                    let port = try await hostApprovalServer.start(host: "127.0.0.1")
+                    interceptorServer = hostApprovalServer
+                    interceptorToken = token
+                    ownsInterceptorServer = true
+                    await platformToolRuntime.configurePlatformToolRuntime(for: run) {
+                        [weak self] kind, nativeType in
+                        Task { await self?.emit(kind, nativeType: nativeType) }
+                    }
+                    let registration = await platformToolRuntime.registerNucleicTools(
+                        on: hostApprovalServer, token: token, run: run
+                    ) { [weak self] call in
+                        guard let self else { return .deny(reason: "Session ended") }
+                        return await self.gateBridgedTool(call)
+                    }
+                    let advertisedBridged = registration.advertised(in: mcp)?.bridged ?? []
+                    bridgedMCPServerNames = Set(advertisedBridged.map(\.name))
+                    env[CodexGateOwnership.tokenEnvVar] = token
+                    let servers = CodexGateOwnership.mcpServerArgs(
+                        spec: MCPLaunchSpec(bridged: advertisedBridged),
+                        port: port,
+                        tokenEnvVar: CodexGateOwnership.tokenEnvVar,
+                        exec: false)
+                    mcpArgs = CodexGateOwnership.launchArgs + servers.args
+                    env.merge(servers.harnessEnv) { _, new in new }
+                } else {
+                    bridgedMCPServerNames = []
+                }
                 let spec = ProcessSpec(
                     executable: configuration.executable,
-                    args: externalMCPArgs + contextWindowArgs + nativeSubagentArgs + ["app-server"],
+                    args: externalMCPArgs + contextWindowArgs + mcpArgs + nativeSubagentArgs
+                        + ["app-server"],
                     cwd: run.worktree,
-                    env: run.extraEnv.merging(hostManagedGitEnv) { _, new in new },
+                    env: env,
                     stdinMode: .pipe)
                 handle = try await processHost.launch(spec)
             }
@@ -693,8 +765,11 @@ public actor CodexAppServerBackend: AgentBackend {
             // other sessions in the box.
             await interceptorServer?.unregister(token: token)
             interceptorToken = nil
-            interceptorServer = nil
         }
+        if ownsInterceptorServer { await interceptorServer?.stop() }
+        ownsInterceptorServer = false
+        interceptorServer = nil
+        bridgedMCPServerNames.removeAll()
         if let name = activeContainerName {
             await containerManager?.finished(name: name)
             activeContainerName = nil
@@ -815,6 +890,20 @@ public actor CodexAppServerBackend: AgentBackend {
         ]))
     }
 
+    /// Gate a bridged MCP call. The prompt is the shared one every backend presents; only "cancel
+    /// the run" is ours, because the turn that has to stop is `codex app-server`'s — the nested
+    /// runtime runs no agent process here, so its own cancel would stop nothing the user can see.
+    private func gateBridgedTool(_ call: MCPBridgedToolCall) async -> MCPBridgedToolDecision {
+        await platformToolRuntime.handleBridgedToolApproval(call) { [weak self] in
+            await self?.cancelForBridgedTool()
+        }
+    }
+
+    private func cancelForBridgedTool() async {
+        interruptRequested = true
+        await interruptCurrentTurn()
+    }
+
     // MARK: - Approval bridge (server→client requests, ADAPTERS §2.4)
 
     private func handleInboundRequest(_ request: JSONRPCConnection.InboundRequest) async {
@@ -902,7 +991,7 @@ public actor CodexAppServerBackend: AgentBackend {
         // Nucleic's UI/handlers, so Codex must never double-prompt for them (Nucleic still owns the
         // gate — no permission is bypassed). A no-op for Codex builds that don't route MCP tool
         // approvals through this channel; belt-and-suspenders per RUNTIME §5.
-        if Self.concernsNucleicMCP(request) {
+        if Self.concernsNucleicMCP(request, bridgedServerNames: bridgedMCPServerNames) {
             try? await rpc.reply(to: request.id, result: reply(for: .allow()))
             return
         }
@@ -983,7 +1072,7 @@ public actor CodexAppServerBackend: AgentBackend {
         let requested = request.params["permissions"] ?? .object([:])
         // Auto-allow permission grants that concern Nucleic's own `nucleic` MCP server — Nucleic
         // already gates those tools itself, so re-prompting here would be a redundant second gate.
-        if Self.concernsNucleicMCP(request) {
+        if Self.concernsNucleicMCP(request, bridgedServerNames: bridgedMCPServerNames) {
             try? await rpc.reply(
                 to: request.id,
                 result: CodexDecisionMapping.permissionsReply(
@@ -1014,17 +1103,22 @@ public actor CodexAppServerBackend: AgentBackend {
         }
     }
 
-    /// Whether an inbound approval request concerns Nucleic's own MCP server (named `nucleic` in the
-    /// `-c mcp_servers.nucleic…` config we launch codex with). Those tools are already gated by
-    /// Nucleic's own handlers/UI, so such an approval is auto-allowed rather than double-prompted.
-    /// Checks the server/tool identity across the field names Codex may use; unknown shapes → false.
-    static func concernsNucleicMCP(_ request: JSONRPCConnection.InboundRequest) -> Bool {
+    /// Whether an inbound approval request concerns Nucleic's own MCP server or a user MCP server
+    /// bridged through Nucleic's proxy. Those tools are already gated by Nucleic's handlers/UI, so
+    /// such an approval is auto-allowed rather than double-prompted. Container-local server names
+    /// are deliberately not supplied here and retain Codex's normal approval flow.
+    static func concernsNucleicMCP(
+        _ request: JSONRPCConnection.InboundRequest,
+        bridgedServerNames: Set<String> = []
+    ) -> Bool {
+        var serverNames = bridgedServerNames
+        serverNames.insert("nucleic")
         let p = request.params
-        for key in ["server", "serverName", "mcpServer"] where p[key]?.stringValue == "nucleic" {
-            return true
+        for key in ["server", "serverName", "mcpServer"] {
+            if let name = p[key]?.stringValue, serverNames.contains(name) { return true }
         }
         for key in ["tool", "toolName", "name"] {
-            if let v = p[key]?.stringValue, v == "nucleic" || v.hasPrefix("mcp__nucleic__") {
+            if let v = p[key]?.stringValue, toolName(v, belongsToAny: serverNames) {
                 return true
             }
         }
@@ -1033,7 +1127,7 @@ public actor CodexAppServerBackend: AgentBackend {
         // rather than at the top level, so the checks above missed it entirely and Nucleic's own
         // tools fell through to a generic "Grant permissions" prompt — or, with no channel able to
         // answer, to a denial. See CodexGateOwnership for the launch-side half of this.
-        return containsNucleicMCPIdentity(p, depth: 0)
+        return containsNucleicMCPIdentity(p, serverNames: serverNames, depth: 0)
     }
 
     /// Keys Codex may carry the *server*/connector identity under, across its camelCase app-server
@@ -1043,32 +1137,59 @@ public actor CodexAppServerBackend: AgentBackend {
         "connector", "connectorName", "connector_name", "connectorId", "connector_id",
     ]
 
-    /// Keys carrying the tool's own name. Matched only against the `mcp__nucleic__` prefix — a bare
-    /// `nucleic` is deliberately NOT accepted here, because keys this generic (`name`) collide with
-    /// unrelated payload fields, and this project is itself named "nucleic"; a bare match could
-    /// auto-allow an unrelated command approval.
+    /// Keys carrying the tool's own *identity*. Matched against the qualified `mcp__<server>__`
+    /// prefix and the bare `<server>__` one Codex sometimes reports — but never against a bare
+    /// server name, because keys this generic (`name`) collide with unrelated payload fields, and
+    /// this project is itself named "nucleic"; a bare match could auto-allow an unrelated command
+    /// approval.
     private static let nucleicToolKeys: Set<String> = [
-        "tool", "toolName", "tool_name", "name", "toolTitle", "tool_title",
+        "tool", "toolName", "tool_name", "name",
     ]
 
-    /// Recursively look for the `nucleic` MCP server's identity anywhere in an approval payload.
-    /// Depth-bounded so a pathological payload can't spin.
-    private static func containsNucleicMCPIdentity(_ value: JSONValue, depth: Int) -> Bool {
+    /// Keys carrying a human-facing *title*. Free-form text the agent composes, so only the
+    /// unambiguous `mcp__<server>__` prefix counts: a server named `git` must not make every
+    /// `git: push` or `git.push` title skip its approval.
+    private static let nucleicToolTitleKeys: Set<String> = ["toolTitle", "tool_title"]
+
+    /// Recursively look for an already Nucleic-gated MCP server identity anywhere in an approval
+    /// payload. Depth-bounded so a pathological payload can't spin.
+    private static func containsNucleicMCPIdentity(
+        _ value: JSONValue, serverNames: Set<String>, depth: Int
+    ) -> Bool {
         guard depth <= 6 else { return false }
         switch value {
         case .object(let fields):
             for (key, field) in fields {
                 if let name = field.stringValue {
-                    if nucleicServerKeys.contains(key), name == "nucleic" { return true }
-                    if nucleicToolKeys.contains(key), name.hasPrefix("mcp__nucleic__") { return true }
+                    if nucleicServerKeys.contains(key), serverNames.contains(name) { return true }
+                    if nucleicToolKeys.contains(key), toolName(name, belongsToAny: serverNames) {
+                        return true
+                    }
+                    if nucleicToolTitleKeys.contains(key),
+                        serverNames.contains(where: { name.hasPrefix("mcp__\($0)__") })
+                    {
+                        return true
+                    }
                 }
-                if containsNucleicMCPIdentity(field, depth: depth + 1) { return true }
+                if containsNucleicMCPIdentity(
+                    field, serverNames: serverNames, depth: depth + 1)
+                {
+                    return true
+                }
             }
             return false
         case .array(let items):
-            return items.contains { containsNucleicMCPIdentity($0, depth: depth + 1) }
+            return items.contains {
+                containsNucleicMCPIdentity($0, serverNames: serverNames, depth: depth + 1)
+            }
         default:
             return false
+        }
+    }
+
+    private static func toolName(_ toolName: String, belongsToAny serverNames: Set<String>) -> Bool {
+        serverNames.contains {
+            toolName.hasPrefix("mcp__\($0)__") || toolName.hasPrefix("\($0)__")
         }
     }
 

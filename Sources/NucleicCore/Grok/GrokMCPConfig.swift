@@ -1,7 +1,7 @@
 import Foundation
 
-/// Per-turn `[mcp_servers.nucleic]` entry in the worktree's `.grok/config.toml`, which is how the
-/// Grok CLI is told about Nucleic's MCP server.
+/// Per-turn MCP entries in the worktree's `.grok/config.toml`, which is how the Grok CLI is told
+/// about Nucleic's own server and the run's user-configured servers.
 ///
 /// Unlike Claude (`--mcp-config`) or ACP (`mcpServers` in `session/new`), `grok` has no CLI flag
 /// for MCP: the only discovery paths are the user config (`~/.grok/config.toml`) and the
@@ -29,11 +29,18 @@ public struct GrokMCPConfig: Sendable {
     static let endMarker = "# <<< nucleic <<<"
 
     public let configPath: URL
+    /// Harness variables holding the resolved secrets of this run's container-local servers. The
+    /// TOML only ever *names* them; the caller must merge this into the `grok` child environment or
+    /// those servers start without their credentials.
+    public let harnessEnvironment: [String: String]
     private let createdGrokDirectory: Bool
     private let createdConfigFile: Bool
 
     public static func generate(
-        inWorktree worktreePath: String, serverURL: String, token: String
+        inWorktree worktreePath: String,
+        serverURL: String,
+        token: String,
+        launchSpec: MCPLaunchSpec? = nil
     ) throws -> GrokMCPConfig {
         let fm = FileManager.default
         let grokDirectory = URL(fileURLWithPath: worktreePath, isDirectory: true)
@@ -45,18 +52,50 @@ public struct GrokMCPConfig: Sendable {
         let existing = (try? String(contentsOf: configPath, encoding: .utf8))
         let createdConfigFile = existing == nil
 
+        // Unconditional and idempotent. Scoping this to the turn that *creates* the file left the
+        // pattern unexcluded whenever a previous turn had created it and died before teardown —
+        // exactly the case where a Nucleic-owned block is sitting in `git status`.
+        GrokWorktreeExclude.add(worktreePath: worktreePath, pattern: ".grok/config.toml")
+
+        let rendered = block(serverURL: serverURL, token: token, launchSpec: launchSpec)
         var text = stripping(existing ?? "")
         if !text.isEmpty && !text.hasSuffix("\n") { text += "\n" }
         if !text.isEmpty { text += "\n" }
-        text += block(serverURL: serverURL, token: token)
-        try text.write(to: configPath, atomically: true, encoding: .utf8)
+        text += rendered.text
 
-        if createdConfigFile {
-            GrokWorktreeExclude.add(worktreePath: worktreePath, pattern: ".grok/config.toml")
+        let config = GrokMCPConfig(
+            configPath: configPath, harnessEnvironment: rendered.harnessEnv,
+            createdGrokDirectory: createdGrokDirectory, createdConfigFile: createdConfigFile)
+        do {
+            if createdConfigFile {
+                // Created *with* the mode rather than chmod'ed after: the block carries this run's
+                // bearer token, and a write-then-chmod leaves it readable by every account on the
+                // machine for the window in between.
+                guard fm.createFile(
+                    atPath: configPath.path,
+                    contents: Data(text.utf8),
+                    attributes: [.posixPermissions: 0o600])
+                else {
+                    throw CocoaError(
+                        .fileWriteUnknown, userInfo: [NSFilePathErrorKey: configPath.path])
+                }
+            } else {
+                try text.write(to: configPath, atomically: true, encoding: .utf8)
+                // The file was the user's, but Nucleic's block has just put a bearer token in it, so
+                // Nucleic tightens the mode unconditionally — not only on the turn that created the
+                // file. This is deliberate and does change a mode the user may have chosen: an
+                // atomic write replaces the inode anyway, so the previous mode is already gone, and
+                // leaving a token in a worktree file at 0644 is not an option. Failing to tighten it
+                // is treated as a failed write.
+                try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configPath.path)
+            }
+        } catch {
+            // A failed write leaves nothing of ours in the file, but the `.grok` directory may
+            // still be ours — tear down what we did create rather than stranding it.
+            config.cleanup()
+            throw error
         }
-        return GrokMCPConfig(
-            configPath: configPath, createdGrokDirectory: createdGrokDirectory,
-            createdConfigFile: createdConfigFile)
+        return config
     }
 
     public func cleanup() {
@@ -76,21 +115,71 @@ public struct GrokMCPConfig: Sendable {
         }
     }
 
-    /// The marker-delimited table pair. `grok mcp add --transport http` writes exactly this shape:
-    /// a `url` key (which is what selects the HTTP transport — there is no `type`/`transport` key)
-    /// plus a nested `headers` table carrying the bearer the approval server requires.
-    static func block(serverURL: String, token: String) -> String {
-        """
-        \(beginMarker)
-        [mcp_servers.\(serverName)]
-        url = \(tomlString(serverURL))
+    /// The marker-delimited tables, and the harness environment they depend on. A `url` key selects
+    /// HTTP; `command` selects stdio. Grok has neither a `cwd` field nor any way to reference an
+    /// environment variable, so a server that needs a working directory or carries secrets is
+    /// launched through ``MCPContainerServer/shellLaunch(secretEnvPrefix:)``.
+    static func block(
+        serverURL: String, token: String, launchSpec: MCPLaunchSpec? = nil
+    ) -> (text: String, harnessEnv: [String: String]) {
+        var sections = [httpSection(name: serverName, url: serverURL, token: token)]
+        var harnessEnv: [String: String] = [:]
+        var seen = Set([serverName])
+        if let launchSpec {
+            for server in launchSpec.bridged where seen.insert(server.name).inserted {
+                sections.append(httpSection(
+                    name: server.name,
+                    url: bridgedServerURL(serverURL: serverURL, name: server.name),
+                    token: token))
+            }
+            for server in launchSpec.containerLocal where seen.insert(server.name).inserted {
+                let section = stdioSection(server)
+                sections.append(section.text)
+                harnessEnv.merge(section.harnessEnv) { _, new in new }
+            }
+        }
+        let text = ([beginMarker] + sections + [endMarker, ""]).joined(separator: "\n")
+        return (text, harnessEnv)
+    }
+
+    static func bridgedServerURL(serverURL: String, name: String) -> String {
+        let trimmed = serverURL.hasSuffix("/") ? String(serverURL.dropLast()) : serverURL
+        let baseURL = trimmed.hasSuffix("/mcp") ? String(trimmed.dropLast(4)) : trimmed
+        return baseURL + MCPLaunchSpec.bridgedPath(for: name)
+    }
+
+    private static func httpSection(name: String, url: String, token: String) -> String {
+        let key = tomlKey(name)
+        return """
+        [mcp_servers.\(key)]
+        url = \(tomlString(url))
         enabled = true
 
-        [mcp_servers.\(serverName).headers]
+        [mcp_servers.\(key).headers]
         Authorization = \(tomlString("Bearer \(token)"))
-        \(endMarker)
-
         """
+    }
+
+    private static func stdioSection(
+        _ server: MCPContainerServer
+    ) -> (text: String, harnessEnv: [String: String]) {
+        let launch = server.harnessLaunch()
+        var lines = [
+            "[mcp_servers.\(tomlKey(server.name))]",
+            "command = \(tomlString(launch.command))",
+            "args = \(tomlArray(launch.args))",
+        ]
+        if !server.env.isEmpty {
+            // Literal env only. A resolved secret never enters a file in the worktree: its value
+            // rides in `launch.harnessEnv` — merged into `grok`'s own environment — and the
+            // wrapper re-exports it under the real name just before `exec`.
+            let entries = server.env.keys.sorted().map {
+                "\(tomlKey($0)) = \(tomlString(server.env[$0] ?? ""))"
+            }
+            lines.append("env = { \(entries.joined(separator: ", ")) }")
+        }
+        lines.append("enabled = true")
+        return (lines.joined(separator: "\n"), launch.harnessEnv)
     }
 
     /// Remove every Nucleic-owned block. An unterminated block (a turn killed mid-write) takes the
@@ -136,6 +225,22 @@ public struct GrokMCPConfig: Sendable {
             }
         }
         return out + "\""
+    }
+
+    static func tomlKey(_ value: String) -> String {
+        guard !value.isEmpty,
+            value.unicodeScalars.allSatisfy({ scalar in
+                (scalar.value >= 48 && scalar.value <= 57)
+                    || (scalar.value >= 65 && scalar.value <= 90)
+                    || (scalar.value >= 97 && scalar.value <= 122)
+                    || scalar == "_"
+            })
+        else { return tomlString(value) }
+        return value
+    }
+
+    static func tomlArray(_ values: [String]) -> String {
+        "[" + values.map(tomlString).joined(separator: ", ") + "]"
     }
 }
 

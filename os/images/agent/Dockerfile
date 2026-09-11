@@ -24,6 +24,9 @@ FROM ${BASE}
 # versions actually installed are recorded in /etc/hydrangeaos/manifest.json either way.
 ARG TARGETARCH
 ARG NODE_MAJOR=22
+ARG UV_VERSION=0.12.12
+ARG UV_SHA256_AMD64=ab9b309d4586403f024e100abaceb396616e178a553e2500c36087d180f09509
+ARG UV_SHA256_ARM64=fe08db50cc1b56cd1da7801065ed1103d27ed3f9571cd122386cfc7faf1b8df5
 ARG GO_VERSION=1.26.5
 ARG GO_SHA256_AMD64=5c2c3b16caefa1d968a94c1daca04a7ca301a496d9b086e17ad77bb81393f053
 ARG GO_SHA256_ARM64=fe4789e92b1f33358680864bbe8704289e7bb5fc207d80623c308935bd696d49
@@ -99,6 +102,23 @@ RUN set -eu; \
     echo "$go_sha  /tmp/go.tgz" | sha256sum -c -; \
     tar -C /usr/local -xzf /tmp/go.tgz; rm /tmp/go.tgz; \
     go version
+
+# uv — Astral's standalone tool runner (including uvx), pinned + checksummed.
+# Both binaries land in /usr/local/bin, which is on the fixed agent PATH.
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      amd64) uv_arch=x86_64; uv_sha="$UV_SHA256_AMD64";; \
+      arm64) uv_arch=aarch64; uv_sha="$UV_SHA256_ARM64";; \
+      *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1;; \
+    esac; \
+    curl -fsSL "https://releases.astral.sh/github/uv/releases/download/${UV_VERSION}/uv-${uv_arch}-unknown-linux-gnu.tar.gz" \
+      -o /tmp/uv.tgz; \
+    echo "$uv_sha  /tmp/uv.tgz" | sha256sum -c -; \
+    tar -C /usr/local/bin --strip-components=1 -xzf /tmp/uv.tgz; \
+    rm /tmp/uv.tgz; \
+    chmod 0755 /usr/local/bin/uv /usr/local/bin/uvx; \
+    uv --version | grep -q "uv ${UV_VERSION}"; \
+    test -x /usr/local/bin/uvx
 
 # mise — the on-demand toolchain manager ("get me Java 21" without apt archaeology).
 # System-wide: binary in /usr/local/bin, data/shims under /opt/mise (world-writable like
@@ -228,17 +248,18 @@ RUN set -eu; \
     sed -i -e 's/^VARIANT=.*/VARIANT="agent"/' -e 's/^VARIANT_ID=.*/VARIANT_ID=agent/' /etc/os-release; \
     node_v="$(node --version)"; \
     python_v="$(python3 -c 'import platform; print(platform.python_version())')"; \
+    uv_v="$(uv --version | awk '{print $2}')"; \
     rust_v="$(rustc --version | awk '{print $2}')"; \
     go_v="$(go version | awk '{print $3}')"; \
     mise_v="$(mise --version 2>/dev/null | awk '{print $1}')"; \
     gcc_v="$(gcc -dumpfullversion)"; \
     swift_v="$(swift --version | awk '/Swift version/ {print $3; exit}')"; \
     pw_v="$(playwright --version | awk '{print $2}')"; \
-    jq --arg node "$node_v" --arg python "$python_v" --arg rust "$rust_v" \
+    jq --arg node "$node_v" --arg python "$python_v" --arg uv "$uv_v" --arg rust "$rust_v" \
        --arg go "$go_v" --arg mise "$mise_v" --arg gcc "$gcc_v" --arg swift "$swift_v" \
        --arg playwright "$pw_v" \
        '.tier = "agent" | .variant = "agent" \
-        | .toolchains = {node: $node, python: $python, rust: $rust, go: $go, mise: $mise, \
+        | .toolchains = {node: $node, python: $python, uv: $uv, rust: $rust, go: $go, mise: $mise, \
                          gcc: $gcc, swift: $swift} \
         | .caches = {npm: "/opt/cache/npm", pip: "/opt/cache/pip", uv: "/opt/cache/uv", \
                      cargo: "/opt/cache/cargo", gomod: "/opt/cache/gomod"} \

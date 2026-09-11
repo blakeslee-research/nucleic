@@ -82,6 +82,11 @@ public actor SessionController {
     private let pullRequestReviewHandlers: PullRequestReviewHandlers?
     /// App-wide serialized Claude OAuth broker. Nil in tests and host-only configurations.
     private let claudeCredentialBroker: ClaudeCredentialBroker?
+    /// Per-turn MCP import/registry/placement resolver. Nil keeps pure pipeline tests and callers
+    /// without AppStore wiring on the historical no-user-MCP path.
+    private let mcpLaunchResolver: (any MCPLaunchResolving)?
+    /// Shared sandbox lifecycle owner used only for the quick container-local runtime preflight.
+    private let containerManager: ContainerManager?
 
     private(set) var session: Session
     private var pendingApprovals: [ApprovalID: ApprovalRequest] = [:]
@@ -176,6 +181,8 @@ public actor SessionController {
         knowledgeDigestProvider: KnowledgeDigestProvider? = nil,
         pullRequestReviewHandlers: PullRequestReviewHandlers? = nil,
         claudeCredentialBroker: ClaudeCredentialBroker? = nil,
+        mcpLaunchResolver: (any MCPLaunchResolving)? = nil,
+        containerManager: ContainerManager? = nil,
         initialHistory: [AgentEvent] = [],
         initialPendingApprovals: [ApprovalRequest] = [],
         now: @escaping @Sendable () -> Date = { Date() }
@@ -204,6 +211,8 @@ public actor SessionController {
         self.knowledgeDigestProvider = knowledgeDigestProvider
         self.pullRequestReviewHandlers = pullRequestReviewHandlers
         self.claudeCredentialBroker = claudeCredentialBroker
+        self.mcpLaunchResolver = mcpLaunchResolver
+        self.containerManager = containerManager
         self.history = initialHistory  // replayed transcript for a resumed session
         self.latestContextSwitchDividerSeq = initialHistory.last(
             where: Self.isContextSwitchDivider)?.seq
@@ -1594,6 +1603,144 @@ public actor SessionController {
         }
     }
 
+    /// Resolve user MCP configuration for this turn and, when the run is sandboxed, verify that
+    /// every container-local stdio executable exists before handing the spec to the harness.
+    private func preparedMCPLaunchSpec(container: ContainerSpec?) async -> MCPLaunchSpec? {
+        guard let mcpLaunchResolver else { return nil }
+        let importWorktree = worktreePath.isEmpty ? project?.rootPath : worktreePath
+        let resolution: MCPLaunchResolution
+        do {
+            resolution = try await mcpLaunchResolver.resolve(
+                project: project,
+                worktree: importWorktree,
+                sandboxed: container != nil,
+                environment: MCPConfigImporter.defaultEnvironment())
+        } catch {
+            await note(MCPLaunchNotes.failureNote(error), icon: "exclamationmark.triangle")
+            return nil
+        }
+        for text in MCPLaunchNotes.warningNotes(for: resolution) {
+            await note(text, icon: "exclamationmark.triangle")
+        }
+
+        // The model-scoped native-MCP opt-in hands the harness its own configuration, ungated.
+        // Injecting the same entries again would start a second copy of each server, so drop the
+        // sources this harness reads for itself and say which ones went that way.
+        let passthrough = MCPNativePassthrough.applying(
+            harness: nativeMCPPassthroughHarness(), to: resolution.spec)
+        if let warning = passthrough.warning {
+            await note("MCP: \(warning)", icon: "info.circle")
+        }
+
+        var spec = passthrough.spec
+        if let container, !spec.containerLocal.isEmpty {
+            spec = await preflightContainerMCP(spec, container: container)
+        }
+        return spec.isEmpty ? nil : spec
+    }
+
+    /// The harness whose native MCP configuration this session is allowed to read for itself, or
+    /// nil when the opt-in is off for this model (or the backend has no native MCP config to read).
+    private func nativeMCPPassthroughHarness() -> MCPNativeConfigHarness? {
+        guard ExternalAgentIntegrationSettings.allows(.mcp, model: session.model) else { return nil }
+        switch session.backend {
+        case .claudeCode: return .claude
+        case .codex, .codexExec: return .codex
+        default: return nil
+        }
+    }
+
+    private func preflightContainerMCP(
+        _ spec: MCPLaunchSpec,
+        container: ContainerSpec
+    ) async -> MCPLaunchSpec {
+        guard let containerManager else { return spec }
+        let running: (name: String, hostGateway: String)
+        do {
+            running = try await containerManager.ensureRunning(container)
+        } catch {
+            // Container startup remains the backend's authority. Keep every server so the normal
+            // launch path can surface the underlying sandbox error instead of masking it here.
+            if let sessionID = UUID(uuidString: session.id.rawValue) {
+                await MCPContainerStatusBoard.shared.report(
+                    sessionID: sessionID,
+                    containerName: container.name,
+                    servers: spec.containerLocal.map {
+                        MCPContainerServerReport(
+                            name: $0.name, serverID: $0.id, state: .idle, error: "\(error)")
+                    })
+            }
+            return spec
+        }
+
+        let commands = Set(spec.containerLocal.map(\.command))
+        let probes = await withTaskGroup(
+            of: (String, MCPContainerCommandProbeResult).self,
+            returning: [String: MCPContainerCommandProbeResult].self
+        ) { group in
+            for command in commands {
+                group.addTask {
+                    let result = await Self.probeContainerCommand(
+                        command,
+                        containerName: running.name,
+                        container: container,
+                        manager: containerManager)
+                    return (command, result)
+                }
+            }
+            var results: [String: MCPContainerCommandProbeResult] = [:]
+            for await (command, result) in group { results[command] = result }
+            return results
+        }
+        await containerManager.finished(name: running.name)
+
+        let preflight = MCPContainerPreflight.applying(probes, to: spec)
+        if let sessionID = UUID(uuidString: session.id.rawValue) {
+            await MCPContainerStatusBoard.shared.report(
+                sessionID: sessionID,
+                containerName: running.name,
+                servers: preflight.reports)
+        }
+        return preflight.spec
+    }
+
+    private static func probeContainerCommand(
+        _ command: String,
+        containerName: String,
+        container: ContainerSpec,
+        manager: ContainerManager
+    ) async -> MCPContainerCommandProbeResult {
+        let cache = MCPContainerRuntimeProbeCache.shared
+        if let cached = await cache.result(containerName: containerName, command: command) {
+            return cached
+        }
+
+        let result: MCPContainerCommandProbeResult
+        do {
+            let handle = try await manager.exec(
+                name: containerName,
+                workdir: container.workdir,
+                env: container.env,
+                argv: [
+                    "/bin/sh", "-c", "command -v \"$1\" >/dev/null 2>&1",
+                    "mcp-preflight", command,
+                ],
+                uid: container.runAsUID,
+                gid: container.runAsGID)
+            if await handle.waitForExit(within: 10_000_000_000) {
+                result = await handle.wait() == 0 ? .available : .missing
+            } else {
+                await handle.terminate(graceNanos: 100_000_000)
+                result = .timedOut
+            }
+        } catch {
+            // A failed/slow probe is not proof the runtime is missing. Let the harness try it.
+            result = .timedOut
+        }
+        await cache.store(result, containerName: containerName, command: command)
+        return result
+    }
+
     /// The host this project's ssh should reach through a Cloudflare tunnel — its `origin` remote's
     /// ssh host — or `nil` when the project has "SSH over cloudflared" off or its origin isn't an ssh
     /// URL (an https origin has no host to tunnel; the checkbox says so).
@@ -1855,6 +2002,7 @@ public actor SessionController {
         }
         await syncParentBeforeRestart(ifLastTurnAutoshipped: restartingAfterAutoship)
         let container = await preparedContainerSpec()
+        let mcp = await preparedMCPLaunchSpec(container: container)
         // The same async seam the container spec uses: the knowledge digest is read once per turn,
         // here, and threaded into the (synchronous) briefing assembly below.
         let knowledgeBriefing = await knowledgeBriefingText()
@@ -1896,6 +2044,7 @@ public actor SessionController {
             obsidianEvents: obsidianEventSink,
             pullRequestReview: activePullRequestReviewHandlers,
             monitorEventSink: monitorEventSink,
+            mcp: mcp,
             appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: knowledgeBriefing))
         // The user's turn is already in the transcript (echoed above, before the preparation
         // awaits), so nothing is injected here.
@@ -1914,6 +2063,7 @@ public actor SessionController {
         session.updatedAt = now()
         await syncParentBeforeRestart(ifLastTurnAutoshipped: restartingAfterAutoship)
         let container = await preparedContainerSpec()
+        let mcp = await preparedMCPLaunchSpec(container: container)
         let knowledgeBriefing = await knowledgeBriefingText()
         preparingTurn = false
         guard runTask == nil, !session.status.isTerminal else { return }
@@ -1945,6 +2095,7 @@ public actor SessionController {
             obsidianEvents: obsidianEventSink,
             pullRequestReview: activePullRequestReviewHandlers,
             monitorEventSink: monitorEventSink,
+            mcp: mcp,
             appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: knowledgeBriefing))
         consume(backend.resume(spec), injectingUserChunk: nil)
     }
@@ -2106,6 +2257,7 @@ public actor SessionController {
         session.updatedAt = now()
         await syncParentBeforeRestart(ifLastTurnAutoshipped: restartingAfterAutoship)
         let container = await preparedContainerSpec()
+        let mcp = await preparedMCPLaunchSpec(container: container)
         let knowledgeBriefing = await knowledgeBriefingText()
         preparingTurn = false
         guard runTask == nil, !session.status.isTerminal else { return }
@@ -2141,6 +2293,7 @@ public actor SessionController {
                 obsidianEvents: obsidianEventSink,
                 pullRequestReview: activePullRequestReviewHandlers,
                 monitorEventSink: monitorEventSink,
+                mcp: mcp,
                 appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: knowledgeBriefing))
             consume(backend.resume(spec), injectingUserChunk: nil)
         } else {
@@ -2170,6 +2323,7 @@ public actor SessionController {
                 obsidianEvents: obsidianEventSink,
                 pullRequestReview: activePullRequestReviewHandlers,
                 monitorEventSink: monitorEventSink,
+                mcp: mcp,
                 appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: knowledgeBriefing))
             consume(backend.start(run), injectingUserChunk: nil)
         }

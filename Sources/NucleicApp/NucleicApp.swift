@@ -463,6 +463,12 @@ struct NucleicApp: App {
                 ) { _ in
                     SleepBlocker.shared.recheckHelperApproval()
                 }
+                .onReceive(
+                    NotificationCenter.default.publisher(
+                        for: NSApplication.willTerminateNotification)
+                ) { _ in
+                    Task { await store.mcpShutdownBridge() }
+                }
         }
         // SwiftUI otherwise derives a new window's initial size from the root view's fitting
         // size, which is close to our deliberately small 720×480 resize floor. That makes the

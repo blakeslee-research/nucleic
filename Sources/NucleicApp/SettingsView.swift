@@ -148,6 +148,7 @@ struct SettingsView: View {
         case .control: ControlSettingsTab()
         case .git: GitSettingsTab()
         case .obsidian: ObsidianSettingsTab()
+        case .mcpServers: MCPServersSettingsTab()
         case .hydrangeaStorage: HydrangeaStorageSettingsTab()
         case .hydrangeaNetwork: HydrangeaNetworkSettingsTab()
         case .hydrangeaDevices: HydrangeaDevicesSettingsTab()
@@ -182,6 +183,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
     case hydrangeaDiagnostics = 15
     case obsidian = 16
     case diskSpace = 17
+    case mcpServers = 18
 
     var id: Int { rawValue }
 
@@ -204,6 +206,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
         case .hydrangeaDevices: "Devices"
         case .hydrangeaDiagnostics: "Diagnostics"
         case .usage: "Usage"
+        case .mcpServers: "MCP Servers"
         }
     }
 
@@ -226,6 +229,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
         case .hydrangeaDevices: "laptopcomputer.and.iphone"
         case .hydrangeaDiagnostics: "stethoscope"
         case .usage: "gauge.with.dots.needle.67percent"
+        case .mcpServers: "server.rack"
         }
     }
 }
@@ -256,7 +260,7 @@ private enum SettingsGroup: Int, Identifiable, CaseIterable {
         case .interface: [.general, .appearance, .notifications, .chats]
         case .agents: [.agents, .usage, .intelligence]
         case .environments: [.sandbox, .virtualMachines, .diskSpace]
-        case .connectivity: [.git, .obsidian]
+        case .connectivity: [.git, .obsidian, .mcpServers]
         // Hydrangea is what everything else in Nucleic stands on — one pane per facet (what this
         // Mac keeps, how it reaches your other machines, which machines those are, and how to
         // diagnose it) — and Control, which is who may reach it, sits with them.
@@ -3378,13 +3382,20 @@ private struct AgentsSettingsTab: View {
             }
 
             Section("External integrations") {
-                integrationModelsRow("MCP servers", selection: $externalMCPModels)
+                integrationModelsRow("Let agents read their native MCP config (advanced)", selection: $externalMCPModels)
                 integrationModelsRow("Skills", selection: $externalSkillsModels)
                 integrationModelsRow("Plugins", selection: $externalPluginModels)
                 Text(
-                    "Use provider-configured integrations from your agent homes. Choose one or "
+                    "This controls passthrough of each harness’s native configuration. Manage "
+                        + "Nucleic user MCP servers in Settings → Connectivity → MCP Servers. Use provider-configured integrations from your agent homes. Choose one or "
                         + "more models for each category. Skills retain their existing all-model "
-                        + "behavior; MCP servers and plugins are explicit opt-ins.")
+                        + "behavior; MCP servers and plugins are explicit opt-ins.\n"
+                        + "With native MCP passthrough on for a model, the agent loads that "
+                        + "configuration itself and Nucleic stops injecting the same entries, so "
+                        + "they run ungated by Nucleic’s approvals: Claude sessions take their own "
+                        + "~/.claude.json, project Claude config and .mcp.json servers, and Codex "
+                        + "sessions take their own ~/.codex/config.toml servers. Nucleic-owned "
+                        + "servers are still injected and still gated.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

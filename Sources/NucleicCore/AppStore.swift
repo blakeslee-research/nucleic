@@ -1422,6 +1422,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// HomeView) so it survives bouncing between the dashboard and open sessions.
     public var homeDraft: String = ""
 
+    // MARK: - MCP
+
+    /// Persisted Nucleic-owned servers and the override layer shared by Settings and every turn.
+    public let mcpRegistry: MCPServerRegistry
+    /// Keychain-backed secret resolution shared by Settings probes and container launch specs.
+    public let mcpSecrets: MCPSecretStore
+    /// One app-wide resolver keeps imported-file reads coalesced across rapidly following turns.
+    private let mcpLaunchResolver: MCPLaunchResolver
+
     private let database: any SessionMetadataStore
     /// The required parked-dispatch dependency exposed to both the current app scheduler and the
     /// node delegate. It remains closed until startup import and reconciliation verify exactly.
@@ -3725,6 +3734,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 disable: { await dispatchServingGate.disablePersistenceServing() },
                 isEnabled: { await dispatchServingGate.isPersistenceServingEnabled() }))
         self.hydrangeaDispatchStore = dispatchServingGate
+        let mcpRegistry = MCPServerRegistry(store: database)
+        let mcpSecrets = MCPSecretStore()
+        self.mcpRegistry = mcpRegistry
+        self.mcpSecrets = mcpSecrets
+        self.mcpLaunchResolver = MCPLaunchResolver(
+            registry: mcpRegistry, secrets: mcpSecrets)
         self.database = database
         // Hydrashell persistence remains an unrelated optional capability: a metadata store that
         // doesn't persist shell events leaves the Viewer in-memory-only (docs/HYDRASHELL.md §9.4).
@@ -3746,6 +3761,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         self.now = now
         self.nvrsionGovernor = NvrsionReleaseGovernor(now: now)
         self.backendFactory = backendFactory
+        MCPBridgeLocator.install(MCPHostBridge.shared)
         // App-scoped host-shell observation (docs/HYDRASHELL.md §7.7.3): install the one sink on the
         // shared listener so Build/Run spawns under hydrashell can report. Everything stays lazy — the
         // listener binds no port until a spawn actually registers.
@@ -3761,6 +3777,178 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // The overrides object is built before the store (the manager needs it at its own init), so
         // this is where it learns which store to read `Project.obsidian` from.
         obsidianProjectOverrides?.bind(self)
+    }
+
+    // MARK: - MCP registry and runtime
+
+    /// Import the user's real Claude/Codex configuration. Project-aware reads also include the
+    /// project's root `.mcp.json`; the global read has no single project scope, so it unions the
+    /// global Claude/Codex entries with the repo-sourced entries of *every* active project. Without
+    /// that union the Settings pane could never show a `.mcp.json` server, because the only place a
+    /// project's repo files are read is a project-scoped call the pane does not make.
+    public func mcpImportedServers(projectID: UUID?) async -> MCPImportResult {
+        guard let projectID else { return mcpGlobalImportedServers() }
+        guard let project = mcpProject(projectID) else {
+            return MCPImportResult(warnings: ["MCP project \(projectID.uuidString) was not found."])
+        }
+        return MCPConfigImporter.importAll(
+            home: FileManager.default.homeDirectoryForCurrentUser,
+            projectPath: project.rootPath,
+            worktree: project.rootPath,
+            projectID: projectID,
+            environment: MCPConfigImporter.defaultEnvironment())
+    }
+
+    /// Display names for the projects that contributed repo-sourced entries above, so the Settings
+    /// pane can group "found in this repo" rows under the project they belong to.
+    public func mcpProjectNames() -> [UUID: String] {
+        var names: [UUID: String] = [:]
+        for project in projects {
+            guard let id = UUID(uuidString: project.id.rawValue) else { continue }
+            names[id] = project.name
+        }
+        return names
+    }
+
+    private func mcpGlobalImportedServers() -> MCPImportResult {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let environment = MCPConfigImporter.defaultEnvironment()
+        var result = MCPConfigImporter.importAll(
+            home: home,
+            projectPath: nil,
+            worktree: nil,
+            projectID: nil,
+            environment: environment)
+
+        // Read the shared Claude file once and re-parse it per project rather than calling
+        // `importAll` per project, which would re-read (and re-warn about) ~/.claude.json and the
+        // Codex TOML for every repo on the machine.
+        let claudeJSON = try? Data(contentsOf: home.appendingPathComponent(".claude.json"))
+        var seen = Set(result.configs.map(\.id))
+        var seenWarnings = Set(result.warnings)
+
+        func absorb(_ scoped: MCPImportResult, keeping sources: Set<MCPServerSource>) {
+            for config in scoped.configs where sources.contains(config.source) {
+                guard seen.insert(config.id).inserted else { continue }
+                result.configs.append(config)
+            }
+            for warning in scoped.warnings where seenWarnings.insert(warning).inserted {
+                result.warnings.append(warning)
+            }
+        }
+
+        for project in projects {
+            guard let id = UUID(uuidString: project.id.rawValue) else { continue }
+            if let claudeJSON {
+                do {
+                    absorb(
+                        try MCPConfigImporter.importClaudeUserConfig(
+                            json: claudeJSON,
+                            projectPath: project.rootPath,
+                            projectID: id,
+                            environment: environment),
+                        keeping: [.claudeProject])
+                } catch {
+                    // The global pass above already reported an unreadable ~/.claude.json.
+                }
+            }
+            let mcpJSONURL = URL(fileURLWithPath: project.rootPath)
+                .appendingPathComponent(".mcp.json")
+            guard let data = try? Data(contentsOf: mcpJSONURL) else { continue }
+            do {
+                absorb(
+                    try MCPConfigImporter.importMCPJSON(
+                        json: data,
+                        worktree: project.rootPath,
+                        projectID: id,
+                        environment: environment),
+                    keeping: [.mcpJSON])
+            } catch {
+                let warning = "Could not import \(mcpJSONURL.path): \(error)"
+                if seenWarnings.insert(warning).inserted { result.warnings.append(warning) }
+            }
+        }
+        return result
+    }
+
+    /// Native project-id convenience for the macOS project editor; the UUID overload above is the
+    /// stable MCP-facing API shared with the registry and bridge types.
+    public func mcpImportedServers(projectID: ProjectID) async -> MCPImportResult {
+        guard let id = UUID(uuidString: projectID.rawValue) else {
+            return MCPImportResult(warnings: ["MCP project \(projectID.rawValue) has an invalid ID."])
+        }
+        return await mcpImportedServers(projectID: id)
+    }
+
+    /// Apply persisted global and project overrides to the imported and Nucleic-owned servers.
+    public func mcpResolvedServers(projectID: UUID?) async -> [MCPServerConfig] {
+        let imported = await mcpImportedServers(projectID: projectID)
+        let project = projectID.flatMap(mcpProject(_:))
+        do {
+            return try await mcpRegistry.resolve(
+                projectID: projectID,
+                projectPath: project?.rootPath,
+                worktree: project?.rootPath,
+                projectMCP: project?.mcp,
+                imported: imported)
+        } catch {
+            lastError = "MCP server resolution failed: \(error)"
+            return []
+        }
+    }
+
+    public func mcpResolvedServers(projectID: ProjectID) async -> [MCPServerConfig] {
+        guard let id = UUID(uuidString: projectID.rawValue) else { return [] }
+        return await mcpResolvedServers(projectID: id)
+    }
+
+    /// Combine long-lived host-bridge state with per-session container preflight state.
+    public func mcpStatuses() async -> [MCPServerStatus] {
+        async let bridge = MCPHostBridge.shared.statuses()
+        async let containers = MCPContainerStatusBoard.shared.statuses()
+        let (bridgeStatuses, containerStatuses) = await (bridge, containers)
+        let statuses = bridgeStatuses + containerStatuses
+        return statuses.sorted {
+            ($0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending)
+                || ($0.name.caseInsensitiveCompare($1.name) == .orderedSame && $0.id < $1.id)
+        }
+    }
+
+    /// The installed bridge. Every runtime action goes through the locator rather than reaching for
+    /// `MCPHostBridge.shared` directly, so a test (or a future non-process bridge) can substitute
+    /// one implementation and have the whole UI follow it.
+    private var mcpBridge: any MCPBridgeProviding {
+        MCPBridgeLocator.current ?? MCPHostBridge.shared
+    }
+
+    public func mcpTestConnection(
+        _ config: MCPServerConfig
+    ) async throws -> (info: MCPServerInfo, tools: [MCPToolDefinition]) {
+        try await mcpBridge.probe(config: config)
+    }
+
+    public func mcpStop(serverID: String) async {
+        await mcpBridge.stop(serverID: serverID)
+    }
+
+    public func mcpRestart(serverID: String) async {
+        await mcpBridge.restart(serverID: serverID)
+    }
+
+    /// App-lifecycle hook: terminate all bridge subprocesses before the host exits.
+    public func mcpShutdownBridge() async {
+        await mcpBridge.shutdownAll()
+    }
+
+    private func mcpProject(_ id: UUID) -> Project? {
+        let projectID = ProjectID(rawValue: id.uuidString)
+        return projectsByID[projectID]
+            ?? archivedProjects.first(where: { $0.id == projectID })
+    }
+
+    private func clearMCPContainerStatus(_ id: SessionID) async {
+        guard let sessionID = UUID(uuidString: id.rawValue) else { return }
+        await MCPContainerStatusBoard.shared.clear(sessionID: sessionID)
     }
 
     // MARK: - Claude authentication
@@ -4918,6 +5106,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             knowledgeDigestProvider: knowledge.digest,
             pullRequestReviewHandlers: pullRequestReviewWiring(for: session.id, in: project),
             claudeCredentialBroker: claudeCredentialBroker,
+            mcpLaunchResolver: mcpLaunchResolver,
+            containerManager: containerManager,
             initialHistory: events, initialPendingApprovals: pendingApprovals, now: now)
     }
 
@@ -5149,6 +5339,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             if let name = await containerManager.teardown(session.id, waitForActive: waitForActive) {
                 failed.append(name)
             }
+            await clearMCPContainerStatus(session.id)
         }
         reportSandboxCleanupFailures(failed)
     }
@@ -5881,6 +6072,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             if let name = await containerManager?.teardown(session.id, waitForActive: false) {
                 failedContainers.append(name)
             }
+            await clearMCPContainerStatus(session.id)
             if let path = session.worktreePath, let branch = session.branch, let baseSHA = session.baseSHA {
                 let worktree = Worktree(
                     sessionID: session.id, path: path, branch: branch,
@@ -6295,6 +6487,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             if let name = await containerManager?.teardown(session.id, waitForActive: false) {
                 failedContainers.append(name)
             }
+            await clearMCPContainerStatus(session.id)
         }
         reportSandboxCleanupFailures(failedContainers)
     }
@@ -10491,7 +10684,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // The store keeps a deeper history (for the log), but the panel only renders the recent
             // slice — bounds the per-poll snapshot copy + SwiftUI diffing of this chattier feed.
             commands: Array(commandInterceptorEvents.prefix(80)),
-            vms: vms)
+            vms: vms,
+            mcpServers: await mcpStatuses())
     }
 
     /// Refresh one VM's cached resource sample off the snapshot's critical path. Single-flight per VM
@@ -11868,7 +12062,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             knowledgeHandlers: knowledge.handlers,
             knowledgeDigestProvider: knowledge.digest,
             pullRequestReviewHandlers: pullRequestReviewWiring(for: sessionID, in: project),
-            claudeCredentialBroker: claudeCredentialBroker, now: now)
+            claudeCredentialBroker: claudeCredentialBroker,
+            mcpLaunchResolver: mcpLaunchResolver,
+            containerManager: containerManager,
+            now: now)
         controllers[sessionID] = controller
         sessionsCreatedThisRun.insert(sessionID)  // all its tool groups are live, never "history"
         try await database.saveSession(session)
@@ -13987,6 +14184,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             if let name = await containerManager?.teardown(id, waitForActive: false) {
                 reportSandboxCleanupFailures([name])
             }
+            await clearMCPContainerStatus(id)
             // …and its guest VM(s): a macOS/Linux VM holds far more host RAM (and a big on-disk
             // clone) than the container, so tear it down now rather than leaking it until launch.
             if let vmName = await macVMManager?.teardown(id, waitForActive: false) {
@@ -14227,6 +14425,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         if let name = await containerManager?.teardown(id, waitForActive: false) {
             reportSandboxCleanupFailures([name])
         }
+        await clearMCPContainerStatus(id)
         // Delete is permanent — remove the chat's guest VM(s) and their on-disk clones too.
         if let vmName = await macVMManager?.teardown(id, waitForActive: false) {
             reportVMCleanupFailure(vmName)
@@ -15379,6 +15578,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // a container on the way past.
         for id in Array(controllers.keys) {
             await controllers[id]?.shutdown()
+            await clearMCPContainerStatus(id)
             observers[id]?.cancel()
             observers[id] = nil
             projectors[id] = nil
@@ -18281,6 +18481,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         if let name = await containerManager.teardown(sessionID, waitForActive: true) {
             reportSandboxCleanupFailures([name])
         }
+        await clearMCPContainerStatus(sessionID)
     }
 
     /// A completed chat no longer needs guest CPU, so freeze either per-session macOS/Linux VM now — then
@@ -21210,6 +21411,7 @@ extension AppStore: SyncHostBridge {
         if let name = await containerManager?.teardown(id, waitForActive: false) {
             reportSandboxCleanupFailures([name])
         }
+        await clearMCPContainerStatus(id)
         if openSessionID == id { openSessionID = nil }
     }
 

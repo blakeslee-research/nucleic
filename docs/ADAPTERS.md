@@ -175,6 +175,13 @@ tools/call(approve, {tool_name, input, tool_use_id?}) arrives
 - **Timeout/abandon:** if the session is killed while a call is suspended, the server returns
   `behavior:deny` so `claude` exits cleanly.
 
+**User MCP servers** (distinct from the `nucleic` server above) ride the same `--mcp-config`
+document and the same `approve` gate: bridged servers are listed as `/mcp/servers/<name>` virtual
+entries, container-local servers as literal entries, and bridged tool names are pre-allowed via
+`--allowedTools` so Claude's own permission layer never double-prompts on top of Nucleic's bridge
+dispatch (`MCPApprovalServer.mcpConfigJSON`, `MCPApprovalServer.swift:1975-2009`). Full detail —
+trust model, per-harness comparison, secrets, known limitations — in `MCP.md`.
+
 ### 1.3 stdin — prompts & follow-ups 🟡
 
 Initial prompt and each follow-up turn are written as NDJSON user messages:
@@ -354,6 +361,18 @@ Host (unsandboxed) Codex runs are unchanged and still have **no** Nucleic MCP su
 have no question tool either — the standing "legacy host runs receive no Nucleic platform surface"
 decision (`SessionController.environmentSystemPrompt`), not a Codex-specific gap. Grok's host branch
 (`GrokACPBackend`, a loopback `MCPApprovalServer`) is the precedent if that is ever revisited.
+
+#### 2.4.3 User MCP servers
+
+Bridged (host) user servers are added as `-c mcp_servers.<name>.*` TOML overrides
+(`CodexGateOwnership.mcpServerArgs`, `Sources/NucleicCore/Codex/CodexGateOwnership.swift:66-116`),
+each forced to `default_tools_approval_mode="approve"` so Codex's own approval prompt is skipped and
+Nucleic's bridge (§ above) is the sole gate. Container-local user servers get the same TOML wiring
+but are left on Codex's native approval path in `CodexAppServerBackend`, since a real interactive
+approval channel exists there; under `codex exec` (no approval channel at all) they are pre-approved
+the same way bridged servers are. See `MCP.md` for the full per-harness comparison, secrets handling,
+and known limitations (including the `.claudeProject` trust gap and the harness-env key-folding
+collision risk).
 
 ### 2.5 Item/event mapping ✅
 
@@ -561,6 +580,15 @@ runs `GrokBuildBackend`. Profiles are `ACPAgent` in `Sources/NucleicCore/ACP/ACP
 Every ACP run is host-only today for a single mechanical reason: `ACPAgent.supportsContainerizedRuns`
 defaults to `false` (:45) and no built-in profile overrides it (:66-103), so `SessionController`'s
 containerization check never fires for them.
+
+**User MCP servers over ACP** are advertised natively: `GrokACPBackend.mcpServers()`
+(`Sources/NucleicCore/Grok/GrokACPBackend.swift:597-648`) builds the `mcpServers` array passed on
+`session/new`/`session/load` directly — HTTP entries as `{url, headers:[{name,value}]}`, stdio
+entries as `{command, args, env:[{name,value}]}` — rather than through the `--mcp-config` /
+TOML-override mechanisms Claude and Codex use. `GrokBuildBackend` (Grok's non-ACP, first-class path)
+has no MCP flag at all and instead writes a marker-delimited block into the worktree's
+`.grok/config.toml` (`GrokMCPConfig`). Both feed the same bridged/container-local split and the same
+shared approval policy described in `MCP.md`.
 
 ---
 

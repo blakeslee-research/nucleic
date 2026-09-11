@@ -438,6 +438,13 @@ the stub discovers the server the way the real CLI does and asserts the quartet 
 `else` branch in both Codex backends, which starts no approval server and passes no `mcpArgs` — so
 it has no knowledge tools either. Containerized Codex, which is the default, is unaffected.
 
+The same per-backend advertisement routes also carry any user-defined MCP servers (host-bridged or
+container-local) the session has configured, alongside the `nucleic` server above — a bridged user
+server appears as its own `/mcp/servers/<name>` entry next to `nucleic` in Claude's `--mcp-config`
+and in Codex's `-c mcp_servers.<name>.*` overrides, and as its own entry in the ACP `mcpServers`
+array or Grok's `.grok/config.toml` block. See `MCP.md` for the full per-harness comparison
+(injection mechanism, double-prompt avoidance, secrets, and known limitations).
+
 ---
 
 ## 10. Limitations & future work

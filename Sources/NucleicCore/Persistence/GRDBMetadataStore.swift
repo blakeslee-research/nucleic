@@ -456,6 +456,21 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
             try db.execute(
                 sql: "ALTER TABLE session ADD COLUMN completion_acknowledged_at DATETIME;")
         }
+        migrator.registerMigration("v47-mcp-servers") { db in
+            try db.execute(sql: """
+                CREATE TABLE mcp_servers (
+                  id TEXT PRIMARY KEY,
+                  json TEXT NOT NULL
+                );
+                """)
+            try db.execute(sql: """
+                CREATE TABLE mcp_server_overrides (
+                  server_id TEXT PRIMARY KEY,
+                  json TEXT NOT NULL
+                );
+                """)
+            try db.execute(sql: "ALTER TABLE project ADD COLUMN mcp_config TEXT;")
+        }
         return migrator
     }
 
@@ -476,6 +491,66 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
     public func deleteProject(id: ProjectID) async throws {
         _ = try await writer.write { db in
             try ProjectRow.deleteOne(db, key: id.rawValue)
+        }
+    }
+
+    // MARK: - MCP servers
+
+    public func saveMCPServer(_ server: MCPServerConfig) async throws {
+        let json = String(decoding: try JSONEncoder().encode(server), as: UTF8.self)
+        try await writer.write { db in
+            try db.execute(
+                sql: """
+                    INSERT INTO mcp_servers (id, json) VALUES (?, ?)
+                    ON CONFLICT(id) DO UPDATE SET json = excluded.json
+                    """,
+                arguments: [server.id, json])
+        }
+    }
+
+    public func loadMCPServers() async throws -> [MCPServerConfig] {
+        try await writer.read { db in
+            try Row.fetchAll(db, sql: "SELECT json FROM mcp_servers ORDER BY id ASC").map { row in
+                let json: String = row["json"]
+                return try JSONDecoder().decode(MCPServerConfig.self, from: Data(json.utf8))
+            }
+        }
+    }
+
+    public func deleteMCPServer(id: String) async throws {
+        try await writer.write { db in
+            try db.execute(sql: "DELETE FROM mcp_servers WHERE id = ?", arguments: [id])
+        }
+    }
+
+    public func saveMCPServerOverride(_ override: MCPServerOverride) async throws {
+        let json = String(decoding: try JSONEncoder().encode(override), as: UTF8.self)
+        try await writer.write { db in
+            try db.execute(
+                sql: """
+                    INSERT INTO mcp_server_overrides (server_id, json) VALUES (?, ?)
+                    ON CONFLICT(server_id) DO UPDATE SET json = excluded.json
+                    """,
+                arguments: [override.serverID, json])
+        }
+    }
+
+    public func loadMCPServerOverrides() async throws -> [MCPServerOverride] {
+        try await writer.read { db in
+            try Row.fetchAll(
+                db, sql: "SELECT json FROM mcp_server_overrides ORDER BY server_id ASC"
+            ).map { row in
+                let json: String = row["json"]
+                return try JSONDecoder().decode(MCPServerOverride.self, from: Data(json.utf8))
+            }
+        }
+    }
+
+    public func deleteMCPServerOverride(serverID: String) async throws {
+        try await writer.write { db in
+            try db.execute(
+                sql: "DELETE FROM mcp_server_overrides WHERE server_id = ?",
+                arguments: [serverID])
         }
     }
 
@@ -901,6 +976,7 @@ private struct ProjectRow: Codable, FetchableRecord, PersistableRecord {
     var sandbox_config: String?
     var nvrsion_config: String?
     var obsidian_config: String?
+    var mcp_config: String?
     var created_at: Date
     var archived_at: Date?
 
@@ -922,6 +998,9 @@ private struct ProjectRow: Codable, FetchableRecord, PersistableRecord {
             (try? JSONEncoder().encode(nvrsion)).map { String(decoding: $0, as: UTF8.self) }
         }
         obsidian_config = p.obsidian.flatMap { configuration in
+            (try? JSONEncoder().encode(configuration)).map { String(decoding: $0, as: UTF8.self) }
+        }
+        mcp_config = p.mcp.flatMap { configuration in
             (try? JSONEncoder().encode(configuration)).map { String(decoding: $0, as: UTF8.self) }
         }
         created_at = p.createdAt
@@ -948,6 +1027,9 @@ private struct ProjectRow: Codable, FetchableRecord, PersistableRecord {
             },
             obsidian: obsidian_config.flatMap { json in
                 try? JSONDecoder().decode(ProjectObsidianConfiguration.self, from: Data(json.utf8))
+            },
+            mcp: mcp_config.flatMap { json in
+                try? JSONDecoder().decode(ProjectMCPConfiguration.self, from: Data(json.utf8))
             },
             createdAt: created_at,
             archivedAt: archived_at)

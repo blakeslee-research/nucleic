@@ -1299,7 +1299,7 @@ public struct RunSpec: Sendable {
     /// (a working replacement for the provider-native `Monitor`, which is blocked) and calls this
     /// sink to re-invoke the session whenever an armed monitor fires. See `MonitorEventSink`.
     public let monitorEventSink: MonitorEventSink?
-    public let mcpConfigPath: URL?
+    public let mcp: MCPLaunchSpec?
     public let appendSystemPrompt: String?
     public let extraEnv: [String: String]
     public let extraArgs: [String]
@@ -1335,7 +1335,7 @@ public struct RunSpec: Sendable {
         obsidianEvents: MonitorEventSink? = nil,
         pullRequestReview: PullRequestReviewHandlers? = nil,
         monitorEventSink: MonitorEventSink? = nil,
-        mcpConfigPath: URL? = nil,
+        mcp: MCPLaunchSpec? = nil,
         appendSystemPrompt: String? = nil,
         extraEnv: [String: String] = [:],
         extraArgs: [String] = []
@@ -1370,7 +1370,7 @@ public struct RunSpec: Sendable {
         self.obsidianEvents = obsidianEvents
         self.pullRequestReview = pullRequestReview
         self.monitorEventSink = monitorEventSink
-        self.mcpConfigPath = mcpConfigPath
+        self.mcp = mcp
         self.appendSystemPrompt = appendSystemPrompt
         self.extraEnv = extraEnv
         self.extraArgs = extraArgs
@@ -1449,6 +1449,7 @@ public struct ResumeSpec: Sendable {
     /// Monitor event delivery bridge for this resumed turn, re-applied each turn (the CLI doesn't
     /// persist `--allowedTools` across `--resume`). See `RunSpec.monitorEventSink`.
     public let monitorEventSink: MonitorEventSink?
+    public let mcp: MCPLaunchSpec?
     /// Re-applied every resumed turn (the CLI doesn't persist it across `--resume`), so
     /// environment guidance like the sandbox build instructions stays in effect. See `RunSpec`.
     public let appendSystemPrompt: String?
@@ -1475,6 +1476,7 @@ public struct ResumeSpec: Sendable {
         obsidianEvents: MonitorEventSink? = nil,
         pullRequestReview: PullRequestReviewHandlers? = nil,
         monitorEventSink: MonitorEventSink? = nil,
+        mcp: MCPLaunchSpec? = nil,
         appendSystemPrompt: String? = nil
     ) {
         self.sessionID = sessionID
@@ -1507,6 +1509,7 @@ public struct ResumeSpec: Sendable {
         self.obsidianEvents = obsidianEvents
         self.pullRequestReview = pullRequestReview
         self.monitorEventSink = monitorEventSink
+        self.mcp = mcp
         self.appendSystemPrompt = appendSystemPrompt
     }
 }

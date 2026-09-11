@@ -88,6 +88,14 @@ public protocol SessionMetadataStore: HydrangeaTransferPersistence, Sendable {
     func loadProjects() async throws -> [Project]
     func deleteProject(id: ProjectID) async throws
 
+    /// Nucleic-owned MCP servers and user choices applied to imported MCP entries.
+    func saveMCPServer(_ server: MCPServerConfig) async throws
+    func loadMCPServers() async throws -> [MCPServerConfig]
+    func deleteMCPServer(id: String) async throws
+    func saveMCPServerOverride(_ override: MCPServerOverride) async throws
+    func loadMCPServerOverrides() async throws -> [MCPServerOverride]
+    func deleteMCPServerOverride(serverID: String) async throws
+
     /// Insert-or-update a session row (the SessionController calls this as metadata
     /// changes — status transitions, lastSeq, diffstat).
     func saveSession(_ session: Session) async throws
