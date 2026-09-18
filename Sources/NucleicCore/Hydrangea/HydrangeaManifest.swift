@@ -1,6 +1,33 @@
 import Foundation
 import NucleicProtocol
 
+/// How much of a project's history a capture group carries. `full` is the reseed marker: the
+/// group's packs alone index without any other object. `selfContainedDelta` negates only tips
+/// proven present on the same writer lane, so it indexes on top of that lane and nothing else.
+public enum HydrangeaHistoryCoverage: String, Sendable, Codable {
+    case full
+    case selfContainedDelta
+}
+
+/// Segment coordinates within one self-contained project-history capture group. Every segment of
+/// a group shares `captureID`, `count` and `coverage`; `index` is zero-based and `< count`.
+public struct HydrangeaHistorySegment: Sendable, Codable, Equatable {
+    public let captureID: String
+    public let index: UInt32
+    public let count: UInt32
+    public let coverage: HydrangeaHistoryCoverage
+
+    public init(
+        captureID: String, index: UInt32, count: UInt32,
+        coverage: HydrangeaHistoryCoverage
+    ) {
+        self.captureID = captureID
+        self.index = index
+        self.count = count
+        self.coverage = coverage
+    }
+}
+
 /// One snapshot event in a Hydrangea stream chain (docs/HYDRANGEA_SHARDING.md §6.3): what was
 /// captured, which generation/seq fences it, which manifest precedes it, and the ordered
 /// shards whose decrypted concatenation is the payload.
@@ -54,6 +81,8 @@ public struct HydrangeaManifest: Sendable, Codable, Equatable {
     /// Session streams: the fork anchor, preserved verbatim.
     public var baseSHA: String?
     public var ownerDeviceID: String
+    /// Project-key generation used to seal this manifest. Absent means generation 1.
+    public var keyGeneration: UInt64?
     /// The resuscitation-fence stamp (spec §10); the lock ledger rides its
     /// `authorityGeneration` here (§3.4).
     public var ownerGeneration: UInt64
@@ -78,6 +107,9 @@ public struct HydrangeaManifest: Sendable, Codable, Equatable {
     public var shards: [ShardRef]
     /// Producer wall clock, informational only — **never** used for ordering (spec §10).
     public var createdAtMs: UInt64
+    /// Segment metadata for a self-contained project-history capture group. Absent on legacy,
+    /// session-history, worktree, transcript, and lock manifests.
+    public var historySegment: HydrangeaHistorySegment?
 
     public init(
         v: Int = 1, project: ProjectRef, stream: HydrangeaStreamKind, sessionID: String? = nil,
@@ -86,7 +118,8 @@ public struct HydrangeaManifest: Sendable, Codable, Equatable {
         branchTipSHA: String? = nil, wtCommitSHA: String? = nil, worktreeTreeSHA: String? = nil,
         idxCommitSHA: String? = nil, indexTreeSHA: String? = nil, indexUnavailable: Bool = false,
         payloadKind: HydrangeaPayloadKind, segmentOffset: UInt64? = nil,
-        backendSessionID: String? = nil, shards: [ShardRef], createdAtMs: UInt64
+        backendSessionID: String? = nil, shards: [ShardRef], createdAtMs: UInt64,
+        keyGeneration: UInt64? = nil, historySegment: HydrangeaHistorySegment? = nil
     ) {
         self.v = v
         self.project = project
@@ -95,6 +128,7 @@ public struct HydrangeaManifest: Sendable, Codable, Equatable {
         self.branch = branch
         self.baseSHA = baseSHA
         self.ownerDeviceID = ownerDeviceID
+        self.keyGeneration = keyGeneration
         self.ownerGeneration = ownerGeneration
         self.snapshotSeq = snapshotSeq
         self.parentManifest = parentManifest
@@ -109,6 +143,7 @@ public struct HydrangeaManifest: Sendable, Codable, Equatable {
         self.backendSessionID = backendSessionID
         self.shards = shards
         self.createdAtMs = createdAtMs
+        self.historySegment = historySegment
     }
 
     // MARK: - Canonical codec
@@ -139,6 +174,7 @@ public struct HydrangeaManifest: Sendable, Codable, Equatable {
         HydrangeaHead(
             key: HydrangeaStreamKey(
                 projectUUID: project.uuid, stream: stream, sessionID: sessionID),
-            manifestID: manifestID, ownerGeneration: ownerGeneration, snapshotSeq: snapshotSeq)
+            manifestID: manifestID, ownerGeneration: ownerGeneration, snapshotSeq: snapshotSeq,
+            ownerDeviceID: ownerDeviceID, keyGeneration: keyGeneration)
     }
 }

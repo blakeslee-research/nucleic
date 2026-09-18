@@ -11,16 +11,24 @@ import Testing
         let root: URL
         let dataRoot: URL
         let store: StorageLocationStore
+        let database: GRDBMetadataStore
         let relocator: StorageRelocator
 
-        init() throws {
+        init(
+            authorityStore: (any ProjectKeyStoreAuthorityPersistence)? = nil,
+            sourceRetirementForTesting: (@Sendable (URL) throws -> Void)? = nil
+        ) throws {
             root = FileManager.default.temporaryDirectory
                 .appendingPathComponent("storage-relocator-tests-\(UUID().uuidString)")
             dataRoot = root.appendingPathComponent("support", isDirectory: true)
             try FileManager.default.createDirectory(at: dataRoot, withIntermediateDirectories: true)
             store = StorageLocationStore(
                 fileURL: dataRoot.appendingPathComponent(StorageLocationStore.fileName))
-            relocator = StorageRelocator(store: store)
+            database = try GRDBMetadataStore(
+                path: dataRoot.appendingPathComponent("nucleic.sqlite").path)
+            relocator = StorageRelocator(
+                store: store, projectKeyAuthorityStore: authorityStore ?? database,
+                sourceRetirementForTesting: sourceRetirementForTesting)
         }
 
         deinit { try? FileManager.default.removeItem(at: root) }
@@ -241,6 +249,67 @@ import Testing
         #expect(try scratch.store.load()[.projects] == nil)
     }
 
+    @Test("Hydrangea relocation retires the surviving source and installs a fresh destination authority")
+    func hydrangeaRelocationRetiresSourceBeforeActivatingFreshDestination() async throws {
+        let scratch = try Scratch(sourceRetirementForTesting: { _ in
+            throw TestAuthorityFailure.injected
+        })
+        let source = try scratch.makeDirectory("source")
+        try scratch.populate(source)
+        let sourceID = try StorageVolumeIdentity.prepareRootAuthorityIdentifier(at: source)
+        let sourceRoot = StorageVolumeIdentity.canonicalComparisonPath(for: source)
+        _ = try await scratch.database.initializeProjectKeyStoreAuthority(
+            canonicalRoot: sourceRoot, authorityID: sourceID)
+        let parent = try scratch.makeDirectory("external")
+        let plan = crossVolume(try await scratch.relocator.plan(
+            domain: .hydrangeaStore, currentRoot: source, pickedParent: parent))
+
+        try await scratch.relocator.perform(plan, quiesce: {})
+
+        #expect(scratch.exists(source))  // injected best-effort retirement failure
+        let destinationID = try #require(
+            try StorageVolumeIdentity.readRootAuthorityIdentifier(at: plan.destination))
+        #expect(destinationID != sourceID)
+        #expect(try StorageVolumeIdentity.readRootAuthorityIdentifier(at: source) == sourceID)
+        let bindings = try await scratch.database.projectKeyStoreAuthorityBindings()
+        #expect(bindings.first { $0.canonicalRoot == sourceRoot }?.state == .retired)
+        #expect(bindings.first {
+            $0.canonicalRoot == StorageVolumeIdentity.canonicalComparisonPath(for: plan.destination)
+        }?.authorityID == destinationID)
+        #expect(bindings.filter { $0.state == .active }.count == 1)
+        #expect(try scratch.store.load()[.hydrangeaStore]?.path == plan.destination.path)
+    }
+
+    @Test("A Hydrangea authority failure leaves the old root active and destination inert")
+    func authorityFailureBeforeActivationRollsBackTheMove() async throws {
+        let scratch = try Scratch()
+        let source = try scratch.makeDirectory("source")
+        try scratch.populate(source)
+        let sourceID = try StorageVolumeIdentity.prepareRootAuthorityIdentifier(at: source)
+        let sourceRoot = StorageVolumeIdentity.canonicalComparisonPath(for: source)
+        _ = try await scratch.database.initializeProjectKeyStoreAuthority(
+            canonicalRoot: sourceRoot, authorityID: sourceID)
+        let failing = FailingRelocationAuthorityStore(base: scratch.database)
+        let relocator = StorageRelocator(
+            store: scratch.store, projectKeyAuthorityStore: failing)
+        let parent = try scratch.makeDirectory("external")
+        let plan = crossVolume(try await relocator.plan(
+            domain: .hydrangeaStore, currentRoot: source, pickedParent: parent))
+
+        await #expect(throws: StorageRelocationError.self) {
+            try await relocator.perform(plan, quiesce: {})
+        }
+
+        #expect(scratch.exists(source.appendingPathComponent("a.txt")))
+        #expect(!scratch.exists(plan.destination))
+        #expect(try scratch.store.load()[.hydrangeaStore] == nil)
+        #expect(try await scratch.database.projectKeyStoreAuthorityBindings() == [
+            ProjectKeyStoreAuthorityBinding(
+                canonicalRoot: sourceRoot, authorityID: sourceID,
+                epoch: 0, state: .active)
+        ])
+    }
+
     // MARK: Adoption
 
     @Test func adoptRecordsAndClearsALocationWithoutMovingAnything() async throws {
@@ -282,6 +351,45 @@ import Testing
             lock.lock()
             defer { lock.unlock() }
             return storage
+        }
+    }
+
+    private enum TestAuthorityFailure: Error { case injected }
+
+    private struct FailingRelocationAuthorityStore: ProjectKeyStoreAuthorityPersistence {
+        let base: GRDBMetadataStore
+
+        func projectKeyStoreAuthorityBindings() async throws
+            -> [ProjectKeyStoreAuthorityBinding]
+        {
+            try await base.projectKeyStoreAuthorityBindings()
+        }
+
+        func initializeProjectKeyStoreAuthority(
+            canonicalRoot: String, authorityID: UUID
+        ) async throws -> ProjectKeyStoreAuthorityBinding {
+            try await base.initializeProjectKeyStoreAuthority(
+                canonicalRoot: canonicalRoot, authorityID: authorityID)
+        }
+
+        func reactivateProjectKeyStoreAuthorityAfterVerifiedPurge(
+            canonicalRoot: String, authorityID: UUID
+        ) async throws -> ProjectKeyStoreAuthorityBinding {
+            try await base.reactivateProjectKeyStoreAuthorityAfterVerifiedPurge(
+                canonicalRoot: canonicalRoot, authorityID: authorityID)
+        }
+
+        func relocateProjectKeyStoreAuthority(
+            sourceCanonicalRoot: String, sourceAuthorityID: UUID,
+            destinationCanonicalRoot: String, destinationAuthorityID: UUID
+        ) async throws -> ProjectKeyStoreAuthorityRelocation {
+            throw TestAuthorityFailure.injected
+        }
+
+        func rollbackProjectKeyStoreAuthorityRelocation(
+            _ relocation: ProjectKeyStoreAuthorityRelocation
+        ) async throws {
+            try await base.rollbackProjectKeyStoreAuthorityRelocation(relocation)
         }
     }
 }

@@ -29,6 +29,110 @@ struct HydrangeaWireTests {
             keyMissing: true)
     }
 
+    @Test func cloneURLValidatorAllowsOnlyExplicitGitTransports() {
+        #expect(ProjectDescriptor.validatedCloneURL("https://example.test/repo.git")
+            == "https://example.test/repo.git")
+        #expect(ProjectDescriptor.validatedCloneURL("ssh://git@example.test/repo.git")
+            == "ssh://git@example.test/repo.git")
+        #expect(ProjectDescriptor.validatedCloneURL("git://example.test/repo.git")
+            == "git://example.test/repo.git")
+        #expect(ProjectDescriptor.validatedCloneURL("file:///tmp/repo.git")
+            == "file:///tmp/repo.git")
+        #expect(ProjectDescriptor.validatedCloneURL("git@example.test:org/repo.git")
+            == "git@example.test:org/repo.git")
+        #expect(ProjectDescriptor.validatedCloneURL("ext::sh -c payload") == nil)
+        #expect(ProjectDescriptor.validatedCloneURL("-uhoh") == nil)
+        #expect(ProjectDescriptor.validatedCloneURL("ftp://example.test/repo.git") == nil)
+    }
+
+    @Test func receiverCloneURLAddsGitUserToBareScpForm() {
+        #expect(ProjectDescriptor.receiverCloneURL("forge.example:team/repo.git")
+            == "git@forge.example:team/repo.git")
+    }
+
+    @Test func receiverCloneURLPreservesExplicitUserAndSchemeURLs() {
+        #expect(ProjectDescriptor.receiverCloneURL("alice@forge.example:team/repo.git")
+            == "alice@forge.example:team/repo.git")
+        #expect(ProjectDescriptor.receiverCloneURL("ssh://forge.example/team/repo.git")
+            == "ssh://forge.example/team/repo.git")
+        #expect(ProjectDescriptor.receiverCloneURL("ext::payload") == nil)
+    }
+
+    @Test func compressedIPv6URLIsValidButLoopbackIsNotPublishable() {
+        #expect(ProjectDescriptor.validatedCloneURL("ssh://[2001:db8::1]/repo.git")
+            == "ssh://[2001:db8::1]/repo.git")
+        #expect(ProjectDescriptor.publishableCloneURL("ssh://[2001:db8::1]/repo.git")
+            == "ssh://[2001:db8::1]/repo.git")
+        #expect(ProjectDescriptor.publishableCloneURL("ssh://[::1]/repo.git") == nil)
+    }
+
+    @Test func extRemoteHelperIsRejectedOnlyAtTheHelperSchemePosition() {
+        #expect(ProjectDescriptor.validatedCloneURL("EXT::payload") == nil)
+        #expect(ProjectDescriptor.validatedCloneURL("forge.example:path::component")
+            == "forge.example:path::component")
+    }
+
+    @Test func publishableForgeCloneURLsStripEveryCredentialSurface() {
+        #expect(ProjectDescriptor.publishableCloneURL(
+            "https://user:token@forge.example:8443/team/repo.git?access_token=secret#fragment")
+            == "https://forge.example:8443/team/repo.git")
+        #expect(ProjectDescriptor.publishableCloneURL(
+            "ssh://git:password@forge.example/team/repo.git?credential=secret#fragment")
+            == "ssh://forge.example/team/repo.git")
+        #expect(ProjectDescriptor.publishableCloneURL(
+            "git://forge.example/team/repo.git?credential=secret#fragment")
+            == "git://forge.example/team/repo.git")
+        #expect(ProjectDescriptor.publishableCloneURL(
+            "git@forge.enterprise.test:team/repo.git?credential=secret#fragment")
+            == "forge.enterprise.test:team/repo.git")
+        #expect(ProjectDescriptor.publishableCloneURL(
+            "user:pw@forge.enterprise.test:team/repo.git") == nil)
+        #expect(ProjectDescriptor.publishableCloneURL(
+            "git@forge.enterprise.test:team/repo@mirror.git") == nil)
+        #expect(ProjectDescriptor.publishableCloneURL(
+            "forge.enterprise.test:/srv/git/repo.git")
+            == "forge.enterprise.test:/srv/git/repo.git")
+        #expect(ProjectDescriptor.publishableCloneURL(
+            "192.0.2.10:/srv/repo.git") == "192.0.2.10:/srv/repo.git")
+        #expect(ProjectDescriptor.publishableCloneURL(
+            "https://10.0.0.5/repo.git") == "https://10.0.0.5/repo.git")
+        #expect(ProjectDescriptor.publishableCloneURL(
+            "https://192.168.1.10/repo.git") == "https://192.168.1.10/repo.git")
+        #expect(ProjectDescriptor.publishableCloneURL(
+            "ssh://169.254.10.20/repo.git") == "ssh://169.254.10.20/repo.git")
+        #expect(ProjectDescriptor.publishableCloneURL(
+            "ssh://[2001:db8:0:0:0:0:0:1]/repo.git")
+            == "ssh://[2001:db8:0:0:0:0:0:1]/repo.git")
+        #expect(ProjectDescriptor.publishableCloneURL(
+            "forge.example:/srv/git/repo.git") == "forge.example:/srv/git/repo.git")
+        #expect(ProjectDescriptor.publishableCloneURL(
+            "git@forge.example:team/repo.git") == "forge.example:team/repo.git")
+        #expect(ProjectDescriptor.publishableCloneURL(
+            "ssh://forge.example:2222/repo.git") == "ssh://forge.example:2222/repo.git")
+    }
+
+    @Test func publishableForgeCloneURLsRejectFileAndLocalPaths() {
+        for rejected in [
+            "file:///tmp/repo.git", "/tmp/repo.git", "../repo.git", "./repo.git",
+            "~/repo.git", "C:repo.git", "C:\\repo.git", "\\\\server\\repo.git", "https:///repo.git",
+            "https://forge.example", "https://forge.example/", "https://forge.example/%ZZ",
+            "https://forge.example/repo.git\n", "host:", "localhost:/tmp/repo.git", "ext::payload",
+            "127.0.0.1:/abs", "localhost.:/abs", "127.1:/abs", "2130706433:/abs",
+            "0177.0.0.1:/abs", "0x7f000001:/abs", "0x7f.0.0.1:/abs",
+            "0.0.0.0:/abs", "ssh://localhost/repo.git", "https://localhost/repo.git",
+            "ssh://127.0.0.1/repo.git", "git://localhost:9418/repo.git",
+            "ssh://localhost:2222/srv/repo.git", "ssh://[::1]/repo.git",
+            "ssh://[0:0:0:0:0:0:0:1]/repo.git", "ssh://[::]/repo.git",
+            "ssh://[0:0:0:0:0:0:0:0]/repo.git",
+            "ssh://[::ffff:127.0.0.1]/repo.git", "ssh://[::ffff:127.255.255.254]/repo.git",
+            "ssh://[::ffff:7f00:1]/repo.git",
+            "ssh://[0:0:0:0:0:ffff:7f00:1]/repo.git",
+            "ssh://build.localhost/repo.git", "https://LOCALHOST./repo.git",
+        ] {
+            #expect(ProjectDescriptor.publishableCloneURL(rejected) == nil)
+        }
+    }
+
     @Test func clientVerbsRoundTrip() throws {
         let cases: [ClientMsg] = [
             .fetchHydrangeaHeads(HydrangeaHeadsFetch(requestID: "r1", projectUUID: projectUUID)),
@@ -106,6 +210,44 @@ struct HydrangeaWireTests {
         let decoded = try JSONDecoder().decode(HydrangeaHead.self, from: Data(json.utf8))
         #expect(decoded.keyMissing == false)
         #expect(decoded.key.sessionID == nil)
+        #expect(decoded.ownerDeviceID == nil)
+        #expect(decoded.keyGeneration == nil)
+    }
+
+    @Test func writerHeadFieldsPreserveLegacyBytesAndRoundTripInBothDialects() throws {
+        let legacy = LegacyHydrangeaHead(head)
+        let writerHead = HydrangeaHead(
+            key: HydrangeaStreamKey(projectUUID: projectUUID, stream: .history),
+            manifestID: String(repeating: "b", count: 64), ownerGeneration: 4, snapshotSeq: 23,
+            ownerDeviceID: "writer-device", keyGeneration: 2)
+
+        for dialect in HydrangeaWireDialect.allCases {
+            let legacyJSON = try ProtocolJSON.encode(legacy, wireDialect: dialect)
+            let currentJSON = try ProtocolJSON.encode(head, wireDialect: dialect)
+            #expect(currentJSON == legacyJSON)
+            let decodedLegacyJSON = try ProtocolJSON.decode(
+                HydrangeaHead.self, from: legacyJSON)
+            #expect(decodedLegacyJSON.ownerDeviceID == nil)
+            #expect(decodedLegacyJSON.keyGeneration == nil)
+
+            let legacyCBOR = try CBOREncoder(wireDialect: dialect).encode(legacy)
+            let currentCBOR = try CBOREncoder(wireDialect: dialect).encode(head)
+            #expect(currentCBOR == legacyCBOR)
+            let decodedLegacyCBOR = try CBORDecoder().decode(
+                HydrangeaHead.self, from: legacyCBOR)
+            #expect(decodedLegacyCBOR.ownerDeviceID == nil)
+            #expect(decodedLegacyCBOR.keyGeneration == nil)
+
+            let writerJSON = try ProtocolJSON.encode(writerHead, wireDialect: dialect)
+            #expect(try ProtocolJSON.decode(HydrangeaHead.self, from: writerJSON) == writerHead)
+            let writerObject = try #require(
+                JSONSerialization.jsonObject(with: writerJSON) as? [String: Any])
+            #expect(writerObject["ownerDeviceID"] as? String == "writer-device")
+            #expect(writerObject["keyGeneration"] as? UInt64 == 2)
+
+            let writerCBOR = try CBOREncoder(wireDialect: dialect).encode(writerHead)
+            #expect(try CBORDecoder().decode(HydrangeaHead.self, from: writerCBOR) == writerHead)
+        }
     }
 
     @Test func capabilityBitsDecodeDefaultFalse() throws {
@@ -307,6 +449,156 @@ struct HydrangeaWireTests {
         #expect(decoded.hydrangeaStorage == storagePresence)
     }
 
+    // MARK: - Materialization pin vocabulary
+
+    private func pinnedHead(keyGeneration: UInt64?) -> HydrangeaPinnedHead {
+        HydrangeaPinnedHead(
+            projectUUID: projectUUID, stream: .history, writerDeviceID: "device-A",
+            manifestID: String(repeating: "b", count: 64), ownerGeneration: 2, snapshotSeq: 9,
+            keyGeneration: keyGeneration)
+    }
+
+    private func pin(keyGeneration: UInt64?) -> HydrangeaMaterializationPin {
+        HydrangeaMaterializationPin(
+            sourceDeviceID: "device-A", projectUUID: projectUUID,
+            history: pinnedHead(keyGeneration: keyGeneration),
+            rootCheckout: HydrangeaPinnedHead(
+                projectUUID: projectUUID, stream: .worktreeSnapshot, writerDeviceID: "device-A",
+                manifestID: String(repeating: "c", count: 64), ownerGeneration: 2, snapshotSeq: 4,
+                keyGeneration: keyGeneration),
+            branches: [
+                HydrangeaPinnedBranch(
+                    ref: "refs/heads/main",
+                    tipSHA: "1111111111111111111111111111111111111111"),
+                HydrangeaPinnedBranch(
+                    ref: "refs/heads/feature",
+                    tipSHA: "2222222222222222222222222222222222222222"),
+            ],
+            headBranch: "feature", headTipSHA: "2222222222222222222222222222222222222222")
+    }
+
+    @Test func materializationPinRoundTrips() throws {
+        let original = pin(keyGeneration: 3)
+        #expect(try roundTrip(original) == original)
+        // Branch order is content, not a set: default first, checked-out second.
+        #expect(try roundTrip(original).branches.map(\.ref) == ["refs/heads/main", "refs/heads/feature"])
+    }
+
+    @Test func materializationPinRoundTripsThroughJSON() throws {
+        for generation: UInt64? in [nil, 1, 7] {
+            let original = pin(keyGeneration: generation)
+            let data = try JSONEncoder().encode(original)
+            #expect(try JSONDecoder().decode(HydrangeaMaterializationPin.self, from: data) == original)
+        }
+    }
+
+    /// An absent key generation means generation 1, and must stay *absent* on the wire rather than
+    /// being written as an explicit null or a normalized 1 — the same omit-nil convention the rest
+    /// of the Hydrangea vocabulary follows.
+    @Test func pinnedHeadOmitsAbsentKeyGeneration() throws {
+        let absent = pinnedHead(keyGeneration: nil)
+        let json = try JSONSerialization.jsonObject(
+            with: try JSONEncoder().encode(absent)) as? [String: Any]
+        #expect(json?["keyGeneration"] == nil)
+        #expect(try roundTrip(absent) == absent)
+        #expect(try roundTrip(absent).keyGeneration == nil)
+
+        let present = pinnedHead(keyGeneration: 1)
+        let presentJSON = try JSONSerialization.jsonObject(
+            with: try JSONEncoder().encode(present)) as? [String: Any]
+        #expect(presentJSON?["keyGeneration"] != nil)
+        // Absent and explicit-1 are different encodings that a reader normalizes the same way.
+        #expect(absent != present)
+        #expect(try CBOREncoder().encode(absent) != CBOREncoder().encode(present))
+    }
+
+    // MARK: - Applied-pin proof and the acquisition vocabulary (slice 3 §2.1)
+
+    private struct LegacyHydrangeaHeadsReply: Codable {
+        let requestID: String
+        let heads: [HydrangeaHead]
+    }
+
+    private var appliedPin: HydrangeaAppliedProjectPin {
+        HydrangeaAppliedProjectPin(
+            projectID: ProjectID(rawValue: "project-local"), sourceProjectUUID: projectUUID,
+            writerDeviceID: "device-A",
+            historyManifestID: String(repeating: "b", count: 64),
+            rootCheckoutManifestID: String(repeating: "c", count: 64))
+    }
+
+    @Test func headsReplyWithoutAppliedPinsKeepsItsLegacyBytes() throws {
+        let reply = HydrangeaHeadsReply(requestID: "req-1", heads: [head])
+        let legacy = LegacyHydrangeaHeadsReply(requestID: "req-1", heads: [head])
+        for dialect in HydrangeaWireDialect.allCases {
+            let legacyJSON = try ProtocolJSON.encode(legacy, wireDialect: dialect)
+            #expect(try ProtocolJSON.encode(reply, wireDialect: dialect) == legacyJSON)
+            #expect(try CBOREncoder(wireDialect: dialect).encode(reply)
+                == CBOREncoder(wireDialect: dialect).encode(legacy))
+            // A pre-slice-3 reply reads back with no proof rather than throwing.
+            #expect(try ProtocolJSON.decode(HydrangeaHeadsReply.self, from: legacyJSON)
+                .appliedProjectPins.isEmpty)
+        }
+    }
+
+    @Test func headsReplyAppliedPinsRoundTripThroughTheEnvelope() throws {
+        let reply = HydrangeaHeadsReply(
+            requestID: "req-1", heads: [head], appliedProjectPins: [appliedPin])
+        #expect(try roundTrip(reply) == reply)
+        #expect(try roundTrip(HostMsg.hydrangeaHeads(reply)) == .hydrangeaHeads(reply))
+        let object = try #require(
+            JSONSerialization.jsonObject(with: try ProtocolJSON.encode(reply)) as? [String: Any])
+        let pins = try #require(object["appliedProjectPins"] as? [[String: Any]])
+        #expect(pins.count == 1)
+        #expect(pins[0]["projectID"] as? String == "project-local")
+        #expect(pins[0]["sourceProjectUUID"] as? String == projectUUID.uuidString)
+        #expect(pins[0]["writerDeviceID"] as? String == "device-A")
+        #expect(pins[0]["historyManifestID"] as? String == String(repeating: "b", count: 64))
+        #expect(pins[0]["rootCheckoutManifestID"] as? String == String(repeating: "c", count: 64))
+    }
+
+    @Test func appliedProjectPinRoundTrips() throws {
+        #expect(try roundTrip(appliedPin) == appliedPin)
+        // Every field is required: a proof missing its root-checkout lane is not a proof.
+        let partial = Data(#"{"projectID":"project-local","writerDeviceID":"device-A"}"#.utf8)
+        #expect(throws: (any Error).self) {
+            try JSONDecoder().decode(HydrangeaAppliedProjectPin.self, from: partial)
+        }
+    }
+
+    @Test func projectAcquisitionVocabularyIsFrozenToThreeSpellings() throws {
+        #expect(HydrangeaProjectAcquisition.held.rawValue == "held")
+        #expect(HydrangeaProjectAcquisition.materialized.rawValue == "materialized")
+        #expect(HydrangeaProjectAcquisition.cloned.rawValue == "cloned")
+        for acquisition in [HydrangeaProjectAcquisition.held, .materialized, .cloned] {
+            #expect(try roundTrip(acquisition) == acquisition)
+            let json = try JSONEncoder().encode([acquisition])
+            #expect(String(decoding: json, as: UTF8.self) == #"["\#(acquisition.rawValue)"]"#)
+        }
+        // A spelling this build does not know is a decode error, never a silent default.
+        #expect(throws: (any Error).self) {
+            try JSONDecoder().decode(
+                [HydrangeaProjectAcquisition].self, from: Data(#"["borrowed"]"#.utf8))
+        }
+    }
+
+    @Test func decryptableProjectKeyRoundTrips() throws {
+        let key = HydrangeaDecryptableProjectKey(projectUUID: projectUUID, generation: 4)
+        #expect(try roundTrip(key) == key)
+        // Custody evidence is per (project, generation): neither field may be inferred.
+        #expect(throws: (any Error).self) {
+            try JSONDecoder().decode(
+                HydrangeaDecryptableProjectKey.self, from: Data(#"{"generation":4}"#.utf8))
+        }
+    }
+
+    @Test func pinnedBranchRoundTrips() throws {
+        let branch = HydrangeaPinnedBranch(
+            ref: "refs/heads/nucleic/keen-fox",
+            tipSHA: "3333333333333333333333333333333333333333")
+        #expect(try roundTrip(branch) == branch)
+    }
+
     private enum FrozenPreStorageHostMsg: Equatable {
         case unknown(String)
     }
@@ -319,6 +611,24 @@ struct HydrangeaWireTests {
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             message = .unknown(try c.decode(String.self, forKey: .t))
+        }
+    }
+
+    private struct LegacyHydrangeaHead: Codable {
+        let key: HydrangeaStreamKey
+        let manifestID: String
+        let ownerGeneration: UInt64
+        let snapshotSeq: UInt64
+        let keyMissing: Bool
+        let retention: HydrangeaHeadRetention?
+
+        init(_ head: HydrangeaHead) {
+            key = head.key
+            manifestID = head.manifestID
+            ownerGeneration = head.ownerGeneration
+            snapshotSeq = head.snapshotSeq
+            keyMissing = head.keyMissing
+            retention = head.retention
         }
     }
 }

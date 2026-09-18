@@ -10,6 +10,7 @@ final class HydrangeaCommittedClient: @unchecked Sendable {
     let runtime: any HydrangeaPeerClientRuntime
     let discovery: (any HydrangeaLANDiscoveryRuntime)?
     let pathMonitor: (any HydrangeaPathMonitorRuntime)?
+    let appliedPinPlacementCache = HydrangeaAppliedPinPlacementCache()
     var presenceTask: Task<Void, Never>?
     var lanAddressTask: Task<Void, Never>?
     var tailnetAddressTask: Task<Void, Never>?
@@ -307,6 +308,26 @@ extension HydrangeaNode {
                     from: deviceID,
                     generationID: generationID)
             })
+        // The same sealing path, told which authenticated peer asked — the only one that can
+        // answer a recipient-restricted kind (slice-4 §3.3).
+        await runtime.setAuthenticatedCredentialSealHandler {
+            [weak self] need, deviceID, kind in
+            await self?.clientSealCredentials(
+                need,
+                requestedBy: deviceID,
+                kind: kind,
+                generationID: generationID)
+        }
+        // The same landing path, told which authenticated peer pushed — the only one that can land
+        // a kind whose aggregate is keyed by its producer (slice-4 §3.2, §6.3).
+        await runtime.setAuthenticatedCredentialUpdateHandler {
+            [weak self] envelope, deviceID, kind in
+            await self?.clientLandCredentialUpdate(
+                envelope,
+                from: deviceID,
+                kind: kind,
+                generationID: generationID)
+        }
         await runtime.setIntelligenceExecutor { [weak self] request in
             await self?.executeIntelligence(request, generationID: generationID)
                 ?? WireIntelligenceResult(
@@ -618,6 +639,7 @@ extension MeshPeer {
             canServeTreeApprovals: presence.canServeTreeApprovals,
             canRouteAppMessages: presence.canRouteAppMessages,
             canServeUnifiedProjection: presence.canServeUnifiedProjection,
+            canMaterializeProjects: presence.canMaterializeProjects,
             hydrangeaStorage: presence.hydrangeaStorage,
             lastError: presence.lastError)
     }

@@ -7,11 +7,77 @@ struct HydrangeaDurabilityEscrowSeam: Sendable {
     var prepareProjectKeyServiceMigration: (@Sendable () -> Void)?
     var escrow: (@Sendable (HydrangeaCrypto.ProjectKey, UUID) throws -> Void)?
     var recover: (@Sendable (UUID) throws -> HydrangeaCrypto.ProjectKey?)?
+    /// Generation-aware escrow, bound onto custody after the service is constructed. A
+    /// materialization reads whichever generation the origin's pin names, and a device that only
+    /// knows how to ask for generation 1 cannot open content written after a rotation.
+    var escrowGeneration:
+        (@Sendable (HydrangeaCrypto.ProjectKey, UUID, UInt64) throws -> Void)?
+    var recoverGeneration: (@Sendable (UUID, UInt64) throws -> HydrangeaCrypto.ProjectKey?)?
+    /// Keep custody closed until AppStore reconstructs durable tombstones and suppression.
+    var startLatched: Bool
+    /// The standalone `.live` route owns no AppStore startup coordinator, so it must carry its
+    /// own verified reconstruction-and-release authority. AppStore supplies nil and performs its
+    /// broader vault/ledger reconstruction before calling custody's release API itself.
+    var releaseStartupLatch:
+        (@Sendable @MainActor (HydrangeaService) throws -> Void)?
+
+    init(
+        prepareProjectKeyServiceMigration: (@Sendable () -> Void)?,
+        escrow: (@Sendable (HydrangeaCrypto.ProjectKey, UUID) throws -> Void)?,
+        recover: (@Sendable (UUID) throws -> HydrangeaCrypto.ProjectKey?)?,
+        escrowGeneration: (
+            @Sendable (HydrangeaCrypto.ProjectKey, UUID, UInt64) throws -> Void
+        )? = nil,
+        recoverGeneration: (
+            @Sendable (UUID, UInt64) throws -> HydrangeaCrypto.ProjectKey?
+        )? = nil,
+        startLatched: Bool = true,
+        releaseStartupLatch: (
+            @Sendable @MainActor (HydrangeaService) throws -> Void
+        )? = nil
+    ) {
+        self.prepareProjectKeyServiceMigration = prepareProjectKeyServiceMigration
+        self.escrow = escrow
+        self.recover = recover
+        self.escrowGeneration = escrowGeneration
+        self.recoverGeneration = recoverGeneration
+        self.startLatched = startLatched
+        self.releaseStartupLatch = releaseStartupLatch
+    }
+
+    /// Whether this seam belongs to a device that *makes* project keys, rather than one that only
+    /// receives them. Exactly "it can escrow": the durability factory binds the producer inventory
+    /// only to a producing seam, which is what keeps a runner that was handed a key bundle from
+    /// turning itself into an escrow authority and re-publishing the fleet's keys as its own.
+    var producesProjectKeys: Bool { escrow != nil || escrowGeneration != nil }
+
+    /// Whether custody bound to this seam may *mint* a project key. Deliberately the same fact as
+    /// `producesProjectKeys` rather than a second switch: a device that cannot escrow a key it made
+    /// has nowhere to put it and no way to tell the fleet it exists, so any key it minted would be
+    /// content only it can read. Naming it separately is what lets custody enforce that instead of
+    /// trusting every caller to check the seam first.
+    var canMintProjectKeys: Bool { producesProjectKeys }
 
     static let live = makeLive(
-        projectKeyServiceActivated: HydrangeaProjectKeyServiceMigration.newServiceActivated)
+        projectKeyServiceActivated: HydrangeaProjectKeyServiceMigration.newServiceActivated,
+        startLatched: true,
+        releaseStartupLatch: { service in
+            try service.releaseStandaloneProjectKeyCustodyAfterReconstruction()
+        })
 
-    static func makeLive(projectKeyServiceActivated: Bool) -> HydrangeaDurabilityEscrowSeam {
+    /// - Parameter runnerRecoverGeneration: A non-escrowing device's read-only source for a key it
+    ///   was given — the runner credential vault (slice-4 §4.2). Supplied only where such a source
+    ///   exists; a Mac with a Keychain ignores it and keeps `HydrangeaKeyEscrow`.
+    static func makeLive(
+        projectKeyServiceActivated: Bool,
+        runnerRecoverGeneration: (
+            @Sendable (UUID, UInt64) throws -> HydrangeaCrypto.ProjectKey?
+        )? = nil,
+        startLatched: Bool = true,
+        releaseStartupLatch: (
+            @Sendable @MainActor (HydrangeaService) throws -> Void
+        )? = nil
+    ) -> HydrangeaDurabilityEscrowSeam {
         #if canImport(Security)
         return HydrangeaDurabilityEscrowSeam(
             prepareProjectKeyServiceMigration: projectKeyServiceActivated
@@ -28,14 +94,57 @@ struct HydrangeaDurabilityEscrowSeam: Sendable {
             recover: { uuid in
                 try HydrangeaKeyEscrow.recover(
                     projectUUID: uuid, activated: projectKeyServiceActivated)
-            })
+            },
+            escrowGeneration: { key, uuid, generation in
+                try HydrangeaKeyEscrow.escrow(
+                    key, projectUUID: uuid, generation: generation,
+                    activated: projectKeyServiceActivated)
+            },
+            recoverGeneration: { uuid, generation in
+                try HydrangeaKeyEscrow.recover(
+                    projectUUID: uuid, generation: generation,
+                    activated: projectKeyServiceActivated)
+            },
+            startLatched: startLatched,
+            releaseStartupLatch: releaseStartupLatch)
         #else
-        return .none
+        return .runner(
+            recoverGeneration: runnerRecoverGeneration, startLatched: startLatched,
+            releaseStartupLatch: releaseStartupLatch)
         #endif
     }
 
+    /// A device that holds keys it was given and can mint none: both escrow closures nil, so
+    /// custody's "never generates" stays literally true and `producesProjectKeys` is false.
+    /// `recover` exists only so a pre-rotation caller asking for the unqualified key reaches the
+    /// same source; generation 1 is spelled explicitly rather than left to custody's fallback.
+    static func runner(
+        recoverGeneration: (@Sendable (UUID, UInt64) throws -> HydrangeaCrypto.ProjectKey?)?,
+        startLatched: Bool = true,
+        releaseStartupLatch: (
+            @Sendable @MainActor (HydrangeaService) throws -> Void
+        )? = nil
+    ) -> HydrangeaDurabilityEscrowSeam {
+        guard let recoverGeneration else {
+            var seam = Self.none
+            seam.startLatched = startLatched
+            seam.releaseStartupLatch = releaseStartupLatch
+            return seam
+        }
+        return HydrangeaDurabilityEscrowSeam(
+            prepareProjectKeyServiceMigration: nil,
+            escrow: nil,
+            recover: { uuid in try recoverGeneration(uuid, 1) },
+            escrowGeneration: nil,
+            recoverGeneration: recoverGeneration,
+            startLatched: startLatched,
+            releaseStartupLatch: releaseStartupLatch)
+    }
+
     static let none = HydrangeaDurabilityEscrowSeam(
-        prepareProjectKeyServiceMigration: nil, escrow: nil, recover: nil)
+        prepareProjectKeyServiceMigration: nil, escrow: nil, recover: nil,
+        escrowGeneration: nil, recoverGeneration: nil, startLatched: false,
+        releaseStartupLatch: nil)
 }
 
 /// Synchronous identity seam used by owner-stamping core code. The unchecked conformance is
@@ -101,6 +210,26 @@ protocol HydrangeaDurabilityRuntime: AnyObject, Sendable {
         projects: [HydrangeaService.ProjectInput],
         now: Date
     ) async
+    /// The session half of a periodic pass. `projects` is the pass's whole live project inventory
+    /// (session identity is canonicalized against it, and the dispatch barrier measures against
+    /// it) — not the subset whose content the pass goes on to capture, which the producer leases
+    /// and ticks one project at a time through ``tickProject(_:now:)``.
+    ///
+    /// Defaulted to the unfenced `tick` for test doubles only. A conformer that produces real
+    /// project content MUST override both this and ``tickProject(_:now:)``; otherwise the
+    /// producer's per-project fencing is not represented by the runtime.
+    func tickSessions(
+        _ sessions: [HydrangeaService.SessionInput],
+        projects: [HydrangeaService.ProjectInput],
+        now: Date
+    ) async
+    /// One project's content, under a reader lease the *caller* holds for exactly this call.
+    ///
+    /// Defaulted to nothing for test doubles only. A conformer that produces real project content
+    /// MUST override both this and ``tickSessions(_:projects:now:)``; inheriting this default
+    /// produces no project content, while routing it back through `tick` would lose the producer's
+    /// per-project fencing and double-record a pass.
+    func tickProject(_ project: HydrangeaService.ProjectInput, now: Date) async
     func tickSession(_ session: HydrangeaService.SessionInput) async
     func updatePolicy(_ policy: HydrangeaDurabilityPolicy) async
     func replacePlacementRoster(_ roster: HydrangeaPlacementRosterSnapshot) async
@@ -185,9 +314,46 @@ protocol HydrangeaDurabilityRuntime: AnyObject, Sendable {
     /// the same producing-runtime admission gate as a write: it must not race a snapshot mid-flight
     /// or run against a runtime that is shutting down.
     func evictStoreProject(_ projectUUID: UUID) async
+    /// This device's canonical project-key bundle, derived read-only from the durability-owned
+    /// producer inventory plus a real custody read per generation (slice-4 §3.1). Nil when this
+    /// runtime owns no inventory or the inventory is empty — a runtime is never coerced into
+    /// minting a key to answer. Defaulted to nil so test doubles keep their current arity; a
+    /// double that answers nil simply has nothing to distribute.
+    func projectKeyBundle(producerDeviceID: String) async throws -> HydrangeaProjectKeyBundle?
+    /// Record a per-project revoke through `throughGeneration` in the producer inventory, so the
+    /// next bundle carries the tombstone. Defaulted to a no-op for the same reason.
+    func purgeProjectKeys(projectUUID: UUID, throughGeneration: UInt64) async
+    /// Re-close project-key custody before a reset while retaining the installed runtime. The live
+    /// service advances its shared custody epoch; defaulted to a no-op for non-custody test doubles.
+    func rearmStartupLatch()
+    /// Install the observer fired whenever this runtime's durable producer key inventory *actually*
+    /// advanced — committed enrollment, a real escrow recovery, rotation provisioning or
+    /// activation, a revoke (slice-4 §3.3 trigger 3). This is how the node learns that the bundle
+    /// it would seal is no longer the one it last sealed, instead of resealing on a timer or on
+    /// every reconnect. Carries no key material: the recipient re-reads `projectKeyBundle`.
+    ///
+    /// Last writer wins — the node installs exactly one. Defaulted to a no-op so test doubles keep
+    /// their current arity; a double that never fires simply never schedules a resync.
+    func setProjectKeyInventoryObserver(_ observer: @escaping @MainActor () -> Void) async
+    /// The concrete service behind this runtime, when the runtime is one.
+    ///
+    /// The single seam by which node-owned collaborators that the protocol deliberately does not
+    /// model — currently the project mutation fence — reach the service. A protocol requirement
+    /// rather than an extension-only convenience because the box holds an existential: a default
+    /// on an extension alone would dispatch statically and answer nil for every conformer,
+    /// including the live one. Defaulted to nil so test doubles keep their current arity.
+    var hydrangeaService: HydrangeaService? { get async }
 }
 
 extension HydrangeaDurabilityRuntime {
+    func tickSessions(
+        _ sessions: [HydrangeaService.SessionInput],
+        projects: [HydrangeaService.ProjectInput],
+        now: Date
+    ) async {
+        await tick(sessions: sessions, projects: projects, now: now)
+    }
+    func tickProject(_ project: HydrangeaService.ProjectInput, now: Date) async {}
     func runStorageEvictionPass(
         inventory: HydrangeaStorageInventorySnapshot?, connectedPeers: Set<String>,
         now: Date, inspectAll: Bool
@@ -197,6 +363,13 @@ extension HydrangeaDurabilityRuntime {
     func evictionRecoveryCounts() async -> (recovered: Int, unresolved: Int) { (0, 0) }
     func locallyEvictedProjects() async -> Set<UUID>? { nil }
     func reevaluateBudget() async {}
+    func projectKeyBundle(
+        producerDeviceID: String
+    ) async throws -> HydrangeaProjectKeyBundle? { nil }
+    func purgeProjectKeys(projectUUID: UUID, throughGeneration: UInt64) async {}
+    func rearmStartupLatch() {}
+    func setProjectKeyInventoryObserver(_ observer: @escaping @MainActor () -> Void) async {}
+    var hydrangeaService: HydrangeaService? { get async { nil } }
 }
 
 struct HydrangeaDurabilityRuntimeFactory: Sendable {
@@ -206,12 +379,19 @@ struct HydrangeaDurabilityRuntimeFactory: Sendable {
         _ ownerDeviceID: HydrangeaOwnerDeviceIDProvider
     ) throws -> any HydrangeaDurabilityRuntime
 
+    /// The node's single project fence, carried on the factory rather than threaded through
+    /// `makeRuntime`: `installIfNeeded` is reached from the producer's start-up path, which has no
+    /// business knowing about project arbitration, and every existing factory literal keeps its
+    /// arity. `HydrangeaNode.init` sets this to the one instance it created; nil only in harnesses
+    /// that never construct a node.
+    var projectMutationFence: HydrangeaProjectMutationFence? = nil
+
     /// No `usageProvider` here on purpose: the service measures the store itself (strict total
     /// usage plus the counted-against-cap allow-list). The injection seam exists for tests, and
     /// leaving it nil in production used to mean the live runtime reported *no* usage at all — an
     /// Optimized Mac then advertised a full budget it did not have.
     static let live = HydrangeaDurabilityRuntimeFactory { root, escrow, ownerDeviceID in
-        HydrangeaService(
+        let service = HydrangeaService(
             root: root,
             escrow: escrow.escrow,
             recover: escrow.recover,
@@ -221,7 +401,33 @@ struct HydrangeaDurabilityRuntimeFactory: Sendable {
             // Optimized build trapped here on every launch that found an existing store. The
             // service reads the provider live, fails closed on nil, and keeps the gate itself on
             // its owner-stamping paths (`HydrangeaService.requireOwnerDeviceID()`).
-            ownerDeviceID: { ownerDeviceID.value() })
+            ownerDeviceID: { ownerDeviceID.value() },
+            startLatched: escrow.startLatched)
+        // Bound after construction rather than threaded through `init`: the generation-aware pair
+        // is only reachable where the Keychain is, and every other construction site of the
+        // service keeps its present arity.
+        service.custody.bindGenerationAware(
+            escrow: escrow.escrowGeneration, recover: escrow.recoverGeneration)
+        // The same fact, enforced one level down. Leaving mint authority to the callers meant a
+        // runner reaching any enrolment path minted a random generation 1 for a project it does not
+        // own and produced content under it that nobody else — the project's real owner included —
+        // could open. Custody now refuses, so a missed check fails closed instead of silently.
+        service.custody.bindMintAuthority(canMintProjectKeys: escrow.canMintProjectKeys)
+        // Only a device that escrows keys keeps an inventory of the keys it produces. A runner
+        // reaches this path with a recover-only seam, and installing an inventory there would let
+        // a key it was *given* come back out as a bundle it claims to own (slice-4 §3.1).
+        if escrow.producesProjectKeys {
+            service.installProjectKeyInventory(
+                HydrangeaProjectKeyProducerInventory(root: root))
+        }
+        // `.live` outside AppStore carries this authority and either proves reconstruction before
+        // release or makes runtime construction fail. A latched seam with no closure is AppStore's
+        // explicit contract: its startup coordinator owns the vault, credential ledger and v49
+        // cleanup obligation that this Core-only factory cannot reconstruct.
+        if let releaseStartupLatch = escrow.releaseStartupLatch {
+            try releaseStartupLatch(service)
+        }
+        return service
     }
 }
 
@@ -247,6 +453,15 @@ actor HydrangeaDurabilityRuntimeBox {
         guard runtime == nil else { return }
         escrow.prepareProjectKeyServiceMigration?()
         let installed = try await factory.makeRuntime(root, escrow, ownerDeviceID)
+        // Hand the node's single project fence to the service before anything can produce with it.
+        // It has to happen here rather than in the factory literal because the fence is the node's,
+        // not the runtime's: every existing factory literal keeps its arity, and a harness that
+        // never built a node simply leaves it nil — which the dispatch barrier refuses on
+        // (`.fenceUnavailable`) rather than capturing unfenced.
+        if let fence = factory.projectMutationFence, let service = await installed.hydrangeaService
+        {
+            await MainActor.run { service.projectMutationFence = fence }
+        }
         // The recovery outcome is not discarded any more: a project recovery could neither restore
         // nor finalize still has its serving gate on, and that has to reach diagnostics.
         _ = await installed.recoverPendingEvictions()
@@ -311,6 +526,10 @@ actor HydrangeaDurabilityRuntimeBox {
 
     func beginStoppingProduction() { acceptingProduction = false }
 
+    func rearmStartupLatch() async {
+        _ = await withRuntime { runtime in runtime.rearmStartupLatch() }
+    }
+
     func drainProducingOperations() async {
         guard producingOperations > 0 else { return }
         await withCheckedContinuation { drainWaiters.append($0) }
@@ -353,6 +572,12 @@ actor HydrangeaDurabilityRuntimeBox {
 
 @MainActor
 extension HydrangeaService: HydrangeaDurabilityRuntime {
+    var hydrangeaService: HydrangeaService? { self }
+
+    func setProjectKeyInventoryObserver(_ observer: @escaping @MainActor () -> Void) async {
+        onProjectKeyInventoryChanged = observer
+    }
+
     func updatePolicy(_ policy: HydrangeaDurabilityPolicy) async {
         await updatePolicy(HydrangeaServiceStoragePolicy(
             role: policy.role,
@@ -439,6 +664,107 @@ actor HydrangeaNodeDurabilityPort {
     ) async -> HydrangeaHead? {
         await runtimeBox.withProducingRuntime { runtime in
             await runtime.produceBaseHistoryNow(project, branch: branch)
+        } ?? nil
+    }
+
+    /// The §4.1 dispatch capture barrier, exposed as an operation. `nil` means there is no
+    /// producing runtime (or no concrete service behind it) — the "capture unavailable" case the
+    /// caller must treat exactly like a typed ineligibility rather than as a pin. A `.failure`
+    /// carries the service's `HydrangeaProjectCaptureError` verbatim so the caller can map each
+    /// case to its own honest outcome.
+    func captureProjectForDispatch(
+        _ project: HydrangeaService.ProjectInput
+    ) async -> Result<HydrangeaMaterializationPin, any Error>? {
+        await runtimeBox.withProducingRuntime { runtime in
+            guard let service = await runtime.hydrangeaService else {
+                return Result<HydrangeaMaterializationPin, any Error>?.none
+            }
+            do {
+                return .success(try await service.captureProjectForDispatch(project))
+            } catch {
+                return .failure(error)
+            }
+        } ?? nil
+    }
+
+    /// Read the validated pin already present in the local writer lane. Unlike capture this never
+    /// produces, but it uses the same producing-runtime admission so a stopped service cannot make
+    /// the cockpit advertise materialization from stale on-disk state.
+    func existingDurablePin(
+        for project: HydrangeaService.ProjectInput
+    ) async -> Result<HydrangeaMaterializationPin?, any Error>? {
+        await runtimeBox.withProducingRuntime { runtime in
+            guard let service = await runtime.hydrangeaService else {
+                return Result<HydrangeaMaterializationPin?, any Error>?.none
+            }
+            do {
+                return .success(try await service.existingDurablePin(for: project))
+            } catch {
+                return .failure(error)
+            }
+        } ?? nil
+    }
+
+    /// The §5 repository half of a materialization, exposed as an operation. `nil` carries the
+    /// same meaning it does for capture — no producing runtime, so there is no engine to ask —
+    /// and the caller must journal that as a failure rather than proceeding as if nothing
+    /// happened. A `.failure` carries the engine's own error verbatim.
+    func materializeProject(
+        _ request: HydrangeaProjectMaterializationRequest,
+        progress: @escaping @Sendable (HydrangeaAcquisitionJournalPhase) async -> Void
+    ) async -> Result<HydrangeaMaterializedProject, any Error>? {
+        await runtimeBox.withProducingRuntime { runtime in
+            guard let service = await runtime.hydrangeaService else {
+                return Result<HydrangeaMaterializedProject, any Error>?.none
+            }
+            do {
+                return .success(
+                    try await service.materializeProject(request, progress: progress))
+            } catch {
+                return .failure(error)
+            }
+        } ?? nil
+    }
+
+    /// §6.2/§7.1 revalidation: both stored heads at the pinned positions, and every promised
+    /// object live in this repository with the right type.
+    func verifyAppliedPin(
+        _ pin: HydrangeaMaterializationPin, projectID: ProjectID, repositoryPath: String
+    ) async -> Result<HydrangeaAppliedPinVerification, any Error>? {
+        await runtimeBox.withProducingRuntime { runtime in
+            guard let service = await runtime.hydrangeaService else {
+                return Result<HydrangeaAppliedPinVerification, any Error>?.none
+            }
+            do {
+                return .success(
+                    try await service.verifyAppliedPin(
+                        pin, projectID: projectID, repositoryPath: repositoryPath))
+            } catch {
+                return .failure(error)
+            }
+        } ?? nil
+    }
+
+    /// §6.2 re-dirty: replay the pinned root snapshot onto a freshly cut worktree that is already
+    /// sitting on `pin.headTipSHA`. The last step before an agent may see the checkout.
+    ///
+    /// Takes the whole pin rather than a bare `(projectUUID, manifestID)` pair because the root
+    /// lane carries its own key generation: a snapshot written after a rotation is unreadable with
+    /// generation 1, and a replay that quietly read the wrong generation would hand the agent an
+    /// empty tree instead of an error.
+    func redirtyExistingWorktree(
+        _ pin: HydrangeaMaterializationPin, at worktreePath: String
+    ) async -> Result<Void, any Error>? {
+        await runtimeBox.withProducingRuntime { runtime in
+            guard let service = await runtime.hydrangeaService else {
+                return Result<Void, any Error>?.none
+            }
+            do {
+                try await service.redirtyMaterializedWorktree(pin, at: worktreePath)
+                return .success(())
+            } catch {
+                return .failure(error)
+            }
         } ?? nil
     }
 

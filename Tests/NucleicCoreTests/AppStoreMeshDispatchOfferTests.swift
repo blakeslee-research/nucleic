@@ -160,11 +160,14 @@ struct AppStoreMeshDispatchOfferTests {
         store.syncHostID = "self-sentinel"
         store.pairedDevices = [pairedMac("peer-sentinel", "Peer sentinel", at: tick)]
         // The identity the presence publisher caches: this repo has an origin, so a dispatch has
-        // something to hand a cloner. (`rank` consults the clone URL only for nil-ness.)
+        // something to hand a cloner. The *clone URL* is what carries that — `rank` consults it
+        // (only for nil-ness), never the normalized fingerprint, which is a comparison key with the
+        // scheme deliberately stripped off and so can't be handed to `git clone` (§2.2).
         store.projectDescriptorCache[project.id] = ProjectDescriptor(
             projectID: project.id, name: project.name, rootCommitSHA: "root-sentinel",
             normalizedRemote: "example.com/sentinel/repo",
-            defaultBranch: project.defaultBranch.value)
+            defaultBranch: project.defaultBranch.value,
+            cloneURL: "https://example.com/sentinel/repo.git")
         // Free, willing, and holding nothing — a bare runner.
         func bareHost(canCreateProjects: Bool) -> RunnerPresence {
             RunnerPresence(
@@ -180,17 +183,21 @@ struct AppStoreMeshDispatchOfferTests {
         // Named, so the composer can say the first send waits on a clone.
         #expect(store.meshDispatchOutlook(for: project) == .cloner(hostName: "Peer sentinel"))
 
-        // A host that can't create projects is not a cloner — nothing would land on it.
+        // A host that can't create projects is not a cloner — nothing would land on it. The project
+        // itself is fine (it has a clone route), so the honest reason is about the mesh.
         store.runnerPresenceByHost["peer-sentinel"] = bareHost(canCreateProjects: false)
-        #expect(store.meshDispatchOutlook(for: project) == .unavailable)
+        #expect(store.meshDispatchOutlook(for: project) == .unavailable(reason: .noFreeHost))
         store.runnerPresenceByHost["peer-sentinel"] = bareHost(canCreateProjects: true)
 
         // Neither is a project with nothing to clone *from*: a repo with no origin remote can only
-        // ever run where it already exists, which is the phone's holders-only case.
+        // ever run where it already exists, which is the phone's holders-only case. With no pin
+        // captured for it either, the reason is the project's, not the mesh's (§8 precedence).
         store.projectDescriptorCache[project.id] = ProjectDescriptor(
             projectID: project.id, name: project.name, rootCommitSHA: "root-sentinel",
             normalizedRemote: nil, defaultBranch: project.defaultBranch.value)
-        #expect(store.meshDispatchOutlook(for: project) == .unavailable)
+        #expect(
+            store.meshDispatchOutlook(for: project)
+                == .unavailable(reason: .noDurableProjectState))
     }
 
     /// Holders outrank cloners (`MeshDispatchScorer.rank` sorts `mustClone` last), so when one host
@@ -229,6 +236,498 @@ struct AppStoreMeshDispatchOfferTests {
         ])
 
         #expect(store.meshDispatchOutlook(for: project) == .holder(hostName: "Holding host"))
+    }
+
+    // MARK: - Materialization (§10.2)
+
+    @Test func aColdPreviewWarmsFromDurableWriterLaneHeads() async throws {
+        let durableRepo = try await GitTestRepo()
+        let emptyRepo = try await GitTestRepo()
+        defer {
+            durableRepo.cleanup()
+            emptyRepo.cleanup()
+        }
+        let tick = Date(timeIntervalSince1970: 1_704_067_200)
+        let store = try makeStore(repo: durableRepo, tick: tick)
+        let durable = try #require(await store.addProject(
+            name: "Durable sentinel", rootPath: durableRepo.root, defaultBranch: "main"))
+        let empty = try #require(await store.addProject(
+            name: "Empty sentinel", rootPath: emptyRepo.root, defaultBranch: "main"))
+        func input(_ project: Project) -> HydrangeaService.ProjectInput {
+            HydrangeaService.ProjectInput(
+                uuid: UUID(uuidString: project.id.rawValue)
+                    ?? HydrangeaService.derivedUUID(fromLegacyID: project.id.rawValue),
+                displayName: project.name, rootPath: project.rootPath,
+                defaultBranch: project.defaultBranch.value)
+        }
+
+        let hydrangeaRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hydrangea-preview-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: hydrangeaRoot) }
+        let service = HydrangeaService.unsafeUnlatchedForTesting(
+            root: hydrangeaRoot, ownerDeviceID: { "self-sentinel" })
+        await service.tick(sessions: [], projects: [input(durable)], now: tick)
+        // Refresh only the inventory: the second project is known but has no project-content heads.
+        await service.tickSessions(
+            [], projects: [input(durable), input(empty)], now: tick.addingTimeInterval(1))
+        let pin = try #require(try await service.existingDurablePin(for: input(durable)))
+
+        let owner = HydrangeaOwnerDeviceIDProvider()
+        owner.install("self-sentinel")
+        let box = HydrangeaDurabilityRuntimeBox()
+        try await box.installIfNeeded(
+            factory: HydrangeaDurabilityRuntimeFactory { _, _, _ in service },
+            root: hydrangeaRoot, escrow: .none, ownerDeviceID: owner)
+        await box.startProducing()
+        store.hydrangeaDurabilityPort = HydrangeaNodeDurabilityPort(runtimeBox: box)
+        store.syncHostID = "self-sentinel"
+        store.runnerPresenceByHost["peer-sentinel"] = Self.host(
+            "Peer sentinel", at: tick, canMaterializeProjects: true,
+            custody: [HydrangeaDecryptableProjectKey(
+                projectUUID: pin.projectUUID, generation: 1)])
+        await store.applyMeshPeersForTesting([
+            Self.materializing(livePeer("peer-sentinel", "Peer sentinel"))
+        ])
+
+        #expect(store.hydrangeaDispatchPinCache.isEmpty)
+        _ = await store.presenceCard()
+        #expect(store.hydrangeaDispatchPinCache[durable.id] == pin)
+        #expect(store.meshDispatchOutlook(for: durable)
+            == .materializer(hostName: "Peer sentinel"))
+        #expect(store.hydrangeaDispatchPinCache[empty.id] == nil)
+        #expect(store.meshDispatchOutlook(for: empty)
+            == .unavailable(reason: .noDurableProjectState))
+    }
+
+    @Test func aThrowingExistingDurablePinIsRetriedAfterTheNextProducerTick() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let tick = Date(timeIntervalSince1970: 1_704_067_200)
+        let store = try makeStore(repo: repo, tick: tick)
+        let project = try #require(
+            await store.addProject(name: "Throwing sentinel", rootPath: repo.root, defaultBranch: "main"))
+        let input = HydrangeaService.ProjectInput(
+            uuid: UUID(uuidString: project.id.rawValue)
+                ?? HydrangeaService.derivedUUID(fromLegacyID: project.id.rawValue),
+            displayName: project.name, rootPath: project.rootPath,
+            defaultBranch: project.defaultBranch.value)
+
+        let hydrangeaRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hydrangea-readiness-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: hydrangeaRoot) }
+        let service = HydrangeaService.unsafeUnlatchedForTesting(
+            root: hydrangeaRoot, ownerDeviceID: { "self-sentinel" })
+        await service.tickSessions([], projects: [input], now: tick)
+
+        let owner = HydrangeaOwnerDeviceIDProvider()
+        owner.install("self-sentinel")
+        let box = HydrangeaDurabilityRuntimeBox()
+        try await box.installIfNeeded(
+            factory: HydrangeaDurabilityRuntimeFactory { _, _, _ in service },
+            root: hydrangeaRoot, escrow: .none, ownerDeviceID: owner)
+        await box.startProducing()
+
+        let projectDirectory = hydrangeaRoot.appendingPathComponent(input.uuid.uuidString)
+        try FileManager.default.createDirectory(
+            at: projectDirectory, withIntermediateDirectories: true)
+        try Data("not-json".utf8)
+            .write(to: projectDirectory.appendingPathComponent("heads.json"))
+        store.hydrangeaDurabilityPort = HydrangeaNodeDurabilityPort(runtimeBox: box)
+
+        _ = await store.presenceCard()
+        #expect(store.hydrangeaDispatchPinReadinessChecked == Set([project.id]))
+
+        // The next producer diagnostic carries a new tick timestamp, which reopens the readiness
+        // probe even though the prior call threw.
+        store.foldHydrangeaDurabilityDiagnostics(HydrangeaDurabilityDiagnostics(
+            state: .running, producerGenerationID: 1, lastTickAt: tick))
+        #expect(store.hydrangeaDispatchPinReadinessChecked.isEmpty)
+
+        _ = await store.presenceCard()
+        #expect(store.hydrangeaDispatchPinReadinessChecked == Set([project.id]))
+    }
+
+    /// A completed pin for a no-remote project: the dispatch that carries it needs a host which
+    /// advertises *both* materialization bits — the policy bit on the presence card and the
+    /// receive-direction bit from the Welcome — and custody of every key generation the pin's two
+    /// lanes name. All three present, the composer names a **materializer**; any one missing and
+    /// there is no route at all (nothing to clone from), which is `noDecryptingHost` — not "no free
+    /// host", because a host *is* free and booting another changes nothing.
+    @Test func aPinnedProjectOnAnExactKeyCapableMacIsAMaterializer() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let tick = Date(timeIntervalSince1970: 1_704_067_200)
+        let store = try makeStore(repo: repo, tick: tick)
+        let project = try #require(
+            await store.addProject(
+                name: "Materializer sentinel", rootPath: repo.root, defaultBranch: "main"))
+
+        store.syncHostID = "self-sentinel"
+        store.pairedDevices = [pairedMac("peer-sentinel", "Peer sentinel", at: tick)]
+        // Local-only: no origin remote, so no clone URL — materialization is the only acquisition
+        // that can put this repo on another Mac.
+        store.projectDescriptorCache[project.id] = ProjectDescriptor(
+            projectID: project.id, name: project.name, rootCommitSHA: "root-sentinel",
+            normalizedRemote: nil, defaultBranch: project.defaultBranch.value)
+        let pin = Self.pin(headBranch: project.defaultBranch.value)
+        store.hydrangeaDispatchPinCache[project.id] = pin
+        store.runnerPresenceByHost["peer-sentinel"] = Self.host(
+            "Peer sentinel", at: tick, canMaterializeProjects: true,
+            custody: [HydrangeaDecryptableProjectKey(projectUUID: pin.projectUUID, generation: 1)])
+        await store.applyMeshPeersForTesting([
+            Self.materializing(livePeer("peer-sentinel", "Peer sentinel"))
+        ])
+
+        #expect(store.meshDispatchOutlook(for: project) == .materializer(hostName: "Peer sentinel"))
+        #expect(store.meshDispatchAvailable(for: project))
+
+        // Welcome bit absent (a peer that predates the capability): out of the tier entirely.
+        store.setMeshPeersForTesting([livePeer("peer-sentinel", "Peer sentinel")])
+        #expect(
+            store.meshDispatchOutlook(for: project) == .unavailable(reason: .noDecryptingHost))
+        store.setMeshPeersForTesting([
+            Self.materializing(livePeer("peer-sentinel", "Peer sentinel"))
+        ])
+
+        // Presence-card policy bit absent: same answer, from the other half of the pair.
+        store.runnerPresenceByHost["peer-sentinel"] = Self.host(
+            "Peer sentinel", at: tick, canMaterializeProjects: false,
+            custody: [HydrangeaDecryptableProjectKey(projectUUID: pin.projectUUID, generation: 1)])
+        #expect(
+            store.meshDispatchOutlook(for: project) == .unavailable(reason: .noDecryptingHost))
+
+        // Both bits, no custody read: capability without the key is still no route (§2.1).
+        store.runnerPresenceByHost["peer-sentinel"] = Self.host(
+            "Peer sentinel", at: tick, canMaterializeProjects: true, custody: [])
+        #expect(
+            store.meshDispatchOutlook(for: project) == .unavailable(reason: .noDecryptingHost))
+    }
+
+    /// Materializers outrank cloners (tier 1 before tier 2), so a mesh with one of each names the
+    /// materializer even though the cloner sorts first by hostID — the same ordering `rank`
+    /// applies, read back through the composer's preview.
+    @Test func aMaterializerIsNamedAheadOfACloner() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let tick = Date(timeIntervalSince1970: 1_704_067_200)
+        let store = try makeStore(repo: repo, tick: tick)
+        let project = try #require(
+            await store.addProject(
+                name: "Tier sentinel", rootPath: repo.root, defaultBranch: "main"))
+
+        store.syncHostID = "self-sentinel"
+        store.pairedDevices = [
+            pairedMac("host-a-cloner", "Cloning host", at: tick),
+            pairedMac("host-b-materializer", "Materializing host", at: tick),
+        ]
+        store.projectDescriptorCache[project.id] = ProjectDescriptor(
+            projectID: project.id, name: project.name, rootCommitSHA: "root-sentinel",
+            normalizedRemote: "example.com/sentinel/repo",
+            defaultBranch: project.defaultBranch.value,
+            cloneURL: "https://example.com/sentinel/repo.git")
+        let pin = Self.pin(headBranch: project.defaultBranch.value)
+        store.hydrangeaDispatchPinCache[project.id] = pin
+        let custody = [HydrangeaDecryptableProjectKey(projectUUID: pin.projectUUID, generation: 1)]
+        store.runnerPresenceByHost["host-a-cloner"] = Self.host(
+            "Cloning host", at: tick, canMaterializeProjects: false, custody: [])
+        store.runnerPresenceByHost["host-b-materializer"] = Self.host(
+            "Materializing host", at: tick, canMaterializeProjects: true, custody: custody)
+        await store.applyMeshPeersForTesting([
+            livePeer("host-a-cloner", "Cloning host"),
+            Self.materializing(livePeer("host-b-materializer", "Materializing host")),
+        ])
+
+        #expect(
+            store.meshDispatchOutlook(for: project)
+                == .materializer(hostName: "Materializing host"))
+
+        // Drop the materializer and the cloner is named instead — the tiers are strict, not a
+        // scoring bonus, so removing the top tier exposes the next one unchanged.
+        store.runnerPresenceByHost["host-b-materializer"] = nil
+        #expect(store.meshDispatchOutlook(for: project) == .cloner(hostName: "Cloning host"))
+    }
+
+    /// §8's five reasons, each reachable and each distinct. Collapsing them to one disabled row is
+    /// the failure mode this pins: "no host is free" sends the user to boot a Mac, which fixes
+    /// exactly one of these five and is actively misleading for the other four.
+    @Test func eachUnavailableReasonIsDistinguishable() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let tick = Date(timeIntervalSince1970: 1_704_067_200)
+        let store = try makeStore(repo: repo, tick: tick)
+        let project = try #require(
+            await store.addProject(
+                name: "Reason sentinel", rootPath: repo.root, defaultBranch: "main"))
+
+        store.syncHostID = "self-sentinel"
+        store.pairedDevices = [pairedMac("peer-sentinel", "Peer sentinel", at: tick)]
+        store.runnerPresenceByHost["peer-sentinel"] = Self.host(
+            "Peer sentinel", at: tick, canMaterializeProjects: false, custody: [])
+        await store.applyMeshPeersForTesting([livePeer("peer-sentinel", "Peer sentinel")])
+
+        func descriptor(remote: String?, clone: String?) -> ProjectDescriptor {
+            ProjectDescriptor(
+                projectID: project.id, name: project.name, rootCommitSHA: "root-sentinel",
+                normalizedRemote: remote, defaultBranch: project.defaultBranch.value,
+                cloneURL: clone)
+        }
+        func reason(_ project: Project) -> MeshDispatchUnavailableReason? {
+            guard case .unavailable(let reason) = store.meshDispatchOutlook(for: project) else {
+                return nil
+            }
+            return reason
+        }
+
+        // 1. An origin with no publishable clone route and no cached refusal is a momentary
+        //    absence, not a policy fact — the obsolete "remote implies content-policy-excluded"
+        //    heuristic is gone, so this reads the same as "nothing captured yet".
+        store.projectDescriptorCache[project.id] = descriptor(
+            remote: "example.com/sentinel/repo", clone: nil)
+        #expect(reason(project) == .noDurableProjectState)
+
+        // 2. Not enrolled, nothing to clone: an archived project can't be captured at all.
+        store.projectDescriptorCache[project.id] = descriptor(remote: nil, clone: nil)
+        let archived = Project(
+            id: project.id, name: project.name, rootPath: project.rootPath,
+            defaultBranch: project.defaultBranch, createdAt: tick, archivedAt: tick)
+        #expect(reason(archived) == .unenrolledWithoutClone)
+
+        // 3. Enrolled, local-only, but nothing durable has been captured for it yet.
+        #expect(reason(project) == .noDurableProjectState)
+
+        // 4. A durable pin exists and hosts are free — none can read the key or materialize.
+        let pin = Self.pin(headBranch: project.defaultBranch.value)
+        store.hydrangeaDispatchPinCache[project.id] = pin
+        #expect(reason(project) == .noDecryptingHost)
+
+        // 5. Cloneable, but nothing on the mesh will take it: the only reason a fresh host fixes.
+        store.hydrangeaDispatchPinCache[project.id] = nil
+        store.projectDescriptorCache[project.id] = descriptor(
+            remote: "example.com/sentinel/repo", clone: "https://example.com/sentinel/repo.git")
+        store.runnerPresenceByHost["peer-sentinel"] = nil
+        #expect(reason(project) == .noFreeHost)
+
+        // 6. The capture barrier's real policy refusal — cached by
+        //    `captureProjectPinForDispatch`, not inferred from having an origin — is a durable
+        //    project fact and stays the reason even with no clone route.
+        store.projectDescriptorCache[project.id] = descriptor(remote: nil, clone: nil)
+        store.hydrangeaDispatchProjectRefusal[project.id] = .projectContentPolicyExcluded
+        #expect(reason(project) == .projectContentPolicyExcluded)
+
+        // 7. Same for an outgrown capture budget, with no safe URL to fall back to.
+        store.hydrangeaDispatchProjectRefusal[project.id] = .captureBudgetExceeded
+        #expect(reason(project) == .captureBudgetExceeded)
+
+        // 8. Budget exceeded, but the project has a safe clone URL and a host willing to clone —
+        //    the fallback wins, so this previews `.cloner` rather than the budget refusal.
+        store.projectDescriptorCache[project.id] = descriptor(
+            remote: "example.com/sentinel/repo", clone: "https://example.com/sentinel/repo.git")
+        store.runnerPresenceByHost["peer-sentinel"] = Self.host(
+            "Peer sentinel", at: tick, canMaterializeProjects: false, custody: [])
+        #expect(store.meshDispatchOutlook(for: project) == .cloner(hostName: "Peer sentinel"))
+        store.hydrangeaDispatchProjectRefusal[project.id] = nil
+        store.runnerPresenceByHost["peer-sentinel"] = nil
+    }
+
+    /// §3.1: the preview and the engine rank the *same* snapshot, so the composer can never promise
+    /// a host the dispatch won't choose (or grey out one it would). The preview owns no prefilter
+    /// and no post-rank reorder — it reads `rank`'s first pick and names it.
+    @Test func thePreviewsFirstPickIsTheScorersFirstPick() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let tick = Date(timeIntervalSince1970: 1_704_067_200)
+        let store = try makeStore(repo: repo, tick: tick)
+        let project = try #require(
+            await store.addProject(
+                name: "Parity sentinel", rootPath: repo.root, defaultBranch: "main"))
+
+        store.syncHostID = "self-sentinel"
+        store.pairedDevices = [
+            pairedMac("host-a-cloner", "Cloning host", at: tick),
+            pairedMac("host-b-materializer", "Materializing host", at: tick),
+        ]
+        let descriptor = ProjectDescriptor(
+            projectID: project.id, name: project.name, rootCommitSHA: "root-sentinel",
+            normalizedRemote: "example.com/sentinel/repo",
+            defaultBranch: project.defaultBranch.value,
+            cloneURL: "https://example.com/sentinel/repo.git")
+        store.projectDescriptorCache[project.id] = descriptor
+        let pin = Self.pin(headBranch: project.defaultBranch.value)
+        store.hydrangeaDispatchPinCache[project.id] = pin
+        store.runnerPresenceByHost["host-a-cloner"] = Self.host(
+            "Cloning host", at: tick, canMaterializeProjects: false, custody: [])
+        store.runnerPresenceByHost["host-b-materializer"] = Self.host(
+            "Materializing host", at: tick, canMaterializeProjects: true,
+            custody: [HydrangeaDecryptableProjectKey(projectUUID: pin.projectUUID, generation: 1)])
+        await store.applyMeshPeersForTesting([
+            livePeer("host-a-cloner", "Cloning host"),
+            Self.materializing(livePeer("host-b-materializer", "Materializing host")),
+        ])
+
+        // The snapshot the preview built, ranked with the arguments the dispatcher uses.
+        let candidates = store.meshDispatchCandidates(facts: store.meshDispatchPlacementFacts())
+        let pick = try #require(
+            MeshDispatchScorer.rank(
+                candidates: candidates, project: descriptor, backend: nil,
+                excluding: [store.castOriginID], cloneURL: descriptor.cloneURL, pin: pin,
+                mode: .dispatch).first)
+
+        let outlook = store.meshDispatchOutlook(for: project)
+        let expected: MeshDispatchOutlook
+        switch pick.acquisition {
+        case .holder: expected = .holder(hostName: store.meshHostLabel(pick.hostID))
+        case .materialize: expected = .materializer(hostName: store.meshHostLabel(pick.hostID))
+        case .clone: expected = .cloner(hostName: store.meshHostLabel(pick.hostID))
+        }
+        #expect(outlook == expected)
+        #expect(outlook == .materializer(hostName: "Materializing host"))
+
+        // And when the mesh empties, both agree there is nothing to pick — the preview's honest
+        // reason replaces the pick rather than inventing one.
+        store.runnerPresenceByHost.removeAll()
+        #expect(
+            MeshDispatchScorer.rank(
+                candidates: store.meshDispatchCandidates(
+                    facts: store.meshDispatchPlacementFacts()),
+                project: descriptor, backend: nil, excluding: [store.castOriginID],
+                cloneURL: descriptor.cloneURL, pin: pin, mode: .dispatch).isEmpty)
+        #expect(!store.meshDispatchOutlook(for: project).lands)
+    }
+
+    // MARK: - Welcome capability fold
+
+    @Test func localMaterializationCapabilityRequiresTheWholeRuntime() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let tick = Date(timeIntervalSince1970: 1_704_067_200)
+        let store = try makeStore(repo: repo, tick: tick)
+
+        store.syncRunning = true
+        store.hydrangeaDurabilityDiagnostics = HydrangeaDurabilityDiagnostics(
+            state: .running, producerGenerationID: 1)
+        #expect(!store.canMaterializeProjectsHere) // no node, fence, port, or service
+
+        _ = store.hydrangeaNodeForStart(additionalListeners: [])
+#if os(macOS) || os(Linux)
+        #expect(store.canMaterializeProjectsHere)
+#else
+        #expect(!store.canMaterializeProjectsHere)
+#endif
+        let lifecycleOwner = store.beginProjectKeyLifecycleTransaction("capability-test")
+        #expect(!store.canMaterializeProjectsHere)
+        await store.finishProjectKeyLifecycleTransactionAndRecompute(lifecycleOwner)
+#if os(macOS) || os(Linux)
+        #expect(store.canMaterializeProjectsHere)
+#else
+        #expect(!store.canMaterializeProjectsHere)
+#endif
+        store.syncRunning = false
+        #expect(!store.canMaterializeProjectsHere)
+        store.syncRunning = true
+        store.hydrangeaDurabilityDiagnostics = HydrangeaDurabilityDiagnostics(state: .off)
+        #expect(!store.canMaterializeProjectsHere)
+        store.hydrangeaDurabilityDiagnostics = HydrangeaDurabilityDiagnostics(
+            state: .running, producerGenerationID: nil)
+        #expect(!store.canMaterializeProjectsHere)
+    }
+
+    @Test func publishableCloneURLsRejectGitRemoteHelpersAndOptions() {
+        #expect(AppStore.publishableCloneURL(
+            "https://user:secret@example.test/repo.git?token=secret#fragment")
+            == "https://example.test/repo.git")
+        #expect(AppStore.publishableCloneURL("git@example.test:org/repo.git")
+            == "example.test:org/repo.git")
+        #expect(AppStore.publishableCloneURL("ext::sh -c payload") == nil)
+        #expect(AppStore.publishableCloneURL("-uhoh") == nil)
+        #expect(AppStore.publishableCloneURL("ftp://example.test/repo.git") == nil)
+    }
+
+    /// `canMaterializeProjects` reaches the scorer's tier-1 gate only if every fold on the way
+    /// copies it. The wire hop is pinned by the DTO fixtures; this pins the two Swift-side folds,
+    /// which a field-by-field initializer silently drops the moment someone adds a member above the
+    /// new one. Omission stays false, so a peer that predates the capability is never mistaken for
+    /// one that has it.
+    @Test func theWelcomeCapabilitySurvivesBothHalvesOfThePeerFold() async throws {
+        // Node → app: the presence the client builds from the Welcome becomes a MeshPeer.
+        #expect(MeshPeer(Self.materializing(livePeer("peer-a", "Peer A"))).canMaterializeProjects)
+        #expect(!MeshPeer(livePeer("peer-a", "Peer A")).canMaterializeProjects)
+
+        // A peer whose Welcome predated the key decodes to false rather than to nothing.
+        let legacy = #"{"canAcknowledgeDispatch":false,"canReceiveSessionTransfer":false,"# +
+            #""connected":true,"deviceID":"peer-old","kind":"mac","label":"Old Peer","# +
+            #""remotePeers":[],"sessions":[]}"#
+        let decoded = try JSONDecoder().decode(MeshPeer.self, from: Data(legacy.utf8))
+        #expect(!decoded.canMaterializeProjects)
+    }
+
+    /// App side: `foldHydrangeaPeerSnapshot` is the only writer of `meshPeers`, so a capability it
+    /// drops reads everywhere as "this Mac can't materialize" — and the reader that matters is the
+    /// placement facts the preview and the engine both rank against.
+    @Test func foldingASnapshotCarriesTheCapabilityIntoThePlacementFacts() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let tick = Date(timeIntervalSince1970: 1_704_067_200)
+        let store = try makeStore(repo: repo, tick: tick)
+        store.syncHostID = "self-sentinel"
+
+        await store.foldHydrangeaPeerSnapshot(
+            HydrangeaPeerSnapshot(
+                generationID: 1, sequence: 1,
+                peers: [
+                    MeshPeer(Self.materializing(livePeer("peer-capable", "Capable peer"))),
+                    MeshPeer(livePeer("peer-plain", "Plain peer")),
+                ]))
+
+        let folded = Dictionary(
+            store.meshPeers.map { ($0.deviceID, $0.canMaterializeProjects) },
+            uniquingKeysWith: { first, _ in first })
+        #expect(folded["peer-capable"] == true)
+        #expect(folded["peer-plain"] == false)
+        #expect(
+            store.meshDispatchPlacementFacts().materializeCapableHostIDs == ["peer-capable"])
+    }
+
+    // MARK: - Fixtures
+
+    /// A completed two-lane pin. Both lanes share generation 1, so one advertised custody entry
+    /// satisfies the pin — the shape a first capture of a local-only project produces.
+    private static func pin(headBranch: String) -> HydrangeaMaterializationPin {
+        let projectUUID = UUID(uuidString: "6C3F3B2A-0000-4000-8000-00000000A1B2")!
+        func head(_ stream: HydrangeaStreamKind, _ seq: UInt64) -> HydrangeaPinnedHead {
+            HydrangeaPinnedHead(
+                projectUUID: projectUUID, stream: stream, writerDeviceID: "self-sentinel",
+                manifestID: "manifest-\(stream.rawValue)", ownerGeneration: 1, snapshotSeq: seq,
+                keyGeneration: 1)
+        }
+        return HydrangeaMaterializationPin(
+            sourceDeviceID: "self-sentinel", projectUUID: projectUUID,
+            history: head(.history, 7), rootCheckout: head(.worktreeSnapshot, 7),
+            branches: [HydrangeaPinnedBranch(
+                ref: "refs/heads/\(headBranch)", tipSHA: "tip-sentinel")],
+            headBranch: headBranch, headTipSHA: "tip-sentinel")
+    }
+
+    /// A free Mac holding nothing, varying only the two facts materialization turns on.
+    private static func host(
+        _ name: String, at tick: Date, canMaterializeProjects: Bool,
+        custody: [HydrangeaDecryptableProjectKey]
+    ) -> RunnerPresence {
+        RunnerPresence(
+            hostName: name, kind: .mac, canRunAgents: true, acceptsMeshDispatch: true,
+            activeSessionCount: 0, maxConcurrent: 4, backends: [], projects: [],
+            canCreateProjects: true, updatedAt: tick,
+            canMaterializeProjects: canMaterializeProjects,
+            decryptableProjectKeyGenerations: custody)
+    }
+
+    /// The Welcome half of the pair — the receive-direction bit, learned from the connection rather
+    /// than the presence card.
+    private static func materializing(
+        _ peer: PeerClient.PeerPresence
+    ) -> PeerClient.PeerPresence {
+        var peer = peer
+        peer.canMaterializeProjects = true
+        return peer
     }
 }
 

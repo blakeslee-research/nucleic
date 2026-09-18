@@ -37,6 +37,9 @@ actor ConnectionHandler {
     /// Whether this client mirrors Hydrangea shards (`WireClientCapabilities.canMirrorHydrangea`) —
     /// gates the `hydrangeaHeadAdvanced` push (HYDRANGEA_SHARDING §8.2; phones never set it, D13).
     private var clientMirrorsHydrangea = false
+    /// Receive-direction negotiation for duplicate project-content bare keys. Legacy clients get
+    /// only their own compatibility lane, stripped of the new optional fields.
+    private var clientReadsHydrangeaWriterHeads = false
     /// Whether this connection's `Welcome` actually carried an Intelligence ladder — i.e. we
     /// advertised `canRouteIntelligence` when it handshook. Gates the `intelligenceCatalog` push:
     /// a client that never received a ladder has no rail to refresh, and the frame would be
@@ -284,6 +287,8 @@ actor ConnectionHandler {
         self.clientSyncsRoster = hello.clientCaps?.canSyncRoster ?? false
         self.clientCasts = hello.clientCaps?.canCast ?? false
         self.clientMirrorsHydrangea = hello.clientCaps?.canMirrorHydrangea ?? false
+        self.clientReadsHydrangeaWriterHeads =
+            hello.clientCaps?.canReadHydrangeaWriterHeads ?? false
         // Offered AFM execution (HYDRANGEA_RUNNER §5): remember the worker profile so
         // `SyncHost.register` can enroll this device in the mesh intelligence queue.
         if hello.clientCaps?.canProvideIntelligence == true {
@@ -644,9 +649,17 @@ actor ConnectionHandler {
                     requestID: req.requestID, id: nil, reason: .unsupportedFormat)))
                 return
             }
+            let heads = await bridge.hydrangeaHeads(projectUUID: req.projectUUID)
+            // §7.1: applied-pin proof rides the heads reply, and it is produced *here* — at the
+            // reply seam — rather than cached anywhere upstream, because the whole claim it makes
+            // is "these objects are present on this device right now". The bridge re-probes Git
+            // for each entry; an empty answer encodes to the legacy reply byte-for-byte.
+            let appliedPins = await bridge.hydrangeaAppliedProjectPins(
+                projectUUID: req.projectUUID)
             send(.hydrangeaHeads(HydrangeaHeadsReply(
                 requestID: req.requestID,
-                heads: await bridge.hydrangeaHeads(projectUUID: req.projectUUID))))
+                heads: hydrangeaHeadsForClient(heads),
+                appliedProjectPins: appliedPins)))
         case .fetchHydrangeaManifests(let req):
             await serveHydrangeaManifestFetch(req)
         case .fetchHydrangeaShards(let req):
@@ -704,7 +717,11 @@ actor ConnectionHandler {
                 // Mesh dispatch: the requester needs a definitive, correlated outcome to drive
                 // its fallback chain — and idempotency per requestID (a retried request acks
                 // the existing session) is what makes timeout-retry double-start-proof.
-                send(.chatStarted(await bridge.startChatAcknowledged(request, requestID: requestID)))
+                // `deviceID` is this connection's authenticated identity. The payload's
+                // `hydrangeaOriginDeviceID` is the sender's own claim about where the work came
+                // from and is not interchangeable with it.
+                send(.chatStarted(await bridge.startChatAcknowledged(
+                    request, requestID: requestID, from: deviceID)))
             } else if wireDialect == .v1 {
                 // The v1-only legacy arm: this verb once carried the phone's remote-control start
                 // too, told apart from dispatch only by the missing id, and answered with nothing.
@@ -864,9 +881,12 @@ actor ConnectionHandler {
             // like `startChat`. The outcome — success or failure — answers as `projectCreated`
             // correlated by the request's id, so the asking UI can settle its sheet; the project
             // row itself reaches every client through the dashboard broadcast.
+            // A request carrying `materialize` reproduces pinned Hydrangea content from named
+            // source devices rather than cloning a URL, so the bridge is handed this connection's
+            // authenticated identity and the payload is never allowed to name the source itself.
             guard requireControl() else { return }
             do {
-                send(.projectCreated(try await bridge.createProject(request)))
+                send(.projectCreated(try await bridge.createProject(request, from: deviceID)))
             } catch {
                 let message = (error as? WireError)?.message ?? "\(error)"
                 send(.projectCreated(WireProjectCreated(requestID: request.requestID, error: message)))
@@ -985,6 +1005,39 @@ actor ConnectionHandler {
     }
 
     // MARK: - Hydrangea shard replication serving (HYDRANGEA_SHARDING §8.1, §8.3)
+
+    private func isWriterDiscriminated(_ key: HydrangeaStreamKey) -> Bool {
+        key.sessionID == nil && (key.stream == .history || key.stream == .worktreeSnapshot)
+    }
+
+    private func hydrangeaHeadsForClient(_ heads: [HydrangeaHead]) -> [HydrangeaHead] {
+        guard !clientReadsHydrangeaWriterHeads else { return heads }
+        return heads.compactMap { head in
+            if isWriterDiscriminated(head.key) {
+                // The spec's "omit it unless the reader-owned lane is uniquely proven" is satisfied
+                // by this one filter, not by a second count. `heads` is a canonical local-store
+                // snapshot, which holds at most one head per `(streamKey, writerDeviceID)` and only
+                // ever names a writer the manifest proved — so once the writer is pinned to
+                // `deviceID` the lane is unique and proven by construction. The count that used to
+                // stand here re-derived that same one-per-writer fact from the same array and could
+                // not return anything but 1, so it read as a guard while guarding nothing.
+                //
+                // What the invariant actually rests on is the *input*: pass peer inventory or a
+                // merged multi-device view here and both halves fail at once, silently. Only hand
+                // this the local store's own snapshot.
+                //
+                // A sibling lane with an unnamed writer is deliberately not disqualifying. It cannot
+                // be the reader's own lane (the reader's is named, right here), and withholding on
+                // its account would strand a legacy client's own history behind a third party's
+                // un-upgraded write.
+                guard head.ownerDeviceID == deviceID else { return nil }
+            }
+            return HydrangeaHead(
+                key: head.key, manifestID: head.manifestID,
+                ownerGeneration: head.ownerGeneration, snapshotSeq: head.snapshotSeq,
+                keyMissing: head.keyMissing, retention: head.retention)
+        }
+    }
 
     /// Per-request shard-serve state for the §8.3 ack window: ids not yet sent + frames sent
     /// but not yet acked. The message loop is serial, so pumps and acks never interleave.
@@ -1208,7 +1261,21 @@ actor ConnectionHandler {
             // clients (Macs/runners that advertised `canMirrorHydrangea`) — a phone holds no
             // store and would drop it anyway; skipping saves the metered relay bytes.
             guard clientMirrorsHydrangea else { return }
-            send(.hydrangeaHeadAdvanced(head))
+            if clientReadsHydrangeaWriterHeads {
+                send(.hydrangeaHeadAdvanced(head))
+            } else if isWriterDiscriminated(head.key) {
+                let current = hydrangeaHeadsForClient(
+                    await bridge.hydrangeaHeads(projectUUID: head.key.projectUUID))
+                guard let projected = current.first(where: {
+                    $0.key == head.key && $0.manifestID == head.manifestID
+                        && $0.ownerGeneration == head.ownerGeneration
+                        && $0.snapshotSeq == head.snapshotSeq
+                }) else { return }
+                send(.hydrangeaHeadAdvanced(projected))
+            } else {
+                guard let projected = hydrangeaHeadsForClient([head]).first else { return }
+                send(.hydrangeaHeadAdvanced(projected))
+            }
         case .hydrangeaStorageChanged(let presence):
             guard clientMirrorsHydrangea else { return }
             send(.hydrangeaStorageChanged(presence))

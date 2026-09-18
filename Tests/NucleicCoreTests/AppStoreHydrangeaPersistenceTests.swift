@@ -238,6 +238,91 @@ struct AppStoreHydrangeaPersistenceTests {
         #expect(markerAfterRestart.byteCount == markerBeforeRestart.byteCount)
     }
 
+    /// `AppStore.withProjectWriterLease` — the outer half of the global project-then-session order
+    /// on the integrate path — asserted end to end through `integrateOpenSession`.
+    ///
+    /// Two facts, one flow. A merge rewrites the project's own checkout, so it must not run while
+    /// periodic capture holds the project: with a reader held, integrate queues as a *writer*
+    /// (`hasPendingWriter` is the seam that says so without a sleep) and does not merge until the
+    /// reader lets go. And the lease spans the fenced release-head calculation that follows the
+    /// merge, not just the merge: `landedRequiredHeads` reads the head this merge just moved, so
+    /// the release it publishes must not be observable from outside the lease. The waiting reader
+    /// queued behind that writer is resumed at exactly the release instant, which makes it the
+    /// one observer that can tell the two apart — it samples the lock table and must already see
+    /// the release published.
+    @Test("a held project reader defers integrate, and its writer spans the release publication")
+    func integrateOpenSessionQueuesBehindProjectReaderAndHoldsWriterThroughRelease() async throws {
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        let store = fixture.store
+        // Installing the node is what gives `withProjectWriterLease` a fence to consult; the
+        // server never has to start for the lease itself to arbitrate.
+        _ = store.hydrangeaNodeForStart(additionalListeners: [])
+        let fence = try #require(await store.hydrangeaNode?.projectMutationFence)
+
+        let project = try #require(await store.addProject(
+            name: "fenced-integrate", rootPath: fixture.repo.root, defaultBranch: "main"))
+        let projectUUID = try #require(UUID(uuidString: project.id.rawValue))
+        let sessionID = try await store.createSession(
+            in: project, title: "ship it", prompt: "go")
+        store.openSessionID = sessionID
+        #expect(await hydrangeaEventually {
+            await MainActor.run {
+                store.summaries.first { $0.id == sessionID }?.status == .awaitingInput
+            }
+        })
+        // This fixture's scripted agent only finishes its run, so the worktree change the merge
+        // is supposed to land is written here instead.
+        let worktree = try #require(await store.liveSnapshot(sessionID)?.session.worktreePath)
+        try "fenced\n".write(
+            toFile: (worktree as NSString).appendingPathComponent("landed.txt"),
+            atomically: true, encoding: .utf8)
+        // A lock the landing release is expected to publish (§17.4). No arbitration collaborators
+        // are installed on this fixture, so the grant is the table's own mechanics.
+        #expect(await store.lockManager.acquire(
+            sessionID, domain: LockDomain("main"), files: ["landed.txt"]) == .granted)
+        #expect(await store.lockManager.heldPaths(sessionID) == ["landed.txt"])
+
+        // Periodic capture holds the project, so the merge has to wait for it.
+        let capture = await fence.tryAcquireReaders(projectUUIDs: [projectUUID])
+        #expect(capture.projectUUIDs == [projectUUID])
+
+        let integration = Task { @MainActor in
+            await store.integrateOpenSession(strategy: .squash)
+        }
+        #expect(await hydrangeaEventually {
+            await fence.hasPendingWriter(projectUUID: projectUUID)
+        })
+        // Queued, therefore not merged: nothing has been published while capture is held.
+        #expect(await store.lockManager.heldPaths(sessionID) == ["landed.txt"])
+
+        // Queued behind a writer that is pending (and stays blocked once it is active), so this
+        // reader cannot be granted before the integrate lease is released.
+        let afterRelease = Task { @MainActor () -> (HydrangeaProjectReaderLease, [String]) in
+            let lease = try await fence.acquireReader(projectUUID: projectUUID)
+            return (lease, await store.lockManager.heldPaths(sessionID))
+        }
+
+        await fence.releaseReader(capture)
+        guard case .clean = await integration.value else {
+            Issue.record("expected the fenced integrate to land cleanly")
+            afterRelease.cancel()
+            return
+        }
+
+        let (dispatchLease, pathsAtGrant) = try await afterRelease.value
+        // The release published inside the lease: the first thing readmitted to the project
+        // already sees the lock gone, so nothing was admitted into the window between the merge
+        // and the release-head calculation that fences it.
+        #expect(pathsAtGrant.isEmpty)
+        #expect(await store.lockManager.heldPaths(sessionID).isEmpty)
+        await fence.releaseReader(dispatchLease)
+        // And the writer left nothing behind: capture is admitted again.
+        let readmitted = await fence.tryAcquireReaders(projectUUIDs: [projectUUID])
+        #expect(readmitted.projectUUIDs == [projectUUID])
+        await fence.releaseReader(readmitted)
+    }
+
     private func canonical<T: Encodable>(_ value: T) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]

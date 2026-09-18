@@ -8,17 +8,69 @@ public struct HydrangeaDispatchCandidate: Codable, Sendable, Equatable {
     public let presence: RunnerPresence
     public let live: Bool
     public let canAcknowledgeDispatch: Bool
+    /// The peer's *Welcome* `canMaterializeProjects`, which is the receive-direction bit and is
+    /// deliberately separate from the presence card's send-direction one.
+    public let welcomeCanMaterializeProjects: Bool
+    public let projectionHostIsReady: Bool
+    public let heldPinnedState: MeshDispatchScorer.HeldPinnedState
 
     public init(
         hostID: String,
         presence: RunnerPresence,
         live: Bool,
-        canAcknowledgeDispatch: Bool
+        canAcknowledgeDispatch: Bool,
+        welcomeCanMaterializeProjects: Bool = false,
+        projectionHostIsReady: Bool = true,
+        heldPinnedState: MeshDispatchScorer.HeldPinnedState = .unknown
     ) {
         self.hostID = hostID
         self.presence = presence
         self.live = live
         self.canAcknowledgeDispatch = canAcknowledgeDispatch
+        self.welcomeCanMaterializeProjects = welcomeCanMaterializeProjects
+        self.projectionHostIsReady = projectionHostIsReady
+        self.heldPinnedState = heldPinnedState
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case hostID, presence, live, canAcknowledgeDispatch
+        case welcomeCanMaterializeProjects, projectionHostIsReady, heldPinnedState
+    }
+
+    /// The three slice-3 facts default to their *compatibility* values, not their production
+    /// ones. Production snapshots always pass every value explicitly; an old parked or embedder
+    /// row is re-derived before ranking, so these defaults are never fresh authority.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        hostID = try c.decode(String.self, forKey: .hostID)
+        presence = try c.decode(RunnerPresence.self, forKey: .presence)
+        live = try c.decode(Bool.self, forKey: .live)
+        canAcknowledgeDispatch = try c.decode(Bool.self, forKey: .canAcknowledgeDispatch)
+        welcomeCanMaterializeProjects =
+            try c.decodeIfPresent(Bool.self, forKey: .welcomeCanMaterializeProjects) ?? false
+        projectionHostIsReady =
+            try c.decodeIfPresent(Bool.self, forKey: .projectionHostIsReady) ?? true
+        heldPinnedState = try c.decodeIfPresent(
+            MeshDispatchScorer.HeldPinnedState.self, forKey: .heldPinnedState) ?? .unknown
+    }
+
+    /// Omits each new key at its default so a candidate carrying no slice-3 facts encodes to the
+    /// byte-identical legacy object.
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(hostID, forKey: .hostID)
+        try c.encode(presence, forKey: .presence)
+        try c.encode(live, forKey: .live)
+        try c.encode(canAcknowledgeDispatch, forKey: .canAcknowledgeDispatch)
+        if welcomeCanMaterializeProjects {
+            try c.encode(true, forKey: .welcomeCanMaterializeProjects)
+        }
+        if !projectionHostIsReady {
+            try c.encode(false, forKey: .projectionHostIsReady)
+        }
+        if heldPinnedState != .unknown {
+            try c.encode(heldPinnedState, forKey: .heldPinnedState)
+        }
     }
 }
 
@@ -60,6 +112,16 @@ public struct HydrangeaChatDispatch: Codable, Sendable, Equatable {
     /// decodes to, since synthesized `Codable` reads an optional with `decodeIfPresent`.
     public let sshOverCloudflared: Bool?
     public let context: HydrangeaDispatchContext?
+    /// The captured project's Hydrangea identity. Equal to `materializationPin.projectUUID` on
+    /// every new capture; optional only so a row parked before slice 3 still decodes.
+    public let projectUUID: UUID?
+    /// Equal to `materializationPin.headBranch` on every new capture.
+    public let headBranch: String?
+    /// The exact origin checkout this dispatch may be reproduced from. Nonnil only after the §4.1
+    /// capture barrier succeeded; a nil pin disables the materializer tier entirely.
+    public let materializationPin: HydrangeaMaterializationPin?
+    /// `true` exactly when `materializationPin != nil` on a new capture.
+    public let hasDurableHeads: Bool
 
     public init(
         projectID: ProjectID,
@@ -73,7 +135,11 @@ public struct HydrangeaChatDispatch: Codable, Sendable, Equatable {
         auto: Bool? = nil,
         reveal: Bool = true,
         sshOverCloudflared: Bool? = nil,
-        context: HydrangeaDispatchContext? = nil
+        context: HydrangeaDispatchContext? = nil,
+        projectUUID: UUID? = nil,
+        headBranch: String? = nil,
+        materializationPin: HydrangeaMaterializationPin? = nil,
+        hasDurableHeads: Bool = false
     ) {
         self.projectID = projectID
         self.projectName = projectName
@@ -87,6 +153,62 @@ public struct HydrangeaChatDispatch: Codable, Sendable, Equatable {
         self.reveal = reveal
         self.sshOverCloudflared = sshOverCloudflared
         self.context = context
+        self.projectUUID = projectUUID
+        self.headBranch = headBranch
+        self.materializationPin = materializationPin
+        self.hasDurableHeads = hasDurableHeads
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case projectID, projectName, project, cloneURL, cloneBranch, message
+        case model, effort, auto, reveal, sshOverCloudflared, context
+        case projectUUID, headBranch, materializationPin, hasDurableHeads
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        projectID = try c.decode(ProjectID.self, forKey: .projectID)
+        projectName = try c.decode(String.self, forKey: .projectName)
+        project = try c.decode(ProjectDescriptor.self, forKey: .project)
+        cloneURL = try c.decodeIfPresent(String.self, forKey: .cloneURL)
+        cloneBranch = try c.decodeIfPresent(String.self, forKey: .cloneBranch)
+        message = try c.decode(String.self, forKey: .message)
+        model = try c.decodeIfPresent(String.self, forKey: .model)
+        effort = try c.decodeIfPresent(String.self, forKey: .effort)
+        auto = try c.decodeIfPresent(Bool.self, forKey: .auto)
+        reveal = try c.decode(Bool.self, forKey: .reveal)
+        sshOverCloudflared = try c.decodeIfPresent(Bool.self, forKey: .sshOverCloudflared)
+        context = try c.decodeIfPresent(HydrangeaDispatchContext.self, forKey: .context)
+        projectUUID = try c.decodeIfPresent(UUID.self, forKey: .projectUUID)
+        headBranch = try c.decodeIfPresent(String.self, forKey: .headBranch)
+        materializationPin = try c.decodeIfPresent(
+            HydrangeaMaterializationPin.self, forKey: .materializationPin)
+        hasDurableHeads = try c.decodeIfPresent(Bool.self, forKey: .hasDurableHeads) ?? false
+    }
+
+    /// Reproduces the old synthesized form for every old field — required keys encoded, optionals
+    /// via `encodeIfPresent` — then appends the new optionals and the true-only flag, so a
+    /// pinless dispatch is byte-identical to one parked before slice 3.
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(projectID, forKey: .projectID)
+        try c.encode(projectName, forKey: .projectName)
+        try c.encode(project, forKey: .project)
+        try c.encodeIfPresent(cloneURL, forKey: .cloneURL)
+        try c.encodeIfPresent(cloneBranch, forKey: .cloneBranch)
+        try c.encode(message, forKey: .message)
+        try c.encodeIfPresent(model, forKey: .model)
+        try c.encodeIfPresent(effort, forKey: .effort)
+        try c.encodeIfPresent(auto, forKey: .auto)
+        try c.encode(reveal, forKey: .reveal)
+        try c.encodeIfPresent(sshOverCloudflared, forKey: .sshOverCloudflared)
+        try c.encodeIfPresent(context, forKey: .context)
+        try c.encodeIfPresent(projectUUID, forKey: .projectUUID)
+        try c.encodeIfPresent(headBranch, forKey: .headBranch)
+        try c.encodeIfPresent(materializationPin, forKey: .materializationPin)
+        if hasDurableHeads {
+            try c.encode(true, forKey: .hasDurableHeads)
+        }
     }
 }
 
@@ -94,21 +216,53 @@ public struct HydrangeaDispatchLanding: Codable, Sendable, Equatable {
     public let hostID: String
     public let sessionID: SessionID
     public let projectID: ProjectID
+    /// The compatibility projection of `acquisition`, retained and still encoded. A landing with
+    /// `acquisition == nil` came from before slice 3 and is interpreted through this alone.
     public let cloned: Bool
     public let isCloudRunner: Bool
+    /// How the destination came to hold the project. Nonnil on every new landing, where
+    /// `cloned == (acquisition == .cloned)`.
+    public let acquisition: HydrangeaProjectAcquisition?
 
     public init(
         hostID: String,
         sessionID: SessionID,
         projectID: ProjectID,
         cloned: Bool,
-        isCloudRunner: Bool
+        isCloudRunner: Bool,
+        acquisition: HydrangeaProjectAcquisition? = nil
     ) {
         self.hostID = hostID
         self.sessionID = sessionID
         self.projectID = projectID
         self.cloned = cloned
         self.isCloudRunner = isCloudRunner
+        self.acquisition = acquisition
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case hostID, sessionID, projectID, cloned, isCloudRunner, acquisition
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        hostID = try c.decode(String.self, forKey: .hostID)
+        sessionID = try c.decode(SessionID.self, forKey: .sessionID)
+        projectID = try c.decode(ProjectID.self, forKey: .projectID)
+        cloned = try c.decode(Bool.self, forKey: .cloned)
+        isCloudRunner = try c.decode(Bool.self, forKey: .isCloudRunner)
+        acquisition = try c.decodeIfPresent(
+            HydrangeaProjectAcquisition.self, forKey: .acquisition)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(hostID, forKey: .hostID)
+        try c.encode(sessionID, forKey: .sessionID)
+        try c.encode(projectID, forKey: .projectID)
+        try c.encode(cloned, forKey: .cloned)
+        try c.encode(isCloudRunner, forKey: .isCloudRunner)
+        try c.encodeIfPresent(acquisition, forKey: .acquisition)
     }
 }
 
@@ -121,6 +275,15 @@ public enum HydrangeaDispatchResult: Codable, Sendable, Equatable {
     case landed(HydrangeaDispatchLanding)
     case parked(recordID: String)
     case refused(HydrangeaDispatchRefusal)
+}
+
+/// Local-only progress for a fresh dispatch. It is deliberately not a wire message: the origin
+/// already owns the placeholder card and only needs to know which side effect the node is about
+/// to attempt. Existing callers pass no observer and retain exactly the previous behavior.
+public enum HydrangeaDispatchProgress: Sendable, Equatable {
+    case acquiring(hostID: String, acquisition: HydrangeaProjectAcquisition)
+    case starting(hostID: String)
+    case waitingForHost
 }
 
 /// The Stage-E context for one already-parked record. The node treats these as advisory by id: a
@@ -146,27 +309,55 @@ public struct HydrangeaQueuedDispatchResolution: Codable, Sendable, Equatable {
     }
 }
 
+/// The exact side effect a dispatch has committed to on one host, written to the durable row
+/// *before* it is sent. Its whole purpose is that a request which may or may not have been carried
+/// out is replayable verbatim against the same host.
+struct HydrangeaDispatchAssignment: Sendable, Equatable {
+    let hostID: String
+    let createRequest: WireCreateProjectRequest?
+    let startRequest: StartChatRequest?
+    let acquisition: HydrangeaProjectAcquisition?
+    let isCloudRunner: Bool
+}
+
+/// The three-way outcome §4.2 requires of every dispatch side effect. The distinction that matters
+/// is `terminal` vs `ambiguous`: only an explicit refusal proves the side effect did not happen and
+/// so licenses ranking another host. A transport failure proves nothing and parks instead.
+enum HydrangeaDispatchAttempt<Value: Sendable>: Sendable {
+    case succeeded(Value)
+    case terminal
+    case ambiguous
+}
+
 public extension HydrangeaNode {
     /// Place a fresh chat, parking it durably when no candidate accepts it.
+    ///
+    /// The durable row is written *before* the first side effect (§4.2), because an acquisition
+    /// or start that times out twice is ambiguous rather than failed and has to record the host
+    /// it is stuck to. A successful placement removes the row again, so the parked queue still
+    /// only ever holds work that has not landed.
     func dispatch(chat: HydrangeaChatDispatch) async -> HydrangeaDispatchResult {
+        await dispatch(chat: chat, progress: nil)
+    }
+
+    func dispatch(
+        chat: HydrangeaChatDispatch,
+        progress: (@Sendable (HydrangeaDispatchProgress) async -> Void)?
+    ) async -> HydrangeaDispatchResult {
         await acquireDispatchOperation()
         defer { releaseDispatchOperation() }
-        if let landing = await attemptDispatch(chat) { return .landed(landing) }
 
-        let id = UUID().uuidString
-        do {
-            try await dispatchStore.enqueueMeshDispatch(MeshDispatchRecord(
-                id: id,
-                projectID: chat.projectID,
-                message: chat.message,
-                model: chat.model,
-                effort: chat.effort,
-                auto: chat.auto,
-                createdAt: serverDependencies.clock.now()))
-            return .parked(recordID: id)
-        } catch {
-            return .refused(.noDurableQueue)
+        let intentID = UUID().uuidString
+        let createdAt = serverDependencies.clock.now()
+        let durable = await persistDispatchAssignment(
+            intentID: intentID, chat: chat, createdAt: createdAt, assignment: nil)
+        if let landing = await attemptDispatch(
+            chat, intentID: intentID, createdAt: createdAt, durable: durable,
+            progress: progress) {
+            if durable { try? await dispatchStore.removeMeshDispatch(id: intentID) }
+            return .landed(landing)
         }
+        return durable ? .parked(recordID: intentID) : .refused(.noDurableQueue)
     }
 
     /// Drain the durable queue once. Contexts are advisory by record id: records that appeared
@@ -189,9 +380,33 @@ public extension HydrangeaNode {
                   chat.message == record.message,
                   chat.model == record.model,
                   chat.effort == record.effort,
-                  chat.auto == record.auto,
-                  let landing = await attemptDispatch(chat)
+                  chat.auto == record.auto
             else { continue }
+
+            let placed: HydrangeaDispatchLanding?
+            if record.assignedHostID != nil {
+                // Already assigned by an ambiguous side effect: reconcile the exact persisted
+                // request with its sticky host (§4.2). No recapture, no ranking, and no request
+                // rebuilt out of mutable project state.
+                placed = await resumeStickyDispatch(record, chat: chat)
+            } else {
+                // A parked pin is not immortal authority: rerun the §4.1 capture barrier before
+                // any new ranking, and route only on what it returns.
+                switch await recaptureForDispatch(chat) {
+                case .retryLater:
+                    continue
+                case .terminal:
+                    try? await dispatchStore.removeMeshDispatch(id: record.id)
+                    continue
+                case .recaptured(let recaptured):
+                    placed = await attemptDispatch(
+                        recaptured,
+                        intentID: record.id,
+                        createdAt: record.createdAt,
+                        durable: true)
+                }
+            }
+            guard let landing = placed else { continue }
             do {
                 try await dispatchStore.removeMeshDispatch(id: record.id)
             } catch {
@@ -228,14 +443,44 @@ extension HydrangeaNode {
     /// delegate; the node neither reads settings nor manufactures a request id.
     func dispatch(
         chat request: StartChatRequest,
-        requestID: String
+        requestID: String,
+        from sourceDeviceID: String
     ) async -> WireChatStarted {
         guard let dispatch = delegates.dispatch else {
             return WireChatStarted(
                 requestID: requestID,
                 error: "This host can't accept mesh dispatches.")
         }
-        return await dispatch.runDispatchedChat(request, requestID: requestID)
+        guard !sourceDeviceID.isEmpty else {
+            return WireChatStarted(
+                requestID: requestID,
+                error: "Unauthenticated mesh dispatch.")
+        }
+        return await dispatch.runDispatchedChat(
+            request, requestID: requestID, from: sourceDeviceID)
+    }
+
+    /// The inbound materialization seam. Only a request carrying `materialize` is routed here;
+    /// the authenticated sending device comes from the connection and the payload cannot name it.
+    func materializeProject(
+        _ request: WireCreateProjectRequest,
+        from sourceDeviceID: String
+    ) async throws -> WireProjectCreated {
+        guard let dispatch = delegates.dispatch else {
+            throw WireError(
+                code: .unsupported, message: "This host can't materialize projects.")
+        }
+        guard !sourceDeviceID.isEmpty else {
+            throw WireError(
+                code: .unauthorized, message: "Unauthenticated materialization request.")
+        }
+        guard await dispatch.canMaterializeProjectsNow() else {
+            throw WireError(
+                code: .unsupported,
+                message: HydrangeaDispatchRefusalClass.transientPrefix
+                    + "This host is temporarily unavailable for project materialization.")
+        }
+        return try await dispatch.materializeProject(request, from: sourceDeviceID)
     }
 
     private var dispatchStore: any MeshDispatchPersisting {
@@ -244,90 +489,465 @@ extension HydrangeaNode {
         delegates.dispatch?.dispatchStore ?? UnavailableMeshDispatchStore.shared
     }
 
-    private func attemptDispatch(
+    /// RPC budgets frozen by slice-3 §4.2. Materialization matches the existing large clone
+    /// budget; the plain-clone arm keeps the budget it has always had.
+    static let materializeBudgetSeconds = 900.0
+    static let cloneBudgetSeconds = 180.0
+    static let startBudgetSeconds = 300.0
+    static let startRetryBudgetSeconds = 30.0
+
+    /// One deterministic ID per `(dispatch intent, host, acquisition mode, pin)`. Repeated
+    /// transport attempts for the same side effect reuse it, which is what lets the destination
+    /// treat a retry as the same acquisition; a different pin or a clone fallback gets a
+    /// different one. Never a fresh UUID minted inside a retry loop.
+    static func acquisitionRequestID(
+        intentID: String,
+        hostID: String,
+        mode: String,
+        pin: HydrangeaMaterializationPin?
+    ) -> String {
+        let digest = pin.map {
+            [$0.projectUUID.uuidString, $0.history.writerDeviceID, $0.history.manifestID,
+             String($0.history.snapshotSeq), $0.rootCheckout.writerDeviceID,
+             $0.rootCheckout.manifestID, String($0.rootCheckout.snapshotSeq),
+             $0.headBranch, $0.headTipSHA].joined(separator: "/")
+        } ?? "-"
+        // FNV-1a, not `Hasher`: the latter is seeded per process, so a retry after a relaunch
+        // would derive a different ID for the same side effect and lose idempotency.
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in "\(hostID)\u{1}\(mode)\u{1}\(digest)".utf8 {
+            hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01b3
+        }
+        return "\(intentID)-\(mode)-\(String(hash, radix: 16))"
+    }
+
+    /// Origin first, then every candidate whose folded proof says it holds this exact pin.
+    private static func sourceCandidates(
+        originDeviceID: String,
+        destinationHostID: String,
+        candidates: [MeshDispatchScorer.Candidate]
+    ) -> [String] {
+        var seen: Set<String> = [destinationHostID]
+        var ordered: [String] = []
+        let holders = candidates
+            .filter { $0.heldPinnedState == .complete }
+            .map(\.hostID)
+            .sorted()
+        for hostID in [originDeviceID] + holders where seen.insert(hostID).inserted {
+            ordered.append(hostID)
+        }
+        return ordered
+    }
+
+    func placementFacts(
+        pin: HydrangeaMaterializationPin?
+    ) async -> HydrangeaPlacementFacts {
+        guard let dispatch = delegates.dispatch else { return .unobserved }
+        return await dispatch.placementFacts(pin: pin)
+    }
+
+    /// A node with no dispatch delegate has no capture barrier to rerun, which is exactly the
+    /// pinless legacy route: take the parked request as it stands.
+    private func recaptureForDispatch(
         _ chat: HydrangeaChatDispatch
+    ) async -> HydrangeaDispatchRecapture {
+        guard let dispatch = delegates.dispatch else { return .recaptured(chat) }
+        return await dispatch.recaptureForDispatch(chat)
+    }
+
+    @discardableResult
+    private func persistDispatchAssignment(
+        intentID: String,
+        chat: HydrangeaChatDispatch,
+        createdAt: Date,
+        assignment: HydrangeaDispatchAssignment?,
+        durable: Bool = true
+    ) async -> Bool {
+        guard durable else { return false }
+        do {
+            // Same durable ID, so this is an atomic replacement of the parked row rather than a
+            // second row for the same intent.
+            try await dispatchStore.enqueueMeshDispatch(MeshDispatchRecord(
+                id: intentID,
+                projectID: chat.projectID,
+                message: chat.message,
+                model: chat.model,
+                effort: chat.effort,
+                auto: chat.auto,
+                createdAt: createdAt,
+                assignedHostID: assignment?.hostID,
+                assignedCreateRequest: assignment?.createRequest,
+                assignedStartRequest: assignment?.startRequest,
+                assignedAcquisition: assignment?.acquisition,
+                assignedIsCloudRunner: assignment.map(\.isCloudRunner)))
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func attemptDispatch(
+        _ chat: HydrangeaChatDispatch,
+        intentID: String,
+        createdAt: Date,
+        durable: Bool,
+        progress: (@Sendable (HydrangeaDispatchProgress) async -> Void)? = nil
     ) async -> HydrangeaDispatchLanding? {
-        let nodeCandidates = dispatchCandidates()
+        guard let originDeviceID = serverDependencies.ownerDeviceIDProvider.value()
+                ?? chat.context?.originDeviceID
+        else { return nil }
+
+        let pin = chat.materializationPin
+        let facts = await placementFacts(pin: pin)
+        let nodeCandidates = dispatchCandidates(facts: facts)
+        // An embedder-supplied snapshot is re-derived against the same facts rather than trusted
+        // for the three slice-3 values, whose decode defaults are compatibility, not authority.
         let requestCandidates = chat.context?.candidates.map {
             MeshDispatchScorer.Candidate(
                 hostID: $0.hostID,
                 presence: $0.presence,
                 live: $0.live,
-                canAcknowledgeDispatch: $0.canAcknowledgeDispatch)
+                canAcknowledgeDispatch: $0.canAcknowledgeDispatch,
+                welcomeCanMaterializeProjects:
+                    facts.materializeCapableHostIDs.contains($0.hostID),
+                projectionHostIsReady: facts.readyHostIDs?.contains($0.hostID) ?? true,
+                heldPinnedState: facts.heldPinnedStateByHost[$0.hostID] ?? .unknown)
         } ?? []
         let candidates = nodeCandidates.isEmpty ? requestCandidates : nodeCandidates
-        guard let originDeviceID = serverDependencies.ownerDeviceIDProvider.value()
-                ?? chat.context?.originDeviceID
-        else { return nil }
+
         var excluded = Set(chat.context?.excludedHostIDs ?? [])
         excluded.insert(originDeviceID)
+
         while let pick = MeshDispatchScorer.rank(
             candidates: candidates,
             project: chat.project,
             backend: nil,
             excluding: excluded,
-            cloneURL: chat.cloneURL
+            cloneURL: chat.cloneURL,
+            pin: pin,
+            mode: .dispatch
         ).first {
+            let hostID = pick.hostID
+            let isCloudRunner =
+                candidates.first { $0.hostID == hostID }?.presence.kind == .cloud
             let targetProjectID: ProjectID
-            if let held = pick.projectID {
-                targetProjectID = held
-            } else if let cloneURL = chat.cloneURL {
-                let requestID = UUID().uuidString
+            let acquisition: HydrangeaProjectAcquisition
+            var createRequest: WireCreateProjectRequest?
+
+            switch pick.acquisition {
+            case .holder(let projectID):
+                // The holder tier never creates or clones: the destination resolves its own
+                // applied-pin record from the start request.
+                targetProjectID = projectID
+                acquisition = .held
+
+            case .materialize:
+                // `existingProjectID` is deliberately unused: adoption is the destination's own
+                // decision from the descriptor it already has, and a project ID minted on this
+                // host is not one the destination can be told to reuse.
+                guard let pin else {
+                    excluded.insert(hostID)
+                    continue
+                }
+                let acquisitionID = Self.acquisitionRequestID(
+                    intentID: intentID, hostID: hostID, mode: "materialize", pin: pin)
+                let request = WireCreateProjectRequest(
+                    gitURL: "",
+                    branch: pin.headBranch,
+                    name: chat.projectName,
+                    requestID: acquisitionID,
+                    materialize: WireHydrangeaMaterializeSource(
+                        project: chat.project,
+                        pin: pin,
+                        fallbackCloneURL: chat.cloneURL,
+                        acquisitionRequestID: acquisitionID,
+                        sourceCandidates: Self.sourceCandidates(
+                            originDeviceID: originDeviceID,
+                            destinationHostID: hostID,
+                            candidates: candidates)))
+                createRequest = request
+                await progress?(.acquiring(hostID: hostID, acquisition: .materialized))
+                guard await persistDispatchAssignment(
+                    intentID: intentID, chat: chat, createdAt: createdAt,
+                    assignment: HydrangeaDispatchAssignment(
+                        hostID: hostID, createRequest: request, startRequest: nil,
+                        acquisition: nil, isCloudRunner: isCloudRunner),
+                    durable: durable)
+                else { return nil }
+                switch await performAcquisition(
+                    request, on: hostID, budget: Self.materializeBudgetSeconds
+                ) {
+                case .ambiguous:
+                    // Twice timed out: stay stuck to this host until it returns a terminal
+                    // journal result. Do not rerank — the project may already exist there.
+                    return nil
+                case .terminal:
+                    guard await persistDispatchAssignment(
+                        intentID: intentID, chat: chat, createdAt: createdAt,
+                        assignment: nil, durable: durable)
+                    else { return nil }
+                    excluded.insert(hostID)
+                    continue
+                case .succeeded(let created):
+                    guard let projectID = created.projectID else {
+                        guard await persistDispatchAssignment(
+                            intentID: intentID, chat: chat, createdAt: createdAt,
+                            assignment: nil, durable: durable)
+                        else { return nil }
+                        excluded.insert(hostID)
+                        continue
+                    }
+                    targetProjectID = projectID
+                    acquisition = created.acquisition ?? .materialized
+                }
+
+            case .clone:
+                guard let cloneURL = chat.cloneURL, !cloneURL.isEmpty else {
+                    excluded.insert(hostID)
+                    continue
+                }
                 let request = WireCreateProjectRequest(
                     gitURL: cloneURL,
                     branch: chat.cloneBranch,
-                    requestID: requestID)
-                guard let outcome = try? await createRemoteProject(
-                    request,
-                    on: pick.hostID,
-                    options: HydrangeaRequestOptions(timeoutSeconds: 180)),
-                      let created = outcome.projectID
-                else {
-                    excluded.insert(pick.hostID)
+                    requestID: Self.acquisitionRequestID(
+                        intentID: intentID, hostID: hostID, mode: "clone", pin: pin))
+                createRequest = request
+                await progress?(.acquiring(hostID: hostID, acquisition: .cloned))
+                guard await persistDispatchAssignment(
+                    intentID: intentID, chat: chat, createdAt: createdAt,
+                    assignment: HydrangeaDispatchAssignment(
+                        hostID: hostID, createRequest: request, startRequest: nil,
+                        acquisition: nil, isCloudRunner: isCloudRunner),
+                    durable: durable)
+                else { return nil }
+                switch await performAcquisition(
+                    request, on: hostID, budget: Self.cloneBudgetSeconds
+                ) {
+                case .ambiguous:
+                    return nil
+                case .terminal:
+                    guard await persistDispatchAssignment(
+                        intentID: intentID, chat: chat, createdAt: createdAt,
+                        assignment: nil, durable: durable)
+                    else { return nil }
+                    excluded.insert(hostID)
                     continue
+                case .succeeded(let created):
+                    guard let projectID = created.projectID else {
+                        guard await persistDispatchAssignment(
+                            intentID: intentID, chat: chat, createdAt: createdAt,
+                            assignment: nil, durable: durable)
+                        else { return nil }
+                        excluded.insert(hostID)
+                        continue
+                    }
+                    targetProjectID = projectID
+                    // An old receiver answers a plain clone with no acquisition at all; that nil
+                    // is read as `.cloned` only on this arm.
+                    acquisition = created.acquisition ?? .cloned
                 }
-                targetProjectID = created
-            } else {
-                excluded.insert(pick.hostID)
-                continue
             }
 
-            let requestID = UUID().uuidString
-            let request = StartChatRequest(
+            let startRequest = StartChatRequest(
                 projectID: targetProjectID,
                 message: chat.message,
                 model: chat.model,
                 effort: chat.effort,
                 auto: chat.auto,
-                requestID: requestID,
+                requestID: Self.acquisitionRequestID(
+                    intentID: intentID, hostID: hostID, mode: "start", pin: pin),
                 hydrangeaOriginDeviceID: originDeviceID,
-                sshOverCloudflared: chat.sshOverCloudflared)
-            var outcome = try? await startDispatchedChat(
-                request,
-                on: pick.hostID,
-                options: HydrangeaRequestOptions(timeoutSeconds: 10))
-            if outcome == nil {
-                outcome = try? await startDispatchedChat(
-                    request,
-                    on: pick.hostID,
-                    options: HydrangeaRequestOptions(timeoutSeconds: 5))
-            }
-            if let sessionID = outcome?.sessionID {
-                if let client = currentCommittedClient() {
-                    _ = await client.runtime.sendCommand(.listSessions, to: pick.hostID)
-                    _ = await client.runtime.sendCommand(.listDashboard, to: pick.hostID)
-                }
-                let candidate = candidates.first { $0.hostID == pick.hostID }
+                sshOverCloudflared: chat.sshOverCloudflared,
+                materializedCheckout: acquisition == .cloned ? nil : pin)
+            guard await persistDispatchAssignment(
+                intentID: intentID, chat: chat, createdAt: createdAt,
+                assignment: HydrangeaDispatchAssignment(
+                    hostID: hostID, createRequest: createRequest, startRequest: startRequest,
+                    acquisition: acquisition, isCloudRunner: isCloudRunner),
+                durable: durable)
+            else { return nil }
+
+            await progress?(.starting(hostID: hostID))
+            switch await performStart(startRequest, on: hostID) {
+            case .ambiguous:
+                // The session may exist. Same sticky rule as an ambiguous acquisition.
+                return nil
+            case .terminal:
+                guard await persistDispatchAssignment(
+                    intentID: intentID, chat: chat, createdAt: createdAt,
+                    assignment: nil, durable: durable)
+                else { return nil }
+                excluded.insert(hostID)
+                continue
+            case .succeeded(let sessionID):
+                await refreshRemoteViews(on: hostID)
                 return HydrangeaDispatchLanding(
-                    hostID: pick.hostID,
+                    hostID: hostID,
                     sessionID: sessionID,
                     projectID: chat.projectID,
-                    cloned: pick.mustClone,
-                    isCloudRunner: candidate?.presence.kind == .cloud)
+                    cloned: acquisition == .cloned,
+                    isCloudRunner: isCloudRunner,
+                    acquisition: acquisition)
             }
-            excluded.insert(pick.hostID)
         }
+        await progress?(.waitingForHost)
         return nil
+    }
+
+    /// Reconcile an assignment an ambiguous side effect left behind. Only the persisted requests
+    /// are sent, against only the persisted host, and no ranking happens until that host returns
+    /// something terminal.
+    private func resumeStickyDispatch(
+        _ record: MeshDispatchRecord,
+        chat: HydrangeaChatDispatch
+    ) async -> HydrangeaDispatchLanding? {
+        guard let hostID = record.assignedHostID else { return nil }
+        let isCloudRunner = record.assignedIsCloudRunner ?? false
+        var acquisition = record.assignedAcquisition
+        var startRequest = record.assignedStartRequest
+
+        if startRequest == nil {
+            guard let createRequest = record.assignedCreateRequest,
+                  let originDeviceID = serverDependencies.ownerDeviceIDProvider.value()
+                    ?? chat.context?.originDeviceID
+            else {
+                await clearStickyAssignment(record, chat: chat)
+                return nil
+            }
+            let isMaterialize = createRequest.materialize != nil
+            switch await performAcquisition(
+                createRequest,
+                on: hostID,
+                budget: isMaterialize ? Self.materializeBudgetSeconds : Self.cloneBudgetSeconds
+            ) {
+            case .ambiguous:
+                return nil
+            case .terminal:
+                await clearStickyAssignment(record, chat: chat)
+                return nil
+            case .succeeded(let created):
+                guard let projectID = created.projectID else {
+                    await clearStickyAssignment(record, chat: chat)
+                    return nil
+                }
+                // The pin comes off the persisted request, never off today's project state.
+                let pin = createRequest.materialize?.pin
+                let resolved = created.acquisition ?? (isMaterialize ? .materialized : .cloned)
+                let request = StartChatRequest(
+                    projectID: projectID,
+                    message: record.message,
+                    model: record.model,
+                    effort: record.effort,
+                    auto: record.auto,
+                    requestID: Self.acquisitionRequestID(
+                        intentID: record.id, hostID: hostID, mode: "start", pin: pin),
+                    hydrangeaOriginDeviceID: originDeviceID,
+                    sshOverCloudflared: chat.sshOverCloudflared,
+                    materializedCheckout: resolved == .cloned ? nil : pin)
+                acquisition = resolved
+                startRequest = request
+                await persistDispatchAssignment(
+                    intentID: record.id, chat: chat, createdAt: record.createdAt,
+                    assignment: HydrangeaDispatchAssignment(
+                        hostID: hostID, createRequest: createRequest, startRequest: request,
+                        acquisition: resolved, isCloudRunner: isCloudRunner))
+            }
+        }
+
+        guard let startRequest, let acquisition else {
+            await clearStickyAssignment(record, chat: chat)
+            return nil
+        }
+        switch await performStart(startRequest, on: hostID) {
+        case .ambiguous:
+            return nil
+        case .terminal:
+            await clearStickyAssignment(record, chat: chat)
+            return nil
+        case .succeeded(let sessionID):
+            await refreshRemoteViews(on: hostID)
+            return HydrangeaDispatchLanding(
+                hostID: hostID,
+                sessionID: sessionID,
+                projectID: record.projectID,
+                cloned: acquisition == .cloned,
+                isCloudRunner: isCloudRunner,
+                acquisition: acquisition)
+        }
+    }
+
+    private func clearStickyAssignment(
+        _ record: MeshDispatchRecord,
+        chat: HydrangeaChatDispatch
+    ) async {
+        await persistDispatchAssignment(
+            intentID: record.id, chat: chat, createdAt: record.createdAt, assignment: nil)
+    }
+
+    private func performAcquisition(
+        _ request: WireCreateProjectRequest,
+        on hostID: String,
+        budget: Double
+    ) async -> HydrangeaDispatchAttempt<WireProjectCreated> {
+        let first = await sendAcquisition(request, on: hostID, budget: budget)
+        guard case .ambiguous = first else { return first }
+        // Same request ID, same host: this re-asks for the one side effect rather than ordering
+        // a second one.
+        return await sendAcquisition(request, on: hostID, budget: budget)
+    }
+
+    private func sendAcquisition(
+        _ request: WireCreateProjectRequest,
+        on hostID: String,
+        budget: Double
+    ) async -> HydrangeaDispatchAttempt<WireProjectCreated> {
+        do {
+            let created = try await createRemoteProject(
+                request,
+                on: hostID,
+                options: HydrangeaRequestOptions(timeoutSeconds: budget))
+            if HydrangeaDispatchRefusalClass.isTransient(created.error) { return .ambiguous }
+            guard created.error == nil, created.projectID != nil else { return .terminal }
+            return .succeeded(created)
+        } catch {
+            // Every `HydrangeaRemoteRequestError` is a transport outcome: the destination may
+            // have done the work and lost the reply, which §4.2 calls ambiguous, not failed.
+            return .ambiguous
+        }
+    }
+
+    private func performStart(
+        _ request: StartChatRequest,
+        on hostID: String
+    ) async -> HydrangeaDispatchAttempt<SessionID> {
+        let first = await sendStart(request, on: hostID, budget: Self.startBudgetSeconds)
+        guard case .ambiguous = first else { return first }
+        return await sendStart(request, on: hostID, budget: Self.startRetryBudgetSeconds)
+    }
+
+    private func sendStart(
+        _ request: StartChatRequest,
+        on hostID: String,
+        budget: Double
+    ) async -> HydrangeaDispatchAttempt<SessionID> {
+        do {
+            let started = try await startDispatchedChat(
+                request,
+                on: hostID,
+                options: HydrangeaRequestOptions(timeoutSeconds: budget))
+            if HydrangeaDispatchRefusalClass.isTransient(started.error) { return .ambiguous }
+            guard started.error == nil else { return .terminal }
+            guard let sessionID = started.sessionID else { return .ambiguous }
+            return .succeeded(sessionID)
+        } catch {
+            return .ambiguous
+        }
+    }
+
+    private func refreshRemoteViews(on hostID: String) async {
+        guard let client = currentCommittedClient() else { return }
+        _ = await client.runtime.sendCommand(.listSessions, to: hostID)
+        _ = await client.runtime.sendCommand(.listDashboard, to: hostID)
     }
 
     private func acquireDispatchOperation() async {

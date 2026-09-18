@@ -121,7 +121,7 @@ struct HydrangeaDurabilityPolicyTests {
     @MainActor
     @Test("Typed policy updates retain settings-driven cadence reconfiguration")
     func typedPolicyUpdatesCadence() async throws {
-        let service = HydrangeaService(
+        let service = HydrangeaService.unsafeUnlatchedForTesting(
             root: FileManager.default.temporaryDirectory
                 .appendingPathComponent("hydrangea-policy-service-\(UUID().uuidString)"),
             ownerDeviceID: { "self" })
@@ -135,7 +135,7 @@ struct HydrangeaDurabilityPolicyTests {
     @MainActor
     @Test("Advertisement is absent before policy and populated afterward")
     func advertisementRequiresPolicy() async throws {
-        let service = HydrangeaService(
+        let service = HydrangeaService.unsafeUnlatchedForTesting(
             root: FileManager.default.temporaryDirectory
                 .appendingPathComponent("hydrangea-advertisement-\(UUID().uuidString)"),
             ownerDeviceID: { "self" },
@@ -157,7 +157,7 @@ struct HydrangeaDurabilityPolicyTests {
     @MainActor
     @Test("Unknown usage fails closed in optimize mode")
     func unknownUsageFailsClosed() async throws {
-        let service = HydrangeaService(
+        let service = HydrangeaService.unsafeUnlatchedForTesting(
             root: FileManager.default.temporaryDirectory
                 .appendingPathComponent("hydrangea-unknown-usage-\(UUID().uuidString)"),
             ownerDeviceID: { "self" },
@@ -185,7 +185,7 @@ struct HydrangeaDurabilityPolicyTests {
     func serviceWithoutUsageProviderMeasuresItsOwnStore() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("hydrangea-measured-usage-\(UUID().uuidString)")
-        let service = HydrangeaService(
+        let service = HydrangeaService.unsafeUnlatchedForTesting(
             root: root,
             ownerDeviceID: { "self" },
             volumeFreeProvider: { 100 * 1_073_741_824 })
@@ -249,8 +249,9 @@ struct HydrangeaDurabilityPolicyTests {
 
         // Seed one project with a verifiable head, the shape every upgraded Mac launches with.
         let project = UUID()
-        let builder = HydrangeaService(root: root, ownerDeviceID: { "self" })
-        let crypto = HydrangeaCrypto(projectKey: builder.custody.ensureKey(for: project))
+        let builder = HydrangeaService.unsafeUnlatchedForTesting(
+            root: root, ownerDeviceID: { "self" })
+        let crypto = HydrangeaCrypto(projectKey: try builder.custody.ensureKey(for: project))
         let manifest = HydrangeaManifest(
             project: .init(uuid: project),
             stream: .history,
@@ -307,6 +308,31 @@ struct HydrangeaDurabilityPolicyTests {
 
         await node.start()
         #expect(recorder.values == [true])
+        await node.stop()
+    }
+
+    /// The node's single project mutation fence reaches the service the durability box installs.
+    ///
+    /// It cannot be observed through `HydrangeaDurabilityRuntime`, which deliberately does not
+    /// model project arbitration, so the box asks the runtime for its concrete service and assigns
+    /// the factory's fence before anything can produce with it. Without that wire a dispatch
+    /// capture has no waiting reader lease to take and refuses with `.ineligible(.fenceUnavailable)`
+    /// — materialization would be dead on a real node while every unit test still passed.
+    @Test("A node-constructed durability runtime's service carries the node's project fence")
+    func nodeInstalledServiceCarriesTheProjectMutationFence() async throws {
+        let provider = HydrangeaOwnerDeviceIDProvider()
+        // The live factory: exactly what ships, and the only conformer that answers
+        // `hydrangeaService` with anything.
+        let runtime = NodeTestRuntime(ownerDeviceIDProvider: provider)
+        let node = runtime.makeNode(enabled: [.lan])
+
+        await node.start()
+
+        let box = await node.durabilityRuntimeBox
+        let service = try #require(
+            await box.withRuntime { installed in await installed.hydrangeaService } ?? nil)
+        let installedFence = await MainActor.run { service.projectMutationFence }
+        #expect(await installedFence === node.projectMutationFence)
         await node.stop()
     }
 }

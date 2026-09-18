@@ -24,20 +24,56 @@ extension HydrangeaNode {
             },
             leases: manifest.leases,
             sealingPublicKey: manifest.sealingPublicKey,
-            tombstones: tombstones)
+            tombstones: tombstones,
+            landedProjectKeyRevisions: manifest.landedProjectKeyRevisions)
     }
 
+    /// Answers a `credentialNeeded` whose requester is not known — a transport that cannot tell us
+    /// which authenticated peer asked. The delegate's identity-free seal refuses every kind whose
+    /// audience depends on the recipient, so this path can offer no project keys.
     func clientSealCredentials(
         _ need: WireCredentialNeed,
+        generationID: UInt64
+    ) async -> SealedCredentialEnvelope? {
+        await sealCredentials(need, requester: nil, generationID: generationID)
+    }
+
+    /// Answers a `credentialNeeded` that arrived on an authenticated connection: `deviceID` is the
+    /// pin-verified peer and `kind` its locally pinned kind, both supplied by the transport rather
+    /// than read out of the need. This is the only path that can seal Hydrangea project keys, and
+    /// the delegate still decides whether this particular requester may have them (slice-4 §3.3).
+    func clientSealCredentials(
+        _ need: WireCredentialNeed,
+        requestedBy deviceID: String,
+        kind: PeerKind,
+        generationID: UInt64
+    ) async -> SealedCredentialEnvelope? {
+        await sealCredentials(
+            need, requester: (deviceID: deviceID, kind: kind), generationID: generationID)
+    }
+
+    private func sealCredentials(
+        _ need: WireCredentialNeed,
+        requester: (deviceID: String, kind: PeerKind)?,
         generationID: UInt64
     ) async -> SealedCredentialEnvelope? {
         guard currentCommittedClient(expectedGenerationID: generationID) != nil,
               let delegate = delegates.credentials
         else { return nil }
         guard let tombstones = await credentialTombstones() else { return nil }
-        guard let envelope = await delegate.sealCredentials(
-            for: need,
-            tombstones: tombstones),
+        let sealed: SealedCredentialEnvelope?
+        if let requester {
+            sealed = await delegate.sealCredentials(
+                for: need,
+                requestedBy: requester.deviceID,
+                kind: requester.kind,
+                tombstones: tombstones)
+        } else {
+            sealed = await delegate.sealCredentials(
+                for: need,
+                tombstones: tombstones)
+        }
+        guard let envelope = sealed,
               currentCommittedClient(expectedGenerationID: generationID) != nil
         else { return nil }
         let records = envelope.records.filter { record in
@@ -46,8 +82,34 @@ extension HydrangeaNode {
         return records.isEmpty ? nil : SealedCredentialEnvelope(records: records)
     }
 
+    /// Lands a `credentialUpdate` whose sender is not known — a transport that cannot tell us which
+    /// authenticated peer pushed it. The delegate's identity-free landing has no project-key arm, so
+    /// this path merges no key bundles.
     func clientLandCredentialUpdate(
         _ envelope: SealedCredentialEnvelope,
+        generationID: UInt64
+    ) async {
+        await landCredentialUpdate(envelope, producer: nil, generationID: generationID)
+    }
+
+    /// Lands a `credentialUpdate` that arrived on an authenticated connection: `deviceID` is the
+    /// pin-verified sender and `kind` its locally pinned kind, both supplied by the transport rather
+    /// than read out of the envelope. This is the only path that can land Hydrangea project keys —
+    /// a runner's aggregate is keyed by the authenticated producer — and the delegate still decides
+    /// whether this particular sender may produce them (slice-4 §3.2, §6.3).
+    func clientLandCredentialUpdate(
+        _ envelope: SealedCredentialEnvelope,
+        from deviceID: String,
+        kind: PeerKind,
+        generationID: UInt64
+    ) async {
+        await landCredentialUpdate(
+            envelope, producer: (deviceID: deviceID, kind: kind), generationID: generationID)
+    }
+
+    private func landCredentialUpdate(
+        _ envelope: SealedCredentialEnvelope,
+        producer: (deviceID: String, kind: PeerKind)?,
         generationID: UInt64
     ) async {
         guard currentCommittedClient(expectedGenerationID: generationID) != nil,
@@ -58,7 +120,15 @@ extension HydrangeaNode {
             !tombstones.suppresses(kind: record.kind, updatedAt: record.updatedAt)
         })
         guard !filtered.records.isEmpty else { return }
-        _ = await delegate.landCredentialUpdate(filtered, tombstones: tombstones)
+        if let producer {
+            _ = await delegate.landCredentialUpdate(
+                filtered,
+                from: producer.deviceID,
+                kind: producer.kind,
+                tombstones: tombstones)
+        } else {
+            _ = await delegate.landCredentialUpdate(filtered, tombstones: tombstones)
+        }
     }
 
     func clientLandCredentialRevocation(

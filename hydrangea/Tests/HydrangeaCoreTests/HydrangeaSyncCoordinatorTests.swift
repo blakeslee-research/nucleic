@@ -85,7 +85,7 @@ struct HydrangeaSyncCoordinatorTests {
             fetchHeads: { [weak mesh] peer, project in
                 guard let mesh, mesh.isReachable(peer), let peerStore = mesh.stores[peer]
                 else { return nil }
-                let heads = await peerStore.heads(projectUUID: project ?? self.projectUUID)
+                let heads = await peerStore.writerHeads(projectUUID: project ?? self.projectUUID)
                 return Array(heads.values)
             },
             fetchManifests: { [weak mesh] peer, project, ids in
@@ -120,6 +120,47 @@ struct HydrangeaSyncCoordinatorTests {
         return (store, coordinator)
     }
 
+    private func makeReceiver(
+        _ name: String, root: URL, source: HydrangeaShardStore,
+        transportClass: HydrangeaSyncCoordinator.TransportClass = .direct,
+        manifestDelayNanoseconds: UInt64 = 0,
+        relayPayloadLimit: UInt64 = HydrangeaSyncCoordinator.defaultRelayPayloadLimit,
+        holdDecision: @escaping HoldDecisionProvider = { _, _ in .pinned },
+        capacityAdmission: @escaping CapacityAdmissionProvider = { _ in .admitted(nil) },
+        ledgerWriter: @escaping @Sendable (UUID, HydrangeaHoldDecision, Date) async throws -> Void =
+            { _, _, _ in }
+    ) -> (store: HydrangeaShardStore, coordinator: HydrangeaSyncCoordinator) {
+        let store = HydrangeaShardStore(
+            root: root.appendingPathComponent(name, isDirectory: true), keyProvider: { [key] _ in key })
+        let transport = HydrangeaSyncCoordinator.PeerTransport(
+            fetchHeads: { _, project in
+                Array(await source.writerHeads(projectUUID: project ?? self.projectUUID).values)
+            },
+            fetchManifests: { _, project, ids in
+                if manifestDelayNanoseconds > 0 {
+                    try? await Task.sleep(nanoseconds: manifestDelayNanoseconds)
+                }
+                var result: [String: Data] = [:]
+                for id in ids {
+                    result[id] = await source.manifestBlob(id: id, projectUUID: project)
+                }
+                return result
+            },
+            fetchShards: { _, project, ids in
+                var result: [String: Data] = [:]
+                for id in ids { result[id] = await source.shard(id: id, projectUUID: project) }
+                return result
+            },
+            transportClass: { _ in transportClass })
+        return (
+            store,
+            HydrangeaSyncCoordinator(
+                store: store, keyProvider: { [key] _ in key }, transport: transport,
+                maxConcurrentChains: 3, relayPayloadLimit: relayPayloadLimit,
+                holdDecision: holdDecision, capacityAdmission: capacityAdmission,
+                ledgerWriter: ledgerWriter))
+    }
+
     private func tempRoot() throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("hydrangea-sync-\(UUID().uuidString)", isDirectory: true)
@@ -149,6 +190,42 @@ struct HydrangeaSyncCoordinatorTests {
         let head = manifest.head(manifestID: sealedManifest.id)
         try await store.advanceHead(head)
         return (head, sealedManifest.id)
+    }
+
+    @discardableResult
+    private func putProjectContentManifest(
+        on store: HydrangeaShardStore, writer: String, seq: UInt64,
+        gen: UInt64 = 1, parent: String? = nil,
+        stream: HydrangeaStreamKind = .history, keyGeneration: UInt64? = nil,
+        payload: String? = nil
+    ) async throws -> (head: HydrangeaHead, manifestID: String, shardID: String) {
+        let sealed = try crypto.seal(Data((payload ?? "\(writer)-\(gen)-\(seq)").utf8))
+        try await store.putShard(
+            ciphertext: sealed.ciphertext, expectedID: sealed.id, projectUUID: projectUUID)
+        let manifest = HydrangeaManifest(
+            project: .init(uuid: projectUUID), stream: stream,
+            ownerDeviceID: writer, ownerGeneration: gen, snapshotSeq: seq,
+            parentManifest: parent, payloadKind: .gitPack,
+            shards: [.init(id: sealed.id, byteCount: UInt64(sealed.ciphertext.count))],
+            createdAtMs: seq, keyGeneration: keyGeneration)
+        let sealedManifest = try manifest.sealed(with: crypto)
+        try await store.putManifest(
+            ciphertext: sealedManifest.ciphertext, expectedID: sealedManifest.id,
+            projectUUID: projectUUID)
+        return (manifest.head(manifestID: sealedManifest.id), sealedManifest.id, sealed.id)
+    }
+
+    private func replacing(
+        _ head: HydrangeaHead, manifestID: String? = nil,
+        ownerDeviceID: String? = nil, keyGeneration: UInt64? = nil,
+        retention: HydrangeaHeadRetention? = nil
+    ) -> HydrangeaHead {
+        HydrangeaHead(
+            key: head.key, manifestID: manifestID ?? head.manifestID,
+            ownerGeneration: head.ownerGeneration, snapshotSeq: head.snapshotSeq,
+            keyMissing: head.keyMissing, retention: retention ?? head.retention,
+            ownerDeviceID: ownerDeviceID ?? head.ownerDeviceID,
+            keyGeneration: keyGeneration ?? head.keyGeneration)
     }
 
     private var chainKey: HydrangeaStreamKey {
@@ -283,6 +360,491 @@ struct HydrangeaSyncCoordinatorTests {
         #expect(await keyless.store.heads(projectUUID: projectUUID)[chainKey] == nil)
     }
 
+    // MARK: - Project-content writer lanes
+
+    @Test func projectWriterLanesConvergeAndPeerReplacementCannotRegressLocalState() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mesh = Mesh()
+        let source = makeMember("source", mesh: mesh, root: root)
+        let receiver = makeMember("receiver", mesh: mesh, root: root)
+        mesh.setReachable(["source", "receiver"])
+
+        let a1 = try await putProjectContentManifest(on: source.store, writer: "writer-a", seq: 1)
+        try await source.store.advanceHead(a1.head)
+        let a2 = try await putProjectContentManifest(
+            on: source.store, writer: "writer-a", seq: 2, parent: a1.manifestID)
+        try await source.store.advanceHead(a2.head)
+        let b1 = try await putProjectContentManifest(on: source.store, writer: "writer-b", seq: 1)
+        try await source.store.advanceHead(b1.head)
+        let aKey = HydrangeaStoredHeadKey(head: a2.head)
+        let bKey = HydrangeaStoredHeadKey(head: b1.head)
+
+        await receiver.coordinator.reconcile(projectUUID: projectUUID, peers: ["source"])
+        let local = await receiver.store.writerHeads(projectUUID: projectUUID)
+        #expect(local[aKey] == a2.head)
+        #expect(local[bKey] == b1.head)
+        #expect((await receiver.coordinator.peerWriterHeadState())["source"]?[aKey] == a2.head)
+        #expect((await receiver.coordinator.peerWriterHeadState())["source"]?[bKey] == b1.head)
+        #expect((await receiver.coordinator.peerHeadState())["source"]?[a2.head.key] == nil)
+
+        await receiver.coordinator.replacePeerProjectHeads(
+            [a1.head], peer: "source", projectUUID: projectUUID, observedAt: Date())
+        let replaced = try #require(
+            (await receiver.coordinator.peerWriterHeadState())["source"])
+        #expect(replaced[aKey] == a1.head)
+        #expect(replaced[bKey] == nil)
+        #expect(await receiver.store.writerHeads(projectUUID: projectUUID)[aKey] == a2.head)
+        #expect(await receiver.store.writerHeads(projectUUID: projectUUID)[bKey] == b1.head)
+
+        await receiver.coordinator.replacePeerProjectHeads(
+            [], peer: "source", projectUUID: projectUUID, observedAt: Date())
+        #expect((await receiver.coordinator.peerWriterHeadState())["source"] == nil)
+        #expect(await receiver.store.writerHeads(projectUUID: projectUUID)[aKey] == a2.head)
+        #expect(await receiver.store.writerHeads(projectUUID: projectUUID)[bKey] == b1.head)
+    }
+
+    @Test func equalPositionConflictAndDurabilityAreIsolatedPerWriterLane() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mesh = Mesh()
+        let member = makeMember("member", mesh: mesh, root: root)
+        let a = try await putProjectContentManifest(on: member.store, writer: "writer-a", seq: 1)
+        let b = try await putProjectContentManifest(on: member.store, writer: "writer-b", seq: 1)
+        let aRewrite = replacing(a.head, manifestID: "writer-a-rewrite")
+        let aKey = HydrangeaStoredHeadKey(head: a.head)
+        let bKey = HydrangeaStoredHeadKey(head: b.head)
+
+        await member.coordinator.replacePeerProjectHeads(
+            [a.head, aRewrite, b.head], peer: "peer", projectUUID: projectUUID,
+            observedAt: Date())
+
+        #expect(
+            await member.coordinator.durability(of: a.head, replicaSet: ["peer"])
+                == .notProtected(reason: "no replica holds it yet"))
+        #expect(
+            await member.coordinator.durability(of: b.head, replicaSet: ["peer"])
+                == .protected(holders: 2))
+        let inventory = try #require((await member.coordinator.peerWriterHeadState())["peer"])
+        #expect(inventory[aKey] == a.head)
+        #expect(inventory[bKey] == b.head)
+    }
+
+    @Test func holderConfirmationIsPerLaneAndSuppressesLegacyWriterlessClaims() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = HydrangeaShardStore(
+            root: root.appendingPathComponent("confirm-lanes"), keyProvider: { [key] _ in key })
+        let a = try await putProjectContentManifest(on: store, writer: "writer-a", seq: 1)
+        let b = try await putProjectContentManifest(on: store, writer: "writer-b", seq: 1)
+        let legacyA = HydrangeaHead(
+            key: a.head.key, manifestID: a.head.manifestID,
+            ownerGeneration: a.head.ownerGeneration, snapshotSeq: a.head.snapshotSeq)
+        let rewrittenA = replacing(a.head, manifestID: "writer-a-rewrite")
+        let replies = HeadReplies([
+            "a-only": [a.head], "b-only": [b.head], "both": [a.head, b.head],
+            "legacy": [legacyA], "other-writer": [replacing(b.head, manifestID: a.manifestID)],
+            "duplicate-a": [a.head, rewrittenA, b.head],
+        ])
+        let coordinator = HydrangeaSyncCoordinator(
+            store: store, keyProvider: { [key] _ in key },
+            transport: .init(
+                fetchHeads: { peer, _ in replies.reply(peer) },
+                fetchManifests: { _, _, _ in [:] }, fetchShards: { _, _, _ in [:] }),
+            holdDecision: { _, _ in .pinned },
+            capacityAdmission: { _ in .admitted(nil) }, ledgerWriter: { _, _, _ in })
+        let aKey = HydrangeaStoredHeadKey(head: a.head)
+        let bKey = HydrangeaStoredHeadKey(head: b.head)
+
+        let confirmed = await coordinator.confirmedHoldersByLane(
+            projectUUID: projectUUID, heads: [aKey: a.head, bKey: b.head],
+            among: [
+                "a-only", "b-only", "both", "legacy", "other-writer", "duplicate-a",
+            ])
+
+        #expect(confirmed[aKey] == ["a-only", "both"])
+        #expect(confirmed[bKey] == ["b-only", "both", "duplicate-a"])
+    }
+
+    @Test func ownerProofCacheAndManifestWalkCannotCrossWriterOrKeyGeneration() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = HydrangeaShardStore(
+            root: root.appendingPathComponent("proof-source"), keyProvider: { [key] _ in key })
+        let validA = try await putProjectContentManifest(
+            on: source, writer: "writer-a", seq: 1, keyGeneration: 1)
+        let receiver = makeReceiver("proof-receiver", root: root, source: source)
+        await receiver.coordinator.observeHeadAdvanced(validA.head, from: "source")
+        let aKey = HydrangeaStoredHeadKey(head: validA.head)
+        #expect(await receiver.store.writerHeads(projectUUID: projectUUID)[aKey] == validA.head)
+
+        // The target blob is already local and cached as writer A. Reusing its exact coordinates
+        // while claiming writer B must still re-check B's independent cache lane and quarantine it.
+        let forgedB = replacing(validA.head, ownerDeviceID: "writer-b")
+        let bKey = HydrangeaStoredHeadKey(head: forgedB)
+        await receiver.coordinator.observeHeadAdvanced(forgedB, from: "source")
+        #expect(await receiver.store.writerHeads(projectUUID: projectUUID)[bKey] == nil)
+        #expect(await receiver.store.writerHeads(projectUUID: projectUUID)[aKey] == validA.head)
+
+        let wrongKeyHead = replacing(validA.head, ownerDeviceID: "writer-c", keyGeneration: 2)
+        let wrongKeyReceiver = makeReceiver("wrong-target-key", root: root, source: source)
+        await wrongKeyReceiver.coordinator.observeHeadAdvanced(wrongKeyHead, from: "source")
+        #expect(
+            await wrongKeyReceiver.store.writerHeads(projectUUID: projectUUID)[
+                HydrangeaStoredHeadKey(head: wrongKeyHead)] == nil)
+
+        let foreignParent = try await putProjectContentManifest(
+            on: source, writer: "parent-writer", seq: 1)
+        let ownerChild = try await putProjectContentManifest(
+            on: source, writer: "child-writer", seq: 2, parent: foreignParent.manifestID)
+        let wrongParentOwner = makeReceiver("wrong-parent-owner", root: root, source: source)
+        await wrongParentOwner.coordinator.observeHeadAdvanced(ownerChild.head, from: "source")
+        #expect(
+            await wrongParentOwner.store.writerHeads(projectUUID: projectUUID)[
+                HydrangeaStoredHeadKey(head: ownerChild.head)] == nil)
+
+        let oldKeyParent = try await putProjectContentManifest(
+            on: source, writer: "rotating-writer", seq: 1, keyGeneration: 2)
+        let newKeyChild = try await putProjectContentManifest(
+            on: source, writer: "rotating-writer", seq: 2, parent: oldKeyParent.manifestID,
+            keyGeneration: nil)
+        let wrongParentKey = makeReceiver("wrong-parent-key", root: root, source: source)
+        await wrongParentKey.coordinator.observeHeadAdvanced(newKeyChild.head, from: "source")
+        #expect(
+            await wrongParentKey.store.writerHeads(projectUUID: projectUUID)[
+                HydrangeaStoredHeadKey(head: newKeyChild.head)] == nil)
+    }
+
+    /// The lane of a writer-less project head is the one its *manifest* seals, and nothing else.
+    /// Whoever relays it is a holder, not an authority: an old-build mirror passing on another
+    /// device's keyless head must land it in that device's named lane. Requiring the sender to be
+    /// the owner meant that with the writer offline and only legacy mirrors holding the data,
+    /// back-fill simply halted. What a relayer still cannot do is *move* the lane — the manifest is
+    /// sealed under the project key, so a head claiming an owner the manifest does not name is
+    /// refused however it arrived.
+    @Test func legacyWriterlessProjectHeadTakesItsManifestOwnersLaneFromAnyRelay() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = HydrangeaShardStore(
+            root: root.appendingPathComponent("legacy-source"), keyProvider: { [key] _ in key })
+        let made = try await putProjectContentManifest(on: source, writer: "legacy-owner", seq: 1)
+        let legacy = HydrangeaHead(
+            key: made.head.key, manifestID: made.head.manifestID,
+            ownerGeneration: made.head.ownerGeneration, snapshotSeq: made.head.snapshotSeq)
+        let namedKey = HydrangeaStoredHeadKey(
+            streamKey: legacy.key, writerDeviceID: "legacy-owner")
+
+        let direct = makeReceiver("legacy-direct", root: root, source: source)
+        await direct.coordinator.observeHeadAdvanced(legacy, from: "legacy-owner")
+        #expect(await direct.store.writerHeads(projectUUID: projectUUID)[namedKey]?.manifestID
+            == legacy.manifestID)
+        #expect(
+            await direct.store.writerHeads(projectUUID: projectUUID)[
+                HydrangeaStoredHeadKey(streamKey: legacy.key)] == nil)
+
+        // Relayed by a device that is not the writer: the same single named lane, no keyless one
+        // beside it. This is the case that used to store nothing at all.
+        let relayed = makeReceiver("legacy-relayed", root: root, source: source)
+        await relayed.coordinator.observeHeadAdvanced(legacy, from: "legacy-mirror")
+        let relayedHeads = await relayed.store.writerHeads(projectUUID: projectUUID)
+        #expect(relayedHeads.count == 1)
+        #expect(relayedHeads[namedKey]?.manifestID == legacy.manifestID)
+        #expect(relayedHeads[namedKey]?.ownerDeviceID == "legacy-owner")
+        #expect(relayedHeads[HydrangeaStoredHeadKey(streamKey: legacy.key)] == nil)
+
+        let forged = makeReceiver("legacy-forged", root: root, source: source)
+        await forged.coordinator.observeHeadAdvanced(
+            replacing(legacy, ownerDeviceID: "legacy-mirror"), from: "legacy-mirror")
+        #expect(await forged.store.writerHeads(projectUUID: projectUUID).isEmpty)
+    }
+
+    /// One lineage, a mixed fleet: an old build advertises the project head with no writer on it
+    /// while an upgraded peer advertises the same head in its writer's lane. Back-fill has to
+    /// resolve the keyless advertisement to the lane its manifest seals *before* anything durable
+    /// keys off it. Persisting both `(streamKey, nil)` and `(streamKey, "writer-a")` for one
+    /// manifest owner is not a transient untidiness but a brick: the next strict load migrates the
+    /// keyless entry onto the named one, collides, and throws for good — after which
+    /// ``HydrangeaShardStore/writerHeads(projectUUID:)`` swallows the error and serves nothing.
+    @Test func mixedFleetLegacyAndUpgradedAdvertisementsCollapseToOneWriterLane() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = HydrangeaShardStore(
+            root: root.appendingPathComponent("mixed-source"), keyProvider: { [key] _ in key })
+        let made = try await putProjectContentManifest(on: source, writer: "writer-a", seq: 1)
+        let legacy = HydrangeaHead(
+            key: made.head.key, manifestID: made.head.manifestID,
+            ownerGeneration: made.head.ownerGeneration, snapshotSeq: made.head.snapshotSeq)
+        let replies = HeadReplies(["legacy-peer": [legacy], "upgraded-peer": [made.head]])
+        let receiverRoot = root.appendingPathComponent("mixed-receiver")
+        let store = HydrangeaShardStore(root: receiverRoot, keyProvider: { [key] _ in key })
+        let coordinator = HydrangeaSyncCoordinator(
+            store: store, keyProvider: { [key] _ in key },
+            transport: .init(
+                fetchHeads: { peer, _ in replies.reply(peer) },
+                fetchManifests: { _, project, ids in
+                    var out: [String: Data] = [:]
+                    for id in ids {
+                        out[id] = await source.manifestBlob(id: id, projectUUID: project)
+                    }
+                    return out
+                },
+                fetchShards: { _, project, ids in
+                    var out: [String: Data] = [:]
+                    for id in ids { out[id] = await source.shard(id: id, projectUUID: project) }
+                    return out
+                }),
+            holdDecision: { _, _ in .pinned },
+            capacityAdmission: { _ in .admitted(nil) }, ledgerWriter: { _, _, _ in })
+
+        _ = try await coordinator.ensureProjectCurrent(
+            projectUUID: projectUUID, candidates: ["legacy-peer", "upgraded-peer"],
+            progress: { _ in })
+
+        let named = HydrangeaStoredHeadKey(head: made.head)
+        #expect(await store.writerHeads(projectUUID: projectUUID) == [named: made.head])
+
+        // A second store over the same root reads the file cold, with no cache to hide behind:
+        // this is where a keyless lane persisted beside the named one would start throwing.
+        let reopened = HydrangeaShardStore(root: receiverRoot, keyProvider: { [key] _ in key })
+        #expect(await reopened.writerHeads(projectUUID: projectUUID) == [named: made.head])
+    }
+
+    /// Three devices, and the only one that can still answer runs an old build. The writer is
+    /// offline; a legacy mirror holds its chain and advertises the head with no writer on it. The
+    /// lane belongs to the device the sealed manifest names, not to whoever answered the fetch, so
+    /// the reader back-fills straight into the writer's named lane. While lane assignment demanded
+    /// that the sender *be* the owner, this configuration could make no progress at all: every
+    /// holder was refused precisely because it was a mirror rather than the writer.
+    @Test func backfillRelaysThroughALegacyMirrorWhileTheWriterIsOffline() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mirror = HydrangeaShardStore(
+            root: root.appendingPathComponent("relay-mirror"), keyProvider: { [key] _ in key })
+        let made = try await putProjectContentManifest(on: mirror, writer: "offline-writer", seq: 1)
+        let legacy = HydrangeaHead(
+            key: made.head.key, manifestID: made.head.manifestID,
+            ownerGeneration: made.head.ownerGeneration, snapshotSeq: made.head.snapshotSeq)
+        // The writer is unreachable: it answers nothing, and it serves nothing.
+        let replies = HeadReplies(["offline-writer": nil, "legacy-mirror": [legacy]])
+        let store = HydrangeaShardStore(
+            root: root.appendingPathComponent("relay-reader"), keyProvider: { [key] _ in key })
+        let coordinator = HydrangeaSyncCoordinator(
+            store: store, keyProvider: { [key] _ in key },
+            transport: .init(
+                fetchHeads: { peer, _ in replies.reply(peer) },
+                fetchManifests: { peer, project, ids in
+                    guard peer == "legacy-mirror" else { return [:] }
+                    var out: [String: Data] = [:]
+                    for id in ids {
+                        out[id] = await mirror.manifestBlob(id: id, projectUUID: project)
+                    }
+                    return out
+                },
+                fetchShards: { peer, project, ids in
+                    guard peer == "legacy-mirror" else { return [:] }
+                    var out: [String: Data] = [:]
+                    for id in ids { out[id] = await mirror.shard(id: id, projectUUID: project) }
+                    return out
+                }),
+            holdDecision: { _, _ in .pinned },
+            capacityAdmission: { _ in .admitted(nil) }, ledgerWriter: { _, _, _ in })
+
+        _ = try await coordinator.ensureProjectCurrent(
+            projectUUID: projectUUID, candidates: ["offline-writer", "legacy-mirror"],
+            progress: { _ in })
+
+        let named = HydrangeaStoredHeadKey(head: made.head)
+        #expect(await store.writerHeads(projectUUID: projectUUID) == [named: made.head])
+        #expect(await store.shard(id: made.shardID, projectUUID: projectUUID) != nil)
+    }
+
+    /// "At or past" is an ordering between two *different* heads, and retention belongs to a head's
+    /// identity rather than to that ordering. A peer that has moved on advertises its own
+    /// assertion — it has no reason to carry the retention of the head it displaced — so demanding
+    /// retention equality on the strictly-past branch collapsed the whole relaxation back into
+    /// "exactly this head". Equal position is the branch where retention still decides, and there
+    /// a disagreement means a different head, not a later one.
+    @Test func strictlyPastPeerHeadHoldsWhateverItsRetentionShape() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mesh = Mesh()
+        let member = makeMember("at-or-past", mesh: mesh, root: root)
+        let head = HydrangeaHead(
+            key: worktreeKey, manifestID: "wt", ownerGeneration: 1, snapshotSeq: 1,
+            retention: HydrangeaHeadRetention(retainedRestoreRoots: []))
+
+        await member.coordinator.replacePeerProjectHeads(
+            [
+                HydrangeaHead(
+                    key: worktreeKey, manifestID: "wt-2", ownerGeneration: 1, snapshotSeq: 2)
+            ], peer: "moved-on", projectUUID: projectUUID, observedAt: Date())
+        #expect(
+            await member.coordinator.durability(of: head, replicaSet: ["moved-on"])
+                == .protected(holders: 2))
+
+        await member.coordinator.replacePeerProjectHeads(
+            [
+                HydrangeaHead(
+                    key: worktreeKey, manifestID: "wt", ownerGeneration: 1, snapshotSeq: 1)
+            ], peer: "same-position", projectUUID: projectUUID, observedAt: Date())
+        #expect(
+            await member.coordinator.durability(of: head, replicaSet: ["same-position"])
+                == .notProtected(reason: "no replica holds it yet"))
+    }
+
+    @Test func simultaneousWriterLanesDoNotShareTheInFlightReservation() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = HydrangeaShardStore(
+            root: root.appendingPathComponent("inflight-source"), keyProvider: { [key] _ in key })
+        let a = try await putProjectContentManifest(on: source, writer: "writer-a", seq: 1)
+        let b = try await putProjectContentManifest(on: source, writer: "writer-b", seq: 1)
+        let receiver = makeReceiver(
+            "inflight-receiver", root: root, source: source,
+            manifestDelayNanoseconds: 200_000_000)
+
+        async let syncA: Void = receiver.coordinator.observeHeadAdvanced(a.head, from: "source")
+        async let syncB: Void = receiver.coordinator.observeHeadAdvanced(b.head, from: "source")
+        _ = await (syncA, syncB)
+
+        let local = await receiver.store.writerHeads(projectUUID: projectUUID)
+        #expect(local[HydrangeaStoredHeadKey(head: a.head)] == a.head)
+        #expect(local[HydrangeaStoredHeadKey(head: b.head)] == b.head)
+    }
+
+    @Test func backfillCandidateClaimingUsesTheExactWriterLane() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mesh = Mesh()
+        let wrong = makeMember("a-wrong", mesh: mesh, root: root)
+        let right = makeMember("z-right", mesh: mesh, root: root)
+        let receiver = makeMember("receiver", mesh: mesh, root: root)
+        mesh.setReachable(["a-wrong", "z-right", "receiver"])
+        let a = try await putProjectContentManifest(on: right.store, writer: "writer-a", seq: 1)
+        try await right.store.advanceHead(a.head)
+        let b = try await putProjectContentManifest(on: wrong.store, writer: "writer-b", seq: 1)
+        try await wrong.store.advanceHead(b.head)
+
+        let bManifest = try #require(
+            await wrong.store.manifestBlob(id: b.manifestID, projectUUID: projectUUID))
+        let bShard = try #require(await wrong.store.shard(id: b.shardID, projectUUID: projectUUID))
+        try await receiver.store.putManifest(
+            ciphertext: bManifest, expectedID: b.manifestID, projectUUID: projectUUID)
+        try await receiver.store.putShard(
+            ciphertext: bShard, expectedID: b.shardID, projectUUID: projectUUID)
+        try await receiver.store.advanceHead(b.head)
+
+        _ = try await receiver.coordinator.ensureProjectCurrent(
+            projectUUID: projectUUID, candidates: ["a-wrong", "z-right"], progress: { _ in })
+
+        #expect(mesh.manifestRequestCount("z-right") > 0)
+        #expect(mesh.manifestRequestCount("a-wrong") == 0)
+        #expect(
+            await receiver.store.writerHeads(projectUUID: projectUUID)[
+                HydrangeaStoredHeadKey(head: a.head)] == a.head)
+    }
+
+    @Test func deferralAndRetainedRootDiagnosticsKeepBothWriterLanes() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = HydrangeaShardStore(
+            root: root.appendingPathComponent("deferral-source"), keyProvider: { [key] _ in key })
+        let a = try await putProjectContentManifest(
+            on: source, writer: "writer-a", seq: 1,
+            payload: "writer A payload beyond the relay gate")
+        let b = try await putProjectContentManifest(
+            on: source, writer: "writer-b", seq: 1,
+            payload: "writer B payload beyond the relay gate")
+        let keys = Set([HydrangeaStoredHeadKey(head: a.head), HydrangeaStoredHeadKey(head: b.head)])
+
+        let declined = makeReceiver(
+            "declined-lanes", root: root, source: source,
+            holdDecision: { _, _ in .notAssigned })
+        await declined.coordinator.observeHeadAdvanced(a.head, from: "source")
+        await declined.coordinator.observeHeadAdvanced(b.head, from: "source")
+        #expect(await declined.coordinator.chainsDeclinedNotAssigned() == keys)
+
+        let disk = makeReceiver(
+            "disk-lanes", root: root, source: source,
+            capacityAdmission: { _ in .deferredDiskCap(requiredBytes: 2, availableBytes: 1) })
+        await disk.coordinator.observeHeadAdvanced(a.head, from: "source")
+        await disk.coordinator.observeHeadAdvanced(b.head, from: "source")
+        #expect(Set((await disk.coordinator.chainsAwaitingDiskBudget()).keys) == keys)
+
+        let direct = makeReceiver(
+            "direct-lanes", root: root, source: source, transportClass: .relay,
+            relayPayloadLimit: 1)
+        await direct.coordinator.observeHeadAdvanced(a.head, from: "source")
+        await direct.coordinator.observeHeadAdvanced(b.head, from: "source")
+        #expect(await direct.coordinator.chainsAwaitingDirectLink() == keys)
+
+        enum LedgerFailure: Error { case failed }
+        let ledger = makeReceiver(
+            "ledger-lanes", root: root, source: source,
+            ledgerWriter: { _, _, _ in throw LedgerFailure.failed })
+        await ledger.coordinator.observeHeadAdvanced(a.head, from: "source")
+        await ledger.coordinator.observeHeadAdvanced(b.head, from: "source")
+        #expect(await ledger.coordinator.chainsDeferredLedgerWrite() == keys)
+
+        let malformedRetention = HydrangeaHeadRetention(
+            retainedRestoreRoots: [
+                HydrangeaRetainedRestoreRoot(
+                    manifestID: "", ownerGeneration: 1, snapshotSeq: 1,
+                    successorCheckpointManifestID: "successor")
+            ])
+        let retainedA = replacing(a.head, retention: malformedRetention)
+        let retainedB = replacing(b.head, retention: malformedRetention)
+        let retained = makeReceiver("retained-lanes", root: root, source: source)
+        await retained.coordinator.observeHeadAdvanced(retainedA, from: "source")
+        await retained.coordinator.observeHeadAdvanced(retainedB, from: "source")
+        #expect(Set((await retained.coordinator.retainedRootBlocks()).keys) == keys)
+    }
+
+    @Test func bulkDeferralKeepsBothWriterLanes() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var blobs: [String: Data] = [:]
+        func deepHead(writer: String) throws -> HydrangeaHead {
+            var parent: String?
+            var head: HydrangeaHead?
+            for sequence in UInt64(1)...UInt64(4_097) {
+                let manifest = HydrangeaManifest(
+                    project: .init(uuid: projectUUID), stream: .history,
+                    ownerDeviceID: writer, ownerGeneration: 1, snapshotSeq: sequence,
+                    parentManifest: parent, payloadKind: .gitPack, shards: [],
+                    createdAtMs: sequence)
+                let sealed = try manifest.sealed(with: crypto)
+                blobs[sealed.id] = sealed.ciphertext
+                parent = sealed.id
+                head = manifest.head(manifestID: sealed.id)
+            }
+            return try #require(head)
+        }
+        let a = try deepHead(writer: "writer-a")
+        let b = try deepHead(writer: "writer-b")
+        let servedBlobs = blobs
+        let store = HydrangeaShardStore(
+            root: root.appendingPathComponent("bulk-lanes"), keyProvider: { [key] _ in key })
+        let coordinator = HydrangeaSyncCoordinator(
+            store: store, keyProvider: { [key] _ in key },
+            transport: .init(
+                fetchHeads: { _, _ in [a, b] },
+                fetchManifests: { _, _, ids in
+                    Dictionary(uniqueKeysWithValues: ids.compactMap { id in
+                        servedBlobs[id].map { (id, $0) }
+                    })
+                }, fetchShards: { _, _, _ in [:] }),
+            holdDecision: { _, _ in .pinned },
+            capacityAdmission: { _ in .admitted(nil) }, ledgerWriter: { _, _, _ in })
+
+        await coordinator.observeHeadAdvanced(a, from: "source")
+        await coordinator.observeHeadAdvanced(b, from: "source")
+
+        #expect(
+            await coordinator.chainsDeferredBulk()
+                == Set([HydrangeaStoredHeadKey(head: a), HydrangeaStoredHeadKey(head: b)]))
+    }
+
     // MARK: - Relay policy (§8.4)
 
     @Test func oversizePayloadDefersOnRelayThenSyncsOnDirect() async throws {
@@ -299,7 +861,9 @@ struct HydrangeaSyncCoordinatorTests {
             on: owner.store, seq: 1, payload: "a payload comfortably over sixteen bytes")
         await a.coordinator.observeHeadAdvanced(produced.head, from: "owner")
         #expect(await a.store.heads(projectUUID: projectUUID)[chainKey] == nil)
-        #expect(await a.coordinator.chainsAwaitingDirectLink().contains(chainKey))
+        #expect(
+            await a.coordinator.chainsAwaitingDirectLink().contains(
+                HydrangeaStoredHeadKey(streamKey: chainKey)))
 
         // A direct path opens ⇒ the deferred chain completes.
         mesh.setRelayOnly([])
@@ -387,6 +951,76 @@ struct HydrangeaSyncCoordinatorTests {
             return nil
         }
         #expect(counts == counts.sorted())
+    }
+
+    @Test func projectRootLanesBackfillButNeverReplaceTheNewestSessionRestoreLocator() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = HydrangeaShardStore(
+            root: root.appendingPathComponent("root-source"), keyProvider: { [key] _ in key })
+        let rootA = try await putProjectContentManifest(
+            on: source, writer: "writer-a", seq: 1, stream: .worktreeSnapshot)
+        let rootB = try await putProjectContentManifest(
+            on: source, writer: "writer-b", seq: 7, stream: .worktreeSnapshot)
+        let session = try await putWorktreeManifest(on: source, seq: 2)
+        try await source.advanceHead(rootA.head)
+        try await source.advanceHead(rootB.head)
+        let sessionHead = session.manifest.head(manifestID: session.manifestID)
+        try await source.advanceHead(sessionHead)
+        let receiver = makeReceiver("root-receiver", root: root, source: source)
+
+        let result = try await receiver.coordinator.ensureProjectCurrent(
+            projectUUID: projectUUID, candidates: ["source"], progress: { _ in })
+
+        #expect(result == .ready(manifestID: session.manifestID))
+        let local = await receiver.store.writerHeads(projectUUID: projectUUID)
+        #expect(local[HydrangeaStoredHeadKey(head: rootA.head)] == rootA.head)
+        #expect(local[HydrangeaStoredHeadKey(head: rootB.head)] == rootB.head)
+        #expect(local[HydrangeaStoredHeadKey(head: sessionHead)] == sessionHead)
+    }
+
+    @Test func corruptWriterRetryDoesNotBlockAnotherLane() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = HydrangeaShardStore(
+            root: root.appendingPathComponent("retry-source"), keyProvider: { [key] _ in key })
+        let a = try await putProjectContentManifest(on: source, writer: "writer-a", seq: 1)
+        let b = try await putProjectContentManifest(on: source, writer: "writer-b", seq: 1)
+        let corruptA = replacing(a.head, manifestID: "missing-manifest")
+        let replies = HeadReplies(["source": [corruptA, b.head]])
+        let receiverStore = HydrangeaShardStore(
+            root: root.appendingPathComponent("retry-receiver"), keyProvider: { [key] _ in key })
+        let coordinator = HydrangeaSyncCoordinator(
+            store: receiverStore, keyProvider: { [key] _ in key },
+            transport: .init(
+                fetchHeads: { peer, _ in replies.reply(peer) },
+                fetchManifests: { _, project, ids in
+                    var result: [String: Data] = [:]
+                    for id in ids {
+                        result[id] = await source.manifestBlob(id: id, projectUUID: project)
+                    }
+                    return result
+                },
+                fetchShards: { _, project, ids in
+                    var result: [String: Data] = [:]
+                    for id in ids { result[id] = await source.shard(id: id, projectUUID: project) }
+                    return result
+                }),
+            holdDecision: { _, _ in .pinned },
+            capacityAdmission: { _ in .admitted(nil) }, ledgerWriter: { _, _, _ in })
+        let aKey = HydrangeaStoredHeadKey(head: a.head)
+        let bKey = HydrangeaStoredHeadKey(head: b.head)
+
+        await coordinator.reconcile(projectUUID: projectUUID, peers: ["source"])
+        #expect(await receiverStore.writerHeads(projectUUID: projectUUID)[aKey] == nil)
+        #expect(await receiverStore.writerHeads(projectUUID: projectUUID)[bKey] == b.head)
+
+        replies.set("source", [a.head, b.head])
+        await coordinator.reconcile(projectUUID: projectUUID, peers: ["source"])
+        #expect(await receiverStore.writerHeads(projectUUID: projectUUID)[aKey] == nil)
+        await coordinator.reconcile(projectUUID: projectUUID, peers: ["source"])
+        #expect(await receiverStore.writerHeads(projectUUID: projectUUID)[aKey] == a.head)
+        #expect(await receiverStore.writerHeads(projectUUID: projectUUID)[bKey] == b.head)
     }
 
     @Test func relayBackfillAllowsSmallPayloadAndDefersLargePayloadBeforeShardRequest()
@@ -605,13 +1239,18 @@ struct HydrangeaSyncCoordinatorTests {
             capacityAdmission: { _ in .admitted(nil) }, ledgerWriter: { _, _, _ in })
         let expected = [worktreeKey: worktree, historyKey: history]
 
+        // "past-different" has moved strictly *past* the expected head and advertises its own
+        // assertion — a later head naturally carries its own retention shape, never the displaced
+        // head's. It is a holder: everything reachable from the expected head is reachable from
+        // its successor. "retention-different" sits at the *same* position under the same manifest
+        // while disagreeing about what is retained, which is a different head, not a later one.
         #expect(
             await coordinator.confirmedHolders(
                 projectUUID: projectUUID, heads: expected,
                 among: [
                     "exact", "half-a", "half-b", "past-different", "retention-different",
                     "offline",
-                ]) == ["exact"])
+                ]) == ["exact", "past-different"])
         #expect(
             await coordinator.confirmedHolders(
                 projectUUID: projectUUID, heads: [:], among: ["exact"]) == [])
@@ -775,7 +1414,7 @@ struct HydrangeaSyncCoordinatorTests {
             fetchHeads: { [weak mesh] peer, project in
                 guard let mesh, mesh.isReachable(peer), let peerStore = mesh.stores[peer]
                 else { return nil }
-                let heads = await peerStore.heads(projectUUID: project ?? self.projectUUID)
+                let heads = await peerStore.writerHeads(projectUUID: project ?? self.projectUUID)
                 return Array(heads.values)
             },
             fetchManifests: { [weak mesh] peer, project, ids in
@@ -924,7 +1563,7 @@ struct HydrangeaSyncCoordinatorTests {
         await a.coordinator.observeHeadAdvanced(head, from: "owner")
         #expect(await a.store.heads(projectUUID: projectUUID)[worktreeKey] == firstHead)
         #expect(
-            await a.coordinator.retainedRootBlocks()[worktreeKey]
+            await a.coordinator.retainedRootBlocks()[HydrangeaStoredHeadKey(streamKey: worktreeKey)]
                 == .rootUnavailable(ghost))
         // The target was only preflighted in memory: an unavailable root prevents its blobs and
         // head from reaching the store.
@@ -1004,7 +1643,9 @@ struct HydrangeaSyncCoordinatorTests {
             roots: [retainedRoot("", seq: 1, successor: second.manifestID)])
         await a.coordinator.observeHeadAdvanced(unaddressable, from: "owner")
         #expect(await a.store.heads(projectUUID: projectUUID)[worktreeKey] == firstHead)
-        #expect(await a.coordinator.retainedRootBlocks()[worktreeKey] == .malformedRoot(""))
+        #expect(
+            await a.coordinator.retainedRootBlocks()[HydrangeaStoredHeadKey(streamKey: worktreeKey)]
+                == .malformedRoot(""))
 
         // The same id twice is equally unaddressable: which of the two did the producer mean to
         // pin? Neither reading is safe, so neither is guessed at.
@@ -1018,7 +1659,7 @@ struct HydrangeaSyncCoordinatorTests {
         await a.coordinator.observeHeadAdvanced(duplicated, from: "owner")
         #expect(await a.store.heads(projectUUID: projectUUID)[worktreeKey] == firstHead)
         #expect(
-            await a.coordinator.retainedRootBlocks()[worktreeKey]
+            await a.coordinator.retainedRootBlocks()[HydrangeaStoredHeadKey(streamKey: worktreeKey)]
                 == .malformedRoot(first.manifestID))
     }
 
@@ -1242,5 +1883,122 @@ struct HydrangeaSyncCoordinatorTests {
         #expect(await a.store.shard(id: orphan, projectUUID: projectUUID) == nil)
         #expect(await a.store.manifestBlob(id: severed.manifestID, projectUUID: projectUUID) != nil)
         #expect(try await a.store.missingShards(for: severed.manifest).isEmpty)
+    }
+
+    // MARK: - Deferred head publication (restore)
+
+    /// A back-fill proves this member can *serve* a closure. It proves nothing about whether git
+    /// can use it — the packs are still sealed shards at that point. So a restore stages its
+    /// advances and publishes them itself, and until it does, every lane the back-fill touched
+    /// reads exactly as it did before: shards on disk, heads unmoved, nothing advertised.
+    @Test func stagedRestoreHoldsEveryLaneHeadUntilTheCallerCommits() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mesh = Mesh()
+        let owner = makeMember("owner", mesh: mesh, root: root)
+        let receiver = makeMember("receiver", mesh: mesh, root: root)
+        mesh.setReachable(["owner", "receiver"])
+
+        let wt = try await putWorktreeManifest(on: owner.store, seq: 1)
+        try await owner.store.advanceHead(wt.manifest.head(manifestID: wt.manifestID))
+        // ...and the project-history lane a materialization also needs, which is nil-session and
+        // therefore a *second* head this one restore is responsible for.
+        let history = try await putProjectContentManifest(on: owner.store, writer: "owner", seq: 4)
+        try await owner.store.advanceHead(history.head)
+
+        let staging = HydrangeaStagedHeads()
+        let result = try await receiver.store.withProjectActivity(project: projectUUID) {
+            try await receiver.coordinator.prepareRestoreWithActivity(
+                projectUUID: projectUUID, sessionID: "s1", manifestID: nil,
+                candidates: ["owner"], staging: staging, progress: { _ in })
+        }
+        #expect(result == .ready(manifestID: wt.manifestID))
+
+        // The bytes arrived — the back-fill did its whole job.
+        #expect(await receiver.store.shard(id: wt.shardID, projectUUID: projectUUID) != nil)
+        #expect(await receiver.store.shard(id: history.shardID, projectUUID: projectUUID) != nil)
+        // The claims did not. Nothing here is advertising history it has not yet applied.
+        #expect(await receiver.store.writerHeads(projectUUID: projectUUID).isEmpty)
+        #expect(staging.pending.count == 2)
+
+        try await receiver.coordinator.commitStagedHeads(staging)
+        let heads = await receiver.store.writerHeads(projectUUID: projectUUID)
+        #expect(heads.count == 2)
+        #expect(heads[HydrangeaStoredHeadKey(streamKey: worktreeKey)]?.manifestID == wt.manifestID)
+        #expect(heads[HydrangeaStoredHeadKey(head: history.head)]?.manifestID == history.manifestID)
+        // Emptied on commit, so a retried or double-committed restore republishes nothing.
+        #expect(staging.pending.isEmpty)
+        try await receiver.coordinator.commitStagedHeads(staging)
+        #expect(await receiver.store.writerHeads(projectUUID: projectUUID).count == 2)
+    }
+
+    /// The contract behind every "no head advance on failure" claim in the restore path: a
+    /// discarded box publishes nothing, on any lane, for any reason. `HydrangeaService.restore`
+    /// discards it on a stream that dies, a pack that will not index, a connectivity check that
+    /// finds a hole, a root replay that fails, and cancellation — all of which reduce to this.
+    ///
+    /// Discarding is deliberately not a rollback: the heads are simply where they always were.
+    @Test func discardedStagingAdvancesNoLaneAndIsIdempotent() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mesh = Mesh()
+        let owner = makeMember("owner", mesh: mesh, root: root)
+        let receiver = makeMember("receiver", mesh: mesh, root: root)
+        mesh.setReachable(["owner", "receiver"])
+        let wt = try await putWorktreeManifest(on: owner.store, seq: 1)
+        try await owner.store.advanceHead(wt.manifest.head(manifestID: wt.manifestID))
+        let history = try await putProjectContentManifest(on: owner.store, writer: "owner", seq: 4)
+        try await owner.store.advanceHead(history.head)
+
+        let staging = HydrangeaStagedHeads()
+        _ = try await receiver.store.withProjectActivity(project: projectUUID) {
+            try await receiver.coordinator.prepareRestoreWithActivity(
+                projectUUID: projectUUID, sessionID: "s1", manifestID: nil,
+                candidates: ["owner"], staging: staging, progress: { _ in })
+        }
+        #expect(staging.pending.count == 2)
+
+        staging.discard()
+        try await receiver.coordinator.commitStagedHeads(staging)
+        #expect(await receiver.store.writerHeads(projectUUID: projectUUID).isEmpty)
+        staging.discard()
+        try await receiver.coordinator.commitStagedHeads(staging)
+        #expect(await receiver.store.writerHeads(projectUUID: projectUUID).isEmpty)
+
+        // And the shards are still here, so the retry costs nothing but the apply.
+        #expect(await receiver.store.shard(id: wt.shardID, projectUUID: projectUUID) != nil)
+        let retry = HydrangeaStagedHeads()
+        _ = try await receiver.store.withProjectActivity(project: projectUUID) {
+            try await receiver.coordinator.prepareRestoreWithActivity(
+                projectUUID: projectUUID, sessionID: "s1", manifestID: nil,
+                candidates: ["owner"], staging: retry, progress: { _ in })
+        }
+        #expect(retry.pending.count == 2)
+        try await receiver.coordinator.commitStagedHeads(retry)
+        #expect(await receiver.store.writerHeads(projectUUID: projectUUID).count == 2)
+    }
+
+    /// Staging is opt-in. Every caller that is not restoring — `fetchCopies`, the public
+    /// `prepareRestore` — keeps the immediate adoption it always had, because for those the
+    /// back-fill's own proof *is* the whole job.
+    @Test func omittingTheStagingBoxKeepsImmediateAdoption() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mesh = Mesh()
+        let owner = makeMember("owner", mesh: mesh, root: root)
+        let receiver = makeMember("receiver", mesh: mesh, root: root)
+        mesh.setReachable(["owner", "receiver"])
+        let wt = try await putWorktreeManifest(on: owner.store, seq: 1)
+        try await owner.store.advanceHead(wt.manifest.head(manifestID: wt.manifestID))
+
+        let result = try await receiver.store.withProjectActivity(project: projectUUID) {
+            try await receiver.coordinator.prepareRestoreWithActivity(
+                projectUUID: projectUUID, sessionID: "s1", manifestID: nil,
+                candidates: ["owner"], progress: { _ in })
+        }
+        #expect(result == .ready(manifestID: wt.manifestID))
+        #expect(
+            await receiver.store.writerHeads(projectUUID: projectUUID)[
+                HydrangeaStoredHeadKey(streamKey: worktreeKey)]?.manifestID == wt.manifestID)
     }
 }

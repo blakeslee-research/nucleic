@@ -8,6 +8,48 @@ import Musl
 import Glibc
 #endif
 
+/// Durable/index key for one locally held head. Only project-scoped content streams have an
+/// independent lane per writer; every session-scoped stream and the lock stream remain singular.
+public struct HydrangeaStoredHeadKey: Hashable, Codable, Sendable {
+    public let streamKey: HydrangeaStreamKey
+    public let writerDeviceID: String?
+
+    public init(streamKey: HydrangeaStreamKey, writerDeviceID: String? = nil) {
+        self.streamKey = streamKey
+        self.writerDeviceID = Self.isWriterDiscriminated(streamKey) ? writerDeviceID : nil
+    }
+
+    public init(head: HydrangeaHead) {
+        self.init(streamKey: head.key, writerDeviceID: head.ownerDeviceID)
+    }
+
+    public static func isWriterDiscriminated(_ streamKey: HydrangeaStreamKey) -> Bool {
+        streamKey.sessionID == nil
+            && (streamKey.stream == .history || streamKey.stream == .worktreeSnapshot)
+    }
+}
+
+/// Persisted writer epoch for one `(projectUUID, writerDeviceID)` lane. Records live together in
+/// `writer-epochs.json` under the project directory; `updatedAtMs` is a durable mutation marker,
+/// never an ordering clock for heads.
+public struct HydrangeaWriterEpochRecord: Hashable, Codable, Sendable {
+    public static let fileName = "writer-epochs.json"
+
+    public let projectUUID: UUID
+    public let writerDeviceID: String
+    public let ownerGeneration: UInt64
+    public let updatedAtMs: UInt64
+
+    public init(
+        projectUUID: UUID, writerDeviceID: String, ownerGeneration: UInt64, updatedAtMs: UInt64
+    ) {
+        self.projectUUID = projectUUID
+        self.writerDeviceID = writerDeviceID
+        self.ownerGeneration = ownerGeneration
+        self.updatedAtMs = updatedAtMs
+    }
+}
+
 /// Every member's on-disk holder of Hydrangea shards and manifests (docs/HYDRANGEA_SHARDING.md §7)
 /// — a content-addressed sibling of `TranscriptMirrorStore`. Blobs are ciphertext, write-once,
 /// verified against their ID **on every write and on every read** (§7.2): a bit-rotted holder
@@ -39,7 +81,7 @@ public actor HydrangeaShardStore {
     private let keyProvider: KeyProvider
     /// Read-through convenience cache for ordinary head queries. GC and head mutations bypass it
     /// so a stale or failed read can never become destructive authority.
-    private var headsCache: [UUID: [HydrangeaStreamKey: HydrangeaHead]] = [:]
+    private var headsCache: [UUID: [HydrangeaStoredHeadKey: HydrangeaHead]] = [:]
     /// Read-through convenience cache for the retention shadow ledger, published under exactly
     /// the same rule as ``headsCache``: only after both durable files of a retention transaction
     /// have landed. GC never consults it — it strict-loads, so an unreadable ledger blocks the
@@ -151,9 +193,56 @@ public actor HydrangeaShardStore {
 
     // MARK: - Heads
 
-    public func heads(projectUUID: UUID) -> [HydrangeaStreamKey: HydrangeaHead] {
+    public func writerHeads(projectUUID: UUID) -> [HydrangeaStoredHeadKey: HydrangeaHead] {
         guard pendingEvictions[projectUUID] == nil else { return [:] }
         return loadHeads(projectUUID)
+    }
+
+    public func heads(projectUUID: UUID) -> [HydrangeaStreamKey: HydrangeaHead] {
+        guard pendingEvictions[projectUUID] == nil else { return [:] }
+        return legacyProjection(loadHeads(projectUUID))
+    }
+
+    public func writerEpoch(
+        projectUUID: UUID, writerDeviceID: String
+    ) throws -> HydrangeaWriterEpochRecord? {
+        try validateWriterDeviceID(writerDeviceID)
+        return try loadWriterEpochsStrict(projectUUID)[writerDeviceID]
+    }
+
+    public func ensureWriterEpoch(
+        projectUUID: UUID, writerDeviceID: String, atLeast ownerGeneration: UInt64 = 1,
+        updatedAtMs: UInt64
+    ) throws -> HydrangeaWriterEpochRecord {
+        try refuseWhileEvicting(projectUUID)
+        try validateWriterDeviceID(writerDeviceID)
+        var records = try loadWriterEpochsStrict(projectUUID)
+        let generation = max(1, max(ownerGeneration, records[writerDeviceID]?.ownerGeneration ?? 1))
+        let record = HydrangeaWriterEpochRecord(
+            projectUUID: projectUUID, writerDeviceID: writerDeviceID,
+            ownerGeneration: generation, updatedAtMs: updatedAtMs)
+        records[writerDeviceID] = record
+        try persistWriterEpochs(records, projectUUID: projectUUID)
+        return record
+    }
+
+    public func incrementWriterEpoch(
+        projectUUID: UUID, writerDeviceID: String, updatedAtMs: UInt64
+    ) throws -> HydrangeaWriterEpochRecord {
+        try refuseWhileEvicting(projectUUID)
+        try validateWriterDeviceID(writerDeviceID)
+        var records = try loadWriterEpochsStrict(projectUUID)
+        let current = records[writerDeviceID]?.ownerGeneration ?? 0
+        let incremented = current.addingReportingOverflow(1)
+        guard !incremented.overflow else {
+            throw HydrangeaStoreError.io("writer epoch overflow")
+        }
+        let record = HydrangeaWriterEpochRecord(
+            projectUUID: projectUUID, writerDeviceID: writerDeviceID,
+            ownerGeneration: incremented.partialValue, updatedAtMs: updatedAtMs)
+        records[writerDeviceID] = record
+        try persistWriterEpochs(records, projectUUID: projectUUID)
+        return record
     }
 
     /// Advance a stream head, enforcing the §10 fencing rule with no exceptions: a head moves
@@ -161,10 +250,16 @@ public actor HydrangeaShardStore {
     /// may be *stored* (as a chain ancestor) but can never become a head.
     public func advanceHead(_ head: HydrangeaHead) throws {
         try refuseWhileEvicting(head.key.projectUUID)
+        try Self.validateStoredHeadFields(head, allowDuplicateRetentionRoots: true)
+        // The lane is decided before the key is taken, never after: see
+        // ``laneResolvedHead(_:)``.
+        let head = try laneResolvedHead(head)
         // Mutations always start from the durable map. A convenience-read cache entry must never
         // authorize replacing a heads file that is currently unreadable or malformed.
-        var heads = try loadHeadsStrict(head.key.projectUUID)
-        let previous = heads[head.key]
+        var heads = try loadHeadsStrict(head.key.projectUUID, prospectiveHead: head)
+        try Self.refuseUnprovableUnknownLane(head, in: heads)
+        let storedKey = HydrangeaStoredHeadKey(head: head)
+        let previous = heads[storedKey]
         if let current = previous {
             let advances =
                 head.ownerGeneration > current.ownerGeneration
@@ -174,7 +269,7 @@ public actor HydrangeaShardStore {
                 throw HydrangeaStoreError.staleHead(current: current, attempted: head)
             }
         }
-        heads[head.key] = head
+        heads[storedKey] = head
         // Stage 2a: fold the advance into the retention shadow ledger in the same transaction,
         // so a retention-bearing head can never be durable while the roots it names are not. A
         // recognised assertion into a ledger-less store must propagate an adoption failure: no
@@ -197,6 +292,232 @@ public actor HydrangeaShardStore {
         }
         try commitRetentionTransaction(
             heads: heads, ledger: ledger, projectUUID: head.key.projectUUID)
+    }
+
+    public func advanceProjectContentHeads(
+        history: HydrangeaHead,
+        root: HydrangeaHead
+    ) throws {
+        let projectUUID = history.key.projectUUID
+        try refuseWhileEvicting(projectUUID)
+        try Self.validateProjectContentHeadPair(history: history, root: root)
+        try Self.validateStoredHeadFields(history)
+        try Self.validateStoredHeadFields(root)
+
+        // Both durable sources are read before either candidate is installed. Nothing below may
+        // re-load and reinterpret one of them after a write has made the other newer.
+        let oldHeads = try loadHeadsStrict(projectUUID)
+        let oldLedger = try loadRetentionLedgerStrict(projectUUID)
+        let historyKey = HydrangeaStoredHeadKey(head: history)
+        let rootKey = HydrangeaStoredHeadKey(head: root)
+        let oldHistory = oldHeads[historyKey]
+        let oldRoot = oldHeads[rootKey]
+        try Self.validateMonotonicAdvance(history, over: oldHistory)
+        try Self.validateMonotonicAdvance(root, over: oldRoot)
+
+        let historyManifest = try projectContentCandidateManifest(history)
+        let rootManifest = try projectContentCandidateManifest(root)
+        let historyClosure = try projectHistoryClosure(
+            from: (history.manifestID, historyManifest), matching: history)
+        guard rootManifest.stream == .worktreeSnapshot, rootManifest.sessionID == nil else {
+            throw HydrangeaStoreError.io("project root candidate is not a nil-session root checkout")
+        }
+
+        let historySeversOldLane = oldHistory.map {
+            !historyClosure.ids.contains($0.manifestID)
+        } ?? true
+        let newEpoch = (oldHistory.map { history.ownerGeneration > $0.ownerGeneration } ?? true)
+            || (oldRoot.map { root.ownerGeneration > $0.ownerGeneration } ?? true)
+        if historySeversOldLane || newEpoch {
+            guard historyClosure.first.manifest.parentManifest == nil,
+                historyClosure.first.manifest.historySegment?.coverage == .full,
+                historyClosure.first.manifest.historySegment?.index == 0,
+                rootManifest.parentManifest == nil,
+                let declared = Self.recognisedRetention(root)
+            else {
+                throw HydrangeaStoreError.io(
+                    "project-content reseed candidates are not paired parentless checkpoints")
+            }
+            try Self.validateCheckpointRetention(
+                declared, head: root, previous: oldRoot, page: oldLedger?[rootKey])
+        } else if rootManifest.parentManifest == nil {
+            guard let declared = Self.recognisedRetention(root) else {
+                throw HydrangeaStoreError.retentionRequired(key: root.key)
+            }
+            try Self.validateCheckpointRetention(
+                declared, head: root, previous: oldRoot, page: oldLedger?[rootKey])
+        }
+
+        var newHeads = oldHeads
+        newHeads[historyKey] = history
+        var newLedger = oldLedger
+        if Self.recognisedRetention(root) != nil || newLedger != nil {
+            if newLedger == nil {
+                newLedger = try adoptedRetentionLedger(
+                    project: projectUUID, heads: oldHeads,
+                    additionalClosureRoots: [history.manifestID, root.manifestID])
+            }
+            guard var ledger = newLedger else {
+                throw HydrangeaStoreError.retentionLedgerUnavailable(projectUUID)
+            }
+            let persistedRoot = Self.fold(
+                head: root, previous: oldRoot, checkpoint: rootManifest.parentManifest == nil,
+                into: &ledger)
+            newHeads[rootKey] = persistedRoot
+            newLedger = ledger.normalized()
+        } else {
+            newHeads[rootKey] = root
+        }
+
+        try commitProjectContentHeadPair(
+            heads: newHeads, ledger: newLedger, projectUUID: projectUUID)
+    }
+
+    private static func validateProjectContentHeadPair(
+        history: HydrangeaHead, root: HydrangeaHead
+    ) throws {
+        guard history.key.projectUUID == root.key.projectUUID,
+            history.key.stream == .history, history.key.sessionID == nil,
+            root.key.stream == .worktreeSnapshot, root.key.sessionID == nil,
+            let writer = history.ownerDeviceID, !writer.isEmpty,
+            root.ownerDeviceID == writer,
+            history.ownerGeneration == root.ownerGeneration,
+            (history.keyGeneration ?? 1) == (root.keyGeneration ?? 1)
+        else {
+            throw HydrangeaStoreError.io("project-content head pair has mismatched lane fields")
+        }
+    }
+
+    private static func validateMonotonicAdvance(
+        _ candidate: HydrangeaHead, over current: HydrangeaHead?
+    ) throws {
+        guard let current else { return }
+        let advances = candidate.ownerGeneration > current.ownerGeneration
+            || (candidate.ownerGeneration == current.ownerGeneration
+                && candidate.snapshotSeq > current.snapshotSeq)
+        guard advances else {
+            throw HydrangeaStoreError.staleHead(current: current, attempted: candidate)
+        }
+    }
+
+    private func projectContentCandidateManifest(
+        _ head: HydrangeaHead
+    ) throws -> HydrangeaManifest {
+        guard let key = keyProvider(head.key.projectUUID) else {
+            throw HydrangeaStoreError.keyMissing(head.key.projectUUID)
+        }
+        let url = blobURL(head.manifestID, in: manifestsDir(head.key.projectUUID))
+        let blob = try Data(contentsOf: url)
+        guard HydrangeaCrypto.blobID(blob) == head.manifestID else {
+            throw HydrangeaStoreError.io("project-content candidate manifest is corrupt")
+        }
+        let manifest = try HydrangeaManifest.open(blob, with: HydrangeaCrypto(projectKey: key))
+        guard manifest.project.uuid == head.key.projectUUID,
+            manifest.stream == head.key.stream, manifest.sessionID == head.key.sessionID,
+            manifest.ownerDeviceID == head.ownerDeviceID,
+            manifest.ownerGeneration == head.ownerGeneration,
+            manifest.snapshotSeq == head.snapshotSeq,
+            (manifest.keyGeneration ?? 1) == (head.keyGeneration ?? 1)
+        else {
+            throw HydrangeaStoreError.io("project-content candidate head does not match its manifest")
+        }
+        return manifest
+    }
+
+    private func projectHistoryClosure(
+        from head: (id: String, manifest: HydrangeaManifest), matching storedHead: HydrangeaHead
+    ) throws -> (first: (id: String, manifest: HydrangeaManifest), ids: Set<String>) {
+        var newestFirst: [(id: String, manifest: HydrangeaManifest)] = []
+        var seen = Set<String>()
+        var cursor: (id: String, manifest: HydrangeaManifest)? = head
+        while let entry = cursor {
+            guard seen.insert(entry.id).inserted,
+                entry.manifest.project.uuid == storedHead.key.projectUUID,
+                entry.manifest.stream == .history, entry.manifest.sessionID == nil,
+                entry.manifest.ownerDeviceID == storedHead.ownerDeviceID,
+                entry.manifest.ownerGeneration == storedHead.ownerGeneration,
+                (entry.manifest.keyGeneration ?? 1) == (storedHead.keyGeneration ?? 1),
+                entry.manifest.payloadKind == .gitPack,
+                let segment = entry.manifest.historySegment,
+                segment.count >= 1, segment.index < segment.count
+            else {
+                throw HydrangeaStoreError.io("project history candidate has an invalid closure")
+            }
+            newestFirst.append(entry)
+            guard let parentID = entry.manifest.parentManifest else { break }
+            guard let parent = try manifest(
+                id: parentID, projectUUID: storedHead.key.projectUUID)
+            else {
+                throw HydrangeaStoreError.io("project history candidate closure is incomplete")
+            }
+            guard parent.snapshotSeq < entry.manifest.snapshotSeq else {
+                throw HydrangeaStoreError.io("project history candidate sequence is not monotonic")
+            }
+            cursor = (parentID, parent)
+        }
+        guard let first = newestFirst.last,
+            first.manifest.parentManifest == nil,
+            first.manifest.historySegment?.coverage == .full,
+            first.manifest.historySegment?.index == 0
+        else {
+            throw HydrangeaStoreError.io("project history candidate has no parentless full base")
+        }
+        let oldestFirst = Array(newestFirst.reversed())
+        var offset = 0
+        while offset < oldestFirst.count {
+            let anchor = oldestFirst[offset]
+            guard let marker = anchor.manifest.historySegment, marker.index == 0,
+                Int(marker.count) <= oldestFirst.count - offset,
+                marker.coverage
+                    == (offset == 0
+                        ? HydrangeaHistoryCoverage.full : HydrangeaHistoryCoverage.selfContainedDelta)
+            else {
+                throw HydrangeaStoreError.io("project history candidate has an invalid group anchor")
+            }
+            for index in 0..<Int(marker.count) {
+                let entry = oldestFirst[offset + index]
+                let expectedSequence = anchor.manifest.snapshotSeq.addingReportingOverflow(
+                    UInt64(index))
+                guard let segment = entry.manifest.historySegment,
+                    !expectedSequence.overflow,
+                    segment.captureID == marker.captureID,
+                    segment.index == UInt32(index), segment.count == marker.count,
+                    segment.coverage == marker.coverage,
+                    entry.manifest.branch == anchor.manifest.branch,
+                    entry.manifest.branchTipSHA == anchor.manifest.branchTipSHA,
+                    entry.manifest.snapshotSeq == expectedSequence.partialValue
+                else {
+                    throw HydrangeaStoreError.io(
+                        "project history candidate has inconsistent group segments")
+                }
+            }
+            offset += Int(marker.count)
+        }
+        return (first, seen)
+    }
+
+    private func commitProjectContentHeadPair(
+        heads: [HydrangeaStoredHeadKey: HydrangeaHead],
+        ledger: HydrangeaRetentionLedger?,
+        projectUUID: UUID
+    ) throws {
+        let normalized = ledger?.normalized()
+        do {
+            if let normalized {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys]
+                try Self.atomicWrite(
+                    try encoder.encode(normalized), to: retentionLedgerURL(projectUUID))
+            }
+            // Exactly one encoded map and one atomic replacement publishes both candidates.
+            try persistHeads(heads, projectUUID: projectUUID)
+        } catch {
+            headsCache[projectUUID] = nil
+            retentionLedgerCache[projectUUID] = nil
+            throw error
+        }
+        headsCache[projectUUID] = heads
+        if let normalized { retentionLedgerCache[projectUUID] = normalized }
     }
 
     // MARK: - Retention roots (spec §10 — the Stage-2a shadow ledger)
@@ -239,11 +560,17 @@ public actor HydrangeaShardStore {
         _ head: HydrangeaHead
     ) throws -> HydrangeaRetentionStreamLedger {
         try refuseWhileEvicting(head.key.projectUUID)
+        try Self.validateStoredHeadFields(head, allowDuplicateRetentionRoots: true)
         guard let declared = Self.recognisedRetention(head) else {
             throw HydrangeaStoreError.retentionRequired(key: head.key)
         }
-        var heads = try loadHeadsStrict(head.key.projectUUID)
-        let previous = heads[head.key]
+        // Same lane resolution as ``advanceHead``: a checkpoint that severs a chain must sever it
+        // in the writer's own lane, not in a second keyless one beside it.
+        let head = try laneResolvedHead(head)
+        var heads = try loadHeadsStrict(head.key.projectUUID, prospectiveHead: head)
+        try Self.refuseUnprovableUnknownLane(head, in: heads)
+        let storedKey = HydrangeaStoredHeadKey(head: head)
+        let previous = heads[storedKey]
         if let current = previous {
             let advances =
                 head.ownerGeneration > current.ownerGeneration
@@ -257,20 +584,21 @@ public actor HydrangeaShardStore {
         // so checking after it would check its own output.
         let page: HydrangeaRetentionStreamLedger?
         switch retentionLedgerState(head.key.projectUUID) {
-        case .present(let existing): page = existing[head.key]
+        case .present(let existing): page = existing[storedKey]
         case .absent: page = nil
         case .unreadable(let error): throw error
         }
         try Self.validateCheckpointRetention(
             declared, head: head, previous: previous, page: page)
-        heads[head.key] = head
+        heads[storedKey] = head
         guard let ledger = try foldedRetentionLedger(
             advancing: &heads, head: head, previous: previous, checkpoint: true)
         else { throw HydrangeaStoreError.retentionLedgerUnavailable(head.key.projectUUID) }
         try commitRetentionTransaction(
             heads: heads, ledger: ledger, projectUUID: head.key.projectUUID)
-        return ledger.streams.first { $0.key == head.key }
-            ?? HydrangeaRetentionStreamLedger(key: head.key)
+        return ledger.streams.first { $0.storedHeadKey == storedKey }
+            ?? HydrangeaRetentionStreamLedger(
+                key: head.key, writerDeviceID: storedKey.writerDeviceID)
     }
 
     /// Create the ledger for a project that has none, adopting whatever a pre-Stage-2a store
@@ -311,11 +639,8 @@ public actor HydrangeaShardStore {
         var heads = try loadHeadsStrict(project)
         var ledger = existing
         let originalHeads = heads
-        for head in heads.values.sorted(by: {
-            ($0.key.stream.rawValue, $0.key.sessionID ?? "")
-                < ($1.key.stream.rawValue, $1.key.sessionID ?? "")
-        }) {
-            heads[head.key] = Self.fold(
+        for (storedKey, head) in heads.sorted(by: Self.headEntrySort) {
+            heads[storedKey] = Self.fold(
                 head: head, previous: nil, checkpoint: false, into: &ledger)
         }
         let normalized = ledger.normalized()
@@ -748,7 +1073,7 @@ public actor HydrangeaShardStore {
         var ledger: HydrangeaRetentionLedger?
         /// The heads committed with `ledger`. Retirement withdraws the same roots from the
         /// current head's wire assertion in the transaction that makes them collectable.
-        var heads: [HydrangeaStreamKey: HydrangeaHead]?
+        var heads: [HydrangeaStoredHeadKey: HydrangeaHead]?
         var status: HydrangeaGCFullModeDetail.Status
         var markedRoots = 0
         var permanentRoots = 0
@@ -765,7 +1090,7 @@ public actor HydrangeaShardStore {
     /// deliberately answers nil for an explicit known-empty claim — a licence, not an absence.
     private static func structuralRetirementPlan(
         ledger: HydrangeaRetentionLedger?,
-        heads: [HydrangeaStreamKey: HydrangeaHead],
+        heads: [HydrangeaStoredHeadKey: HydrangeaHead],
         manifests: [String: (url: URL, manifest: HydrangeaManifest)],
         policy: HydrangeaGCFullModePolicy
     ) -> RetirementPlan {
@@ -782,11 +1107,10 @@ public actor HydrangeaShardStore {
         var sawGap = false
         var sawUnrecognisedHead = false
         var sawInactiveLifecycle = false
-        let k = policy.snapshotManifestsPerChain
-
         for page in ledger.streams {
             var stream = page
-            let head = heads[page.key]
+            let storedKey = page.storedHeadKey
+            let head = heads[storedKey]
             let live = stream.ledger.filter { $0.state != .retired }
             plan.markedRoots += live.count
 
@@ -811,18 +1135,32 @@ public actor HydrangeaShardStore {
             }
             // Only the manifest author may shorten its assertion. Rewriting a peer-folded head at
             // the same tuple would create permanently divergent head bytes across the fleet.
-            guard manifests[head.manifestID]?.manifest.ownerDeviceID == policy.localDeviceID else {
+            let manifestOwner = manifests[head.manifestID]?.manifest.ownerDeviceID
+            let ownsLane: Bool
+            if HydrangeaStoredHeadKey.isWriterDiscriminated(storedKey.streamKey) {
+                ownsLane = storedKey.writerDeviceID != nil
+                    && head.ownerDeviceID == storedKey.writerDeviceID
+                    && manifestOwner == storedKey.writerDeviceID
+                    && storedKey.writerDeviceID == policy.localDeviceID
+            } else {
+                ownsLane = manifestOwner == policy.localDeviceID
+            }
+            guard ownsLane else {
                 plan.permanentRoots += live.count - inherentlyPermanent
                 continue
             }
             // Archived and unknown sessions' reachable chains are never collected. The lifecycle
             // comes from the policy's complete batch — it is never inferred from what happens to
             // be live locally, because absence from a live-only view is not evidence of archival.
-            guard policy.lifecycle(ofSession: page.key.sessionID) == .active else {
+            let lifecycle = policy.lifecycle(of: storedKey)
+            guard lifecycle == .active || lifecycle == .projectRootSnapshot else {
                 sawInactiveLifecycle = true
                 plan.permanentRoots += live.count - inherentlyPermanent
                 continue
             }
+            let k = lifecycle == .projectRootSnapshot
+                ? HydrangeaRetention.defaultSnapshotManifestsPerChain
+                : policy.snapshotManifestsPerChain
             // Sticky and one-way: a writer that cannot speak retention has moved this stream, so
             // this member can no longer establish what that writer keeps. The stream retires
             // nothing this pass; the project's other streams are unaffected.
@@ -894,12 +1232,13 @@ public actor HydrangeaShardStore {
                     !retiredIDs.contains($0.manifestID)
                 }
                 stream.advertisedRoots = advertised.map(\.manifestID)
-                updatedHeads[page.key] = HydrangeaHead(
+                updatedHeads[storedKey] = HydrangeaHead(
                     key: head.key, manifestID: head.manifestID,
                     ownerGeneration: head.ownerGeneration, snapshotSeq: head.snapshotSeq,
                     keyMissing: head.keyMissing,
                     retention: HydrangeaHeadRetention(
-                        v: recognised.v, retainedRestoreRoots: advertised))
+                        v: recognised.v, retainedRestoreRoots: advertised),
+                    ownerDeviceID: head.ownerDeviceID, keyGeneration: head.keyGeneration)
             }
             updated.upsert(stream)
         }
@@ -1050,21 +1389,34 @@ public actor HydrangeaShardStore {
     /// retracted the store serves none, and the digest must describe the same head set the rest of
     /// the API answers with.
     public func headsDigest(project: UUID) throws -> String {
-        guard pendingEvictions[project] == nil else { return try canonicalHeadsDigest([:]) }
-        return try canonicalHeadsDigest(loadHeadsStrict(project))
+        guard pendingEvictions[project] == nil else { return try canonicalWriterHeadsDigest([:]) }
+        return try canonicalWriterHeadsDigest(loadHeadsStrict(project))
+    }
+
+    public func writerHeadsDigest(
+        of heads: [HydrangeaStoredHeadKey: HydrangeaHead]
+    ) throws -> String {
+        try canonicalWriterHeadsDigest(heads)
     }
 
     /// The canonical digest of an arbitrary head map, so callers that already hold a head set do
     /// not have to reimplement the store's own tuple ordering and encoding to compare against
     /// ``headsDigest(project:)`` or to pass ``prepareEviction(project:expectedHeadsDigest:)``.
     public func headsDigest(of heads: [HydrangeaStreamKey: HydrangeaHead]) throws -> String {
-        try canonicalHeadsDigest(heads)
+        try canonicalLegacyHeadsDigest(heads)
     }
 
     /// Strict durable head-map access for destructive policy decisions. Unlike
     /// ``heads(projectUUID:)``, this never consults or populates the convenience cache and
     /// propagates every decode/read error.
     public func strictHeads(projectUUID: UUID) throws -> [HydrangeaStreamKey: HydrangeaHead] {
+        guard pendingEvictions[projectUUID] == nil else { return [:] }
+        return legacyProjection(try loadHeadsStrict(projectUUID))
+    }
+
+    public func strictWriterHeads(
+        projectUUID: UUID
+    ) throws -> [HydrangeaStoredHeadKey: HydrangeaHead] {
         guard pendingEvictions[projectUUID] == nil else { return [:] }
         return try loadHeadsStrict(projectUUID)
     }
@@ -1181,14 +1533,14 @@ public actor HydrangeaShardStore {
         do {
             guard try projectDirectoryExists(project) else { return .missing }
             var currentHeads = try loadHeadsStrict(project)
-            guard try canonicalHeadsDigest(currentHeads) == expectedHeadsDigest else {
+            guard try canonicalWriterHeadsDigest(currentHeads) == expectedHeadsDigest else {
                 return .changed
             }
             let savedHeadsData: Data
             do {
                 let data = try Data(contentsOf: headsURL(project))
                 let rereadHeads = try decodeHeads(data, project: project)
-                guard try canonicalHeadsDigest(rereadHeads) == expectedHeadsDigest else {
+                guard try canonicalWriterHeadsDigest(rereadHeads) == expectedHeadsDigest else {
                     return .changed
                 }
                 currentHeads = rereadHeads
@@ -1465,7 +1817,7 @@ public actor HydrangeaShardStore {
     /// why only *crash recovery* audits — a live cancel restores the parked bytes exactly, because
     /// nothing could have removed them (see ``cancelEviction``).
     private func savedHeadsAreServeable(
-        _ heads: [HydrangeaStreamKey: HydrangeaHead], project: UUID
+        _ heads: [HydrangeaStoredHeadKey: HydrangeaHead], project: UUID
     ) -> Bool {
         guard !heads.isEmpty else { return true }
         guard let key = keyProvider(project) else { return false }
@@ -1664,6 +2016,10 @@ public actor HydrangeaShardStore {
         projectDir(uuid).appendingPathComponent("heads.evicting.json")
     }
 
+    private func writerEpochsURL(_ uuid: UUID) -> URL {
+        projectDir(uuid).appendingPathComponent(HydrangeaWriterEpochRecord.fileName)
+    }
+
     private func evictionHistoryURL() -> URL {
         root.appendingPathComponent("eviction-history.json")
     }
@@ -1720,11 +2076,59 @@ public actor HydrangeaShardStore {
 
     // MARK: - Heads persistence
 
+    private func validateWriterDeviceID(_ writerDeviceID: String) throws {
+        guard !writerDeviceID.isEmpty else {
+            throw HydrangeaStoreError.io("writer device ID is empty")
+        }
+    }
+
+    private func loadWriterEpochsStrict(
+        _ project: UUID
+    ) throws -> [String: HydrangeaWriterEpochRecord] {
+        let data: Data
+        do {
+            data = try Data(contentsOf: writerEpochsURL(project))
+        } catch {
+            if isMissingFileError(error) { return [:] }
+            throw error
+        }
+        let list = try JSONDecoder().decode([HydrangeaWriterEpochRecord].self, from: data)
+        var records: [String: HydrangeaWriterEpochRecord] = [:]
+        for record in list {
+            guard record.projectUUID == project, !record.writerDeviceID.isEmpty,
+                  record.ownerGeneration >= 1
+            else {
+                throw HydrangeaStoreError.io(
+                    "writer-epochs.json contains an invalid record")
+            }
+            guard records[record.writerDeviceID] == nil else {
+                throw HydrangeaStoreError.io(
+                    "writer-epochs.json contains a duplicate writer")
+            }
+            records[record.writerDeviceID] = record
+        }
+        return records
+    }
+
+    private func persistWriterEpochs(
+        _ records: [String: HydrangeaWriterEpochRecord], projectUUID: UUID
+    ) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let sorted = records.values.sorted {
+            if $0.projectUUID != $1.projectUUID {
+                return $0.projectUUID.uuidString < $1.projectUUID.uuidString
+            }
+            return $0.writerDeviceID < $1.writerDeviceID
+        }
+        try Self.atomicWrite(try encoder.encode(sorted), to: writerEpochsURL(projectUUID))
+    }
+
     private func headsURL(_ uuid: UUID) -> URL {
         projectDir(uuid).appendingPathComponent("heads.json")
     }
 
-    private func loadHeads(_ uuid: UUID) -> [HydrangeaStreamKey: HydrangeaHead] {
+    private func loadHeads(_ uuid: UUID) -> [HydrangeaStoredHeadKey: HydrangeaHead] {
         if let cached = headsCache[uuid] { return cached }
         do {
             let map = try loadHeadsStrict(uuid)
@@ -1740,38 +2144,224 @@ public actor HydrangeaShardStore {
     /// Durable source of truth for GC and every head mutation. An absent file is a valid empty
     /// root set; read, decode, project-validation, and duplicate-key failures all throw.
     private func loadHeadsStrict(
-        _ uuid: UUID
-    ) throws -> [HydrangeaStreamKey: HydrangeaHead] {
+        _ uuid: UUID, prospectiveHead: HydrangeaHead? = nil
+    ) throws -> [HydrangeaStoredHeadKey: HydrangeaHead] {
+        let data: Data
         do {
-            let data = try Data(contentsOf: headsURL(uuid))
-            return try decodeHeads(data, project: uuid)
+            data = try Data(contentsOf: headsURL(uuid))
         } catch {
             if isMissingFileError(error) { return [:] }
             throw error
         }
+        let decoded = try decodeHeadsResult(data, project: uuid)
+        // The ledger migration is allowed to read the head the caller is *about* to make durable,
+        // because an incoming head often carries the only proof of a legacy page's lane. It is
+        // never allowed to *persist* it: only `decoded.heads` is written below, so a tear between
+        // the two writes leaves a ledger whose lane is named after a head that never landed.
+        // That is the safe direction and it converges — the named page pins the same roots the
+        // unknown one did, and the next load re-derives the migration from whatever heads.json
+        // actually holds. See `failedLegacyMigrationHeadWriteLeavesOnlyTheWriterLedgerAhead`.
+        var migrationHeads = decoded.heads
+        if let prospectiveHead,
+           HydrangeaStoredHeadKey.isWriterDiscriminated(prospectiveHead.key)
+        {
+            migrationHeads[HydrangeaStoredHeadKey(head: prospectiveHead)] = prospectiveHead
+        }
+        let hasWriterDiscriminatedHeads = migrationHeads.keys.contains {
+            HydrangeaStoredHeadKey.isWriterDiscriminated($0.streamKey)
+        }
+        guard hasWriterDiscriminatedHeads else { return decoded.heads }
+        let existingLedger = try loadRetentionLedgerStrict(uuid)
+        let migratedLedger = try migratedRetentionLedger(
+            existingLedger, heads: migrationHeads, project: uuid)
+        let needsRewrite = decoded.needsRewrite || migratedLedger != existingLedger
+        guard needsRewrite else { return decoded.heads }
+
+        do {
+            // Ledger first, heads second — Stage 2a's additive order. A tear here can only leave
+            // the ledger ahead of the heads, which over-pins; the reverse would leave a migrated
+            // head whose roots are still filed under the unknown lane, which under-pins.
+            if let migratedLedger {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys]
+                try Self.atomicWrite(
+                    try encoder.encode(migratedLedger.normalized()),
+                    to: retentionLedgerURL(uuid))
+            }
+            try persistHeads(decoded.heads, projectUUID: uuid)
+        } catch {
+            headsCache[uuid] = nil
+            retentionLedgerCache[uuid] = nil
+            throw error
+        }
+        headsCache[uuid] = decoded.heads
+        if let migratedLedger { retentionLedgerCache[uuid] = migratedLedger.normalized() }
+        return decoded.heads
+    }
+
+    private struct DecodedHeadsResult {
+        var heads: [HydrangeaStoredHeadKey: HydrangeaHead]
+        var needsRewrite: Bool
     }
 
     private func decodeHeads(
         _ data: Data, project uuid: UUID
-    ) throws -> [HydrangeaStreamKey: HydrangeaHead] {
+    ) throws -> [HydrangeaStoredHeadKey: HydrangeaHead] {
+        try decodeHeadsResult(data, project: uuid).heads
+    }
+
+    private func decodeHeadsResult(
+        _ data: Data, project uuid: UUID
+    ) throws -> DecodedHeadsResult {
         let list = try JSONDecoder().decode([HydrangeaHead].self, from: data)
-        var map: [HydrangeaStreamKey: HydrangeaHead] = [:]
-        for head in list {
+        var map: [HydrangeaStoredHeadKey: HydrangeaHead] = [:]
+        var needsRewrite = false
+        let projectKey = keyProvider(uuid)
+        for original in list {
+            var head = original
             guard head.key.projectUUID == uuid else {
                 throw HydrangeaStoreError.io("heads.json contains another project")
             }
-            guard map[head.key] == nil else {
-                throw HydrangeaStoreError.io("heads.json contains a duplicate stream key")
+            try Self.validateStoredHeadFields(head)
+            if HydrangeaStoredHeadKey.isWriterDiscriminated(head.key), head.ownerDeviceID == nil,
+               let projectKey
+            {
+                let manifest = try migrationManifest(
+                    id: head.manifestID, project: uuid, crypto: HydrangeaCrypto(projectKey: projectKey))
+                guard manifest.stream == head.key.stream,
+                      manifest.sessionID == head.key.sessionID,
+                      manifest.ownerGeneration == head.ownerGeneration,
+                      manifest.snapshotSeq == head.snapshotSeq,
+                      !manifest.ownerDeviceID.isEmpty,
+                      (manifest.keyGeneration ?? 1) == (head.keyGeneration ?? 1)
+                else {
+                    throw HydrangeaStoreError.io(
+                        "heads.json legacy writer does not match its manifest")
+                }
+                head = HydrangeaHead(
+                    key: head.key, manifestID: head.manifestID,
+                    ownerGeneration: head.ownerGeneration, snapshotSeq: head.snapshotSeq,
+                    keyMissing: head.keyMissing, retention: head.retention,
+                    ownerDeviceID: manifest.ownerDeviceID,
+                    keyGeneration: manifest.keyGeneration)
+                needsRewrite = true
             }
-            map[head.key] = head
+            let storedKey = HydrangeaStoredHeadKey(head: head)
+            guard map[storedKey] == nil else {
+                throw HydrangeaStoreError.io("heads.json contains a duplicate stored head key")
+            }
+            map[storedKey] = head
         }
-        return map
+        return DecodedHeadsResult(heads: map, needsRewrite: needsRewrite)
     }
 
     private func garbageCollectionHeads(
         _ uuid: UUID
-    ) -> [HydrangeaStreamKey: HydrangeaHead]? {
+    ) -> [HydrangeaStoredHeadKey: HydrangeaHead]? {
         try? loadHeadsStrict(uuid)
+    }
+
+    private static func validateStoredHeadFields(
+        _ head: HydrangeaHead, allowDuplicateRetentionRoots: Bool = false
+    ) throws {
+        guard !head.manifestID.isEmpty, head.ownerGeneration >= 1, head.snapshotSeq >= 1,
+              (head.keyGeneration ?? 1) >= 1,
+              head.ownerDeviceID.map({ !$0.isEmpty }) ?? true,
+              head.key.sessionID.map({ !$0.isEmpty }) ?? true
+        else { throw HydrangeaStoreError.io("heads.json contains an invalid head") }
+        if let retention = head.retention {
+            var roots = Set<String>()
+            for root in retention.retainedRestoreRoots {
+                let inserted = roots.insert(root.manifestID).inserted
+                guard !root.manifestID.isEmpty, root.ownerGeneration >= 1,
+                      root.snapshotSeq >= 1, inserted || allowDuplicateRetentionRoots
+                else {
+                    throw HydrangeaStoreError.io(
+                        "heads.json contains an invalid retained root")
+                }
+            }
+        }
+    }
+
+    private func migrationManifest(
+        id: String, project: UUID, crypto: HydrangeaCrypto
+    ) throws -> HydrangeaManifest {
+        let url = blobURL(id, in: manifestsDir(project))
+        let blob = try Data(contentsOf: url)
+        guard HydrangeaCrypto.blobID(blob) == id else {
+            throw HydrangeaStoreError.io("heads.json legacy writer manifest is corrupt")
+        }
+        let manifest = try HydrangeaManifest.open(blob, with: crypto)
+        guard manifest.project.uuid == project else {
+            throw HydrangeaStoreError.io("heads.json legacy writer manifest has another project")
+        }
+        return manifest
+    }
+
+    /// Decide a project-content head's writer lane *before* anything durable keys off it.
+    ///
+    /// A member that predates writer lanes advertises its project head with no `ownerDeviceID`,
+    /// and storing that head as it arrived opens a second, keyless lane beside the writer's named
+    /// one. Both are then durable in the same file, and the next key-bearing load migrates the
+    /// keyless entry onto the owner its manifest names, collides with the lane already there, and
+    /// throws `heads.json contains a duplicate stored head key` for good — a brick that
+    /// ``writerHeads(projectUUID:)`` then hides behind an empty result.
+    ///
+    /// So the lane is proven here, on the way in. With the project key available the head's own
+    /// manifest is opened and the head is rewritten to the `ownerDeviceID` (and key generation)
+    /// sealed inside it — the same proof ``decodeHeadsResult(_:project:)`` applies to a durable
+    /// legacy entry, applied one write earlier. A head whose manifest is absent, corrupt, or
+    /// disagrees is refused rather than stored: it is precisely the entry that would brick the
+    /// next strict load. Without the key nothing local can prove a lane, so the head is returned
+    /// untouched for the unknown lane — see ``refuseUnprovableUnknownLane(_:in:)``.
+    private func laneResolvedHead(_ head: HydrangeaHead) throws -> HydrangeaHead {
+        guard HydrangeaStoredHeadKey.isWriterDiscriminated(head.key), head.ownerDeviceID == nil,
+              let projectKey = keyProvider(head.key.projectUUID)
+        else { return head }
+        let manifest: HydrangeaManifest
+        do {
+            manifest = try migrationManifest(
+                id: head.manifestID, project: head.key.projectUUID,
+                crypto: HydrangeaCrypto(projectKey: projectKey))
+        } catch {
+            if isMissingFileError(error) {
+                throw HydrangeaStoreError.io(
+                    "legacy project head has no local manifest to prove its writer")
+            }
+            throw error
+        }
+        guard manifest.stream == head.key.stream,
+              manifest.sessionID == head.key.sessionID,
+              manifest.ownerGeneration == head.ownerGeneration,
+              manifest.snapshotSeq == head.snapshotSeq,
+              !manifest.ownerDeviceID.isEmpty,
+              (manifest.keyGeneration ?? 1) == (head.keyGeneration ?? 1)
+        else {
+            throw HydrangeaStoreError.io("legacy project head does not match its manifest")
+        }
+        return HydrangeaHead(
+            key: head.key, manifestID: head.manifestID,
+            ownerGeneration: head.ownerGeneration, snapshotSeq: head.snapshotSeq,
+            keyMissing: head.keyMissing, retention: head.retention,
+            ownerDeviceID: manifest.ownerDeviceID, keyGeneration: manifest.keyGeneration)
+    }
+
+    /// The unknown lane holds a project-content head this store cannot attribute — a separately
+    /// rooted fact, never merged into a named lane. It may only take a head no named lane already
+    /// holds: a named lane carrying this very manifest is the *same* fact under its proven
+    /// writer, so admitting the keyless copy beside it would store one head twice and leave the
+    /// pair a later key-bearing load must migrate into a duplicate stored key. Refused as stale
+    /// against the lane that already proved itself.
+    private static func refuseUnprovableUnknownLane(
+        _ head: HydrangeaHead, in heads: [HydrangeaStoredHeadKey: HydrangeaHead]
+    ) throws {
+        guard HydrangeaStoredHeadKey.isWriterDiscriminated(head.key), head.ownerDeviceID == nil
+        else { return }
+        guard let named = heads.first(where: {
+            $0.key.streamKey == head.key && $0.key.writerDeviceID != nil
+                && $0.value.manifestID == head.manifestID
+        })?.value else { return }
+        throw HydrangeaStoreError.staleHead(current: named, attempted: head)
     }
 
     private func isMissingFileError(_ error: Error) -> Bool {
@@ -1789,32 +2379,93 @@ public actor HydrangeaShardStore {
     }
 
     private func encodedHeads(
-        _ heads: [HydrangeaStreamKey: HydrangeaHead]
+        _ heads: [HydrangeaStoredHeadKey: HydrangeaHead]
     ) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        return try encoder.encode(heads.values.sorted(by: headsSort))
+        return try encoder.encode(heads.sorted(by: Self.headEntrySort).map(\.value))
     }
 
     private func persistHeads(
-        _ heads: [HydrangeaStreamKey: HydrangeaHead], projectUUID: UUID
+        _ heads: [HydrangeaStoredHeadKey: HydrangeaHead], projectUUID: UUID
     ) throws {
         try writeHeads(try encodedHeads(heads), headsURL(projectUUID))
     }
 
-    private func headsSort(_ lhs: HydrangeaHead, _ rhs: HydrangeaHead) -> Bool {
-        if lhs.key.stream.rawValue != rhs.key.stream.rawValue {
-            return lhs.key.stream.rawValue < rhs.key.stream.rawValue
+    fileprivate static func storedKeyPrecedes(
+        _ lhs: HydrangeaStoredHeadKey, _ rhs: HydrangeaStoredHeadKey
+    ) -> Bool {
+        if lhs.streamKey.projectUUID != rhs.streamKey.projectUUID {
+            return lhs.streamKey.projectUUID.uuidString < rhs.streamKey.projectUUID.uuidString
         }
-        switch (lhs.key.sessionID, rhs.key.sessionID) {
+        if lhs.streamKey.stream.rawValue != rhs.streamKey.stream.rawValue {
+            return lhs.streamKey.stream.rawValue < rhs.streamKey.stream.rawValue
+        }
+        switch (lhs.streamKey.sessionID, rhs.streamKey.sessionID) {
         case (nil, .some): return true
         case (.some, nil): return false
         case let (.some(left), .some(right)) where left != right: return left < right
-        default: return lhs.manifestID < rhs.manifestID
+        default: break
+        }
+        switch (lhs.writerDeviceID, rhs.writerDeviceID) {
+        case (nil, .some): return true
+        case (.some, nil): return false
+        case let (.some(left), .some(right)) where left != right: return left < right
+        default: return false
         }
     }
 
-    private struct HeadDigestTuple: Encodable {
+    private static func headEntrySort(
+        _ lhs: Dictionary<HydrangeaStoredHeadKey, HydrangeaHead>.Element,
+        _ rhs: Dictionary<HydrangeaStoredHeadKey, HydrangeaHead>.Element
+    ) -> Bool {
+        if lhs.key != rhs.key { return storedKeyPrecedes(lhs.key, rhs.key) }
+        return lhs.value.manifestID < rhs.value.manifestID
+    }
+
+    private func legacyProjection(
+        _ heads: [HydrangeaStoredHeadKey: HydrangeaHead]
+    ) -> [HydrangeaStreamKey: HydrangeaHead] {
+        var laneCounts: [HydrangeaStreamKey: Int] = [:]
+        for storedKey in heads.keys
+        where HydrangeaStoredHeadKey.isWriterDiscriminated(storedKey.streamKey) {
+            laneCounts[storedKey.streamKey, default: 0] += 1
+        }
+        var projected: [HydrangeaStreamKey: HydrangeaHead] = [:]
+        for (storedKey, head) in heads {
+            if !HydrangeaStoredHeadKey.isWriterDiscriminated(storedKey.streamKey)
+                || laneCounts[storedKey.streamKey] == 1
+            {
+                projected[storedKey.streamKey] = head
+            }
+        }
+        return projected
+    }
+
+    private struct WriterHeadDigestTuple: Encodable {
+        let storedKey: HydrangeaStoredHeadKey
+        let manifestID: String
+        let ownerGeneration: UInt64
+        let snapshotSeq: UInt64
+        let keyGeneration: UInt64
+        let retention: HydrangeaHeadRetention?
+    }
+
+    private func canonicalWriterHeadsDigest(
+        _ heads: [HydrangeaStoredHeadKey: HydrangeaHead]
+    ) throws -> String {
+        let tuples = heads.sorted(by: Self.headEntrySort).map {
+            WriterHeadDigestTuple(
+                storedKey: $0.key, manifestID: $0.value.manifestID,
+                ownerGeneration: $0.value.ownerGeneration, snapshotSeq: $0.value.snapshotSeq,
+                keyGeneration: $0.value.keyGeneration ?? 1, retention: $0.value.retention)
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return HydrangeaCrypto.blobID(try encoder.encode(tuples))
+    }
+
+    private struct LegacyHeadDigestTuple: Encodable {
         let key: HydrangeaStreamKey
         let manifestID: String
         let ownerGeneration: UInt64
@@ -1822,11 +2473,16 @@ public actor HydrangeaShardStore {
         let retention: HydrangeaHeadRetention?
     }
 
-    private func canonicalHeadsDigest(
+    private func canonicalLegacyHeadsDigest(
         _ heads: [HydrangeaStreamKey: HydrangeaHead]
     ) throws -> String {
-        let tuples = heads.values.sorted(by: headsSort).map {
-            HeadDigestTuple(
+        let tuples = heads.values.sorted {
+            let left = HydrangeaStoredHeadKey(streamKey: $0.key)
+            let right = HydrangeaStoredHeadKey(streamKey: $1.key)
+            if left != right { return Self.storedKeyPrecedes(left, right) }
+            return $0.manifestID < $1.manifestID
+        }.map {
+            LegacyHeadDigestTuple(
                 key: $0.key, manifestID: $0.manifestID,
                 ownerGeneration: $0.ownerGeneration, snapshotSeq: $0.snapshotSeq,
                 retention: $0.retention)
@@ -1964,14 +2620,21 @@ public actor HydrangeaShardStore {
             throw HydrangeaStoreError.io(
                 "retention-roots.json speaks unknown version \(ledger.v)")
         }
-        var seenKeys = Set<HydrangeaStreamKey>()
+        var seenKeys = Set<HydrangeaStoredHeadKey>()
         for stream in ledger.streams {
             guard stream.key.projectUUID == uuid else {
                 throw HydrangeaStoreError.io("retention-roots.json contains another project")
             }
-            guard seenKeys.insert(stream.key).inserted else {
+            guard stream.writerDeviceID.map({ !$0.isEmpty }) ?? true,
+                  stream.writerDeviceID == nil
+                    || HydrangeaStoredHeadKey.isWriterDiscriminated(stream.key)
+            else {
                 throw HydrangeaStoreError.io(
-                    "retention-roots.json contains a duplicate stream key")
+                    "retention-roots.json contains an invalid writer discriminator")
+            }
+            guard seenKeys.insert(stream.storedHeadKey).inserted else {
+                throw HydrangeaStoreError.io(
+                    "retention-roots.json contains a duplicate stored head key")
             }
             var seenRoots = Set<String>()
             for record in stream.ledger {
@@ -1987,6 +2650,134 @@ public actor HydrangeaShardStore {
         return ledger
     }
 
+    /// Maps every legacy retention page to the lane proven by the already-migrated head map. A
+    /// page that cannot be tied to exactly one lane remains an unknown lane only when it is not
+    /// linked to a named current head; ambiguity is never resolved by ordering.
+    private func migratedRetentionLedger(
+        _ ledger: HydrangeaRetentionLedger?,
+        heads: [HydrangeaStoredHeadKey: HydrangeaHead],
+        project: UUID
+    ) throws -> HydrangeaRetentionLedger? {
+        guard let ledger else { return nil }
+        let projectKey = keyProvider(project)
+        var migrated = ledger
+        var pages: [HydrangeaRetentionStreamLedger] = []
+        var seen = Set<HydrangeaStoredHeadKey>()
+        var changed = false
+
+        for original in ledger.streams {
+            var page = original
+            if HydrangeaStoredHeadKey.isWriterDiscriminated(page.key), page.writerDeviceID == nil {
+                let candidates = heads.filter { storedKey, head in
+                    guard storedKey.streamKey == page.key else { return false }
+                    guard let stamp = page.head else { return true }
+                    return stamp.matches(head)
+                }
+                // A lane is taken from a manifest wherever a manifest can be opened. Counting
+                // lanes proves nothing on its own — "the only head on this stream right now" is a
+                // fact about *this* moment, not about who wrote the page — so a *headless* page is
+                // never adopted by the lane that happens to be standing beside it.
+                if let stamp = page.head, let projectKey {
+                    let manifest: HydrangeaManifest?
+                    do {
+                        manifest = try migrationManifest(
+                            id: stamp.manifestID, project: project,
+                            crypto: HydrangeaCrypto(projectKey: projectKey))
+                    } catch {
+                        // A missing stamped manifest proves nothing either way, so the page stays
+                        // in the unknown lane rather than bricking the whole project's load; any
+                        // other error (corrupt, undecryptable) still fails closed.
+                        if isMissingFileError(error) { manifest = nil } else { throw error }
+                    }
+                    if let manifest {
+                        guard manifest.stream == page.key.stream,
+                              manifest.sessionID == page.key.sessionID,
+                              manifest.ownerGeneration == stamp.ownerGeneration,
+                              manifest.snapshotSeq == stamp.snapshotSeq,
+                              !manifest.ownerDeviceID.isEmpty
+                        else {
+                            throw HydrangeaStoreError.io(
+                                "retention-roots.json legacy writer does not match its manifest")
+                        }
+                        page.writerDeviceID = manifest.ownerDeviceID
+                    }
+                } else if let projectKey,
+                          let proven = try provenRetentionPageWriter(
+                            page, project: project,
+                            crypto: HydrangeaCrypto(projectKey: projectKey))
+                {
+                    page.writerDeviceID = proven
+                } else if page.head != nil, candidates.count == 1, let only = candidates.first {
+                    // No key, so there is no manifest to open here at all. This is not an
+                    // attribution: the page is stamped against exactly one head this store holds,
+                    // and the invariant below already requires a stamped page and its head to
+                    // share a lane. Following that link is reading a fact, not guessing a writer.
+                    page.writerDeviceID = only.key.writerDeviceID
+                } else if projectKey != nil, candidates.count > 1 {
+                    // Ambiguity is only ambiguity when this store could have resolved it: with the
+                    // key in hand, several named lanes on one stream and nothing readable to
+                    // choose between them is a real fork, and picking one would silently repoint a
+                    // pin. Without the key nothing here is provable in the first place — that is
+                    // an ordinary keyless mirror, not a fork.
+                    throw HydrangeaStoreError.io(
+                        "retention-roots.json legacy writer is ambiguous")
+                }
+                // Anything still unproven stays in the unknown lane: over-pinning a root is the
+                // safe direction, guessing an owner is not.
+            }
+            changed = changed || page.writerDeviceID != original.writerDeviceID
+
+            let storedKey = page.storedHeadKey
+            guard seen.insert(storedKey).inserted else {
+                throw HydrangeaStoreError.io(
+                    "retention-roots.json migration creates a duplicate stored head key")
+            }
+            if let stamp = page.head {
+                let matchingHead = heads.first {
+                    $0.key.streamKey == page.key && stamp.matches($0.value)
+                }
+                guard matchingHead?.key == nil || matchingHead?.key == storedKey else {
+                    throw HydrangeaStoreError.io(
+                        "retention-roots.json page is linked to another writer lane")
+                }
+            }
+            pages.append(page)
+        }
+        guard changed else { return ledger }
+        migrated.streams = pages
+        return migrated.normalized()
+    }
+
+    /// The writer a *headless* legacy retention page proves, or nil when nothing this store holds
+    /// proves one. Such a page carries no head stamp to open, but it does name the roots it pins,
+    /// and every root is a manifest whose sealed `ownerDeviceID` is the same authority the head
+    /// migration reads. A root this store no longer holds proves nothing and is skipped; two
+    /// readable roots naming different writers are a genuine ambiguity and throw rather than pick.
+    private func provenRetentionPageWriter(
+        _ page: HydrangeaRetentionStreamLedger, project: UUID, crypto: HydrangeaCrypto
+    ) throws -> String? {
+        var proven: String?
+        for record in page.ledger {
+            let url = blobURL(record.root.manifestID, in: manifestsDir(project))
+            guard let blob = try? Data(contentsOf: url),
+                  HydrangeaCrypto.blobID(blob) == record.root.manifestID,
+                  let manifest = try? HydrangeaManifest.open(blob, with: crypto),
+                  manifest.project.uuid == project,
+                  manifest.stream == page.key.stream,
+                  manifest.sessionID == page.key.sessionID,
+                  manifest.ownerGeneration == record.root.ownerGeneration,
+                  manifest.snapshotSeq == record.root.snapshotSeq,
+                  !manifest.ownerDeviceID.isEmpty
+            else { continue }
+            if let proven, proven != manifest.ownerDeviceID {
+                throw HydrangeaStoreError.io(
+                    "retention-roots.json legacy writer is ambiguous")
+            }
+            proven = manifest.ownerDeviceID
+        }
+        return proven
+    }
+
     private enum RetentionTransactionDirection {
         case additive
         case retirement
@@ -1997,7 +2788,7 @@ public actor HydrangeaShardStore {
     /// withdraws its assertion before the ledger marks those roots retired, so its tear can also
     /// only over-pin. Caches publish only after both writes and are dropped after every failure.
     private func commitRetentionTransaction(
-        heads: [HydrangeaStreamKey: HydrangeaHead],
+        heads: [HydrangeaStoredHeadKey: HydrangeaHead],
         ledger: HydrangeaRetentionLedger?,
         projectUUID: UUID,
         direction: RetentionTransactionDirection = .additive
@@ -2089,7 +2880,7 @@ public actor HydrangeaShardStore {
     /// cannot complete its audit; `advanceHead` propagates adoption failure for a recognised claim
     /// but preserves the legacy best-effort path, while the checkpoint seam always throws.
     private func foldedRetentionLedger(
-        advancing heads: inout [HydrangeaStreamKey: HydrangeaHead],
+        advancing heads: inout [HydrangeaStoredHeadKey: HydrangeaHead],
         head: HydrangeaHead,
         previous: HydrangeaHead?,
         checkpoint: Bool
@@ -2115,7 +2906,7 @@ public actor HydrangeaShardStore {
                     + (Self.recognisedRetention(head)?.retainedRestoreRoots.map(\.manifestID)
                         ?? []))
         }
-        heads[head.key] = Self.fold(
+        heads[HydrangeaStoredHeadKey(head: head)] = Self.fold(
             head: head, previous: previous, checkpoint: checkpoint, into: &ledger)
         return ledger.normalized()
     }
@@ -2129,12 +2920,14 @@ public actor HydrangeaShardStore {
         checkpoint: Bool,
         into ledger: inout HydrangeaRetentionLedger
     ) -> HydrangeaHead {
-        let existing = ledger.streams.first { $0.key == head.key }
+        let storedKey = HydrangeaStoredHeadKey(head: head)
+        let existing = ledger[storedKey]
         // Stage 2a deliberately pages only worktree snapshots. Existing pages from an earlier
         // Stage-2a build are still folded fail-closed, but a retention-nil non-worktree advance
         // never creates one (native transcript rebases must leave their abandoned segments free).
         guard existing != nil || head.key.stream == .worktreeSnapshot else { return head }
-        var stream = existing ?? HydrangeaRetentionStreamLedger(key: head.key)
+        var stream = existing ?? HydrangeaRetentionStreamLedger(
+            key: head.key, writerDeviceID: storedKey.writerDeviceID)
         var persisted = head
 
         if let declared = recognisedRetention(head) {
@@ -2152,7 +2945,8 @@ public actor HydrangeaShardStore {
                     ownerGeneration: head.ownerGeneration, snapshotSeq: head.snapshotSeq,
                     keyMissing: head.keyMissing,
                     retention: HydrangeaHeadRetention(
-                        v: declared.v, retainedRestoreRoots: uniqueRoots))
+                        v: declared.v, retainedRestoreRoots: uniqueRoots),
+                    ownerDeviceID: head.ownerDeviceID, keyGeneration: head.keyGeneration)
             }
             // The head is the wire truth: what this stream advertises is exactly what the head on
             // disk says, never a superset assembled here. The checkpoint seam refuses a head that
@@ -2198,7 +2992,8 @@ public actor HydrangeaShardStore {
                     persisted = HydrangeaHead(
                         key: head.key, manifestID: head.manifestID,
                         ownerGeneration: head.ownerGeneration, snapshotSeq: head.snapshotSeq,
-                        keyMissing: head.keyMissing, retention: rehydrated)
+                        keyMissing: head.keyMissing, retention: rehydrated,
+                        ownerDeviceID: head.ownerDeviceID, keyGeneration: head.keyGeneration)
                 }
             } else {
                 // A head *newer* than anything we stamped, carrying no assertion at all. The one
@@ -2231,7 +3026,7 @@ public actor HydrangeaShardStore {
     /// while no ledger only means another pass tries again.
     private func adoptedRetentionLedger(
         project: UUID,
-        heads: [HydrangeaStreamKey: HydrangeaHead],
+        heads: [HydrangeaStoredHeadKey: HydrangeaHead],
         additionalClosureRoots: [String] = []
     ) throws -> HydrangeaRetentionLedger {
         guard let key = keyProvider(project) else {
@@ -2275,15 +3070,16 @@ public actor HydrangeaShardStore {
 
         // Stage 2a is worktree-only: history, native-transcript, and lock severances keep their
         // Stage-1 collectability and do not acquire pages merely because this project was adopted.
-        var streams: [HydrangeaStreamKey: HydrangeaRetentionStreamLedger] = [:]
-        for head in heads.values where head.key.stream == .worktreeSnapshot {
-            var stream = HydrangeaRetentionStreamLedger(key: head.key)
+        var streams: [HydrangeaStoredHeadKey: HydrangeaRetentionStreamLedger] = [:]
+        for (storedKey, head) in heads where head.key.stream == .worktreeSnapshot {
+            var stream = HydrangeaRetentionStreamLedger(
+                key: head.key, writerDeviceID: storedKey.writerDeviceID)
             stream.head = HydrangeaRetentionHeadStamp(head)
             if let declared = Self.recognisedRetention(head) {
                 stream.advertisedRoots = declared.retainedRestoreRoots.map(\.manifestID)
                 for root in declared.retainedRestoreRoots { stream.record(root, as: .active) }
             }
-            streams[head.key] = stream
+            streams[storedKey] = stream
         }
         let severed = manifests.filter {
             !reached.contains($0.key) && $0.value.stream == .worktreeSnapshot
@@ -2293,8 +3089,11 @@ public actor HydrangeaShardStore {
         where !claimedParents.contains(id) {
             let streamKey = HydrangeaStreamKey(
                 projectUUID: project, stream: manifest.stream, sessionID: manifest.sessionID)
-            var stream = streams[streamKey]
-                ?? HydrangeaRetentionStreamLedger(key: streamKey)
+            let storedKey = HydrangeaStoredHeadKey(
+                streamKey: streamKey, writerDeviceID: manifest.ownerDeviceID)
+            var stream = streams[storedKey]
+                ?? HydrangeaRetentionStreamLedger(
+                    key: streamKey, writerDeviceID: storedKey.writerDeviceID)
             // No successor checkpoint is knowable here: the build that severed this segment had
             // no vocabulary to name one. The empty id says exactly that, and never reaches the
             // wire — a legacyPreserved root is not advertised.
@@ -2303,9 +3102,249 @@ public actor HydrangeaShardStore {
                     manifestID: id, ownerGeneration: manifest.ownerGeneration,
                     snapshotSeq: manifest.snapshotSeq, successorCheckpointManifestID: ""),
                 as: .legacyPreserved)
-            streams[streamKey] = stream
+            streams[storedKey] = stream
         }
         return HydrangeaRetentionLedger(streams: Array(streams.values)).normalized()
+    }
+
+    // MARK: - History branch index (the reconstructible per-writer branch cache)
+
+    private func historyBranchIndexURL(_ uuid: UUID) -> URL {
+        projectDir(uuid).appendingPathComponent(HydrangeaHistoryBranchIndex.fileName)
+    }
+
+    /// Read the project's branch cache, or `nil` when there is nothing this build can trust.
+    ///
+    /// Missing, unreadable, undecodable, and structurally invalid all answer the same `nil`,
+    /// deliberately: the cache is a reconstructible accelerator, so its absence must never block
+    /// a capture and its contents must never *by themselves* authorize an object negative. A
+    /// caller that wants to negate a tip still has to prove that tip reachable from the exact
+    /// writer lane head it is extending.
+    public func historyBranchIndex(projectUUID: UUID) -> HydrangeaHistoryBranchIndex? {
+        guard pendingEvictions[projectUUID] == nil else { return nil }
+        // `try?` flattens the optional the strict loader returns: missing file and read failure
+        // both land here as nil, which is the same answer as "nothing to trust".
+        guard let bytes = try? loadOptionalDataStrict(from: historyBranchIndexURL(projectUUID)),
+            let decoded = try? JSONDecoder().decode(
+                HydrangeaHistoryBranchIndex.self, from: bytes),
+            let validated = try? decoded.validated()
+        else { return nil }
+        return validated
+    }
+
+    /// Replace the cache with a validated, normalized value in one atomic rename. Called by the
+    /// producer only *after* the final segment's head advance, so a crash mid-group leaves a
+    /// cache describing the previous head — which the next capture discards and rebuilds.
+    public func replaceHistoryBranchIndex(
+        _ index: HydrangeaHistoryBranchIndex, projectUUID: UUID
+    ) throws {
+        try refuseWhileEvicting(projectUUID)
+        let validated = try index.validated()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try Self.atomicWrite(
+            try encoder.encode(validated), to: historyBranchIndexURL(projectUUID))
+    }
+}
+
+// MARK: - History branch index (spec: `history-branch-index.json`)
+
+/// Per-writer "last manifest that carried this branch" cache for the project `history` stream.
+///
+/// Plaintext (manifest IDs, tips and sequences only — the same class of bookkeeping as
+/// `heads.json`), reconstructible by walking the exact local writer lane, and **non-authoritative**:
+/// it exists so a branch revisit does not need the bounded backward walk, and nothing here may
+/// stand in for reachability the producer has not proven against the lane head it is extending.
+public struct HydrangeaHistoryBranchIndex: Sendable, Codable, Equatable {
+    public static let fileName = "history-branch-index.json"
+    public static let currentVersion = 1
+
+    /// The last capture group on this lane that carried `ref`, and the tip it reached.
+    public struct Branch: Sendable, Codable, Equatable {
+        /// Full `refs/heads/...` name.
+        public let ref: String
+        /// The group's **final** segment manifest — the one that became the lane head.
+        public let manifestID: String
+        public let tipSHA: String
+        public let snapshotSeq: UInt64
+
+        public init(ref: String, manifestID: String, tipSHA: String, snapshotSeq: UInt64) {
+            self.ref = ref
+            self.manifestID = manifestID
+            self.tipSHA = tipSHA
+            self.snapshotSeq = snapshotSeq
+        }
+    }
+
+    /// One exact `(writer, owner generation, key generation)` lane. Entries never merge across
+    /// lanes: that separation is what stops one writer's cache from authorizing a negative
+    /// against another writer's objects.
+    public struct Writer: Sendable, Codable, Equatable {
+        public let writerDeviceID: String
+        public let ownerGeneration: UInt64
+        /// The **normalized** key generation (1 when the manifest omitted it); never absent here.
+        public let keyGeneration: UInt64
+        public let branches: [Branch]
+
+        public init(
+            writerDeviceID: String, ownerGeneration: UInt64, keyGeneration: UInt64,
+            branches: [Branch]
+        ) {
+            self.writerDeviceID = writerDeviceID
+            self.ownerGeneration = ownerGeneration
+            self.keyGeneration = keyGeneration
+            self.branches = branches
+        }
+
+        /// This lane with its entry for `branch.ref` replaced (or added).
+        public func replacing(branch: Branch) -> Writer {
+            Writer(
+                writerDeviceID: writerDeviceID, ownerGeneration: ownerGeneration,
+                keyGeneration: keyGeneration,
+                branches: branches.filter { $0.ref != branch.ref } + [branch])
+        }
+    }
+
+    public let v: Int
+    public let writers: [Writer]
+
+    public init(v: Int = HydrangeaHistoryBranchIndex.currentVersion, writers: [Writer]) {
+        self.v = v
+        self.writers = writers
+    }
+
+    /// The cached branch for one exact lane, or nil. Lane coordinates all have to match: a
+    /// different writer, owner generation, or key generation is a different lane, not a fallback.
+    public func branch(
+        ref: String, writerDeviceID: String, ownerGeneration: UInt64, keyGeneration: UInt64
+    ) -> Branch? {
+        writers.first {
+            $0.writerDeviceID == writerDeviceID && $0.ownerGeneration == ownerGeneration
+                && $0.keyGeneration == keyGeneration
+        }?.branches.first { $0.ref == ref }
+    }
+
+    /// This index with `lane`'s entry for `branch.ref` replaced (or added), everything else kept.
+    public func replacing(
+        branch: Branch, writerDeviceID: String, ownerGeneration: UInt64, keyGeneration: UInt64
+    ) -> HydrangeaHistoryBranchIndex {
+        var writers = self.writers
+        let match = writers.firstIndex {
+            $0.writerDeviceID == writerDeviceID && $0.ownerGeneration == ownerGeneration
+                && $0.keyGeneration == keyGeneration
+        }
+        if let match {
+            var branches = writers[match].branches.filter { $0.ref != branch.ref }
+            branches.append(branch)
+            writers[match] = Writer(
+                writerDeviceID: writerDeviceID, ownerGeneration: ownerGeneration,
+                keyGeneration: keyGeneration, branches: branches)
+        } else {
+            writers.append(
+                Writer(
+                    writerDeviceID: writerDeviceID, ownerGeneration: ownerGeneration,
+                    keyGeneration: keyGeneration, branches: [branch]))
+        }
+        return HydrangeaHistoryBranchIndex(v: Self.currentVersion, writers: writers)
+    }
+
+    /// This index with `writer`'s whole lane entry substituted, every other lane kept untouched.
+    /// A producer that had to rebuild its own lane writes the rebuild back this way: patching one
+    /// ref into a file that has lost the rest would leave the cache permanently thinner than the
+    /// lane it describes.
+    public func replacing(writer: Writer) -> HydrangeaHistoryBranchIndex {
+        var writers = self.writers.filter {
+            !($0.writerDeviceID == writer.writerDeviceID
+                && $0.ownerGeneration == writer.ownerGeneration
+                && $0.keyGeneration == writer.keyGeneration)
+        }
+        writers.append(writer)
+        return HydrangeaHistoryBranchIndex(v: Self.currentVersion, writers: writers)
+    }
+
+    /// Structural validation plus the frozen sort. Writers order by the UTF-8 bytes of
+    /// `writerDeviceID`, then generation; branches order by the UTF-8 bytes of the full ref —
+    /// explicitly bytewise, so two devices with different locales encode the same file.
+    public func validated() throws -> HydrangeaHistoryBranchIndex {
+        guard v == Self.currentVersion else {
+            throw HydrangeaStoreError.io("\(Self.fileName): unsupported version \(v)")
+        }
+        var lanes = Set<String>()
+        var sorted: [Writer] = []
+        for writer in writers {
+            guard !writer.writerDeviceID.isEmpty else {
+                throw HydrangeaStoreError.io("\(Self.fileName): empty writer device ID")
+            }
+            guard writer.ownerGeneration >= 1, writer.keyGeneration >= 1 else {
+                throw HydrangeaStoreError.io("\(Self.fileName): generation below 1")
+            }
+            let lane =
+                "\(writer.writerDeviceID)\u{0}\(writer.ownerGeneration)\u{0}\(writer.keyGeneration)"
+            guard lanes.insert(lane).inserted else {
+                throw HydrangeaStoreError.io("\(Self.fileName): duplicate writer lane")
+            }
+            var refs = Set<String>()
+            for entry in writer.branches {
+                guard Self.isFullBranchRef(entry.ref) else {
+                    throw HydrangeaStoreError.io("\(Self.fileName): invalid ref \(entry.ref)")
+                }
+                guard refs.insert(entry.ref).inserted else {
+                    throw HydrangeaStoreError.io("\(Self.fileName): duplicate ref \(entry.ref)")
+                }
+                guard !entry.manifestID.isEmpty, !entry.tipSHA.isEmpty else {
+                    throw HydrangeaStoreError.io("\(Self.fileName): empty manifest ID or tip")
+                }
+                guard entry.snapshotSeq >= 1 else {
+                    throw HydrangeaStoreError.io("\(Self.fileName): snapshot sequence below 1")
+                }
+            }
+            sorted.append(
+                Writer(
+                    writerDeviceID: writer.writerDeviceID, ownerGeneration: writer.ownerGeneration,
+                    keyGeneration: writer.keyGeneration,
+                    branches: writer.branches.sorted { Self.utf8Less($0.ref, $1.ref) }))
+        }
+        sorted.sort { lhs, rhs in
+            if lhs.writerDeviceID != rhs.writerDeviceID {
+                return Self.utf8Less(lhs.writerDeviceID, rhs.writerDeviceID)
+            }
+            if lhs.ownerGeneration != rhs.ownerGeneration {
+                return lhs.ownerGeneration < rhs.ownerGeneration
+            }
+            return lhs.keyGeneration < rhs.keyGeneration
+        }
+        return HydrangeaHistoryBranchIndex(v: v, writers: sorted)
+    }
+
+    /// Lexicographic order on raw UTF-8 bytes — *not* `String`'s Unicode ordering, which would
+    /// make the encoded file depend on the collation rules of whichever build wrote it.
+    public static func utf8Less(_ lhs: String, _ rhs: String) -> Bool {
+        var left = lhs.utf8.makeIterator()
+        var right = rhs.utf8.makeIterator()
+        while true {
+            switch (left.next(), right.next()) {
+            case (nil, nil): return false
+            case (nil, _): return true
+            case (_, nil): return false
+            case (let l?, let r?):
+                if l != r { return l < r }
+            }
+        }
+    }
+
+    /// A full branch ref this cache is willing to name: `refs/heads/` plus a nonempty remainder
+    /// with no path oddities, control characters, or whitespace.
+    public static func isFullBranchRef(_ ref: String) -> Bool {
+        let prefix = "refs/heads/"
+        guard ref.hasPrefix(prefix) else { return false }
+        let name = String(ref.dropFirst(prefix.count))
+        guard !name.isEmpty, !name.hasPrefix("/"), !name.hasSuffix("/"), !name.hasSuffix(".lock"),
+            !name.contains("//"), !name.contains(".."), !name.contains("@{")
+        else { return false }
+        for unit in name.utf8 where unit <= 0x20 || unit == 0x7F || unit == 0x5C {
+            return false
+        }
+        return true
     }
 }
 
@@ -2620,6 +3659,7 @@ public struct HydrangeaGCFullModePolicy: Codable, Sendable, Equatable {
     /// `HydrangeaRetentionProjectInventory.Lifecycle` map it across by raw value.
     public enum Lifecycle: String, Codable, Sendable, Equatable {
         case active
+        case projectRootSnapshot
         case archived
         case unknown
     }
@@ -2687,6 +3727,17 @@ public struct HydrangeaGCFullModePolicy: Codable, Sendable, Equatable {
               let entry = sessionLifecycles.first(where: { $0.sessionID == sessionID })
         else { return .unknown }
         return entry.lifecycle
+    }
+
+    /// Stored-key-aware lifecycle classification. A live nil-session worktree lane is a project
+    /// root with its own fixed checkpoint bound; archived/unknown project state stays conservative.
+    public func lifecycle(of storedHeadKey: HydrangeaStoredHeadKey) -> Lifecycle {
+        if storedHeadKey.streamKey.stream == .worktreeSnapshot,
+           storedHeadKey.streamKey.sessionID == nil
+        {
+            return projectLifecycle == .active ? .projectRootSnapshot : projectLifecycle
+        }
+        return lifecycle(ofSession: storedHeadKey.streamKey.sessionID)
     }
 
     /// Stable, order-independent digest of a roster. The helper owns sorting and deduplication so
@@ -2850,23 +3901,32 @@ public struct HydrangeaRetentionStreamLedger: Codable, Sendable, Equatable {
     /// advanced this stream, so this member can no longer establish what that writer keeps.
     /// Blocks `.full` retirement for this stream's roots until a later design clears it.
     public var legacyWriterGap: Bool
+    /// Writer lane for project-scoped content. Omitted for legacy pages and every singular stream.
+    public var writerDeviceID: String?
+
+    public var storedHeadKey: HydrangeaStoredHeadKey {
+        HydrangeaStoredHeadKey(streamKey: key, writerDeviceID: writerDeviceID)
+    }
 
     public init(
         key: HydrangeaStreamKey,
         head: HydrangeaRetentionHeadStamp? = nil,
         advertisedRoots: [String] = [],
         ledger: [HydrangeaRetainedRootRecord] = [],
-        legacyWriterGap: Bool = false
+        legacyWriterGap: Bool = false,
+        writerDeviceID: String? = nil
     ) {
         self.key = key
         self.head = head
         self.advertisedRoots = advertisedRoots
         self.ledger = ledger
         self.legacyWriterGap = legacyWriterGap
+        self.writerDeviceID = HydrangeaStoredHeadKey.isWriterDiscriminated(key)
+            ? writerDeviceID : nil
     }
 
     private enum CodingKeys: String, CodingKey {
-        case key, head, advertisedRoots, ledger, legacyWriterGap
+        case key, head, advertisedRoots, ledger, legacyWriterGap, writerDeviceID
     }
 
     /// Record a root, or move an existing one — but only ever *towards* retention. A root already
@@ -2922,12 +3982,21 @@ public struct HydrangeaRetentionLedger: Codable, Sendable, Equatable {
         case v, streams
     }
 
+    public subscript(key: HydrangeaStoredHeadKey) -> HydrangeaRetentionStreamLedger? {
+        streams.first { $0.storedHeadKey == key }
+    }
+
+    /// Compatibility projection for callers that still address a singular stream. A
+    /// writer-discriminated stream is visible only when it has exactly one page.
     public subscript(key: HydrangeaStreamKey) -> HydrangeaRetentionStreamLedger? {
-        streams.first { $0.key == key }
+        let matching = streams.filter { $0.key == key }
+        return matching.count == 1 ? matching[0] : nil
     }
 
     public mutating func upsert(_ stream: HydrangeaRetentionStreamLedger) {
-        if let index = streams.firstIndex(where: { $0.key == stream.key }) {
+        if let index = streams.firstIndex(where: {
+            $0.storedHeadKey == stream.storedHeadKey
+        }) {
             streams[index] = stream
         } else {
             streams.append(stream)
@@ -2947,8 +4016,9 @@ public struct HydrangeaRetentionLedger: Codable, Sendable, Equatable {
     }
 
     /// Canonical ordering, applied before every write so a ledger's bytes depend on its content
-    /// and not on the order records happened to be folded in: streams by (kind, sessionID), roots
-    /// by the gossip order `(ownerGeneration, snapshotSeq, manifestID)`.
+    /// and not on the order records happened to be folded in: streams by
+    /// (project, kind, sessionID, writer), roots by the gossip order
+    /// `(ownerGeneration, snapshotSeq, manifestID)`.
     public func normalized() -> HydrangeaRetentionLedger {
         var copy = self
         copy.streams = streams.map { stream in
@@ -2959,9 +4029,13 @@ public struct HydrangeaRetentionLedger: Codable, Sendable, Equatable {
             }
             return stream
         }
-        .sorted {
-            ($0.key.stream.rawValue, $0.key.sessionID ?? "")
-                < ($1.key.stream.rawValue, $1.key.sessionID ?? "")
+        .sorted { lhs, rhs in
+            let left = lhs.storedHeadKey
+            let right = rhs.storedHeadKey
+            if left != right {
+                return HydrangeaShardStore.storedKeyPrecedes(left, right)
+            }
+            return false
         }
         return copy
     }

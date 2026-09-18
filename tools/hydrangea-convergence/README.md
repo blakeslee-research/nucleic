@@ -40,8 +40,8 @@ Run it from anywhere in the checkout:
 python3 tools/hydrangea-convergence/check.py
 ```
 
-A converged tree exits zero after printing a `PASS` line for each of the currently 315 mapped
-files; the checker's summary is authoritative. Drift exits nonzero and includes a normalized
+A converged tree exits zero after checking 328 mapped files plus 11 documented exclusions (339
+total); the checker's summary is authoritative. Drift exits nonzero and includes a normalized
 unified diff for every affected file.
 
 ## Manifest
@@ -53,10 +53,10 @@ two trees at runtime. Its current shared mappings are:
 | --- | --- | ---: |
 | `Sources/HydrangeaProtocol` | `Sources/NucleicProtocol` | 71 |
 | `Sources/HydrangeaTailnet` | `Sources/NucleicTailnet` | 4 |
-| `Tests/HydrangeaProtocolTests` | `Tests/NucleicProtocolTests` | 33 |
-| `Sources/HydrangeaCore` | `Sources/NucleicCore/Hydrangea` | 17 |
-| Relocated Hydrangea Core helpers and transcript codecs | Their named `Sources/NucleicCore` and `Sources/NucleicCore/Windows` origins | 8 |
-| `Tests/HydrangeaCoreTests` | `Tests/NucleicHydrangeaTests` | 20 |
+| `Tests/HydrangeaProtocolTests` | `Tests/NucleicProtocolTests` | 35 |
+| `Sources/HydrangeaCore` | `Sources/NucleicCore/Hydrangea` | 20 |
+| Relocated Hydrangea Core helpers, codecs, and tests | Their named `Sources/NucleicCore`, `Sources/NucleicCore/Git`, `Sources/NucleicCore/Windows`, and `Tests/NucleicCoreTests` origins | 10 |
+| `Tests/HydrangeaCoreTests` | `Tests/NucleicHydrangeaTests` | 24 |
 | `Sources/HydrangeaContinuity` | `Sources/NucleicCore/Cast` | 10 |
 | `Tests/HydrangeaContinuityTests` | `Tests/NucleicCoreTests` | 7 |
 | `Sources/HydrangeaMesh` | `Sources/NucleicCore/Sync` | 24 |
@@ -66,11 +66,11 @@ two trees at runtime. Its current shared mappings are:
 | `Tests/HydrangeaTransferTests` | 4 explicitly scoped files from `Tests/NucleicCoreTests` | 4 |
 | `Sources/HydrangeaMirror` | `Sources/NucleicCore/Mirror` | 2 |
 | `Tests/HydrangeaMirrorTests` | `Tests/NucleicCoreTests` | 1 |
-| `Sources/HydrangeaNode` | `Sources/NucleicCore/Node` | 36 |
-| `Tests/HydrangeaNodeTests` | `Tests/NucleicHydrangeaTests/Node` | 32 |
+| `Sources/HydrangeaNode` | `Sources/NucleicCore/Node` | 37 |
+| `Tests/HydrangeaNodeTests` | `Tests/NucleicHydrangeaTests/Node` | 33 |
 | `Sources/HydrangeaRemoteProjection` | The 5 SPM-target sources of `ios/NucleicRemote/NucleicRemote/Views/Transcript` | 5 |
 | `Tests/HydrangeaRemoteProjectionTests` | `Tests/NucleicRemoteProjectionTests` | 3 |
-| **Total** |  | **315 (currently; checker summary authoritative)** |
+| **Total** |  | **328 (currently; checker summary authoritative)** |
 
 The projection source root is the only mapping whose monorepo side is an app-UI directory rather
 than a target root: that folder is the iOS app's transcript view directory, and only five of its
@@ -105,7 +105,7 @@ monorepo-side ignore because non-transfer callers still require its original, wh
 loopback, claim-race, DTO-coding, and real-git repository suites and scans the Hydrangea side for
 unmapped additions.
 
-The Node source root maps all thirty-six implementation and contract files, including six client
+The Node source root maps all thirty-seven implementation and contract files, including six client
 implementation files, the durability data-source contract, two files under `Durability/`, and
 three files under `Server/`. Its sole package-side exclusion is `Support/LegacyNodePaths.swift`, a
 documented compatibility shim. The Node test root maps thirty Swift files and two persistence

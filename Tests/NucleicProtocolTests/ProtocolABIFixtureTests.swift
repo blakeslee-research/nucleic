@@ -456,8 +456,377 @@ import Testing
         .error(WireError(code: .backpressure, message: "busy", sessionID: sid)),
         .pong,
     ] }
+
+    // MARK: - Slice 3 materialization additions (§2, §10.1)
+
+    /// Every wire key slice 3 introduced. None of them may appear in the checked-in corpus: the
+    /// representative values above are all pre-slice-3 constructions, so a key showing up here
+    /// means either an omission rule was dropped or the fixtures were regenerated.
+    private static let sliceThreeKeys = [
+        "cloneURL", "materialize", "acquisition", "materializedCheckout", "appliedProjectPins",
+        "canMaterializeProjects", "decryptableProjectKeyGenerations",
+    ]
+
+    @Test(arguments: HydrangeaWireDialect.allCases)
+    func checkedInCorpusCarriesNoSliceThreeKey(wireDialect: HydrangeaWireDialect) throws {
+        let root = Self.fixtureRoot(for: wireDialect)
+        for direction in ["client", "host"] {
+            let directory = root.appendingPathComponent(direction, isDirectory: true)
+            for name in try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            where name.hasSuffix(".json") {
+                let text = try String(
+                    contentsOf: directory.appendingPathComponent(name), encoding: .utf8)
+                for key in Self.sliceThreeKeys {
+                    #expect(!text.contains("\"\(key)\""), "\(direction)/\(name) carries \(key)")
+                }
+            }
+        }
+    }
+
+    /// The same statement from the encoder's side: re-encoding the legacy representatives never
+    /// produces a slice-3 key. `checkedInVectorsMatchTheCodecs` proves those bytes still equal the
+    /// corpus, so together the two pin legacy byte identity for every DTO reachable from a
+    /// representative value — `ProjectDescriptor`, `WireCreateProjectRequest`, `WireProjectCreated`,
+    /// `StartChatRequest`, `HydrangeaHeadsReply`, and `WireCapabilities`.
+    @Test(arguments: HydrangeaWireDialect.allCases)
+    func legacyRepresentativesEncodeNoSliceThreeKey(wireDialect: HydrangeaWireDialect) throws {
+        for json in try Self.clientMessages(protocolVersion: wireDialect.rawValue)
+            .map({ try ProtocolJSON.encode($0, wireDialect: wireDialect) })
+            + Self.hostMessages(protocolVersion: wireDialect.rawValue)
+            .map({ try ProtocolJSON.encode($0, wireDialect: wireDialect) })
+        {
+            let text = String(decoding: json, as: UTF8.self)
+            for key in Self.sliceThreeKeys {
+                #expect(!text.contains("\"\(key)\""))
+            }
+        }
+    }
+
+    @Test(arguments: HydrangeaWireDialect.allCases)
+    func legacyFixtureBytesDoNotAcquireProjectKeyCredentialKind(
+        wireDialect: HydrangeaWireDialect
+    ) throws {
+        let rawValue = CredentialKind.hydrangeaProjectKeyBundle.rawValue
+        let cborNeedle = Data(rawValue.utf8).hexString
+        let root = Self.fixtureRoot(for: wireDialect)
+        for direction in ["client", "host"] {
+            let directory = root.appendingPathComponent(direction, isDirectory: true)
+            for name in try FileManager.default.contentsOfDirectory(atPath: directory.path) {
+                let bytes = try String(
+                    contentsOf: directory.appendingPathComponent(name), encoding: .utf8)
+                #expect(!bytes.contains(rawValue), "\(direction)/\(name) changed")
+                #expect(!bytes.lowercased().contains(cborNeedle), "\(direction)/\(name) changed")
+            }
+        }
+    }
+
+    private static let materializationPin = HydrangeaMaterializationPin(
+        sourceDeviceID: "device-1", projectUUID: uuid,
+        history: HydrangeaPinnedHead(
+            projectUUID: uuid, stream: .history, writerDeviceID: "device-1",
+            manifestID: "manifest-1", ownerGeneration: 2, snapshotSeq: 7),
+        rootCheckout: HydrangeaPinnedHead(
+            projectUUID: uuid, stream: .worktreeSnapshot, writerDeviceID: "device-1",
+            manifestID: "manifest-2", ownerGeneration: 2, snapshotSeq: 8, keyGeneration: 3),
+        branches: [HydrangeaPinnedBranch(ref: "refs/heads/main", tipSHA: "abc123")],
+        headBranch: "main", headTipSHA: "abc123")
+
+    private static let appliedPin = HydrangeaAppliedProjectPin(
+        projectID: pid, sourceProjectUUID: uuid, writerDeviceID: "device-1",
+        historyManifestID: "manifest-1", rootCheckoutManifestID: "manifest-2")
+
+    private static let legacyProjectDescriptor = ProjectDescriptor(
+        projectID: pid, name: "Project", rootCommitSHA: "abc123",
+        normalizedRemote: "github.com/example/project", defaultBranch: "main")
+
+    /// Pin one value in both dialects and both encodings, then prove each pinned blob decodes back
+    /// to it. The JSON pin is the readable statement of the shape; the CBOR pin is the one that
+    /// would catch a key-order change, since CBOR preserves encode order where `ProtocolJSON`
+    /// sorts.
+    private static func expectPinned<T: Codable & Equatable>(
+        _ value: T, json: String, cborHex: String,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) throws {
+        for wireDialect in HydrangeaWireDialect.allCases {
+            let encodedJSON = String(
+                decoding: try ProtocolJSON.encode(value, wireDialect: wireDialect), as: UTF8.self)
+            #expect(encodedJSON == json, sourceLocation: sourceLocation)
+            let encodedCBOR = try CBOREncoder(wireDialect: wireDialect).encode(value)
+            #expect(encodedCBOR.hexString == cborHex, sourceLocation: sourceLocation)
+            #expect(
+                try ProtocolJSON.decode(T.self, from: Data(json.utf8)) == value,
+                sourceLocation: sourceLocation)
+            #expect(
+                try CBORDecoder().decode(T.self, from: Data(hex: cborHex)) == value,
+                sourceLocation: sourceLocation)
+        }
+    }
+
+    @Test func projectDescriptorOmitsCloneURLAndPinsTheCarryingShape() throws {
+        try Self.expectPinned(
+            Self.legacyProjectDescriptor,
+            json: #"{"defaultBranch":"main","name":"Project","normalizedRemote":"github.com/example/project","projectID":"project-1","rootCommitSHA":"abc123"}"#,
+            cborHex: "a5646e616d656750726f6a6563746970726f6a65637449446970726f6a6563742d316d6465"
+                + "6661756c744272616e6368646d61696e6d726f6f74436f6d6d69745348416661626331323370"
+                + "6e6f726d616c697a656452656d6f7465781a6769746875622e636f6d2f6578616d706c652f70"
+                + "726f6a656374")
+        // A descriptor from a pre-slice-3 peer decodes with no clone URL.
+        #expect(try ProtocolJSON.decode(
+            ProjectDescriptor.self,
+            from: Data(#"{"projectID":"project-1","name":"Project","defaultBranch":"main"}"#.utf8))
+            .cloneURL == nil)
+    }
+
+    @Test func projectDescriptorWithACloneURLIsSeparatelyPinned() throws {
+        try Self.expectPinned(
+            ProjectDescriptor(
+                projectID: Self.pid, name: "Project", rootCommitSHA: "abc123",
+                normalizedRemote: "github.com/example/project", defaultBranch: "main",
+                cloneURL: "https://github.com/example/project.git"),
+            json: #"{"cloneURL":"https://github.com/example/project.git","defaultBranch":"main","name":"Project","normalizedRemote":"github.com/example/project","projectID":"project-1","rootCommitSHA":"abc123"}"#,
+            cborHex: "a6646e616d656750726f6a65637468636c6f6e6555524c782668747470733a2f2f67697468"
+                + "75622e636f6d2f6578616d706c652f70726f6a6563742e6769746970726f6a65637449446970"
+                + "726f6a6563742d316d64656661756c744272616e6368646d61696e6d726f6f74436f6d6d6974"
+                + "53484166616263313233706e6f726d616c697a656452656d6f7465781a6769746875622e636f"
+                + "6d2f6578616d706c652f70726f6a656374")
+    }
+
+    @Test func createProjectCloneFormKeepsItsLegacyShape() throws {
+        try Self.expectPinned(
+            WireCreateProjectRequest(
+                gitURL: "https://github.com/example/project.git", branch: "main",
+                name: "Project", requestID: "request-1"),
+            json: #"{"branch":"main","gitURL":"https://github.com/example/project.git","name":"Project","requestID":"request-1"}"#,
+            cborHex: "a4646e616d656750726f6a656374666272616e6368646d61696e6667697455524c78266874"
+                + "7470733a2f2f6769746875622e636f6d2f6578616d706c652f70726f6a6563742e6769746972"
+                + "657175657374494469726571756573742d31")
+        #expect(try ProtocolJSON.decode(
+            WireCreateProjectRequest.self,
+            from: Data(#"{"gitURL":"https://github.com/example/project.git"}"#.utf8))
+            .materialize == nil)
+    }
+
+    @Test func createProjectMaterializeFormIsSeparatelyPinned() throws {
+        try Self.expectPinned(
+            WireCreateProjectRequest(
+                gitURL: "", branch: "main", name: "Project", requestID: "request-1",
+                materialize: WireHydrangeaMaterializeSource(
+                    project: Self.legacyProjectDescriptor, pin: Self.materializationPin,
+                    fallbackCloneURL: "https://github.com/example/project.git",
+                    acquisitionRequestID: "request-1",
+                    sourceCandidates: ["device-1", "device-2"])),
+            json: #"{"branch":"main","gitURL":"","materialize":{"acquisitionRequestID":"request-1","fallbackCloneURL":"https://github.com/example/project.git","pin":{"branches":[{"ref":"refs/heads/main","tipSHA":"abc123"}],"headBranch":"main","headTipSHA":"abc123","history":{"manifestID":"manifest-1","ownerGeneration":2,"projectUUID":"01234567-89AB-CDEF-0123-456789ABCDEF","snapshotSeq":7,"stream":"history","writerDeviceID":"device-1"},"projectUUID":"01234567-89AB-CDEF-0123-456789ABCDEF","rootCheckout":{"keyGeneration":3,"manifestID":"manifest-2","ownerGeneration":2,"projectUUID":"01234567-89AB-CDEF-0123-456789ABCDEF","snapshotSeq":8,"stream":"worktreeSnapshot","writerDeviceID":"device-1"},"sourceDeviceID":"device-1"},"project":{"defaultBranch":"main","name":"Project","normalizedRemote":"github.com/example/project","projectID":"project-1","rootCommitSHA":"abc123"},"sourceCandidates":["device-1","device-2"]},"name":"Project","requestID":"request-1"}"#,
+            cborHex: "a5646e616d656750726f6a656374666272616e6368646d61696e6667697455524c60697265"
+                + "7175657374494469726571756573742d316b6d6174657269616c697a65a56370696ea76768"
+                + "6973746f7279a66673747265616d67686973746f72796a6d616e696665737449446a6d616e"
+                + "69666573742d316b70726f6a65637455554944782430313233343536372d383941422d4344"
+                + "45462d303132332d3435363738394142434445466b736e617073686f74536571076e777269"
+                + "7465724465766963654944686465766963652d316f6f776e657247656e65726174696f6e02"
+                + "686272616e6368657381a2637265666f726566732f68656164732f6d61696e667469705348"
+                + "41666162633132336a686561644272616e6368646d61696e6a686561645469705348416661"
+                + "62633132336b70726f6a65637455554944782430313233343536372d383941422d43444546"
+                + "2d303132332d3435363738394142434445466c726f6f74436865636b6f7574a76673747265"
+                + "616d70776f726b74726565536e617073686f746a6d616e696665737449446a6d616e696665"
+                + "73742d326b70726f6a65637455554944782430313233343536372d383941422d434445462d"
+                + "303132332d3435363738394142434445466b736e617073686f74536571086d6b657947656e"
+                + "65726174696f6e036e7772697465724465766963654944686465766963652d316f6f776e65"
+                + "7247656e65726174696f6e026e736f757263654465766963654944686465766963652d3167"
+                + "70726f6a656374a5646e616d656750726f6a6563746970726f6a65637449446970726f6a65"
+                + "63742d316d64656661756c744272616e6368646d61696e6d726f6f74436f6d6d6974534841"
+                + "66616263313233706e6f726d616c697a656452656d6f7465781a6769746875622e636f6d2f"
+                + "6578616d706c652f70726f6a6563747066616c6c6261636b436c6f6e6555524c7826687474"
+                + "70733a2f2f6769746875622e636f6d2f6578616d706c652f70726f6a6563742e6769747073"
+                + "6f7572636543616e6469646174657382686465766963652d31686465766963652d32746163"
+                + "717569736974696f6e52657175657374494469726571756573742d31")
+    }
+
+    @Test func projectCreatedOmitsAcquisitionAndPinsAllThreeSpellings() throws {
+        try Self.expectPinned(
+            WireProjectCreated(requestID: "request-1", projectID: Self.pid, name: "Project"),
+            json: #"{"name":"Project","projectID":"project-1","requestID":"request-1"}"#,
+            cborHex: "a3646e616d656750726f6a6563746970726f6a65637449446970726f6a6563742d31697265"
+                + "7175657374494469726571756573742d31")
+        for acquisition in [
+            HydrangeaProjectAcquisition.held, .materialized, .cloned,
+        ] {
+            let json = String(decoding: try ProtocolJSON.encode(WireProjectCreated(
+                requestID: "request-1", projectID: Self.pid, name: "Project",
+                acquisition: acquisition)), as: UTF8.self)
+            #expect(json.contains(#""acquisition":"\#(acquisition.rawValue)""#))
+        }
+        #expect(try ProtocolJSON.decode(
+            WireProjectCreated.self, from: Data(#"{"requestID":"request-1"}"#.utf8))
+            .acquisition == nil)
+    }
+
+    @Test func startChatMaterializedCheckoutIsOmittedAndTheOriginAliasesStayPinned() throws {
+        let legacy = StartChatRequest(
+            projectID: Self.pid, message: "start", requestID: "request-1",
+            hydrangeaOriginDeviceID: "device-1")
+        for wireDialect in HydrangeaWireDialect.allCases {
+            let text = String(
+                decoding: try ProtocolJSON.encode(legacy, wireDialect: wireDialect), as: UTF8.self)
+            #expect(!text.contains("materializedCheckout"))
+            // The frozen alias keys are untouched by slice 3.
+            #expect(text.contains(#""covalenceOriginDeviceID":"device-1""#))
+            #expect(text.contains(#""carbonOriginDeviceID":"device-1""#))
+        }
+        try Self.expectPinned(
+            StartChatRequest(
+                projectID: Self.pid, message: "start", requestID: "request-1",
+                hydrangeaOriginDeviceID: "device-1",
+                materializedCheckout: Self.materializationPin),
+            json: #"{"carbonOriginDeviceID":"device-1","covalenceOriginDeviceID":"device-1","materializedCheckout":{"branches":[{"ref":"refs/heads/main","tipSHA":"abc123"}],"headBranch":"main","headTipSHA":"abc123","history":{"manifestID":"manifest-1","ownerGeneration":2,"projectUUID":"01234567-89AB-CDEF-0123-456789ABCDEF","snapshotSeq":7,"stream":"history","writerDeviceID":"device-1"},"projectUUID":"01234567-89AB-CDEF-0123-456789ABCDEF","rootCheckout":{"keyGeneration":3,"manifestID":"manifest-2","ownerGeneration":2,"projectUUID":"01234567-89AB-CDEF-0123-456789ABCDEF","snapshotSeq":8,"stream":"worktreeSnapshot","writerDeviceID":"device-1"},"sourceDeviceID":"device-1"},"message":"start","projectID":"project-1","requestID":"request-1","useWorktree":true}"#,
+            cborHex: "a7676d6573736167656573746172746970726f6a65637449446970726f6a6563742d316972"
+                + "657175657374494469726571756573742d316b757365576f726b74726565f574636172626f"
+                + "6e4f726967696e4465766963654944686465766963652d31746d6174657269616c697a6564"
+                + "436865636b6f7574a767686973746f7279a66673747265616d67686973746f72796a6d616e"
+                + "696665737449446a6d616e69666573742d316b70726f6a6563745555494478243031323334"
+                + "3536372d383941422d434445462d303132332d3435363738394142434445466b736e617073"
+                + "686f74536571076e7772697465724465766963654944686465766963652d316f6f776e6572"
+                + "47656e65726174696f6e02686272616e6368657381a2637265666f726566732f6865616473"
+                + "2f6d61696e66746970534841666162633132336a686561644272616e6368646d61696e6a68"
+                + "656164546970534841666162633132336b70726f6a65637455554944782430313233343536"
+                + "372d383941422d434445462d303132332d3435363738394142434445466c726f6f74436865"
+                + "636b6f7574a76673747265616d70776f726b74726565536e617073686f746a6d616e696665"
+                + "737449446a6d616e69666573742d326b70726f6a6563745555494478243031323334353637"
+                + "2d383941422d434445462d303132332d3435363738394142434445466b736e617073686f74"
+                + "536571086d6b657947656e65726174696f6e036e7772697465724465766963654944686465"
+                + "766963652d316f6f776e657247656e65726174696f6e026e736f7572636544657669636549"
+                + "44686465766963652d3177636f76616c656e63654f726967696e4465766963654944686465"
+                + "766963652d31")
+    }
+
+    @Test func hydrangeaHeadsReplyOmitsEmptyAppliedPinsAndPinsTheCarryingShape() throws {
+        try Self.expectPinned(
+            HydrangeaHeadsReply(requestID: "request-1", heads: [Self.hydrangeaHead]),
+            json: #"{"heads":[{"key":{"projectUUID":"01234567-89AB-CDEF-0123-456789ABCDEF","sessionID":"session-1","stream":"history"},"keyMissing":false,"manifestID":"manifest-1","ownerGeneration":2,"snapshotSeq":7}],"requestID":"request-1"}"#,
+            cborHex: "a265686561647381a5636b6579a36673747265616d67686973746f72796973657373696f6e"
+                + "49446973657373696f6e2d316b70726f6a65637455554944782430313233343536372d3839"
+                + "41422d434445462d303132332d3435363738394142434445466a6b65794d697373696e67f4"
+                + "6a6d616e696665737449446a6d616e69666573742d316b736e617073686f74536571076f6f"
+                + "776e657247656e65726174696f6e026972657175657374494469726571756573742d31")
+        try Self.expectPinned(
+            HydrangeaHeadsReply(
+                requestID: "request-1", heads: [Self.hydrangeaHead],
+                appliedProjectPins: [Self.appliedPin]),
+            json: #"{"appliedProjectPins":[{"historyManifestID":"manifest-1","projectID":"project-1","rootCheckoutManifestID":"manifest-2","sourceProjectUUID":"01234567-89AB-CDEF-0123-456789ABCDEF","writerDeviceID":"device-1"}],"heads":[{"key":{"projectUUID":"01234567-89AB-CDEF-0123-456789ABCDEF","sessionID":"session-1","stream":"history"},"keyMissing":false,"manifestID":"manifest-1","ownerGeneration":2,"snapshotSeq":7}],"requestID":"request-1"}"#,
+            cborHex: "a365686561647381a5636b6579a36673747265616d67686973746f72796973657373696f6e"
+                + "49446973657373696f6e2d316b70726f6a65637455554944782430313233343536372d3839"
+                + "41422d434445462d303132332d3435363738394142434445466a6b65794d697373696e67f4"
+                + "6a6d616e696665737449446a6d616e69666573742d316b736e617073686f74536571076f6f"
+                + "776e657247656e65726174696f6e026972657175657374494469726571756573742d317261"
+                + "70706c69656450726f6a65637450696e7381a56970726f6a65637449446970726f6a656374"
+                + "2d316e7772697465724465766963654944686465766963652d3171686973746f72794d616e"
+                + "696665737449446a6d616e69666573742d3171736f7572636550726f6a6563745555494478"
+                + "2430313233343536372d383941422d434445462d303132332d343536373839414243444546"
+                + "76726f6f74436865636b6f75744d616e696665737449446a6d616e69666573742d32")
+        #expect(try ProtocolJSON.decode(
+            HydrangeaHeadsReply.self,
+            from: Data(#"{"requestID":"request-1","heads":[]}"#.utf8)).appliedProjectPins.isEmpty)
+    }
+
+    @Test func wireCapabilitiesMaterializeBitIsAbsentByDefaultAndTrueOnly() throws {
+        for wireDialect in HydrangeaWireDialect.allCases {
+            let off = String(decoding: try ProtocolJSON.encode(
+                WireCapabilities(canModifyToolInput: true, allowAlwaysScopes: []),
+                wireDialect: wireDialect), as: UTF8.self)
+            #expect(!off.contains("canMaterializeProjects"))
+            let on = String(decoding: try ProtocolJSON.encode(
+                WireCapabilities(
+                    canModifyToolInput: true, allowAlwaysScopes: [],
+                    canMaterializeProjects: true),
+                wireDialect: wireDialect), as: UTF8.self)
+            #expect(on.contains(#""canMaterializeProjects":true"#))
+        }
+        #expect(try ProtocolJSON.decode(
+            WireCapabilities.self,
+            from: Data(#"{"canModifyToolInput":true,"allowAlwaysScopes":[]}"#.utf8))
+            .canMaterializeProjects == false)
+    }
+
+    /// `RunnerPresence` is a cast payload, not an envelope message, so the corpus never sees it.
+    /// This frozen mirror of its pre-slice-3 fields is its byte-identity oracle instead.
+    private struct LegacyRunnerPresence: Codable {
+        let hostName: String
+        let kind: PeerKind
+        let canRunAgents: Bool
+        let acceptsMeshDispatch: Bool
+        let activeSessionCount: Int
+        let maxConcurrent: Int?
+        let backends: [BackendID]
+        let projects: [ProjectDescriptor]
+        let canCreateProjects: Bool
+        let updatedAt: Date
+    }
+
+    @Test func defaultRunnerPresenceIsByteIdenticalToItsPreSliceThreeEncoding() throws {
+        let presence = RunnerPresence(
+            hostName: "Windows PC", kind: .mac, canRunAgents: true, acceptsMeshDispatch: true,
+            activeSessionCount: 2, maxConcurrent: 8, backends: [.claudeCode],
+            projects: [Self.legacyProjectDescriptor], canCreateProjects: true,
+            updatedAt: Self.date)
+        let legacy = LegacyRunnerPresence(
+            hostName: "Windows PC", kind: .mac, canRunAgents: true, acceptsMeshDispatch: true,
+            activeSessionCount: 2, maxConcurrent: 8, backends: [.claudeCode],
+            projects: [Self.legacyProjectDescriptor], canCreateProjects: true,
+            updatedAt: Self.date)
+        for wireDialect in HydrangeaWireDialect.allCases {
+            #expect(try ProtocolJSON.encode(presence, wireDialect: wireDialect)
+                == ProtocolJSON.encode(legacy, wireDialect: wireDialect))
+            #expect(try CBOREncoder(wireDialect: wireDialect).encode(presence)
+                == CBOREncoder(wireDialect: wireDialect).encode(legacy))
+        }
+        // And the legacy bytes read back with both additions at their defaults.
+        let decoded = try ProtocolJSON.decode(
+            RunnerPresence.self, from: ProtocolJSON.encode(legacy))
+        #expect(decoded.canMaterializeProjects == false)
+        #expect(decoded.decryptableProjectKeyGenerations.isEmpty)
+    }
+
+    @Test func nondefaultRunnerPresenceIsSeparatelyPinned() throws {
+        try Self.expectPinned(
+            RunnerPresence(
+                hostName: "Windows PC", kind: .mac, canRunAgents: true, acceptsMeshDispatch: true,
+                activeSessionCount: 2, maxConcurrent: 8, backends: [.claudeCode],
+                projects: [Self.legacyProjectDescriptor], canCreateProjects: true,
+                updatedAt: Self.date, canMaterializeProjects: true,
+                decryptableProjectKeyGenerations: [
+                    HydrangeaDecryptableProjectKey(projectUUID: Self.uuid, generation: 3),
+                ]),
+            json: #"{"acceptsMeshDispatch":true,"activeSessionCount":2,"backends":["claudeCode"],"canCreateProjects":true,"canMaterializeProjects":true,"canRunAgents":true,"decryptableProjectKeyGenerations":[{"generation":3,"projectUUID":"01234567-89AB-CDEF-0123-456789ABCDEF"}],"hostName":"Windows PC","kind":"mac","maxConcurrent":8,"projects":[{"defaultBranch":"main","name":"Project","normalizedRemote":"github.com/example/project","projectID":"project-1","rootCommitSHA":"abc123"}],"updatedAt":1234.5}"#,
+            cborHex: "ac646b696e64636d6163686261636b656e6473816a636c61756465436f646568686f73744e"
+                + "616d656a57696e646f77732050436870726f6a6563747381a5646e616d656750726f6a6563"
+                + "746970726f6a65637449446970726f6a6563742d316d64656661756c744272616e6368646d"
+                + "61696e6d726f6f74436f6d6d697453484166616263313233706e6f726d616c697a65645265"
+                + "6d6f7465781a6769746875622e636f6d2f6578616d706c652f70726f6a6563746975706461"
+                + "7465644174fb40934a00000000006c63616e52756e4167656e7473f56d6d6178436f6e6375"
+                + "7272656e74087163616e43726561746550726f6a65637473f5726163746976655365737369"
+                + "6f6e436f756e740273616363657074734d6573684469737061746368f57663616e4d617465"
+                + "7269616c697a6550726f6a65637473f578206465637279707461626c6550726f6a6563744b"
+                + "657947656e65726174696f6e7381a26a67656e65726174696f6e036b70726f6a6563745555"
+                + "4944782430313233343536372d383941422d434445462d303132332d343536373839414243"
+                + "444546")
+    }
 }
 
 private extension Data {
     var hexString: String { map { String(format: "%02x", $0) }.joined() }
+
+    init(hex: String) {
+        let scalars = Array(hex.utf8)
+        var bytes = [UInt8]()
+        bytes.reserveCapacity(scalars.count / 2)
+        func value(_ c: UInt8) -> UInt8 {
+            switch c {
+            case UInt8(ascii: "0")...UInt8(ascii: "9"): c - UInt8(ascii: "0")
+            case UInt8(ascii: "a")...UInt8(ascii: "f"): c - UInt8(ascii: "a") + 10
+            default: preconditionFailure("non-hex character in pinned vector")
+            }
+        }
+        for index in stride(from: 0, to: scalars.count - 1, by: 2) {
+            bytes.append(value(scalars[index]) << 4 | value(scalars[index + 1]))
+        }
+        self = Data(bytes)
+    }
 }

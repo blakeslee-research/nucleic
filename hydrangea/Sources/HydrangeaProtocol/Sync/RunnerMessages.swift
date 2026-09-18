@@ -114,8 +114,46 @@ public struct WireIntelligenceResult: Sendable, Codable, Equatable {
 /// `WireCapabilities.canCreateProjects`; the clone lands as a Nucleic-controlled repo. Errors
 /// come back as `HostMsg.error`; success surfaces through the dashboard broadcast carrying the
 /// new project.
+/// Everything a receiving host needs to reproduce a project from pinned Hydrangea content instead
+/// of cloning it, carried on `ClientMsg.createProject` beside an empty `gitURL`.
+public struct WireHydrangeaMaterializeSource: Sendable, Codable, Equatable {
+    public let project: ProjectDescriptor
+    public let pin: HydrangeaMaterializationPin
+    /// Credential-stripped URL for explicit degraded clone fallback.
+    public let fallbackCloneURL: String?
+    /// Stable for every retry of this acquisition on this host.
+    public let acquisitionRequestID: String
+    /// Ordered origin-first source device IDs; duplicates are removed by the sender.
+    public let sourceCandidates: [String]
+
+    public init(
+        project: ProjectDescriptor, pin: HydrangeaMaterializationPin,
+        fallbackCloneURL: String? = nil, acquisitionRequestID: String,
+        sourceCandidates: [String]
+    ) {
+        self.project = project
+        self.pin = pin
+        self.fallbackCloneURL = fallbackCloneURL
+        self.acquisitionRequestID = acquisitionRequestID
+        self.sourceCandidates = sourceCandidates
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case project, pin, fallbackCloneURL, acquisitionRequestID, sourceCandidates
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.project = try c.decode(ProjectDescriptor.self, forKey: .project)
+        self.pin = try c.decode(HydrangeaMaterializationPin.self, forKey: .pin)
+        self.fallbackCloneURL = try c.decodeIfPresent(String.self, forKey: .fallbackCloneURL)
+        self.acquisitionRequestID = try c.decode(String.self, forKey: .acquisitionRequestID)
+        self.sourceCandidates = try c.decode([String].self, forKey: .sourceCandidates)
+    }
+}
+
 public struct WireCreateProjectRequest: Sendable, Codable, Equatable {
-    /// The git URL to clone (https or scp-style ssh).
+    /// The git URL to clone (https or scp-style ssh). Exactly `""` for a materialization request.
     public let gitURL: String
     /// The branch to check out; nil ⇒ the remote's default branch.
     public let branch: String?
@@ -124,22 +162,35 @@ public struct WireCreateProjectRequest: Sendable, Codable, Equatable {
     /// Client-chosen correlation id, echoed back in `HostMsg.projectCreated` so the requesting
     /// UI can match the outcome to its in-flight sheet. Optional — a fire-and-forget caller
     /// (boot tooling, scripts) can omit it and rely on the dashboard broadcast alone.
+    ///
+    /// Required, and equal to `materialize.acquisitionRequestID`, on a materialization request.
     public let requestID: String?
+    /// Nonnil exactly when this is a materialization rather than a clone.
+    public let materialize: WireHydrangeaMaterializeSource?
 
-    public init(gitURL: String, branch: String? = nil, name: String? = nil, requestID: String? = nil) {
+    public init(
+        gitURL: String, branch: String? = nil, name: String? = nil,
+        requestID: String? = nil,
+        materialize: WireHydrangeaMaterializeSource? = nil
+    ) {
         self.gitURL = gitURL
         self.branch = branch
         self.name = name
         self.requestID = requestID
+        self.materialize = materialize
     }
 
-    private enum CodingKeys: String, CodingKey { case gitURL, branch, name, requestID }
+    private enum CodingKeys: String, CodingKey {
+        case gitURL, branch, name, requestID, materialize
+    }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.gitURL = try c.decode(String.self, forKey: .gitURL)
         self.branch = try c.decodeIfPresent(String.self, forKey: .branch)
         self.name = try c.decodeIfPresent(String.self, forKey: .name)
         self.requestID = try c.decodeIfPresent(String.self, forKey: .requestID)
+        self.materialize = try c.decodeIfPresent(
+            WireHydrangeaMaterializeSource.self, forKey: .materialize)
     }
 }
 
@@ -153,23 +204,32 @@ public struct WireProjectCreated: Sendable, Codable, Equatable {
     public let name: String?
     /// Human-readable failure (clone failed, bad URL, …); nil on success.
     public let error: String?
+    /// How the host came to hold the project. Nil from a pre-slice-3 peer; a new successful
+    /// receiver returns `.materialized` or `.cloned`.
+    public let acquisition: HydrangeaProjectAcquisition?
 
     public init(
-        requestID: String?, projectID: ProjectID? = nil, name: String? = nil, error: String? = nil
+        requestID: String?, projectID: ProjectID? = nil, name: String? = nil,
+        error: String? = nil, acquisition: HydrangeaProjectAcquisition? = nil
     ) {
         self.requestID = requestID
         self.projectID = projectID
         self.name = name
         self.error = error
+        self.acquisition = acquisition
     }
 
-    private enum CodingKeys: String, CodingKey { case requestID, projectID, name, error }
+    private enum CodingKeys: String, CodingKey {
+        case requestID, projectID, name, error, acquisition
+    }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.requestID = try c.decodeIfPresent(String.self, forKey: .requestID)
         self.projectID = try c.decodeIfPresent(ProjectID.self, forKey: .projectID)
         self.name = try c.decodeIfPresent(String.self, forKey: .name)
         self.error = try c.decodeIfPresent(String.self, forKey: .error)
+        self.acquisition = try c.decodeIfPresent(
+            HydrangeaProjectAcquisition.self, forKey: .acquisition)
     }
 }
 
@@ -235,6 +295,234 @@ public struct CredentialKind: RawRepresentable, Sendable, Codable, Equatable, Ha
     /// resolves exactly as on the Mac, and every git op (clone, push, PR, commit signing) behaves
     /// identically (docs/HYDRANGEA_RUNNER.md §6).
     public static let gitCredentialBundle = CredentialKind(rawValue: "git-credential-bundle")
+    public static let hydrangeaProjectKeyBundle =
+        CredentialKind(rawValue: "hydrangea-project-key-bundle")
+}
+
+public enum HydrangeaProjectKeyBundleValidationError: Error, Sendable, Equatable {
+    case unsupportedVersion(Int)
+    case emptyProducerDeviceID
+    case invalidProducerRevision(UInt64)
+    case duplicateProject(UUID)
+    case duplicateGeneration(projectUUID: UUID, generation: UInt64)
+    case invalidGeneration(projectUUID: UUID, generation: UInt64)
+    case invalidKeyLength(projectUUID: UUID, generation: UInt64, actual: Int)
+    case revokedAtWithoutRevokedThroughGeneration(UUID)
+    case unavailableActiveGeneration(projectUUID: UUID, generation: UInt64)
+}
+
+/// The one canonical plaintext record sealed to a runner for all project-key generations a
+/// producer is authorized to distribute. It is never a manifest or presence payload.
+public struct HydrangeaProjectKeyBundle: Sendable, Codable, Equatable {
+    public struct Generation: Sendable, Codable, Equatable {
+        public let generation: UInt64
+        public let keyBytes: Data
+
+        public init(generation: UInt64, keyBytes: Data) {
+            self.generation = generation
+            self.keyBytes = keyBytes
+        }
+
+        private enum CodingKeys: String, CodingKey { case generation, keyBytes }
+    }
+
+    public struct Project: Sendable, Codable, Equatable {
+        public let projectUUID: UUID
+        public let generations: [Generation]
+        public let activeGeneration: UInt64
+        public let revisedAt: Date
+        public let revokedThroughGeneration: UInt64?
+        public let revokedAt: Date?
+
+        public init(
+            projectUUID: UUID,
+            generations: [Generation],
+            activeGeneration: UInt64,
+            revisedAt: Date,
+            revokedThroughGeneration: UInt64? = nil,
+            revokedAt: Date? = nil
+        ) {
+            self.projectUUID = projectUUID
+            self.generations = generations.sorted { $0.generation < $1.generation }
+            self.activeGeneration = activeGeneration
+            self.revisedAt = revisedAt
+            self.revokedThroughGeneration = revokedThroughGeneration
+            self.revokedAt = revokedAt
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case projectUUID, generations, activeGeneration, revisedAt
+            case revokedThroughGeneration, revokedAt
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.init(
+                projectUUID: try container.decode(UUID.self, forKey: .projectUUID),
+                generations: try container.decode([Generation].self, forKey: .generations),
+                activeGeneration: try container.decode(UInt64.self, forKey: .activeGeneration),
+                revisedAt: try container.decode(Date.self, forKey: .revisedAt),
+                revokedThroughGeneration: try container.decodeIfPresent(
+                    UInt64.self, forKey: .revokedThroughGeneration),
+                revokedAt: try container.decodeIfPresent(Date.self, forKey: .revokedAt))
+        }
+
+        public func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(projectUUID, forKey: .projectUUID)
+            try container.encode(
+                generations.sorted { $0.generation < $1.generation }, forKey: .generations)
+            try container.encode(activeGeneration, forKey: .activeGeneration)
+            try container.encode(revisedAt, forKey: .revisedAt)
+            try container.encodeIfPresent(
+                revokedThroughGeneration, forKey: .revokedThroughGeneration)
+            try container.encodeIfPresent(revokedAt, forKey: .revokedAt)
+        }
+    }
+
+    public let v: Int
+    public let producerDeviceID: String
+    public let producerRevision: UInt64
+    public let revisedAt: Date
+    public let projects: [Project]
+
+    public init(
+        v: Int = 1,
+        producerDeviceID: String,
+        producerRevision: UInt64,
+        revisedAt: Date,
+        projects: [Project]
+    ) {
+        self.v = v
+        self.producerDeviceID = producerDeviceID
+        self.producerRevision = producerRevision
+        self.revisedAt = revisedAt
+        self.projects = projects.sorted { lhs, rhs in
+            lhs.projectUUID.uuidString.uppercased() < rhs.projectUUID.uuidString.uppercased()
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case v, producerDeviceID, producerRevision, revisedAt, projects
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let v = try container.decode(Int.self, forKey: .v)
+        let producerDeviceID = try container.decode(String.self, forKey: .producerDeviceID)
+        let producerRevision = try container.decode(UInt64.self, forKey: .producerRevision)
+        let revisedAt = try container.decode(Date.self, forKey: .revisedAt)
+        let projects = try container.decode([Project].self, forKey: .projects)
+        try Self.validate(
+            v: v,
+            producerDeviceID: producerDeviceID,
+            producerRevision: producerRevision,
+            projects: projects)
+        self.init(
+            v: v,
+            producerDeviceID: producerDeviceID,
+            producerRevision: producerRevision,
+            revisedAt: revisedAt,
+            projects: projects)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        try Self.validate(
+            v: v,
+            producerDeviceID: producerDeviceID,
+            producerRevision: producerRevision,
+            projects: projects)
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(v, forKey: .v)
+        try container.encode(producerDeviceID, forKey: .producerDeviceID)
+        try container.encode(producerRevision, forKey: .producerRevision)
+        try container.encode(revisedAt, forKey: .revisedAt)
+        try container.encode(projects.sorted { lhs, rhs in
+            lhs.projectUUID.uuidString.uppercased() < rhs.projectUUID.uuidString.uppercased()
+        }, forKey: .projects)
+    }
+
+    /// The only supported plaintext encoding for this credential kind.
+    public func encoded() throws -> Data {
+        try ProtocolJSON.encode(self)
+    }
+
+    /// Decode and validate canonical bundle semantics. Re-encoding the result is byte-stable.
+    public static func decode(_ data: Data) throws -> HydrangeaProjectKeyBundle {
+        try ProtocolJSON.decode(HydrangeaProjectKeyBundle.self, from: data)
+    }
+
+    private static func validate(
+        v: Int, producerDeviceID: String, producerRevision: UInt64, projects: [Project]
+    ) throws {
+        guard v == 1 else {
+            throw HydrangeaProjectKeyBundleValidationError.unsupportedVersion(v)
+        }
+        guard !producerDeviceID.isEmpty else {
+            throw HydrangeaProjectKeyBundleValidationError.emptyProducerDeviceID
+        }
+        // Revision 0 is the producer inventory's "nothing recorded yet" sentinel; every exported
+        // bundle starts at revision 1 (§2.4), including an empty all-tombstone projection.
+        guard producerRevision > 0 else {
+            throw HydrangeaProjectKeyBundleValidationError.invalidProducerRevision(
+                producerRevision)
+        }
+
+        var projectUUIDs: Set<UUID> = []
+        for project in projects {
+            guard projectUUIDs.insert(project.projectUUID).inserted else {
+                throw HydrangeaProjectKeyBundleValidationError.duplicateProject(
+                    project.projectUUID)
+            }
+            guard project.activeGeneration > 0 else {
+                throw HydrangeaProjectKeyBundleValidationError.invalidGeneration(
+                    projectUUID: project.projectUUID, generation: project.activeGeneration)
+            }
+            if let revokedThroughGeneration = project.revokedThroughGeneration,
+               revokedThroughGeneration == 0
+            {
+                throw HydrangeaProjectKeyBundleValidationError.invalidGeneration(
+                    projectUUID: project.projectUUID, generation: revokedThroughGeneration)
+            }
+            if project.revokedAt != nil, project.revokedThroughGeneration == nil {
+                throw HydrangeaProjectKeyBundleValidationError
+                    .revokedAtWithoutRevokedThroughGeneration(project.projectUUID)
+            }
+
+            var generationNumbers: Set<UInt64> = []
+            for generation in project.generations {
+                guard generation.generation > 0 else {
+                    throw HydrangeaProjectKeyBundleValidationError.invalidGeneration(
+                        projectUUID: project.projectUUID, generation: generation.generation)
+                }
+                guard generationNumbers.insert(generation.generation).inserted else {
+                    throw HydrangeaProjectKeyBundleValidationError.duplicateGeneration(
+                        projectUUID: project.projectUUID, generation: generation.generation)
+                }
+                guard generation.keyBytes.count == 32 else {
+                    throw HydrangeaProjectKeyBundleValidationError.invalidKeyLength(
+                        projectUUID: project.projectUUID,
+                        generation: generation.generation,
+                        actual: generation.keyBytes.count)
+                }
+            }
+
+            let unsuppressed = generationNumbers.filter {
+                $0 > (project.revokedThroughGeneration ?? 0)
+            }
+            if unsuppressed.isEmpty {
+                guard let revokedThroughGeneration = project.revokedThroughGeneration,
+                      project.activeGeneration <= revokedThroughGeneration
+                else {
+                    throw HydrangeaProjectKeyBundleValidationError.unavailableActiveGeneration(
+                        projectUUID: project.projectUUID, generation: project.activeGeneration)
+                }
+            } else if !unsuppressed.contains(project.activeGeneration) {
+                throw HydrangeaProjectKeyBundleValidationError.unavailableActiveGeneration(
+                    projectUUID: project.projectUUID, generation: project.activeGeneration)
+            }
+        }
+    }
 }
 
 /// One manifest entry: which credential a device holds, how fresh it is, and where it came
@@ -389,24 +677,34 @@ public struct CredentialManifest: Sendable, Codable, Equatable {
     /// resurrection-proof against stale holders: the receiving host merges these before it ever
     /// trusts the manifest's `records`.
     public let tombstones: [CredentialTombstone]
+    /// Highest bundle revision durably merged from each producer Mac. Optional and omitted when
+    /// unavailable so every pre-ack manifest keeps its exact encoding. A producer trusts only the
+    /// entry under its own authenticated device id; aggregate timestamps cannot acknowledge it.
+    public let landedProjectKeyRevisions: [String: UInt64]?
 
     public init(
         records: [CredentialRecordDescriptor] = [], leases: [CredentialRefreshLease] = [],
-        sealingPublicKey: Data? = nil, tombstones: [CredentialTombstone] = []
+        sealingPublicKey: Data? = nil, tombstones: [CredentialTombstone] = [],
+        landedProjectKeyRevisions: [String: UInt64]? = nil
     ) {
         self.records = records
         self.leases = leases
         self.sealingPublicKey = sealingPublicKey
         self.tombstones = tombstones
+        self.landedProjectKeyRevisions = landedProjectKeyRevisions
     }
 
-    private enum CodingKeys: String, CodingKey { case records, leases, sealingPublicKey, tombstones }
+    private enum CodingKeys: String, CodingKey {
+        case records, leases, sealingPublicKey, tombstones, landedProjectKeyRevisions
+    }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.records = try c.decodeIfPresent([CredentialRecordDescriptor].self, forKey: .records) ?? []
         self.leases = try c.decodeIfPresent([CredentialRefreshLease].self, forKey: .leases) ?? []
         self.sealingPublicKey = try c.decodeIfPresent(Data.self, forKey: .sealingPublicKey)
         self.tombstones = try c.decodeIfPresent([CredentialTombstone].self, forKey: .tombstones) ?? []
+        self.landedProjectKeyRevisions = try c.decodeIfPresent(
+            [String: UInt64].self, forKey: .landedProjectKeyRevisions)
     }
 }
 

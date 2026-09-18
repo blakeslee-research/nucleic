@@ -18,7 +18,7 @@ struct HydrangeaStoreSnapshotTests {
     }
 
     private func service(at root: URL) -> HydrangeaService {
-        HydrangeaService(
+        HydrangeaService.unsafeUnlatchedForTesting(
             root: root,
             ownerDeviceID: { "self" },
             volumeFreeProvider: { 10_000_000_000 })
@@ -132,7 +132,7 @@ struct HydrangeaStoreSnapshotTests {
         let cap = HydrangeaStorageBudget.highWaterBytes
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let service = HydrangeaService(
+        let service = HydrangeaService.unsafeUnlatchedForTesting(
             root: root,
             ownerDeviceID: { "self" },
             usageProvider: { (total: 0, counted: 0) },
@@ -140,7 +140,7 @@ struct HydrangeaStoreSnapshotTests {
         var remoteHeads: [UUID: HydrangeaHead] = [:]
         var blobs: [String: Data] = [:]
         for project in [second, first] {
-            let key = service.custody.ensureKey(for: project)
+            let key = try service.custody.ensureKey(for: project)
             let crypto = HydrangeaCrypto(projectKey: key)
             let localManifest = HydrangeaManifest(
                 project: .init(uuid: project),
@@ -270,7 +270,7 @@ struct HydrangeaStoreSnapshotTests {
             (unknownLedger, .unknown), (noLedger, nil),
         ]
         for (project, reason) in holdings {
-            let crypto = HydrangeaCrypto(projectKey: service.custody.ensureKey(for: project))
+            let crypto = HydrangeaCrypto(projectKey: try service.custody.ensureKey(for: project))
             let shard = try crypto.seal(Data(repeating: 7, count: 1024))
             try await service.store.putShard(
                 ciphertext: shard.ciphertext, expectedID: shard.id, projectUUID: project)

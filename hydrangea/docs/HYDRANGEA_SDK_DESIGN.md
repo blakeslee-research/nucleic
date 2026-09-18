@@ -1022,6 +1022,47 @@ persistence swaps from `MeshDispatchPersisting`-over-GRDB to the node store (§6
 tests ride `AppStore`); **Nucleic after:** dispatch is `node.dispatch(chat:)` plus delegate
 callbacks.
 
+**Project materialization (shipped).** The complete algorithm, vocabulary and invariants are
+normative in [HYDRANGEA_MATERIALIZATION.md](../../docs/HYDRANGEA_MATERIALIZATION.md); what this
+section states is the node seam. End to end it is **capture → score → journal/apply → durable
+receipt**: the producer captures the project's history and root-checkout lanes under one budget and
+publishes both heads in a single transaction; the scorer picks a tier; the destination advances a
+durable acquisition journal while applying the pinned chains; and registration commits
+`.materialized` tenancy that four independent pieces of durable state then keep bound.
+
+The node scorer and durable
+queue use the same three tiers for preview and execution: live applied holder, key-capable
+materializer, then URL cloner. Materializer eligibility requires projection readiness,
+`canMaterializeProjects`, and the pin's exact project/generation pair in
+`decryptableProjectKeyGenerations`. Once create may have landed, `assignedHostID`, the stable
+acquisition ID, exact pin, and assigned acquisition stay sticky; terminal refusal may exclude and
+continue, while ambiguity parks on that assignment. Results are exactly `.held`, `.materialized`,
+or `.cloned`; unavailable reasons are `.projectContentPolicyExcluded`,
+`.unenrolledWithoutClone`, `.noDurableProjectState`, `.captureBudgetExceeded`,
+`.noDecryptingHost`, and `.noFreeHost`. A cloned enrolled project with a complete exact-key pin is
+materialized before any cloner; an absent/invalid pin, unavailable key, or budget refusal leaves
+only the sanitized clone fallback.
+
+The app delegate owns the destination transaction behind the node seam. It advances the durable
+journal through `.staging`, `.objectsVerified`, `.destinationReserved`, `.renamed`, and
+`.registered` (with `.failed` terminal, and crash recovery finishing or rolling back those same
+phases), replays the pinned root snapshot, registers the Project, and commits `.materialized`
+tenancy before the start callback may expose the checkout.
+
+Availability is a **permanent platform-and-runtime predicate**, not a gate: one property,
+`AppStore.canMaterializeProjectsHere`, combines a compile-time `#if os(macOS) || os(Linux)` branch
+with live runtime conjuncts (no project-key quarantine, no pending material cleanup, no pending
+tombstone persistence, no lifecycle gate owners, a constructed node, a durability port, sync
+running, durability diagnostics `.running` with a producer generation). Both capability producers —
+the Welcome bit and the presence cast — read that one property, so they can never disagree and
+they fail closed together. The temporary staged-rollout build gate is deleted from
+both trees; Windows is compiled `false`.
+
+Ordinary enrolled cloned projects are self-contained materialization sources, so the destination
+never fetches from origin to complete a pin; shallow, partial/promisor, and LFS projects remain
+clone-only for non-holders. Rebalance and session transfer remain **holder-only** and are unchanged
+by this work.
+
 **Vocabulary boundary (owner decision 2026-09-03).** The continuity queue in this section is the
 generic mesh dispatch/park/rebalance queue. It is not the Orchestra worker concurrency queue.
 Orchestra supervisors continue to own worker scheduling; they publish generic `.queued` liveness
@@ -3191,6 +3232,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     public let canServeTreeApprovals: Bool
     public let canRouteAppMessages: Bool
     public let canServeUnifiedProjection: Bool
+    public let canMaterializeProjects: Bool
 }
 
 // Hello: same absent/false and unconditional-encode rule for negotiated receive features.
@@ -3198,6 +3240,7 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
     public let canServeTreeApprovals: Bool
     public let canRouteAppMessages: Bool
     public let canServeUnifiedProjection: Bool
+    public let canReadHydrangeaWriterHeads: Bool
 }
 ```
 
@@ -3206,6 +3249,43 @@ approvals, app messages, and the unified core each have one semantic bit mirrore
 where receive-side safety/routing requires it. `canServeUnifiedProjection` covers generic lineage,
 root/path/time/ref data, `.queued`, opaque facets and the projection-store contract. It does not
 promise any Nucleic namespace or command.
+
+`WireCapabilities.canMaterializeProjects` is Welcome-only and decode-defaults to false. It is the
+host's receive-direction promise for writer-discriminated project heads and the complete project
+materialization transaction; there is no separate writer-head bit. The matching
+`RunnerPresence.canMaterializeProjects` is derived from the same predicate and is omitted unless
+true. Presence also carries normalized, de-duplicated, sorted
+`decryptableProjectKeyGenerations` — `[HydrangeaDecryptableProjectKey { projectUUID, generation }]`,
+the exact key inventory a materializer is judged against; it is omitted when empty and claims only
+generations already recoverable from custody (advertisement never creates a key). Neither of those
+belongs in Hello.
+
+The predicate behind both is permanent, not staged: `AppStore.canMaterializeProjectsHere`, a
+compile-time `#if os(macOS) || os(Linux)` branch plus live runtime conjuncts.
+**There is no temporary build gate** — the slice-1 staged-rollout gate is deleted from
+both trees — and **Windows is `false`**. Linux runners advertise the bit whenever their runtime is
+ready; there is no flag left to flip.
+
+`WireClientCapabilities.canReadHydrangeaWriterHeads` is the Hello-side counterpart and likewise
+decode-defaults to false: it says this *client* can receive more than one writer-discriminated
+project-content head for a bare stream key. It exists because the host runs a **writer-release
+proxy gate**: a client that has not advertised it is served a head view projected down to its own
+uniquely-proven lane — on both the full-state reply and the `hydrangeaHeadAdvanced` push arm, the
+latter re-derived from the local store snapshot and suppressed when it does not survive the
+projection. That filter is sound only because its input is the local store's canonical snapshot,
+which holds at most one head per `(streamKey, writerDeviceID)`.
+
+Encoding rules: the Welcome/Hello structs encode every key unconditionally and absent decodes
+false; the **presence** fields are **true-only/omitted-when-empty**, so an old peer's card stays
+byte-identical. **No materialization progress `HostMsg` was added** — no wire verb reports capture
+or apply progress, and the phase vocabulary plus local diagnostics is the whole observable surface
+(`HydrangeaMaterializationProgressWire` is the named follow-up,
+[HYDRANGEA_MATERIALIZATION.md §11](../../docs/HYDRANGEA_MATERIALIZATION.md#11-deferred-work)).
+
+Capture-budget exhaustion is deliberately **not** another capability, wire enum, DTO field, or
+scorer input. It is a local AppStore durability-port outcome: it may suppress a materialization
+pin for that dispatch and let a sanitized clone URL remain the only fallback, while preserving the
+ABI and the existing presence contract.
 
 **Because it promises no namespace, it cannot by itself satisfy §10.1's hard-block invariant.** A
 host may advertise it truthfully and omit `com.nucleic.session`/`com.nucleic.project`, leaving

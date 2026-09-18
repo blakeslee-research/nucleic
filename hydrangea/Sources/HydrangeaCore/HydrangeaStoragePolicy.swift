@@ -103,8 +103,9 @@ public struct HydrangeaPlacementRosterSnapshot: Sendable, Equatable {
 }
 
 /// Stateful production policy around the pure `HydrangeaPlacement` rendezvous primitive.
-/// Verified manifest owners are retained independently of roster updates; unknown ownership and
-/// absent rosters fail closed rather than trusting the sender of a head advertisement.
+/// Verified manifest owners are writer devices, retained independently of roster updates. Each
+/// writer gets its own placement calculation; unknown ownership and absent rosters fail closed
+/// rather than trusting the sender of a head advertisement.
 public actor HydrangeaStoragePolicy {
     /// This device's id, resolved at decision time rather than captured at construction. The
     /// service that owns this policy is built and warmed before the node has loaded the host
@@ -135,6 +136,7 @@ public actor HydrangeaStoragePolicy {
     }
 
     public func noteVerifiedOwner(projectUUID: UUID, ownerDeviceID: String) {
+        guard !ownerDeviceID.isEmpty else { return }
         ownersByProject[projectUUID, default: []].insert(ownerDeviceID)
     }
 
@@ -170,7 +172,8 @@ public actor HydrangeaStoragePolicy {
             ownerHostID: ownerDeviceID)
     }
 
-    /// The project-level answer folds every verified owner's chain. Two orderings matter and both
+    /// The compatibility project-level answer folds every verified writer lane. Two orderings
+    /// matter and both
     /// used to be wrong: unknown outranks everything (an absent roster cannot be answered even for
     /// a project we own), and a replica/pinned obligation for *another* owner's chain outranks our
     /// own ownership — otherwise eviction would treat a project we also mirror for someone else as
@@ -193,6 +196,8 @@ public actor HydrangeaStoragePolicy {
     public func replicaSet(projectUUID: UUID) -> Set<String>? {
         let owners = knownOwners(projectUUID: projectUUID)
         guard !owners.isEmpty, roster != nil else { return nil }
+        // Conservative compatibility projection: whole-project callers inherit every writer's
+        // independent placement obligation rather than selecting one writer as representative.
         return owners.reduce(into: Set<String>()) { result, owner in
             result.formUnion(replicaSet(projectUUID: projectUUID, ownerDeviceID: owner) ?? [])
         }

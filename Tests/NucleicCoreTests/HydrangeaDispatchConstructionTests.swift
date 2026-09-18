@@ -120,6 +120,88 @@ struct HydrangeaDispatchConstructionTests {
         await node.cancelDispatchScheduling()
     }
 
+    /// A queued dispatch is rebuilt from the *current* descriptor on every drain — this proves that
+    /// rebuild never regresses to the raw, credential-bearing `git remote get-url origin` the
+    /// materialize/clone fallback would otherwise hand a peer host.
+    @Test("A queued dispatch carries the sanitized clone URL, never the raw credentialed origin")
+    func queuedDispatchCarriesSanitizedCloneURL() async throws {
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        let project = try #require(
+            await fixture.store.addProject(
+                name: "Credentialed origin", rootPath: fixture.repo.root, defaultBranch: "main"))
+        _ = try await fixture.repo.run(
+            ["remote", "add", "origin", "https://user:s3cr3t@example.com/sentinel/repo.git"])
+
+        let node = fixture.store.hydrangeaNodeForStart(additionalListeners: [])
+        #expect(await node.persistenceCoordinator.prepareAndRequireVerified(.serverPrerequisites))
+        let record = MeshDispatchRecord(
+            id: "sanitized-clone-url", projectID: project.id, message: "ship it",
+            model: nil, effort: nil, auto: nil,
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000))
+        try await fixture.store.dispatchStore.enqueueMeshDispatch(record)
+
+        let contexts = await fixture.store.nodeQueuedDispatchContexts()
+        let chat = try #require(contexts.first(where: { $0.recordID == record.id })?.chat)
+        #expect(chat.cloneURL == "https://example.com/sentinel/repo.git")
+        #expect(chat.cloneURL == chat.project.cloneURL)
+        #expect(chat.cloneURL?.contains("s3cr3t") != true)
+        #expect(chat.cloneURL?.contains("user") != true)
+    }
+
+    @Test("A requester-targeted start publishes only a sanitized origin and refuses local paths")
+    func startChatOnRequestingDeviceSanitizesOrRefusesTheOrigin() async throws {
+        let runtime = AppHydrangeaNodeRuntime()
+        runtime.installOverride()
+        defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        let project = try #require(
+            await fixture.store.addProject(
+                name: "Here origin", rootPath: fixture.repo.root, defaultBranch: "main"))
+        _ = try await fixture.repo.run([
+            "remote", "add", "origin",
+            "https://exported-user:exported-secret@example.com/here/repo.git",
+        ])
+
+        await fixture.store.startSyncServer(additionalListeners: [AppLifecycleListener()])
+        defer { Task { await fixture.store.stopSyncServer() } }
+        let client = try #require(runtime.clientRuntime())
+        let requester = "requesting-mac"
+        fixture.store.setMeshPeersForTesting([PeerClient.PeerPresence(
+            deviceID: requester, label: "Requesting Mac", connected: true,
+            canStartChatDirect: true)])
+        client.autoAnswerProjectCreated { requestID in
+            WireProjectCreated(
+                requestID: requestID, projectID: ProjectID(rawValue: "requester-project"),
+                name: "Here origin")
+        }
+        client.autoAnswerChat { requestID in
+            WireChatStarted(
+                requestID: requestID, sessionID: SessionID(rawValue: "requester-session"))
+        }
+
+        let started = await fixture.store.startChatDirect(
+            StartChatRequest(
+                projectID: project.id, message: "run here", startOnRequestingDevice: true),
+            requestID: "here-sanitized", from: requester)
+        #expect(started.error == nil)
+        let published = try #require(client.recordedCreateProjectRequests().first?.gitURL)
+        #expect(published == "https://example.com/here/repo.git")
+        #expect(!published.contains("exported-user"))
+        #expect(!published.contains("exported-secret"))
+
+        _ = try await fixture.repo.run(
+            ["remote", "set-url", "origin", fixture.repo.root])
+        let refused = await fixture.store.startChatDirect(
+            StartChatRequest(
+                projectID: project.id, message: "still here", startOnRequestingDevice: true),
+            requestID: "here-local-refusal", from: requester)
+        #expect(refused.error
+            == "This repository has no publishable origin, so it can't run Here yet.")
+        #expect(client.recordedCreateProjectRequests().count == 1)
+    }
+
     @Test("Node runner-presence events update only the app rendering projection")
     func nodePresenceEventsProjectIntoTheRenderingMirror() async throws {
         let fixture = try await AppStoreHydrangeaFixture()

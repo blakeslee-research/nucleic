@@ -34,6 +34,11 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
     public let canServeTreeApprovals: Bool
     public let canRouteAppMessages: Bool
     public let canServeUnifiedProjection: Bool
+    /// Whether this peer can *receive* a Hydrangea project materialization, as learned from its
+    /// welcome. The receive-direction bit, deliberately separate from the send-direction
+    /// `RunnerPresence.canMaterializeProjects` on its presence card; the dispatch scorer reads
+    /// this one for the materializer tier.
+    public let canMaterializeProjects: Bool
     public let hydrangeaStorage: WireHydrangeaStoragePresence?
     public let lastError: String?
 
@@ -61,6 +66,7 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         canServeTreeApprovals: Bool = false,
         canRouteAppMessages: Bool = false,
         canServeUnifiedProjection: Bool = false,
+        canMaterializeProjects: Bool = false,
         hydrangeaStorage: WireHydrangeaStoragePresence? = nil,
         lastError: String? = nil
     ) {
@@ -87,6 +93,7 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         self.canServeTreeApprovals = canServeTreeApprovals
         self.canRouteAppMessages = canRouteAppMessages
         self.canServeUnifiedProjection = canServeUnifiedProjection
+        self.canMaterializeProjects = canMaterializeProjects
         self.hydrangeaStorage = hydrangeaStorage
         self.lastError = lastError
     }
@@ -96,7 +103,8 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         case canTransferOnRequest, canStartChatDirect, canStartChatOnRequestingDevice
         case canResolveProcessStall
         case canSkipToolCall, canRevertSession, canStopBackgroundWatches, canReleaseLocks
-        case canServeTreeApprovals, canRouteAppMessages, canServeUnifiedProjection, hydrangeaStorage
+        case canServeTreeApprovals, canRouteAppMessages, canServeUnifiedProjection
+        case canMaterializeProjects, hydrangeaStorage
         case lastError
     }
 
@@ -138,6 +146,8 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
             try c.decodeIfPresent(Bool.self, forKey: .canRouteAppMessages) ?? false
         self.canServeUnifiedProjection =
             try c.decodeIfPresent(Bool.self, forKey: .canServeUnifiedProjection) ?? false
+        self.canMaterializeProjects =
+            try c.decodeIfPresent(Bool.self, forKey: .canMaterializeProjects) ?? false
         self.hydrangeaStorage =
             try c.decodeIfPresent(WireHydrangeaStoragePresence.self, forKey: .hydrangeaStorage)
         self.lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
@@ -170,6 +180,9 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         try c.encode(canServeTreeApprovals, forKey: .canServeTreeApprovals)
         try c.encode(canRouteAppMessages, forKey: .canRouteAppMessages)
         try c.encode(canServeUnifiedProjection, forKey: .canServeUnifiedProjection)
+        if canMaterializeProjects {
+            try c.encode(true, forKey: .canMaterializeProjects)
+        }
         try c.encodeIfPresent(hydrangeaStorage, forKey: .hydrangeaStorage)
         try c.encodeIfPresent(lastError, forKey: .lastError)
     }

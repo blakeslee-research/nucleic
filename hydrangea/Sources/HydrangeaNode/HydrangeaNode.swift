@@ -2,6 +2,7 @@ import Foundation
 import HydrangeaProtocol
 import HydrangeaTransfer
 import HydrangeaMirror
+import HydrangeaCore
 
 private struct HydrangeaNodeTransferClaimProjection: HydrangeaTransferClaimProjection {
     let downstream: any HydrangeaTransferClaimProjection
@@ -59,6 +60,10 @@ public actor HydrangeaNode {
     let durabilityRuntimeBox: HydrangeaDurabilityRuntimeBox
     let durabilityAnnouncementIngress: HydrangeaDurabilityAnnouncementIngress
     let transferClaimAuthority: HydrangeaTransferClaimAuthority
+    /// The node's one project fence — the outer lock of the global project-then-session order.
+    /// Periodic capture, the dispatch barrier, integration, session transfer and materialization
+    /// all arbitrate through this instance; a second one would arbitrate nothing.
+    let projectMutationFence: HydrangeaProjectMutationFence
     let transferEngine: HydrangeaTransferEngine
 
     var desiredRunning = false
@@ -156,12 +161,17 @@ public actor HydrangeaNode {
         // transfer mirror source replaces whatever was injected, but only when a store was actually
         // borrowed. With no store the dependencies come back unchanged, so an injected
         // closure-backed source or `Empty…` keeps running untouched.
-        let dependencies = serverDependencies.withNodeOwnedTransferMirrorSource()
+        var dependencies = serverDependencies.withNodeOwnedTransferMirrorSource()
         let eventChannel = AsyncStream<Event>.makeStream()
         let diagnosticsLog = HydrangeaNodeDiagnosticsLog()
         let durabilityRuntimeBox = HydrangeaDurabilityRuntimeBox()
         let durabilityAnnouncementIngress = HydrangeaDurabilityAnnouncementIngress()
         let transferClaimAuthority = HydrangeaTransferClaimAuthority()
+        // Created beside the session claim authority because they are two halves of one order:
+        // this is the outer lock, and the durability runtime, replication producer and transfer
+        // engine below all receive this same instance rather than making their own.
+        let projectMutationFence = HydrangeaProjectMutationFence()
+        dependencies.durabilityRuntimeFactory.projectMutationFence = projectMutationFence
         let persistenceCoordinator = HydrangeaPersistenceCoordinator(
             runtime: dependencies.persistenceRuntime,
             settingsConsumer: { [durabilityRuntimeBox] snapshot in
@@ -203,6 +213,7 @@ public actor HydrangeaNode {
         self.durabilityRuntimeBox = durabilityRuntimeBox
         self.durabilityAnnouncementIngress = durabilityAnnouncementIngress
         self.transferClaimAuthority = transferClaimAuthority
+        self.projectMutationFence = projectMutationFence
         self.transferEngine = HydrangeaTransferEngine(dependencies: .init(
             payloadDelegate: delegates.transferPayloads,
             persistence: dependencies.transferPersistence,
@@ -213,6 +224,29 @@ public actor HydrangeaNode {
             claimProjection: HydrangeaNodeTransferClaimProjection(
                 downstream: dependencies.transferClaimProjection,
                 events: eventChannel.continuation),
+            projectFence: projectMutationFence,
+            // Re-asked per operation, never cached: a session that has left one project is not
+            // still fenced under it. Lock contexts answer first because they are the live,
+            // lock-relevant view — but they are deliberately capturable-only, and a session
+            // being transferred is exactly the one they drop. So a miss there is not an answer:
+            // fall through to the persisted retention inventory, which carries every project's
+            // sessions, the archived and the moving ones included. Without that second lookup an
+            // ordinary in-process outbound transfer reads as unattributable and fails periodic
+            // capture closed for every project on the host.
+            resolveSessionProjectUUID: { [durability = delegates.durability] sessionID in
+                let contexts = await durability.lockContexts()
+                for context in contexts {
+                    guard let project = context.project else { continue }
+                    if context.sessions.contains(where: { $0.sessionID == sessionID.rawValue }) {
+                        return project.uuid
+                    }
+                }
+                for inventory in await durability.retentionInventory()
+                where inventory.sessions.contains(where: { $0.sessionID == sessionID.rawValue }) {
+                    return inventory.projectUUID
+                }
+                return nil
+            },
             stagingRoot: dependencies.transferStagingRoot,
             now: dependencies.clock.now))
         self.durabilityPort = HydrangeaNodeDurabilityPort(

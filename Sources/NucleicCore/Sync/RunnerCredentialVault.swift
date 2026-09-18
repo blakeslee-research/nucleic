@@ -118,16 +118,25 @@ public struct RunnerCredentialVault: Sendable {
         Landing(kind: .xaiAPIKey, relativePath: ".nucleic/xai-api-key", envVar: "XAI_API_KEY", mirrorable: false),
     ]
 
-    /// Every kind the runner can ingest — the file-native `landings` plus the store-backed Git
-    /// identity bundle (which lands into `UserDefaults`/`GitHubCredentialStore`, not a file, so it
-    /// has no `Landing` row). Kept in lockstep with `CredentialProvider.allKinds`.
-    public static let supportedKinds: [CredentialKind] = landings.map(\.kind) + [.gitCredentialBundle]
+    /// Every kind the runner can ingest — the file-native `landings` plus the two store-backed
+    /// bundles (the Git identity, which lands into `UserDefaults`/`GitHubCredentialStore`, and the
+    /// Hydrangea project keys, which land into the owner-only aggregate below); neither has a
+    /// `Landing` row. Kept in lockstep with `CredentialProvider.allKinds`.
+    public static let supportedKinds: [CredentialKind] =
+        landings.map(\.kind) + [.gitCredentialBundle, .hydrangeaProjectKeyBundle]
 
     private func landing(for kind: CredentialKind) -> Landing? {
         Self.landings.first { $0.kind == kind }
     }
     private func path(for kind: CredentialKind) -> URL? {
         landing(for: kind).map { home.appendingPathComponent($0.relativePath) }
+    }
+
+    /// The runner's durable project-key custody (`~/.nucleic/hydrangea-project-keys.json`, 0600
+    /// under a 0700 `.nucleic`). A fresh handle per call: the store keeps no in-memory state and
+    /// serializes every access on a shared process lock, so this stays a value type.
+    private var projectKeyStore: HydrangeaRunnerProjectKeyStore {
+        HydrangeaRunnerProjectKeyStore(home: home)
     }
 
     /// The kinds this runner is missing — what `credentialNeeded` asks connected devices for.
@@ -144,6 +153,14 @@ public struct RunnerCredentialVault: Sendable {
         // `GitHubCredentialConfig.current()` active, so a fresh runner asks a holding device for it.
         if !GitHubCredentialConfig.current().isActive {
             missing.append(.gitCredentialBundle)
+        }
+        // Project keys are "missing" whenever no unsuppressed generation is readable — which
+        // covers an absent file, a corrupt or future-version one (the store's read is fail-closed
+        // and returns nothing rather than repairing), and a file whose every entry has been
+        // revoked. Asking again is free: a Mac only ever answers with its own current bundle, and
+        // a duplicate merge is a no-op.
+        if projectKeyGenerations().isEmpty {
+            missing.append(.hydrangeaProjectKeyBundle)
         }
         return missing
     }
@@ -173,6 +190,15 @@ public struct RunnerCredentialVault: Sendable {
             throw SuppressedByTombstone(
                 description: "credential kind \(record.kind.rawValue) was deleted mesh-wide; "
                     + "revision \(record.updatedAt) does not post-date the deletion")
+        }
+        // Project keys never land through the generic path: the merge is only safe against an
+        // *authenticated* producer device ID, which this call has no way to supply. Refused
+        // rather than silently falling through to "no landing path", so a caller that forgets
+        // `landProjectKeyBundle(_:from:)` fails loudly instead of quietly dropping keys.
+        guard record.kind != .hydrangeaProjectKeyBundle else {
+            throw UnsupportedKind(
+                description: "credential kind \(record.kind.rawValue) must be landed through "
+                    + "landProjectKeyBundle(_:from:) with an authenticated producer device id")
         }
         let key = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: sealingKeyBytes)
         let plaintext = try record.box.open(with: key, additionalData: record.additionalData)
@@ -210,7 +236,17 @@ public struct RunnerCredentialVault: Sendable {
     /// file was actually removed (for logging). The store-owned Git identity has no `Landing`
     /// row and isn't deletable here.
     @discardableResult
-    public func remove(_ kind: CredentialKind) -> Bool {
+    public func remove(_ kind: CredentialKind) throws -> Bool {
+        // A project-key removal is a two-store security transition: the recipient aggregate and
+        // every recovered custody copy must both be verified absent. This generic file-landing
+        // primitive cannot provide that proof, so refuse the kind outright instead of reducing a
+        // failed verified purge to `false`. Lifecycle and whole-kind revocation callers must use
+        // `purgeProjectKeys()` as one half of `AppStore.purgeAllProjectKeyMaterial()`.
+        guard kind != .hydrangeaProjectKeyBundle else {
+            throw UnsupportedKind(
+                description: "credential kind \(kind.rawValue) must be removed through "
+                    + "purgeProjectKeys() and the recovered-custody purge")
+        }
         guard let landing = landing(for: kind) else { return false }
         if let env = landing.envVar { unsetenv(env) }
         // A deleted github token also tears down the token-mode Managed Git config it was
@@ -224,7 +260,8 @@ public struct RunnerCredentialVault: Sendable {
         }
         let destination = home.appendingPathComponent(landing.relativePath)
         guard FileManager.default.fileExists(atPath: destination.path) else { return false }
-        return (try? FileManager.default.removeItem(at: destination)) != nil
+        try FileManager.default.removeItem(at: destination)
+        return true
     }
 
     /// The env-var string for an env-backed credential: the trimmed contents (a token / key is a
@@ -238,6 +275,10 @@ public struct RunnerCredentialVault: Sendable {
     /// Boot-time re-export: env-backed credentials landed on a previous boot live in files; put
     /// each back into the daemon's environment so spawned agents inherit it (the value's still on
     /// disk from the last boot, but the env var is fresh each process).
+    ///
+    /// Iterating `landings` is also what keeps project keys out of the process environment: the
+    /// aggregate has no `Landing` row and no env var, and slice-4 §6.5 forbids ever placing it in
+    /// the environment, a sandbox seed map, or a mirror-back.
     public func exportPersistedTokens() {
         for landing in Self.landings {
             guard let env = landing.envVar,
@@ -273,20 +314,27 @@ public struct RunnerCredentialVault: Sendable {
 
     /// The kinds whose in-place refresh the runner mirrors back to devices — the rotating OAuth
     /// logins (Claude ~daily, Codex and Grok on their own cadence). Static keys and file configs don't
-    /// rotate, so a change there flows the other way (device→runner). Derived from the table.
+    /// rotate, so a change there flows the other way (device→runner). Derived from the table, which
+    /// is why neither store-backed bundle appears: a runner is a sink for both, and mirroring
+    /// project keys back would hand a Mac a *recipient aggregate* it must never treat as authority.
     public static let mirrorableKinds: [CredentialKind] =
         landings.filter(\.mirrorable).map(\.kind)
 
     /// The current on-disk plaintext for a kind the runner holds — what a session's CLI may have
     /// *refreshed* in place during a turn. Nil when absent.
     public func currentPlaintext(for kind: CredentialKind) -> Data? {
+        // The project-key aggregate is not a landed file: it's the canonical persisted recipient
+        // state, which the store alone knows how to read (and refuses to read when corrupt).
+        if kind == .hydrangeaProjectKeyBundle { return projectKeyStore.currentPlaintext() }
         guard let path = path(for: kind) else { return nil }
         return try? Data(contentsOf: path)
     }
 
     /// A content digest of the credential the runner holds for `kind` — the change signal that
     /// gates a mirror-back push (only rotated credentials propagate, so a device's Keychain isn't
-    /// re-written every sweep). Nil when the runner holds none.
+    /// re-written every sweep). Nil when the runner holds none. For the project-key aggregate this
+    /// hashes the same canonical bytes `HydrangeaRunnerProjectKeyStore.digest()` does, so the two
+    /// agree — but it gates nothing, because the kind is not mirrorable.
     public func digest(for kind: CredentialKind) -> String? {
         guard let data = currentPlaintext(for: kind) else { return nil }
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
@@ -300,6 +348,10 @@ public struct RunnerCredentialVault: Sendable {
     ) -> SealedCredentialEnvelope? {
         var records: [SealedCredentialRecord] = []
         for kind in kinds {
+            // A runner is a sink for project keys. Even asked directly, never seal the recipient
+            // aggregate back to a device: it is not a producer bundle, and a Mac that landed one
+            // would be adopting its own keys back through an unauthenticated path (§6.3).
+            guard kind != .hydrangeaProjectKeyBundle else { continue }
             guard let plaintext = currentPlaintext(for: kind) else { continue }
             let updatedAt = Date()
             let stub = SealedCredentialRecord(
@@ -310,6 +362,173 @@ public struct RunnerCredentialVault: Sendable {
             records.append(SealedCredentialRecord(kind: kind, updatedAt: updatedAt, box: box))
         }
         return records.isEmpty ? nil : SealedCredentialEnvelope(records: records)
+    }
+
+    // MARK: - Hydrangea project keys (device → runner only)
+
+    /// Land a project-key bundle a Mac sealed to this runner (slice-4 §4.1). Opens the box with
+    /// the runner's own sealing key and the kind as AAD, then hands the plaintext to the durable
+    /// entry-wise merge, which itself re-checks that `outerUpdatedAt == bundle.revisedAt` and that
+    /// the bundle names `authenticatedProducerDeviceID` — so a record replayed under a different
+    /// kind, sealed to another recipient, or claiming a producer the transport did not
+    /// authenticate cannot merge.
+    ///
+    /// `authenticatedProducerDeviceID` must come from the authenticated connection, never from the
+    /// payload. Throws on every failure (decode, permission, revision fork, same-generation
+    /// conflict); the caller treats a throw as "nothing changed".
+    ///
+    /// `tombstones` is the same mesh-wide deletion set `land(_:tombstones:)` consults, and it is
+    /// applied here for the same reason and with the same algebra (slice-4 §17). Without it a
+    /// whole-kind project-key tombstone bound only the *generic* landing path: a producer that had
+    /// been authenticated before the deletion could push a bundle covered by the stone — including
+    /// one naming a generation this runner had never censused — straight into the aggregate, past a
+    /// purge that had already emptied it. The check precedes the box open, so a suppressed bundle is
+    /// refused without its plaintext ever existing, and nothing is suppressed, merged, or stamped.
+    public func landProjectKeyBundle(
+        _ record: SealedCredentialRecord,
+        from authenticatedProducerDeviceID: String,
+        tombstones: [CredentialTombstone]? = nil,
+        beforeMerge: ([HydrangeaDecryptableProjectKey]) throws -> Void = { _ in }
+    ) throws -> HydrangeaProjectKeyMergeOutcome {
+        guard record.kind == .hydrangeaProjectKeyBundle else {
+            throw UnsupportedKind(
+                description: "credential kind \(record.kind.rawValue) is not a project-key bundle")
+        }
+        guard !(tombstones ?? tombstoneReader()).suppresses(
+            kind: record.kind, updatedAt: record.updatedAt) else {
+            throw SuppressedByTombstone(
+                description: "credential kind \(record.kind.rawValue) was deleted mesh-wide; "
+                    + "revision \(record.updatedAt) does not post-date the deletion")
+        }
+        let key = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: sealingKeyBytes)
+        let plaintext = try record.box.open(with: key, additionalData: record.additionalData)
+        let bundle = try HydrangeaProjectKeyBundle.decode(plaintext)
+        guard record.updatedAt == bundle.revisedAt else {
+            throw HydrangeaProjectKeyStoreError.outerUpdatedAtMismatch
+        }
+        guard !authenticatedProducerDeviceID.isEmpty,
+              bundle.producerDeviceID == authenticatedProducerDeviceID
+        else {
+            throw HydrangeaProjectKeyStoreError.authenticatedProducerMismatch
+        }
+
+        // Validate the complete candidate before custody changes. `preflightMerge` uses the same
+        // merge algebra as commit, so a malformed bundle, generation conflict or revision fork
+        // suppresses nothing. The digest-bearing plan is the commit token: if another producer
+        // advances the aggregate between suppression and commit, re-preflight rather than applying
+        // the old plan to new state. Three attempts bound an adversarial writer without falling back
+        // to the token-less compatibility merge.
+        for attempt in 1...3 {
+            let plan = try projectKeyStore.preflightMerge(
+                bundle, authenticatedProducerDeviceID: authenticatedProducerDeviceID)
+            // Invoke this even for an empty/replay plan. The caller uses the latest callback as the
+            // committed-plan projection and can therefore retain any slot suppressed by an earlier
+            // attempt as explicit unresolved over-suppression.
+            try beforeMerge(plan.tombstoned)
+            do {
+                return try projectKeyStore.merge(
+                    bundle,
+                    outerUpdatedAt: record.updatedAt,
+                    authenticatedProducerDeviceID: authenticatedProducerDeviceID,
+                    preflight: plan)
+            } catch HydrangeaProjectKeyStoreError.aggregateChangedSincePreflight {
+                guard attempt < 3 else { throw HydrangeaProjectKeyStoreError.aggregateChangedSincePreflight }
+            }
+        }
+        throw HydrangeaProjectKeyStoreError.aggregateChangedSincePreflight
+    }
+
+    /// The only production read boundary for aggregate key bytes. This closure is internal so it
+    /// can be bound straight into `HydrangeaKeyCustody` recovery but cannot become an alternate
+    /// public custody API. The aggregate supplies a recovery candidate; custody remains the
+    /// authority that checks process/durable suppression before it invokes this closure.
+    ///
+    /// Generation `0` means "the legacy, pre-generation call" and is normalized to `1` at this
+    /// binding boundary; stored entries are always explicitly numbered. Recovery never mints,
+    /// repairs, substitutes an active generation, or resurrects an aggregate-revoked slot.
+    var custodyRecoveryGeneration:
+        @Sendable (UUID, UInt64) -> HydrangeaCrypto.ProjectKey?
+    {
+        { [self] projectUUID, generation in
+            let resolved = generation == 0 ? 1 : generation
+            guard let bytes = projectKeyStore.keyBytes(
+                projectUUID: projectUUID, generation: resolved)
+            else { return nil }
+            return try? HydrangeaCrypto.ProjectKey(bytes: bytes)
+        }
+    }
+
+    /// Every exact pair this runner holds an unsuppressed key for — the *candidates* for
+    /// presence. Evidence of a successful custody read is still required before any of these is
+    /// advertised; this list only says what is worth probing.
+    public func projectKeyGenerations() -> [HydrangeaDecryptableProjectKey] {
+        projectKeyStore.availableKeyGenerations()
+    }
+
+    /// The non-secret manifest descriptor for what this runner holds: kind, this runner's own
+    /// device id as provenance, and the persisted aggregate stamp. No project id, generation,
+    /// digest, or byte ever appears. Nil when nothing is held (or the file is unreadable), so an
+    /// unchanged file always produces an unchanged descriptor and reconnects cannot ping-pong.
+    public func projectKeyDescriptor(deviceID: String) -> CredentialRecordDescriptor? {
+        guard let stamp = projectKeyStore.aggregateRevisedAt() else { return nil }
+        return CredentialRecordDescriptor(
+            kind: .hydrangeaProjectKeyBundle, updatedAt: stamp, provenanceDeviceID: deviceID)
+    }
+
+    /// Per-producer acknowledgement carried by this runner's credential manifest. Each value is
+    /// read from the same durable producer clock that rejects stale/forked bundle replays.
+    public func landedProjectKeyRevisions() -> [String: UInt64] {
+        projectKeyStore.landedProducerRevisions()
+    }
+
+    /// Generations covered by the aggregate's durable per-project tombstones. The merge removes
+    /// their key bytes but retains generation digests, which are enough to reconstruct the exact
+    /// identity-only suppression set after a crash.
+    public func tombstonedProjectKeyGenerations() throws
+        -> [HydrangeaDecryptableProjectKey]
+    {
+        struct Snapshot: Decodable {
+            struct Project: Decodable {
+                struct Seen: Decodable { let generation: UInt64 }
+                let projectUUID: UUID
+                let revokedThroughGeneration: UInt64?
+                let seenGenerationDigests: [Seen]
+            }
+            let projects: [Project]
+        }
+        let aggregate = home.appendingPathComponent(
+            ".nucleic/hydrangea-project-keys.json")
+        guard FileManager.default.fileExists(atPath: aggregate.path) else { return [] }
+        guard let plaintext = projectKeyStore.currentPlaintext() else {
+            throw HydrangeaProjectKeyStoreError.corruptStore
+        }
+        let snapshot = try ProtocolJSON.decode(Snapshot.self, from: plaintext)
+        return snapshot.projects.flatMap { project in
+            let threshold = project.revokedThroughGeneration ?? 0
+            return project.seenGenerationDigests.compactMap { seen in
+                seen.generation <= threshold
+                    ? HydrangeaDecryptableProjectKey(
+                        projectUUID: project.projectUUID, generation: seen.generation)
+                    : nil
+            }
+        }.sorted { lhs, rhs in
+            let left = lhs.projectUUID.uuidString.uppercased()
+            let right = rhs.projectUUID.uuidString.uppercased()
+            return left == right ? lhs.generation < rhs.generation : left < right
+        }
+    }
+
+    /// Delete the whole project-key aggregate — leaving the mesh, resetting the Hydrangea config,
+    /// or a fail-safe response to a legacy whole-kind tombstone. Returns whether a file was
+    /// actually removed. Custody cache/file purging is the caller's, immediately after.
+    ///
+    /// Throws rather than reporting `false` when the aggregate is still on disk afterwards. The
+    /// difference matters: `false` is "there was nothing to delete", while a failed delete leaves
+    /// keys readable under an identity that is being abandoned, and the caller must be able to tell
+    /// those apart before it republishes presence (slice-4 §4.3).
+    @discardableResult
+    public func purgeProjectKeys() throws -> Bool {
+        try projectKeyStore.removeAll()
     }
 }
 

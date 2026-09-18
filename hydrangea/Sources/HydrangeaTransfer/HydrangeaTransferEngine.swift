@@ -1,5 +1,6 @@
 import Foundation
 import HydrangeaProtocol
+import HydrangeaCore
 
 package protocol HydrangeaTransferTransport: Sendable {
     /// Opens only when the committed peer runtime has a learned identity and advertises the
@@ -105,6 +106,12 @@ public actor HydrangeaTransferEngine {
         package let mirrorSource: any HydrangeaTransferMirrorSource
         package let claimAuthority: HydrangeaTransferClaimAuthority
         package let claimProjection: any HydrangeaTransferClaimProjection
+        /// The node's single project fence. Nil leaves the engine on the pre-fence session-only
+        /// ordering; the node always injects one, so only narrow harnesses run without it.
+        package let projectFence: HydrangeaProjectMutationFence?
+        /// Authoritative local session -> project identity, re-asked per operation rather than
+        /// cached: a stale answer would take the writer on the wrong project.
+        package let resolveSessionProjectUUID: (@Sendable (SessionID) async -> UUID?)?
         package let stagingRoot: URL
         package let now: @Sendable () -> Date
         package let makeTransferID: @Sendable () -> String
@@ -117,6 +124,8 @@ public actor HydrangeaTransferEngine {
             mirrorSource: any HydrangeaTransferMirrorSource,
             claimAuthority: HydrangeaTransferClaimAuthority,
             claimProjection: any HydrangeaTransferClaimProjection,
+            projectFence: HydrangeaProjectMutationFence? = nil,
+            resolveSessionProjectUUID: (@Sendable (SessionID) async -> UUID?)? = nil,
             stagingRoot: URL,
             now: @escaping @Sendable () -> Date = Date.init,
             makeTransferID: @escaping @Sendable () -> String = { UUID().uuidString }
@@ -128,17 +137,26 @@ public actor HydrangeaTransferEngine {
             self.mirrorSource = mirrorSource
             self.claimAuthority = claimAuthority
             self.claimProjection = claimProjection
+            self.projectFence = projectFence
+            self.resolveSessionProjectUUID = resolveSessionProjectUUID
             self.stagingRoot = stagingRoot
             self.now = now
             self.makeTransferID = makeTransferID
         }
     }
 
+    /// One transfer's two leases, taken project-then-session and always released session-then-
+    /// project. They are stored together so no recovery path can drop half the pair.
+    private struct HeldClaim {
+        let project: HydrangeaProjectWriterLease?
+        let session: HydrangeaTransferClaimLease
+    }
+
     private let dependencies: Dependencies
     private let importer: SessionTransferImporter
     private var started = false
-    private var inboundClaims: [String: HydrangeaTransferClaimLease] = [:]
-    private var retainedOutboundClaims: [String: HydrangeaTransferClaimLease] = [:]
+    private var inboundClaims: [String: HeldClaim] = [:]
+    private var retainedOutboundClaims: [String: HeldClaim] = [:]
 
     package init(dependencies: Dependencies) {
         self.dependencies = dependencies
@@ -178,13 +196,27 @@ public actor HydrangeaTransferEngine {
         }
 
         let transferID = dependencies.makeTransferID()
-        let claim: HydrangeaTransferClaimLease
+        // Global order: the project writer is taken before the session claim, and an outbound
+        // transfer resolves its project from the local session before either lock. A session
+        // whose project cannot be resolved fails here, before any claim is taken — an
+        // unattributable move is exactly the one no fence can protect.
+        let projectLease: HydrangeaProjectWriterLease?
+        do {
+            projectLease = try await acquireProjectWriter(
+                sessionID: request.sessionID, reason: "session-transfer-outbound")
+        } catch {
+            await dependencies.transport.closeTransferChannel(to: request.destinationDeviceID)
+            throw error
+        }
+
+        let claim: HeldClaim
         do {
             let acquired = try await dependencies.claimAuthority.acquireTransfer(
                 sessionID: request.sessionID, transferID: transferID)
-            claim = acquired.0
+            claim = HeldClaim(project: projectLease, session: acquired.0)
             await dependencies.claimProjection.publishTransferClaims(acquired.1)
         } catch {
+            await releaseProjectWriter(projectLease)
             await dependencies.transport.closeTransferChannel(to: request.destinationDeviceID)
             throw error
         }
@@ -227,14 +259,26 @@ public actor HydrangeaTransferEngine {
             return [.transferReject(TransferReject(
                 transferID: offer.transferID, reason: .transferUnavailable))]
         }
-        var acquiredHere: HydrangeaTransferClaimLease?
+        var acquiredHere: HeldClaim?
         if inboundClaims[offer.transferID] == nil {
+            // Inbound takes its project identity from the offer, which already carries it, so the
+            // project writer is still taken before the session claim on this side too.
+            let projectLease: HydrangeaProjectWriterLease?
+            do {
+                projectLease = try await acquireProjectWriter(
+                    projectUUID: Self.projectUUID(of: offer.project),
+                    reason: "session-transfer-inbound")
+            } catch {
+                return [.transferReject(TransferReject(
+                    transferID: offer.transferID, reason: .alreadyTransferring))]
+            }
             do {
                 let acquired = try await dependencies.claimAuthority.acquireTransfer(
                     sessionID: offer.record.sessionID, transferID: offer.transferID)
-                acquiredHere = acquired.0
+                acquiredHere = HeldClaim(project: projectLease, session: acquired.0)
                 await dependencies.claimProjection.publishTransferClaims(acquired.1)
             } catch {
+                await releaseProjectWriter(projectLease)
                 return [.transferReject(TransferReject(
                     transferID: offer.transferID, reason: .alreadyTransferring))]
             }
@@ -345,17 +389,28 @@ public actor HydrangeaTransferEngine {
               let recovery = try? await dependencies.persistence.sourceRecoveryFacts(
                 transferID: lock.transferID)
         else { return }
-        let claim: HydrangeaTransferClaimLease
+        let claim: HeldClaim
         if let retained = retainedOutboundClaims[lock.transferID] {
             claim = retained
         } else {
+            // A relaunch reacquires in the same order it originally took them: the durable row's
+            // own project identity (or the resolver, for a row written before the field existed)
+            // first, then the session writer the bootstrap installed.
+            let projectLease: HydrangeaProjectWriterLease?
+            do {
+                projectLease = try await acquireProjectWriter(
+                    lock: lock, reason: "session-transfer-recovery")
+            } catch {
+                return
+            }
             do {
                 let acquired = try await dependencies.claimAuthority.acquireTransfer(
                     sessionID: lock.sessionID, transferID: lock.transferID)
-                claim = acquired.0
+                claim = HeldClaim(project: projectLease, session: acquired.0)
                 retainedOutboundClaims[lock.transferID] = claim
                 await dependencies.claimProjection.publishTransferClaims(acquired.1)
             } catch {
+                await releaseProjectWriter(projectLease)
                 return
             }
         }
@@ -379,12 +434,20 @@ public actor HydrangeaTransferEngine {
     }
 
     private func releaseDurableClaim(_ lock: SessionTransferLock) async {
+        let projectLease: HydrangeaProjectWriterLease?
+        do {
+            projectLease = try await acquireProjectWriter(
+                lock: lock, reason: "session-transfer-recovery")
+        } catch {
+            return
+        }
         do {
             let acquired = try await dependencies.claimAuthority.acquireTransfer(
                 sessionID: lock.sessionID, transferID: lock.transferID)
-            await releaseAndPublish(acquired.0)
+            await releaseAndPublish(HeldClaim(project: projectLease, session: acquired.0))
         } catch {
             // A live lease still owns this transfer; its normal completion path releases it.
+            await releaseProjectWriter(projectLease)
         }
     }
 
@@ -410,8 +473,104 @@ public actor HydrangeaTransferEngine {
         }
     }
 
-    private func releaseAndPublish(_ claim: HydrangeaTransferClaimLease) async {
-        let snapshot = await dependencies.claimAuthority.releaseTransfer(claim)
+    /// Reverse order, always: the session claim goes back before the project writer, so no window
+    /// exists in which a project reader could be admitted while the session is still claimed.
+    private func releaseAndPublish(_ claim: HeldClaim) async {
+        let snapshot = await dependencies.claimAuthority.releaseTransfer(claim.session)
         await dependencies.claimProjection.publishTransferClaims(snapshot)
+        await releaseProjectWriter(claim.project)
+    }
+
+    /// Why periodic capture is closed, when it is. The transfer ids are carried out so the
+    /// producer's diagnostic can name the rows that closed it rather than reporting an
+    /// unattributable halt to whoever reads the log afterwards.
+    package struct UnresolvedActiveTransfers: Sendable, Equatable {
+        /// Canonically sorted ids of the active rows whose project this device cannot name.
+        package var transferIDs: [String]
+        /// True when the journal itself could not be read — a different reason for the same
+        /// fail-closed answer, and one worth telling apart in the log.
+        package var persistenceReadFailed: Bool
+
+        package var closesCapture: Bool { persistenceReadFailed || !transferIDs.isEmpty }
+    }
+
+    /// True while an active transfer row exists whose project this device cannot name. Unknown is
+    /// not permission to capture, so the producer closes *all* periodic capture until it resolves
+    /// — a legacy row names a session whose worktree may be moving under any project.
+    public func hasUnresolvedActiveTransferProjects() async -> Bool {
+        await unresolvedActiveTransferProjects().closesCapture
+    }
+
+    /// The same question with its evidence attached, for the caller that logs the refusal.
+    package func unresolvedActiveTransferProjects() async -> UnresolvedActiveTransfers {
+        guard dependencies.projectFence != nil else {
+            return UnresolvedActiveTransfers(transferIDs: [], persistenceReadFailed: false)
+        }
+        guard let locks = try? await dependencies.persistence.allActiveTransfers() else {
+            // A persistence read failure cannot prove that no unresolved row exists.
+            return UnresolvedActiveTransfers(transferIDs: [], persistenceReadFailed: true)
+        }
+        var unresolved: [String] = []
+        for lock in locks where lock.state.isActive {
+            if await resolvedProjectUUID(for: lock) == nil { unresolved.append(lock.transferID) }
+        }
+        return UnresolvedActiveTransfers(
+            transferIDs: unresolved.sorted(), persistenceReadFailed: false)
+    }
+
+    /// A claim this process still holds answers first: that transfer resolved its project and took
+    /// the project writer *before* it took the session claim, so the held lease is the answer, and
+    /// neither a legacy row's empty column nor a host map that has already detached the moving
+    /// session can be more current than it. Then the row's own persisted identity, and only then
+    /// the host's session -> project map. Nil — a legacy row this device holds no claim on and
+    /// cannot attribute — is the one answer that closes capture.
+    private func resolvedProjectUUID(for lock: SessionTransferLock) async -> UUID? {
+        if let held = heldProjectUUID(forTransfer: lock.transferID) { return held }
+        if let persisted = lock.projectUUID { return persisted }
+        return await dependencies.resolveSessionProjectUUID?(lock.sessionID)
+    }
+
+    private func heldProjectUUID(forTransfer transferID: String) -> UUID? {
+        let claim = inboundClaims[transferID] ?? retainedOutboundClaims[transferID]
+        return claim?.project?.projectUUID
+    }
+
+    private static func projectUUID(of descriptor: ProjectDescriptor) -> UUID {
+        UUID(uuidString: descriptor.projectID.rawValue)
+            ?? HydrangeaService.derivedUUID(fromLegacyID: descriptor.projectID.rawValue)
+    }
+
+    private func acquireProjectWriter(
+        sessionID: SessionID, reason: String
+    ) async throws -> HydrangeaProjectWriterLease? {
+        guard let fence = dependencies.projectFence else { return nil }
+        guard let projectUUID = await dependencies.resolveSessionProjectUUID?(sessionID) else {
+            throw SessionTransferError.unavailable(
+                "This session isn't attached to a project on this Mac.")
+        }
+        return try await fence.acquireWriter(projectUUID: projectUUID, reason: reason)
+    }
+
+    private func acquireProjectWriter(
+        projectUUID: UUID, reason: String
+    ) async throws -> HydrangeaProjectWriterLease? {
+        guard let fence = dependencies.projectFence else { return nil }
+        return try await fence.acquireWriter(projectUUID: projectUUID, reason: reason)
+    }
+
+    private func acquireProjectWriter(
+        lock: SessionTransferLock, reason: String
+    ) async throws -> HydrangeaProjectWriterLease? {
+        guard let fence = dependencies.projectFence else { return nil }
+        guard let projectUUID = await resolvedProjectUUID(for: lock) else {
+            throw SessionTransferError.unavailable(
+                "This transfer isn't attached to a project on this Mac.")
+        }
+        return try await fence.acquireWriter(projectUUID: projectUUID, reason: reason)
+    }
+
+    private func releaseProjectWriter(_ lease: HydrangeaProjectWriterLease?) async {
+        guard let lease, let fence = dependencies.projectFence else { return }
+        await fence.releaseWriter(lease)
     }
 }

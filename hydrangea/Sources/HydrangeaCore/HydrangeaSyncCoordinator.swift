@@ -20,6 +20,46 @@ public enum HydrangeaBackfillPreparation: Sendable, Equatable {
     case nothingToRestore
 }
 
+/// The local head advances a restore has *earned* but not yet published.
+///
+/// A back-fill proves a closure is locally servable. Only the Git apply that follows proves it is
+/// locally *usable* — that every pack indexes, that the promised tips are here, that the object
+/// graph under them is closed. Between those two facts the advances live here, in memory, on the
+/// restoring call's own stack: a pack that fails to index, a connectivity check that finds a
+/// hole, or a cancelled restore simply drops this box and every local head stays exactly where it
+/// was. Publishing is the caller's explicit second step
+/// (``HydrangeaSyncCoordinator/commitStagedHeads(_:)``), taken only after the apply succeeded.
+///
+/// Discarding is not a rollback: nothing here moves a head backward or deletes a shared Git
+/// object. The packs an abandoned restore did index stay in the object database as harmless spare
+/// objects, and the next attempt re-derives the same advances from the same unchanged local heads.
+final class HydrangeaStagedHeads: @unchecked Sendable {
+    private let lock = NSLock()
+    private var staged: [HydrangeaHead] = []
+
+    init() {}
+
+    /// The advances this restore earned, in the order they must be published.
+    var pending: [HydrangeaHead] {
+        lock.lock()
+        defer { lock.unlock() }
+        return staged
+    }
+
+    func stage(_ heads: [HydrangeaHead]) {
+        lock.lock()
+        defer { lock.unlock() }
+        staged = heads
+    }
+
+    /// Drop everything staged. A failed or cancelled restore publishes nothing.
+    func discard() {
+        lock.lock()
+        defer { lock.unlock() }
+        staged = []
+    }
+}
+
 public enum HydrangeaBackfillError: Error, Equatable {
     case keyMissing(UUID)
     case conflictingHeads(HydrangeaStreamKey)
@@ -141,13 +181,13 @@ public actor HydrangeaSyncCoordinator {
     private let capacityAdmission: CapacityAdmissionProvider
     private let ledgerWriter: @Sendable (UUID, HydrangeaHoldDecision, Date) async throws -> Void
 
-    /// One in-flight sync per stream key (reserve synchronously before any await).
-    private var inFlight: Set<HydrangeaStreamKey> = []
+    /// One in-flight sync per stored writer lane (reserve synchronously before any await).
+    private var inFlight: Set<HydrangeaStoredHeadKey> = []
     private var activeCount = 0
     private struct PeerProjectObservation: Sendable {
-        var heads: [HydrangeaStreamKey: HydrangeaHead]
+        var heads: [HydrangeaStoredHeadKey: HydrangeaHead]
         var observedAt: Date
-        var conflictedKeys: Set<HydrangeaStreamKey>
+        var conflictedKeys: Set<HydrangeaStoredHeadKey>
     }
 
     private struct PeerObservation: Sendable {
@@ -160,15 +200,15 @@ public actor HydrangeaSyncCoordinator {
     private var peerObservations: [String: PeerObservation] = [:]
     /// Chains whose payload exceeded the relay limit while only relay peers could serve them —
     /// surfaced as `reduced redundancy (awaiting direct link)` and retried on reconcile.
-    private var deferredAwaitingDirect: Set<HydrangeaStreamKey> = []
-    private var ownersByStream: [HydrangeaStreamKey: String] = [:]
-    private var declinedNotAssigned: Set<HydrangeaStreamKey> = []
-    private var deferredForDiskCap: [HydrangeaStreamKey: HydrangeaDiskCapDeferral] = [:]
-    private var deferredBulk: Set<HydrangeaStreamKey> = []
+    private var deferredAwaitingDirect: Set<HydrangeaStoredHeadKey> = []
+    private var verifiedOwnersByHead: [HydrangeaStoredHeadKey: VerifiedOwner] = [:]
+    private var declinedNotAssigned: Set<HydrangeaStoredHeadKey> = []
+    private var deferredForDiskCap: [HydrangeaStoredHeadKey: HydrangeaDiskCapDeferral] = [:]
+    private var deferredBulk: Set<HydrangeaStoredHeadKey> = []
     /// Chains whose payload landed but whose holding-ledger write failed. The head is deliberately
     /// *not* advanced for these, so the next reconcile sees the chain as still behind and retries
     /// the whole admit → write → advance sequence.
-    private var deferredLedgerWrite: Set<HydrangeaStreamKey> = []
+    private var deferredLedgerWrite: Set<HydrangeaStoredHeadKey> = []
 
     public init(
         store: HydrangeaShardStore, keyProvider: @escaping HydrangeaShardStore.KeyProvider,
@@ -214,10 +254,11 @@ public actor HydrangeaSyncCoordinator {
             } else {
                 replaceAllPeerHeads(heads, peer: peer, observedAt: observedAt)
             }
-            for head in heads
-            where peerObservations[peer]?.projects[head.key.projectUUID]?
-                .conflictedKeys.contains(head.key) != true
-            {
+            for head in heads {
+                let storedKey = HydrangeaStoredHeadKey(head: head)
+                guard peerObservations[peer]?.projects[head.key.projectUUID]?
+                    .conflictedKeys.contains(storedKey) != true
+                else { continue }
                 await syncChainIfNeeded(to: head, holders: [peer] + peers.filter { $0 != peer })
             }
         }
@@ -252,11 +293,39 @@ public actor HydrangeaSyncCoordinator {
         among candidates: Set<String>,
         deadline: TimeInterval = HydrangeaSyncCoordinator.defaultConfirmationDeadline
     ) async -> Set<String> {
-        guard !heads.isEmpty,
-            heads.keys.allSatisfy({ $0.projectUUID == projectUUID })
-        else { return [] }
+        guard !heads.isEmpty else { return [] }
+        var writerHeads: [HydrangeaStoredHeadKey: HydrangeaHead] = [:]
+        for (streamKey, head) in heads {
+            let storedKey = HydrangeaStoredHeadKey(head: head)
+            guard streamKey == head.key, streamKey.projectUUID == projectUUID,
+                writerHeads[storedKey] == nil
+            else { return [] }
+            writerHeads[storedKey] = head
+        }
+        let byLane = await confirmedHoldersByLane(
+            projectUUID: projectUUID, heads: writerHeads, among: candidates, deadline: deadline)
+        return candidates.filter { peer in
+            writerHeads.keys.allSatisfy { byLane[$0]?.contains(peer) == true }
+        }
+    }
 
-        var confirmed = Set<String>()
+    /// Fresh holder confirmation for each independent writer lane. A peer may confirm some lanes
+    /// without confirming all of them; callers that need whole-project safety must test every map
+    /// entry independently.
+    public func confirmedHoldersByLane(
+        projectUUID: UUID, heads: [HydrangeaStoredHeadKey: HydrangeaHead],
+        among candidates: Set<String>,
+        deadline: TimeInterval = 3
+    ) async -> [HydrangeaStoredHeadKey: Set<String>] {
+        guard !heads.isEmpty,
+            heads.allSatisfy({ storedKey, head in
+                storedKey.streamKey.projectUUID == projectUUID
+                    && storedKey == HydrangeaStoredHeadKey(head: head)
+            })
+        else { return [:] }
+
+        var confirmed = Dictionary(
+            uniqueKeysWithValues: heads.keys.map { ($0, Set<String>()) })
         for peer in candidates.sorted() {
             guard !Task.isCancelled,
                 let reply = await fetchHeadsWithin(
@@ -265,16 +334,15 @@ public actor HydrangeaSyncCoordinator {
             replacePeerProjectHeads(
                 reply, peer: peer, projectUUID: projectUUID, observedAt: Date())
             guard let observation = peerObservations[peer], observation.connected,
-                let project = observation.projects[projectUUID],
-                project.conflictedKeys.isEmpty
+                let project = observation.projects[projectUUID]
             else { continue }
-            let replyKeys = reply.filter { $0.key.projectUUID == projectUUID }.map(\.key)
-            guard Set(replyKeys).count == replyKeys.count else { continue }
-            let holdsAll = heads.allSatisfy { key, expected in
-                guard let reported = project.heads[key] else { return false }
-                return Self.sameHeadIdentity(reported, expected)
+            for (storedKey, expected) in heads {
+                guard !project.conflictedKeys.contains(storedKey),
+                    let reported = project.heads[storedKey],
+                    Self.headIsAtOrPast(reported, expected)
+                else { continue }
+                confirmed[storedKey, default: []].insert(peer)
             }
-            if holdsAll { confirmed.insert(peer) }
         }
         return confirmed
     }
@@ -349,7 +417,8 @@ public actor HydrangeaSyncCoordinator {
     public func durability(
         of head: HydrangeaHead, replicaSet: Set<String>
     ) -> HydrangeaDurabilityStatus {
-        if deferredForDiskCap[head.key] != nil {
+        let storedKey = HydrangeaStoredHeadKey(head: head)
+        if deferredForDiskCap[storedKey] != nil {
             return .notProtected(reason: "disk cap")
         }
         guard !replicaSet.isEmpty else {
@@ -360,14 +429,12 @@ public actor HydrangeaSyncCoordinator {
             guard let peer = peerObservations[member], peer.connected,
                 let project = peer.projects[head.key.projectUUID],
                 now.timeIntervalSince(project.observedAt) <= Self.peerHeadObservationTTL,
-                !project.conflictedKeys.contains(head.key),
-                let peerHead = project.heads[head.key]
+                !project.conflictedKeys.contains(storedKey),
+                let peerHead = project.heads[storedKey]
             else { return false }
-            return peerHead.ownerGeneration > head.ownerGeneration
-                || (peerHead.ownerGeneration == head.ownerGeneration
-                    && peerHead.snapshotSeq >= head.snapshotSeq)
+            return Self.headIsAtOrPast(peerHead, head)
         }.count
-        if deferredAwaitingDirect.contains(head.key) && ackCount < 2 {
+        if deferredAwaitingDirect.contains(storedKey) && ackCount < 2 {
             return .reducedRedundancy(reason: "awaiting direct link")
         }
         if ackCount >= min(2, replicaSet.count) {
@@ -379,39 +446,61 @@ public actor HydrangeaSyncCoordinator {
 
     /// Chains currently deferred because only relay-class peers can serve an over-limit
     /// payload — for the durability chip.
-    public func chainsAwaitingDirectLink() -> Set<HydrangeaStreamKey> { deferredAwaitingDirect }
+    public func chainsAwaitingDirectLink() -> Set<HydrangeaStoredHeadKey> { deferredAwaitingDirect }
 
     /// Placement declines are expected policy outcomes. The caller re-offers observed targets
     /// through `reconcile` after any roster or policy change.
-    public func chainsDeclinedNotAssigned() -> Set<HydrangeaStreamKey> { declinedNotAssigned }
+    public func chainsDeclinedNotAssigned() -> Set<HydrangeaStoredHeadKey> { declinedNotAssigned }
 
     /// Capacity failures remain retryable. Budget and storage changes trigger the caller's
     /// ordinary reconcile pass, which re-offers the retained peer-head state.
-    public func chainsAwaitingDiskBudget() -> [HydrangeaStreamKey: HydrangeaDiskCapDeferral] {
+    public func chainsAwaitingDiskBudget() -> [HydrangeaStoredHeadKey: HydrangeaDiskCapDeferral] {
         deferredForDiskCap
     }
 
     /// Chains too large for the bounded steady-state planner are left for explicit back-fill.
-    public func chainsDeferredBulk() -> Set<HydrangeaStreamKey> { deferredBulk }
+    public func chainsDeferredBulk() -> Set<HydrangeaStoredHeadKey> { deferredBulk }
 
     /// Chains whose holding-ledger write failed after the payload landed. The head was not
     /// advanced, so the ordinary reconcile pass retries them like any other chain that is behind.
-    public func chainsDeferredLedgerWrite() -> Set<HydrangeaStreamKey> { deferredLedgerWrite }
+    public func chainsDeferredLedgerWrite() -> Set<HydrangeaStoredHeadKey> { deferredLedgerWrite }
 
     /// What gossip says each peer holds (§8.2: heads are *state*) — the same input `durability`
     /// scores, exposed read-only for the Hydrangea Viewer's per-member rows. A peer absent here has
     /// simply never gossiped to us; that is "nothing reported", not "holds nothing".
     public func peerHeadState() -> [String: [HydrangeaStreamKey: HydrangeaHead]] {
+        peerWriterHeadState().reduce(into: [:]) { result, entry in
+            let projected = Self.compatibilityProjection(entry.value)
+            if !projected.isEmpty { result[entry.key] = projected }
+        }
+    }
+
+    /// Full writer-discriminated peer inventory. Unlike ``peerHeadState()``, this never projects
+    /// several concurrent project-content lanes onto one arbitrary bare stream key.
+    public func peerWriterHeadState() -> [String: [HydrangeaStoredHeadKey: HydrangeaHead]] {
         let now = Date()
         return peerObservations.reduce(into: [:]) { result, entry in
             let heads = entry.value.projects.values
                 .filter {
                     now.timeIntervalSince($0.observedAt) <= Self.peerHeadObservationTTL
                 }
-                .reduce(into: [HydrangeaStreamKey: HydrangeaHead]()) { partial, project in
+                .reduce(into: [HydrangeaStoredHeadKey: HydrangeaHead]()) { partial, project in
                     partial.merge(project.heads) { _, new in new }
                 }
             if !heads.isEmpty { result[entry.key] = heads }
+        }
+    }
+
+    private static func compatibilityProjection(
+        _ heads: [HydrangeaStoredHeadKey: HydrangeaHead]
+    ) -> [HydrangeaStreamKey: HydrangeaHead] {
+        var grouped: [HydrangeaStreamKey: [HydrangeaHead]] = [:]
+        for (storedKey, head) in heads
+        where storedKey == HydrangeaStoredHeadKey(head: head) {
+            grouped[storedKey.streamKey, default: []].append(head)
+        }
+        return grouped.reduce(into: [:]) { result, entry in
+            if entry.value.count == 1 { result[entry.key] = entry.value[0] }
         }
     }
 
@@ -433,29 +522,34 @@ public actor HydrangeaSyncCoordinator {
         case malformedRoot(String)
     }
 
-    private var retainedRootBlockReasons: [HydrangeaStreamKey: RetainedRootBlock] = [:]
+    private var retainedRootBlockReasons: [HydrangeaStoredHeadKey: RetainedRootBlock] = [:]
 
     /// Streams whose incoming head carried a retention claim this member could not make good on,
     /// and so did not adopt. Read-only and visible on purpose: "we are behind because a retained
     /// root is missing" is a different operational fact from "we are behind", and silently
     /// looking stale is how a lost retained segment stays unnoticed until someone needs it.
     /// A key clears the moment a later pass adopts that stream's head.
-    public func retainedRootBlocks() -> [HydrangeaStreamKey: RetainedRootBlock] {
+    public func retainedRootBlocks() -> [HydrangeaStoredHeadKey: RetainedRootBlock] {
         retainedRootBlockReasons
     }
 
     // MARK: - Chain sync
 
     private func recordPeerHead(_ head: HydrangeaHead, peer: String) {
+        let storedKey = HydrangeaStoredHeadKey(head: head)
         var peerObservation = peerObservations[peer] ?? PeerObservation()
         var project = peerObservation.projects[head.key.projectUUID]
             ?? PeerProjectObservation(heads: [:], observedAt: Date(), conflictedKeys: [])
-        let current = project.heads[head.key]
+        let current = project.heads[storedKey]
         let advances = current.map {
             head.ownerGeneration > $0.ownerGeneration
                 || (head.ownerGeneration == $0.ownerGeneration && head.snapshotSeq > $0.snapshotSeq)
         } ?? true
-        if advances { project.heads[head.key] = head }
+        if let current, Self.samePosition(current, head), current.manifestID != head.manifestID {
+            project.conflictedKeys.insert(storedKey)
+        } else if advances {
+            project.heads[storedKey] = head
+        }
         project.observedAt = Date()
         peerObservation.projects[head.key.projectUUID] = project
         peerObservations[peer] = peerObservation
@@ -466,19 +560,20 @@ public actor HydrangeaSyncCoordinator {
     ) {
         var peerObservation = peerObservations[peer] ?? PeerObservation()
         let previous = peerObservation.projects[projectUUID]
-        var replacement: [HydrangeaStreamKey: HydrangeaHead] = [:]
-        var conflicts = Set<HydrangeaStreamKey>()
+        var replacement: [HydrangeaStoredHeadKey: HydrangeaHead] = [:]
+        var conflicts = Set<HydrangeaStoredHeadKey>()
         for head in heads where head.key.projectUUID == projectUUID {
-            if replacement[head.key] != nil {
-                conflicts.insert(head.key)
+            let storedKey = HydrangeaStoredHeadKey(head: head)
+            if replacement[storedKey] != nil {
+                conflicts.insert(storedKey)
                 continue
             }
-            if let old = previous?.heads[head.key], Self.samePosition(old, head),
+            if let old = previous?.heads[storedKey], Self.samePosition(old, head),
                 old.manifestID != head.manifestID
             {
-                conflicts.insert(head.key)
+                conflicts.insert(storedKey)
             }
-            replacement[head.key] = head
+            replacement[storedKey] = head
         }
         peerObservation.projects[projectUUID] = PeerProjectObservation(
             heads: replacement, observedAt: observedAt, conflictedKeys: conflicts)
@@ -496,7 +591,8 @@ public actor HydrangeaSyncCoordinator {
     }
 
     private static func samePosition(_ lhs: HydrangeaHead, _ rhs: HydrangeaHead) -> Bool {
-        lhs.key == rhs.key && lhs.ownerGeneration == rhs.ownerGeneration
+        HydrangeaStoredHeadKey(head: lhs) == HydrangeaStoredHeadKey(head: rhs)
+            && lhs.ownerGeneration == rhs.ownerGeneration
             && lhs.snapshotSeq == rhs.snapshotSeq
     }
 
@@ -504,14 +600,31 @@ public actor HydrangeaSyncCoordinator {
     /// and serve the exact encrypted closure.
     private static func sameHeadIdentity(_ lhs: HydrangeaHead, _ rhs: HydrangeaHead) -> Bool {
         samePosition(lhs, rhs) && lhs.manifestID == rhs.manifestID
+            && normalizedKeyGeneration(lhs.keyGeneration) == normalizedKeyGeneration(rhs.keyGeneration)
             && lhs.retention == rhs.retention
     }
 
+    private static func headIsAtOrPast(_ candidate: HydrangeaHead, _ expected: HydrangeaHead) -> Bool {
+        guard HydrangeaStoredHeadKey(head: candidate) == HydrangeaStoredHeadKey(head: expected),
+            normalizedKeyGeneration(candidate.keyGeneration)
+                == normalizedKeyGeneration(expected.keyGeneration)
+        else { return false }
+        // Retention equality is part of a head's *identity*, not of the ordering between two
+        // different heads. Requiring it up here made the strictly-past branch unreachable in
+        // practice — a peer that has moved on advertises its own assertion, never the displaced
+        // head's — so "at or past" collapsed back into "exactly this head". The equal-position
+        // branch below still compares retention, which is where it means something.
+        if samePosition(candidate, expected) { return sameHeadIdentity(candidate, expected) }
+        return (candidate.ownerGeneration, candidate.snapshotSeq)
+            > (expected.ownerGeneration, expected.snapshotSeq)
+    }
+
     private func syncChainIfNeeded(to target: HydrangeaHead, holders: [String]) async {
-        let key = target.key
+        let storedKey = HydrangeaStoredHeadKey(head: target)
+        let streamKey = storedKey.streamKey
         // §10 fencing at the door: a target at or below our head is nothing to do; a
         // stale-generation target must never advance us.
-        if let local = await store.heads(projectUUID: key.projectUUID)[key] {
+        if let local = await store.writerHeads(projectUUID: streamKey.projectUUID)[storedKey] {
             let ahead =
                 target.ownerGeneration > local.ownerGeneration
                 || (target.ownerGeneration == local.ownerGeneration
@@ -520,12 +633,12 @@ public actor HydrangeaSyncCoordinator {
         }
         // Mirroring requires the project key: chain walking decrypts manifests to find
         // parents (§8.2 step 2). A keyless member reports `keyMissing` via gossip instead.
-        guard keyProvider(key.projectUUID) != nil else { return }
-        guard activeCount < maxConcurrentChains, !inFlight.contains(key) else { return }
-        inFlight.insert(key)
+        guard keyProvider(streamKey.projectUUID) != nil else { return }
+        guard activeCount < maxConcurrentChains, !inFlight.contains(storedKey) else { return }
+        inFlight.insert(storedKey)
         activeCount += 1
         await runChainSync(target: target, holders: holders)
-        inFlight.remove(key)
+        inFlight.remove(storedKey)
         activeCount -= 1
     }
 
@@ -535,18 +648,20 @@ public actor HydrangeaSyncCoordinator {
         }
     }
 
-    private func runChainSyncWithActivity(target: HydrangeaHead, holders: [String]) async {
-        let projectUUID = target.key.projectUUID
+    private func runChainSyncWithActivity(target advertisedTarget: HydrangeaHead, holders: [String]) async {
+        let projectUUID = advertisedTarget.key.projectUUID
         guard let key = keyProvider(projectUUID) else { return }
         let crypto = HydrangeaCrypto(projectKey: key)
 
         guard let owner = await preflightOwner(
-            target: target, crypto: crypto, holders: holders)
+            target: advertisedTarget, crypto: crypto, holders: holders)
         else { return }
+        let target = owner.target
+        let storedKey = owner.storedKey
         let decision = await holdDecision(projectUUID, owner.ownerDeviceID)
         switch decision {
         case .notAssigned:
-            declinedNotAssigned.insert(target.key)
+            declinedNotAssigned.insert(storedKey)
             return
         case .unknown:
             return
@@ -556,13 +671,14 @@ public actor HydrangeaSyncCoordinator {
 
         let preflight = await preflightSegment(
             from: target, projectUUID: projectUUID, crypto: crypto, holders: holders,
+            ownerDeviceID: owner.ownerDeviceID, keyGeneration: owner.keyGeneration,
             targetSeed: owner.targetSeed)
         let segment: [SteadyManifestEntry]
         switch preflight {
         case .ready(let entries):
             segment = entries
         case .deferredBulk:
-            deferredBulk.insert(target.key)
+            deferredBulk.insert(storedKey)
             return
         case .unavailable:
             return
@@ -575,7 +691,7 @@ public actor HydrangeaSyncCoordinator {
             projectUUID: projectUUID, holders: holders)
         {
         case .deferred:
-            deferredAwaitingDirect.insert(target.key)
+            deferredAwaitingDirect.insert(storedKey)
             return
         case .ready(let blobs):
             prefetchedShards = blobs
@@ -588,18 +704,18 @@ public actor HydrangeaSyncCoordinator {
             // Admitting it through the capacity gate deferred a user's own sessions from syncing
             // to their own machine whenever the cap was full of mirrored replicas.
             reservation = nil
-            declinedNotAssigned.remove(target.key)
-            deferredForDiskCap.removeValue(forKey: target.key)
-            deferredBulk.remove(target.key)
+            declinedNotAssigned.remove(storedKey)
+            deferredForDiskCap.removeValue(forKey: storedKey)
+            deferredBulk.remove(storedKey)
         } else {
             switch await capacityAdmission(plan) {
             case .admitted(let admitted):
                 reservation = admitted
-                declinedNotAssigned.remove(target.key)
-                deferredForDiskCap.removeValue(forKey: target.key)
-                deferredBulk.remove(target.key)
+                declinedNotAssigned.remove(storedKey)
+                deferredForDiskCap.removeValue(forKey: storedKey)
+                deferredBulk.remove(storedKey)
             case .deferredDiskCap(let requiredBytes, let availableBytes):
-                deferredForDiskCap[target.key] = HydrangeaDiskCapDeferral(
+                deferredForDiskCap[storedKey] = HydrangeaDiskCapDeferral(
                     target: target, requiredBytes: requiredBytes, availableBytes: availableBytes,
                     observedAt: Date())
                 return
@@ -617,13 +733,14 @@ public actor HydrangeaSyncCoordinator {
         // blocks the advance outright: we stay on our previous head, which we can still serve.
         if let retention = Self.prefetchRetention(target) {
             guard await syncRetainedRoots(
-                retention, target: target, crypto: crypto, holders: holders)
+                retention, target: target, crypto: crypto, holders: holders,
+                ownerDeviceID: owner.ownerDeviceID, keyGeneration: owner.keyGeneration)
             else {
                 if let reservation { await store.release(reservation) }
                 return
             }
         }
-        retainedRootBlockReasons.removeValue(forKey: target.key)
+        retainedRootBlockReasons.removeValue(forKey: storedKey)
 
         guard await persistManifests(
             segment, manifestIDs: plan.manifestIDs, projectUUID: projectUUID)
@@ -639,14 +756,14 @@ public actor HydrangeaSyncCoordinator {
         let decodedSegment = segment.map { (id: $0.id, manifest: $0.manifest) }
         switch await holdShards(of: decodedSegment, projectUUID: projectUUID, holders: holders) {
         case .deferred:
-            deferredAwaitingDirect.insert(target.key)
+            deferredAwaitingDirect.insert(storedKey)
             if let reservation { await store.release(reservation) }
             return
         case .unavailable:
             if let reservation { await store.release(reservation) }
             return
         case .complete:
-            deferredAwaitingDirect.remove(target.key)
+            deferredAwaitingDirect.remove(storedKey)
         }
         guard !Task.isCancelled else {
             if let reservation { await store.release(reservation) }
@@ -660,9 +777,9 @@ public actor HydrangeaSyncCoordinator {
         // and repeats admit → write → advance.
         do {
             try await ledgerWriter(projectUUID, decision, Date())
-            deferredLedgerWrite.remove(target.key)
+            deferredLedgerWrite.remove(storedKey)
         } catch {
-            deferredLedgerWrite.insert(target.key)
+            deferredLedgerWrite.insert(storedKey)
             if let reservation { await store.release(reservation) }
             return
         }
@@ -689,8 +806,19 @@ public actor HydrangeaSyncCoordinator {
     private static let steadyManifestCiphertextLimit: UInt64 = 64 * 1024 * 1024
     private static let steadyBookkeepingAllowance: UInt64 = 4 * 1024
 
+    private struct VerifiedOwner: Sendable {
+        let advertisedHead: HydrangeaHead
+        let ownerDeviceID: String
+        let keyGeneration: UInt64
+        let target: HydrangeaHead
+        let storedKey: HydrangeaStoredHeadKey
+    }
+
     private struct OwnerPreflight: Sendable {
         let ownerDeviceID: String
+        let keyGeneration: UInt64
+        let target: HydrangeaHead
+        let storedKey: HydrangeaStoredHeadKey
         let targetSeed: (blob: Data, held: Bool)?
     }
 
@@ -710,8 +838,13 @@ public actor HydrangeaSyncCoordinator {
     private func preflightOwner(
         target: HydrangeaHead, crypto: HydrangeaCrypto, holders: [String]
     ) async -> OwnerPreflight? {
-        if let cached = ownersByStream[target.key] {
-            return OwnerPreflight(ownerDeviceID: cached, targetSeed: nil)
+        let advertisedKey = HydrangeaStoredHeadKey(head: target)
+        if let cached = verifiedOwnersByHead[advertisedKey],
+            Self.sameHeadIdentity(cached.advertisedHead, target)
+        {
+            return OwnerPreflight(
+                ownerDeviceID: cached.ownerDeviceID, keyGeneration: cached.keyGeneration,
+                target: cached.target, storedKey: cached.storedKey, targetSeed: nil)
         }
         let held = await store.manifestBlob(
             id: target.manifestID, projectUUID: target.key.projectUUID)
@@ -733,23 +866,62 @@ public actor HydrangeaSyncCoordinator {
             manifest.stream == target.key.stream,
             manifest.sessionID == target.key.sessionID,
             manifest.ownerGeneration == target.ownerGeneration,
-            manifest.snapshotSeq == target.snapshotSeq
+            manifest.snapshotSeq == target.snapshotSeq,
+            Self.normalizedKeyGeneration(manifest.keyGeneration)
+                == Self.normalizedKeyGeneration(target.keyGeneration)
         else { return nil }
-        ownersByStream[target.key] = manifest.ownerDeviceID
+        if let writerDeviceID = advertisedKey.writerDeviceID {
+            guard target.ownerDeviceID == writerDeviceID,
+                manifest.ownerDeviceID == writerDeviceID
+            else { return nil }
+        } else if HydrangeaStoredHeadKey.isWriterDiscriminated(target.key) {
+            // The lane of a writer-less project head is the one its *manifest* seals, whoever
+            // relayed it. Requiring the sender to be that owner meant an old-build mirror could
+            // never pass on another device's head: with the writer offline and only legacy
+            // mirrors holding the data, back-fill simply halted. The sender is a holder, not an
+            // authority — the encrypted manifest is the authority, and it cannot be forged
+            // without the project key. Sender identity still gates what a member is willing to
+            // *serve*, which is the serving projection's business, not this one's.
+            guard !manifest.ownerDeviceID.isEmpty else { return nil }
+        } else if let ownerDeviceID = target.ownerDeviceID {
+            guard manifest.ownerDeviceID == ownerDeviceID else { return nil }
+        }
+        let resolvedTarget: HydrangeaHead
+        if HydrangeaStoredHeadKey.isWriterDiscriminated(target.key)
+            && advertisedKey.writerDeviceID == nil
+        {
+            resolvedTarget = HydrangeaHead(
+                key: target.key, manifestID: target.manifestID,
+                ownerGeneration: target.ownerGeneration, snapshotSeq: target.snapshotSeq,
+                keyMissing: target.keyMissing, retention: target.retention,
+                ownerDeviceID: manifest.ownerDeviceID, keyGeneration: manifest.keyGeneration)
+        } else {
+            resolvedTarget = target
+        }
+        let resolvedKey = HydrangeaStoredHeadKey(head: resolvedTarget)
+        let verified = VerifiedOwner(
+            advertisedHead: target,
+            ownerDeviceID: manifest.ownerDeviceID,
+            keyGeneration: Self.normalizedKeyGeneration(manifest.keyGeneration),
+            target: resolvedTarget, storedKey: resolvedKey)
+        verifiedOwnersByHead[advertisedKey] = verified
         return OwnerPreflight(
-            ownerDeviceID: manifest.ownerDeviceID, targetSeed: (blob, wasHeld))
+            ownerDeviceID: verified.ownerDeviceID, keyGeneration: verified.keyGeneration,
+            target: resolvedTarget, storedKey: resolvedKey, targetSeed: (blob, wasHeld))
     }
 
     private func preflightSegment(
         from head: HydrangeaHead, projectUUID: UUID, crypto: HydrangeaCrypto,
-        holders: [String], targetSeed: (blob: Data, held: Bool)?
+        holders: [String], ownerDeviceID: String, keyGeneration: UInt64,
+        targetSeed: (blob: Data, held: Bool)?
     ) async -> SteadyPreflight {
         var segment: [SteadyManifestEntry] = []
         var cursor: String? = head.manifestID
         var childPosition: (UInt64, UInt64)?
         var seen = Set<String>()
         var ciphertextBytes: UInt64 = 0
-        let honestLocalHead = await store.heads(projectUUID: projectUUID)[head.key]
+        let storedKey = HydrangeaStoredHeadKey(head: head)
+        let honestLocalHead = await store.writerHeads(projectUUID: projectUUID)[storedKey]
         while let id = cursor {
             guard !Task.isCancelled else { return .unavailable }
             guard segment.count < Self.steadyManifestCountLimit else {
@@ -783,6 +955,8 @@ public actor HydrangeaSyncCoordinator {
                 HydrangeaStreamKey(
                     projectUUID: projectUUID, stream: manifest.stream,
                     sessionID: manifest.sessionID) == head.key,
+                manifest.ownerDeviceID == ownerDeviceID,
+                Self.normalizedKeyGeneration(manifest.keyGeneration) == keyGeneration,
                 childPosition.map({
                     (manifest.ownerGeneration, manifest.snapshotSeq) < $0
                 }) ?? (
@@ -902,9 +1076,10 @@ public actor HydrangeaSyncCoordinator {
     /// members' ledgers disagree about a claim they were both handed identically.
     private func syncRetainedRoots(
         _ retention: HydrangeaHeadRetention, target: HydrangeaHead, crypto: HydrangeaCrypto,
-        holders: [String]
+        holders: [String], ownerDeviceID: String, keyGeneration: UInt64
     ) async -> Bool {
         let projectUUID = target.key.projectUUID
+        let storedKey = HydrangeaStoredHeadKey(head: target)
         var closures: [(root: String, entries: [(id: String, manifest: HydrangeaManifest)])] = []
         var declared = Set<String>()
 
@@ -912,14 +1087,16 @@ public actor HydrangeaSyncCoordinator {
         for root in retention.retainedRestoreRoots {
             let id = root.manifestID
             guard !id.isEmpty, declared.insert(id).inserted else {
-                return block(target.key, .malformedRoot(id))
+                return block(storedKey, .malformedRoot(id))
             }
             let rootHead = HydrangeaHead(
                 key: target.key, manifestID: id, ownerGeneration: root.ownerGeneration,
-                snapshotSeq: root.snapshotSeq)
+                snapshotSeq: root.snapshotSeq, ownerDeviceID: target.ownerDeviceID,
+                keyGeneration: target.keyGeneration)
             guard let closure = await fetchSegment(
-                from: rootHead, projectUUID: projectUUID, crypto: crypto, holders: holders)
-            else { return block(target.key, .rootUnavailable(id)) }
+                from: rootHead, projectUUID: projectUUID, crypto: crypto, holders: holders,
+                ownerDeviceID: ownerDeviceID, keyGeneration: keyGeneration)
+            else { return block(storedKey, .rootUnavailable(id)) }
             closures.append((id, closure))
         }
 
@@ -930,10 +1107,10 @@ public actor HydrangeaSyncCoordinator {
                 of: closure.entries, projectUUID: projectUUID, holders: holders)
             {
             case .deferred:
-                deferredAwaitingDirect.insert(target.key)
-                return block(target.key, .rootAwaitingDirectLink(closure.root))
+                deferredAwaitingDirect.insert(storedKey)
+                return block(storedKey, .rootAwaitingDirectLink(closure.root))
             case .unavailable:
-                return block(target.key, .rootShardsUnavailable(closure.root))
+                return block(storedKey, .rootShardsUnavailable(closure.root))
             case .complete:
                 break
             }
@@ -955,7 +1132,7 @@ public actor HydrangeaSyncCoordinator {
         return retention
     }
 
-    private func block(_ key: HydrangeaStreamKey, _ reason: RetainedRootBlock) -> Bool {
+    private func block(_ key: HydrangeaStoredHeadKey, _ reason: RetainedRootBlock) -> Bool {
         retainedRootBlockReasons[key] = reason
         return false
     }
@@ -964,13 +1141,15 @@ public actor HydrangeaSyncCoordinator {
     /// start), persisting each fetched manifest blob with a verified put and collecting the
     /// missing segment newest→oldest. Nil means no holder could complete the walk.
     private func fetchSegment(
-        from head: HydrangeaHead, projectUUID: UUID, crypto: HydrangeaCrypto, holders: [String]
+        from head: HydrangeaHead, projectUUID: UUID, crypto: HydrangeaCrypto, holders: [String],
+        ownerDeviceID: String, keyGeneration: UInt64
     ) async -> [(id: String, manifest: HydrangeaManifest)]? {
         var segment: [(id: String, manifest: HydrangeaManifest)] = []
         var cursor: String? = head.manifestID
         var childPosition: (UInt64, UInt64)?
         var seen = Set<String>()
-        let honestLocalHead = await store.heads(projectUUID: projectUUID)[head.key]
+        let storedKey = HydrangeaStoredHeadKey(head: head)
+        let honestLocalHead = await store.writerHeads(projectUUID: projectUUID)[storedKey]
         while let id = cursor {
             guard !Task.isCancelled, segment.count < 4_096, seen.insert(id).inserted else {
                 return nil
@@ -992,6 +1171,8 @@ public actor HydrangeaSyncCoordinator {
                 HydrangeaStreamKey(
                     projectUUID: projectUUID, stream: manifest.stream,
                     sessionID: manifest.sessionID) == head.key,
+                manifest.ownerDeviceID == ownerDeviceID,
+                Self.normalizedKeyGeneration(manifest.keyGeneration) == keyGeneration,
                 childPosition.map({
                     (manifest.ownerGeneration, manifest.snapshotSeq) < $0
                 }) ?? (
@@ -1116,14 +1297,14 @@ public actor HydrangeaSyncCoordinator {
     private struct BackfillCandidate: Sendable {
         let peer: String
         let transportClass: TransportClass
-        let heads: [HydrangeaStreamKey: HydrangeaHead]
-        let conflictedKeys: Set<HydrangeaStreamKey>
+        let heads: [HydrangeaStoredHeadKey: HydrangeaHead]
+        let conflictedKeys: Set<HydrangeaStoredHeadKey>
     }
 
     private struct BackfillManifestEntry: Sendable {
         let id: String
         let manifest: HydrangeaManifest
-        let stream: HydrangeaStreamKey
+        let storedKey: HydrangeaStoredHeadKey
     }
 
     private struct BackfillClosure: Sendable {
@@ -1133,34 +1314,45 @@ public actor HydrangeaSyncCoordinator {
 
     private enum BackfillShardOutcome {
         case complete
-        case deferred(HydrangeaDirectLinkRequirement)
+        case deferred(HydrangeaDirectLinkRequirement, Set<HydrangeaStoredHeadKey>)
     }
 
     /// Lease-assumed entry: the caller must hold this project's store activity lease.
+    ///
+    /// Pass a `staging` box to **defer head publication**: the advances this back-fill earns are
+    /// collected there instead of being written, and the caller publishes them with
+    /// ``commitStagedHeads(_:)`` once its Git apply has proved the closure usable. Omit it — as
+    /// the public `prepareRestore` does — for the historical immediate adoption.
     func prepareRestoreWithActivity(
         projectUUID: UUID, sessionID: String, manifestID: String?, candidates: [String],
+        staging: HydrangeaStagedHeads? = nil,
         progress: @escaping @Sendable (HydrangeaBackfillProgress) -> Void
     ) async throws -> HydrangeaBackfillPreparation {
         try Self.checkCancellation()
         progress(.discoveringHeads)
         let peers = try await refreshCandidateHeads(
             projectUUID: projectUUID, candidates: candidates)
-        let localHeads = await store.heads(projectUUID: projectUUID)
+        let localHeads = await store.writerHeads(projectUUID: projectUUID)
         let worktreeKey = HydrangeaStreamKey(
             projectUUID: projectUUID, stream: .worktreeSnapshot, sessionID: sessionID)
+        let worktreeStoredKey = HydrangeaStoredHeadKey(streamKey: worktreeKey)
         guard let worktreeHead = try selectCurrentHead(
-            for: worktreeKey, localHeads: localHeads, candidates: peers)
+            for: worktreeStoredKey, localHeads: localHeads, candidates: peers)
         else { return .nothingToRestore }
 
-        let wantedKeys = [
-            HydrangeaStreamKey(projectUUID: projectUUID, stream: .history),
+        let wantedStreamKeys: Set<HydrangeaStreamKey> = [
             HydrangeaStreamKey(
                 projectUUID: projectUUID, stream: .history, sessionID: sessionID),
             HydrangeaStreamKey(
                 projectUUID: projectUUID, stream: .nativeTranscript, sessionID: sessionID),
         ]
-        var selected = [worktreeKey: worktreeHead]
-        for key in wantedKeys {
+        var availableKeys = Set(localHeads.keys)
+        for peer in peers { availableKeys.formUnion(peer.heads.keys) }
+        var selected = [worktreeStoredKey: worktreeHead]
+        for key in availableKeys where key.streamKey.projectUUID == projectUUID
+            && (wantedStreamKeys.contains(key.streamKey)
+                || (key.streamKey.stream == .history && key.streamKey.sessionID == nil))
+        {
             if let head = try selectCurrentHead(
                 for: key, localHeads: localHeads, candidates: peers)
             {
@@ -1169,8 +1361,89 @@ public actor HydrangeaSyncCoordinator {
         }
         return try await executeBackfill(
             projectUUID: projectUUID, selectedHeads: selected, localHeads: localHeads,
-            candidates: peers, restoreKey: worktreeKey,
-            requestedManifestID: manifestID, progress: progress)
+            candidates: peers, restoreKey: worktreeStoredKey,
+            requestedManifestID: manifestID, staging: staging, progress: progress)
+    }
+
+    /// Acquire the **exact** two project-content lanes a materialization pin names (§5.5).
+    ///
+    /// Lease-assumed entry: the caller must hold this project's store activity lease.
+    ///
+    /// Nothing here selects. ``prepareRestoreWithActivity(projectUUID:sessionID:manifestID:candidates:staging:progress:)``
+    /// asks the fleet what the newest head of each stream is; this asks for two specific heads —
+    /// writer, owner generation, sequence, manifest ID and normalized key generation all fixed by
+    /// the origin — and walks to those manifest IDs or fails. That distinction is the whole
+    /// invariant: the history lane and the root-checkout lane advance independently, so "newest
+    /// history plus newest root checkout" is a pair of heads that may never have coexisted on any
+    /// device, and a chat started against it would sit on a checkout its history does not
+    /// describe. Only the origin knows which two go together.
+    ///
+    /// Runs one `executeBackfill` pass per distinct key generation, because one `HydrangeaCrypto`
+    /// carries one key: a pin whose two lanes were written under different generations is two
+    /// acquisitions that stage into the same box. Both must reach `.ready` for this to.
+    ///
+    /// - Parameter keysByGeneration: Keys for the generations the pin names. A generation absent
+    ///   here falls back to the coordinator's own provider, which only ever knows generation 1 —
+    ///   so a caller materializing a rotated project must supply them. Materialization never
+    ///   mints a key it lacks.
+    func prepareProjectMaterialization(
+        pin: HydrangeaMaterializationPin, candidates: [String],
+        staging: HydrangeaStagedHeads? = nil,
+        keysByGeneration: [UInt64: HydrangeaCrypto.ProjectKey] = [:],
+        progress: @escaping @Sendable (HydrangeaBackfillProgress) -> Void
+    ) async throws -> HydrangeaBackfillPreparation {
+        try Self.checkCancellation()
+        progress(.discoveringHeads)
+        // The origin leads the candidate list even when it is not otherwise reachable first: it
+        // is the one member certain to hold both pinned closures whole.
+        var ordered = [pin.sourceDeviceID]
+        ordered += candidates.filter { $0 != pin.sourceDeviceID }
+        let peers = try await refreshCandidateHeads(
+            projectUUID: pin.projectUUID, candidates: ordered)
+        let localHeads = await store.writerHeads(projectUUID: pin.projectUUID)
+
+        var byGeneration: [UInt64: [HydrangeaStoredHeadKey: HydrangeaHead]] = [:]
+        for pinned in [pin.history, pin.rootCheckout] {
+            let head = Self.head(fromPinned: pinned)
+            let generation = HydrangeaMaterializationNaming.normalizedKeyGeneration(
+                pinned.keyGeneration)
+            byGeneration[generation, default: [:]][HydrangeaStoredHeadKey(head: head)] = head
+        }
+
+        var preparation = HydrangeaBackfillPreparation.nothingToRestore
+        for generation in byGeneration.keys.sorted() {
+            guard let selected = byGeneration[generation] else { continue }
+            let outcome = try await executeBackfill(
+                projectUUID: pin.projectUUID, selectedHeads: selected, localHeads: localHeads,
+                candidates: peers, restoreKey: nil, requestedManifestID: nil, staging: staging,
+                projectKeyOverride: keysByGeneration[generation],
+                originPeer: pin.sourceDeviceID, progress: progress)
+            switch outcome {
+            case .ready:
+                preparation = outcome
+            case .needsDirectLink:
+                // One lane short is the whole request short: a half-acquired pin is exactly the
+                // mismatched pair this entry point exists to rule out.
+                return outcome
+            case .nothingToRestore:
+                // A generation containing only the nil-session root-checkout lane has no restore
+                // locator of its own, but executeBackfill still acquired and staged that lane.
+                // Continue so the history generation can supply the request's ready locator.
+                continue
+            }
+        }
+        return preparation
+    }
+
+    /// The head a pinned lane names, addressed the way a head addresses one. `sessionID` is nil
+    /// because both pinned lanes are project-scoped by construction.
+    private static func head(fromPinned pinned: HydrangeaPinnedHead) -> HydrangeaHead {
+        HydrangeaHead(
+            key: HydrangeaStreamKey(
+                projectUUID: pinned.projectUUID, stream: pinned.stream, sessionID: nil),
+            manifestID: pinned.manifestID, ownerGeneration: pinned.ownerGeneration,
+            snapshotSeq: pinned.snapshotSeq, ownerDeviceID: pinned.writerDeviceID,
+            keyGeneration: pinned.keyGeneration)
     }
 
     /// Lease-assumed entry: the caller must hold this project's store activity lease.
@@ -1182,11 +1455,17 @@ public actor HydrangeaSyncCoordinator {
         progress(.discoveringHeads)
         let peers = try await refreshCandidateHeads(
             projectUUID: projectUUID, candidates: candidates)
-        let localHeads = await store.heads(projectUUID: projectUUID)
+        let localHeads = await store.writerHeads(projectUUID: projectUUID)
+        // A peer key is an *advertised* key, not a lane: a member that predates writer lanes
+        // advertises its project head under `(streamKey, nil)`, which is the same lane as the
+        // writer's named one and must not become a second selection. Selection still runs per
+        // advertised key — that is what makes a legacy-only fleet reachable at all — and
+        // `executeBackfill` folds the results onto the lane each head's manifest proves before
+        // anything is made durable.
         var keys = Set(localHeads.keys)
         for peer in peers { keys.formUnion(peer.heads.keys) }
-        var selected: [HydrangeaStreamKey: HydrangeaHead] = [:]
-        for key in keys where key.projectUUID == projectUUID {
+        var selected: [HydrangeaStoredHeadKey: HydrangeaHead] = [:]
+        for key in keys where key.streamKey.projectUUID == projectUUID {
             if let head = try selectCurrentHead(
                 for: key, localHeads: localHeads, candidates: peers)
             {
@@ -1195,8 +1474,10 @@ public actor HydrangeaSyncCoordinator {
         }
         guard !selected.isEmpty else { return .nothingToRestore }
         let restoreKey = selected.keys
-            .filter { $0.stream == .worktreeSnapshot }
-            .sorted(by: Self.streamKeyLessThan).last
+            .filter {
+                $0.streamKey.stream == .worktreeSnapshot && $0.streamKey.sessionID != nil
+            }
+            .sorted(by: Self.storedHeadKeyLessThan).last
         return try await executeBackfill(
             projectUUID: projectUUID, selectedHeads: selected, localHeads: localHeads,
             candidates: peers, restoreKey: restoreKey, requestedManifestID: nil,
@@ -1225,12 +1506,15 @@ public actor HydrangeaSyncCoordinator {
         return result
     }
 
+    /// Picks the head to converge on for one *advertised* key. Deliberately does no writer
+    /// resolution: nothing here has opened a manifest, so nothing here can name a lane. The
+    /// result is a candidate for a lane `executeBackfill` proves, not a lane assignment.
     private func selectCurrentHead(
-        for key: HydrangeaStreamKey,
-        localHeads: [HydrangeaStreamKey: HydrangeaHead], candidates: [BackfillCandidate]
+        for key: HydrangeaStoredHeadKey,
+        localHeads: [HydrangeaStoredHeadKey: HydrangeaHead], candidates: [BackfillCandidate]
     ) throws -> HydrangeaHead? {
         if candidates.contains(where: { $0.conflictedKeys.contains(key) }) {
-            throw HydrangeaBackfillError.conflictingHeads(key)
+            throw HydrangeaBackfillError.conflictingHeads(key.streamKey)
         }
         var contenders: [HydrangeaHead] = []
         if let local = localHeads[key] { contenders.append(local) }
@@ -1240,28 +1524,39 @@ public actor HydrangeaSyncCoordinator {
         }
         let peersAtPosition = contenders.filter { Self.samePosition($0, newest) }
         guard peersAtPosition.allSatisfy({ Self.sameHeadIdentity($0, newest) }) else {
-            throw HydrangeaBackfillError.conflictingHeads(key)
+            throw HydrangeaBackfillError.conflictingHeads(key.streamKey)
         }
         if let local = localHeads[key], Self.sameHeadIdentity(local, newest) { return local }
         return newest
     }
 
     private func executeBackfill(
-        projectUUID: UUID, selectedHeads: [HydrangeaStreamKey: HydrangeaHead],
-        localHeads: [HydrangeaStreamKey: HydrangeaHead], candidates: [BackfillCandidate],
-        restoreKey: HydrangeaStreamKey?, requestedManifestID: String?,
+        projectUUID: UUID, selectedHeads: [HydrangeaStoredHeadKey: HydrangeaHead],
+        localHeads: [HydrangeaStoredHeadKey: HydrangeaHead], candidates: [BackfillCandidate],
+        restoreKey: HydrangeaStoredHeadKey?, requestedManifestID: String?,
+        staging: HydrangeaStagedHeads? = nil,
+        projectKeyOverride: HydrangeaCrypto.ProjectKey? = nil,
+        originPeer: String? = nil,
         progress: @escaping @Sendable (HydrangeaBackfillProgress) -> Void
     ) async throws -> HydrangeaBackfillPreparation {
-        guard let key = keyProvider(projectUUID) else {
+        // The override is how a pinned acquisition reads a lane written under a rotated key
+        // generation; the ambient provider has no generation to ask for and knows only the first.
+        guard let key = projectKeyOverride ?? keyProvider(projectUUID) else {
             throw HydrangeaBackfillError.keyMissing(projectUUID)
         }
         let crypto = HydrangeaCrypto(projectKey: key)
         var closures: [BackfillClosure] = []
-        var discoveredCounts: [HydrangeaStreamKey: Int] = [:]
+        var discoveredCounts: [HydrangeaStoredHeadKey: Int] = [:]
         var restoreReachable = requestedManifestID == nil
+        // Selection ran per advertised key; commitment runs per proven lane. Two advertised keys
+        // whose manifests name the same writer are two views of one lane, so they fold here into
+        // the single head that lane should carry — which is what keeps a mixed fleet from making
+        // both `(streamKey, nil)` and `(streamKey, writer)` durable in the same pass.
+        var resolvedHeads: [HydrangeaStoredHeadKey: HydrangeaHead] = [:]
 
         for head in selectedHeads.values.sorted(by: Self.headLessThan) {
             try Self.checkCancellation()
+            let storedKey = HydrangeaStoredHeadKey(head: head)
             var roots = Set<String>()
             if let retention = head.retention,
                 retention.v == HydrangeaHeadRetention.version
@@ -1272,15 +1567,17 @@ public actor HydrangeaSyncCoordinator {
                     }
                     let rootHead = HydrangeaHead(
                         key: head.key, manifestID: root.manifestID,
-                        ownerGeneration: root.ownerGeneration, snapshotSeq: root.snapshotSeq)
+                        ownerGeneration: root.ownerGeneration, snapshotSeq: root.snapshotSeq,
+                        ownerDeviceID: head.ownerDeviceID, keyGeneration: head.keyGeneration)
                     let closure = try await walkBackfillChain(
                         from: rootHead, projectUUID: projectUUID, crypto: crypto,
-                        candidates: orderedCandidates(candidates, claiming: head),
+                        candidates: orderedCandidates(
+                            candidates, claiming: head, origin: originPeer),
                         honestLocalHead: nil,
-                        discovered: discoveredCounts[head.key, default: 0], progress: progress)
-                    discoveredCounts[head.key] = closure.discovered
+                        discovered: discoveredCounts[storedKey, default: 0], progress: progress)
+                    discoveredCounts[storedKey] = closure.discovered
                     closures.append(BackfillClosure(head: rootHead, entries: closure.entries))
-                    if head.key == restoreKey,
+                    if storedKey == restoreKey,
                         closure.entries.contains(where: { $0.id == requestedManifestID })
                     {
                         restoreReachable = true
@@ -1288,15 +1585,27 @@ public actor HydrangeaSyncCoordinator {
                 }
             }
 
-            let mustProveOlderLocator = head.key == restoreKey && requestedManifestID != nil
+            let mustProveOlderLocator = storedKey == restoreKey && requestedManifestID != nil
             let closure = try await walkBackfillChain(
                 from: head, projectUUID: projectUUID, crypto: crypto,
-                candidates: orderedCandidates(candidates, claiming: head),
-                honestLocalHead: mustProveOlderLocator ? nil : localHeads[head.key],
-                discovered: discoveredCounts[head.key, default: 0], progress: progress)
-            discoveredCounts[head.key] = closure.discovered
-            closures.append(BackfillClosure(head: head, entries: closure.entries))
-            if head.key == restoreKey,
+                candidates: orderedCandidates(candidates, claiming: head, origin: originPeer),
+                honestLocalHead: mustProveOlderLocator ? nil : localHeads[storedKey],
+                discovered: discoveredCounts[storedKey, default: 0], progress: progress)
+            discoveredCounts[storedKey] = closure.discovered
+            closures.append(BackfillClosure(head: closure.resolved, entries: closure.entries))
+            let resolvedKey = HydrangeaStoredHeadKey(head: closure.resolved)
+            if let existing = resolvedHeads[resolvedKey] {
+                if Self.samePosition(existing, closure.resolved) {
+                    guard Self.sameHeadIdentity(existing, closure.resolved) else {
+                        throw HydrangeaBackfillError.conflictingHeads(resolvedKey.streamKey)
+                    }
+                } else if Self.headIsBehind(existing, closure.resolved) {
+                    resolvedHeads[resolvedKey] = closure.resolved
+                }
+            } else {
+                resolvedHeads[resolvedKey] = closure.resolved
+            }
+            if storedKey == restoreKey,
                 closure.entries.contains(where: { $0.id == requestedManifestID })
             {
                 restoreReachable = true
@@ -1309,10 +1618,10 @@ public actor HydrangeaSyncCoordinator {
 
         switch try await fetchBackfillShards(
             closures: closures, projectUUID: projectUUID, candidates: candidates,
-            selectedHeads: Array(selectedHeads.values), progress: progress)
+            selectedHeads: Array(resolvedHeads.values), progress: progress)
         {
-        case .deferred(let requirement):
-            deferredAwaitingDirect.formUnion(requirement.streams)
+        case .deferred(let requirement, let storedKeys):
+            deferredAwaitingDirect.formUnion(storedKeys)
             return .needsDirectLink(requirement)
         case .complete:
             break
@@ -1332,14 +1641,71 @@ public actor HydrangeaSyncCoordinator {
 
         // Commit only after the full target and retained-root closures have passed a second
         // verified read. Dependencies sort before the requested worktree head, which lands last.
-        let advances = selectedHeads.values.filter { candidate in
-            guard let local = localHeads[candidate.key] else { return true }
+        let advances = resolvedHeads.values.filter { candidate in
+            let storedKey = HydrangeaStoredHeadKey(head: candidate)
+            guard let local = localHeads[storedKey] else { return true }
             return Self.headIsBehind(local, candidate)
         }.sorted { lhs, rhs in
-            if lhs.key == restoreKey { return false }
-            if rhs.key == restoreKey { return true }
+            if HydrangeaStoredHeadKey(head: lhs) == restoreKey { return false }
+            if HydrangeaStoredHeadKey(head: rhs) == restoreKey { return true }
             return Self.headLessThan(lhs, rhs)
         }
+        if let staging {
+            // Deferred publication. Everything above proves this member can *serve* the closure;
+            // none of it proves Git can use it. Hand the advances back unwritten so the caller's
+            // apply gets to decide, and a restore that fails or is cancelled leaves the local
+            // heads untouched rather than advertising history it cannot reproduce.
+            staging.stage(advances)
+        } else {
+            try await advanceBackfilledHeads(advances)
+        }
+        deferredAwaitingDirect.subtract(Set(selectedHeads.keys).union(resolvedHeads.keys))
+        progress(.materializing)
+
+        let locator: String
+        if let requestedManifestID {
+            locator = requestedManifestID
+        } else if let restoreKey, let head = selectedHeads[restoreKey] {
+            locator = head.manifestID
+        } else if let head = selectedHeads.values.filter({
+            !($0.key.stream == .worktreeSnapshot && $0.key.sessionID == nil)
+        }).sorted(by: Self.headLessThan).last {
+            locator = head.manifestID
+        } else {
+            return .nothingToRestore
+        }
+        return .ready(manifestID: locator)
+    }
+
+    /// Publish the advances a staged restore earned, now that its apply has proved the closure
+    /// usable. Idempotent: the box is emptied, so a retry or a double commit writes nothing, and
+    /// a lane a concurrent winner already carried past is left alone rather than rolled back.
+    ///
+    /// Publication is **not** atomic across lanes, and deliberately so. `advanceBackfilledHeads`
+    /// walks the advances one at a time, so a store failure or a cancellation partway through
+    /// leaves some lanes published, the rest not, and this box still full — there is no transaction
+    /// spanning the lanes and none is wanted. It is safe because each individual advance is
+    /// monotonic: a published head only ever moved its lane forward to a manifest whose whole
+    /// closure the apply just proved is locally present and usable, so a partially published set is
+    /// a set of true statements, not a torn one. Nothing downstream requires the lanes to have
+    /// moved together.
+    ///
+    /// Retry is therefore the whole recovery story. The box is discarded only after every advance
+    /// has landed, so a failed commit can simply be called again with the same box: the lanes that
+    /// did publish are re-offered at the position they already hold and `advanceBackfilledHeads`
+    /// absorbs them as a concurrent monotonic winner, and the ones that did not get their first
+    /// chance. Abandoning the box instead is equally safe — it publishes nothing further, and the
+    /// lanes that did advance stay valid.
+    func commitStagedHeads(_ staging: HydrangeaStagedHeads) async throws {
+        let pending = staging.pending
+        guard !pending.isEmpty else { return }
+        try await advanceBackfilledHeads(pending)
+        staging.discard()
+    }
+
+    /// The one place a back-fill's earned advances become durable, whether they were published
+    /// inline (`fetchCopies`) or staged across a restore's Git apply.
+    private func advanceBackfilledHeads(_ advances: [HydrangeaHead]) async throws {
         for head in advances {
             try Self.checkCancellation()
             do {
@@ -1351,30 +1717,25 @@ public actor HydrangeaSyncCoordinator {
                 // A concurrent monotonic winner is already at-or-past this target.
             }
         }
-        deferredAwaitingDirect.subtract(selectedHeads.keys)
-        progress(.materializing)
-
-        let locator: String
-        if let requestedManifestID {
-            locator = requestedManifestID
-        } else if let restoreKey, let head = selectedHeads[restoreKey] {
-            locator = head.manifestID
-        } else {
-            locator = selectedHeads.values.sorted(by: Self.headLessThan).last!.manifestID
-        }
-        return .ready(manifestID: locator)
     }
 
     private func walkBackfillChain(
         from head: HydrangeaHead, projectUUID: UUID, crypto: HydrangeaCrypto,
         candidates: [BackfillCandidate], honestLocalHead: HydrangeaHead?, discovered: Int,
         progress: @escaping @Sendable (HydrangeaBackfillProgress) -> Void
-    ) async throws -> (entries: [BackfillManifestEntry], discovered: Int) {
+    ) async throws -> (entries: [BackfillManifestEntry], discovered: Int, resolved: HydrangeaHead) {
         var entries: [BackfillManifestEntry] = []
         var cursor: String? = head.manifestID
         var childPosition: (UInt64, UInt64)?
         var seen = Set<String>()
         var count = discovered
+        var chainOwnerDeviceID = head.ownerDeviceID
+        // A writer-less head arrives with no lane. The first manifest of the walk is the head's
+        // own — verified below against the head's stream, key generation and exact position — so
+        // its sealed `ownerDeviceID` is the proof that names the lane. Everything downstream keys
+        // off `resolved`, never off the advertised head.
+        var resolved = head
+        var resolvedKey = HydrangeaStoredHeadKey(head: head)
         // An incremental walk stops at the honest local head, so 4,096 manifests is generous.
         // A post-eviction walk has no local head at all and must reproduce the project's whole
         // history: the same bound turned every chain longer than 4,096 manifests into a permanent
@@ -1397,6 +1758,8 @@ public actor HydrangeaSyncCoordinator {
                 HydrangeaStreamKey(
                     projectUUID: projectUUID, stream: manifest.stream,
                     sessionID: manifest.sessionID) == head.key,
+                Self.normalizedKeyGeneration(manifest.keyGeneration)
+                    == Self.normalizedKeyGeneration(head.keyGeneration),
                 childPosition.map({
                     (manifest.ownerGeneration, manifest.snapshotSeq) < $0
                 }) ?? (
@@ -1404,14 +1767,34 @@ public actor HydrangeaSyncCoordinator {
                         && manifest.snapshotSeq == head.snapshotSeq
                 )
             else { throw HydrangeaBackfillError.manifestNotReachable(id) }
-            entries.append(BackfillManifestEntry(id: id, manifest: manifest, stream: head.key))
+            if let chainOwnerDeviceID {
+                guard manifest.ownerDeviceID == chainOwnerDeviceID else {
+                    throw HydrangeaBackfillError.manifestNotReachable(id)
+                }
+            } else {
+                guard !manifest.ownerDeviceID.isEmpty else {
+                    throw HydrangeaBackfillError.manifestNotReachable(id)
+                }
+                chainOwnerDeviceID = manifest.ownerDeviceID
+                if HydrangeaStoredHeadKey.isWriterDiscriminated(head.key) {
+                    resolved = HydrangeaHead(
+                        key: head.key, manifestID: head.manifestID,
+                        ownerGeneration: head.ownerGeneration, snapshotSeq: head.snapshotSeq,
+                        keyMissing: head.keyMissing, retention: head.retention,
+                        ownerDeviceID: manifest.ownerDeviceID,
+                        keyGeneration: manifest.keyGeneration)
+                    resolvedKey = HydrangeaStoredHeadKey(head: resolved)
+                }
+            }
+            entries.append(
+                BackfillManifestEntry(id: id, manifest: manifest, storedKey: resolvedKey))
             count += 1
             progress(.discoveringManifests(stream: head.key, discovered: count))
             if honestLocalHead?.manifestID == id { break }
             childPosition = (manifest.ownerGeneration, manifest.snapshotSeq)
             cursor = manifest.parentManifest
         }
-        return (entries, count)
+        return (entries, count, resolved)
     }
 
     private func fetchBackfillManifest(
@@ -1463,7 +1846,8 @@ public actor HydrangeaSyncCoordinator {
         guard !missing.isEmpty else { return .complete }
         guard !candidates.isEmpty else { throw HydrangeaBackfillError.noHolders }
 
-        let headsByKey = Dictionary(uniqueKeysWithValues: selectedHeads.map { ($0.key, $0) })
+        let headsByKey = Dictionary(
+            uniqueKeysWithValues: selectedHeads.map { (HydrangeaStoredHeadKey(head: $0), $0) })
         var phase = try await fetchBackfillShardPhase(
             entries: orderedEntries, headsByKey: headsByKey, candidates: candidates,
             transportClass: .direct, remaining: Set(missing), projectUUID: projectUUID,
@@ -1478,9 +1862,10 @@ public actor HydrangeaSyncCoordinator {
         if !deferredEntries.isEmpty {
             return .deferred(
                 HydrangeaDirectLinkRequirement(
-                    streams: Set(deferredEntries.map(\.stream)),
+                    streams: Set(deferredEntries.map { $0.storedKey.streamKey }),
                     largestDeferredPayloadBytes: deferredEntries
-                        .map { Self.payloadBytes($0.manifest) }.max() ?? 0))
+                        .map { Self.payloadBytes($0.manifest) }.max() ?? 0),
+                Set(deferredEntries.map(\.storedKey)))
         }
 
         phase = try await fetchBackfillShardPhase(
@@ -1498,7 +1883,7 @@ public actor HydrangeaSyncCoordinator {
 
     private func fetchBackfillShardPhase(
         entries: [BackfillManifestEntry],
-        headsByKey: [HydrangeaStreamKey: HydrangeaHead],
+        headsByKey: [HydrangeaStoredHeadKey: HydrangeaHead],
         candidates: [BackfillCandidate], transportClass: TransportClass,
         remaining initialRemaining: Set<String>, projectUUID: UUID, completed initialCompleted: Int,
         total: Int, progress: @escaping @Sendable (HydrangeaBackfillProgress) -> Void
@@ -1507,7 +1892,7 @@ public actor HydrangeaSyncCoordinator {
         var completed = initialCompleted
         for entry in entries {
             try Self.checkCancellation()
-            guard let head = headsByKey[entry.stream] else { continue }
+            guard let head = headsByKey[entry.storedKey] else { continue }
             let peers = orderedCandidates(candidates, claiming: head)
                 .filter { $0.transportClass == transportClass }
             var ids = entry.manifest.shards.map(\.id).filter { remaining.contains($0) }
@@ -1530,19 +1915,37 @@ public actor HydrangeaSyncCoordinator {
     }
 
     private func orderedCandidates(
-        _ candidates: [BackfillCandidate], claiming head: HydrangeaHead
+        _ candidates: [BackfillCandidate], claiming head: HydrangeaHead, origin: String? = nil
     ) -> [BackfillCandidate] {
         candidates.sorted { lhs, rhs in
-            let left = candidateRank(lhs, claiming: head)
-            let right = candidateRank(rhs, claiming: head)
+            let left = candidateRank(lhs, claiming: head, origin: origin)
+            let right = candidateRank(rhs, claiming: head, origin: origin)
             return left == right ? lhs.peer < rhs.peer : left < right
         }
     }
 
-    private func candidateRank(_ candidate: BackfillCandidate, claiming head: HydrangeaHead) -> Int {
-        let claims = !candidate.conflictedKeys.contains(head.key)
-            && candidate.heads[head.key].map { Self.sameHeadIdentity($0, head) } == true
-        return (candidate.transportClass == .direct ? 0 : 2) + (claims ? 0 : 1)
+    /// Lower sorts first.
+    ///
+    /// Without an origin this is the historical two-by-two: prefer a direct link, and within a
+    /// transport class prefer a member that claims this exact head.
+    ///
+    /// With one — a pinned materialization — the groups are §5.5's: the origin, then direct
+    /// holders of the exact head, then relay holders of it, then everyone else. Claiming
+    /// outranks transport here because the request is for one specific manifest: a fast member
+    /// that does not hold it can only serve the part of the walk it happens to have, and
+    /// discovering that costs a round trip against every manifest in the closure.
+    private func candidateRank(
+        _ candidate: BackfillCandidate, claiming head: HydrangeaHead, origin: String? = nil
+    ) -> Int {
+        let storedKey = HydrangeaStoredHeadKey(head: head)
+        let claims = !candidate.conflictedKeys.contains(storedKey)
+            && candidate.heads[storedKey].map { Self.sameHeadIdentity($0, head) } == true
+        guard let origin else {
+            return (candidate.transportClass == .direct ? 0 : 2) + (claims ? 0 : 1)
+        }
+        if candidate.peer == origin { return 0 }
+        guard claims else { return 3 }
+        return candidate.transportClass == .direct ? 1 : 2
     }
 
     private static func headIsBehind(_ lhs: HydrangeaHead, _ rhs: HydrangeaHead) -> Bool {
@@ -1550,17 +1953,41 @@ public actor HydrangeaSyncCoordinator {
     }
 
     private static func headLessThan(_ lhs: HydrangeaHead, _ rhs: HydrangeaHead) -> Bool {
-        if streamKeyLessThan(lhs.key, rhs.key) { return true }
-        if streamKeyLessThan(rhs.key, lhs.key) { return false }
-        if headIsBehind(lhs, rhs) { return true }
-        if headIsBehind(rhs, lhs) { return false }
+        let lhsKey = HydrangeaStoredHeadKey(head: lhs)
+        let rhsKey = HydrangeaStoredHeadKey(head: rhs)
+        if storedHeadKeyLessThan(lhsKey, rhsKey) { return true }
+        if storedHeadKeyLessThan(rhsKey, lhsKey) { return false }
         return lhs.manifestID < rhs.manifestID
     }
 
-    private static func streamKeyLessThan(
-        _ lhs: HydrangeaStreamKey, _ rhs: HydrangeaStreamKey
+    private static func storedHeadKeyLessThan(
+        _ lhs: HydrangeaStoredHeadKey, _ rhs: HydrangeaStoredHeadKey
     ) -> Bool {
-        (lhs.stream.rawValue, lhs.sessionID ?? "") < (rhs.stream.rawValue, rhs.sessionID ?? "")
+        let lhsStream = lhs.streamKey
+        let rhsStream = rhs.streamKey
+        if lhsStream.projectUUID != rhsStream.projectUUID {
+            return lhsStream.projectUUID.uuidString < rhsStream.projectUUID.uuidString
+        }
+        if lhsStream.stream != rhsStream.stream {
+            return lhsStream.stream.rawValue < rhsStream.stream.rawValue
+        }
+        switch (lhsStream.sessionID, rhsStream.sessionID) {
+        case (nil, .some): return true
+        case (.some, nil): return false
+        case let (lhsSession?, rhsSession?) where lhsSession != rhsSession:
+            return lhsSession < rhsSession
+        default: break
+        }
+        switch (lhs.writerDeviceID, rhs.writerDeviceID) {
+        case (nil, .some): return true
+        case (.some, nil): return false
+        case let (lhsWriter?, rhsWriter?): return lhsWriter < rhsWriter
+        default: return false
+        }
+    }
+
+    private static func normalizedKeyGeneration(_ value: UInt64?) -> UInt64 {
+        value ?? 1
     }
 
     private static func checkCancellation() throws {

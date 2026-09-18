@@ -615,6 +615,529 @@ struct HydrangeaNodeReplicationProducerRaceTests {
 
         #expect(await durability.retireCalls().map(\.sessionID) == ["before-stop"])
     }
+
+    // MARK: - Project mutation fence (global project-then-session order)
+
+    /// The two locks are disjoint in time, so a held project writer costs exactly one project's
+    /// *content*. The session half runs unfenced — every capturable session, the ones living in the
+    /// fenced project included — and only that project's root/history production is skipped, while
+    /// every other project's content is still produced in the same pass. The session under a
+    /// transfer is excluded by the *session* authority, never by the fence.
+    @Test("PF1: a held project writer omits only that project's content from the pass")
+    func heldProjectWriterOmitsOnlyItsOwnProjectFromTheCadencePass() async throws {
+        let heldUUID = UUID(uuidString: "AAAAAAAA-0000-0000-0000-0000000000AA")!
+        let openUUID = UUID(uuidString: "BBBBBBBB-0000-0000-0000-0000000000BB")!
+        let heldProject = projectFenceProject(heldUUID, name: "fenced")
+        let openProject = projectFenceProject(openUUID, name: "open")
+        let heldSession = projectFenceSession("held-session", project: heldProject)
+        let openSession = projectFenceSession("open-session", project: openProject)
+        let movingSession = projectFenceSession("moving-session", project: openProject)
+        let clock = NodeTestClockProbe()
+        let provider = HydrangeaOwnerDeviceIDProvider()
+        // Staged out of canonical order: the pass sorts the inventory by project uuid before it
+        // walks anything, so both halves see one stable order however the app enumerates.
+        let dataSource = NodeTestDurabilityDataSource(
+            sessions: [openSession, movingSession, heldSession],
+            projects: [openProject, heldProject])
+        let base = await MainActor.run {
+            NodeTestDurabilityRuntime(ownerDeviceID: provider)
+        }
+        let durability = await MainActor.run {
+            NodeTestProjectTickRuntime(base: base)
+        }
+        let runtime = NodeTestRuntime(
+            durabilityDataSource: dataSource,
+            durabilityRuntimeFactory: HydrangeaDurabilityRuntimeFactory { _, _, _ in durability },
+            ownerDeviceIDProvider: provider,
+            timeoutClock: clock)
+        let node = runtime.makeNode(enabled: [])
+        await node.start()
+        await clock.waitUntilSleeping(duration: .seconds(10))
+        await nodeTestHoldTransferWriter(
+            node.transferClaimAuthority, sessionID: "moving-session")
+
+        let writer = try await node.projectMutationFence.acquireWriter(
+            projectUUID: heldUUID, reason: "integrate")
+        await releaseProducerTurn(clock)
+        await base.tickEntered.waitUntilCount()
+        // The project loop walks the fenced project first (canonical order) and skips it, so one
+        // project tick means both projects have had their turn.
+        await durability.projectTickEntered.waitUntilCount()
+
+        var state = await base.snapshot()
+        // The session half carries the pass's whole live inventory — it is what session identity is
+        // canonicalized against and what the dispatch barrier measures — never narrowed by a fence
+        // that has nothing to say about sessions.
+        #expect(state.tickProjects == [[heldProject, openProject]])
+        // `held-session` keeps ticking although its own project's writer is held; only the session
+        // the transfer claimed is out.
+        #expect(state.tickSessions == [[openSession, heldSession]])
+        // The fenced project's content is the single casualty.
+        #expect(await durability.projectTickLog() == [openUUID])
+
+        await node.projectMutationFence.releaseWriter(writer)
+        await releaseProducerTurn(clock)
+        await base.tickEntered.waitUntilCount(2)
+        await durability.projectTickEntered.waitUntilCount(3)
+
+        state = await base.snapshot()
+        #expect(state.tickProjects.last == [heldProject, openProject])
+        // The session claim outlives the project writer, so `moving-session` stays out even now.
+        #expect(state.tickSessions.last == [openSession, heldSession])
+        #expect(await durability.projectTickLog() == [openUUID, heldUUID, openUUID])
+
+        await node.stop()
+    }
+
+    /// Order, observed from inside a pass: parked in `capturableSessions()`, the session half is
+    /// demonstrably running under no project lease at all — a writer for the pass's only project is
+    /// granted on the spot instead of queuing, which it could not be had the pass still taken one
+    /// batch reader up front. The fence is consulted only afterwards, one project at a time, so the
+    /// writer that just took the project costs the pass that project's content and nothing else.
+    @Test("PF2: the session half runs under no project lease, and content is fenced after it")
+    func sessionHalfRunsUnfencedAndProjectContentIsFencedAfterIt() async throws {
+        let openUUID = UUID(uuidString: "CCCCCCCC-0000-0000-0000-0000000000CC")!
+        let openProject = projectFenceProject(openUUID, name: "open")
+        let openSession = projectFenceSession("open-session", project: openProject)
+        let clock = NodeTestClockProbe()
+        let provider = HydrangeaOwnerDeviceIDProvider()
+        let sessionGate = NodeTestSuspensionGate()
+        let dataSource = NodeTestDurabilityDataSource(
+            sessions: [openSession], projects: [openProject], sessionGate: sessionGate)
+        let base = await MainActor.run {
+            NodeTestDurabilityRuntime(ownerDeviceID: provider)
+        }
+        let durability = await MainActor.run {
+            NodeTestProjectTickRuntime(base: base)
+        }
+        let runtime = NodeTestRuntime(
+            durabilityDataSource: dataSource,
+            durabilityRuntimeFactory: HydrangeaDurabilityRuntimeFactory { _, _, _ in durability },
+            ownerDeviceIDProvider: provider,
+            timeoutClock: clock)
+        let node = runtime.makeNode(enabled: [])
+        await node.start()
+        await clock.waitUntilSleeping(duration: .seconds(10))
+
+        await releaseProducerTurn(clock)
+        await sessionGate.waitUntilReached()
+        // Granted, not queued: nothing holds a reader on this project while the session half runs.
+        let writer = try await node.projectMutationFence.acquireWriter(
+            projectUUID: openUUID, reason: "integrate")
+        #expect(writer.projectUUID == openUUID)
+        #expect(await node.projectMutationFence.hasPendingWriter(projectUUID: openUUID) == false)
+
+        await sessionGate.release()
+        await base.tickEntered.waitUntilCount()
+        // The session is captured anyway — a transfer's project writer must not stop the project's
+        // other chats from being snapshotted for the duration of the move.
+        #expect(await base.snapshot().tickSessions == [[openSession]])
+        #expect(await base.snapshot().tickProjects == [[openProject]])
+        // The producer parks on its next sleep only once the project loop has run, so an empty log
+        // here is the loop's verdict rather than a race with it.
+        await clock.waitUntilSleeping(duration: .seconds(10))
+        #expect(await durability.projectTickLog().isEmpty)
+
+        await node.projectMutationFence.releaseWriter(writer)
+        await clock.releaseOne(duration: .seconds(10))
+        await durability.projectTickEntered.waitUntilCount()
+        // One entry, from the second pass: the fenced pass really did contribute none.
+        #expect(await durability.projectTickLog() == [openUUID])
+
+        await node.stop()
+    }
+
+    /// Turn-boundary capture takes the same nonblocking reader as the cadence pass: it skips a
+    /// project under a writer rather than parking the user's turn behind an integration, leaves
+    /// the project next door alone, and captures normally once the writer is gone.
+    @Test("PF3: turn-boundary capture skips a project under a writer")
+    func turnBoundaryCaptureSkipsAProjectUnderAWriter() async throws {
+        let heldUUID = UUID(uuidString: "DDDDDDDD-0000-0000-0000-0000000000DD")!
+        let openUUID = UUID(uuidString: "EEEEEEEE-0000-0000-0000-0000000000EE")!
+        let heldProject = projectFenceProject(heldUUID, name: "fenced")
+        let openProject = projectFenceProject(openUUID, name: "open")
+        let heldSession = projectFenceSession("held-session", project: heldProject)
+        let openSession = projectFenceSession("open-session", project: openProject)
+        let provider = HydrangeaOwnerDeviceIDProvider()
+        let dataSource = NodeTestDurabilityDataSource(
+            sessions: [heldSession, openSession], projects: [heldProject, openProject])
+        let durability = await MainActor.run {
+            NodeTestDurabilityRuntime(ownerDeviceID: provider)
+        }
+        let runtime = NodeTestRuntime(
+            durabilityDataSource: dataSource,
+            durabilityRuntimeFactory: NodeTestDurabilityFactoryProbe(runtime: durability).factory,
+            ownerDeviceIDProvider: provider)
+        let node = runtime.makeNode(enabled: [.lan])
+        await node.start()
+
+        let writer = try await node.projectMutationFence.acquireWriter(
+            projectUUID: heldUUID, reason: "integrate")
+        await node.captureDurabilitySession("held-session")
+        #expect(await durability.snapshot().tickSessions.isEmpty)
+
+        await node.captureDurabilitySession("open-session")
+        #expect(await durability.snapshot().tickSessions == [[openSession]])
+
+        await node.projectMutationFence.releaseWriter(writer)
+        await node.captureDurabilitySession("held-session")
+        #expect(await durability.snapshot().tickSessions == [[openSession], [heldSession]])
+
+        await node.stop()
+    }
+
+    /// Retire resolves its project from the retention inventory — the batch that still names an
+    /// archived session — and takes the same nonblocking reader, so it defers while a writer holds
+    /// the project and lands once that writer releases. A session no inventory row names keeps its
+    /// pre-fence behaviour and retires unfenced: retire only deletes this device's own hidden
+    /// anchor refs, so refusing would strand them permanently rather than deferring them.
+    @Test("PF4: retire defers under a project writer and runs once it releases")
+    func retireDefersUnderAProjectWriterAndRunsOnceItReleases() async throws {
+        let heldUUID = UUID(uuidString: "FFFFFFFF-0000-0000-0000-0000000000FF")!
+        let provider = HydrangeaOwnerDeviceIDProvider()
+        let dataSource = NodeTestDurabilityDataSource(retentionRows: [
+            .init(projectUUID: heldUUID, lifecycle: .active, sessions: [
+                .init(sessionID: "archived-session", lifecycle: .archived)
+            ])
+        ])
+        let durability = await MainActor.run {
+            NodeTestDurabilityRuntime(ownerDeviceID: provider)
+        }
+        let runtime = NodeTestRuntime(
+            durabilityDataSource: dataSource,
+            durabilityRuntimeFactory: NodeTestDurabilityFactoryProbe(runtime: durability).factory,
+            ownerDeviceIDProvider: provider)
+        let node = runtime.makeNode(enabled: [.lan])
+        await node.start()
+
+        let writer = try await node.projectMutationFence.acquireWriter(
+            projectUUID: heldUUID, reason: "integrate")
+        await node.retireDurabilitySession("archived-session", repoPath: "/tmp/fenced")
+        #expect(await durability.retireCalls().isEmpty)
+
+        await node.retireDurabilitySession("unattributable-session", repoPath: "/tmp/fenced")
+        #expect(await durability.retireCalls().map(\.sessionID) == ["unattributable-session"])
+
+        await node.projectMutationFence.releaseWriter(writer)
+        await node.retireDurabilitySession("archived-session", repoPath: "/tmp/fenced")
+        #expect(await durability.retireCalls().map(\.sessionID)
+            == ["unattributable-session", "archived-session"])
+
+        await node.stop()
+    }
+
+    /// The lease is per project and lives exactly as long as that project's turn, so a writer that
+    /// queues while project A is being produced is granted when A's turn ends — not when the pass
+    /// ends. Asserted from inside project B's turn: the grant lands while the pass is still
+    /// running, which one batch reader spanning the whole pass could never do.
+    @Test("PF5: a writer queued on one project is granted at that project's turn boundary")
+    func writerQueuedOnOneProjectIsGrantedAtThatProjectsTurnBoundary() async throws {
+        let firstUUID = UUID(uuidString: "11111111-0000-0000-0000-000000000011")!
+        let secondUUID = UUID(uuidString: "22222222-0000-0000-0000-000000000022")!
+        let firstProject = projectFenceProject(firstUUID, name: "first")
+        let secondProject = projectFenceProject(secondUUID, name: "second")
+        let clock = NodeTestClockProbe()
+        let provider = HydrangeaOwnerDeviceIDProvider()
+        let firstGate = NodeTestSuspensionGate()
+        let secondGate = NodeTestSuspensionGate()
+        let dataSource = NodeTestDurabilityDataSource(
+            sessions: [], projects: [secondProject, firstProject])
+        let base = await MainActor.run {
+            NodeTestDurabilityRuntime(ownerDeviceID: provider)
+        }
+        let durability = await MainActor.run {
+            NodeTestProjectTickRuntime(
+                base: base,
+                projectTickGates: [firstUUID: firstGate, secondUUID: secondGate])
+        }
+        let runtime = NodeTestRuntime(
+            durabilityDataSource: dataSource,
+            durabilityRuntimeFactory: HydrangeaDurabilityRuntimeFactory { _, _, _ in durability },
+            ownerDeviceIDProvider: provider,
+            timeoutClock: clock)
+        let node = runtime.makeNode(enabled: [])
+        await node.start()
+        await releaseProducerTurn(clock)
+        // Parked inside the first project's turn, holding that project's reader and nothing else.
+        await firstGate.waitUntilReached()
+
+        let queuedWriter = Task {
+            try await node.projectMutationFence.acquireWriter(
+                projectUUID: firstUUID, reason: "integrate")
+        }
+        #expect(await waitUntilProjectWriterQueued(
+            node.projectMutationFence, projectUUID: firstUUID))
+
+        await firstGate.release()
+        // The pass is not over — it is parked inside the *second* project's turn …
+        await secondGate.waitUntilReached()
+        // … and the first project's writer is already holding the project.
+        let granted = try await queuedWriter.value
+        #expect(granted.projectUUID == firstUUID)
+        #expect(await durability.projectTickLog() == [firstUUID, secondUUID])
+
+        await node.projectMutationFence.releaseWriter(granted)
+        await secondGate.release()
+        await node.stop()
+    }
+
+    /// A transfer holds its project's writer for the whole move — that is what makes "never
+    /// root-capture mid-transfer" true — and it costs the project's content, not its chats. The
+    /// moving session is excluded one lock in, by the per-session claim the transfer already holds;
+    /// its siblings in the same project keep being captured throughout.
+    @Test("PF6: a moving session's sibling keeps ticking while the transfer holds the writer")
+    func movingSessionSiblingKeepsTickingUnderTheTransfersProjectWriter() async throws {
+        let projectUUID = UUID(uuidString: "33333333-0000-0000-0000-000000000033")!
+        let project = projectFenceProject(projectUUID, name: "moving")
+        let movingSession = projectFenceSession("moving-session", project: project)
+        let siblingSession = projectFenceSession("sibling-session", project: project)
+        let clock = NodeTestClockProbe()
+        let provider = HydrangeaOwnerDeviceIDProvider()
+        let dataSource = NodeTestDurabilityDataSource(
+            sessions: [movingSession, siblingSession], projects: [project])
+        let base = await MainActor.run {
+            NodeTestDurabilityRuntime(ownerDeviceID: provider)
+        }
+        let durability = await MainActor.run {
+            NodeTestProjectTickRuntime(base: base)
+        }
+        let runtime = NodeTestRuntime(
+            durabilityDataSource: dataSource,
+            durabilityRuntimeFactory: HydrangeaDurabilityRuntimeFactory { _, _, _ in durability },
+            ownerDeviceIDProvider: provider,
+            timeoutClock: clock)
+        let node = runtime.makeNode(enabled: [])
+        await node.start()
+        await clock.waitUntilSleeping(duration: .seconds(10))
+        // Both halves of what a live transfer holds: the session claim and the project writer.
+        await nodeTestHoldTransferWriter(
+            node.transferClaimAuthority, sessionID: "moving-session")
+        let writer = try await node.projectMutationFence.acquireWriter(
+            projectUUID: projectUUID, reason: "transfer")
+
+        await releaseProducerTurn(clock)
+        await base.tickEntered.waitUntilCount()
+
+        #expect(await base.snapshot().tickSessions == [[siblingSession]])
+        await clock.waitUntilSleeping(duration: .seconds(10))
+        #expect(await durability.projectTickLog().isEmpty)
+
+        await node.projectMutationFence.releaseWriter(writer)
+        await clock.releaseOne(duration: .seconds(10))
+        await durability.projectTickEntered.waitUntilCount()
+        // Content resumes once the move is done; the moving session stays out while its claim does.
+        #expect(await durability.projectTickLog() == [projectUUID])
+        #expect(await base.snapshot().tickSessions.last == [siblingSession])
+
+        await node.stop()
+    }
+}
+
+/// Two projects that differ only in identity, so a fence assertion cannot pass by accident.
+private func projectFenceProject(_ uuid: UUID, name: String) -> HydrangeaService.ProjectInput {
+    HydrangeaService.ProjectInput(
+        uuid: uuid,
+        displayName: name,
+        rootPath: "/tmp/\(name)",
+        defaultBranch: "main")
+}
+
+private func projectFenceSession(
+    _ sessionID: String, project: HydrangeaService.ProjectInput
+) -> HydrangeaService.SessionInput {
+    HydrangeaService.SessionInput(
+        sessionID: sessionID,
+        worktreePath: "\(project.rootPath)/\(sessionID)",
+        branch: "agent/\(sessionID)",
+        baseSHA: "base",
+        project: project)
+}
+
+/// The per-project half of a pass, made observable.
+///
+/// `tickProject` is defaulted to nothing on the runtime protocol, so the shared node double
+/// inherits it and the producer's project loop leaves no trace — which is exactly the granularity
+/// these fence tests are about. This forwards every other requirement to that shared double, so
+/// `snapshot()`, `tickEntered` and every existing assertion keep meaning what they meant, and adds
+/// the two things the loop needs: which projects were asked to produce content, in order, and a
+/// per-project gate that parks the pass *inside* one project's turn, while that project's reader
+/// lease — and only that project's — is held.
+///
+/// `tickSessions` is deliberately not implemented here: inheriting its default routes the session
+/// half through `tick`, which is where the shared double already records.
+@MainActor
+private final class NodeTestProjectTickRuntime: HydrangeaDurabilityRuntime, @unchecked Sendable {
+    let base: NodeTestDurabilityRuntime
+    let projectTickEntered = NodeTestCounterSignal()
+    private let projectTickGates: [UUID: NodeTestSuspensionGate]
+    private var projectTicks: [UUID] = []
+
+    init(
+        base: NodeTestDurabilityRuntime,
+        projectTickGates: [UUID: NodeTestSuspensionGate] = [:]
+    ) {
+        self.base = base
+        self.projectTickGates = projectTickGates
+    }
+
+    /// The projects this pass produced content for, in the order it asked. A project the fence
+    /// refused never appears.
+    func projectTickLog() -> [UUID] { projectTicks }
+
+    func tickProject(_ project: HydrangeaService.ProjectInput, now: Date) async {
+        _ = now
+        projectTicks.append(project.uuid)
+        await projectTickEntered.record()
+        if let gate = projectTickGates[project.uuid] { await gate.wait() }
+    }
+
+    var onHeadAdvanced: (@MainActor (HydrangeaHead) -> Void)? {
+        get { base.onHeadAdvanced }
+        set { base.onHeadAdvanced = newValue }
+    }
+    var onLockLedgerAdvanced: (@MainActor (HydrangeaHead) -> Void)? {
+        get { base.onLockLedgerAdvanced }
+        set { base.onLockLedgerAdvanced = newValue }
+    }
+    var advertisementDidChange: (@Sendable (HydrangeaStorageAdvertisement) async -> Void)? {
+        get { base.advertisementDidChange }
+        set { base.advertisementDidChange = newValue }
+    }
+
+    func tick(
+        sessions: [HydrangeaService.SessionInput],
+        projects: [HydrangeaService.ProjectInput],
+        now: Date
+    ) async {
+        await base.tick(sessions: sessions, projects: projects, now: now)
+    }
+    func tickSession(_ session: HydrangeaService.SessionInput) async {
+        await base.tickSession(session)
+    }
+    func updatePolicy(_ policy: HydrangeaDurabilityPolicy) async {
+        await base.updatePolicy(policy)
+    }
+    func replacePlacementRoster(_ roster: HydrangeaPlacementRosterSnapshot) async {
+        await base.replacePlacementRoster(roster)
+    }
+    func currentStorageAdvertisement() async -> HydrangeaStorageAdvertisement? {
+        await base.currentStorageAdvertisement()
+    }
+    func storagePolicy() async -> HydrangeaStoragePolicy { await base.storagePolicy() }
+    func updatePeerConnections(_ connections: [String: Bool]) async {
+        await base.updatePeerConnections(connections)
+    }
+    func retireSession(_ sessionID: String, repoPath: String) async {
+        await base.retireSession(sessionID, repoPath: repoPath)
+    }
+    func fetchCopies(
+        projectUUID: UUID, candidates: [String],
+        progress: @escaping @Sendable (HydrangeaBackfillProgress) -> Void
+    ) async throws -> HydrangeaFetchOutcome {
+        try await base.fetchCopies(
+            projectUUID: projectUUID, candidates: candidates, progress: progress)
+    }
+    func restoreWorktree(
+        projectRepoPath: String, projectUUID: UUID, sessionID: String,
+        at worktreePath: String, manifestID: String?, candidates: [String],
+        progress: @escaping @Sendable (HydrangeaBackfillProgress) -> Void
+    ) async throws -> HydrangeaRestoreOutcome {
+        try await base.restoreWorktree(
+            projectRepoPath: projectRepoPath, projectUUID: projectUUID, sessionID: sessionID,
+            at: worktreePath, manifestID: manifestID, candidates: candidates, progress: progress)
+    }
+    func activateReplication(transport: HydrangeaSyncCoordinator.PeerTransport) {
+        base.activateReplication(transport: transport)
+    }
+    func deactivateReplication() { base.deactivateReplication() }
+    func reconcile(peers: [String]) async { await base.reconcile(peers: peers) }
+    func observePeerHead(
+        _ head: HydrangeaHead, from deviceID: String, candidates: [String]
+    ) async {
+        await base.observePeerHead(head, from: deviceID, candidates: candidates)
+    }
+    func headsSnapshot(projectUUID: UUID?) async -> [HydrangeaHead] {
+        await base.headsSnapshot(projectUUID: projectUUID)
+    }
+    func manifestBlob(id: String, projectUUID: UUID) async -> Data? {
+        await base.manifestBlob(id: id, projectUUID: projectUUID)
+    }
+    func shardBlob(id: String, projectUUID: UUID) async -> Data? {
+        await base.shardBlob(id: id, projectUUID: projectUUID)
+    }
+    func appendLockEvent(
+        _ record: HydrangeaLockLedgerRecord,
+        project: HydrangeaService.ProjectInput,
+        sessionDeviceID: String?
+    ) async {
+        await base.appendLockEvent(record, project: project, sessionDeviceID: sessionDeviceID)
+    }
+    func remoteLockAuthority(projectUUID: UUID, localDeviceID: String?) async -> String? {
+        await base.remoteLockAuthority(projectUUID: projectUUID, localDeviceID: localDeviceID)
+    }
+    func lockFenceSatisfied(
+        _ heads: [HydrangeaHead], projectRoots: [UUID: String]
+    ) async -> Bool {
+        await base.lockFenceSatisfied(heads, projectRoots: projectRoots)
+    }
+    func produceSessionHistoryNow(
+        _ session: HydrangeaService.SessionInput
+    ) async -> HydrangeaHead? {
+        await base.produceSessionHistoryNow(session)
+    }
+    func produceBaseHistoryNow(
+        _ project: HydrangeaService.ProjectInput, branch: String?
+    ) async -> HydrangeaHead? {
+        await base.produceBaseHistoryNow(project, branch: branch)
+    }
+    func lockFold(projectUUID: UUID) async -> HydrangeaLockFold? {
+        await base.lockFold(projectUUID: projectUUID)
+    }
+    func storeSnapshot(peers: [String]) async -> HydrangeaStoreSnapshot {
+        await base.storeSnapshot(peers: peers)
+    }
+    func collectGarbage(
+        projectUUID: UUID, mode: HydrangeaGCMode, now: Date,
+        fullModePolicy: HydrangeaGCFullModePolicy?
+    ) async -> HydrangeaGCProjectReport {
+        await base.collectGarbage(
+            projectUUID: projectUUID, mode: mode, now: now, fullModePolicy: fullModePolicy)
+    }
+    func runStorageEvictionPass(
+        inventory: HydrangeaStorageInventorySnapshot?, connectedPeers: Set<String>,
+        now: Date, inspectAll: Bool
+    ) async -> HydrangeaEvictionPassReport? {
+        await base.runStorageEvictionPass(
+            inventory: inventory, connectedPeers: connectedPeers, now: now, inspectAll: inspectAll)
+    }
+    func reconcileHoldingLedgers(now: Date) async {
+        await base.reconcileHoldingLedgers(now: now)
+    }
+    func recoverPendingEvictions() async -> [UUID] { await base.recoverPendingEvictions() }
+    func evictionRecoveryCounts() async -> (recovered: Int, unresolved: Int) {
+        await base.evictionRecoveryCounts()
+    }
+    func locallyEvictedProjects() async -> Set<UUID>? { await base.locallyEvictedProjects() }
+    func captureAdmission(projectUUID: UUID) async -> HydrangeaCaptureAdmission {
+        await base.captureAdmission(projectUUID: projectUUID)
+    }
+    func reevaluateBudget() async { await base.reevaluateBudget() }
+    func knownStoreProjects() async -> [UUID] { await base.knownStoreProjects() }
+    func evictStoreProject(_ projectUUID: UUID) async {
+        await base.evictStoreProject(projectUUID)
+    }
+}
+
+/// The deterministic seam: writer preference closes the project the moment the writer queues, so
+/// this reports the queued-but-not-yet-granted state a race assertion needs.
+private func waitUntilProjectWriterQueued(
+    _ fence: HydrangeaProjectMutationFence, projectUUID: UUID
+) async -> Bool {
+    for _ in 0..<1_000 {
+        if await fence.hasPendingWriter(projectUUID: projectUUID) { return true }
+        await Task.yield()
+    }
+    return await fence.hasPendingWriter(projectUUID: projectUUID)
 }
 
 private func releaseProducerTurn(_ clock: NodeTestClockProbe) async {

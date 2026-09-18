@@ -58,6 +58,85 @@ actor HydrangeaNodeTransferTransport: HydrangeaTransferTransport {
     }
 }
 
+/// Per-client-generation placement evidence. A proof is useful only for the exact source writer
+/// and exact pair of manifests in the pin being ranked; any other applied pair for that lane is a
+/// proved mismatch, while absence of a lane proof remains unknown.
+actor HydrangeaAppliedPinPlacementCache {
+    private struct Key: Hashable {
+        let hostID: String
+        let projectUUID: UUID
+    }
+
+    private struct Entry {
+        let reply: HydrangeaHeadsReply
+        let ingestedAt: Date
+    }
+
+    private static let cacheTTL: TimeInterval = 30
+
+    private var replies: [Key: Entry] = [:]
+
+    func ingest(
+        _ reply: HydrangeaHeadsReply, from hostID: String, projectUUID: UUID,
+        ingestedAt: Date = Date()
+    ) {
+        replies[Key(hostID: hostID, projectUUID: projectUUID)] = Entry(
+            reply: reply, ingestedAt: ingestedAt)
+    }
+
+    func states(
+        for pin: HydrangeaMaterializationPin, hostIDs: Set<String>, now: Date = Date()
+    ) -> [String: MeshDispatchScorer.HeldPinnedState] {
+        Dictionary(uniqueKeysWithValues: hostIDs.map { hostID in
+            let entry = replies[Key(hostID: hostID, projectUUID: pin.projectUUID)]
+            let reply: HydrangeaHeadsReply?
+            if let entry,
+               now >= entry.ingestedAt,
+               now.timeIntervalSince(entry.ingestedAt) < Self.cacheTTL {
+                reply = entry.reply
+            } else {
+                reply = nil
+            }
+            return (hostID, Self.state(for: pin, in: reply))
+        })
+    }
+
+    static func state(
+        for pin: HydrangeaMaterializationPin, in reply: HydrangeaHeadsReply?
+    ) -> MeshDispatchScorer.HeldPinnedState {
+        guard let reply else { return .unknown }
+        let laneProofs = reply.appliedProjectPins.filter {
+            $0.sourceProjectUUID == pin.projectUUID
+                && $0.writerDeviceID == pin.history.writerDeviceID
+                && pin.rootCheckout.writerDeviceID == pin.history.writerDeviceID
+        }
+        guard !laneProofs.isEmpty else { return .unknown }
+        let applied = laneProofs.contains {
+            $0.historyManifestID == pin.history.manifestID
+                && $0.rootCheckoutManifestID == pin.rootCheckout.manifestID
+        }
+        func claims(_ pinned: HydrangeaPinnedHead) -> Bool {
+            reply.heads.contains {
+                $0.key.projectUUID == pinned.projectUUID
+                    && $0.key.stream == pinned.stream
+                    && $0.key.sessionID == nil
+                    && $0.ownerDeviceID == pinned.writerDeviceID
+                    && $0.manifestID == pinned.manifestID
+                    && $0.ownerGeneration == pinned.ownerGeneration
+                    && $0.snapshotSeq == pinned.snapshotSeq
+                    && ($0.keyGeneration ?? 1) == (pinned.keyGeneration ?? 1)
+            }
+        }
+        return applied && claims(pin.history) && claims(pin.rootCheckout)
+            ? .complete : .incomplete
+    }
+}
+
+private enum HydrangeaAppliedPinProbe: Sendable {
+    case reply(hostID: String, HydrangeaHeadsReply?)
+    case deadline
+}
+
 /// The node-facing subset of `PeerClient`. Keeping the concrete actor behind this seam lets the
 /// portable lifecycle tests suspend handler installation, start, and outbound pairing without
 /// loading Network.framework or exposing a lifecycle-capable client to the app.
@@ -73,6 +152,25 @@ protocol HydrangeaPeerClientRuntime: Sendable {
         seal: @escaping @Sendable (WireCredentialNeed) async -> SealedCredentialEnvelope?,
         landUpdate: @escaping @Sendable (SealedCredentialEnvelope) async -> Void,
         landRevocation: @escaping @Sendable ([CredentialTombstone], String) async -> Void
+    ) async
+    /// Installs the responder for a `credentialNeeded` that arrived on an authenticated channel:
+    /// it is handed the pin-verified device ID and that peer's locally pinned kind, so it can seal
+    /// a recipient-restricted kind (Hydrangea project keys). Defaulted to a no-op so a runtime
+    /// double that only wires `setCredentialHandlers` keeps the identity-free behaviour — which
+    /// seals no restricted kind (slice-4 §3.3).
+    func setAuthenticatedCredentialSealHandler(
+        _ handler: @escaping @Sendable (
+            WireCredentialNeed, String, PeerKind
+        ) async -> SealedCredentialEnvelope?
+    ) async
+    /// Installs the lander for a `credentialUpdate` that arrived on an authenticated channel: it is
+    /// handed the pin-verified device ID and that peer's locally pinned kind, so it can land a kind
+    /// whose aggregate is keyed by its producer, or restricted to one class of producer (Hydrangea
+    /// project keys, to an exact `.mac`). Defaulted to a no-op so a runtime double that only wires
+    /// `setCredentialHandlers` keeps the identity-free behaviour — which lands no such kind
+    /// (slice-4 §3.2, §6.3).
+    func setAuthenticatedCredentialUpdateHandler(
+        _ handler: @escaping @Sendable (SealedCredentialEnvelope, String, PeerKind) async -> Void
     ) async
     func setIntelligenceExecutor(
         _ handler: @escaping @Sendable (WireIntelligenceRequest) async -> WireIntelligenceResult
@@ -138,6 +236,10 @@ protocol HydrangeaPeerClientRuntime: Sendable {
         projectUUID: UUID?,
         from deviceID: String
     ) async -> [HydrangeaHead]?
+    func fetchHydrangeaHeadsReply(
+        projectUUID: UUID?,
+        from deviceID: String
+    ) async -> HydrangeaHeadsReply?
     func fetchHydrangeaManifests(
         ids: [String],
         projectUUID: UUID,
@@ -167,6 +269,26 @@ protocol HydrangeaPeerClientRuntime: Sendable {
     func refreshAfterWake(reconnectStaleTransports: Bool) async
 }
 
+extension HydrangeaPeerClientRuntime {
+    func setAuthenticatedCredentialSealHandler(
+        _ handler: @escaping @Sendable (
+            WireCredentialNeed, String, PeerKind
+        ) async -> SealedCredentialEnvelope?
+    ) async {}
+
+    func setAuthenticatedCredentialUpdateHandler(
+        _ handler: @escaping @Sendable (SealedCredentialEnvelope, String, PeerKind) async -> Void
+    ) async {}
+
+    func fetchHydrangeaHeadsReply(
+        projectUUID: UUID?, from deviceID: String
+    ) async -> HydrangeaHeadsReply? {
+        guard let heads = await fetchHydrangeaHeads(projectUUID: projectUUID, from: deviceID)
+        else { return nil }
+        return HydrangeaHeadsReply(requestID: "", heads: heads)
+    }
+}
+
 private struct HydrangeaLivePeerClientRuntime: HydrangeaPeerClientRuntime {
     let client: PeerClient
 
@@ -190,6 +312,16 @@ private struct HydrangeaLivePeerClientRuntime: HydrangeaPeerClientRuntime {
             landUpdate: landUpdate,
             landRevocation: landRevocation)
     }
+
+    func setAuthenticatedCredentialSealHandler(
+        _ handler: @escaping @Sendable (
+            WireCredentialNeed, String, PeerKind
+        ) async -> SealedCredentialEnvelope?
+    ) async { await client.setAuthenticatedCredentialSealHandler(handler) }
+
+    func setAuthenticatedCredentialUpdateHandler(
+        _ handler: @escaping @Sendable (SealedCredentialEnvelope, String, PeerKind) async -> Void
+    ) async { await client.setAuthenticatedCredentialUpdateHandler(handler) }
 
     func setIntelligenceExecutor(
         _ handler: @escaping @Sendable (WireIntelligenceRequest) async -> WireIntelligenceResult
@@ -280,6 +412,12 @@ private struct HydrangeaLivePeerClientRuntime: HydrangeaPeerClientRuntime {
     ) async -> [HydrangeaHead]? {
         await client.fetchHydrangeaHeads(projectUUID: projectUUID, from: deviceID)
     }
+    func fetchHydrangeaHeadsReply(
+        projectUUID: UUID?,
+        from deviceID: String
+    ) async -> HydrangeaHeadsReply? {
+        await client.fetchHydrangeaHeadsReply(projectUUID: projectUUID, from: deviceID)
+    }
     func fetchHydrangeaManifests(
         ids: [String],
         projectUUID: UUID,
@@ -330,6 +468,60 @@ private struct HydrangeaLivePeerClientRuntime: HydrangeaPeerClientRuntime {
     }
     func refreshAfterWake(reconnectStaleTransports: Bool) async {
         await client.refreshAfterWake(reconnectStaleTransports: reconnectStaleTransports)
+    }
+}
+
+extension HydrangeaNode {
+    /// Fold receiver-authored applied-pin proofs into the placement facts. Only unknown hosts are
+    /// probed, and one three-second deadline covers the whole pass so ranking cannot fan latency
+    /// out with the number of candidates.
+    func appliedPinPlacementStates(
+        for pin: HydrangeaMaterializationPin, hostIDs: Set<String>
+    ) async -> [String: MeshDispatchScorer.HeldPinnedState] {
+        guard let committed = currentCommittedClient() else { return [:] }
+        var states = await committed.appliedPinPlacementCache.states(
+            for: pin, hostIDs: hostIDs)
+        let unknownHosts = hostIDs.filter { states[$0] == .unknown }
+        guard !unknownHosts.isEmpty else { return states }
+
+        await withTaskGroup(of: HydrangeaAppliedPinProbe.self) { group in
+            for hostID in unknownHosts {
+                group.addTask {
+                    .reply(
+                        hostID: hostID,
+                        await committed.runtime.fetchHydrangeaHeadsReply(
+                            projectUUID: pin.projectUUID, from: hostID))
+                }
+            }
+            group.addTask {
+                do { try await Task.sleep(nanoseconds: 3_000_000_000) }
+                catch { return .deadline }
+                return .deadline
+            }
+
+            var repliesRemaining = unknownHosts.count
+            while let result = await group.next() {
+                switch result {
+                case .deadline:
+                    group.cancelAll()
+                    return
+                case .reply(let hostID, let reply):
+                    repliesRemaining -= 1
+                    if let reply {
+                        await committed.appliedPinPlacementCache.ingest(
+                            reply, from: hostID, projectUUID: pin.projectUUID)
+                    }
+                    if repliesRemaining == 0 {
+                        group.cancelAll()
+                        return
+                    }
+                }
+            }
+        }
+        guard currentCommittedClient(expectedGenerationID: committed.generationID) != nil
+        else { return [:] }
+        states = await committed.appliedPinPlacementCache.states(for: pin, hostIDs: hostIDs)
+        return states
     }
 }
 

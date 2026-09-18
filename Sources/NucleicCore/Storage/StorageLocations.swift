@@ -206,11 +206,53 @@ public struct ResolvedStorageLocations: Sendable, Equatable {
     public let dataRoot: URL
     private let roots: [StorageDomain: URL]
     private let overridden: Set<StorageDomain>
+    /// The launch-time classification after following the Hydrangea root's symlinks. This can be
+    /// true without a settings-document override when the nominal default path redirects to
+    /// external storage.
+    let hydrangeaStoreIsEffectivelyOverridden: Bool
+    /// Transient launch proof for an effectively overridden Hydrangea root, including Linux mount provenance.
+    /// It deliberately lives on this value rather than in a process-global path map, so
+    /// independently constructed AppStores cannot inherit one another's observation and it can
+    /// never survive a relaunch or volume replacement.
+    let hydrangeaVolumeResolution: StorageVolumeIdentity.Resolution?
+    /// The root-incarnation identifier read or created during launch preflight. Its boot-volume
+    /// root key and UUID are only an observation; the root-keyed boot-volume binding (including
+    /// epoch and active/retired state) remains the durable authority.
+    let hydrangeaStoreAuthorityCanonicalRoot: String?
+    let hydrangeaStoreAuthorityID: UUID?
 
-    init(dataRoot: URL, roots: [StorageDomain: URL], overridden: Set<StorageDomain>) {
+    init(
+        dataRoot: URL, roots: [StorageDomain: URL], overridden: Set<StorageDomain>,
+        hydrangeaStoreIsEffectivelyOverridden: Bool? = nil,
+        hydrangeaVolumeResolution: StorageVolumeIdentity.Resolution? = nil,
+        hydrangeaStoreAuthorityCanonicalRoot: String? = nil,
+        hydrangeaStoreAuthorityID: UUID? = nil
+    ) {
         self.dataRoot = dataRoot
         self.roots = roots
         self.overridden = overridden
+        self.hydrangeaStoreIsEffectivelyOverridden = hydrangeaStoreIsEffectivelyOverridden
+            ?? overridden.contains(.hydrangeaStore)
+        self.hydrangeaVolumeResolution = hydrangeaVolumeResolution
+        self.hydrangeaStoreAuthorityCanonicalRoot = hydrangeaStoreAuthorityCanonicalRoot
+        self.hydrangeaStoreAuthorityID = hydrangeaStoreAuthorityID
+    }
+
+    func recordingHydrangeaPreflightProof(
+        resolvedRoot: URL,
+        effectivelyOverridden: Bool,
+        volumeResolution: StorageVolumeIdentity.Resolution?,
+        canonicalAuthorityRoot: String?,
+        storeAuthorityID: UUID?
+    ) -> ResolvedStorageLocations {
+        var resolvedRoots = roots
+        resolvedRoots[.hydrangeaStore] = resolvedRoot
+        return ResolvedStorageLocations(
+            dataRoot: dataRoot, roots: resolvedRoots, overridden: overridden,
+            hydrangeaStoreIsEffectivelyOverridden: effectivelyOverridden,
+            hydrangeaVolumeResolution: volumeResolution,
+            hydrangeaStoreAuthorityCanonicalRoot: canonicalAuthorityRoot,
+            hydrangeaStoreAuthorityID: storeAuthorityID)
     }
 
     public subscript(domain: StorageDomain) -> URL {

@@ -39,6 +39,24 @@ public struct HydrangeaSessionMirror: Sendable, Codable, Equatable {
     }
 }
 
+/// How far along a dispatch's placeholder card is, in the order the user actually experiences it:
+/// the origin captures the project, a host materializes or clones it, then the chat starts and the
+/// card is replaced by the real session. There is exactly one progress model for a dispatch — this
+/// phase — so the capture leg and the runner-provisioning leg cannot disagree about what is
+/// happening.
+public enum HydrangeaDispatchPlaceholderPhase: String, Sendable, Codable, Equatable {
+    /// The origin is running the capture barrier. Nothing has been sent anywhere yet.
+    case capturing
+    /// The chosen host is reproducing the pinned project state from Hydrangea.
+    case materializing
+    /// The chosen host has no copy and no pin to reproduce from, so it is cloning the remote.
+    case cloning
+    /// The project is in place on the host and the chat itself is starting.
+    case starting
+    /// Parked: no host took it, so it waits (possibly while a runner provisions).
+    case waiting
+}
+
 /// A Hydrangea chat the user just started that has no runner yet — the mesh had no free host, so it
 /// was parked and (usually) a runner is booting for it (docs/HYDRANGEA_RUNNER.md §3). Held so the UI
 /// can open a session view *immediately* with live provisioning progress (item 5), instead of the old
@@ -59,10 +77,17 @@ public struct PendingHydrangeaDispatch: Sendable, Identifiable, Equatable {
     /// A terminal failure reason (provision/pair/join failed), surfaced in the view instead of a
     /// popup. `nil` while still in progress.
     public var failure: String?
+    /// Where the dispatch has got to. Defaults to `.waiting` so every pre-slice-3 construction site
+    /// keeps describing exactly what it used to.
+    public var phase: HydrangeaDispatchPlaceholderPhase
+    /// The host the current phase is happening on, once one is known. `nil` while capturing or
+    /// parked — naming a host we have not picked yet would be a lie the user can see.
+    public var hostName: String?
 
     public init(
         id: String, projectID: ProjectID, message: String, createdAt: Date,
-        waitingForRunner: Bool = false, failure: String? = nil
+        waitingForRunner: Bool = false, failure: String? = nil,
+        phase: HydrangeaDispatchPlaceholderPhase = .waiting, hostName: String? = nil
     ) {
         self.id = id
         self.projectID = projectID
@@ -70,6 +95,8 @@ public struct PendingHydrangeaDispatch: Sendable, Identifiable, Equatable {
         self.createdAt = createdAt
         self.waitingForRunner = waitingForRunner
         self.failure = failure
+        self.phase = phase
+        self.hostName = hostName
     }
 
     /// The first line of the message, for a compact sidebar/title label.

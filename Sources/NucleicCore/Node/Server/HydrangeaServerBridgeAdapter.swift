@@ -212,6 +212,16 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     func hydrangeaHeads(projectUUID: UUID?) async -> [HydrangeaHead] {
         await node?.durabilityHeads(projectUUID: projectUUID) ?? []
     }
+    /// Forwarded to the embedder, unlike the head/blob trio above (§7.1). Heads and ciphertext are
+    /// the node's — it owns the shard store — but an applied-pin proof is a statement about a
+    /// *checkout* and the metadata database that records it, and the node has neither. Answering
+    /// from the node here would be answering from mirrored shards, which is precisely what may
+    /// never count as proof.
+    func hydrangeaAppliedProjectPins(
+        projectUUID: UUID?
+    ) async -> [HydrangeaAppliedProjectPin] {
+        await hostBridge.hydrangeaAppliedProjectPins(projectUUID: projectUUID)
+    }
     func hydrangeaManifestBlob(id: String, projectUUID: UUID) async -> Data? {
         await node?.durabilityManifestBlob(id: id, projectUUID: projectUUID)
     }
@@ -427,6 +437,22 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     func createProject(_ request: WireCreateProjectRequest) async throws -> WireProjectCreated {
         try await hostBridge.createProject(request)
     }
+    /// The one fork in project creation: `materialize` reproduces pinned Hydrangea content and is
+    /// node-owned, everything else is a URL clone and stays exactly where it was, on host control.
+    /// The split is on the payload, not on the caller, so a peer cannot reach the node route by
+    /// asking differently — and the node is handed the connection's authenticated identity rather
+    /// than anything the request asserts about itself.
+    func createProject(
+        _ request: WireCreateProjectRequest, from sourceDeviceID: String
+    ) async throws -> WireProjectCreated {
+        guard request.materialize != nil else {
+            return try await hostBridge.createProject(request, from: sourceDeviceID)
+        }
+        guard let node else {
+            throw WireError(code: .unsupported, message: "This host can't materialize projects.")
+        }
+        return try await node.materializeProject(request, from: sourceDeviceID)
+    }
     func castTips() async -> [CastTip] { await hostBridge.castTips() }
     func castCatchUp(
         origin: String, channel: String, afterSeq: UInt64
@@ -438,9 +464,9 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
         await hostBridge.receiveComposerTyping(typing, from: deviceID)
     }
     func startChatAcknowledged(
-        _ request: StartChatRequest, requestID: String
+        _ request: StartChatRequest, requestID: String, from sourceDeviceID: String
     ) async -> WireChatStarted {
-        await node?.dispatch(chat: request, requestID: requestID)
+        await node?.dispatch(chat: request, requestID: requestID, from: sourceDeviceID)
             ?? WireChatStarted(
                 requestID: requestID,
                 error: "This host can't accept mesh dispatches.")
@@ -633,7 +659,15 @@ extension WireCapabilities {
             canReleaseLocks: canReleaseLocks,
             canServeTreeApprovals: canServeTreeApprovals,
             canRouteAppMessages: canRouteAppMessages,
-            canServeUnifiedProjection: canServeUnifiedProjection)
+            canServeUnifiedProjection: canServeUnifiedProjection,
+            // Carried through, not forced. Unlike `canOpenSealedV2`, this is not a fact about the
+            // binary: linking the node does not mean the embedder can reproduce a pinned checkout,
+            // and this same bit is also the host's writer-head *receive* promise, which peers use
+            // to decide whether a writer-bearing lock release may be proxied here. Forcing it true
+            // would advertise a materializer that immediately refuses, burning the 900 s budget on
+            // every dispatch. It stays whatever the embedder asserts — `false` until the AppStore
+            // materializer lands.
+            canMaterializeProjects: canMaterializeProjects)
     }
 }
 

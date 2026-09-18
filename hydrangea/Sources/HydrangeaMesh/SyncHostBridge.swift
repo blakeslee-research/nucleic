@@ -190,6 +190,13 @@ public protocol SyncHostBridge: Sendable {
     // `canServeHydrangea`.
     /// This member's Hydrangea head state (`nil` project = all enrolled projects).
     func hydrangeaHeads(projectUUID: UUID?) async -> [HydrangeaHead]
+    /// Applied-pin markers this device can *prove* right now (§7.1): a durable
+    /// `hydrangea_applied_project_pin` record whose promised objects still live in the project's
+    /// current common object database, checked with `git cat-file -e` at reply time. Never derived
+    /// from mirrored shards, a descriptor match, or a local head — a holder can hold every shard
+    /// of a closure it has never applied. Defaulted empty, so a bridge that cannot prove anything
+    /// serves a reply byte-identical to the legacy one.
+    func hydrangeaAppliedProjectPins(projectUUID: UUID?) async -> [HydrangeaAppliedProjectPin]
     /// A held manifest ciphertext, or nil (⇒ `hydrangeaManifestUnavailable(notHeld)`).
     func hydrangeaManifestBlob(id: String, projectUUID: UUID) async -> Data?
     /// A held shard ciphertext, or nil (⇒ `hydrangeaShardUnavailable(notHeld)`).
@@ -353,6 +360,16 @@ public protocol SyncHostBridge: Sendable {
     /// `canCreateProjects`.
     func createProject(_ request: WireCreateProjectRequest) async throws -> WireProjectCreated
 
+    /// The same verb with the *authenticated* sending device attached. A request carrying
+    /// `WireCreateProjectRequest.materialize` reproduces pinned Hydrangea content instead of
+    /// cloning a URL, and that route needs to know who is asking — the payload cannot name the
+    /// source, because a peer would then be able to claim any device's content. A plain clone is
+    /// unaffected and keeps going wherever `createProject(_:)` already sent it. Defaulted to drop
+    /// the identity and forward, so every existing bridge keeps compiling and keeps its behaviour.
+    func createProject(
+        _ request: WireCreateProjectRequest, from sourceDeviceID: String
+    ) async throws -> WireProjectCreated
+
     // MARK: Mesh casting (CastMessages.swift)
     // Both defaulted empty so bridges that don't cast keep compiling — they just shouldn't
     // advertise `canCast`.
@@ -380,6 +397,15 @@ public protocol SyncHostBridge: Sendable {
     /// failure outcome so bridges that don't dispatch keep compiling — they just shouldn't
     /// advertise `canAcknowledgeDispatch`.
     func startChatAcknowledged(_ request: StartChatRequest, requestID: String) async -> WireChatStarted
+
+    /// The same verb with the *authenticated* sending device attached. `StartChatRequest` also
+    /// carries a self-asserted `hydrangeaOriginDeviceID`; that field is the *origin* of the work
+    /// and a peer can write anything into it, so anything trust-bearing — idempotency keys, the
+    /// materialization receipt — must key off this parameter instead. Defaulted to drop the
+    /// identity and forward, so every existing bridge keeps compiling and keeps its behaviour.
+    func startChatAcknowledged(
+        _ request: StartChatRequest, requestID: String, from sourceDeviceID: String
+    ) async -> WireChatStarted
 
     /// Remote control: the client's *own* "start a chat here" (`ClientMsg.startChatDirect`), a
     /// different feature from dispatch — no accept gate, not idempotent — that nonetheless answers
@@ -437,6 +463,12 @@ extension SyncHostBridge {
     public func interrupt(_ id: SessionID) async throws {
         try await interrupt(id, reason: nil)
     }
+
+    /// Default: no provable applied-pin markers. A bridge with a metadata database and a Hydrangea
+    /// service overrides this; everyone else keeps the legacy heads reply exactly as it was.
+    public func hydrangeaAppliedProjectPins(
+        projectUUID: UUID?
+    ) async -> [HydrangeaAppliedProjectPin] { [] }
 
     /// Default host kind: a Mac. A runner host overrides this to `.cloud`.
     public var hostKind: PeerKind { get async { .mac } }
@@ -569,6 +601,12 @@ extension SyncHostBridge {
         throw WireError(code: .unsupported, message: "This host can't create projects.")
     }
 
+    public func createProject(
+        _ request: WireCreateProjectRequest, from sourceDeviceID: String
+    ) async throws -> WireProjectCreated {
+        try await createProject(request)
+    }
+
     public func castTips() async -> [CastTip] { [] }
     public func castCatchUp(origin: String, channel: String, afterSeq: UInt64) async -> [CastCatchUp] { [] }
 
@@ -578,6 +616,12 @@ extension SyncHostBridge {
         _ request: StartChatRequest, requestID: String
     ) async -> WireChatStarted {
         WireChatStarted(requestID: requestID, error: "This host can't accept mesh dispatches.")
+    }
+
+    public func startChatAcknowledged(
+        _ request: StartChatRequest, requestID: String, from sourceDeviceID: String
+    ) async -> WireChatStarted {
+        await startChatAcknowledged(request, requestID: requestID)
     }
 
     public func startChatDirect(

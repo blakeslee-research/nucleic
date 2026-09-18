@@ -43,6 +43,28 @@ struct HydrangeaHoldingLedgerTests {
         #expect(try Data(contentsOf: ledgerURL(root, project: project)) == encoder.encode(ledger))
     }
 
+    @Test func anUnknownPersistedReasonDecodesFailClosed() async throws {
+        let root = try tempRoot()
+        let store = store(root)
+        try FileManager.default.createDirectory(
+            at: ledgerURL(root, project: project).deletingLastPathComponent(),
+            withIntermediateDirectories: true)
+        let json = """
+            {"v":1,"projectUUID":"\(project.uuidString)","holdingReason":"newer-reason",\
+            "updatedAt":100}
+            """
+        try Data(json.utf8).write(to: ledgerURL(root, project: project))
+
+        guard case .present(let loaded) = await store.holdingLedger(project: project) else {
+            Issue.record("a newer holding reason made the ledger unreadable")
+            return
+        }
+        #expect(loaded.holdingReason == .unknown)
+        #expect(try loaded.validated() == loaded)
+        #expect(try JSONDecoder().decode(HydrangeaHoldingReason.self,
+            from: Data(#""newer-reason""#.utf8)) == .unknown)
+    }
+
     @Test func transitionsPreserveAndClearUnassignedClock() throws {
         let assignedAt = Date(timeIntervalSinceReferenceDate: 100)
         let unassignedAt = Date(timeIntervalSinceReferenceDate: 200)
@@ -113,5 +135,66 @@ struct HydrangeaHoldingLedgerTests {
             Issue.record("inconsistent assignment timestamps were accepted")
             return
         }
+    }
+
+    // MARK: - Materialized tenancy (§7.2)
+
+    /// `.materialized` is a first-class *assigned* reason, not a flavour of unassigned. It has to
+    /// survive the round trip byte for byte, validate, and — because the ledger is the record a
+    /// grace clock reads — never carry an `unassignedSince` of its own.
+    @Test func materializedIsAnAssignedReasonThatRoundTrips() async throws {
+        #expect(HydrangeaHoldingReason.materialized.rawValue == "materialized")
+
+        let root = try tempRoot()
+        let store = store(root)
+        let now = Date(timeIntervalSinceReferenceDate: 810_000_000)
+        let ledger = HydrangeaHoldingLedger(
+            projectUUID: project, holdingReason: .materialized,
+            lastAcceptedHeadAt: now.addingTimeInterval(-5), updatedAt: now)
+        #expect(try ledger.validated() == ledger)
+        #expect(ledger.unassignedSince == nil)
+        #expect(ledger.previousAssignedReason == nil)
+
+        try await store.writeHoldingLedger(ledger)
+        guard case .present(let loaded) = await store.holdingLedger(project: project) else {
+            Issue.record("expected a readable materialized ledger")
+            return
+        }
+        #expect(loaded == ledger)
+        #expect(loaded.holdingReason == .materialized)
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        #expect(try Data(contentsOf: ledgerURL(root, project: project)) == encoder.encode(ledger))
+    }
+
+    /// Removing the Project row or the namespace binding is the *only* way a materialized hold
+    /// ends, and it ends as `.unassigned` with the grace clock starting now — not as an immediate
+    /// collection, and not by silently forgetting what the project used to be held for.
+    @Test func materializedBecomesUnassignedOnlyWhenTheBindingIsRemoved() throws {
+        let boundAt = Date(timeIntervalSinceReferenceDate: 1_000)
+        let deletedAt = Date(timeIntervalSinceReferenceDate: 2_000)
+        let later = Date(timeIntervalSinceReferenceDate: 3_000)
+        let materialized = HydrangeaHoldingLedger(
+            projectUUID: project, holdingReason: .materialized, updatedAt: boundAt)
+
+        // Re-reconciling a still-bound project is a no-op on the clock: no unassigned timestamp
+        // appears, so nothing downstream can age it out while the binding is alive.
+        let stillBound = materialized.transitioned(to: .materialized, now: deletedAt)
+        #expect(stillBound.holdingReason == .materialized)
+        #expect(stillBound.unassignedSince == nil)
+        #expect(try stillBound.validated() == stillBound)
+
+        let released = stillBound.transitioned(to: .unassigned, now: deletedAt)
+        #expect(released.holdingReason == .unassigned)
+        #expect(released.unassignedSince == deletedAt)
+        #expect(released.previousAssignedReason == .materialized)
+        #expect(try released.validated() == released)
+
+        // Re-materializing before the grace elapses clears the clock outright.
+        let rebound = released.transitioned(to: .materialized, now: later)
+        #expect(rebound.holdingReason == .materialized)
+        #expect(rebound.unassignedSince == nil)
+        #expect(rebound.previousAssignedReason == nil)
     }
 }

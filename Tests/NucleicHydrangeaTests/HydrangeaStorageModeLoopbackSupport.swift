@@ -350,11 +350,11 @@ final class LoopbackMesh: @unchecked Sendable {
             return nil
         }
         if let projectUUID {
-            return Array(await source.store.heads(projectUUID: projectUUID).values)
+            return Array(await source.store.writerHeads(projectUUID: projectUUID).values)
         }
         var result: [HydrangeaHead] = []
         for project in await source.store.knownProjects() {
-            result += await source.store.heads(projectUUID: project).values
+            result += await source.store.writerHeads(projectUUID: project).values
         }
         return result
     }
@@ -384,16 +384,28 @@ final class LoopbackMesh: @unchecked Sendable {
                     ledger.transitioned(to: reason, now: now))
             }
 
-            let heads: [HydrangeaStreamKey: HydrangeaHead]
+            let heads: [HydrangeaStoredHeadKey: HydrangeaHead]
             let digest: String
+            var replicaSetsByLane: [HydrangeaStoredHeadKey: Set<String>] = [:]
             do {
-                heads = try await member.store.strictHeads(projectUUID: project)
-                digest = try await member.store.headsDigest(project: project)
-                for head in heads.values {
+                heads = try await member.store.strictWriterHeads(projectUUID: project)
+                digest = try await member.store.writerHeadsDigest(of: heads)
+                for (storedKey, head) in heads {
                     guard let manifest = try await member.store.manifest(
                         id: head.manifestID, projectUUID: project),
-                          manifest.project.uuid == project
+                          manifest.project.uuid == project,
+                          manifest.stream == head.key.stream,
+                          manifest.sessionID == head.key.sessionID,
+                          manifest.ownerGeneration == head.ownerGeneration,
+                          manifest.snapshotSeq == head.snapshotSeq,
+                          (manifest.keyGeneration ?? 1) == (head.keyGeneration ?? 1),
+                          !HydrangeaStoredHeadKey.isWriterDiscriminated(storedKey.streamKey)
+                            || storedKey.writerDeviceID == manifest.ownerDeviceID
                     else { throw HydrangeaStorageModeLoopbackError.missingHead(project) }
+                    await member.policy.noteVerifiedOwner(
+                        projectUUID: project, ownerDeviceID: manifest.ownerDeviceID)
+                    replicaSetsByLane[storedKey] = await member.policy.replicaSet(
+                        projectUUID: project, ownerDeviceID: manifest.ownerDeviceID) ?? []
                 }
             } catch {
                 errors.append(.init(projectUUID: project, message: String(describing: error)))
@@ -415,36 +427,51 @@ final class LoopbackMesh: @unchecked Sendable {
             } catch {
                 budget = nil
             }
-            let replicaSet = await member.policy.replicaSet(projectUUID: project)
             let owners = await member.policy.knownOwners(projectUUID: project)
             let connected = connectedPeers(for: member)
             let verdict = HydrangeaEvictionPlanner.evaluate(.init(
                 projectUUID: project, decision: decision,
                 ledgerState: ledgerState, headsDigest: digest,
-                headCount: heads.count, replicaSet: replicaSet,
+                headCount: heads.count,
                 knownOwners: owners, connectedPeers: connected,
                 inventory: inventory, overCap: budget?.overCap == true,
                 diskPressure: budget.map {
                     $0.effectiveRemainingBytes < HydrangeaStorageBudget.lowWaterBytes
                 } ?? false,
-                selfDeviceID: member.deviceID, now: now))
-            guard case .candidate(let required, let candidates, _) = verdict else {
+                selfDeviceID: member.deviceID, now: now,
+                replicaSetsByLane: replicaSetsByLane))
+            guard case .candidate(let laneRequirements, _) = verdict else {
                 if case .keep(let reason) = verdict {
                     kept.append(.init(projectUUID: project, reason: reason))
                 }
                 continue
             }
+            // Union only to address one round-trip; every reply is still counted per lane below.
+            let candidates = laneRequirements.values.reduce(into: Set<String>()) {
+                $0.formUnion($1.confirmationCandidates)
+            }
 
-            let confirmed = await member.coordinator.confirmedHolders(
+            let confirmed = await member.coordinator.confirmedHoldersByLane(
                 projectUUID: project, heads: heads, among: candidates)
-            guard confirmed.count >= required else {
+            guard heads.keys.allSatisfy({ storedKey in
+                guard let requirement = laneRequirements[storedKey], requirement.required > 0
+                else { return false }
+                return confirmed[storedKey, default: []].count >= requirement.required
+            }) else {
                 kept.append(.init(projectUUID: project, reason: .confirmationInsufficient))
                 continue
             }
-            let stillConfirmed = await member.coordinator.confirmedHolders(
+            let stillConnected = confirmed.values.reduce(into: Set<String>()) {
+                $0.formUnion($1)
+            }.intersection(connectedPeers(for: member))
+            let stillConfirmed = await member.coordinator.confirmedHoldersByLane(
                 projectUUID: project, heads: heads,
-                among: confirmed.intersection(connectedPeers(for: member)))
-            guard stillConfirmed.count >= required else {
+                among: stillConnected)
+            guard heads.keys.allSatisfy({ storedKey in
+                guard let requirement = laneRequirements[storedKey], requirement.required > 0
+                else { return false }
+                return stillConfirmed[storedKey, default: []].count >= requirement.required
+            }) else {
                 kept.append(.init(projectUUID: project, reason: .confirmationDisconnected))
                 continue
             }

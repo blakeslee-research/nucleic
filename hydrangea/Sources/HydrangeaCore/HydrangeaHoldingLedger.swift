@@ -1,11 +1,34 @@
 import Foundation
 
 public enum HydrangeaHoldingReason: String, Codable, Sendable, Equatable {
+    /// This device owns at least one verified project-content writer lane. Other writers may still
+    /// impose replica or pinned obligations on the aggregate project decision.
     case owner
+    /// A durable local tenancy holds this project's content here: a live Project row, a
+    /// materialized namespace binding, a registered applied-pin marker, or an in-flight
+    /// acquisition journal. Assigned like `.owner`, exempt from the cap for the same reason
+    /// (it is the user's own work, not a replication obligation), and never a whole-project
+    /// eviction candidate while any of that tenancy survives. Only durable tenancy may enter
+    /// this reason — a placement decision cannot synthesize it.
+    case materialized
     case pinned
     case replica
     case unassigned
     case unknown
+
+    /// Holding ledgers outlive the build that wrote them. A downgraded reader therefore maps a
+    /// reason introduced by a newer build to `.unknown`, which is fail-closed for eviction. This
+    /// raw-value enum has no storage for the unrecognised spelling, so the original string cannot
+    /// be preserved; re-encoding intentionally writes the stable `"unknown"` fallback instead.
+    public init(from decoder: Decoder) throws {
+        let rawValue = try decoder.singleValueContainer().decode(String.self)
+        self = Self(rawValue: rawValue) ?? .unknown
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
 }
 
 public struct HydrangeaHoldingLedger: Codable, Sendable, Equatable {
@@ -63,7 +86,7 @@ public struct HydrangeaHoldingLedger: Codable, Sendable, Equatable {
             {
                 throw HydrangeaHoldingLedgerValidationError.inconsistentAssignment
             }
-        case .owner, .pinned, .replica:
+        case .owner, .materialized, .pinned, .replica:
             guard unassignedSince == nil, previousAssignedReason == nil else {
                 throw HydrangeaHoldingLedgerValidationError.inconsistentAssignment
             }
@@ -95,7 +118,7 @@ public struct HydrangeaHoldingLedger: Codable, Sendable, Equatable {
                 unassignedSince: holdingReason == .unassigned ? (unassignedSince ?? now) : now,
                 lastAcceptedHeadAt: lastAcceptedHeadAt,
                 updatedAt: now)
-        case .owner, .pinned, .replica:
+        case .owner, .materialized, .pinned, .replica:
             return HydrangeaHoldingLedger(
                 projectUUID: projectUUID,
                 holdingReason: reason,
@@ -112,7 +135,7 @@ public struct HydrangeaHoldingLedger: Codable, Sendable, Equatable {
 
     private static func isAssigned(_ reason: HydrangeaHoldingReason) -> Bool {
         switch reason {
-        case .owner, .pinned, .replica: true
+        case .owner, .materialized, .pinned, .replica: true
         case .unassigned, .unknown: false
         }
     }

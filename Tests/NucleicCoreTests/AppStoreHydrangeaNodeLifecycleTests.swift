@@ -389,13 +389,14 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         defer { fixture.cleanup() }
         // A cloneable origin makes the peer an eligible *cloner*, so one dispatch exercises both
         // node-routed request kinds: `createProject`, then `startChat` into the cloned project.
-        try await fixture.repo.addBareRemote()
+        let cloneURL = try await fixture.repo.addPublishablePlaceholderOrigin(
+            repository: "node-routing")
         let project = try #require(await fixture.store.addProject(
             name: "demo", rootPath: fixture.repo.root, defaultBranch: "main"))
         // Pin the descriptor so the scorer runs off a cached repo identity rather than a git probe.
         fixture.store.projectDescriptorCache[project.id] = ProjectDescriptor(
             projectID: project.id, name: project.name, rootCommitSHA: "root-commit",
-            normalizedRemote: nil, defaultBranch: "main")
+            normalizedRemote: nil, defaultBranch: "main", cloneURL: cloneURL)
 
         let peerID = "peer-runner"
         let runner = RunnerPresence(
@@ -442,10 +443,78 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         let sent = client.snapshot().sentCommands
         #expect(sent.map(sentCommandLabel) == ["project", "chat", "listSessions", "listDashboard"])
         #expect(sent.allSatisfy { $0.deviceID == peerID })
+        #expect(client.recordedCreateProjectRequests().map(\.gitURL) == [cloneURL])
         // Each correlated request carried its own id — the chat is not a replay of the clone.
         let correlated = sent.compactMap(requestID(of:))
         #expect(correlated.count == 2)
         #expect(Set(correlated).count == 2)
+
+        await fixture.store.stopSyncServer()
+    }
+
+    /// A reachable peer that has not proved unified-projection readiness is never a dispatch
+    /// destination. The scorer's eligibility test reads `projectionHostIsReady` off the node's
+    /// candidate snapshot, which the host fills from `HydrangeaPlacementFacts.readyHostIDs`, so the
+    /// refusal happens in every tier — including the clone tier this fixture would otherwise take.
+    /// Unknown readiness fails closed: the chat parks rather than landing on a host whose rows the
+    /// viewer is already hard-blocking behind "Update Nucleic on <Mac>".
+    @Test func anUnreadyPeerIsNeverADispatchDestination() async throws {
+        let runtime = AppHydrangeaNodeRuntime()
+        runtime.installOverride()
+        defer {
+            AppStore.hydrangeaNodeServerDependenciesOverride = nil
+        }
+
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        let cloneURL = try await fixture.repo.addPublishablePlaceholderOrigin(
+            repository: "unready-routing")
+        let project = try #require(await fixture.store.addProject(
+            name: "demo", rootPath: fixture.repo.root, defaultBranch: "main"))
+        fixture.store.projectDescriptorCache[project.id] = ProjectDescriptor(
+            projectID: project.id, name: project.name, rootCommitSHA: "root-commit",
+            normalizedRemote: nil, defaultBranch: "main", cloneURL: cloneURL)
+
+        let peerID = "peer-unready"
+        let runner = RunnerPresence(
+            hostName: "Unready", kind: .mac, canRunAgents: true, acceptsMeshDispatch: true,
+            activeSessionCount: 0, backends: [], projects: [], canCreateProjects: true,
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        _ = try await fixture.database.ingestCasts([WireCast(
+            originHostID: peerID,
+            channel: MeshCastChannel.runnerPresence,
+            castSeq: 1,
+            mode: .state,
+            key: peerID,
+            typeID: RunnerPresence.typeID,
+            payload: try #require(runner.encodedCastPayload()),
+            sentAt: Date(timeIntervalSince1970: 1_700_000_000))])
+
+        await fixture.store.startSyncServer(additionalListeners: [AppLifecycleListener()])
+        let client = try #require(runtime.clientRuntime())
+
+        // Everything the ready case has *except* readiness: live, acknowledging dispatch, and
+        // advertising a runner card that can create projects from the clone URL.
+        client.emitPresence([unreadyPeerPresence(peerID, label: "Unready")])
+        #expect(await hydrangeaEventually {
+            await MainActor.run { fixture.store.meshPeers.contains { $0.deviceID == peerID } }
+        })
+        #expect(!fixture.store.projectionHostIsReady(peerID))
+
+        client.autoAnswerProjectCreated { requestID in
+            WireProjectCreated(requestID: requestID, projectID: ProjectID.generate(), name: "demo")
+        }
+        client.autoAnswerChat { requestID in
+            WireChatStarted(requestID: requestID, sessionID: SessionID(rawValue: "never-landed"))
+        }
+
+        let landing = await fixture.store.dispatchChatToMesh(project: project, message: "hello")
+        #expect(landing?.hostID == nil)
+        // Not merely unanswered — nothing was ever offered to the peer.
+        let sent = client.snapshot().sentCommands.map(sentCommandLabel)
+        #expect(!sent.contains("project"))
+        #expect(!sent.contains("chat"))
+        #expect(client.recordedCreateProjectRequests().isEmpty)
 
         await fixture.store.stopSyncServer()
     }
@@ -1484,19 +1553,39 @@ struct AppStoreHydrangeaNodeLifecycleTests {
             kind: .mac)
     }
 
+    /// A connected peer that passes the two-part unified-projection readiness gate (§10.7).
+    ///
+    /// Readiness used to be an AppStore-only prefilter, so a peer built by hand here still reached
+    /// the dispatch engine. Slice 3 moves `projectionHostIsReady` into the node's candidate
+    /// snapshot (`HydrangeaPlacementFacts.readyHostIDs`), where the scorer rejects an unready host
+    /// in *every* tier — preview and engine now agree, and both fail closed. Minting through the
+    /// shared readiness fixture is what keeps these node-lifecycle cases about the node.
     private func peerPresence(
         _ deviceID: String,
         label: String,
         transport: SyncTransportHint? = nil,
         canReceiveSessionTransfer: Bool = false
     ) -> PeerClient.PeerPresence {
+        MeshReadinessFixture.readyPeer(
+            deviceID,
+            label: label,
+            transport: transport,
+            canReceiveSessionTransfer: canReceiveSessionTransfer,
+            canAcknowledgeDispatch: true)
+    }
+
+    /// The same peer with both readiness halves withheld — no `canServeUnifiedProjection`, no
+    /// `com.nucleic.projection` facet — which is exactly how a Mac running a build that predates
+    /// the gate presents itself.
+    private func unreadyPeerPresence(
+        _ deviceID: String,
+        label: String
+    ) -> PeerClient.PeerPresence {
         PeerClient.PeerPresence(
             deviceID: deviceID,
             label: label,
             kind: .mac,
             connected: true,
-            transport: transport,
-            canReceiveSessionTransfer: canReceiveSessionTransfer,
             canAcknowledgeDispatch: true)
     }
 

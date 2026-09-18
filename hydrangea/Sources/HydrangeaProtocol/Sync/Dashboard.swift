@@ -289,6 +289,8 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
     /// `startChatDirect`, which has no such setting) and the accepting host keeps its own value —
     /// the behaviour every client had before this field existed.
     public let sshOverCloudflared: Bool?
+    /// Exact origin checkout to use for an applied-holder/materialized start.
+    public let materializedCheckout: HydrangeaMaterializationPin?
 
     public init(
         projectID: ProjectID, message: String, model: String? = nil, effort: String? = nil,
@@ -296,7 +298,8 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         attachments: [WireAttachment] = [], requestID: String? = nil,
         hydrangeaOriginDeviceID: String? = nil, intelligence: Int? = nil,
         ship: Bool? = nil, worktreeMode: String? = nil, sshOverCloudflared: Bool? = nil,
-        startOnRequestingDevice: Bool = false
+        startOnRequestingDevice: Bool = false,
+        materializedCheckout: HydrangeaMaterializationPin? = nil
     ) {
         self.projectID = projectID
         self.message = message
@@ -313,12 +316,13 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         self.ship = ship
         self.worktreeMode = worktreeMode
         self.sshOverCloudflared = sshOverCloudflared
+        self.materializedCheckout = materializedCheckout
     }
 
     private enum CodingKeys: String, CodingKey {
         case projectID, message, model, effort, baseBranch, useWorktree, auto, attachments
         case requestID, intelligence, ship, worktreeMode, sshOverCloudflared
-        case startOnRequestingDevice
+        case startOnRequestingDevice, materializedCheckout
         // Pinned to its pre-Hydrangea spelling — the wire key predates the rename.
         case hydrangeaOriginDeviceID = "covalenceOriginDeviceID"
         // Older wire key still emitted by peers from two renames ago. Decoded as a fallback and
@@ -348,6 +352,8 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         // Absent stays `nil` — distinct from `false`, which is the origin device telling this host
         // to turn the tunnel off.
         sshOverCloudflared = try c.decodeIfPresent(Bool.self, forKey: .sshOverCloudflared)
+        materializedCheckout = try c.decodeIfPresent(
+            HydrangeaMaterializationPin.self, forKey: .materializedCheckout)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -371,6 +377,7 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         try c.encodeIfPresent(ship, forKey: .ship)
         try c.encodeIfPresent(worktreeMode, forKey: .worktreeMode)
         try c.encodeIfPresent(sshOverCloudflared, forKey: .sshOverCloudflared)
+        try c.encodeIfPresent(materializedCheckout, forKey: .materializedCheckout)
         // Dual-emit the legacy key so pre-rename peers still read the origin marker.
         try c.encodeIfPresent(hydrangeaOriginDeviceID, forKey: .legacyHydrangeaOriginDeviceID)
     }

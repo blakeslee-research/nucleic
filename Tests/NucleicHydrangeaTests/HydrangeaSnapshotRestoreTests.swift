@@ -1,6 +1,12 @@
 import Foundation
 import Testing
 
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
+
 @testable import NucleicCore
 import NucleicProtocol
 
@@ -628,6 +634,47 @@ struct HydrangeaSnapshotRestoreTests {
         #expect(m2?.parentManifest == first)
     }
 
+    @Test func projectHistoryResumesItsWriterLaneBesideAnotherWriter() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+
+        let first = try #require(try await snapshotter.snapshotHistory(
+            project: projectRef(), sessionID: nil, repoPath: f.repoA,
+            ref: "refs/heads/main", originSafeSHA: nil,
+            ownerDeviceID: "host-A", ownerGeneration: 1))
+        let foreignManifest = HydrangeaManifest(
+            project: projectRef(), stream: .history, sessionID: nil,
+            ownerDeviceID: "host-B", ownerGeneration: 20, snapshotSeq: 4,
+            payloadKind: .gitPack, shards: [], createdAtMs: 20)
+        let sealedForeign = try foreignManifest.sealed(with: HydrangeaCrypto(projectKey: key))
+        try await store.putManifest(
+            ciphertext: sealedForeign.ciphertext, expectedID: sealedForeign.id,
+            projectUUID: projectUUID)
+        try await store.advanceHead(foreignManifest.head(manifestID: sealedForeign.id))
+
+        try f.write("second.txt", "writer A moves\n", in: f.repoA)
+        try await f.sh(["add", "second.txt"], in: f.repoA)
+        try await f.sh(["commit", "-m", "writer A second"], in: f.repoA)
+        let second = try #require(try await snapshotter.snapshotHistory(
+            project: projectRef(), sessionID: nil, repoPath: f.repoA,
+            ref: "refs/heads/main", originSafeSHA: nil,
+            ownerDeviceID: "host-A", ownerGeneration: 1))
+        let secondManifest = try #require(
+            try await store.manifest(id: second, projectUUID: projectUUID))
+        #expect(secondManifest.snapshotSeq == 2)
+        #expect(secondManifest.parentManifest == first)
+        let heads = await store.writerHeads(projectUUID: projectUUID)
+        let streamKey = HydrangeaStreamKey(
+            projectUUID: projectUUID, stream: .history, sessionID: nil)
+        #expect(heads[HydrangeaStoredHeadKey(
+            streamKey: streamKey, writerDeviceID: "host-A")]?.manifestID == second)
+        #expect(heads[HydrangeaStoredHeadKey(
+            streamKey: streamKey, writerDeviceID: "host-B")]?.manifestID
+            == sealedForeign.id)
+    }
+
     // MARK: - Native transcript chain
 
     @Test func nativeTranscriptSegmentsAndRebaseRoundTrip() async throws {
@@ -812,6 +859,27 @@ struct HydrangeaSnapshotRestoreTests {
     /// persist a chain link to objects it doomed. The interleaving is forced with a git shim
     /// that parks the capture inside `commit-tree` — after the epoch is read, before the anchor
     /// write — rather than raced on timing.
+    /// Writes an executable shim whose descriptor cannot escape into a concurrent child.
+    ///
+    /// `Data.write(to:)` followed by a chmod leaves a writable descriptor on the shim open for a
+    /// moment, and these tests fork git children the whole time: a child that inherits that
+    /// descriptor holds the shim open for writing, and the `execve` of the shim then fails with
+    /// `ETXTBSY`. `O_CLOEXEC` keeps the descriptor out of every child, and `fchmod` sets the mode
+    /// on the descriptor rather than relying on the umask, so the file is complete, executable,
+    /// and closed before anything runs it.
+    private func writeExecutableShim(_ contents: String, to url: URL) throws {
+        let descriptor = open(url.path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o755)
+        guard descriptor >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { close(descriptor) }
+        guard fchmod(descriptor, 0o755) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
+        try handle.write(contentsOf: Data(contents.utf8))
+    }
+
     /// A git shim that parks the FIRST invocation whose argv contains `token` and lets every
     /// later call — including the retire's own `update-ref -d` — through, so a `dropAnchorRefs`
     /// can land at a chosen point inside a capture and complete while that capture waits.
@@ -819,7 +887,7 @@ struct HydrangeaSnapshotRestoreTests {
         _ f: Fixture, token: String, parked: String, release: String
     ) throws -> String {
         let shim = f.root.appendingPathComponent("git-shim-\(token).sh").path
-        try Data(
+        try writeExecutableShim(
             """
             #!/bin/sh
             for a in "$@"; do
@@ -829,9 +897,8 @@ struct HydrangeaSnapshotRestoreTests {
               fi
             done
             exec git "$@"
-            """.utf8
-        ).write(to: URL(fileURLWithPath: shim))
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: shim)
+            """,
+            to: URL(fileURLWithPath: shim))
         return shim
     }
 
@@ -989,7 +1056,7 @@ struct HydrangeaSnapshotRestoreTests {
         let shim = f.root.appendingPathComponent("git-shim.sh").path
         // Parks the FIRST commit-tree only; every other git call (including the retire's own
         // `update-ref -d`) passes straight through, so the drop can land while we wait.
-        try Data(
+        try writeExecutableShim(
             """
             #!/bin/sh
             for a in "$@"; do
@@ -999,10 +1066,8 @@ struct HydrangeaSnapshotRestoreTests {
               fi
             done
             exec git "$@"
-            """.utf8
-        ).write(to: URL(fileURLWithPath: shim))
-        try FileManager.default.setAttributes(
-            [.posixPermissions: 0o755], ofItemAtPath: shim)
+            """,
+            to: URL(fileURLWithPath: shim))
 
         let snapshotter = HydrangeaSnapshotter(
             git: GitRunner(executable: shim), store: store, keyProvider: { [key] _ in key })
@@ -2067,5 +2132,2326 @@ struct HydrangeaSnapshotRestoreTests {
 
         #expect(
             try await f.fingerprint(of: f.restoredWT, branch: cut.ctx.branch) == cut.rootPrint)
+    }
+
+    // MARK: - Segmented self-contained project history
+
+    /// The relay's per-manifest ciphertext ceiling, restated here so a segment assertion reads as
+    /// the limit it is about rather than as a magic number.
+    private var relayLimit: UInt64 { HydrangeaSyncCoordinator.defaultRelayPayloadLimit }
+
+    /// Deterministic pseudo-random bytes: incompressible, so an object's packed size stays close
+    /// to its stored size and the segmentation arithmetic is exercised for real.
+    private func randomish(_ count: Int, seed: UInt64) -> Data {
+        var state = seed | 1
+        var out = Data(capacity: count + 8)
+        while out.count < count {
+            state ^= state << 13
+            state ^= state >> 7
+            state ^= state << 17
+            withUnsafeBytes(of: state.littleEndian) { out.append(contentsOf: $0) }
+        }
+        return Data(out.prefix(count))
+    }
+
+    private func commitBlobs(
+        _ f: Fixture, count: Int, bytes: Int, compressible: Bool, prefix: String, seed: UInt64 = 1,
+        message: String = "bulk"
+    ) async throws {
+        for index in 0..<count {
+            let payload = compressible
+                ? Data(String(repeating: "\(prefix)-\(index) ", count: bytes / 8).utf8.prefix(bytes))
+                : randomish(bytes, seed: seed &+ UInt64(index) &* 0x9E37_79B9_7F4A_7C15)
+            try payload.write(
+                to: URL(fileURLWithPath: f.repoA).appendingPathComponent("\(prefix)-\(index).bin"))
+        }
+        try await f.sh(["add", "-A"], in: f.repoA)
+        try await f.sh(["commit", "-m", message], in: f.repoA)
+    }
+
+    private func snapshotter(_ store: HydrangeaShardStore) -> HydrangeaSnapshotter {
+        HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+    }
+
+    private func captureHistory(
+        _ f: Fixture, _ snapshotter: HydrangeaSnapshotter, ref: String = "refs/heads/main",
+        device: String = "host-A", generation: UInt64 = 1, keyGeneration: UInt64? = nil,
+        reseed: Bool = false, repoPath: String? = nil
+    ) async throws -> HydrangeaSnapshotter.ProjectHistoryOutcome {
+        try await snapshotter.snapshotProjectHistoryGroup(
+            project: projectRef(), sessionID: nil, repoPath: repoPath ?? f.repoA, ref: ref,
+            ownerDeviceID: device, ownerGeneration: generation, keyGeneration: keyGeneration,
+            reseed: reseed)
+    }
+
+    private func captured(
+        _ outcome: HydrangeaSnapshotter.ProjectHistoryOutcome
+    ) throws -> HydrangeaSnapshotter.ProjectHistoryGroup {
+        guard case .captured(let group) = outcome else {
+            Issue.record("expected a captured group, got \(outcome)")
+            throw HydrangeaProjectHistoryError.emptyGroup
+        }
+        return group
+    }
+
+    private func prepared(
+        _ outcome: HydrangeaSnapshotter.PreparedProjectHistoryCaptureOutcome
+    ) throws -> HydrangeaSnapshotter.PreparedProjectHistoryCapture {
+        guard case .prepared(let capture) = outcome else {
+            Issue.record("expected a prepared history capture, got \(outcome)")
+            throw HydrangeaProjectHistoryError.emptyGroup
+        }
+        return capture
+    }
+
+    private func budget(
+        objects: UInt64 = .max, expanded: UInt64 = .max, single: UInt64 = .max,
+        ciphertext: UInt64 = .max, segments: UInt32 = .max, elapsed: UInt64 = 60
+    ) -> HydrangeaProjectHistoryCaptureBudget {
+        HydrangeaProjectHistoryCaptureBudget(
+            maxTraversedObjects: objects, maxExpandedObjectBytes: expanded,
+            maxSingleObjectBytes: single, maxCiphertextBytes: ciphertext,
+            maxSegments: segments, maxElapsedSeconds: elapsed)
+    }
+
+    private func prepareHistory(
+        _ f: Fixture, store: HydrangeaShardStore, refs: [String] = ["refs/heads/main"],
+        budget: HydrangeaProjectHistoryCaptureBudget, reseed: Bool = true,
+        git: GitRunner = GitRunner()
+    ) async throws -> HydrangeaSnapshotter.PreparedProjectHistoryCaptureOutcome {
+        try await HydrangeaSnapshotter(
+            git: git, store: store, keyProvider: { [key] _ in key }
+        ).prepareProjectHistoryCapture(
+            project: projectRef(), repoPath: f.repoA, refs: refs,
+            ownerDeviceID: "host-A", ownerGeneration: 1, reseed: reseed, budget: budget)
+    }
+
+    @Test func historyCaptureStopsAtTheConfiguredObjectBudgetBeforePublishing() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+
+        await #expect(throws: HydrangeaProjectHistoryError.captureBudgetExceeded(
+            dimension: .objectCount, limit: 0, observedAtLeast: 1)
+        ) {
+            _ = try await self.prepareHistory(
+                f, store: store, budget: self.budget(objects: 0))
+        }
+        #expect(await store.writerHeads(projectUUID: projectUUID).isEmpty)
+        #expect(await store.historyBranchIndex(projectUUID: projectUUID) == nil)
+    }
+
+    @Test func sharedBudgetCountsTraversalsAcrossRefsNotGlobalUniqueObjects() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        try await f.sh(["branch", "work", "main"], in: f.repoA)
+        let traversal = try await f.sh(
+            ["rev-list", "--objects", "--no-object-names", "refs/heads/main"], in: f.repoA)
+        let perRef = UInt64(traversal.split(whereSeparator: \.isNewline).count)
+        #expect(perRef > 0)
+        #expect(HydrangeaProjectHistoryCaptureBudget.standard.maxTraversedObjects == 2_000_000)
+
+        // Force the second ref traversal to expose the same object IDs as the first. The meter is
+        // intentionally shared across refs and charges traversal work, not global cardinality.
+        let shim = f.root.appendingPathComponent("git-repeat-traversal.sh")
+        try writeExecutableShim(
+            "#!/bin/sh\n"
+                + "if [ \"$1\" = rev-list ] && [ \"$2\" = --objects ] "
+                + "&& [ \"$3\" = --no-object-names ]; then \n"
+                + "  exec /usr/bin/git rev-list --objects --no-object-names \"$4\"\n"
+                + "fi\nexec /usr/bin/git \"$@\"\n",
+            to: shim)
+
+        await #expect(throws: HydrangeaProjectHistoryError.captureBudgetExceeded(
+            dimension: .objectCount, limit: perRef, observedAtLeast: perRef + 1)
+        ) {
+            _ = try await self.prepareHistory(
+                f, store: store, refs: ["refs/heads/main", "refs/heads/work"],
+                budget: self.budget(objects: perRef),
+                git: GitRunner(executable: shim.path))
+        }
+    }
+
+    @Test func historyCaptureStopsAtTheConfiguredExpandedAndSingleObjectBudgets() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+
+        let expandedStore = HydrangeaShardStore(
+            root: f.root.appendingPathComponent("expanded-budget"),
+            keyProvider: { [key] _ in key })
+        do {
+            _ = try await prepareHistory(
+                f, store: expandedStore, budget: budget(expanded: 0))
+            Issue.record("expected the expanded-byte budget to refuse capture")
+        } catch let HydrangeaProjectHistoryError.captureBudgetExceeded(
+            dimension, limit, observedAtLeast)
+        {
+            #expect(dimension == .expandedObjectBytes)
+            #expect(limit == 0)
+            #expect(observedAtLeast > 0)
+        }
+
+        let singleStore = HydrangeaShardStore(
+            root: f.root.appendingPathComponent("single-object-budget"),
+            keyProvider: { [key] _ in key })
+        do {
+            _ = try await prepareHistory(
+                f, store: singleStore, budget: budget(single: 0))
+            Issue.record("expected the single-object budget to refuse capture")
+        } catch let HydrangeaProjectHistoryError.captureBudgetExceeded(
+            dimension, limit, observedAtLeast)
+        {
+            #expect(dimension == .singleObjectBytes)
+            #expect(limit == 0)
+            #expect(observedAtLeast > 0)
+        }
+        #expect(await expandedStore.writerHeads(projectUUID: projectUUID).isEmpty)
+        #expect(await singleStore.writerHeads(projectUUID: projectUUID).isEmpty)
+    }
+
+    @Test func historyCaptureNeverPreparesMoreThanTheConfiguredSegmentBudget() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        await #expect(throws: HydrangeaProjectHistoryError.captureBudgetExceeded(
+            dimension: .segmentCount, limit: 0, observedAtLeast: 1)
+        ) {
+            _ = try await self.prepareHistory(
+                f, store: store, budget: self.budget(segments: 0))
+        }
+        #expect(await store.writerHeads(projectUUID: projectUUID).isEmpty)
+    }
+
+    @Test func ciphertextBudgetIsAggregateAcrossDefaultAndCurrentBranches() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        try await f.sh(["checkout", "-q", "-b", "work"], in: f.repoA)
+        try f.write("work.txt", "branch-only\n", in: f.repoA)
+        try await f.sh(["add", "work.txt"], in: f.repoA)
+        try await f.sh(["commit", "-m", "work"], in: f.repoA)
+        let refs = ["refs/heads/main", "refs/heads/work"]
+
+        let measuringStore = HydrangeaShardStore(
+            root: f.root.appendingPathComponent("cipher-measure"),
+            keyProvider: { [key] _ in key })
+        let measured = try prepared(try await prepareHistory(
+            f, store: measuringStore, refs: refs, budget: budget()))
+        #expect(measured.groups.count == 2)
+        let firstBranchBytes = measured.groups[0].totalCiphertextBytes
+
+        let limitedStore = HydrangeaShardStore(
+            root: f.root.appendingPathComponent("cipher-limited"),
+            keyProvider: { [key] _ in key })
+        do {
+            _ = try await prepareHistory(
+                f, store: limitedStore, refs: refs,
+                budget: budget(ciphertext: firstBranchBytes))
+            Issue.record("expected aggregate ciphertext budget refusal on the second branch")
+        } catch let HydrangeaProjectHistoryError.captureBudgetExceeded(
+            dimension, limit, observedAtLeast)
+        {
+            #expect(dimension == .ciphertextBytes)
+            #expect(limit == firstBranchBytes)
+            #expect(observedAtLeast > limit)
+        }
+        #expect(await limitedStore.writerHeads(projectUUID: projectUUID).isEmpty)
+    }
+
+    @Test func elapsedBudgetCancelsTheGitProcessGroupAndAllStreamingPumps() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let marker = f.root.appendingPathComponent("elapsed-git-started")
+        let shim = f.root.appendingPathComponent("elapsed-git.sh")
+        try writeExecutableShim(
+            """
+            #!/bin/sh
+            : > "\(marker.path)"
+            trap '' TERM
+            /bin/sleep 30
+            """,
+            to: shim)
+
+        do {
+            _ = try await prepareHistory(
+                f, store: store, budget: budget(elapsed: 1), git: GitRunner(executable: shim.path))
+            Issue.record("expected the whole-attempt deadline")
+        } catch let HydrangeaProjectHistoryError.captureBudgetExceeded(
+            dimension, limit, observedAtLeast)
+        {
+            #expect(dimension == .elapsedSeconds)
+            #expect(limit == 1)
+            #expect(observedAtLeast >= 2)
+        }
+        #expect(FileManager.default.fileExists(atPath: marker.path))
+        #expect(await store.writerHeads(projectUUID: projectUUID).isEmpty)
+    }
+
+    private func segmentManifests(
+        _ group: HydrangeaSnapshotter.ProjectHistoryGroup, store: HydrangeaShardStore
+    ) async throws -> [HydrangeaManifest] {
+        var out: [HydrangeaManifest] = []
+        for id in group.segmentManifestIDs {
+            out.append(try #require(await store.manifest(id: id, projectUUID: projectUUID)))
+        }
+        return out
+    }
+
+    private func packBytes(
+        _ manifest: HydrangeaManifest, store: HydrangeaShardStore
+    ) async throws -> Data {
+        try await HydrangeaPayload.assemble(
+            manifest.shards, projectUUID: projectUUID,
+            crypto: HydrangeaCrypto(projectKey: key), store: store)
+    }
+
+    /// The load-bearing claim of the whole design: hand each segment's bytes to git in a repo that
+    /// holds nothing else and let git index it. A thin pack — one whose deltas lean on objects it
+    /// does not carry — fails here with unresolved deltas, which is the failure this proves absent.
+    private func expectIndexesStandalone(_ pack: Data, _ f: Fixture, _ label: String) async throws {
+        let dir = f.root.appendingPathComponent("indexpack-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try await f.sh(["init", "--bare", "-b", "main", "."], in: dir.path)
+        let packURL = dir.appendingPathComponent("segment.pack")
+        try pack.write(to: packURL)
+        let result = try await f.git.run(["index-pack", packURL.path], in: dir.path)
+        #expect(result.ok, "\(label): git index-pack rejected the segment: \(result.stderr)")
+    }
+
+    /// A repo whose history is far larger than the relay limit but compresses to almost nothing:
+    /// batching is driven by git's reported object sizes, so this still segments, and every segment
+    /// lands comfortably under the ciphertext ceiling.
+    @Test func compressibleHistorySegmentsAndEachSegmentIndexesAlone() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        try await commitBlobs(
+            f, count: 9, bytes: 1 << 20, compressible: true, prefix: "text", message: "bulk text")
+
+        let group = try captured(try await captureHistory(f, snapshotter(store)))
+        #expect(group.coverage == .full)
+        #expect(group.ref == "refs/heads/main")
+        #expect(group.segmentManifestIDs.count > 1)
+
+        let manifests = try await segmentManifests(group, store: store)
+        for (index, manifest) in manifests.enumerated() {
+            let segment = try #require(manifest.historySegment)
+            #expect(segment.captureID == group.captureID)
+            #expect(segment.index == UInt32(index))
+            #expect(segment.count == UInt32(manifests.count))
+            #expect(segment.coverage == .full)
+            #expect(manifest.branch == "refs/heads/main")
+            #expect(manifest.branchTipSHA == group.branchTipSHA)
+            #expect(manifest.snapshotSeq == group.firstSnapshotSeq + UInt64(index))
+            #expect(manifest.parentManifest == (index == 0 ? nil : group.segmentManifestIDs[index - 1]))
+
+            let bytes = manifest.shards.reduce(UInt64(0)) { $0 + $1.byteCount }
+            #expect(bytes <= relayLimit)
+            try await expectIndexesStandalone(
+                try await packBytes(manifest, store: store), f, "segment \(index)")
+        }
+        #expect(group.directLinkRequiredSegments.isEmpty)
+
+        // One head for the whole group, and it is the last segment.
+        let heads = try await store.strictWriterHeads(projectUUID: projectUUID)
+        let key = HydrangeaStoredHeadKey(
+            streamKey: HydrangeaStreamKey(
+                projectUUID: projectUUID, stream: .history, sessionID: nil),
+            writerDeviceID: "host-A")
+        #expect(heads[key]?.manifestID == group.headManifestID)
+        #expect(heads[key]?.snapshotSeq == group.lastSnapshotSeq)
+        #expect(heads.count == 1)
+
+        // Re-running against the unchanged tip is a no-op, not a second group.
+        #expect(try await captureHistory(f, snapshotter(store)) == .unchanged)
+    }
+
+    /// Incompressible objects put the bisection on the hook: a candidate that seals above the
+    /// ceiling is *repacked* at the exact midpoint of its sorted ID interval, so two independent
+    /// runs over one history agree on every boundary — checked here by the deterministic AEAD's
+    /// shard IDs, which are equal only if the packs are byte-identical.
+    @Test func incompressibleHistoryBisectsDeterministically() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        try await commitBlobs(
+            f, count: 3, bytes: 2 << 20, compressible: false, prefix: "rand", seed: 0x5EED,
+            message: "bulk random")
+
+        let first = makeStore(f)
+        let a = try captured(try await captureHistory(f, snapshotter(first)))
+        let second = HydrangeaShardStore(
+            root: f.root.appendingPathComponent("store-b"), keyProvider: { [key] _ in key })
+        let b = try captured(try await captureHistory(f, snapshotter(second)))
+
+        #expect(a.segmentManifestIDs.count >= 2)
+        let shardsA = try await segmentManifests(a, store: first).map { $0.shards.map(\.id) }
+        let shardsB = try await segmentManifests(b, store: second).map { $0.shards.map(\.id) }
+        #expect(shardsA == shardsB)
+
+        for (index, manifest) in try await segmentManifests(a, store: first).enumerated() {
+            try await expectIndexesStandalone(
+                try await packBytes(manifest, store: first), f, "segment \(index)")
+        }
+    }
+
+    /// A single object bigger than the relay limit cannot be split by repacking — slicing its
+    /// ciphertext would not make the manifest relay-safe either. It stays whole and is reported as
+    /// direct-link-only rather than silently dropped or endlessly bisected.
+    @Test func oversizedSingleObjectStaysWholeAndIsReportedDirectOnly() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        try await commitBlobs(
+            f, count: 1, bytes: 5 << 20, compressible: false, prefix: "huge", seed: 0xC0FFEE,
+            message: "one huge blob")
+
+        let group = try captured(try await captureHistory(f, snapshotter(store)))
+        let manifests = try await segmentManifests(group, store: store)
+        #expect(group.directLinkRequiredSegments.count == 1)
+        let oversized = try #require(group.directLinkRequiredSegments.first)
+        let manifest = manifests[Int(oversized)]
+        #expect(manifest.shards.reduce(UInt64(0)) { $0 + $1.byteCount } > relayLimit)
+        // Every shard is still a ≤ 2 MiB slice; it is the manifest that is oversized, not a shard.
+        for shard in manifest.shards {
+            #expect(shard.byteCount <= UInt64(HydrangeaPayload.maxShardPlaintextBytes) + 4096)
+        }
+        try await expectIndexesStandalone(
+            try await packBytes(manifest, store: store), f, "oversized segment")
+        for other in manifests.indices where UInt32(other) != oversized {
+            #expect(manifests[other].shards.reduce(UInt64(0)) { $0 + $1.byteCount } <= relayLimit)
+        }
+    }
+
+    /// A ref that moved onto history the lane already holds still produces a capture: one
+    /// zero-shard segment that says "this ref now points here", rather than the group vanishing
+    /// and the promise going unrecorded.
+    @Test func emptyDeltaProducesOneZeroShardSegment() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        _ = try captured(try await captureHistory(f, snapshotter(store)))
+
+        try await f.sh(["branch", "dup", "main"], in: f.repoA)
+        let group = try captured(
+            try await captureHistory(f, snapshotter(store), ref: "refs/heads/dup"))
+
+        #expect(group.coverage == .selfContainedDelta)
+        #expect(group.segmentManifestIDs.count == 1)
+        #expect(group.totalCiphertextBytes == 0)
+        let manifest = try #require(
+            await store.manifest(id: group.headManifestID, projectUUID: projectUUID))
+        #expect(manifest.shards.isEmpty)
+        #expect(manifest.branch == "refs/heads/dup")
+        #expect(manifest.historySegment?.index == 0)
+        #expect(manifest.historySegment?.count == 1)
+        #expect(
+            manifest.branchTipSHA == (try await f.sh(["rev-parse", "refs/heads/main"], in: f.repoA)))
+    }
+
+    /// The head is published exactly once, for the final segment. This forces a throw *after* a
+    /// nonfinal segment has already been stored (the sequence space runs out mid-group) and checks
+    /// that the lane head is byte-for-byte what it was — the stored segment is an unheaded orphan,
+    /// not a half-published group.
+    @Test func throwAfterNonfinalSegmentLeavesOldHeadByteIdentical() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let crypto = HydrangeaCrypto(projectKey: key)
+        let oldTip = try await f.sh(["rev-parse", "refs/heads/main"], in: f.repoA)
+
+        // Plant a lane head one sequence below the ceiling: the next group gets exactly one more.
+        let planted = HydrangeaManifest(
+            project: projectRef(), stream: .history, sessionID: nil, branch: "refs/heads/main",
+            ownerDeviceID: "host-A", ownerGeneration: 1, snapshotSeq: UInt64.max - 1,
+            branchTipSHA: oldTip, payloadKind: .gitPack, shards: [], createdAtMs: 1)
+        let sealed = try planted.sealed(with: crypto)
+        try await store.putManifest(
+            ciphertext: sealed.ciphertext, expectedID: sealed.id, projectUUID: projectUUID)
+        try await store.advanceHead(planted.head(manifestID: sealed.id))
+        let digestBefore = try await store.headsDigest(project: projectUUID)
+
+        // A delta big enough to need more than one segment: segment 0 takes UInt64.max, segment 1
+        // has nowhere to go.
+        try await commitBlobs(
+            f, count: 3, bytes: 2 << 20, compressible: false, prefix: "over", seed: 0xBEEF,
+            message: "overflowing delta")
+        await #expect(throws: HydrangeaProjectHistoryError.sequenceOverflow) {
+            _ = try await captureHistory(f, snapshotter(store))
+        }
+
+        #expect(try await store.headsDigest(project: projectUUID) == digestBefore)
+        let heads = try await store.strictWriterHeads(projectUUID: projectUUID)
+        let headKey = HydrangeaStoredHeadKey(
+            streamKey: HydrangeaStreamKey(
+                projectUUID: projectUUID, stream: .history, sessionID: nil),
+            writerDeviceID: "host-A")
+        #expect(heads[headKey]?.manifestID == sealed.id)
+        #expect(heads[headKey]?.snapshotSeq == UInt64.max - 1)
+    }
+
+    /// A session's history keeps its origin-safe thin-pack behavior; segmented semantics are for
+    /// project lanes only, so a session ID here is refused rather than quietly reinterpreted.
+    @Test func projectHistoryProducerRefusesSessionScope() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        await #expect(throws: HydrangeaProjectHistoryError.sessionScoped) {
+            _ = try await self.snapshotter(store).snapshotProjectHistoryGroup(
+                project: self.projectRef(), sessionID: "sess-1", repoPath: f.repoA,
+                ref: "refs/heads/main", ownerDeviceID: "host-A", ownerGeneration: 1)
+        }
+        await #expect(throws: HydrangeaProjectHistoryError.invalidBranchRef("main")) {
+            _ = try await self.captureHistory(f, self.snapshotter(store), ref: "main")
+        }
+    }
+
+    /// The producer's footprint must track one 2 MiB chunk, never the size of the history it is
+    /// capturing — and *does not scale* is a claim about two sizes, so this captures a small
+    /// history and a ten-times-larger one through the same code and compares the maxima.
+    ///
+    /// The witness is ``HydrangeaStreamingInstrumentation``, not peak RSS. `VmHWM` was the witness
+    /// here and was wrong twice over: it is process-global, so a sibling test allocating in
+    /// parallel was charged to the capture under measurement (this test tripped under load and
+    /// passed only in a warmed process), and `/proc` does not exist on Darwin, so the assertion was
+    /// silently skipped on half the platforms it was supposed to protect. The counters measure the
+    /// claim itself — plaintext bytes alive at once — exactly and identically everywhere.
+    @Test func producerMemoryDoesNotScaleWithHistorySize() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let chunk = HydrangeaPayload.maxShardPlaintextBytes
+
+        // Incompressible, so the packs are about as big as the blobs and the two captures really
+        // are an order of magnitude apart rather than two piles of zlib.
+        try await commitBlobs(
+            f, count: 1, bytes: 4 << 20, compressible: false, prefix: "mem-small", seed: 0xD00D,
+            message: "small history")
+        let (smallOutcome, small) = try await HydrangeaStreamingInstrumentation.measure {
+            try await self.captureHistory(f, self.snapshotter(store))
+        }
+        _ = try captured(smallOutcome)
+
+        // Few, enormous objects on purpose: each lands in a segment of its own, so any producer
+        // that held a whole pack — or a whole shard list's plaintext — would show a 20 MiB step.
+        let blobBytes = 20 << 20
+        let blobs = 2
+        try await commitBlobs(
+            f, count: blobs, bytes: blobBytes, compressible: false, prefix: "mem", seed: 0xBEEF,
+            message: "memory budget")
+        let (largeOutcome, large) = try await HydrangeaStreamingInstrumentation.measure {
+            try await self.captureHistory(f, self.snapshotter(store))
+        }
+        let group = try captured(largeOutcome)
+        #expect(group.segmentManifestIDs.count >= blobs)
+
+        // The premise: the second capture really did push an order of magnitude more plaintext
+        // through. Without this the bound below would be satisfied by a producer that did nothing.
+        #expect(large.totalPlaintextBytes > UInt64(32 << 20))
+        #expect(large.totalPlaintextBytes > small.totalPlaintextBytes * 5)
+
+        // The claim: identical maxima despite that. `shard(fileURL:)` holds exactly one slice, so
+        // once a payload exceeds one chunk the high-water mark is the chunk size, forever.
+        #expect(small.maxHeldPlaintextBytes == chunk)
+        #expect(large.maxHeldPlaintextBytes == chunk)
+        // No pack-sized `Data` was ever allocated: the largest single plaintext is a slice.
+        #expect(large.maxPlaintextChunkBytes == chunk)
+        #expect(
+            large.plaintextChunkCount > small.plaintextChunkCount,
+            "the large capture should be more slices, not bigger ones")
+    }
+
+    // MARK: - history-branch-index.json
+
+    private func branchCacheURL(_ f: Fixture) -> URL {
+        f.storeRoot.appendingPathComponent(projectUUID.uuidString, isDirectory: true)
+            .appendingPathComponent(HydrangeaHistoryBranchIndex.fileName)
+    }
+
+    /// The cache is an accelerator, never an authority: deleted or corrupted, the next capture
+    /// rebuilds it by walking the writer's own lane and still produces a delta — the negatives came
+    /// from manifests this store holds, not from the file that was destroyed.
+    @Test func missingOrCorruptBranchCacheRebuildsFromTheExactLane() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        try await commitBlobs(
+            f, count: 2, bytes: 1 << 20, compressible: false, prefix: "base", seed: 0xA11CE,
+            message: "base history")
+        let full = try captured(try await captureHistory(f, snapshotter(store)))
+        #expect(full.coverage == .full)
+        try await f.sh(["branch", "side", "main"], in: f.repoA)
+        _ = try captured(try await captureHistory(f, snapshotter(store), ref: "refs/heads/side"))
+
+        let cached = try #require(await store.historyBranchIndex(projectUUID: projectUUID))
+        #expect(cached.writers.count == 1)
+        #expect(cached.writers[0].branches.map(\.ref) == ["refs/heads/main", "refs/heads/side"])
+
+        for corruption in ["", "{\"v\":1,\"writers\":[", "{\"v\":2,\"writers\":[]}"] {
+            try Data(corruption.utf8).write(to: branchCacheURL(f))
+            #expect(await store.historyBranchIndex(projectUUID: projectUUID) == nil)
+        }
+        try FileManager.default.removeItem(at: branchCacheURL(f))
+        #expect(await store.historyBranchIndex(projectUUID: projectUUID) == nil)
+
+        try await commitBlobs(
+            f, count: 1, bytes: 4096, compressible: true, prefix: "tiny", message: "one small step")
+        let delta = try captured(try await captureHistory(f, snapshotter(store)))
+        #expect(delta.coverage == .selfContainedDelta)
+        // The negatives really applied: a rebuilt-from-lane delta carries the new commit, not the
+        // 2 MiB of history the full group already covered.
+        #expect(delta.totalCiphertextBytes < full.totalCiphertextBytes / 4)
+        #expect(delta.segmentManifestIDs.count == 1)
+
+        let rebuilt = try #require(await store.historyBranchIndex(projectUUID: projectUUID))
+        #expect(rebuilt.writers.count == 1)
+        #expect(rebuilt.writers[0].branches.map(\.ref) == ["refs/heads/main", "refs/heads/side"])
+        let main = try #require(
+            rebuilt.branch(
+                ref: "refs/heads/main", writerDeviceID: "host-A", ownerGeneration: 1,
+                keyGeneration: 1))
+        #expect(main.manifestID == delta.headManifestID)
+        #expect(main.tipSHA == delta.branchTipSHA)
+        #expect(main.snapshotSeq == delta.lastSnapshotSeq)
+    }
+
+    /// One writer's cache entry can never license another writer's negative. A second device
+    /// capturing the same repo into the same store starts from nothing — even when the cache is
+    /// hand-forged to hand it the first writer's manifest.
+    @Test func twoWritersCachesNeverCrossAuthorizeNegatives() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        try await commitBlobs(
+            f, count: 2, bytes: 1 << 20, compressible: false, prefix: "shared", seed: 0xF00D,
+            message: "shared history")
+
+        let a = try captured(try await captureHistory(f, snapshotter(store), device: "host-A"))
+        #expect(a.coverage == .full)
+
+        // Forge B a cache entry that names A's manifest and A's tip, alongside A's genuine one. It
+        // is well-formed, so it survives decoding and validation — and must still be rejected when
+        // the lane it claims is actually inspected.
+        let real = try #require(await store.historyBranchIndex(projectUUID: projectUUID))
+        let forged = real.replacing(
+            writer: HydrangeaHistoryBranchIndex.Writer(
+                writerDeviceID: "host-B", ownerGeneration: 1, keyGeneration: 1,
+                branches: [
+                    HydrangeaHistoryBranchIndex.Branch(
+                        ref: "refs/heads/main", manifestID: a.headManifestID,
+                        tipSHA: a.branchTipSHA, snapshotSeq: a.lastSnapshotSeq)
+                ]))
+        try await store.replaceHistoryBranchIndex(forged, projectUUID: projectUUID)
+        #expect(await store.historyBranchIndex(projectUUID: projectUUID) == (try forged.validated()))
+
+        let b = try captured(try await captureHistory(f, snapshotter(store), device: "host-B"))
+        #expect(b.coverage == .full)
+        #expect(b.branchTipSHA == a.branchTipSHA)
+        // Full means full: B shipped the history itself, it did not ride on A's objects.
+        #expect(b.totalCiphertextBytes >= a.totalCiphertextBytes / 2)
+
+        let heads = try await store.strictWriterHeads(projectUUID: projectUUID)
+        #expect(heads.count == 2)
+        let cache = try #require(await store.historyBranchIndex(projectUUID: projectUUID))
+        #expect(cache.writers.map(\.writerDeviceID) == ["host-A", "host-B"])
+        #expect(
+            cache.branch(
+                ref: "refs/heads/main", writerDeviceID: "host-B", ownerGeneration: 1,
+                keyGeneration: 1)?.manifestID == b.headManifestID)
+        #expect(
+            cache.branch(
+                ref: "refs/heads/main", writerDeviceID: "host-A", ownerGeneration: 1,
+                keyGeneration: 1)?.manifestID == a.headManifestID)
+    }
+
+    /// A different key generation is a different lane: nothing sealed under the old one may be
+    /// extended or negated from the new one.
+    @Test func keyGenerationChangeStartsAFullLane() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        _ = try captured(try await captureHistory(f, snapshotter(store), keyGeneration: 1))
+        try await commitBlobs(
+            f, count: 1, bytes: 4096, compressible: true, prefix: "gen", message: "next gen")
+
+        let next = try captured(try await captureHistory(f, snapshotter(store), keyGeneration: 2))
+        #expect(next.coverage == .full)
+        let manifest = try #require(
+            await store.manifest(id: next.headManifestID, projectUUID: projectUUID))
+        #expect(manifest.keyGeneration == 2)
+        #expect(manifest.parentManifest == nil)
+
+        let cache = try #require(await store.historyBranchIndex(projectUUID: projectUUID))
+        #expect(cache.writers.map(\.keyGeneration) == [1, 2])
+    }
+
+    /// `reseed` forces a parentless full group on a lane that already has a head, and the sequence
+    /// keeps climbing in the same epoch rather than restarting under the old head.
+    @Test func reseedProducesParentlessFullGroupAboveTheOldSeq() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let first = try captured(try await captureHistory(f, snapshotter(store)))
+
+        let reseeded = try captured(try await captureHistory(f, snapshotter(store), reseed: true))
+        #expect(reseeded.coverage == .full)
+        #expect(reseeded.firstSnapshotSeq == first.lastSnapshotSeq + 1)
+        let manifest = try #require(
+            await store.manifest(id: reseeded.segmentManifestIDs[0], projectUUID: projectUUID))
+        #expect(manifest.parentManifest == nil)
+        #expect(manifest.historySegment?.coverage == .full)
+    }
+
+    /// A reseed severs the chain, so every cache entry that described the severed part has to go
+    /// with it. The entries were still *there* — same writer, same generations, sequence below
+    /// the new head — and the next capture of a second branch negated against a tip its own chain
+    /// no longer contained. The group said `selfContainedDelta`, was not self-contained, and the
+    /// pin that rested on it was declared ready: a receiver applying it would be handed a delta
+    /// against objects nobody ever sent.
+    ///
+    /// Two rules close it, and both are exercised here: a `full` group restarts the writer's cache
+    /// lane from empty, and a cache entry is trusted only when the same bounded parent walk the
+    /// rebuild performs actually reaches it.
+    @Test func aReseedRestartsTheBranchCacheRatherThanLeavingSeveredNegatives() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        try await commitBlobs(
+            f, count: 2, bytes: 1 << 20, compressible: false, prefix: "base", seed: 0xA11CE,
+            message: "base history")
+        let base = try captured(try await captureHistory(f, snapshotter(store)))
+        #expect(base.coverage == .full)
+
+        // A second branch carrying a megabyte that exists nowhere on `main`. That asymmetry is
+        // what makes the negatives visible later: a pack that omits it is riding the severed
+        // chain, and a pack that carries it is not.
+        try await f.sh(["switch", "-q", "-c", "feature", "main"], in: f.repoA)
+        try await commitBlobs(
+            f, count: 1, bytes: 1 << 20, compressible: false, prefix: "feat", seed: 0xBEEF,
+            message: "feature history")
+        let firstFeature = try captured(
+            try await captureHistory(f, snapshotter(store), ref: "refs/heads/feature"))
+        #expect(firstFeature.coverage == .selfContainedDelta)
+        let severedFeatureTip = firstFeature.branchTipSHA
+        let preReseed = try #require(await store.historyBranchIndex(projectUUID: projectUUID))
+        #expect(
+            preReseed.writers[0].branches.map(\.ref) == ["refs/heads/feature", "refs/heads/main"])
+
+        let reseeded = try captured(
+            try await captureHistory(f, snapshotter(store), reseed: true))
+        #expect(reseeded.coverage == .full)
+
+        // (a) The lane restarted from empty: the entry describing the severed feature tip is gone
+        // rather than sitting below the new head looking valid.
+        let restarted = try #require(await store.historyBranchIndex(projectUUID: projectUUID))
+        #expect(restarted.writers[0].branches.map(\.ref) == ["refs/heads/main"])
+        #expect(restarted.writers[0].branches[0].tipSHA == reseeded.branchTipSHA)
+        #expect(restarted.writers[0].branches[0].manifestID == reseeded.headManifestID)
+        #expect(!restarted.writers[0].branches.contains { $0.tipSHA == severedFeatureTip })
+
+        // Move the feature tip so its next capture cannot be answered by the unchanged fast path,
+        // and must therefore choose negatives.
+        try await f.sh(["switch", "-q", "feature"], in: f.repoA)
+        try await commitBlobs(
+            f, count: 1, bytes: 4096, compressible: true, prefix: "tiny",
+            message: "one small step on feature")
+        let secondFeature = try captured(
+            try await captureHistory(f, snapshotter(store), ref: "refs/heads/feature"))
+        #expect(secondFeature.coverage == .selfContainedDelta)
+        // The reseeded full group covers `main` alone, so a delta on `feature` that is genuinely
+        // self-contained has to ship the feature megabyte again. Negating against the severed tip
+        // would have shipped only the 4 KiB commit.
+        #expect(secondFeature.totalCiphertextBytes > firstFeature.totalCiphertextBytes / 2)
+
+        // And it really is applicable on its own: the reseeded chain alone, into a repository
+        // that has never held one of these objects, with both promised tips closed.
+        let mainTip = try await f.sh(["rev-parse", "refs/heads/main"], in: f.repoA)
+        let featureTip = try await f.sh(["rev-parse", "refs/heads/feature"], in: f.repoA)
+        let dest = try await emptyDestination(f, named: "dest-after-reseed")
+        try await makeRestore(store).applyProjectHistory(
+            materializationPin(
+                history: secondFeature.headManifestID, seq: secondFeature.lastSnapshotSeq,
+                branches: [
+                    HydrangeaPinnedBranch(ref: "refs/heads/main", tipSHA: mainTip),
+                    HydrangeaPinnedBranch(ref: "refs/heads/feature", tipSHA: featureTip),
+                ], headBranch: "refs/heads/feature"),
+            repoPath: dest)
+        let traversal = try await f.git.run(
+            ["rev-list", "--objects", "--no-object-names", "--missing=print", mainTip, featureTip],
+            in: dest)
+        #expect(traversal.ok, "\(traversal.stderr)")
+        #expect(traversal.stdout.contains("?") == false, "the applied graph is not closed")
+
+        // (b) The cache path and the rebuild path agree, entry for entry, on the same lane. The
+        // cache is an accelerator: if it could ever report a lane the walk would not, it would be
+        // an authority, which is exactly the bug above.
+        let viaCache = try #require(await store.historyBranchIndex(projectUUID: projectUUID))
+        try FileManager.default.removeItem(at: branchCacheURL(f))
+        try await f.sh(["switch", "-q", "-c", "side"], in: f.repoA)
+        try await commitBlobs(
+            f, count: 1, bytes: 4096, compressible: true, prefix: "aside",
+            message: "forces a rebuild")
+        _ = try captured(try await captureHistory(f, snapshotter(store), ref: "refs/heads/side"))
+        let viaRebuild = try #require(await store.historyBranchIndex(projectUUID: projectUUID))
+        #expect(
+            viaRebuild.writers[0].branches.filter { $0.ref != "refs/heads/side" }
+                == viaCache.writers[0].branches)
+    }
+
+    /// Restarting the lane on a `full` group only protects stores this build wrote. A store carried
+    /// over from a build without that rule already has the severed entries on disk, and they pass
+    /// every field check: right writer, right generations, sequence below the head, a real manifest
+    /// ID and a real tip. Only reachability tells them apart from a live entry — which is why
+    /// validity is decided by the same bounded parent walk the rebuild performs, not by the fields.
+    @Test func aSeveredCacheEntryLeftByAnEarlierBuildIsNotTrusted() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        try await commitBlobs(
+            f, count: 2, bytes: 1 << 20, compressible: false, prefix: "base", seed: 0x5EED,
+            message: "base history")
+        _ = try captured(try await captureHistory(f, snapshotter(store)))
+
+        try await f.sh(["switch", "-q", "-c", "feature", "main"], in: f.repoA)
+        try await commitBlobs(
+            f, count: 1, bytes: 1 << 20, compressible: false, prefix: "feat", seed: 0xF00D,
+            message: "feature history")
+        let firstFeature = try captured(
+            try await captureHistory(f, snapshotter(store), ref: "refs/heads/feature"))
+        let severed = try #require(
+            (await store.historyBranchIndex(projectUUID: projectUUID))?.branch(
+                ref: "refs/heads/feature", writerDeviceID: "host-A", ownerGeneration: 1,
+                keyGeneration: 1))
+        #expect(severed.tipSHA == firstFeature.branchTipSHA)
+
+        // Reseed `main`. The new chain covers `main` alone: the feature megabyte is in no manifest
+        // the lane still reaches, so a delta negated against the severed tip cannot be applied.
+        _ = try captured(try await captureHistory(f, snapshotter(store), reseed: true))
+
+        // Now put the severed entry back exactly as an older build would have left it.
+        let restarted = try #require(await store.historyBranchIndex(projectUUID: projectUUID))
+        try await store.replaceHistoryBranchIndex(
+            restarted.replacing(
+                writer: try #require(restarted.writers.first).replacing(branch: severed)),
+            projectUUID: projectUUID)
+        #expect(
+            await store.historyBranchIndex(projectUUID: projectUUID)?.branch(
+                ref: "refs/heads/feature", writerDeviceID: "host-A", ownerGeneration: 1,
+                keyGeneration: 1) == severed)
+
+        try await f.sh(["switch", "-q", "feature"], in: f.repoA)
+        try await commitBlobs(
+            f, count: 1, bytes: 4096, compressible: true, prefix: "tiny",
+            message: "one small step on feature")
+        let nextFeature = try captured(
+            try await captureHistory(f, snapshotter(store), ref: "refs/heads/feature"))
+        #expect(nextFeature.coverage == .selfContainedDelta)
+        // Trusting the stale entry would have shipped the 4 KiB commit alone; refusing it re-ships
+        // the megabyte the reseeded chain no longer carries.
+        #expect(nextFeature.totalCiphertextBytes > firstFeature.totalCiphertextBytes / 2)
+
+        let mainTip = try await f.sh(["rev-parse", "refs/heads/main"], in: f.repoA)
+        let dest = try await emptyDestination(f, named: "dest-after-upgrade")
+        try await makeRestore(store).applyProjectHistory(
+            materializationPin(
+                history: nextFeature.headManifestID, seq: nextFeature.lastSnapshotSeq,
+                branches: [
+                    HydrangeaPinnedBranch(ref: "refs/heads/main", tipSHA: mainTip),
+                    HydrangeaPinnedBranch(
+                        ref: "refs/heads/feature", tipSHA: nextFeature.branchTipSHA),
+                ], headBranch: "refs/heads/feature"),
+            repoPath: dest)
+        let traversal = try await f.git.run(
+            ["rev-list", "--objects", "--no-object-names", "--missing=print", mainTip,
+             nextFeature.branchTipSHA], in: dest)
+        #expect(traversal.ok, "\(traversal.stderr)")
+        #expect(
+            traversal.stdout.contains("?") == false,
+            "a severed cache entry from an earlier build licensed an unreachable negative")
+    }
+
+    // MARK: - Receiver validation of a pinned project history
+
+    /// A stand-in tip: `validateHistorySegments` compares refs and tips for agreement and never
+    /// resolves them, so a structural test wants a value that is obviously not a real commit.
+    private static let tipA = String(repeating: "a", count: 40)
+    private static let tipB = String(repeating: "b", count: 40)
+
+    private func pinnedHead(
+        _ manifestID: String, stream: HydrangeaStreamKind = .history, writer: String = "host-A",
+        generation: UInt64 = 1, seq: UInt64 = 1, keyGeneration: UInt64? = nil
+    ) -> HydrangeaPinnedHead {
+        HydrangeaPinnedHead(
+            projectUUID: projectUUID, stream: stream, writerDeviceID: writer,
+            manifestID: manifestID, ownerGeneration: generation, snapshotSeq: seq,
+            keyGeneration: keyGeneration)
+    }
+
+    private func materializationPin(
+        history: String, seq: UInt64 = 1, writer: String = "host-A", generation: UInt64 = 1,
+        keyGeneration: UInt64? = nil, branches: [HydrangeaPinnedBranch],
+        headBranch: String = "refs/heads/main"
+    ) -> HydrangeaMaterializationPin {
+        HydrangeaMaterializationPin(
+            sourceDeviceID: writer, projectUUID: projectUUID,
+            history: pinnedHead(
+                history, writer: writer, generation: generation, seq: seq,
+                keyGeneration: keyGeneration),
+            rootCheckout: pinnedHead(
+                "root-\(history)", stream: .worktreeSnapshot, writer: writer,
+                generation: generation, seq: seq, keyGeneration: keyGeneration),
+            branches: branches, headBranch: headBranch,
+            headTipSHA: branches.first?.tipSHA ?? Self.tipA)
+    }
+
+    /// A destination that holds nothing at all — the honest shape of a member materializing a
+    /// project it has never seen, and the only place a self-containment claim can be tested,
+    /// since a clone of the origin would supply the very objects a broken group omitted.
+    private func emptyDestination(_ f: Fixture, named name: String) async throws -> String {
+        let path = f.root.appendingPathComponent(name, isDirectory: true).path
+        try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+        try await f.sh(["init", "-b", "main"], in: path)
+        try await f.sh(["config", "user.name", "Empty"], in: path)
+        try await f.sh(["config", "user.email", "empty@test.local"], in: path)
+        try await f.sh(["config", "commit.gpgsign", "false"], in: path)
+        return path
+    }
+
+    @discardableResult
+    private func plant(
+        _ manifest: HydrangeaManifest, in store: HydrangeaShardStore
+    ) async throws -> String {
+        let sealed = try manifest.sealed(with: HydrangeaCrypto(projectKey: key))
+        try await store.putManifest(
+            ciphertext: sealed.ciphertext, expectedID: sealed.id, projectUUID: projectUUID)
+        return sealed.id
+    }
+
+    /// One entry of a closure, built to order.
+    ///
+    /// `validateHistorySegments` takes `(id, manifest)` pairs and treats the id purely as the
+    /// link target its successor must name — it never re-derives it from the manifest. That is
+    /// what makes missing, duplicated and reordered segments testable as pure structure, with no
+    /// store, no sealing and no walk to stage them.
+    private func laneEntry(
+        _ id: String, seq: UInt64, capture: String, index: UInt32, count: UInt32,
+        coverage: HydrangeaHistoryCoverage = .full, parent: String? = nil,
+        branch: String? = "refs/heads/main", tip: String? = HydrangeaSnapshotRestoreTests.tipA,
+        writer: String = "host-A", generation: UInt64 = 1, keyGeneration: UInt64? = nil,
+        sessionID: String? = nil, payload: HydrangeaPayloadKind = .gitPack,
+        marked: Bool = true, project: UUID? = nil
+    ) -> (id: String, manifest: HydrangeaManifest) {
+        let manifest = HydrangeaManifest(
+            project: .init(uuid: project ?? projectUUID, localOnly: false), stream: .history,
+            sessionID: sessionID, branch: branch, ownerDeviceID: writer,
+            ownerGeneration: generation, snapshotSeq: seq, parentManifest: parent,
+            branchTipSHA: tip, payloadKind: payload, shards: [], createdAtMs: seq,
+            keyGeneration: keyGeneration,
+            historySegment: marked
+                ? HydrangeaHistorySegment(
+                    captureID: capture, index: index, count: count, coverage: coverage)
+                : nil)
+        return (id: id, manifest: manifest)
+    }
+
+    private func validationError(
+        _ entries: [(id: String, manifest: HydrangeaManifest)], pin: HydrangeaMaterializationPin
+    ) -> HydrangeaRestoreError? {
+        do {
+            _ = try HydrangeaRestore.validateHistorySegments(entries, pin: pin)
+            return nil
+        } catch let error as HydrangeaRestoreError {
+            return error
+        } catch {
+            Issue.record("expected a HydrangeaRestoreError, got \(error)")
+            return nil
+        }
+    }
+
+    private func isInvalidSegments(_ error: HydrangeaRestoreError?) -> Bool {
+        guard let error else { return false }
+        if case .invalidHistorySegments = error { return true }
+        return false
+    }
+
+    /// The headline of the receiver side: a full group and a self-contained delta on a second
+    /// branch, applied into a repository that has never held a single one of these objects, with
+    /// both promised tips reachable afterwards.
+    ///
+    /// The destination is `git init` rather than a clone on purpose — a clone would already hold
+    /// everything the delta legitimately omits, so it could not tell a self-contained delta from
+    /// a thin one. Connectivity is then re-asked here, independently of the check the restore
+    /// makes internally, so the test fails on a genuinely incomplete graph and not merely on the
+    /// implementation agreeing with itself.
+    @Test func aPreparedFullGroupAndCurrentBranchDeltaApplyIntoAnEmptyRepository() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        try await commitBlobs(
+            f, count: 3, bytes: 512 << 10, compressible: false, prefix: "hist", seed: 0x1234,
+            message: "project history")
+
+        let mainTip = try await f.sh(["rev-parse", "refs/heads/main"], in: f.repoA)
+
+        try await f.sh(["checkout", "-q", "-b", "work"], in: f.repoA)
+        try await commitBlobs(
+            f, count: 1, bytes: 256 << 10, compressible: false, prefix: "wip", seed: 0x99,
+            message: "work in progress")
+        let workTip = try await f.sh(["rev-parse", "refs/heads/work"], in: f.repoA)
+        let prepared = try prepared(try await prepareHistory(
+            f, store: store, refs: ["refs/heads/main", "refs/heads/work"], budget: budget()))
+        #expect(prepared.groups.map(\.coverage) == [.full, .selfContainedDelta])
+        let fullFirst = try #require(prepared.groups[0].segmentManifestIDs.first)
+        let fullLast = try #require(prepared.groups[0].segmentManifestIDs.last)
+        let deltaFirst = try #require(prepared.groups[1].segmentManifestIDs.first)
+        #expect(try #require(await store.manifest(
+            id: fullFirst, projectUUID: projectUUID)).parentManifest == nil)
+        #expect(try #require(await store.manifest(
+            id: deltaFirst, projectUUID: projectUUID)).parentManifest == fullLast)
+        #expect(await store.writerHeads(projectUUID: projectUUID).isEmpty)
+
+        let pin = materializationPin(
+            history: prepared.head.manifestID, seq: prepared.head.snapshotSeq,
+            branches: [
+                HydrangeaPinnedBranch(ref: "refs/heads/main", tipSHA: mainTip),
+                HydrangeaPinnedBranch(ref: "refs/heads/work", tipSHA: workTip),
+            ], headBranch: "refs/heads/work")
+
+        let dest = try await emptyDestination(f, named: "dest-pinned")
+        try await makeRestore(store).applyProjectHistory(pin, repoPath: dest)
+
+        for tip in [mainTip, workTip] {
+            let present = try await f.git.run(["cat-file", "-e", "\(tip)^{commit}"], in: dest)
+            #expect(present.ok, "tip \(tip) did not survive the restore")
+        }
+        let traversal = try await f.git.run(
+            ["rev-list", "--objects", "--no-object-names", "--missing=print", mainTip, workTip],
+            in: dest)
+        #expect(traversal.ok, "\(traversal.stderr)")
+        #expect(traversal.stdout.contains("?") == false, "the applied graph is not closed")
+    }
+
+    /// The fail-closed preflight cannot see this one coming: `missingShards` asks the file system
+    /// whether a blob is *there*, while reading one authenticates it. A shard that rotted in
+    /// place therefore passes the audit and detonates midstream, with a prefix of the pack already
+    /// inside `index-pack`'s stdin — which is exactly the case that must leave nothing behind.
+    @Test func aCorruptShardMidstreamFailsTheApplyAndLeavesNoPackBehind() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        try await commitBlobs(
+            f, count: 1, bytes: 3 << 20, compressible: false, prefix: "rot", seed: 0x5A5A,
+            message: "history that needs two shards")
+
+        let group = try captured(try await captureHistory(f, snapshotter(store)))
+        let head = try #require(
+            await store.manifest(id: group.headManifestID, projectUUID: projectUUID))
+        #expect(head.shards.count >= 2, "need a multi-shard segment to fail midstream")
+        let victim = head.shards[1].id
+
+        let blob = projectDir(f).appendingPathComponent("objects", isDirectory: true)
+            .appendingPathComponent(String(victim.prefix(2)), isDirectory: true)
+            .appendingPathComponent(victim)
+        #expect(FileManager.default.fileExists(atPath: blob.path))
+        try Data(repeating: 0x00, count: 4096).write(to: blob)
+
+        let tip = try await f.sh(["rev-parse", "refs/heads/main"], in: f.repoA)
+        let pin = materializationPin(
+            history: group.headManifestID, seq: group.lastSnapshotSeq,
+            branches: [HydrangeaPinnedBranch(ref: "refs/heads/main", tipSHA: tip)])
+        let dest = try await emptyDestination(f, named: "dest-rot")
+
+        await #expect(throws: HydrangeaRestoreError.missingShard(victim)) {
+            try await self.makeRestore(store).applyProjectHistory(pin, repoPath: dest)
+        }
+
+        // The child was torn down mid-pack, so it never finished an index: the destination is as
+        // empty as it started rather than holding a truncated fragment of the history.
+        let present = try await f.git.run(["cat-file", "-e", "\(tip)^{commit}"], in: dest)
+        #expect(present.ok == false)
+    }
+
+    /// Segment bookkeeping, tested where it is decidable: a group is complete, in order, and
+    /// counted, or it is refused.
+    @Test func missingDuplicatedOrReorderedSegmentsAreRefused() async throws {
+        let pin = materializationPin(
+            history: "head",
+            branches: [HydrangeaPinnedBranch(ref: "refs/heads/main", tipSHA: Self.tipA)])
+
+        // One segment claiming to be one of two: the missing half might carry anything.
+        #expect(
+            isInvalidSegments(
+                validationError(
+                    [laneEntry("s0", seq: 1, capture: "cap", index: 0, count: 2)], pin: pin)))
+
+        // The same index twice — a duplicate, not a group of two.
+        #expect(
+            isInvalidSegments(
+                validationError(
+                    [
+                        laneEntry("s0", seq: 1, capture: "cap", index: 0, count: 2),
+                        laneEntry("s0-again", seq: 2, capture: "cap", index: 0, count: 2, parent: "s0"),
+                    ], pin: pin)))
+
+        // Present, complete, and in the wrong order.
+        #expect(
+            isInvalidSegments(
+                validationError(
+                    [
+                        laneEntry("s1", seq: 1, capture: "cap", index: 1, count: 2),
+                        laneEntry("s0", seq: 2, capture: "cap", index: 0, count: 2, parent: "s1"),
+                    ], pin: pin)))
+
+        // A capture that comes back after its group closed is two interleaved groups wearing one
+        // name, never a single longer one.
+        #expect(
+            isInvalidSegments(
+                validationError(
+                    [
+                        laneEntry("a0", seq: 1, capture: "cap-a", index: 0, count: 1),
+                        laneEntry(
+                            "b0", seq: 2, capture: "cap-b", index: 0, count: 1,
+                            coverage: .selfContainedDelta, parent: "a0"),
+                        laneEntry(
+                            "a1", seq: 3, capture: "cap-a", index: 0, count: 1,
+                            coverage: .selfContainedDelta, parent: "b0"),
+                    ], pin: pin)))
+    }
+
+    /// Everything else the receiver refuses to take on trust: a group whose segments disagree
+    /// about what they are, a link that does not hold, and a manifest that is simply not on the
+    /// lane the pin addresses.
+    @Test func inconsistentGroupFieldsAndOffLaneManifestsAreRefused() async throws {
+        let pin = materializationPin(
+            history: "head",
+            branches: [HydrangeaPinnedBranch(ref: "refs/heads/main", tipSHA: Self.tipA)])
+        func pair(
+            _ mutate: (inout (id: String, manifest: HydrangeaManifest)) -> Void
+        ) -> [(id: String, manifest: HydrangeaManifest)] {
+            let first = laneEntry("g0", seq: 1, capture: "cap", index: 0, count: 2)
+            var second = laneEntry(
+                "g1", seq: 2, capture: "cap", index: 1, count: 2, parent: "g0")
+            mutate(&second)
+            return [first, second]
+        }
+
+        // Segments of one group must agree on what the group *is*.
+        #expect(isInvalidSegments(validationError(pair { $0.manifest.historySegment =
+            HydrangeaHistorySegment(captureID: "cap", index: 1, count: 3, coverage: .full) },
+            pin: pin)))
+        #expect(isInvalidSegments(validationError(pair { $0.manifest.historySegment =
+            HydrangeaHistorySegment(
+                captureID: "cap", index: 1, count: 2, coverage: .selfContainedDelta) },
+            pin: pin)))
+        #expect(isInvalidSegments(validationError(pair { $0.manifest.branchTipSHA = Self.tipB },
+            pin: pin)))
+        #expect(isInvalidSegments(validationError(pair { $0.manifest.branch = "refs/heads/other" },
+            pin: pin)))
+        // Adjacency and linkage inside a group.
+        #expect(isInvalidSegments(validationError(pair { $0.manifest.snapshotSeq = 3 }, pin: pin)))
+        #expect(
+            isInvalidSegments(validationError(pair { $0.manifest.parentManifest = "elsewhere" },
+                pin: pin)))
+        // An anchor with no ref or tip names nothing the pin could be checked against.
+        #expect(
+            isInvalidSegments(
+                validationError(
+                    [laneEntry("g0", seq: 1, capture: "cap", index: 0, count: 1, tip: nil)],
+                    pin: pin)))
+
+        // The base of a closure is the one thing that cannot lean on anything else.
+        #expect(
+            isInvalidSegments(
+                validationError(
+                    [
+                        laneEntry(
+                            "d0", seq: 1, capture: "cap", index: 0, count: 1,
+                            coverage: .selfContainedDelta)
+                    ], pin: pin)))
+        #expect(
+            isInvalidSegments(
+                validationError(
+                    [
+                        laneEntry(
+                            "d0", seq: 1, capture: "cap", index: 0, count: 1, parent: "unseen")
+                    ], pin: pin)))
+        // ...and a full reseed *inside* a closure would silently discard the groups before it.
+        #expect(
+            isInvalidSegments(
+                validationError(
+                    [
+                        laneEntry("a0", seq: 1, capture: "cap-a", index: 0, count: 1),
+                        laneEntry(
+                            "b0", seq: 2, capture: "cap-b", index: 0, count: 1, parent: "a0"),
+                    ], pin: pin)))
+
+        // Off-lane manifests. The pin addresses one writer's lane, and nothing else may ride in
+        // on it — a foreign writer, epoch, key generation, session or project is refused even
+        // though each of these would otherwise form a perfectly well-shaped group.
+        func offLane(
+            _ entry: (id: String, manifest: HydrangeaManifest)
+        ) -> HydrangeaRestoreError? {
+            validationError([entry], pin: pin)
+        }
+        #expect(
+            isInvalidSegments(
+                offLane(
+                    laneEntry("x", seq: 1, capture: "c", index: 0, count: 1, writer: "host-B"))))
+        #expect(
+            isInvalidSegments(
+                offLane(
+                    laneEntry("x", seq: 1, capture: "c", index: 0, count: 1, generation: 2))))
+        #expect(
+            isInvalidSegments(
+                offLane(
+                    laneEntry("x", seq: 1, capture: "c", index: 0, count: 1, keyGeneration: 2))))
+        #expect(
+            isInvalidSegments(
+                offLane(
+                    laneEntry(
+                        "x", seq: 1, capture: "c", index: 0, count: 1, sessionID: "sess-1"))))
+        #expect(
+            isInvalidSegments(
+                offLane(
+                    laneEntry("x", seq: 1, capture: "c", index: 0, count: 1, project: UUID()))))
+        #expect(
+            isInvalidSegments(
+                offLane(
+                    laneEntry(
+                        "x", seq: 1, capture: "c", index: 0, count: 1,
+                        payload: .jsonlSegment))))
+        // A position that does not advance means the walk is not a chain.
+        #expect(
+            isInvalidSegments(
+                validationError(
+                    [
+                        laneEntry("a0", seq: 1, capture: "cap-a", index: 0, count: 1),
+                        laneEntry(
+                            "b0", seq: 1, capture: "cap-b", index: 0, count: 1,
+                            coverage: .selfContainedDelta, parent: "a0"),
+                    ], pin: pin)))
+        #expect(isInvalidSegments(validationError([], pin: pin)))
+
+        // The positive control, and the normalization it depends on: an absent key generation is
+        // generation 1, so a nil-keyed manifest satisfies a pin that says 1 out loud.
+        let explicit = materializationPin(
+            history: "head", keyGeneration: 1,
+            branches: [HydrangeaPinnedBranch(ref: "refs/heads/main", tipSHA: Self.tipA)])
+        let groups = try HydrangeaRestore.validateHistorySegments(
+            [
+                laneEntry("a0", seq: 1, capture: "cap-a", index: 0, count: 2),
+                laneEntry("a1", seq: 2, capture: "cap-a", index: 1, count: 2, parent: "a0"),
+                laneEntry(
+                    "b0", seq: 3, capture: "cap-b", index: 0, count: 1,
+                    coverage: .selfContainedDelta, parent: "a1"),
+            ], pin: explicit)
+        #expect(groups.map(\.count) == [2, 1])
+        #expect(groups[0].map(\.id) == ["a0", "a1"])
+        #expect(groups[1][0].segment.coverage == .selfContainedDelta)
+    }
+
+    /// The reason `validateHistorySegments` decides from manifests alone rather than from what
+    /// the repository can be talked into accepting.
+    ///
+    /// A marker-less base is a legacy manifest whose pack may negate objects only the origin
+    /// held. Here the destination is a clone that *does* hold them, so `index-pack` would swallow
+    /// every byte and the restore would look like a success — right up until this member relayed
+    /// the same closure to someone who had nothing. The claim is refused for what it fails to
+    /// prove, not for what it happens to fail at.
+    @Test func anUnmarkedBaseIsRefusedEvenWhereTheDestinationAlreadyHoldsTheObjects() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        try await cloneReceiver(f)
+
+        let group = try captured(try await captureHistory(f, snapshotter(store)))
+        #expect(group.segmentManifestIDs.count == 1)
+        let real = try #require(
+            await store.manifest(id: group.headManifestID, projectUUID: projectUUID))
+
+        // The same capture, stripped of its marker: byte-identical pack, no self-containment
+        // claim.
+        var legacy = real
+        legacy.historySegment = nil
+        let legacyID = try await plant(legacy, in: store)
+
+        // An impeccable delta on top of it — well-formed in every way this closure can check,
+        // which is the point: the flaw is underneath it.
+        var delta = real
+        delta.parentManifest = legacyID
+        delta.snapshotSeq = real.snapshotSeq + 1
+        delta.historySegment = HydrangeaHistorySegment(
+            captureID: "cap-after-legacy", index: 0, count: 1, coverage: .selfContainedDelta)
+        let deltaID = try await plant(delta, in: store)
+
+        let tip = try #require(real.branchTipSHA)
+        let pin = materializationPin(
+            history: deltaID, seq: delta.snapshotSeq,
+            branches: [HydrangeaPinnedBranch(ref: "refs/heads/main", tipSHA: tip)])
+
+        // The clone already has every object, so nothing about git would object.
+        let alreadyHere = try await f.git.run(["cat-file", "-e", "\(tip)^{commit}"], in: f.repoB)
+        #expect(alreadyHere.ok)
+        await #expect(throws: HydrangeaRestoreError.incompleteHistoryBase) {
+            try await self.makeRestore(store).applyProjectHistory(pin, repoPath: f.repoB)
+        }
+    }
+
+    /// The receiver's half of the bounded-memory claim, and the mirror of
+    /// ``producerMemoryDoesNotScaleWithHistorySize()``: a small restore and a ten-times-larger one
+    /// hold the same maximum. Streaming shard-by-shard into `index-pack --stdin` is the only shape
+    /// that holds this — assembling a segment's payload, or writing a temporary pack, would step by
+    /// the size of the pack.
+    ///
+    /// Counters rather than peak RSS, for the reasons the producer test records. They also reach
+    /// one step further than RSS ever could: `maxPumpBufferedBytes` is the Git stdin pump's own
+    /// high-water mark, so "the decrypted chunk is not re-accumulated on its way to the child" is
+    /// asserted rather than assumed.
+    @Test func restoreMemoryDoesNotScaleWithHistorySize() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let chunk = HydrangeaPayload.maxShardPlaintextBytes
+
+        try await commitBlobs(
+            f, count: 1, bytes: 4 << 20, compressible: false, prefix: "rmem-small", seed: 0xBEAD,
+            message: "small restore")
+        let smallGroup = try captured(try await captureHistory(f, snapshotter(store)))
+        let smallTip = try await f.sh(["rev-parse", "refs/heads/main"], in: f.repoA)
+        let smallPin = materializationPin(
+            history: smallGroup.headManifestID, seq: smallGroup.lastSnapshotSeq,
+            branches: [HydrangeaPinnedBranch(ref: "refs/heads/main", tipSHA: smallTip)])
+        let smallDest = try await emptyDestination(f, named: "dest-mem-small")
+
+        let blobBytes = 20 << 20
+        let blobs = 2
+        try await commitBlobs(
+            f, count: blobs, bytes: blobBytes, compressible: false, prefix: "rmem", seed: 0xD1CE,
+            message: "restore memory budget")
+        let group = try captured(try await captureHistory(f, snapshotter(store)))
+        let tip = try await f.sh(["rev-parse", "refs/heads/main"], in: f.repoA)
+        let pin = materializationPin(
+            history: group.headManifestID, seq: group.lastSnapshotSeq,
+            branches: [HydrangeaPinnedBranch(ref: "refs/heads/main", tipSHA: tip)])
+        let dest = try await emptyDestination(f, named: "dest-mem")
+
+        let (_, small) = try await HydrangeaStreamingInstrumentation.measure {
+            try await self.makeRestore(store).applyProjectHistory(smallPin, repoPath: smallDest)
+        }
+        let (_, large) = try await HydrangeaStreamingInstrumentation.measure {
+            try await self.makeRestore(store).applyProjectHistory(pin, repoPath: dest)
+        }
+
+        let present = try await f.git.run(["cat-file", "-e", "\(tip)^{commit}"], in: dest)
+        #expect(present.ok)
+
+        // The premise, then the claim — the same pair the producer test makes.
+        #expect(large.totalPlaintextBytes > UInt64(32 << 20))
+        #expect(large.totalPlaintextBytes > small.totalPlaintextBytes * 5)
+        #expect(small.maxHeldPlaintextBytes == chunk)
+        #expect(large.maxHeldPlaintextBytes == chunk)
+        #expect(large.maxPlaintextChunkBytes == chunk)
+        // Nothing re-accumulated between the shard walk and the child: the pump is capacity one,
+        // and the largest thing it ever parked is one decrypted shard.
+        #expect(large.maxPumpBufferedBytes == chunk)
+    }
+
+    // MARK: - Streaming stdin: the idle deadline and shard-granular cancellation
+
+    /// The bound `runStreamingInput` applies is *idle*, not total: a producer that keeps making
+    /// progress may outlive it many times over. This one streams for five windows' worth of time
+    /// and must still succeed — under the old total bound, which is what a restore fetching a large
+    /// pack across a slow mesh actually hit, it would have been killed as a timeout at 1 s.
+    @Test func steadyStreamingProgressOutlivesTheIdleTimeout() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+
+        let window = 1.0
+        let writes = 10
+        let gap: UInt64 = 200_000_000  // comfortably inside the window, ten times over its total
+        let started = DispatchTime.now()
+        let result = try await f.git.runStreamingInput(
+            ["hash-object", "-w", "--stdin"], in: f.repoA, timeout: window
+        ) { sink in
+            for _ in 0..<writes {
+                try await Task.sleep(nanoseconds: gap)
+                try await sink.write(Data(repeating: 0x61, count: 16 << 10))
+            }
+        }
+        let elapsed = Self.secondsSince(started)
+
+        #expect(result.ok)
+        #expect(
+            elapsed > window,
+            "the point of this case is a run longer than its own timeout; it took \(elapsed)s")
+        // The whole stream really did arrive: git hashed every byte, not a truncated prefix.
+        #expect(
+            result.stdout.trimmingCharacters(in: .whitespacesAndNewlines).count == 40)
+    }
+
+    /// The other half of the same bound: a producer that stops making progress *is* caught, and in
+    /// about a window rather than whenever the child happens to give up. The child here never reads
+    /// its stdin at all, so the producer parks inside `write(2)` on a full pipe — the exact shape of
+    /// the hang this exists to detect, and one only the abort self-pipe can unwind.
+    @Test func aChildThatStopsReadingTripsTheIdleTimeout() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+
+        let window = 0.6
+        // `sleep` and not a shell running one: a shell would fork the sleep, and an orphaned
+        // grandchild holding the inherited pipes is a *different* hang (the one the abort signal
+        // and the bounded drains cover). This case is about the deadline itself.
+        let stubborn = GitRunner(executable: "/bin/sleep")
+        let started = DispatchTime.now()
+        var caught: Error?
+        do {
+            // Far more than any pipe buffer, handed to a child that will never read a byte of it.
+            _ = try await stubborn.runStreamingInput(
+                ["30"], in: f.repoA, timeout: window
+            ) { sink in
+                try await sink.write(Data(repeating: 0x62, count: 8 << 20))
+            }
+        } catch {
+            caught = error
+        }
+        let elapsed = Self.secondsSince(started)
+
+        guard case .timedOut(_, let seconds)? = caught as? GitError else {
+            Issue.record("expected a timeout, got \(String(describing: caught))")
+            return
+        }
+        #expect(seconds == window)
+        // Bounded by the window and the teardown, not by the child's own 30 s sleep.
+        #expect(elapsed < 15, "the stall took \(elapsed)s to surface")
+    }
+
+    /// Sharding a multi-gigabyte pack is minutes of work, so a capture the caller has abandoned
+    /// must stop at the next shard boundary rather than seal and store its way to the end of a file
+    /// nobody is waiting for. The file here is far more slices than the walk can reach before the
+    /// cancellation lands, and the last one must never be stored.
+    @Test func shardingAFileStopsAtAShardBoundaryWhenCancelled() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let crypto = HydrangeaCrypto(projectKey: key)
+        let slices = 48
+        let url = try Self.writeSlicedFile(
+            at: f.root.appendingPathComponent("cancel-source.bin"), slices: slices)
+
+        // The AEAD is deterministic, so both ends of the walk are addressable before it starts.
+        let firstID = try crypto.seal(Self.distinctSlice(0)).id
+        let lastID = try crypto.seal(Self.distinctSlice(slices - 1)).id
+
+        let uuid = projectUUID
+        let walk = Task {
+            try await HydrangeaPayload.shard(
+                fileURL: url, projectUUID: uuid, crypto: crypto, store: store)
+        }
+        // Cancel once the walk is demonstrably under way, so this is about stopping it mid-file
+        // rather than about never starting it.
+        while await store.shard(id: firstID, projectUUID: uuid) == nil {
+            try await Task.sleep(nanoseconds: 500_000)
+        }
+        walk.cancel()
+
+        await #expect(throws: CancellationError.self) { _ = try await walk.value }
+        #expect(await store.shard(id: lastID, projectUUID: uuid) == nil)
+    }
+
+    /// The restore-side mirror: `decryptedChunks` re-checks cancellation at every shard, so a
+    /// restore that is given up on stops between shards instead of walking the whole payload.
+    ///
+    /// The consumer parks *without* throwing and is released only after the cancellation lands, so
+    /// the walk's own check — not a `consume` that happened to fail — is the thing under test.
+    @Test func decryptedChunksStopsAtAShardBoundaryWhenCancelled() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let crypto = HydrangeaCrypto(projectKey: key)
+        let slices = 3
+        let refs = try await HydrangeaPayload.shard(
+            randomish(slices * HydrangeaPayload.maxShardPlaintextBytes, seed: 0xC0FFEE),
+            projectUUID: projectUUID, crypto: crypto, store: store)
+        #expect(refs.count == slices)
+
+        let gate = ChunkGate()
+        let uuid = projectUUID
+        let walk = Task {
+            try await HydrangeaPayload.decryptedChunks(
+                refs, projectUUID: uuid, crypto: crypto, store: store
+            ) { _ in
+                await gate.announce()
+                await gate.waitForRelease()
+            }
+        }
+        await gate.waitForFirstChunk()
+        walk.cancel()
+        await gate.release()
+
+        await #expect(throws: CancellationError.self) { try await walk.value }
+        #expect(await gate.chunks == 1, "the walk should not have reached a second shard")
+    }
+
+    /// A one-shot rendezvous for the cancellation cases: the walk announces a chunk and parks until
+    /// the test releases it, so "cancel between shard 1 and shard 2" is a hand-off rather than a
+    /// sleep long enough to probably work.
+    private actor ChunkGate {
+        private var firstWaiter: CheckedContinuation<Void, Never>?
+        private var arrived = false
+        private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+        private var released = false
+        private(set) var chunks = 0
+
+        func announce() {
+            chunks += 1
+            arrived = true
+            firstWaiter?.resume()
+            firstWaiter = nil
+        }
+
+        func waitForFirstChunk() async {
+            if arrived { return }
+            await withCheckedContinuation { firstWaiter = $0 }
+        }
+
+        func release() {
+            released = true
+            let waiters = releaseWaiters
+            releaseWaiters = []
+            for waiter in waiters { waiter.resume() }
+        }
+
+        func waitForRelease() async {
+            if released { return }
+            await withCheckedContinuation { releaseWaiters.append($0) }
+        }
+    }
+
+    /// Slice `index` of the synthetic file below: exactly one shard's plaintext, and distinct from
+    /// every other slice so the deterministic AEAD gives each one its own shard ID.
+    private static func distinctSlice(_ index: Int) -> Data {
+        var slice = Data(
+            repeating: UInt8(index & 0xFF), count: HydrangeaPayload.maxShardPlaintextBytes)
+        withUnsafeBytes(of: UInt64(index).bigEndian) { slice.replaceSubrange(0..<8, with: $0) }
+        return slice
+    }
+
+    /// Write `slices` shard-sized slices, one at a time, so the fixture costs one slice of memory
+    /// rather than the size of the file it is producing.
+    private static func writeSlicedFile(at url: URL, slices: Int) throws -> URL {
+        try distinctSlice(0).write(to: url)
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        try handle.seekToEnd()
+        for index in 1..<slices { try handle.write(contentsOf: distinctSlice(index)) }
+        return url
+    }
+
+    private static func secondsSince(_ start: DispatchTime) -> Double {
+        Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e9
+    }
+
+    // MARK: - The project root checkout (nil-session worktreeSnapshot)
+
+    /// The root lane's stored key for one writer. Every head assertion below is about this exact
+    /// coordinate — `(project, worktreeSnapshot, nil session)` discriminated by the writing
+    /// device — because the bare stream key is shared by every device that holds the project.
+    private func rootStoredKey(
+        writer: String = "host-A", project: UUID? = nil
+    ) -> HydrangeaStoredHeadKey {
+        HydrangeaStoredHeadKey(
+            streamKey: HydrangeaStreamKey(
+                projectUUID: project ?? projectUUID, stream: .worktreeSnapshot, sessionID: nil),
+            writerDeviceID: writer)
+    }
+
+    /// The root lane's anchor ref, spelled out here rather than derived, so a rename of the
+    /// component has to be made deliberately in two places.
+    private func rootAnchorRef(_ leaf: HydrangeaAnchorRefLeaf, project: UUID? = nil) -> String {
+        "refs/nucleic/carbon/root-checkout/\((project ?? projectUUID).uuidString)/\(leaf.rawValue)"
+    }
+
+    private func captureRoot(
+        _ f: Fixture, _ snapshotter: HydrangeaSnapshotter, at rootPath: String? = nil,
+        project: UUID? = nil, device: String = "host-A", generation: UInt64 = 1,
+        keyGeneration: UInt64? = nil
+    ) async throws -> HydrangeaSnapshotter.RootCheckoutOutcome {
+        try await snapshotter.captureStableRootCheckout(
+            project: .init(uuid: project ?? projectUUID, localOnly: false),
+            rootPath: rootPath ?? f.repoA, ownerDeviceID: device, ownerGeneration: generation,
+            keyGeneration: keyGeneration)
+    }
+
+    private func capturedRoot(
+        _ outcome: HydrangeaSnapshotter.RootCheckoutOutcome
+    ) throws -> HydrangeaSnapshotter.RootCheckout {
+        guard case .captured(let root) = outcome else {
+            Issue.record("expected a captured root checkout, got \(outcome)")
+            throw HydrangeaRestoreError.missingManifest("root-checkout")
+        }
+        return root
+    }
+
+    /// The typed refusal a root capture produced, or nil when it did not refuse at all.
+    private func rootRefusal(
+        _ body: () async throws -> Void
+    ) async -> HydrangeaProjectCaptureError.Ineligibility? {
+        do {
+            try await body()
+            return nil
+        } catch let error as HydrangeaProjectCaptureError {
+            guard case .ineligible(let why) = error else {
+                Issue.record("expected an ineligibility, got \(error)")
+                return nil
+            }
+            return why
+        } catch {
+            Issue.record("expected a HydrangeaProjectCaptureError, got \(error)")
+            return nil
+        }
+    }
+
+    /// The four states an exact root capture has to tell apart, in the project's own checkout:
+    /// staged-new, unstaged-modified, untracked, and a tracked file gone from disk but still in
+    /// the index. Any capture that collapses the index and the working tree into one loses at
+    /// least two of them.
+    private func dirtyRoot(_ f: Fixture) async throws {
+        try f.write("staged.txt", "staged at the root\n", in: f.repoA)
+        try await f.sh(["add", "staged.txt"], in: f.repoA)
+        try f.write("README.md", "hello hydrangea — modified, unstaged\n", in: f.repoA)
+        try f.write("untracked.txt", "never added\n", in: f.repoA)
+        try FileManager.default.removeItem(
+            at: URL(fileURLWithPath: f.repoA).appendingPathComponent("doomed.txt"))
+    }
+
+    /// `main` and `other` with one file each side changed, so every mid-step operation below
+    /// conflicts on demand instead of completing.
+    @discardableResult
+    private func forkConflictingBranches(_ f: Fixture) async throws -> String {
+        try f.write("c.txt", "base\n", in: f.repoA)
+        try await f.sh(["add", "-A"], in: f.repoA)
+        try await f.sh(["commit", "-m", "conflict base"], in: f.repoA)
+        let base = try await f.sh(["rev-parse", "HEAD"], in: f.repoA)
+        try await f.sh(["switch", "-q", "-c", "other"], in: f.repoA)
+        try f.write("c.txt", "theirs\n", in: f.repoA)
+        try await f.sh(["commit", "-qam", "theirs"], in: f.repoA)
+        try await f.sh(["switch", "-q", "main"], in: f.repoA)
+        try f.write("c.txt", "ours\n", in: f.repoA)
+        try await f.sh(["commit", "-qam", "ours"], in: f.repoA)
+        return base
+    }
+
+    /// Run a command expected to stop mid-operation. The failure *is* the fixture, so a
+    /// non-zero status is accepted and only an unexpected success is worth reporting.
+    private func expectConflict(_ args: [String], in path: String, _ f: Fixture) async throws {
+        let result = try await f.git.run(args, in: path)
+        #expect(result.ok == false, "`git \(args.joined(separator: " "))` was meant to conflict")
+    }
+
+    /// The headline of the lane: one capture records *both* trees under the writing device's own
+    /// key, anchors both commits under the project's UUID, and changes nothing a person can see.
+    @Test func aRootCaptureRecordsBothTreesUnderTheWritersOwnLane() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let snap = snapshotter(store)
+        try await dirtyRoot(f)
+        let tip = try await f.sh(["rev-parse", "HEAD"], in: f.repoA)
+        let before = try await f.fingerprint(of: f.repoA, branch: "main")
+
+        let root = try capturedRoot(try await captureRoot(f, snap))
+        let manifest = try #require(
+            await store.manifest(id: root.manifestID, projectUUID: projectUUID))
+        #expect(manifest.stream == .worktreeSnapshot)
+        #expect(manifest.sessionID == nil)
+        // The root lane stores the SHORT branch name, exactly as `symbolic-ref --short` reported
+        // it. Only project *history* stores a full `refs/heads/...` ref.
+        #expect(manifest.branch == "main")
+        #expect(manifest.branchTipSHA == tip)
+        #expect(manifest.parentManifest == nil)  // nothing to chain onto yet
+        #expect(manifest.ownerDeviceID == "host-A")
+        #expect(manifest.snapshotSeq == 1)
+        // Two trees, and genuinely two: the index holds `staged.txt` and still holds
+        // `doomed.txt`, while the working tree holds `untracked.txt` and has lost `doomed.txt`.
+        #expect(manifest.worktreeTreeSHA != nil)
+        #expect(manifest.indexTreeSHA != nil)
+        #expect(manifest.worktreeTreeSHA != manifest.indexTreeSHA)
+        #expect(root.branch == "main")
+        #expect(root.tipSHA == tip)
+
+        // Published on the writer-discriminated key, and on no other. A head written to the bare
+        // key would be a second device's capture waiting to overwrite this one.
+        let heads = try await store.strictWriterHeads(projectUUID: projectUUID)
+        #expect(heads[rootStoredKey()]?.manifestID == root.manifestID)
+        #expect(HydrangeaStoredHeadKey(head: root.head) == rootStoredKey())
+        #expect(heads[HydrangeaStoredHeadKey(streamKey: root.head.key, writerDeviceID: nil)] == nil)
+
+        // Both anchor commits are reachable under the project's own UUID scope, which is what
+        // keeps the pack's bases alive against the repository's own `git gc`.
+        let wtAnchor = try await refValue(rootAnchorRef(.wt), in: f.repoA, git: f.git)
+        let idxAnchor = try await refValue(rootAnchorRef(.idx), in: f.repoA, git: f.git)
+        #expect(wtAnchor == manifest.wtCommitSHA)
+        #expect(idxAnchor == manifest.idxCommitSHA)
+
+        // The producer is invisible: the user's branch, index and working tree are untouched.
+        let after = try await f.fingerprint(of: f.repoA, branch: "main")
+        #expect(before == after)
+
+        // Nothing changed, so nothing is written — and the unchanged answer still names the
+        // lane's current manifest, which is what makes an unchanged root pin-worthy.
+        let again = try await captureRoot(f, snap)
+        guard case .unchanged(let same) = again else {
+            Issue.record("expected an unchanged root, got \(again)")
+            return
+        }
+        #expect(same.manifestID == root.manifestID)
+        #expect(same.tipSHA == tip)
+        #expect(same.branch == "main")
+        let settled = try await store.strictWriterHeads(projectUUID: projectUUID)
+        #expect(settled[rootStoredKey()]?.snapshotSeq == 1)
+    }
+
+    /// A project nobody has touched must not re-hash its own checkout to discover that. Every
+    /// tick used to run the two `.freshValidation` observations unconditionally — two
+    /// stat-cache-less `add -A` passes over every tracked and untracked byte, forever, on a
+    /// project last edited a week ago. The stat-cached probe answers "has anything moved?" first,
+    /// and only a probe that says yes reaches the observations a publish rests on.
+    ///
+    /// Counted rather than timed: a fixture this small re-hashes in microseconds, so wall-clock
+    /// measurement would prove nothing on any machine. `freshValidationTreeBuilds` is the seam.
+    @Test func aQuietProjectsNextRootTickRebuildsNoFreshValidationTree() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let snap = snapshotter(store)
+        try await dirtyRoot(f)
+
+        let root = try capturedRoot(try await captureRoot(f, snap))
+        let afterPublish = await snap.freshValidationTreeBuilds
+        #expect(afterPublish >= 2, "a publish still rests on two independent fresh observations")
+
+        // The quiet tick: same branch, same tip, same trees, nothing touched. It answers from the
+        // probe and the lane alone.
+        let again = try await captureRoot(f, snap)
+        guard case .unchanged(let same) = again else {
+            Issue.record("expected an unchanged root, got \(again)")
+            return
+        }
+        #expect(same.manifestID == root.manifestID)
+        #expect(await snap.freshValidationTreeBuilds == afterPublish)
+
+        // A fast path, not a blindfold: one new untracked file and the observations run again.
+        try f.write("appeared.txt", "written after the quiet tick\n", in: f.repoA)
+        let moved = try capturedRoot(try await captureRoot(f, snap))
+        #expect(moved.manifestID != root.manifestID)
+        let afterChange = await snap.freshValidationTreeBuilds
+        #expect(afterChange > afterPublish)
+
+        // And an *exact* capture — the dispatch barrier's — never takes the fast path, however
+        // quiet the project is. Someone is waiting on that answer.
+        _ = try await snap.captureStableRootCheckout(
+            project: .init(uuid: projectUUID, localOnly: false), rootPath: f.repoA,
+            ownerDeviceID: "host-A", ownerGeneration: 1, exact: true)
+        #expect(await snap.freshValidationTreeBuilds > afterChange)
+    }
+
+    /// §9.1 replay for the *root* lane: staged, unstaged, untracked and deleted state comes back
+    /// byte- and stage-identical on a receiver holding only origin's objects.
+    ///
+    /// `redirtyExistingWorktree` is the whole surface — it creates no repository, no branch and
+    /// no worktree, so this is exactly the step a materialization performs after the project
+    /// history has landed and the checkout already sits on the pinned tip.
+    @Test func aRootSnapshotReplaysStagedUnstagedUntrackedAndDeletedStateExactly() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        try await dirtyRoot(f)
+        let before = try await f.fingerprint(of: f.repoA, branch: "main")
+        let readmeBefore = try Data(
+            contentsOf: URL(fileURLWithPath: f.repoA).appendingPathComponent("README.md"))
+
+        let root = try capturedRoot(try await captureRoot(f, snapshotter(store)))
+
+        try await cloneReceiver(f)
+        let clean = try await f.fingerprint(of: f.repoB, branch: "main")
+        #expect(clean != before)  // precondition: the receiver really is a spotless checkout
+
+        try await makeRestore(store).redirtyExistingWorktree(
+            projectUUID: projectUUID, manifestID: root.manifestID, at: f.repoB)
+
+        let replayed = try await f.fingerprint(of: f.repoB, branch: "main")
+        #expect(replayed == before)
+        let readmeAfter = try Data(
+            contentsOf: URL(fileURLWithPath: f.repoB).appendingPathComponent("README.md"))
+        #expect(readmeAfter == readmeBefore)
+        // The deletion is a deletion on disk and still a staged file in the index — the one pair
+        // of facts a single-tree snapshot cannot carry at the same time.
+        #expect(
+            FileManager.default.fileExists(
+                atPath: (f.repoB as NSString).appendingPathComponent("doomed.txt")) == false)
+        let staged = try await f.sh(["ls-files", "--", "doomed.txt"], in: f.repoB)
+        #expect(staged == "doomed.txt")
+    }
+
+    /// The reason the barrier builds the working tree twice instead of comparing status text.
+    ///
+    /// `status --porcelain=v2` prints HEAD's blob hash and the *index's* blob hash for a tracked
+    /// path — never a hash of the bytes on disk. A clean filter that is not a function of its
+    /// input therefore leaves the status bytes, the real index file and its tree all identical
+    /// across two passes while the working tree's own tree changes underneath. Only the second,
+    /// independently built worktree tree can see it, and seeing it must throw the capture away.
+    @Test func aContentChangeInvisibleToPorcelainIsCaughtByTheIndependentTreeBuild() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+
+        // The filter lives outside the repository so it is not itself part of the snapshot.
+        let filter = f.root.appendingPathComponent("nonce-filter.sh")
+        try writeExecutableShim("#!/bin/sh\ncat\nod -An -N16 -tx1 /dev/urandom\n", to: filter)
+        try f.write(".gitattributes", "flaky.txt filter=nonce\n", in: f.repoA)
+        try f.write("flaky.txt", "settled\n", in: f.repoA)
+        try await f.sh(["add", ".gitattributes", "flaky.txt"], in: f.repoA)
+        try await f.sh(["commit", "-m", "a file whose clean filter is not a function"], in: f.repoA)
+        try await f.sh(["config", "filter.nonce.clean", filter.path], in: f.repoA)
+        // A stat-cache hit would serve the entry without re-running the filter, which is the one
+        // way this fixture could accidentally be stable.
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSince1970: 1)],
+            ofItemAtPath: URL(fileURLWithPath: f.repoA).appendingPathComponent("flaky.txt").path)
+
+        // Prove the fixture is what this test claims, and not merely a capture that failed for
+        // some other reason: the text says nothing changed, the fresh trees disagree.
+        let statusArgs = ["status", "--porcelain=v2", "--no-renames", "--untracked-files=all"]
+        let firstStatus = try await f.sh(statusArgs, in: f.repoA)
+        let secondStatus = try await f.sh(statusArgs, in: f.repoA)
+        #expect(firstStatus == secondStatus)
+
+        func scratchWorktreeTree() async throws -> String {
+            let index = f.root.appendingPathComponent("scratch-\(UUID().uuidString)").path
+            defer { try? FileManager.default.removeItem(atPath: index) }
+            let env = ["GIT_INDEX_FILE": index]
+            try await f.git.checked(["read-tree", "HEAD"], in: f.repoA, env: env)
+            try await f.git.checked(["add", "-A"], in: f.repoA, env: env)
+            return try await f.git.checked(["write-tree"], in: f.repoA, env: env)
+        }
+        let treeA = try await scratchWorktreeTree()
+        let treeB = try await scratchWorktreeTree()
+        #expect(treeA != treeB)
+
+        let outcome = try await captureRoot(f, snapshotter(store))
+        #expect(outcome == .unstable)
+        // Nothing was published: no head, and therefore nothing any peer could ever pin.
+        let heads = try await store.strictWriterHeads(projectUUID: projectUUID)
+        #expect(heads[rootStoredKey()] == nil)
+    }
+
+    /// The probe names the operation git actually left behind, from real git states rather than
+    /// from markers this test planted — the marker names belong to git, not to Hydrangea.
+    @Test func theProbeNamesEveryMidStepOperationGitCanLeaveBehind() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let base = try await forkConflictingBranches(f)
+
+        #expect(HydrangeaGitWorktreeStateProbe.operationInProgress(ofWorktree: f.repoA) == nil)
+
+        try await expectConflict(["merge", "other"], in: f.repoA, f)
+        #expect(HydrangeaGitWorktreeStateProbe.operationInProgress(ofWorktree: f.repoA) == .merge)
+        try await f.sh(["merge", "--abort"], in: f.repoA)
+
+        try await expectConflict(["cherry-pick", "other"], in: f.repoA, f)
+        #expect(
+            HydrangeaGitWorktreeStateProbe.operationInProgress(ofWorktree: f.repoA)
+                == .cherryPick)
+        try await f.sh(["cherry-pick", "--abort"], in: f.repoA)
+
+        try await expectConflict(["revert", "--no-edit", base], in: f.repoA, f)
+        #expect(HydrangeaGitWorktreeStateProbe.operationInProgress(ofWorktree: f.repoA) == .revert)
+        try await f.sh(["revert", "--abort"], in: f.repoA)
+
+        try await expectConflict(["rebase", "other"], in: f.repoA, f)
+        #expect(HydrangeaGitWorktreeStateProbe.operationInProgress(ofWorktree: f.repoA) == .rebase)
+        try await f.sh(["rebase", "--abort"], in: f.repoA)
+
+        // `git bisect` leaves no `*_HEAD` at all: without `BISECT_LOG`/`BISECT_START` in the
+        // table, a bisecting checkout reads as settled and gets snapshotted at a probe point.
+        try await f.sh(["bisect", "start"], in: f.repoA)
+        #expect(HydrangeaGitWorktreeStateProbe.operationInProgress(ofWorktree: f.repoA) == .bisect)
+        try await f.sh(["bisect", "reset"], in: f.repoA)
+
+        #expect(HydrangeaGitWorktreeStateProbe.operationInProgress(ofWorktree: f.repoA) == nil)
+        // A path that is not a worktree at all has no Git directory to answer from.
+        let plain = f.root.appendingPathComponent("not-a-repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: plain, withIntermediateDirectories: true)
+        #expect(HydrangeaGitWorktreeStateProbe.gitDirectory(ofWorktree: plain.path) == nil)
+        #expect(HydrangeaGitWorktreeStateProbe.operationInProgress(ofWorktree: plain.path) == nil)
+    }
+
+    /// Every mid-step operation refuses the root capture, and the refusal carries git's own name
+    /// for it so the reason can be shown rather than guessed at.
+    ///
+    /// `rebase` is the one that answers differently, and honestly so: a rebase detaches `HEAD`
+    /// onto the commit it is replaying, and the barrier asks about `HEAD` (step 2) before it asks
+    /// about markers (step 3). The earlier refusal wins. What matters is that it *is* a refusal —
+    /// the capture never proceeds, which the probe assertions above pin independently.
+    @Test func aMidStepGitOperationRefusesTheRootCaptureUnderItsOwnName() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let snap = snapshotter(store)
+        let base = try await forkConflictingBranches(f)
+
+        func refusal() async -> HydrangeaProjectCaptureError.Ineligibility? {
+            await rootRefusal { _ = try await self.captureRoot(f, snap) }
+        }
+
+        try await expectConflict(["merge", "other"], in: f.repoA, f)
+        var why = await refusal()
+        #expect(why == .operationInProgress("merge"))
+        try await f.sh(["merge", "--abort"], in: f.repoA)
+
+        try await expectConflict(["cherry-pick", "other"], in: f.repoA, f)
+        why = await refusal()
+        #expect(why == .operationInProgress("cherry-pick"))
+        try await f.sh(["cherry-pick", "--abort"], in: f.repoA)
+
+        try await expectConflict(["revert", "--no-edit", base], in: f.repoA, f)
+        why = await refusal()
+        #expect(why == .operationInProgress("revert"))
+        try await f.sh(["revert", "--abort"], in: f.repoA)
+
+        try await expectConflict(["rebase", "other"], in: f.repoA, f)
+        why = await refusal()
+        #expect(why == .detachedHEAD)  // see the note above: rebase detaches, step 2 answers first
+        try await f.sh(["rebase", "--abort"], in: f.repoA)
+
+        try await f.sh(["bisect", "start"], in: f.repoA)
+        why = await refusal()
+        #expect(why == .operationInProgress("bisect"))
+        try await f.sh(["bisect", "reset"], in: f.repoA)
+
+        // A detached HEAD on its own, with no operation running at all.
+        try await f.sh(["switch", "--detach", "HEAD"], in: f.repoA)
+        why = await refusal()
+        #expect(why == .detachedHEAD)
+        try await f.sh(["switch", "main"], in: f.repoA)
+
+        // Neither a bare repository nor a plain directory is a snapshot subject. Git answers
+        // `is-inside-work-tree = false` for a bare repository before `is-bare-repository` is ever
+        // reached, so `.notGitWorktree` is what both produce here; the `.bareRepository` guard
+        // behind it covers the `GIT_DIR`-style shapes where git answers the other way round.
+        let bare = f.root.appendingPathComponent("bare.git", isDirectory: true).path
+        try FileManager.default.createDirectory(atPath: bare, withIntermediateDirectories: true)
+        try await f.sh(["init", "--bare", "-b", "main", "."], in: bare)
+        why = await rootRefusal { _ = try await self.captureRoot(f, snap, at: bare) }
+        #expect(why == .notGitWorktree)
+
+        let plain = f.root.appendingPathComponent("plain", isDirectory: true).path
+        try FileManager.default.createDirectory(atPath: plain, withIntermediateDirectories: true)
+        why = await rootRefusal { _ = try await self.captureRoot(f, snap, at: plain) }
+        #expect(why == .notGitWorktree)
+
+        // Nothing above published anything.
+        let heads = try await store.strictWriterHeads(projectUUID: projectUUID)
+        #expect(heads[rootStoredKey()] == nil)
+    }
+
+    /// A registered root that is a *linked* worktree answers from its own Git directory.
+    ///
+    /// A linked worktree's `.git` is a pointer FILE, and its in-progress state lives in the
+    /// directory that file names. Treating `.git` as a directory reports "settled" for every
+    /// linked worktree — fail-open, and precisely the shape that would snapshot a bisect probe
+    /// point as a person's work.
+    @Test func aLinkedRootResolvesAndCapturesThroughItsOwnGitDirectory() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let snap = snapshotter(store)
+        let linked = f.root.appendingPathComponent("linked-root", isDirectory: true).path
+        try await f.sh(["worktree", "add", "-q", linked, "-b", "linked-root", "main"], in: f.repoA)
+
+        var isDirectory: ObjCBool = false
+        let dotGit = (linked as NSString).appendingPathComponent(".git")
+        #expect(FileManager.default.fileExists(atPath: dotGit, isDirectory: &isDirectory))
+        #expect(isDirectory.boolValue == false)  // a pointer file — the whole hazard
+        let resolved = try #require(
+            HydrangeaGitWorktreeStateProbe.gitDirectory(ofWorktree: linked))
+        #expect(resolved.hasSuffix("/.git/worktrees/linked-root"))
+        #expect(
+            HydrangeaGitWorktreeStateProbe.gitDirectory(ofWorktree: f.repoA)
+                == (f.repoA as NSString).appendingPathComponent(".git"))
+
+        // The shared repository's own mid-step state is not this root's state…
+        try await f.sh(["bisect", "start"], in: f.repoA)
+        #expect(HydrangeaGitWorktreeStateProbe.operationInProgress(ofWorktree: f.repoA) == .bisect)
+        #expect(HydrangeaGitWorktreeStateProbe.operationInProgress(ofWorktree: linked) == nil)
+        let root = try capturedRoot(try await captureRoot(f, snap, at: linked))
+        #expect(root.branch == "linked-root")
+        try await f.sh(["bisect", "reset"], in: f.repoA)
+
+        // …and this root's state is not the shared repository's either.
+        try await f.sh(["bisect", "start"], in: linked)
+        #expect(HydrangeaGitWorktreeStateProbe.operationInProgress(ofWorktree: linked) == .bisect)
+        #expect(HydrangeaGitWorktreeStateProbe.operationInProgress(ofWorktree: f.repoA) == nil)
+        let why = await rootRefusal { _ = try await self.captureRoot(f, snap, at: linked) }
+        #expect(why == .operationInProgress("bisect"))
+        try await f.sh(["bisect", "reset"], in: linked)
+
+        // The refusal changed nothing: the lane still names the capture that succeeded.
+        let heads = try await store.strictWriterHeads(projectUUID: projectUUID)
+        #expect(heads[rootStoredKey()]?.manifestID == root.manifestID)
+    }
+
+    /// Two separately registered roots of one repository keep distinct anchors.
+    ///
+    /// Linked worktrees share one object database *and one ref namespace*, so an anchor name that
+    /// did not carry the project UUID would have the second root's capture silently overwrite the
+    /// first root's — dropping the objects the first capture's pack leans on.
+    @Test func twoLinkedRootsOfOneRepositoryKeepDistinctProjectAnchors() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let snap = snapshotter(store)
+        let second = UUID(uuidString: "B2C3D4E5-F6A7-4890-9BCD-EF0123456789")!
+        #expect(second != projectUUID)
+
+        let rootOnePath = f.root.appendingPathComponent("root-one", isDirectory: true).path
+        let rootTwoPath = f.root.appendingPathComponent("root-two", isDirectory: true).path
+        try await f.sh(["worktree", "add", "-q", rootOnePath, "-b", "root-one", "main"], in: f.repoA)
+        try await f.sh(["worktree", "add", "-q", rootTwoPath, "-b", "root-two", "main"], in: f.repoA)
+        try f.write("one.txt", "first root\n", in: rootOnePath)
+        try f.write("two.txt", "second root\n", in: rootTwoPath)
+
+        let one = try capturedRoot(try await captureRoot(f, snap, at: rootOnePath))
+        let two = try capturedRoot(
+            try await captureRoot(f, snap, at: rootTwoPath, project: second))
+        #expect(one.manifestID != two.manifestID)
+        #expect(one.branch == "root-one")
+        #expect(two.branch == "root-two")
+
+        let oneManifest = try #require(
+            await store.manifest(id: one.manifestID, projectUUID: projectUUID))
+        let twoManifest = try #require(await store.manifest(id: two.manifestID, projectUUID: second))
+        #expect(oneManifest.wtCommitSHA != twoManifest.wtCommitSHA)
+
+        // Both anchors resolve, from either worktree, to their own project's commit.
+        for reader in [f.repoA, rootOnePath, rootTwoPath] {
+            let anchorOne = try await refValue(rootAnchorRef(.wt), in: reader, git: f.git)
+            let anchorTwo = try await refValue(
+                rootAnchorRef(.wt, project: second), in: reader, git: f.git)
+            #expect(anchorOne == oneManifest.wtCommitSHA)
+            #expect(anchorTwo == twoManifest.wtCommitSHA)
+            #expect(anchorOne != anchorTwo)
+        }
+
+        // Two lanes in the store as well, one per project, neither shadowing the other.
+        let headsOne = try await store.strictWriterHeads(projectUUID: projectUUID)
+        let headsTwo = try await store.strictWriterHeads(projectUUID: second)
+        #expect(headsOne[rootStoredKey()]?.manifestID == one.manifestID)
+        #expect(headsTwo[rootStoredKey(project: second)]?.manifestID == two.manifestID)
+    }
+
+    /// The root lane checkpoints on the same cadence every other Hydrangea chain does, and it is
+    /// classified as a project root — which is what binds it to the fixed retention K rather than
+    /// to a policy-supplied one, since a root lane has no session whose lifecycle could answer.
+    @Test func aRootLaneCheckpointsAtTheCadenceAndClassifiesAsAProjectRoot() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let snap = snapshotter(store)
+        let cadence = HydrangeaSnapshotter.checkpointSegmentDepth
+
+        // One changed group per capture: the segment counts manifests, and one root capture is
+        // exactly one group. `cadence + 1` captures is the first one that has to cut.
+        var ids: [String] = []
+        for index in 0...cadence {
+            try f.write("n-\(index).txt", "\(index)\n", in: f.repoA)
+            ids.append(try capturedRoot(try await captureRoot(f, snap)).manifestID)
+        }
+        #expect(ids.count == cadence + 1)
+        #expect(Set(ids).count == ids.count)
+
+        let last = try #require(await store.manifest(id: ids[cadence], projectUUID: projectUUID))
+        let penultimate = try #require(
+            await store.manifest(id: ids[cadence - 1], projectUUID: projectUUID))
+        #expect(last.parentManifest == nil)  // the checkpoint: self-contained
+        #expect(penultimate.parentManifest == ids[cadence - 2])  // …and its predecessor was not
+        #expect(last.snapshotSeq == UInt64(cadence + 1))  // …but the sequence continues
+
+        let head = try #require(
+            try await store.strictWriterHeads(projectUUID: projectUUID)[rootStoredKey()])
+        #expect(head.manifestID == ids[cadence])
+        #expect(head.retention?.v == HydrangeaHeadRetention.version)
+        let advertised = head.retention?.retainedRestoreRoots.first {
+            $0.manifestID == ids[cadence - 1]
+        }
+        #expect(advertised?.successorCheckpointManifestID == ids[cadence])
+
+        // The severed segment is pinned on the writer's own page, not on a bare stream key.
+        let ledger = try #require(await store.retentionLedger(project: projectUUID))
+        let page = try #require(ledger[rootStoredKey()])
+        #expect(page.writerDeviceID == "host-A")
+        #expect(page.ledger.contains { $0.root.manifestID == ids[cadence - 1] })
+
+        // The classification a GC pass reads off this very key. The fixed K it selects is
+        // exercised end to end by `HydrangeaShardStoreTests.projectRootSnapshotUsesFixedRetentionKOfEight`;
+        // what this lane owes is that the key it publishes is the one that reaches that rule.
+        let policy = HydrangeaGCFullModePolicy(
+            fleetSnapshotAt: Date(timeIntervalSince1970: 1_800_000_000),
+            rosterDigest: HydrangeaGCFullModePolicy.rosterDigest(for: ["host-A"]),
+            applicableDeviceIDs: ["host-A"], localDeviceID: "host-A", projectLifecycle: .active)
+        #expect(policy.lifecycle(of: rootStoredKey()) == .projectRootSnapshot)
+        #expect(HydrangeaRetention.defaultSnapshotManifestsPerChain == 8)
+    }
+
+    // MARK: - GitRunner streaming stdin
+
+    // `runStreamingInput` is what makes the restore above bounded: `index-pack --fix-thin --stdin`
+    // is fed chunk-by-chunk, paced by git's own reads, instead of through a staged temp pack. The
+    // hazards that path has to survive are exercised here against small utilities rather than git,
+    // because a utility can be told to fill a pipe buffer and then refuse to read it, which git
+    // never can. No test here uses `/bin/sh`: the shell on hydrangeaOS images implements neither
+    // `$!` nor `>&2` for external commands, so a shell-scripted child silently tests nothing.
+    // They live in this suite (rather than a GitRunner-only one) because these tests must run on
+    // Linux, where the `DispatchIO` drain they replaced used to SIGSEGV.
+
+    private static func scratchDirectory(_ label: String) throws -> String {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(label)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url.path
+    }
+
+    /// What the producer closure observed, readable from the test while it is still running.
+    private actor StreamingProbe {
+        private(set) var chunks = 0
+        private(set) var writeThrew = false
+        func wrote() { chunks += 1 }
+        func failed() { writeThrew = true }
+    }
+
+    /// PIDs whose full command line mentions `marker`. `pgrep -f` ships on both Linux and Darwin,
+    /// and asking it is how the cancellation tests below observe the spawned tree without asking
+    /// a shell for `$!` — hydrangeaOS images ship a `/bin/sh` that does not implement it.
+    private static func processesMatching(_ marker: String) async -> [pid_t] {
+        let runner = GitRunner(executable: "/usr/bin/pgrep")
+        // Non-zero (nothing matched) is an ordinary answer here, so `run`, not `checked`.
+        guard let result = try? await runner.run(
+            ["-f", marker], in: FileManager.default.temporaryDirectory.path, timeout: 30)
+        else { return [] }
+        return result.stdout.split(whereSeparator: \.isNewline).compactMap { pid_t($0) }
+    }
+
+    /// Wait until the producer has landed a chunk and then made no progress across a whole
+    /// interval — which is a `write` parked on a pipe the child is not draining. False if that
+    /// never happened inside the budget.
+    private static func waitForBackpressure(_ probe: StreamingProbe) async -> Bool {
+        for _ in 0..<200 {
+            let before = await probe.chunks
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            if before > 0, await probe.chunks == before { return true }
+        }
+        return false
+    }
+
+    /// An empty file for a child to tail forever. Its name carries a run-unique marker, so the
+    /// tree feeding on it is findable by command line and reapable if a test bails out early.
+    private static func markerFile(in cwd: String) throws -> (marker: String, path: String) {
+        let marker = "hydrangea-cancel-\(UUID().uuidString)"
+        let path = URL(fileURLWithPath: cwd).appendingPathComponent(marker).path
+        guard FileManager.default.createFile(atPath: path, contents: Data()) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        return (marker, path)
+    }
+
+    /// A stream far larger than the pipe window against a child that echoes every byte onto
+    /// *both* of its output pipes. Nothing here fits in a kernel buffer in either direction: if
+    /// stdout and stderr were collected after the producer finished rather than drained
+    /// concurrently with it, the child would park in `write(2)` on a full output pipe while the
+    /// producer parked in `write(2)` on a full stdin, and neither would ever move again. That is
+    /// the exact shape of a real restore — `index-pack` reports progress on stderr for the whole
+    /// life of the transfer — and it is why both drains are dedicated threads started before the
+    /// first chunk. `tee` rather than a shell script: `>&2` is not honoured for external commands
+    /// by every `/bin/sh` this suite runs under.
+    @Test func aStreamLargerThanThePipeWindowSurvivesFullOutputPipes() async throws {
+        let cwd = try Self.scratchDirectory("gitrunner-stream")
+        defer { try? FileManager.default.removeItem(atPath: cwd) }
+
+        let chunkBytes = 64 << 10
+        let chunkCount = 64  // 4 MiB, ~64× a default 64 KiB pipe window, on each of three pipes.
+        let chunk = Data(repeating: 0x5A, count: chunkBytes)
+
+        let runner = GitRunner(executable: "/usr/bin/tee")
+        let result = try await runner.runStreamingInput(
+            ["/dev/stderr"], in: cwd, timeout: 120
+        ) { sink in
+            for _ in 0..<chunkCount { try await sink.write(chunk) }
+        }
+
+        // Every byte arrived on both pipes, and EOF was sent exactly once: `tee` copies until its
+        // stdin closes, so a truncated stream would come back short and a stream never closed
+        // would never come back at all.
+        #expect(result.ok)
+        #expect(result.stdout.utf8.count == chunkBytes * chunkCount)
+        #expect(result.stderr.utf8.count == chunkBytes * chunkCount)
+        #expect(result.stdout == result.stderr)
+    }
+
+    /// Cancelling a restore whose producer is parked on a full pipe must unblock that write,
+    /// unwind the writer and both drain threads, reap the child, and surface `CancellationError`.
+    /// `tail -f` on a file nobody writes is a leaf that never reads its stdin, so the producer is
+    /// provably blocked mid-`write` when the cancel lands. If the writer thread or either drain
+    /// thread outlived the call, `task.value` would never return and this would hang rather than
+    /// fail — "it returned" *is* the assertion that no thread of ours is still parked.
+    @Test func cancellingABackpressuredStreamUnblocksTheProducerAndReapsTheChild() async throws {
+        let cwd = try Self.scratchDirectory("gitrunner-cancel")
+        defer { try? FileManager.default.removeItem(atPath: cwd) }
+
+        let (marker, markerFile) = try Self.markerFile(in: cwd)
+        defer { Task { for pid in await Self.processesMatching(marker) { kill(pid, SIGKILL) } } }
+
+        let runner = GitRunner(executable: "/usr/bin/tail")
+        let probe = StreamingProbe()
+        let chunk = Data(repeating: 0x11, count: 64 << 10)
+
+        let task = Task {
+            try await runner.runStreamingInput(
+                ["-f", markerFile], in: cwd, timeout: 600
+            ) { sink in
+                while true {
+                    do { try await sink.write(chunk) } catch {
+                        await probe.failed()
+                        throw error
+                    }
+                    await probe.wrote()
+                }
+            }
+        }
+        #expect(await Self.waitForBackpressure(probe), "the producer never became backpressured")
+
+        let started = Date()
+        task.cancel()
+        var thrown: Error?
+        do { _ = try await task.value } catch { thrown = error }
+        let elapsed = Date().timeIntervalSince(started)
+
+        #expect(thrown is CancellationError)
+        #expect(await probe.writeThrew, "the parked write never unblocked")
+        // Inside the SIGKILL grace, so the escalation sweep cannot be what ended this.
+        #expect(elapsed < 3.0, "cancellation took \(elapsed)s")
+
+        var survivors: [pid_t] = []
+        for _ in 0..<200 {
+            survivors = await Self.processesMatching(marker)
+            if survivors.isEmpty { break }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        #expect(survivors.isEmpty, "\(survivors) survived cancellation")
+    }
+
+    /// The producer succeeds and closes stdin. The direct `flock` child exits after its shell
+    /// launches a `tail` grandchild that keeps the inherited pipes open; corelibs withholds the
+    /// termination handler until that grandchild is reaped, so the successful stream must still
+    /// return after the kill grace plus bounded slack rather than waiting forever.
+    @Test(.enabled(if: FileManager.default.isExecutableFile(atPath: "/usr/bin/flock")))
+    func aSuccessfulStreamDoesNotWaitForAnOrphanedGrandchild() async throws {
+        let cwd = try Self.scratchDirectory("gitrunner-success-orphan")
+        defer { try? FileManager.default.removeItem(atPath: cwd) }
+
+        let (marker, markerFile) = try Self.markerFile(in: cwd)
+        defer { Task { for pid in await Self.processesMatching(marker) { kill(pid, SIGKILL) } } }
+
+        let runner = GitRunner(executable: "/usr/bin/flock")
+        let shellCommand = "/usr/bin/tail -f '\(markerFile)' & exit 0"
+        let probe = StreamingProbe()
+        let task = Task {
+            try await runner.runStreamingInput(
+                ["-x", markerFile, "/bin/sh", "-c", shellCommand], in: cwd, timeout: 600
+            ) { sink in
+                try await sink.write(Data("stream completed\n".utf8))
+                await probe.wrote()
+            }
+        }
+        for _ in 0..<100 {
+            if !(await Self.processesMatching(marker)).isEmpty { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        for _ in 0..<100 {
+            if await probe.chunks > 0 { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        var grandchildStarted = false
+        for _ in 0..<100 {
+            if !(await Self.processesMatching("/usr/bin/tail -f \(markerFile)")).isEmpty {
+                grandchildStarted = true
+                break
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(grandchildStarted, "the grandchild did not inherit the pipes")
+        let started = Date()
+        var thrown: Error?
+        do { _ = try await task.value } catch { thrown = error }
+        let elapsed = Date().timeIntervalSince(started)
+
+        #expect(thrown is GitError, "expected the bounded stream timeout")
+        #expect(elapsed < 9.0, "the successful stream waited \(elapsed)s for a grandchild")
+
+        // The grandchild outliving the call is the premise here, not a leak — reap it by hand.
+        for pid in await Self.processesMatching(marker) { kill(pid, SIGKILL) }
+    }
+
+    /// The liveness claim the poll/abort design exists for. `flock <file> <cmd>` runs `cmd` as its
+    /// own child and installs no signal handlers, so terminating it leaves a grandchild that
+    /// reparents to init still holding every descriptor the runner handed the tree — including
+    /// stdin's read end and both output write ends. Nothing in the teardown can reach that
+    /// process: this package's sweep stops at the direct child, and even the monorepo's captured
+    /// tree was snapshotted before the reparenting. A writer parked in a blocking `write(2)`, or a
+    /// drain parked in a blocking `read(2)`, would therefore hang forever. Only the abort
+    /// self-pipe that all three threads poll alongside their own descriptor can end this call, so
+    /// any finite return time is the proof.
+    ///
+    /// util-linux only; skipped where `flock` is absent (notably Darwin) rather than faked with a
+    /// shell, since `/bin/sh` here implements neither `$!` nor background-job reporting.
+    @Test(.enabled(if: FileManager.default.isExecutableFile(atPath: "/usr/bin/flock")))
+    func aGrandchildStillHoldingStdinDoesNotOutliveTheCall() async throws {
+        let cwd = try Self.scratchDirectory("gitrunner-orphan")
+        defer { try? FileManager.default.removeItem(atPath: cwd) }
+
+        let (marker, markerFile) = try Self.markerFile(in: cwd)
+        defer { Task { for pid in await Self.processesMatching(marker) { kill(pid, SIGKILL) } } }
+
+        let runner = GitRunner(executable: "/usr/bin/flock")
+        let probe = StreamingProbe()
+        let chunk = Data(repeating: 0x22, count: 64 << 10)
+
+        let task = Task {
+            try await runner.runStreamingInput(
+                ["-x", markerFile, "/usr/bin/tail", "-f", markerFile], in: cwd, timeout: 600
+            ) { sink in
+                while true {
+                    do { try await sink.write(chunk) } catch {
+                        await probe.failed()
+                        throw error
+                    }
+                    await probe.wrote()
+                }
+            }
+        }
+        #expect(await Self.waitForBackpressure(probe), "the producer never became backpressured")
+
+        let started = Date()
+        task.cancel()
+        var thrown: Error?
+        do { _ = try await task.value } catch { thrown = error }
+        let elapsed = Date().timeIntervalSince(started)
+
+        #expect(thrown is CancellationError)
+        #expect(await probe.writeThrew, "the parked write never unblocked")
+        #expect(elapsed < 10.0, "the call waited \(elapsed)s on a holder it cannot reach")
+
+        // The grandchild outliving the call is the premise here, not a leak — reap it by hand.
+        for pid in await Self.processesMatching(marker) { kill(pid, SIGKILL) }
     }
 }

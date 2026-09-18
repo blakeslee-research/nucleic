@@ -231,6 +231,140 @@ import Crypto
         #expect(CredentialKind.xaiAPIKey.rawValue == "xai-api-key")
         // Raw-string-backed: a kind a newer peer invents rides through untouched.
         #expect(CredentialKind(rawValue: "grok-auth") == .grokAuth)
+        #expect(CredentialKind.hydrangeaProjectKeyBundle.rawValue
+            == "hydrangea-project-key-bundle")
+        #expect(SealedCredentialRecord(
+            kind: .hydrangeaProjectKeyBundle,
+            updatedAt: Date(timeIntervalSinceReferenceDate: 1),
+            box: SealedCredentialBox(ephemeralPublicKey: Data(), ciphertext: Data()))
+            .additionalData == Data("hydrangea-project-key-bundle".utf8))
+    }
+
+    @Test func credentialKindRetainsLegacyRawStringDecoding() throws {
+        let legacy = Data(#""a-kind-added-by-a-newer-peer""#.utf8)
+        #expect(try ProtocolJSON.decode(CredentialKind.self, from: legacy)
+            == CredentialKind(rawValue: "a-kind-added-by-a-newer-peer"))
+    }
+
+    @Test func projectKeyBundleEncodingIsCanonicalAndRoundTrips() throws {
+        let lowUUID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+        let highUUID = UUID(uuidString: "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF")!
+        let zeroKey = Data(repeating: 0, count: 32)
+        let oneKey = Data(repeating: 1, count: 32)
+        let bundle = HydrangeaProjectKeyBundle(
+            producerDeviceID: "producer-a",
+            producerRevision: 7,
+            revisedAt: Date(timeIntervalSinceReferenceDate: 40),
+            projects: [
+                HydrangeaProjectKeyBundle.Project(
+                    projectUUID: highUUID,
+                    generations: [
+                        .init(generation: 2, keyBytes: oneKey),
+                        .init(generation: 1, keyBytes: zeroKey),
+                    ],
+                    activeGeneration: 2,
+                    revisedAt: Date(timeIntervalSinceReferenceDate: 30)),
+                HydrangeaProjectKeyBundle.Project(
+                    projectUUID: lowUUID,
+                    generations: [.init(generation: 1, keyBytes: zeroKey)],
+                    activeGeneration: 1,
+                    revisedAt: Date(timeIntervalSinceReferenceDate: 20)),
+            ])
+
+        let expected = Data(#"{"producerDeviceID":"producer-a","producerRevision":7,"projects":[{"activeGeneration":1,"generations":[{"generation":1,"keyBytes":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}],"projectUUID":"00000000-0000-0000-0000-000000000001","revisedAt":20},{"activeGeneration":2,"generations":[{"generation":1,"keyBytes":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="},{"generation":2,"keyBytes":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="}],"projectUUID":"FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF","revisedAt":30}],"revisedAt":40,"v":1}"#.utf8)
+        let encoded = try bundle.encoded()
+        #expect(encoded == expected)
+        let decoded = try HydrangeaProjectKeyBundle.decode(encoded)
+        #expect(decoded == bundle)
+        #expect(try decoded.encoded() == encoded)
+    }
+
+    @Test func projectKeyBundleRejectsInvalidCanonicalFields() throws {
+        let uuid = "00000000-0000-0000-0000-000000000001"
+        let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        let duplicateProject = Data("""
+            {"v":1,"producerDeviceID":"producer","producerRevision":1,"revisedAt":1,
+             "projects":[
+               {"projectUUID":"\(uuid)","generations":[{"generation":1,"keyBytes":"\(key)"}],
+                "activeGeneration":1,"revisedAt":1},
+               {"projectUUID":"\(uuid)","generations":[{"generation":1,"keyBytes":"\(key)"}],
+                "activeGeneration":1,"revisedAt":1}]}
+            """.utf8)
+        #expect(throws: HydrangeaProjectKeyBundleValidationError.self) {
+            try HydrangeaProjectKeyBundle.decode(duplicateProject)
+        }
+
+        let duplicateGeneration = Data("""
+            {"v":1,"producerDeviceID":"producer","producerRevision":1,"revisedAt":1,
+             "projects":[{"projectUUID":"\(uuid)","generations":[
+               {"generation":1,"keyBytes":"\(key)"},
+               {"generation":1,"keyBytes":"\(key)"}],
+               "activeGeneration":1,"revisedAt":1}]}
+            """.utf8)
+        #expect(throws: HydrangeaProjectKeyBundleValidationError.self) {
+            try HydrangeaProjectKeyBundle.decode(duplicateGeneration)
+        }
+
+        let zeroGeneration = Data("""
+            {"v":1,"producerDeviceID":"producer","producerRevision":1,"revisedAt":1,
+             "projects":[{"projectUUID":"\(uuid)",
+               "generations":[{"generation":0,"keyBytes":"\(key)"}],
+               "activeGeneration":1,"revisedAt":1}]}
+            """.utf8)
+        #expect(throws: HydrangeaProjectKeyBundleValidationError.self) {
+            try HydrangeaProjectKeyBundle.decode(zeroGeneration)
+        }
+
+        let shortKey = Data("""
+            {"v":1,"producerDeviceID":"producer","producerRevision":1,"revisedAt":1,
+             "projects":[{"projectUUID":"\(uuid)",
+               "generations":[{"generation":1,"keyBytes":"AA=="}],
+               "activeGeneration":1,"revisedAt":1}]}
+            """.utf8)
+        #expect(throws: HydrangeaProjectKeyBundleValidationError.self) {
+            try HydrangeaProjectKeyBundle.decode(shortKey)
+        }
+    }
+
+    /// Revision 0 is the producer inventory's "nothing recorded yet" sentinel; no exported bundle,
+    /// empty or nonempty, may carry it. The codec rejects it in both directions so no such record
+    /// can be constructed on the wire or in memory.
+    @Test func projectKeyBundleRejectsProducerRevisionZeroUnconditionally() throws {
+        let uuid = "00000000-0000-0000-0000-000000000001"
+        let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        let zeroRevision = Data("""
+            {"v":1,"producerDeviceID":"producer","producerRevision":0,"revisedAt":1,
+             "projects":[{"projectUUID":"\(uuid)",
+               "generations":[{"generation":1,"keyBytes":"\(key)"}],
+               "activeGeneration":1,"revisedAt":1}]}
+            """.utf8)
+        #expect(throws: HydrangeaProjectKeyBundleValidationError.invalidProducerRevision(0)) {
+            try HydrangeaProjectKeyBundle.decode(zeroRevision)
+        }
+
+        let inMemory = HydrangeaProjectKeyBundle(
+            producerDeviceID: "producer",
+            producerRevision: 0,
+            revisedAt: Date(timeIntervalSinceReferenceDate: 1),
+            projects: [
+                HydrangeaProjectKeyBundle.Project(
+                    projectUUID: UUID(uuidString: uuid)!,
+                    generations: [.init(generation: 1, keyBytes: Data(repeating: 0, count: 32))],
+                    activeGeneration: 1,
+                    revisedAt: Date(timeIntervalSinceReferenceDate: 1)),
+            ])
+        #expect(throws: HydrangeaProjectKeyBundleValidationError.invalidProducerRevision(0)) {
+            try inMemory.encoded()
+        }
+
+        // Empty does not make the sentinel a deliverable bundle.
+        let empty = Data("""
+            {"v":1,"producerDeviceID":"producer","producerRevision":0,"revisedAt":1,
+             "projects":[]}
+            """.utf8)
+        #expect(throws: HydrangeaProjectKeyBundleValidationError.invalidProducerRevision(0)) {
+            try HydrangeaProjectKeyBundle.decode(empty)
+        }
     }
 
     @Test func credentialVerbsRoundTripThroughEnvelope() throws {
@@ -294,6 +428,138 @@ import Crypto
         #expect(request.branch == nil)
         #expect(request.name == nil)
         #expect(request.requestID == nil)
+        #expect(request.materialize == nil)
+    }
+
+    // MARK: Create-project acquisition forms (slice 3 §2.3)
+
+    private static let materializePin = HydrangeaMaterializationPin(
+        sourceDeviceID: "device-origin",
+        projectUUID: UUID(uuidString: "3F2504E0-4F89-41D3-9A0C-0305E82C3301")!,
+        history: HydrangeaPinnedHead(
+            projectUUID: UUID(uuidString: "3F2504E0-4F89-41D3-9A0C-0305E82C3301")!,
+            stream: .history, writerDeviceID: "device-origin",
+            manifestID: "manifest-history", ownerGeneration: 4, snapshotSeq: 11,
+            keyGeneration: 2),
+        rootCheckout: HydrangeaPinnedHead(
+            projectUUID: UUID(uuidString: "3F2504E0-4F89-41D3-9A0C-0305E82C3301")!,
+            stream: .worktreeSnapshot, writerDeviceID: "device-origin",
+            manifestID: "manifest-root", ownerGeneration: 4, snapshotSeq: 12,
+            keyGeneration: 2),
+        branches: [HydrangeaPinnedBranch(ref: "refs/heads/main", tipSHA: "deadbeef")],
+        headBranch: "main", headTipSHA: "deadbeef")
+
+    private static func materializeSource(
+        acquisitionRequestID: String = "acq-1"
+    ) -> WireHydrangeaMaterializeSource {
+        WireHydrangeaMaterializeSource(
+            project: ProjectDescriptor(
+                projectID: ProjectID(rawValue: "project-remote"), name: "Proj",
+                rootCommitSHA: "deadbeef", normalizedRemote: "github.com/me/proj",
+                defaultBranch: "main", cloneURL: "https://github.com/me/proj.git"),
+            pin: materializePin,
+            fallbackCloneURL: "https://github.com/me/proj.git",
+            acquisitionRequestID: acquisitionRequestID,
+            sourceCandidates: ["device-origin", "device-peer"])
+    }
+
+    @Test func createProjectCloneOnlyFormCarriesNoMaterializeSource() throws {
+        // The pre-slice-3 spelling: nonempty gitURL, no materialize block. It must survive the
+        // round trip unchanged and never gain the new key on the wire.
+        let request = WireCreateProjectRequest(
+            gitURL: "git@github.com:me/proj.git", branch: "main", name: "Proj",
+            requestID: "req-1")
+        let back = try roundTrip(request)
+        #expect(back == request)
+        #expect(back.materialize == nil)
+        let json = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
+        #expect(!json.contains("materialize"))
+    }
+
+    @Test func createProjectMaterializeFormRoundTripsEveryField() throws {
+        // The materialization spelling: gitURL is exactly "", the source block is present, and
+        // requestID equals materialize.acquisitionRequestID.
+        let request = WireCreateProjectRequest(
+            gitURL: "", branch: "main", name: "Proj", requestID: "acq-1",
+            materialize: Self.materializeSource())
+        let back = try roundTrip(ClientMsg.createProject(request))
+        #expect(back == .createProject(request))
+        guard case .createProject(let decoded) = back else {
+            Issue.record("expected createProject")
+            return
+        }
+        #expect(decoded.gitURL.isEmpty)
+        #expect(decoded.requestID == decoded.materialize?.acquisitionRequestID)
+        #expect(decoded.materialize?.pin == Self.materializePin)
+        #expect(decoded.materialize?.sourceCandidates == ["device-origin", "device-peer"])
+        #expect(decoded.materialize?.fallbackCloneURL == "https://github.com/me/proj.git")
+        #expect(decoded.materialize?.project.cloneURL == "https://github.com/me/proj.git")
+    }
+
+    @Test func materializeSourceWithoutAFallbackURLDecodes() throws {
+        // fallbackCloneURL is the only optional in the source block; an unenrolled origin with
+        // no remote omits it, and the receiver must read nil rather than throw.
+        let source = WireHydrangeaMaterializeSource(
+            project: ProjectDescriptor(
+                projectID: ProjectID(rawValue: "project-remote"), name: "Proj",
+                rootCommitSHA: "deadbeef", normalizedRemote: nil, defaultBranch: "main"),
+            pin: Self.materializePin, acquisitionRequestID: "acq-1",
+            sourceCandidates: ["device-origin"])
+        #expect(try roundTrip(source).fallbackCloneURL == nil)
+        let encoded = String(decoding: try JSONEncoder().encode(source), as: UTF8.self)
+        #expect(!encoded.contains("fallbackCloneURL"))
+    }
+
+    @Test func invalidCreateProjectFormsDecodeSoTheReceiverCanRejectThem() throws {
+        // §2.3 makes neither-form, both-forms, an ID mismatch, and a nil materialization request
+        // ID terminal *validation* errors at the receiver. The wire layer must therefore carry
+        // them faithfully instead of throwing during decode — a decode throw would surface as a
+        // transport error and lose the request correlation the receiver needs to report back.
+
+        // Neither form: empty gitURL and no materialize block.
+        let neither = WireCreateProjectRequest(gitURL: "", requestID: "req-1")
+        let neitherBack = try roundTrip(neither)
+        #expect(neitherBack.gitURL.isEmpty)
+        #expect(neitherBack.materialize == nil)
+
+        // Both forms: a nonempty gitURL alongside a materialize block.
+        let both = WireCreateProjectRequest(
+            gitURL: "git@github.com:me/proj.git", requestID: "acq-1",
+            materialize: Self.materializeSource())
+        let bothBack = try roundTrip(both)
+        #expect(!bothBack.gitURL.isEmpty)
+        #expect(bothBack.materialize != nil)
+
+        // Mismatched correlation IDs.
+        let mismatch = WireCreateProjectRequest(
+            gitURL: "", requestID: "req-other",
+            materialize: Self.materializeSource(acquisitionRequestID: "acq-1"))
+        let mismatchBack = try roundTrip(mismatch)
+        #expect(mismatchBack.requestID != mismatchBack.materialize?.acquisitionRequestID)
+
+        // Nil request ID on a materialization request.
+        let nilID = WireCreateProjectRequest(
+            gitURL: "", materialize: Self.materializeSource())
+        let nilIDBack = try roundTrip(nilID)
+        #expect(nilIDBack.requestID == nil)
+        #expect(nilIDBack.materialize != nil)
+    }
+
+    @Test func projectCreatedAcquisitionIsAbsentFromLegacyPeersAndRoundTripsOtherwise() throws {
+        let legacy = Data(#"{"requestID":"req-1","name":"Proj"}"#.utf8)
+        #expect(try JSONDecoder().decode(WireProjectCreated.self, from: legacy).acquisition == nil)
+        for acquisition in [HydrangeaProjectAcquisition.held, .materialized, .cloned] {
+            let created = WireProjectCreated(
+                requestID: "req-1", projectID: ProjectID(rawValue: "project-1"), name: "Proj",
+                acquisition: acquisition)
+            #expect(try roundTrip(HostMsg.projectCreated(created)) == .projectCreated(created))
+        }
+        // An unknown acquisition spelling from a newer peer is a decode error, not a silent
+        // downgrade to nil — the frozen vocabulary has exactly three members.
+        let unknown = Data(#"{"requestID":"req-1","acquisition":"borrowed"}"#.utf8)
+        #expect(throws: (any Error).self) {
+            try JSONDecoder().decode(WireProjectCreated.self, from: unknown)
+        }
     }
 
     @Test func runnerPoolCredentialRoundTripsThroughEnvelope() throws {
@@ -346,6 +612,25 @@ import Crypto
         if case .credentialManifest(let m) = back {
             #expect(m.sealingPublicKey == Data(repeating: 9, count: 32))
         }
+    }
+
+    @Test func manifestLandedProjectKeyRevisionsAreAdditiveAndNilIsOmitted() throws {
+        let legacyShape = CredentialManifest(records: [])
+        let legacyBytes = try ProtocolJSON.encode(legacyShape)
+        #expect(!String(decoding: legacyBytes, as: UTF8.self)
+            .contains("landedProjectKeyRevisions"))
+
+        let manifest = CredentialManifest(
+            records: [], landedProjectKeyRevisions: ["mac-b": 3, "mac-a": 7])
+        let back = try roundTrip(ClientMsg.credentialManifest(manifest))
+        #expect(back == .credentialManifest(manifest))
+        if case .credentialManifest(let decoded) = back {
+            #expect(decoded.landedProjectKeyRevisions == ["mac-a": 7, "mac-b": 3])
+        }
+
+        let legacy = try ProtocolJSON.decode(
+            CredentialManifest.self, from: Data(#"{"records":[]}"#.utf8))
+        #expect(legacy.landedProjectKeyRevisions == nil)
     }
 
     // MARK: Sealed boxes

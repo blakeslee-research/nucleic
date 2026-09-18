@@ -1,5 +1,11 @@
 import Foundation
 
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
+
 /// Session transfer Mac→Mac (mesh P5). Moves one idle session — its git branch (as a bundle),
 /// its transcript, its row projection, and best-effort agent memory — from a source Mac to a
 /// destination Mac over the E2EE sync channel, as a 2-phase commit that never lets the session
@@ -260,26 +266,403 @@ public struct ProjectDescriptor: Sendable, Codable, Equatable {
     /// `origin` remote, normalized (scheme/creds/`.git`/trailing-slash stripped) for comparison.
     public let normalizedRemote: String?
     public let defaultBranch: String
+    /// A usable origin URL with password, token, URL user-info, query, and fragment removed.
+    public let cloneURL: String?
 
     public init(
         projectID: ProjectID, name: String, rootCommitSHA: String?,
-        normalizedRemote: String?, defaultBranch: String
+        normalizedRemote: String?, defaultBranch: String, cloneURL: String? = nil
     ) {
         self.projectID = projectID
         self.name = name
         self.rootCommitSHA = rootCommitSHA
         self.normalizedRemote = normalizedRemote
         self.defaultBranch = defaultBranch
+        self.cloneURL = cloneURL
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case projectID, name, rootCommitSHA, normalizedRemote, defaultBranch, cloneURL
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        projectID = try c.decode(ProjectID.self, forKey: .projectID)
+        name = try c.decode(String.self, forKey: .name)
+        rootCommitSHA = try c.decodeIfPresent(String.self, forKey: .rootCommitSHA)
+        normalizedRemote = try c.decodeIfPresent(String.self, forKey: .normalizedRemote)
+        defaultBranch = try c.decode(String.self, forKey: .defaultBranch)
+        cloneURL = try c.decodeIfPresent(String.self, forKey: .cloneURL)
+    }
+
+    /// Writes the five legacy keys exactly as the synthesized encoder did — required values, and
+    /// `encodeIfPresent` for the two legacy optionals — so a descriptor without a clone URL is
+    /// byte-identical to its pre-slice-3 encoding.
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(projectID, forKey: .projectID)
+        try c.encode(name, forKey: .name)
+        try c.encodeIfPresent(rootCommitSHA, forKey: .rootCommitSHA)
+        try c.encodeIfPresent(normalizedRemote, forKey: .normalizedRemote)
+        try c.encode(defaultBranch, forKey: .defaultBranch)
+        try c.encodeIfPresent(cloneURL, forKey: .cloneURL)
     }
 
     /// Whether `other` (a local project descriptor) is the same repo as this one — same UUID,
     /// or same root commit, or same normalized remote.
+    ///
+    /// Legacy transfer and pinless compatibility dispatch only: materialization identity authority
+    /// is `materializationIdentityMatch(_:)`, which can also say "conflict".
     public func matches(_ other: ProjectDescriptor) -> Bool {
         if projectID == other.projectID { return true }
         if let a = rootCommitSHA, let b = other.rootCommitSHA, a == b { return true }
         if let a = normalizedRemote, let b = other.normalizedRemote, !a.isEmpty, a == b { return true }
         return false
     }
+}
+
+/// The three answers a materialization destination needs from an identity comparison. Unlike the
+/// legacy OR-rule, a positive fact cannot outvote a contradicting one: disagreement is `conflict`,
+/// which is never adoptable.
+public enum HydrangeaMaterializationIdentityMatch: Sendable, Equatable {
+    case match
+    case noMatch
+    case conflict
+}
+
+extension ProjectDescriptor {
+    /// Return the credential-free network clone URL which may be published to another device.
+    /// Local transports and paths deliberately remain valid for explicit local callers of
+    /// ``validatedCloneURL(_:)``, but never cross this publication boundary.
+    public static func publishableCloneURL(_ raw: String) -> String? {
+        guard raw.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty, publicationCloneURLHasValidEscapes(value),
+              value.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil
+        else { return nil }
+
+        if value.range(of: "://") != nil {
+            guard var components = URLComponents(string: value),
+                  let scheme = components.scheme?.lowercased(),
+                  ["https", "ssh", "git"].contains(scheme),
+                  let host = components.host, !host.isEmpty,
+                  publicationCloneURLHostIsValid(host),
+                  !components.percentEncodedPath.isEmpty,
+                  components.percentEncodedPath != "/"
+            else { return nil }
+            components.user = nil
+            components.password = nil
+            components.query = nil
+            components.fragment = nil
+            guard let sanitized = components.string,
+                  validatedCloneURL(sanitized) != nil
+            else { return nil }
+            return sanitized
+        }
+
+        // Git's scp form is `[user@]host:path`. Query/fragment spellings are credential surfaces
+        // at publication time even though scp paths can technically contain those characters.
+        let end = value.firstIndex(where: { $0 == "?" || $0 == "#" }) ?? value.endIndex
+        let body = String(value[..<end])
+        let firstAt = body.firstIndex(of: "@")
+        let colon = firstAt.flatMap { body[..<$0].lastIndex(of: ":") }
+            ?? firstAt.flatMap { body[$0...].firstIndex(of: ":") }
+            ?? body.firstIndex(of: ":")
+        guard let colon, colon != body.startIndex else { return nil }
+        let authority = body[..<colon]
+        let path = body[body.index(after: colon)...]
+        guard !path.isEmpty, !path.hasPrefix("~"), !path.contains("@"),
+              !path.contains("\\"), !authority.contains("/"), !authority.contains("\\")
+        else { return nil }
+        let pieces = authority.split(separator: "@", omittingEmptySubsequences: false)
+        guard pieces.count <= 2, pieces.allSatisfy({ !$0.isEmpty }),
+              let host = pieces.last, publicationCloneURLHostIsValid(String(host))
+        else { return nil }
+        if pieces.count == 1, host.utf8.count == 1,
+            let byte = host.utf8.first,
+            (0x41...0x5A).contains(byte) || (0x61...0x7A).contains(byte)
+        {
+            return nil
+        }
+        let sanitized = String(host) + ":" + path
+        return validatedCloneURL(sanitized)
+    }
+}
+
+public extension ProjectDescriptor {
+    /// Accept only Git transports which do not delegate URL handling to an arbitrary helper.
+    ///
+    /// Git's `ext::` remote helper syntax is command execution, and an argument beginning with
+    /// `-` can be parsed as an option at a poorly fenced call site. Keep the rule in protocol so
+    /// publishers and every receiving implementation make the same decision before a value gets
+    /// anywhere near `git clone` or `git remote add`.
+    ///
+    /// The `ext::` test is deliberately a *prefix* test, because that is the only position in which
+    /// Git reads a remote helper: it scans URL-scheme characters from the start and takes the name
+    /// before a `::` it reaches that way, so `ext::` anywhere else is ordinary path text. That does
+    /// leave the general `<helper>::<address>` spelling — `anything::x` survives here as scp form
+    /// (authority `anything`, path `:x`) and would run `git-remote-anything`. What closes it is the
+    /// execution boundary: `receiverCloneURL` restores the `git@` publication stripped, and `@` is
+    /// not a scheme character, so Git's scan stops before the `::` and the value is read as scp
+    /// form. Every caller that hands a peer-supplied URL to `git` therefore goes through
+    /// `receiverCloneURL`, not this function directly.
+    static func validatedCloneURL(_ raw: String) -> String? {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty, !value.hasPrefix("-"),
+              !value.lowercased().hasPrefix("ext::"),
+              value.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil
+        else { return nil }
+
+        if let separator = value.range(of: "://") {
+            let scheme = value[..<separator.lowerBound].lowercased()
+            guard ["https", "ssh", "git", "file"].contains(scheme),
+                  let components = URLComponents(string: value),
+                  components.scheme?.lowercased() == scheme
+            else { return nil }
+            if scheme == "file" {
+                guard components.host?.isEmpty == false || !components.path.isEmpty else {
+                    return nil
+                }
+            } else {
+                guard components.host?.isEmpty == false else { return nil }
+            }
+            return value
+        }
+
+        // Git's scp form is `[user@]host:path`. A bare path is intentionally not publishable:
+        // cross-device materialization cannot give it a stable meaning, while `file://` is
+        // explicit and remains available for callers that deliberately need a local transport.
+        guard cloneURLScpParts(value) != nil else { return nil }
+        return value
+    }
+
+    /// Restore Git's conventional SSH user at the execution boundary after publication removed it.
+    public static func receiverCloneURL(_ raw: String) -> String? {
+        guard let value = validatedCloneURL(raw) else { return nil }
+        if value.range(of: "://") != nil { return value }
+        guard let scp = cloneURLScpParts(value) else { return nil }
+        return scp.hasExplicitUser ? value : "git@\(value)"
+    }
+
+    /// Strict identity for materialization: the pinned scorer and the receiving AppStore both route
+    /// from this one function so they cannot drift.
+    ///
+    /// Two identity facts are compared — root commit SHA and normalized remote — and only when both
+    /// sides state them. Same project ID plus any present/present disagreement is `.conflict`;
+    /// same ID with nothing disagreeing is `.match`. For different IDs at least one present fact
+    /// must agree and none may disagree; one agreeing fact paired with a disagreeing other is
+    /// `.conflict`, and no shared facts at all is `.noMatch`.
+    func materializationIdentityMatch(
+        _ other: ProjectDescriptor
+    ) -> HydrangeaMaterializationIdentityMatch {
+        // A stated-but-empty remote is no statement at all, matching `matches`'s treatment.
+        func present(_ value: String?) -> String? {
+            guard let value, !value.isEmpty else { return nil }
+            return value
+        }
+
+        var agreed = false
+        var disagreed = false
+        for (a, b) in [
+            (present(rootCommitSHA), present(other.rootCommitSHA)),
+            (present(normalizedRemote), present(other.normalizedRemote)),
+        ] {
+            guard let a, let b else { continue }
+            if a == b { agreed = true } else { disagreed = true }
+        }
+
+        if disagreed { return .conflict }
+        if projectID == other.projectID { return .match }
+        return agreed ? .match : .noMatch
+    }
+}
+
+private func cloneURLScpParts(_ value: String) -> (hasExplicitUser: Bool, host: Substring, path: Substring)? {
+    guard let colon = value.firstIndex(of: ":"), colon != value.startIndex else { return nil }
+    let authority = value[..<colon]
+    let path = value[value.index(after: colon)...]
+    guard !authority.isEmpty, !path.isEmpty,
+          !authority.contains("/"), !authority.contains("\\"),
+          !path.hasPrefix("//")
+    else { return nil }
+    let pieces = authority.split(separator: "@", omittingEmptySubsequences: false)
+    guard pieces.count <= 2, pieces.allSatisfy({ !$0.isEmpty }), let host = pieces.last else {
+        return nil
+    }
+    return (pieces.count == 2, host, path)
+}
+
+private func publicationCloneURLHasValidEscapes(_ value: String) -> Bool {
+    let bytes = Array(value.utf8)
+    var index = 0
+    while index < bytes.count {
+        if bytes[index] == 0x25 {
+            guard index + 2 < bytes.count,
+                  publicationCloneURLIsHex(bytes[index + 1]),
+                  publicationCloneURLIsHex(bytes[index + 2])
+            else { return false }
+            index += 3
+        } else {
+            index += 1
+        }
+    }
+    return true
+}
+
+private func publicationCloneURLIsHex(_ byte: UInt8) -> Bool {
+    (0x30...0x39).contains(byte) || (0x41...0x46).contains(byte)
+        || (0x61...0x66).contains(byte)
+}
+
+private func publicationCloneURLHostIsValid(_ host: String) -> Bool {
+    guard !host.isEmpty, host != ".", host != "..",
+          host.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil,
+          !host.contains("/"), !host.contains("\\"), !host.contains("@"),
+          !publicationCloneURLHostIsReserved(host)
+    else { return false }
+    return true
+}
+
+private func publicationCloneURLHostIsReserved(_ host: String) -> Bool {
+    let unbracketed: Substring
+    if host.hasPrefix("["), host.hasSuffix("]") {
+        unbracketed = host.dropFirst().dropLast()
+    } else {
+        unbracketed = host[...]
+    }
+    var normalized = unbracketed.lowercased()
+    while normalized.hasSuffix(".") { normalized.removeLast() }
+    if normalized == "localhost" || normalized.hasSuffix(".localhost") {
+        return true
+    }
+    let bytes = normalized.utf8
+    if !bytes.isEmpty, bytes.allSatisfy({ (0x30...0x39).contains($0) }) {
+        return true
+    }
+
+#if canImport(Darwin) || canImport(Glibc)
+    var ipv6 = in6_addr()
+    let parsesAsIPv6 = normalized.withCString { address in
+        inet_pton(AF_INET6, address, &ipv6) == 1
+    }
+    if parsesAsIPv6 {
+        let ipv6Bytes = withUnsafeBytes(of: &ipv6) { Array($0) }
+        let isUnspecified = ipv6Bytes.allSatisfy { $0 == 0 }
+        let isLoopback = ipv6Bytes.dropLast().allSatisfy { $0 == 0 } && ipv6Bytes.last == 1
+        let isMappedLoopback = ipv6Bytes.count == 16
+            && ipv6Bytes.prefix(10).allSatisfy { $0 == 0 }
+            && ipv6Bytes[10] == 0xff && ipv6Bytes[11] == 0xff
+            && ipv6Bytes[12] == 127
+        if isUnspecified || isLoopback || isMappedLoopback {
+            return true
+        }
+    }
+#endif
+
+    if let ipv4Bytes = publicationCloneURLIPv4Bytes(normalized),
+       ipv4Bytes[0] == 127 || ipv4Bytes.allSatisfy({ $0 == 0 })
+    {
+        return true
+    }
+
+    return false
+}
+
+private func publicationCloneURLIPv4Bytes(_ normalized: String) -> [UInt8]? {
+    let legacyBytes = publicationCloneURLLegacyIPv4Bytes(normalized)
+#if canImport(Darwin) || canImport(Glibc)
+    var address = in_addr()
+    let parsesAsDottedIPv4 = normalized.withCString { value in
+        inet_pton(AF_INET, value, &address) == 1
+    }
+    if parsesAsDottedIPv4 {
+        if let legacyBytes { return legacyBytes }
+        let bytes = withUnsafeBytes(of: &address) { Array($0) }
+        if bytes.count == 4 { return bytes }
+    }
+    let parsesAsLegacyIPv4 = normalized.withCString { value in
+        inet_aton(value, &address) == 1
+    }
+    if parsesAsLegacyIPv4 {
+        if let legacyBytes { return legacyBytes }
+        let bytes = withUnsafeBytes(of: &address) { Array($0) }
+        if bytes.count == 4 { return bytes }
+    }
+#endif
+    return legacyBytes
+}
+
+private func publicationCloneURLLegacyIPv4Bytes(_ normalized: String) -> [UInt8]? {
+    let components = normalized.split(separator: ".", omittingEmptySubsequences: false)
+    guard (1...4).contains(components.count) else { return nil }
+    var parts: [UInt64] = []
+    for component in components {
+        guard let part = publicationCloneURLLegacyIPv4Number(component) else { return nil }
+        parts.append(part)
+    }
+
+    let value: UInt64
+    switch parts.count {
+    case 1:
+        guard parts[0] <= 0xffff_ffff else { return nil }
+        value = parts[0]
+    case 2:
+        guard parts[0] <= 0xff, parts[1] <= 0xff_ffff else { return nil }
+        value = (parts[0] << 24) | parts[1]
+    case 3:
+        guard parts[0] <= 0xff, parts[1] <= 0xff, parts[2] <= 0xffff else { return nil }
+        value = (parts[0] << 24) | (parts[1] << 16) | parts[2]
+    case 4:
+        guard parts.allSatisfy({ $0 <= 0xff }) else { return nil }
+        value = (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]
+    default:
+        return nil
+    }
+    return [
+        UInt8((value >> 24) & 0xff), UInt8((value >> 16) & 0xff),
+        UInt8((value >> 8) & 0xff), UInt8(value & 0xff),
+    ]
+}
+
+private func publicationCloneURLLegacyIPv4Number(_ component: Substring) -> UInt64? {
+    let bytes = Array(component.utf8)
+    guard !bytes.isEmpty else { return nil }
+    let radix: UInt64
+    let start: Int
+    if bytes.count >= 2, bytes[0] == 0x30,
+       bytes[1] == 0x78 || bytes[1] == 0x58
+    {
+        radix = 16
+        start = 2
+    } else if bytes.count > 1, bytes[0] == 0x30 {
+        radix = 8
+        start = 1
+    } else {
+        radix = 10
+        start = 0
+    }
+    guard start < bytes.count else { return nil }
+
+    var value: UInt64 = 0
+    for byte in bytes[start...] {
+        let digit: UInt64
+        switch byte {
+        case 0x30...0x39:
+            digit = UInt64(byte - 0x30)
+        case 0x41...0x46:
+            digit = UInt64(byte - 0x41 + 10)
+        case 0x61...0x66:
+            digit = UInt64(byte - 0x61 + 10)
+        default:
+            return nil
+        }
+        guard digit < radix else { return nil }
+        let (scaled, scaleOverflow) = value.multipliedReportingOverflow(by: radix)
+        let (next, addOverflow) = scaled.addingReportingOverflow(digit)
+        guard !scaleOverflow, !addOverflow else { return nil }
+        value = next
+    }
+    return value
 }
 
 /// One item's whole-content descriptor. For `transcript`/`nativeTranscript` this is known at

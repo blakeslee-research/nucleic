@@ -31,22 +31,36 @@ public struct CredentialProvider: Sendable {
     /// landing runs through it, so a deleted kind stays dead until a strictly newer login.
     private let tombstoneReader: @Sendable () -> [CredentialTombstone]
     private let tombstoneRecorder: @Sendable ([CredentialTombstone]) -> [CredentialTombstone]
+    /// This Mac's canonical Hydrangea project-key bundle, read once from the durability-owned
+    /// producer inventory *before* the provider is constructed (slice-4 §3.2). Immutable and
+    /// injected rather than fetched here on purpose: the inventory lives behind the node's
+    /// durability actor, and the provider is built inside a detached Keychain task that must not
+    /// reach across actors. Nil on every phone, runner, test and legacy call site — which is
+    /// exactly the set that must never advertise or seal a project key.
+    private let projectKeyBundle: HydrangeaProjectKeyBundle?
 
     public init(
         deviceID: String,
-        tombstones: [CredentialTombstone] = []
+        tombstones: [CredentialTombstone] = [],
+        projectKeyBundle: HydrangeaProjectKeyBundle? = nil
     ) {
         self.deviceID = deviceID
         self.sealingKeyBytes = DeviceSealingKeyStore.loadOrCreate()
         self.tombstoneReader = { tombstones }
         self.tombstoneRecorder = { $0 }
+        self.projectKeyBundle = projectKeyBundle
     }
 
-    public init(deviceID: String, tombstones: CredentialTombstoneStore) {
+    public init(
+        deviceID: String,
+        tombstones: CredentialTombstoneStore,
+        projectKeyBundle: HydrangeaProjectKeyBundle? = nil
+    ) {
         self.deviceID = deviceID
         self.sealingKeyBytes = DeviceSealingKeyStore.loadOrCreate()
         self.tombstoneReader = { tombstones.all() }
         self.tombstoneRecorder = { tombstones.record($0) }
+        self.projectKeyBundle = projectKeyBundle
     }
 
     /// The public half devices advertise in their manifest so a runner can seal updates back.
@@ -64,6 +78,9 @@ public struct CredentialProvider: Sendable {
     public func manifest(leases: [CredentialRefreshLease] = []) -> CredentialManifest {
         let tombstones = tombstoneReader()
         var records: [CredentialRecordDescriptor] = []
+        // `.hydrangeaProjectKeyBundle` rides this loop like any other kind: `plaintext` is nil
+        // unless an injected producer bundle validates, so only a Mac that actually holds one
+        // advertises it, and the descriptor carries `bundle.revisedAt` — a stamp, never a key.
         for kind in Self.allKinds where plaintext(for: kind) != nil {
             let updatedAt = freshness(of: kind)
             // A deleted kind must not be advertised, even if a local copy lingers (this device
@@ -92,6 +109,11 @@ public struct CredentialProvider: Sendable {
         let tombstones = tombstoneReader()
         var landed: [CredentialKind] = []
         for record in envelope.records {
+            // Project keys flow one way only (slice-4 §3.2, §6.3): a Mac is the sole producer and
+            // a runner is a sink, so a mirror-back for this kind can never add, replace, delete,
+            // or revoke a project key here. Skipped before the box is opened, so a runner cannot
+            // even make this device decrypt key bytes it did not ask for.
+            guard record.kind != .hydrangeaProjectKeyBundle else { continue }
             guard let plaintext = try? record.box.open(
                 with: key, additionalData: record.additionalData) else { continue }
             // A revision at or before a recorded deletion stays dead — only a strictly newer
@@ -251,6 +273,13 @@ public struct CredentialProvider: Sendable {
             // "delete Git credentials everywhere" button); the case exists so the kind behaves
             // coherently if one ever arrives from the mesh.
             GitCredentialBundle.clearLocal()
+        case .hydrangeaProjectKeyBundle:
+            // Explicitly nothing. This provider holds no project-key store to clear — its bundle
+            // is a read-only projection of the durability-owned producer inventory, and the
+            // escrowed keys behind it are the project's only copy on this Mac. A whole-kind
+            // `CredentialTombstone` for project keys is refused upstream; the ordinary revoke is
+            // the per-project encrypted tombstone inside the bundle itself (slice-4 §3.2, §5.1).
+            break
         default:
             break
         }
@@ -275,6 +304,11 @@ public struct CredentialProvider: Sendable {
             // The Managed Git revision the producing device stamped. Nil on a bundle from before
             // the field existed, which then falls back to the wire stamp like any stampless kind.
             return (try? GitCredentialBundle.decode(plaintext))?.updatedAt
+        case .hydrangeaProjectKeyBundle:
+            // Decode validates, so a malformed payload has no stamp at all rather than a
+            // plausible-looking one. The stamp is the producer's `revisedAt` — the same value
+            // `freshness` reports and the outer descriptor must carry.
+            return (try? HydrangeaProjectKeyBundle.decode(plaintext))?.revisedAt
         default:
             return nil
         }
@@ -290,9 +324,18 @@ public struct CredentialProvider: Sendable {
     /// Seal every kind in `need` this device holds to the runner's sealing key. The kind string
     /// is the AAD (a box can't be replayed as a different kind — `SealedCredentialRecord`'s
     /// contract). Kinds not held are skipped; an empty result means "nothing to offer".
+    ///
+    /// - Precondition: the caller has already authorized every kind in `need` for whoever will
+    ///   receive it, and `need.sealingPublicKey` is a key it learned for that recipient rather
+    ///   than one the recipient chose. That holds for the proactive push, which *builds* the need
+    ///   from a pinned kind and a learned key. A need that arrived over the wire satisfies
+    ///   neither — answer those through `sealedEnvelope(answering:requestedBy:)` (slice-4 §3.3).
     public func sealedEnvelope(for need: WireCredentialNeed) -> SealedCredentialEnvelope? {
         let tombstones = tombstoneReader()
         var records: [SealedCredentialRecord] = []
+        // Iterating `need.kinds` is also what keeps `.hydrangeaProjectKeyBundle` out of every
+        // envelope the recipient did not name (slice-4 §3.2). Its `updatedAt` is the producer's
+        // `revisedAt`, which the runner merge requires the outer record to match exactly.
         for kind in need.kinds {
             guard let plaintext = plaintext(for: kind) else { continue }
             let updatedAt = freshness(of: kind)
@@ -309,6 +352,66 @@ public struct CredentialProvider: Sendable {
         return records.isEmpty ? nil : SealedCredentialEnvelope(records: records)
     }
 
+    /// One authenticated requester as the *holding* device knows it — never as its need claims.
+    /// Built from local state only (the pinned pairing record and the manifest this device
+    /// received), which is what makes it usable as an authorization fact (slice-4 §3.3).
+    public struct ProjectKeyRecipient: Sendable, Equatable {
+        /// The pin-verified device whose connection carried the `credentialNeeded`.
+        public let deviceID: String
+        /// The kind pinned locally for that device (`PairedDevice.kind`), not its self-declaration.
+        public let kind: PeerKind
+        /// The sealing key this device learned for that peer from the peer's own manifest. Nil
+        /// when none has been learned — which authorizes nothing.
+        public let learnedSealingPublicKey: Data?
+
+        public init(deviceID: String, kind: PeerKind, learnedSealingPublicKey: Data?) {
+            self.deviceID = deviceID
+            self.kind = kind
+            self.learnedSealingPublicKey = learnedSealingPublicKey
+        }
+
+        /// Project keys go to headless runners only: exact `.cloud`. Deliberately not
+        /// `PeerKind.canOwnSessions`, which groups `.mac` with `.cloud` — a peer Mac is a producer
+        /// in this protocol, never a recipient (slice-4 §3.3).
+        public var mayReceiveProjectKeys: Bool { kind == .cloud }
+
+        /// Whether project keys may be sealed *to this key* for this recipient: an exact `.cloud`
+        /// peer, and the requested key byte-for-byte the 32-byte X25519 key this device learned
+        /// for it. An unlearned key, a wrong length, or any mismatch authorizes nothing — that
+        /// mismatch is precisely the "seal to a key the requester chose" exfiltration.
+        public func authorizesProjectKeys(sealingTo sealingPublicKey: Data) -> Bool {
+            guard mayReceiveProjectKeys,
+                  let learned = learnedSealingPublicKey,
+                  learned.count == 32,
+                  sealingPublicKey.count == 32
+            else { return false }
+            return learned == sealingPublicKey
+        }
+    }
+
+    /// Answer a `credentialNeeded` that arrived over the wire from `recipient` — the reactive,
+    /// authorization-bearing counterpart to `sealedEnvelope(for:)`. Every field of `need` is
+    /// peer-supplied, so a kind restricted to one class of recipient survives only when this
+    /// device's *own* knowledge says so; the rest are answered exactly as before, and a need that
+    /// asks for nothing else yields no envelope at all.
+    ///
+    /// A nil `recipient` is the transport saying it cannot attribute this need to an authenticated
+    /// peer — indistinguishable, here, from an unauthorized one: the restricted kind is dropped.
+    public func sealedEnvelope(
+        answering need: WireCredentialNeed,
+        requestedBy recipient: ProjectKeyRecipient?
+    ) -> SealedCredentialEnvelope? {
+        let authorized = need.kinds.filter { kind in
+            kind == .hydrangeaProjectKeyBundle
+                ? recipient?.authorizesProjectKeys(sealingTo: need.sealingPublicKey) ?? false
+                : true
+        }
+        guard authorized.count != need.kinds.count else { return sealedEnvelope(for: need) }
+        guard !authorized.isEmpty else { return nil }
+        return sealedEnvelope(for: WireCredentialNeed(
+            kinds: authorized, sealingPublicKey: need.sealingPublicKey))
+    }
+
     // MARK: - Local sources
 
     /// Every kind this provider knows how to read — the full set the runner can land
@@ -316,7 +419,7 @@ public struct CredentialProvider: Sendable {
     public static let allKinds: [CredentialKind] = [
         .claudeOAuth, .codexAuth, .grokAuth, .grokConfig,
         .githubToken, .anthropicAPIKey, .openAIAPIKey, .xaiAPIKey,
-        .gitCredentialBundle,
+        .gitCredentialBundle, .hydrangeaProjectKeyBundle,
     ]
 
     /// The plaintext bytes for a kind, or nil when this device doesn't hold it.
@@ -352,6 +455,15 @@ public struct CredentialProvider: Sendable {
             // The whole Managed Git identity (mode + secret + flags), JSON-encoded. Nil when the
             // device has no usable git credential to forward (mode `.none` / empty slot).
             return try? GitCredentialBundle.capture()?.encoded()
+        case .hydrangeaProjectKeyBundle:
+            // The injected producer bundle in its one permitted encoding (slice-4 §3.2). Never
+            // read from a store here: this provider is built inside a detached task, and the
+            // inventory that owns these keys lives behind the durability actor. `encoded()`
+            // re-validates, so an inconsistent bundle reads as "not held" rather than being
+            // sealed to a runner. An empty bundle carries no key and no tombstone, so it is
+            // nothing to offer either.
+            guard let bundle = projectKeyBundle, !bundle.projects.isEmpty else { return nil }
+            return try? bundle.encoded()
         default:
             return nil
         }
@@ -412,6 +524,12 @@ public struct CredentialProvider: Sendable {
             // than "now" — otherwise every manifest and every seal would claim to be the freshest
             // and cross-device merge would degenerate into last-to-speak-wins.
             return GitHubCredentialSettings.ensureManagedGitStamp()
+        case .hydrangeaProjectKeyBundle:
+            // The producer's own persisted revision clock, never now: the runner merge requires
+            // the outer `updatedAt` to equal `bundle.revisedAt` exactly, so a "now" stamp would
+            // reject every provision. With no bundle held there is nothing to stamp, and
+            // `.distantPast` fails closed (any tombstone suppresses it).
+            return projectKeyBundle?.revisedAt ?? .distantPast
         default:
             break
         }

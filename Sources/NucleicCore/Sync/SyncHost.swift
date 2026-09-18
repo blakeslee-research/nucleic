@@ -309,8 +309,13 @@ public actor SyncHost {
     /// Mirror a rotated credential back to one connected device (HYDRANGEA_RUNNER §6, item 5) —
     /// the runner's CLI refreshed a token this turn; push the new revision, sealed to that
     /// device's key, so its Keychain converges. No-op when the device isn't currently connected.
-    public func pushCredentialUpdate(to deviceID: String, _ envelope: SealedCredentialEnvelope) async {
-        await handlersByDevice[deviceID]?.deliverCredentialUpdate(envelope)
+    @discardableResult
+    public func pushCredentialUpdate(
+        to deviceID: String, _ envelope: SealedCredentialEnvelope
+    ) async -> Bool {
+        guard let handler = handlersByDevice[deviceID] else { return false }
+        await handler.deliverCredentialUpdate(envelope)
+        return true
     }
 
     /// Fan a mesh-wide credential deletion out to every connected device except `excluding`

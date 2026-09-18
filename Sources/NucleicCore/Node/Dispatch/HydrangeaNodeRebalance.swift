@@ -9,22 +9,19 @@ public struct HydrangeaRebalanceCandidate: Codable, Sendable, Equatable {
     public let projectID: ProjectID
     public let backend: BackendID?
     public let originDeviceID: String
-    public let cloneURL: String?
 
     public init(
         sessionID: SessionID,
         title: String,
         projectID: ProjectID,
         backend: BackendID?,
-        originDeviceID: String,
-        cloneURL: String?
+        originDeviceID: String
     ) {
         self.sessionID = sessionID
         self.title = title
         self.projectID = projectID
         self.backend = backend
         self.originDeviceID = originDeviceID
-        self.cloneURL = cloneURL
     }
 }
 
@@ -162,9 +159,13 @@ extension HydrangeaNode {
             originDeviceID = candidate.originDeviceID
         }
         let excluded: Set<String> = [selfDeviceID, originDeviceID]
+        // A between-turn move is never an acquisition, so `rebalanceTarget` ranks in
+        // `.holderOnly` and is asked for no pin. Readiness still applies — it is shared tier
+        // eligibility, not a dispatch-only prefilter — so the facts join happens here too, and
+        // the routing below reads `pick.hostID` alone rather than the compatibility helpers.
         guard let pick = MeshDispatchScorer.rebalanceTarget(
             current: local,
-            candidates: dispatchCandidates(),
+            candidates: dispatchCandidates(facts: await placementFacts(pin: nil)),
             project: project,
             backend: candidate.backend,
             excluding: excluded)

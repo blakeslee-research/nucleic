@@ -25,19 +25,30 @@ public struct HydrangeaStorageInventorySnapshot: Sendable, Equatable {
     public let ownedProjectUUIDs: Set<UUID>
     public let openProjectUUIDs: Set<UUID>
     public let sessions: [Session]
+    /// Projects whose content this device holds because something durable here *tenants* it: a
+    /// live Project row, a materialized namespace binding, a nonterminal acquisition journal, or
+    /// a registered applied-pin marker. Tenancy is not a placement decision and not an activity
+    /// signal — it is user data that happens to live in the shard store, so it is refused as an
+    /// eviction candidate outright rather than weighed against age, pressure, or replica cover.
+    ///
+    /// Appended with a default so a legacy complete inventory still compiles, but every
+    /// production producer derives it explicitly; only tests and old embedders may rely on empty.
+    public let tenantedProjectUUIDs: Set<UUID>
 
     public init(
         capturedAt: Date,
         isComplete: Bool,
         ownedProjectUUIDs: Set<UUID>,
         openProjectUUIDs: Set<UUID>,
-        sessions: [Session]
+        sessions: [Session],
+        tenantedProjectUUIDs: Set<UUID> = []
     ) {
         self.capturedAt = capturedAt
         self.isComplete = isComplete
         self.ownedProjectUUIDs = ownedProjectUUIDs
         self.openProjectUUIDs = openProjectUUIDs
         self.sessions = sessions
+        self.tenantedProjectUUIDs = tenantedProjectUUIDs
     }
 }
 
@@ -52,6 +63,9 @@ public enum HydrangeaEvictionKeepReason: String, Sendable, Equatable {
     case protectedUnknownActivity
     case inventoryUnavailable
     case inventoryIncomplete
+    /// A durable local tenancy claims this project (§7.2). Tested before every activity, holder,
+    /// and replica-cover question, because none of those can make user data collectable.
+    case tenanted
     case decisionPinned
     case decisionReplica
     case decisionUnknown
@@ -73,10 +87,26 @@ public enum HydrangeaEvictionKeepReason: String, Sendable, Equatable {
     case projectMissing
 }
 
+/// One writer lane's independent confirmation requirement. Lanes are never folded together before
+/// they are tested — peers that confirm writer A's lane prove nothing about writer B's — so the
+/// planner hands back one requirement per live lane and no aggregate to test against.
+public struct HydrangeaEvictionLaneRequirement: Sendable, Equatable {
+    /// How many *other* devices must confirm this exact lane before the project may be dropped.
+    public let required: Int
+    /// Peers worth polling for this lane: its own placement set plus the project's verified
+    /// owners, restricted to connected peers and never including this device. This is a poll
+    /// list, not a decision — every reply is still counted lane by lane against `required`.
+    public let confirmationCandidates: Set<String>
+
+    public init(required: Int, confirmationCandidates: Set<String>) {
+        self.required = required
+        self.confirmationCandidates = confirmationCandidates
+    }
+}
+
 public enum HydrangeaEvictionVerdict: Sendable, Equatable {
     case candidate(
-        required: Int,
-        confirmationCandidates: Set<String>,
+        lanes: [HydrangeaStoredHeadKey: HydrangeaEvictionLaneRequirement],
         reason: HydrangeaEvictionCandidateReason
     )
     case keep(HydrangeaEvictionKeepReason)
@@ -144,7 +174,6 @@ public enum HydrangeaEvictionPlanner {
         public let ledgerState: HydrangeaHoldingLedgerState
         public let headsDigest: String?
         public let headCount: Int
-        public let replicaSet: Set<String>?
         public let knownOwners: Set<String>
         public let connectedPeers: Set<String>
         public let inventory: HydrangeaStorageInventorySnapshot?
@@ -155,6 +184,28 @@ public enum HydrangeaEvictionPlanner {
         /// silently disabled both checks.
         public let selfDeviceID: String
         public let now: Date
+        /// The placement set of every live writer lane, keyed by that lane. This is the only
+        /// placement input the planner decides on: lanes are independent, so a lane missing here
+        /// is unknown placement and keeps the project.
+        public let replicaSetsByLane: [HydrangeaStoredHeadKey: Set<String>]?
+
+        /// Diagnostic only. The union across lanes is never a decision input — it would let one
+        /// well-placed lane vouch for a lane that is placed nowhere — so nothing in `evaluate`
+        /// reads it. Log it, do not test it.
+        public var laneReplicaSetSupersetForDiagnostics: Set<String>? {
+            replicaSetsByLane.map { lanes in
+                lanes.values.reduce(into: Set<String>()) { $0.formUnion($1) }
+            }
+        }
+
+        @available(
+            *, deprecated,
+            message: """
+                Eviction decides per writer lane. Populate `replicaSetsByLane` instead; this \
+                union is diagnostic and is never read by `evaluate`.
+                """
+        )
+        public var replicaSet: Set<String>? { laneReplicaSetSupersetForDiagnostics }
 
         public init(
             projectUUID: UUID,
@@ -162,21 +213,20 @@ public enum HydrangeaEvictionPlanner {
             ledgerState: HydrangeaHoldingLedgerState,
             headsDigest: String?,
             headCount: Int,
-            replicaSet: Set<String>?,
             knownOwners: Set<String>,
             connectedPeers: Set<String>,
             inventory: HydrangeaStorageInventorySnapshot?,
             overCap: Bool,
             diskPressure: Bool = false,
             selfDeviceID: String,
-            now: Date
+            now: Date,
+            replicaSetsByLane: [HydrangeaStoredHeadKey: Set<String>]?
         ) {
             self.projectUUID = projectUUID
             self.decision = decision
             self.ledgerState = ledgerState
             self.headsDigest = headsDigest
             self.headCount = headCount
-            self.replicaSet = replicaSet
             self.knownOwners = knownOwners
             self.connectedPeers = connectedPeers
             self.inventory = inventory
@@ -184,6 +234,7 @@ public enum HydrangeaEvictionPlanner {
             self.diskPressure = diskPressure
             self.selfDeviceID = selfDeviceID
             self.now = now
+            self.replicaSetsByLane = replicaSetsByLane
         }
     }
 
@@ -215,6 +266,13 @@ public enum HydrangeaEvictionPlanner {
         guard !inventory.ownedProjectUUIDs.isEmpty || !inventory.sessions.isEmpty
                 || !inventory.openProjectUUIDs.isEmpty
         else { return .keep(.inventoryUnavailable) }
+        // §7.2: tenancy is checked the instant the inventory is known to be complete, ahead of
+        // every activity, holder, and replica-cover question below. A tenanted project is user
+        // data this device is keeping on purpose; letting it reach the placement logic would let
+        // "well covered elsewhere" or "idle for fourteen days" argue for deleting it.
+        guard !inventory.tenantedProjectUUIDs.contains(candidate.projectUUID) else {
+            return .keep(.tenanted)
+        }
 
         let sessions = inventory.sessions.filter { $0.projectUUID == candidate.projectUUID }
         if inventory.openProjectUUIDs.contains(candidate.projectUUID)
@@ -258,11 +316,19 @@ public enum HydrangeaEvictionPlanner {
 
         guard candidate.headsDigest != nil else { return .keep(.headsUnreadable) }
         guard candidate.headCount > 0 else { return .keep(.headsEmpty) }
-        guard let replicaSet = candidate.replicaSet else { return .keep(.replicaSetUnknown) }
-        guard !replicaSet.isEmpty else { return .keep(.replicaSetEmpty) }
-        // Placement itself assigned this project to us. Whatever the folded hold decision says, a
-        // member of the project's own replica set is never a candidate to drop it.
-        guard !replicaSet.contains(candidate.selfDeviceID) else { return .keep(.decisionReplica) }
+        guard let replicaSetsByLane = candidate.replicaSetsByLane,
+            replicaSetsByLane.count == candidate.headCount,
+            !replicaSetsByLane.keys.contains(where: {
+                HydrangeaStoredHeadKey.isWriterDiscriminated($0.streamKey)
+                    && $0.writerDeviceID == nil
+            })
+        else { return .keep(.replicaSetUnknown) }
+        guard replicaSetsByLane.values.allSatisfy({ !$0.isEmpty })
+        else { return .keep(.replicaSetEmpty) }
+        // Placement itself assigned any live lane to us. Whatever the folded project decision
+        // says, a member of even one lane's replica set never drops the whole project.
+        guard !replicaSetsByLane.values.contains(where: { $0.contains(candidate.selfDeviceID) })
+        else { return .keep(.decisionReplica) }
 
         let pressure = candidate.overCap || candidate.diskPressure
         let reason: HydrangeaEvictionCandidateReason
@@ -283,12 +349,19 @@ public enum HydrangeaEvictionPlanner {
             preconditionFailure("hold decision was handled above")
         }
 
-        var confirmationCandidates = replicaSet.union(candidate.knownOwners)
-            .intersection(candidate.connectedPeers)
-        confirmationCandidates.remove(candidate.selfDeviceID)
-        return .candidate(
-            required: min(2, replicaSet.count),
-            confirmationCandidates: confirmationCandidates,
-            reason: reason)
+        // One requirement per lane, computed only from that lane's own placement set. Unioning the
+        // lanes first and testing the union once would let confirmations of a well-replicated lane
+        // stand in for a lane no peer holds, so the sets are never folded together here.
+        var lanes: [HydrangeaStoredHeadKey: HydrangeaEvictionLaneRequirement] = [:]
+        lanes.reserveCapacity(replicaSetsByLane.count)
+        for (storedKey, laneSet) in replicaSetsByLane {
+            var laneCandidates = laneSet.union(candidate.knownOwners)
+                .intersection(candidate.connectedPeers)
+            laneCandidates.remove(candidate.selfDeviceID)
+            lanes[storedKey] = HydrangeaEvictionLaneRequirement(
+                required: min(2, laneSet.count),
+                confirmationCandidates: laneCandidates)
+        }
+        return .candidate(lanes: lanes, reason: reason)
     }
 }

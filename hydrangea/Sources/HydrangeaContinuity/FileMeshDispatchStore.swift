@@ -25,6 +25,16 @@ struct MeshDispatchStoredRecord: Codable, Sendable, Equatable {
     let effort: String?
     let auto: Bool?
     let createdAt: Date
+    /// Sticky assignment, carried because losing it across relaunch is exactly the failure the
+    /// assignment exists to prevent: an unassigned row is reranked, and a row whose acquisition
+    /// already happened somewhere must not be. All five are nil together on an unassigned row and
+    /// are then omitted by the synthesized encoder, so `queue.json` stays byte-identical for
+    /// every record parked before slice 3 and the envelope's `version` is unchanged.
+    let assignedHostID: String?
+    let assignedCreateRequest: WireCreateProjectRequest?
+    let assignedStartRequest: StartChatRequest?
+    let assignedAcquisition: HydrangeaProjectAcquisition?
+    let assignedIsCloudRunner: Bool?
 
     init(_ record: MeshDispatchRecord) {
         id = record.id
@@ -34,12 +44,22 @@ struct MeshDispatchStoredRecord: Codable, Sendable, Equatable {
         effort = record.effort
         auto = record.auto
         createdAt = record.createdAt
+        assignedHostID = record.assignedHostID
+        assignedCreateRequest = record.assignedCreateRequest
+        assignedStartRequest = record.assignedStartRequest
+        assignedAcquisition = record.assignedAcquisition
+        assignedIsCloudRunner = record.assignedIsCloudRunner
     }
 
     var record: MeshDispatchRecord {
         MeshDispatchRecord(
             id: id, projectID: ProjectID(rawValue: projectID), message: message, model: model,
-            effort: effort, auto: auto, createdAt: createdAt)
+            effort: effort, auto: auto, createdAt: createdAt,
+            assignedHostID: assignedHostID,
+            assignedCreateRequest: assignedCreateRequest,
+            assignedStartRequest: assignedStartRequest,
+            assignedAcquisition: assignedAcquisition,
+            assignedIsCloudRunner: assignedIsCloudRunner)
     }
 }
 
@@ -411,7 +431,9 @@ public actor DualWriteMeshDispatchStore: MeshDispatchPersisting {
             case .upsert(let stored):
                 try await legacy.enqueueMeshDispatch(stored.record)
                 let rows = try await legacy.queuedMeshDispatches()
-                guard rows.filter({ $0.id == id }) == [stored.record] else {
+                guard rows.filter({ $0.id == id }).map(Self.legacyVisible)
+                    == [Self.legacyVisible(stored.record)]
+                else {
                     throw FileMeshDispatchStoreError.unreadableStore(
                         "legacy upsert did not verify")
                 }
@@ -427,5 +449,19 @@ public actor DualWriteMeshDispatchStore: MeshDispatchPersisting {
         } catch {
             onLegacyFailure("legacy mesh-dispatch mutation remains pending for \(id): \(error)")
         }
+    }
+
+    /// The part of a record the legacy GRDB table can actually store. Its `mesh_dispatch` schema
+    /// predates sticky assignment and has seven columns, so a record's five `assigned*` fields are
+    /// dropped on round-trip. Verifying the *whole* record against that row therefore never matches
+    /// an assigned record: the mirror would report failure for a legacy write that succeeded exactly
+    /// as well as it can, and leave a permanently pending legacy intent behind every assignment.
+    /// Comparing the projection asks the only honest question — did the legacy store keep what it
+    /// is capable of keeping?
+    private static func legacyVisible(_ record: MeshDispatchRecord) -> MeshDispatchRecord {
+        MeshDispatchRecord(
+            id: record.id, projectID: record.projectID, message: record.message,
+            model: record.model, effort: record.effort, auto: record.auto,
+            createdAt: record.createdAt)
     }
 }

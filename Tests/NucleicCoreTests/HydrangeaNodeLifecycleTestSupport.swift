@@ -13,7 +13,10 @@ struct AppStoreHydrangeaFixture {
     /// `controlled` puts the repo under the Control base so `Project.isNucleicControlled` holds —
     /// the precondition for Orchestra fan-outs, which the Phase 3 lock matrix needs to exercise
     /// LOCKING §11 re-entrancy on the node route.
-    init(controlled: Bool = false) async throws {
+    init(
+        controlled: Bool = false,
+        backendFactory: AppStore.BackendFactory? = nil
+    ) async throws {
         let repo = try await GitTestRepo(controlled: controlled)
         let database = try GRDBMetadataStore(path: nil)
         let worktrees = GitWorktreeManager(now: {
@@ -28,8 +31,9 @@ struct AppStoreHydrangeaFixture {
             worktrees: worktrees,
             transcriptsDir: transcriptsDir,
             now: { Date(timeIntervalSince1970: 1_700_000_000) }
-        ) { _ in
-            ScriptedBackend { events, _ in
+        ) { session in
+            if let backendFactory { return backendFactory(session) }
+            return ScriptedBackend { events, _ in
                 events.emit(.runFinished(RunFinished(outcome: .completed)))
             }
         }
@@ -1045,6 +1049,7 @@ final class AppNodePeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Sen
     private var transferCloseCalls = 0
     private var localAddressUpdates = 0
     private var sentCommands: [AppNodeSentCommand] = []
+    private var createProjectRequests: [WireCreateProjectRequest] = []
     private var chatStartedHandler: (@Sendable (WireChatStarted, String) async -> Void)?
     private var projectCreatedHandler: (@Sendable (WireProjectCreated, String) async -> Void)?
     private var appMessageHandler: (@Sendable (String, JSONValue, String) async -> Void)?
@@ -1152,6 +1157,10 @@ final class AppNodePeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Sen
                 localAddressUpdates: localAddressUpdates,
                 sentCommands: sentCommands)
         }
+    }
+
+    func recordedCreateProjectRequests() -> [WireCreateProjectRequest] {
+        lock.withLock { createProjectRequests }
     }
 
     // MARK: Handler installation
@@ -1288,8 +1297,11 @@ final class AppNodePeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Sen
     func sendCommand(_ message: ClientMsg, to deviceID: String) async -> Bool {
         let kind: AppNodeSentCommand.Kind
         switch message {
-        case .startChat(let request): kind = .chat(requestID: request.requestID)
-        case .createProject(let request): kind = .project(requestID: request.requestID)
+        case .startChat(let request), .startChatDirect(let request):
+            kind = .chat(requestID: request.requestID)
+        case .createProject(let request):
+            kind = .project(requestID: request.requestID)
+            lock.withLock { createProjectRequests.append(request) }
         case .listSessions: kind = .listSessions
         case .listDashboard: kind = .listDashboard
         default: kind = .other
@@ -1552,3 +1564,443 @@ func hydrangeaNoRetireBeyond(
     }
     return !grew
 }
+
+// MARK: - Two-AppStore materialization loopback
+
+/// Generation-aware, process-local escrow for the Mac vertical slice. Both AppStores receive the
+/// same instance, so B exercises custody recovery without either fixture touching Keychain.
+final class HydrangeaMaterializationTestEscrow: @unchecked Sendable {
+    private struct Slot: Hashable {
+        let uuid: UUID
+        let generation: UInt64
+    }
+
+    private let lock = NSLock()
+    private var keys: [Slot: HydrangeaCrypto.ProjectKey] = [:]
+
+    var seam: HydrangeaDurabilityEscrowSeam {
+        HydrangeaDurabilityEscrowSeam(
+            prepareProjectKeyServiceMigration: nil,
+            escrow: { [self] key, uuid in put(key, uuid: uuid, generation: 1) },
+            recover: { [self] uuid in get(uuid: uuid, generation: 1) },
+            escrowGeneration: { [self] key, uuid, generation in
+                put(key, uuid: uuid, generation: generation)
+            },
+            recoverGeneration: { [self] uuid, generation in
+                get(uuid: uuid, generation: generation)
+            })
+    }
+
+    func contains(_ uuid: UUID, generation: UInt64) -> Bool {
+        get(uuid: uuid, generation: generation) != nil
+    }
+
+    private func put(
+        _ key: HydrangeaCrypto.ProjectKey, uuid: UUID, generation: UInt64
+    ) {
+        lock.withLock { keys[Slot(uuid: uuid, generation: max(generation, 1))] = key }
+    }
+
+    private func get(uuid: UUID, generation: UInt64) -> HydrangeaCrypto.ProjectKey? {
+        lock.withLock { keys[Slot(uuid: uuid, generation: max(generation, 1))] }
+    }
+}
+
+actor HydrangeaMaterializationCommandLog {
+    private var messages: [ClientMsg] = []
+
+    func record(_ message: ClientMsg) { messages.append(message) }
+
+    func createRequests() -> [WireCreateProjectRequest] {
+        messages.compactMap { message in
+            guard case .createProject(let request) = message else { return nil }
+            return request
+        }
+    }
+
+    func startRequests() -> [StartChatRequest] {
+        messages.compactMap { message in
+            guard case .startChat(let request) = message else { return nil }
+            return request
+        }
+    }
+}
+
+/// Receiver-side test seam for the one loopback case that must execute a real clone without
+/// publishing a local path. The command log sees the safe network URL; immediately before the
+/// in-process receiver gets the request, this substitutes a `file://` URL for its local bare repo.
+final class HydrangeaMaterializationCloneSourceOverride: @unchecked Sendable {
+    private let lock = NSLock()
+    private var barePath: String?
+
+    func install(barePath: String) { lock.withLock { self.barePath = barePath } }
+
+    func requestForLoopback(_ request: WireCreateProjectRequest) -> WireCreateProjectRequest {
+        guard request.materialize == nil, let barePath = lock.withLock({ barePath }) else {
+            return request
+        }
+        return WireCreateProjectRequest(
+            gitURL: URL(fileURLWithPath: barePath).absoluteString,
+            branch: request.branch,
+            name: request.name,
+            requestID: request.requestID,
+            materialize: nil)
+    }
+}
+
+/// One side of a real Noise/CBOR/AppStore loopback. Only transport, identity, persistence location,
+/// and escrow are substituted; host routing, the durability actor, capture/materialization, GRDB,
+/// acknowledged start, and agent launch are production implementations.
+final class HydrangeaMaterializationLoopbackEndpoint: @unchecked Sendable {
+    let identity = DeviceIdentity()
+    let pairedStore = InMemoryPairedDeviceStore()
+    let listener = ManualListener()
+    let dialer = HydrangeaMaterializationLoopbackDialer()
+    let commandLog = HydrangeaMaterializationCommandLog()
+    let createGate = AppNodeSuspensionGate()
+    let createSentGate: AppNodeSuspensionGate?
+    let startGate = AppNodeSuspensionGate()
+    private let cloneSourceOverride = HydrangeaMaterializationCloneSourceOverride()
+    let host: String
+    let port: UInt16
+    let escrow: HydrangeaMaterializationTestEscrow
+
+    init(
+        host: String, port: UInt16, escrow: HydrangeaMaterializationTestEscrow,
+        pauseAfterCreateSend: Bool = false
+    ) {
+        self.host = host
+        self.port = port
+        self.escrow = escrow
+        self.createSentGate = pauseAfterCreateSend ? AppNodeSuspensionGate() : nil
+    }
+
+    func injectLoopbackCloneSource(barePath: String) {
+        cloneSourceOverride.install(barePath: barePath)
+    }
+
+    func install(
+        in live: HydrangeaNodeServerDependencies
+    ) -> HydrangeaNodeServerDependencies {
+        var dependencies = live
+        dependencies.identityLoader = HydrangeaNodeIdentityLoader(
+            load: { [identity] in identity })
+        dependencies.pairedStoreFactory = HydrangeaPairedStoreFactory(
+            makeStore: { [pairedStore] _ in pairedStore },
+            resetStore: { _, store in
+                for device in await store.all() { await store.remove(device.deviceID) }
+            })
+        dependencies.pairedStoreURL = nil
+        dependencies.listenerFactory = HydrangeaListenerFactory(
+            makeLANListener: { [listener, host, port] _ in
+                HydrangeaLANListenerCandidate(
+                    listener: listener, assignedPort: { port }, localHost: { host })
+            },
+            makeComposite: live.listenerFactory.makeComposite)
+        dependencies.hostFactory = HydrangeaHostFactory(
+            makeHost: { identity, bridge, store, pushRelay, direct, membership in
+                SyncHost(
+                    identity: identity, bridge: bridge, store: store,
+                    pushRelay: pushRelay, relayMembership: membership,
+                    dedupGrace: .milliseconds(20), directPathEnabled: direct)
+            },
+            startHost: { host, listener in try await host.start(listener: listener) },
+            stopHost: { host in await host.stop() })
+        dependencies.durabilityEscrow = escrow.seam
+        if createSentGate != nil {
+            dependencies.clock = HydrangeaNodeClock(
+                now: Date.init,
+                sleep: { duration in
+                    try await Task.sleep(
+                        for: duration == .seconds(900) ? .milliseconds(100) : duration)
+                })
+        }
+
+        var clientDependencies = dependencies.clientDependencies
+        clientDependencies.peerRuntimeFactory = HydrangeaPeerRuntimeFactory {
+            [dialer, commandLog, createGate, createSentGate, startGate, cloneSourceOverride]
+            _, identity, store, discovery, inheritedConfig in
+            var config = inheritedConfig
+            config.maxReconnectDelay = .milliseconds(50)
+            config.idleRecheckDelay = .milliseconds(50)
+            config.directEnabled = false
+            return HydrangeaMaterializationLoopbackPeerRuntime(
+                client: PeerClient(
+                    identity: identity, store: store, dialer: dialer,
+                    config: config, discovery: discovery),
+                commandLog: commandLog, createGate: createGate,
+                createSentGate: createSentGate, startGate: startGate,
+                cloneSourceOverride: cloneSourceOverride)
+        }
+        clientDependencies.discoveryFactory = HydrangeaLANDiscoveryFactory { _ in nil }
+        clientDependencies.pathMonitorFactory = HydrangeaPathMonitorFactory { _, _ in nil }
+        dependencies.clientDependencies = clientDependencies
+        return dependencies
+    }
+}
+
+final class HydrangeaMaterializationLoopbackDialer: PeerDialer, @unchecked Sendable {
+    private let lock = NSLock()
+    private var destination: ManualListener?
+    private var enabled = true
+    private var channels: [MemoryChannel] = []
+    private var attempts: [PeerEndpoint] = []
+
+    var dialed: [PeerEndpoint] { lock.withLock { attempts } }
+
+    func connect(to listener: ManualListener) {
+        lock.withLock { destination = listener }
+    }
+
+    func dial(_ endpoint: PeerEndpoint) async throws -> any FrameChannel {
+        let destination = lock.withLock { () -> ManualListener? in
+            attempts.append(endpoint)
+            return enabled ? destination : nil
+        }
+        guard let destination else {
+            throw PeerDialError.unreachable("materialization loopback is disconnected")
+        }
+        let pair = MemoryChannel.pair(transport: endpoint.transport)
+        lock.withLock { channels.append(pair.client) }
+        destination.push(pair.server)
+        return pair.client
+    }
+
+    func disconnectAndBlock() {
+        let open = lock.withLock { () -> [MemoryChannel] in
+            enabled = false
+            let open = channels
+            channels.removeAll()
+            return open
+        }
+        for channel in open { channel.close() }
+    }
+
+    func reconnect() { lock.withLock { enabled = true } }
+}
+
+struct HydrangeaMaterializationLoopbackPeerRuntime: HydrangeaPeerClientRuntime {
+    let client: PeerClient
+    let commandLog: HydrangeaMaterializationCommandLog
+    let createGate: AppNodeSuspensionGate
+    let createSentGate: AppNodeSuspensionGate?
+    let startGate: AppNodeSuspensionGate
+    let cloneSourceOverride: HydrangeaMaterializationCloneSourceOverride
+
+    func setMeshRosterHandler(
+        _ handler: @escaping @Sendable (MeshRosterPush, String) async -> Void
+    ) async { await client.setMeshRosterHandler(handler) }
+    func setRunnerPoolCredentialHandler(
+        _ handler: @escaping @Sendable (WireRunnerPoolCredential) async -> Void
+    ) async { await client.setRunnerPoolCredentialHandler(handler) }
+    func setCredentialHandlers(
+        manifest: @escaping @Sendable () async -> CredentialManifest?,
+        seal: @escaping @Sendable (WireCredentialNeed) async -> SealedCredentialEnvelope?,
+        landUpdate: @escaping @Sendable (SealedCredentialEnvelope) async -> Void,
+        landRevocation: @escaping @Sendable ([CredentialTombstone], String) async -> Void
+    ) async {
+        await client.setCredentialHandlers(
+            manifest: manifest, seal: seal, landUpdate: landUpdate,
+            landRevocation: landRevocation)
+    }
+    func setIntelligenceExecutor(
+        _ handler: @escaping @Sendable (WireIntelligenceRequest) async -> WireIntelligenceResult
+    ) async { await client.setIntelligenceExecutor(handler) }
+    func setCastHandlers(
+        cursors: @escaping @Sendable () async -> [CastCursor],
+        ingest: @escaping @Sendable (PeerClient.PeerCastEvent, String) async -> Void
+    ) async { await client.setCastHandlers(cursors: cursors, ingest: ingest) }
+    func setRevertHandler(
+        _ handler: @escaping @Sendable (SessionID, UInt64, UInt64?, String) async -> Void
+    ) async { await client.setRevertHandler(handler) }
+    func setChatStartedHandler(
+        _ handler: @escaping @Sendable (WireChatStarted, String) async -> Void
+    ) async { await client.setChatStartedHandler(handler) }
+    func setProjectCreatedHandler(
+        _ handler: @escaping @Sendable (WireProjectCreated, String) async -> Void
+    ) async { await client.setProjectCreatedHandler(handler) }
+    func setAppMessageHandler(
+        _ handler: @escaping @Sendable (String, JSONValue, String) async -> Void
+    ) async { await client.setAppMessageHandler(handler) }
+    func setLocalAddresses(_ addresses: PeerAddresses?) async {
+        await client.setLocalAddresses(addresses)
+    }
+    func start() async throws -> AsyncStream<[PeerClient.PeerPresence]> { await client.start() }
+    func stop() async { await client.stop() }
+    func presences() async -> [PeerClient.PeerPresence] { await client.presences() }
+    func reconcile() async { await client.reconcile() }
+    func pair(with code: String) async throws -> PeerClient.PeerPresence {
+        try await client.pair(with: code)
+    }
+    func pushRoster(_ push: MeshRosterPush) async { await client.pushRoster(push) }
+    func pushCredentialRevocation(_ tombstones: [CredentialTombstone]) async {
+        await client.pushCredentialRevocation(tombstones)
+    }
+    func networkPathChanged() async { await client.networkPathChanged() }
+    func openRemoteSession(
+        _ sessionID: SessionID, on deviceID: String, sinceSeq: UInt64?
+    ) async -> AsyncStream<PeerClient.RemoteSessionUpdate> {
+        await client.openRemoteSession(sessionID, on: deviceID, sinceSeq: sinceSeq)
+    }
+    func closeRemoteSession() async { await client.closeRemoteSession() }
+    func sendRemoteInput(
+        _ input: AgentInput, to sessionID: SessionID, on deviceID: String
+    ) async { await client.sendRemoteInput(input, to: sessionID, on: deviceID) }
+    func respondRemoteApproval(
+        _ id: ApprovalID, _ decision: Decision, on deviceID: String
+    ) async { await client.respondRemoteApproval(id, decision, on: deviceID) }
+    func sendCommand(_ message: ClientMsg, to deviceID: String) async -> Bool {
+        await commandLog.record(message)
+        switch message {
+        case .createProject: await createGate.wait()
+        case .startChat: await startGate.wait()
+        default: break
+        }
+        let delivered: ClientMsg
+        if case .createProject(let request) = message {
+            delivered = .createProject(cloneSourceOverride.requestForLoopback(request))
+        } else {
+            delivered = message
+        }
+        let sent = await client.sendCommand(delivered, to: deviceID)
+        if case .createProject = message { await createSentGate?.wait() }
+        return sent
+    }
+    func fetchTranscript(
+        _ sessionID: SessionID, afterSeq: UInt64, from deviceID: String
+    ) async -> AsyncStream<PeerClient.TranscriptFetchUpdate> {
+        await client.fetchTranscript(sessionID, afterSeq: afterSeq, from: deviceID)
+    }
+    func canTransfer(to deviceID: String) async -> Bool { await client.canTransfer(to: deviceID) }
+    func openTransferChannel(to deviceID: String) async -> (any TransferChannel)? {
+        await client.openTransferChannel(to: deviceID)
+    }
+    func closeTransferChannel(to deviceID: String) async {
+        await client.closeTransferChannel(to: deviceID)
+    }
+    func setHydrangeaHeadObserver(
+        _ observer: @escaping @Sendable (HydrangeaHead, String) async -> Void
+    ) async { await client.setHydrangeaHeadObserver(observer) }
+    func fetchHydrangeaHeads(
+        projectUUID: UUID?, from deviceID: String
+    ) async -> [HydrangeaHead]? {
+        await client.fetchHydrangeaHeads(projectUUID: projectUUID, from: deviceID)
+    }
+    func fetchHydrangeaHeadsReply(
+        projectUUID: UUID?, from deviceID: String
+    ) async -> HydrangeaHeadsReply? {
+        await client.fetchHydrangeaHeadsReply(projectUUID: projectUUID, from: deviceID)
+    }
+    func fetchHydrangeaManifests(
+        ids: [String], projectUUID: UUID, from deviceID: String
+    ) async -> [String: Data] {
+        await client.fetchHydrangeaManifests(ids: ids, projectUUID: projectUUID, from: deviceID)
+    }
+    func fetchHydrangeaShards(
+        ids: [String], projectUUID: UUID, from deviceID: String
+    ) async -> [String: Data] {
+        await client.fetchHydrangeaShards(ids: ids, projectUUID: projectUUID, from: deviceID)
+    }
+    func hydrangeaLockAcquire(
+        projectUUID: UUID, domainRef: String, sessionID: String, paths: [String],
+        from deviceID: String, onQueued: @escaping @Sendable () -> Void
+    ) async -> HydrangeaLockDecisionMsg.Outcome? {
+        await client.hydrangeaLockAcquire(
+            projectUUID: projectUUID, domainRef: domainRef, sessionID: sessionID,
+            paths: paths, from: deviceID, onQueued: onQueued)
+    }
+    func hydrangeaLockRelease(
+        projectUUID: UUID, domainRef: String, sessionID: String, paths: [String]?,
+        requiredHeads: [HydrangeaHead], from deviceID: String
+    ) async -> Bool {
+        await client.hydrangeaLockRelease(
+            projectUUID: projectUUID, domainRef: domainRef, sessionID: sessionID,
+            paths: paths, requiredHeads: requiredHeads, from: deviceID)
+    }
+    func refreshAfterWake(reconnectStaleTransports: Bool) async {
+        await client.refreshAfterWake(reconnectStaleTransports: reconnectStaleTransports)
+    }
+}
+
+@MainActor
+func hydrangeaMaterializationService(in store: AppStore) async -> HydrangeaService? {
+    guard let node = store.hydrangeaNode else { return nil }
+    let runtimeBox = await node.durabilityRuntimeBox
+    return await runtimeBox.withRuntime { runtime in
+        await runtime.hydrangeaService
+    } ?? nil
+}
+
+#if os(macOS)
+/// A restartable headless runner for the slice-4 materialization vertical test. The metadata store
+/// and runner vault live beneath stable, distinct `support` and `home` roots; only the AppStore and
+/// vault handles are replaced at restart. `NucleicHeadless.loadPersistentState` is deliberately
+/// part of every construction so the second store follows the daemon's production boot order.
+@MainActor
+final class PersistentHeadlessHydrangeaRunnerFixture {
+    let root: URL
+    let support: URL
+    let home: URL
+
+    private let sealingKeyBytes: Data
+    private(set) var store: AppStore?
+    private(set) var vault: RunnerCredentialVault?
+
+    init(label: String) throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "\(label)-\(UUID().uuidString)", isDirectory: true)
+        support = root.appendingPathComponent("support", isDirectory: true)
+        home = root.appendingPathComponent("home", isDirectory: true)
+        sealingKeyBytes = DeviceIdentity().staticKey.rawRepresentation
+        try FileManager.default.createDirectory(
+            at: support, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: home, withIntermediateDirectories: true)
+    }
+
+    /// Build a fresh store and vault over the same durable roots. The vault is attached before
+    /// `loadPersistentState` because that call may construct the node while recovering transfers.
+    @discardableResult
+    func rebuild() async throws -> AppStore {
+        precondition(store == nil && vault == nil)
+        let freshVault = RunnerCredentialVault(
+            home: home, sealingKeyBytes: sealingKeyBytes)
+        let freshStore = try NucleicHeadless.makeStore(support: support)
+        freshStore.runnerCredentialVault = freshVault
+        freshStore.syncHostName = "Persistent cloud runner"
+        freshStore.meshSelfKind = .cloud
+        freshStore.meshAutoApprovePairing = true
+        vault = freshVault
+        store = freshStore
+        await NucleicHeadless.loadPersistentState(freshStore)
+        return freshStore
+    }
+
+    /// `HydrangeaMaterializationLoopbackEndpoint.install` intentionally installs the old shared
+    /// test escrow. Apply the runner seam *after* it so this fixture can only recover from the
+    /// current vault's owner-only file, even though the test itself is compiled on Darwin.
+    func installRunnerEndpoint(
+        _ endpoint: HydrangeaMaterializationLoopbackEndpoint,
+        for candidate: AppStore,
+        in live: HydrangeaNodeServerDependencies
+    ) -> HydrangeaNodeServerDependencies {
+        guard candidate === store, let vault else { return live }
+        var dependencies = endpoint.install(in: live)
+        dependencies.durabilityEscrow = .runner(
+            recoverGeneration: vault.custodyRecoveryGeneration)
+        return dependencies
+    }
+
+    func stopAndRelease() async {
+        if let store { await store.stopSyncServer() }
+        store = nil
+        vault = nil
+    }
+
+    func cleanup() async {
+        await stopAndRelease()
+        try? FileManager.default.removeItem(at: root)
+        NucleicPaths.resetInstalledLocations()
+    }
+}
+#endif

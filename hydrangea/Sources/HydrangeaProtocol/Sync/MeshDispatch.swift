@@ -12,6 +12,34 @@ import Foundation
 /// Pure and platform-neutral (lives here, not in NucleicCore) so the Mac cockpit and the
 /// iPhone rank identically.
 public enum MeshDispatchScorer {
+    /// What the dispatcher knows about a candidate's applied proof for one exact pin. `unknown` is
+    /// the honest answer for an unprobed or timed-out candidate and is **never** optimistic
+    /// eligibility: such a host may become a materializer, never a pinned holder.
+    public enum HeldPinnedState: String, Sendable, Codable, Equatable {
+        case unknown
+        case complete
+        case incomplete
+    }
+
+    /// Which tiers a ranking pass may use. Between-turn rebalancing is a move among already
+    /// prepared holders, so it never acquires a project.
+    public enum Mode: Sendable, Equatable {
+        case dispatch
+        case holderOnly
+    }
+
+    /// How the picked host would come to hold the project. Authoritative: no caller may route from
+    /// the compatibility helpers on `Pick`.
+    public enum Acquisition: Sendable, Equatable {
+        /// The host already holds it, under this destination-local project ID.
+        case holder(projectID: ProjectID)
+        /// The host will reproduce it from pinned Hydrangea content, adopting the named existing
+        /// destination-local project when one strictly matched.
+        case materialize(existingProjectID: ProjectID?)
+        /// The host will clone it from the supplied URL.
+        case clone
+    }
+
     /// One rankable host: its presence card plus what only the dispatcher knows — whether it
     /// currently holds a live connection to it, and the capability its welcome advertised.
     public struct Candidate: Sendable, Equatable {
@@ -26,91 +54,164 @@ public enum MeshDispatchScorer {
         /// `rebalanceTarget` — a between-turn move rides the transfer engine, so a host that
         /// can't import a session isn't a rebalance destination. Irrelevant to a fresh dispatch.
         public let canReceiveSessionTransfer: Bool
+        /// The Welcome/host capability, distinct from the presence policy bit.
+        public let welcomeCanMaterializeProjects: Bool
+        /// The host's projection is caught up enough to own a session. Part of shared eligibility,
+        /// not a caller-side prefilter.
+        public let projectionHostIsReady: Bool
+        /// The folded applied-pin probe result for the pin this pass is ranking against.
+        public let heldPinnedState: HeldPinnedState
 
         public init(
-            hostID: String, presence: RunnerPresence, live: Bool, canAcknowledgeDispatch: Bool,
-            canReceiveSessionTransfer: Bool = false
+            hostID: String, presence: RunnerPresence, live: Bool,
+            canAcknowledgeDispatch: Bool, canReceiveSessionTransfer: Bool = false,
+            welcomeCanMaterializeProjects: Bool = false,
+            projectionHostIsReady: Bool = true,
+            heldPinnedState: HeldPinnedState = .unknown
         ) {
             self.hostID = hostID
             self.presence = presence
             self.live = live
             self.canAcknowledgeDispatch = canAcknowledgeDispatch
             self.canReceiveSessionTransfer = canReceiveSessionTransfer
+            self.welcomeCanMaterializeProjects = welcomeCanMaterializeProjects
+            self.projectionHostIsReady = projectionHostIsReady
+            self.heldPinnedState = heldPinnedState
         }
     }
 
-    /// A ranked pick. `projectID` is the TARGET host's own id for the matching repo when it
-    /// already holds it; `nil` means the host must **clone the repo first** (it advertised
-    /// `canCreateProjects` and a clone URL was supplied) before the `startChat` — the dispatcher
-    /// sends `createProject` and uses the returned id. Holders always outrank cloners.
+    /// A ranked pick: which host, how it acquires the project, and the load figure it was ranked
+    /// on (so a caller can report the same number the comparator used).
     public struct Pick: Sendable, Equatable {
         public let hostID: String
-        public let projectID: ProjectID?
-        public var mustClone: Bool { projectID == nil }
-        public init(hostID: String, projectID: ProjectID?) {
+        public let acquisition: Acquisition
+        public let activeSessionCount: Int
+
+        public init(
+            hostID: String, acquisition: Acquisition, activeSessionCount: Int
+        ) {
             self.hostID = hostID
-            self.projectID = projectID
+            self.acquisition = acquisition
+            self.activeSessionCount = activeSessionCount
+        }
+
+        /// Compatibility helper for pre-slice-3 call sites. `.materialize` is deliberately neither
+        /// a clone nor a held project: a caller that still reads these two gets no false authority
+        /// and must migrate to `acquisition`.
+        public var mustClone: Bool { acquisition == .clone }
+
+        /// Compatibility helper: the target host's own id for the repo when it already holds it.
+        public var projectID: ProjectID? {
+            if case .holder(let projectID) = acquisition { return projectID }
+            return nil
         }
     }
 
     /// Rank the eligible candidates for dispatching a chat on `project`, best first.
     ///
-    /// Eligibility: live, acknowledging, accepting, agent-capable, session-owning kind, the
-    /// requested backend available (when the candidate reports its backends), under capacity,
-    /// not excluded (cooldown), and **holding the project** (descriptor identity: UUID → root
-    /// commit → normalized remote — the same matching session transfer uses).
+    /// Eligibility common to every tier (§3.1): not excluded (cooldown, and always the origin),
+    /// live, acknowledging, session-owning kind, agent-capable, accepting mesh dispatch, the
+    /// requested backend available when the candidate reports any, under capacity, and
+    /// `projectionHostIsReady`.
     ///
-    /// Order (ascending): must-clone (holders first), then load ratio (active / maxConcurrent,
-    /// unbounded ⇒ assume 8), then a Mac-over-cloud bias on near ties (keep work near the user),
-    /// then hostID (determinism).
+    /// Tiers are strict — one is exhausted before the next is considered (§3.2):
     ///
-    /// When `cloneURL` is non-nil, a candidate that does NOT hold the repo but advertises
-    /// `canCreateProjects` becomes an eligible **cloner** (ranked after every holder) — the
-    /// dispatcher clones the repo onto it first. `cloneURL == nil` ⇒ holders only (the phone,
-    /// which has no local remote to hand over).
+    /// 1. **Holder.** With a pin: a strictly matched local descriptor, `heldPinnedState ==
+    ///    .complete`, and custody advertised for every normalized generation the pin needs. With
+    ///    no pin: the legacy descriptor match, with no applied proof required.
+    /// 2. **Materializer.** `mode == .dispatch`, a pin exists, both the presence and welcome
+    ///    materialize bits are set, custody is advertised for both pinned lanes, and any existing
+    ///    local descriptor passed strict identity.
+    /// 3. **Clone.** `mode == .dispatch`, the candidate advertises `canCreateProjects`, and
+    ///    `cloneURL` is nonempty. Pin-independent.
+    ///
+    /// Within a tier the comparator is unchanged: load ratio (active / maxConcurrent, unbounded ⇒
+    /// assume 8), a Mac-over-cloud bias on near ties (within 0.1), then lower load, then hostID.
     public static func rank(
         candidates: [Candidate], project: ProjectDescriptor, backend: BackendID?,
-        excluding: Set<String> = [], cloneURL: String? = nil
+        excluding: Set<String> = [], cloneURL: String? = nil,
+        pin: HydrangeaMaterializationPin? = nil,
+        mode: Mode = .dispatch
     ) -> [Pick] {
         struct Scored {
             let pick: Pick
-            let mustClone: Bool
+            let tier: Int
             let loadRatio: Double
             let kind: PeerKind
             let hostID: String
         }
+        let requiredGenerations: Set<HydrangeaDecryptableProjectKey> = pin.map { pin in
+            Set([pin.history, pin.rootCheckout].map {
+                HydrangeaDecryptableProjectKey(
+                    projectUUID: pin.projectUUID, generation: normalized($0.keyGeneration))
+            })
+        } ?? []
+        let usableCloneURL = (cloneURL?.isEmpty == false) ? cloneURL : nil
+
         let scored: [Scored] = candidates.compactMap { candidate in
             guard candidate.live, candidate.canAcknowledgeDispatch,
                   !excluding.contains(candidate.hostID),
                   candidate.presence.acceptsMeshDispatch,
                   candidate.presence.canRunAgents,
-                  candidate.presence.kind.canOwnSessions
+                  candidate.presence.kind.canOwnSessions,
+                  candidate.projectionHostIsReady
             else { return nil }
             if let backend, !candidate.presence.backends.isEmpty,
                !candidate.presence.backends.contains(backend) { return nil }
             if let cap = candidate.presence.maxConcurrent,
                candidate.presence.activeSessionCount >= cap { return nil }
-            let held = candidate.presence.projects.first(where: { $0.matches(project) })
-            let pick: Pick
-            let mustClone: Bool
-            if let held {
-                pick = Pick(hostID: candidate.hostID, projectID: held.projectID)
-                mustClone = false
-            } else if cloneURL != nil, candidate.presence.canCreateProjects {
-                pick = Pick(hostID: candidate.hostID, projectID: nil)
-                mustClone = true
+
+            let acquisition: Acquisition
+            let tier: Int
+            if pin != nil {
+                // Strict identity: one agreeing descriptor adopts, any disagreement disqualifies
+                // adoption entirely.
+                let strict = candidate.presence.projects.map {
+                    ($0, $0.materializationIdentityMatch(project))
+                }
+                let conflicted = strict.contains { $0.1 == .conflict }
+                let matched = conflicted ? nil : strict.first(where: { $0.1 == .match })?.0
+                let custody = advertises(requiredGenerations, on: candidate.presence)
+
+                if let matched, candidate.heldPinnedState == .complete, custody {
+                    acquisition = .holder(projectID: matched.projectID)
+                    tier = 0
+                } else if mode == .dispatch, !conflicted, custody,
+                          candidate.presence.canMaterializeProjects,
+                          candidate.welcomeCanMaterializeProjects {
+                    acquisition = .materialize(existingProjectID: matched?.projectID)
+                    tier = 1
+                } else if mode == .dispatch, usableCloneURL != nil,
+                          candidate.presence.canCreateProjects {
+                    acquisition = .clone
+                    tier = 2
+                } else {
+                    return nil
+                }
+            } else if let held = candidate.presence.projects.first(where: { $0.matches(project) }) {
+                // Pinless compatibility dispatch: the legacy OR-rule holder, no proof required.
+                acquisition = .holder(projectID: held.projectID)
+                tier = 0
+            } else if mode == .dispatch, usableCloneURL != nil,
+                      candidate.presence.canCreateProjects {
+                acquisition = .clone
+                tier = 2
             } else {
                 return nil
             }
+
             let denominator = Double(candidate.presence.maxConcurrent ?? 8)
             return Scored(
-                pick: pick, mustClone: mustClone,
+                pick: Pick(
+                    hostID: candidate.hostID, acquisition: acquisition,
+                    activeSessionCount: candidate.presence.activeSessionCount),
+                tier: tier,
                 loadRatio: Double(candidate.presence.activeSessionCount) / max(denominator, 1),
                 kind: candidate.presence.kind,
                 hostID: candidate.hostID)
         }
         return scored.sorted { a, b in
-            if a.mustClone != b.mustClone { return !a.mustClone }  // holders before cloners
+            if a.tier != b.tier { return a.tier < b.tier }  // holders, then materializers, then cloners
             // Near-tied load (within 0.1): prefer a Mac over a cloud runner.
             if abs(a.loadRatio - b.loadRatio) <= 0.1, a.kind != b.kind {
                 if a.kind == .mac { return true }
@@ -119,6 +220,25 @@ public enum MeshDispatchScorer {
             if a.loadRatio != b.loadRatio { return a.loadRatio < b.loadRatio }
             return a.hostID < b.hostID
         }.map(\.pick)
+    }
+
+    /// Absent or zero means generation 1 (§2.1); the wire never carries a zero.
+    private static func normalized(_ keyGeneration: UInt64?) -> UInt64 {
+        guard let keyGeneration, keyGeneration > 0 else { return 1 }
+        return keyGeneration
+    }
+
+    /// Whether the presence card proves custody of every generation the pin needs. When both lanes
+    /// share a generation one advertised pair satisfies both, which falls out of the set compare.
+    private static func advertises(
+        _ required: Set<HydrangeaDecryptableProjectKey>, on presence: RunnerPresence
+    ) -> Bool {
+        guard !required.isEmpty else { return true }
+        let advertised = Set(presence.decryptableProjectKeyGenerations.map {
+            HydrangeaDecryptableProjectKey(
+                projectUUID: $0.projectUUID, generation: normalized($0.generation))
+        })
+        return required.isSubset(of: advertised)
     }
 
     // MARK: - Between-turn rebalancing (Hydrangea)
@@ -139,10 +259,10 @@ public enum MeshDispatchScorer {
 
     /// Where an idle Hydrangea-managed session should move between turns, if anywhere: the best
     /// eligible peer that beats the current owner's load by more than `rebalanceMargin`, or nil
-    /// to stay put. Holders only (`cloneURL == nil` — a rebalance never clones a repo just to
-    /// move a chat) and transfer-capable only (the move rides the session-transfer engine).
-    /// The caller pre-excludes itself and the session's Hydrangea origin device via `excluding`
-    /// (or by omitting them from `candidates`).
+    /// to stay put. Holders only (`.holderOnly` — a rebalance never clones or materializes a repo
+    /// just to move a chat, regardless of advertised capability) and transfer-capable only (the
+    /// move rides the session-transfer engine). The caller pre-excludes itself and the session's
+    /// Hydrangea origin device via `excluding` (or by omitting them from `candidates`).
     public static func rebalanceTarget(
         current: RunnerPresence, candidates: [Candidate], project: ProjectDescriptor,
         backend: BackendID? = nil, excluding: Set<String> = []
@@ -150,7 +270,7 @@ public enum MeshDispatchScorer {
         let movable = candidates.filter(\.canReceiveSessionTransfer)
         guard let best = rank(
             candidates: movable, project: project, backend: backend,
-            excluding: excluding, cloneURL: nil).first,
+            excluding: excluding, cloneURL: nil, pin: nil, mode: .holderOnly).first,
             let candidate = movable.first(where: { $0.hostID == best.hostID })
         else { return nil }
         guard loadRatio(current) - loadRatio(candidate.presence) > rebalanceMargin else {

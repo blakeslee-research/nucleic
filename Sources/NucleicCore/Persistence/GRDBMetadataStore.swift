@@ -471,6 +471,144 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
                 """)
             try db.execute(sql: "ALTER TABLE project ADD COLUMN mcp_config TEXT;")
         }
+        migrator.registerMigration("v48-hydrangea-materialization") { db in
+            // Which local project a foreign namespace landed in. Composite key because one local
+            // project may hold several origins' namespaces, and one origin project may have been
+            // materialized from more than one writer. Cascade: a deleted project's binding is a
+            // pointer to nothing.
+            try db.execute(sql: """
+                CREATE TABLE hydrangea_materialized_namespace_binding (
+                  local_project_id TEXT NOT NULL
+                    REFERENCES project(id) ON DELETE CASCADE,
+                  source_project_uuid TEXT NOT NULL,
+                  source_device_id TEXT NOT NULL,
+                  created_at DATETIME NOT NULL,
+                  PRIMARY KEY (local_project_id, source_project_uuid, source_device_id)
+                );
+                """)
+            // The acquisition journal. `payload_digest` is immutable for the life of the key: a
+            // retry carrying a different digest is a different request wearing an old name, and
+            // is rejected before any side effect. No foreign key to `project` — the journal
+            // exists precisely for the window in which the project row does not yet.
+            try db.execute(sql: """
+                CREATE TABLE hydrangea_project_acquisition (
+                  source_device_id TEXT NOT NULL,
+                  acquisition_request_id TEXT NOT NULL,
+                  payload_digest TEXT NOT NULL,
+                  phase TEXT NOT NULL,
+                  staging_path TEXT NOT NULL,
+                  -- Whether `staging_path` is an adopted project's own repository rather than a
+                  -- directory this request built. Durable because adoption is decided before the
+                  -- first phase advance, so the phase ladder alone cannot tell the two apart and
+                  -- boot recovery would delete the user's checkout.
+                  adopted_existing_project INTEGER NOT NULL DEFAULT 0,
+                  final_path TEXT,
+                  local_project_id TEXT,
+                  origin_project_id TEXT NOT NULL,
+                  source_project_uuid TEXT NOT NULL,
+                  pin_json TEXT NOT NULL,
+                  terminal_acquisition TEXT,
+                  terminal_error TEXT,
+                  created_at DATETIME NOT NULL,
+                  updated_at DATETIME NOT NULL,
+                  PRIMARY KEY (source_device_id, acquisition_request_id)
+                );
+                """)
+            // Applied-holder proof. Keyed by both manifest IDs so one project can prove several
+            // exact lane pairs, and carrying the common object directory because the proof is
+            // about objects in a specific database, not about a project row.
+            try db.execute(sql: """
+                CREATE TABLE hydrangea_applied_project_pin (
+                  local_project_id TEXT NOT NULL,
+                  source_project_uuid TEXT NOT NULL,
+                  source_device_id TEXT NOT NULL,
+                  history_manifest_id TEXT NOT NULL,
+                  root_manifest_id TEXT NOT NULL,
+                  pin_json TEXT NOT NULL,
+                  common_git_dir TEXT NOT NULL,
+                  promised_commits TEXT NOT NULL,
+                  promised_trees TEXT NOT NULL,
+                  verified_at DATETIME NOT NULL,
+                  PRIMARY KEY (
+                    local_project_id, source_project_uuid, source_device_id,
+                    history_manifest_id, root_manifest_id)
+                );
+                """)
+            // Start receipts. A row with neither session nor error is a start that began and did
+            // not finish: it must be reconciled, never re-run into a second session.
+            try db.execute(sql: """
+                CREATE TABLE hydrangea_dispatch_start_receipt (
+                  source_device_id TEXT NOT NULL,
+                  dispatch_intent_id TEXT NOT NULL,
+                  payload_digest TEXT NOT NULL,
+                  session_id TEXT,
+                  terminal_error TEXT,
+                  -- Whether `terminal_error` is this host's final answer or a "not yet". A
+                  -- transiently refused row is deliberately *not* complete: the sender's same
+                  -- dispatch ID re-attempts against it, instead of the key being poisoned by one
+                  -- unlucky moment. NULL reads as terminal, which is the fail-closed answer.
+                  refusal_class TEXT,
+                  created_at DATETIME NOT NULL,
+                  updated_at DATETIME NOT NULL,
+                  PRIMARY KEY (source_device_id, dispatch_intent_id)
+                );
+                """)
+        }
+        migrator.registerMigration("v49-project-key-cleanup-obligation") { db in
+            // A singleton write-ahead obligation in the metadata database, deliberately separate
+            // from Hydrangea custody's control directory. Only verified aggregate + custody
+            // deletion clears it; a restart reads it before materialization admission opens.
+            try db.execute(sql: """
+                CREATE TABLE hydrangea_project_key_security_state (
+                  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                  material_cleanup_pending INTEGER NOT NULL DEFAULT 0
+                );
+                """)
+            try db.execute(sql: """
+                INSERT INTO hydrangea_project_key_security_state (
+                  singleton, material_cleanup_pending) VALUES (1, 0);
+                """)
+        }
+        migrator.registerMigration("v50-project-key-store-authority") { db in
+            // The authority file lives with the keys and therefore disappears with removable
+            // storage. Its immutable mirror stays in the boot-volume metadata database so a
+            // same-path replacement cannot satisfy or clear a cleanup obligation.
+            try db.execute(sql: """
+                ALTER TABLE hydrangea_project_key_security_state
+                ADD COLUMN store_authority_id TEXT;
+                """)
+        }
+        migrator.registerMigration("v51-root-keyed-project-key-store-authority") { db in
+            // v50 could name only one authority globally, which made a copied authority file at
+            // an old root indistinguishable from the active relocated store. Keep v50 solely as
+            // a migration seed; all current authority is root-keyed and explicitly retired.
+            try db.execute(sql: """
+                CREATE TABLE hydrangea_project_key_store_authority (
+                  canonical_root TEXT PRIMARY KEY NOT NULL,
+                  authority_id TEXT NOT NULL,
+                  epoch INTEGER NOT NULL CHECK (epoch >= 0),
+                  state TEXT NOT NULL CHECK (state IN ('active', 'retired'))
+                );
+                """)
+            try db.execute(sql: """
+                CREATE UNIQUE INDEX hydrangea_project_key_store_one_active
+                ON hydrangea_project_key_store_authority(state)
+                WHERE state = 'active';
+                """)
+        }
+        migrator.registerMigration("v52-project-key-tombstone-retry") { db in
+            // The exact absorbed whole-kind deletion survives every crash window between gate
+            // closure, physical purge, and the node-owned tombstone ledger commit. Absence is the
+            // clean state; when present this is one strict, typed singleton row.
+            try db.execute(sql: """
+                CREATE TABLE hydrangea_project_key_tombstone_retry (
+                  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                  kind TEXT NOT NULL,
+                  deleted_at REAL NOT NULL,
+                  origin_device_id TEXT NOT NULL
+                );
+                """)
+        }
         return migrator
     }
 
@@ -913,6 +1051,976 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
             hydrangeaOriginDeviceID: manifest.record.hydrangeaOriginDeviceID,
             createdAt: manifest.record.createdAt,
             updatedAt: activation.activatedAt)
+    }
+
+    // MARK: - Hydrangea project materialization (slice 3)
+
+    private enum ProjectKeySecurityStateError: Error, CustomStringConvertible {
+        case invalidSingleton(rowCount: Int)
+        case invalidPendingValue(Int64)
+        case invalidStoreAuthorityID(String)
+        case invalidStoreAuthorityRoot(String)
+        case invalidStoreAuthorityEpoch(Int64)
+        case invalidStoreAuthorityState(String)
+        case multipleActiveStoreAuthorities(Int)
+        case storeAuthorityConflict(String)
+        case writeDidNotCommit(expected: Bool, actual: Bool)
+        case storeAuthorityWriteDidNotCommit(String)
+
+        var description: String {
+            switch self {
+            case .invalidSingleton(let rowCount):
+                return "project-key security state must contain exactly one singleton row; found \(rowCount)"
+            case .invalidPendingValue(let value):
+                return "project-key security state has invalid cleanup value \(value)"
+            case .invalidStoreAuthorityID(let value):
+                return "project-key security state has invalid store-authority identifier \(value)"
+            case .invalidStoreAuthorityRoot(let value):
+                return "project-key store authority has invalid canonical root \(value)"
+            case .invalidStoreAuthorityEpoch(let value):
+                return "project-key store authority has invalid epoch \(value)"
+            case .invalidStoreAuthorityState(let value):
+                return "project-key store authority has invalid state \(value)"
+            case .multipleActiveStoreAuthorities(let count):
+                return "project-key store authority has \(count) active roots"
+            case .storeAuthorityConflict(let detail):
+                return "project-key store-authority conflict: \(detail)"
+            case .writeDidNotCommit(let expected, let actual):
+                return "project-key cleanup obligation write did not commit (expected \(expected), read \(actual))"
+            case .storeAuthorityWriteDidNotCommit(let detail):
+                return "project-key store-authority write did not commit: \(detail)"
+            }
+        }
+    }
+
+    private static func readProjectKeyMaterialCleanupPending(_ db: Database) throws -> Bool {
+        let rows = try Row.fetchAll(
+            db,
+            sql: """
+                SELECT singleton, material_cleanup_pending
+                FROM hydrangea_project_key_security_state
+                ORDER BY singleton
+                """)
+        guard rows.count == 1,
+              (rows[0]["singleton"] as Int64) == 1
+        else {
+            throw ProjectKeySecurityStateError.invalidSingleton(rowCount: rows.count)
+        }
+        let value: Int64 = rows[0]["material_cleanup_pending"]
+        guard value == 0 || value == 1 else {
+            throw ProjectKeySecurityStateError.invalidPendingValue(value)
+        }
+        return value == 1
+    }
+
+    public func projectKeyMaterialCleanupPending() async throws -> Bool {
+        try await writer.read { db in
+            try Self.readProjectKeyMaterialCleanupPending(db)
+        }
+    }
+
+    public func setProjectKeyMaterialCleanupPending(_ pending: Bool) async throws {
+        try await writer.write { db in
+            if pending {
+                // Setting the write-ahead obligation repairs a missing row: the secure answer is
+                // still "cleanup required". Clearing never inserts, because manufacturing a
+                // clean row would turn damaged security state into an admission-open answer.
+                try db.execute(
+                    sql: """
+                        INSERT INTO hydrangea_project_key_security_state (
+                          singleton, material_cleanup_pending
+                        ) VALUES (1, 1)
+                        ON CONFLICT(singleton) DO UPDATE SET material_cleanup_pending = 1
+                        """)
+            } else {
+                try db.execute(
+                    sql: """
+                        UPDATE hydrangea_project_key_security_state
+                        SET material_cleanup_pending = 0 WHERE singleton = 1
+                        """)
+            }
+            let actual = try Self.readProjectKeyMaterialCleanupPending(db)
+            guard actual == pending else {
+                throw ProjectKeySecurityStateError.writeDidNotCommit(
+                    expected: pending, actual: actual)
+            }
+        }
+    }
+
+    private static func readPendingProjectKeyCredentialTombstone(
+        _ db: Database
+    ) throws -> CredentialTombstone? {
+        let rows = try Row.fetchAll(
+            db,
+            sql: """
+                SELECT singleton, kind, deleted_at, origin_device_id
+                FROM hydrangea_project_key_tombstone_retry
+                ORDER BY singleton
+                """)
+        guard !rows.isEmpty else { return nil }
+        guard rows.count == 1 else {
+            throw ProjectKeyTombstoneRetryPersistenceError.malformedState
+        }
+        let row = rows[0]
+        let singleton: Int64? = row["singleton"]
+        let rawKind: String? = row["kind"]
+        let deletedAt: Double? = row["deleted_at"]
+        let originDeviceID: String? = row["origin_device_id"]
+        guard singleton == 1, let rawKind, let deletedAt, deletedAt.isFinite,
+              let originDeviceID
+        else {
+            throw ProjectKeyTombstoneRetryPersistenceError.malformedState
+        }
+        guard rawKind == CredentialKind.hydrangeaProjectKeyBundle.rawValue else {
+            throw ProjectKeyTombstoneRetryPersistenceError.unexpectedKind(rawKind)
+        }
+        return CredentialTombstone(
+            kind: .hydrangeaProjectKeyBundle,
+            deletedAt: Date(timeIntervalSinceReferenceDate: deletedAt),
+            originDeviceID: originDeviceID)
+    }
+
+    public func pendingProjectKeyCredentialTombstone() async throws
+        -> CredentialTombstone?
+    {
+        try await writer.read { db in
+            try Self.readPendingProjectKeyCredentialTombstone(db)
+        }
+    }
+
+    public func setPendingProjectKeyCredentialTombstone(
+        _ tombstone: CredentialTombstone?
+    ) async throws {
+        try await writer.write { db in
+            let existing = try Self.readPendingProjectKeyCredentialTombstone(db)
+            let expected: CredentialTombstone?
+            if let tombstone {
+                guard tombstone.kind == .hydrangeaProjectKeyBundle else {
+                    throw ProjectKeyTombstoneRetryPersistenceError.unexpectedKind(
+                        tombstone.kind.rawValue)
+                }
+                guard tombstone.deletedAt.timeIntervalSinceReferenceDate.isFinite else {
+                    throw ProjectKeyTombstoneRetryPersistenceError.malformedState
+                }
+                expected = CredentialTombstone.merged(existing, tombstone)
+                guard let expected else {
+                    throw ProjectKeyTombstoneRetryPersistenceError.malformedState
+                }
+                try db.execute(
+                    sql: """
+                        INSERT INTO hydrangea_project_key_tombstone_retry (
+                          singleton, kind, deleted_at, origin_device_id
+                        ) VALUES (1, ?, ?, ?)
+                        ON CONFLICT(singleton) DO UPDATE SET
+                          kind = excluded.kind,
+                          deleted_at = excluded.deleted_at,
+                          origin_device_id = excluded.origin_device_id
+                        """,
+                    arguments: [
+                        expected.kind.rawValue,
+                        expected.deletedAt.timeIntervalSinceReferenceDate,
+                        expected.originDeviceID,
+                    ])
+            } else {
+                expected = nil
+                try db.execute(sql: "DELETE FROM hydrangea_project_key_tombstone_retry")
+            }
+            guard try Self.readPendingProjectKeyCredentialTombstone(db) == expected else {
+                throw ProjectKeyTombstoneRetryPersistenceError.verificationFailed
+            }
+        }
+    }
+
+    private static func readLegacyProjectKeyStoreAuthorityID(_ db: Database) throws -> UUID? {
+        let rows = try Row.fetchAll(
+            db,
+            sql: """
+                SELECT singleton, store_authority_id
+                FROM hydrangea_project_key_security_state
+                ORDER BY singleton
+                """)
+        guard rows.count == 1,
+              (rows[0]["singleton"] as Int64) == 1
+        else {
+            throw ProjectKeySecurityStateError.invalidSingleton(rowCount: rows.count)
+        }
+        guard let raw: String = rows[0]["store_authority_id"] else { return nil }
+        guard raw == raw.lowercased(), let identifier = UUID(uuidString: raw),
+              raw == identifier.uuidString.lowercased()
+        else { throw ProjectKeySecurityStateError.invalidStoreAuthorityID(raw) }
+        return identifier
+    }
+
+    private static func readProjectKeyStoreAuthorityBindings(
+        _ db: Database
+    ) throws -> [ProjectKeyStoreAuthorityBinding] {
+        let rows = try Row.fetchAll(
+            db,
+            sql: """
+                SELECT canonical_root, authority_id, epoch, state
+                FROM hydrangea_project_key_store_authority
+                ORDER BY canonical_root
+                """)
+        var result: [ProjectKeyStoreAuthorityBinding] = []
+        result.reserveCapacity(rows.count)
+        for row in rows {
+            let canonicalRoot: String = row["canonical_root"]
+            guard !canonicalRoot.isEmpty else {
+                throw ProjectKeySecurityStateError.invalidStoreAuthorityRoot(canonicalRoot)
+            }
+            let rawIdentifier: String = row["authority_id"]
+            guard rawIdentifier == rawIdentifier.lowercased(),
+                  let identifier = UUID(uuidString: rawIdentifier),
+                  rawIdentifier == identifier.uuidString.lowercased()
+            else {
+                throw ProjectKeySecurityStateError.invalidStoreAuthorityID(rawIdentifier)
+            }
+            let rawEpoch: Int64 = row["epoch"]
+            guard rawEpoch >= 0 else {
+                throw ProjectKeySecurityStateError.invalidStoreAuthorityEpoch(rawEpoch)
+            }
+            let rawState: String = row["state"]
+            guard let state = ProjectKeyStoreAuthorityBinding.State(rawValue: rawState) else {
+                throw ProjectKeySecurityStateError.invalidStoreAuthorityState(rawState)
+            }
+            result.append(ProjectKeyStoreAuthorityBinding(
+                canonicalRoot: canonicalRoot, authorityID: identifier,
+                epoch: UInt64(rawEpoch), state: state))
+        }
+        let activeCount = result.count { $0.state == .active }
+        guard activeCount <= 1 else {
+            throw ProjectKeySecurityStateError.multipleActiveStoreAuthorities(activeCount)
+        }
+        return result
+    }
+
+    private static func writeProjectKeyStoreAuthorityBinding(
+        _ binding: ProjectKeyStoreAuthorityBinding, in db: Database
+    ) throws {
+        guard binding.epoch <= UInt64(Int64.max) else {
+            throw ProjectKeySecurityStateError.storeAuthorityConflict("epoch overflow")
+        }
+        try db.execute(
+            sql: """
+                INSERT INTO hydrangea_project_key_store_authority (
+                  canonical_root, authority_id, epoch, state
+                ) VALUES (?, ?, ?, ?)
+                ON CONFLICT(canonical_root) DO UPDATE SET
+                  authority_id = excluded.authority_id,
+                  epoch = excluded.epoch,
+                  state = excluded.state
+                """,
+            arguments: [
+                binding.canonicalRoot, binding.authorityID.uuidString.lowercased(),
+                Int64(binding.epoch), binding.state.rawValue,
+            ])
+    }
+
+    public func projectKeyStoreAuthorityBindings() async throws
+        -> [ProjectKeyStoreAuthorityBinding]
+    {
+        try await writer.read { db in
+            try Self.readProjectKeyStoreAuthorityBindings(db)
+        }
+    }
+
+    public func initializeProjectKeyStoreAuthority(
+        canonicalRoot: String, authorityID: UUID
+    ) async throws -> ProjectKeyStoreAuthorityBinding {
+        try await writer.write { db in
+            guard !canonicalRoot.isEmpty else {
+                throw ProjectKeySecurityStateError.invalidStoreAuthorityRoot(canonicalRoot)
+            }
+            let existing = try Self.readProjectKeyStoreAuthorityBindings(db)
+            if existing.isEmpty {
+                if let legacy = try Self.readLegacyProjectKeyStoreAuthorityID(db),
+                   legacy != authorityID
+                {
+                    throw ProjectKeySecurityStateError.storeAuthorityConflict(
+                        "the v50 authority does not match this root")
+                }
+                let binding = ProjectKeyStoreAuthorityBinding(
+                    canonicalRoot: canonicalRoot, authorityID: authorityID,
+                    epoch: 0, state: .active)
+                try Self.writeProjectKeyStoreAuthorityBinding(binding, in: db)
+                let readBack = try Self.readProjectKeyStoreAuthorityBindings(db)
+                guard readBack == [binding] else {
+                    throw ProjectKeySecurityStateError.storeAuthorityWriteDidNotCommit(
+                        "fresh binding did not read back exactly")
+                }
+                return binding
+            }
+            guard let binding = existing.first(where: { $0.canonicalRoot == canonicalRoot }),
+                  binding.authorityID == authorityID, binding.state == .active
+            else {
+                throw ProjectKeySecurityStateError.storeAuthorityConflict(
+                    "an initialized mirror does not actively bind this root and identifier")
+            }
+            return binding
+        }
+    }
+
+    public func reactivateProjectKeyStoreAuthorityAfterVerifiedPurge(
+        canonicalRoot: String, authorityID: UUID
+    ) async throws -> ProjectKeyStoreAuthorityBinding {
+        try await writer.write { db in
+            var existing = try Self.readProjectKeyStoreAuthorityBindings(db)
+            if let sameRoot = existing.first(where: { $0.canonicalRoot == canonicalRoot }),
+               sameRoot.authorityID != authorityID
+            {
+                throw ProjectKeySecurityStateError.storeAuthorityConflict(
+                    "the retired root's authority identifier changed")
+            }
+            for binding in existing where binding.state == .active {
+                try Self.writeProjectKeyStoreAuthorityBinding(
+                    ProjectKeyStoreAuthorityBinding(
+                        canonicalRoot: binding.canonicalRoot,
+                        authorityID: binding.authorityID,
+                        epoch: binding.epoch, state: .retired),
+                    in: db)
+            }
+            let prior = existing.first { $0.canonicalRoot == canonicalRoot }
+            guard prior?.epoch != UInt64(Int64.max) else {
+                throw ProjectKeySecurityStateError.storeAuthorityConflict("epoch overflow")
+            }
+            let activated = ProjectKeyStoreAuthorityBinding(
+                canonicalRoot: canonicalRoot, authorityID: authorityID,
+                epoch: prior.map { $0.epoch + 1 } ?? 0, state: .active)
+            try Self.writeProjectKeyStoreAuthorityBinding(activated, in: db)
+            existing = try Self.readProjectKeyStoreAuthorityBindings(db)
+            guard existing.first(where: { $0.canonicalRoot == canonicalRoot }) == activated,
+                  existing.filter({ $0.state == .active }) == [activated]
+            else {
+                throw ProjectKeySecurityStateError.storeAuthorityWriteDidNotCommit(
+                    "reactivated binding did not read back exactly")
+            }
+            return activated
+        }
+    }
+
+    public func relocateProjectKeyStoreAuthority(
+        sourceCanonicalRoot: String, sourceAuthorityID: UUID,
+        destinationCanonicalRoot: String, destinationAuthorityID: UUID
+    ) async throws -> ProjectKeyStoreAuthorityRelocation {
+        try await writer.write { db in
+            guard sourceCanonicalRoot != destinationCanonicalRoot,
+                  sourceAuthorityID != destinationAuthorityID
+            else {
+                throw ProjectKeySecurityStateError.storeAuthorityConflict(
+                    "relocation requires distinct roots and a fresh destination authority")
+            }
+            let existing = try Self.readProjectKeyStoreAuthorityBindings(db)
+            guard let source = existing.first(where: {
+                $0.canonicalRoot == sourceCanonicalRoot
+            }), source.authorityID == sourceAuthorityID, source.state == .active else {
+                throw ProjectKeySecurityStateError.storeAuthorityConflict(
+                    "relocation source is not the active bound root")
+            }
+            let destinationBefore = existing.first {
+                $0.canonicalRoot == destinationCanonicalRoot
+            }
+            guard destinationBefore?.epoch != UInt64(Int64.max) else {
+                throw ProjectKeySecurityStateError.storeAuthorityConflict("epoch overflow")
+            }
+            let sourceAfter = ProjectKeyStoreAuthorityBinding(
+                canonicalRoot: source.canonicalRoot, authorityID: source.authorityID,
+                epoch: source.epoch, state: .retired)
+            let destinationAfter = ProjectKeyStoreAuthorityBinding(
+                canonicalRoot: destinationCanonicalRoot, authorityID: destinationAuthorityID,
+                epoch: destinationBefore.map { $0.epoch + 1 } ?? 0, state: .active)
+            try Self.writeProjectKeyStoreAuthorityBinding(sourceAfter, in: db)
+            try Self.writeProjectKeyStoreAuthorityBinding(destinationAfter, in: db)
+            let transition = ProjectKeyStoreAuthorityRelocation(
+                sourceBefore: source, destinationBefore: destinationBefore,
+                sourceAfter: sourceAfter, destinationAfter: destinationAfter)
+            let readBack = try Self.readProjectKeyStoreAuthorityBindings(db)
+            guard readBack.first(where: { $0.canonicalRoot == sourceCanonicalRoot }) == sourceAfter,
+                  readBack.first(where: {
+                      $0.canonicalRoot == destinationCanonicalRoot
+                  }) == destinationAfter,
+                  readBack.filter({ $0.state == .active }) == [destinationAfter]
+            else {
+                throw ProjectKeySecurityStateError.storeAuthorityWriteDidNotCommit(
+                    "relocation binding transition did not read back exactly")
+            }
+            return transition
+        }
+    }
+
+    public func rollbackProjectKeyStoreAuthorityRelocation(
+        _ relocation: ProjectKeyStoreAuthorityRelocation
+    ) async throws {
+        try await writer.write { db in
+            let current = try Self.readProjectKeyStoreAuthorityBindings(db)
+            guard current.first(where: {
+                $0.canonicalRoot == relocation.sourceAfter.canonicalRoot
+            }) == relocation.sourceAfter,
+                  current.first(where: {
+                      $0.canonicalRoot == relocation.destinationAfter.canonicalRoot
+                  }) == relocation.destinationAfter
+            else {
+                throw ProjectKeySecurityStateError.storeAuthorityConflict(
+                    "relocation changed before rollback")
+            }
+            try Self.writeProjectKeyStoreAuthorityBinding(relocation.sourceBefore, in: db)
+            if let destinationBefore = relocation.destinationBefore {
+                try Self.writeProjectKeyStoreAuthorityBinding(destinationBefore, in: db)
+            } else {
+                try db.execute(
+                    sql: """
+                        DELETE FROM hydrangea_project_key_store_authority
+                        WHERE canonical_root = ?
+                        """,
+                    arguments: [relocation.destinationAfter.canonicalRoot])
+            }
+            let readBack = try Self.readProjectKeyStoreAuthorityBindings(db)
+            guard readBack.first(where: {
+                $0.canonicalRoot == relocation.sourceBefore.canonicalRoot
+            }) == relocation.sourceBefore,
+                  readBack.first(where: {
+                      $0.canonicalRoot == relocation.destinationAfter.canonicalRoot
+                  }) == relocation.destinationBefore
+            else {
+                throw ProjectKeySecurityStateError.storeAuthorityWriteDidNotCommit(
+                    "relocation rollback did not read back exactly")
+            }
+        }
+    }
+
+    private enum MaterializationRowDecodeError: Error {
+        case unknownPhase(String)
+        case unknownAcquisition(String)
+        case undecodablePin(String)
+    }
+
+    /// Insert-only project registration. Deliberately not `saveProject`: that one upserts, and a
+    /// materialized registration that lost a race must leave the winner's name, root path,
+    /// sandbox, and nvrsion settings exactly as they are.
+    public func insertProjectIfAbsent(_ project: Project) async throws -> Bool {
+        try await writer.write { db in
+            let taken = try Int.fetchOne(
+                db, sql: "SELECT 1 FROM project WHERE id = ?",
+                arguments: [project.id.rawValue]) != nil
+            if taken { return false }
+            try ProjectRow(project).insert(db)
+            return true
+        }
+    }
+
+    public func hydrangeaAcquisition(
+        sourceDeviceID: String, acquisitionRequestID: String
+    ) async throws -> HydrangeaProjectAcquisitionRecord? {
+        try await writer.read { db in
+            try Self.fetchAcquisition(db, sourceDeviceID, acquisitionRequestID)
+        }
+    }
+
+    public func unfinishedHydrangeaAcquisitions() async throws
+        -> [HydrangeaProjectAcquisitionRecord]
+    {
+        try await writer.read { db in
+            try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT * FROM hydrangea_project_acquisition
+                    WHERE phase NOT IN (?, ?) ORDER BY created_at
+                    """,
+                arguments: [
+                    HydrangeaAcquisitionJournalPhase.registered.rawValue,
+                    HydrangeaAcquisitionJournalPhase.failed.rawValue,
+                ]
+            ).map { try Self.decodeAcquisition($0) }
+        }
+    }
+
+    public func reserveHydrangeaAcquisition(
+        _ record: HydrangeaProjectAcquisitionRecord
+    ) async throws -> HydrangeaProjectAcquisitionRecord {
+        try await writer.write { db in
+            if let existing = try Self.fetchAcquisition(
+                db, record.sourceDeviceID, record.acquisitionRequestID)
+            {
+                guard existing.payloadDigest == record.payloadDigest else {
+                    throw HydrangeaDurableRequestError.digestConflict(
+                        key: "\(record.sourceDeviceID)/\(record.acquisitionRequestID)",
+                        stored: existing.payloadDigest, offered: record.payloadDigest)
+                }
+                return existing
+            }
+            try db.execute(
+                sql: """
+                    INSERT INTO hydrangea_project_acquisition (
+                      source_device_id, acquisition_request_id, payload_digest, phase,
+                      staging_path, adopted_existing_project, final_path, local_project_id,
+                      origin_project_id, source_project_uuid, pin_json, terminal_acquisition,
+                      terminal_error, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                arguments: [
+                    record.sourceDeviceID, record.acquisitionRequestID, record.payloadDigest,
+                    record.phase.rawValue, record.stagingPath, record.adoptedExistingProject,
+                    record.finalPath,
+                    record.localProjectID?.rawValue, record.originProjectID.rawValue,
+                    record.sourceProjectUUID.uuidString, try Self.encodePin(record.pin),
+                    record.terminalAcquisition?.rawValue, record.terminalError,
+                    record.createdAt, record.updatedAt,
+                ])
+            return record
+        }
+    }
+
+    public func advanceHydrangeaAcquisition(
+        sourceDeviceID: String, acquisitionRequestID: String,
+        to phase: HydrangeaAcquisitionJournalPhase, stagingPath: String?, finalPath: String?,
+        localProjectID: ProjectID?, at: Date
+    ) async throws -> HydrangeaProjectAcquisitionRecord {
+        try await writer.write { db in
+            guard
+                let existing = try Self.fetchAcquisition(
+                    db, sourceDeviceID, acquisitionRequestID)
+            else {
+                throw HydrangeaDurableRequestError.unknownAcquisition(
+                    sourceDeviceID: sourceDeviceID, acquisitionRequestID: acquisitionRequestID)
+            }
+            if existing.phase == phase, stagingPath == nil, finalPath == nil,
+                localProjectID == nil
+            {
+                return existing  // idempotent re-advance
+            }
+            guard existing.phase.canAdvance(to: phase) else {
+                throw HydrangeaDurableRequestError.nonMonotonicPhase(
+                    from: existing.phase, to: phase)
+            }
+            // Coalesced, never cleared: a later phase must not erase the staging directory or
+            // final path an earlier one reserved, or recovery loses the only path it may delete.
+            try db.execute(
+                sql: """
+                    UPDATE hydrangea_project_acquisition
+                    SET phase = ?, staging_path = ?, final_path = ?, local_project_id = ?,
+                        updated_at = ?
+                    WHERE source_device_id = ? AND acquisition_request_id = ?
+                    """,
+                arguments: [
+                    phase.rawValue, stagingPath ?? existing.stagingPath,
+                    finalPath ?? existing.finalPath,
+                    (localProjectID ?? existing.localProjectID)?.rawValue, at,
+                    sourceDeviceID, acquisitionRequestID,
+                ])
+            return try Self.requireAcquisition(db, sourceDeviceID, acquisitionRequestID)
+        }
+    }
+
+    public func finishHydrangeaAcquisition(
+        sourceDeviceID: String, acquisitionRequestID: String,
+        acquisition: HydrangeaProjectAcquisition?, localProjectID: ProjectID?,
+        finalPath: String?, terminalError: String?, at: Date
+    ) async throws -> HydrangeaProjectAcquisitionRecord {
+        try await writer.write { db in
+            guard
+                let existing = try Self.fetchAcquisition(
+                    db, sourceDeviceID, acquisitionRequestID)
+            else {
+                throw HydrangeaDurableRequestError.unknownAcquisition(
+                    sourceDeviceID: sourceDeviceID, acquisitionRequestID: acquisitionRequestID)
+            }
+            // A terminal row is the answer, not a starting point: a second finish reads back what
+            // the first one decided rather than relabelling it.
+            if existing.phase.isTerminal { return existing }
+            let phase: HydrangeaAcquisitionJournalPhase =
+                acquisition != nil ? .registered : .failed
+            try db.execute(
+                sql: """
+                    UPDATE hydrangea_project_acquisition
+                    SET phase = ?, terminal_acquisition = ?, terminal_error = ?,
+                        local_project_id = ?, final_path = ?, updated_at = ?
+                    WHERE source_device_id = ? AND acquisition_request_id = ?
+                    """,
+                arguments: [
+                    phase.rawValue, acquisition?.rawValue, terminalError,
+                    (localProjectID ?? existing.localProjectID)?.rawValue,
+                    finalPath ?? existing.finalPath, at,
+                    sourceDeviceID, acquisitionRequestID,
+                ])
+            return try Self.requireAcquisition(db, sourceDeviceID, acquisitionRequestID)
+        }
+    }
+
+    /// Project insert, binding, applied marker, and the journal's `registered` transition in one
+    /// transaction. A destination that is registered but unprovable — or provable but
+    /// unregistered — has no honest way back, so none of the four may land without the others.
+    public func registerMaterializedProject(
+        _ registration: HydrangeaMaterializedRegistration
+    ) async throws -> HydrangeaMaterializedRegistrationOutcome {
+        try await writer.write { db in
+            let existing = try Self.requireAcquisition(
+                db, registration.sourceDeviceID, registration.acquisitionRequestID)
+            if existing.phase.isTerminal {
+                // Already settled — by an earlier delivery of this same request, or by a concurrent
+                // one that got there first. Commit nothing and say so: the caller's answer is the
+                // stored result, and the directory it promoted is an orphan rather than a loss.
+                return HydrangeaMaterializedRegistrationOutcome(
+                    insertedProject: false, record: existing, disposition: .journalTerminal)
+            }
+            var inserted = false
+            if let project = registration.project {
+                let taken = try Int.fetchOne(
+                    db, sql: "SELECT 1 FROM project WHERE id = ?",
+                    arguments: [project.id.rawValue]) != nil
+                if taken {
+                    // Lost the race. Commit nothing: the caller must reread that row and accept
+                    // it only on an exact strict-identity match, then register into it. Reported
+                    // distinctly from the terminal-journal exit above, because only here does
+                    // another *live* row now own this project ID.
+                    return HydrangeaMaterializedRegistrationOutcome(
+                        insertedProject: false, record: existing,
+                        disposition: .projectIDTaken)
+                }
+                try ProjectRow(project).insert(db)
+                inserted = true
+            }
+            try Self.upsertBinding(db, registration.binding)
+            try Self.upsertAppliedPin(db, registration.appliedPin)
+            try db.execute(
+                sql: """
+                    UPDATE hydrangea_project_acquisition
+                    SET phase = ?, terminal_acquisition = ?, local_project_id = ?,
+                        final_path = ?, updated_at = ?
+                    WHERE source_device_id = ? AND acquisition_request_id = ?
+                    """,
+                arguments: [
+                    HydrangeaAcquisitionJournalPhase.registered.rawValue,
+                    registration.acquisition.rawValue,
+                    registration.binding.localProjectID.rawValue, registration.finalPath,
+                    registration.at, registration.sourceDeviceID,
+                    registration.acquisitionRequestID,
+                ])
+            let record = try Self.requireAcquisition(
+                db, registration.sourceDeviceID, registration.acquisitionRequestID)
+            return HydrangeaMaterializedRegistrationOutcome(
+                insertedProject: inserted, record: record, disposition: .registered)
+        }
+    }
+
+    public func hydrangeaStartReceipt(
+        sourceDeviceID: String, dispatchIntentID: String
+    ) async throws -> HydrangeaDispatchStartReceipt? {
+        try await writer.read { db in
+            try Self.fetchReceipt(db, sourceDeviceID, dispatchIntentID)
+        }
+    }
+
+    public func reserveHydrangeaStartReceipt(
+        _ receipt: HydrangeaDispatchStartReceipt
+    ) async throws -> HydrangeaDispatchStartReceipt {
+        try await writer.write { db in
+            if let existing = try Self.fetchReceipt(
+                db, receipt.sourceDeviceID, receipt.dispatchIntentID)
+            {
+                guard existing.payloadDigest == receipt.payloadDigest else {
+                    throw HydrangeaDurableRequestError.digestConflict(
+                        key: "\(receipt.sourceDeviceID)/\(receipt.dispatchIntentID)",
+                        stored: existing.payloadDigest, offered: receipt.payloadDigest)
+                }
+                return existing
+            }
+            try db.execute(
+                sql: """
+                    INSERT INTO hydrangea_dispatch_start_receipt (
+                      source_device_id, dispatch_intent_id, payload_digest, session_id,
+                      terminal_error, refusal_class, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                arguments: [
+                    receipt.sourceDeviceID, receipt.dispatchIntentID, receipt.payloadDigest,
+                    receipt.sessionID?.rawValue, receipt.terminalError,
+                    receipt.refusalClass?.rawValue, receipt.createdAt,
+                    receipt.updatedAt,
+                ])
+            return receipt
+        }
+    }
+
+    public func finishHydrangeaStartReceipt(
+        sourceDeviceID: String, dispatchIntentID: String,
+        sessionID: SessionID?, terminalError: String?,
+        refusalClass: HydrangeaStartRefusalClass?, at: Date
+    ) async throws -> HydrangeaDispatchStartReceipt {
+        try await writer.write { db in
+            guard let existing = try Self.fetchReceipt(db, sourceDeviceID, dispatchIntentID) else {
+                throw HydrangeaDurableRequestError.unknownStartReceipt(
+                    sourceDeviceID: sourceDeviceID, dispatchIntentID: dispatchIntentID)
+            }
+            // Only a terminal row is frozen. A transiently refused one is a record of an attempt,
+            // and the re-attempt it invites writes its own outcome over it — a session, or the
+            // next refusal, whichever this host can honestly give now.
+            if existing.isTerminal { return existing }
+            try db.execute(
+                sql: """
+                    UPDATE hydrangea_dispatch_start_receipt
+                    SET session_id = ?, terminal_error = ?, refusal_class = ?, updated_at = ?
+                    WHERE source_device_id = ? AND dispatch_intent_id = ?
+                    """,
+                arguments: [
+                    sessionID?.rawValue, terminalError, refusalClass?.rawValue, at,
+                    sourceDeviceID, dispatchIntentID,
+                ])
+            guard let updated = try Self.fetchReceipt(db, sourceDeviceID, dispatchIntentID) else {
+                throw HydrangeaDurableRequestError.unknownStartReceipt(
+                    sourceDeviceID: sourceDeviceID, dispatchIntentID: dispatchIntentID)
+            }
+            return updated
+        }
+    }
+
+    public func hydrangeaNamespaceBindings() async throws
+        -> [HydrangeaMaterializedNamespaceBinding]
+    {
+        try await writer.read { db in
+            try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT * FROM hydrangea_materialized_namespace_binding
+                    ORDER BY created_at
+                    """
+            ).compactMap { row -> HydrangeaMaterializedNamespaceBinding? in
+                guard let uuid = UUID(uuidString: row["source_project_uuid"]) else { return nil }
+                return HydrangeaMaterializedNamespaceBinding(
+                    localProjectID: ProjectID(rawValue: row["local_project_id"]),
+                    sourceProjectUUID: uuid,
+                    sourceDeviceID: row["source_device_id"],
+                    createdAt: row["created_at"])
+            }
+        }
+    }
+
+    public func upsertHydrangeaNamespaceBinding(
+        _ binding: HydrangeaMaterializedNamespaceBinding
+    ) async throws {
+        try await writer.write { db in try Self.upsertBinding(db, binding) }
+    }
+
+    public func deleteHydrangeaNamespaceBinding(
+        localProjectID: ProjectID, sourceProjectUUID: UUID, sourceDeviceID: String
+    ) async throws {
+        try await writer.write { db in
+            try db.execute(
+                sql: """
+                    DELETE FROM hydrangea_materialized_namespace_binding
+                    WHERE local_project_id = ? AND source_project_uuid = ?
+                      AND source_device_id = ?
+                    """,
+                arguments: [
+                    localProjectID.rawValue, sourceProjectUUID.uuidString, sourceDeviceID,
+                ])
+        }
+    }
+
+    public func hydrangeaAppliedProjectPins() async throws -> [HydrangeaAppliedProjectPinRecord] {
+        try await writer.read { db in
+            try Row.fetchAll(
+                db, sql: "SELECT * FROM hydrangea_applied_project_pin ORDER BY verified_at"
+            ).map { try Self.decodeAppliedPin($0) }
+        }
+    }
+
+    public func upsertHydrangeaAppliedProjectPin(
+        _ record: HydrangeaAppliedProjectPinRecord
+    ) async throws {
+        try await writer.write { db in try Self.upsertAppliedPin(db, record) }
+    }
+
+    public func deleteHydrangeaAppliedProjectPin(
+        localProjectID: ProjectID, sourceProjectUUID: UUID, sourceDeviceID: String,
+        historyManifestID: String, rootCheckoutManifestID: String
+    ) async throws {
+        try await writer.write { db in
+            try db.execute(
+                sql: """
+                    DELETE FROM hydrangea_applied_project_pin
+                    WHERE local_project_id = ? AND source_project_uuid = ?
+                      AND source_device_id = ? AND history_manifest_id = ?
+                      AND root_manifest_id = ?
+                    """,
+                arguments: [
+                    localProjectID.rawValue, sourceProjectUUID.uuidString, sourceDeviceID,
+                    historyManifestID, rootCheckoutManifestID,
+                ])
+        }
+    }
+
+    // MARK: Materialization row plumbing
+
+    private static func encodePin(_ pin: HydrangeaMaterializationPin) throws -> String {
+        String(decoding: try JSONEncoder().encode(pin), as: UTF8.self)
+    }
+
+    private static func decodePin(_ json: String) throws -> HydrangeaMaterializationPin {
+        guard
+            let pin = try? JSONDecoder().decode(
+                HydrangeaMaterializationPin.self, from: Data(json.utf8))
+        else { throw MaterializationRowDecodeError.undecodablePin(json) }
+        return pin
+    }
+
+    private static func fetchAcquisition(
+        _ db: Database, _ sourceDeviceID: String, _ acquisitionRequestID: String
+    ) throws -> HydrangeaProjectAcquisitionRecord? {
+        guard
+            let row = try Row.fetchOne(
+                db,
+                sql: """
+                    SELECT * FROM hydrangea_project_acquisition
+                    WHERE source_device_id = ? AND acquisition_request_id = ?
+                    """,
+                arguments: [sourceDeviceID, acquisitionRequestID])
+        else { return nil }
+        return try decodeAcquisition(row)
+    }
+
+    private static func requireAcquisition(
+        _ db: Database, _ sourceDeviceID: String, _ acquisitionRequestID: String
+    ) throws -> HydrangeaProjectAcquisitionRecord {
+        guard let record = try fetchAcquisition(db, sourceDeviceID, acquisitionRequestID) else {
+            throw HydrangeaDurableRequestError.unknownAcquisition(
+                sourceDeviceID: sourceDeviceID, acquisitionRequestID: acquisitionRequestID)
+        }
+        return record
+    }
+
+    private static func decodeAcquisition(
+        _ row: Row
+    ) throws -> HydrangeaProjectAcquisitionRecord {
+        let rawPhase: String = row["phase"]
+        guard let phase = HydrangeaAcquisitionJournalPhase(rawValue: rawPhase) else {
+            throw MaterializationRowDecodeError.unknownPhase(rawPhase)
+        }
+        var acquisition: HydrangeaProjectAcquisition?
+        if let rawAcquisition: String = row["terminal_acquisition"] {
+            guard let decoded = HydrangeaProjectAcquisition(rawValue: rawAcquisition) else {
+                throw MaterializationRowDecodeError.unknownAcquisition(rawAcquisition)
+            }
+            acquisition = decoded
+        }
+        let rawUUID: String = row["source_project_uuid"]
+        guard let uuid = UUID(uuidString: rawUUID) else {
+            throw MaterializationRowDecodeError.undecodablePin(rawUUID)
+        }
+        let localID: String? = row["local_project_id"]
+        let adoptedExisting: Bool? = row["adopted_existing_project"]
+        return HydrangeaProjectAcquisitionRecord(
+            sourceDeviceID: row["source_device_id"],
+            acquisitionRequestID: row["acquisition_request_id"],
+            payloadDigest: row["payload_digest"],
+            phase: phase,
+            stagingPath: row["staging_path"],
+            adoptedExistingProject: adoptedExisting ?? false,
+            finalPath: row["final_path"],
+            localProjectID: localID.map { ProjectID(rawValue: $0) },
+            originProjectID: ProjectID(rawValue: row["origin_project_id"]),
+            sourceProjectUUID: uuid,
+            pin: try decodePin(row["pin_json"]),
+            terminalAcquisition: acquisition,
+            terminalError: row["terminal_error"],
+            createdAt: row["created_at"],
+            updatedAt: row["updated_at"])
+    }
+
+    private static func fetchReceipt(
+        _ db: Database, _ sourceDeviceID: String, _ dispatchIntentID: String
+    ) throws -> HydrangeaDispatchStartReceipt? {
+        guard
+            let row = try Row.fetchOne(
+                db,
+                sql: """
+                    SELECT * FROM hydrangea_dispatch_start_receipt
+                    WHERE source_device_id = ? AND dispatch_intent_id = ?
+                    """,
+                arguments: [sourceDeviceID, dispatchIntentID])
+        else { return nil }
+        let sessionID: String? = row["session_id"]
+        // An unrecognized or absent class reads as terminal, never as "retry me".
+        let refusal: String? = row["refusal_class"]
+        return HydrangeaDispatchStartReceipt(
+            sourceDeviceID: row["source_device_id"],
+            dispatchIntentID: row["dispatch_intent_id"],
+            payloadDigest: row["payload_digest"],
+            sessionID: sessionID.map { SessionID(rawValue: $0) },
+            terminalError: row["terminal_error"],
+            refusalClass: refusal.flatMap { HydrangeaStartRefusalClass(rawValue: $0) },
+            createdAt: row["created_at"],
+            updatedAt: row["updated_at"])
+    }
+
+    private static func upsertBinding(
+        _ db: Database, _ binding: HydrangeaMaterializedNamespaceBinding
+    ) throws {
+        try db.execute(
+            sql: """
+                INSERT INTO hydrangea_materialized_namespace_binding (
+                  local_project_id, source_project_uuid, source_device_id, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT (local_project_id, source_project_uuid, source_device_id)
+                DO UPDATE SET created_at = excluded.created_at
+                """,
+            arguments: [
+                binding.localProjectID.rawValue, binding.sourceProjectUUID.uuidString,
+                binding.sourceDeviceID, binding.createdAt,
+            ])
+    }
+
+    private static func upsertAppliedPin(
+        _ db: Database, _ record: HydrangeaAppliedProjectPinRecord
+    ) throws {
+        let commits = String(
+            decoding: try JSONEncoder().encode(record.promisedCommitSHAs), as: UTF8.self)
+        let trees = String(
+            decoding: try JSONEncoder().encode(record.promisedTreeSHAs), as: UTF8.self)
+        try db.execute(
+            sql: """
+                INSERT INTO hydrangea_applied_project_pin (
+                  local_project_id, source_project_uuid, source_device_id,
+                  history_manifest_id, root_manifest_id, pin_json, common_git_dir,
+                  promised_commits, promised_trees, verified_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (
+                  local_project_id, source_project_uuid, source_device_id,
+                  history_manifest_id, root_manifest_id)
+                DO UPDATE SET pin_json = excluded.pin_json,
+                              common_git_dir = excluded.common_git_dir,
+                              promised_commits = excluded.promised_commits,
+                              promised_trees = excluded.promised_trees,
+                              verified_at = excluded.verified_at
+                """,
+            arguments: [
+                record.localProjectID.rawValue, record.sourceProjectUUID.uuidString,
+                record.sourceDeviceID, record.historyManifestID, record.rootCheckoutManifestID,
+                try encodePin(record.pin), record.commonGitDirectory, commits, trees,
+                record.verifiedAt,
+            ])
+    }
+
+    private static func decodeAppliedPin(
+        _ row: Row
+    ) throws -> HydrangeaAppliedProjectPinRecord {
+        let rawUUID: String = row["source_project_uuid"]
+        guard let uuid = UUID(uuidString: rawUUID) else {
+            throw MaterializationRowDecodeError.undecodablePin(rawUUID)
+        }
+        let commits: String = row["promised_commits"]
+        let trees: String = row["promised_trees"]
+        return HydrangeaAppliedProjectPinRecord(
+            localProjectID: ProjectID(rawValue: row["local_project_id"]),
+            sourceProjectUUID: uuid,
+            sourceDeviceID: row["source_device_id"],
+            historyManifestID: row["history_manifest_id"],
+            rootCheckoutManifestID: row["root_manifest_id"],
+            pin: try decodePin(row["pin_json"]),
+            commonGitDirectory: row["common_git_dir"],
+            promisedCommitSHAs: (try? JSONDecoder().decode(
+                [String].self, from: Data(commits.utf8))) ?? [],
+            promisedTreeSHAs: (try? JSONDecoder().decode(
+                [String].self, from: Data(trees.utf8))) ?? [],
+            verifiedAt: row["verified_at"])
     }
 }
 

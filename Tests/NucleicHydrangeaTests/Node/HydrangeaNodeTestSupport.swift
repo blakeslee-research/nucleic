@@ -245,8 +245,14 @@ actor FakeDispatchDelegate: HydrangeaDispatchDelegate, HydrangeaSessionDiagnosti
     nonisolated let dispatchStore: any MeshDispatchPersisting
     private var card: RunnerPresence
     private var runResult: WireChatStarted
-    private var runCalls: [(StartChatRequest, String)] = []
+    private var runCalls: [(StartChatRequest, String, String)] = []
     private var createCalls: [WireCreateProjectRequest] = []
+    private var materializeCalls: [(WireCreateProjectRequest, String)] = []
+    private var createResult: WireProjectCreated?
+    private var placementFactsValue: HydrangeaPlacementFacts
+    private var placementFactsPins: [HydrangeaMaterializationPin?] = []
+    private var recaptureResult: HydrangeaDispatchRecapture?
+    private var recaptureCalls: [HydrangeaChatDispatch] = []
     private var candidates: [HydrangeaRebalanceCandidate]
     private var sessionDiagnosticRows: [HydrangeaSessionDiagnostic]
     private var candidateReads = 0
@@ -264,7 +270,10 @@ actor FakeDispatchDelegate: HydrangeaDispatchDelegate, HydrangeaSessionDiagnosti
             updatedAt: Date(timeIntervalSince1970: 1_704_164_645)),
         candidates: [HydrangeaRebalanceCandidate] = [],
         sessionDiagnostics: [HydrangeaSessionDiagnostic] = [],
-        rebalanceGate: NodeTestSuspensionGate? = nil
+        rebalanceGate: NodeTestSuspensionGate? = nil,
+        createResult: WireProjectCreated? = nil,
+        placementFacts: HydrangeaPlacementFacts = .unobserved,
+        recapture: HydrangeaDispatchRecapture? = nil
     ) {
         self.dispatchStore = dispatchStore
         self.runResult = runResult
@@ -272,13 +281,17 @@ actor FakeDispatchDelegate: HydrangeaDispatchDelegate, HydrangeaSessionDiagnosti
         self.candidates = candidates
         self.sessionDiagnosticRows = sessionDiagnostics
         self.rebalanceGate = rebalanceGate
+        self.createResult = createResult
+        self.placementFactsValue = placementFacts
+        self.recaptureResult = recapture
     }
 
     func runDispatchedChat(
         _ request: StartChatRequest,
-        requestID: String
+        requestID: String,
+        from sourceDeviceID: String
     ) async -> WireChatStarted {
-        runCalls.append((request, requestID))
+        runCalls.append((request, requestID, sourceDeviceID))
         return WireChatStarted(
             requestID: requestID,
             sessionID: runResult.sessionID,
@@ -290,6 +303,31 @@ actor FakeDispatchDelegate: HydrangeaDispatchDelegate, HydrangeaSessionDiagnosti
     ) async throws -> WireProjectCreated {
         createCalls.append(request)
         return WireProjectCreated(requestID: request.requestID, error: "not scripted")
+    }
+
+    func materializeProject(
+        _ request: WireCreateProjectRequest,
+        from sourceDeviceID: String
+    ) async throws -> WireProjectCreated {
+        materializeCalls.append((request, sourceDeviceID))
+        guard let createResult else {
+            throw WireError(code: .unsupported, message: "not scripted")
+        }
+        return createResult
+    }
+
+    func placementFacts(
+        pin: HydrangeaMaterializationPin?
+    ) async -> HydrangeaPlacementFacts {
+        placementFactsPins.append(pin)
+        return placementFactsValue
+    }
+
+    func recaptureForDispatch(
+        _ chat: HydrangeaChatDispatch
+    ) async -> HydrangeaDispatchRecapture {
+        recaptureCalls.append(chat)
+        return recaptureResult ?? .recaptured(chat)
     }
 
     func presenceCard() async -> RunnerPresence { card }
@@ -317,9 +355,18 @@ actor FakeDispatchDelegate: HydrangeaDispatchDelegate, HydrangeaSessionDiagnosti
         candidates = value
     }
 
+    func setRecapture(_ value: HydrangeaDispatchRecapture) { recaptureResult = value }
+    func setPlacementFacts(_ value: HydrangeaPlacementFacts) { placementFactsValue = value }
+
     func recordedRunCallCount() -> Int { runCalls.count }
     func recordedRunRequestIDs() -> [String] { runCalls.map(\.1) }
-    func recordedCreateCallCount() -> Int { createCalls.count }
+    /// The authenticated connection device each acknowledged start arrived with.
+    func recordedRunSourceDeviceIDs() -> [String] { runCalls.map(\.2) }
+    func recordedCreateCallCount() -> Int { createCalls.count + materializeCalls.count }
+    func recordedCreateSourceDeviceIDs() -> [String] { materializeCalls.map(\.1) }
+    func recordedMaterializeRequestIDs() -> [String?] { materializeCalls.map(\.0.requestID) }
+    func recordedPlacementFactsPins() -> [HydrangeaMaterializationPin?] { placementFactsPins }
+    func recordedRecaptureCount() -> Int { recaptureCalls.count }
     func recordedRebalanceCalls() -> [(SessionID, String, Bool)] { rebalanceCalls }
     func recordedRebalanceCandidateReads() -> Int { candidateReads }
 }

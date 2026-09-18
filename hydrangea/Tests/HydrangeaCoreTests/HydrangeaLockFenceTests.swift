@@ -33,17 +33,20 @@ struct HydrangeaLockFenceTests {
     /// Write one synthetic history manifest (single shard) into `store` and return its head.
     @discardableResult
     private func produceHistory(
-        on store: HydrangeaShardStore, seq: UInt64, parent: String? = nil, payload: String? = nil
+        on store: HydrangeaShardStore, seq: UInt64, parent: String? = nil,
+        payload: String? = nil, owner: String = "owner", generation: UInt64 = 1,
+        keyGeneration: UInt64? = nil
     ) async throws -> (head: HydrangeaHead, manifestID: String) {
         let crypto = HydrangeaCrypto(projectKey: key)
         let sealed = try crypto.seal(Data((payload ?? "hist-\(seq)").utf8))
         try await store.putShard(
             ciphertext: sealed.ciphertext, expectedID: sealed.id, projectUUID: projectUUID)
         let manifest = HydrangeaManifest(
-            project: project, stream: .history, sessionID: nil, ownerDeviceID: "owner",
-            ownerGeneration: 1, snapshotSeq: seq, parentManifest: parent, payloadKind: .gitPack,
+            project: project, stream: .history, sessionID: nil, ownerDeviceID: owner,
+            ownerGeneration: generation, snapshotSeq: seq, parentManifest: parent,
+            payloadKind: .gitPack,
             shards: [.init(id: sealed.id, byteCount: UInt64(sealed.ciphertext.count))],
-            createdAtMs: seq)
+            createdAtMs: seq, keyGeneration: keyGeneration)
         let sealedManifest = try manifest.sealed(with: crypto)
         try await store.putManifest(
             ciphertext: sealedManifest.ciphertext, expectedID: sealedManifest.id,
@@ -74,6 +77,148 @@ struct HydrangeaLockFenceTests {
         await lm.release(sid("A"), paths: ["x"], requiredHeads: [produced.head])
         #expect(await waiter.value == .granted)      // no releasing limbo on the landing host
         #expect(await lm.releasingPaths(in: dev).isEmpty)
+    }
+
+    @Test func foreignWriterAtOrPastNeverSatisfiesTheRequiredLane() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = makeStore(root: root, name: "member")
+        _ = try await produceHistory(
+            on: store, seq: 9, owner: "writer-B", generation: 8)
+        let required = HydrangeaHead(
+            key: HydrangeaStreamKey(
+                projectUUID: projectUUID, stream: .history, sessionID: nil),
+            manifestID: "writer-a-required", ownerGeneration: 1, snapshotSeq: 1,
+            ownerDeviceID: "writer-A")
+        let fence = HydrangeaLockFence(
+            store: store, keyProvider: { [key] _ in key }, repoPath: { _ in nil })
+
+        #expect(await fence.satisfied([required]) == false)
+    }
+
+    @Test func sameWriterAtOrPastSatisfiesTheRequiredLane() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = makeStore(root: root, name: "member")
+        _ = try await produceHistory(
+            on: store, seq: 3, owner: "writer-A", keyGeneration: 7)
+        let required = HydrangeaHead(
+            key: HydrangeaStreamKey(
+                projectUUID: projectUUID, stream: .history, sessionID: nil),
+            manifestID: "writer-a-required", ownerGeneration: 1, snapshotSeq: 2,
+            ownerDeviceID: "writer-A", keyGeneration: 7)
+        let fence = HydrangeaLockFence(
+            store: store, keyProvider: { [key] _ in key }, repoPath: { _ in nil })
+
+        #expect(await fence.satisfied([required]))
+    }
+
+    @Test func keyGenerationMismatchNeverSatisfiesTheRequiredLane() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = makeStore(root: root, name: "member")
+        let produced = try await produceHistory(
+            on: store, seq: 3, owner: "writer-A", keyGeneration: 7)
+        let required = HydrangeaHead(
+            key: produced.head.key, manifestID: produced.head.manifestID,
+            ownerGeneration: produced.head.ownerGeneration,
+            snapshotSeq: produced.head.snapshotSeq,
+            ownerDeviceID: produced.head.ownerDeviceID, keyGeneration: 8)
+        let fence = HydrangeaLockFence(
+            store: store, keyProvider: { [key] _ in key }, repoPath: { _ in nil })
+
+        #expect(await fence.satisfied([required]) == false)
+    }
+
+    /// A peer that predates writer discrimination releases with `ownerDeviceID` nil. Keying the
+    /// lookup off that bare head found no lane at all, so the fence refused forever and the lock
+    /// parked in `releasing` — a mixed-version deadlock. One lane is an unambiguous answer, so the
+    /// bare head resolves to it exactly as `HydrangeaShardStore.legacyProjection` would.
+    @Test func legacyNilWriterReleaseResolvesAgainstTheProjectsOnlyLane() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = makeStore(root: root, name: "member")
+        _ = try await produceHistory(on: store, seq: 4, owner: "writer-A", generation: 2)
+        let required = HydrangeaHead(
+            key: HydrangeaStreamKey(
+                projectUUID: projectUUID, stream: .history, sessionID: nil),
+            manifestID: "legacy-required", ownerGeneration: 2, snapshotSeq: 3)
+        #expect(required.ownerDeviceID == nil)
+        let fence = HydrangeaLockFence(
+            store: store, keyProvider: { [key] _ in key }, repoPath: { _ in nil })
+
+        #expect(await fence.satisfied([required]))
+    }
+
+    /// Two lanes and a bare required head: there is no non-arbitrary way to say which lane the old
+    /// peer meant, and picking the highest or newest one would be exactly the cross-writer ordering
+    /// the sharding model forbids. The fence still refuses.
+    @Test func legacyNilWriterReleaseIsRefusedWhenTwoLanesExist() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = makeStore(root: root, name: "member")
+        _ = try await produceHistory(
+            on: store, seq: 4, payload: "a", owner: "writer-A", generation: 2)
+        _ = try await produceHistory(
+            on: store, seq: 9, payload: "b", owner: "writer-B", generation: 5)
+        let required = HydrangeaHead(
+            key: HydrangeaStreamKey(
+                projectUUID: projectUUID, stream: .history, sessionID: nil),
+            manifestID: "legacy-required", ownerGeneration: 2, snapshotSeq: 3)
+        let fence = HydrangeaLockFence(
+            store: store, keyProvider: { [key] _ in key }, repoPath: { _ in nil })
+
+        #expect(await fence.satisfied([required]) == false)
+    }
+
+    /// A project whose only lane for the stream is itself unattributed (another legacy peer's own
+    /// unproven head) has nothing for the single-lane relaxation to stand in for: an unattributed
+    /// lane proves that some head is at this position, not that this required writer's is. The
+    /// fence still refuses.
+    @Test func legacyNilWriterReleaseRefusedWhenOnlyLaneIsUnknown() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = HydrangeaShardStore(
+            root: root.appendingPathComponent("member", isDirectory: true),
+            keyProvider: { _ in nil })
+        let streamKey = HydrangeaStreamKey(
+            projectUUID: projectUUID, stream: .history, sessionID: nil)
+        try await store.advanceHead(HydrangeaHead(
+            key: streamKey, manifestID: "unknown-lane", ownerGeneration: 1, snapshotSeq: 1))
+        let required = HydrangeaHead(
+            key: streamKey, manifestID: "legacy-required", ownerGeneration: 1, snapshotSeq: 1)
+        #expect(required.ownerDeviceID == nil)
+        let fence = HydrangeaLockFence(
+            store: store, keyProvider: { [key] _ in key }, repoPath: { _ in nil })
+
+        #expect(await fence.satisfied([required]) == false)
+    }
+
+    /// The legacy path loosens nothing for a head that *does* name a writer: with the same two
+    /// lanes present, the named lane is still matched exactly and an unknown writer still refuses.
+    @Test func namedWriterStrictnessIsUnchangedByTheLegacyPath() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = makeStore(root: root, name: "member")
+        _ = try await produceHistory(
+            on: store, seq: 4, payload: "a", owner: "writer-A", generation: 2)
+        _ = try await produceHistory(
+            on: store, seq: 9, payload: "b", owner: "writer-B", generation: 5)
+        let streamKey = HydrangeaStreamKey(
+            projectUUID: projectUUID, stream: .history, sessionID: nil)
+        let fence = HydrangeaLockFence(
+            store: store, keyProvider: { [key] _ in key }, repoPath: { _ in nil })
+
+        #expect(await fence.satisfied([HydrangeaHead(
+            key: streamKey, manifestID: "a-required", ownerGeneration: 2, snapshotSeq: 3,
+            ownerDeviceID: "writer-A")]))
+        // Writer-B is far ahead, but that proves nothing about writer-A's pin at seq 5.
+        #expect(await fence.satisfied([HydrangeaHead(
+            key: streamKey, manifestID: "a-required", ownerGeneration: 2, snapshotSeq: 5,
+            ownerDeviceID: "writer-A")]) == false)
+        #expect(await fence.satisfied([HydrangeaHead(
+            key: streamKey, manifestID: "c-required", ownerGeneration: 1, snapshotSeq: 1,
+            ownerDeviceID: "writer-C")]) == false)
     }
 
     /// A member that does NOT hold the landed content keeps the path blocked

@@ -116,7 +116,7 @@ struct HydrangeaServiceRestoreTests {
         root: URL, git: GitRunner = GitRunner(),
         key: HydrangeaCrypto.ProjectKey?
     ) -> HydrangeaService {
-        HydrangeaService(
+        HydrangeaService.unsafeUnlatchedForTesting(
             root: root, git: git, recover: { _ in key },
             ownerDeviceID: { "receiver" })
     }

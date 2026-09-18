@@ -372,16 +372,16 @@ struct NewChatComposer: View {
                 } label: {
                     if runOnMesh { Label("Hydrangea", systemImage: "checkmark") } else { Text("Hydrangea") }
                 }
-                .disabled(!meshDispatchLandsNow)
+                .disabled(!meshDispatchSelectable)
                 // Say why it's greyed out; an unexplained disabled row reads as a bug. And when it
-                // *is* selectable but the best host doesn't hold the repo yet, say so — that
-                // dispatch clones before it starts, and a silent wait reads as a hang.
-                if case .cloner(let host) = destinationOutlook {
+                // *is* selectable but the best host has to acquire the project first, say so — that
+                // dispatch materializes or clones before it starts, and a silent wait reads as a
+                // hang. The unavailable reasons are deliberately not collapsed into one line:
+                // three of them stay true however many hosts come online, so "no host is free"
+                // would send the user off to boot another Mac that cannot help either (§8).
+                if let note = destinationNote {
                     Divider()
-                    Text("\(host) will clone this repository first.")
-                } else if !meshDispatchLandsNow {
-                    Divider()
-                    Text("No host on your mesh is free right now.")
+                    Text(note)
                 }
             } label: {
                 HStack(spacing: 4) {
@@ -400,9 +400,45 @@ struct NewChatComposer: View {
         }
     }
 
-    /// Tooltip for ``destinationMenu``. Four states, because "Hydrangea is greyed out", "Hydrangea
-    /// is picked but nothing is free any more" and "it will land, on a host that has to clone the
-    /// repo first" all mean different things to the user.
+    /// The one-line note under the destination menu: what a Hydrangea dispatch would have to do
+    /// before it could start, or the honest reason it can't. `nil` for the ordinary case — a host
+    /// already holds the project, so there is nothing to warn about.
+    ///
+    /// The five unavailable spellings are frozen by §8 and each says something different: the first
+    /// three are facts about the *project* that another Mac would not fix, so collapsing them into
+    /// the "no host is free" line would be actively misleading.
+    private var destinationNote: String? {
+        Self.destinationNoteText(for: destinationOutlook)
+    }
+
+    /// Pure copy for ``destinationNote``, factored out so the frozen §8 reason strings are
+    /// pinnable straight from a `MeshDispatchOutlook` in tests without constructing the view.
+    static func destinationNoteText(for outlook: MeshDispatchOutlook) -> String? {
+        switch outlook {
+        case .holder, .unattributed:
+            return nil
+        case .materializer(let host):
+            return "The first run will materialize this project on \(host)."
+        case .cloner(let host):
+            return "\(host) will clone this repository first."
+        case .unavailable(.noDurableProjectState):
+            return "This project has no complete Hydrangea snapshot yet."
+        case .unavailable(.noDecryptingHost):
+            return "No free mesh host can decrypt this project yet."
+        case .unavailable(.unenrolledWithoutClone):
+            return "This project isn't enrolled in Hydrangea, and has no remote to clone from."
+        case .unavailable(.projectContentPolicyExcluded):
+            return "Hydrangea doesn't send this project's contents yet."
+        case .unavailable(.captureBudgetExceeded):
+            return "This project’s Git history is too large to shard safely, and it has no publishable origin to clone."
+        case .unavailable(.noFreeHost):
+            return "No host on your mesh is free right now."
+        }
+    }
+
+    /// Tooltip for ``destinationMenu``. Distinct states, because "Hydrangea is greyed out",
+    /// "Hydrangea is picked but nothing is free any more" and "it will land, on a host that has to
+    /// materialize or clone the project first" all mean different things to the user.
     private var destinationHelp: String {
         if runsRemoteProjectHere {
             return "Where the new chat runs: Here (this Mac). \(localDestinationLabel) resolves or clones the repository here before the chat starts."
@@ -415,8 +451,13 @@ struct NewChatComposer: View {
         if runOnMesh && !meshDispatchLandsNow {
             return "Where the new chat runs: Hydrangea. No host is free right now, so the chat waits in the queue and starts as soon as one is."
         }
-        if !meshDispatchLandsNow {
-            return "Where the new chat runs: \(home). Hydrangea is unavailable — no host on your mesh is free to take the chat right now."
+        if !meshDispatchSelectable, let note = destinationNote {
+            // The row is greyed out, so the tooltip carries the same §8 reason the menu shows —
+            // never the generic outage line, which would be a lie for four of the five reasons.
+            return "Where the new chat runs: \(home). Hydrangea is unavailable — \(note.prefix(1).lowercased())\(note.dropFirst())"
+        }
+        if case .materializer(let host) = destinationOutlook {
+            return "Where the new chat runs: \(home), or Hydrangea — no host holds this project yet, so \(host) materializes it from Hydrangea before the chat starts."
         }
         if case .cloner(let host) = destinationOutlook {
             return "Where the new chat runs: \(home), or Hydrangea — no host holds this repository yet, so \(host) clones it before the chat starts."
@@ -706,17 +747,27 @@ struct NewChatComposer: View {
     }
 
     /// What a Hydrangea dispatch for the current selection would do right now, straight from the
-    /// scorer that would route it — whether it lands, and on a host that holds the repo or one that
-    /// has to clone it. Drives the Hydrangea row's enabled state and everything the menu says.
+    /// scorer that would route it — whether it lands, and on a host that holds the project, one
+    /// that materializes it, or one that has to clone it. Drives the Hydrangea row's enabled state
+    /// and everything the menu says.
     private var destinationOutlook: MeshDispatchOutlook {
-        guard let summary = selectedSummary else { return .unavailable }
+        guard let summary = selectedSummary else { return .unavailable(reason: .noFreeHost) }
         return store.meshDispatchOutlook(for: summary)
     }
 
-    /// Whether a Hydrangea dispatch would land on a host immediately rather than parking in the
-    /// durable queue. Enables the menu's Hydrangea row: a mesh whose hosts are all offline or busy
-    /// keeps the control visible but greys the row out, rather than hiding the mesh entirely.
+    /// Whether a Hydrangea dispatch would land on a *named* host immediately rather than parking in
+    /// the durable queue.
     private var meshDispatchLandsNow: Bool { destinationOutlook.lands }
+
+    /// Whether the menu's Hydrangea row may be picked. Wider than ``meshDispatchLandsNow`` by
+    /// exactly the unattributed case: a peer Mac's project is routed by its owner, so this Mac
+    /// cannot name the host that will take it — but it will be taken, and greying the row out would
+    /// strand the user with no way to say "run this over there". A mesh whose hosts are all offline
+    /// or busy keeps the control visible with the row greyed out, rather than hiding the mesh.
+    private var meshDispatchSelectable: Bool {
+        if case .unattributed = destinationOutlook { return true }
+        return destinationOutlook.lands
+    }
 
     /// What the selector's first option is called: this Mac for a local project, the owning Mac's
     /// own name for a peer's. The control, its position and its meaning don't change — only the

@@ -75,10 +75,13 @@ struct HydrangeaShardStoreEvictionTests {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let first = HydrangeaHead(
             key: .init(projectUUID: project, stream: .history),
-            manifestID: "manifest-A", ownerGeneration: 1, snapshotSeq: 2)
+            manifestID: "manifest-A", ownerGeneration: 1, snapshotSeq: 2,
+            // Synthetic writer heads must name their lane or migration correctly seeks proof.
+            ownerDeviceID: "owner-A")
         let second = HydrangeaHead(
             key: .init(projectUUID: project, stream: .worktreeSnapshot, sessionID: "session"),
-            manifestID: "manifest-B", ownerGeneration: 4, snapshotSeq: 5)
+            manifestID: "manifest-B", ownerGeneration: 4, snapshotSeq: 5,
+            ownerDeviceID: "owner-B")
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         try encoder.encode([first, second]).write(to: headsURL(root, project))
@@ -89,7 +92,8 @@ struct HydrangeaShardStoreEvictionTests {
 
         let changed = HydrangeaHead(
             key: second.key, manifestID: "manifest-C",
-            ownerGeneration: second.ownerGeneration, snapshotSeq: second.snapshotSeq)
+            ownerGeneration: second.ownerGeneration, snapshotSeq: second.snapshotSeq,
+            ownerDeviceID: second.ownerDeviceID)
         try encoder.encode([changed, first]).write(to: headsURL(root, project))
         #expect(try await store.headsDigest(project: project) != digest)
     }

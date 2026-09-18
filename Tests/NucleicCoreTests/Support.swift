@@ -159,30 +159,171 @@ extension Trait where Self == IsolatedContainerSettingsTrait {
 /// It presented as load-sensitive flakiness — each of these suites passes when run alone, and the
 /// failing line moved between runs — and on 2026-09-02 it wedged the whole bundle for 900s.
 ///
-/// The gate polls rather than queueing continuations, and it is bounded: a test that somehow never
-/// releases costs one legible failure instead of an unbounded park, which is the same trade the
-/// Hydrangea fixture waits make.
+/// The wait for the slot is therefore bounded (`Gate.deadline`, 120s by default): a scope that has
+/// not been handed the slot by then gives up with `Gate.AcquisitionTimedOut` and records an issue
+/// naming the scope still holding it. A held gate then costs one named test failure instead of the
+/// whole bundle's timeout, and the diagnosis points at the holder rather than the victim.
 struct SerializedHydrangeaNodeOverrideTrait: TestTrait, SuiteTrait, TestScoping {
     var isRecursive: Bool { true }
 
-    private actor Gate {
+    actor Gate {
         static let shared = Gate()
-        private var busy = false
 
-        func tryAcquire() -> Bool {
-            guard !busy else { return false }
-            busy = true
-            return true
+        /// Thrown by `acquire` when the slot did not come free within `deadline`. Carries the
+        /// holder so the failure names the test to look at, not the one that gave up.
+        struct AcquisitionTimedOut: Error, CustomStringConvertible {
+            let waited: Duration
+            let holder: String
+            var description: String {
+                "waited \(waited) for the hydrangea node override slot, still held by \(holder)"
+            }
         }
 
-        func release() { busy = false }
+        struct Lease: Sendable, Equatable { fileprivate let id: UUID }
+        private struct Waiter {
+            let id: UUID
+            let label: String
+            let state: GateWaitState
+            let continuation: CheckedContinuation<Lease?, Never>
+        }
+        private var owner: UUID?
+        private var ownerLabel: String?
+        private var waiters: [Waiter] = []
+        private var queueObservers: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
+        private let deadline: Duration
+
+        init(deadline: Duration = .seconds(120)) {
+            self.deadline = deadline
+        }
+
+        func acquire(_ label: String = "an unlabelled scope") async throws -> Lease {
+            let id = UUID()
+            let wait = GateWaitState()
+            // Bounds the wait: an owner that never releases costs this one scope a named failure
+            // instead of hanging every test that wants the slot behind it. Cancelled the moment
+            // the lease lands, so the happy path never keeps a sleeping task alive.
+            let expiry = Task { [deadline] in
+                try? await Task.sleep(for: deadline)
+                guard !Task.isCancelled else { return }
+                await self.expire(id)
+            }
+            defer { expiry.cancel() }
+            let lease: Lease? = await withTaskCancellationHandler {
+                await withCheckedContinuation {
+                    (continuation: CheckedContinuation<Lease?, Never>) in
+                    if wait.isCancelled {
+                        continuation.resume(returning: nil)
+                    } else if owner == nil {
+                        owner = id
+                        ownerLabel = label
+                        continuation.resume(returning: Lease(id: id))
+                    } else {
+                        waiters.append(
+                            Waiter(id: id, label: label, state: wait, continuation: continuation))
+                        resumeQueueObservers()
+                    }
+                }
+            } onCancel: {
+                wait.cancel()
+                Task { await self.cancel(id) }
+            }
+            guard let lease else {
+                // Expiry is checked first: it already recorded the issue that explains the wait,
+                // and a cancellation landing afterwards does not change that diagnosis.
+                if let holder = wait.expiredHolder {
+                    throw AcquisitionTimedOut(waited: deadline, holder: holder)
+                }
+                throw CancellationError()
+            }
+            if wait.isCancelled {
+                await cancel(id)
+                throw CancellationError()
+            }
+            return lease
+        }
+
+        func release(_ lease: Lease) {
+            guard owner == lease.id else { return }
+            handOff()
+        }
+
+        func waitUntilQueued(_ count: Int) async {
+            guard waiters.count < count else { return }
+            await withCheckedContinuation { continuation in
+                queueObservers.append((count, continuation))
+            }
+        }
+
+        private func cancel(_ id: UUID) async {
+            if let index = waiters.firstIndex(where: { $0.id == id }) {
+                let waiter = waiters.remove(at: index)
+                waiter.continuation.resume(returning: nil)
+                resumeQueueObservers()
+                return
+            }
+            guard owner == id else { return }
+            await SerializedHydrangeaNodeOverrideTrait.clearOverrides()
+            handOff()
+        }
+
+        /// Give up on `id`'s wait. A no-op once the waiter left the queue — cancelled, or handed
+        /// the slot between the deadline firing and this running — so the continuation is never
+        /// resumed twice.
+        private func expire(_ id: UUID) {
+            guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
+            let waiter = waiters.remove(at: index)
+            let holder = ownerLabel ?? owner.map { "scope \($0)" } ?? "no one"
+            waiter.state.expire(holder: holder)
+            Issue.record(
+                """
+                \(waiter.label) waited \(deadline) for the hydrangea node override slot and gave \
+                up; \(holder) still holds it. The holder is the test to look at: it either hung or \
+                left the gate without releasing its lease.
+                """)
+            waiter.continuation.resume(returning: nil)
+            resumeQueueObservers()
+        }
+
+        private func handOff() {
+            if waiters.isEmpty {
+                owner = nil
+                ownerLabel = nil
+            } else {
+                let next = waiters.removeFirst()
+                owner = next.id
+                ownerLabel = next.label
+                next.continuation.resume(returning: Lease(id: next.id))
+            }
+            resumeQueueObservers()
+        }
+
+        private func resumeQueueObservers() {
+            var pending: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
+            for observer in queueObservers {
+                if waiters.count >= observer.count {
+                    observer.continuation.resume()
+                } else {
+                    pending.append(observer)
+                }
+            }
+            queueObservers = pending
+        }
     }
 
     func provideScope(
         for test: Test, testCase: Test.Case?,
         performing function: @Sendable () async throws -> Void
     ) async throws {
-        let held = await acquire()
+        try await Self.withGate(label: test.name, performing: function)
+    }
+
+    static func withGate(
+        _ gate: Gate = .shared,
+        label: String = "an unlabelled scope",
+        clear: @escaping @Sendable () async -> Void = clearOverrides,
+        performing function: @Sendable () async throws -> Void
+    ) async throws {
+        let lease = try await gate.acquire(label)
         var thrown: (any Error)?
         do { try await function() } catch { thrown = error }
         // Deliberately not a `defer`: the clear and the release must happen in this order and both
@@ -192,27 +333,166 @@ struct SerializedHydrangeaNodeOverrideTrait: TestTrait, SuiteTrait, TestScoping 
         // a test that forgets its own `defer` cannot leak an override into whatever runs next.
         // Clearing the installed-probe pointer with the override keeps the two in step: a probe that
         // outlived its test can then never adopt a store a later fixture creates.
-        await MainActor.run {
-            AppStore.hydrangeaNodeServerDependenciesOverride = nil
-            AppHydrangeaNodeRuntime.clearInstalledProbe()
-        }
-        if held { await Gate.shared.release() }
+        await clear()
+        await gate.release(lease)
         if let thrown { throw thrown }
     }
 
-    private func acquire() async -> Bool {
-        let deadline = ContinuousClock.now + .seconds(120)
-        while !(await Gate.shared.tryAcquire()) {
-            guard ContinuousClock.now < deadline else {
-                Issue.record("""
-                    timed out after 120s waiting for the Hydrangea node-override gate — running \
-                    unserialized, so a concurrently running suite may clobber this test's override
-                    """)
-                return false
-            }
-            try? await Task.sleep(for: .milliseconds(5))
+    @MainActor
+    private static func clearOverrides() {
+        AppStore.hydrangeaNodeServerDependenciesOverride = nil
+        AppHydrangeaNodeRuntime.clearInstalledProbe()
+    }
+
+    /// Why a parked `acquire` gave up, readable from outside the actor: the cancellation handler
+    /// runs off it, and the expiry records the holder the thrown error has to name.
+    fileprivate final class GateWaitState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        private var holder: String?
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            lock.unlock()
         }
-        return true
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+        func expire(holder: String) {
+            lock.lock()
+            self.holder = holder
+            lock.unlock()
+        }
+        /// The scope holding the slot when this wait expired, or nil if it did not expire.
+        var expiredHolder: String? {
+            lock.lock()
+            defer { lock.unlock() }
+            return holder
+        }
+    }
+}
+
+@Suite("Hydrangea node override gate")
+struct SerializedHydrangeaNodeOverrideGateTests {
+    private actor Order {
+        private var values: [Int] = []
+        func append(_ value: Int) { values.append(value) }
+        func snapshot() -> [Int] { values }
+    }
+
+    private actor ScopeState {
+        private var dirty = false
+        private var firstMayFinish: CheckedContinuation<Void, Never>?
+        private var dirtyObservers: [CheckedContinuation<Void, Never>] = []
+        func isDirty() -> Bool { dirty }
+        func markDirtyAndWait() async {
+            dirty = true
+            let observers = dirtyObservers
+            dirtyObservers.removeAll()
+            for observer in observers { observer.resume() }
+            await withCheckedContinuation { firstMayFinish = $0 }
+        }
+        func waitUntilDirty() async {
+            guard !dirty else { return }
+            await withCheckedContinuation { dirtyObservers.append($0) }
+        }
+        func releaseFirst() {
+            let continuation = firstMayFinish
+            firstMayFinish = nil
+            continuation?.resume()
+        }
+        func clear() { dirty = false }
+    }
+
+    @Test func nodeOverrideGateHandsOffInFIFOOrder() async throws {
+        let gate = SerializedHydrangeaNodeOverrideTrait.Gate()
+        let first = try await gate.acquire()
+        let order = Order()
+        let second = Task {
+            let lease = try await gate.acquire()
+            await order.append(2)
+            return lease
+        }
+        await gate.waitUntilQueued(1)
+        let third = Task {
+            let lease = try await gate.acquire()
+            await order.append(3)
+            return lease
+        }
+        await gate.waitUntilQueued(2)
+
+        await gate.release(first)
+        let secondLease = try await second.value
+        await gate.release(secondLease)
+        let thirdLease = try await third.value
+        await gate.release(thirdLease)
+        #expect(await order.snapshot() == [2, 3])
+    }
+
+    @Test func nodeOverrideGateCancellationDoesNotLeakOwnership() async throws {
+        let gate = SerializedHydrangeaNodeOverrideTrait.Gate()
+        let first = try await gate.acquire()
+        let cancelled = Task { try await gate.acquire() }
+        await gate.waitUntilQueued(1)
+        cancelled.cancel()
+        await #expect(throws: CancellationError.self) { _ = try await cancelled.value }
+
+        let next = Task { try await gate.acquire() }
+        await gate.waitUntilQueued(1)
+        await gate.release(first)
+        let nextLease = try await next.value
+        await gate.release(nextLease)
+        let final = try await gate.acquire()
+        await gate.release(final)
+    }
+
+    @Test func nodeOverrideGateBoundsTheWaitAndNamesTheHolder() async throws {
+        let gate = SerializedHydrangeaNodeOverrideTrait.Gate(deadline: .milliseconds(50))
+        let held = try await gate.acquire("the holder")
+        var thrown: (any Error)?
+        await withKnownIssue("the expiry names the holder") {
+            do {
+                _ = try await gate.acquire("the waiter")
+            } catch {
+                thrown = error
+            }
+        }
+        let timeout = try #require(
+            thrown as? SerializedHydrangeaNodeOverrideTrait.Gate.AcquisitionTimedOut)
+        #expect(timeout.holder == "the holder")
+
+        // The expired waiter left the queue: the release hands the slot to nobody, so the next
+        // acquire takes it without parking. A ghost waiter would take it instead and this would
+        // park until it expired in turn.
+        await gate.release(held)
+        let lease = try await gate.acquire("the next scope")
+        await gate.release(lease)
+    }
+
+    @Test func nodeOverrideGateClearsBeforeResumingNextScope() async throws {
+        let gate = SerializedHydrangeaNodeOverrideTrait.Gate()
+        let state = ScopeState()
+        let first = Task {
+            try await SerializedHydrangeaNodeOverrideTrait.withGate(
+                gate, clear: { await state.clear() }
+            ) {
+                await state.markDirtyAndWait()
+            }
+        }
+        await state.waitUntilDirty()
+        let second = Task {
+            try await SerializedHydrangeaNodeOverrideTrait.withGate(
+                gate, clear: { await state.clear() }
+            ) {
+                #expect(!(await state.isDirty()))
+            }
+        }
+        await gate.waitUntilQueued(1)
+        await state.releaseFirst()
+        try await first.value
+        try await second.value
     }
 }
 
