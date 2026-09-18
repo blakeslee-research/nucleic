@@ -748,10 +748,11 @@ public struct OrchestraBatchProgress: Sendable, Equatable {
 /// `remainingRunning == 0` and it has collected every worker's terminal event.
 ///
 /// When the call named a batch (`awaitedBatch`), the wait ends as soon as that batch is complete — or
-/// sooner, if a worker asks a question that must be answered for anything to progress. Either way the
-/// drain returns *every* pending event, not just the awaited batch's: withholding a sibling batch's
-/// result would strand it (events are delivered exactly once), and the supervisor is never worse off
-/// for learning something early. `awaitedBatchComplete` is what it should branch on.
+/// sooner, if a worker asks a question that must be answered for anything to progress or a worker
+/// fails and the supervisor must be informed immediately. Either way the drain returns *every*
+/// pending event, not just the awaited batch's: withholding a sibling batch's result would strand it
+/// (events are delivered exactly once), and the supervisor is never worse off for learning something
+/// early. `awaitedBatchComplete` is what it should branch on.
 public struct OrchestraSuperviseResult: Sendable, Equatable {
     public let events: [OrchestraWorkerEvent]
     /// Every worker that still owes a report, whether it is working or parked on a watch.

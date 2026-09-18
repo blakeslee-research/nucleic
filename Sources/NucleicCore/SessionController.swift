@@ -420,8 +420,9 @@ public actor SessionController {
     ///
     /// `onBackgroundWait` fires each time the run parks on a watch, before this call re-parks, so the
     /// caller can say so on the supervisor's channel. Returns nil when the stream closed without a
-    /// terminal event, or when the wait was abandoned (``cancelWorkerRun()``,
-    /// ``stopBackgroundWatches()``) — the caller then reports whatever the transcript already holds.
+    /// terminal event, the worker entered the terminal Error state, or the wait was abandoned
+    /// (``cancelWorkerRun()``, ``stopBackgroundWatches()``) — the caller then reports whatever the
+    /// transcript already holds.
     public func joinSettled(
         onBackgroundWait: @Sendable () async -> Void = {}
     ) async -> RunFinished? {
@@ -464,12 +465,16 @@ public actor SessionController {
     }
 
     /// Await the current turn's canonical terminal event, without requiring the backend stream to
-    /// close. Returns `nil` when the stream closes without one (the same malformed-stream fallback
-    /// `finishRun` already handles). `historyCount` closes the subscribe-after-start race: a very
-    /// fast run may have finished before this actor is entered, in which case its replayed event is
-    /// found directly in history.
+    /// close. Returns `nil` when a worker enters Error or the stream closes without a terminal event
+    /// (the same malformed-stream fallback `finishRun` already handles). `historyCount` closes the
+    /// subscribe-after-start race: a very fast run may have finished before this actor is entered,
+    /// in which case its replayed event is found directly in history.
     func waitForTurnEnd(afterHistoryCount historyCount: Int) async -> RunFinished? {
         if let finished = terminalOutcome(afterHistoryCount: historyCount) { return finished }
+        // A non-recoverable error is itself a terminal worker outcome even when a malformed or
+        // lingering backend never follows it with `runFinished`. Check before and during waiter
+        // registration to close both sides of the error-before-subscribe race.
+        if isOrchestraWorker, session.status == .error { return nil }
         guard runTask != nil else { return nil }
 
         let id = UUID()
@@ -479,6 +484,8 @@ public actor SessionController {
             // parking this continuation (all three operations serialize on this actor).
             if let finished = terminalOutcome(afterHistoryCount: historyCount) {
                 continuation.resume(returning: finished)
+            } else if isOrchestraWorker, session.status == .error {
+                continuation.resume(returning: nil)
             } else if runTask == nil {
                 continuation.resume(returning: nil)
             } else {
@@ -490,10 +497,12 @@ public actor SessionController {
     /// Await the next canonical terminal event after `historyCount`, parking even when **no run is
     /// in flight**. That is exactly the shape a background wait needs and the one `waitForTurnEnd`
     /// refuses: the turn that armed the watch has already ended, and the run that answers it does
-    /// not exist until the watch fires. Returns nil only when the wait is abandoned
-    /// (``abandonWorkerWait()``) or a later run's stream dies without a terminal event.
+    /// not exist until the watch fires. Returns nil when the wait is abandoned
+    /// (``abandonWorkerWait()``), the worker enters Error, or a later run's stream dies without a
+    /// terminal event.
     private func waitForNextTurnEnd(afterHistoryCount historyCount: Int) async -> RunFinished? {
         if let finished = terminalOutcome(afterHistoryCount: historyCount) { return finished }
+        if isOrchestraWorker, session.status == .error { return nil }
         if workerWaitAbandoned { return nil }
 
         let id = UUID()
@@ -503,6 +512,8 @@ public actor SessionController {
             // operations serialize on this actor, so nothing can land between the scan and the park.
             if let finished = terminalOutcome(afterHistoryCount: historyCount) {
                 continuation.resume(returning: finished)
+            } else if isOrchestraWorker, session.status == .error {
+                continuation.resume(returning: nil)
             } else if workerWaitAbandoned {
                 continuation.resume(returning: nil)
             } else {
@@ -3556,6 +3567,12 @@ public actor SessionController {
             // A terminal outcome, especially `.interrupted`, is the turn boundary. Do not make
             // Orchestra wait for a harness transport that lingers after reporting it.
             resolveTurnEndWaiters(finished)
+        } else if isOrchestraWorker, statusBefore != .error, session.status == .error {
+            // Some backends can emit a fatal error without a `runFinished` bookend (or can linger
+            // indefinitely before emitting it). The worker is already terminal in the session state
+            // machine, so release its Orchestra runner now. It will turn the transcript error into a
+            // failed coordinator event, waking a supervisor parked in `nucleic_supervise`.
+            resolveTurnEndWaiters(nil)
         }
         if Self.isContextSwitchDivider(canonical) {
             latestContextSwitchDividerSeq = canonical.seq

@@ -3548,8 +3548,10 @@ public actor MCPApprovalServer {
                                 + "that whole batch has reported (also returning "
                                 + "{awaited_batch, awaited_batch_complete}) while other batches keep "
                                 + "running — so you can act on it, dispatch follow-on work, and come "
-                                + "back. A worker question always cuts the wait short, since it blocks "
-                                + "that worker. With no argument, returns as soon as any event lands. "
+                                + "back. A worker question or failure always cuts the wait short, "
+                                + "since a blocked worker needs your answer and an errored worker "
+                                + "needs your attention. With no argument, returns as soon as any "
+                                + "event lands. "
                                 + "Loop until `remaining_running` is 0 and every worker has reported."),
                         "inputSchema": .object([
                             "type": .string("object"),
