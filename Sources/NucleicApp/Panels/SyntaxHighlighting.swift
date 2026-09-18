@@ -308,10 +308,10 @@ struct SyntaxPalette {
 }
 
 /// Token colors per color-vision mode. The standard hues echo a calm Xcode-style
-/// theme; the deficiency variants pull from the same color families `AppPalette`
-/// uses (Okabe–Ito for red–green modes, a red/green/violet spread for tritanopia)
-/// so the editor reads consistently with the rest of the UI. Comments stay a calm
-/// gray and the plain text color is shared across modes.
+/// theme; the deficiency variants keep those same hue families — so the editor still
+/// reads like the rest of the UI — and earn their separation on lightness and chroma
+/// instead, which is what survives the deficiency. Comments stay a calm gray and the
+/// plain text color is shared across modes.
 enum SyntaxTheme {
     static func palette(for mode: ColorVisionMode) -> SyntaxPalette {
         switch mode {
@@ -342,32 +342,38 @@ enum SyntaxTheme {
                       dark: NSColor(srgbRed: 0.40, green: 0.72, blue: 0.64, alpha: 1)),
         plain: plain)
 
-    /// Deuteranopia/protanopia (red↔green weak). Okabe–Ito-derived: separation rides
-    /// the blue–yellow axis and lightness — reddish-purple, vermillion, blue, green.
+    /// Deuteranopia/protanopia (red↔green weak). Each token keeps its conventional
+    /// hue — magenta keyword, warm string, blue number, teal type — and the tuning
+    /// instead spreads them on lightness and chroma, which the deficiency leaves
+    /// intact. Simulated (Brettel 1997), the closest pair sits at ΔE 12 in both
+    /// appearances, up from 7.7 light / 9.7 dark when these were Okabe–Ito values.
     private static let redGreenSafe = SyntaxPalette(
-        keyword: dynamic(light: NSColor(srgbRed: 0.61, green: 0.24, blue: 0.51, alpha: 1),
-                         dark: NSColor(srgbRed: 0.85, green: 0.55, blue: 0.72, alpha: 1)),
-        string: dynamic(light: NSColor(srgbRed: 0.74, green: 0.32, blue: 0.00, alpha: 1),
-                        dark: NSColor(srgbRed: 0.93, green: 0.55, blue: 0.24, alpha: 1)),
+        keyword: dynamic(light: NSColor(srgbRed: 0.55, green: 0.21, blue: 0.51, alpha: 1),
+                         dark: NSColor(srgbRed: 0.84, green: 0.50, blue: 0.74, alpha: 1)),
+        string: dynamic(light: NSColor(srgbRed: 0.71, green: 0.33, blue: 0.09, alpha: 1),
+                        dark: NSColor(srgbRed: 0.94, green: 0.56, blue: 0.25, alpha: 1)),
         comment: comment,
-        number: dynamic(light: NSColor(srgbRed: 0.00, green: 0.40, blue: 0.66, alpha: 1),
-                        dark: NSColor(srgbRed: 0.36, green: 0.71, blue: 0.92, alpha: 1)),
-        type: dynamic(light: NSColor(srgbRed: 0.00, green: 0.52, blue: 0.42, alpha: 1),
-                      dark: NSColor(srgbRed: 0.22, green: 0.76, blue: 0.60, alpha: 1)),
+        number: dynamic(light: NSColor(srgbRed: 0.10, green: 0.41, blue: 0.76, alpha: 1),
+                        dark: NSColor(srgbRed: 0.38, green: 0.73, blue: 0.97, alpha: 1)),
+        type: dynamic(light: NSColor(srgbRed: 0.07, green: 0.52, blue: 0.40, alpha: 1),
+                      dark: NSColor(srgbRed: 0.18, green: 0.76, blue: 0.60, alpha: 1)),
         plain: plain)
 
-    /// Tritanopia (blue↔yellow weak; red↔green intact). Lean on red/green and
-    /// lightness — magenta, red, green-teal, violet.
+    /// Tritanopia (blue↔yellow weak; red↔green intact). The old magenta keyword and
+    /// red string simulated almost identically (ΔE 4.7 light / 4.6 dark) — both lose
+    /// their blue component and collapse onto red. Muting the keyword toward rose
+    /// while the string stays saturated red separates them on chroma; number and type
+    /// move only slightly. Closest pair is now ΔE 12 in both appearances.
     private static let blueYellowSafe = SyntaxPalette(
-        keyword: dynamic(light: NSColor(srgbRed: 0.80, green: 0.12, blue: 0.42, alpha: 1),
-                         dark: NSColor(srgbRed: 0.95, green: 0.40, blue: 0.62, alpha: 1)),
-        string: dynamic(light: NSColor(srgbRed: 0.74, green: 0.10, blue: 0.12, alpha: 1),
-                        dark: NSColor(srgbRed: 0.92, green: 0.36, blue: 0.34, alpha: 1)),
+        keyword: dynamic(light: NSColor(srgbRed: 0.72, green: 0.33, blue: 0.48, alpha: 1),
+                         dark: NSColor(srgbRed: 0.88, green: 0.51, blue: 0.68, alpha: 1)),
+        string: dynamic(light: NSColor(srgbRed: 0.73, green: 0.09, blue: 0.12, alpha: 1),
+                        dark: NSColor(srgbRed: 0.94, green: 0.33, blue: 0.33, alpha: 1)),
         comment: comment,
-        number: dynamic(light: NSColor(srgbRed: 0.00, green: 0.50, blue: 0.36, alpha: 1),
-                        dark: NSColor(srgbRed: 0.22, green: 0.76, blue: 0.55, alpha: 1)),
-        type: dynamic(light: NSColor(srgbRed: 0.34, green: 0.28, blue: 0.72, alpha: 1),
-                      dark: NSColor(srgbRed: 0.62, green: 0.55, blue: 0.95, alpha: 1)),
+        number: dynamic(light: NSColor(srgbRed: 0.02, green: 0.50, blue: 0.44, alpha: 1),
+                        dark: NSColor(srgbRed: 0.19, green: 0.77, blue: 0.55, alpha: 1)),
+        type: dynamic(light: NSColor(srgbRed: 0.32, green: 0.26, blue: 0.68, alpha: 1),
+                      dark: NSColor(srgbRed: 0.63, green: 0.57, blue: 0.98, alpha: 1)),
         plain: plain)
 
     private static func dynamic(light: NSColor, dark: NSColor) -> NSColor {

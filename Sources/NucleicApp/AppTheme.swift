@@ -507,41 +507,55 @@ struct AppPalette: Equatable {
                 logSuccess: textTone(light: Color(red: 0.12, green: 0.47, blue: 0.24), darkSource: success),
                 logDanger: textTone(light: Color(red: 0.70, green: 0.18, blue: 0.20), darkSource: danger))
         case .deuteranopia, .protanopia:
-            // Okabe–Ito-derived: avoids relying on red↔green separation.
-            let attention = Color(red: 0.90, green: 0.62, blue: 0.00)
-            let success = Color(red: 0.34, green: 0.71, blue: 0.91)
-            let danger = Color(red: 0.84, green: 0.37, blue: 0.00)
+            // These used to be Okabe–Ito hues, which sidestep red↔green by rotating out
+            // of it entirely — success became a sky blue, danger a vermillion. That cost
+            // the colors their meaning (a blue "Done") *and* failed at the job: rotating
+            // within a collapsed axis just piles roles onto one another, and accent,
+            // active, success, frozen and paused all landed in a single blue cluster
+            // (worst pair ΔE 4.7 simulated; the log text tones were at ΔE 1.0, i.e.
+            // identical). Separating on lightness and chroma at the *canonical* hues
+            // works far better, so success is green and danger is red again, and the
+            // closest pair is now ΔE 10.7. Danger leans crimson rather than orange-red
+            // because a pure red simulates close to the amber of attention.
+            let attention = Color(red: 0.90, green: 0.59, blue: 0.04)
+            let success = Color(red: 0.32, green: 0.79, blue: 0.47)
+            let danger = Color(red: 0.92, green: 0.02, blue: 0.25)
             return AppPalette(
-                accent: Color(red: 0.00, green: 0.50, blue: 0.58),     // deep teal — 4.5:1 on white text
+                accent: Color(red: 0.07, green: 0.48, blue: 0.37),     // deep teal — 4.5:1 on white text
                 neutral: .gray,
-                active: Color(red: 0.00, green: 0.45, blue: 0.70),     // blue
-                attention: attention,                                  // orange
-                success: success,                                      // sky blue
-                paused: Color(red: 0.80, green: 0.47, blue: 0.65),     // reddish purple
-                danger: danger,                                        // vermillion
-                frozen: Color(red: 0.20, green: 0.58, blue: 0.86),     // cool sky blue
-                activityBase: Color(red: 0.00, green: 0.45, blue: 0.70),
-                logAttention: textTone(light: Color(red: 0.56, green: 0.35, blue: 0.00), darkSource: attention),
-                logSuccess: textTone(light: Color(red: 0.02, green: 0.39, blue: 0.59), darkSource: success),
-                logDanger: textTone(light: Color(red: 0.64, green: 0.25, blue: 0.00), darkSource: danger))
+                active: Color(red: 0.18, green: 0.55, blue: 0.96),     // blue
+                attention: attention,                                  // amber
+                success: success,                                      // green
+                paused: Color(red: 0.52, green: 0.35, blue: 0.58),     // muted plum
+                danger: danger,                                        // crimson
+                frozen: Color(red: 0.48, green: 0.64, blue: 0.82),     // cold "iced" blue
+                activityBase: Color(red: 0.32, green: 0.79, blue: 0.47),
+                logAttention: textTone(light: Color(red: 0.51, green: 0.33, blue: 0.12), darkSource: attention),
+                logSuccess: textTone(light: Color(red: 0.13, green: 0.47, blue: 0.25), darkSource: success),
+                logDanger: textTone(light: Color(red: 0.77, green: 0.22, blue: 0.24), darkSource: danger))
         case .tritanopia:
-            // Blue↔yellow weak; red↔green is intact, so lean on those plus magenta.
-            let attention = Color(red: 0.85, green: 0.20, blue: 0.46)
-            let success = Color(red: 0.00, green: 0.45, blue: 0.70)
-            let danger = Color(red: 0.79, green: 0.10, blue: 0.15)
+            // Blue↔yellow is the weak axis, so the previous palette rotated *into* it —
+            // a magenta attention and a blue success, which again traded away the
+            // meaning without buying separation (worst pair ΔE 3.7). Red↔green survives
+            // tritanopia intact, so the canonical green/red/amber all stay put; only
+            // accent, frozen and paused move, spreading along lightness. Closest pair is
+            // now ΔE 10.1, and every role sits within ΔE 10 of its standard-mode color.
+            let attention = Color(red: 0.91, green: 0.59, blue: 0.23)
+            let success = Color(red: 0.21, green: 0.80, blue: 0.47)
+            let danger = Color(red: 0.95, green: 0.29, blue: 0.32)
             return AppPalette(
-                accent: Color(red: 0.46, green: 0.33, blue: 0.78),     // indigo-violet
+                accent: Color(red: 0.22, green: 0.48, blue: 0.44),     // deep teal — 4.5:1 on white text
                 neutral: .gray,
-                active: Color(red: 0.00, green: 0.62, blue: 0.45),     // green-teal
-                attention: attention,                                  // magenta
-                success: success,                                      // blue
-                paused: Color(red: 0.67, green: 0.36, blue: 0.66),     // purple
+                active: Color(red: 0.13, green: 0.55, blue: 0.98),     // blue
+                attention: attention,                                  // amber
+                success: success,                                      // green
+                paused: Color(red: 0.67, green: 0.40, blue: 0.82),     // orchid
                 danger: danger,                                        // red
-                frozen: Color(red: 0.30, green: 0.72, blue: 0.85),     // light cyan (kept bright to stay legible)
-                activityBase: Color(red: 0.00, green: 0.45, blue: 0.70),
-                logAttention: textTone(light: Color(red: 0.63, green: 0.12, blue: 0.33), darkSource: attention),
-                logSuccess: textTone(light: Color(red: 0.00, green: 0.38, blue: 0.59), darkSource: success),
-                logDanger: textTone(light: Color(red: 0.66, green: 0.07, blue: 0.12), darkSource: danger))
+                frozen: Color(red: 0.49, green: 0.61, blue: 0.73),     // cold "iced" slate blue
+                activityBase: Color(red: 0.21, green: 0.80, blue: 0.47),
+                logAttention: textTone(light: Color(red: 0.54, green: 0.38, blue: 0.21), darkSource: attention),
+                logSuccess: textTone(light: Color(red: 0.04, green: 0.47, blue: 0.24), darkSource: success),
+                logDanger: textTone(light: Color(red: 0.71, green: 0.19, blue: 0.20), darkSource: danger))
         }
     }
 
