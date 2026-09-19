@@ -656,7 +656,25 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     ///
     /// Kept as a `didSet` on each input rather than bumped at the ~30 mutation sites: a missed
     /// site would serve a peer's chat under the wrong project, and `didSet` cannot be missed.
+    /// A site that has *proved* its write changes no naming answer can opt out through
+    /// `withoutMeshNamingBump`.
     @ObservationIgnored private(set) var meshNamingGeneration: UInt64 = 0
+
+    /// Perform a mutation of naming state that is known not to change any naming answer, leaving
+    /// `meshNamingGeneration` where it was.
+    ///
+    /// The default stays "always bump", because that is the direction which cannot serve a stale
+    /// sidebar. Opting out is deliberately a named, visible act rather than an absent `didSet`: the
+    /// only legitimate caller is one that has already compared the projection-visible content and
+    /// found it identical, and writes anyway to refresh a field the projection does not read.
+    /// Restoring the counter rather than suppressing the bump keeps this correct under a nested
+    /// write — the inner mutation's bump is undone with the outer one, and both were proven inert.
+    func withoutMeshNamingBump(_ body: () -> Void) {
+        let generation = meshNamingGeneration
+        body()
+        meshNamingGeneration = generation
+    }
+
     /// Archived projects (hidden from the active list), most-recently-archived first.
     public private(set) var archivedProjects: [Project] = []
     /// Latest result of the sandbox base-image asset auto-update check (registry manifest-digest
@@ -2555,6 +2573,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// peer dialer's presence stream (`startSyncServer`), which tests don't stand up.
     func setMeshPeersForTesting(_ peers: [PeerClient.PeerPresence]) {
         meshPeers = peers
+    }
+
+    /// Test hook: treat the in-memory mirror as already loaded, so `refreshHydrangeaMirrors()` runs
+    /// its reconcile instead of bailing at the load guard. The live path flips this inside
+    /// `loadHydrangeaMirrors()`, which needs a Hydrangea node to read the persisted copy from; a
+    /// test that only exercises the reconcile seeds `hydrangeaMirrors` itself and has no node.
+    func markHydrangeaMirrorsLoadedForTesting() {
+        hydrangeaMirrorsLoaded = true
     }
 
     /// Devices holding a live *inbound* connection right now (they dialed us) — refreshed on
@@ -12467,7 +12493,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             if !(projectGone || ended || expired) { next[sid] = record }
         }
         guard mirrorProjectionChanged(from: hydrangeaMirrors, to: next) else {
-            hydrangeaMirrors = next  // absorb timestamp-only churn without a disk write
+            // Absorb timestamp-only churn without a disk write, and without moving the naming
+            // generation. Every live session above had its `updatedAt` refreshed and the guard
+            // ignores that field, so this branch is the common one whenever a runner is connected —
+            // exactly when the sidebar is busiest. Bumping here would drop every bridged memo on a
+            // pass the guard just proved changes nothing the sidebar displays.
+            withoutMeshNamingBump { hydrangeaMirrors = next }
             return
         }
         hydrangeaMirrors = next
