@@ -41,7 +41,7 @@ struct WorkersPanel: View {
     /// list can't take you to, which is what the bar at the top is for.
     private var parentRow: NucleicSessionRow? {
         guard let tree, tree.anchorSession != tree.requestedSession else { return nil }
-        return store.projection.sessionRows.first { $0.id == tree.anchorSession }
+        return store.projection.sessionRow(tree.anchorSession)
     }
 
     var body: some View {

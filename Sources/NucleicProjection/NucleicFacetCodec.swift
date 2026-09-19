@@ -35,8 +35,10 @@ public enum NucleicFacetCodec {
     ) -> (value: Value?, diagnostic: NucleicFacetDiagnostic?) {
         guard let value = facets?[namespace] else { return (nil, nil) }
         do {
-            let data = try value.encodedData()
-            return (try decoder.decode(type, from: data), nil)
+            // Decoded in place. Round-tripping through `JSONEncoder` + `JSONDecoder` re-serialized
+            // and re-parsed an already-parsed tree once per session, per project and per host on
+            // every fold — about half the fold's main-thread cost in the 0.8.1 (999) hang samples.
+            return (try decoder.decode(type, from: value), nil)
         } catch {
             return (
                 nil,
@@ -56,13 +58,15 @@ public enum NucleicFacetCodec {
         return result
     }
 
-    private static var encoder: JSONEncoder {
+    /// Shared, not computed: these were `var`s, so every facet encode/decode in the fold allocated
+    /// and configured a fresh coder before doing any work. Both are stateless once configured.
+    private static let encoder: JSONEncoder = {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         return encoder
-    }
+    }()
 
-    private static var decoder: JSONDecoder { JSONDecoder() }
+    private static let decoder = JSONValueDecoder()
 }
 
 extension SessionSummary {

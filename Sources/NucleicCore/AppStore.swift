@@ -644,7 +644,19 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// factory; tests inject a scripted one.
     public typealias BackendFactory = @Sendable (Session) -> any AgentBackend
 
-    public private(set) var projects: [Project] = []
+    public private(set) var projects: [Project] = [] {
+        didSet { meshNamingGeneration &+= 1 }
+    }
+    /// Bumped by every mutation of the state the sidebar's *cross-origin* fold reads to decide
+    /// which local project a peer's chat belongs under, and what to label its host: the project
+    /// list and its id/descriptor caches, the peer roster, the presence cards, the cloud mirror,
+    /// and this Mac's display name. `projectionSessionPool` is memoised on it — that fold resolves
+    /// every peer row against every local project, so re-deriving it per project section per
+    /// sidebar pass is the one derivation here that scales with the product of the two.
+    ///
+    /// Kept as a `didSet` on each input rather than bumped at the ~30 mutation sites: a missed
+    /// site would serve a peer's chat under the wrong project, and `didSet` cannot be missed.
+    @ObservationIgnored private(set) var meshNamingGeneration: UInt64 = 0
     /// Archived projects (hidden from the active list), most-recently-archived first.
     public private(set) var archivedProjects: [Project] = []
     /// Latest result of the sandbox base-image asset auto-update check (registry manifest-digest
@@ -668,16 +680,23 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             return summariesStorage
         }
         set {
+            summariesGeneration &+= 1
             withMutation(keyPath: \.summaries) { summariesStorage = newValue }
         }
         _modify {
             access(keyPath: \.summaries)
+            summariesGeneration &+= 1
             _$observationRegistrar.willSet(self, keyPath: \.summaries)
             defer { _$observationRegistrar.didSet(self, keyPath: \.summaries) }
             yield &summariesStorage
         }
     }
     @ObservationIgnored private var summariesStorage: [SessionSummary] = []
+    /// Bumped by every mutation of `summaries`, so a derivation over the whole array can tell
+    /// whether it is still current in constant time instead of re-deriving to find out. Bumped
+    /// per `_modify` too, which is conservative: an in-place read-modify that changes nothing
+    /// invalidates anyway, which costs a re-derivation but can never serve a stale one.
+    @ObservationIgnored private(set) var summariesGeneration: UInt64 = 0
 
     /// Every local turn that must keep executing continuously, including provisioning, approval
     /// waits, workers, and Scratch chats. The app's Smart Sleep policy observes this count and
@@ -1501,7 +1520,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// skip them, closing the one gap where pruning/tar could otherwise mutate files under an
     /// unannounced reader mid-read.
     @ObservationIgnored private var storagePinnedSessions: Set<SessionID> = []
-    private var projectsByID: [ProjectID: Project] = [:]
+    private var projectsByID: [ProjectID: Project] = [:] {
+        didSet { meshNamingGeneration &+= 1 }
+    }
     private var observers: [SessionID: Task<Void, Never>] = [:]
     /// The per-session event reducers behind `observers` (docs/MAIN_THREAD_PERFORMANCE_PLAN.md
     /// item 2). Kept alongside the observer task so the open-chat switch can retarget a
@@ -1909,7 +1930,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     @ObservationIgnored var hydrangeaNodeClientState: HydrangeaClientState = .off
     var hydrangeaNodePairingWindowID: UUID?
     /// Display name advertised to paired devices (the Mac's name).
-    public var syncHostName: String = "Mac"
+    public var syncHostName: String = "Mac" {
+        didSet { meshNamingGeneration &+= 1 }
+    }
 
     /// This host's mesh kind (docs/HYDRANGEA_RUNNER.md §3): `.mac` for the cockpit app, `.cloud`
     /// when running headless as an Hydrangea runner (`nucleicd` sets this before starting the
@@ -2027,13 +2050,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     var recentDispatches: [String: (sessionID: SessionID, at: Date)] = [:]
     /// The latest runner-presence card per host (the `runner.presence` state channel, all
     /// origins merged) — the mesh dispatcher's candidate pool. Includes this host's own card.
-    public internal(set) var runnerPresenceByHost: [String: RunnerPresence] = [:]
+    public internal(set) var runnerPresenceByHost: [String: RunnerPresence] = [:] {
+        didSet { meshNamingGeneration &+= 1 }
+    }
     /// Persisted record of the Hydrangea Cloud runner sessions this device dispatched, so the
     /// sidebar folds them under their origin *local* project (item 1) and renders them the instant
     /// the app launches — before the mesh sync server reconnects and republishes them (item 4).
     /// Keyed by the session's stable id. Loaded once from the node-owned mirror document and kept
     /// warm from live presence (`refreshHydrangeaMirrors`). Cloud-only by construction.
-    var hydrangeaMirrors: [SessionID: HydrangeaSessionMirror] = [:]
+    var hydrangeaMirrors: [SessionID: HydrangeaSessionMirror] = [:] {
+        didSet { meshNamingGeneration &+= 1 }
+    }
     private var hydrangeaMirrorsLoaded = false
     /// Hydrangea chats the user started that are still waiting for a runner (item 5). Each opens a
     /// session view immediately with live provisioning progress; the entry is cleared and the real
@@ -2070,7 +2097,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     var composerRemoteExpiryTasks: [SessionID: Task<Void, Never>] = [:]
     /// Cached repo-identity descriptors (root commit / normalized remote are stable; probing is
     /// a git round-trip we don't want on every presence publish).
-    var projectDescriptorCache: [ProjectID: ProjectDescriptor] = [:]
+    var projectDescriptorCache: [ProjectID: ProjectDescriptor] = [:] {
+        didSet { meshNamingGeneration &+= 1 }
+    }
     /// The count of chats parked in the durable mesh-dispatch queue (mesh dispatch), for a
     /// Settings/UI "N queued" affordance. Refreshed after enqueue/reconcile.
     public internal(set) var queuedMeshDispatchCount = 0
@@ -2127,6 +2156,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // A peer connecting or leaving adds or removes whole projects (and their chats' activity),
         // so the Sessions tab's order is resettled here as well as on the ingest path.
         didSet {
+            meshNamingGeneration &+= 1
             refreshOpenRemoteSessionStatus()
             refreshSidebarProjectOrder()
         }
@@ -2146,6 +2176,23 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     @ObservationIgnored let projectionEngine = NucleicProjectionEngine()
     /// Viewer-only state the wire never carries (unseen dot, keywords, answered approvals).
     @ObservationIgnored var projectionOverlays = NucleicViewerOverlayStore()
+    /// The memoised result of `projectionOverlaySnapshot()` and the inputs it was derived from.
+    @ObservationIgnored var projectionOverlayCache: NucleicViewerOverlays?
+    @ObservationIgnored var projectionOverlayCacheKey: ProjectionOverlayCacheKey?
+    /// The bridged sidebar reads, memoised per publication (see "Bridged reads" in
+    /// `AppStore+Projection.swift`). All of it is dropped wholesale when the epoch moves.
+    @ObservationIgnored var projectionBridgeEpoch: ProjectionBridgeEpoch?
+    @ObservationIgnored var projectionBridgeProjectRows:
+        [ProjectionBridgeProjectKey: [NucleicSessionRow]] = [:]
+    @ObservationIgnored var projectionBridgeProjectSummaries:
+        [ProjectionBridgeProjectKey: [SessionSummary]] = [:]
+    @ObservationIgnored var projectionBridgeLocalProjectSummaries:
+        [ProjectionBridgeLocalProjectKey: [SessionSummary]] = [:]
+    @ObservationIgnored var projectionBridgeSessionPools:
+        [ProjectionBridgeProjectKey: [SessionSummary]] = [:]
+    @ObservationIgnored var projectionBridgeRecentRows: [NucleicSessionRow]?
+    @ObservationIgnored var projectionBridgeRecentSummaries: [SessionSummary]?
+    @ObservationIgnored var projectionBridgeRemoteSummaries: [SessionSummary]?
     /// The live connection generation per host; every store mutation must carry the current one.
     @ObservationIgnored var projectionConnections: [String: HydrangeaProjectionConnectionID] = [:]
     /// The id the loopback is currently connected under. This Mac's own id is not knowable at
@@ -2164,6 +2211,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     @ObservationIgnored var projectionContentObserverTask: Task<Void, Never>?
     @ObservationIgnored var projectionFoldScheduled = false
     @ObservationIgnored var projectionFoldDeferred = false
+    /// The scheduled fold's task, so a caller that must not return until its rows are *published*
+    /// can await the coalesced fold rather than forcing its own. Deliberately never cleared: the
+    /// scheduled flag is lowered before `projectionPublish()` runs, so a newer fold can be
+    /// scheduled while an older task is still finishing, and a finished task awaits instantly.
+    @ObservationIgnored var projectionPendingFoldTask: Task<Void, Never>?
     /// FIFO tail and monotonically increasing sequence for local loopback application.
     @ObservationIgnored var projectionLocalApplicationTask: Task<Void, Never>?
     @ObservationIgnored var projectionLocalApplicationSequence: UInt64 = 0
@@ -12285,7 +12337,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // Unified projection (design §10): one fold answers for every origin. The derivation
         // below stays as the pre-first-fold fallback — see `projectionAnswers`.
         if let pooled = projectionSessionPool(
-            of: project, cloud: foldedCloudSessions(originProjectID: project.id)) {
+            of: project, cloud: { self.foldedCloudSessions(originProjectID: project.id) }) {
             return pooled
         }
         guard let hostID = project.hostID else {
