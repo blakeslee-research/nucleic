@@ -2141,7 +2141,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             }
             args += resumeArgs
             args += run.extraArgs
-            // GPT-5.6 Sol's translated upstream supports the million-token window, but Claude
+            // GPT-6 Sol's translated upstream supports the million-token window, but Claude
             // Code owns history compaction in this harness. Mirror the Settings headroom policy
             // through its process-local flag so the opt-in survives first turns and resumes.
             args += AgentContextWindowSettings.claudeLaunchArguments(for: run.model)

@@ -38,21 +38,21 @@ import Testing
 
     @Test func acceptsSupportedMaxAndSolProWireEfforts() {
         #expect(CodexAppServerBackend.acceptedReasoningEffort(
-            "max", model: "gpt-5.6-sol", codexPro: false) == "max")
+            "max", model: "gpt-6-sol", codexPro: false) == "max")
         #expect(CodexAppServerBackend.acceptedReasoningEffort(
-            "max", model: "gpt-5.6-terra", codexPro: false) == "max")
+            "max", model: "gpt-6-luna", codexPro: false) == "max")
         #expect(CodexAppServerBackend.acceptedReasoningEffort(
             "max", model: "gpt-5.5", codexPro: true) == nil)
         #expect(CodexAppServerBackend.acceptedReasoningEffort(
-            "ultra", model: "gpt-5.6-sol", codexPro: true) == "ultra")
+            "ultra", model: "gpt-6-sol", codexPro: true) == "ultra")
         #expect(CodexAppServerBackend.acceptedReasoningEffort(
-            "ultra", model: "gpt-5.6-sol", codexPro: false) == nil)
+            "ultra", model: "gpt-6-sol", codexPro: false) == nil)
         #expect(CodexAppServerBackend.acceptedReasoningEffort(
-            "ultra", model: "gpt-5.6-terra", codexPro: true) == nil)
+            "ultra", model: "gpt-6-luna", codexPro: true) == nil)
         #expect(CodexAppServerBackend.acceptedReasoningEffort(
-            "pro", model: "gpt-5.6-sol", codexPro: true) == nil)
+            "pro", model: "gpt-6-sol", codexPro: true) == nil)
         #expect(CodexAppServerBackend.acceptedReasoningEffort(
-            "unknown", model: "gpt-5.6-sol", codexPro: true) == nil)
+            "unknown", model: "gpt-6-sol", codexPro: true) == nil)
     }
 
     /// GPT-6 Astra reaches Codex only through `/override:`, so nothing else would catch it

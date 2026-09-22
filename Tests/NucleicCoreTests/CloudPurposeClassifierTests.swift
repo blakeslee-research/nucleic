@@ -46,7 +46,7 @@ import Testing
     private func cloudVerdict(_ purpose: PromptPurpose) -> PurposeVerdict {
         PurposeVerdict(
             purpose: purpose, confidence: .high, source: .cloud,
-            reason: "gpt-5.6-luna: test cloud verdict")
+            reason: "gpt-6-luna: test cloud verdict")
     }
 
     // MARK: Lane resolution

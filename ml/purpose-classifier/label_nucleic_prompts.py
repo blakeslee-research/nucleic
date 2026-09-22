@@ -31,7 +31,7 @@ DEFAULT_OUTPUT = (
     / ".artifacts"
     / "nucleic-history-first-prompts.labeled.jsonl"
 )
-DEFAULT_MODEL = "gpt-5.6-terra"
+DEFAULT_MODEL = "gpt-6-luna"
 DEFAULT_REASONING_EFFORT = "low"
 STATE_SCHEMA_VERSION = 1
 DEFAULT_BATCH_SIZE = 40

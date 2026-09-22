@@ -50,7 +50,7 @@ struct RemoteChatStartTests {
         let title = store.beginPendingNewChat(
             in: peerProject.id, message: "  look at the failing test  ", attachmentCount: 2,
             intelligenceLevel: .deep, orchestra: false,
-            model: "claude-opus-5", effort: "high", auto: true)
+            model: "claude-opus-5-5", effort: "high", auto: true)
 
         let pending = try #require(store.openPendingNewChat)
         #expect(pending.title == title)
@@ -58,7 +58,7 @@ struct RemoteChatStartTests {
         #expect(pending.message == "look at the failing test")
         #expect(pending.attachmentCount == 2)
         #expect(pending.intelligenceLevel == .deep)
-        #expect(pending.model == "claude-opus-5")
+        #expect(pending.model == "claude-opus-5-5")
         #expect(pending.effort == "high")
         #expect(pending.auto)
         #expect(pending.failure == nil)

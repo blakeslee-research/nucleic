@@ -34,7 +34,7 @@ membership and hashes are locked in `data/dataset-v1-manifest.json`.
 `rebuild_sol_high.py` is the end-to-end workflow for intentionally invalidating the old
 labels and rebuilding both classifiers from one teacher. It freezes and relabels every
 canonical public prompt, every shipped fixture, local Nucleic first-prompt history, and
-the pinned SWE-chat candidates with `gpt-5.6-sol` at high reasoning effort. The teacher
+the pinned SWE-chat candidates with `gpt-6-sol` at high reasoning effort. The teacher
 settings are not configurable in this workflow. Batches default to eight prompts and
 failed structured responses are retried up to ten times.
 
@@ -139,7 +139,7 @@ latency, energy, and residency resume only after a new float candidate qualifies
 
 `export_nucleic_prompts.py` extracts the first `userText` event from every local
 transcript. `label_nucleic_prompts.py` then removes malformed, empty, NUL-containing, and
-normalized-duplicate lines before asking `gpt-5.6-terra` to reject semantic junk and label
+normalized-duplicate lines before asking `gpt-6-luna` to reject semantic junk and label
 the retained prompts. The result uses the exact canonical seven-field source-data
 contract. All generated files stay under the gitignored `.artifacts/` directory because
 they contain private prompt history.

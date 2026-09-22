@@ -169,7 +169,7 @@ struct SessionControllerTests {
             level: .deep,
             backend: .codex,
             resolution: IntelligenceRouter.Resolution(
-                model: "gpt-5.6-sol", effort: "xhigh",
+                model: "gpt-6-sol", effort: "xhigh",
                 purpose: .frontendImpl, level: .deep,
                 reason: "Frontend implementation · Deep"))
     }
@@ -429,7 +429,7 @@ struct SessionControllerTests {
             backend: backend, effort: "high", conversational: true)
         defer { cleanup() }
 
-        await controller.setModel("gpt-5.6-sol")
+        await controller.setModel("gpt-6-sol")
         await controller.setRoutingNote(RoutingNote(
             purpose: .debugging, level: .deep,
             reason: "Debugging · Deep — strongest diagnosis route. Classified by: purpose-debugging score 0.9"))
@@ -444,7 +444,7 @@ struct SessionControllerTests {
         #expect(chunk.routing == PromptRoutingDecision(
             purpose: PromptPurpose.debugging.rawValue,
             level: IntelligenceLevel.deep.rawValue,
-            model: "gpt-5.6-sol",
+            model: "gpt-6-sol",
             effort: "high",
             reason: "Debugging · Deep — strongest diagnosis route. Classified by: purpose-debugging score 0.9"))
 
@@ -470,7 +470,7 @@ struct SessionControllerTests {
             Issue.record("expected persisted user transcript event")
             return
         }
-        #expect(persisted.routing?.model == "gpt-5.6-sol")
+        #expect(persisted.routing?.model == "gpt-6-sol")
         #expect(persisted.routing?.purpose == PromptPurpose.debugging.rawValue)
     }
 
@@ -986,7 +986,7 @@ struct SessionControllerTests {
         }
         let newBackend = ScriptedBackend { e, _ in
             e.emit(.sessionStarted(SessionStarted(
-                backendSessionID: "new-native", model: "gpt-5.6-sol", cwd: "/tmp",
+                backendSessionID: "new-native", model: "gpt-6-sol", cwd: "/tmp",
                 toolNames: [])))
             e.emit(.assistantText(TextChunk(
                 messageID: "new-answer", text: "Frontend work is underway.", isPartial: false)))
@@ -1010,7 +1010,7 @@ struct SessionControllerTests {
             reason: "context-switched from backendImpl: Frontend implementation · Deep")
         let divider = "⇄ Context switched — Backend implementation → Frontend implementation"
         try await controller.switchEngine(
-            to: "gpt-5.6-sol", effort: "xhigh", backendID: .codex,
+            to: "gpt-6-sol", effort: "xhigh", backendID: .codex,
             backend: newBackend, routingNote: newRouting, dividerText: divider)
 
         let switched = await controller.snapshot.session
@@ -1018,7 +1018,7 @@ struct SessionControllerTests {
         #expect(switched.backend == .codex)
         #expect(switched.backendSessionID == nil)
         #expect(switched.nativeTranscriptPath == nil)
-        #expect(switched.model == "gpt-5.6-sol")
+        #expect(switched.model == "gpt-6-sol")
         #expect(switched.effort == "xhigh")
         #expect(switched.routedPurpose == PromptPurpose.frontendImpl.rawValue)
         #expect(switched.routedLevel == IntelligenceLevel.deep.rawValue)
@@ -1027,7 +1027,7 @@ struct SessionControllerTests {
         #expect(persistedSwitch.backend == .codex)
         #expect(persistedSwitch.backendSessionID == nil)
         #expect(persistedSwitch.nativeTranscriptPath == nil)
-        #expect(persistedSwitch.model == "gpt-5.6-sol")
+        #expect(persistedSwitch.model == "gpt-6-sol")
         #expect(persistedSwitch.effort == "xhigh")
 
         // An accepted switch starts nothing: the brief waits (durably) for the next message.
@@ -1042,7 +1042,7 @@ struct SessionControllerTests {
 
         let firstNewRun = try #require(newBackend.lastRun)
         #expect(newBackend.lastResume == nil)
-        #expect(firstNewRun.model == "gpt-5.6-sol")
+        #expect(firstNewRun.model == "gpt-6-sol")
         #expect(firstNewRun.effort == "xhigh")
         #expect(firstNewRun.prompt.plainText?.contains("--- HANDOVER BRIEF ---\n\(brief)") == true)
         #expect(firstNewRun.prompt.plainText?.contains(
@@ -1088,7 +1088,7 @@ struct SessionControllerTests {
             let current = turn.get() + 1
             turn.set(current)
             emitter.emit(.sessionStarted(SessionStarted(
-                backendSessionID: "old-native", model: "claude-opus-5", cwd: "/tmp",
+                backendSessionID: "old-native", model: "claude-opus-5-5", cwd: "/tmp",
                 toolNames: [])))
             let reply = current == 1 ? "The API implementation is complete." : briefText
             emitter.emit(.thinking(TextChunk(
@@ -1111,11 +1111,11 @@ struct SessionControllerTests {
             session: session, controller: controller, events: before,
             target: handoverTarget())
 
-        #expect(brief.provenance == .outgoingAgent(model: "claude-opus-5"))
+        #expect(brief.provenance == .outgoingAgent(model: "claude-opus-5-5"))
         #expect(brief.markdown.contains("Next, build the settings UI"))
         #expect(backend.lastResume?.prompt?.plainText?.contains(
             "Do not use any tools") == true)
-        #expect(backend.lastResume?.prompt?.plainText?.contains("gpt-5.6-sol") == true)
+        #expect(backend.lastResume?.prompt?.plainText?.contains("gpt-6-sol") == true)
 
         // Neither the machine prompt nor the brief it produced may reach the record: not the live
         // transcript, and not the on-disk JSONL the render index reads back.
@@ -1160,7 +1160,7 @@ struct SessionControllerTests {
                 let current = turn.get() + 1
                 turn.set(current)
                 emitter.emit(.sessionStarted(SessionStarted(
-                    backendSessionID: "old-native", model: "claude-opus-5", cwd: "/tmp",
+                    backendSessionID: "old-native", model: "claude-opus-5-5", cwd: "/tmp",
                     toolNames: [])))
                 if current == 1 {
                     emitter.emit(.fileChange(FileChange(
@@ -1212,7 +1212,7 @@ struct SessionControllerTests {
             let current = turn.get() + 1
             turn.set(current)
             emitter.emit(.sessionStarted(SessionStarted(
-                backendSessionID: "old-native", model: "claude-opus-5", cwd: "/tmp",
+                backendSessionID: "old-native", model: "claude-opus-5-5", cwd: "/tmp",
                 toolNames: [])))
             if current == 1 {
                 emitter.emit(.assistantText(TextChunk(
@@ -1244,7 +1244,7 @@ struct SessionControllerTests {
     @Test func digestHandoverIncludesStructuredSessionFacts() async throws {
         var session = Session(
             id: .generate(), projectID: .generate(), backend: .codex,
-            title: "API migration", model: "gpt-5.6-sol", effort: "xhigh",
+            title: "API migration", model: "gpt-6-sol", effort: "xhigh",
             transcriptPath: "/tmp/digest.jsonl", createdAt: fixedNow, updatedAt: fixedNow)
         session.diffStat = DiffStat(filesChanged: 2, added: 40, removed: 7)
         let events = [
@@ -1285,7 +1285,7 @@ struct SessionControllerTests {
         await waitForStatus(liveController, .awaitingInput)
         do {
             try await liveController.switchEngine(
-                to: "gpt-5.6-sol", effort: "high", backendID: .codex,
+                to: "gpt-6-sol", effort: "high", backendID: .codex,
                 backend: replacement,
                 routingNote: RoutingNote(
                     purpose: .frontendImpl, level: .balanced, reason: "frontend"),
@@ -1305,7 +1305,7 @@ struct SessionControllerTests {
         await terminalController.join()
         do {
             try await terminalController.switchEngine(
-                to: "gpt-5.6-sol", effort: "high", backendID: .codex,
+                to: "gpt-6-sol", effort: "high", backendID: .codex,
                 backend: replacement,
                 routingNote: RoutingNote(
                     purpose: .frontendImpl, level: .balanced, reason: "frontend"),
@@ -1321,7 +1321,7 @@ struct SessionControllerTests {
         let oldBackend = ScriptedBackend { e, _ in simpleTurn(e) }
         let newBackend = ScriptedBackend { e, _ in
             e.emit(.sessionStarted(SessionStarted(
-                backendSessionID: "new-native", model: "gpt-5.6-sol", cwd: "/tmp",
+                backendSessionID: "new-native", model: "gpt-6-sol", cwd: "/tmp",
                 toolNames: [])))
             e.emit(.assistantText(TextChunk(
                 messageID: UUID().uuidString, text: "new answer", isPartial: false)))
@@ -1335,7 +1335,7 @@ struct SessionControllerTests {
         await controller.start(prompt: AgentInput(text: "old prompt"))
         await controller.join()
         try await controller.switchEngine(
-            to: "gpt-5.6-sol", effort: "high", backendID: .codex,
+            to: "gpt-6-sol", effort: "high", backendID: .codex,
             backend: newBackend,
             routingNote: RoutingNote(
                 purpose: .frontendImpl, level: .balanced, reason: "frontend"),

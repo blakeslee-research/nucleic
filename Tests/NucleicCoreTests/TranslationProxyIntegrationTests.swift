@@ -130,7 +130,7 @@ import Testing
         let active = ActiveTargetSet()
         let providerCalls = Recorder()
         let anthropicCalls = Recorder()
-        let openAI = try target("gpt-5.6-sol")
+        let openAI = try target("gpt-6-sol")
         let xAI = try target("grok-build")
         let dispatcher = TranslatingUpstream.makeDispatching(
             activeTranslationTargets: { await active.get() },
@@ -166,13 +166,13 @@ import Testing
         await active.set([openAI])
         let translated = ClaudeTokenProxy.UpstreamRequest(
             method: "POST", path: "/v1/messages", headers: [],
-            body: Data(#"{"model":"gpt-5.6-sol","messages":[],"stream":true}"#.utf8))
+            body: Data(#"{"model":"gpt-6-sol","messages":[],"stream":true}"#.utf8))
         #expect(try await dispatcher(translated).status == 200)
         #expect(providerCalls.calls.count == 1)
 
         let openAIBackground = ClaudeTokenProxy.UpstreamRequest(
             method: "POST", path: "/v1/messages", headers: [],
-            body: Data(#"{"model":"gpt-5.6-luna","messages":[],"stream":true}"#.utf8))
+            body: Data(#"{"model":"gpt-6-luna","messages":[],"stream":true}"#.utf8))
         #expect(try await dispatcher(openAIBackground).status == 200)
         let mixedCaseOpenAI = ClaudeTokenProxy.UpstreamRequest(
             method: "POST", path: "/v1/messages", headers: [],
@@ -182,7 +182,7 @@ import Testing
 
         let claude = ClaudeTokenProxy.UpstreamRequest(
             method: "POST", path: "/v1/messages", headers: [],
-            body: Data(#"{"model":"claude-opus-5","messages":[]}"#.utf8))
+            body: Data(#"{"model":"claude-opus-5-5","messages":[]}"#.utf8))
         #expect(try await dispatcher(claude).status == 201)
         #expect(anthropicCalls.calls.count == 4)
 
@@ -228,19 +228,19 @@ import Testing
     @Test func openAIRequestAndSSETranslateEndToEndThroughProxyServe() async throws {
         let recorder = Recorder()
         let upstream = TranslatingUpstream.make(
-            target: try target("gpt-5.6-sol"),
+            target: try target("gpt-6-sol"),
             credentials: { _ in ["sk-real-openai"] },
             upstream: { baseURL, request in
                 recorder.append(baseURL: baseURL, request: request)
                 return response(status: 200, chunks: [
-                    frame("response.created", #"{"type":"response.created","response":{"id":"resp_proxy","model":"gpt-5.6-sol"}}"#),
+                    frame("response.created", #"{"type":"response.created","response":{"id":"resp_proxy","model":"gpt-6-sol"}}"#),
                     frame("response.output_text.delta", #"{"type":"response.output_text.delta","item_id":"item_1","output_index":0,"delta":"hello"}"#),
                     frame("response.output_text.done", #"{"type":"response.output_text.done","item_id":"item_1","output_index":0,"text":"hello"}"#),
                     frame("response.completed", #"{"type":"response.completed","response":{"id":"resp_proxy","status":"completed","output":[],"usage":{"input_tokens":7,"output_tokens":1}}}"#),
                 ])
             })
         let proxy = ClaudeTokenProxy(tokenProvider: { "inbound-claude-oauth" }, upstream: upstream)
-        let anthropicBody = Data(#"{"model":"gpt-5.6-sol","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"stream":true}"#.utf8)
+        let anthropicBody = Data(#"{"model":"gpt-6-sol","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"stream":true}"#.utf8)
         let writer = Writer()
 
         await proxy.serve(
@@ -266,7 +266,7 @@ import Testing
                 || $0.name.lowercased().hasPrefix("anthropic-")
         })
         let translated = try JSONValue(parsing: call.request.body)
-        #expect(translated["model"]?.stringValue == "gpt-5.6-sol")
+        #expect(translated["model"]?.stringValue == "gpt-6-sol")
         #expect(translated["stream"]?.boolValue == true)
         #expect(translated["input"]?[0]?["role"]?.stringValue == "user")
 
@@ -281,7 +281,7 @@ import Testing
 
     @Test func transportFailureClosesOpenBlockBeforeDeltaAndTerminalError() async throws {
         let upstream = TranslatingUpstream.make(
-            target: try target("gpt-5.6-sol"),
+            target: try target("gpt-6-sol"),
             credentials: { _ in ["key"] },
             upstream: { _, _ in
                 ClaudeTokenProxy.UpstreamResponse(
@@ -299,7 +299,7 @@ import Testing
             })
         let request = ClaudeTokenProxy.UpstreamRequest(
             method: "POST", path: "/v1/messages", headers: [],
-            body: Data(#"{"model":"gpt-5.6-sol","messages":[],"stream":true}"#.utf8))
+            body: Data(#"{"model":"gpt-6-sol","messages":[],"stream":true}"#.utf8))
         let response = try await upstream(request)
         let output = String(decoding: try await collect(response), as: UTF8.self)
         let blockStop = try #require(output.range(of: "event: content_block_stop"))
@@ -313,17 +313,17 @@ import Testing
     @Test func streamFalseReturnsAnthropicJSONOnOpenAIAndXAI() async throws {
         let openAICalls = Recorder()
         let openAI = TranslatingUpstream.make(
-            target: try target("gpt-5.6-sol"),
+            target: try target("gpt-6-sol"),
             credentials: { _ in ["openai-key"] },
             upstream: { baseURL, request in
                 openAICalls.append(baseURL: baseURL, request: request)
                 return response(
                     status: 200, contentType: "application/json",
-                    chunks: [Data(#"{"id":"resp_json","model":"gpt-5.6-sol","status":"completed","output":[{"type":"message","id":"item_1","content":[{"type":"output_text","text":"hello"}]}],"usage":{"input_tokens":12,"input_tokens_details":{"cached_tokens":2},"output_tokens":3}}"#.utf8)])
+                    chunks: [Data(#"{"id":"resp_json","model":"gpt-6-sol","status":"completed","output":[{"type":"message","id":"item_1","content":[{"type":"output_text","text":"hello"}]}],"usage":{"input_tokens":12,"input_tokens_details":{"cached_tokens":2},"output_tokens":3}}"#.utf8)])
             })
         let openAIRequest = ClaudeTokenProxy.UpstreamRequest(
             method: "POST", path: "/v1/messages", headers: [],
-            body: Data(#"{"model":"gpt-5.6-sol","messages":[],"stream":false}"#.utf8))
+            body: Data(#"{"model":"gpt-6-sol","messages":[],"stream":false}"#.utf8))
         let openAIResponse = try await openAI(openAIRequest)
         #expect(header("content-type", in: openAIResponse.headers) == "application/json")
         let openAIData = try await collect(openAIResponse)
@@ -367,14 +367,14 @@ import Testing
 
     @Test func localCountTokensAndHelloRoutesNeverReachProvider() async throws {
         let upstream = TranslatingUpstream.make(
-            target: try target("gpt-5.6-terra"),
+            target: try target("gpt-6-luna"),
             credentials: { _ in ["unused"] },
             upstream: { _, _ in
                 Issue.record("local route unexpectedly reached the provider")
                 return response(status: 500, chunks: [])
             })
         let proxy = ClaudeTokenProxy(tokenProvider: { nil }, upstream: upstream)
-        let countBody = Data(#"{"model":"gpt-5.6-terra","messages":[{"role":"user","content":"count this text"}],"tools":[]}"#.utf8)
+        let countBody = Data(#"{"model":"gpt-6-luna","messages":[{"role":"user","content":"count this text"}],"tools":[]}"#.utf8)
         let countWriter = Writer()
         await proxy.serve(
             reader: Reader(request(path: "/v1/messages/count_tokens", body: countBody)),
@@ -393,7 +393,7 @@ import Testing
     @Test func upstream401RetriesExactlyOnceWithSecondCredential() async throws {
         let recorder = Recorder()
         let upstream = TranslatingUpstream.make(
-            target: try target("gpt-5.6-luna"),
+            target: try target("gpt-6-luna"),
             credentials: { _ in ["first-key", "second-key", "third-key"] },
             upstream: { baseURL, request in
                 recorder.append(baseURL: baseURL, request: request)
@@ -406,7 +406,7 @@ import Testing
             })
         let proxy = ClaudeTokenProxy(tokenProvider: { nil }, upstream: upstream)
         let writer = Writer()
-        let payload = Data(#"{"model":"gpt-5.6-luna","max_tokens":8,"messages":[],"stream":true}"#.utf8)
+        let payload = Data(#"{"model":"gpt-6-luna","max_tokens":8,"messages":[],"stream":true}"#.utf8)
         await proxy.serve(reader: Reader(request(body: payload)), writer: writer)
 
         let calls = recorder.calls
@@ -422,7 +422,7 @@ import Testing
 
     @Test func emptyCredentialsProduceLegibleAnthropicAuthenticationError() async throws {
         let upstream = TranslatingUpstream.make(
-            target: try target("gpt-5.6-sol"),
+            target: try target("gpt-6-sol"),
             credentials: { _ in [] },
             upstream: { _, _ in
                 Issue.record("credential-less request unexpectedly reached the provider")
@@ -430,7 +430,7 @@ import Testing
             })
         let proxy = ClaudeTokenProxy(tokenProvider: { nil }, upstream: upstream)
         let writer = Writer()
-        let payload = Data(#"{"model":"gpt-5.6-sol","max_tokens":8,"messages":[]}"#.utf8)
+        let payload = Data(#"{"model":"gpt-6-sol","max_tokens":8,"messages":[]}"#.utf8)
         await proxy.serve(reader: Reader(request(body: payload)), writer: writer)
 
         let output = String(decoding: writer.data, as: UTF8.self)
@@ -521,7 +521,7 @@ import Testing
         let session = Session(
             id: sessionID, projectID: .generate(), backend: .claudeCode,
             backendSessionID: "native-session", title: "translated resume", status: .idle,
-            worktreePath: "/tmp", model: "gpt-5.6-sol", effort: "orchestra",
+            worktreePath: "/tmp", model: "gpt-6-sol", effort: "orchestra",
             transcriptPath: transcriptURL.path, createdAt: now, updatedAt: now)
         let controller = SessionController(
             session: session, backend: backend, transcript: writer, conversational: true,
@@ -531,7 +531,7 @@ import Testing
         await controller.join()
 
         let resume = try #require(backend.lastResume)
-        #expect(resume.model == "gpt-5.6-sol")
+        #expect(resume.model == "gpt-6-sol")
         #expect(resume.effort == "xhigh")
     }
 
@@ -540,7 +540,7 @@ import Testing
         let path = "/tmp/nuc-translation-\(UUID().uuidString.prefix(8)).sock"
         let registry = ApprovalServerRegistry()
         defer { try? FileManager.default.removeItem(atPath: path) }
-        let openAI = try target("gpt-5.6-sol")
+        let openAI = try target("gpt-6-sol")
         let xAI = try target("grok-build")
 
         let acquiredOpenAI = await registry.acquireTokenProxy(

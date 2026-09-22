@@ -14,7 +14,7 @@ import Testing
 @MainActor
 @Suite struct RemoteSessionRoutingTests {
     private func summary(
-        routedLevel: Int?, routedPurpose: String?, model: String? = "claude-opus-5",
+        routedLevel: Int?, routedPurpose: String?, model: String? = "claude-opus-5-5",
         effort: String? = "high"
     ) -> WireSessionSummary {
         WireSessionSummary(
@@ -33,7 +33,7 @@ import Testing
         #expect(session.routedLevel == IntelligenceLevel.deep.rawValue)
         #expect(session.routedPurpose == PromptPurpose.backendImpl.rawValue)
         // The pair the level resolved to still comes across unchanged.
-        #expect(session.model == "claude-opus-5")
+        #expect(session.model == "claude-opus-5-5")
         #expect(session.effort == "high")
     }
 

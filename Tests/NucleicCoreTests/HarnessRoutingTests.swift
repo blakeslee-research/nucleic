@@ -5,20 +5,20 @@ import Testing
 
 @Suite struct HarnessRoutingTests {
     private let catalogSKUs = [
-        "claude-opus-5",
+        "claude-opus-5-5",
         "claude-fable-5-1",
         "claude-opus-4-8[1m]",
         "claude-opus-4-8",
         "claude-sonnet-5",
         "claude-sonnet-4-6",
         "claude-haiku-4-5",
-        "gpt-5.6-sol",
-        "gpt-5.6-terra",
-        "gpt-5.6-luna",
+        "gpt-6-astra",
+        "gpt-6-sol",
+        "gpt-6-luna",
         "gpt-5.5",
         "gpt-5.4",
         "gpt-5.4-mini",
-        "grok-4.5",
+        "grok-4.7",
         "grok-build",
         "opencode",
         "openclaw",
@@ -42,12 +42,12 @@ import Testing
         defaults.set(true, forKey: ContainerServiceSettings.gptViaClaudeEnabledKey)
 
         for sku in [
-            "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5",
+            "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.5",
             "gpt-5.4", "gpt-5.4-mini", "o3", "o4-mini", "future-codex-model",
         ] {
             #expect(routed(sku, defaults: defaults) == .claudeCode)
         }
-        for sku in ["grok-4.5", "grok-build", "claude-opus-5", "claude-haiku-4-5"] {
+        for sku in ["grok-4.7", "grok-build", "claude-opus-5-5", "claude-haiku-4-5"] {
             #expect(routed(sku, defaults: defaults) == BackendID.forModel(sku))
         }
     }
@@ -56,10 +56,10 @@ import Testing
         let defaults = isolatedDefaults()
         defaults.set(true, forKey: ContainerServiceSettings.grokViaClaudeEnabledKey)
 
-        for sku in ["grok-4.5", "grok-build"] {
+        for sku in ["grok-4.7", "grok-build"] {
             #expect(routed(sku, defaults: defaults) == .claudeCode)
         }
-        for sku in ["gpt-5.6-sol", "gpt-5.5", "gpt-5.4-mini", "claude-opus-5"] {
+        for sku in ["gpt-6-sol", "gpt-5.5", "gpt-5.4-mini", "claude-opus-5-5"] {
             #expect(routed(sku, defaults: defaults) == BackendID.forModel(sku))
         }
     }
@@ -69,7 +69,7 @@ import Testing
         defaults.set(true, forKey: ContainerServiceSettings.gptViaClaudeEnabledKey)
         defaults.set(true, forKey: ContainerServiceSettings.grokViaClaudeEnabledKey)
 
-        for sku in ["gpt-5.6-sol", "gpt-5.5", "gpt-5.4-mini", "grok-4.5", "grok-build"] {
+        for sku in ["gpt-6-sol", "gpt-5.5", "gpt-5.4-mini", "grok-4.7", "grok-build"] {
             #expect(routed(sku, defaults: defaults) == .claudeCode)
         }
         #expect(routed("claude-sonnet-5", defaults: defaults) == .claudeCode)
@@ -81,7 +81,7 @@ import Testing
 
         #expect(
             HarnessRouting.resolvedBackend(
-                forModel: "gpt-5.6-sol",
+                forModel: "gpt-6-sol",
                 defaults: defaults,
                 environment: [HarnessRouting.gptViaClaudeEnvironmentKey: "off"])
                 == .codex)

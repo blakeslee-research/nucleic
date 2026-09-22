@@ -238,10 +238,10 @@ import Testing
         ],
         routes: [
             WireIntelligenceCatalog.Route(
-                purpose: "debugging", level: 3, model: "claude-opus-5", effort: "high",
+                purpose: "debugging", level: 3, model: "claude-opus-5-5", effort: "high",
                 reason: "Debugging · Balanced — near-flagship quality", isAvailable: true),
             WireIntelligenceCatalog.Route(
-                purpose: "debugging", level: 5, model: "claude-opus-5", effort: "max",
+                purpose: "debugging", level: 5, model: "claude-opus-5-5", effort: "max",
                 reason: "Debugging · Max — every compatible model is at its usage limit",
                 isAvailable: false),
         ],

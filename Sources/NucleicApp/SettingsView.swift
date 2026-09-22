@@ -3217,8 +3217,8 @@ private struct AgentsSettingsTab: View {
     @AppStorage(ACPAgent.genericArgumentsDefaultsKey) private var genericACPArguments = ""
     @AppStorage(ContainerServiceSettings.gptViaClaudeEnabledKey) private var gptViaClaude = false
     @AppStorage(ContainerServiceSettings.grokViaClaudeEnabledKey) private var grokViaClaude = false
-    @AppStorage(AgentContextWindowSettings.gpt56SolOneMillionEnabledKey)
-    private var gpt56SolOneMillionContext = false
+    @AppStorage(AgentContextWindowSettings.gpt6SolOneMillionEnabledKey)
+    private var gpt6SolOneMillionContext = false
 
     /// Live install + auth state per provider, populated by an async probe on appearance and
     /// re-run whenever this tab comes back into view (so logging in/out elsewhere reflects).
@@ -3356,9 +3356,9 @@ private struct AgentsSettingsTab: View {
             }
 
             Section("Model context") {
-                Toggle("1M Context for GPT-5.6 Sol", isOn: $gpt56SolOneMillionContext)
+                Toggle("1M Context for GPT-6 Sol", isOn: $gpt6SolOneMillionContext)
                 Text(
-                    "Gives GPT-5.6 Sol a one-million-token context budget and compacts around "
+                    "Gives GPT-6 Sol a one-million-token context budget and compacts around "
                         + "900K, leaving headroom for the response. Applies to Codex and to GPT "
                         + "sessions running in the Claude Code harness. Takes effect on the next "
                         + "agent turn; long-context requests can use substantially more quota.")
@@ -3511,7 +3511,7 @@ private struct AgentsSettingsTab: View {
         .onChange(of: projectMisrouteEnabled) { _, _ in pushDefaults() }
         .onChange(of: defaultIntelligenceLevel) { _, _ in pushDefaults() }
         .onChange(of: intelligencePinnedProvider) { _, _ in pushDefaults() }
-        .onChange(of: gpt56SolOneMillionContext) { _, _ in pushDefaults() }
+        .onChange(of: gpt6SolOneMillionContext) { _, _ in pushDefaults() }
     }
 
     @ViewBuilder
