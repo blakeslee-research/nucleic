@@ -82,6 +82,28 @@ EXPORT_DIR="$ROOT/dist/ios/export-$CHANNEL"
 
 IOS_VERSION_FILE="$ROOT/ios/VERSION"
 
+# Pin the RELEASE Xcode. App Store Connect accepts beta-SDK uploads to TestFlight but rejects them at
+# submission ("Unsupported SDK or Xcode version"), so never inherit `xcode-select` — a dev machine or
+# VM base routinely selects Xcode-beta.app. Default is the stable /Applications/Xcode.app (Xcode 27,
+# iOS 27.0 SDK); override with NUCLEIC_IOS_XCODE=/Applications/Xcode-X.Y.app when a newer RC ships.
+IOS_XCODE="${NUCLEIC_IOS_XCODE:-/Applications/Xcode.app}"
+IOS_MIN_SDK="${NUCLEIC_IOS_MIN_SDK:-27.0}"
+case "$(basename "$IOS_XCODE")" in
+  *[Bb]eta*) echo "ios-release: refusing beta Xcode $IOS_XCODE — App Store submission needs a release/RC Xcode." >&2; exit 1 ;;
+esac
+if [ ! -x "$IOS_XCODE/Contents/Developer/usr/bin/xcodebuild" ]; then
+  echo "ios-release: no Xcode at $IOS_XCODE (set NUCLEIC_IOS_XCODE to the release Xcode.app)." >&2
+  exit 1
+fi
+DEVELOPER_DIR="$IOS_XCODE/Contents/Developer"; export DEVELOPER_DIR
+IOS_SDK_VER="$(/usr/libexec/PlistBuddy -c 'Print :Version' \
+  "$DEVELOPER_DIR/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk/SDKSettings.plist" 2>/dev/null || true)"
+if [ -z "$IOS_SDK_VER" ] || [ "$(printf '%s\n%s\n' "$IOS_MIN_SDK" "$IOS_SDK_VER" | sort -V | head -1)" != "$IOS_MIN_SDK" ]; then
+  echo "ios-release: $IOS_XCODE ships iOS SDK '${IOS_SDK_VER:-?}', need >= $IOS_MIN_SDK." >&2
+  exit 1
+fi
+echo "▸ Xcode: $IOS_XCODE ($(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$IOS_XCODE/Contents/Info.plist" 2>/dev/null), iOS SDK $IOS_SDK_VER)"
+
 # Resolve the version. Default path: bump ios/VERSION (same mechanism as the Mac release) and,
 # unless it succeeds, restore it on exit so a failed upload doesn't spend the build number. If
 # NUCLEIC_VERSION or NUCLEIC_IOS_BUILD is set, treat it as an explicit pin and leave the file alone.
@@ -154,7 +176,7 @@ xcodebuild \
   -destination 'generic/platform=iOS' \
   -archivePath "$ARCHIVE" \
   -allowProvisioningUpdates \
-  "${AUTH[@]}" \
+  ${AUTH[@]+"${AUTH[@]}"} \
   MARKETING_VERSION="$MARKETING_VERSION" \
   CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
   NUCLEIC_CHANNEL="$CHANNEL" \
@@ -181,7 +203,7 @@ xcodebuild -exportArchive \
   -exportOptionsPlist ios/ExportOptions.plist \
   -exportPath "$EXPORT_DIR" \
   -allowProvisioningUpdates \
-  "${AUTH[@]}"
+  ${AUTH[@]+"${AUTH[@]}"}
 
 # The build is uploaded — the version is "spent". Keep the bump (the EXIT trap no longer reverts
 # ios/VERSION) and commit it so build numbers stay monotonic across uploads.
