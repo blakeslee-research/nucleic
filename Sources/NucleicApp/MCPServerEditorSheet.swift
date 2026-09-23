@@ -232,22 +232,14 @@ struct MCPServerEditorSheet: View {
 
     @ViewBuilder private var valueRows: some View {
         ForEach($draft.values) { $row in
-            HStack {
-                TextField(draft.transport == .stdio ? "NAME" : "Header", text: $row.key)
-                if row.isSecret, row.secretRef != nil {
-                    Text("••••").foregroundStyle(.secondary)
-                    Button(row.secretRef == nil ? "Set Secret" : "Replace") { row.secretRef = nil }
-                } else if row.isSecret {
-                    SecureField("Secret", text: $row.text)
-                } else { TextField("Value", text: $row.text) }
-                Toggle("Secret", isOn: $row.isSecret).labelsHidden()
-                Button(role: .destructive) { draft.values.removeAll { $0.id == row.id } } label: { Image(systemName: "minus.circle") }.buttonStyle(.borderless)
-            }
+            MCPServerValueRow(row: $row, transport: draft.transport, remove: remove)
         }
         Button { draft.values.append(.init()) } label: {
             Label(draft.transport == .stdio ? "Add Variable" : "Add Header", systemImage: "plus")
         }
     }
+
+    private func remove(_ id: UUID) { draft.values.removeAll { $0.id == id } }
 
     private func save() async {
         do {
@@ -256,5 +248,32 @@ struct MCPServerEditorSheet: View {
             }
             dismiss()
         } catch { self.error = error.localizedDescription }
+    }
+}
+
+/// One environment variable / header row.
+///
+/// Kept as its own view rather than inlined into the sheet's `ForEach` body: written inline, the
+/// row's nested closures (a delete button whose action closes over another closure) crash
+/// swift-frontend in the optimized build with "LocalDiscriminator is set multiple times". Deletion
+/// is passed in as a plain function for the same reason — it keeps the `ForEach` body free of
+/// nested closures.
+private struct MCPServerValueRow: View {
+    @Binding var row: MCPServerDraft.Value
+    let transport: MCPServerDraft.Transport
+    let remove: (UUID) -> Void
+
+    var body: some View {
+        HStack {
+            TextField(transport == .stdio ? "NAME" : "Header", text: $row.key)
+            if row.isSecret, row.secretRef != nil {
+                Text("••••").foregroundStyle(.secondary)
+                Button("Replace") { row.secretRef = nil }
+            } else if row.isSecret {
+                SecureField("Secret", text: $row.text)
+            } else { TextField("Value", text: $row.text) }
+            Toggle("Secret", isOn: $row.isSecret).labelsHidden()
+            Button(role: .destructive) { remove(row.id) } label: { Image(systemName: "minus.circle") }.buttonStyle(.borderless)
+        }
     }
 }
