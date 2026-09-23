@@ -917,11 +917,10 @@ public enum MacVMSettings {
     /// → use `latestSupported` (the newest the host can run; see docs/MACOS_VM.md §guest versions).
     public static let restoreImageURLKey = "nucleic.macvm.restoreImageURL"
 
-    /// UI-only: which entry is selected in the guest-image picker (a stable id from the hardcoded
-    /// IPSW catalog, or "" for “latest supported”). The engine reads `restoreImageURL` /
-    /// `restoreImagePath`; this just remembers the picker position so a chosen entry stays selected
-    /// across launches (including placeholder entries whose `.ipsw` isn't published yet).
-    public static let restoreImageChoiceKey = "nucleic.macvm.restoreImageChoice"
+    /// Legacy: the retired guest-image picker's selection (e.g. "macos27-devbeta"). Its presence means
+    /// the picker wrote `restoreImageURL`, so ``retireRestoreImagePicker()`` clears both. macOS 27 is
+    /// in general release, so base builds use `latestSupported` — the newest release the host can run.
+    public static let legacyRestoreImageChoiceKey = "nucleic.macvm.restoreImageChoice"
 
     /// Per-session guest resource ceilings. Applied to the cloned VM at boot; `0`/unset → the defaults.
     public static let vmCPUsKey = "nucleic.macvm.cpus"
@@ -1025,6 +1024,15 @@ public enum MacVMSettings {
         let v = (defaults.string(forKey: restoreImageURLKey) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return v.isEmpty ? nil : v
+    }
+
+    /// Drop the state left by the retired guest-image picker: its selection, and the restore-image
+    /// URL it wrote (the macOS 27 developer-beta IPSW), so base builds fall back to the latest release.
+    /// A `restoreImageURL` set by hand (no picker selection alongside it) is left as a deliberate pin.
+    public static func retireRestoreImagePicker() {
+        guard defaults.object(forKey: legacyRestoreImageChoiceKey) != nil else { return }
+        defaults.removeObject(forKey: legacyRestoreImageChoiceKey)
+        defaults.removeObject(forKey: restoreImageURLKey)
     }
 
     /// Configured SSH account name, or the default.

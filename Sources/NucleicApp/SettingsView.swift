@@ -866,8 +866,6 @@ private struct MacVMSettingsTab: View {
     @AppStorage(MacVMSettings.axAgentEnabledKey) private var axAgentEnabled = false
     @AppStorage(MacVMSettings.autoOpenVMMonitorsKey) private var autoOpenVMMonitors = false
     @AppStorage(MacVMSettings.pictureInPictureVMMonitorsKey) private var pipVMMonitors = true
-    @AppStorage(MacVMSettings.restoreImageURLKey) private var restoreImageURL = ""
-    @AppStorage(MacVMSettings.restoreImageChoiceKey) private var restoreImageChoice = "macos27-devbeta"
     @AppStorage(MacVMSettings.vmCPUsKey) private var vmCPUs = MacVMSettings.defaultVMCPUs
     @AppStorage(MacVMSettings.vmMemoryGiBKey) private var vmMemoryGiB = MacVMSettings.defaultVMMemoryGiB
     @AppStorage(MacVMSettings.maxConcurrentVMsKey)
@@ -1138,14 +1136,8 @@ private struct MacVMSettingsTab: View {
             if let buildError {
                 Text(buildError).font(.caption).foregroundStyle(.red)
             }
-            Picker("Base macOS version", selection: $restoreImageChoice) {
-                ForEach(Self.ipswCatalog) { choice in
-                    Text(choice.label).tag(choice.id)
-                }
-            }
-            .onChange(of: restoreImageChoice) { _, newValue in
-                applyIPSWChoice(newValue)
-            }
+            Text("The base installs the latest macOS release this Mac supports.")
+                .font(.caption).foregroundStyle(.secondary)
 
             includedAppsControls
 
@@ -1696,46 +1688,15 @@ private struct MacVMSettingsTab: View {
         Task { if await panel.begin() == .OK { addApps(panel.urls) } }
     }
 
-    // MARK: - Guest-image (.ipsw) catalog
+    // MARK: - Guest image
 
-    /// One selectable restore image in the hardcoded catalog. `url` is the remote `.ipsw`; an empty
-    /// `url` is a placeholder (image not published yet) that falls back to "latest supported".
-    private struct IPSWChoice: Identifiable, Hashable {
-        let id: String
-        let label: String
-        let url: String
-    }
-
-    /// Hardcoded list of guest macOS restore images offered in the picker. Selecting one writes its
-    /// `url` into the `restoreImageURL` setting (empty → clears it, i.e. latest supported).
-    private static let ipswCatalog: [IPSWChoice] = [
-        IPSWChoice(
-            id: "macos27-devbeta",
-            label: "macOS 27 Developer Beta",
-            url: "https://updates.cdn-apple.com/2026SummerSeed/"
-                + "b3d7996f-4f91-4586-842a-345c550d7d47/UniversalMac_27.0_26A5425a_Restore.ipsw"),
-        IPSWChoice(id: "macos27-publicbeta", label: "macOS 27 Public Beta", url: ""),
-    ]
-
-    /// Look up a catalog choice by its picker id.
-    private static func ipswChoice(for id: String) -> IPSWChoice? {
-        ipswCatalog.first { $0.id == id }
-    }
-
-    /// Apply a picker selection: point the restore-image URL at the chosen catalog image (empty for a
-    /// not-yet-published placeholder, which the engine treats as "latest supported").
-    private func applyIPSWChoice(_ id: String) {
-        restoreImageURL = Self.ipswChoice(for: id)?.url ?? ""
-    }
-
-    /// Resolve the picker selection on appearance: an unknown/legacy value falls back to the default
-    /// image and the chosen image's URL is kept in sync. Also clears any stale manual restore-source
-    /// overrides left by the removed "Advanced" panel so they can't silently override the picker.
+    /// The base always installs the latest macOS release the host supports. Clears the state left by
+    /// the retired guest-image picker (its macOS 27 developer-beta pin) and any stale manual
+    /// restore-source overrides from the removed "Advanced" panel so they can't silently pin a version.
     private func reconcileBaseImageChoice() {
         UserDefaults.standard.removeObject(forKey: MacVMSettings.basePrebuiltPathKey)
         UserDefaults.standard.removeObject(forKey: MacVMSettings.restoreImagePathKey)
-        if Self.ipswChoice(for: restoreImageChoice) == nil { restoreImageChoice = "macos27-devbeta" }
-        applyIPSWChoice(restoreImageChoice)
+        MacVMSettings.retireRestoreImagePicker()
     }
 
     /// Post-build status: exec-ready vs. fully computer-use-ready. Semantic AX ships in the base

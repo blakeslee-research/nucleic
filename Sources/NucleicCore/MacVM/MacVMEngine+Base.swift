@@ -691,6 +691,7 @@ extension MacVMEngine {
             }
             return url
         }
+        MacVMSettings.retireRestoreImagePicker()
         if let urlString = MacVMSettings.restoreImageURL, let remote = URL(string: urlString) {
             return try await downloadRestoreImageIfNeeded(from: remote)
         }

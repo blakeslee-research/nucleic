@@ -321,6 +321,22 @@ import UniformTypeIdentifiers
         }
     }
 
+    @Test func retiringRestoreImagePickerDropsItsBetaPinOnly() async throws {
+        let suite = UserDefaults(suiteName: "macvm-picker-\(UUID().uuidString)")!
+        await ContainerServiceSettings.withDefaults(suite) {
+            // A hand-set pin (no picker selection alongside it) survives.
+            suite.set("https://example.com/UniversalMac_27.0.ipsw", forKey: MacVMSettings.restoreImageURLKey)
+            MacVMSettings.retireRestoreImagePicker()
+            #expect(MacVMSettings.restoreImageURL == "https://example.com/UniversalMac_27.0.ipsw")
+
+            // The picker's developer-beta pin is cleared → latest supported release.
+            suite.set("macos27-devbeta", forKey: MacVMSettings.legacyRestoreImageChoiceKey)
+            MacVMSettings.retireRestoreImagePicker()
+            #expect(MacVMSettings.restoreImageURL == nil)
+            #expect(suite.object(forKey: MacVMSettings.legacyRestoreImageChoiceKey) == nil)
+        }
+    }
+
     // MARK: - Capability
 
     @Test func supportedIffNoUnsupportedReason() {
