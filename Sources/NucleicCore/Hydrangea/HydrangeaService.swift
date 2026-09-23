@@ -1,6 +1,10 @@
 import Foundation
 import NucleicProtocol
 
+private func reportHydrangeaKeyReadDiagnostic(_ diagnostic: HydrangeaKeyReadDiagnostic) {
+    HydrangeaKeyReadDiagnosticSink.report(diagnostic)
+}
+
 public struct HydrangeaServiceStoragePolicy: Sendable, Equatable {
     public let role: HydrangeaStorageRole
     public let capBytes: UInt64?
@@ -54,6 +58,58 @@ public enum HydrangeaCaptureAdmission: String, Sendable, Equatable {
     /// The eviction history could not be read and the project's heads cannot be shown to be this
     /// device's own — no project key, or a head some other device owns.
     case blockedUnverifiableHead
+}
+
+/// Why a dispatch-time project capture did not happen — the typed vocabulary
+/// ``HydrangeaService/captureProjectForDispatch(_:)`` refuses with.
+///
+/// Every case here is an *expected* answer, not a failure: a project the user has archived, a
+/// checkout mid-rebase, a working tree that would not sit still. Ordinary I/O, crypto, store and
+/// Git failures propagate unchanged rather than being folded in here, because those are bugs or
+/// broken disks and deserve their own diagnosis. Nothing in this enum is ever encoded as a string,
+/// and no refusal returns a stale or partial pin.
+public enum HydrangeaProjectCaptureError: Error, Sendable, Equatable {
+    public enum Ineligibility: Sendable, Equatable {
+        /// Missing from the service's latest active registered project inventory. This includes
+        /// archived, remote-projection-only, and ephemeral projects.
+        case notAdmitted
+        case notGitWorktree
+        case bareRepository
+        case shallowRepository
+        case partialClone
+        case gitLFS
+        case detachedHEAD
+        case operationInProgress(String)
+        case unmergedIndex
+        case captureBlocked(HydrangeaCaptureAdmission)
+        case ownerUnavailable
+        case projectKeyUnavailable
+        /// No project mutation fence is installed on this service, so the waiting reader lease a
+        /// dispatch capture must hold cannot be taken. Refusing is the only honest answer: the
+        /// alternative is a capture that races integration and session transfer with nothing
+        /// arbitrating it, which is precisely the barrier this lease exists to provide. Reachable
+        /// only in harnesses that never construct a node — ``HydrangeaNode`` always installs one.
+        case fenceUnavailable
+        /// This service's ``HydrangeaService/projectContentPolicy`` does not extend project-content
+        /// production to this project yet. Under the shipping `.localOnlyProjects` policy that is
+        /// every cloned project: the delivery plan defers their full-history base to its
+        /// all-enrolled slice, so what this device holds for them is still a thin pack negated
+        /// against `origin/<default>` — objects a receiving device is not promised and may never
+        /// be able to fetch. Refusing is the honest answer; the project is still captured on the
+        /// legacy path, it simply yields no pin.
+        case projectContentPolicyExcluded
+        /// The project's configured default branch does not resolve in its checkout, so the ref a
+        /// pin must promise first does not exist. Carries the short branch name as configured.
+        case defaultBranchMissing(String)
+        case historyCaptureBudgetExceeded(
+            dimension: HydrangeaProjectHistoryBudgetDimension,
+            limit: UInt64,
+            observedAtLeast: UInt64)
+    }
+
+    case ineligible(Ineligibility)
+    /// Three complete attempts (the initial attempt plus two retries) observed different state.
+    case captureBusy
 }
 
 /// The host-side Hydrangea orchestrator owned by the complete node
@@ -127,6 +183,25 @@ public final class HydrangeaService {
         case blocked(reason: String)
     }
 
+    /// Which enrolled projects take the segmented self-contained project-content path — marked
+    /// `full` history for both promised branches, the nil-session root checkout, the reseed, and
+    /// the materialization pin that rests on all three.
+    ///
+    /// This is a *delivery* boundary, not a preference. Removing the origin negative for a cloned
+    /// project means packing its entire graph from the root commit, which is the all-enrolled
+    /// slice's work and its risk; until that slice lands, a cloned project keeps the legacy
+    /// single thin-pack base it has always had rather than half of a new one. A project excluded
+    /// here is never materialization-ready and refuses a dispatch capture with
+    /// ``HydrangeaProjectCaptureError/Ineligibility/projectContentPolicyExcluded``.
+    public enum ProjectContentPolicy: Sendable, Equatable {
+        /// Ship default: only projects with no remote (``HydrangeaManifest/ProjectRef/localOnly``)
+        /// take the new path. They already have no origin to negate against, so their base is
+        /// whole-graph either way and the new path costs them nothing they were not already paying.
+        case localOnlyProjects
+        /// Every enrolled project takes the new path. The all-enrolled slice flips the default.
+        case allEnrolledProjects
+    }
+
     // MARK: - State
 
     public let store: HydrangeaShardStore
@@ -148,16 +223,83 @@ public final class HydrangeaService {
     private let volumeFreeProvider: @Sendable () -> UInt64?
     private var placementRoster: HydrangeaPlacementRosterSnapshot?
     /// The resuscitation-fence stamp (spec §10). Constant 1 until the fence ships (phase 4),
-    /// which will thread the real per-session generation through here.
+    /// which will thread the real per-session generation through here. Project-content writers
+    /// use their durable per-device epochs instead.
     private let ownerGeneration: UInt64 = 1
+    /// An increment is durable before its parentless checkpoint is. Reuse that allocated epoch
+    /// only during this process lifetime while publication is retried; after a restart the absence
+    /// of an exact local/peer lane is treated as loss and increments again.
+    private var pendingProjectWriterEpochs: [UUID: UInt64] = [:]
 
     private var cadences: [String: HydrangeaCadence] = [:]
     private var lastTicked: [String: Date] = [:]
+    /// Project-content cadence, beside the session cadence above and never merged with it: a
+    /// project's root checkout and base history move on their own schedule (an editor save, a
+    /// `git pull`, a branch switch), none of which is a session tick, and a project with no live
+    /// session at all still has to be captured.
+    private var projectCadences: [UUID: HydrangeaCadence] = [:]
+    private var projectLastTicked: [UUID: Date] = [:]
+    /// The canonical active project inventory of the most recent `tick(sessions:projects:now:)`.
+    /// It is what makes `.notAdmitted` answerable in Core: a dispatch capture is handed a
+    /// `ProjectInput` by a caller, and the only thing that distinguishes a live registered project
+    /// from an archived, ephemeral, or remote-projection-only one is whether the owner's data
+    /// source still resolves it. A value that differs in any field is treated as absent rather than
+    /// merged, because capturing `rootPath` B under a pass that admitted `rootPath` A pins a
+    /// directory nothing vouched for.
+    private var latestProjectInventory: [UUID: ProjectInput] = [:]
+    /// Writer lanes this process has already proven (or freshly reseeded into) a marked-`full`
+    /// materialization base for. Per launch, deliberately: the proof is about what a *build* wrote,
+    /// so a new build re-inspects rather than trusting a cache it did not produce.
+    private var materializationReadyProjects: Set<UUID> = []
+    /// Which enrolled projects take the segmented project-content path. Settable rather than an
+    /// initializer parameter so nothing that constructs a service has to know about it: the ship
+    /// default *is* production behavior until the all-enrolled slice flips it, and the durability
+    /// runtime installs its fence the same post-construction way.
+    public var projectContentPolicy: ProjectContentPolicy = .allEnrolledProjects
+    /// Why the most recent project-content pass declined to make each project
+    /// materialization-ready. Diagnostic only — nothing branches on it — but it is the difference
+    /// between a project that is quietly never ready and one whose reason can be read off. Cleared
+    /// the moment a pass does produce a valid pin.
+    public private(set) var projectContentDiagnostics: [UUID: String] = [:]
+    /// Reseed pacing (one project per producer pass). The session/inventory half starts the pass
+    /// before the producer calls each separately fenced project half. This identity is deliberately
+    /// independent of cadence state: project activity may make a project immediately due, but it
+    /// must not create another whole-repository reseed grant inside the same producer pass.
+    private var producerPassSeq: UInt64 = 0
+    private var reseedPassSeq: UInt64?
+    private var reseedGrantedThisPass = false
+    private var reseedDeferredByRotation = false
+    /// Persistent rotation point for the reseed budget, beside the eviction scan's below: the next
+    /// pass starts looking strictly *after* this UUID, so a project whose reseed keeps failing
+    /// cannot hold the budget forever while the projects below it starve.
+    private var lastReseededProjectUUID: UUID?
+    /// The node's project arbitration fence, installed by the durability runtime at construction
+    /// (`HydrangeaDurabilityRuntimeFactory.projectMutationFence`). `package` rather than `public`
+    /// because the fence type itself is package-scoped. Nil only in harnesses that never build a
+    /// node, where a dispatch capture refuses with `.ineligible(.fenceUnavailable)`.
+    package var projectMutationFence: HydrangeaProjectMutationFence?
+    /// The durability-owned record of which project keys this device *produces*, installed after
+    /// construction by `HydrangeaDurabilityRuntimeFactory.live` and only on a device that actually
+    /// escrows keys (slice-4 §3.1). Nil on a runner and in harnesses: a device that merely receives
+    /// keys through the credential mesh is not a producer and must never publish a bundle.
+    package private(set) var projectKeyInventory: HydrangeaProjectKeyProducerInventory?
+    /// Projects whose generation-1 enrollment this process has already recorded, so the per-tick
+    /// producer path does not re-read and re-validate the inventory JSON on every capture. A memo
+    /// only — the inventory itself is content-gated, so a miss costs a redundant no-op read rather
+    /// than a duplicate event, and a failed record is un-memoized so the next pass retries.
+    private var recordedKeyEnrollments: Set<UUID> = []
+    /// A post-rename directory-sync failure is reported to the caller, but the current process may
+    /// observe the installed inventory revision. Keep its revoke pending until a retry reconciles
+    /// that durable state and emits the announcement the failed call deliberately withheld.
+    private var pendingProjectKeyRevokeAnnouncements: [UUID: UInt64] = [:]
     public private(set) var snapshotInterval: TimeInterval = HydrangeaCadence.baseInterval
     private var enrollment: [UUID: Enrollment] = [:]
     /// The project-identity triple per enrolled project (§6.3 `project`), probed once —
     /// `normalizedRemote == nil` is what marks a project `localOnly` (D9).
     private var projectRefs: [UUID: HydrangeaManifest.ProjectRef] = [:]
+    private let projectHistoryCaptureBudget: HydrangeaProjectHistoryCaptureBudget
+    private var projectHistoryBudgetRefusals: [UUID: ProjectHistoryBudgetRefusal] = [:]
+    private var inFlightProjectCaptures: [UUID: InFlightProjectCapture] = [:]
     /// The mesh replication half — non-nil only while the peer client is up.
     private(set) var coordinator: HydrangeaSyncCoordinator?
     /// Persistent rotation point for bounded whole-project eviction scans.
@@ -168,18 +310,53 @@ public final class HydrangeaService {
     /// Fired on every lock-ledger append so the node can push
     /// `hydrangeaLockLedgerAdvanced` to connected mirrors (§17.5).
     public var onLockLedgerAdvanced: (@MainActor (HydrangeaHead) -> Void)?
+    /// Fired after a mutation that *actually advanced* this device's durable producer key
+    /// inventory: committed enrollment, a real escrow recovery, rotation provisioning or
+    /// activation, or a revoke. Each of those sites already asks the inventory whether anything
+    /// changed, and only a `true` fires — a replay, a duplicate record, or a failed persist is
+    /// silent, so a reconnect cannot turn into a reseal loop (slice-4 §3.3 trigger 3).
+    ///
+    /// Carries no key material and no project identity: it says "the bundle this device would
+    /// seal is no longer the one it last sealed", and the recipient re-derives the rest.
+    public var onProjectKeyInventoryChanged: (@MainActor () -> Void)?
     /// Publishes only when the bucketed storage-placement posture changes.
     public var advertisementDidChange:
         (@Sendable (HydrangeaStorageAdvertisement) async -> Void)?
     /// The per-project lock ledger (§17.2) — this host appends as lock authority (§17.3).
     public private(set) lazy var lockLedger = HydrangeaLockLedger(
-        store: store, keyProvider: { [custody] in custody.key(for: $0) })
+        store: store, keyProvider: { [custody] in
+            custody.key(for: $0, onFailure: reportHydrangeaKeyReadDiagnostic)
+        })
     /// The lock authority's fence stamp, per project (§17.3), resolved once per launch by
     /// `claimLockAuthority`. `1` for a chain this host opens or already owns; one above the
     /// incumbent's when this host succeeds a prior authority, which is what makes the claim win
     /// the §10 head-advance race. Rides the resuscitation generation once the phase 4 fence ships.
     private var lockAuthorityGeneration: [UUID: UInt64] = [:]
 
+    /// A service whose custody does **not** latch at construction. Test-only, and named to say so:
+    /// every production path must start latched so a restart cannot serve a key before startup
+    /// reconstruction has read the durable markers back (slice-4 §18).
+    public static func unsafeUnlatchedForTesting(
+        root: URL, git: GitRunner = GitRunner(),
+        escrow: (@Sendable (HydrangeaCrypto.ProjectKey, UUID) throws -> Void)? = nil,
+        recover: (@Sendable (UUID) throws -> HydrangeaCrypto.ProjectKey?)? = nil,
+        ownerDeviceID: @escaping @Sendable () -> String?,
+        selfAlwaysOn: Bool = false,
+        usageProvider: (@Sendable () async -> (total: UInt64, counted: UInt64)?)? = nil,
+        volumeFreeProvider: (@Sendable () -> UInt64?)? = nil,
+        projectHistoryCaptureBudget: HydrangeaProjectHistoryCaptureBudget = .standard
+    ) -> HydrangeaService {
+        HydrangeaService(
+            root: root, git: git, escrow: escrow, recover: recover,
+            ownerDeviceID: ownerDeviceID, selfAlwaysOn: selfAlwaysOn,
+            usageProvider: usageProvider, volumeFreeProvider: volumeFreeProvider,
+            startLatched: false, projectHistoryCaptureBudget: projectHistoryCaptureBudget)
+    }
+
+    /// `startLatched` defaults to **true**: an unlatched custody serves keys before startup
+    /// reconstruction has verified the durable markers, so the safe posture has to be the one you
+    /// get by saying nothing (slice-4 §18). Tests that need the other one say
+    /// `unsafeUnlatchedForTesting`.
     public init(
         root: URL, git: GitRunner = GitRunner(),
         escrow: (@Sendable (HydrangeaCrypto.ProjectKey, UUID) throws -> Void)? = nil,
@@ -187,21 +364,29 @@ public final class HydrangeaService {
         ownerDeviceID: @escaping @Sendable () -> String?,
         selfAlwaysOn: Bool = false,
         usageProvider: (@Sendable () async -> (total: UInt64, counted: UInt64)?)? = nil,
-        volumeFreeProvider: (@Sendable () -> UInt64?)? = nil
+        volumeFreeProvider: (@Sendable () -> UInt64?)? = nil,
+        startLatched: Bool = true,
+        projectHistoryCaptureBudget: HydrangeaProjectHistoryCaptureBudget = .standard
     ) {
-        let custody = HydrangeaKeyCustody(root: root, escrow: escrow, recover: recover)
+        let custody = HydrangeaKeyCustody(
+            root: root, escrow: escrow, recover: recover, startLatched: startLatched)
         self.custody = custody
         self.git = git
         self.ownerDeviceID = ownerDeviceID
         self.storagePolicyState = HydrangeaStoragePolicy(resolvingSelfDeviceID: ownerDeviceID)
         self.selfAlwaysOn = selfAlwaysOn
         self.usageProvider = usageProvider
+        self.projectHistoryCaptureBudget = projectHistoryCaptureBudget
         self.volumeFreeProvider = volumeFreeProvider ?? {
             Self.defaultVolumeFreeBytes(at: root)
         }
-        self.store = HydrangeaShardStore(root: root, keyProvider: { custody.key(for: $0) })
+        self.store = HydrangeaShardStore(root: root, keyProvider: {
+            custody.key(for: $0, onFailure: reportHydrangeaKeyReadDiagnostic)
+        })
         self.snapshotter = HydrangeaSnapshotter(
-            git: git, store: store, keyProvider: { custody.key(for: $0) })
+            git: git, store: store, keyProvider: {
+                custody.key(for: $0, onFailure: reportHydrangeaKeyReadDiagnostic)
+            })
     }
 
     /// Producing calls that arrived while the owner identity was unresolved, and were skipped
@@ -262,9 +447,12 @@ public final class HydrangeaService {
         if let cached = projectRefs[project.uuid] { return cached }
         let identity = try? await TransferGitProbe(git: git).repoIdentity(
             rootPath: project.rootPath)
+        let rawOrigin = try? await git.checked(
+            ["remote", "get-url", "origin"], in: project.rootPath)
         let ref = HydrangeaManifest.ProjectRef(
             uuid: project.uuid, rootCommitSHA: identity?.rootCommitSHA,
             normalizedRemote: identity?.normalizedRemote,
+            cloneURL: rawOrigin.flatMap(ProjectDescriptor.publishableCloneURL),
             localOnly: identity?.normalizedRemote == nil)
         projectRefs[project.uuid] = ref
         return ref
@@ -277,6 +465,9 @@ public final class HydrangeaService {
         snapshotInterval = interval
         for sessionID in cadences.keys {
             cadences[sessionID]?.reconfigure(baseInterval: interval)
+        }
+        for projectUUID in projectCadences.keys {
+            projectCadences[projectUUID]?.reconfigure(baseInterval: interval)
         }
     }
 
@@ -375,24 +566,82 @@ public final class HydrangeaService {
         lastTicked[sessionID] = nil
     }
 
-    /// One producer pass: snapshot every due session (worktree + history + native streams)
-    /// and extend each involved project's base-branch history chain. `AppStore` calls this on
-    /// its ticker and after turn boundaries; sessions mid-transfer/integrate are excluded by
-    /// the caller (§6 quiesce). Enrollment-blocked projects are skipped (honestly, cached).
+    private func projectCadence(for projectUUID: UUID) -> HydrangeaCadence {
+        projectCadences[projectUUID] ?? HydrangeaCadence(configuredBaseInterval: snapshotInterval)
+    }
+
+    /// The project-level counterpart of ``noteActivity(sessionID:)``: something changed the
+    /// project's own content — a checkout, a pull, an editor write a future watcher notices — so
+    /// the next pass captures it immediately instead of serving out whatever backoff a run of
+    /// quiet ticks had accumulated.
+    public func noteProjectActivity(projectUUID: UUID) {
+        projectRefs[projectUUID] = nil
+        var cadence = projectCadence(for: projectUUID)
+        cadence.recordActivity()
+        projectCadences[projectUUID] = cadence
+        // Activity resets only this project's cadence. `producerPassSeq` belongs to the producer
+        // loop, so an activity delivered between two project turns cannot mint a second reseed.
+        projectLastTicked[projectUUID] = nil
+    }
+
+    /// Unfenced harness/direct-call entry: snapshot every due session (worktree + history + native
+    /// streams) and extend each involved project's base-branch history chain. The node-owned
+    /// periodic producer calls ``tickSessions(_:projects:now:)`` and ``tickProject(_:now:)``
+    /// separately; sessions mid-transfer/integrate are excluded by the caller (§6 quiesce).
+    /// Enrollment-blocked projects are skipped (honestly, cached).
     public func tick(sessions: [SessionInput], now: Date = Date()) async {
         var projects: [UUID: ProjectInput] = [:]
         for session in sessions { projects[session.project.uuid] = session.project }
         await tick(sessions: sessions, projects: Array(projects.values), now: now)
     }
 
-    /// Batch producer entry used by the node-owned data-source boundary. Project identity is
-    /// canonicalized from the separately captured project batch; a session whose project is no
-    /// longer live is omitted rather than producing from its duplicated nested value.
+    /// Both halves of a pass, back to back and unfenced: every due session, then every admitted
+    /// project in canonical order. The direct-call entry — harnesses, and any caller that holds no
+    /// project lease of its own.
+    ///
+    /// The node's periodic producer deliberately does *not* come through here. It drives the two
+    /// halves separately so that each project's content runs under that project's *own* reader
+    /// lease, taken and dropped around one project's turn (B3); a single batch lease spanning the
+    /// whole pass made one integration wait out every other project, and made a session capture
+    /// hostage to a fence that has nothing to say about sessions. What that producer calls is
+    /// ``tickSessions(_:projects:now:)`` followed by one ``tickProject(_:now:)`` per leased project
+    /// — which is exactly what this call does, minus the leases.
     public func tick(
         sessions: [SessionInput],
         projects: [ProjectInput],
         now: Date = Date()
     ) async {
+        let canonicalProjects = Dictionary(
+            projects.map { ($0.uuid, $0) },
+            uniquingKeysWith: { _, newest in newest })
+        await tickSessions(sessions, projects: Array(canonicalProjects.values), now: now)
+        // One skip per pass, not one per project: the session half has already counted this pass
+        // and named the entry, and a project loop that counted again would turn "this pass found no
+        // owner" into a number that varies with how many projects happen to be live.
+        guard ownerDeviceID() != nil else { return }
+        for projectUUID in canonicalProjects.keys.sorted(by: { $0.uuidString < $1.uuidString }) {
+            guard let project = canonicalProjects[projectUUID] else { continue }
+            await tickProject(project, now: now)
+        }
+    }
+
+    /// The session half of a producer pass: every due session, and nothing else.
+    ///
+    /// Project identity is canonicalized from the separately captured project batch; a session
+    /// whose project is no longer live is omitted rather than producing from its duplicated nested
+    /// value. The batch is also this pass's project *inventory* — what the dispatch barrier
+    /// (``captureProjectForDispatch(_:)``) measures a caller's project against — so it is the whole
+    /// live set, not the subset whose content this pass goes on to capture.
+    ///
+    /// Nothing here consults the project mutation fence: a session capture is arbitrated by the
+    /// per-session transfer claim its caller already holds, and gating it on the project as well
+    /// would stop a chat from being snapshotted because an unrelated sibling was being integrated.
+    public func tickSessions(
+        _ sessions: [SessionInput],
+        projects: [ProjectInput],
+        now: Date = Date()
+    ) async {
+        producerPassSeq &+= 1
         await reevaluateBudget()
         guard let owner = ownerDeviceID() else {
             skipProduction("tick")
@@ -401,12 +650,13 @@ public final class HydrangeaService {
         let canonicalProjects = Dictionary(
             projects.map { ($0.uuid, $0) },
             uniquingKeysWith: { _, newest in newest })
+        latestProjectInventory = canonicalProjects
+        await snapshotter.forgetRootProbes(notIn: Set(canonicalProjects.keys))
         // Once per project per pass, not once per session: the answer is a property of the project.
         var admission: [UUID: HydrangeaCaptureAdmission] = [:]
         for projectUUID in canonicalProjects.keys {
             admission[projectUUID] = await captureAdmission(projectUUID: projectUUID)
         }
-        var touchedProjects: [UUID: ProjectInput] = [:]
         for session in sessions {
             guard let project = canonicalProjects[session.project.uuid] else { continue }
             let session = SessionInput(
@@ -420,7 +670,6 @@ public final class HydrangeaService {
             guard await enrollmentState(for: session.project) == .enrolled else { continue }
             guard admission[session.project.uuid] == .admitted else { continue }
             guard custodyKeyEnsured(for: session.project) else { continue }
-            touchedProjects[session.project.uuid] = session.project
 
             let cadence = cadence(for: session.sessionID)
             if let last = lastTicked[session.sessionID],
@@ -431,9 +680,44 @@ public final class HydrangeaService {
             lastTicked[session.sessionID] = now
             await produce(for: session, owner: owner)
         }
-        for project in touchedProjects.values {
-            await produceProjectBaseHistory(project, owner: owner)
+    }
+
+    /// One project's content — the root-branch checkout snapshot and the project's own history
+    /// chain — on its cadence.
+    ///
+    /// Called for every admitted project, not merely the ones a session touched. A project's
+    /// content is not a function of whether a chat happens to be open on it: the user pulls,
+    /// switches branch, or edits in another editor, and a materialization pin has to be able to
+    /// promise *that* state.
+    ///
+    /// This is the fenced half of a pass, and the lease belongs to the *caller*: the node's
+    /// producer holds this project's reader across this one call and drops it before moving to the
+    /// next project. Nothing below may acquire the fence itself — the nonblocking variant would
+    /// refuse against the caller's own lease, and the waiting variant would deadlock on it — so a
+    /// project whose writer is held is skipped by the caller declining to call, never by anything
+    /// here.
+    public func tickProject(_ project: ProjectInput, now: Date = Date()) async {
+        guard let owner = ownerDeviceID() else {
+            skipProduction("tickProject")
+            return
         }
+        guard await captureAdmission(projectUUID: project.uuid) == .admitted else { return }
+        guard await enrollmentState(for: project) == .enrolled else { return }
+        guard custodyKeyEnsured(for: project) else { return }
+        var cadence = projectCadence(for: project.uuid)
+        if let last = projectLastTicked[project.uuid],
+            now.timeIntervalSince(last) < cadence.interval
+        {
+            return
+        }
+        projectLastTicked[project.uuid] = now
+        let changed = await produceProjectContent(project, owner: owner)
+        if changed {
+            cadence.recordSnapshot()
+        } else {
+            cadence.recordNoOp()
+        }
+        projectCadences[project.uuid] = cadence
     }
 
     /// Immediate single-session capture (turn boundary — always snapshots, D8).
@@ -453,7 +737,14 @@ public final class HydrangeaService {
         noteActivity(sessionID: session.sessionID)
         lastTicked[session.sessionID] = Date()
         await produce(for: session, owner: owner)
-        await produceProjectBaseHistory(session.project, owner: owner)
+        // The project half is *noted*, not produced. It used to be produced here, which is now
+        // duplicate work: `tick` walks every admitted project on its own cadence, and what it
+        // produces is strictly more than this call ever did (segmented history for both promised
+        // branches plus the root checkout), so running a one-branch history capture here would
+        // only race the fuller pass with a weaker result. Resetting the project cadence keeps the
+        // promptness the old call provided: the next pass captures immediately rather than
+        // serving out whatever backoff a run of quiet ticks had accumulated.
+        noteProjectActivity(projectUUID: session.project.uuid)
     }
 
     private func produce(for session: SessionInput, owner: String) async {
@@ -541,10 +832,549 @@ public final class HydrangeaService {
         }
     }
 
-    /// The per-project base chain (§3.2 as amended): the local default branch's delta over
-    /// origin — what the §17.4 release fence rides. localOnly projects shard everything.
-    private func produceProjectBaseHistory(_ project: ProjectInput, owner: String) async {
-        _ = await produceBaseHistory(project, branch: nil, owner: owner)
+    // MARK: - Project content (§3.2 as amended: segmented history + the root checkout)
+
+    /// What one project-content pass did, for the cadence to score and the dispatch barrier to
+    /// judge. `unstable` is the barrier's answer and nothing else's: the periodic pass treats it
+    /// exactly like a no-op, because a working tree that moved under the capture will simply be
+    /// captured next time.
+    private struct ProjectContentOutcome {
+        var changed: Bool
+        /// The root checkout as it now stands — present whether it was captured or already
+        /// current, absent only when the capture barrier refused to call the tree settled.
+        var root: HydrangeaSnapshotter.RootCheckout?
+    }
+
+    private enum ProjectLaneClassification {
+        case empty
+        case ready(HydrangeaSnapshotter.RootCheckout)
+        case needsSelfContainedReseed
+        case unreadable(String)
+    }
+
+    private struct ProjectHistoryRefFingerprint: Equatable {
+        let ref: String
+        let tipSHA: String
+    }
+
+    private struct ProjectHistoryBudgetRefusal {
+        let budget: HydrangeaProjectHistoryCaptureBudget
+        let refs: [ProjectHistoryRefFingerprint]
+        let ineligibility: HydrangeaProjectCaptureError.Ineligibility
+    }
+
+    private struct InFlightProjectCapture {
+        let id: UUID
+        let task: Task<ProjectContentOutcome, Error>
+    }
+
+    /// The branch refs a project promises, in the order a pin must list them: the default branch
+    /// first, then the checked-out branch when it is a distinct attached branch.
+    ///
+    /// A detached HEAD yields the default alone here rather than throwing — the periodic pass has
+    /// no business refusing to capture a project's history because the user is looking at an old
+    /// commit, and the root capture refuses it on its own with the typed `.detachedHEAD` the
+    /// dispatch caller needs.
+    ///
+    /// The default branch is *probed*, never assumed: a project registered with a default branch
+    /// its checkout does not have (renamed trunk, a repo whose first branch was never the
+    /// configured one) would otherwise hand `rev-parse` a ref that does not resolve, and the
+    /// untyped `GitError` that came back was swallowed whole by the periodic pass. `strict`
+    /// callers — the dispatch barrier — get the typed refusal instead; the periodic pass records
+    /// a diagnostic and carries on with whatever refs do exist, because capturing the branch the
+    /// user is actually on beats capturing nothing.
+    private func promisedBranchRefs(
+        _ project: ProjectInput, strict: Bool
+    ) async throws -> [String] {
+        var refs: [String] = []
+        let defaultRef = "refs/heads/\(project.defaultBranch)"
+        if await branchRefExists(defaultRef, in: project.rootPath) {
+            refs.append(defaultRef)
+        } else if strict {
+            throw HydrangeaProjectCaptureError.ineligible(
+                .defaultBranchMissing(project.defaultBranch))
+        } else {
+            noteProjectContentDiagnostic(
+                projectUUID: project.uuid,
+                "the default branch \(project.defaultBranch) does not resolve in this checkout")
+        }
+        let head = try? await git.run(
+            ["symbolic-ref", "--quiet", "--short", "HEAD"], in: project.rootPath)
+        guard let head, head.ok else { return refs }
+        let branch = head.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !branch.isEmpty else { return refs }
+        let ref = "refs/heads/\(branch)"
+        if !refs.contains(ref) { refs.append(ref) }
+        return refs
+    }
+
+    /// Does this exact ref resolve? `--verify --quiet` so a missing ref is an exit status rather
+    /// than a diagnostic on stderr, and the full `refs/heads/...` spelling so nothing can be
+    /// satisfied by a tag or a remote-tracking ref of the same short name.
+    private func branchRefExists(_ ref: String, in repoPath: String) async -> Bool {
+        let result = try? await git.run(
+            ["rev-parse", "--verify", "--quiet", ref], in: repoPath)
+        guard let result, result.ok else { return false }
+        return !result.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Record why this project is not materialization-ready, for whoever asks later.
+    private func noteProjectContentDiagnostic(projectUUID: UUID, _ reason: String) {
+        projectContentDiagnostics[projectUUID] = reason
+    }
+
+    /// One whole project-content pass: the promised branches' history groups, then the root
+    /// checkout — in that order, because the root pack is thin against the branch tip and so
+    /// depends on that tip's objects already being sharded (the D1 coupling).
+    ///
+    /// `reseed` forces the first promised branch's group to be a parentless marked `full`; the
+    /// rest are deliberately left to their ordinary `selfContainedDelta`, parented on that full
+    /// group's final manifest, which is what makes the set one self-contained base.
+    ///
+    /// A reseeding pass also carries `laneRestarted` into *every* ref, which is what stops the
+    /// second branch from being skipped. Its tip has not moved, so the group producer's unchanged
+    /// fast path would decline to capture it — leaving the restarted chain with nothing proving
+    /// that ref, `validatedProjectPin` throwing `promisedTipMissing`, and the project silently
+    /// never ready. One reseed pass must leave every promised ref proven by the new chain.
+    ///
+    /// Errors propagate. The periodic caller absorbs them into a no-op tick; the dispatch caller
+    /// needs the typed ineligibility the snapshotter raises.
+    private func captureProjectContent(
+        _ project: ProjectInput, owner: String,
+        generation: UInt64, reseed: Bool, strict: Bool, branchRefs: [String]? = nil,
+        followUpIfJoined: Bool = false
+    ) async throws -> ProjectContentOutcome {
+        if let inFlight = inFlightProjectCaptures[project.uuid] {
+            let outcome = try await inFlight.task.value
+            if inFlightProjectCaptures[project.uuid]?.id == inFlight.id {
+                inFlightProjectCaptures[project.uuid] = nil
+            }
+            guard followUpIfJoined else { return outcome }
+            let followUpReseed: Bool
+            switch await classifyProjectLane(project, owner: owner, generation: generation) {
+            case .ready:
+                followUpReseed = false
+            case .empty, .needsSelfContainedReseed:
+                followUpReseed = true
+            case .unreadable(let reason):
+                throw HydrangeaStoreError.io(reason)
+            }
+            return try await captureProjectContent(
+                project, owner: owner, generation: generation, reseed: followUpReseed,
+                strict: true, branchRefs: branchRefs, followUpIfJoined: false)
+        }
+        let id = UUID()
+        let task = Task { @MainActor [self] in
+            try await prepareAndCommitProjectContent(
+                project, owner: owner, generation: generation, reseed: reseed,
+                strict: strict, branchRefs: branchRefs)
+        }
+        inFlightProjectCaptures[project.uuid] = InFlightProjectCapture(id: id, task: task)
+        do {
+            let outcome = try await task.value
+            if inFlightProjectCaptures[project.uuid]?.id == id {
+                inFlightProjectCaptures[project.uuid] = nil
+            }
+            return outcome
+        } catch {
+            if inFlightProjectCaptures[project.uuid]?.id == id {
+                inFlightProjectCaptures[project.uuid] = nil
+            }
+            throw error
+        }
+    }
+
+    private func prepareAndCommitProjectContent(
+        _ project: ProjectInput, owner: String,
+        generation: UInt64, reseed: Bool, strict: Bool, branchRefs: [String]?
+    ) async throws -> ProjectContentOutcome {
+        var outcome = ProjectContentOutcome(changed: false, root: nil)
+        let ref = await projectRef(for: project)
+        let promisedRefs: [String]
+        if let branchRefs {
+            promisedRefs = branchRefs
+        } else {
+            promisedRefs = try await promisedBranchRefs(project, strict: strict)
+        }
+        guard !promisedRefs.isEmpty else { return outcome }
+        let fingerprint = try await projectHistoryFingerprint(
+            project: project, refs: promisedRefs)
+        if let refusal = projectHistoryBudgetRefusals[project.uuid] {
+            if refusal.budget == projectHistoryCaptureBudget, refusal.refs == fingerprint {
+                if case .historyCaptureBudgetExceeded(let dimension, _, _) = refusal.ineligibility,
+                    dimension != .elapsedSeconds
+                {
+                    throw HydrangeaProjectCaptureError.ineligible(refusal.ineligibility)
+                }
+            }
+            projectHistoryBudgetRefusals[project.uuid] = nil
+        }
+
+        let history: HydrangeaSnapshotter.PreparedProjectHistoryCaptureOutcome
+        do {
+            history = try await snapshotter.prepareProjectHistoryCapture(
+                project: ref, repoPath: project.rootPath, refs: promisedRefs,
+                ownerDeviceID: owner, ownerGeneration: generation, reseed: reseed,
+                budget: projectHistoryCaptureBudget)
+        } catch let error as HydrangeaProjectHistoryError {
+            if case .captureBudgetExceeded(let dimension, let limit, let observedAtLeast) = error {
+                let ineligibility = HydrangeaProjectCaptureError.Ineligibility
+                    .historyCaptureBudgetExceeded(
+                        dimension: dimension, limit: limit, observedAtLeast: observedAtLeast)
+                // Content-derived limits are stable for this exact promised-tip fingerprint.
+                // Elapsed time is machine-load-dependent, so it gets no memo or time backoff: the
+                // very next capture attempt retries it with the same refs and budget.
+                if dimension == .elapsedSeconds {
+                    projectHistoryBudgetRefusals[project.uuid] = nil
+                } else {
+                    projectHistoryBudgetRefusals[project.uuid] = ProjectHistoryBudgetRefusal(
+                        budget: projectHistoryCaptureBudget, refs: fingerprint,
+                        ineligibility: ineligibility)
+                }
+                let retryPolicy = dimension == .elapsedSeconds
+                    ? "retried on the next capture attempt"
+                    : "memoized until a promised tip or the capture budget changes"
+                materializationReadyProjects.remove(project.uuid)
+                noteProjectContentDiagnostic(
+                    projectUUID: project.uuid,
+                    "project history exceeds \(dimension.rawValue) capture budget (limit \(limit), observed at least \(observedAtLeast)); clone fallback required; \(retryPolicy)")
+                throw HydrangeaProjectCaptureError.ineligible(ineligibility)
+            }
+            throw error
+        }
+
+        let root = try await snapshotter.prepareStableRootCheckout(
+            project: ref, rootPath: project.rootPath, ownerDeviceID: owner,
+            ownerGeneration: generation, exact: strict, forceCheckpoint: reseed)
+        switch root {
+        case .unstable:
+            return outcome
+        case .unchanged(let root):
+            outcome.root = root
+        case .prepared(let prepared):
+            outcome.root = prepared.checkout
+        }
+
+        if reseed {
+            guard case .prepared(let preparedHistory) = history,
+                  case .prepared(let preparedRoot) = root
+            else {
+                throw HydrangeaStoreError.io(
+                    "a project-content reseed did not prepare both required heads")
+            }
+            try await store.advanceProjectContentHeads(
+                history: preparedHistory.head, root: preparedRoot.checkout.head)
+            try await replaceProjectHistoryBranchIndex(
+                preparedHistory.branchIndexWriter, projectUUID: project.uuid)
+            outcome.changed = true
+            await announceHead(preparedHistory.head, verifiedOwner: owner)
+            await announceHead(preparedRoot.checkout.head, verifiedOwner: owner)
+        } else {
+            if case .prepared(let preparedHistory) = history {
+                try await store.advanceHead(preparedHistory.head)
+                try await replaceProjectHistoryBranchIndex(
+                    preparedHistory.branchIndexWriter, projectUUID: project.uuid)
+                outcome.changed = true
+                await announceHead(preparedHistory.head, verifiedOwner: owner)
+            }
+            if case .prepared(let preparedRoot) = root {
+                try await advancePreparedRootHead(
+                    preparedRoot.checkout.head, projectUUID: project.uuid)
+                outcome.changed = true
+                await announceHead(preparedRoot.checkout.head, verifiedOwner: owner)
+            }
+        }
+        projectHistoryBudgetRefusals[project.uuid] = nil
+        await persistProjectWriterEpochFloor(projectUUID: project.uuid, owner: owner)
+        return outcome
+    }
+
+    private func projectHistoryFingerprint(
+        project: ProjectInput, refs: [String]
+    ) async throws -> [ProjectHistoryRefFingerprint] {
+        var result: [ProjectHistoryRefFingerprint] = []
+        result.reserveCapacity(refs.count)
+        for ref in refs {
+            let tip = try await git.checked(
+                ["rev-parse", "--verify", ref], in: project.rootPath)
+            result.append(ProjectHistoryRefFingerprint(ref: ref, tipSHA: tip))
+        }
+        return result
+    }
+
+    private func replaceProjectHistoryBranchIndex(
+        _ writer: HydrangeaHistoryBranchIndex.Writer, projectUUID: UUID
+    ) async throws {
+        let index = (await store.historyBranchIndex(projectUUID: projectUUID)
+            ?? HydrangeaHistoryBranchIndex(writers: []))
+            .replacing(writer: writer)
+        try await store.replaceHistoryBranchIndex(index, projectUUID: projectUUID)
+    }
+
+    private func advancePreparedRootHead(
+        _ head: HydrangeaHead, projectUUID: UUID
+    ) async throws {
+        if head.retention?.v == HydrangeaHeadRetention.version,
+            try await store.manifest(id: head.manifestID, projectUUID: projectUUID)?.parentManifest
+                == nil
+        {
+            try await store.advanceHeadWithRetention(head)
+        } else {
+            try await store.advanceHead(head)
+        }
+    }
+
+    /// Raise this writer's durable epoch record to whatever its project-scoped lanes now publish,
+    /// and retire any epoch this process had allocated but not yet managed to publish.
+    ///
+    /// Best-effort on purpose: the content is already durable and announced by the time this runs,
+    /// and the record is a floor, so a failure here costs one redundant recovery attempt on the
+    /// next pass rather than anything the mesh can observe.
+    private func persistProjectWriterEpochFloor(projectUUID: UUID, owner: String) async {
+        guard let heads = try? await store.strictWriterHeads(projectUUID: projectUUID) else {
+            return
+        }
+        let published = heads.compactMap { storedKey, head -> UInt64? in
+            guard HydrangeaStoredHeadKey.isWriterDiscriminated(storedKey.streamKey),
+                storedKey.writerDeviceID == owner
+            else { return nil }
+            return head.ownerGeneration
+        }.max()
+        guard let published,
+            (try? await store.ensureWriterEpoch(
+                projectUUID: projectUUID, writerDeviceID: owner, atLeast: published,
+                updatedAtMs: UInt64(Date().timeIntervalSince1970 * 1_000))) != nil
+        else { return }
+        pendingProjectWriterEpochs[projectUUID] = nil
+    }
+
+    /// The periodic project pass: capture this project's content once, and say whether anything
+    /// moved so the cadence can back off on a quiet project.
+    ///
+    /// Non-throwing by design, exactly like the session pass above: a project mid-rebase, on a
+    /// detached HEAD, or with a working tree that will not sit still is an ordinary state of
+    /// affairs on a developer's machine, not something to spin the producer hot over. All of it
+    /// scores as a no-op and is retried on the next due tick.
+    private func produceProjectContent(_ project: ProjectInput, owner: String) async -> Bool {
+        guard let generation = await projectWriterGeneration(
+            projectUUID: project.uuid, owner: owner)
+        else { return false }
+        let ref = await projectRef(for: project)
+        guard projectTakesContentPath(ref) else {
+            return await produceExcludedProjectHistory(
+                project, ref: ref, owner: owner, generation: generation)
+        }
+        guard let promisedRefs = try? await promisedBranchRefs(project, strict: false),
+            !promisedRefs.isEmpty
+        else { return false }
+        let lane = await classifyProjectLane(project, owner: owner, generation: generation)
+        let reseed: Bool
+        switch lane {
+        case .ready:
+            reseed = false
+        case .empty, .needsSelfContainedReseed:
+            guard admitReseed(projectUUID: project.uuid) else {
+                materializationReadyProjects.remove(project.uuid)
+                noteProjectContentDiagnostic(
+                    projectUUID: project.uuid,
+                    "a parentless project-content pair is waiting for this pass's reseed grant")
+                return false
+            }
+            reseed = true
+        case .unreadable(let reason):
+            materializationReadyProjects.remove(project.uuid)
+            noteProjectContentDiagnostic(projectUUID: project.uuid, reason)
+            return false
+        }
+        guard let outcome = try? await captureProjectContent(
+            project, owner: owner, generation: generation, reseed: reseed,
+            strict: false, branchRefs: promisedRefs)
+        else { return false }
+        guard let root = outcome.root else {
+            // The capture barrier would not call the tree settled. Nothing was published for the
+            // root lane, so there is nothing to pin — an ordinary state of affairs, not a defect.
+            materializationReadyProjects.remove(project.uuid)
+            noteProjectContentDiagnostic(
+                projectUUID: project.uuid, "the working tree would not sit still for a capture")
+            return outcome.changed
+        }
+        do {
+            _ = try await validatedProjectPin(
+                project, owner: owner, generation: generation, root: root)
+            materializationReadyProjects.insert(project.uuid)
+            projectContentDiagnostics[project.uuid] = nil
+        } catch {
+            // Was a bare `try?`, which removed readiness and said nothing — so a reseed pass that
+            // left a promised ref unproven looked exactly like a project that had simply not been
+            // captured yet, forever. The refusal is kept here rather than thrown: the periodic
+            // pass is still a no-op tick, but a readable one.
+            materializationReadyProjects.remove(project.uuid)
+            noteProjectContentDiagnostic(
+                projectUUID: project.uuid, String(describing: error))
+        }
+        return outcome.changed
+    }
+
+    /// Does this project take the segmented project-content path under the current policy?
+    private func projectTakesContentPath(_ ref: HydrangeaManifest.ProjectRef) -> Bool {
+        switch projectContentPolicy {
+        case .allEnrolledProjects: return true
+        case .localOnlyProjects: return ref.localOnly
+        }
+    }
+
+    /// The pre-slice-2 project-content pass, kept verbatim for a project the content policy
+    /// excludes: one thin `history` pack for the default branch, negated against origin's
+    /// last-known default tip, no root checkout, no reseed, and no pin. Returns whether a new
+    /// manifest was produced, so the project cadence still backs off on a quiet project.
+    private func produceExcludedProjectHistory(
+        _ project: ProjectInput, ref: HydrangeaManifest.ProjectRef, owner: String,
+        generation: UInt64
+    ) async -> Bool {
+        materializationReadyProjects.remove(project.uuid)
+        noteProjectContentDiagnostic(
+            projectUUID: project.uuid,
+            "the project-content policy excludes this project from full-history production")
+        let captured = await produceLegacyProjectHistory(
+            project, ref: ref, branchRef: "refs/heads/\(project.defaultBranch)", owner: owner,
+            generation: generation)
+        if captured {
+            await announceHead(
+                stream: .history, sessionID: nil, project: project.uuid, owner: owner)
+        }
+        await persistProjectWriterEpochFloor(projectUUID: project.uuid, owner: owner)
+        return captured
+    }
+
+    /// The legacy origin-negated project history capture, shared by the excluded periodic pass and
+    /// the excluded release fence. Returns whether a new manifest was produced.
+    private func produceLegacyProjectHistory(
+        _ project: ProjectInput, ref: HydrangeaManifest.ProjectRef, branchRef: String,
+        owner: String, generation: UInt64
+    ) async -> Bool {
+        let originSafe = ref.localOnly ? nil : await lastKnownOriginDefault(project)
+        let produced = try? await snapshotter.snapshotHistory(
+            project: ref, sessionID: nil, repoPath: project.rootPath, ref: branchRef,
+            originSafeSHA: originSafe, ownerDeviceID: owner, ownerGeneration: generation)
+        return (produced ?? nil) != nil
+    }
+
+    /// Admit at most one reseed per producer pass, rotating by `uuidString`.
+    ///
+    /// A reseed re-packs a project's entire graph. On the first pass after an upgrade *every*
+    /// enrolled project is owed one, and the pass ran them back to back — a thundering herd of
+    /// whole-repository packs on a machine the user is trying to work on. One per pass turns that
+    /// into a rollout that finishes in as many ticks as there are projects, which is the right
+    /// trade for work nothing is waiting on. The dispatch barrier and the release fence are
+    /// deliberately exempt: something *is* waiting on those.
+    ///
+    /// `tickSessions` advances `producerPassSeq` exactly once before the separately fenced project
+    /// turns begin. Project cadence and activity never mutate it.
+    private func admitReseed(projectUUID: UUID) -> Bool {
+        if reseedPassSeq != producerPassSeq {
+            // A whole pass in which the rotation cursor was the only thing holding a reseed back
+            // means the cursor has run off the end of the roster. Clear it, so the next pass
+            // starts from the lowest UUID again instead of starving everything below it.
+            if !reseedGrantedThisPass, reseedDeferredByRotation { lastReseededProjectUUID = nil }
+            reseedPassSeq = producerPassSeq
+            reseedGrantedThisPass = false
+            reseedDeferredByRotation = false
+        }
+        guard !reseedGrantedThisPass else { return false }
+        if let last = lastReseededProjectUUID, projectUUID.uuidString <= last.uuidString {
+            reseedDeferredByRotation = true
+            return false
+        }
+        reseedGrantedThisPass = true
+        lastReseededProjectUUID = projectUUID
+        return true
+    }
+
+    /// Resolve this device's durable project-content epoch. A first capture starts at one. An
+    /// existing exact lane is resumed and raises the durable floor; a missing lane is recovered
+    /// from peers before an increment is considered. A peer that still advertises the lane but
+    /// fails a fetch is a transient failure, never evidence authorizing a new epoch.
+    private func projectWriterGeneration(projectUUID: UUID, owner: String) async -> UInt64? {
+        let localHeads: [HydrangeaStoredHeadKey: HydrangeaHead]
+        do {
+            localHeads = try await store.strictWriterHeads(projectUUID: projectUUID)
+        } catch {
+            return nil
+        }
+        let localGeneration = localHeads.compactMap { storedKey, head -> UInt64? in
+            guard HydrangeaStoredHeadKey.isWriterDiscriminated(storedKey.streamKey),
+                storedKey.writerDeviceID == owner
+            else { return nil }
+            return head.ownerGeneration
+        }.max()
+        let updatedAtMs = UInt64(Date().timeIntervalSince1970 * 1_000)
+        if let localGeneration {
+            guard let epoch = try? await store.ensureWriterEpoch(
+                projectUUID: projectUUID, writerDeviceID: owner,
+                atLeast: localGeneration, updatedAtMs: updatedAtMs)
+            else { return nil }
+            pendingProjectWriterEpochs[projectUUID] = nil
+            return epoch.ownerGeneration
+        }
+        if let pending = pendingProjectWriterEpochs[projectUUID] { return pending }
+
+        let persisted: HydrangeaWriterEpochRecord?
+        do {
+            persisted = try await store.writerEpoch(
+                projectUUID: projectUUID, writerDeviceID: owner)
+        } catch {
+            return nil
+        }
+        let peerState = await coordinator?.peerWriterHeadState() ?? [:]
+        let recoveryPeers = peerState.compactMap { peer, heads -> (String, UInt64)? in
+            let generation = heads.compactMap { storedKey, head -> UInt64? in
+                guard storedKey.streamKey.projectUUID == projectUUID,
+                    HydrangeaStoredHeadKey.isWriterDiscriminated(storedKey.streamKey),
+                    storedKey.writerDeviceID == owner
+                else { return nil }
+                return head.ownerGeneration
+            }.max()
+            return generation.map { (peer, $0) }
+        }
+        let peerGeneration = recoveryPeers.map(\.1).max()
+
+        if let peerGeneration,
+            persisted == nil || peerGeneration >= persisted!.ownerGeneration
+        {
+            guard let coordinator else { return nil }
+            do {
+                _ = try await coordinator.ensureProjectCurrent(
+                    projectUUID: projectUUID,
+                    candidates: recoveryPeers.map(\.0).sorted(), progress: { _ in })
+                let recovered = try await store.strictWriterHeads(projectUUID: projectUUID)
+                let generation = recovered.compactMap { storedKey, head -> UInt64? in
+                    guard HydrangeaStoredHeadKey.isWriterDiscriminated(storedKey.streamKey),
+                        storedKey.writerDeviceID == owner
+                    else { return nil }
+                    return head.ownerGeneration
+                }.max()
+                guard let generation,
+                    let epoch = try? await store.ensureWriterEpoch(
+                        projectUUID: projectUUID, writerDeviceID: owner,
+                        atLeast: generation, updatedAtMs: updatedAtMs)
+                else { return nil }
+                return epoch.ownerGeneration
+            } catch {
+                return nil
+            }
+        }
+
+        guard persisted != nil else { return 1 }
+        // A durable epoch with no exact recoverable lane proves this writer existed and was lost.
+        // Allocate once per process and retry publication at that value. Across a restart an
+        // unpublished value is deliberately skipped: generations only need to be monotonic, while
+        // reusing one after genuine loss could collide with unseen `(generation, seq)` content and
+        // quarantine the lane.
+        guard let incremented = try? await store.incrementWriterEpoch(
+            projectUUID: projectUUID, writerDeviceID: owner, updatedAtMs: updatedAtMs)
+        else { return nil }
+        pendingProjectWriterEpochs[projectUUID] = incremented.ownerGeneration
+        return incremented.ownerGeneration
     }
 
     /// Landing-site production (§6.6 as amended): extend the per-project base chain for
@@ -569,17 +1399,59 @@ public final class HydrangeaService {
         guard await enrollmentState(for: project) == .enrolled,
             custodyKeyEnsured(for: project)
         else { return nil }
+        guard let generation = await projectWriterGeneration(
+            projectUUID: project.uuid, owner: owner)
+        else { return nil }
         let ref = await projectRef(for: project)
-        let originSafe = ref.localOnly ? nil : await lastKnownOriginDefault(project)
-        let produced = try? await snapshotter.snapshotHistory(
-            project: ref, sessionID: nil, repoPath: project.rootPath,
-            ref: "refs/heads/\(branch ?? project.defaultBranch)", originSafeSHA: originSafe,
-            ownerDeviceID: owner, ownerGeneration: ownerGeneration)
-        if produced != nil {
-            await announceHead(stream: .history, sessionID: nil, project: project.uuid, owner: owner)
+        let branchRef = "refs/heads/\(branch ?? project.defaultBranch)"
+        var legacyCaptured = false
+        if projectTakesContentPath(ref) {
+            guard var refs = try? await promisedBranchRefs(project, strict: false) else {
+                return nil
+            }
+            if !refs.contains(branchRef) {
+                guard await branchRefExists(branchRef, in: project.rootPath) else { return nil }
+                refs.append(branchRef)
+            }
+            let reseed: Bool
+            switch await classifyProjectLane(project, owner: owner, generation: generation) {
+            case .ready:
+                reseed = false
+            case .empty, .needsSelfContainedReseed:
+                reseed = true
+            case .unreadable(let reason):
+                noteProjectContentDiagnostic(projectUUID: project.uuid, reason)
+                return nil
+            }
+            do {
+                _ = try await captureProjectContent(
+                    project, owner: owner, generation: generation, reseed: reseed,
+                    strict: false, branchRefs: refs, followUpIfJoined: true)
+            } catch {
+                return nil
+            }
+        } else {
+            // The content policy excludes this project, so its fence rides exactly the chain it
+            // always did: one thin pack over `origin/<default>`. The head is still a real fence —
+            // it covers the branch tip for every device that shares this project's origin, which
+            // before this slice was the only kind of device there was.
+            legacyCaptured = await produceLegacyProjectHistory(
+                project, ref: ref, branchRef: branchRef, owner: owner, generation: generation)
         }
-        let key = HydrangeaStreamKey(projectUUID: project.uuid, stream: .history, sessionID: nil)
-        return await store.heads(projectUUID: project.uuid)[key]
+        let storedKey = HydrangeaStoredHeadKey(
+            streamKey: HydrangeaStreamKey(
+                projectUUID: project.uuid, stream: .history, sessionID: nil),
+            writerDeviceID: owner)
+        guard let head = try? await store.strictWriterHeads(
+                projectUUID: project.uuid)[storedKey],
+            (try? await store.ensureWriterEpoch(
+                projectUUID: project.uuid, writerDeviceID: owner,
+                atLeast: head.ownerGeneration,
+                updatedAtMs: UInt64(Date().timeIntervalSince1970 * 1_000))) != nil
+        else { return nil }
+        pendingProjectWriterEpochs[project.uuid] = nil
+        if legacyCaptured { await announceHead(head, verifiedOwner: owner) }
+        return head
     }
 
     /// Landing-site production of a **session-branch** history head (§17.4: a nested child's
@@ -609,6 +1481,445 @@ public final class HydrangeaService {
         let key = HydrangeaStreamKey(
             projectUUID: session.project.uuid, stream: .history, sessionID: session.sessionID)
         return await store.heads(projectUUID: session.project.uuid)[key]
+    }
+
+    // MARK: - Materialization readiness and the dispatch capture barrier
+
+    /// The stored head key for one of a project's two writer-discriminated lanes.
+    private func projectLaneKey(
+        _ stream: HydrangeaStreamKind, projectUUID: UUID, owner: String
+    ) -> HydrangeaStoredHeadKey {
+        HydrangeaStoredHeadKey(
+            streamKey: HydrangeaStreamKey(
+                projectUUID: projectUUID, stream: stream, sessionID: nil),
+            writerDeviceID: owner)
+    }
+
+    /// Both project-scoped lane heads, read **strictly**. An unreadable heads file must never
+    /// present as an absent lane here: "absent" is what authorizes a reseed, and reseeding a lane
+    /// that is merely unreadable throws away a base that is still perfectly good.
+    private func projectLaneHeads(
+        projectUUID: UUID, owner: String, ownerGeneration: UInt64? = nil
+    ) async throws -> (history: HydrangeaHead?, root: HydrangeaHead?) {
+        let heads = try await store.strictWriterHeads(projectUUID: projectUUID)
+        let history = heads[projectLaneKey(.history, projectUUID: projectUUID, owner: owner)]
+        let root = heads[projectLaneKey(.worktreeSnapshot, projectUUID: projectUUID, owner: owner)]
+        return (
+            history: history.flatMap {
+                ownerGeneration == nil || $0.ownerGeneration == ownerGeneration ? $0 : nil
+            },
+            root: root.flatMap {
+                ownerGeneration == nil || $0.ownerGeneration == ownerGeneration ? $0 : nil
+            }
+        )
+    }
+
+    /// Walk a pinned project-history head back to its parentless start and validate the whole
+    /// closure as a self-contained marked base, returning it partitioned into capture groups.
+    ///
+    /// Deliberately the *receiver's* validator rather than a producer-side approximation of it:
+    /// the only proof worth having is that the code which will refuse this closure on some other
+    /// device accepts it here first.
+    private func validatedHistoryClosure(
+        pin: HydrangeaMaterializationPin
+    ) async throws -> [[HydrangeaRestore.HistorySegmentEntry]] {
+        let restore = HydrangeaRestore(
+            git: git, store: store, keyProvider: { [custody] in
+                custody.key(for: $0, onFailure: reportHydrangeaKeyReadDiagnostic)
+            })
+        let entries = try await restore.chain(
+            from: pin.history.manifestID, projectUUID: pin.projectUUID)
+        return try HydrangeaRestore.validateHistorySegments(entries, pin: pin)
+    }
+
+    /// Classify only this device's exact project-content lane. Absence authorizes a new paired
+    /// baseline; a receiver-recognized old partial lane authorizes a policy reseed; every other
+    /// read or validation failure is corruption/unknown and must leave both heads untouched.
+    private func classifyProjectLane(
+        _ project: ProjectInput, owner: String, generation: UInt64
+    ) async -> ProjectLaneClassification {
+        do {
+            let lanes = try await projectLaneHeads(
+                projectUUID: project.uuid, owner: owner, ownerGeneration: generation)
+            if lanes.history == nil, lanes.root == nil { return .empty }
+
+            let openedRoot: (branch: String, tipSHA: String)?
+            if let root = lanes.root {
+                let manifest = try await exactProjectLaneManifest(
+                    root, stream: .worktreeSnapshot, projectUUID: project.uuid,
+                    owner: owner, generation: generation)
+                guard let branch = manifest.branch, !branch.isEmpty,
+                      let tipSHA = manifest.branchTipSHA, !tipSHA.isEmpty
+                else {
+                    return .unreadable(
+                        "the project root-checkout head is not structurally complete")
+                }
+                openedRoot = (branch, tipSHA)
+            } else {
+                openedRoot = nil
+            }
+            if lanes.history == nil { return .needsSelfContainedReseed }
+
+            if let history = lanes.history {
+                let historyManifest = try await exactProjectLaneManifest(
+                    history, stream: .history, projectUUID: project.uuid,
+                    owner: owner, generation: generation)
+                if let root = lanes.root,
+                    (history.keyGeneration ?? 1) != (root.keyGeneration ?? 1)
+                {
+                    return .unreadable(
+                        "the project-content heads do not form one exact lane")
+                }
+                if historyManifest.historySegment == nil {
+                    try await verifyReadablePartialHistory(
+                        from: history, projectUUID: project.uuid,
+                        owner: owner, generation: generation)
+                    return .needsSelfContainedReseed
+                }
+                let probe = HydrangeaPinnedHead(
+                    projectUUID: project.uuid, stream: .history, writerDeviceID: owner,
+                    manifestID: history.manifestID, ownerGeneration: generation,
+                    snapshotSeq: history.snapshotSeq, keyGeneration: history.keyGeneration)
+                let probePin = HydrangeaMaterializationPin(
+                    sourceDeviceID: owner, projectUUID: project.uuid, history: probe,
+                    rootCheckout: probe, branches: [], headBranch: "", headTipSHA: "")
+                do {
+                    _ = try await validatedHistoryClosure(pin: probePin)
+                } catch HydrangeaRestoreError.incompleteHistoryBase {
+                    try await verifyReadablePartialHistory(
+                        from: history, projectUUID: project.uuid,
+                        owner: owner, generation: generation)
+                    return .needsSelfContainedReseed
+                }
+            }
+
+            guard let history = lanes.history, let root = lanes.root, let openedRoot else {
+                return .needsSelfContainedReseed
+            }
+            let checkout = HydrangeaSnapshotter.RootCheckout(
+                manifestID: root.manifestID, head: root,
+                branch: openedRoot.branch, tipSHA: openedRoot.tipSHA)
+            do {
+                _ = try await validatedProjectPin(
+                    project, owner: owner, generation: generation, root: checkout)
+                return .ready(checkout)
+            } catch HydrangeaRestoreError.incompleteHistoryBase {
+                return .needsSelfContainedReseed
+            } catch HydrangeaRestoreError.promisedTipMissing {
+                return .needsSelfContainedReseed
+            } catch {
+                return .unreadable("the project-content lane failed strict validation")
+            }
+        } catch {
+            return .unreadable("the project-content lane could not be read strictly")
+        }
+    }
+
+    private func exactProjectLaneManifest(
+        _ head: HydrangeaHead, stream: HydrangeaStreamKind, projectUUID: UUID,
+        owner: String, generation: UInt64
+    ) async throws -> HydrangeaManifest {
+        guard head.key.projectUUID == projectUUID, head.key.stream == stream,
+              head.key.sessionID == nil, head.ownerDeviceID == owner,
+              head.ownerGeneration == generation,
+              let manifest = try await store.manifest(
+                id: head.manifestID, projectUUID: projectUUID),
+              manifest.project.uuid == projectUUID, manifest.stream == stream,
+              manifest.sessionID == nil, manifest.ownerDeviceID == owner,
+              manifest.ownerGeneration == generation,
+              manifest.snapshotSeq == head.snapshotSeq,
+              (manifest.keyGeneration ?? 1) == (head.keyGeneration ?? 1)
+        else {
+            throw HydrangeaStoreError.io("a project-content head does not open on its exact lane")
+        }
+        guard await store.missingShards(for: manifest).isEmpty else {
+            throw HydrangeaStoreError.io("a project-content manifest has missing shards")
+        }
+        return manifest
+    }
+
+    private func verifyReadablePartialHistory(
+        from head: HydrangeaHead, projectUUID: UUID, owner: String, generation: UInt64
+    ) async throws {
+        let restore = HydrangeaRestore(
+            git: git, store: store, keyProvider: { [custody] in
+                custody.key(for: $0, onFailure: reportHydrangeaKeyReadDiagnostic)
+            })
+        let entries = try await restore.chain(from: head.manifestID, projectUUID: projectUUID)
+        guard !entries.isEmpty else {
+            throw HydrangeaRestoreError.incompleteHistoryBase
+        }
+        for entry in entries {
+            let manifest = entry.manifest
+            guard manifest.project.uuid == projectUUID, manifest.stream == .history,
+                  manifest.sessionID == nil, manifest.ownerDeviceID == owner,
+                  manifest.ownerGeneration == generation,
+                  (manifest.keyGeneration ?? 1) == (head.keyGeneration ?? 1),
+                  manifest.payloadKind == .gitPack,
+                  await store.missingShards(for: manifest).isEmpty
+            else {
+                throw HydrangeaRestoreError.invalidHistorySegments(
+                    "the old project-history lane is not a readable legacy chain")
+            }
+        }
+    }
+
+    /// Return the already-durable pin for this device's writer lane without producing anything.
+    /// This is the cold-launch preview proof: it reopens the marked full-history closure and root
+    /// snapshot with the same validator as dispatch capture, but never takes the mutation fence or
+    /// advances a head. Missing/unmarked state is an ordinary nil answer.
+    public func existingDurablePin(
+        for project: ProjectInput
+    ) async throws -> HydrangeaMaterializationPin? {
+        guard latestProjectInventory[project.uuid] == project,
+              projectHistoryBudgetRefusals[project.uuid] == nil,
+              let owner = ownerDeviceID(), !owner.isEmpty
+        else { return nil }
+        guard projectTakesContentPath(await projectRef(for: project)) else { return nil }
+        let lanes = try await projectLaneHeads(projectUUID: project.uuid, owner: owner)
+        guard let generation = lanes.history?.ownerGeneration else { return nil }
+        guard case .ready(let root) = await classifyProjectLane(
+            project, owner: owner, generation: generation)
+        else { return nil }
+        return try await validatedProjectPin(
+            project, owner: owner, generation: generation, root: root)
+    }
+
+    /// Build this project's materialization pin from its exact local writer lane and prove every
+    /// claim it makes before handing it back. Throws rather than returning a partial pin.
+    ///
+    /// What is proved, in order: both lane heads open; both manifests are project-scoped, on this
+    /// writer's exact epoch and key generation, and agree with the head coordinates naming them;
+    /// the root manifest describes the branch and tip the capture barrier settled on; the history
+    /// closure is a valid marked base; every promised ref is proven by that closure at the tip the
+    /// pin names; and every shard the closure and the root manifest reference is present on disk.
+    private func validatedProjectPin(
+        _ project: ProjectInput, owner: String, generation: UInt64,
+        root: HydrangeaSnapshotter.RootCheckout
+    ) async throws -> HydrangeaMaterializationPin {
+        guard !owner.isEmpty else {
+            throw HydrangeaStoreError.io("a pin cannot name an empty source device")
+        }
+        let lanes = try await projectLaneHeads(
+            projectUUID: project.uuid, owner: owner, ownerGeneration: generation)
+        guard let historyHead = lanes.history, let rootHead = lanes.root else {
+            throw HydrangeaRestoreError.incompleteHistoryBase
+        }
+        // The pin names the root head this capture settled on, never one the lane drifted to
+        // while the pin was being assembled.
+        guard rootHead.manifestID == root.head.manifestID else {
+            throw HydrangeaRestoreError.invalidHistorySegments(
+                "the root lane moved under the capture")
+        }
+        guard let historyManifest = try await store.manifest(
+            id: historyHead.manifestID, projectUUID: project.uuid)
+        else { throw HydrangeaRestoreError.missingManifest(historyHead.manifestID) }
+        guard let rootManifest = try await store.manifest(
+            id: rootHead.manifestID, projectUUID: project.uuid)
+        else { throw HydrangeaRestoreError.missingManifest(rootHead.manifestID) }
+
+        let keyGeneration = historyManifest.keyGeneration ?? 1
+        guard historyManifest.project.uuid == project.uuid,
+            historyManifest.stream == .history, historyManifest.sessionID == nil,
+            historyManifest.ownerDeviceID == owner,
+            historyManifest.ownerGeneration == generation,
+            historyHead.ownerGeneration == generation,
+            historyHead.snapshotSeq == historyManifest.snapshotSeq,
+            rootManifest.project.uuid == project.uuid,
+            rootManifest.stream == .worktreeSnapshot, rootManifest.sessionID == nil,
+            rootManifest.ownerDeviceID == owner,
+            rootManifest.ownerGeneration == generation,
+            rootHead.ownerGeneration == generation,
+            rootHead.snapshotSeq == rootManifest.snapshotSeq,
+            (rootManifest.keyGeneration ?? 1) == keyGeneration,
+            rootManifest.branch == root.branch, rootManifest.branchTipSHA == root.tipSHA
+        else {
+            throw HydrangeaRestoreError.invalidHistorySegments(
+                "the project's lane heads do not open as this device's own generation-"
+                    + "\(generation) lane")
+        }
+
+        let pinnedHistory = HydrangeaPinnedHead(
+            projectUUID: project.uuid, stream: .history, writerDeviceID: owner,
+            manifestID: historyHead.manifestID, ownerGeneration: generation,
+            snapshotSeq: historyManifest.snapshotSeq,
+            keyGeneration: historyManifest.keyGeneration)
+        let pinnedRoot = HydrangeaPinnedHead(
+            projectUUID: project.uuid, stream: .worktreeSnapshot, writerDeviceID: owner,
+            manifestID: rootHead.manifestID, ownerGeneration: generation,
+            snapshotSeq: rootManifest.snapshotSeq, keyGeneration: rootManifest.keyGeneration)
+        // Validated before `branches` is known, which is sound because the closure validator reads
+        // only the pinned history lane; the branches it proves are then read back out of it.
+        let groups = try await validatedHistoryClosure(
+            pin: HydrangeaMaterializationPin(
+                sourceDeviceID: owner, projectUUID: project.uuid, history: pinnedHistory,
+                rootCheckout: pinnedRoot, branches: [], headBranch: root.branch,
+                headTipSHA: root.tipSHA))
+
+        // The latest group naming a ref is the one that promises its tip. An earlier group's tip
+        // for the same ref is still contained in the closure, so nothing is lost by preferring the
+        // newest — and the newest is the only one that can equal the repository's current tip.
+        var proven: [String: String] = [:]
+        for group in groups {
+            guard let ref = group[0].manifest.branch,
+                let tip = group[0].manifest.branchTipSHA
+            else { continue }
+            proven[ref] = tip
+        }
+        var branches: [HydrangeaPinnedBranch] = []
+        var seenRefs = Set<String>()
+        for ref in [
+            "refs/heads/\(project.defaultBranch)", "refs/heads/\(root.branch)",
+        ] where seenRefs.insert(ref).inserted {
+            guard let tip = proven[ref] else {
+                throw HydrangeaRestoreError.promisedTipMissing(ref)
+            }
+            branches.append(HydrangeaPinnedBranch(ref: ref, tipSHA: tip))
+        }
+        guard branches.contains(
+            HydrangeaPinnedBranch(ref: "refs/heads/\(root.branch)", tipSHA: root.tipSHA))
+        else {
+            throw HydrangeaRestoreError.promisedTipMissing(root.tipSHA)
+        }
+
+        for group in groups {
+            for entry in group {
+                let missing = await store.missingShards(for: entry.manifest)
+                guard missing.isEmpty else {
+                    throw HydrangeaRestoreError.invalidHistorySegments(
+                        "manifest \(entry.id) references \(missing.count) missing shard(s)")
+                }
+            }
+        }
+        let missingRootShards = await store.missingShards(for: rootManifest)
+        guard missingRootShards.isEmpty else {
+            throw HydrangeaRestoreError.invalidHistorySegments(
+                "the root manifest references \(missingRootShards.count) missing shard(s)")
+        }
+
+        return HydrangeaMaterializationPin(
+            sourceDeviceID: owner, projectUUID: project.uuid, history: pinnedHistory,
+            rootCheckout: pinnedRoot, branches: branches, headBranch: root.branch,
+            headTipSHA: root.tipSHA)
+    }
+
+    /// Capture this project's content *now*, exactly, and return the pin a mesh dispatch hands to
+    /// the device that will materialize it (§ dispatch barrier).
+    ///
+    /// Refuses with ``HydrangeaProjectCaptureError`` for every expected answer — a project that is
+    /// not in the latest admitted inventory, a repository shape that cannot be reproduced, a
+    /// checkout mid-operation, a working tree that will not sit still. Ordinary I/O, crypto, store
+    /// and Git failures propagate unchanged; no refusal returns a stale or partial pin.
+    public func captureProjectForDispatch(
+        _ project: ProjectInput
+    ) async throws -> HydrangeaMaterializationPin {
+        guard latestProjectInventory[project.uuid] == project else {
+            throw HydrangeaProjectCaptureError.ineligible(.notAdmitted)
+        }
+        guard let owner = ownerDeviceID(), !owner.isEmpty else {
+            skipProduction("captureProjectForDispatch")
+            throw HydrangeaProjectCaptureError.ineligible(.ownerUnavailable)
+        }
+        let admission = await captureAdmission(projectUUID: project.uuid)
+        guard admission == .admitted else {
+            throw HydrangeaProjectCaptureError.ineligible(.captureBlocked(admission))
+        }
+        guard custodyKeyEnsured(for: project) else {
+            throw HydrangeaProjectCaptureError.ineligible(.projectKeyUnavailable)
+        }
+        // Probed fresh rather than read out of the enrollment cache: that cache holds a
+        // human-readable reason string, and this caller is owed a typed cause it can branch on.
+        // Enrollment *is* these three rules (§17.6), so answering them answers enrollment.
+        let shape = try await TransferGitProbe(git: git).repoShape(rootPath: project.rootPath)
+        if shape.isShallow {
+            throw HydrangeaProjectCaptureError.ineligible(.shallowRepository)
+        }
+        if shape.isPartialClone {
+            throw HydrangeaProjectCaptureError.ineligible(.partialClone)
+        }
+        if shape.usesLFS { throw HydrangeaProjectCaptureError.ineligible(.gitLFS) }
+        // After the shape probes, not before: a shallow or partial clone is refused for what it
+        // is, which is the more specific and more actionable answer, and stays refused after the
+        // all-enrolled slice flips the default below.
+        guard projectTakesContentPath(await projectRef(for: project)) else {
+            throw HydrangeaProjectCaptureError.ineligible(.projectContentPolicyExcluded)
+        }
+        guard let fence = projectMutationFence else {
+            throw HydrangeaProjectCaptureError.ineligible(.fenceUnavailable)
+        }
+
+        // Dispatch capture is immediate and resets the project cadence rather than waiting for
+        // its deadline — and it does so before queueing, so a long wait behind a writer does not
+        // also postpone the periodic pass that follows.
+        noteProjectActivity(projectUUID: project.uuid)
+        // Exactly one waiting reader, taken once and held across history capture, root capture,
+        // every stability retry, final-head verification and pin construction. Three admissions
+        // would be three windows for a queued writer to slip through between observations, which
+        // is precisely what this barrier exists to close. Released exactly once on either path:
+        // `defer` cannot await, so both exits are written out.
+        let lease = try await fence.acquireReader(projectUUID: project.uuid)
+        do {
+            let pin = try await captureProjectForDispatch(project, owner: owner)
+            await fence.releaseReader(lease)
+            return pin
+        } catch {
+            await fence.releaseReader(lease)
+            throw error
+        }
+    }
+
+    /// The dispatch barrier's body, run under one already-held waiting reader lease.
+    private func captureProjectForDispatch(
+        _ project: ProjectInput, owner: String
+    ) async throws -> HydrangeaMaterializationPin {
+        guard let generation = await projectWriterGeneration(
+            projectUUID: project.uuid, owner: owner)
+        else {
+            throw HydrangeaStoreError.io(
+                "the writer epoch for project \(project.uuid.uuidString) could not be resolved")
+        }
+        // The initial attempt plus two retries, each of which redoes the *entire* sequence —
+        // history decisions included — because a tree that moved may have moved a branch too.
+        var lastFailure: Error?
+        for _ in 0..<3 {
+            let reseed: Bool
+            switch await classifyProjectLane(project, owner: owner, generation: generation) {
+            case .ready:
+                reseed = false
+            case .empty, .needsSelfContainedReseed:
+                reseed = true
+            case .unreadable(let reason):
+                materializationReadyProjects.remove(project.uuid)
+                noteProjectContentDiagnostic(projectUUID: project.uuid, reason)
+                throw HydrangeaStoreError.io(reason)
+            }
+            // `strict`: a dispatch pin that cannot promise the default branch must say so with a
+            // typed cause, not quietly promise one ref fewer than the receiving device expects.
+            // Unpaced for the same reason the release fence is: a caller is blocked on this.
+            let outcome = try await captureProjectContent(
+                project, owner: owner, generation: generation, reseed: reseed,
+                strict: true, followUpIfJoined: true)
+            guard let root = outcome.root else {
+                // The barrier reported the tree unstable. Nothing was persisted for the root lane
+                // and nothing was announced; observe again.
+                lastFailure = nil
+                continue
+            }
+            do {
+                let pin = try await validatedProjectPin(
+                    project, owner: owner, generation: generation, root: root)
+                materializationReadyProjects.insert(project.uuid)
+                return pin
+            } catch {
+                // A lane that will not validate is not instability, and reporting it as
+                // `captureBusy` would hide a real defect behind a retry. Keep it, and let it out
+                // if the remaining attempts do not produce a pin.
+                materializationReadyProjects.remove(project.uuid)
+                lastFailure = error
+            }
+        }
+        if let lastFailure { throw lastFailure }
+        throw HydrangeaProjectCaptureError.captureBusy
     }
 
     /// Retire a session's producer state, on archive or delete (§7.3 rule 6). Forgets its
@@ -793,17 +2104,265 @@ public final class HydrangeaService {
         return sha.isEmpty ? nil : sha
     }
 
+    /// The project key every producer path has to hold before it writes anything, and the single
+    /// gate where a runtime's key authority is decided.
+    ///
+    /// Two different questions, depending on what this runtime is. A device that mints keys
+    /// *enrols*: generation 1 is created on first use, escrowed, and recorded in the inventory. A
+    /// recover-only device — a headless runner holding a bundle another device sealed (slice-4
+    /// §4.2) — may do no such thing, so it demands the exact generation it was given and skips when
+    /// that generation is not there. Minting a substitute there used to look like success and
+    /// produced content encrypted under a key no other device in the fleet, the project's owner
+    /// included, could ever open; for a project whose keys were revoked it also silently re-armed
+    /// the runner as a writer on a project it had been cut off from.
     private func custodyKeyEnsured(for project: ProjectInput) -> Bool {
-        _ = custody.ensureKey(for: project.uuid)
-        return custody.key(for: project.uuid) != nil
+        let key: HydrangeaCrypto.ProjectKey
+        do {
+            key = custody.canMintProjectKeys
+                ? try custody.ensureKey(for: project.uuid)
+                : try custody.requireExistingKey(for: project.uuid, generation: 1)
+        } catch {
+            // A revoked, never-delivered, or no-longer-readable key is a routine state for a runner
+            // that has been cut off from a project it once materialized — a diagnostic, not a
+            // crash. The caller stops, which is the whole point: no head, no shard, no inventory
+            // entry for content this device cannot key.
+            noteProjectContentDiagnostic(
+                projectUUID: project.uuid, "hydrangea-project-key-unavailable")
+            return false
+        }
+        recordKeyEnrollment(project.uuid, key: key)
+        return true
+    }
+
+    // MARK: - Producer key inventory (slice-4 §3.1)
+
+    /// Install the producer inventory and start recording escrow recoveries into it.
+    ///
+    /// Post-construction injection for the same reason as `projectMutationFence`: the inventory is
+    /// rooted in the durability store, which only the node's factory has resolved, and threading it
+    /// through `init` would change a signature a lot of non-key code depends on.
+    package func installProjectKeyInventory(_ inventory: HydrangeaProjectKeyProducerInventory) {
+        projectKeyInventory = inventory
+        // Recovery is an event about *where the key lives*, so it is recorded only when the escrow
+        // callback — not the cache, not the on-disk file — produced it. A record failure never
+        // blocks the read: custody already holds the key, and the inventory is a report of that.
+        custody.bindRecoveryObserver { [weak self] projectUUID, generation, key in
+            // Synchronous by design: once custody returns the recovered key, its producer inventory
+            // already reflects the event. `bundle` never calls its key provider under the inventory
+            // lock, so this inline record cannot self-deadlock; its revision revalidation causes an
+            // in-flight export to retry and include the recovered generation.
+            do {
+                guard try inventory.recordRecovered(
+                    projectUUID: projectUUID, generation: generation, key: key)
+                else { return }
+                // The record is synchronous; only the main-actor notification needs a hop.
+                Task { @MainActor [weak self] in self?.noteProjectKeyInventoryChanged() }
+            } catch {
+                print("hydrangea: project-key-recovery-record-failed "
+                    + "project=\(projectUUID) generation=\(generation) reason=\(error)")
+            }
+        }
+    }
+
+    /// Runtime passthrough used when reset retains the installed durability service.
+    package func rearmStartupLatch() {
+        custody.rearmStartupLatch()
+    }
+
+    /// Standalone-node startup authority. AppStore has a wider reconstruction transaction (runner
+    /// aggregate, credential tombstone ledger and v49 cleanup obligation) and therefore does not
+    /// call this. A standalone live Mac can prove the complete producer-side state available to
+    /// Core: durable pending suppression, inventory revocations, physical key removal and marker
+    /// clearance, in that order. A recover-only runner has no producer inventory and fails runtime
+    /// construction rather than existing forever latched with no release path.
+    package func releaseStandaloneProjectKeyCustodyAfterReconstruction() throws {
+        guard let inventory = projectKeyInventory else {
+            throw HydrangeaProjectKeyStoreError.inventoryReconciliationRequired
+        }
+        try custody.retrySuppressionPersistence()
+        var slots = Set(custody.suppressedSlots())
+        slots.formUnion(try custody.unresolvedSuppressionSlots())
+        slots.formUnion(try inventory.revokedKeyGenerations())
+        if !slots.isEmpty {
+            try custody.suppress(Array(slots))
+            for slot in slots {
+                _ = try custody.purgeKey(
+                    projectUUID: slot.projectUUID, generation: slot.generation)
+            }
+        }
+        if custody.quarantineState == .purgePending {
+            _ = try custody.purgeAllKeys()
+        }
+        try custody.releaseStartupLatch()
+    }
+
+    /// Announce a durable inventory advance. Every caller has already confirmed the inventory
+    /// actually changed, so this never filters — it is the one place that fans the fact out.
+    private func noteProjectKeyInventoryChanged() {
+        onProjectKeyInventoryChanged?()
+    }
+
+    /// Record enrollment only once the key is genuinely in custody — never on the way in, where a
+    /// failed persist would leave the inventory claiming a key this device cannot actually produce.
+    private func recordKeyEnrollment(_ projectUUID: UUID, key: HydrangeaCrypto.ProjectKey) {
+        guard let inventory = projectKeyInventory,
+              !recordedKeyEnrollments.contains(projectUUID)
+        else { return }
+        recordedKeyEnrollments.insert(projectUUID)
+        do {
+            // Only a genuine first record advances the inventory; re-recording the same generation
+            // returns false and must not schedule a reseal.
+            if try inventory.recordAvailable(projectUUID: projectUUID, generation: 1, key: key) {
+                noteProjectKeyInventoryChanged()
+            }
+        } catch {
+            recordedKeyEnrollments.remove(projectUUID)
+        }
+    }
+
+    /// This device's canonical bundle: the inventory's metadata joined against a real custody read
+    /// per generation. Nil when nothing is enrolled, or when no inventory is installed at all —
+    /// answering here must never mint a key or make a receiver into a producer.
+    public func projectKeyBundle(
+        producerDeviceID: String
+    ) async throws -> HydrangeaProjectKeyBundle? {
+        guard let inventory = projectKeyInventory else { return nil }
+        do {
+            if try reconcilePendingProjectKeyRevocations(inventory) {
+                noteProjectKeyInventoryChanged()
+            }
+            return try inventory.bundle(
+                producerDeviceID: producerDeviceID
+            ) { [custody] uuid, gen in
+                custody.key(
+                    for: uuid, generation: gen,
+                    onFailure: reportHydrangeaKeyReadDiagnostic)
+            }
+        } catch {
+            let prefix = String(producerDeviceID.prefix(8))
+            print("hydrangea: project-key-bundle-export-failed "
+                + "producer-prefix=\(prefix) reason=\(error)")
+            throw error
+        }
+    }
+
+    /// Complete a post-rotation revoke. Section 5.2 requires every protected shard to have moved
+    /// to the active successor before this point, so the old local key is suppressed and durably
+    /// unlinked before the producer inventory commit can be announced.
+    public func purgeProjectKeys(
+        projectUUID: UUID, throughGeneration: UInt64
+    ) async throws {
+        guard let inventory = projectKeyInventory else { return }
+        var changed = false
+        do {
+            changed = try reconcilePendingProjectKeyRevocations(inventory)
+            changed = try inventory.recordRevoked(
+                projectUUID: projectUUID,
+                throughGeneration: throughGeneration,
+                beforeCommit: { [custody] slots in
+                    try custody.suppress(slots)
+                    _ = try custody.purgeKeys(
+                        projectUUID: projectUUID, throughGeneration: throughGeneration)
+                }) || changed
+        } catch let error as SecretFileError {
+            if case .committedButNotDurable = error {
+                pendingProjectKeyRevokeAnnouncements[projectUUID] = max(
+                    pendingProjectKeyRevokeAnnouncements[projectUUID] ?? 0,
+                    throughGeneration)
+            }
+            throw error
+        }
+        let pendingAnnouncement = pendingProjectKeyRevokeAnnouncements[projectUUID]
+        let reconciled = pendingAnnouncement.map { $0 <= throughGeneration } ?? false
+        if reconciled { pendingProjectKeyRevokeAnnouncements[projectUUID] = nil }
+        if changed || reconciled {
+            noteProjectKeyInventoryChanged()
+        }
+    }
+
+    /// Resolve every durable pre-revocation obligation before export or announcement. Replaying
+    /// through `recordRevoked` deliberately repeats suppression and verified unlink; when the
+    /// inventory rename was visible but its parent sync failed, that method canonically rewrites
+    /// and syncs the inventory before it clears the obligation.
+    private func reconcilePendingProjectKeyRevocations(
+        _ inventory: HydrangeaProjectKeyProducerInventory
+    ) throws -> Bool {
+        var changed = false
+        for obligation in try inventory.pendingRevocations() {
+            changed = try inventory.recordRevoked(
+                projectUUID: obligation.projectUUID,
+                throughGeneration: obligation.throughGeneration,
+                beforeCommit: { [custody] slots in
+                    try custody.suppress(slots)
+                    _ = try custody.purgeKeys(
+                        projectUUID: obligation.projectUUID,
+                        throughGeneration: obligation.throughGeneration)
+                }) || changed
+            if pendingProjectKeyRevokeAnnouncements[obligation.projectUUID]
+                .map({ $0 <= obligation.throughGeneration }) == true
+            {
+                pendingProjectKeyRevokeAnnouncements[obligation.projectUUID] = nil
+            }
+        }
+        return changed
+    }
+
+    /// Record a rotated generation this device has provisioned, so the next bundle carries it
+    /// alongside the standing active one (§5.2's "provision, then activate, then revoke").
+    ///
+    /// A thin pass-through to the durable inventory: the seam exists so rotation has one entry
+    /// point that is also where the inventory-changed fact is announced from. It neither mints nor
+    /// activates — `activateProjectKeyGeneration` is the separate, deliberate second step.
+    @discardableResult
+    public func provisionRotatedProjectKey(
+        projectUUID: UUID, generation: UInt64, key: HydrangeaCrypto.ProjectKey
+    ) async -> Bool {
+        guard let inventory = projectKeyInventory else { return false }
+        do {
+            guard try inventory.recordRotationProvisioned(
+                projectUUID: projectUUID, generation: generation, key: key)
+            else { return false }
+            noteProjectKeyInventoryChanged()
+            return true
+        } catch {
+            print("hydrangea: project-key-rotation-record-failed "
+                + "project=\(projectUUID) generation=\(generation) reason=\(error)")
+            return false
+        }
+    }
+
+    /// Move a project's active generation forward onto an already-provisioned one. Monotonic and
+    /// fail-closed in the inventory: an unprovisioned, revoked, or backwards generation throws
+    /// there and is reported here as "nothing changed" rather than silently substituted.
+    @discardableResult
+    public func activateProjectKeyGeneration(
+        projectUUID: UUID, generation: UInt64
+    ) async -> Bool {
+        guard let inventory = projectKeyInventory else { return false }
+        do {
+            guard try inventory.markActive(projectUUID: projectUUID, generation: generation)
+            else { return false }
+            noteProjectKeyInventoryChanged()
+            return true
+        } catch {
+            print("hydrangea: project-key-activation-record-failed "
+                + "project=\(projectUUID) generation=\(generation) reason=\(error)")
+            return false
+        }
     }
 
     private func announceHead(
         stream: HydrangeaStreamKind, sessionID: String?, project: UUID, owner: String
     ) async {
         let key = HydrangeaStreamKey(projectUUID: project, stream: stream, sessionID: sessionID)
-        guard let head = await store.heads(projectUUID: project)[key] else { return }
-        await storagePolicyState.noteVerifiedOwner(projectUUID: project, ownerDeviceID: owner)
+        let storedKey = HydrangeaStoredHeadKey(streamKey: key, writerDeviceID: owner)
+        guard let head = await store.writerHeads(projectUUID: project)[storedKey] else { return }
+        await announceHead(head, verifiedOwner: owner)
+    }
+
+    private func announceHead(_ head: HydrangeaHead, verifiedOwner owner: String) async {
+        await storagePolicyState.noteVerifiedOwner(
+            projectUUID: head.key.projectUUID, ownerDeviceID: owner)
         onHeadAdvanced?(head)
     }
 
@@ -825,7 +2384,9 @@ public final class HydrangeaService {
         }
         guard let heads = try? await store.strictHeads(projectUUID: projectUUID), !heads.isEmpty
         else { return .blockedHistoryUnreadable }
-        guard custody.key(for: projectUUID) != nil else { return .blockedUnverifiableHead }
+        guard custody.key(
+            for: projectUUID, onFailure: reportHydrangeaKeyReadDiagnostic) != nil
+        else { return .blockedUnverifiableHead }
         // Unresolved identity: nothing can prove this device is the producer, so no admission.
         guard let selfDeviceID = ownerDeviceID() else { return .blockedUnverifiableHead }
         for head in heads.values {
@@ -893,17 +2454,25 @@ public final class HydrangeaService {
     private func warmVerifiedOwnerIndex() async {
         guard let projects = try? await store.strictKnownProjects() else { return }
         for projectUUID in projects {
-            guard let heads = try? await store.strictHeads(projectUUID: projectUUID) else {
+            guard let heads = try? await store.strictWriterHeads(projectUUID: projectUUID) else {
                 continue
             }
             guard !heads.isEmpty else { continue }
             var owners = Set<String>()
             var complete = true
-            for head in heads.values {
+            for (storedKey, head) in heads {
                 do {
                     guard let manifest = try await store.manifest(
                         id: head.manifestID, projectUUID: projectUUID),
-                        manifest.project.uuid == projectUUID
+                        manifest.project.uuid == projectUUID,
+                        manifest.stream == head.key.stream,
+                        manifest.sessionID == head.key.sessionID,
+                        manifest.ownerGeneration == head.ownerGeneration,
+                        manifest.snapshotSeq == head.snapshotSeq,
+                        (manifest.keyGeneration ?? 1) == (head.keyGeneration ?? 1),
+                        !HydrangeaStoredHeadKey.isWriterDiscriminated(storedKey.streamKey)
+                            || (storedKey.writerDeviceID == manifest.ownerDeviceID
+                                && head.ownerDeviceID == manifest.ownerDeviceID)
                     else {
                         complete = false
                         break
@@ -922,17 +2491,142 @@ public final class HydrangeaService {
         }
     }
 
+    // MARK: - Materialized tenancy (§7.2)
+
+    /// What this device durably knows about materialized tenancy right now.
+    ///
+    /// `durable` is the set derived by the last *complete* inventory read — live Project rows,
+    /// materialized namespace bindings, nonterminal acquisition journals, and registered
+    /// applied-pin markers. `durableIsComplete` records whether such a read has actually been
+    /// seen, which is what makes a UUID's absence mean "not yet known" rather than "proved gone":
+    /// a `.materialized` ledger is never demoted on the strength of an inventory that could not
+    /// be read.
+    ///
+    /// `provisional` is tenancy a materialization has claimed but not yet committed. It is
+    /// recorded *before* the pinned heads advance, because the window between an advanced head
+    /// and a registered Project row is exactly the window in which a grace or cap pass would
+    /// otherwise see unowned bytes with no tenancy behind them and start collecting user data.
+    private struct MaterializedTenancy {
+        var durable: Set<UUID> = []
+        var durableIsComplete = false
+        var provisional: Set<UUID> = []
+
+        func contains(_ projectUUID: UUID) -> Bool {
+            durable.contains(projectUUID) || provisional.contains(projectUUID)
+        }
+
+        /// Only a complete durable read that does not name the project — with no provisional
+        /// claim outstanding — proves the tenancy is gone. Every other state fails closed.
+        func provesAbsent(_ projectUUID: UUID) -> Bool {
+            durableIsComplete && !contains(projectUUID)
+        }
+    }
+
+    private var materializedTenancy = MaterializedTenancy()
+
+    /// Every project UUID this device currently tenants, durably or provisionally.
+    public var materializedTenantedProjectUUIDs: Set<UUID> {
+        materializedTenancy.durable.union(materializedTenancy.provisional)
+    }
+
+    /// Fold one inventory's tenancy derivation into the service's own view (§7.2).
+    ///
+    /// An incomplete inventory contributes nothing and clears the "complete read seen" flag: the
+    /// previously known set keeps protecting what it named, and nothing can be proved absent
+    /// until a complete read lands again.
+    public func updateMaterializedTenancy(projectUUIDs: Set<UUID>, isComplete: Bool) {
+        guard isComplete else {
+            materializedTenancy.durableIsComplete = false
+            return
+        }
+        materializedTenancy.durable = projectUUIDs
+        materializedTenancy.durableIsComplete = true
+        // A durable read that names the project has superseded its provisional claim; leaving the
+        // claim behind would make the tenancy un-releasable by any later inventory.
+        materializedTenancy.provisional.subtract(projectUUIDs)
+    }
+
+    /// Claim tenancy for a materialization that is about to advance pinned heads (§5.2). Held
+    /// until `commitMaterializedTenancy` sees it in a durable read, or the apply gives it back.
+    public func noteProvisionalMaterializedTenancy(projectUUID: UUID) {
+        materializedTenancy.provisional.insert(projectUUID)
+    }
+
+    /// Registration succeeded: the tenancy is durable from here, so it holds even if the next
+    /// inventory read is the one that fails.
+    public func commitMaterializedTenancy(projectUUID: UUID) {
+        materializedTenancy.provisional.remove(projectUUID)
+        materializedTenancy.durable.insert(projectUUID)
+    }
+
+    /// The apply failed before anything durable existed. Only a provisional claim is given back —
+    /// a committed tenancy is released by the durable inventory, never by an error path.
+    public func discardProvisionalMaterializedTenancy(projectUUID: UUID) {
+        materializedTenancy.provisional.remove(projectUUID)
+    }
+
+    /// The Project row or binding was deliberately removed. The ledger's next reconciliation
+    /// recomputes an ordinary placement reason, which for a namespace nothing else holds is
+    /// `.unassigned` — the start of the grace clock, not an immediate collection.
+    public func releaseMaterializedTenancy(projectUUID: UUID) {
+        materializedTenancy.provisional.remove(projectUUID)
+        materializedTenancy.durable.remove(projectUUID)
+    }
+
+    /// Fold a placement decision with tenancy (§7.2).
+    ///
+    /// Three rules, in order. An `.owner` placement wins outright: an adopted project whose local
+    /// writer lane now exists *is* an owner, and its Project row keeps protecting it from eviction
+    /// through `tenantedProjectUUIDs` rather than through the ledger reason (design D.3). Live
+    /// tenancy otherwise produces `.materialized`. And a ledger that already reads `.materialized`
+    /// keeps it until a complete inventory proves every tenancy gone — the non-demotion rule that
+    /// makes reconcile, the cap pass, the eviction pass, `fetchCopies`, and `restoreWorktree`
+    /// unable to turn user data into a placement result.
+    private func tenancyAwareReason(
+        placement: HydrangeaHoldingReason,
+        projectUUID: UUID,
+        current: HydrangeaHoldingReason?
+    ) -> HydrangeaHoldingReason {
+        if placement == .owner { return .owner }
+        if materializedTenancy.contains(projectUUID) { return .materialized }
+        if current == .materialized, !materializedTenancy.provesAbsent(projectUUID) {
+            return .materialized
+        }
+        return placement
+    }
+
+    /// Pure mapping, so `nonisolated`: the accepted-head ledger writer below runs off the main
+    /// actor and needs it before it can even ask the service about tenancy.
+    private nonisolated static func placementReason(
+        for decision: HydrangeaHoldDecision
+    ) -> HydrangeaHoldingReason {
+        switch decision {
+        case .owner: .owner
+        case .pinned: .pinned
+        case .replica: .replica
+        case .notAssigned: .unassigned
+        case .unknown: .unknown
+        }
+    }
+
+    /// Reconcile with an explicit tenancy input (§7.2). The no-argument form below is the
+    /// `HydrangeaDurabilityRuntime` requirement and keeps its signature; this overload is what a
+    /// caller holding a fresh inventory should use, because folding first means the pass cannot
+    /// act on a tenancy view one pass old.
+    public func reconcileHoldingLedgers(
+        now: Date, inventory: HydrangeaStorageInventorySnapshot?
+    ) async {
+        updateMaterializedTenancy(
+            projectUUIDs: inventory?.tenantedProjectUUIDs ?? [],
+            isComplete: inventory?.isComplete ?? false)
+        await reconcileHoldingLedgers(now: now)
+    }
+
     public func reconcileHoldingLedgers(now: Date) async {
         guard let projects = try? await store.strictKnownProjects() else { return }
         for projectUUID in projects {
             let decision = await storagePolicyState.holdDecision(projectUUID: projectUUID)
-            let reason: HydrangeaHoldingReason = switch decision {
-            case .owner: .owner
-            case .pinned: .pinned
-            case .replica: .replica
-            case .notAssigned: .unassigned
-            case .unknown: .unknown
-            }
+            let placement = Self.placementReason(for: decision)
             let next: HydrangeaHoldingLedger
             switch await store.holdingLedger(project: projectUUID) {
             case .absent:
@@ -941,6 +2635,9 @@ public final class HydrangeaService {
                 next = HydrangeaHoldingLedger(
                     projectUUID: projectUUID, holdingReason: .unknown, updatedAt: now)
             case .present(let ledger):
+                let reason = tenancyAwareReason(
+                    placement: placement, projectUUID: projectUUID,
+                    current: ledger.holdingReason)
                 next = ledger.transitioned(to: reason, now: now)
             case .unreadable:
                 continue
@@ -956,6 +2653,11 @@ public final class HydrangeaService {
         inspectLimit: Int = 32,
         confirmationDeadline: TimeInterval = HydrangeaSyncCoordinator.defaultConfirmationDeadline
     ) async -> HydrangeaEvictionPassReport {
+        // Fold tenancy before any early return: the inventory in hand is the freshest view of what
+        // this device durably holds, and the ledger rewrite below must not act on a stale one.
+        updateMaterializedTenancy(
+            projectUUIDs: inventory?.tenantedProjectUUIDs ?? [],
+            isComplete: inventory?.isComplete ?? false)
         guard let policy, policy.role != .all else { return HydrangeaEvictionPassReport() }
         // Eviction is destructive and every hold decision below is relative to this device, so an
         // unresolved identity makes this a keep-everything pass rather than a guess.
@@ -989,8 +2691,7 @@ public final class HydrangeaService {
             lastEvictionProjectUUID = projectUUID
 
             let rawDecision = await storagePolicyState.holdDecision(projectUUID: projectUUID)
-            let replicaSet = await storagePolicyState.replicaSet(projectUUID: projectUUID)
-            let knownOwners = await storagePolicyState.knownOwners(projectUUID: projectUUID)
+            var knownOwners = await storagePolicyState.knownOwners(projectUUID: projectUUID)
             // A project the user deleted locally still has our device in its verified-owner set,
             // so the folded decision stays `.owner` and nothing would ever reclaim the directory.
             // Downgrading here — before the ledger write — is what starts the unassigned grace
@@ -1007,13 +2708,10 @@ public final class HydrangeaService {
                     try await store.writeHoldingLedger(HydrangeaHoldingLedger(
                         projectUUID: projectUUID, holdingReason: .unknown, updatedAt: now))
                 } else if case .present(let ledger) = ledgerState {
-                    let reason: HydrangeaHoldingReason = switch decision {
-                    case .owner: .owner
-                    case .pinned: .pinned
-                    case .replica: .replica
-                    case .notAssigned: .unassigned
-                    case .unknown: .unknown
-                    }
+                    let reason = tenancyAwareReason(
+                        placement: Self.placementReason(for: decision),
+                        projectUUID: projectUUID,
+                        current: ledger.holdingReason)
                     try await store.writeHoldingLedger(ledger.transitioned(to: reason, now: now))
                 }
             } catch {
@@ -1024,27 +2722,80 @@ public final class HydrangeaService {
             }
 
             var digest: String?
-            var heads: [HydrangeaStreamKey: HydrangeaHead] = [:]
+            var heads: [HydrangeaStoredHeadKey: HydrangeaHead] = [:]
+            var replicaSetsByLane: [HydrangeaStoredHeadKey: Set<String>] = [:]
             do {
-                heads = try await store.strictHeads(projectUUID: projectUUID)
+                heads = try await store.strictWriterHeads(projectUUID: projectUUID)
                 // The store owns the canonical head digest; recomputing it here once produced a
                 // second encoding that `prepareEviction` could reject as `.changed`.
-                digest = try await store.headsDigest(of: heads)
+                digest = try await store.writerHeadsDigest(of: heads)
                 // Presence is a key-less question, and it has to stay one: a mirror holds the
                 // ciphertext without ever holding the project key. Requiring a decrypt here made
                 // every key-less mirrored project permanently un-evictable *and* appended one
                 // error to the pass report on every pass, forever. Identity is verified only when
                 // a key happens to be available.
-                let hasKey = custody.key(for: projectUUID) != nil
-                for head in heads.values {
+                let hasKey = custody.key(
+                    for: projectUUID, onFailure: reportHydrangeaKeyReadDiagnostic) != nil
+                // Pass 1: prove what can be proven. Only a writer-discriminated lane needs a
+                // per-head owner; every other stream is single-authority and its heads legitimately
+                // carry none, so demanding one there made a single legacy nil-owner session or lock
+                // head block eviction of the *whole* project on a key-less mirror.
+                var projectLevelLanes: Set<HydrangeaStoredHeadKey> = []
+                var provenLaneOwner: [HydrangeaStoredHeadKey: String] = [:]
+                for (storedKey, head) in heads {
                     guard await store.manifestBlob(
                         id: head.manifestID, projectUUID: projectUUID) != nil
                     else { throw HydrangeaStoreError.io("head manifest is missing") }
-                    guard hasKey else { continue }
-                    guard let manifest = try await store.manifest(
-                        id: head.manifestID, projectUUID: projectUUID),
-                        manifest.project.uuid == projectUUID
-                    else { throw HydrangeaStoreError.io("head manifest is missing") }
+                    var verifiedOwner: String?
+                    if hasKey {
+                        guard let manifest = try await store.manifest(
+                            id: head.manifestID, projectUUID: projectUUID),
+                            manifest.project.uuid == projectUUID,
+                            manifest.stream == head.key.stream,
+                            manifest.sessionID == head.key.sessionID,
+                            manifest.ownerGeneration == head.ownerGeneration,
+                            manifest.snapshotSeq == head.snapshotSeq,
+                            (manifest.keyGeneration ?? 1) == (head.keyGeneration ?? 1)
+                        else { throw HydrangeaStoreError.io("head manifest is missing") }
+                        verifiedOwner = manifest.ownerDeviceID
+                    }
+                    if let verifiedOwner, !verifiedOwner.isEmpty {
+                        knownOwners.insert(verifiedOwner)
+                        await storagePolicyState.noteVerifiedOwner(
+                            projectUUID: projectUUID, ownerDeviceID: verifiedOwner)
+                    }
+                    guard HydrangeaStoredHeadKey.isWriterDiscriminated(storedKey.streamKey) else {
+                        projectLevelLanes.insert(storedKey)
+                        continue
+                    }
+                    guard let writer = storedKey.writerDeviceID, !writer.isEmpty else { continue }
+                    if hasKey {
+                        // The manifest is readable, so the lane's own claim has to match it
+                        // exactly; a lane that names someone the manifest contradicts is unproven.
+                        if writer == verifiedOwner { provenLaneOwner[storedKey] = writer }
+                    } else if knownOwners.contains(writer) {
+                        // Key-less mirror: there is no manifest to read, so the verified-owner
+                        // record the policy accumulated (from a pass or peer that *could* read one)
+                        // is the only proof available. A writer nothing ever verified stays
+                        // unproven and blocks — but only its own lane.
+                        provenLaneOwner[storedKey] = writer
+                    }
+                }
+                // Pass 2: place each lane independently. A project-level lane uses the project's
+                // conservative owner union; a proven writer lane uses that writer's own placement;
+                // an unproven discriminated lane is an empty set and blocks by itself.
+                let projectLevelSet = projectLevelLanes.isEmpty
+                    ? nil
+                    : await storagePolicyState.replicaSet(projectUUID: projectUUID)
+                for storedKey in heads.keys {
+                    if projectLevelLanes.contains(storedKey) {
+                        replicaSetsByLane[storedKey] = projectLevelSet ?? []
+                    } else if let owner = provenLaneOwner[storedKey] {
+                        replicaSetsByLane[storedKey] = await storagePolicyState.replicaSet(
+                            projectUUID: projectUUID, ownerDeviceID: owner) ?? []
+                    } else {
+                        replicaSetsByLane[storedKey] = []
+                    }
                 }
             } catch {
                 digest = nil
@@ -1059,21 +2810,28 @@ public final class HydrangeaService {
                 ledgerState: ledgerState,
                 headsDigest: digest,
                 headCount: heads.count,
-                replicaSet: replicaSet,
                 knownOwners: knownOwners,
                 connectedPeers: connectedPeers,
                 inventory: inventory,
                 overCap: budget?.overCap == true,
                 diskPressure: Self.diskPressure(role: policy.role, budget: budget),
                 selfDeviceID: selfDeviceID,
-                now: now))
-            guard case .candidate(let required, let candidates, _) = verdict,
+                now: now,
+                replicaSetsByLane: replicaSetsByLane))
+            guard case .candidate(let laneRequirements, _) = verdict,
                   let expectedDigest = digest
             else {
                 if case .keep(let reason) = verdict {
                     kept.append(.init(projectUUID: projectUUID, reason: reason))
                 }
                 continue
+            }
+            // The *poll* set is a union only because one round-trip asks every candidate peer about
+            // every lane at once. The replies are still counted lane by lane below against that
+            // lane's own requirement, so a peer that only holds one lane can never stand in for
+            // another.
+            let candidates = laneRequirements.values.reduce(into: Set<String>()) {
+                $0.formUnion($1.confirmationCandidates)
             }
 
             // Prepare *first*. Preparation retracts our heads behind the serving gate, so a second
@@ -1094,23 +2852,36 @@ public final class HydrangeaService {
                 var confirmationFailure: String?
                 do {
                     try Task.checkCancellation()
-                    let confirmed = await confirmedHolders(
+                    let confirmed = await coordinator?.confirmedHoldersByLane(
                         projectUUID: projectUUID, heads: heads, among: candidates,
-                        deadline: confirmationDeadline)
+                        deadline: confirmationDeadline) ?? [:]
                     try Task.checkCancellation()
-                    if confirmed.count < required {
+                    let allLanesConfirmed = heads.keys.allSatisfy { storedKey in
+                        guard let requirement = laneRequirements[storedKey],
+                              requirement.required > 0
+                        else { return false }
+                        return confirmed[storedKey, default: []].count >= requirement.required
+                    }
+                    if !allLanesConfirmed {
                         keepReason = .confirmationInsufficient
                     } else {
                         // A second live, exact-identity fetch is the decision-edge connectivity
                         // re-check. The coordinator drops a peer marked disconnected even when it
                         // retained an older reply.
-                        let stillConfirmed = await confirmedHolders(
-                            projectUUID: projectUUID,
-                            heads: heads,
-                            among: confirmed.intersection(connectedPeers),
-                            deadline: confirmationDeadline)
+                        let stillConnected = confirmed.values.reduce(into: Set<String>()) {
+                            $0.formUnion($1)
+                        }.intersection(connectedPeers)
+                        let stillConfirmed = await coordinator?.confirmedHoldersByLane(
+                            projectUUID: projectUUID, heads: heads,
+                            among: stillConnected, deadline: confirmationDeadline) ?? [:]
                         try Task.checkCancellation()
-                        if stillConfirmed.count < required {
+                        if !heads.keys.allSatisfy({ storedKey in
+                            guard let requirement = laneRequirements[storedKey],
+                                  requirement.required > 0
+                            else { return false }
+                            return stillConfirmed[storedKey, default: []].count
+                                >= requirement.required
+                        }) {
                             keepReason = .confirmationDisconnected
                         }
                     }
@@ -1180,14 +2951,22 @@ public final class HydrangeaService {
     /// allow-list, not "anything that is not owner". An absent, unreadable, or `.unknown` ledger
     /// used to be counted, so a legacy directory or a transient read failure inflated usage and
     /// could push the device over cap — which is itself an eviction trigger.
-    private func bytesCountedAgainstCap(from usage: HydrangeaStoreTotalUsage) async -> UInt64 {
+    ///
+    /// Internal rather than private: the allow-list is the whole of the capacity rule, and the
+    /// only other way to observe it is `advertisedRemainingBytes`, which is bucket-quantized and
+    /// therefore cannot tell an exempt project from a small counted one.
+    func bytesCountedAgainstCap(from usage: HydrangeaStoreTotalUsage) async -> UInt64 {
         var counted: UInt64 = 0
         for (projectUUID, bytes) in usage.bytesByProject {
             guard case .present(let ledger) = await store.holdingLedger(project: projectUUID)
             else { continue }
             switch ledger.holdingReason {
             case .pinned, .replica, .unassigned: break
-            case .owner, .unknown: continue
+            // `.materialized` joins `.owner` on the exempt side for the same reason: it is the
+            // user's own project living here, not a replication obligation this device took on,
+            // so counting it against the mirror cap would let a materialized project push the
+            // device over cap and trigger eviction of the replicas it is supposed to be holding.
+            case .owner, .materialized, .unknown: continue
             }
             let sum = counted.addingReportingOverflow(bytes)
             counted = sum.overflow ? UInt64.max : sum.partialValue
@@ -1213,7 +2992,9 @@ public final class HydrangeaService {
     public func activateReplication(transport: HydrangeaSyncCoordinator.PeerTransport) {
         let store = self.store
         coordinator = HydrangeaSyncCoordinator(
-            store: store, keyProvider: { [custody] in custody.key(for: $0) },
+            store: store, keyProvider: { [custody] in
+                custody.key(for: $0, onFailure: reportHydrangeaKeyReadDiagnostic)
+            },
             transport: transport,
             holdDecision: { [weak self] projectUUID, ownerDeviceID in
                 guard let self else { return .unknown }
@@ -1249,18 +3030,22 @@ public final class HydrangeaService {
                 }
             },
             ledgerWriter: { [weak self, store] projectUUID, decision, now in
-                let reason: HydrangeaHoldingReason = switch decision {
-                case .owner: .owner
-                case .pinned: .pinned
-                case .replica: .replica
-                case .notAssigned: .unassigned
-                case .unknown: .unknown
-                }
+                let placement = HydrangeaService.placementReason(for: decision)
                 let ledger: HydrangeaHoldingLedger
                 switch await store.holdingLedger(project: projectUUID) {
                 case .present(let current):
+                    // Tenancy is folded here rather than at the call sites because this closure is
+                    // the only ledger-write path behind `fetchCopies` and `restoreWorktree`: a
+                    // back-fill of a materialized project would otherwise rewrite a `.materialized`
+                    // ledger to whatever placement the accepted head implies.
+                    let reason = await self?.tenancyAwareReason(
+                        placement: placement, projectUUID: projectUUID,
+                        current: current.holdingReason) ?? placement
                     ledger = current.transitioned(to: reason, now: now)
                 case .absent, .unreadable:
+                    let reason = await self?.tenancyAwareReason(
+                        placement: placement, projectUUID: projectUUID,
+                        current: nil) ?? placement
                     ledger = HydrangeaHoldingLedger(
                         projectUUID: projectUUID, holdingReason: reason,
                         lastAcceptedHeadAt: now, updatedAt: now)
@@ -1284,7 +3069,9 @@ public final class HydrangeaService {
         progress: @escaping @Sendable (HydrangeaBackfillProgress) -> Void
     ) async throws -> HydrangeaFetchOutcome {
         guard let coordinator else { throw HydrangeaServiceError.offline }
-        guard custody.key(for: projectUUID) != nil else {
+        guard custody.key(
+            for: projectUUID, onFailure: reportHydrangeaKeyReadDiagnostic) != nil
+        else {
             throw HydrangeaBackfillError.keyMissing(projectUUID)
         }
         let store = self.store
@@ -1312,34 +3099,65 @@ public final class HydrangeaService {
         progress: @escaping @Sendable (HydrangeaBackfillProgress) -> Void
     ) async throws -> HydrangeaRestoreOutcome {
         guard let coordinator else { throw HydrangeaServiceError.offline }
-        guard custody.key(for: projectUUID) != nil else {
+        guard custody.key(
+            for: projectUUID, onFailure: reportHydrangeaKeyReadDiagnostic) != nil
+        else {
             throw HydrangeaBackfillError.keyMissing(projectUUID)
         }
         let store = self.store
         let restore = HydrangeaRestore(
-            git: git, store: store, keyProvider: { [custody] in custody.key(for: $0) })
+            git: git, store: store, keyProvider: { [custody] in
+                custody.key(for: $0, onFailure: reportHydrangeaKeyReadDiagnostic)
+            })
         return try await store.withProjectActivity(project: projectUUID) {
-            let preparation = try await coordinator.prepareRestoreWithActivity(
-                projectUUID: projectUUID, sessionID: sessionID, manifestID: manifestID,
-                candidates: candidates, progress: progress)
+            // Stage, apply, *then* publish. Back-fill proves the closure is servable; only the
+            // apply below proves it is usable, and a head advertised before that is a promise
+            // this member may not be able to keep.
+            let staging = HydrangeaStagedHeads()
+            let preparation: HydrangeaBackfillPreparation
+            do {
+                preparation = try await coordinator.prepareRestoreWithActivity(
+                    projectUUID: projectUUID, sessionID: sessionID, manifestID: manifestID,
+                    candidates: candidates, staging: staging, progress: progress)
+            } catch {
+                staging.discard()
+                throw error
+            }
             switch preparation {
             case .ready(let readyManifestID):
                 progress(.materializing)
                 // Git worktree reconstruction is non-transactional. Once it starts, finish it
                 // even if the requesting UI task is cancelled.
-                let restored = try await Task.detached {
-                    try await restore.materializeWorktreeWithActivity(
-                        projectRepoPath: projectRepoPath, projectUUID: projectUUID,
-                        sessionID: sessionID, at: worktreePath,
-                        manifestID: readyManifestID)
+                let restored: HydrangeaRestore.RestoredSession
+                do {
+                    restored = try await Task.detached {
+                        try await restore.materializeWorktreeWithActivity(
+                            projectRepoPath: projectRepoPath, projectUUID: projectUUID,
+                            sessionID: sessionID, at: worktreePath,
+                            manifestID: readyManifestID)
+                    }.value
+                } catch {
+                    // A pack that would not index, a hole in the object graph, a cancelled
+                    // restore: publish nothing. Whatever did index stays as harmless spare
+                    // objects, the local heads never moved, and a retry redoes this from
+                    // exactly the same starting point.
+                    staging.discard()
+                    throw error
+                }
+                // Proved usable — publish, detached for the same reason the apply is: abandoning
+                // a restore that actually succeeded half-published helps nobody.
+                try await Task.detached {
+                    try await coordinator.commitStagedHeads(staging)
                 }.value
                 if await store.locallyEvictedProjects()?.contains(projectUUID) == true {
                     try await store.markBackfilled(project: projectUUID, at: Date())
                 }
                 return .restored(restored)
             case .needsDirectLink(let requirement):
+                staging.discard()
                 return .needsDirectLink(requirement)
             case .nothingToRestore:
+                staging.discard()
                 return .nothingToRestore
             }
         }
@@ -1373,12 +3191,17 @@ public final class HydrangeaService {
     /// Assemble ``HydrangeaStoreSnapshot`` for `peers` (the mesh members that can hold Copies).
     public func storeSnapshot(peers: [String]) async -> HydrangeaStoreSnapshot {
         var projects: [HydrangeaStoreSnapshot.ProjectHoldings] = []
-        var localHeads: [HydrangeaStreamKey: HydrangeaHead] = [:]
+        // Keyed by writer lane, not by bare stream key. The legacy projection deliberately omits a
+        // writer-discriminated key once a second lane exists, so counting `store.heads` here made
+        // the project-history row vanish from the catch-up totals exactly when there was most to
+        // report, and `behind` under-reported by the lanes it dropped.
+        var localHeads: [HydrangeaStoredHeadKey: HydrangeaHead] = [:]
         let gossip = await coordinator?.peerHeadState() ?? [:]
+        let writerGossip = await coordinator?.peerWriterHeadState() ?? [:]
         let diskBudget = await coordinator?.chainsAwaitingDiskBudget() ?? [:]
         let declinedNotAssigned = await coordinator?.chainsDeclinedNotAssigned() ?? []
         let awaitingDirect = await coordinator?.chainsAwaitingDirectLink() ?? []
-        let declinedForCap = Set(diskBudget.keys.map(\.projectUUID))
+        let declinedForCap = Set(diskBudget.keys.map(\.streamKey.projectUUID))
         let connectedPeers = Set(peers)
         let underPressure = lastBudget.map {
             $0.overCap || $0.effectiveRemainingBytes < HydrangeaStorageBudget.lowWaterBytes
@@ -1387,7 +3210,7 @@ public final class HydrangeaService {
         var unreadableLedgerCount = 0
         for uuid in await store.knownProjects() {
             let heads = await store.heads(projectUUID: uuid)
-            localHeads.merge(heads) { a, _ in a }
+            localHeads.merge(await store.writerHeads(projectUUID: uuid)) { a, _ in a }
             let orderedHeads = heads.values.sorted {
                 ($0.key.stream.rawValue, $0.key.sessionID ?? "")
                     < ($1.key.stream.rawValue, $1.key.sessionID ?? "")
@@ -1464,13 +3287,16 @@ public final class HydrangeaService {
                 durability: durability,
                 graceDeadline: graceDeadline,
                 declinedNotAssigned: declinedNotAssigned.contains {
-                    $0.projectUUID == uuid
+                    $0.streamKey.projectUUID == uuid
                 },
-                awaitingDirectLink: awaitingDirect.contains { $0.projectUUID == uuid }))
+                awaitingDirectLink: awaitingDirect.contains { $0.streamKey.projectUUID == uuid }))
         }
 
         let peerRows = peers.map { deviceID -> HydrangeaStoreSnapshot.PeerHoldings in
-            let theirs = gossip[deviceID]
+            // Compare lane against the same lane. A peer that is current on writer A's history but
+            // has never seen writer B's is behind by one lane, which the bare-key comparison could
+            // not express at all.
+            let theirs = writerGossip[deviceID]
             var caughtUp = 0
             for (key, ours) in localHeads
             where HydrangeaStoreSnapshot.isAtOrPast(theirs?[key], ours) { caughtUp += 1 }
@@ -1544,12 +3370,17 @@ public final class HydrangeaService {
         projectUUID: UUID, mode: HydrangeaGCMode, now: Date,
         fullModePolicy: HydrangeaGCFullModePolicy? = nil
     ) async -> HydrangeaGCProjectReport {
-        await store.collectGarbage(
+        let report = await store.collectGarbage(
             project: projectUUID,
             policy: HydrangeaRetention(),
             mode: mode,
             now: now,
             fullModePolicy: fullModePolicy)
+        // Invalidate only after collection has finished deleting. Otherwise a concurrent heads
+        // probe can repopulate the cache while collection is still running and leave that pass
+        // live after the objects it proved have been retired (§7.1).
+        await invalidateAppliedPinProofs(projectUUID: projectUUID)
+        return report
     }
 
     // MARK: - Serving (the SyncHostBridge surface)
@@ -1569,14 +3400,279 @@ public final class HydrangeaService {
     }
 
     public func headsSnapshot(projectUUID: UUID?) async -> [HydrangeaHead] {
+        func canonicalHeads(_ heads: [HydrangeaStoredHeadKey: HydrangeaHead]) -> [HydrangeaHead] {
+            heads.sorted { lhs, rhs in
+                let left = lhs.key
+                let right = rhs.key
+                if left.streamKey.projectUUID != right.streamKey.projectUUID {
+                    return left.streamKey.projectUUID.uuidString
+                        < right.streamKey.projectUUID.uuidString
+                }
+                if left.streamKey.stream != right.streamKey.stream {
+                    return left.streamKey.stream.rawValue < right.streamKey.stream.rawValue
+                }
+                if left.streamKey.sessionID != right.streamKey.sessionID {
+                    guard let leftSession = left.streamKey.sessionID else { return true }
+                    guard let rightSession = right.streamKey.sessionID else { return false }
+                    return leftSession < rightSession
+                }
+                if left.writerDeviceID != right.writerDeviceID {
+                    guard let leftWriter = left.writerDeviceID else { return true }
+                    guard let rightWriter = right.writerDeviceID else { return false }
+                    return leftWriter < rightWriter
+                }
+                return lhs.value.manifestID < rhs.value.manifestID
+            }.map(\.value)
+        }
         if let projectUUID {
-            return Array(await store.heads(projectUUID: projectUUID).values)
+            return canonicalHeads(await store.writerHeads(projectUUID: projectUUID))
         }
         var all: [HydrangeaHead] = []
-        for uuid in await store.knownProjects() {
-            all.append(contentsOf: await store.heads(projectUUID: uuid).values)
+        for uuid in await store.knownProjects().sorted(by: {
+            $0.uuidString < $1.uuidString
+        }) {
+            all.append(contentsOf: canonicalHeads(await store.writerHeads(projectUUID: uuid)))
         }
         return all
+    }
+
+    // MARK: - Applied-pin proof production (§7.1)
+
+    /// Prove, right now, which applied-pin markers may be attached to a heads reply (§7.1).
+    ///
+    /// A thin seam over ``HydrangeaAppliedPinProver/shared`` — the prover is process-wide because
+    /// what it caches is a fact about this machine's Git object databases, not about any one
+    /// service instance, and the GC hook below has to be able to invalidate whatever the host
+    /// bridge's own calls cached.
+    public func appliedProjectPinProofs(
+        _ candidates: [HydrangeaAppliedPinProofCandidate],
+        projectUUID: UUID? = nil,
+        limit: Int = 32,
+        now: Date = Date()
+    ) async -> HydrangeaAppliedPinProofResult {
+        await HydrangeaAppliedPinProver.shared.proofs(
+            candidates, projectUUID: projectUUID, limit: limit, now: now)
+    }
+
+    /// Drop every cached probe for a project whose object database just changed.
+    public func invalidateAppliedPinProofs(projectUUID: UUID?) async {
+        await HydrangeaAppliedPinProver.shared.invalidate(projectUUID: projectUUID)
+    }
+}
+
+// MARK: - Applied-pin proof inputs (§7.1)
+
+/// One durable `hydrangea_applied_project_pin` record, in the shape the reply proof needs.
+///
+/// The service never reads the metadata database, so the caller supplies the record's fields —
+/// which is also what keeps a mirrored shard, a descriptor match, or a local head from ever
+/// becoming an input to the proof. `repositoryPath` is a path inside the project's *current*
+/// working repository, used to resolve the object database that must still match
+/// `commonGitDirectory`.
+///
+/// Top-level rather than nested in ``HydrangeaService`` so it stays outside the service's
+/// `@MainActor` isolation and a caller can build one off the main actor.
+public struct HydrangeaAppliedPinProofCandidate: Sendable, Equatable {
+    public let pin: HydrangeaAppliedProjectPin
+    public let repositoryPath: String
+    public let commonGitDirectory: String
+    public let promisedCommitSHAs: [String]
+    public let promisedTreeSHAs: [String]
+
+    public init(
+        pin: HydrangeaAppliedProjectPin,
+        repositoryPath: String,
+        commonGitDirectory: String,
+        promisedCommitSHAs: [String],
+        promisedTreeSHAs: [String]
+    ) {
+        self.pin = pin
+        self.repositoryPath = repositoryPath
+        self.commonGitDirectory = commonGitDirectory
+        self.promisedCommitSHAs = promisedCommitSHAs
+        self.promisedTreeSHAs = promisedTreeSHAs
+    }
+
+    /// Keyed by everything a probe's answer depends on, prefixed by the project so a GC of one
+    /// project can invalidate exactly its own entries.
+    var cacheKey: String {
+        ([
+            pin.sourceProjectUUID.uuidString,
+            pin.writerDeviceID,
+            pin.historyManifestID,
+            pin.rootCheckoutManifestID,
+            repositoryPath,
+            commonGitDirectory,
+        ] + promisedCommitSHAs.sorted() + ["\u{2}"] + promisedTreeSHAs.sorted())
+            .joined(separator: "\u{1}")
+    }
+}
+
+/// The outcome of one applied-pin proof pass.
+public struct HydrangeaAppliedPinProofResult: Sendable, Equatable {
+    /// Markers that passed a live probe, in candidate order. These are the only entries that may
+    /// be attached to a heads reply.
+    public let pins: [HydrangeaAppliedProjectPin]
+    /// Markers that failed. The reply already omits them; the caller retires their records.
+    public let stale: [HydrangeaAppliedProjectPin]
+
+    public init(pins: [HydrangeaAppliedProjectPin] = [], stale: [HydrangeaAppliedProjectPin] = []) {
+        self.pins = pins
+        self.stale = stale
+    }
+}
+
+/// The live-probe engine behind every applied-pin proof (§7.1).
+///
+/// Deliberately not part of ``HydrangeaService``: the two callers that need it — the service seam
+/// and the host bridge that answers `fetchHydrangeaHeads` — reach it from different places, and a
+/// cache that one of them could not invalidate would be worse than no cache. What it caches is a
+/// fact about this machine's Git object databases, so `shared` is the honest scope.
+public actor HydrangeaAppliedPinProver {
+    public static let shared = HydrangeaAppliedPinProver()
+
+    /// A probe may be reused for this long. Short on purpose: the proof's whole value is that it
+    /// was true *at reply time*, and a `git gc` or a manual prune between two replies is exactly
+    /// the case it must not paper over. Long enough that a burst of heads requests — several peers
+    /// polling one project at once — costs one probe rather than one per request.
+    public static let cacheTTL: TimeInterval = 30
+
+    /// Bounded so a device serving many projects cannot grow the cache without limit. Overflow
+    /// drops the oldest entries, which costs a re-probe and never a wrong answer.
+    static let cacheLimit = 256
+
+    private struct Entry {
+        let verifiedAt: Date
+        let passed: Bool
+    }
+
+    private let git: GitRunner
+    private var cache: [String: Entry] = [:]
+
+    public init(git: GitRunner = GitRunner()) {
+        self.git = git
+    }
+
+    /// Filter `candidates` down to the markers that pass a live probe now.
+    ///
+    /// The proof is deliberately narrow. Every input is a durable `hydrangea_applied_project_pin`
+    /// record the caller read from the metadata database — a mirrored shard, a matching
+    /// descriptor, a prior presence card, and a local head are all *not* proof, because a holder
+    /// can hold every shard of a closure it has never applied. What this adds on top of the record
+    /// is liveness: the recorded common object database is still the repository's, and Git still
+    /// holds every promised object under the type it was promised as.
+    ///
+    /// Failures come back in `stale` rather than being silently dropped, so the caller can retire
+    /// the record; the reply simply omits them either way.
+    public func proofs(
+        _ candidates: [HydrangeaAppliedPinProofCandidate],
+        projectUUID: UUID? = nil,
+        limit: Int = 32,
+        now: Date = Date()
+    ) async -> HydrangeaAppliedPinProofResult {
+        guard limit > 0 else { return HydrangeaAppliedPinProofResult() }
+        let scoped: [HydrangeaAppliedPinProofCandidate] =
+            if let projectUUID {
+                candidates.filter { $0.pin.sourceProjectUUID == projectUUID }
+            } else {
+                candidates
+            }
+        var pins: [HydrangeaAppliedProjectPin] = []
+        var stale: [HydrangeaAppliedProjectPin] = []
+        for candidate in scoped.prefix(limit) {
+            let key = candidate.cacheKey
+            let passed: Bool
+            if let cached = cache[key],
+               now >= cached.verifiedAt,
+               now.timeIntervalSince(cached.verifiedAt) < Self.cacheTTL
+            {
+                passed = cached.passed
+            } else {
+                passed = await probe(candidate)
+                cache[key] = Entry(verifiedAt: now, passed: passed)
+                evictOverflow()
+            }
+            if passed { pins.append(candidate.pin) } else { stale.append(candidate.pin) }
+        }
+        return HydrangeaAppliedPinProofResult(pins: pins, stale: stale)
+    }
+
+    /// Drop cached probes for one project, or for everything when `projectUUID` is nil.
+    ///
+    /// A garbage collection is the one local event that can retire an object a marker promised, so
+    /// it is also the one event a cached proof must not outlive.
+    public func invalidate(projectUUID: UUID?) {
+        guard let projectUUID else {
+            cache.removeAll()
+            return
+        }
+        let prefix = projectUUID.uuidString + "\u{1}"
+        for key in cache.keys where key.hasPrefix(prefix) {
+            cache.removeValue(forKey: key)
+        }
+    }
+
+    private func evictOverflow() {
+        guard cache.count > Self.cacheLimit else { return }
+        let excess = cache.count - Self.cacheLimit
+        for oldest in cache.sorted(by: { $0.value.verifiedAt < $1.value.verifiedAt })
+            .prefix(excess)
+        {
+            cache.removeValue(forKey: oldest.key)
+        }
+    }
+
+    /// One live probe. Fails closed at every step: a repository that cannot be asked is not a
+    /// repository that proved anything.
+    private func probe(_ candidate: HydrangeaAppliedPinProofCandidate) async -> Bool {
+        guard !candidate.repositoryPath.isEmpty,
+              !candidate.commonGitDirectory.isEmpty,
+              // A marker that promised nothing proves nothing. Passing it would make the weakest
+              // possible record the cheapest one to serve.
+              !candidate.promisedCommitSHAs.isEmpty || !candidate.promisedTreeSHAs.isEmpty
+        else { return false }
+        // The object database first. The record was verified against one common directory, and a
+        // project whose repository has since been recloned or re-pointed may well hold objects
+        // with those hashes without holding the ones this marker was written about.
+        guard let common = try? await git.run(
+            ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            in: candidate.repositoryPath),
+            common.ok
+        else { return false }
+        let resolved = common.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !resolved.isEmpty,
+              Self.sameGitDirectory(resolved, candidate.commonGitDirectory)
+        else { return false }
+        // Typed probes. A bare `cat-file -e <sha>` passes for an object of any type, so a promised
+        // tree that has become something else would read as present; peeling to the promised type
+        // is what makes the answer mean what the marker claimed.
+        for sha in candidate.promisedCommitSHAs
+        where !(await objectExists(sha + "^{commit}", in: candidate.repositoryPath)) {
+            return false
+        }
+        for sha in candidate.promisedTreeSHAs
+        where !(await objectExists(sha + "^{tree}", in: candidate.repositoryPath)) {
+            return false
+        }
+        return true
+    }
+
+    private func objectExists(_ spec: String, in repositoryPath: String) async -> Bool {
+        guard !spec.hasPrefix("^"),
+              let result = try? await git.run(["cat-file", "-e", spec], in: repositoryPath)
+        else { return false }
+        return result.ok
+    }
+
+    /// Compare two absolute `.git` paths tolerantly enough to survive a trailing slash, which
+    /// `--git-common-dir` emits inconsistently across Git versions.
+    static func sameGitDirectory(_ lhs: String, _ rhs: String) -> Bool {
+        func normalized(_ path: String) -> String {
+            var trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+            while trimmed.count > 1, trimmed.hasSuffix("/") { trimmed.removeLast() }
+            return trimmed
+        }
+        return normalized(lhs) == normalized(rhs)
     }
 }
 

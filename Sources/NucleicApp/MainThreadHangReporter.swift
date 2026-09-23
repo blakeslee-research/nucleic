@@ -189,18 +189,66 @@ enum HangSignature: String, CaseIterable, Sendable {
 
     /// Which signatures a `sample` report exhibits. Pure text matching on symbol names, so it is
     /// cheap, deterministic and testable without a live process.
+    ///
+    /// Matched against the main thread's block only, never the whole file. `sample` captures every
+    /// thread, and all three shapes below are perfectly legitimate off the main thread — the *fix*
+    /// for `keychainOnMainThread` is a keychain read on a background queue, and that read still
+    /// appears in the report. Scanning the whole file would keep naming a signature after it was
+    /// fixed, and would blame a hang on work that never touched the main thread.
     static func classify(sampleReport text: String) -> [HangSignature] {
+        guard let main = mainThreadBlock(ofSampleReport: text) else { return [] }
         var found: [HangSignature] = []
-        if text.contains("SecItemCopyMatching") || text.contains("SecItemAdd")
-            || text.contains("SecItemUpdate")
+        if main.contains("SecItemCopyMatching") || main.contains("SecItemAdd")
+            || main.contains("SecItemUpdate")
         {
             found.append(.keychainOnMainThread)
         }
-        if text.contains("__derived_struct_equals"), text.contains(".setter") {
+        // Two frames, not one: the setter is an ancestor of the comparison it invokes, so they are
+        // separate lines of the same stack. Both being in this thread's block is the claim.
+        if main.contains("__derived_struct_equals"), main.contains(".setter") {
             found.append(.equalityInSetter)
         }
-        if text.contains("reconcileLocks") { found.append(.lockReconcile) }
+        if main.contains("reconcileLocks") { found.append(.lockReconcile) }
         return found
+    }
+
+    /// The main thread's own block of a `sample` call graph, its header line included.
+    ///
+    /// Returns nil when there is no recognisable main-thread block — a truncated capture, or another
+    /// tool's format. Callers treat that as "no signature" rather than widening back to the whole
+    /// file, which is the failure mode this exists to prevent.
+    static func mainThreadBlock(ofSampleReport text: String) -> String? {
+        var block: [Substring] = []
+        var inside = false
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            if isThreadHeader(line) {
+                if inside { break }             // the next thread's header ends this one's block
+                guard line.contains("com.apple.main-thread") || line.contains("Main Thread")
+                else { continue }
+                inside = true
+            } else if inside, let first = line.first, first != " ", first != "\t" {
+                // `Total number in stack:` and `Binary Images:` sit at column zero, and every line
+                // of the graph itself is indented — so an unindented line means the graph is over.
+                // Needed because the main thread can be the last block `sample` prints.
+                break
+            }
+            if inside { block.append(line) }
+        }
+        return inside ? block.joined(separator: "\n") : nil
+    }
+
+    /// `    562 Thread_1: Main Thread` / `    1000 Thread_8e21   DispatchQueue_1: com.apple.main-thread`
+    /// — the one line per thread that `sample` indents least. Frames inside a thread carry a `+`
+    /// tree marker or a symbol where the thread id would be, so the prefix shape alone finds the
+    /// boundaries without parsing indentation depth.
+    private static func isThreadHeader(_ line: Substring) -> Bool {
+        guard line.hasPrefix(" ") else { return false }
+        let count = line.drop { $0 == " " }
+        guard count.first?.isNumber == true else { return false }
+        let label = count.drop { $0.isNumber }
+        guard label.hasPrefix(" Thread_") else { return false }
+        // A frame named `Thread_local_…` would otherwise read as a header; a real one is numbered.
+        return label.dropFirst(" Thread_".count).first?.isHexDigit == true
     }
 
     /// Reads a written report, classifies it, and rewrites it with a one-line verdict on top so

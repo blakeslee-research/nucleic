@@ -8,30 +8,72 @@ import Testing
         projectID: ProjectID(rawValue: "p-local"), name: "demo",
         rootCommitSHA: "root-sha", normalizedRemote: "github.com/x/demo", defaultBranch: "main")
 
+    private static let projectUUID = UUID(uuidString: "A1B2C3D4-E5F6-4708-9A0B-1C2D3E4F5061")!
+    private static let otherUUID = UUID(uuidString: "B2C3D4E5-F607-4819-AB1C-2D3E4F506172")!
+
+    private func key(
+        _ generation: UInt64, project: UUID = MeshDispatchScorerTests.projectUUID
+    ) -> HydrangeaDecryptableProjectKey {
+        HydrangeaDecryptableProjectKey(projectUUID: project, generation: generation)
+    }
+
+    /// A complete two-lane pin on `projectUUID`; `history`/`rootCheckout` key generations are the
+    /// only thing a test varies (nil ⇒ generation 1).
+    private func pin(
+        historyGeneration: UInt64? = nil, rootGeneration: UInt64? = nil
+    ) -> HydrangeaMaterializationPin {
+        func head(_ stream: HydrangeaStreamKind, _ manifest: String, _ generation: UInt64?)
+            -> HydrangeaPinnedHead
+        {
+            HydrangeaPinnedHead(
+                projectUUID: Self.projectUUID, stream: stream, writerDeviceID: "device-A",
+                manifestID: manifest, ownerGeneration: 1, snapshotSeq: 7,
+                keyGeneration: generation)
+        }
+        return HydrangeaMaterializationPin(
+            sourceDeviceID: "device-A", projectUUID: Self.projectUUID,
+            history: head(.history, String(repeating: "a", count: 64), historyGeneration),
+            rootCheckout: head(
+                .worktreeSnapshot, String(repeating: "b", count: 64), rootGeneration),
+            branches: [HydrangeaPinnedBranch(ref: "refs/heads/main", tipSHA: "tip-sha")],
+            headBranch: "main", headTipSHA: "tip-sha")
+    }
+
     private func presence(
         name: String, kind: PeerKind = .mac, accepts: Bool = true, active: Int = 0,
         cap: Int? = nil, backends: [BackendID] = [], holdsRepo: Bool = true,
-        canCreate: Bool = false, projectID: String = UUID().uuidString
+        canCreate: Bool = false, projectID: String = UUID().uuidString,
+        rootCommitSHA: String? = "root-sha", canMaterialize: Bool = false,
+        keys: [HydrangeaDecryptableProjectKey] = []
     ) -> RunnerPresence {
         RunnerPresence(
             hostName: name, kind: kind, canRunAgents: true, acceptsMeshDispatch: accepts,
             activeSessionCount: active, maxConcurrent: cap, backends: backends,
             projects: holdsRepo ? [ProjectDescriptor(
                 projectID: ProjectID(rawValue: projectID), name: "demo",
-                rootCommitSHA: "root-sha", normalizedRemote: "github.com/x/demo",
+                rootCommitSHA: rootCommitSHA, normalizedRemote: "github.com/x/demo",
                 defaultBranch: "main")] : [],
             canCreateProjects: canCreate,
-            updatedAt: Date(timeIntervalSince1970: 1))
+            updatedAt: Date(timeIntervalSince1970: 1),
+            canMaterializeProjects: canMaterialize,
+            decryptableProjectKeyGenerations: keys)
     }
 
     private func candidate(
         _ hostID: String, _ presence: RunnerPresence, live: Bool = true, acks: Bool = true,
-        canTransfer: Bool = false
+        canTransfer: Bool = false, welcomeMaterialize: Bool = false, ready: Bool = true,
+        held: MeshDispatchScorer.HeldPinnedState = .unknown
     ) -> MeshDispatchScorer.Candidate {
         MeshDispatchScorer.Candidate(
             hostID: hostID, presence: presence, live: live, canAcknowledgeDispatch: acks,
-            canReceiveSessionTransfer: canTransfer)
+            canReceiveSessionTransfer: canTransfer,
+            welcomeCanMaterializeProjects: welcomeMaterialize,
+            projectionHostIsReady: ready, heldPinnedState: held)
     }
+
+    private let cloneURL = "https://github.com/x/demo.git"
+
+    // MARK: - Shared comparator (unchanged by slice 3)
 
     @Test func ranksByLoadWithMacBiasAndDeterministicTiebreak() {
         let picks = MeshDispatchScorer.rank(
@@ -53,6 +95,25 @@ import Testing
         #expect(tied.map(\.hostID) == ["aa", "bb"])
     }
 
+    @Test func loadAndIDTiebreakStayDeterministicInsideTheMaterializerTier() {
+        let card = presence(
+            name: "m", holdsRepo: false, canMaterialize: true, keys: [key(1)])
+        let picks = MeshDispatchScorer.rank(
+            candidates: [
+                candidate("bb", card, welcomeMaterialize: true),
+                candidate("aa", card, welcomeMaterialize: true),
+                candidate(
+                    "busy",
+                    presence(
+                        name: "m", active: 7, holdsRepo: false, canMaterialize: true,
+                        keys: [key(1)]),
+                    welcomeMaterialize: true),
+            ],
+            project: repo, backend: nil, pin: pin())
+        #expect(picks.map(\.hostID) == ["aa", "bb", "busy"])
+        #expect(picks.allSatisfy { $0.acquisition == .materialize(existingProjectID: nil) })
+    }
+
     @Test func eligibilityGatesFilterCandidates() {
         let base = presence(name: "m")
         let picks = MeshDispatchScorer.rank(
@@ -69,11 +130,24 @@ import Testing
         #expect(picks.map(\.hostID) == ["good"])
     }
 
+    @Test func backendFilterAppliesOnlyWhenReported() {
+        let reportsClaude = presence(name: "c", backends: [.claudeCode])
+        let reportsNothing = presence(name: "u", backends: [])
+        // A candidate reporting its backends is filtered; one reporting none (unknown) passes.
+        let picks = MeshDispatchScorer.rank(
+            candidates: [candidate("claude-only", reportsClaude), candidate("unknown", reportsNothing)],
+            project: repo, backend: .codex)
+        #expect(picks.map(\.hostID) == ["unknown"])
+    }
+
+    // MARK: - Pinless compatibility dispatch (pre-slice-3 behaviour)
+
     @Test func projectMatchByIdentityYieldsTheTargetsOwnProjectID() {
         // The peer added the same repo independently — different UUID, same root commit.
         let picks = MeshDispatchScorer.rank(
             candidates: [candidate("peer", presence(name: "p", projectID: "p-remote"))],
             project: repo, backend: nil)
+        #expect(picks.first?.acquisition == .holder(projectID: ProjectID(rawValue: "p-remote")))
         #expect(picks.first?.projectID == ProjectID(rawValue: "p-remote"))
     }
 
@@ -87,15 +161,255 @@ import Testing
         // cost); the cloner pick names no projectID (must clone first).
         let picks = MeshDispatchScorer.rank(
             candidates: [holder, cloner], project: repo, backend: nil,
-            cloneURL: "https://github.com/x/demo.git")
+            cloneURL: cloneURL)
         #expect(picks.map(\.hostID) == ["holder", "cloner"])
+        #expect(picks.last?.acquisition == .clone)
         #expect(picks.last?.mustClone == true)
         #expect(picks.first?.mustClone == false)
         // A non-holder WITHOUT canCreateProjects never becomes a cloner.
         let incapable = candidate("plain", presence(name: "p", holdsRepo: false, canCreate: false))
         #expect(MeshDispatchScorer.rank(
             candidates: [incapable], project: repo, backend: nil,
-            cloneURL: "https://github.com/x/demo.git").isEmpty)
+            cloneURL: cloneURL).isEmpty)
+    }
+
+    // MARK: - Pinned tiers: holder → materializer → cloner
+
+    @Test func anExactAppliedHolderStillBeatsMaterialization() {
+        let holder = candidate(
+            "holder",
+            presence(
+                name: "h", active: 6, projectID: "p-remote", canMaterialize: true, keys: [key(1)]),
+            welcomeMaterialize: true, held: .complete)
+        let materializer = candidate(
+            "materializer",
+            presence(name: "m", active: 1, holdsRepo: false, canMaterialize: true, keys: [key(1)]),
+            welcomeMaterialize: true)
+        let cloner = candidate(
+            "cloner", presence(name: "c", active: 0, holdsRepo: false, canCreate: true))
+
+        let picks = MeshDispatchScorer.rank(
+            candidates: [cloner, materializer, holder], project: repo, backend: nil,
+            cloneURL: cloneURL, pin: pin())
+        // Strict tier order: the busiest holder still outranks the idlest cloner.
+        #expect(picks.map(\.hostID) == ["holder", "materializer", "cloner"])
+        #expect(picks.map(\.acquisition) == [
+            .holder(projectID: ProjectID(rawValue: "p-remote")),
+            .materialize(existingProjectID: nil),
+            .clone,
+        ])
+    }
+
+    @Test func aClonedEnrolledProjectPrefersMaterializationToClone() {
+        let materializer = candidate(
+            "materializer",
+            presence(name: "m", active: 7, holdsRepo: false, canMaterialize: true, keys: [key(1)]),
+            welcomeMaterialize: true)
+        let cloner = candidate(
+            "cloner", presence(name: "c", active: 0, holdsRepo: false, canCreate: true))
+        let picks = MeshDispatchScorer.rank(
+            candidates: [cloner, materializer], project: repo, backend: nil,
+            cloneURL: cloneURL, pin: pin())
+        #expect(picks.map(\.hostID) == ["materializer", "cloner"])
+    }
+
+    @Test func unknownAndIncompleteAppliedProofAreNotHolders() {
+        for state in [MeshDispatchScorer.HeldPinnedState.unknown, .incomplete] {
+            // With the materialize bits set the unproven holder degrades to the materializer tier,
+            // adopting its strictly matched local project — never to `.holder`.
+            let degraded = MeshDispatchScorer.rank(
+                candidates: [candidate(
+                    "peer",
+                    presence(
+                        name: "p", projectID: "p-remote", canMaterialize: true, keys: [key(1)]),
+                    welcomeMaterialize: true, held: state)],
+                project: repo, backend: nil, pin: pin())
+            #expect(degraded.map(\.acquisition) == [
+                .materialize(existingProjectID: ProjectID(rawValue: "p-remote")),
+            ])
+            // And with no materialize capability and no clone URL it is not rankable at all —
+            // an unprobed holder is never optimistically eligible.
+            #expect(MeshDispatchScorer.rank(
+                candidates: [candidate(
+                    "peer", presence(name: "p", projectID: "p-remote", keys: [key(1)]),
+                    held: state)],
+                project: repo, backend: nil, pin: pin()).isEmpty)
+        }
+        // Only `.complete` is a pinned holder.
+        #expect(MeshDispatchScorer.rank(
+            candidates: [candidate(
+                "peer", presence(name: "p", projectID: "p-remote", keys: [key(1)]),
+                held: .complete)],
+            project: repo, backend: nil, pin: pin()).map(\.acquisition) == [
+                .holder(projectID: ProjectID(rawValue: "p-remote")),
+            ])
+    }
+
+    @Test func pinnedHolderAlsoRequiresCustodyOfEveryPinnedGeneration() {
+        // Proof of application is not proof of readability: no advertised key ⇒ not a holder, and
+        // with the materialize bits unset there is no lower tier to fall to.
+        #expect(MeshDispatchScorer.rank(
+            candidates: [candidate(
+                "peer", presence(name: "p", projectID: "p-remote"), held: .complete)],
+            project: repo, backend: nil, pin: pin()).isEmpty)
+    }
+
+    @Test func materializeRequiresBothTheHostAndThePresenceBits() {
+        func rankOne(presenceBit: Bool, welcomeBit: Bool) -> [MeshDispatchScorer.Pick] {
+            MeshDispatchScorer.rank(
+                candidates: [candidate(
+                    "peer",
+                    presence(
+                        name: "p", holdsRepo: false, canMaterialize: presenceBit, keys: [key(1)]),
+                    welcomeMaterialize: welcomeBit)],
+                project: repo, backend: nil, pin: pin())
+        }
+        #expect(rankOne(presenceBit: true, welcomeBit: false).isEmpty)
+        #expect(rankOne(presenceBit: false, welcomeBit: true).isEmpty)
+        #expect(rankOne(presenceBit: false, welcomeBit: false).isEmpty)
+        #expect(rankOne(presenceBit: true, welcomeBit: true).map(\.acquisition) == [
+            .materialize(existingProjectID: nil),
+        ])
+    }
+
+    @Test func materializeRequiresTheExactPinnedGenerationPair() {
+        func rankWith(
+            _ keys: [HydrangeaDecryptableProjectKey], pin: HydrangeaMaterializationPin
+        ) -> [MeshDispatchScorer.Pick] {
+            MeshDispatchScorer.rank(
+                candidates: [candidate(
+                    "peer",
+                    presence(name: "p", holdsRepo: false, canMaterialize: true, keys: keys),
+                    welcomeMaterialize: true)],
+                project: repo, backend: nil, pin: pin)
+        }
+        let split = pin(historyGeneration: 2, rootGeneration: nil)
+        // One of the two lanes is not enough, in either direction.
+        #expect(rankWith([key(2)], pin: split).isEmpty)
+        #expect(rankWith([key(1)], pin: split).isEmpty)
+        #expect(rankWith([key(1), key(2)], pin: split).map(\.acquisition) == [
+            .materialize(existingProjectID: nil),
+        ])
+        // A key for a different project proves nothing about this one.
+        #expect(rankWith([key(1, project: Self.otherUUID)], pin: pin()).isEmpty)
+        // Absent and zero key generations both normalize to 1, on the pin and on the card.
+        #expect(rankWith([key(1)], pin: pin()).count == 1)
+        #expect(rankWith([key(0)], pin: pin(historyGeneration: 1, rootGeneration: 1)).count == 1)
+        // Both lanes on one generation: a single advertised pair satisfies both.
+        #expect(rankWith([key(3)], pin: pin(historyGeneration: 3, rootGeneration: 3)).count == 1)
+    }
+
+    @Test func aNonDecryptingCandidateFallsBackToClone() {
+        // Materialize-capable and willing, but it cannot read either pinned generation — the same
+        // shape `.noDecryptingHost` names at the dispatch surface. With a clone URL present the
+        // candidate still ranks, but only in the cloner tier, never the materializer one.
+        let wrongKey = candidate(
+            "peer",
+            presence(name: "p", holdsRepo: false, canCreate: true, canMaterialize: true, keys: []),
+            welcomeMaterialize: true)
+        #expect(MeshDispatchScorer.rank(
+            candidates: [wrongKey], project: repo, backend: nil, cloneURL: cloneURL,
+            pin: pin()).map(\.acquisition) == [.clone])
+        // No clone URL and no decrypt key ⇒ genuinely no candidate, not a silent materializer.
+        #expect(MeshDispatchScorer.rank(
+            candidates: [wrongKey], project: repo, backend: nil, pin: pin()).isEmpty)
+    }
+
+    @Test func aPinlessOverBudgetOrUnenrolledProjectNeverMaterializes() {
+        // Budget refusal and enrollment exclusion are source-side reasons for withholding a pin.
+        // The scorer sees their shared matrix row: materialization capability without a pin is
+        // never enough, while a safe clone URL can still select the clone-only acquisition tier.
+        let pinless = candidate(
+            "pinless",
+            presence(
+                name: "p", holdsRepo: false, canCreate: true, canMaterialize: true,
+                keys: [key(1)]),
+            welcomeMaterialize: true)
+        #expect(MeshDispatchScorer.rank(
+            candidates: [pinless], project: repo, backend: nil, cloneURL: cloneURL,
+            pin: nil).map(\.acquisition) == [.clone])
+        #expect(MeshDispatchScorer.rank(
+            candidates: [pinless], project: repo, backend: nil, cloneURL: nil,
+            pin: nil).isEmpty)
+    }
+
+    @Test func conflictingLocalIdentityBlocksHolderAndMaterializerButNotClone() {
+        let conflicted = presence(
+            name: "p", holdsRepo: true, canCreate: true, projectID: "p-remote",
+            rootCommitSHA: "other-root", canMaterialize: true, keys: [key(1)])
+        // A local project that disagrees with the dispatched one disqualifies adoption entirely,
+        // even though this host is fully key-capable and has applied proof.
+        #expect(MeshDispatchScorer.rank(
+            candidates: [candidate("peer", conflicted, welcomeMaterialize: true, held: .complete)],
+            project: repo, backend: nil, pin: pin()).isEmpty)
+        // Clone is identity-independent, so it survives.
+        #expect(MeshDispatchScorer.rank(
+            candidates: [candidate("peer", conflicted, welcomeMaterialize: true, held: .complete)],
+            project: repo, backend: nil, cloneURL: cloneURL, pin: pin()).map(\.acquisition)
+            == [.clone])
+    }
+
+    @Test func projectionNotReadyIsRejectedIdenticallyInEveryTier() {
+        let holder = candidate(
+            "holder",
+            presence(name: "h", projectID: "p-remote", keys: [key(1)]),
+            ready: false, held: .complete)
+        let materializer = candidate(
+            "materializer",
+            presence(name: "m", holdsRepo: false, canMaterialize: true, keys: [key(1)]),
+            welcomeMaterialize: true, ready: false)
+        let cloner = candidate(
+            "cloner", presence(name: "c", holdsRepo: false, canCreate: true), ready: false)
+        #expect(MeshDispatchScorer.rank(
+            candidates: [holder, materializer, cloner], project: repo, backend: nil,
+            cloneURL: cloneURL, pin: pin()).isEmpty)
+        // The same gate applies to the pinless legacy path.
+        #expect(MeshDispatchScorer.rank(
+            candidates: [holder, cloner], project: repo, backend: nil,
+            cloneURL: cloneURL).isEmpty)
+    }
+
+    @Test func cloneIsPinIndependentButNeedsANonemptyURL() {
+        let cloner = candidate(
+            "cloner", presence(name: "c", holdsRepo: false, canCreate: true))
+        for pinned in [nil, pin()] as [HydrangeaMaterializationPin?] {
+            #expect(MeshDispatchScorer.rank(
+                candidates: [cloner], project: repo, backend: nil, cloneURL: cloneURL,
+                pin: pinned).map(\.acquisition) == [.clone])
+            // An empty string is not a URL — it is the absence of one.
+            #expect(MeshDispatchScorer.rank(
+                candidates: [cloner], project: repo, backend: nil, cloneURL: "",
+                pin: pinned).isEmpty)
+            #expect(MeshDispatchScorer.rank(
+                candidates: [cloner], project: repo, backend: nil, cloneURL: nil,
+                pin: pinned).isEmpty)
+        }
+        // Even key-capable and pin-bearing, a host that won't create projects can't clone.
+        #expect(MeshDispatchScorer.rank(
+            candidates: [candidate(
+                "no-create",
+                presence(name: "n", holdsRepo: false, canCreate: false, keys: [key(1)]))],
+            project: repo, backend: nil, cloneURL: cloneURL, pin: pin()).isEmpty)
+    }
+
+    @Test func compatibilityHelpersNeverClaimMaterializationIsACloneOrAHold() {
+        let picks = MeshDispatchScorer.rank(
+            candidates: [
+                candidate(
+                    "holder",
+                    presence(name: "h", projectID: "p-remote", keys: [key(1)]), held: .complete),
+                candidate(
+                    "materializer",
+                    presence(
+                        name: "m", holdsRepo: false, canMaterialize: true, keys: [key(1)]),
+                    welcomeMaterialize: true),
+                candidate(
+                    "cloner", presence(name: "c", holdsRepo: false, canCreate: true)),
+            ],
+            project: repo, backend: nil, cloneURL: cloneURL, pin: pin())
+        #expect(picks.map(\.hostID) == ["holder", "materializer", "cloner"])
+        #expect(picks.map(\.mustClone) == [false, false, true])
+        #expect(picks.map(\.projectID) == [ProjectID(rawValue: "p-remote"), nil, nil])
     }
 
     // MARK: - Between-turn rebalancing (Hydrangea)
@@ -136,6 +450,36 @@ import Testing
             project: repo) == nil)
     }
 
+    @Test func rebalanceNeverMaterializesEvenWhenTheHostCould() {
+        let current = presence(name: "owner", active: 6)  // load 0.75
+        // Fully key-capable, both materialize bits set, idle, transfer-capable — and still not a
+        // destination, because a rebalance moves a chat between prepared holders only.
+        #expect(MeshDispatchScorer.rebalanceTarget(
+            current: current,
+            candidates: [candidate(
+                "would-materialize",
+                presence(
+                    name: "w", active: 0, holdsRepo: false, canCreate: true,
+                    canMaterialize: true, keys: [key(1)]),
+                canTransfer: true, welcomeMaterialize: true)],
+            project: repo) == nil)
+        // `.holderOnly` disables both acquisition tiers directly, pin or no pin.
+        #expect(MeshDispatchScorer.rank(
+            candidates: [candidate(
+                "would-materialize",
+                presence(
+                    name: "w", holdsRepo: false, canCreate: true, canMaterialize: true,
+                    keys: [key(1)]),
+                welcomeMaterialize: true)],
+            project: repo, backend: nil, cloneURL: cloneURL, pin: pin(),
+            mode: .holderOnly).isEmpty)
+        // A real holder still moves under `.holderOnly`.
+        #expect(MeshDispatchScorer.rank(
+            candidates: [candidate("holder", presence(name: "h", projectID: "p-remote"))],
+            project: repo, backend: nil, mode: .holderOnly).map(\.acquisition)
+            == [.holder(projectID: ProjectID(rawValue: "p-remote"))])
+    }
+
     @Test func rebalanceHonorsExclusions() {
         // The Hydrangea origin device (and the owner itself) is excluded by the caller — even a
         // far better host never attracts the session when excluded.
@@ -143,15 +487,5 @@ import Testing
         let idle = candidate("origin", presence(name: "o", active: 0), canTransfer: true)
         #expect(MeshDispatchScorer.rebalanceTarget(
             current: current, candidates: [idle], project: repo, excluding: ["origin"]) == nil)
-    }
-
-    @Test func backendFilterAppliesOnlyWhenReported() {
-        let reportsClaude = presence(name: "c", backends: [.claudeCode])
-        let reportsNothing = presence(name: "u", backends: [])
-        // A candidate reporting its backends is filtered; one reporting none (unknown) passes.
-        let picks = MeshDispatchScorer.rank(
-            candidates: [candidate("claude-only", reportsClaude), candidate("unknown", reportsNothing)],
-            project: repo, backend: .codex)
-        #expect(picks.map(\.hostID) == ["unknown"])
     }
 }

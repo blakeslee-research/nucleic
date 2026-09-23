@@ -62,6 +62,8 @@ struct StashedComposerSettings: Codable, Equatable {
     var ship: Bool?
     /// Hydrangea: the chat was aimed at the mesh rather than this Mac.
     var runOnMesh: Bool?
+    /// A peer-owned project was aimed explicitly at this Mac rather than its owner.
+    var runHere: Bool? = nil
     /// The prompt was written for a scratch (out-of-project) chat.
     var ephemeral: Bool?
 
@@ -69,7 +71,8 @@ struct StashedComposerSettings: Codable, Equatable {
         projectID == nil && projectName == nil && branch == nil && useWorktree == nil
             && worktreeMode == nil
             && intelligence == nil && orchestra == nil && model == nil && effort == nil
-            && auto == nil && ship == nil && runOnMesh == nil && ephemeral == nil
+            && auto == nil && ship == nil && runOnMesh == nil && runHere == nil
+            && ephemeral == nil
     }
 
     var modelDisplay: String? { model.map(ModelCatalog.displayName) }
@@ -732,6 +735,7 @@ private struct PromptStashRow: View {
                 if settings.auto == true { chip("bolt.fill", "Auto") }
                 if settings.ship == true { chip("shippingbox.fill", "Ship") }
                 if settings.runOnMesh == true { chip("circle.dotted.and.circle", "Hydrangea") }
+                if settings.runHere == true { chip(LocalMachine.symbolName, "Here") }
                 if settings.ephemeral == true { chip("bolt", "Scratch") }
             }
             .padding(.vertical, 1)

@@ -109,7 +109,7 @@ struct ContextSwitchTests {
 
     private func session(
         id: SessionID = .generate(), status: SessionStatus = .awaitingInput,
-        backend: BackendID = .codex, model: String? = "gpt-5.6-sol",
+        backend: BackendID = .codex, model: String? = "gpt-6-sol",
         effort: String? = "xhigh", purpose: PromptPurpose? = .backendImpl,
         level: IntelligenceLevel? = .deep
     ) -> Session {
@@ -125,7 +125,7 @@ struct ContextSwitchTests {
     private func routing(
         connected: Set<BackendID> = [.claudeCode],
         limits: IntelligenceRouter.Limits = .init(),
-        fallbackModel: String = "claude-opus-5", fallbackEffort: String = "high"
+        fallbackModel: String = "claude-opus-5-5", fallbackEffort: String = "high"
     ) -> ContextSwitchRoutingContext {
         ContextSwitchRoutingContext(
             connected: connected, limits: limits,
@@ -170,11 +170,11 @@ struct ContextSwitchTests {
         #expect(offer.fromPurpose == .backendImpl)
         #expect(offer.toPurpose == .frontendImpl)
         #expect(offer.level == .deep)
-        #expect(offer.resolution.model == "claude-opus-5")
+        #expect(offer.resolution.model == "claude-opus-5-5")
         #expect(offer.resolution.effort == "high")
         #expect(offer.targetBackend == .claudeCode)
         #expect(offer.phase == .offered)
-        #expect(offer.identity == .init(toPurpose: .frontendImpl, model: "claude-opus-5"))
+        #expect(offer.identity == .init(toPurpose: .frontendImpl, model: "claude-opus-5-5"))
         #expect(offer.verdict.reason == "test signal")
         #expect(offer.trigger == .draft("Build the settings screen and SwiftUI toolbar"))
     }
@@ -233,10 +233,13 @@ struct ContextSwitchTests {
             == .ineligible(.target(.samePurpose)))
     }
 
+    /// The chat already runs the model the Codex lane resolves Frontend · Deep to, so the offer
+    /// would be a switch to where the session already is. Astra, not Sol: the frontend row keeps
+    /// Claude ahead by design, and below it Astra outranks Sol at this stop.
     @Test func sameModelAndQuotaBlockedRoutesAreSuppressed() {
-        let chat = session()
+        let chat = session(model: "gpt-6-astra")
         let codexOnly = routing(
-            connected: [.codex], fallbackModel: "gpt-5.6-sol", fallbackEffort: "xhigh")
+            connected: [.codex], fallbackModel: "gpt-6-sol", fallbackEffort: "xhigh")
         #expect(evaluate(chat, routing: codexOnly) == .ineligible(.target(.sameModel)))
 
         let claudeBlocked = routing(
@@ -252,7 +255,7 @@ struct ContextSwitchTests {
     }
 
     @Test func fallbackEffortIsClampedAndUnknownFallbackBackendsAreRejected() throws {
-        let chat = session(model: "claude-opus-5")
+        let chat = session(model: "claude-opus-5-5")
         let fallback = routing(
             connected: [], fallbackModel: "gpt-5.5-codex", fallbackEffort: "max")
         let offer = try #require(offered(evaluate(chat, routing: fallback)))
@@ -267,18 +270,18 @@ struct ContextSwitchTests {
     }
 
     @Test func acceptTimeResolutionUsesTheLatestProviderState() throws {
-        let chat = session()
+        let chat = session(model: "gpt-6-astra")
         let initial = ContextSwitchTargetResolver.resolve(
             session: chat, detectedPurpose: .frontendImpl,
             routing: routing(connected: [.claudeCode]))
         let initialTarget = try initial.get()
         #expect(initialTarget.backend == .claudeCode)
-        #expect(initialTarget.resolution.model == "claude-opus-5")
+        #expect(initialTarget.resolution.model == "claude-opus-5-5")
 
         let movedQuota = ContextSwitchTargetResolver.resolve(
             session: chat, detectedPurpose: .frontendImpl,
             routing: routing(
-                connected: [.codex], fallbackModel: "gpt-5.6-sol",
+                connected: [.codex], fallbackModel: "gpt-6-sol",
                 fallbackEffort: "xhigh"))
         guard case .failure(.sameModel) = movedQuota else {
             Issue.record("accept-time resolution should reject the now-redundant switch")
@@ -364,7 +367,7 @@ struct ContextSwitchTests {
         let changed = try #require(offered(evaluate(
             chat, verdict: verdict(.writing),
             routing: routing(
-                connected: [.grok], fallbackModel: "grok-4.5",
+                connected: [.grok], fallbackModel: "grok-4.7",
                 fallbackEffort: "high"))))
         #expect(original.identity != changed.identity)
     }
@@ -637,7 +640,7 @@ struct ContextSwitchAppStoreTests {
         ) { _ in
             ScriptedBackend { emitter, _ in
                 emitter.emit(.sessionStarted(SessionStarted(
-                    backendSessionID: "context-switch-source", model: "gpt-5.6-sol",
+                    backendSessionID: "context-switch-source", model: "gpt-6-sol",
                     cwd: root, toolNames: [])))
                 emitter.emit(.assistantText(TextChunk(
                     messageID: "reply",
@@ -650,7 +653,7 @@ struct ContextSwitchAppStoreTests {
             }
         }
         store.contextSwitchEnabled = true
-        store.defaultModel = "claude-opus-5"
+        store.defaultModel = "claude-opus-5-5"
         store.defaultEffort = "high"
         // The reply half of the turn-end watcher runs on AFM, which no test process has. Standing in
         // for it keeps this test about the wiring — schedule, classify, publish a card for the right
@@ -662,7 +665,7 @@ struct ContextSwitchAppStoreTests {
         let sessionID = try await store.createSession(
             in: project, title: "backend work",
             prompt: "Finish the API endpoint and database schema",
-            model: "gpt-5.6-sol", effort: "xhigh",
+            model: "gpt-6-sol", effort: "xhigh",
             routing: RoutingNote(
                 purpose: .backendImpl, level: .deep, reason: "Backend · Deep"),
             useWorktree: false)
@@ -673,7 +676,7 @@ struct ContextSwitchAppStoreTests {
         #expect(store.openContextSwitchOffer?.id == offer.id)
         #expect(offer.fromPurpose == .backendImpl)
         #expect(offer.toPurpose == .frontendImpl)
-        #expect(offer.resolution.model == "claude-opus-5")
+        #expect(offer.resolution.model == "claude-opus-5-5")
         guard case .turnEnd(let seq) = offer.trigger else {
             Issue.record("turn-end hook produced a draft offer")
             return
@@ -729,7 +732,7 @@ struct ContextSwitchAppStoreTests {
         ) { _ in
             ScriptedBackend { emitter, _ in
                 emitter.emit(.sessionStarted(SessionStarted(
-                    backendSessionID: "canary-source", model: "gpt-5.6-sol",
+                    backendSessionID: "canary-source", model: "gpt-6-sol",
                     cwd: root, toolNames: [])))
                 emitter.emit(.assistantText(TextChunk(
                     messageID: "reply",
@@ -740,7 +743,7 @@ struct ContextSwitchAppStoreTests {
             }
         }
         store.contextSwitchEnabled = false
-        store.defaultModel = "claude-opus-5"
+        store.defaultModel = "claude-opus-5-5"
         store.defaultEffort = "high"
         store.intelligence = KeywordReplyIntelligence()  // stands in for the AFM reply lane
         // Identities, not counts: the log is seeded from disk and trimmed to its newest 50, so on a
@@ -752,7 +755,7 @@ struct ContextSwitchAppStoreTests {
         let sessionID = try await store.createSession(
             in: project, title: "backend work",
             prompt: "Finish the API endpoint and database schema",
-            model: "gpt-5.6-sol", effort: "xhigh",
+            model: "gpt-6-sol", effort: "xhigh",
             routing: RoutingNote(
                 purpose: .backendImpl, level: .deep, reason: "Backend · Deep"),
             useWorktree: false)
@@ -766,7 +769,7 @@ struct ContextSwitchAppStoreTests {
         #expect(turnEvent.trigger == .turnEnd)
         #expect(turnEvent.fromPurpose == PromptPurpose.backendImpl.rawValue)
         #expect(turnEvent.toPurpose == PromptPurpose.frontendImpl.rawValue)
-        #expect(turnEvent.model == "claude-opus-5")
+        #expect(turnEvent.model == "claude-opus-5-5")
         #expect(turnEvent.confidence == PurposeVerdict.Confidence.high.rawValue)
 
         // Draft edits with the same offer identity are one canary situation, not one log line per
@@ -797,7 +800,7 @@ struct ContextSwitchAppStoreTests {
             let turn = oldTurns.get() + 1
             oldTurns.set(turn)
             emitter.emit(.sessionStarted(SessionStarted(
-                backendSessionID: "old-native", model: "gpt-5.6-sol", cwd: root,
+                backendSessionID: "old-native", model: "gpt-6-sol", cwd: root,
                 toolNames: [])))
             let reply = turn == 1
                 ? "The API endpoint is complete."
@@ -809,7 +812,7 @@ struct ContextSwitchAppStoreTests {
         }
         let newBackend = ScriptedBackend { emitter, _ in
             emitter.emit(.sessionStarted(SessionStarted(
-                backendSessionID: "new-native", model: "claude-opus-5", cwd: root,
+                backendSessionID: "new-native", model: "claude-opus-5-5", cwd: root,
                 toolNames: [])))
             emitter.emit(.assistantText(TextChunk(
                 messageID: "new", text: "The settings UI is underway.", isPartial: false)))
@@ -824,14 +827,14 @@ struct ContextSwitchAppStoreTests {
             session.backend == .codex ? oldBackend : newBackend
         }
         store.contextSwitchEnabled = true
-        store.defaultModel = "claude-opus-5"
+        store.defaultModel = "claude-opus-5-5"
         store.defaultEffort = "high"
 
         let project = try #require(await store.addProject(
             name: "context-switch-accept", rootPath: root, defaultBranch: "main"))
         let sessionID = try await store.createSession(
             in: project, title: "backend work", prompt: "Implement the API endpoint",
-            model: "gpt-5.6-sol", effort: "xhigh",
+            model: "gpt-6-sol", effort: "xhigh",
             routing: RoutingNote(
                 purpose: .backendImpl, level: .deep, reason: "Backend · Deep"),
             useWorktree: false)
@@ -854,7 +857,7 @@ struct ContextSwitchAppStoreTests {
             "Write a complete handover brief") == true)
         let firstNewRun = try #require(newBackend.lastRun)
         #expect(newBackend.lastResume == nil)
-        #expect(firstNewRun.model == "claude-opus-5")
+        #expect(firstNewRun.model == "claude-opus-5-5")
         #expect(firstNewRun.prompt.plainText?.contains("The API is complete") == true)
         #expect(firstNewRun.prompt.plainText?.contains(draft) == true)
         #expect(store.openSession?.backend == .claudeCode)
@@ -898,7 +901,7 @@ struct ContextSwitchAppStoreTests {
             let turn = oldTurns.get() + 1
             oldTurns.set(turn)
             emitter.emit(.sessionStarted(SessionStarted(
-                backendSessionID: "old-native", model: "gpt-5.6-sol", cwd: root,
+                backendSessionID: "old-native", model: "gpt-6-sol", cwd: root,
                 toolNames: [])))
             let reply = turn == 1
                 ? "The API endpoint is complete. Next I will build the SwiftUI settings "
@@ -911,7 +914,7 @@ struct ContextSwitchAppStoreTests {
         }
         let newBackend = ScriptedBackend { emitter, _ in
             emitter.emit(.sessionStarted(SessionStarted(
-                backendSessionID: "new-native", model: "claude-opus-5", cwd: root,
+                backendSessionID: "new-native", model: "claude-opus-5-5", cwd: root,
                 toolNames: [])))
             emitter.emit(.assistantText(TextChunk(
                 messageID: "new", text: "The settings UI is underway.", isPartial: false)))
@@ -928,7 +931,7 @@ struct ContextSwitchAppStoreTests {
             session.backend == .codex ? oldBackend : newBackend
         }
         store.contextSwitchEnabled = true
-        store.defaultModel = "claude-opus-5"
+        store.defaultModel = "claude-opus-5-5"
         store.defaultEffort = "high"
         store.intelligence = KeywordReplyIntelligence()
 
@@ -937,7 +940,7 @@ struct ContextSwitchAppStoreTests {
         let sessionID = try await store.createSession(
             in: project, title: "backend work",
             prompt: "Finish the API endpoint and database schema",
-            model: "gpt-5.6-sol", effort: "xhigh",
+            model: "gpt-6-sol", effort: "xhigh",
             routing: RoutingNote(
                 purpose: .backendImpl, level: .deep, reason: "Backend · Deep"),
             useWorktree: false)
@@ -991,7 +994,7 @@ struct ContextSwitchAppStoreTests {
             let turn = oldTurns.get() + 1
             oldTurns.set(turn)
             emitter.emit(.sessionStarted(SessionStarted(
-                backendSessionID: "old-native", model: "gpt-5.6-sol", cwd: root,
+                backendSessionID: "old-native", model: "gpt-6-sol", cwd: root,
                 toolNames: [])))
             if turn == 1 {
                 emitter.emit(.assistantText(TextChunk(
@@ -1013,14 +1016,14 @@ struct ContextSwitchAppStoreTests {
             session.backend == .codex ? oldBackend : unusedNewBackend
         }
         store.contextSwitchEnabled = true
-        store.defaultModel = "claude-opus-5"
+        store.defaultModel = "claude-opus-5-5"
         store.defaultEffort = "high"
 
         let project = try #require(await store.addProject(
             name: "context-switch-cancel", rootPath: root, defaultBranch: "main"))
         let sessionID = try await store.createSession(
             in: project, title: "backend work", prompt: "Implement the API endpoint",
-            model: "gpt-5.6-sol", effort: "xhigh",
+            model: "gpt-6-sol", effort: "xhigh",
             routing: RoutingNote(
                 purpose: .backendImpl, level: .deep, reason: "Backend · Deep"),
             useWorktree: false)

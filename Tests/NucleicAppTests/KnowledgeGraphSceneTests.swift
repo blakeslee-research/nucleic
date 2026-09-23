@@ -42,12 +42,41 @@ struct KnowledgeGraphSceneTests {
             totalEntities: 5, totalRelations: 3, totalObservations: 5)
     }
 
-    /// A scene with the sample adopted and settled, turning switched off so nothing moves under
+    /// A graph with the structure the community pass exists to recover: tight rings of entities,
+    /// each joined to the next by a single relation. One component, several obvious communities —
+    /// the shape a mature project's graph has, and the one a component-only clustering flattens.
+    private func clustered(communities: Int = 16, size: Int = 15) -> KnowledgeGraphSnapshot {
+        var nodes: [KnowledgeGraphSnapshot.Node] = []
+        var edges: [KnowledgeGraphSnapshot.Edge] = []
+        var degree: [String: Int] = [:]
+        func name(_ community: Int, _ index: Int) -> String { "C\(community)Node\(index)" }
+        func link(_ a: String, _ b: String) {
+            edges.append(edge(a, b))
+            degree[a, default: 0] += 1
+            degree[b, default: 0] += 1
+        }
+        for community in 0..<communities {
+            for index in 0..<size {
+                for step in 1...3 { link(name(community, index), name(community, (index + step) % size)) }
+            }
+            if community > 0 { link(name(community - 1, 0), name(community, 0)) }
+        }
+        for community in 0..<communities {
+            for index in 0..<size {
+                let entity = name(community, index)
+                nodes.append(node(entity, observations: 1 + index % 5, relations: degree[entity] ?? 0))
+            }
+        }
+        return KnowledgeGraphSnapshot(
+            nodes: nodes, edges: edges, totalEntities: nodes.count, totalRelations: edges.count,
+            totalObservations: nodes.reduce(0) { $0 + $1.observationCount })
+    }
+
+    /// A scene with `snapshot` adopted and settled, turning switched off so nothing moves under
     /// the assertions.
-    private func settledScene() -> KnowledgeGraphScene {
+    private func settledScene(_ snapshot: KnowledgeGraphSnapshot) -> KnowledgeGraphScene {
         let scene = KnowledgeGraphScene()
         scene.autoRotates = false
-        let snapshot = sample()
         scene.adopt(snapshot: snapshot, seed: KnowledgeGraphLayout.positions(for: snapshot))
         var now: TimeInterval = 0
         for _ in 0..<(15 * 60) {
@@ -56,6 +85,8 @@ struct KnowledgeGraphSceneTests {
         }
         return scene
     }
+
+    private func settledScene() -> KnowledgeGraphScene { settledScene(sample()) }
 
     private func palette() -> KnowledgeGraphPalette {
         KnowledgeGraphPalette(appearance: NSAppearance(named: .darkAqua) ?? NSAppearance.currentDrawing())
@@ -146,6 +177,157 @@ struct KnowledgeGraphSceneTests {
         let frame = scene.frame(viewport: viewport, palette: &colors)
         let named = Set(frame.labels.filter { $0.style != .edge }.map(\.text))
         #expect(named.count == 5)
+    }
+
+    // MARK: - Group captions
+
+    /// The complaint the captions exist to answer. At the zoom that fits a few hundred entities in
+    /// the window, the rationing pass can name only a handful of them, and without captions the
+    /// picture is an unlabelled ball. The gate is that measured share and not the drawn radius,
+    /// which is what makes this hold on a graph whose beads are several points across — the case a
+    /// radius threshold reads as roomy and the reader reads as anonymous.
+    @Test func aFittedLargeGraphIsCaptionedByCommunity() {
+        let scene = settledScene(clustered())
+        var colors = palette()
+        let frame = scene.frame(viewport: viewport, palette: &colors)
+        let captions = frame.labels.filter { $0.style == .group }
+        let names = frame.labels.filter { $0.style == .caption || $0.style == .captionEmphasized }
+        #expect(names.count * 3 < scene.snapshot.nodes.count,
+                "\(names.count) of \(scene.snapshot.nodes.count) names survived — nothing was rationed")
+        #expect(captions.count >= 2,
+                "\(captions.count) group captions on a \(scene.snapshot.nodes.count)-entity graph")
+        // Each caption is its community's hub, and an entity belongs to one community, so no name
+        // can be claimed twice.
+        #expect(Set(captions.map(\.text)).count == captions.count)
+    }
+
+    /// A community caption already names its hub, so drawing the hub's own bead caption too would
+    /// print the same text twice a plate or two apart — the reader reads it, looks for the second
+    /// thing it must be naming, and finds the first one again.
+    @Test func aCaptionedHubIsNotAlsoNamedUnderItsOwnBead() {
+        let scene = settledScene(clustered())
+        var colors = palette()
+        let frame = scene.frame(viewport: viewport, palette: &colors)
+        #expect(frame.labels.contains { $0.style == .group })
+        let text = frame.labels.filter { $0.style != .edge }.map(\.text)
+        #expect(Set(text).count == text.count, "a name is drawn twice: \(text.sorted())")
+    }
+
+    /// Zoom stays the level-of-detail control: once the reader is close enough that the names fit,
+    /// the captions have nothing left to say and go.
+    @Test func zoomingInTradesTheCaptionsBackForNames() {
+        let scene = settledScene(clustered())
+        var colors = palette()
+        #expect(scene.frame(viewport: viewport, palette: &colors).labels.contains { $0.style == .group })
+        scene.zoom(by: 0.06)
+        let close = scene.frame(viewport: viewport, palette: &colors)
+        #expect(!close.labels.contains { $0.style == .group },
+                "the captions survived a zoom close enough to name what is left")
+    }
+
+    /// Hop focus leaves a neighborhood cut across communities, so captioning it would name clusters
+    /// that are mostly not being drawn.
+    @Test func hopFocusSuppressesTheCaptions() {
+        let scene = settledScene(clustered())
+        var colors = palette()
+        #expect(scene.frame(viewport: viewport, palette: &colors).labels.contains { $0.style == .group })
+        scene.setSelection("C4Node0")
+        scene.setHopLimit(2)
+        #expect(!scene.frame(viewport: viewport, palette: &colors).labels.contains { $0.style == .group })
+    }
+
+    // MARK: - Hop focus
+
+    /// The one control that removes rather than dims. Everything within `hops` relations of the
+    /// selection stays; the rest is not in the frame at all, which is the difference between "show
+    /// me where this sits" (the filter) and "show me only this" (here).
+    @Test func hopFocusKeepsExactlyTheNeighborhood() {
+        let scene = settledScene()
+        var colors = palette()
+        scene.setSelection("SpokeA")
+
+        scene.setHopLimit(1)
+        let one = scene.frame(viewport: viewport, palette: &colors)
+        #expect(one.nodes.count == 2, "1 hop from a spoke is the spoke and its hub")
+        #expect(scene.hiddenByFocus == 3)
+
+        scene.setHopLimit(2)
+        let two = scene.frame(viewport: viewport, palette: &colors)
+        #expect(two.nodes.count == 4, "2 hops reaches the hub's other spokes")
+        #expect(scene.hiddenByFocus == 1, "the unrelated entity is still out")
+
+        // The graph is only two hops deep, so asking for three cannot add anything.
+        scene.setHopLimit(3)
+        #expect(scene.frame(viewport: viewport, palette: &colors).nodes.count == 4)
+    }
+
+    /// An arrow to a node that is not being drawn is an arrow into nowhere. Both ends have to
+    /// survive, or the relation goes with them.
+    @Test func anEdgeNeedsBothItsEndsToSurvive() {
+        let scene = settledScene()
+        var colors = palette()
+        scene.setSelection("SpokeA")
+        scene.setHopLimit(1)
+        let frame = scene.frame(viewport: viewport, palette: &colors)
+        #expect(frame.edges.count == 1, "only Hub→SpokeA has both ends in a 1-hop ball")
+        scene.setHopLimit(2)
+        #expect(scene.frame(viewport: viewport, palette: &colors).edges.count == 3)
+    }
+
+    /// Picking reads the same visible set the frame does, so the reader can never select something
+    /// that is not on the screen — a selection they could not have meant, and could not undo by
+    /// looking for it.
+    @Test func aHiddenEntityCannotBePicked() throws {
+        let scene = settledScene()
+        let lonely = try screenPoint(of: "Lonely", in: scene)
+        #expect(scene.pick(at: lonely, viewport: viewport) == "Lonely")
+        scene.setSelection("Hub")
+        scene.setHopLimit(1)
+        for name in sample().nodes.map(\.name) {
+            let point = try screenPoint(of: name, in: scene)
+            #expect(scene.pick(at: point, viewport: viewport) != "Lonely")
+        }
+    }
+
+    /// Clearing the selection puts the graph back without forgetting the hop count — the reader
+    /// picks another entity and gets the same depth of neighborhood around it.
+    @Test func clearingTheSelectionRestoresTheWholeGraph() {
+        let scene = settledScene()
+        var colors = palette()
+        scene.setSelection("Hub")
+        scene.setHopLimit(1)
+        #expect(scene.frame(viewport: viewport, palette: &colors).nodes.count == 4)
+        scene.setSelection(nil)
+        #expect(scene.hopLimit == 1, "the chosen depth was forgotten")
+        #expect(scene.hiddenByFocus == 0)
+        #expect(scene.frame(viewport: viewport, palette: &colors).nodes.count == 5)
+        scene.setSelection("SpokeA")
+        #expect(scene.frame(viewport: viewport, palette: &colors).nodes.count == 2)
+    }
+
+    /// Removing nine tenths of the graph is not a camera move the reader made, so the picture refits
+    /// to what is left rather than stranding them zoomed into the space the rest used to occupy.
+    @Test func focusingRefitsThePictureAroundWhatIsLeft() throws {
+        let scene = settledScene()
+        scene.setSelection("SpokeA")
+        scene.setHopLimit(1)
+        var now: TimeInterval = 1000
+        for _ in 0..<600 {
+            now += 1.0 / 60
+            _ = scene.advance(now: now, viewport: viewport)
+        }
+        let bounds = CGRect(origin: .zero, size: viewport)
+        for name in ["SpokeA", "Hub"] {
+            #expect(try bounds.contains(screenPoint(of: name, in: scene)), "\(name) is off-frame")
+        }
+    }
+
+    @Test func hopFocusDoesNothingWithoutASelection() {
+        let scene = settledScene()
+        var colors = palette()
+        scene.setHopLimit(2)
+        #expect(scene.hiddenByFocus == 0)
+        #expect(scene.frame(viewport: viewport, palette: &colors).nodes.count == 5)
     }
 
     // MARK: - Camera

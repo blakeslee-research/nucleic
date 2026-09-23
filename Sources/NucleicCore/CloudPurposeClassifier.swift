@@ -13,7 +13,7 @@ import NucleicProtocol
 public enum CloudPurposeClassifierMode: String, CaseIterable, Sendable, Identifiable {
     case off
     case automatic
-    /// Pin the GPT lane (`gpt-5.6-luna`).
+    /// Pin the GPT lane (`gpt-6-luna`).
     case luna
     /// Pin the Claude lane (`claude-haiku-4-5`).
     case haiku
@@ -25,8 +25,8 @@ public enum CloudPurposeClassifierMode: String, CaseIterable, Sendable, Identifi
     public var label: String {
         switch self {
         case .off: return "Off"
-        case .automatic: return "Automatic (prefers GPT-5.6 Luna)"
-        case .luna: return "GPT-5.6 Luna"
+        case .automatic: return "Automatic (prefers GPT-6 Luna)"
+        case .luna: return "GPT-6 Luna"
         case .haiku: return "Haiku 4.5"
         }
     }
@@ -80,7 +80,7 @@ public struct CloudPurposeModel: Sendable, Equatable {
     public let cliModel: String
 
     public static let luna = CloudPurposeModel(
-        sku: "gpt-5.6-luna", backend: .codex, executable: "codex", cliModel: "gpt-5.6-luna")
+        sku: "gpt-6-luna", backend: .codex, executable: "codex", cliModel: "gpt-6-luna")
     public static let haiku = CloudPurposeModel(
         sku: "claude-haiku-4-5", backend: .claudeCode, executable: "claude", cliModel: "haiku")
 }

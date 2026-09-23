@@ -136,6 +136,54 @@ private final class LingeringInterruptedBackend: AgentBackend, @unchecked Sendab
     func closeStream() async { await streamCloseGate.open() }
 }
 
+/// Emits a fatal Error state without a `runFinished` bookend, then deliberately leaves its stream
+/// open. A worker is already terminal at the error event; supervision must not depend on a terminal
+/// event that a malformed backend may never send.
+private final class LingeringFatalErrorBackend: AgentBackend, @unchecked Sendable {
+    static let id = BackendID.claudeCode
+
+    let capabilities = InterruptParkingBackend().capabilities
+    private let streamCloseGate = SlotTestGate()
+    let emittedError = LockedBox(false)
+
+    func start(_ run: RunSpec) -> AsyncThrowingStream<AgentEvent, Error> {
+        stream(sessionID: run.sessionID, cwd: run.worktree)
+    }
+
+    func resume(_ resume: ResumeSpec) -> AsyncThrowingStream<AgentEvent, Error> {
+        stream(sessionID: resume.sessionID, cwd: resume.worktree)
+    }
+
+    private func stream(sessionID: SessionID, cwd: String) -> AsyncThrowingStream<AgentEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                continuation.yield(AgentEvent(
+                    sessionID: sessionID, seq: 1,
+                    at: Date(timeIntervalSince1970: 1_700_000_000), backend: Self.id,
+                    nativeType: nil,
+                    kind: .sessionStarted(SessionStarted(
+                        backendSessionID: "be-fatal", model: "m", cwd: cwd, toolNames: []))))
+                continuation.yield(AgentEvent(
+                    sessionID: sessionID, seq: 2,
+                    at: Date(timeIntervalSince1970: 1_700_000_001), backend: Self.id,
+                    nativeType: nil,
+                    kind: .error(AgentError(
+                        recoverable: false, message: "worker backend failed"))))
+                emittedError.set(true)
+                await streamCloseGate.wait()
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    func send(_ input: AgentInput) async throws {}
+    func respond(to approvalID: ApprovalID, _ decision: Decision, by responder: String) async throws {}
+    func interrupt() async {}
+    func shutdown() async { await streamCloseGate.open() }
+    func closeStream() async { await streamCloseGate.open() }
+}
+
 @MainActor
 // Serialized + isolated settings for the same reasons as AppStoreTests: @MainActor timing
 // assertions, and controlled-project registration touching the container-service settings.
@@ -360,6 +408,58 @@ struct OrchestraWorkerSlotTests {
             return false
         })
         #expect(store.summaries.first { $0.id == workerID }?.status.hasTurnInFlight == false)
+
+        await backend.closeStream()
+        await store.teardownOrchestra(supervisor: parentID)
+    }
+
+    /// A fatal worker event is enough to wake `nucleic_supervise`, even if the backend never emits
+    /// `runFinished` and keeps its transport open. This is the live Error-state path the supervisor
+    /// otherwise could not learn about.
+    @Test func fatalErrorNotifiesSupervisorBeforeBackendStreamCloses() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let backends = LockedBox([LingeringFatalErrorBackend]())
+        let store = makeStore(repo: repo) { _ in
+            let backend = LingeringFatalErrorBackend()
+            backends.set(backends.get() + [backend])
+            return backend
+        }
+
+        let project = try #require(
+            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let parentID = try await store.createSession(in: project, title: "supervisor", prompt: "")
+        let parent = try #require(await store.liveSnapshot(parentID)).session
+        let spawn = await store.spawnOrchestraWorker(
+            OrchestraWorkerRequest(task: "fail", prompt: "encounter an error"),
+            parent: parent, project: project)
+        guard case .spawned(let workerID, _, _) = spawn else {
+            Issue.record("expected .spawned, got \(spawn)")
+            return
+        }
+
+        let backend = try #require(backends.get().last)
+        await waitFor {
+            backend.emittedError.get()
+                && store.summaries.first { $0.id == workerID }?.status == .error
+                && store.orchestraWorkersRunning == 0
+                && !store.hasLiveOrchestraWorkers(parentID)
+        }
+        guard store.orchestraWorkersRunning == 0, !store.hasLiveOrchestraWorkers(parentID) else {
+            Issue.record("fatal Error did not settle the Orchestra worker while its stream lingered")
+            await backend.closeStream()
+            await store.teardownOrchestra(supervisor: parentID)
+            return
+        }
+
+        let supervised = await store.superviseOrchestra(supervisor: parentID)
+        #expect(supervised.remainingRunning == 0)
+        #expect(supervised.events.contains { event in
+            if case .failed(let id, _, _, let message) = event {
+                return id == workerID && message == "worker backend failed"
+            }
+            return false
+        })
 
         await backend.closeStream()
         await store.teardownOrchestra(supervisor: parentID)

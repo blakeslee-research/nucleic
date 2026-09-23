@@ -592,6 +592,72 @@ struct HydrangeaNodeDTOCodingTests {
             pinned: #"{"dispatchOutcome":{"_0":{"chatStarted":{"generationID":7,"outcome":{"requestID":"dispatch-1","sessionID":"session-1"},"peerDeviceID":"peer-1"}}}}"#)
     }
 
+    /// The three durable dispatch shapes each gained fields in slice 3, and each of them is read
+    /// back from a queue written by an older build. Both forms are pinned side by side: the old
+    /// form must stay byte-identical (an unmaterializable dispatch is indistinguishable from one
+    /// parked before the fields existed), and the new form must not move once written.
+    @Test func materializationDispatchDTOsHavePinnedStableJSON() throws {
+        try expectCoding(
+            Self.pinlessChatDispatch,
+            pinned: #"{"cloneBranch":"main","cloneURL":"https://example.test/repo.git","message":"run the suite","project":{"defaultBranch":"main","name":"Demo","normalizedRemote":"example.test/repo","projectID":"project-local","rootCommitSHA":"root-sha"},"projectID":"project-local","projectName":"Demo","reveal":true}"#)
+        try expectCoding(
+            Self.pinnedChatDispatch,
+            pinned: #"{"cloneBranch":"main","cloneURL":"https://example.test/repo.git","hasDurableHeads":true,"headBranch":"main","materializationPin":{"branches":[{"ref":"refs/heads/main","tipSHA":"tip-sha"}],"headBranch":"main","headTipSHA":"tip-sha","history":{"manifestID":"history-manifest","ownerGeneration":1,"projectUUID":"3F2504E0-4F89-41D3-9A0C-0305E82C3301","snapshotSeq":7,"stream":"history","writerDeviceID":"origin-device"},"projectUUID":"3F2504E0-4F89-41D3-9A0C-0305E82C3301","rootCheckout":{"manifestID":"root-manifest","ownerGeneration":1,"projectUUID":"3F2504E0-4F89-41D3-9A0C-0305E82C3301","snapshotSeq":4,"stream":"worktreeSnapshot","writerDeviceID":"origin-device"},"sourceDeviceID":"origin-device"},"message":"run the suite","project":{"defaultBranch":"main","name":"Demo","normalizedRemote":"example.test/repo","projectID":"project-local","rootCommitSHA":"root-sha"},"projectID":"project-local","projectName":"Demo","projectUUID":"3F2504E0-4F89-41D3-9A0C-0305E82C3301","reveal":true}"#)
+
+        try expectCoding(
+            HydrangeaDispatchLanding(
+                hostID: "peer-1",
+                sessionID: SessionID(rawValue: "session-1"),
+                projectID: ProjectID(rawValue: "project-local"),
+                cloned: true,
+                isCloudRunner: false),
+            pinned: #"{"cloned":true,"hostID":"peer-1","isCloudRunner":false,"projectID":"project-local","sessionID":"session-1"}"#)
+        try expectCoding(
+            HydrangeaDispatchLanding(
+                hostID: "peer-1",
+                sessionID: SessionID(rawValue: "session-1"),
+                projectID: ProjectID(rawValue: "project-local"),
+                cloned: false,
+                isCloudRunner: false,
+                acquisition: .materialized),
+            pinned: #"{"acquisition":"materialized","cloned":false,"hostID":"peer-1","isCloudRunner":false,"projectID":"project-local","sessionID":"session-1"}"#)
+
+        // The third durable shape, `MeshDispatchRecord`, is pinned in `MeshDispatchStoreTests`
+        // instead: it belongs to the continuity module, which the standalone package's node tests
+        // deliberately do not import, and it is pinned right next to the queue-file durability
+        // cases that give it its meaning.
+    }
+
+    private static let pinlessChatDispatch = HydrangeaChatDispatch(
+        projectID: ProjectID(rawValue: "project-local"),
+        projectName: "Demo",
+        project: ProjectDescriptor(
+            projectID: ProjectID(rawValue: "project-local"),
+            name: "Demo",
+            rootCommitSHA: "root-sha",
+            normalizedRemote: "example.test/repo",
+            defaultBranch: "main"),
+        cloneURL: "https://example.test/repo.git",
+        cloneBranch: "main",
+        message: "run the suite")
+
+    private static let pinnedChatDispatch = HydrangeaChatDispatch(
+        projectID: ProjectID(rawValue: "project-local"),
+        projectName: "Demo",
+        project: ProjectDescriptor(
+            projectID: ProjectID(rawValue: "project-local"),
+            name: "Demo",
+            rootCommitSHA: "root-sha",
+            normalizedRemote: "example.test/repo",
+            defaultBranch: "main"),
+        cloneURL: "https://example.test/repo.git",
+        cloneBranch: "main",
+        message: "run the suite",
+        projectUUID: HydrangeaDispatchSeamTests.pinProjectUUID,
+        headBranch: "main",
+        materializationPin: HydrangeaDispatchSeamTests.pin(),
+        hasDurableHeads: true)
+
     @Test func stageGSchedulerDTOsHavePinnedStableJSON() throws {
         let presence = RunnerPresence(
             hostName: "Peer",
@@ -610,14 +676,37 @@ struct HydrangeaNodeDTOCodingTests {
                 title: "Managed",
                 projectID: ProjectID(rawValue: "project-local"),
                 backend: .codex,
-                originDeviceID: "origin-device",
-                cloneURL: "https://example.test/repo.git"),
-            pinned: #"{"backend":"codex","cloneURL":"https://example.test/repo.git","originDeviceID":"origin-device","projectID":"project-local","sessionID":"session-managed","title":"Managed"}"#)
+                originDeviceID: "origin-device"),
+            pinned: #"{"backend":"codex","originDeviceID":"origin-device","projectID":"project-local","sessionID":"session-managed","title":"Managed"}"#)
         try expectCoding(
             HydrangeaNode.Event.runnerPresenceChanged(
                 hostID: "peer-1",
                 presence: presence),
             pinned: #"{"runnerPresenceChanged":{"hostID":"peer-1","presence":{"acceptsMeshDispatch":true,"activeSessionCount":2,"backends":["codex"],"canCreateProjects":true,"canRunAgents":true,"hostName":"Peer","kind":"mac","maxConcurrent":8,"projects":[],"updatedAt":"2024-01-02T03:04:05Z"}}}"#)
+        // Slice 3's two presence additions carry their own pin rather than changing the legacy one
+        // above: a host that cannot materialize is byte-identical to a pre-slice-3 host, and only
+        // a host that proves custody of a generation says so.
+        try expectCoding(
+            HydrangeaNode.Event.runnerPresenceChanged(
+                hostID: "peer-1",
+                presence: RunnerPresence(
+                    hostName: "Peer",
+                    kind: .mac,
+                    canRunAgents: true,
+                    acceptsMeshDispatch: true,
+                    activeSessionCount: 2,
+                    maxConcurrent: 8,
+                    backends: [.codex],
+                    projects: [],
+                    canCreateProjects: true,
+                    updatedAt: instant,
+                    canMaterializeProjects: true,
+                    decryptableProjectKeyGenerations: [
+                        HydrangeaDecryptableProjectKey(
+                            projectUUID: UUID(uuidString: "3F2504E0-4F89-41D3-9A0C-0305E82C3301")!,
+                            generation: 3),
+                    ])),
+            pinned: #"{"runnerPresenceChanged":{"hostID":"peer-1","presence":{"acceptsMeshDispatch":true,"activeSessionCount":2,"backends":["codex"],"canCreateProjects":true,"canMaterializeProjects":true,"canRunAgents":true,"decryptableProjectKeyGenerations":[{"generation":3,"projectUUID":"3F2504E0-4F89-41D3-9A0C-0305E82C3301"}],"hostName":"Peer","kind":"mac","maxConcurrent":8,"projects":[],"updatedAt":"2024-01-02T03:04:05Z"}}}"#)
         try expectCoding(
             HydrangeaNode.Event.runnerPresenceRemoved(hostID: "peer-1"),
             pinned: #"{"runnerPresenceRemoved":{"hostID":"peer-1"}}"#)

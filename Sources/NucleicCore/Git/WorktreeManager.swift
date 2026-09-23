@@ -230,7 +230,14 @@ public enum RestoreOutcome: Sendable, Equatable {
 // (the GRDB store is built later in M1).
 
 public protocol WorktreeManaging: Sendable {
-    func create(for session: SessionID, in project: Project, base: GitRef, slug: String) async throws -> Worktree
+    /// `baseSHA`, when present, is an already-verified full object ID the new checkout must be
+    /// based on exactly. It exists for materialized starts, where the ref name the content
+    /// arrived under may have been preserved rather than moved, so resolving `base` would branch
+    /// from the wrong commit.
+    func create(
+        for session: SessionID, in project: Project, base: GitRef, slug: String,
+        baseSHA: String?
+    ) async throws -> Worktree
     func status(of worktree: Worktree) async throws -> WorktreeStatus
     func diff(of worktree: Worktree, _ options: DiffOptions) async throws -> Diff
     func unmergedFiles(of worktree: Worktree, into target: GitRef) async throws -> [String]
@@ -279,6 +286,16 @@ public protocol WorktreeManaging: Sendable {
     func branchExists(_ name: String, in project: Project) async throws -> Bool
 }
 
+extension WorktreeManaging {
+    /// The ordinary create: base the worktree on whatever `base` resolves to at this moment.
+    /// Keeps every existing call site unchanged now that pinned bases exist.
+    public func create(
+        for session: SessionID, in project: Project, base: GitRef, slug: String
+    ) async throws -> Worktree {
+        try await create(for: session, in: project, base: base, slug: slug, baseSHA: nil)
+    }
+}
+
 // MARK: - Implementation
 
 /// Owns worktree lifecycle, diffing, and integration over the `git` CLI.
@@ -299,7 +316,8 @@ public actor GitWorktreeManager: WorktreeManaging {
     // MARK: create
 
     public func create(
-        for session: SessionID, in project: Project, base: GitRef, slug rawSlug: String
+        for session: SessionID, in project: Project, base: GitRef, slug rawSlug: String,
+        baseSHA pinnedSHA: String?
     ) async throws -> Worktree {
         let root = project.rootPath
         let topLevel = try await git.run(["rev-parse", "--show-toplevel"], in: root)
@@ -311,22 +329,7 @@ public actor GitWorktreeManager: WorktreeManaging {
             try await initializeRepo(at: root, branch: base.value)
         }
 
-        var baseResult = try await git.run(["rev-parse", "--verify", "\(base.value)^{commit}"], in: root)
-        if !baseResult.ok, !base.value.contains("/"),
-           let remoteRef = await remoteTrackingRef(for: base.value, in: root) {
-            // The base exists only as a remote-tracking branch — a fresh clone (e.g. a Nucleic
-            // Control repo) has just its checked-out default branch as a local ref; every other
-            // branch is only `origin/<name>`. Materialize a local branch tracking the remote so
-            // this worktree's base resolves AND a later merge/autoship into the same branch
-            // (also a local-ref op) works. Best-effort: re-resolve regardless of the result, so
-            // a concurrent create that already made the branch still proceeds.
-            _ = try? await git.run(["branch", "--track", base.value, remoteRef], in: root)
-            baseResult = try await git.run(["rev-parse", "--verify", "\(base.value)^{commit}"], in: root)
-        }
-        guard baseResult.ok else {
-            throw GitError.baseResolutionFailed(ref: base.value, stderr: baseResult.stderr)
-        }
-        let baseSHA = baseResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseSHA = try await resolveBase(base, pinnedSHA: pinnedSHA, in: root)
 
         let worktreeBase = project.resolvedWorktreeBase
         try FileManager.default.createDirectory(atPath: worktreeBase, withIntermediateDirectories: true)
@@ -346,6 +349,50 @@ public actor GitWorktreeManager: WorktreeManaging {
                 command: "git worktree add \(path)", status: add.status, stderr: add.stderr)
         }
         return Worktree(sessionID: session, path: path, branch: branch, baseSHA: baseSHA, createdAt: now())
+    }
+
+    /// The commit the new worktree starts at.
+    ///
+    /// A pinned SHA is used as itself and never looked up through a branch name: the whole point
+    /// of pinning is that the visible ref may point somewhere else — a materialized start
+    /// deliberately preserves a divergent local branch rather than moving it — so resolving the
+    /// name would silently base the session on unrelated work. It is still verified to be a
+    /// commit that exists *here*, because a SHA that names nothing locally is not a base.
+    private func resolveBase(_ base: GitRef, pinnedSHA: String?, in root: String) async throws
+        -> String
+    {
+        if let pinnedSHA {
+            let hex = CharacterSet(charactersIn: "0123456789abcdef")
+            guard pinnedSHA.count == 40 || pinnedSHA.count == 64,
+                CharacterSet(charactersIn: pinnedSHA).isSubset(of: hex)
+            else {
+                throw GitError.baseResolutionFailed(ref: pinnedSHA, stderr: "not a full object ID")
+            }
+            let verify = try await git.run(
+                ["rev-parse", "--verify", "--quiet", "\(pinnedSHA)^{commit}"], in: root)
+            let resolved = verify.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard verify.ok, resolved == pinnedSHA else {
+                throw GitError.baseResolutionFailed(ref: pinnedSHA, stderr: verify.stderr)
+            }
+            return pinnedSHA
+        }
+
+        var baseResult = try await git.run(["rev-parse", "--verify", "\(base.value)^{commit}"], in: root)
+        if !baseResult.ok, !base.value.contains("/"),
+           let remoteRef = await remoteTrackingRef(for: base.value, in: root) {
+            // The base exists only as a remote-tracking branch — a fresh clone (e.g. a Nucleic
+            // Control repo) has just its checked-out default branch as a local ref; every other
+            // branch is only `origin/<name>`. Materialize a local branch tracking the remote so
+            // this worktree's base resolves AND a later merge/autoship into the same branch
+            // (also a local-ref op) works. Best-effort: re-resolve regardless of the result, so
+            // a concurrent create that already made the branch still proceeds.
+            _ = try? await git.run(["branch", "--track", base.value, remoteRef], in: root)
+            baseResult = try await git.run(["rev-parse", "--verify", "\(base.value)^{commit}"], in: root)
+        }
+        guard baseResult.ok else {
+            throw GitError.baseResolutionFailed(ref: base.value, stderr: baseResult.stderr)
+        }
+        return baseResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// The remote-tracking ref (e.g. `origin/dev`) for a bare branch `name`, or nil if no remote
@@ -556,7 +603,7 @@ public actor GitWorktreeManager: WorktreeManaging {
     }
 
     /// The multi-step git operation currently in progress in `worktree` (`"rebase"`, `"merge"`,
-    /// `"cherry-pick"`, `"revert"`), or nil when the tree is settled.
+    /// `"cherry-pick"`, `"revert"`, `"bisect"`), or nil when the tree is settled.
     ///
     /// These states are transient and the working tree is *not* authoritative during them — a
     /// rebase checks the target out before replaying, so mid-flight every path the session
@@ -564,39 +611,11 @@ public actor GitWorktreeManager: WorktreeManaging {
     /// (LOCKING §4.4).
     /// Resolved with plain file reads, deliberately **not** `git rev-parse` — this runs for every
     /// holder on every reconcile pass, and a subprocess per holder per tick is real cost on the
-    /// hot path (the rest of the pass is lazy and usually spawns nothing).
+    /// hot path (the rest of the pass is lazy and usually spawns nothing). The resolution itself
+    /// lives in `HydrangeaGitWorktreeStateProbe` so that the Hydrangea capture barrier asks
+    /// exactly the same question of exactly the same per-worktree Git directory.
     public func operationInProgress(of worktree: Worktree) async throws -> String? {
-        // A linked worktree's `.git` is a FILE containing `gitdir: <path>`, and that per-worktree
-        // dir — not the shared repo root — is where its in-progress state lives.
-        let dotGit = (worktree.path as NSString).appendingPathComponent(".git")
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: dotGit, isDirectory: &isDirectory) else {
-            return nil
-        }
-        var gitDir = dotGit
-        if !isDirectory.boolValue {
-            guard let contents = try? String(contentsOfFile: dotGit, encoding: .utf8),
-                let line = contents.split(separator: "\n").first(where: {
-                    $0.hasPrefix("gitdir:")
-                })
-            else { return nil }
-            let pointer = line.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespaces)
-            gitDir = pointer.hasPrefix("/")
-                ? pointer
-                : (worktree.path as NSString).appendingPathComponent(pointer)
-        }
-        guard !gitDir.isEmpty else { return nil }
-        let markers: [(String, String)] = [
-            ("rebase-merge", "rebase"), ("rebase-apply", "rebase"),
-            ("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick"),
-            ("REVERT_HEAD", "revert"),
-        ]
-        for (file, name) in markers
-        where FileManager.default.fileExists(
-            atPath: (gitDir as NSString).appendingPathComponent(file)) {
-            return name
-        }
-        return nil
+        HydrangeaGitWorktreeStateProbe.operationInProgress(ofWorktree: worktree.path)?.rawValue
     }
 
     /// Stat-level fingerprint of everything the §4.4 landed check reads from git's on-disk state

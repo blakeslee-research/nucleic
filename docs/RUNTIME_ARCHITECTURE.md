@@ -203,9 +203,10 @@ plumbing reads it in three places so no surface can call such a worker done:
 1. **The join.** `SessionController.joinSettled(onBackgroundWait:)` — used by all three worker
    runners in place of `join()` — loops while the turn it just observed ended with a watch armed,
    waiting for the next turn end instead of returning. Only a turn that ends with nothing armed
-   settles it. Two edges release the loop rather than park forever: `stopBackgroundWatches()` (the
-   user pressed stop, so no turn is coming) and `cancelWorkerRun()` (the supervisor's own run ended,
-   which also tears the watches down).
+   settles it. Three edges release the loop rather than park forever: `stopBackgroundWatches()` (the
+   user pressed stop, so no turn is coming), `cancelWorkerRun()` (the supervisor's own run ended,
+   which also tears the watches down), and a terminal worker Error state (a backend may emit the
+   fatal error without ever following it with `runFinished`).
 2. **The supervisor's view.** `OrchestraWorkerCoordinator` carries a third worker state,
    `monitoring`, between `running` and `done`. It counts as outstanding everywhere `running` does —
    `runningCount()`, `isBatchComplete`, sequence advancement — and `nucleic_supervise` additionally

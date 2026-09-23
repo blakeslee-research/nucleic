@@ -139,6 +139,16 @@ the agent + shims becomes `127.0.0.1:<bridge port>` (`mcpConfig` + the `NUCLEIC_
 containerized spec without a control socket fails the run loudly (the invariant is enforced, not
 silently degraded).
 
+### 3b. User MCP servers reuse the same relay
+
+Host-bridged user MCP servers (see `MCP.md`) do not get a socket or a listener of their own. Each
+one is exposed as its own virtual Streamable-HTTP MCP server at `/mcp/servers/<name>`
+(`MCPLaunchSpec.bridgedPath(for:)`) on the exact same `MCPApprovalServer` HTTP server this section
+already routes to the container over the UDS + loopback bridge, and is authenticated by the same
+per-run bearer token as every other endpoint on it. No new channel, no new relay, and no new
+container-side listener were needed to add this — `handleBridgedMCP` is just another JSON-RPC path
+dispatched on the existing server.
+
 ### 4. Wiring — DONE; MANDATORY as of 2026-07-09 (was: gated, then default-on with image `v4`)
 
 The gate is gone: `ContainerServiceSettings.vsockControlPlaneEnabled` and its defaults key were

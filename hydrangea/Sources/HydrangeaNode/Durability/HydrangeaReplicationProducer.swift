@@ -351,12 +351,38 @@ extension HydrangeaNode {
         guard activeDurabilityProducerGenerationID == epoch,
               serverDependencies.ownerDeviceIDProvider.isResolved()
         else { return }
+        // An active transfer whose project this device cannot name closes the whole pass. The
+        // fence can only protect a project it can name, so an unattributable move means every
+        // project is potentially the one being mutated — unknown is not permission to capture.
+        // A silent halt here is indistinguishable from an idle cadence, so the refusal names the
+        // rows that caused it — or says the journal itself could not be read.
+        let unresolvedTransfers = await transferEngine.unresolvedActiveTransferProjects()
+        guard !unresolvedTransfers.closesCapture else {
+            diagnosticsLog.append(
+                subsystem: .durability,
+                message: unresolvedTransfers.persistenceReadFailed
+                    ? "periodic capture closed: transfer journal unreadable"
+                    : "periodic capture closed: active transfers with no known project; "
+                        + "transfers=\(unresolvedTransfers.transferIDs.joined(separator: ","))",
+                at: serverDependencies.clock.now())
+            return
+        }
+        // The pass's whole live project inventory, in one canonical order that every step below
+        // walks. Not narrowed by the fence: it is what session identity is canonicalized against
+        // and what the dispatch barrier measures a caller's project against, so narrowing it would
+        // quietly un-admit a project for reasons that have nothing to do with the project.
+        let projects = await delegates.durability.projectInputs()
+            .sorted { $0.uuid.uuidString < $1.uuid.uuidString }
+        // The session half takes the inner lock only. The project fence has nothing to say about a
+        // session: a transfer holds its project's writer for the whole move, and gating session
+        // capture on that would stop every *sibling* chat in the project from being snapshotted
+        // for the duration — while the moving session itself is already excluded, one lock in,
+        // by the per-session claim the transfer holds.
         let candidates = await delegates.durability.capturableSessions()
         let capture = await transferClaimAuthority.acquireDurabilityCapture(
             sessionIDs: candidates.map { SessionID(rawValue: $0.sessionID) })
         let granted = Set(capture.sessionIDs.map(\.rawValue))
         let sessions = candidates.filter { granted.contains($0.sessionID) }
-        let projects = await delegates.durability.projectInputs()
         guard activeDurabilityProducerGenerationID == epoch,
               serverDependencies.ownerDeviceIDProvider.isResolved()
         else {
@@ -369,38 +395,49 @@ extension HydrangeaNode {
         // is what let a pressure-evicted project start a fresh generation-1 chain on the next
         // user turn while the cadence pass was correctly refusing it.
         var admission: [UUID: HydrangeaCaptureAdmission] = [:]
+        for project in projects {
+            guard let resolved = await durabilityRuntimeBox.withProducingRuntime({ runtime in
+                await runtime.captureAdmission(projectUUID: project.uuid)
+            }) else {
+                // Production admission closed under us; the tick below would be a no-op too.
+                await transferClaimAuthority.releaseDurabilityCapture(capture)
+                return
+            }
+            admission[project.uuid] = resolved
+        }
         var admittedSessions: [HydrangeaService.SessionInput] = []
         for session in sessions {
-            let projectUUID = session.project.uuid
-            let outcome: HydrangeaCaptureAdmission
-            if let cached = admission[projectUUID] {
-                outcome = cached
-            } else {
-                guard let resolved = await durabilityRuntimeBox.withProducingRuntime({ runtime in
-                    await runtime.captureAdmission(projectUUID: projectUUID)
-                }) else {
-                    // Production admission closed under us; the tick below would be a no-op too.
-                    await transferClaimAuthority.releaseDurabilityCapture(capture)
-                    return
-                }
-                outcome = resolved
-                admission[projectUUID] = resolved
-            }
+            let outcome = admission[session.project.uuid] ?? .admitted
             guard outcome == .admitted else {
                 diagnosticsLog.append(
                     subsystem: .garbageCollection,
                     message: "snapshot capture \(outcome.rawValue); "
-                        + "project=\(projectUUID.uuidString)",
+                        + "project=\(session.project.uuid.uuidString)",
                     at: now)
                 continue
             }
             admittedSessions.append(session)
         }
         let ran = await durabilityRuntimeBox.withProducingRuntime { runtime in
-            await runtime.tick(sessions: admittedSessions, projects: projects, now: now)
+            await runtime.tickSessions(admittedSessions, projects: projects, now: now)
             return true
         } ?? false
         await transferClaimAuthority.releaseDurabilityCapture(capture)
+        // Project content, one project at a time, each under its own nonblocking reader lease held
+        // for exactly that project's turn. One lease for the whole pass was what made a single
+        // integration wait out every other project's capture — and made a writer queued on one
+        // project wait for the pass rather than for its own project's turn. A project whose writer
+        // is active or queued is skipped here, and the rest of the pass proceeds.
+        for project in projects where admission[project.uuid] == .admitted {
+            guard activeDurabilityProducerGenerationID == epoch else { break }
+            let lease = await projectMutationFence.tryAcquireReaders(projectUUIDs: [project.uuid])
+            guard lease.projectUUIDs.contains(project.uuid) else { continue }
+            _ = await durabilityRuntimeBox.withProducingRuntime { runtime in
+                await runtime.tickProject(project, now: now)
+                return true
+            }
+            await projectMutationFence.releaseReader(lease)
+        }
         guard ran, activeDurabilityProducerGenerationID == epoch else { return }
         durabilityDiagnosticLastTickAt = now
         await publishDurabilityDiagnostics(
@@ -732,18 +769,25 @@ public extension HydrangeaNode {
     /// D8 turn-boundary capture. The node re-queries the complete delegate batch and selects ID.
     func captureDurabilitySession(_ sessionID: String) async {
         let sessions = await delegates.durability.capturableSessions()
+        let projects = await delegates.durability.projectInputs()
         let transferSessionID = SessionID(rawValue: sessionID)
+        // The project is resolved and its reader taken before the session claim — the global
+        // order. This reader is nonblocking like the cadence pass: turn-boundary capture skips a
+        // project under a writer rather than parking the turn behind it.
+        guard let session = sessions.first(where: { $0.sessionID == sessionID }),
+              let project = projects.first(where: { $0.uuid == session.project.uuid })
+        else { return }
+        let projectLease = await projectMutationFence.tryAcquireReaders(
+            projectUUIDs: [project.uuid])
+        guard projectLease.projectUUIDs.contains(project.uuid) else {
+            await projectMutationFence.releaseReader(projectLease)
+            return
+        }
         let capture = await transferClaimAuthority.acquireDurabilityCapture(
             sessionIDs: [transferSessionID])
         guard capture.sessionIDs.contains(transferSessionID) else {
             await transferClaimAuthority.releaseDurabilityCapture(capture)
-            return
-        }
-        let projects = await delegates.durability.projectInputs()
-        guard let session = sessions.first(where: { $0.sessionID == sessionID }),
-              let project = projects.first(where: { $0.uuid == session.project.uuid })
-        else {
-            await transferClaimAuthority.releaseDurabilityCapture(capture)
+            await projectMutationFence.releaseReader(projectLease)
             return
         }
         let canonical = HydrangeaService.SessionInput(
@@ -769,12 +813,14 @@ public extension HydrangeaNode {
                     at: serverDependencies.clock.now())
             }
             await transferClaimAuthority.releaseDurabilityCapture(capture)
+            await projectMutationFence.releaseReader(projectLease)
             return
         }
         _ = await durabilityRuntimeBox.withProducingRuntime { runtime in
             await runtime.tickSession(canonical)
         }
         await transferClaimAuthority.releaseDurabilityCapture(capture)
+        await projectMutationFence.releaseReader(projectLease)
     }
 
     /// Rebuild one absent session worktree from Copies. The exclusive claim excludes both the
@@ -785,8 +831,24 @@ public extension HydrangeaNode {
         progress: @escaping @Sendable (HydrangeaBackfillProgress) -> Void
     ) async throws -> HydrangeaRestoreOutcome {
         let transferSessionID = SessionID(rawValue: sessionID)
-        let rebuildLease = try await transferClaimAuthority.acquireExclusiveSessionLease(
-            sessionID: transferSessionID, reason: "rebuild")
+        // The caller already named the project, so no resolution step is needed here — but the
+        // reader still comes before the exclusive session lease, and it is nonblocking for the
+        // same reason capture's is: a rebuild that queued behind an integration would hold the
+        // session lease request open across the whole merge.
+        let projectLease = await projectMutationFence.tryAcquireReaders(
+            projectUUIDs: [projectUUID])
+        guard projectLease.projectUUIDs.contains(projectUUID) else {
+            await projectMutationFence.releaseReader(projectLease)
+            throw HydrangeaNodeOperationError.serverUnavailable
+        }
+        let rebuildLease: HydrangeaExclusiveSessionLease
+        do {
+            rebuildLease = try await transferClaimAuthority.acquireExclusiveSessionLease(
+                sessionID: transferSessionID, reason: "rebuild")
+        } catch {
+            await projectMutationFence.releaseReader(projectLease)
+            throw error
+        }
         let candidates = (peerSnapshot?.peers ?? [])
             .filter { $0.connected && $0.transport != nil }
             .map(\.deviceID)
@@ -801,6 +863,7 @@ public extension HydrangeaNode {
             }
         }
         await transferClaimAuthority.releaseExclusiveSessionLease(rebuildLease)
+        await projectMutationFence.releaseReader(projectLease)
         guard let admitted else { throw HydrangeaNodeOperationError.serverUnavailable }
         return try admitted.get()
     }
@@ -820,10 +883,30 @@ public extension HydrangeaNode {
     /// sweep's catch-up, which is what makes skipping safe rather than a permanent leak.
     func retireDurabilitySession(_ sessionID: String, repoPath: String) async {
         let transferSessionID = SessionID(rawValue: sessionID)
+        // Retire cannot use `capturableSessions()` — a retired session is exactly what that batch
+        // excludes — so the project comes from the retention inventory, which carries archived
+        // rows. A session no inventory row names keeps its pre-fence behaviour and proceeds with
+        // no project lease: retire only deletes this device's own hidden anchor refs, the §7.3
+        // fail-closed rule is scoped to periodic *capture*, and refusing here would strand the
+        // refs permanently rather than deferring them.
+        let retirementProjectUUID = await delegates.durability.retentionInventory()
+            .first { row in row.sessions.contains { $0.sessionID == sessionID } }?
+            .projectUUID
+        var projectLease: HydrangeaProjectReaderLease?
+        if let retirementProjectUUID {
+            let lease = await projectMutationFence.tryAcquireReaders(
+                projectUUIDs: [retirementProjectUUID])
+            guard lease.projectUUIDs.contains(retirementProjectUUID) else {
+                await projectMutationFence.releaseReader(lease)
+                return
+            }
+            projectLease = lease
+        }
         let capture = await transferClaimAuthority.acquireDurabilityCapture(
             sessionIDs: [transferSessionID])
         guard capture.sessionIDs.contains(transferSessionID) else {
             await transferClaimAuthority.releaseDurabilityCapture(capture)
+            if let projectLease { await projectMutationFence.releaseReader(projectLease) }
             return
         }
         // The producing gate, not the plain one: ref deletion isn't an owner-stamping write, but
@@ -832,6 +915,7 @@ public extension HydrangeaNode {
             await runtime.retireSession(sessionID, repoPath: repoPath)
         }
         await transferClaimAuthority.releaseDurabilityCapture(capture)
+        if let projectLease { await projectMutationFence.releaseReader(projectLease) }
     }
 }
 

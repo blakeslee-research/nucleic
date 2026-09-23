@@ -438,6 +438,13 @@ the stub discovers the server the way the real CLI does and asserts the quartet 
 `else` branch in both Codex backends, which starts no approval server and passes no `mcpArgs` — so
 it has no knowledge tools either. Containerized Codex, which is the default, is unaffected.
 
+The same per-backend advertisement routes also carry any user-defined MCP servers (host-bridged or
+container-local) the session has configured, alongside the `nucleic` server above — a bridged user
+server appears as its own `/mcp/servers/<name>` entry next to `nucleic` in Claude's `--mcp-config`
+and in Codex's `-c mcp_servers.<name>.*` overrides, and as its own entry in the ACP `mcpServers`
+array or Grok's `.grok/config.toml` block. See `MCP.md` for the full per-harness comparison
+(injection mechanism, double-prompt avoidance, secrets, and known limitations).
+
 ---
 
 ## 10. Limitations & future work
@@ -524,9 +531,9 @@ written to it yet: `KnowledgeStoreManager.store(for:)` creates the file on first
 window is a reader, but it is not a passive one.
 
 **Two readings of the graph.** *List* is every entity ordered by recency, name, or degree, with its
-observation / relation / anchor counts. *Graph* is the picture: a sphere per entity sized by how much
-is recorded about it, an arrow per relation, colored by type, laid out in **three dimensions** and
-drawn by Metal. The chosen mode and sort persist across opens (`@AppStorage`).
+observation / relation / anchor counts. *Graph* is the picture: a glass bead per entity sized by how
+much of the graph reads through it, an arrow per relation, colored by type, laid out in **three
+dimensions** and drawn by Metal. The chosen mode and sort persist across opens (`@AppStorage`).
 
 ### 12.1 Why a volume
 
@@ -541,13 +548,22 @@ constant, and to spend every other visual channel on the graph:
 
 | Channel | Encodes | How |
 | --- | --- | --- |
-| Position | Structure | Connected components as separate balls, the loose cloud beside them |
+| Position | Structure | **Communities** as separate lobes, a component's lobes adjacent, the loose cloud beside them |
 | Color | Entity type | `KnowledgeGraphStyle`, the same palette as the list and legend |
-| Size | How much is recorded | The layout's own sphere radius, √-flattened by observation count |
+| Size | How much of the graph reads through it | Sphere radius, √-flattened, **degree first** and observation count second |
+| Silhouette | One bead against the next | The glass material's Fresnel rim, which is an outline, not a garnish (§12.3) |
 | Depth | Distance from the reader | Perspective, fog toward the background, and the turn itself |
 | Emphasis | Focus and context | Selection and its neighbors at full strength, the rest recede |
 | Direction | Which way a relation points | An arrowhead sized in pixels, and a line that brightens tail → head |
-| Text | Names, on request | Rationed captions; relation types only on the selection's own edges |
+| Text | Names, on request | Rationed captions; a **group caption** per community when zoomed out; relation types only on the selection's own edges |
+| Hop focus | "Only this neighborhood" | The one control that *removes* nodes — everything past N relations from the selection is dropped and the camera refits (§12.3) |
+
+Two of those are about the same failure and are worth naming separately, because they fix it at
+different scales. **Size** answers "which of these hundreds is a landmark?" — degree is weighted above
+observation count because on a relation graph the thing everything points at is what you navigate by,
+and a hub that is drawn the same size as a leaf is a hub the reader cannot find. **Silhouette**
+answers "how many beads am I looking at?" — a cluster of similarly-tinted spheres with no boundary
+between them reads as one blob, however correct the layout underneath is.
 
 Three things a 3D graph gets wrong by default are designed against. **Occlusion**: spheres are drawn
 at 55% of the room the layout reserves for them (`KnowledgeGraphScene.sphereFill`), so the ball is
@@ -571,16 +587,39 @@ and the reader can drag a node (in the plane through it parallel to the screen) 
 to a stop a few seconds after anything disturbs it, and the view stops redrawing entirely once it
 settles and the camera is still.
 
-Both are organized around **clusters** — the graph's connected components. The seed relaxes each
-component on its own, scales it so its mean edge length is 1, and packs the resulting balls by a
-deterministic shell scan; the simulation applies gravity to a component's *centroid* rather than to
-each of its nodes, holds each component inside a ball just large enough for its members (no force at
+Both are organized around **clusters** — a *community within a connected component*. The seed relaxes
+each cluster on its own, scales it so its mean edge length is 1, and packs the resulting balls by a
+deterministic shell scan; the simulation applies gravity to a cluster's *centroid* rather than to
+each of its nodes, holds each cluster inside a ball just large enough for its members (no force at
 all in the interior, so density stays even instead of peaking), and keeps the balls off one another.
 That is what makes a group of related entities read as a group: pull every node toward one center
-instead and unrelated components interleave into a hairball whose edges cross for no reason. Entities
+instead and unrelated groups interleave into a hairball whose edges cross for no reason. Entities
 nothing relates to share one **cloud** cluster (`KnowledgeGraphLayout.clusterAssignment`) that is
 positioned by the same rules — pulled toward the middle as a whole, held in a ball of its own, kept
 off the groups — which is most of a young graph, and the thing that would otherwise fill the middle.
+
+A cluster used to be exactly a connected component, and that is what stopped working at scale: a
+mature project's graph is *one* component, so every mechanism in the paragraph above — per-cluster
+relaxation, centroid gravity, the containing ball, cluster-vs-cluster repulsion, the packer —
+collapsed to a single cluster and did nothing at all. The result was the undifferentiated sphere of
+several hundred nodes the viewer was reported for. `KnowledgeGraphCommunities.partition` subdivides
+inside each component by **modularity** (Louvain), so the machinery has something to separate again;
+one component's communities are packed as adjacent lobes rather than scattered, and the cross-lobe
+springs the seed deliberately drops then pull them into contact live. Components remain the hard
+boundary — a community never spans two of them. Components with `subdivideAbove` (24) members or
+fewer are left whole, because splitting a nine-node component invents structure rather than revealing
+it, and a community below `minimumSize` (4) is folded into whichever neighbor it shares the most
+edges with, so the packer is never handed a confetti of two-node balls.
+
+The community pass inherits the determinism rule the rest of the layout lives by, and it needs it
+more than most: modularity optimization is famously order-sensitive, and the window re-polls every
+2s. So local moving visits nodes in **index order**, a tie in modularity gain goes to the **lowest
+community index**, parallel edges are collapsed through a *sorted* list so the weight sums are
+order-independent, and the passes are bounded by a fixed count (`maxPasses` / `maxLevels`) rather than
+by a convergence test on floating-point values. The ids come out renumbered in node order, the same
+contract `clusterIDs` always had — including "the cloud is numbered last", which the simulation
+depends on. Two runs over the same graph produce byte-identical ids, and so does a run over the same
+graph with its node and edge lists shuffled.
 
 No two spheres may overlap, and that is a positional **constraint** applied after integration, not a
 force: a force can always be out-summed by gravity and springs on a big graph, and "these two nodes
@@ -594,7 +633,7 @@ yaw, pitch; pitch clamped short of the poles), the selection, hover, pins and fi
 redraw into a `KnowledgeGraphFrame` — every color already dimmed, every edge already weighted, every
 label already rationed. It is plain Swift with no GPU in it, which is what makes picking, focus and
 framing testable. `KnowledgeGraphRenderer` draws that frame with three instanced Metal draws: sphere
-impostors (one quad per node, shaded as a lit sphere in the fragment shader), screen-space ribbons
+impostors (one quad per node, shaded as a bead of glass in the fragment shader), screen-space ribbons
 with an arrowhead for the relations (depth interpolated in 1/w so they sit correctly among the
 spheres), and screen-aligned quads for the labels over a text atlas that AppKit rasterizes
 (`KnowledgeGraphLabelAtlas`), so names land in the same GPU frame as their spheres and never lag a
@@ -605,6 +644,38 @@ The shaders are compiled **at launch from source** rather than from a `.metal` f
 compile that with the Metal toolchain, an optional Xcode download a build machine may not have, and
 the app must build without it. Compilation costs tens of milliseconds the first time the window
 opens. If there is no Metal device or the shaders fail, the pane says so instead of showing a blank.
+It also means the MSL has no compile step of its own — a syntax error in it surfaces only when a test
+or the app actually initializes the renderer, which is what `KnowledgeGraphRendererTests` is for.
+
+**The bead.** A node is shaded as a bead of colored glass rather than a Lambert ball, and the reason
+is legibility before looks. An impostor knows its own normal exactly, and for a sphere it also knows
+the **chord** each view ray cuts — `2·N.z` radii — so Beer–Lambert absorption through the glass is a
+single `exp()` rather than a ray march. That gives the bead the gradient a real one has: pale and
+washed at the rim, deep and rich through the middle. The absorption is measured from the **mean
+chord** (`4/3` radii, the average of `2·√(1 − r²)` over the disc) rather than from zero, so a bead is
+darker than its color in the middle and lighter at the edge instead of darker than its color
+everywhere. That is not a taste call: the type color is one of the channels in the table above, and
+the palette resolves the untyped bucket to the same mid gray the list rows show, so a material that
+quietly took every tint two stops down would be answering "what type is this" wrong. On top of it sit
+a hemisphere sky/ground ambient keyed to `N.y` in view space (so a bead's top and bottom are told
+apart at a glance instead of by one headlight term), a tight front-surface specular, a refracted
+caustic — the hot spot the bead focuses on its own far wall, placed opposite the highlight and faded
+by how much glass the pixel looks through — and a **Schlick–Fresnel rim**, `0.04 + 0.96·(1 − N·V)⁵`,
+which on a sphere is exactly its silhouette. That rim is the point: it is the outline separating one
+bead from the next where they overlap. It is mixed toward the *opposite* of the window background
+rather than toward white, so it reads as an outline in light appearance as well as dark.
+
+Everything but the transmitted body is scaled by an **emphasis** term carried in the node color's
+alpha (`KnowledgeGraphFrame.Node.color.w`) — not opacity, which the pipeline has no room for. A
+receded, out-of-focus bead goes matte instead of sparkling its specular back at the reader.
+
+Two invariants the material is written around, and which anything editing it must preserve. It reads
+**no texture and no framebuffer**: the interior stays opaque, `coverage` remains the only thing ever
+written to alpha, and so the spheres never need depth-sorting against each other and early-Z survives.
+And below a ~4 pt radius it takes a **flat branch** — the tint itself, which is what the absorption
+term comes to at the mean chord, plus a touch of rim so the dot does not vanish into the background;
+no caustic, no specular. A one-pixel highlight is aliasing sparkle rather than shading,
+and at the zoom where a few hundred entities are all on screen that is where most beads are.
 
 Gestures: drag turns the picture; Shift-drag or the secondary button pans; trackpad scroll pans and
 ⌘/⌥-scroll zooms, a mouse wheel zooms, a pinch zooms — always toward the pointer, so what is under it
@@ -626,9 +697,43 @@ spreads nodes past the spacing and more names appear: the reader's zoom is the l
 control. The selected and hovered entities are always captioned and displace their neighbors, since
 those are the two the reader is actually asking about.
 
+**Group captions** are what the zoomed-out end of that rule leaves room for. The trigger is the
+rationing pass's own answer rather than a proxy for it: the frame runs `visible` once unaided, and if
+it could keep a name on fewer than a **third of the entities on screen** (`groupCaptionNamedShare`),
+the picture is mostly anonymous beads and each community gets one caption at its projected centroid,
+named for its **hub**, the highest-degree member (the same "the landmark is what everything points at"
+reasoning the label ranking already uses). Measuring that instead of inferring it from the drawn
+radius matters, because how many names fit depends on how tightly a particular graph clumps and not
+only on how far out the camera is: this project's own 368-entity graph, fitted to the window, draws
+~6.5 pt beads — roomy, by a radius test — and still keeps only 35 names. They are placed by
+`KnowledgeGraphLabels.visible` first, and their accepted centers are then passed back in as `reserved`
+for the per-node pass, so the two kinds of text are laid out by *one* rule run twice rather than by two
+rules that have to agree; when no caption lands, which is the common case, the unaided pass *is* the
+answer and nothing is run twice. A hub whose community got a caption drops out of the per-node pass,
+since its name is already on screen in larger type and printing it twice sends the reader looking for
+a second entity that does not exist — unless it is the selection or the hover, which is answered where
+it was asked. Zooming in shrinks the group captions out and lets names take over,
+because zooming in is exactly what makes the names fit. They are suppressed entirely while hop focus
+is on, since what is left on screen then is a neighborhood cut *across* communities, and captioning
+the fragments would name clusters that are mostly not being drawn.
+
+**Hop focus** is the one control in the viewer that removes rather than dims. The toolbar menu (and
+the `1`/`2`/`3` keys, `0` for the whole graph) limits the picture to what is within that many
+relations of the selection: a BFS over the adjacency, everything outside the ball omitted from the
+frame entirely, and an edge emitted only when both its ends survived. It is also what picking and the
+label candidates are gated on, so you can never select something you cannot see, and the bounds are
+refit over the survivors so the camera lands on the neighborhood. That refit deliberately clears the
+"the reader has taken over the framing" flag: removing nine tenths of the graph is not a camera move
+the reader made, and leaving them zoomed into empty space would be the wrong kind of faithfulness. The
+count that is being withheld is shown in the picture's corner ("2 hops · 41 of 365 shown"), because a
+view that has quietly dropped most of the graph has to say so or the neighborhood reads as the whole
+thing. Clearing the selection restores everything without forgetting the chosen hop count.
+
 The filter field matches **names and types only**, not observation text — the snapshot carries
 counts, not text. `nucleic_knowledge_search` is still the thing that reads observations. In the
-picture, filtered-out nodes are dimmed rather than removed, so typing never reshuffles the layout.
+picture, filtered-out nodes are dimmed rather than removed, so typing never reshuffles the layout —
+that division is deliberate: the filter answers "where is this among everything else", which needs
+the rest of the shape kept, and hop focus answers "show me only this", which needs it gone.
 
 **Reads.** Two methods on `KnowledgeStore` that the tools don't need and don't have:
 `graphSnapshot(limit:)` (every entity and the relations between them, one read transaction, capped

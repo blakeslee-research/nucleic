@@ -919,7 +919,7 @@ struct SessionDetailView: View {
 
     /// Whether this chat's backend has a lane in the routing matrix. Ask the router rather than
     /// inferring from reasoning capability: Grok's backend also hosts the auto-only `grok-build`
-    /// wrapper, but Grok 4.5 is a full Intelligence lane and must retain the rail in-session.
+    /// wrapper, but Grok 4.7 is a full Intelligence lane and must retain the rail in-session.
     private var backendSupportsRouting: Bool {
         guard let backend = session?.backend else { return false }
         return IntelligenceRouter.supportsInSessionRouting(on: backend)
@@ -3935,7 +3935,7 @@ struct SessionDetailView: View {
         }
         // Card padding — the chrome inside the glass, in place of the bare top/bottom insets the
         // divider-ruled strip used to carry. The bottom is trimmed below the top: the controls
-        // row ends in a caption line ("GPT-5.6 Sol · Extra") whose descender space already reads
+        // row ends in a caption line ("GPT-6 Sol · Extra") whose descender space already reads
         // as padding, so matching the top's inset there left the card bottom-heavy.
         .padding(.horizontal, 14)
         // An attached request already contributes the card's top inset; close the space between

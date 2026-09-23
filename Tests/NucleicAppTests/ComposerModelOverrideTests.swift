@@ -7,10 +7,10 @@ import Testing
 
 struct ComposerModelOverrideTests {
     @Test func parsesHyphenatedModelAndEffortFromSuffix() {
-        let text = "/override:gpt-5.6-sol-high Fix the flaky test"
+        let text = "/override:gpt-6-sol-high Fix the flaky test"
         let parsed = ComposerModelOverride.parse(in: text)
 
-        #expect(parsed?.selection.model == "gpt-5.6-sol")
+        #expect(parsed?.selection.model == "gpt-6-sol")
         #expect(parsed?.selection.effort == "high")
         #expect(parsed?.promptText(in: text) == "Fix the flaky test")
     }
@@ -31,14 +31,15 @@ struct ComposerModelOverrideTests {
     }
 
     @Test func proAliasRequiresProCatalogAccess() {
-        let text = "/override:gpt-5.6-sol-pro hello"
+        let text = "/override:gpt-6-sol-pro hello"
         #expect(ComposerModelOverride.parse(in: text, codexPro: false) == nil)
         #expect(ComposerModelOverride.parse(in: text, codexPro: true)?.selection.effort == "ultra")
     }
 
-    /// GPT-6 Astra is reachable *only* through the directive: the whole point of
-    /// `overrideOnlyModels` is that it is absent from every list a user or the router picks from.
-    @Test func reachesUnlistedGPT6AstraThroughTheDirectiveOnly() {
+    /// GPT-6 Astra graduated out of `overrideOnlyModels` when the routing matrix scored it, so
+    /// it now has to be reachable *both* ways: by typing the directive, and from every list a
+    /// user or the router picks from.
+    @Test func reachesGPT6AstraByDirectiveAndFromEveryList() {
         let text = "/override:gpt-6-astra-max Port the parser"
         let parsed = ComposerModelOverride.parse(in: text)
 
@@ -46,17 +47,28 @@ struct ComposerModelOverrideTests {
         #expect(parsed?.selection.effort == "max")
         #expect(parsed?.promptText(in: text) == "Port the parser")
 
-        // Not offered anywhere a selection can be made without typing it.
-        #expect(!ModelCatalog.models.contains("gpt-6-astra"))
-        #expect(!ModelCatalog.modelGroups.flatMap { $0 }.contains("gpt-6-astra"))
-        #expect(!ModelCatalog.models(for: .codex).contains("gpt-6-astra"))
-        #expect(!ModelCatalog.supervisorChoices.contains { $0.model == "gpt-6-astra" })
-        #expect(!ModelCatalog.wireCatalog(codexPro: true).allModels.contains { $0.sku == "gpt-6-astra" })
+        // Listed everywhere a selection can be made without typing it.
+        #expect(ModelCatalog.models.contains("gpt-6-astra"))
+        #expect(ModelCatalog.modelGroups.flatMap { $0 }.contains("gpt-6-astra"))
+        #expect(ModelCatalog.models(for: .codex).contains("gpt-6-astra"))
+        #expect(ModelCatalog.supervisorChoices.contains { $0.model == "gpt-6-astra" })
+        #expect(ModelCatalog.wireCatalog(codexPro: true).allModels.contains { $0.sku == "gpt-6-astra" })
     }
 
-    /// The unlisted SKU still has to be a fully described model, because a chat started on it is
-    /// an ordinary chat: it runs on Codex, renders a real name, and reports a real window.
-    @Test func describesUnlistedGPT6AstraLikeAListedModel() {
+    /// The seam itself still has to hold: `overrideOnlyModels` is empty today, and an empty list
+    /// must leave `/override:` naming exactly the picker's models and nothing more — otherwise
+    /// the next uncharacterized SKU parked there would be either unreachable or already listed.
+    @Test func emptyOverrideOnlyListLeavesTheDirectiveOnThePickerModels() {
+        #expect(ModelCatalog.overrideOnlyModels.isEmpty)
+        #expect(ModelCatalog.overrideModels == ModelCatalog.models)
+        for backend in [BackendID.claudeCode, .codex, .grok] {
+            #expect(ModelCatalog.overrideModels(for: backend) == ModelCatalog.models(for: backend))
+        }
+    }
+
+    /// Astra is fully described, the way any routable model has to be: it runs on Codex, renders
+    /// a real name, reports a real window, and carries its own ladder.
+    @Test func describesGPT6AstraLikeEveryOtherRoutedModel() {
         #expect(BackendID.forModel("gpt-6-astra") == .codex)
         #expect(ModelCatalog.displayName("gpt-6-astra") == "GPT-6 Astra")
         #expect(ModelCatalog.effortNoun(for: "gpt-6-astra") == "Reasoning")
@@ -67,9 +79,9 @@ struct ComposerModelOverrideTests {
         #expect(ComposerModelOverride.parse(in: "/override:gpt-6-astra-pro hi", codexPro: true) == nil)
     }
 
-    /// In an existing chat the directive is scoped to the session's backend, so the unlisted SKU
-    /// is offered to a Codex chat and withheld from a Claude one — matching the picker's rule.
-    @Test func scopesTheUnlistedSKUToItsOwnBackendInSession() {
+    /// In an existing chat the directive is scoped to the session's backend, so Astra is offered
+    /// to a Codex chat and withheld from a Grok one — matching the picker's rule.
+    @Test func scopesAstraToItsOwnBackendInSession() {
         #expect(ModelCatalog.overrideModels(for: .codex).contains("gpt-6-astra"))
         #expect(!ModelCatalog.overrideModels(for: .grok).contains("gpt-6-astra"))
 
@@ -85,10 +97,10 @@ struct ComposerModelOverrideTests {
 
     @Test @MainActor func cacheInvalidatesForTextCatalogAndEntitlementChanges() {
         let cache = ComposerModelOverrideCache()
-        let ordinary = "/override:gpt-5.6-sol-high hello"
-        let pro = "/override:gpt-5.6-sol-pro hello"
+        let ordinary = "/override:gpt-6-sol-high hello"
+        let pro = "/override:gpt-6-sol-pro hello"
 
-        #expect(cache.value(in: ordinary)?.selection.model == "gpt-5.6-sol")
+        #expect(cache.value(in: ordinary)?.selection.model == "gpt-6-sol")
         #expect(cache.value(in: ordinary, allowedModels: ["claude-sonnet-4-6"]) == nil)
         #expect(cache.value(in: pro, codexPro: false) == nil)
         #expect(cache.value(in: pro, codexPro: true)?.selection.effort == "ultra")

@@ -27,7 +27,7 @@ from purpose_data import DataError, SOURCE_FIELDS, canonical_json, prompt_hash, 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_INPUT = SCRIPT_DIR / ".artifacts" / "swe-chat" / "candidates.jsonl"
 DEFAULT_OUTPUT = SCRIPT_DIR / ".artifacts" / "swe-chat" / "labeled-source.jsonl"
-DEFAULT_MODEL = "gpt-5.6-luna"
+DEFAULT_MODEL = "gpt-6-luna"
 DEFAULT_REASONING_EFFORT = "low"
 STATE_SCHEMA_VERSION = 1
 T = TypeVar("T")

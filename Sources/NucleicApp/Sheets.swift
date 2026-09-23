@@ -200,6 +200,8 @@ struct ProjectSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let project: Project
+    /// Keep the sheet within the project window; content beyond this height scrolls.
+    let maximumHeight: CGFloat?
 
     @State private var defaultBranch: String
     @State private var autoShipBranch: String
@@ -226,17 +228,25 @@ struct ProjectSettingsSheet: View {
     @State private var confirmingConvert = false
     @State private var canPublishToGitHub = false
     @State private var showingPublish = false
+    /// Project-local MCP overrides remain a draft until this sheet's ordinary Save button commits
+    /// the full Project model.
+    @State private var mcpOverrides: [MCPServerOverride]
 
     /// App-wide kill switch (Settings → Sandbox): when off, `host_exec` is never offered to any
     /// agent, so the per-project "Allow host build/run" toggle below has no effect and is disabled.
     @AppStorage(ContainerServiceSettings.hostExecEnabledKey) private var hostExecEnabled = true
 
+    /// App-wide Auto extension (Settings → Sandbox): when on, chats in Auto run host commands
+    /// without a prompt, so the caption below must not promise an approval that won't appear.
+    @AppStorage(ContainerServiceSettings.hostExecAutoApproveKey) private var hostExecAutoApprove = false
+
     /// Nucleic Control projects are sandboxed project-wide by default (in Nucleic's shared
     /// primary container), so the sandbox toggle is forced on and locked.
     private var controlled: Bool { project.isNucleicControlled }
 
-    init(project: Project) {
+    init(project: Project, maximumHeight: CGFloat? = nil) {
         self.project = project
+        self.maximumHeight = maximumHeight
         _defaultBranch = State(initialValue: project.defaultBranch.value)
         let shipDestination = project.autoShipBranch.map { ShipDestination(stored: $0.value) }
         _autoShipBranch = State(initialValue: shipDestination?.branch?.value ?? "")
@@ -254,6 +264,7 @@ struct ProjectSettingsSheet: View {
         _nvrsionEnabled = State(initialValue: nvrsion.enabled)
         _nvrsionKeepWarm = State(initialValue: nvrsion.keepWarmIdleSeconds)
         _nvrsionPrelandHook = State(initialValue: nvrsion.prelandHook ?? "")
+        _mcpOverrides = State(initialValue: project.mcp?.overrides ?? [])
     }
 
     /// nvrsion is offered only on control projects using the shared container.
@@ -263,6 +274,12 @@ struct ProjectSettingsSheet: View {
     }
 
     var body: some View {
+        ScrollView { settingsContent }
+            .frame(width: 480)
+            .frame(maxHeight: maximumHeight)
+    }
+
+    private var settingsContent: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("\(project.name) Settings").font(.title2).bold()
 
@@ -376,8 +393,13 @@ struct ProjectSettingsSheet: View {
                             Text("Allow host build/run")
                             Text("Lets the sandboxed agent request to build and run executables "
                                 + "on the host machine (outside the container) — e.g. compiling "
-                                + "and running a macOS binary. Every host command needs your "
-                                + "explicit approval and is never auto-approved.")
+                                + "and running a macOS binary. "
+                                + (hostExecAutoApprove
+                                    ? "Chats in Auto run host commands without asking (Settings → "
+                                        + "Sandbox); every other chat needs your explicit approval "
+                                        + "for each one."
+                                    : "Every host command needs your explicit approval and is "
+                                        + "never auto-approved."))
                                 .font(.caption).foregroundStyle(.secondary)
                             if !hostExecEnabled {
                                 Text("The host_exec tool is turned off app-wide in "
@@ -488,6 +510,8 @@ struct ProjectSettingsSheet: View {
             ProjectRemotesSection(
                 root: project.rootPath, sshOverCloudflared: $sshOverCloudflared)
 
+            ProjectMCPSettingsCard(project: project, overrides: $mcpOverrides)
+
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -539,7 +563,6 @@ struct ProjectSettingsSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 480)
         .task { canPublishToGitHub = !(await store.githubHasOrigin(root: project.rootPath)) }
         .sheet(isPresented: $showMove) { MoveProjectSheet(project: project) }
         .sheet(isPresented: $showingPublish) {
@@ -596,6 +619,7 @@ struct ProjectSettingsSheet: View {
             GitRef(ship)
         }
         updated.suppressPushPRPrompt = !suggestPullRequestAfterAutoshipPush
+        updated.mcp = mcpOverrides.isEmpty ? nil : ProjectMCPConfiguration(overrides: mcpOverrides)
         let trimmed = image.trimmingCharacters(in: .whitespacesAndNewlines)
         updated.sandbox = ProjectSandbox(
             // A control project is sandboxed project-wide regardless, but persist `enabled` so
@@ -622,6 +646,93 @@ struct ProjectSettingsSheet: View {
         }
         await store.updateProject(updated)
         dismiss()
+    }
+}
+
+/// Per-project MCP policy. The global registry remains the source of definitions; this only
+/// stores the three optional fields that supersede their global/imported defaults for this project.
+private struct ProjectMCPSettingsCard: View {
+    @Environment(AppStore.self) private var store
+    let project: Project
+    @Binding var overrides: [MCPServerOverride]
+    @State private var servers: [MCPServerConfig] = []
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack { Text("MCP Servers").bold(); Spacer(); Button { Task { await load() } } label: { Image(systemName: "arrow.clockwise") }.buttonStyle(.borderless) }
+            if servers.isEmpty { Text("No MCP server definitions found.").font(.caption).foregroundStyle(.secondary) }
+            ForEach(servers) { server in row(server) }
+            if let error { Text(error).font(.caption).foregroundStyle(.red) }
+            Text("These settings override the global server policy only for this project. Save the project to apply them to new sessions.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(14)
+        .background(AppTheme.surface, in: .rect(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
+        .task { await load() }
+    }
+
+    private func row(_ server: MCPServerConfig) -> some View {
+        let override = overrides.first { $0.serverID == server.id }
+        let isRepoSourced = MCPRepoSourced.sources.contains(server.source)
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(server.name).font(.callout).bold()
+            if isRepoSourced {
+                let trust = MCPRepoSourced.trust(config: server, override: override)
+                Text(MCPRepoSourced.statusText(config: server, override: override))
+                    .font(.caption)
+                    .foregroundStyle(trust == .changed || trust == .needsReview
+                        ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                Text(MCPRepoSourced.reviewDetail(server)).font(.caption2).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+            HStack {
+                Picker("Enabled", selection: Binding(get: { override?.enabled == nil ? 0 : override?.enabled == true ? 1 : 2 }, set: { choice in
+                    let enabled: Bool? = choice == 0 ? nil : choice == 1
+                    // Enabling a repo-sourced entry trusts the file exactly as it reads now;
+                    // inheriting or switching it off drops that trust.
+                    let trusted = isRepoSourced ? (enabled == true ? server.sourceContentHash : nil) : override?.trustedContentHash
+                    update(server.id, enabled: enabled, placement: override?.placement, approval: override?.approvalMode, trustedContentHash: trusted)
+                })) { Text("Inherit").tag(0); Text("On").tag(1); Text("Off").tag(2) }.labelsHidden()
+                if isRepoSourced {
+                    // The registry refuses a Host placement for a repo-supplied entry, so this card
+                    // shows where it runs rather than offering a choice that would be discarded.
+                    Text("Runs in the sandbox").font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Picker("Placement", selection: Binding(get: { override?.placement?.rawValue ?? "" }, set: { update(server.id, enabled: override?.enabled, placement: MCPServerPlacement(rawValue: $0), approval: override?.approvalMode, trustedContentHash: override?.trustedContentHash) })) { Text("Placement: Inherit").tag(""); Text("Host").tag(MCPServerPlacement.host.rawValue); Text("Container").tag(MCPServerPlacement.container.rawValue) }.labelsHidden()
+                }
+                Picker("Approval", selection: Binding(get: { override?.approvalMode?.rawValue ?? "" }, set: { update(server.id, enabled: override?.enabled, placement: override?.placement, approval: MCPServerApprovalMode(rawValue: $0), trustedContentHash: override?.trustedContentHash) })) { Text("Approval: Inherit").tag(""); Text("Gated").tag(MCPServerApprovalMode.gated.rawValue); Text("Auto-allow").tag(MCPServerApprovalMode.autoAllow.rawValue) }.labelsHidden()
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                if isRepoSourced { Text(MCPPlacementCopy.repoSuppliedContainerOnly) }
+                if project.effectiveSandbox == nil { Text(MCPPlacementCopy.requiresSandbox) }
+                if !isRepoSourced { Text(MCPPlacementCopy.secretsCaveat) }
+            }.font(.caption2).foregroundStyle(.secondary)
+        }
+    }
+
+    private func update(_ id: String, enabled: Bool?, placement: MCPServerPlacement?, approval: MCPServerApprovalMode?, trustedContentHash: String? = nil) {
+        overrides.removeAll { $0.serverID == id }
+        guard enabled != nil || placement != nil || approval != nil else { return }
+        var value = MCPServerOverride(serverID: id, enabled: enabled, placement: placement, approvalMode: approval)
+        value.trustedContentHash = trustedContentHash
+        overrides.append(value)
+    }
+
+    private func load() async {
+        do {
+            let owned = try await store.mcpRegistry.servers()
+            let imported = await store.mcpImportedServers(projectID: project.id)
+            // Resolution intentionally omits disabled entries; retain imported/owned definitions so
+            // a project can explicitly re-enable an otherwise-off server. The same id legitimately
+            // appears in more than one of these lists, so merge (last wins) rather than demanding
+            // unique keys — `Dictionary(uniqueKeysWithValues:)` trapped here whenever a server was
+            // both defined and resolved, which is the ordinary case.
+            let resolved = await store.mcpResolvedServers(projectID: project.id)
+            let byID = Dictionary((owned + imported.configs + resolved).map { ($0.id, $0) },
+                uniquingKeysWith: { _, later in later })
+            servers = byID.values.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        } catch { self.error = error.localizedDescription }
     }
 }
 

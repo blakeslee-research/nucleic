@@ -17,6 +17,16 @@ public enum HydrangeaFormat {
     public static let shardAckWindow = 4
 }
 
+/// Classification marker for an explicit refusal which is safe to retry only against the same
+/// host and request ID. The payload stays a legacy error string; this adds no wire field or ABI.
+public enum HydrangeaDispatchRefusalClass {
+    public static let transientPrefix = "TRANSIENT: "
+
+    public static func isTransient(_ error: String?) -> Bool {
+        error?.hasPrefix(transientPrefix) == true
+    }
+}
+
 /// The stream kinds a project's Hydrangea data is decomposed into (spec §3). Raw values are the
 /// frozen wire/manifest strings — never rename.
 public enum HydrangeaStreamKind: String, Sendable, Codable, CaseIterable {
@@ -80,11 +90,17 @@ public struct HydrangeaHead: Sendable, Codable, Hashable {
     /// synthesized encoder omits it), so a head produced today is byte-identical to the heads
     /// already pinned in the ABI corpus.
     public let retention: HydrangeaHeadRetention?
+    /// Stable producer lane for project-scoped content. Absent on legacy and single-authority
+    /// heads; omitted from both JSON and CBOR when nil.
+    public let ownerDeviceID: String?
+    /// Project-key generation needed to open this head. Absent means generation 1.
+    public let keyGeneration: UInt64?
 
     public init(
         key: HydrangeaStreamKey, manifestID: String, ownerGeneration: UInt64,
         snapshotSeq: UInt64, keyMissing: Bool = false,
-        retention: HydrangeaHeadRetention? = nil
+        retention: HydrangeaHeadRetention? = nil,
+        ownerDeviceID: String? = nil, keyGeneration: UInt64? = nil
     ) {
         self.key = key
         self.manifestID = manifestID
@@ -92,10 +108,13 @@ public struct HydrangeaHead: Sendable, Codable, Hashable {
         self.snapshotSeq = snapshotSeq
         self.keyMissing = keyMissing
         self.retention = retention
+        self.ownerDeviceID = ownerDeviceID
+        self.keyGeneration = keyGeneration
     }
 
     private enum CodingKeys: String, CodingKey {
         case key, manifestID, ownerGeneration, snapshotSeq, keyMissing, retention
+        case ownerDeviceID, keyGeneration
     }
 
     public init(from decoder: Decoder) throws {
@@ -106,6 +125,129 @@ public struct HydrangeaHead: Sendable, Codable, Hashable {
         snapshotSeq = try c.decode(UInt64.self, forKey: .snapshotSeq)
         keyMissing = try c.decodeIfPresent(Bool.self, forKey: .keyMissing) ?? false
         retention = try c.decodeIfPresent(HydrangeaHeadRetention.self, forKey: .retention)
+        ownerDeviceID = try c.decodeIfPresent(String.self, forKey: .ownerDeviceID)
+        keyGeneration = try c.decodeIfPresent(UInt64.self, forKey: .keyGeneration)
+    }
+}
+
+/// One exact lane head, named by every coordinate that identifies it: a materialization consumer
+/// resolves this and nothing looser, so a different writer's or generation's head can never be
+/// substituted for it.
+public struct HydrangeaPinnedHead: Sendable, Codable, Equatable {
+    public let projectUUID: UUID
+    public let stream: HydrangeaStreamKind
+    public let writerDeviceID: String
+    public let manifestID: String
+    public let ownerGeneration: UInt64
+    public let snapshotSeq: UInt64
+    /// Absent means generation 1.
+    public let keyGeneration: UInt64?
+
+    public init(
+        projectUUID: UUID, stream: HydrangeaStreamKind, writerDeviceID: String,
+        manifestID: String, ownerGeneration: UInt64, snapshotSeq: UInt64,
+        keyGeneration: UInt64? = nil
+    ) {
+        self.projectUUID = projectUUID
+        self.stream = stream
+        self.writerDeviceID = writerDeviceID
+        self.manifestID = manifestID
+        self.ownerGeneration = ownerGeneration
+        self.snapshotSeq = snapshotSeq
+        self.keyGeneration = keyGeneration
+    }
+}
+
+/// One branch a pin promises, by full ref and the exact tip the pinned history reaches.
+public struct HydrangeaPinnedBranch: Sendable, Codable, Equatable {
+    /// Full `refs/heads/...` name.
+    public let ref: String
+    public let tipSHA: String
+
+    public init(ref: String, tipSHA: String) {
+        self.ref = ref
+        self.tipSHA = tipSHA
+    }
+}
+
+/// Everything a receiver needs to reproduce one source device's project exactly: the two lane
+/// heads it must walk, the branches those heads promise, and the checkout state to land on.
+///
+/// Pure vocabulary: it asserts nothing about the values it carries. Whether the named heads are
+/// held, and whether the promised branches are actually reachable, is checked where it can be.
+public struct HydrangeaMaterializationPin: Sendable, Codable, Equatable {
+    public let sourceDeviceID: String
+    public let projectUUID: UUID
+    public let history: HydrangeaPinnedHead
+    public let rootCheckout: HydrangeaPinnedHead
+    /// Default first; checked-out branch second when distinct.
+    public let branches: [HydrangeaPinnedBranch]
+    /// Short branch name returned by `git symbolic-ref --quiet --short HEAD`.
+    public let headBranch: String
+    public let headTipSHA: String
+
+    public init(
+        sourceDeviceID: String, projectUUID: UUID, history: HydrangeaPinnedHead,
+        rootCheckout: HydrangeaPinnedHead, branches: [HydrangeaPinnedBranch],
+        headBranch: String, headTipSHA: String
+    ) {
+        self.sourceDeviceID = sourceDeviceID
+        self.projectUUID = projectUUID
+        self.history = history
+        self.rootCheckout = rootCheckout
+        self.branches = branches
+        self.headBranch = headBranch
+        self.headTipSHA = headTipSHA
+    }
+}
+
+/// How a destination host came to hold the project a session starts in. `held` means it already
+/// had it; `materialized` means it reproduced it from pinned Hydrangea content; `cloned` means it
+/// fell back to Git.
+public enum HydrangeaProjectAcquisition: String, Sendable, Codable, Equatable {
+    case held
+    case materialized
+    case cloned
+}
+
+/// Evidence that a host can actually read one project key generation — the result of a successful
+/// custody read, never an inference from pairing, an offered credential, or a non-missing head.
+public struct HydrangeaDecryptableProjectKey: Sendable, Codable, Equatable, Hashable {
+    public let projectUUID: UUID
+    public let generation: UInt64
+
+    public init(projectUUID: UUID, generation: UInt64) {
+        self.projectUUID = projectUUID
+        self.generation = generation
+    }
+
+    private enum CodingKeys: String, CodingKey { case projectUUID, generation }
+}
+
+/// A destination's proof that it applied one exact writer-lane pair: both pinned heads must name
+/// this writer and source UUID for the proof to be valid.
+public struct HydrangeaAppliedProjectPin: Sendable, Codable, Equatable {
+    /// Destination-local project ID whose common Git object database was verified.
+    public let projectID: ProjectID
+    public let sourceProjectUUID: UUID
+    public let writerDeviceID: String
+    public let historyManifestID: String
+    public let rootCheckoutManifestID: String
+
+    public init(
+        projectID: ProjectID, sourceProjectUUID: UUID, writerDeviceID: String,
+        historyManifestID: String, rootCheckoutManifestID: String
+    ) {
+        self.projectID = projectID
+        self.sourceProjectUUID = sourceProjectUUID
+        self.writerDeviceID = writerDeviceID
+        self.historyManifestID = historyManifestID
+        self.rootCheckoutManifestID = rootCheckoutManifestID
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case projectID, sourceProjectUUID, writerDeviceID
+        case historyManifestID, rootCheckoutManifestID
     }
 }
 
@@ -184,14 +326,41 @@ public struct HydrangeaHeadsFetch: Sendable, Codable, Equatable {
     }
 }
 
-/// Holder→requester: the full head state answering one `fetchHydrangeaHeads`.
+/// Holder→requester: the full head state answering one `fetchHydrangeaHeads`, plus whatever
+/// applied-pin proofs this holder can offer for the same projects.
 public struct HydrangeaHeadsReply: Sendable, Codable, Equatable {
     public let requestID: String
     public let heads: [HydrangeaHead]
+    public let appliedProjectPins: [HydrangeaAppliedProjectPin]
 
-    public init(requestID: String, heads: [HydrangeaHead]) {
+    public init(
+        requestID: String, heads: [HydrangeaHead],
+        appliedProjectPins: [HydrangeaAppliedProjectPin] = []
+    ) {
         self.requestID = requestID
         self.heads = heads
+        self.appliedProjectPins = appliedProjectPins
+    }
+
+    private enum CodingKeys: String, CodingKey { case requestID, heads, appliedProjectPins }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        requestID = try c.decode(String.self, forKey: .requestID)
+        heads = try c.decode([HydrangeaHead].self, forKey: .heads)
+        appliedProjectPins = try c.decodeIfPresent(
+            [HydrangeaAppliedProjectPin].self, forKey: .appliedProjectPins) ?? []
+    }
+
+    /// Omits `appliedProjectPins` when empty, so a reply carrying no proof is byte-identical to the
+    /// pre-slice-3 two-field encoding.
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(requestID, forKey: .requestID)
+        try c.encode(heads, forKey: .heads)
+        if !appliedProjectPins.isEmpty {
+            try c.encode(appliedProjectPins, forKey: .appliedProjectPins)
+        }
     }
 }
 

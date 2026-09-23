@@ -55,6 +55,10 @@ public struct NucleicViewerOverlays: Sendable, Equatable {
 public struct NucleicViewerOverlayStore: Sendable, Equatable {
     public private(set) var snapshot: NucleicViewerOverlays
 
+    /// Bumped by every mutation, so a consumer that derives something from `snapshot` can tell
+    /// whether its derivation is still current without walking the table to find out.
+    public private(set) var generation: UInt64 = 0
+
     public init(snapshot: NucleicViewerOverlays = NucleicViewerOverlays()) {
         self.snapshot = snapshot
     }
@@ -70,15 +74,24 @@ public struct NucleicViewerOverlayStore: Sendable, Equatable {
         var sessions = snapshot.sessions
         sessions[key] = overlay
         snapshot = NucleicViewerOverlays(sessions: sessions)
+        generation &+= 1
     }
 
     public mutating func remove(for key: NucleicProjectionSessionKey) {
         var sessions = snapshot.sessions
         sessions.removeValue(forKey: key)
         snapshot = NucleicViewerOverlays(sessions: sessions)
+        generation &+= 1
     }
 
     public mutating func removeAll() {
         snapshot = NucleicViewerOverlays()
+        generation &+= 1
+    }
+
+    /// Contents only: `generation` is mutation bookkeeping, not part of the value's identity, so
+    /// two stores holding the same overlays are equal however they each got there.
+    public static func == (lhs: NucleicViewerOverlayStore, rhs: NucleicViewerOverlayStore) -> Bool {
+        lhs.snapshot == rhs.snapshot
     }
 }

@@ -756,6 +756,26 @@ public enum ContainerServiceSettings {
     public static var hostExecEnabled: Bool {
         serviceEnabled && (defaults.object(forKey: hostExecEnabledKey) as? Bool ?? true)
     }
+
+    /// Whether **Auto** (auto-approve mode) extends to `host_exec`. OFF by default: host execution
+    /// escapes the sandbox onto the user's real Mac, so historically it was the one tool Auto never
+    /// covered — every call surfaced an approval, and only an explicit "Allow for this session" could
+    /// blanket further ones. Turning this on lets an Auto chat run host commands unattended, which is
+    /// what a long Swift/Xcode build loop wants and what an unwatched chat needs in order not to stall.
+    ///
+    /// It widens *approval* only. The hard gates in ``HostExecPolicy`` are untouched and still apply
+    /// to every call: a `.env` read is refused outright, a clearly container-runnable command
+    /// (`npm`, `python3`, `cargo`, `git`, …) is bounced back to the container, and a call with no
+    /// substantive `reason` is rejected. A chat that is NOT in Auto is unaffected — this only says
+    /// what Auto covers, never that a non-Auto chat stops asking.
+    public static let hostExecAutoApproveKey = "nucleic.container.hostExecAutoApprove"
+
+    /// Whether Auto chats may run `host_exec` without an approval prompt (defaults to `false`).
+    /// Gated on ``hostExecEnabled`` so the kill switch stays above it: with the tool turned off
+    /// app-wide there is nothing to auto-approve.
+    public static var hostExecAutoApprove: Bool {
+        hostExecEnabled && defaults.bool(forKey: hostExecAutoApproveKey)
+    }
 }
 
 /// Which guest a *general* (OS-agnostic) computer-use task should default to when both the Linux and
@@ -1395,6 +1415,20 @@ public enum RunnerIntelligenceMode: String, CaseIterable, Sendable {
     }
 }
 
+/// Project-local overrides applied after the registry's global MCP-server overrides.
+public struct ProjectMCPConfiguration: Codable, Sendable, Equatable, Hashable {
+    public var overrides: [MCPServerOverride]
+
+    public init(overrides: [MCPServerOverride] = []) {
+        self.overrides = overrides
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        overrides = try container.decodeIfPresent([MCPServerOverride].self, forKey: .overrides) ?? []
+    }
+}
+
 /// A registered git repository plus per-project configuration.
 public struct Project: Identifiable, Sendable, Codable, Equatable {
     public let id: ProjectID
@@ -1423,6 +1457,8 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
     public var nvrsion: ProjectNvrsion?
     /// Optional project-local Obsidian vault and knowledge-sync folder overrides.
     public var obsidian: ProjectObsidianConfiguration?
+    /// Optional project-local overrides for registered and imported MCP servers.
+    public var mcp: ProjectMCPConfiguration?
     public var createdAt: Date
     /// When the project was archived, or `nil` if it's active. Archiving hides the project
     /// from the active list and stops its live sessions, but leaves all files and records in
@@ -1443,6 +1479,7 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
         sandbox: ProjectSandbox? = nil,
         nvrsion: ProjectNvrsion? = nil,
         obsidian: ProjectObsidianConfiguration? = nil,
+        mcp: ProjectMCPConfiguration? = nil,
         createdAt: Date = Date(),
         archivedAt: Date? = nil
     ) {
@@ -1459,6 +1496,7 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
         self.sandbox = sandbox
         self.nvrsion = nvrsion
         self.obsidian = obsidian
+        self.mcp = mcp
         self.createdAt = createdAt
         self.archivedAt = archivedAt
     }

@@ -117,6 +117,7 @@ PROTOCOL_TEST_FILES = (
     "MultipathChannelTests.swift",
     "NoiseTests.swift",
     "PairingPayloadTransportTests.swift",
+    "PeerTypesTests.swift",
     "ProtocolABIFixtureTests.swift",
     "ProtocolJSONTests.swift",
     "ProtocolProjectionVectorTests.swift",
@@ -138,12 +139,15 @@ CORE_FILES = (
     "HydrangeaEvictionPlanner.swift",
     "HydrangeaHoldingLedger.swift",
     "HydrangeaKeyCustody.swift",
+    "HydrangeaProjectKeyBundleStore.swift",
     "HydrangeaLockFence.swift",
     "HydrangeaLockLedger.swift",
     "HydrangeaLockManager.swift",
     "HydrangeaManifest.swift",
     "HydrangeaPayload.swift",
     "HydrangeaPlacement.swift",
+    "HydrangeaProjectMaterialization.swift",
+    "HydrangeaProjectMutationFence.swift",
     "HydrangeaRestore.swift",
     "HydrangeaService.swift",
     "HydrangeaShardStore.swift",
@@ -155,12 +159,16 @@ CORE_FILES = (
 CORE_TEST_FILES = (
     "HydrangeaCadenceTests.swift",
     "HydrangeaCryptoTests.swift",
+    "HydrangeaDurabilityEscrowTests.swift",
     "HydrangeaEvictionPlannerTests.swift",
     "HydrangeaHoldingLedgerTests.swift",
+    "HydrangeaKeyCustodyTests.swift",
     "HydrangeaLockFenceTests.swift",
     "HydrangeaLockLedgerTests.swift",
     "HydrangeaManifestTests.swift",
     "HydrangeaPlacementTests.swift",
+    "HydrangeaProjectKeyBundleStoreTests.swift",
+    "HydrangeaProjectMaterializationTests.swift",
     "HydrangeaServiceRestoreTests.swift",
     "HydrangeaServiceTests.swift",
     "HydrangeaShardStoreEvictionTests.swift",
@@ -288,6 +296,7 @@ NODE_FILES = (
 
 NODE_TEST_FILES = (
     "HydrangeaDispatchSeamTests.swift",
+    "HydrangeaDurabilityEscrowSeamTests.swift",
     "HydrangeaDurabilityPolicyTests.swift",
     "HydrangeaIdentitySecretImportTests.swift",
     "HydrangeaPairedDeviceImportTests.swift",
@@ -470,6 +479,10 @@ TREE_MAPPINGS = (
             "Transcript/TranscriptWriter.swift",
             "Transcript/TranscriptReader.swift",
             "Support/SerialQueueExecutor.swift",
+            # The shared per-worktree Git state probe sits beside the monorepo's other Git
+            # helpers rather than under Sources/NucleicCore/Hydrangea; compared by
+            # EXPLICIT_FILE_MAPPINGS below.
+            "Support/HydrangeaGitWorktreeStateProbe.swift",
             # Deliberately divergent extraction shims.
             "Support/ConflictDetector.swift",
             "Support/GitRunner.swift",
@@ -484,6 +497,8 @@ TREE_MAPPINGS = (
         CORE_TEST_FILES,
         # Node is independently and exhaustively scanned by the narrower Node test root below.
         monorepo_scan_excluded_subtrees=("Node",),
+        # Relocated timeout test compared by EXPLICIT_FILE_MAPPINGS below.
+        hydrangea_ignored=("GitRunnerTimeoutTests.swift",),
         # Relocated package mesh test compared by EXPLICIT_FILE_MAPPINGS below.
         monorepo_ignored=("SecretStoreTests.swift",),
         module_renames=CORE_TEST_RENAMES,
@@ -654,6 +669,12 @@ TREE_MAPPINGS = (
 # These helpers are byte-for-byte shared, but their locations do not have a common tree root.
 EXPLICIT_FILE_MAPPINGS = (
     (
+        "core test",
+        "hydrangea/Tests/HydrangeaCoreTests/GitRunnerTimeoutTests.swift",
+        "Tests/NucleicCoreTests/GitRunnerTimeoutTests.swift",
+        CORE_TEST_RENAMES,
+    ),
+    (
         "core helper",
         "hydrangea/Sources/HydrangeaCore/Support/SecretFile.swift",
         "Sources/NucleicCore/SecretFile.swift",
@@ -675,6 +696,12 @@ EXPLICIT_FILE_MAPPINGS = (
         "core helper",
         "hydrangea/Sources/HydrangeaCore/Support/FilePermissions.swift",
         "Sources/NucleicCore/Windows/FilePermissions.swift",
+        PROTOCOL_RENAMES,
+    ),
+    (
+        "core helper",
+        "hydrangea/Sources/HydrangeaCore/Support/HydrangeaGitWorktreeStateProbe.swift",
+        "Sources/NucleicCore/Git/HydrangeaGitWorktreeStateProbe.swift",
         PROTOCOL_RENAMES,
     ),
     (
@@ -1012,9 +1039,9 @@ PINNED_FILE_DIFFERENCES = {
         "Sources/NucleicCore/Node/HydrangeaNode.swift",
     ): (
         (
-            "import Foundation\nimport HydrangeaProtocol\nimport HydrangeaTransfer\nimport HydrangeaMirror\n",
+            "import Foundation\nimport HydrangeaProtocol\nimport HydrangeaTransfer\nimport HydrangeaMirror\nimport HydrangeaCore\n",
             "import Foundation\nimport NucleicProtocol\n",
-            "package transfer and mirror imports collapse inside NucleicCore",
+            "package transfer, mirror and core imports collapse inside NucleicCore",
         ),
     ),
     (
@@ -1025,6 +1052,16 @@ PINNED_FILE_DIFFERENCES = {
             "import Foundation\nimport HydrangeaProtocol\nimport HydrangeaTransfer\n",
             "import Foundation\nimport NucleicProtocol\n",
             "package transfer import collapses inside NucleicCore",
+        ),
+    ),
+    (
+        "hydrangea/Sources/HydrangeaTransfer/HydrangeaTransferEngine.swift",
+        "Sources/NucleicCore/Transfer/HydrangeaTransferEngine.swift",
+    ): (
+        (
+            "import Foundation\nimport HydrangeaProtocol\nimport HydrangeaCore\n",
+            "import Foundation\nimport NucleicProtocol\n",
+            "package core import collapses inside NucleicCore",
         ),
     ),
     (
@@ -1452,6 +1489,7 @@ PINNED_FILE_DIFFERENCES = {
             ),
         )
         for filename in (
+            "HydrangeaDurabilityEscrowSeamTests.swift",
             "HydrangeaDurabilityPolicyTests.swift",
             "HydrangeaNodeEvictionPassTests.swift",
         )
@@ -1497,9 +1535,9 @@ PINNED_FILE_DIFFERENCES = {
 EXPECTED_GROUP_COUNTS = {
     "protocol sources": 71,
     "tailnet sources": 4,
-    "protocol tests": 34,
-    "core sources": 17,
-    "core tests": 20,
+    "protocol tests": 35,
+    "core sources": 20,
+    "core tests": 24,
     "continuity sources": 10,
     "continuity tests": 7,
     "mesh sources": 24,
@@ -1507,7 +1545,7 @@ EXPECTED_GROUP_COUNTS = {
     "mirror sources": 2,
     "mirror tests": 1,
     "node sources": 37,
-    "node tests": 32,
+    "node tests": 33,
     "transfer sources": 12,
     "transfer tests": 4,
     "projection sources": 5,

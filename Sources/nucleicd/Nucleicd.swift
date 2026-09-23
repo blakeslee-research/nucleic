@@ -105,10 +105,25 @@ struct Nucleicd {
             // clones/pushes authenticate from the first request of this boot.
             log("git credential: adopted persisted github token (token mode)")
         }
+        // Ordering here is load-bearing (slice-4 §7, "Startup"). The vault must be on the store
+        // *before* anything constructs the Hydrangea node, because `hydrangeaNodeForStart` reads
+        // it once to bind the generation-aware project-key recovery closure onto key custody. A
+        // vault installed later leaves the runtime with no way to open a shard it already holds
+        // the key for, until the next restart. `loadPersistentState` and `startSyncServer` below
+        // are therefore deliberately downstream of this line.
         store.runnerCredentialVault = vault
         let missing = vault.missingKinds()
         if !missing.isEmpty {
             log("credentials missing: \(missing.map(\.rawValue).joined(separator: ", ")) — will ask connecting devices")
+        }
+        // Non-secret custody census: counts only, never a key or a stamp of one. A runner that
+        // restarts with keys already landed materializes without waiting for a Mac to reconnect.
+        let projectSlots = vault.projectKeyGenerations()
+        if projectSlots.isEmpty {
+            log("hydrangea project keys: none held — will ask connecting Macs")
+        } else {
+            log("hydrangea project keys: \(projectSlots.count) decryptable slot(s) across "
+                + "\(Set(projectSlots.map(\.projectUUID)).count) project(s)")
         }
 
         // Intelligence (HYDRANGEA_RUNNER §5, item 6): replace the AFMs a headless Linux host

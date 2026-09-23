@@ -104,7 +104,9 @@ struct HydrangeaStorageModeLoopbackTests {
         #expect(await fixture.b.store.heads(projectUUID: project)[made.head.key] == made.head)
         #expect(await fixture.c.store.heads(projectUUID: project)[made.head.key] == made.head)
         #expect(await fixture.d.store.heads(projectUUID: project)[made.head.key] == nil)
-        #expect(await fixture.d.coordinator.chainsDeclinedNotAssigned() == [made.head.key])
+        #expect(
+            await fixture.d.coordinator.chainsDeclinedNotAssigned()
+                == [HydrangeaStoredHeadKey(head: made.head)])
     }
 
     @Test("Low-water roster change reassigns and preserves the unassigned grace origin")
@@ -169,6 +171,44 @@ struct HydrangeaStorageModeLoopbackTests {
             inventory: inactiveInventory(
                 project: project, sessionID: sessionID, now: boundary),
             now: boundary)
+        #expect(evicted.evicted?.projectUUID == project)
+        #expect(!fixture.c.projectDirectoryExists(project))
+    }
+
+    /// §7.2 through the whole mesh: the pass that evicts at the grace boundary is the same pass
+    /// that must refuse to, once the device's inventory says a live Project row or namespace
+    /// binding tenants the project here. Same members, same roster move, same instant.
+    @Test("A tenanted project survives the eviction pass that would otherwise collect it")
+    func tenancyOutranksTheGraceBoundary() async throws {
+        let fixture = try await fourMembers()
+        defer { fixture.mesh.cleanup() }
+        _ = try await fixture.mesh.produce(
+            owner: fixture.a, project: project, sessionID: sessionID, bytes: 64)
+        try await fixture.mesh.gossip(project: project)
+        let unassignedAt = try await moveReplicaFromCToD(
+            fixture, project: project, backfillD: true)
+        let boundary = unassignedAt.addingTimeInterval(HydrangeaEvictionPlanner.graceInterval)
+        let base = inactiveInventory(project: project, sessionID: sessionID, now: boundary)
+        let tenanted = HydrangeaStorageInventorySnapshot(
+            capturedAt: base.capturedAt, isComplete: base.isComplete,
+            ownedProjectUUIDs: base.ownedProjectUUIDs,
+            openProjectUUIDs: base.openProjectUUIDs, sessions: base.sessions,
+            tenantedProjectUUIDs: [project])
+
+        // Cap pressure on top of the elapsed grace, so no other gate is doing the work.
+        fixture.c.setCapBytes(1)
+        let kept = await fixture.mesh.runEvictionPass(
+            fixture.c, inventory: tenanted, now: boundary)
+        #expect(kept.evicted == nil)
+        #expect(kept.kept.contains { $0.projectUUID == project && $0.reason == .tenanted })
+        #expect(fixture.c.projectDirectoryExists(project))
+        // The heads it serves are untouched, so the mesh still sees C as a holder.
+        #expect(try await fixture.c.store.strictWriterHeads(
+            projectUUID: project).isEmpty == false)
+
+        // Remove the tenancy and the very same pass collects it.
+        let evicted = await fixture.mesh.runEvictionPass(
+            fixture.c, inventory: base, now: boundary)
         #expect(evicted.evicted?.projectUUID == project)
         #expect(!fixture.c.projectDirectoryExists(project))
     }
@@ -266,7 +306,9 @@ struct HydrangeaStorageModeLoopbackTests {
             bytes: 128 * 1024)
         try await fixture.mesh.gossip(project: project)
 
-        #expect(await fixture.c.coordinator.chainsAwaitingDiskBudget()[made.head.key] != nil)
+        #expect(
+            await fixture.c.coordinator.chainsAwaitingDiskBudget()[
+                HydrangeaStoredHeadKey(head: made.head)] != nil)
         #expect(await fixture.c.store.heads(projectUUID: project)[made.head.key] == nil)
         #expect(await fixture.c.store.manifestBlob(
             id: made.manifestID, projectUUID: project) == nil)

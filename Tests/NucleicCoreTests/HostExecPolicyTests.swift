@@ -117,6 +117,37 @@ struct HostExecPolicyTests {
         #expect(HostExecPolicy.isAcceptableReason(
             "builds a SwiftUI app that only compiles with Xcode on macOS"))
     }
+
+    // MARK: - extending Auto over host execution
+
+    /// Both conditions are required, and neither alone is enough: the app-wide setting says what
+    /// Auto covers, and the chat's own Auto mode says whether Auto applies at all. A chat that
+    /// never opted into Auto keeps its approval prompts no matter what the setting says.
+    @Test func autoApprovalNeedsBothTheSettingAndAnAutoChat() {
+        #expect(HostExecPolicy.autoApproves(.hostOnly, chatIsAuto: true, settingEnabled: true))
+        #expect(!HostExecPolicy.autoApproves(.hostOnly, chatIsAuto: false, settingEnabled: true))
+        #expect(!HostExecPolicy.autoApproves(.hostOnly, chatIsAuto: true, settingEnabled: false))
+        #expect(!HostExecPolicy.autoApproves(.hostOnly, chatIsAuto: false, settingEnabled: false))
+    }
+
+    /// The opt-in is app-wide and explicit, so it covers every classification that would otherwise
+    /// prompt — including the ones a mere "Allow for this session" grant can never blanket. A
+    /// `make`/`bash -c` build (ambiguous) and a host inspection (read-only) are the common cases; if
+    /// these still prompted, an unwatched Auto chat would stall on exactly the commands it needs.
+    @Test func autoApprovalCoversEveryClassificationThatWouldOtherwisePrompt() {
+        #expect(HostExecPolicy.autoApproves(.ambiguous, chatIsAuto: true, settingEnabled: true))
+        #expect(HostExecPolicy.autoApproves(
+            .readOnly(program: "cat"), chatIsAuto: true, settingEnabled: true))
+    }
+
+    /// The hard denials are not approvals to widen: a `.env` read and a container-runnable command
+    /// are refused before any of this runs, and must stay refused if that order ever changes.
+    @Test func autoApprovalNeverReachesTheHardDenials() {
+        #expect(!HostExecPolicy.autoApproves(
+            .secretFileBlocked, chatIsAuto: true, settingEnabled: true))
+        #expect(!HostExecPolicy.autoApproves(
+            .containerRunnable(program: "npm"), chatIsAuto: true, settingEnabled: true))
+    }
 }
 
 /// The on-device reason cross-check (`auditHostExecReason`) resists a deceptive agent by producing

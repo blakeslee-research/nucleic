@@ -114,29 +114,34 @@ struct ResolvedPalette {
                 frozen: Color(red: 0.26, green: 0.64, blue: 0.96),     // cold "iced" blue
                 activityBase: Color(red: 0.30, green: 0.80, blue: 0.45))
         case .deuteranopia, .protanopia:
-            // Okabe–Ito-derived: avoids relying on red↔green separation.
+            // Separated on lightness and chroma at the canonical hues rather than by
+            // rotating hue (which only piles roles onto each other inside the collapsed
+            // axis), so "Done" stays green and "Error" stays red. Danger leans crimson
+            // because a pure red simulates close to the amber of attention.
             ResolvedPalette(
-                accent: Color(red: 0.00, green: 0.50, blue: 0.58),     // deep teal
+                accent: Color(red: 0.07, green: 0.48, blue: 0.37),     // deep teal
                 neutral: .secondary,
-                active: Color(red: 0.00, green: 0.45, blue: 0.70),     // blue
-                attention: Color(red: 0.90, green: 0.62, blue: 0.00),  // orange
-                success: Color(red: 0.34, green: 0.71, blue: 0.91),    // sky blue
-                paused: Color(red: 0.80, green: 0.47, blue: 0.65),     // reddish purple
-                danger: Color(red: 0.84, green: 0.37, blue: 0.00),     // vermillion
-                frozen: Color(red: 0.20, green: 0.58, blue: 0.86),     // cool sky blue
-                activityBase: Color(red: 0.00, green: 0.45, blue: 0.70))
+                active: Color(red: 0.18, green: 0.55, blue: 0.96),     // blue
+                attention: Color(red: 0.90, green: 0.59, blue: 0.04),  // amber
+                success: Color(red: 0.32, green: 0.79, blue: 0.47),    // green
+                paused: Color(red: 0.52, green: 0.35, blue: 0.58),     // muted plum
+                danger: Color(red: 0.92, green: 0.02, blue: 0.25),     // crimson
+                frozen: Color(red: 0.48, green: 0.64, blue: 0.82),     // cold "iced" blue
+                activityBase: Color(red: 0.32, green: 0.79, blue: 0.47))
         case .tritanopia:
-            // Blue↔yellow weak; red↔green is intact, so lean on those plus magenta.
+            // Blue↔yellow is the weak axis; red↔green survives intact, so the canonical
+            // green/red/amber all stay put and only accent, frozen and paused move,
+            // spreading along lightness.
             ResolvedPalette(
-                accent: Color(red: 0.46, green: 0.33, blue: 0.78),     // indigo-violet
+                accent: Color(red: 0.22, green: 0.48, blue: 0.44),     // deep teal
                 neutral: .secondary,
-                active: Color(red: 0.00, green: 0.62, blue: 0.45),     // green-teal
-                attention: Color(red: 0.85, green: 0.20, blue: 0.46),  // magenta
-                success: Color(red: 0.00, green: 0.45, blue: 0.70),    // blue
-                paused: Color(red: 0.67, green: 0.36, blue: 0.66),     // purple
-                danger: Color(red: 0.79, green: 0.10, blue: 0.15),     // red
-                frozen: Color(red: 0.30, green: 0.72, blue: 0.85),     // light cyan
-                activityBase: Color(red: 0.00, green: 0.45, blue: 0.70))
+                active: Color(red: 0.13, green: 0.55, blue: 0.98),     // blue
+                attention: Color(red: 0.91, green: 0.59, blue: 0.23),  // amber
+                success: Color(red: 0.21, green: 0.80, blue: 0.47),    // green
+                paused: Color(red: 0.67, green: 0.40, blue: 0.82),     // orchid
+                danger: Color(red: 0.95, green: 0.29, blue: 0.32),     // red
+                frozen: Color(red: 0.49, green: 0.61, blue: 0.73),     // cold "iced" slate blue
+                activityBase: Color(red: 0.21, green: 0.80, blue: 0.47))
         }
     }
 

@@ -215,6 +215,28 @@ struct OrchestraWorkerCoordinatorTests {
         _ = await asked.value
     }
 
+    /// A worker entering Error is urgent for the supervisor even when it asked to wait for a whole
+    /// batch. Do not hide the failure behind the remaining workers in that batch.
+    @Test func failureInterruptsABatchWait() async {
+        let coord = OrchestraWorkerCoordinator()
+        let failed = worker("failed"), slow = worker("slow")
+        await coord.register(workerID: failed, task: "broken one", batch: "explore")
+        await coord.register(workerID: slow, task: "slow one", batch: "explore")
+
+        await coord.fail(workerID: failed, message: "boom")
+        let result = await coord.supervise(batch: "explore")
+
+        #expect(result.awaitedBatchComplete == false)
+        #expect(result.remainingRunning == 1)
+        guard case .failed(let id, _, let batch, let message)? = result.events.first else {
+            Issue.record("expected a failed event, got \(result.events)")
+            return
+        }
+        #expect(id == failed)
+        #expect(batch == "explore")
+        #expect(message == "boom")
+    }
+
     /// Waiting on a batch that was never dispatched must not spin: it degrades to the unbatched wait
     /// (return on the next event) rather than returning empty immediately, which a retrying model
     /// would turn into a busy loop.

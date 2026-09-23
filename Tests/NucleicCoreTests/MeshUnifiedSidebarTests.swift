@@ -476,6 +476,52 @@ struct MeshUnifiedSidebarTests {
         #expect(rows.first?.foldedHostLabel == "Cloud")
     }
 
+    /// The mirror reconcile refreshes `updatedAt` on every live cloud row each pass, and
+    /// `mirrorProjectionChanged` deliberately ignores that field — so whenever a runner is connected
+    /// the usual outcome is a write that changes nothing the sidebar displays. That write must not
+    /// move `meshNamingGeneration`: the bridged sidebar reads are memoised on it, and bumping here
+    /// would drop all of them once per presence event for the lifetime of every cloud session —
+    /// exactly the invalidation the memos exist to avoid, arriving exactly when the sidebar is
+    /// busiest. The reconcile's own no-disk-write fast path is the other half of the same intent.
+    @Test func timestampOnlyMirrorChurnDoesNotInvalidateTheNamingMemos() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let local = try #require(
+            await store.addProject(name: "bravo", rootPath: repo.root, defaultBranch: "main"))
+        store.runnerPresenceByHost["runner-1"] = RunnerPresence(
+            hostName: "Cloud", kind: .cloud, canRunAgents: true, acceptsMeshDispatch: true,
+            activeSessionCount: 1, backends: [.claudeCode], projects: [], updatedAt: t0)
+        // Seeded five seconds stale, so the reconcile really does rewrite the timestamp rather than
+        // storing a record identical to the one already there.
+        let sessionID = SessionID(rawValue: "s-cloud")
+        store.hydrangeaMirrors[sessionID] = HydrangeaSessionMirror(
+            sessionID: sessionID, originProjectID: local.id, hostID: "runner-1",
+            summary: wireSession("s-cloud", title: "cloud chat"),
+            updatedAt: t0.addingTimeInterval(-5))
+        store.markHydrangeaMirrorsLoadedForTesting()
+        await store.applyMeshPeersForTesting([peer(
+            "runner-1", label: "Cloud",
+            sessions: [wireSession("s-cloud", title: "cloud chat")])])
+
+        let baseline = store.meshNamingGeneration
+        await store.refreshHydrangeaMirrors()
+
+        #expect(store.hydrangeaMirrors[sessionID]?.updatedAt == t0)   // the write landed…
+        #expect(store.meshNamingGeneration == baseline)               // …and the memos survived it
+
+        // Positive control: a change the sidebar *does* read still invalidates. Without this the
+        // test would also pass if the bump were removed from the mirror outright.
+        await store.applyMeshPeersForTesting([peer(
+            "runner-1", label: "Cloud",
+            sessions: [wireSession("s-cloud", title: "renamed in the cloud")])])
+        let beforeRename = store.meshNamingGeneration
+        await store.refreshHydrangeaMirrors()
+
+        #expect(store.hydrangeaMirrors[sessionID]?.summary?.title == "renamed in the cloud")
+        #expect(store.meshNamingGeneration != beforeRename)
+    }
+
     /// A peer Mac's project carries everything its owner's new-chat composer reads off a local
     /// one, so the composer presents identically on either surface: the nvrsion flag (which
     /// replaces the branch/worktree controls rather than showing them inert), the sandbox flag

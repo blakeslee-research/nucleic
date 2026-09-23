@@ -136,6 +136,41 @@ struct KnowledgeGraphRendererTests {
         try save(zoomed, as: "dense-light-zoomed.png")
     }
 
+    /// Hop focus is the one control that *removes* entities rather than dimming them, and the
+    /// renderer is where that claim has to hold: a scene that kept the rest of the graph as
+    /// invisible geometry would satisfy every count assertion elsewhere and still draw — and cost —
+    /// the whole picture. Both images are made from the same camera, since `renderImage` does not
+    /// advance the scene and the refit focus asked for has therefore not happened yet, which is
+    /// what makes the comparison about what was drawn rather than about where the camera landed.
+    @Test func hopFocusDrawsLessOfTheGraph() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let scene = settledScene(large())
+        let renderer = try #require(KnowledgeGraphRenderer(scene: scene, device: device, scale: 2))
+        let appearance = try #require(NSAppearance(named: .darkAqua))
+        var palette = KnowledgeGraphPalette(appearance: appearance)
+        let whole = try #require(renderer.renderImage(size: size, scale: 2, appearance: appearance))
+        let everything = coverage(of: whole, background: palette.background)
+
+        // Node 3 is wired into the spine of the fixture, so two hops is a real neighborhood and
+        // not a lone bead — a focus that emptied the picture would pass the comparison below for
+        // the wrong reason.
+        scene.setSelection(scene.snapshot.nodes[3].name)
+        scene.setHopLimit(2)
+        let frame = scene.frame(viewport: size, palette: &palette)
+        #expect(frame.nodes.count > 2 && frame.nodes.count < scene.snapshot.nodes.count,
+                "\(frame.nodes.count) of \(scene.snapshot.nodes.count) entities left")
+        #expect(scene.hiddenByFocus == scene.snapshot.nodes.count - frame.nodes.count)
+        // An edge only survives with both of its ends, or the picture grows relations into nothing.
+        #expect(frame.edges.count < scene.snapshot.edges.count)
+
+        let near = try #require(renderer.renderImage(size: size, scale: 2, appearance: appearance))
+        let neighborhood = coverage(of: near, background: palette.background)
+        #expect(neighborhood > 0.001, "the focused frame is blank")
+        #expect(neighborhood < everything,
+                "\(neighborhood * 100)% drawn focused vs \(everything * 100)% for the whole graph")
+        try save(near, as: "dense-dark-focused.png")
+    }
+
     @Test func aSmallGraphRendersAtNaturalSize() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { return }
         let scene = settledScene(large(14))

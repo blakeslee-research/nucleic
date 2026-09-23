@@ -12,6 +12,10 @@
 > `MeshDispatchQueueTests` (never-lands-locally), `SessionTransferTests` (hydrangea carry +
 > mirror adoption).
 
+> **Project-materialization amendment (2026-09-13).** Dispatch now has an additive Mac-only
+> materialization tier and additive capability/presence fields. Old peers decode them as false or
+> empty; `SyncProtocol.version` and the existing transfer protocol remain unchanged.
+
 ## 1. What it is
 
 > **Amended 2026-07-21: Hydrangea is mandatory.** The mesh stack — pairing, presence, casts,
@@ -44,6 +48,42 @@ currently available on the user's Hydrangea mesh, under two invariants:
 - The request stamps `StartChatRequest.hydrangeaOriginDeviceID` (additive field): the issuing
   device. The target persists it on the session (`session.covalence_origin_device_id`, GRDB v29)
   — non-nil is what makes a session **Hydrangea-managed**.
+
+Placement uses one strict tier order for preview and execution: an exact applied holder whose pin
+passes live proof, then a projection-ready host advertising `canMaterializeProjects` and custody
+for every exact pinned generation, then a `canCreateProjects` cloner with a sanitized clone URL.
+Both local and normal forge-cloned enrolled projects prefer materialization whenever a complete
+paired pin exists; clone remains the fallback for a missing pin, missing custody, or a capture
+budget refusal. Shallow, partial/promisor, and LFS repositories are unenrolled and clone-only for
+non-holders. An unpinned request without a safe fallback parks with the precise reason
+`.projectContentPolicyExcluded`, `.unenrolledWithoutClone`, `.noDurableProjectState`,
+`.captureBudgetExceeded`, `.noDecryptingHost`, or `.noFreeHost`. The tier order is normative and is
+stated once in
+[HYDRANGEA_MATERIALIZATION.md §4](HYDRANGEA_MATERIALIZATION.md#4-placement-capability-and-eligibility):
+**exact applied holder → exact-key materializer → sanitized-URL cloner.** "Holder" alone is never
+enough — a holder whose content does not satisfy the exact pin is not an applied holder and is not
+preferred over a materializer on that ground.
+
+The cloner tier's URL is **sanitized at publication and repaired at execution**. Publication is
+network-only: URL credentials and the scp username are stripped, `https`/`ssh`/`git`/`file` schemes
+are accepted with a `URLComponents` cross-check and a non-empty host, bracketed **IPv6 literal
+authorities** (`ssh://[2001:db8::1]/repo.git`) are accepted like any other host, and a leading `-`,
+any whitespace or control character, and a scheme-position case-insensitive `ext::` prefix are all
+refused. At the receiver, `ProjectDescriptor.receiverCloneURL(_:)` restores Git's conventional SSH
+user: a **userless scp form defaults to `git@`** (`example.com:org/repo.git` ⇒
+`git@example.com:org/repo.git`), a URL-form remote is returned unchanged, and every refusal is
+`nil` rather than a best-effort string. Password-shaped scp authorities, `localhost:/...`,
+`file://`, and bare local paths are never published at all.
+
+Assignment becomes sticky as soon as acquisition may have reached a destination. A terminal
+create refusal excludes that host and ranking may continue; an ambiguous create or start keeps the
+same host, request ID, pin, and acquisition in the durable row. Retry therefore cannot start a
+second writer elsewhere. A first reconstruction replies `.materialized`; dispatching the same pin
+again resolves `.held`; origin fallback replies `.cloned`. UI progress follows `.capturing`, then
+`.materializing` or `.cloning`, then `.starting`, and finally `.waiting` if the row remains parked.
+Rebalance and explicit session transfer remain holder-only and continue to use the existing
+two-phase transfer machinery. Materialization acquires a *project*; it never moves a session, and
+it is not a transfer item kind.
 
 **Dispatch is a node surface (amended 2026-08-16, Hydrangea Phase 6).** On a Mac the acknowledged
 arm above no longer terminates in `AppStore`: the inbound frame is re-pointed at the node, which
@@ -87,8 +127,12 @@ so it doesn't hold the veto open indefinitely); not an autoship chat (its post-t
 per-session cooldown (120 s). Then the shared, pure `MeshDispatchScorer.rebalanceTarget`
 decides:
 
-- candidates = presence-known peers, minus this host, minus `hydrangeaOriginDeviceID`, holders
-  only (a rebalance never clones), `canReceiveSessionTransfer` only;
+- candidates = presence-known peers, minus this host, minus `hydrangeaOriginDeviceID`, **holders
+  only** — a rebalance never clones **and never materializes**; project materialization is a
+  dispatch-time acquisition path only, and the session-transfer protocol is unchanged by it
+  (`HydrangeaTransferMaterializationIntegration` is the named follow-up,
+  [HYDRANGEA_MATERIALIZATION.md §11](HYDRANGEA_MATERIALIZATION.md#11-deferred-work)) —
+  `canReceiveSessionTransfer` only;
 - move only when the best candidate beats the owner's load ratio by more than
   `rebalanceMargin` (0.15): at the default capacity denominator (8) a one-session imbalance
   never moves anyone, two does — and since the move itself shifts one session, a just-over-
@@ -141,6 +185,17 @@ on every Mac. Hydrangea leverages that at transfer time — the transcript analo
 No exhaustive-switch churn anywhere (no new envelope tags), which is what kept this change
 compact.
 
+**Project materialization added no progress verb.** The acquisition path in §2 is carried entirely
+by the fields and capability bits catalogued in
+[HYDRANGEA_MATERIALIZATION.md §2](HYDRANGEA_MATERIALIZATION.md#2-vocabulary-and-authority-model) —
+the exact pin, the two writer-discriminated heads, the Welcome-only `canMaterializeProjects` and
+the Hello-only `canReadHydrangeaWriterHeads`, all additive and decode-defaulted. **No
+materialization progress `HostMsg` was added**, deliberately: the observable surface is the phase
+vocabulary this document already publishes (`.capturing`, `.materializing`, `.cloning`,
+`.starting`, `.waiting`) plus local diagnostics, so a capture that takes minutes reports its phase
+and nothing finer. Adding one is the named follow-up `HydrangeaMaterializationProgressWire`
+([HYDRANGEA_MATERIALIZATION.md §11](HYDRANGEA_MATERIALIZATION.md#11-deferred-work)).
+
 **Persistence delta, amended 2026-08-16 (Hydrangea Phase 6).** The parked queue's durable home
 moved out of GRDB and into the node's own store: `<durability store root>/hydrangea/dispatch/
 queue.json`, a single small JSON envelope (`version`, `records`, `deletionTombstones`,
@@ -190,6 +245,23 @@ become its own durable format.
   no second chat appears — but a target that has passed that window, or has itself restarted, will
   start the chat twice. The window is narrow and the failure is visible rather than silent, so it
   is an accepted limit rather than something closed with a second commit protocol over the queue.
+- **Capture can refuse, and then you get a clone.** The producer's project-history capture runs
+  under one shared budget (2,000,000 traversed objects, 8 GiB expanded, 256 MiB per object, 2 GiB
+  ciphertext, 512 segments, 900 s). A repository past any of those publishes **no** pin and no
+  head, so dispatch falls back to a sanitized clone — or, with nothing publishable, parks with
+  `.captureBudgetExceeded`. Budget is a local producer outcome, never a wire enum or a scorer
+  input, so a peer cannot see *why* a pin is missing; it only sees that it is.
+- **A cloned acquisition is a degraded one.** `.cloned` reproduces the origin's default branch,
+  not the source's exact two-head pin: uncommitted work, staged hunks, untracked files and the
+  checked-out branch tip that a `.materialized` acquisition replays are simply not there. The
+  distinction is visible in the acquisition result, and it is why materialization is preferred
+  ahead of any cloner rather than treated as an optimization.
+- **An ambiguous create parks in place rather than retrying elsewhere.** A create or start that
+  times out **twice** keeps its assigned host, request ID, exact pin and acquisition in the durable
+  row, because a second host cannot distinguish "never landed" from "landed and the reply was
+  lost." A *terminal* refusal may exclude the host and continue down the tier order; ambiguity may
+  not. The cost is that a genuinely dead host holds its parked job until presence changes — an
+  accepted limit, and the same trade the duplication note above makes.
 - The queued (parked) dispatch is durable on Macs only; a phone with zero reachable hosts
   reports "No Hydrangea host can take this chat" rather than parking (its host connections are
   the queue's substrate — a follow-up could park in `CastCache`-style local storage).

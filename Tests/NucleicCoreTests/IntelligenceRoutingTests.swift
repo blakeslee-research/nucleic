@@ -7,18 +7,18 @@ import Testing
 /// Locks the Intelligence router's research-derived invariants: every purpose × level cell
 /// resolves to a real, supported (model, effort) for every connected-provider combination;
 /// cost never decreases as the slider rises; and the per-model rules hold for the whole
-/// matrix (Opus 5 past `high` only on the two documented top cells, Fable only on the two
-/// long-horizon Max cells, Haiku never off the light review/writing rows, `max` effort only
-/// at the top of Planning/Debugging or on cheap-tier Luna, `ultra` only for a Pro account at
-/// Max on Sol) — so a
-/// future matrix edit can't silently reintroduce the misrouting failure modes the slider
-/// exists to prevent. Where the current matrix takes a deliberate exception to a rule, the
-/// exception is an explicit allowlist here rather than a loosened bound, so anything *else*
-/// drifting the same way still fails.
+/// matrix (Fable only on the one long-horizon Planning Max cell, Sonnet never off the frontend
+/// row, frontend never off the Claude lane, Luna only ever at `max` because its top rung costs
+/// what its middle one does, the top of every other model's ladder reserved for the top of the
+/// slider, `ultra` only for a Pro account at Max on Sol) — so a future matrix edit can't
+/// silently reintroduce the misrouting failure modes the slider exists to prevent. Where the
+/// current matrix takes a deliberate exception to a rule, the exception is an explicit
+/// allowlist here rather than a loosened bound, so anything *else* drifting the same way still
+/// fails.
 @Suite struct IntelligenceRoutingTests {
     private let allLevels = IntelligenceLevel.allCases
     private let allPurposes = PromptPurpose.allCases
-    private let fallback = (model: "claude-opus-5", effort: "high")
+    private let fallback = (model: "claude-opus-5-5", effort: "high")
     private let routedLanes: [BackendID] = [.claudeCode, .codex, .grok]
     private let connectedCombos: [Set<BackendID>] = [
         [], [.claudeCode], [.codex], [.grok],
@@ -141,35 +141,16 @@ import Testing
 
     // MARK: Research-derived per-model rules
 
-    /// Opus stays at or below `high` — its measured peak band for routine work — everywhere
-    /// except the top of the two rows that genuinely reward more thinking. Those two cells
-    /// are named, so a third one can't appear without this test failing.
-    @Test func opusExceedsHighOnlyOnTheDocumentedTopCells() {
-        let allowed: [PromptPurpose: String] = [
-            .debugging: "max", .review: "xhigh", .adversarialReview: "max",
-        ]
-        for (purpose, row) in IntelligenceRouter.matrix {
-            for (level, cell) in row {
-                for candidate in cell where candidate.sku.hasPrefix("claude-opus") {
-                    if ["low", "medium", "high"].contains(candidate.effort) { continue }
-                    #expect(
-                        level == .max && allowed[purpose] == candidate.effort,
-                        "\(purpose)/\(level): Opus past its measured peak (\(candidate.effort))")
-                }
-            }
-        }
-    }
-
-    /// Fable is the long-horizon specialist and now appears on exactly two cells — the Max
-    /// stop of the two rows whose whole point at that level is unbounded reasoning depth.
-    @Test func fableOnlyOnThePlanningAndRefactorMaxCells() {
-        let allowed: Set<PromptPurpose> = [.planning, .refactor]
+    /// Fable is the long-horizon specialist and now survives on exactly one cell — the Max stop
+    /// of Planning, the only place its synthesis still leads the Claude lane. Opus 5.5 took the
+    /// Refactor Max cell it used to share.
+    @Test func fableOnlyOnThePlanningMaxCell() {
         for (purpose, row) in IntelligenceRouter.matrix {
             for (level, cell) in row {
                 for candidate in cell where candidate.sku.hasPrefix("claude-fable") {
                     #expect(
-                        level == .max && allowed.contains(purpose),
-                        "\(purpose)/\(level): Fable off its two specialist cells overpays")
+                        level == .max && purpose == .planning,
+                        "\(purpose)/\(level): Fable off its one specialist cell overpays")
                 }
             }
         }
@@ -189,33 +170,109 @@ import Testing
         }
     }
 
-    /// `max` effort is the top of the ladder and stays at the top of the three rows that earn
-    /// it: Planning (on the specialist), and Debugging and Adversarial review (on Opus) — the
-    /// two rows whose top stop is spent looking for something that is hiding.
+    /// The top of the ladder — anything past `high` — belongs at the top of the slider. `xhigh`
+    /// is the ordinary Deep rung and is left alone; what this pins is `max`, the rung that only
+    /// buys something when the level has genuinely asked for everything.
     ///
-    /// Luna is the standing exception, and the only SKU exempted here: on every other model
-    /// `max` is a splurge, while on Luna it is the sole rung where the model is competitive at
-    /// all — and it still lands a cost tier *below* the mid-tier models it replaced. Guarding
-    /// by SKU rather than dropping the rule keeps the splurge check live for everything else.
-    @Test func maxEffortReservedForTheTopOfTheRowsThatEarnIt() {
-        let allowed: [PromptPurpose: String] = [
-            .planning: "claude-fable-5-1", .debugging: "claude-opus-5",
-            .adversarialReview: "claude-opus-5",
-        ]
+    /// Two standing exceptions, both allowlisted by name rather than loosened into a weaker
+    /// bound, so anything *else* drifting the same way still fails:
+    ///
+    /// - **Luna at `max`.** On every other model `max` is a splurge; on Luna it is the only rung
+    ///   where the model is competitive at all, its rungs are near-identical in price, and it
+    ///   still lands a cost tier *below* everything it displaced — which the test asserts rather
+    ///   than assumes, so the exemption expires if Luna ever stops being the cheap tier.
+    /// - **Adversarial review at Deep.** The one row that doesn't cheapen at the low stops
+    ///   (see the matrix comment) reaches the top rung one stop early, because a review that
+    ///   can't see the flaw is worse than no review.
+    @Test func topOfTheLadderReservedForTheTopOfTheSlider() {
         for (purpose, row) in IntelligenceRouter.matrix {
             for (level, cell) in row {
                 for candidate in cell where candidate.effort == "max" {
-                    if candidate.sku == "gpt-5.6-luna" {
+                    if candidate.sku == "gpt-6-luna" {
                         #expect(
                             IntelligenceRouter.costTier(of: candidate.sku) == 0,
                             "Luna's max-effort exemption is priced on it staying the cheap tier")
                         continue
                     }
-                    #expect(level == .max, "\(purpose)/\(level)")
+                    if purpose == .adversarialReview && level == .deep { continue }
                     #expect(
-                        allowed[purpose] == candidate.sku,
-                        "\(purpose)/\(level): \(candidate.sku) can't carry max effort")
+                        level == .max,
+                        "\(purpose)/\(level): \(candidate.sku) at max effort below the top stop")
                 }
+            }
+        }
+    }
+
+    /// Every Luna candidate in the matrix sits at `max`, without exception. Its rungs cost
+    /// effectively the same and the top one measures well clear of the rest, so a Luna entry at
+    /// any lower effort is strictly worse than the same entry at `max` — never a deliberate
+    /// choice, always a transcription slip.
+    @Test func lunaIsOnlyEverRoutedAtMaxEffort() {
+        for (purpose, row) in IntelligenceRouter.matrix {
+            for (level, cell) in row {
+                for candidate in cell where candidate.sku == "gpt-6-luna" {
+                    #expect(
+                        candidate.effort == "max",
+                        "\(purpose)/\(level): Luna at \(candidate.effort) is a free downgrade")
+                }
+            }
+        }
+        // And nothing in the resolution path can walk it back down either.
+        for purpose in allPurposes {
+            for level in allLevels {
+                for connected in connectedCombos {
+                    let r = IntelligenceRouter.route(
+                        purpose: purpose, level: level, connected: connected, fallback: fallback)
+                    if r.model == "gpt-6-luna" {
+                        #expect(r.effort == "max", "\(purpose)/\(level) routed Luna at \(r.effort)")
+                    }
+                }
+            }
+        }
+    }
+
+    /// Frontend work is the row the Claude lane leads outright, at every level. The gap is held
+    /// wider than `marginalCompetenceBand` on purpose, so this is not "Claude ranks first and
+    /// hopefully survives the cost swap" — it is out of the swap's reach entirely, and stays
+    /// that way under quota pressure on either provider.
+    @Test func frontendAlwaysRoutesToClaude() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let window: TimeInterval = 10_000
+        let halfway = IntelligenceRouter.Limits.ResetHorizon(
+            resetsAt: now.addingTimeInterval(window * 0.5), windowLength: window)
+        let pressures: [IntelligenceRouter.Limits] = [
+            .init(),
+            .init(
+                providerUtilization: [.claudeCode: 95, .codex: 0, .grok: 0],
+                providerResets: [.claudeCode: halfway, .codex: halfway, .grok: halfway],
+                asOf: now),
+        ]
+        for level in allLevels {
+            guard let cell = IntelligenceRouter.matrix[.frontendImpl]?[level],
+                let preferred = cell.first
+            else {
+                Issue.record("missing frontendImpl/\(level)")
+                continue
+            }
+            #expect(
+                BackendID.forModel(preferred.sku) == .claudeCode,
+                "frontendImpl/\(level) no longer ranks Claude first")
+            for other in cell.dropFirst() {
+                #expect(
+                    preferred.competence - other.competence
+                        > IntelligenceRouter.marginalCompetenceBand,
+                    """
+                    frontendImpl/\(level): \(other.sku) at \(other.competence) is inside the swap \
+                    band of \(preferred.sku) at \(preferred.competence)
+                    """)
+            }
+            for limits in pressures {
+                let r = IntelligenceRouter.route(
+                    purpose: .frontendImpl, level: level,
+                    connected: [.claudeCode, .codex, .grok], limits: limits, fallback: fallback)
+                #expect(
+                    BackendID.forModel(r.model) == .claudeCode,
+                    "frontendImpl/\(level) routed off Claude to \(r.model)")
             }
         }
     }
@@ -255,18 +312,19 @@ import Testing
     }
 
     @Test func ultraOnlyForProAccountsAtMaxOnSol() {
-        // Pro + Max on an ultra-eligible cell upgrades to Sol's `ultra`.
+        // Review · Max is the one ultra-eligible cell where Sol is the Codex lane's *only*
+        // candidate, so a Codex-pinned account lands on it rather than on Astra.
         let pro = IntelligenceRouter.route(
-            purpose: .backendImpl, level: .max, connected: [.codex],
+            purpose: .review, level: .max, connected: [.codex],
             codexPro: true, fallback: fallback)
-        #expect(pro.model == "gpt-5.6-sol" && pro.effort == "ultra")
-        // No Pro → stays xhigh; below Max → stays xhigh even for Pro.
+        #expect(pro.model == "gpt-6-sol" && pro.effort == "ultra")
+        // No Pro → stays max; below Max → stays on its own rung even for Pro.
         let free = IntelligenceRouter.route(
-            purpose: .backendImpl, level: .max, connected: [.codex],
+            purpose: .review, level: .max, connected: [.codex],
             codexPro: false, fallback: fallback)
-        #expect(free.effort == "xhigh")
+        #expect(free.model == "gpt-6-sol" && free.effort == "max")
         let deep = IntelligenceRouter.route(
-            purpose: .backendImpl, level: .deep, connected: [.codex],
+            purpose: .review, level: .deep, connected: [.codex],
             codexPro: true, fallback: fallback)
         #expect(deep.effort == "xhigh")
         // And never anywhere in the raw matrix.
@@ -302,8 +360,8 @@ import Testing
                 providerUtilization: [.claudeCode: 60, .codex: 60],
                 providerResets: [.claudeCode: halfway, .codex: halfway], asOf: now),
             .init(
-                modelUtilization: ["claude-opus-5": 99, "claude-fable-5-1": 99],
-                modelResets: ["claude-opus-5": halfway, "claude-fable-5-1": halfway],
+                modelUtilization: ["claude-opus-5-5": 99, "claude-fable-5-1": 99],
+                modelResets: ["claude-opus-5-5": halfway, "claude-fable-5-1": halfway],
                 asOf: now),
         ]
         for purpose in allPurposes {
@@ -360,9 +418,17 @@ import Testing
     }
 
     @Test func grokModelsExposeAGradedLadderAndACPWrappersDoNot() {
-        for grok in ["grok-4.5", "grok-build"] {
-            #expect(EffortLadder.efforts(for: grok) == ["low", "medium", "high"])
-            #expect(EffortLadder.clampedEffort("xhigh", for: grok) == "high")
+        // Grok 4.7 carries the full ladder — the matrix routes it at `xhigh` and `max` on the
+        // analytical rows. Grok Build, the agentic SKU, still stops at `high`.
+        #expect(
+            EffortLadder.efforts(for: "grok-4.7")
+                == ["low", "medium", "high", "xhigh", "max"])
+        #expect(EffortLadder.clampedEffort("max", for: "grok-4.7") == "max")
+        #expect(EffortLadder.efforts(for: "grok-build") == ["low", "medium", "high"])
+        #expect(EffortLadder.clampedEffort("xhigh", for: "grok-build") == "high")
+        // Neither gets Sol's Pro-only wire mode.
+        for grok in ["grok-4.7", "grok-build"] {
+            #expect(!EffortLadder.efforts(for: grok, codexPro: true).contains("ultra"))
         }
         for wrapper in ["opencode", "openclaw", "hermes", "cursor-agent", "acp-agent"] {
             #expect(
@@ -371,37 +437,52 @@ import Testing
         }
     }
 
-    @Test func gpt56ExposesMaxIndependentOfProPlan() {
-        for sku in ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"] {
+    @Test func gpt6ExposesMaxIndependentOfProPlan() {
+        for sku in ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna"] {
             #expect(EffortLadder.efforts(for: sku, codexPro: false).last == "max")
         }
         #expect(!EffortLadder.efforts(for: "gpt-5.5", codexPro: true).contains("max"))
         #expect(
-            EffortLadder.efforts(for: "gpt-5.6-sol", codexPro: true)
+            EffortLadder.efforts(for: "gpt-6-sol", codexPro: true)
                 == ["low", "medium", "high", "xhigh", "max", "ultra"])
     }
 
-    /// GPT-6 Astra is deliberately *unrouted*: it is reachable only by typing `/override:`, so it
-    /// must appear in no matrix cell and never come back from a resolution, on any lane, at any
-    /// level — while still carrying a correct ladder for the chat a directive starts on it.
-    @Test func gpt6AstraCarriesMaxYetIsUnroutable() {
+    /// GPT-6 Astra is the analytical specialist: it is fully routed and listed in the picker, it
+    /// owns the top of the Adversarial review row, and it carries the full GPT ladder up to `max`
+    /// — but `ultra` stays Sol's alone, because that wire mode is a Sol-only Pro feature.
+    @Test func gpt6AstraIsRoutedAndCarriesMaxButNotUltra() {
         #expect(EffortLadder.supportsMaxEffort("gpt-6-astra"))
         #expect(EffortLadder.efforts(for: "gpt-6-astra", codexPro: false).last == "max")
-        // `ultra` stays Sol's alone, Pro plan or not.
         #expect(!EffortLadder.efforts(for: "gpt-6-astra", codexPro: true).contains("ultra"))
 
+        // Astra is the Codex lane's answer on every Adversarial review stop above Quick, and it
+        // reaches the top of its own ladder at the top of the slider.
+        for level in [IntelligenceLevel.light, .balanced, .deep, .max] {
+            let route = IntelligenceRouter.route(
+                purpose: .adversarialReview, level: level, connected: [.codex],
+                pinned: nil, fallback: fallback)
+            #expect(
+                route.model == "gpt-6-astra",
+                "adversarialReview/\(level) should stay on the analytical specialist")
+        }
+        let top = IntelligenceRouter.route(
+            purpose: .adversarialReview, level: .max, connected: [.codex],
+            pinned: nil, fallback: fallback)
+        #expect(top.effort == "max")
+
+        // And it never leaks `ultra`, on any cell it is routed into, Pro plan or not.
         for purpose in allPurposes {
             for level in allLevels {
-                let cell = IntelligenceRouter.matrix[purpose]?[level] ?? []
-                #expect(
-                    !cell.contains { $0.sku == "gpt-6-astra" },
-                    "\(purpose)/\(level) must not offer the override-only SKU")
                 for connected in connectedCombos {
                     for pinned in [nil] + routedLanes.map(Optional.init) {
                         let route = IntelligenceRouter.route(
                             purpose: purpose, level: level, connected: connected,
-                            pinned: pinned, fallback: fallback)
-                        #expect(route.model != "gpt-6-astra")
+                            pinned: pinned, codexPro: true, fallback: fallback)
+                        if route.model == "gpt-6-astra" {
+                            #expect(
+                                route.effort != "ultra",
+                                "\(purpose)/\(level) handed Astra Sol's Pro-only wire mode")
+                        }
                     }
                 }
             }
@@ -442,7 +523,7 @@ import Testing
         let healthy = IntelligenceRouter.route(
             purpose: .backendImpl, level: .balanced, connected: [.claudeCode, .codex],
             fallback: fallback)
-        #expect(healthy.model == "gpt-5.6-sol")
+        #expect(healthy.model == "gpt-6-sol")
         let demoted = IntelligenceRouter.route(
             purpose: .backendImpl, level: .balanced, connected: [.claudeCode, .codex],
             degraded: [.codex], fallback: fallback)
@@ -458,22 +539,37 @@ import Testing
 
     /// The row's reason for existing: an explicitly adversarial pass gets the strongest
     /// analytical model on whatever lane the account has, at *every* stop — a model that can't
-    /// see the flaw doesn't return a cheaper review, it returns "looks fine". The slider then
-    /// buys reasoning depth on that model, so effort never falls as it rises either.
+    /// see the flaw doesn't return a cheaper review, it returns "looks fine". The Claude and
+    /// Grok lanes each have one analytical flagship and pin it the whole way up. The Codex lane
+    /// has two: Sol carries the Quick stop, and Astra — the specialist this row exists for —
+    /// takes over from Light up. The slider then buys reasoning depth on whichever model it
+    /// lands on, so effort never falls while the lane stays on one model.
     @Test func adversarialReviewHoldsTheTopAnalyticalModelAtEveryStop() {
-        let strongest: [BackendID: String] = [
-            .claudeCode: "claude-opus-5", .codex: "gpt-5.6-sol", .grok: "grok-4.5",
+        var expected: [BackendID: [IntelligenceLevel: String]] = [
+            .claudeCode: [:], .codex: [:], .grok: [:],
         ]
+        for level in allLevels {
+            expected[.claudeCode]?[level] = "claude-opus-5-5"
+            expected[.grok]?[level] = "grok-4.7"
+            expected[.codex]?[level] = level == .quick ? "gpt-6-sol" : "gpt-6-astra"
+        }
         for lane in routedLanes {
             var previousEffort = -1
+            var previousModel = ""
             for level in allLevels {
                 let r = IntelligenceRouter.route(
                     purpose: .adversarialReview, level: level, connected: [lane],
                     fallback: fallback)
-                #expect(r.model == strongest[lane], "\(lane)/\(level) resolved \(r.model)")
+                #expect(
+                    r.model == expected[lane]?[level], "\(lane)/\(level) resolved \(r.model)")
                 let rung = EffortLadder.efforts.firstIndex(of: r.effort) ?? -1
-                #expect(rung >= previousEffort, "\(lane): effort dropped at \(level)")
+                // Stepping up to a stronger model is an upgrade even when it starts on a lower
+                // rung, so the ladder bound only applies within a run of one model.
+                if r.model == previousModel {
+                    #expect(rung >= previousEffort, "\(lane): effort dropped at \(level)")
+                }
                 previousEffort = rung
+                previousModel = r.model
             }
         }
     }
@@ -497,17 +593,18 @@ import Testing
         }
     }
 
-    /// At the top stop the row spends the top of the ladder too — Opus at `max`, and Sol's
-    /// Pro-only `ultra` for an account that has it.
+    /// At the top stop the row spends the top of the ladder too, on both lanes. Astra outranks
+    /// Sol here by more than the marginal band, so a Pro account gets Astra at `max` rather than
+    /// Sol's `ultra` — the wire mode is worth less than the stronger analytical model.
     @Test func adversarialReviewTopStopReachesTheTopOfTheLadder() {
         let claude = IntelligenceRouter.route(
             purpose: .adversarialReview, level: .max, connected: [.claudeCode],
             fallback: fallback)
-        #expect(claude.model == "claude-opus-5" && claude.effort == "max")
+        #expect(claude.model == "claude-opus-5-5" && claude.effort == "max")
         let pro = IntelligenceRouter.route(
             purpose: .adversarialReview, level: .max, connected: [.codex],
             codexPro: true, fallback: fallback)
-        #expect(pro.model == "gpt-5.6-sol" && pro.effort == "ultra")
+        #expect(pro.model == "gpt-6-astra" && pro.effort == "max")
     }
 
     @Test func reachedQuotaWindowsBecomeTemporaryRoutingLimits() {
@@ -526,7 +623,7 @@ import Testing
             claudeRateLimit: nil, now: now)
 
         #expect(limits.providers == [.claudeCode, .codex])
-        #expect(limits.models.contains("claude-opus-5"))
+        #expect(limits.models.contains("claude-opus-5-5"))
         #expect(limits.models.contains("claude-fable-5-1"))
         // The same stale snapshots stop excluding routes as soon as their reset passes.
         let reset = IntelligenceRouter.Limits(
@@ -596,13 +693,28 @@ import Testing
 
         #expect(!limits.providers.contains(.claudeCode))
         #expect(limits.contains(model: "claude-fable-5-1"))
-        #expect(!limits.contains(model: "claude-opus-5"))
-        let resolution = IntelligenceRouter.route(
+        #expect(!limits.contains(model: "claude-opus-5-5"))
+
+        // The top of the planning row is the one cell Fable still holds, and Astra outranks it
+        // there, so an account with both lanes never notices the exhausted window.
+        let unpinned = IntelligenceRouter.route(
             purpose: .planning, level: .max,
             connected: [.claudeCode, .codex], limits: limits,
             fallback: fallback)
-        #expect(resolution.model == "gpt-5.6-sol")
-        #expect(resolution.reason.contains("usage limit"))
+        #expect(unpinned.model == "gpt-6-astra")
+
+        // Pinned to Claude it does bite, and the pin holds: a model-family window is exactly
+        // that, so the walk drops to the next stop of the same purpose and lands on the Claude
+        // lane's Deep candidate rather than abandoning the pin or reporting the whole provider
+        // blocked. The exhausted window costs this account a level, not its lane.
+        let pinned = IntelligenceRouter.route(
+            purpose: .planning, level: .max,
+            connected: [.claudeCode, .codex], pinned: .claudeCode, limits: limits,
+            fallback: fallback)
+        #expect(pinned.model == "claude-opus-5-5")
+        #expect(pinned.effort == "high")
+        #expect(pinned.isAvailable)
+        #expect(pinned.reason.contains("usage limit"))
     }
 
     /// A high utilization percentage by itself says nothing about pressure: without the
@@ -615,8 +727,8 @@ import Testing
             connected: [.claudeCode, .codex], limits: limits,
             fallback: fallback)
 
-        #expect(limits.pacingScore(forModel: "gpt-5.6-sol") == 1)
-        #expect(resolution.model == "gpt-5.6-sol")
+        #expect(limits.pacingScore(forModel: "gpt-6-sol") == 1)
+        #expect(resolution.model == "gpt-6-sol")
     }
 
     @Test func planSizeMetadataDoesNotCreateQuotaPressure() {
@@ -629,7 +741,7 @@ import Testing
             fallback: fallback)
 
         #expect(limits.planWeights[.claudeCode] == 6)
-        #expect(resolution.model == "gpt-5.6-sol")
+        #expect(resolution.model == "gpt-6-sol")
     }
 
     /// The sustainable rate is one percentage point of quota per percentage point of elapsed
@@ -652,9 +764,9 @@ import Testing
             connected: [.claudeCode, .codex], limits: limits,
             fallback: fallback)
 
-        #expect(abs(limits.pacingScore(forModel: "gpt-5.6-sol") - 0.8) < 0.000_001)
-        #expect(limits.pacingScore(forModel: "claude-opus-5") == 1)
-        #expect(resolution.model == "claude-opus-5")
+        #expect(abs(limits.pacingScore(forModel: "gpt-6-sol") - 0.8) < 0.000_001)
+        #expect(limits.pacingScore(forModel: "claude-opus-5-5") == 1)
+        #expect(resolution.model == "claude-opus-5-5")
         #expect(resolution.reason.contains("using quota faster than its period is passing"))
     }
 
@@ -680,7 +792,7 @@ import Testing
             purpose: .backendImpl, level: .balanced,
             connected: [.claudeCode, .codex], limits: limits,
             fallback: fallback)
-        #expect(resolution.model == "claude-opus-5")
+        #expect(resolution.model == "claude-opus-5-5")
         #expect(limits.modelUtilization["claude-fable-5-1"] == 80)
     }
 
@@ -703,9 +815,9 @@ import Testing
             connected: [.claudeCode, .codex], limits: limits,
             fallback: fallback)
 
-        #expect(abs(limits.pacingScore(forModel: "claude-opus-5") - 1) < 0.000_001)
-        #expect(abs(limits.pacingScore(forModel: "gpt-5.6-sol") - 1) < 0.000_001)
-        #expect(resolution.model == "gpt-5.6-sol")
+        #expect(abs(limits.pacingScore(forModel: "claude-opus-5-5") - 1) < 0.000_001)
+        #expect(abs(limits.pacingScore(forModel: "gpt-6-sol") - 1) < 0.000_001)
+        #expect(resolution.model == "gpt-6-sol")
     }
 
     /// When both providers are under pressure, compare their normalized pace multipliers. A
@@ -728,9 +840,9 @@ import Testing
             connected: [.claudeCode, .codex], limits: limits,
             fallback: fallback)
 
-        #expect(abs(limits.pacingScore(forModel: "claude-opus-5") - 0.875) < 0.000_001)
-        #expect(abs(limits.pacingScore(forModel: "gpt-5.6-sol") - (2.0 / 3.0)) < 0.000_001)
-        #expect(resolution.model == "claude-opus-5")
+        #expect(abs(limits.pacingScore(forModel: "claude-opus-5-5") - 0.875) < 0.000_001)
+        #expect(abs(limits.pacingScore(forModel: "gpt-6-sol") - (2.0 / 3.0)) < 0.000_001)
+        #expect(resolution.model == "claude-opus-5-5")
         #expect(resolution.reason.contains("more sustainable quota pace"))
     }
 
@@ -745,7 +857,7 @@ import Testing
                     resetsAt: now.addingTimeInterval(windowLength * 0.6),
                     windowLength: windowLength)],
                 asOf: now
-            ).pacingScore(forModel: "claude-opus-5")
+            ).pacingScore(forModel: "claude-opus-5-5")
         }
         #expect(abs(score(windowLength: 5 * 3600) - 0.8) < 0.000_001)
         #expect(abs(score(windowLength: 7 * 86_400) - 0.8) < 0.000_001)
@@ -767,7 +879,7 @@ import Testing
             claudeUsage: claude, codexUsage: codex, claudeRateLimit: nil, now: now)
 
         #expect(limits.providers == [.claudeCode, .codex])
-        #expect(limits.contains(model: "gpt-5.6-sol"))
+        #expect(limits.contains(model: "gpt-6-sol"))
         let resolution = IntelligenceRouter.route(
             purpose: .backendImpl, level: .balanced,
             connected: [.claudeCode, .codex], limits: limits, fallback: fallback)
@@ -795,14 +907,16 @@ import Testing
 
         #expect(limits.providerUtilization[.claudeCode] == 50)
         #expect(limits.providerResets[.claudeCode]?.resetsAt == sessionReset)
-        #expect(limits.modelResets["claude-opus-5"]?.resetsAt == weeklyReset)
-        #expect(abs(limits.pacingScore(forModel: "claude-opus-5") - 0.8) < 0.000_001)
+        #expect(limits.modelResets["claude-opus-5-5"]?.resetsAt == weeklyReset)
+        #expect(abs(limits.pacingScore(forModel: "claude-opus-5-5") - 0.8) < 0.000_001)
     }
 
     /// The other half of the cost/benefit rule: a *significant* competence gap keeps the
-    /// preferred model no matter how lopsided the quota picture is. Balanced writing ranks
-    /// Opus at 88 against Terra at 79 and Grok at 80 — both far outside the band — so a Claude
-    /// account at 99% still routes to Opus rather than downgrading the work.
+    /// preferred model no matter how lopsided the quota picture is. Deep frontend ranks Opus at
+    /// 95 against Astra at 90, Sol at 89 and Grok at 84 — the nearest of them 5 points back,
+    /// one past the band — so a Claude account at 99% still routes to Opus rather than
+    /// downgrading the work. That ≥5 gap is the whole reason the frontend row is spelled the
+    /// way it is.
     @Test func significantCompetenceGapResistsEvenExtremeQuotaPressure() {
         let now = Date(timeIntervalSince1970: 1_000_000)
         let window: TimeInterval = 10_000
@@ -812,25 +926,26 @@ import Testing
                 resetsAt: now.addingTimeInterval(window * 0.5), windowLength: window)],
             asOf: now)
         let resolution = IntelligenceRouter.route(
-            purpose: .writing, level: .balanced,
+            purpose: .frontendImpl, level: .deep,
             connected: [.claudeCode, .codex, .grok], limits: limits,
             fallback: fallback)
 
-        #expect(resolution.model == "claude-opus-5")
-        #expect(resolution.competence == 88)
+        #expect(resolution.model == "claude-opus-5-5")
+        #expect(resolution.competence == 95)
         #expect(!resolution.reason.contains("using quota faster"))
     }
 
-    /// The specialist cells are no exception once the gap is genuinely marginal: Fable at 98
-    /// and Sol at 94 sit exactly on the band edge, so a nearly-exhausted Claude window is a
-    /// real reason to take the equivalent route on the idle provider. Grok, 15 points back,
-    /// is never in that conversation.
+    /// The specialist cells are no exception once the gap is genuinely marginal: at the top of
+    /// the planning row Astra at 99 and Fable at 98 sit a single point apart, well inside the
+    /// band, so a nearly-exhausted Codex window is a real reason to take the equivalent route on
+    /// the idle provider — even though Fable is a cost tier dearer. Grok, 15 points back, is
+    /// never in that conversation.
     @Test func marginalSpecialistGapYieldsToAPressuredProvider() {
         let now = Date(timeIntervalSince1970: 1_000_000)
         let window: TimeInterval = 10_000
         let limits = IntelligenceRouter.Limits(
-            providerUtilization: [.claudeCode: 95, .codex: 0],
-            providerResets: [.claudeCode: .init(
+            providerUtilization: [.codex: 95, .claudeCode: 0],
+            providerResets: [.codex: .init(
                 resetsAt: now.addingTimeInterval(window * 0.5), windowLength: window)],
             asOf: now)
         let resolution = IntelligenceRouter.route(
@@ -838,7 +953,7 @@ import Testing
             connected: [.claudeCode, .codex, .grok], limits: limits,
             fallback: fallback)
 
-        #expect(resolution.model == "gpt-5.6-sol")
+        #expect(resolution.model == "claude-fable-5-1")
         #expect(resolution.reason.contains("using quota faster than its period is passing"))
 
         // With both providers fresh, the specialist cell still holds its rank.
@@ -847,21 +962,21 @@ import Testing
             connected: [.claudeCode, .codex, .grok],
             limits: .init(providerUtilization: [.claudeCode: 0, .codex: 0]),
             fallback: fallback)
-        #expect(rested.model == "claude-fable-5-1")
+        #expect(rested.model == "gpt-6-astra")
     }
 
     @Test func familyCapacityContributesToModelWorthwhileScore() {
         let limits = IntelligenceRouter.Limits(
             providerUtilization: [.claudeCode: 10, .codex: 20],
-            modelUtilization: ["claude-opus-5": 95])
+            modelUtilization: ["claude-opus-5-5": 95])
         #expect(
-            abs((limits.availableCapacity(forModel: "claude-opus-5") ?? -1) - 0.05)
+            abs((limits.availableCapacity(forModel: "claude-opus-5-5") ?? -1) - 0.05)
                 < 0.000_001)
         #expect(
             abs((limits.availableCapacity(forModel: "claude-sonnet-5") ?? -1) - 0.9)
                 < 0.000_001)
         #expect(
-            abs((limits.availableCapacity(forModel: "gpt-5.6-sol") ?? -1) - 0.8)
+            abs((limits.availableCapacity(forModel: "gpt-6-sol") ?? -1) - 0.8)
                 < 0.000_001)
     }
 
@@ -870,14 +985,14 @@ import Testing
         let window: TimeInterval = 10_000
         let limits = IntelligenceRouter.Limits(
             providerUtilization: [.claudeCode: 10],
-            modelUtilization: ["claude-opus-5": 50],
+            modelUtilization: ["claude-opus-5-5": 50],
             providerResets: [.claudeCode: .init(
                 resetsAt: now.addingTimeInterval(window * 0.8), windowLength: window)],
-            modelResets: ["claude-opus-5": .init(
+            modelResets: ["claude-opus-5-5": .init(
                 resetsAt: now.addingTimeInterval(window * 0.6), windowLength: window)],
             asOf: now)
 
-        #expect(abs(limits.pacingScore(forModel: "claude-opus-5") - 0.8) < 0.000_001)
+        #expect(abs(limits.pacingScore(forModel: "claude-opus-5-5") - 0.8) < 0.000_001)
         #expect(limits.pacingScore(forModel: "claude-sonnet-5") == 1)
     }
 
@@ -894,7 +1009,7 @@ import Testing
         let resolution = IntelligenceRouter.route(
             purpose: .planning, level: .balanced,
             connected: [.claudeCode], pinned: .claudeCode,
-            limits: .init(models: ["claude-opus-5"]), fallback: fallback)
+            limits: .init(models: ["claude-opus-5-5"]), fallback: fallback)
         #expect(resolution.model == "claude-sonnet-5")
         #expect(resolution.isAvailable)
         #expect(resolution.reason.contains("nearest available match"))
@@ -971,14 +1086,18 @@ import Testing
     /// refactor — and since Luna at `max` took the light stops that cap is now the cheap
     /// tier rather than the mid tier, while Debugging, Refactor, and the implementation and
     /// general rows climb to the top of theirs. That makes a quickFix↔heavy
-    /// misclassification a two-tier move by construction, and does the same for the light
-    /// writing stop against Debugging's analytical row, which never cheapens.
+    /// misclassification a two-tier move by construction.
     ///
-    /// Note the direction these actually fail in: the cheap row is the *predicted* purpose
-    /// in the quickFix pairs and the *true* one in `debugging`↔`writing`, so the drift is a
-    /// bounded overpay on a small task or a cap on a task the classifier already judged
-    /// small — not a hard task silently landing on a toy model. It stays an allowlist rather
-    /// than a loosened bound so every other pair keeps the one-tier guarantee.
+    /// The two `debugging` pairs have a different cause, and it is the same one twice:
+    /// Debugging is the only row whose *Light* stop already costs the mid tier on the GPT
+    /// lane, because root-causing is analytical work the slider's low stops can't cheapen.
+    /// Writing and Frontend both take Luna there — Writing because prose is what Luna is
+    /// cheapest at, Frontend because the row is pinned to Claude and Luna is only its GPT
+    /// backfill — so a Codex-only account reading one of those as the other moves two tiers
+    /// at that one stop.
+    ///
+    /// It stays an allowlist rather than a loosened bound so every other pair keeps the
+    /// one-tier guarantee.
     private let twoTierDriftPairs: [Set<PromptPurpose>] = [
         [.quickFix, .debugging],
         [.quickFix, .refactor],
@@ -986,6 +1105,7 @@ import Testing
         [.quickFix, .frontendImpl],
         [.quickFix, .general],
         [.debugging, .writing],
+        [.debugging, .frontendImpl],
     ]
 
     /// The binding accuracy invariant: even when the heuristic classifier mislabels a
@@ -1036,19 +1156,22 @@ import Testing
         model: "claude-fable-5-1", reason: "reserved for the supervisor")
 
     /// The first stop is a sibling at the *same* level — the slider's ask is preserved, only the
-    /// SKU moves.
+    /// SKU moves. Planning · Max is where that is visible: excluding its preferred Astra leaves
+    /// Fable, one point back in the very same cell.
     @Test func excludedPreferredResolvesToASiblingInTheSameCell() {
         let resolution = IntelligenceRouter.route(
             purpose: .planning, level: .max, connected: [.claudeCode, .codex, .grok],
-            excluding: reserved, fallback: fallback)
+            excluding: IntelligenceRouter.Exclusion(
+                model: "gpt-6-astra", reason: "reserved for the supervisor"),
+            fallback: fallback)
 
-        #expect(resolution.model != "claude-fable-5-1")
+        #expect(resolution.model == "claude-fable-5-1")
         #expect(resolution.isAvailable)
         #expect(
             IntelligenceRouter.matrix[.planning]?[.max]?
                 .contains { $0.sku == resolution.model } == true,
             "an exclusion should not move the route out of the requested cell")
-        #expect(resolution.reason.contains("claude-fable-5-1 is reserved for the supervisor"))
+        #expect(resolution.reason.contains("gpt-6-astra is reserved for the supervisor"))
     }
 
     /// With one provider connected the sibling doesn't exist, so the walk drops a level within the
@@ -1059,7 +1182,7 @@ import Testing
             purpose: .planning, level: .max, connected: [.claudeCode],
             excluding: reserved, fallback: fallback)
 
-        #expect(resolution.model == "claude-opus-5")
+        #expect(resolution.model == "claude-opus-5-5")
         #expect(resolution.effort == "high")
         #expect(resolution.model != fallback.model)
         #expect(resolution.isAvailable)
@@ -1073,14 +1196,14 @@ import Testing
         let resolution = IntelligenceRouter.route(
             purpose: .adversarialReview, level: .deep, connected: [.claudeCode],
             excluding: IntelligenceRouter.Exclusion(
-                model: "claude-opus-5", reason: "reserved for the supervisor"),
+                model: "claude-opus-5-5", reason: "reserved for the supervisor"),
             fallback: fallback)
 
-        #expect(resolution.model == "claude-opus-5")
+        #expect(resolution.model == "claude-opus-5-5")
         #expect(resolution.isAvailable)
         #expect(
             resolution.reason.contains(
-                "claude-opus-5 is reserved for the supervisor, but it is the only model this account can run"
+                "claude-opus-5-5 is reserved for the supervisor, but it is the only model this account can run"
             ))
     }
 
@@ -1092,10 +1215,10 @@ import Testing
             purpose: .adversarialReview, level: .deep, connected: [.claudeCode, .codex],
             pinned: .claudeCode,
             excluding: IntelligenceRouter.Exclusion(
-                model: "claude-opus-5", reason: "reserved for the supervisor"),
+                model: "claude-opus-5-5", reason: "reserved for the supervisor"),
             fallback: fallback)
 
-        #expect(resolution.model == "gpt-5.6-sol")
+        #expect(resolution.model == "gpt-6-astra")
         #expect(resolution.isAvailable)
         #expect(resolution.reason.contains("the pinned provider only offers models reserved"))
     }

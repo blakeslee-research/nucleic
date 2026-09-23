@@ -65,6 +65,56 @@ struct KnowledgeGraphLayoutTests {
             totalObservations: nodes.count)
     }
 
+    /// One connected component with three dense topics in it, joined end to end by a single relation
+    /// each — the shape a *mature* project's graph has, and the one that used to defeat the layout
+    /// entirely. Each topic is a clique so it is unambiguously a community; the component is over
+    /// `subdivideAbove` so the community pass actually runs.
+    private func giantComponent() -> KnowledgeGraphSnapshot {
+        var nodes: [KnowledgeGraphSnapshot.Node] = []
+        var edges: [KnowledgeGraphSnapshot.Edge] = []
+        let topics = ["alpha", "beta", "gamma"]
+        for (t, group) in topics.enumerated() {
+            for i in 0..<12 {
+                nodes.append(node("\(group)-\(i)", relations: 11))
+                for j in 0..<i { edges.append(edge("\(group)-\(j)", "\(group)-\(i)")) }
+            }
+            if t + 1 < topics.count { edges.append(edge("\(group)-0", "\(topics[t + 1])-0", "leans_on")) }
+        }
+        return KnowledgeGraphSnapshot(
+            nodes: nodes, edges: edges, totalEntities: nodes.count, totalRelations: edges.count,
+            totalObservations: nodes.count)
+    }
+
+    /// The failure the whole community pass exists to fix. Clustering by connected component gives
+    /// *one* cluster for a graph like this, so per-cluster relaxation, centroid gravity, the
+    /// containing balls and the packer all have nothing to separate, and the picture is a single
+    /// featureless sphere of several hundred nodes.
+    @Test func aSingleComponentStillBreaksIntoClusters() {
+        let snapshot = giantComponent()
+        let index = Dictionary(
+            uniqueKeysWithValues: snapshot.nodes.enumerated().map { ($1.name, $0) })
+        let springs = KnowledgeGraphLayout.springIndices(snapshot.edges, index: index)
+        #expect(KnowledgeGraphLayout.clusterIDs(count: snapshot.nodes.count, springs: springs).max()
+            == 0, "the fixture is not one component, so it is not testing the case that broke")
+        let assignment = KnowledgeGraphLayout.clusterAssignment(
+            count: snapshot.nodes.count, springs: springs)
+        #expect(assignment.sizes.count == 3)
+        #expect(assignment.sizes == [12, 12, 12])
+    }
+
+    /// And the separation reaches the picture, not just the ids: the three topics occupy balls that
+    /// do not overlap, exactly as three unrelated components would.
+    @Test func theTopicsOfOneComponentGetSeparateRegions() {
+        let positions = KnowledgeGraphLayout.positions(for: giantComponent())
+        let balls = ["alpha", "beta", "gamma"].map { Self.ball($0, in: positions, expecting: 12) }
+        for (i, one) in balls.enumerated() {
+            for other in balls[(i + 1)...] {
+                let gap = one.center.distance(to: other.center) - one.radius - other.radius
+                #expect(gap > 0, "two topics of one component overlap in the picture")
+            }
+        }
+    }
+
     /// The middle of a group and how far its outermost member sits from it — the ball the group
     /// occupies in the picture.
     static func ball(

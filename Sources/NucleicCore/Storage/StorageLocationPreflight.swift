@@ -62,6 +62,19 @@ public enum StorageLocationPreflight {
         dataRoot: URL = NucleicPaths.canonicalDataRoot,
         fileManager: FileManager = .default
     ) -> Outcome {
+        run(
+            store: store, dataRoot: dataRoot, fileManager: fileManager,
+            volumeIdentityResolver: StorageVolumeIdentity.resolvingNearestExistingAncestor)
+    }
+
+    /// Identity-injection seam for tests. The returned resolution remains transient on the
+    /// resolved-locations value; it is never written to `storage-locations.json`.
+    static func run(
+        store: StorageLocationStore,
+        dataRoot: URL,
+        fileManager: FileManager = .default,
+        volumeIdentityResolver: StorageVolumeIdentity.Resolver
+    ) -> Outcome {
         var document: StorageLocationsDocument
         var readError: String?
         do {
@@ -79,7 +92,7 @@ public enum StorageLocationPreflight {
             replayed = replay(&document, store: store, fileManager: fileManager)
         }
 
-        let locations = ResolvedStorageLocations.resolve(
+        var locations = ResolvedStorageLocations.resolve(
             document: document, dataRoot: dataRoot, fileManager: fileManager)
 
         var unavailable: [UnavailableRoot] = []
@@ -89,6 +102,77 @@ public enum StorageLocationPreflight {
                 unavailable.append(UnavailableRoot(domain: domain, expectedPath: root))
             }
         }
+
+        let hydrangeaRoot = locations.hydrangeaStore
+        let computedDefault = StorageDomain.hydrangeaStore.defaultRoot(
+            dataRoot: dataRoot, fileManager: fileManager)
+        let resolvedHydrangeaRoot = StorageVolumeIdentity.resolvingCanonicalDirectoryURL(
+            of: hydrangeaRoot, fileManager: fileManager)
+        // Trust and canonicalize only the platform-resolved Application Support data root. Every
+        // component below that boundary stays lexical. A symlink at `support/parent`, not merely
+        // at the final `carbon` component, must therefore compare as an effective override.
+        let lexicalComputedDefault = StorageVolumeIdentity.lexicalDefaultRoot(
+            dataRoot: dataRoot, computedDefault: computedDefault, fileManager: fileManager)
+        let hydrangeaIsEffectivelyOverridden: Bool
+        if let resolvedHydrangeaRoot, let lexicalComputedDefault {
+            hydrangeaIsEffectivelyOverridden = !StorageVolumeIdentity.canonicalPathsEqual(
+                StorageVolumeIdentity.canonicalComparisonPath(for: resolvedHydrangeaRoot),
+                StorageVolumeIdentity.lexicalComparisonPath(for: lexicalComputedDefault),
+                volumeContaining: resolvedHydrangeaRoot)
+        } else {
+            hydrangeaIsEffectivelyOverridden = true
+        }
+
+        if hydrangeaIsEffectivelyOverridden,
+           !unavailable.contains(where: { $0.domain == .hydrangeaStore }),
+           !isUsable(hydrangeaRoot, fileManager: fileManager)
+        {
+            unavailable.append(
+                UnavailableRoot(domain: .hydrangeaStore, expectedPath: hydrangeaRoot))
+        }
+
+        var hydrangeaIsUsable = readError == nil
+            && !unavailable.contains { $0.domain == .hydrangeaStore }
+        var hydrangeaStoreAuthorityID: UUID?
+        if hydrangeaIsUsable {
+            do {
+                hydrangeaStoreAuthorityID = try StorageVolumeIdentity
+                    .prepareRootAuthorityIdentifier(at: hydrangeaRoot, fileManager: fileManager)
+            } catch {
+                unavailable.append(
+                    UnavailableRoot(domain: .hydrangeaStore, expectedPath: hydrangeaRoot))
+                hydrangeaIsUsable = false
+            }
+        }
+
+        // Any effective relocation needs the complete launch-time media proof. The boot-volume
+        // default keeps working on Linux filesystems without `/dev/disk/by-uuid`; both classes are
+        // still bound to the inexpensive store-authority UUID above.
+        let resolvedVolumeIdentity = hydrangeaIsUsable
+            && hydrangeaIsEffectivelyOverridden
+            ? volumeIdentityResolver(hydrangeaRoot, fileManager)
+            : nil
+        // The physical-media component is mandatory only for an effective override. A default
+        // root never consults this proof and keeps the verified census/suppression/purge path.
+        let hydrangeaVolumeResolution = resolvedVolumeIdentity.flatMap {
+            $0.identity.physicalDeviceID.isEmpty ? nil : $0
+        }
+        if hydrangeaIsUsable, hydrangeaIsEffectivelyOverridden,
+           hydrangeaVolumeResolution == nil
+        {
+            unavailable.append(
+                UnavailableRoot(domain: .hydrangeaStore, expectedPath: hydrangeaRoot))
+            hydrangeaIsUsable = false
+        }
+        locations = locations.recordingHydrangeaPreflightProof(
+            resolvedRoot: resolvedHydrangeaRoot ?? hydrangeaRoot,
+            effectivelyOverridden: hydrangeaIsEffectivelyOverridden,
+            volumeResolution: hydrangeaIsUsable ? hydrangeaVolumeResolution : nil,
+            canonicalAuthorityRoot: hydrangeaIsUsable
+                ? StorageVolumeIdentity.canonicalComparisonPath(
+                    for: resolvedHydrangeaRoot ?? hydrangeaRoot)
+                : nil,
+            storeAuthorityID: hydrangeaIsUsable ? hydrangeaStoreAuthorityID : nil)
 
         return Outcome(
             locations: locations, unavailable: unavailable, replayed: replayed,
@@ -113,6 +197,9 @@ public enum StorageLocationPreflight {
     /// Point a domain back at its default location, forgetting the unreachable one. This is the
     /// "use the default location instead" escape from the launch dialog: it only edits the record,
     /// so whatever is on the disconnected drive stays exactly as it is and can be moved back later.
+    /// For Hydrangea this does not grant authority to the default root: its preflight observation
+    /// is checked against the root-keyed boot-volume mirror, and a retired/unknown default remains
+    /// startup-latched until the verified cleanup transaction explicitly reactivates it.
     public static func revertToDefault(
         domain: StorageDomain,
         store: StorageLocationStore = StorageLocationStore()

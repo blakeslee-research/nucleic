@@ -173,6 +173,241 @@ import Testing
         #expect(!outcome.isBlocking)
     }
 
+    @Test func hydrangeaVolumeProofIsTransientAndOwnedByResolvedLocations() throws {
+        let scratch = try Scratch()
+        let configured = try scratch.makeDirectory("hydrangea-volume")
+        try scratch.store.update { $0[.hydrangeaStore] = configured }
+        let identity = StorageVolumeIdentity(
+            deviceNumber: 41, volumeUUID: "volume-a",
+            physicalDeviceID: "test-device-a")
+        let resolution = StorageVolumeIdentity.Resolution(
+            resolvedURL: configured.resolvingSymlinksInPath().standardizedFileURL,
+            identity: identity)
+
+        let outcome = StorageLocationPreflight.run(
+            store: scratch.store, dataRoot: scratch.dataRoot,
+            volumeIdentityResolver: { _, _ in resolution })
+
+        #expect(outcome.locations.hydrangeaStoreIsEffectivelyOverridden)
+        #expect(outcome.locations.hydrangeaVolumeResolution == resolution)
+        #expect(outcome.locations.hydrangeaStoreAuthorityID != nil)
+        #expect(
+            outcome.locations.hydrangeaStoreAuthorityCanonicalRoot
+                == StorageVolumeIdentity.canonicalComparisonPath(for: configured))
+        let separatelyResolved = ResolvedStorageLocations.resolve(
+            document: try scratch.store.load(), dataRoot: scratch.dataRoot)
+        #expect(separatelyResolved.hydrangeaVolumeResolution == nil)
+        #expect(separatelyResolved.hydrangeaStoreAuthorityID == nil)
+    }
+
+    @Test func defaultPathSymlinkIsAnEffectiveOverrideWithAFullProof() throws {
+        let scratch = try Scratch()
+        let external = try scratch.makeDirectory("external-hydrangea")
+        let nominalDefault = StorageDomain.hydrangeaStore.defaultRoot(
+            dataRoot: scratch.dataRoot)
+        try FileManager.default.createSymbolicLink(
+            at: nominalDefault, withDestinationURL: external)
+        let identity = StorageVolumeIdentity(
+            deviceNumber: 42, volumeUUID: "external-volume",
+            physicalDeviceID: "test-external-device")
+        let resolution = StorageVolumeIdentity.Resolution(
+            resolvedURL: external.resolvingSymlinksInPath().standardizedFileURL,
+            identity: identity)
+
+        let outcome = StorageLocationPreflight.run(
+            store: scratch.store, dataRoot: scratch.dataRoot,
+            volumeIdentityResolver: { _, _ in resolution })
+
+        #expect(!outcome.isBlocking)
+        #expect(!outcome.locations.isOverridden(.hydrangeaStore))
+        #expect(outcome.locations.hydrangeaStoreIsEffectivelyOverridden)
+        #expect(
+            outcome.locations.hydrangeaStore.path
+                == external.resolvingSymlinksInPath().standardizedFileURL.path)
+        #expect(outcome.locations.hydrangeaVolumeResolution == resolution)
+        let identifier = try #require(outcome.locations.hydrangeaStoreAuthorityID)
+        #expect(
+            try StorageVolumeIdentity.readRootAuthorityIdentifier(at: external) == identifier)
+    }
+
+    @Test func symlinkedDefaultParentStaysLexicalAndClassifiesAsAnOverride() throws {
+        let scratch = try Scratch()
+        let external = try scratch.makeDirectory("external-parent")
+        let linkedParent = scratch.dataRoot.appendingPathComponent(
+            "hydrangea", isDirectory: true)
+        try FileManager.default.createSymbolicLink(
+            at: linkedParent, withDestinationURL: external)
+        let computedDefault = linkedParent.appendingPathComponent("store", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: external.appendingPathComponent("store", isDirectory: true),
+            withIntermediateDirectories: true)
+
+        let lexicalDefault = try #require(StorageVolumeIdentity.lexicalDefaultRoot(
+            dataRoot: scratch.dataRoot, computedDefault: computedDefault))
+        let actual = try #require(StorageVolumeIdentity.resolvingCanonicalDirectoryURL(
+            of: computedDefault))
+
+        #expect(
+            StorageVolumeIdentity.lexicalComparisonPath(for: lexicalDefault)
+                == scratch.dataRoot.appendingPathComponent("hydrangea/store").path)
+        #expect(
+            !StorageVolumeIdentity.canonicalPathsEqual(
+                StorageVolumeIdentity.canonicalComparisonPath(for: actual),
+                StorageVolumeIdentity.lexicalComparisonPath(for: lexicalDefault),
+                volumeContaining: scratch.dataRoot))
+    }
+
+    @Test func canonicalRootComparisonUsesDarwinVolumeCaseSemantics() throws {
+        #if canImport(Darwin)
+        let scratch = try Scratch()
+        let values = try scratch.root.resourceValues(
+            forKeys: [.volumeSupportsCaseSensitiveNamesKey])
+        guard values.volumeSupportsCaseSensitiveNames == false else { return }
+        let canonical = StorageVolumeIdentity.canonicalComparisonPath(for: scratch.root)
+        #expect(StorageVolumeIdentity.canonicalPathsEqual(
+            canonical, canonical.uppercased(), volumeContaining: scratch.root))
+        #endif
+    }
+
+    @Test func rootAuthorityIdentifierBindsOneDirectoryIncarnation() throws {
+        let scratch = try Scratch()
+        let root = try scratch.makeDirectory("authority-root")
+        let original = try StorageVolumeIdentity.prepareRootAuthorityIdentifier(at: root)
+        #expect(try StorageVolumeIdentity.prepareRootAuthorityIdentifier(at: root) == original)
+
+        let aside = scratch.root.appendingPathComponent("authority-root-aside", isDirectory: true)
+        try FileManager.default.moveItem(at: root, to: aside)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        let replacement = try StorageVolumeIdentity.prepareRootAuthorityIdentifier(at: root)
+
+        #expect(replacement != original)
+        #expect(try StorageVolumeIdentity.readRootAuthorityIdentifier(at: aside) == original)
+        #expect(try StorageVolumeIdentity.readRootAuthorityIdentifier(at: root) == replacement)
+    }
+
+    @Test func overriddenRootPhysicalIdentityRejectsBitIdenticalFilesystemClone() {
+        let first = StorageVolumeIdentity(
+            deviceNumber: 41, volumeUUID: "volume-a",
+            physicalDeviceID: "linux-by-id:wwn-original")
+        let replacement = StorageVolumeIdentity(
+            deviceNumber: 41, volumeUUID: "volume-a",
+            physicalDeviceID: "linux-by-id:wwn-clone")
+
+        #expect(first != replacement)
+    }
+
+    @Test func volumeIdentityRequiresDeviceNumberAndStableUUID() {
+        let first = StorageVolumeIdentity(
+            deviceNumber: 41, volumeUUID: "volume-a",
+            physicalDeviceID: "linux-by-id:wwn-a")
+        let replacement = StorageVolumeIdentity(
+            deviceNumber: 41, volumeUUID: "volume-b",
+            physicalDeviceID: "linux-by-id:wwn-a")
+
+        #expect(first != replacement)
+    }
+
+    @Test func linuxByIDSelectionPrefersStableAliasesDeterministically() {
+        let source = "/dev/nvme0n1p2"
+        let aliases = [
+            StorageVolumeIdentity.LinuxByIDAlias(
+                basename: "usb-z", resolvedTarget: source),
+            StorageVolumeIdentity.LinuxByIDAlias(
+                basename: "scsi-b", resolvedTarget: source),
+            StorageVolumeIdentity.LinuxByIDAlias(
+                basename: "ata-c", resolvedTarget: source),
+            StorageVolumeIdentity.LinuxByIDAlias(
+                basename: "nvme-eui.d", resolvedTarget: source),
+            StorageVolumeIdentity.LinuxByIDAlias(
+                basename: "wwn-z", resolvedTarget: source),
+            StorageVolumeIdentity.LinuxByIDAlias(
+                basename: "wwn-a", resolvedTarget: source),
+        ]
+
+        #expect(StorageVolumeIdentity.preferredLinuxByIDAlias(
+            mountedSource: source, aliases: aliases) == "wwn-a")
+        #expect(StorageVolumeIdentity.preferredLinuxByIDAlias(
+            mountedSource: source, aliases: Array(aliases.reversed())) == "wwn-a")
+    }
+
+    @Test func linuxByIDSelectionMatchesTheMountedPartition() {
+        let source = "/dev/sda1"
+        let aliases = [
+            StorageVolumeIdentity.LinuxByIDAlias(
+                basename: "wwn-whole-disk", resolvedTarget: "/dev/sda"),
+            StorageVolumeIdentity.LinuxByIDAlias(
+                basename: "ata-disk-part1", resolvedTarget: source),
+        ]
+
+        #expect(StorageVolumeIdentity.preferredLinuxByIDAlias(
+            mountedSource: source, aliases: aliases) == "ata-disk-part1")
+        #expect(StorageVolumeIdentity.preferredLinuxByIDAlias(
+            mountedSource: "/dev/sda2", aliases: aliases) == nil)
+    }
+
+    @Test func darwinMediaUUIDParticipatesInVolumeIdentity() {
+        let first = StorageVolumeIdentity(
+            deviceNumber: 41, volumeUUID: "volume-a",
+            physicalDeviceID: "darwin-iomedia:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+        let replacement = StorageVolumeIdentity(
+            deviceNumber: 41, volumeUUID: "volume-a",
+            physicalDeviceID: "darwin-iomedia:bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
+
+        #expect(first != replacement)
+    }
+
+    @Test func missingPhysicalIdentityMakesOnlyAnOverrideUnprobeable() throws {
+        let scratch = try Scratch()
+        let configured = try scratch.makeDirectory("missing-physical-identity")
+        try scratch.store.update { $0[.hydrangeaStore] = configured }
+        let missingPhysical = StorageVolumeIdentity.Resolution(
+            resolvedURL: configured,
+            identity: StorageVolumeIdentity(
+                deviceNumber: 41, volumeUUID: "volume-a", physicalDeviceID: ""))
+
+        let overridden = StorageLocationPreflight.run(
+            store: scratch.store, dataRoot: scratch.dataRoot,
+            volumeIdentityResolver: { _, _ in missingPhysical })
+        #expect(overridden.isBlocking)
+        #expect(overridden.locations.hydrangeaVolumeResolution == nil)
+
+        try scratch.store.update { $0[.hydrangeaStore] = nil }
+        let defaultRoot = StorageLocationPreflight.run(
+            store: scratch.store, dataRoot: scratch.dataRoot,
+            volumeIdentityResolver: { _, _ in nil })
+        #expect(!defaultRoot.isBlocking)
+        #expect(!defaultRoot.locations.hydrangeaStoreIsEffectivelyOverridden)
+    }
+
+    @Test func volumeIdentityRequiresLinuxMountProvenanceWhenRecorded() {
+        let first = StorageVolumeIdentity(
+            deviceNumber: 41, volumeUUID: "volume-a", physicalDeviceID: "linux-by-id:wwn-a",
+            linuxMountProvenance: .init(root: "/source", mountPoint: "/mnt/copies"))
+        let exposedUnderlyingMount = StorageVolumeIdentity(
+            deviceNumber: 41, volumeUUID: "volume-a", physicalDeviceID: "linux-by-id:wwn-a",
+            linuxMountProvenance: .init(root: "/", mountPoint: "/"))
+
+        #expect(first != exposedUnderlyingMount)
+    }
+
+    @Test func resolvedVolumeURLIsStableWhenMissingLeafIsCreated() throws {
+        #if canImport(Darwin)
+        let scratch = try Scratch()
+        let parent = try scratch.makeDirectory("volume-parent")
+        let root = parent.appendingPathComponent("Nucleic Copies", isDirectory: true)
+        let before = try #require(
+            StorageVolumeIdentity.resolvingNearestExistingAncestor(of: root))
+
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        let after = try #require(
+            StorageVolumeIdentity.resolvingNearestExistingAncestor(of: root))
+
+        #expect(before.resolvedURL == after.resolvedURL)
+        #expect(before.resolvesSameRoot(as: after))
+        #expect(before.identity == after.identity)
+        #endif
+    }
+
     @Test func unreadableSettingsBlockLaunch() throws {
         let scratch = try Scratch()
         try Data("{{{".utf8).write(to: scratch.store.fileURL)

@@ -75,13 +75,49 @@ public protocol HydrangeaCredentialDelegate: Sendable {
         tombstones: [CredentialTombstone]
     ) async -> CredentialManifest?
 
+    /// Seals from a need this device did **not** choose, with no way to tell who asked. Every
+    /// field of `need` — the kinds and the public key they are sealed to — is peer-supplied, so
+    /// this entry point must never hand out material whose audience is restricted to one kind of
+    /// recipient. `sealCredentials(for:requestedBy:kind:tombstones:)` is the authenticated form.
     func sealCredentials(
         for need: WireCredentialNeed,
         tombstones: [CredentialTombstone]
     ) async -> SealedCredentialEnvelope?
 
+    /// Seals for one **authenticated** requester: `deviceID` is the pin-verified peer whose
+    /// connection carried the `credentialNeeded`, and `kind` is that peer's locally pinned kind —
+    /// neither is taken from the need. Hydrangea project keys are restricted to exact `.cloud`
+    /// (headless) runners sealing to the key this device learned for that peer, so the decision
+    /// needs an identity the need cannot forge (slice-4 §3.3).
+    ///
+    /// The default implementation refuses the project-key kind outright and answers the rest from
+    /// the identity-free seal above: a delegate that has not opted in can never be talked into
+    /// sealing a project key, whatever a requester asks for.
+    func sealCredentials(
+        for need: WireCredentialNeed,
+        requestedBy deviceID: String,
+        kind: PeerKind,
+        tombstones: [CredentialTombstone]
+    ) async -> SealedCredentialEnvelope?
+
     func landCredentialUpdate(
         _ envelope: SealedCredentialEnvelope,
+        tombstones: [CredentialTombstone]
+    ) async -> HydrangeaCredentialLandingResult
+
+    /// Lands a `credentialUpdate` that arrived on an **authenticated** connection: `deviceID` is
+    /// the pin-verified sender and `kind` its locally pinned kind, neither read from the envelope.
+    /// A runner needs both to land material at all — its aggregate is keyed by the *authenticated
+    /// producer* — and the project-key kind additionally requires an exact `.mac` sender, because a
+    /// Mac is the only producer in this protocol (slice-4 §3.2, §6.3).
+    ///
+    /// The default implementation ignores the identity and answers from the identity-free landing
+    /// above, which lands no project keys at all: a delegate that has not opted in cannot be talked
+    /// into merging a key bundle from an unauthenticated sender.
+    func landCredentialUpdate(
+        _ envelope: SealedCredentialEnvelope,
+        from deviceID: String,
+        kind: PeerKind,
         tombstones: [CredentialTombstone]
     ) async -> HydrangeaCredentialLandingResult
 
@@ -112,6 +148,39 @@ public protocol HydrangeaCredentialDelegate: Sendable {
     ) async -> AsyncStream<HydrangeaAgentLoginEvent>
     func deliverAgentLoginCallback(_ callback: WireAgentLoginCallback) async
     func cancelAgentLogin(requestID: String) async
+}
+
+extension HydrangeaCredentialDelegate {
+    /// Fail-closed default for the authenticated seal: answer from the identity-free path and
+    /// strip the project-key kind. Keeps every existing conformer (and every test double) working
+    /// while making "did not implement the authenticated form" mean "seals no project keys",
+    /// rather than "seals them to whatever key asked".
+    public func sealCredentials(
+        for need: WireCredentialNeed,
+        requestedBy deviceID: String,
+        kind: PeerKind,
+        tombstones: [CredentialTombstone]
+    ) async -> SealedCredentialEnvelope? {
+        _ = (deviceID, kind)
+        guard let envelope = await sealCredentials(for: need, tombstones: tombstones) else {
+            return nil
+        }
+        let records = envelope.records.filter { $0.kind != .hydrangeaProjectKeyBundle }
+        guard records.count != envelope.records.count else { return envelope }
+        return records.isEmpty ? nil : SealedCredentialEnvelope(records: records)
+    }
+
+    /// Fail-closed default for the authenticated landing: drop the identity and land through the
+    /// identity-free path, which has no project-key arm at all.
+    public func landCredentialUpdate(
+        _ envelope: SealedCredentialEnvelope,
+        from deviceID: String,
+        kind: PeerKind,
+        tombstones: [CredentialTombstone]
+    ) async -> HydrangeaCredentialLandingResult {
+        _ = (deviceID, kind)
+        return await landCredentialUpdate(envelope, tombstones: tombstones)
+    }
 }
 
 /// Executes one wire-clean intelligence request against the app's local model provider.

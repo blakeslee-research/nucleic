@@ -142,8 +142,7 @@ struct HydrangeaSessionAttributionTests {
                 title: "Managed",
                 projectID: projectID,
                 backend: nil,
-                originDeviceID: "origin-stale-delegate",
-                cloneURL: "https://example.test/repo.git")])
+                originDeviceID: "origin-stale-delegate")])
         let runtime = NodeTestRuntime(
             persistenceRuntime: fixture.runtime,
             dispatchDelegate: delegate)

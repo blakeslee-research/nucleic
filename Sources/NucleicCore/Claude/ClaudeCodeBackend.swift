@@ -5,6 +5,56 @@ import os
 
 private let containerSpawnLog = Logger(subsystem: "com.nucleic", category: "container.spawn")
 
+/// What `ClaudeCodeBackend.registerNucleicTools` did with a run's bridged MCP servers.
+///
+/// A bridged server is only reachable because a registration put it on a virtual path of the
+/// approval server. When that registration cannot happen, advertising the server anyway gives the
+/// agent a tool surface where every call 404s, so every harness reads `skipped` and leaves those
+/// servers out of its config and its pre-allow list.
+struct MCPBridgedRegistration: Sendable {
+    /// Servers now reachable under this run's token.
+    var registered: [MCPBridgedServer] = []
+    /// Servers the run asked for that could not be wired up.
+    var skipped: [MCPBridgedServer] = []
+    /// Why, in a fragment that reads inside a parenthetical.
+    var reason: String?
+
+    var skippedNames: Set<String> { Set(skipped.map(\.name)) }
+
+    /// `spec` with the unreachable servers removed, so one expression covers "don't advertise it".
+    func advertised(in spec: MCPLaunchSpec?) -> MCPLaunchSpec? {
+        guard var spec, !skipped.isEmpty else { return spec }
+        let unreachable = skippedNames
+        spec.bridged.removeAll { unreachable.contains($0.name) }
+        return spec
+    }
+}
+
+extension MCPContainerServer {
+    /// The per-server harness variable prefix secrets travel under. Per-server rather than global so
+    /// two servers that both want `API_KEY` cannot collide in one harness environment; uppercased
+    /// with every non-alphanumeric folded to `_` so the name is a portable shell identifier.
+    ///
+    /// Folding alone is not enough to keep the prefixes distinct — `github-api` and `github_api`
+    /// fold to the same thing, and so do `A-B` and `A_B` — so the prefix ends in a short hash of the
+    /// *unfolded* name. Two differently-named servers therefore never share a holder variable, which
+    /// is what would otherwise let one server's secret be handed to the other's command.
+    var harnessSecretEnvPrefix: String {
+        let folded = name.uppercased().unicodeScalars.map { scalar -> Character in
+            let isAlphanumeric = (scalar.value >= 48 && scalar.value <= 57)
+                || (scalar.value >= 65 && scalar.value <= 90)
+            return isAlphanumeric ? Character(scalar) : "_"
+        }
+        return "NUCLEIC_MCP_SECRET_\(String(folded))_\(MCPContainerServer.shortHash(of: name))"
+    }
+
+    /// ``shellLaunch(secretEnvPrefix:)`` under that prefix — the one call every harness makes, so
+    /// the prefix rule lives in exactly one place.
+    func harnessLaunch() -> (command: String, args: [String], harnessEnv: [String: String]) {
+        shellLaunch(secretEnvPrefix: harnessSecretEnvPrefix)
+    }
+}
+
 enum SpawnAttemptPhase: String, Sendable, CaseIterable {
     case reserving, dialing, creating, connectingStdio, starting, awaitingInit, running
 
@@ -771,6 +821,9 @@ public actor ClaudeCodeBackend: AgentBackend {
     private var continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation?
     private var sessionID: SessionID?
     private var serverToken: String?
+    /// The `0600` file holding this run's `--mcp-config` document, so `teardownRun()` can unlink it.
+    /// Nil when the run passed the document inline instead (see ``mcpConfigDirectory(for:)``).
+    private var mcpConfigFilePath: String?
     /// The live run's loopback control endpoint (host, port, bearer token), captured when the
     /// approval server starts. `runOnHost`/`spawnMonitorProcess` read it to wire hydrashell's host
     /// observation env (docs/HYDRASHELL.md §7.7.3) — those sites can't see the spawn block's locals, and
@@ -1146,8 +1199,68 @@ public actor ClaudeCodeBackend: AgentBackend {
     }
 
     /// Register every agent-callable Nucleic tool whose semantics are provider-neutral.
-    func registerNucleicTools(on server: MCPApprovalServer, token: String, run: RunSpec) async {
+    ///
+    /// `bridgedApproval` lets a backend that nests this runtime own the bridged-tool gate: the
+    /// default routes to Claude's own handler, whose "cancel the run" interrupts *this* actor's
+    /// process, which is wrong for Codex and ACP (they run the agent themselves). Returns what
+    /// actually happened to the run's bridged servers so the caller can avoid advertising a server
+    /// that was never wired up.
+    @discardableResult
+    func registerNucleicTools(
+        on server: MCPApprovalServer,
+        token: String,
+        run: RunSpec,
+        bridge: (any MCPBridgeProviding)? = MCPBridgeLocator.current,
+        bridgedApproval: MCPBridgedToolApprovalHandler? = nil
+    ) async -> MCPBridgedRegistration {
         await registerPlatformTools(on: server, token: token, run: run)
+        // Host MCP servers retain their real server identity by living at separate virtual paths on
+        // this token-multiplexed HTTP server. The same RunSpec path is used by fresh runs and by
+        // ResumeSpec after runSpec(forResume:) carries resume.mcp forward.
+        var registration = MCPBridgedRegistration()
+        let bridged = run.mcp?.bridged ?? []
+        if !bridged.isEmpty {
+            if let bridge, let sessionUUID = UUID(uuidString: run.sessionID.rawValue) {
+                let scope = MCPBridgeScope(
+                    // The run's own project, resolved with the spec — not "whichever bridged server
+                    // happens to carry one". Only project-scoped imports set `config.projectID`, so
+                    // a run whose servers are all global used to hand the bridge a nil project and
+                    // share one stdio child process with every other project's session.
+                    projectID: run.mcp?.projectID,
+                    sessionID: sessionUUID,
+                    worktree: run.worktree)
+                let approval: MCPBridgedToolApprovalHandler = bridgedApproval ?? {
+                    [weak self] call in
+                    guard let self else { return .deny(reason: "Session terminated") }
+                    return await self.handleBridgedToolApproval(call)
+                }
+                await server.registerBridgedServers(
+                    token: token, servers: bridged, scope: scope, bridge: bridge,
+                    approval: approval)
+                registration.registered = bridged
+            } else {
+                // Both are real failure modes, not hypotheticals — no bridge is installed in a
+                // process that never registered one, and a backend-assigned session id is not a
+                // UUID. Either way the virtual paths do not exist, so the run must say so out loud
+                // rather than advertise servers whose every call would 404 with the agent left to
+                // guess why.
+                registration.skipped = bridged
+                registration.reason = bridge == nil
+                    ? "Nucleic's MCP bridge is not running"
+                    : "this session has no UUID identity"
+                let names = bridged.map(\.name).sorted().joined(separator: ", ")
+                emit(
+                    .note(NoteEvent(
+                        text: """
+                            MCP server\(bridged.count == 1 ? "" : "s") unavailable this turn \
+                            (\(registration.reason ?? "")): \(names). \
+                            \(bridged.count == 1 ? "It was" : "They were") not advertised to the \
+                            agent.
+                            """,
+                        icon: "exclamationmark.triangle")),
+                    nativeType: nil)
+            }
+        }
         // Orchestra worker bridge: the fan-out tool creates Nucleic sessions instead of opaque
         // provider-native background tasks, so Nucleic enforces the configured worker model and
         // observes the worker lifecycle/transcript like any other chat.
@@ -1312,6 +1425,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                 return await self.handleMonitorCall(call)
             }
         }
+        return registration
     }
 
     // MARK: - AgentBackend
@@ -1360,6 +1474,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             obsidianEvents: resume.obsidianEvents,
             pullRequestReview: resume.pullRequestReview,
             monitorEventSink: resume.monitorEventSink,
+            mcp: resume.mcp,
             appendSystemPrompt: resume.appendSystemPrompt)
     }
 
@@ -1774,7 +1889,8 @@ public actor ClaudeCodeBackend: AgentBackend {
                 guard let self else { return .deny(message: "Session terminated") }
                 return await self.handleApprovalCall(call)
             }
-            await registerNucleicTools(on: server, token: token, run: run)
+            let bridgedRegistration = await registerNucleicTools(
+                on: server, token: token, run: run)
             // Git-interceptor bridge (Nucleic Control containers): the in-container `git` shim
             // reports each mutating git op to `POST /git-event`. Fire-and-forget — record it and
             // return immediately so a report never blocks the agent's git call.
@@ -1837,7 +1953,28 @@ public actor ClaudeCodeBackend: AgentBackend {
                     Task { await self?.handleShellReport(calls) }
                 }
             }
-            let mcpConfig = server.mcpConfigJSON(host: controlHost, port: port, token: token)
+            // A bridged server that could not be registered has no virtual path, so it is left out
+            // of both the config document and the pre-allow list below (M5); the note explaining
+            // why is already in the transcript.
+            let advertisedMCP = bridgedRegistration.advertised(in: run.mcp)
+            let mcpConfig = server.mcpConfigJSON(
+                host: controlHost, port: port, token: token, launchSpec: advertisedMCP)
+            // Container-local servers read their secrets out of the harness environment rather than
+            // out of the document — `MCPContainerServer.harnessLaunch()` is deterministic, so the
+            // wrapper the builder rendered and the variables collected here always agree on names.
+            // Collected through `MCPHarnessEnvMerge` rather than a last-write-wins `merge`: two
+            // servers whose holder names collide would otherwise mean the second one's secret being
+            // handed to the first one's command. The merge refuses the second claim and says so.
+            var mcpHarnessMerge = MCPHarnessEnvMerge()
+            for local in advertisedMCP?.containerLocal ?? [] where local.name != "nucleic" {
+                mcpHarnessMerge.add(local.harnessLaunch().harnessEnv, server: local.name)
+            }
+            let mcpHarnessEnv = mcpHarnessMerge.env
+            // The document carries this run's bearer token, so it travels as a private file rather
+            // than as argv (`/proc/<pid>/cmdline` is world-readable, and `ps` would print the token
+            // for every local process to read). `teardownRun()` unlinks it.
+            let mcpConfigArgument = writeMCPConfigFile(mcpConfig, run: run)
+                ?? mcpConfig
 
             // 2. Spawn.
             var args = [
@@ -1858,7 +1995,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                 // NucleicApprovalPolicy below, never by the provider's private classifier.
                 args += ["--permission-mode", "default"]
             }
-            args += ["--mcp-config", mcpConfig]
+            args += ["--mcp-config", mcpConfigArgument]
             // Hermetic child: only our approval server, none of the host's global
             // MCP servers/plugins (M0 finding 7).
             // Only an explicit MCP opt-in lifts that isolation. Skills and plugins are discovered
@@ -1871,6 +2008,12 @@ public actor ClaudeCodeBackend: AgentBackend {
                 args += ["--settings", settings]
             }
             var allowedTools = configuration.allowedTools
+            // Bridged servers are already approval-gated inside Nucleic, so let whole-server calls
+            // reach that gate without a second Claude prompt. Container-local stdio servers stay on
+            // Claude's normal permission path and are intentionally omitted.
+            allowedTools += (advertisedMCP?.bridged ?? [])
+                .filter { $0.name != "nucleic" }
+                .map { "mcp__\($0.name)" }
             // The handler performs its own one-off host-file approval; Claude's native gate would
             // only double-prompt before the call reached that handler.
             allowedTools.append(MCPApprovalServer.qualifiedCopyArtifactToolName)
@@ -1998,7 +2141,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             }
             args += resumeArgs
             args += run.extraArgs
-            // GPT-5.6 Sol's translated upstream supports the million-token window, but Claude
+            // GPT-6 Sol's translated upstream supports the million-token window, but Claude
             // Code owns history compaction in this harness. Mirror the Settings headroom policy
             // through its process-local flag so the opt-in survives first turns and resumes.
             args += AgentContextWindowSettings.claudeLaunchArguments(for: run.model)
@@ -2036,6 +2179,10 @@ public actor ClaudeCodeBackend: AgentBackend {
 #endif
                 var env = Self.pinnedChildEnv
                     .merging(cspec.env) { _, new in new }
+                    // Resolved MCP secrets: the only place they exist outside Nucleic's own memory.
+                    // Each is dereferenced by its server's `/bin/sh -c` wrapper at exec time, so no
+                    // secret value reaches argv or any file.
+                    .merging(mcpHarnessEnv) { _, new in new }
                     .merging(run.extraEnv) { _, new in new }
 #if os(macOS)
                 env[ContainerSpawnPhaseHooks.environmentKey] = attempt.id.uuidString
@@ -2146,6 +2293,8 @@ public actor ClaudeCodeBackend: AgentBackend {
 #endif
             } else {
                 var hostEnv = Self.pinnedChildEnv
+                    // See the container branch: resolved MCP secrets ride the environment only.
+                    .merging(mcpHarnessEnv) { _, new in new }
                     .merging(run.extraEnv) { _, new in new }
                     .merging(hostManagedGitEnv) { _, new in new }
                 // hydrangeaOS host (the Hydrangea runner container — docs/HYDRANGEAOS.md N3): the spawned
@@ -2283,6 +2432,13 @@ public actor ClaudeCodeBackend: AgentBackend {
                     watchdog?.cancel()  // output flows → the spawn isn't stalled
                 }
                 capture?.append(line: line)
+                if let sessionUUID = UUID(uuidString: run.sessionID.rawValue),
+                   let reports = Self.mcpServerReports(
+                        fromInitLine: line, launchSpec: advertisedMCP)
+                {
+                    await MCPContainerStatusBoard.shared.report(
+                        sessionID: sessionUUID, containerName: run.container?.name, servers: reports)
+                }
                 for decoded in decoder.decode(line: line) {
                     #if os(macOS)
                     let decodedAt = DispatchTime.now().uptimeNanoseconds
@@ -2447,6 +2603,125 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
     }
 
+    static func mcpServerReports(
+        fromInitLine line: Data,
+        launchSpec: MCPLaunchSpec?
+    ) -> [MCPContainerServerReport]? {
+        guard let launchSpec,
+              let root = try? JSONValue(parsing: line),
+              root["type"]?.stringValue == "system",
+              root["subtype"]?.stringValue == "init"
+        else { return nil }
+
+        let configuredNames = Set(
+            (launchSpec.containerLocal.map(\.name) + launchSpec.bridged.map(\.name))
+                .filter { $0 != "nucleic" })
+        return (root["mcp_servers"]?.arrayValue ?? []).compactMap { server in
+            guard let name = server["name"]?.stringValue,
+                  configuredNames.contains(name)
+            else { return nil }
+
+            let rawStatus = server["status"]?.stringValue ?? "unknown"
+            let state: MCPServerStatus.State
+            let error: String?
+            switch rawStatus {
+            case "connected":
+                state = .running
+                error = nil
+            case "failed":
+                state = .failed
+                if let value = server["error"], !value.isNull {
+                    error = value.stringValue ?? value.canonicalString()
+                } else {
+                    error = rawStatus
+                }
+            case "pending":
+                state = .starting
+                error = nil
+            default:
+                state = .failed
+                error = rawStatus
+            }
+            // Carry the registry id through, so Settings keys the row by the server's real identity
+            // instead of by the display name Claude happened to echo back.
+            let serverID = launchSpec.containerLocal.first { $0.name == name }?.id
+                ?? launchSpec.bridged.first { $0.name == name }?.id
+            return MCPContainerServerReport(
+                name: name, serverID: serverID, state: state, error: error)
+        }
+    }
+
+    /// Write the `--mcp-config` document to a private file and return its path, or nil when the run
+    /// has nowhere both sides of the container boundary can read (in which case the caller keeps the
+    /// document inline, as it always did).
+    ///
+    /// The document names this run's bearer token and every container-local server's full launch, so
+    /// as argv it would be readable by every process on the box. Mode `0600`, in the run's Claude
+    /// config home — which a containerized run has bind-mounted at its identical host path
+    /// (`SessionController`), so the single path in argv resolves inside the guest too.
+    ///
+    /// The filename suffix is random, not derived from the token. A path *is* argv, and a directory
+    /// listing is readable to anyone who can read the directory, so a token-derived name published
+    /// the first 16 characters of the bearer token to exactly the audience the `0600` mode and the
+    /// file-instead-of-argv indirection exist to keep it from. The path is remembered on the backend
+    /// so `removeMCPConfigFile()` can unlink it without re-deriving the name.
+    private func writeMCPConfigFile(
+        _ document: String, run: RunSpec
+    ) -> String? {
+        guard let directory = Self.mcpConfigDirectory(for: run) else { return nil }
+        // A fresh random name every write means an earlier document is no longer overwritten in
+        // place, so unlink it here rather than leaving it behind until teardown.
+        removeMCPConfigFile()
+        let suffix = UUID().uuidString
+            .replacingOccurrences(of: "-", with: "")
+            .prefix(16)
+            .lowercased()
+        let url = URL(fileURLWithPath: directory, isDirectory: true)
+            .appendingPathComponent("nucleic-mcp-\(suffix).json")
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(
+                at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            // Create it private in the same step that gives it content: writing first and chmod'ing
+            // second would leave the token world-readable for the window in between.
+            if fm.fileExists(atPath: url.path) { try fm.removeItem(at: url) }
+            guard fm.createFile(
+                atPath: url.path, contents: Data(document.utf8),
+                attributes: [.posixPermissions: 0o600])
+            else { return nil }
+        } catch {
+            return nil
+        }
+        mcpConfigFilePath = url.path
+        return url.path
+    }
+
+    /// Unlink the document written above. Idempotent — every teardown path runs it, including the
+    /// failure paths that never got as far as writing one.
+    private func removeMCPConfigFile() {
+        guard let path = mcpConfigFilePath else { return }
+        mcpConfigFilePath = nil
+        try? FileManager.default.removeItem(atPath: path)
+    }
+
+    /// The directory the document goes in. `extraEnv` first because it is merged last at spawn and
+    /// therefore wins; then the container spec's own config home / `$HOME`, both of which
+    /// `SessionController` points at a bind mount with an identical host and guest path. A
+    /// containerized run that named neither gets nil: any host path Nucleic picked would be
+    /// invisible to the agent, and an unopenable `--mcp-config` is worse than an inline one.
+    private static func mcpConfigDirectory(for run: RunSpec) -> String? {
+        let named = [
+            run.extraEnv["CLAUDE_CONFIG_DIR"],
+            run.container?.env["CLAUDE_CONFIG_DIR"],
+            run.container?.env["HOME"],
+        ].compactMap { $0 }.first { !$0.isEmpty }
+        if let named { return named }
+        guard run.container == nil else { return nil }
+        let hostConfigDir = ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"]
+        if let hostConfigDir, !hostConfigDir.isEmpty { return hostConfigDir }
+        return NSHomeDirectory()
+    }
+
     /// Release everything the just-finished run held: the approval-server bearer token,
     /// the sandbox container (so its idle timer can arm), and the process handle.
     private func teardownRun() async {
@@ -2463,10 +2738,16 @@ public actor ClaudeCodeBackend: AgentBackend {
         #endif
         if let serverToken {
             // Unregister only this run's token; a shared control-container server keeps serving the
-            // other sessions in the box. The server itself is never stopped here.
+            // other sessions in the box. The server itself is never stopped here. One call: token
+            // teardown is this site's alone, and `unregister(token:)` already cascades into the
+            // bridged namespace, so a second explicit `unregisterBridgedServers` only re-walks a
+            // dictionary it just emptied.
             await activeServer.unregister(token: serverToken)
             self.serverToken = nil
         }
+        // The MCP launch document is this run's: it names the run's bearer token, so it must not
+        // outlive the token that was just retired.
+        removeMCPConfigFile()
         runServer = nil
         if let name = activeContainerName {
             await containerManager?.finished(name: name)
@@ -3513,6 +3794,99 @@ public actor ClaudeCodeBackend: AgentBackend {
 
     // MARK: - Host exec bridge (HOST_EXEC)
 
+    /// Gate a call to a user-configured host MCP server through Nucleic's shared approval surface,
+    /// cancelling *this* backend's own process when the user picks "cancel the run".
+    func handleBridgedToolApproval(
+        _ call: MCPBridgedToolCall
+    ) async -> MCPBridgedToolDecision {
+        await handleBridgedToolApproval(call) { [weak self] in
+            await self?.interruptForBridgedCancel()
+        }
+    }
+
+    /// The interrupt half of the shared approval flow, as Claude itself performs it.
+    private func interruptForBridgedCancel() {
+        interruptRequested = true
+        handle?.sendSignal(SIGINT)
+    }
+
+    /// Gate a call to a user-configured MCP server through Nucleic's shared approval surface.
+    ///
+    /// Shared by every backend. Codex and ACP nest this runtime for its Nucleic tool surface but run
+    /// the agent in a process of their own, so they pass this as `registerNucleicTools`'
+    /// `bridgedApproval` with an `onCancel` that interrupts *their* process — routing "cancel the
+    /// run" at a Claude that is not running the session would cancel nothing the user can see.
+    func handleBridgedToolApproval(
+        _ call: MCPBridgedToolCall,
+        onCancel: @Sendable () async -> Void
+    ) async -> MCPBridgedToolDecision {
+        let input = call.arguments ?? .object([:])
+        let risk = MCPToolRisk.risk(for: call.annotations)
+
+        // The external MCP boundary is not a filesystem path, so the project-misroute and lock
+        // policies intentionally do not apply here. The upstream server owns the action after this
+        // explicit tool-level gate.
+        if call.approvalMode == .autoAllow {
+            return MCPBridgedToolPolicy.preDecision(
+                call: call, autoApprove: autoApprove, remembered: { _, _ in false }) ?? .allow
+        }
+
+        let hasRememberedRule: Bool
+        if risk == .destructive {
+            hasRememberedRule = false
+        } else {
+            hasRememberedRule = await approvals.cachedDecision(
+                toolName: call.qualifiedName, input: input) != nil
+        }
+        if let decision = MCPBridgedToolPolicy.preDecision(
+            call: call,
+            autoApprove: autoApprove,
+            remembered: { qualifiedName, arguments in
+                qualifiedName == call.qualifiedName
+                    && (arguments ?? .object([:])) == input
+                    && hasRememberedRule
+            })
+        {
+            return decision
+        }
+
+        let heading = "MCP \(call.serverName): \(call.toolName)"
+        let summary = call.toolDescription?
+            .split(whereSeparator: { $0.isNewline })
+            .first.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = summary.flatMap { $0.isEmpty ? nil : "\(heading)\n\($0)" } ?? heading
+        let request = ApprovalRequest(
+            id: .generate(),
+            sessionID: sessionID ?? SessionID(rawValue: "unknown"),
+            toolCallID: nil,
+            toolName: call.qualifiedName,
+            // Approval surfaces render JSONValue with prettyString(), keeping the exact upstream
+            // arguments visible while preserving the same value for remembered-rule matching.
+            input: input,
+            title: title,
+            risk: risk,
+            createdAt: configuration.now())
+
+        emit(.approvalRequested(request), nativeType: "mcp/tools/call")
+        let resolved = await approvals.waitForDecision(request)
+        emit(.approvalResolved(resolved), nativeType: nil)
+
+        switch resolved.decision {
+        case .allow:
+            return .allow
+        case .allowAlways:
+            // The normal approval surfaces answer this button with `.toolName`, which the shared
+            // coordinator records under call.qualifiedName. Destructive calls never offer the
+            // button and the policy above never consults a remembered rule for them.
+            return .allow
+        case .deny(let reason):
+            return .deny(reason: reason ?? "The user denied this MCP tool call.")
+        case .cancelRun:
+            await onCancel()
+            return .deny(reason: "The user cancelled the run.")
+        }
+    }
+
     /// Review and import one host file into the agent worktree. This deliberately does not consult
     /// Auto or remembered grants: an unrestricted source path is host access even though the write
     /// side is confined, so the user sees the exact source and destination every time.
@@ -3587,9 +3961,11 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
     }
 
-    /// Gate + run a `host_exec` call. This path NEVER consults the auto-approve blanket or
-    /// the always-rule cache: it surfaces an explicit approval every time, unless the user
-    /// previously chose "Allow for this session" (which only an explicit choice can set).
+    /// Gate + run a `host_exec` call. This path never consults the always-rule cache, and consults
+    /// Auto only when the user has explicitly extended Auto over host execution in Settings
+    /// (``ContainerServiceSettings/hostExecAutoApprove``, off by default). Otherwise it surfaces an
+    /// explicit approval every time, unless the user previously chose "Allow for this session"
+    /// (which only an explicit choice can set).
     private func handleHostExecCall(_ call: MCPApprovalServer.HostExecCall, workdir: String) async
         -> MCPApprovalServer.HostExecReply
     {
@@ -3629,7 +4005,16 @@ public actor ClaudeCodeBackend: AgentBackend {
             forceFreshPrompt = false
         }
 
-        if forceFreshPrompt || !hostExecSessionGranted {
+        // Auto normally stops at the sandbox boundary, so host_exec asks even in an Auto chat. The
+        // user can extend Auto over it in Settings ▸ Sandbox ▸ Host access; that explicit, app-wide
+        // opt-in outranks `forceFreshPrompt` (which exists to stop a *session grant* from blanketing
+        // commands the user never saw — not to override a standing decision). The hard denials above
+        // are unaffected: they returned before this point.
+        let autoApproved = HostExecPolicy.autoApproves(
+            decision, chatIsAuto: autoApprove,
+            settingEnabled: ContainerServiceSettings.hostExecAutoApprove)
+
+        if !autoApproved, forceFreshPrompt || !hostExecSessionGranted {
             let request = ApprovalRequest(
                 id: .generate(),
                 sessionID: sessionID ?? SessionID(rawValue: "unknown"),
@@ -3687,7 +4072,16 @@ public actor ClaudeCodeBackend: AgentBackend {
                 await coordinator.endHostCommand(sessionID: sid)
                 return reply
             case .conflict(let conflicts):
-                switch await surfaceHostCommandConflict(command: call.command, conflicts: conflicts) {
+                // An auto-approved call has nobody watching to answer the three-way conflict card, so
+                // asking would park the run indefinitely on a question about *scheduling*, not about
+                // whether the command may run. Take the conservative answer the card offers — wait —
+                // which keeps the host-thrash protection and still lands the command once the twin
+                // finishes. Stop still breaks the wait.
+                let resolution =
+                    autoApproved
+                    ? HostConflictResolution.wait
+                    : await surfaceHostCommandConflict(command: call.command, conflicts: conflicts)
+                switch resolution {
                 case .runAnyway:
                     override = true  // user dismissed it as a false positive — re-claim, forcing past it
                     continue

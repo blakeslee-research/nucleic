@@ -360,6 +360,470 @@ public struct HydrangeaRestore: Sendable {
         return segments.last?.manifest.backendSessionID
     }
 
+    // MARK: - Project history and root replay
+
+    /// Apply the project history a materialization pin names into `repoPath`, refusing anything
+    /// the pin does not prove.
+    ///
+    /// The pin addresses **one exact writer lane**, so the closure is walked from the pinned
+    /// history manifest back to its parentless start and every manifest on the way is held to
+    /// that lane: same project, `history`, nil session, writer, owner generation and normalized
+    /// key generation, with strictly decreasing position walking backward. The closure is then
+    /// partitioned on `captureID` and each capture group is checked whole —
+    /// ``validateHistorySegments(_:pin:)`` says exactly what "whole" means — before a single byte
+    /// of pack is indexed. A closure that reaches a legacy marker-less manifest is
+    /// ``HydrangeaRestoreError/incompleteHistoryBase``: its pack may lean on objects only the
+    /// origin had, and no amount of the destination happening to already hold them makes it
+    /// self-contained.
+    ///
+    /// Groups apply oldest → newest and segments by index. Afterwards every promised tip must be
+    /// a commit here and the object graph reachable from those tips must be closed
+    /// (``verifyPromisedTips(_:repoPath:)``) — a repo that indexed every pack but cannot walk the
+    /// history it was promised is a failed restore, not a partial success.
+    public func applyProjectHistory(
+        _ pin: HydrangeaMaterializationPin, repoPath: String
+    ) async throws {
+        try await store.withProjectActivity(project: pin.projectUUID) { [self] in
+            try await applyProjectHistoryWithActivity(pin, repoPath: repoPath)
+        }
+    }
+
+    /// Internal entry for a caller already holding the project's activity lease. Identical
+    /// semantics to the lease-owning entry above.
+    func applyProjectHistoryWithActivity(
+        _ pin: HydrangeaMaterializationPin, repoPath: String
+    ) async throws {
+        let crypto = try crypto(pin.projectUUID)
+        let closure = try await chain(
+            from: pin.history.manifestID, projectUUID: pin.projectUUID)
+        let groups = try Self.validateHistorySegments(closure, pin: pin)
+
+        // Fail closed over the whole closure before the first pack lands: applying half a
+        // history and *then* discovering a gap leaves a repo whose objects nobody can account
+        // for. Nothing here is optional — every segment of a self-contained group is required.
+        for group in groups {
+            for segment in group where !segment.manifest.shards.isEmpty {
+                if let missing = await store.missingShards(for: segment.manifest).first {
+                    throw HydrangeaRestoreError.missingShard(missing)
+                }
+            }
+        }
+
+        for group in groups {
+            for segment in group {
+                try await apply(segment.manifest, crypto: crypto, repoPath: repoPath)
+            }
+        }
+
+        try await verifyPromisedTips(pin, repoPath: repoPath)
+    }
+
+    /// Index the pinned root checkout's objects into `repoPath` **without touching any working
+    /// tree**, and return the three objects it promises (§5.6).
+    ///
+    /// A materialization has to be able to prove the root snapshot's tip, worktree tree and index
+    /// tree really are here, as objects of the right type, before it registers anything — and
+    /// that proof is impossible until the root-checkout lane's packs are indexed. So this applies
+    /// exactly that closure and stops: no `read-tree`, no checkout, no ref moved. The dirtying
+    /// half runs later, per session, in
+    /// ``redirtyExistingWorktreeWithActivity(projectUUID:manifestID:at:)``, which re-applies this
+    /// same closure idempotently.
+    ///
+    /// Safe to rerun: `index-pack` on objects the repository already holds is a no-op, so a
+    /// journal retry pays bandwidth it already spent, never correctness.
+    public func applyRootCheckoutObjects(
+        _ pin: HydrangeaMaterializationPin, repoPath: String
+    ) async throws -> HydrangeaPinnedCheckoutObjects {
+        try await store.withProjectActivity(project: pin.projectUUID) { [self] in
+            try await applyRootCheckoutObjectsWithActivity(pin, repoPath: repoPath)
+        }
+    }
+
+    /// Internal entry for a caller already holding the project's activity lease.
+    func applyRootCheckoutObjectsWithActivity(
+        _ pin: HydrangeaMaterializationPin, repoPath: String
+    ) async throws -> HydrangeaPinnedCheckoutObjects {
+        let crypto = try crypto(pin.projectUUID)
+        let closure = try await chain(
+            from: pin.rootCheckout.manifestID, projectUUID: pin.projectUUID)
+        guard let target = closure.last else {
+            throw HydrangeaRestoreError.missingManifest(pin.rootCheckout.manifestID)
+        }
+        // The root lane is `(project, worktreeSnapshot, nil session)` and nothing else. A session
+        // snapshot carries a branch and a worktree of its own; accepting one here would let a
+        // pin promise a checkout that never described the project's root at all.
+        guard target.manifest.project.uuid == pin.projectUUID,
+            target.manifest.stream == .worktreeSnapshot, target.manifest.sessionID == nil,
+            let tip = target.manifest.branchTipSHA, let wtTree = target.manifest.worktreeTreeSHA
+        else {
+            throw HydrangeaRestoreError.missingManifest(pin.rootCheckout.manifestID)
+        }
+
+        // Fail closed over the whole closure before the first pack lands, exactly as the history
+        // and re-dirty paths do.
+        for entry in closure
+        where entry.manifest.payloadKind == .gitPack && !entry.manifest.shards.isEmpty {
+            if let missing = await store.missingShards(for: entry.manifest).first {
+                throw HydrangeaRestoreError.missingShard(missing)
+            }
+        }
+        for entry in closure {
+            try await apply(entry.manifest, crypto: crypto, repoPath: repoPath)
+        }
+
+        let objects = HydrangeaPinnedCheckoutObjects(
+            branchTipSHA: tip, worktreeTreeSHA: wtTree,
+            indexTreeSHA: target.manifest.indexTreeSHA)
+        try await verifyPinnedCheckoutObjects(objects, repoPath: repoPath)
+        return objects
+    }
+
+    /// Read the three objects the pinned root checkout promises **without applying anything**.
+    ///
+    /// The apply path returns the same triple, but it also spends the closure's packs to get
+    /// there. A prepared start (§6.2) and applied-holder proof (§7.1) are asking a question about
+    /// a repository that is supposed to be finished already, so they need the manifest's claim on
+    /// its own — the live probe that follows is what decides whether the claim still holds.
+    public func pinnedRootCheckoutObjects(
+        _ pin: HydrangeaMaterializationPin
+    ) async throws -> HydrangeaPinnedCheckoutObjects {
+        let closure = try await chain(
+            from: pin.rootCheckout.manifestID, projectUUID: pin.projectUUID)
+        guard let target = closure.last else {
+            throw HydrangeaRestoreError.missingManifest(pin.rootCheckout.manifestID)
+        }
+        // The same lane guard the apply performs: only `(project, worktreeSnapshot, nil session)`
+        // ever described the project's root, and a session snapshot answering here would hand a
+        // start the wrong worktree tree.
+        guard target.manifest.project.uuid == pin.projectUUID,
+            target.manifest.stream == .worktreeSnapshot, target.manifest.sessionID == nil,
+            let tip = target.manifest.branchTipSHA, let wtTree = target.manifest.worktreeTreeSHA
+        else {
+            throw HydrangeaRestoreError.missingManifest(pin.rootCheckout.manifestID)
+        }
+        return HydrangeaPinnedCheckoutObjects(
+            branchTipSHA: tip, worktreeTreeSHA: wtTree,
+            indexTreeSHA: target.manifest.indexTreeSHA)
+    }
+
+    /// Live-probe the three promised root-checkout objects as objects of the expected *type*.
+    ///
+    /// Type matters: `cat-file -e <sha>` succeeds for any object, so a tree ID that happens to
+    /// name a blob would pass a bare existence check and then fail at `read-tree` — after a
+    /// session has already been created. `^{commit}` and `^{tree}` make the probe say what it
+    /// means, and this is the same probe §6.2 reruns before a prepared start and §7.1 reruns
+    /// before advertising applied-pin proof.
+    public func verifyPinnedCheckoutObjects(
+        _ objects: HydrangeaPinnedCheckoutObjects, repoPath: String
+    ) async throws {
+        var probes: [(String, String)] = [
+            (objects.branchTipSHA, "commit"), (objects.worktreeTreeSHA, "tree"),
+        ]
+        if let indexTree = objects.indexTreeSHA { probes.append((indexTree, "tree")) }
+        for (object, kind) in probes {
+            let existing = try await git.run(
+                ["cat-file", "-e", "\(object)^{\(kind)}"], in: repoPath)
+            guard existing.ok else {
+                throw HydrangeaRestoreError.promisedTipMissing(object)
+            }
+        }
+    }
+
+    /// Whether `repoPath` still satisfies everything `pin` promises — every branch tip as a
+    /// commit, the closure behind them intact, and the root checkout's three objects present with
+    /// the right types (§5.6, §6.2, §7.1).
+    ///
+    /// Returns rather than throws, because every caller is asking a question ("is the stored
+    /// applied marker still good?") rather than performing a step. A `false` means re-run the
+    /// idempotent apply; it never means the repository is broken.
+    public func pinRemainsApplied(
+        _ pin: HydrangeaMaterializationPin, objects: HydrangeaPinnedCheckoutObjects,
+        repoPath: String
+    ) async -> Bool {
+        do {
+            try await verifyPromisedTips(pin, repoPath: repoPath)
+            try await verifyPinnedCheckoutObjects(objects, repoPath: repoPath)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Replay a nil-session root snapshot's staged/unstaged state onto a worktree that already
+    /// exists and is already sitting on the snapshot's tip.
+    ///
+    /// Strictly the re-dirtying half of ``materializeWorktreeWithActivity(projectRepoPath:projectUUID:sessionID:at:manifestID:)``:
+    /// it creates no repository, no branch and no worktree. `HEAD` must already equal the
+    /// manifest's `branchTipSHA` — this replays a checkout, it never moves one, so a worktree
+    /// pointing anywhere else is reported rather than forced.
+    public func redirtyExistingWorktree(
+        projectUUID: UUID, manifestID: String, at worktreePath: String
+    ) async throws {
+        try await store.withProjectActivity(project: projectUUID) { [self] in
+            try await redirtyExistingWorktreeWithActivity(
+                projectUUID: projectUUID, manifestID: manifestID, at: worktreePath)
+        }
+    }
+
+    /// Internal entry for a caller already holding the project's activity lease.
+    func redirtyExistingWorktreeWithActivity(
+        projectUUID: UUID, manifestID: String, at worktreePath: String
+    ) async throws {
+        let crypto = try crypto(projectUUID)
+        let closure = try await chain(from: manifestID, projectUUID: projectUUID)
+        guard let target = closure.last else {
+            throw HydrangeaRestoreError.missingManifest(manifestID)
+        }
+        // The root lane is `(project, worktreeSnapshot, nil session)`. A session snapshot has a
+        // branch and a worktree of its own and belongs on the materialize path; refusing here
+        // keeps the two from being confused by a caller holding the wrong locator.
+        guard target.manifest.project.uuid == projectUUID,
+            target.manifest.stream == .worktreeSnapshot, target.manifest.sessionID == nil,
+            let tip = target.manifest.branchTipSHA, let wtTree = target.manifest.worktreeTreeSHA
+        else {
+            throw HydrangeaRestoreError.missingManifest(manifestID)
+        }
+
+        // Same fail-closed audit the worktree path performs: the root snapshot's pack closure is
+        // history-dependent, and a gap must surface before anything touches the working tree.
+        for entry in closure
+        where entry.manifest.payloadKind == .gitPack && !entry.manifest.shards.isEmpty {
+            if let missing = await store.missingShards(for: entry.manifest).first {
+                throw HydrangeaRestoreError.missingShard(missing)
+            }
+        }
+        for entry in closure {
+            try await apply(entry.manifest, crypto: crypto, repoPath: worktreePath)
+        }
+
+        let head = try await git.run(["rev-parse", "HEAD"], in: worktreePath)
+        let headSHA = head.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard head.ok, headSHA == tip else {
+            throw HydrangeaRestoreError.branchCollision(
+                branch: target.manifest.branch ?? "HEAD", existing: headSHA)
+        }
+
+        // The same two replay steps §9.1 steps 5–6 perform, byte for byte.
+        try await git.checked(["read-tree", "-u", "-m", tip, wtTree], in: worktreePath)
+        if let idxTree = target.manifest.indexTreeSHA {
+            try await git.checked(["read-tree", idxTree], in: worktreePath)
+            // Best effort: non-zero just reports files whose stat differs.
+            _ = try? await git.run(["update-index", "--refresh"], in: worktreePath)
+        }
+    }
+
+    /// One validated segment of a pinned project-history closure.
+    typealias HistorySegmentEntry = (
+        id: String, manifest: HydrangeaManifest, segment: HydrangeaHistorySegment
+    )
+
+    /// Structural validation of a pinned project-history closure, oldest → newest, returning it
+    /// partitioned into capture groups ready to apply in that order.
+    ///
+    /// Pure and total: it decides entirely from the manifests, never from what the destination
+    /// repository happens to contain. That is the whole point — a destination that already holds
+    /// the objects an unmarked base omitted would make a broken chain *look* applicable, and the
+    /// next member to receive it would find out the hard way.
+    ///
+    /// Rejects, in order: a manifest off the pinned lane; a position that does not strictly
+    /// advance; a legacy marker-less manifest (``HydrangeaRestoreError/incompleteHistoryBase``);
+    /// a non-pack payload; a capture ID that reappears after its group closed; a group whose
+    /// segments disagree on capture ID, count, coverage, branch ref or tip; a group holding
+    /// other than `count` segments or whose indices are not exactly `0...(count - 1)` in order;
+    /// non-adjacent `snapshotSeq` or a broken parent link between segments; a first group that
+    /// is not a parentless `full`; and any later group that is not `selfContainedDelta`.
+    static func validateHistorySegments(
+        _ entries: [(id: String, manifest: HydrangeaManifest)],
+        pin: HydrangeaMaterializationPin
+    ) throws -> [[HistorySegmentEntry]] {
+        guard !entries.isEmpty else {
+            throw HydrangeaRestoreError.invalidHistorySegments("the pinned closure is empty")
+        }
+
+        let pinnedKeyGeneration = pin.history.keyGeneration ?? 1
+        var previousSeq: UInt64?
+        var segmented: [HistorySegmentEntry] = []
+        for entry in entries {
+            let manifest = entry.manifest
+            guard manifest.project.uuid == pin.projectUUID, manifest.stream == .history,
+                manifest.sessionID == nil,
+                manifest.ownerDeviceID == pin.history.writerDeviceID,
+                manifest.ownerGeneration == pin.history.ownerGeneration,
+                (manifest.keyGeneration ?? 1) == pinnedKeyGeneration
+            else {
+                throw HydrangeaRestoreError.invalidHistorySegments(
+                    "manifest \(entry.id) is not on the pinned writer lane")
+            }
+            if let previousSeq, manifest.snapshotSeq <= previousSeq {
+                throw HydrangeaRestoreError.invalidHistorySegments(
+                    "manifest \(entry.id) does not advance position "
+                        + "(\(previousSeq) then \(manifest.snapshotSeq))")
+            }
+            previousSeq = manifest.snapshotSeq
+            // An unmarked manifest anywhere in the closure poisons everything after it: it may
+            // negate objects only the origin ever had.
+            guard let segment = manifest.historySegment else {
+                throw HydrangeaRestoreError.incompleteHistoryBase
+            }
+            guard manifest.payloadKind == .gitPack else {
+                throw HydrangeaRestoreError.invalidHistorySegments(
+                    "manifest \(entry.id) is a \(manifest.payloadKind.rawValue) payload, "
+                        + "not a git pack")
+            }
+            segmented.append((id: entry.id, manifest: manifest, segment: segment))
+        }
+
+        // Partition only on capture-ID changes; a capture ID that comes back after its group
+        // closed is a duplicated or interleaved group, never a longer one.
+        var groups: [[HistorySegmentEntry]] = []
+        var openedCaptures = Set<String>()
+        for item in segmented {
+            if groups.last?[0].segment.captureID == item.segment.captureID {
+                groups[groups.count - 1].append(item)
+                continue
+            }
+            guard openedCaptures.insert(item.segment.captureID).inserted else {
+                throw HydrangeaRestoreError.invalidHistorySegments(
+                    "capture \(item.segment.captureID) reappears after its group closed")
+            }
+            groups.append([item])
+        }
+
+        for (groupIndex, group) in groups.enumerated() {
+            let anchor = group[0]
+            let captureID = anchor.segment.captureID
+            guard let ref = anchor.manifest.branch, let tip = anchor.manifest.branchTipSHA else {
+                throw HydrangeaRestoreError.invalidHistorySegments(
+                    "capture \(captureID) names no branch ref or tip")
+            }
+            for item in group {
+                guard item.segment.count == anchor.segment.count,
+                    item.segment.coverage == anchor.segment.coverage,
+                    item.manifest.branch == ref, item.manifest.branchTipSHA == tip
+                else {
+                    throw HydrangeaRestoreError.invalidHistorySegments(
+                        "capture \(captureID) segments disagree on count, coverage, ref or tip")
+                }
+            }
+            guard group.count == Int(anchor.segment.count) else {
+                throw HydrangeaRestoreError.invalidHistorySegments(
+                    "capture \(captureID) holds \(group.count) of "
+                        + "\(anchor.segment.count) segments")
+            }
+            for (offset, item) in group.enumerated() {
+                guard item.segment.index == UInt32(offset) else {
+                    throw HydrangeaRestoreError.invalidHistorySegments(
+                        "capture \(captureID) expected segment \(offset), "
+                            + "found segment \(item.segment.index)")
+                }
+            }
+            if group.count > 1 {
+                for offset in 1..<group.count {
+                    let previous = group[offset - 1]
+                    guard group[offset].manifest.snapshotSeq
+                        == previous.manifest.snapshotSeq + 1
+                    else {
+                        throw HydrangeaRestoreError.invalidHistorySegments(
+                            "capture \(captureID) segments are not adjacent in position")
+                    }
+                    guard group[offset].manifest.parentManifest == previous.id else {
+                        throw HydrangeaRestoreError.invalidHistorySegments(
+                            "capture \(captureID) segment \(offset) does not link to its "
+                                + "predecessor")
+                    }
+                }
+            }
+
+            if groupIndex == 0 {
+                // A later parentless `full` is a restart, and by definition the walk from the
+                // selected head lands on it first — so the base of *this* closure being anything
+                // other than a parentless full means the closure is not self-contained.
+                guard anchor.segment.coverage == .full else {
+                    throw HydrangeaRestoreError.invalidHistorySegments(
+                        "the closure's base capture \(captureID) is "
+                            + "\(anchor.segment.coverage.rawValue), not a full reseed")
+                }
+                guard anchor.manifest.parentManifest == nil else {
+                    throw HydrangeaRestoreError.invalidHistorySegments(
+                        "the closure's base capture \(captureID) depends on a parent")
+                }
+            } else {
+                guard anchor.segment.coverage == .selfContainedDelta else {
+                    throw HydrangeaRestoreError.invalidHistorySegments(
+                        "capture \(captureID) is a full reseed inside the closure")
+                }
+                guard anchor.manifest.parentManifest == groups[groupIndex - 1].last?.id else {
+                    throw HydrangeaRestoreError.invalidHistorySegments(
+                        "capture \(captureID) does not link to the previous capture's "
+                            + "final segment")
+                }
+            }
+        }
+
+        return groups
+    }
+
+    /// Prove the applied history actually reaches what the pin promised.
+    ///
+    /// Two questions, both asked only after every pack indexed. First, is each unique promised
+    /// tip a commit here — `git cat-file -e <tip>^{commit}` per tip, so the failure names the tip
+    /// that is missing rather than a batch. Second, is the graph under those tips closed: one
+    /// `git rev-list --objects --no-object-names --missing=print` rooted at the promised tips and
+    /// nothing else. Rooting it at the tips (rather than `--all`) is deliberate — unrelated refs
+    /// an existing destination repository already carries must not get a vote on whether *this*
+    /// closure arrived complete, in either direction.
+    ///
+    /// A nonzero exit, a line this cannot read as an object ID, or any line `--missing=print`
+    /// marked with a leading `?` fails the restore.
+    func verifyPromisedTips(
+        _ pin: HydrangeaMaterializationPin, repoPath: String
+    ) async throws {
+        var tips: [String] = []
+        var seen = Set<String>()
+        for branch in pin.branches where seen.insert(branch.tipSHA).inserted {
+            tips.append(branch.tipSHA)
+        }
+        guard !tips.isEmpty else {
+            throw HydrangeaRestoreError.invalidHistorySegments("the pin promises no branch")
+        }
+
+        for tip in tips {
+            let existing = try await git.run(["cat-file", "-e", "\(tip)^{commit}"], in: repoPath)
+            guard existing.ok else {
+                throw HydrangeaRestoreError.promisedTipMissing(tip)
+            }
+        }
+
+        let traversal = try await git.run(
+            ["rev-list", "--objects", "--no-object-names", "--missing=print"] + tips,
+            in: repoPath)
+        guard traversal.ok else {
+            let reason = traversal.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw HydrangeaRestoreError.connectivityCheckFailed(
+                reason.isEmpty ? "rev-list exited \(traversal.status)" : reason)
+        }
+        for rawLine in traversal.stdout.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            if line.hasPrefix("?") {
+                throw HydrangeaRestoreError.connectivityCheckFailed(
+                    "object \(line.dropFirst()) is missing from the applied history")
+            }
+            guard Self.isObjectID(line) else {
+                throw HydrangeaRestoreError.connectivityCheckFailed(
+                    "unreadable rev-list output: \(line)")
+            }
+        }
+    }
+
+    /// A bare object ID as `--no-object-names` prints one: lowercase hex, SHA-1 or SHA-256 wide.
+    /// Anything else on that stream means the traversal did not say what this thinks it said,
+    /// which is not a result to interpret optimistically.
+    private static func isObjectID(_ line: String) -> Bool {
+        guard line.count == 40 || line.count == 64 else { return false }
+        return line.allSatisfy { $0.isHexDigit && !$0.isUppercase }
+    }
+
     // MARK: - Plumbing
 
     private func crypto(_ projectUUID: UUID) throws -> HydrangeaCrypto {
@@ -388,23 +852,56 @@ public struct HydrangeaRestore: Sendable {
 
     /// Apply one manifest's git pack into the repo's object store. `--fix-thin` completes
     /// thin packs against the objects earlier chain applications (or origin) provided.
+    ///
+    /// The pack is **streamed**: each shard is decrypted and written into `index-pack`'s stdin,
+    /// and the next shard is not even fetched until the child has swallowed the previous one
+    /// (``HydrangeaPayload/decryptedChunks(_:projectUUID:crypto:store:consume:)``). Peak
+    /// residency is therefore one 2 MiB plaintext regardless of pack size — no assembled `Data`,
+    /// no temporary pack file. A manifest with no shards (a metadata-only segment) spawns
+    /// nothing at all.
+    ///
+    /// A producer failure midstream — a missing shard, a shard that fails authentication — tears
+    /// the child down through the same SIGTERM/grace/SIGKILL discipline every other `GitRunner`
+    /// call uses and rethrows, so `index-pack` never gets to finish a truncated pack: it either
+    /// indexes the whole payload or leaves the object store untouched.
+    ///
+    /// The bound is ``packStreamIdleTimeout`` — per shard, not per pack. See that constant for why
+    /// a total bound was the wrong shape here.
     func apply(
         _ manifest: HydrangeaManifest, crypto: HydrangeaCrypto, repoPath: String
     ) async throws {
         guard manifest.payloadKind == .gitPack, !manifest.shards.isEmpty else { return }
-        let payload = try await HydrangeaPayload.assemble(
-            manifest.shards, projectUUID: manifest.project.uuid, crypto: crypto, store: store)
-        guard !payload.isEmpty else { return }
-        let packFile = FileManager.default.temporaryDirectory
-            .appendingPathComponent("hydrangea-restore-\(UUID().uuidString).pack")
-        defer { try? FileManager.default.removeItem(at: packFile) }
-        try payload.write(to: packFile)
-        let result = try await git.runRedirected(
-            ["index-pack", "--fix-thin", "--stdin"], in: repoPath, stdinFile: packFile)
+        let store = self.store
+        let result = try await git.runStreamingInput(
+            ["index-pack", "--fix-thin", "--stdin"], in: repoPath,
+            timeout: Self.packStreamIdleTimeout
+        ) { sink in
+            try await HydrangeaPayload.decryptedChunks(
+                manifest.shards, projectUUID: manifest.project.uuid,
+                crypto: crypto, store: store
+            ) { chunk in
+                try await sink.write(chunk)
+            }
+        }
         guard result.ok else {
             throw HydrangeaRestoreError.packApplyFailed(result.stderr)
         }
     }
+
+    /// How long a streamed pack may go **without progress** before it is called a hang.
+    ///
+    /// Not a budget for the pack. `runStreamingInput`'s bound is idle-based, so this window is
+    /// re-armed by every chunk `index-pack` swallows, and what it actually measures is one step of
+    /// the loop: fetch the next shard (possibly across the mesh), decrypt it, hand 2 MiB to the
+    /// child. Leaving it at `GitRunner.defaultTimeout` gave a *total* 600 s instead — a multi-
+    /// gigabyte history arriving steadily over a slow link was killed as a timeout precisely
+    /// because it was working, which is the failure this sizing exists to rule out.
+    ///
+    /// Five minutes is therefore enormous for what it covers, deliberately: a shard that has not
+    /// moved in that long is wedged, not slow, and nothing legitimate spends it. There is no total
+    /// bound at all — a caller that wants one composes it from task cancellation, which the
+    /// streaming path and both payload walks honour at shard granularity.
+    static let packStreamIdleTimeout: TimeInterval = 300
 }
 
 /// One snapshot a member is able to restore a session from (§10) — the current head, an ancestor

@@ -30,10 +30,13 @@ struct RemoteChatStartTests {
         id: ProjectID(rawValue: "p-remote"), name: "Peer repo",
         hostID: "peer-1", hostLabel: "Studio")
 
-    private func peer(canStartChatDirect: Bool) -> PeerClient.PeerPresence {
+    private func peer(
+        canStartChatDirect: Bool, canStartChatOnRequestingDevice: Bool = false
+    ) -> PeerClient.PeerPresence {
         PeerClient.PeerPresence(
             deviceID: "peer-1", label: "Studio", connected: true, transport: .lan,
-            canStartChatDirect: canStartChatDirect)
+            canStartChatDirect: canStartChatDirect,
+            canStartChatOnRequestingDevice: canStartChatOnRequestingDevice)
     }
 
     /// The stand-in the composer puts up for a peer Mac's project is the same one it puts up for a
@@ -47,7 +50,7 @@ struct RemoteChatStartTests {
         let title = store.beginPendingNewChat(
             in: peerProject.id, message: "  look at the failing test  ", attachmentCount: 2,
             intelligenceLevel: .deep, orchestra: false,
-            model: "claude-opus-5", effort: "high", auto: true)
+            model: "claude-opus-5-5", effort: "high", auto: true)
 
         let pending = try #require(store.openPendingNewChat)
         #expect(pending.title == title)
@@ -55,7 +58,7 @@ struct RemoteChatStartTests {
         #expect(pending.message == "look at the failing test")
         #expect(pending.attachmentCount == 2)
         #expect(pending.intelligenceLevel == .deep)
-        #expect(pending.model == "claude-opus-5")
+        #expect(pending.model == "claude-opus-5-5")
         #expect(pending.effort == "high")
         #expect(pending.auto)
         #expect(pending.failure == nil)
@@ -101,6 +104,25 @@ struct RemoteChatStartTests {
         #expect(id == nil)
         let failure = try #require(store.openPendingNewChat?.failure)
         #expect(failure.contains("mesh is offline"))
+    }
+
+    /// “Here” is additive to direct start. It stays unavailable against an owner that might ignore
+    /// the field and becomes available only when that owner explicitly advertises the coordinator.
+    @Test func requesterTargetedStartIsCapabilityGated() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let tick = Date(timeIntervalSince1970: 1_704_067_200)
+        let store = try makeStore(repo: repo, tick: tick)
+
+        store.setMeshPeersForTesting([peer(canStartChatDirect: true)])
+        #expect(!store.canStartRemoteChatHere(in: peerProject))
+        #expect(await store.startRemoteChat(
+            in: peerProject, message: "start here", runHere: true) == nil)
+        #expect(store.lastError?.contains("newer Nucleic build") == true)
+
+        store.setMeshPeersForTesting([peer(
+            canStartChatDirect: true, canStartChatOnRequestingDevice: true)])
+        #expect(store.canStartRemoteChatHere(in: peerProject))
     }
 
     /// An owner that predates `startChatDirect` still gets the legacy silent verb — but a legacy

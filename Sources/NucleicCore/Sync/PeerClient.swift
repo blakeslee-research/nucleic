@@ -205,7 +205,8 @@ public actor PeerClient {
                 canRestoreHydrangeaRetainedRootsV1: true,
                 canServeTreeApprovals: true,
                 canRouteAppMessages: true,
-                canServeUnifiedProjection: true)
+                canServeUnifiedProjection: true,
+                canReadHydrangeaWriterHeads: true)
         }
     }
 
@@ -255,6 +256,9 @@ public actor PeerClient {
         /// back, so the send can reveal it. Learned from the welcome; a peer that predates it
         /// falls back to the silent legacy `startChat`.
         public var canStartChatDirect: Bool
+        /// Whether this owner can route a direct start back onto the authenticated requester —
+        /// the remote-project composer's explicit “Here” destination.
+        public var canStartChatOnRequestingDevice: Bool
         /// Whether this peer answers `ClientMsg.resolveProcessStall` — what lets a viewer press
         /// Kill / Keep waiting on a hung-command card in one of *this peer's* chats instead of
         /// reading an alert it can't answer. Learned from the welcome; a peer that predates it
@@ -267,6 +271,12 @@ public actor PeerClient {
         public var canServeTreeApprovals: Bool
         public var canRouteAppMessages: Bool
         public var canServeUnifiedProjection: Bool
+        /// Whether this peer can *receive* a Hydrangea project materialization — the
+        /// receive-direction bit, learned from the welcome and deliberately distinct from the
+        /// send-direction `RunnerPresence.canMaterializeProjects` on its presence card. A peer
+        /// that predates the capability advertises nothing and stays `false`, which keeps it out
+        /// of the materializer tier entirely.
+        public var canMaterializeProjects: Bool
         /// The peer's current Hydrangea storage posture, learned from Welcome or a live update.
         public var hydrangeaStorage: WireHydrangeaStoragePresence?
         public var lastError: String?
@@ -281,6 +291,7 @@ public actor PeerClient {
             canAcknowledgeDispatch: Bool = false,
             canTransferOnRequest: Bool = false,
             canStartChatDirect: Bool = false,
+            canStartChatOnRequestingDevice: Bool = false,
             canResolveProcessStall: Bool = false,
             canSkipToolCall: Bool = false,
             canRevertSession: Bool = false,
@@ -289,6 +300,7 @@ public actor PeerClient {
             canServeTreeApprovals: Bool = false,
             canRouteAppMessages: Bool = false,
             canServeUnifiedProjection: Bool = false,
+            canMaterializeProjects: Bool = false,
             hydrangeaStorage: WireHydrangeaStoragePresence? = nil,
             lastError: String? = nil
         ) {
@@ -306,6 +318,7 @@ public actor PeerClient {
             self.canAcknowledgeDispatch = canAcknowledgeDispatch
             self.canTransferOnRequest = canTransferOnRequest
             self.canStartChatDirect = canStartChatDirect
+            self.canStartChatOnRequestingDevice = canStartChatOnRequestingDevice
             self.canResolveProcessStall = canResolveProcessStall
             self.canSkipToolCall = canSkipToolCall
             self.canRevertSession = canRevertSession
@@ -314,6 +327,7 @@ public actor PeerClient {
             self.canServeTreeApprovals = canServeTreeApprovals
             self.canRouteAppMessages = canRouteAppMessages
             self.canServeUnifiedProjection = canServeUnifiedProjection
+            self.canMaterializeProjects = canMaterializeProjects
             self.hydrangeaStorage = hydrangeaStorage
             self.lastError = lastError
         }
@@ -394,7 +408,7 @@ public actor PeerClient {
     /// In-flight Hydrangea head fetches (HYDRANGEA_SHARDING §8.1-8.2), keyed by requestID — one
     /// idempotent `hydrangeaHeads` reply settles each.
     private var hydrangeaHeadSinks: [String: (deviceID: String,
-                                           continuation: CheckedContinuation<[HydrangeaHead]?, Never>)] = [:]
+                                           continuation: CheckedContinuation<HydrangeaHeadsReply?, Never>)] = [:]
     /// In-flight Hydrangea blob (manifest/shard) fetches, keyed by requestID. Every id answers
     /// individually (data or notHeld), so a collector settles when its last id is accounted
     /// for; shard collectors ack each received frame (the §8.3 window's client half).
@@ -431,9 +445,26 @@ public actor PeerClient {
     /// This device's manifest (what it can provide + its sealing key), pushed to a runner peer.
     private var credentialManifest: (@Sendable () async -> CredentialManifest?)?
     /// Seal the kinds this device holds to a runner's key, answering its `credentialNeeded`.
+    /// Every field of the need is peer-supplied and this closure is told nothing about who asked,
+    /// so it can only answer kinds whose audience is every paired peer.
     private var sealCredentials: (@Sendable (WireCredentialNeed) async -> SealedCredentialEnvelope?)?
+    /// Seal for one **authenticated** requester: the pin-verified device ID and the kind *this*
+    /// device pinned for it, neither read out of the need. Kinds restricted to one class of
+    /// recipient (Hydrangea project keys) are only ever answered here. Nil in tests/minimal hosts
+    /// → the identity-free responder above answers, and seals no restricted kind.
+    private var authenticatedSealCredentials: (
+        @Sendable (WireCredentialNeed, String, PeerKind) async -> SealedCredentialEnvelope?
+    )?
     /// Land a credential a runner mirrored back (`credentialUpdate`) into this device's vault.
     private var landCredentialUpdate: (@Sendable (SealedCredentialEnvelope) async -> Void)?
+    /// Land a `credentialUpdate` from one **authenticated** sender: the pin-verified device ID and
+    /// the kind *this* device pinned for it, neither read out of the envelope. Kinds whose merge is
+    /// keyed by the producer, or restricted to one class of producer (Hydrangea project keys), are
+    /// only ever landed here. Nil in tests/minimal hosts → the identity-free lander above runs, and
+    /// lands no such kind.
+    private var authenticatedLandCredentialUpdate: (
+        @Sendable (SealedCredentialEnvelope, String, PeerKind) async -> Void
+    )?
     /// Land a mesh-wide credential deletion a peer pushes (`credentialRevoked`) — clear the
     /// local copy, record the tombstone, and propagate onward. Nil in tests/minimal hosts.
     private var landCredentialRevocation: (@Sendable ([CredentialTombstone], String) async -> Void)?
@@ -555,6 +586,30 @@ public actor PeerClient {
         sealCredentials = seal
         landCredentialUpdate = landUpdate
         landCredentialRevocation = landRevocation
+    }
+
+    /// Wire the authenticated sealing responder beside `setCredentialHandlers`: it is told which
+    /// pin-verified peer asked and what kind this device pinned for it, so it can restrict a
+    /// credential kind to one class of recipient. Installed separately rather than folded into
+    /// `setCredentialHandlers` so a host that wires only the identity-free handlers keeps working —
+    /// and keeps sealing no recipient-restricted kind.
+    public func setAuthenticatedCredentialSealHandler(
+        _ handler: @escaping @Sendable (
+            WireCredentialNeed, String, PeerKind
+        ) async -> SealedCredentialEnvelope?
+    ) {
+        authenticatedSealCredentials = handler
+    }
+
+    /// Wire the authenticated landing responder beside `setCredentialHandlers`, for the same reason
+    /// as the seal handler above: a pushed `credentialUpdate` carries no trustworthy producer, so a
+    /// kind whose merge is keyed by its producer needs the pin-verified device ID and pinned kind
+    /// from the transport. Installed separately so a host that wires only the identity-free handlers
+    /// keeps working — and keeps landing no producer-restricted kind.
+    public func setAuthenticatedCredentialUpdateHandler(
+        _ handler: @escaping @Sendable (SealedCredentialEnvelope, String, PeerKind) async -> Void
+    ) {
+        authenticatedLandCredentialUpdate = handler
     }
 
     /// Forward a mesh-wide credential deletion to every connected peer that accepts the verb
@@ -791,6 +846,15 @@ public actor PeerClient {
     /// A peer's full Hydrangea head state (`nil` project = all). nil when the peer is offline or
     /// predates `canServeHydrangea` — the coordinator treats it like any unreachable holder.
     public func fetchHydrangeaHeads(projectUUID: UUID?, from deviceID: String) async -> [HydrangeaHead]? {
+        await fetchHydrangeaHeadsReply(projectUUID: projectUUID, from: deviceID)?.heads
+    }
+
+    /// The full reply, including the receiver's durable applied-pin proofs. Existing replication
+    /// callers intentionally keep using `fetchHydrangeaHeads`; placement can opt into this richer
+    /// view without changing the wire request or response.
+    public func fetchHydrangeaHeadsReply(
+        projectUUID: UUID?, from deviceID: String
+    ) async -> HydrangeaHeadsReply? {
         guard let client = liveClients[deviceID],
               peerCapabilities[deviceID]?.canServeHydrangea == true else { return nil }
         let requestID = UUID().uuidString
@@ -902,13 +966,24 @@ public actor PeerClient {
     /// own Hydrangea producer before this call). Returns true only after the authority confirms
     /// the release was applied and its ledger append quiesced. Old peers that do not acknowledge
     /// time out false, preserving the claim for retry rather than mistaking transport for commit.
+    ///
+    /// A release that carries a *writer-bearing* project-content head additionally requires the
+    /// authority's `canMaterializeProjects`. That bit is the host's receive-direction promise that
+    /// it understands writer-discriminated lanes; an authority without it would apply the fence
+    /// heads into a single-lane view and silently collapse two writers' heads into one. Failing
+    /// locally without sending keeps the claim for retry, which is the same fail-closed reading as
+    /// an unreachable peer. Legacy single-lane releases are unaffected and still need only
+    /// `canServeHydrangea`.
     @discardableResult
     public func hydrangeaLockRelease(
         projectUUID: UUID, domainRef: String, sessionID: String, paths: [String]?,
         requiredHeads: [HydrangeaHead], from deviceID: String
     ) async -> Bool {
         guard let client = liveClients[deviceID],
-              peerCapabilities[deviceID]?.canServeHydrangea == true else { return false }
+              let capabilities = peerCapabilities[deviceID],
+              capabilities.canServeHydrangea else { return false }
+        if requiredHeads.contains(where: Self.isWriterBearingProjectContentHead),
+           !capabilities.canMaterializeProjects { return false }
         let requestID = UUID().uuidString
         let outcome = await withCheckedContinuation { continuation in
             hydrangeaLockSinks[requestID] = HydrangeaLockSink(
@@ -923,6 +998,18 @@ public actor PeerClient {
             }
         }
         return outcome == .released
+    }
+
+    /// A project-content head that names its producer lane: the two project-scoped streams
+    /// (`history` and `worktreeSnapshot`) with no `sessionID`, carrying an `ownerDeviceID`.
+    /// Session-scoped heads and legacy heads without a writer are single-lane by construction and
+    /// stay outside the gate.
+    static func isWriterBearingProjectContentHead(_ head: HydrangeaHead) -> Bool {
+        guard head.ownerDeviceID != nil, head.key.sessionID == nil else { return false }
+        switch head.key.stream {
+        case .history, .worktreeSnapshot: return true
+        case .nativeTranscript, .lock: return false
+        }
     }
 
     private func expireHydrangeaLockRequest(_ requestID: String) {
@@ -1430,6 +1517,8 @@ public actor PeerClient {
                     $0.canAcknowledgeDispatch = welcome.capabilities.canAcknowledgeDispatch
                     $0.canTransferOnRequest = welcome.capabilities.canTransferOnRequest
                     $0.canStartChatDirect = welcome.capabilities.canStartChatDirect
+                    $0.canStartChatOnRequestingDevice =
+                        welcome.capabilities.canStartChatOnRequestingDevice
                     $0.canResolveProcessStall = welcome.capabilities.canResolveProcessStall
                     $0.canSkipToolCall = welcome.capabilities.canSkipToolCall
                     $0.canRevertSession = welcome.capabilities.canRevertSession
@@ -1438,6 +1527,7 @@ public actor PeerClient {
                     $0.canServeTreeApprovals = welcome.capabilities.canServeTreeApprovals
                     $0.canRouteAppMessages = welcome.capabilities.canRouteAppMessages
                     $0.canServeUnifiedProjection = welcome.capabilities.canServeUnifiedProjection
+                    $0.canMaterializeProjects = welcome.capabilities.canMaterializeProjects
                     $0.hydrangeaStorage = welcome.capabilities.hydrangeaStorage
                     $0.lastError = nil
                 }
@@ -1535,13 +1625,54 @@ public actor PeerClient {
             case .credentialNeeded(let need):
                 // A runner lacks credentials — seal each kind we hold to its key and provision.
                 // Nil provider (no credentials here / feature off) simply doesn't answer.
-                if let envelope = await sealCredentials?(need) {
+                //
+                // Prefer the authenticated responder: it is told the pin-verified `deviceID` this
+                // channel belongs to and the kind *we* pinned for it, so it can refuse a
+                // recipient-restricted kind (Hydrangea project keys) that the need alone could
+                // claim its way into (slice-4 §3.3). Both facts are only trustworthy once the
+                // welcome has cleared the signing-key pin in `refreshRecord`, and the pin is read
+                // fresh here so an unpair that just landed is honoured. Without the handler — or
+                // before the welcome, or if the pin vanished mid-flight — we fall back to the
+                // identity-free responder, which seals no restricted kind.
+                if becameReady, let authenticatedSeal = authenticatedSealCredentials,
+                   let pinnedKind = await store.device(deviceID)?.kind
+                {
+                    if let envelope = await authenticatedSeal(need, deviceID, pinnedKind) {
+                        await client.send(.credentialProvision(envelope))
+                    }
+                } else if let envelope = await sealCredentials?(need) {
                     await client.send(.credentialProvision(envelope))
                 }
             case .credentialUpdate(let envelope):
-                // A runner rotated a credential (its CLI refreshed during a turn) and mirrored it
-                // back, sealed to our key — reconcile into our source of truth (newest wins).
-                await landCredentialUpdate?(envelope)
+                // A peer pushed a credential revision, sealed to our key — reconcile into our
+                // source of truth (newest wins). Two shapes ride this verb: a runner mirroring a
+                // credential its CLI refreshed mid-turn, and a Mac pushing a rotation (or a newly
+                // enrolled project key) to a runner.
+                //
+                // Prefer the authenticated lander, for the same reason as `.credentialNeeded`
+                // above: the envelope names no producer, so a kind whose aggregate is keyed by its
+                // producer — or restricted to one class of producer, as project keys are to an
+                // exact `.mac` (slice-4 §3.2, §6.3) — can only be landed with the pin-verified
+                // `deviceID` and the kind *we* pinned for it, read fresh so an unpair that just
+                // landed is honoured. Without the handler, or before the welcome cleared the pin,
+                // the identity-free lander runs and lands no producer-restricted kind.
+                if becameReady, let authenticatedLand = authenticatedLandCredentialUpdate,
+                   let pinnedKind = await store.device(deviceID)?.kind
+                {
+                    await authenticatedLand(envelope, deviceID, pinnedKind)
+                } else {
+                    await landCredentialUpdate?(envelope)
+                }
+                // A project-key push is only delivered once the runner has durably merged it.
+                // Re-send the manifest on this same authenticated channel after the landing call;
+                // its per-producer revision map is the producer's acknowledgement. A failed or
+                // stale landing cannot forge progress because the durable store's clock is what
+                // the manifest closure reads.
+                if envelope.records.contains(where: {
+                    $0.kind == .hydrangeaProjectKeyBundle
+                }), let manifest = await credentialManifest?() {
+                    await client.send(.credentialManifest(manifest))
+                }
             case .credentialRevoked(let tombstones):
                 // The peer landed a mesh-wide credential deletion — clear our copy, record the
                 // tombstones, and propagate onward (the app's handler no-ops on a replay, so
@@ -1660,7 +1791,7 @@ public actor PeerClient {
                 finishFetch(un.requestID)
             case .hydrangeaHeads(let reply):
                 if let sink = hydrangeaHeadSinks.removeValue(forKey: reply.requestID) {
-                    sink.continuation.resume(returning: reply.heads)
+                    sink.continuation.resume(returning: reply)
                 }
             case .hydrangeaHeadAdvanced(let head):
                 if let observer = hydrangeaHeadObserver {

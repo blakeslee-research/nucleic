@@ -1369,18 +1369,23 @@ struct RootView: View {
     /// hasn't folded yet (a chat inserted locally between two folds), where the summary's own
     /// bridged copies stand in.
     private func projectedRow(_ summary: SessionSummary) -> NucleicSessionRow? {
-        let key = NucleicProjectionSessionKey(
-            hostID: summary.hostID ?? store.projectionLocalHostID, sessionID: summary.id)
-        return store.projection.sessionRows.first { $0.id == key }
+        store.projection.sessionRow(
+            NucleicProjectionSessionKey(
+                hostID: summary.hostID ?? store.projectionLocalHostID, sessionID: summary.id))
     }
 
     /// Whether the gold orchestra marker applies to this row. The *mode* comes from the
     /// projection's explicit `orchestra` facet — a viewer never infers it from the effort
     /// sentinel — and is still gated on the project being under Nucleic Control, the same gate
     /// `AppStore.orchestraActive` applies to the legacy read this falls back to.
-    private func isOrchestraActive(_ summary: SessionSummary) -> Bool {
-        guard let row = projectedRow(summary) else { return store.orchestraActive(summary) }
-        return row.isOrchestra && store.projectSummary(summary.projectID)?.isNucleicControlled == true
+    ///
+    /// Takes the already-resolved row: callers rendering a row have one in hand, and re-resolving
+    /// here doubled the per-row lookup for an answer that cannot differ.
+    private func isOrchestraActive(_ summary: SessionSummary, projected: NucleicSessionRow?) -> Bool
+    {
+        guard let projected else { return store.orchestraActive(summary) }
+        return projected.isOrchestra
+            && store.projectSummary(summary.projectID)?.isNucleicControlled == true
     }
 
     @ViewBuilder
@@ -1419,7 +1424,7 @@ struct RootView: View {
                    isSelected: store.openSessionID == summary.id && store.openHostID == summary.hostID,
                    isWaitingForLock: store.sessionsWaitingForAccess.contains(summary.id),
                    projectName: projectName,
-                   isOrchestraActive: isOrchestraActive(summary),
+                   isOrchestraActive: isOrchestraActive(summary, projected: projected),
                    movedToName: movedToName, arrivedFromName: arrivedFromName,
                    remoteHostName: projectName == nil ? nil : remoteHostName)
             .contentShape(Rectangle())

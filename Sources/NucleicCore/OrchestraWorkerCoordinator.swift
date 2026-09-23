@@ -216,9 +216,9 @@ actor OrchestraWorkerCoordinator {
     /// `batch` selects the wait condition:
     /// - `nil` — return as soon as *any* event is pending (the original behavior).
     /// - a batch name — keep waiting until that batch has fully reported, so the supervisor is woken
-    ///   once with the whole group rather than once per worker. Two things still cut the wait short: a
-    ///   worker question (it must be answered for anything to progress, and the asking worker may well
-    ///   be in this batch), and having nothing left to wait for at all.
+    ///   once with the whole group rather than once per worker. Three things still cut the wait short:
+    ///   a worker question (it must be answered for anything to progress), a worker failure (the
+    ///   supervisor must learn about an Error state immediately), and having nothing left to wait for.
     ///
     /// Either way the drain returns *all* pending events, never only the awaited batch's: events are
     /// delivered exactly once, so withholding a sibling batch's result would strand it.
@@ -249,8 +249,8 @@ actor OrchestraWorkerCoordinator {
             awaitedBatchComplete: batch.map { isBatchComplete($0) })
     }
 
-    /// Whether `supervise` has something worth returning: nothing left to wait for, a pending question
-    /// (always urgent — a worker is blocked on it), the awaited batch finished, or — with no batch
+    /// Whether `supervise` has something worth returning: nothing left to wait for, an urgent pending
+    /// event (a blocked worker question or a failure), the awaited batch finished, or — with no batch
     /// awaited — any pending event at all.
     private func readyToReturn(awaiting batch: String?) -> Bool {
         if runningCount() == 0 { return true }
@@ -258,7 +258,12 @@ actor OrchestraWorkerCoordinator {
         // once: a typo'd batch would otherwise return empty immediately, and a model that retried it
         // in a loop would spin. Waiting for the next event still lets it see real progress and correct.
         guard let batch, batchTallies[batch] != nil else { return !pendingEvents.isEmpty }
-        if pendingEvents.contains(where: { !$0.isTerminal }) { return true }
+        if pendingEvents.contains(where: { event in
+            switch event {
+            case .question, .failed: return true
+            case .completed: return false
+            }
+        }) { return true }
         return isBatchComplete(batch)
     }
 

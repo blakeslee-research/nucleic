@@ -49,7 +49,9 @@ struct KnowledgeGraphCanvas: View {
                     {
                         tooltip(for: node)
                     }
-                    if !scene.hasInteracted, !model.snapshot.isEmpty {
+                    if let hops = scene.hopLimit, scene.hiddenByFocus > 0 {
+                        focusReadout(hops: hops)
+                    } else if !scene.hasInteracted, !model.snapshot.isEmpty {
                         hint
                     }
                 }
@@ -99,6 +101,8 @@ struct KnowledgeGraphCanvas: View {
                 Image(systemName: "arrow.triangle.2.circlepath")
             }
             .help("Lay the graph out again from scratch")
+            Divider().frame(height: 12)
+            hopFocusMenu
         }
         .buttonStyle(.borderless)
         .font(.system(size: 12))
@@ -106,6 +110,37 @@ struct KnowledgeGraphCanvas: View {
         .padding(.vertical, 5)
         .background(.regularMaterial, in: Capsule())
         .overlay(Capsule().strokeBorder(Color.secondary.opacity(0.18)))
+    }
+
+    /// How far out from the selected entity to keep drawing. The one control that *removes* nodes:
+    /// filtering and selection dim, which answers "what is near this?" while keeping the shape, but
+    /// cannot answer "show me only this neighborhood" — the rest of a few hundred spheres still
+    /// stands in front of it. Disabled without a selection, since there is nothing to count hops
+    /// from.
+    private var hopFocusMenu: some View {
+        Menu {
+            Picker("Show", selection: hopSelection) {
+                Text("Whole graph").tag(0)
+                Text("1 hop").tag(1)
+                Text("2 hops").tag(2)
+                Text("3 hops").tag(3)
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+        } label: {
+            Image(systemName: "point.3.filled.connected.trianglepath.dotted")
+                .foregroundStyle(scene.hopLimit == nil ? Color.primary : Color.accentColor)
+        }
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .disabled(model.selection == nil)
+        .help(model.selection == nil
+            ? "Select an entity to show only its neighborhood"
+            : "Show only what is within so many relations of the selection")
+    }
+
+    private var hopSelection: Binding<Int> {
+        Binding(get: { scene.hopLimit ?? 0 }, set: { scene.setHopLimit($0 == 0 ? nil : $0) })
     }
 
     /// What a SwiftUI node view would have said in its `.help`. Drawing with Metal gives up per-node
@@ -136,6 +171,22 @@ struct KnowledgeGraphCanvas: View {
     /// a flat one and none of them are discoverable by looking.
     private var hint: some View {
         Text("Drag to turn · scroll to pan · ⌘-scroll or pinch to zoom · double-click a node to center it")
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(.regularMaterial, in: Capsule())
+            .padding(10)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+            .allowsHitTesting(false)
+            .transition(.opacity)
+    }
+
+    /// What hop focus is withholding, in the hint's place. A picture that has quietly dropped nine
+    /// tenths of the graph has to say so, or the reader reads a neighborhood as the whole thing.
+    private func focusReadout(hops: Int) -> some View {
+        let shown = model.snapshot.nodes.count - scene.hiddenByFocus
+        return Text("\(hops) hop\(hops == 1 ? "" : "s") · \(shown) of \(model.snapshot.nodes.count) shown")
             .font(.caption2)
             .foregroundStyle(.secondary)
             .padding(.horizontal, 9)

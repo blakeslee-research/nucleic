@@ -110,6 +110,10 @@ public actor ACPBackend: AgentBackend {
     private var terminating = false
     private var sawRunFinished = false
     private var autoApprove = false
+    private var bridgedMCPServerNames: Set<String> = []
+    /// The run's MCP spec minus any bridged server whose registration was skipped. A server that has
+    /// no virtual path must not reach `session/new`, or every call on it 404s.
+    private var advertisedMCPSpec: MCPLaunchSpec?
     /// The open ACP session's id (kept across turns so `resume` reattaches the same session).
     private var acpSessionID: String?
     /// Permission handlers run as detached tasks (the transport dispatches inbound requests off the
@@ -182,6 +186,7 @@ public actor ACPBackend: AgentBackend {
             orchestraUpdateWorkerHandler: resume.orchestraUpdateWorkerHandler,
             orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
             meshMessaging: resume.meshMessaging,
+            mcp: resume.mcp,
             appendSystemPrompt: resume.appendSystemPrompt)
     }
 
@@ -242,6 +247,8 @@ public actor ACPBackend: AgentBackend {
         self.sawRunFinished = false
         self.interruptRequested = false
         self.autoApprove = run.autoApprove
+        self.bridgedMCPServerNames = Set(run.mcp?.bridged.map(\.name) ?? [])
+        self.advertisedMCPSpec = run.mcp
         self.decoder = GrokACPDecoder()
 
         // A re-attach-only resume (no prompt) needs no process: the session id we'd reattach is
@@ -351,8 +358,14 @@ public actor ACPBackend: AgentBackend {
                         [weak self] kind, nativeType in
                         Task { await self?.emit(kind, nativeType: nativeType) }
                     }
-                    await nucleicToolRuntime.registerNucleicTools(
-                        on: server, token: token, run: run)
+                    let registration = await nucleicToolRuntime.registerNucleicTools(
+                        on: server, token: token, run: run
+                    ) { [weak self] call in
+                        guard let self else { return .deny(reason: "Session ended") }
+                        return await self.gateBridgedTool(call)
+                    }
+                    advertisedMCPSpec = registration.advertised(in: run.mcp)
+                    bridgedMCPServerNames = Set(advertisedMCPSpec?.bridged.map(\.name) ?? [])
                     env.merge(
                         CommandInterceptor.hookEnv(
                             host: "127.0.0.1", port: ContainerSpec.controlBridgePort,
@@ -360,6 +373,9 @@ public actor ACPBackend: AgentBackend {
                             commandTracing: ContainerServiceSettings.commandTracingEnabled)
                     ) { _, new in new }
                 }
+                // Container-local servers are spawned by the ACP agent, which inherits this
+                // environment; the descriptors name the holders, never the secret values.
+                env.merge(Self.mcpHarnessEnvironment(for: advertisedMCPSpec)) { _, new in new }
                 handle = try await containerManager.exec(
                     name: name, workdir: cspec.workdir, env: env,
                     argv: [configuration.executable] + configuration.agent.launchArgs,
@@ -375,13 +391,21 @@ public actor ACPBackend: AgentBackend {
                     [weak self] kind, nativeType in
                     Task { await self?.emit(kind, nativeType: nativeType) }
                 }
-                await nucleicToolRuntime.registerNucleicTools(
-                    on: hostApprovalServer, token: token, run: run)
+                let registration = await nucleicToolRuntime.registerNucleicTools(
+                    on: hostApprovalServer, token: token, run: run
+                ) { [weak self] call in
+                    guard let self else { return .deny(reason: "Session ended") }
+                    return await self.gateBridgedTool(call)
+                }
+                advertisedMCPSpec = registration.advertised(in: run.mcp)
+                bridgedMCPServerNames = Set(advertisedMCPSpec?.bridged.map(\.name) ?? [])
+                var hostEnv = run.extraEnv.merging(hostManagedGitEnv) { _, new in new }
+                hostEnv.merge(Self.mcpHarnessEnvironment(for: advertisedMCPSpec)) { _, new in new }
                 let spec = ProcessSpec(
                     executable: configuration.executable,
                     args: configuration.agent.launchArgs,
                     cwd: run.worktree,
-                    env: run.extraEnv.merging(hostManagedGitEnv) { _, new in new },
+                    env: hostEnv,
                     stdinMode: .pipe)
                 handle = try await processHost.launch(spec)
             }
@@ -532,12 +556,13 @@ public actor ACPBackend: AgentBackend {
     /// Open the ACP session: `session/load` by id when resuming an agent that supports it, else a
     /// fresh `session/new` (a resume against an agent without `loadSession` degrades to a new
     /// session — its new id becomes the resumable handle). `mcpServers` carries Nucleic's own MCP
-    /// server (the capability tools) over the in-guest control bridge; grok's
+    /// server, Nucleic-proxied host servers, and harness-launched local stdio servers. Grok's
     /// file/command approvals still ride ACP's native permission request.
     private func openSession(
         rpc: JSONRPCConnection, run: RunSpec, resumeSessionID: String?, supportsLoad: Bool
     ) async throws -> String {
-        let mcpServers = nucleicMCPServers()
+        let mcpServers = Self.mcpServers(
+            serverURL: nucleicMCPURL, token: interceptorToken, launchSpec: advertisedMCPSpec)
         if let resumeSessionID, supportsLoad {
             _ = try await rpc.request("session/load", params: .object([
                 "sessionId": .string(resumeSessionID),
@@ -553,23 +578,78 @@ public actor ACPBackend: AgentBackend {
         return result["sessionId"]?.stringValue ?? resumeSessionID ?? ""
     }
 
-    /// Advertise Nucleic MCP only inside a Control container. The in-guest HTTP endpoint is the
-    /// control bridge, which relays over the session's vsock/Unix-socket control plane.
-    private func nucleicMCPServers() -> JSONValue {
-        guard let token = interceptorToken, let url = nucleicMCPURL else { return .array([]) }
-        return .array([
-            .object([
+    /// The harness variables the descriptors from ``mcpServers(serverURL:token:launchSpec:)`` depend
+    /// on. The ACP agent spawns each local stdio server itself, so these belong in *its* environment;
+    /// the descriptors only name them, which is what keeps a resolved secret out of the ACP wire.
+    ///
+    /// Collected through ``MCPHarnessEnvMerge`` rather than a last-write-wins `merge`: the harness
+    /// environment is flat, so two servers wanting the same holder means one of them hands its
+    /// credential to the other's command. The merge keeps the first claim and logs the collision on
+    /// `mcpHarnessLog` — ACP has nowhere to surface a warning here, so the log is the loudness.
+    static func mcpHarnessEnvironment(for launchSpec: MCPLaunchSpec?) -> [String: String] {
+        var merge = MCPHarnessEnvMerge()
+        for server in launchSpec?.containerLocal ?? [] where server.name != "nucleic" {
+            merge.add(server.harnessLaunch().harnessEnv, server: server.name)
+        }
+        return merge.env
+    }
+
+    /// Build ACP's session-scoped MCP descriptors. On a host run the HTTP URL is loopback; inside
+    /// a Control container it is the in-guest bridge that relays over the control plane. ACP has no
+    /// stdio `cwd` field and no way to reference a variable in an `env` value, so a local server that
+    /// needs a working directory or carries secrets goes through
+    /// ``MCPContainerServer/shellLaunch(secretEnvPrefix:)``.
+    static func mcpServers(
+        serverURL: String?, token: String?, launchSpec: MCPLaunchSpec?
+    ) -> JSONValue {
+        var servers: [JSONValue] = []
+        var seen: Set<String> = []
+        if let token, let serverURL {
+            servers.append(.object([
                 "type": .string("http"),
                 "name": .string("nucleic"),
-                "url": .string(url),
+                "url": .string(serverURL),
                 "headers": .array([
                     .object([
                         "name": .string("Authorization"),
                         "value": .string("Bearer \(token)"),
                     ])
                 ]),
-            ])
-        ])
+            ]))
+            seen.insert("nucleic")
+            for server in launchSpec?.bridged ?? [] where seen.insert(server.name).inserted {
+                servers.append(.object([
+                    "type": .string("http"),
+                    "name": .string(server.name),
+                    "url": .string(GrokMCPConfig.bridgedServerURL(
+                        serverURL: serverURL, name: server.name)),
+                    "headers": .array([
+                        .object([
+                            "name": .string("Authorization"),
+                            "value": .string("Bearer \(token)"),
+                        ])
+                    ]),
+                ]))
+            }
+        }
+        for server in launchSpec?.containerLocal ?? [] where seen.insert(server.name).inserted {
+            let launch = server.harnessLaunch()
+            // Literal env only: a resolved secret rides in the agent's own environment (see
+            // ``mcpHarnessEnvironment(for:)``) and the wrapper re-exports it just before `exec`.
+            let env = server.env.keys.sorted().map { key in
+                JSONValue.object([
+                    "name": .string(key),
+                    "value": .string(server.env[key] ?? ""),
+                ])
+            }
+            servers.append(.object([
+                "name": .string(server.name),
+                "command": .string(launch.command),
+                "args": .array(launch.args.map(JSONValue.string)),
+                "env": .array(env),
+            ]))
+        }
+        return .array(servers)
     }
 
     /// Decode + emit one drained notification (actor-isolated so the decoder never crosses an
@@ -642,6 +722,8 @@ public actor ACPBackend: AgentBackend {
         ownsInterceptorServer = false
         interceptorServer = nil
         nucleicMCPURL = nil
+        bridgedMCPServerNames.removeAll()
+        advertisedMCPSpec = nil
         if let name = activeContainerName {
             await containerManager?.finished(name: name)
             activeContainerName = nil
@@ -740,6 +822,20 @@ public actor ACPBackend: AgentBackend {
         // Safety net: if the agent ignores the cooperative cancel, force-stop the process group after
         // a grace so Stop still takes effect (the next resume reattaches the same ACP session).
         handle?.killGroupAfter(graceNanos: 8 * 1_000_000_000)
+    }
+
+    /// Gate a bridged MCP call. The prompt is the shared one every backend presents; only "cancel
+    /// the run" is ours, because the session that has to stop is the ACP agent's — the nested
+    /// runtime has no process of its own here, so its own cancel would stop nothing visible.
+    private func gateBridgedTool(_ call: MCPBridgedToolCall) async -> MCPBridgedToolDecision {
+        await nucleicToolRuntime.handleBridgedToolApproval(call) { [weak self] in
+            await self?.cancelForBridgedTool()
+        }
+    }
+
+    private func cancelForBridgedTool() async {
+        interruptRequested = true
+        await cancelCurrentSession()
     }
 
     // MARK: - Approval bridge (server→client requests)
@@ -844,7 +940,9 @@ public actor ACPBackend: AgentBackend {
         // Nucleic's own handlers/UI, so grok must not additionally prompt for them. No-op if grok
         // doesn't surface a permission request for configured MCP-server tools (best-effort match on
         // the tool identity; refine once validated against a live grok session).
-        if Self.concernsNucleicMCP(toolCall) {
+        if Self.concernsNucleicMCP(
+            toolCall, bridgedServerNames: bridgedMCPServerNames)
+        {
             await reply(.allow())
             return
         }
@@ -929,21 +1027,42 @@ public actor ACPBackend: AgentBackend {
 
     // MARK: - Helpers
 
-    /// Whether an ACP permission request's `toolCall` concerns Nucleic's own MCP server (named
-    /// `nucleic` in the `mcpServers` we pass to `session/new`). Those tools are already gated by
-    /// Nucleic's own handlers, so such a request is auto-allowed rather than double-prompted. Keyed
-    /// narrowly on the `nucleic` server / `mcp__nucleic__*` identity so it never bypasses a real
-    /// tool; unknown shapes → false (a harmless no-op).
-    static func concernsNucleicMCP(_ toolCall: JSONValue) -> Bool {
-        for key in ["serverName", "server", "mcpServer"] where toolCall[key]?.stringValue == "nucleic" {
-            return true
+    /// Whether an ACP permission request concerns a server whose calls Nucleic already gates.
+    /// Container-local names are deliberately not supplied and retain ACP's normal permission UI.
+    ///
+    /// Matching is deliberately narrow, because a false positive here *skips a user approval*:
+    ///
+    /// * `serverName`/`server`/`mcpServer` are server fields — exact equality, nothing else.
+    /// * `name`/`toolName` are machine tool identities, so both the qualified `mcp__<server>__<tool>`
+    ///   and the bare `<server>__<tool>` spelling count.
+    /// * `title`/`kind` are free-form prose the agent composes, so only the unambiguous
+    ///   `mcp__<server>__` prefix counts there.
+    ///
+    /// Separator-shaped prefixes (`<server>.`, `<server>:`) are matched nowhere: for a server named
+    /// `git` they silently swallowed every `git: push` title and `git.push` label.
+    static func concernsNucleicMCP(
+        _ toolCall: JSONValue, bridgedServerNames: Set<String> = []
+    ) -> Bool {
+        var serverNames = bridgedServerNames
+        serverNames.insert("nucleic")
+        for key in ["serverName", "server", "mcpServer"] {
+            if let name = toolCall[key]?.stringValue, serverNames.contains(name) { return true }
         }
-        for key in ["title", "name", "toolName", "kind"] {
-            if let v = toolCall[key]?.stringValue,
-                v.hasPrefix("mcp__nucleic__") || v == "nucleic" || v.hasPrefix("nucleic.")
-                    || v.hasPrefix("nucleic:")
-            {
-                return true
+        for key in ["name", "toolName"] {
+            if let value = toolCall[key]?.stringValue {
+                for name in serverNames where value == name
+                    || value.hasPrefix("mcp__\(name)__")
+                    || value.hasPrefix("\(name)__")
+                {
+                    return true
+                }
+            }
+        }
+        for key in ["title", "kind"] {
+            if let value = toolCall[key]?.stringValue {
+                for name in serverNames where value.hasPrefix("mcp__\(name)__") {
+                    return true
+                }
             }
         }
         return false

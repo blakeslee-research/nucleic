@@ -1353,6 +1353,20 @@ public actor MCPApprovalServer {
     private var preToolUseHandlers: [String: PreToolUseHandler] = [:]
     private var ghGateHandlers: [String: GhGateHandler] = [:]
     private var gitGateHandlers: [String: GitGateHandler] = [:]
+    private struct BridgedServerRegistration: Sendable {
+        var server: MCPBridgedServer
+        var tools: [MCPToolDefinition]?
+    }
+    private struct BridgedServerGroup: Sendable {
+        let generation: UUID
+        let scope: MCPBridgeScope
+        let bridge: any MCPBridgeProviding
+        let approval: MCPBridgedToolApprovalHandler
+        var servers: [String: BridgedServerRegistration]
+    }
+    /// One virtual-server namespace per bearer token. Keeping the scope and bridge on the group
+    /// makes detach a once-per-run operation even when that run registered several MCP servers.
+    private var bridgedServerGroups: [String: BridgedServerGroup] = [:]
     /// Per-tool-call "Skip" waiters: when the user taps **Skip** on a still-running host/VM exec card
     /// in the transcript, its in-flight handler must return *early* with a synthetic "skipped" reply so
     /// the agent gives up on the (apparently stuck) call and moves on — without killing the whole turn.
@@ -1493,6 +1507,43 @@ public actor MCPApprovalServer {
 
     public func register(token: String, handler: @escaping Handler) {
         handlers[token] = handler
+    }
+
+    /// Expose host-side MCP servers as independently named virtual Streamable HTTP servers under
+    /// this run's bearer token. A repeated registration replaces and detaches the old run scope.
+    public func registerBridgedServers(
+        token: String,
+        servers: [MCPBridgedServer],
+        scope: MCPBridgeScope,
+        bridge: any MCPBridgeProviding,
+        approval: @escaping MCPBridgedToolApprovalHandler
+    ) async {
+        if bridgedServerGroups[token] != nil {
+            await unregisterBridgedServers(token: token)
+        }
+        guard !servers.isEmpty else { return }
+
+        // The previous registration for this session (or an earlier run that reused the id) retired
+        // it on the bridge so a request racing the teardown could not re-attach it. This is the one
+        // place that knows a live run owns the session again and will detach it when it ends, so it
+        // is the only place that lifts the retirement.
+        await bridge.reactivate(scope: scope)
+
+        var registrations: [String: BridgedServerRegistration] = [:]
+        for server in servers {
+            registrations[server.name] = BridgedServerRegistration(server: server, tools: nil)
+        }
+        bridgedServerGroups[token] = BridgedServerGroup(
+            generation: UUID(), scope: scope, bridge: bridge, approval: approval,
+            servers: registrations)
+    }
+
+    /// Retire only the bridged-server namespace for a run. Token-scoped transport cancellation
+    /// unwinds any suspended approval or upstream call before the bridge releases the run scope.
+    public func unregisterBridgedServers(token: String) async {
+        guard let group = bridgedServerGroups.removeValue(forKey: token) else { return }
+        controlTransport?.cancel(token: token)
+        await group.bridge.detach(scope: group.scope)
     }
 
     /// Register the per-session `host_exec` handler. Registering it both advertises the tool
@@ -1872,12 +1923,13 @@ public actor MCPApprovalServer {
         preToolUseHandlers[token] = handler
     }
 
-    public func unregister(token: String) {
+    public func unregister(token: String) async {
         // The token's run is over: unwind its suspended calls first (a parked `nucleic_worker`
         // spawn, a dangling `approve`) so nothing keeps working on behalf of the dead run. The
         // connection may well stay open — on a shared control-container server it carries other
         // sessions' traffic — so token unregistration, not connection close, is this signal.
         controlTransport?.cancel(token: token)
+        await unregisterBridgedServers(token: token)
         handlers.removeValue(forKey: token)
         preToolUseHandlers.removeValue(forKey: token)
         hostExecHandlers.removeValue(forKey: token)
@@ -1915,20 +1967,50 @@ public actor MCPApprovalServer {
         shellReportHandlers.removeValue(forKey: token)
     }
 
-    /// The MCP server entry for `--mcp-config` (inline JSON). `host` is the address the
-    /// child reaches the server at — loopback for host runs, the VM gateway IP for a
-    /// containerized child (which can't see the host's `127.0.0.1`).
+    /// The MCP server document for `--mcp-config`. `host` is the address the child reaches the
+    /// server at — loopback for host runs, the VM gateway IP for a containerized child (which can't
+    /// see the host's `127.0.0.1`).
+    ///
+    /// The document carries this run's bearer token, so the backend writes it to a private file and
+    /// passes that path rather than passing the JSON as argv. It never carries a container-local
+    /// server's `secretEnv`: those values reach the server through the harness environment and the
+    /// `/bin/sh -c` wrapper ``MCPContainerServer/shellLaunch(secretEnvPrefix:)`` renders, so nothing
+    /// secret is in this string even though the file is private.
     public nonisolated func mcpConfigJSON(
-        host: String = "127.0.0.1", port: UInt16, token: String
+        host: String = "127.0.0.1", port: UInt16, token: String,
+        launchSpec: MCPLaunchSpec? = nil
     ) -> String {
-        JSONValue.object([
-            "mcpServers": .object([
-                "nucleic": .object([
-                    "type": .string("http"),
-                    "url": .string("http://\(host):\(port)/mcp"),
-                    "headers": .object(["Authorization": .string("Bearer \(token)")]),
-                ])
+        let baseURL = "http://\(host):\(port)"
+        var servers: [String: JSONValue] = [
+            "nucleic": .object([
+                "type": .string("http"),
+                "url": .string("\(baseURL)/mcp"),
+                "headers": .object(["Authorization": .string("Bearer \(token)")]),
             ])
+        ]
+
+        for server in launchSpec?.bridged ?? [] where server.name != "nucleic" {
+            servers[server.name] = .object([
+                "type": .string("http"),
+                "url": .string(baseURL + MCPLaunchSpec.bridgedPath(for: server.name)),
+                "headers": .object(["Authorization": .string("Bearer \(token)")]),
+            ])
+        }
+
+        for server in launchSpec?.containerLocal ?? [] where server.name != "nucleic" {
+            let launch = server.harnessLaunch()
+            servers[server.name] = .object([
+                "type": .string("stdio"),
+                "command": .string(launch.command),
+                "args": .array(launch.args.map(JSONValue.string)),
+                // Literal env only — `secretEnv` travels in `launch.harnessEnv`, which the backend
+                // puts in the agent process's environment for the wrapper to dereference.
+                "env": .object(server.env.mapValues(JSONValue.string)),
+            ])
+        }
+
+        return JSONValue.object([
+            "mcpServers": .object(servers)
         ]).canonicalString()
     }
 
@@ -1997,7 +2079,13 @@ public actor MCPApprovalServer {
     private func streamableToolCall(from request: HTTPRequest) -> Bool {
         guard request.method == "POST" else { return false }
         guard (request.headers["accept"] ?? "").contains("text/event-stream") else { return false }
-        guard hasRegisteredMCPTool(Self.bearerToken(of: request)) else { return false }
+        let token = Self.bearerToken(of: request)
+        guard hasRegisteredMCPTool(token) else { return false }
+        if request.path.hasPrefix(Self.bridgedServerPathPrefix) {
+            guard let name = Self.bridgedServerName(from: request.path),
+                bridgedServerGroups[token]?.servers[name] != nil
+            else { return false }
+        }
         guard let message = try? JSONValue(parsing: request.body) else { return false }
         return message["method"]?.stringValue == "tools/call"
     }
@@ -2060,6 +2148,277 @@ public actor MCPApprovalServer {
             || knowledgeHandlers[token] != nil
             || obsidianHandlers[token] != nil
             || pullRequestReviewHandlers[token] != nil
+            || bridgedServerGroups[token] != nil
+    }
+
+    private static let bridgedServerPathPrefix = "/mcp/servers/"
+
+    private static func bridgedServerName(from path: String) -> String? {
+        guard path.hasPrefix(bridgedServerPathPrefix) else { return nil }
+        let name = String(path.dropFirst(bridgedServerPathPrefix.count))
+        guard !name.isEmpty, !name.contains("/") else { return nil }
+        return name
+    }
+
+    private func bridgedTools(
+        token: String,
+        serverName: String,
+        group: BridgedServerGroup,
+        registration: BridgedServerRegistration
+    ) async throws -> [MCPToolDefinition] {
+        if let tools = registration.tools { return tools }
+        let tools = try await group.bridge.listTools(
+            server: registration.server.config, scope: group.scope)
+
+        // An await above lets unregister/re-register enter this actor. Never put an old server's
+        // cache into a replacement registration that happens to reuse the same token and name.
+        guard var current = bridgedServerGroups[token],
+            current.generation == group.generation,
+            var live = current.servers[serverName]
+        else { throw CancellationError() }
+        live.tools = tools
+        current.servers[serverName] = live
+        bridgedServerGroups[token] = current
+        return tools
+    }
+
+    private static func bridgedToolJSON(_ tool: MCPToolDefinition) -> JSONValue {
+        var value: [String: JSONValue] = [
+            "name": .string(tool.name),
+            "inputSchema": tool.inputSchema,
+        ]
+        if let description = tool.description { value["description"] = .string(description) }
+        if let annotations = tool.annotations {
+            var encoded: [String: JSONValue] = [:]
+            if let title = annotations.title { encoded["title"] = .string(title) }
+            if let hint = annotations.readOnlyHint { encoded["readOnlyHint"] = .bool(hint) }
+            if let hint = annotations.destructiveHint {
+                encoded["destructiveHint"] = .bool(hint)
+            }
+            if let hint = annotations.idempotentHint { encoded["idempotentHint"] = .bool(hint) }
+            if let hint = annotations.openWorldHint { encoded["openWorldHint"] = .bool(hint) }
+            value["annotations"] = .object(encoded)
+        }
+        return .object(value)
+    }
+
+    /// Non-tool methods that still move server-controlled data into the session, and so need the
+    /// same human gate as a tool call. `resources/list`, `resources/templates/list` and
+    /// `prompts/list` are deliberately absent: they describe what exists, they carry no
+    /// server-chosen payload, and prompting for the catalogue the client fetches on connect would
+    /// train the user to click through the prompts that matter.
+    private static let gatedBridgedMethods: Set<String> = [
+        "resources/read", "resources/subscribe", "prompts/get",
+    ]
+
+    /// The approval card's summary for a gated non-tool method.
+    private static func gatedBridgedDescription(_ method: String, params: JSONValue?) -> String {
+        switch method {
+        case "resources/read":
+            return "Read the resource \(params?["uri"]?.stringValue ?? "(unspecified)")"
+        case "resources/subscribe":
+            return "Subscribe to updates for \(params?["uri"]?.stringValue ?? "(unspecified)")"
+        case "prompts/get":
+            return "Fetch the prompt '\(params?["name"]?.stringValue ?? "(unspecified)")'"
+        default:
+            return method
+        }
+    }
+
+    /// A bridged request can suspend for a long time — an approval waits on a human. If the run's
+    /// registration was replaced or torn down while it waited, the group's scope has already been
+    /// detached: calling the bridge again would re-attach a scope nobody will detach, and the
+    /// answer would belong to a session that no longer exists. So the generation captured at
+    /// dispatch has to still be the live one on the other side of every suspension.
+    private func isCurrentBridgedGroup(token: String, generation: UUID) -> Bool {
+        bridgedServerGroups[token]?.generation == generation
+    }
+
+    private func retiredBridgedServerError(id: JSONValue) -> HTTPResponse {
+        rpcError(
+            id: id, code: -32601,
+            message: "MCP server is no longer registered for this session")
+    }
+
+    /// The bridge refuses a call whose session it has already released, which is the same condition
+    /// `isCurrentBridgedGroup` catches from the other side — a call that suspended across its own
+    /// run's teardown. Report it as the retired registration it is rather than as a failure of the
+    /// tool the model asked for.
+    private static func isDetachedScope(_ error: any Error) -> Bool {
+        if case MCPBridgeError.detached = error { return true }
+        return false
+    }
+
+    private func bridgedToolError(id: JSONValue, message: String) -> HTTPResponse {
+        rpcResult(
+            id: id,
+            result: .object([
+                "content": .array([
+                    .object(["type": .string("text"), "text": .string(message)])
+                ]),
+                "isError": .bool(true),
+            ]))
+    }
+
+    private func handleBridgedMCP(
+        _ request: HTTPRequest, token: String, serverName: String
+    ) async -> HTTPResponse {
+        guard let message = try? JSONValue(parsing: request.body) else {
+            return rpcError(id: .null, code: -32700, message: "Parse error")
+        }
+        let id = message["id"] ?? .null
+
+        // Every MCP notification is fire-and-forget across the bridge. In particular,
+        // notifications/initialized needs no second upstream hop: initialize() owns the upstream
+        // client handshake.
+        if message["id"] == nil {
+            return HTTPResponse(status: 202, statusText: "Accepted", contentType: nil, body: Data())
+        }
+
+        guard let group = bridgedServerGroups[token],
+            let registration = group.servers[serverName]
+        else {
+            return httpRPCError(
+                status: 404, statusText: "Not Found", id: id, code: -32601,
+                message: "Unknown MCP server")
+        }
+
+        let method = message["method"]?.stringValue ?? ""
+        switch method {
+        case "initialize":
+            do {
+                let upstream = try await group.bridge.initialize(
+                    server: registration.server.config, scope: group.scope)
+                guard isCurrentBridgedGroup(token: token, generation: group.generation) else {
+                    return retiredBridgedServerError(id: id)
+                }
+                let requested = message["params"]?["protocolVersion"]?.stringValue
+                let supported = Set(["2025-06-18", "2025-03-26", "2024-11-05"])
+                let negotiated = requested.flatMap { supported.contains($0) ? $0 : nil }
+                    ?? "2025-03-26"
+                var capabilities: [String: JSONValue] = [
+                    "tools": .object(["listChanged": .bool(false)])
+                ]
+                if let resources = upstream.capabilities["resources"] {
+                    capabilities["resources"] = resources
+                }
+                if let prompts = upstream.capabilities["prompts"] {
+                    capabilities["prompts"] = prompts
+                }
+                var serverInfo: [String: JSONValue] = ["name": .string(upstream.name)]
+                if let version = upstream.version { serverInfo["version"] = .string(version) }
+                return rpcResult(
+                    id: id,
+                    result: .object([
+                        "protocolVersion": .string(negotiated),
+                        "capabilities": .object(capabilities),
+                        "serverInfo": .object(serverInfo),
+                    ]))
+            } catch {
+                if Self.isDetachedScope(error) { return retiredBridgedServerError(id: id) }
+                return rpcError(id: id, code: -32603, message: error.localizedDescription)
+            }
+
+        case "ping":
+            return rpcResult(id: id, result: .object([:]))
+
+        case "tools/list":
+            do {
+                let tools = try await bridgedTools(
+                    token: token, serverName: serverName, group: group,
+                    registration: registration)
+                return rpcResult(
+                    id: id,
+                    result: .object(["tools": .array(tools.map(Self.bridgedToolJSON))]))
+            } catch {
+                if Self.isDetachedScope(error) { return retiredBridgedServerError(id: id) }
+                return rpcError(id: id, code: -32603, message: error.localizedDescription)
+            }
+
+        case "tools/call":
+            guard let toolName = message["params"]?["name"]?.stringValue, !toolName.isEmpty else {
+                return rpcError(id: id, code: -32602, message: "Missing tool name")
+            }
+            let arguments = message["params"]?["arguments"]
+            do {
+                let tools = try await bridgedTools(
+                    token: token, serverName: serverName, group: group,
+                    registration: registration)
+                let definition = tools.first { $0.name == toolName }
+                let call = MCPBridgedToolCall(
+                    serverName: registration.server.name,
+                    serverID: registration.server.id,
+                    toolName: toolName,
+                    arguments: arguments,
+                    annotations: definition?.annotations,
+                    approvalMode: registration.server.approvalMode,
+                    toolDescription: definition?.description)
+                switch await group.approval(call) {
+                case .deny(let reason):
+                    return bridgedToolError(
+                        id: id, message: "Denied by user: \(reason)")
+                case .allow:
+                    guard !Task.isCancelled else { throw CancellationError() }
+                    // The approval may have been parked on a human for minutes. If the run was
+                    // torn down while it waited, that allow is stale: deny it rather than start a
+                    // tool call against a detached scope.
+                    guard isCurrentBridgedGroup(token: token, generation: group.generation) else {
+                        return retiredBridgedServerError(id: id)
+                    }
+                    let result = try await group.bridge.callTool(
+                        server: registration.server.config, scope: group.scope,
+                        name: toolName, arguments: arguments)
+                    guard isCurrentBridgedGroup(token: token, generation: group.generation) else {
+                        return retiredBridgedServerError(id: id)
+                    }
+                    return rpcResult(id: id, result: result)
+                }
+            } catch {
+                if Self.isDetachedScope(error) { return retiredBridgedServerError(id: id) }
+                return bridgedToolError(id: id, message: error.localizedDescription)
+            }
+
+        default:
+            if method.hasPrefix("resources/") || method.hasPrefix("prompts/") {
+                if Self.gatedBridgedMethods.contains(method) {
+                    let call = MCPBridgedToolCall(
+                        serverName: registration.server.name,
+                        serverID: registration.server.id,
+                        toolName: method,
+                        arguments: message["params"],
+                        // Reading a resource or a prompt is a read, so Auto mode may take it — but
+                        // an absent decision still means ask, exactly as it does for a tool.
+                        annotations: MCPToolAnnotations(readOnlyHint: true),
+                        approvalMode: registration.server.approvalMode,
+                        toolDescription: Self.gatedBridgedDescription(
+                            method, params: message["params"]))
+                    switch await group.approval(call) {
+                    case .deny(let reason):
+                        return rpcError(
+                            id: id, code: -32001, message: "Denied by user: \(reason)")
+                    case .allow:
+                        guard !Task.isCancelled else {
+                            return rpcError(id: id, code: -32603, message: "Cancelled")
+                        }
+                        guard isCurrentBridgedGroup(token: token, generation: group.generation)
+                        else { return retiredBridgedServerError(id: id) }
+                    }
+                }
+                do {
+                    let result = try await group.bridge.forward(
+                        server: registration.server.config, scope: group.scope,
+                        method: method, params: message["params"])
+                    guard isCurrentBridgedGroup(token: token, generation: group.generation) else {
+                        return retiredBridgedServerError(id: id)
+                    }
+                    return rpcResult(id: id, result: result)
+                } catch {
+                    if Self.isDetachedScope(error) { return retiredBridgedServerError(id: id) }
+                    return rpcError(id: id, code: -32603, message: error.localizedDescription)
+                }
+            }
+            return rpcError(id: id, code: -32601, message: "Method not found")
+        }
     }
 
     private func handle(_ request: HTTPRequest) async -> HTTPResponse {
@@ -2107,6 +2466,20 @@ public actor MCPApprovalServer {
             return HTTPResponse(
                 status: 401, statusText: "Unauthorized", contentType: "application/json",
                 body: Data(#"{"error":"invalid bearer token"}"#.utf8))
+        }
+
+        // A bridged server keeps its own MCP identity and method surface. Resolve it only after
+        // bearer authentication so unknown tokens never learn which virtual names exist.
+        if request.path.hasPrefix(Self.bridgedServerPathPrefix) {
+            guard let serverName = Self.bridgedServerName(from: request.path),
+                bridgedServerGroups[token]?.servers[serverName] != nil
+            else {
+                let id = (try? JSONValue(parsing: request.body))?["id"] ?? .null
+                return httpRPCError(
+                    status: 404, statusText: "Not Found", id: id, code: -32601,
+                    message: "Unknown MCP server")
+            }
+            return await handleBridgedMCP(request, token: token, serverName: serverName)
         }
 
         guard let message = try? JSONValue(parsing: request.body) else {
@@ -3175,8 +3548,10 @@ public actor MCPApprovalServer {
                                 + "that whole batch has reported (also returning "
                                 + "{awaited_batch, awaited_batch_complete}) while other batches keep "
                                 + "running — so you can act on it, dispatch follow-on work, and come "
-                                + "back. A worker question always cuts the wait short, since it blocks "
-                                + "that worker. With no argument, returns as soon as any event lands. "
+                                + "back. A worker question or failure always cuts the wait short, "
+                                + "since a blocked worker needs your answer and an errored worker "
+                                + "needs your attention. With no argument, returns as soon as any "
+                                + "event lands. "
                                 + "Loop until `remaining_running` is 0 and every worker has reported."),
                         "inputSchema": .object([
                             "type": .string("object"),
@@ -5691,12 +6066,18 @@ public actor MCPApprovalServer {
     }
 
     private func rpcError(id: JSONValue, code: Int, message: String) -> HTTPResponse {
+        httpRPCError(status: 200, statusText: "OK", id: id, code: code, message: message)
+    }
+
+    private func httpRPCError(
+        status: Int, statusText: String, id: JSONValue, code: Int, message: String
+    ) -> HTTPResponse {
         let body = JSONValue.object([
             "jsonrpc": .string("2.0"), "id": id,
             "error": .object(["code": .number(Double(code)), "message": .string(message)]),
         ])
         return HTTPResponse(
-            status: 200, statusText: "OK", contentType: "application/json",
+            status: status, statusText: statusText, contentType: "application/json",
             body: (try? body.encodedData()) ?? Data())
     }
 }

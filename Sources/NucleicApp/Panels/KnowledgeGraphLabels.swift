@@ -85,15 +85,18 @@ enum KnowledgeGraphLabels {
     /// `bounds` is the canvas rectangle. Candidates well outside it are dropped before ranking —
     /// off-screen text is not drawn, and letting it claim spacing would blank out labels along the
     /// edges of what the reader is actually looking at.
+    ///
+    /// `reserved` is text some other pass has already committed to drawing — the group captions,
+    /// which are placed first and must not be printed over. Seeding the same grid with them is the
+    /// whole mechanism: one placement rule, run twice, rather than two rules that have to agree.
     static func visible(
         _ candidates: [Candidate], in bounds: CGRect,
-        spacing: CGSize = spacing, limit: Int = limit
+        spacing: CGSize = spacing, limit: Int = limit, reserved: [CGPoint] = []
     ) -> Set<String> {
         guard limit > 0 else { return [] }
         let cellWidth = max(spacing.width, 1)
         let cellHeight = max(spacing.height, 1)
-        // A caption's own margin: a node just past the edge still has text reaching onto the canvas.
-        let visibleArea = bounds.insetBy(dx: -cellWidth, dy: -cellHeight)
+        let visibleArea = area(bounds, spacing: spacing)
 
         let ranked = candidates
             .filter { visibleArea.contains($0.center) }
@@ -115,6 +118,10 @@ enum KnowledgeGraphLabels {
         // since two points sharing a cell are within the spacing by construction. Without it the
         // scan is quadratic in the node count on every frame.
         var grid: [Cell: [CGPoint]] = [:]
+        for point in reserved {
+            guard let cell = cell(for: point, width: cellWidth, height: cellHeight) else { continue }
+            grid[cell, default: []].append(point)
+        }
         for candidate in ranked {
             guard accepted.count < limit else { break }
             guard let cell = cell(for: candidate.center, width: cellWidth, height: cellHeight)
@@ -127,6 +134,26 @@ enum KnowledgeGraphLabels {
             grid[cell, default: []].append(candidate.center)
         }
         return accepted
+    }
+
+    /// How many of these candidates the rationing pass will even look at — the ones near enough to
+    /// the canvas to be drawn. ``visible`` returns a subset of exactly these, so the share
+    /// `visible(…).count / considered(…)` is what "most names are being rationed away" means, and
+    /// it is the number the scene gates its group captions on. Measured here rather than at the
+    /// call site so the two can't drift apart on what counts as on screen.
+    static func considered(
+        _ candidates: [Candidate], in bounds: CGRect, spacing: CGSize = spacing
+    ) -> Int {
+        let visibleArea = area(bounds, spacing: spacing)
+        return candidates.reduce(into: 0) { total, candidate in
+            if visibleArea.contains(candidate.center) { total += 1 }
+        }
+    }
+
+    /// The canvas plus a caption's own margin: a node just past the edge still has text reaching
+    /// onto it.
+    private static func area(_ bounds: CGRect, spacing: CGSize) -> CGRect {
+        bounds.insetBy(dx: -max(spacing.width, 1), dy: -max(spacing.height, 1))
     }
 
     private struct Cell: Hashable {

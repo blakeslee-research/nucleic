@@ -128,8 +128,8 @@ struct CodexRuntimeEnvironmentTests {
     /// `RunSpec.model` on every turn; it has to ride the params shared by start *and* resume.
     @Test func appServerRuntimeParamsCarryTheSessionsCurrentModelOnResume() {
         let routed = CodexAppServerBackend.threadRuntimeParams(
-            for: run(model: "gpt-5.6-sol"), isHostRun: true, approvalPolicy: "on-request")
-        #expect(routed["model"]?.stringValue == "gpt-5.6-sol")
+            for: run(model: "gpt-6-sol"), isHostRun: true, approvalPolicy: "on-request")
+        #expect(routed["model"]?.stringValue == "gpt-6-sol")
 
         // No session model means "whatever codex defaults to"; don't send an empty override.
         let unset = CodexAppServerBackend.threadRuntimeParams(

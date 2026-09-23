@@ -113,6 +113,52 @@ struct MeshDispatchDualWriteTests {
         #expect(await legacy.snapshot().isEmpty)
     }
 
+    @Test("an assigned row verifies against what the legacy schema can actually hold")
+    func assignedRowVerifiesThroughTheLegacyProjection() async throws {
+        let root = meshDispatchTestRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let primary = FileMeshDispatchStore(directory: root)
+        let legacy = LegacyColumnsOnlyMeshDispatchStore()
+        let failures = MeshDispatchFailureRecorder()
+        let dual = DualWriteMeshDispatchStore(
+            primary: primary, legacy: legacy, onLegacyFailure: failures.record)
+
+        // A row that has been stuck to one host: all five sticky-assignment fields set. The legacy
+        // `mesh_dispatch` table has only the seven original columns, so it round-trips this row
+        // shorn of every `assigned*` value — a faithful legacy write that can never equal the
+        // record byte for byte.
+        let plain = meshDispatchTestRecord("assigned")
+        let assigned = MeshDispatchRecord(
+            id: plain.id, projectID: plain.projectID, message: plain.message, model: plain.model,
+            effort: plain.effort, auto: plain.auto, createdAt: plain.createdAt,
+            assignedHostID: "host-sentinel",
+            assignedCreateRequest: WireCreateProjectRequest(
+                gitURL: "https://example.com/sentinel/repo.git", branch: "main",
+                name: "Sentinel", requestID: "acq-sentinel"),
+            assignedStartRequest: StartChatRequest(
+                projectID: plain.projectID, message: plain.message, requestID: "start-sentinel"),
+            assignedAcquisition: .cloned, assignedIsCloudRunner: false)
+
+        try await dual.enqueueMeshDispatch(assigned)
+
+        // The primary keeps the whole row — the assignment is what makes an ambiguous outcome
+        // reconcilable — while the mirror asks only whether legacy kept what legacy can keep.
+        #expect(try await primary.queuedMeshDispatches() == [assigned])
+        #expect(await legacy.snapshot() == [plain])
+        #expect(await legacy.snapshot().first?.assignedHostID == nil)
+
+        // Verified, so the durable intent clears and nothing is reported as a mismatch. Before the
+        // projection this threw "legacy upsert did not verify" and left intent pending forever.
+        #expect(try await primary.pendingLegacyOperationCount() == 0)
+        #expect(failures.snapshot().isEmpty)
+
+        // Deletion compares by id alone, so it is unaffected either way.
+        try await dual.removeMeshDispatch(id: assigned.id)
+        #expect(await legacy.snapshot().isEmpty)
+        #expect(try await primary.pendingLegacyOperationCount() == 0)
+        #expect(failures.snapshot().isEmpty)
+    }
+
     @Test("a tombstone removes stale legacy residue instead of resurrecting it")
     func tombstoneGuardsReconciliation() async throws {
         let root = meshDispatchTestRoot()
@@ -133,5 +179,37 @@ struct MeshDispatchDualWriteTests {
         #expect(outcome.deletedFromLegacy == 1)
         #expect(try await primary.queuedMeshDispatches().isEmpty)
         #expect(await legacy.snapshot().isEmpty)
+    }
+}
+
+/// The legacy GRDB mirror as it actually behaves: seven columns, so the five sticky-assignment
+/// fields are silently dropped on write. `ScriptedMeshDispatchStore` stores whole Swift values and
+/// so cannot model this — and it is precisely the truncation the mirror's verification read has to
+/// tolerate.
+actor LegacyColumnsOnlyMeshDispatchStore: MeshDispatchPersisting {
+    private var rows: [MeshDispatchRecord] = []
+
+    func snapshot() -> [MeshDispatchRecord] { rows }
+
+    func enqueueMeshDispatch(_ record: MeshDispatchRecord) async throws {
+        rows.removeAll { $0.id == record.id }
+        rows.append(
+            MeshDispatchRecord(
+                id: record.id, projectID: record.projectID, message: record.message,
+                model: record.model, effort: record.effort, auto: record.auto,
+                createdAt: record.createdAt))
+    }
+
+    func queuedMeshDispatches() async throws -> [MeshDispatchRecord] {
+        rows.sorted {
+            if $0.createdAt != $1.createdAt { return $0.createdAt < $1.createdAt }
+            return $0.id < $1.id
+        }
+    }
+
+    func removeMeshDispatch(id: String) async throws { rows.removeAll { $0.id == id } }
+
+    func removeMeshDispatches(projectID: ProjectID) async throws {
+        rows.removeAll { $0.projectID == projectID }
     }
 }

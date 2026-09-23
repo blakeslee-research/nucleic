@@ -112,8 +112,15 @@ struct FakeClaude {
         // server URL + bearer token, exactly as the real CLI would.
         let arguments = CommandLine.arguments
         guard let index = arguments.firstIndex(of: "--mcp-config"),
-            arguments.indices.contains(index + 1),
-            let config = try? JSONValue(parsing: arguments[index + 1]),
+            arguments.indices.contains(index + 1)
+        else {
+            die(5, "no usable --mcp-config in argv")
+        }
+        // The adapter passes a path when it could write the document privately (the token is in it,
+        // and argv is world-readable), and inline JSON only as a fallback. The real CLI takes both.
+        let argument = arguments[index + 1]
+        let raw = (try? String(contentsOfFile: argument, encoding: .utf8)) ?? argument
+        guard let config = try? JSONValue(parsing: raw),
             let server = config["mcpServers"]?["nucleic"],
             let urlString = server["url"]?.stringValue,
             let url = URL(string: urlString)

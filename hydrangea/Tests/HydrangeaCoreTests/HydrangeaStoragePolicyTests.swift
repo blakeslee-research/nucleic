@@ -175,6 +175,20 @@ struct HydrangeaStoragePolicyTests {
             projectUUID: projectUUID, ownerDeviceID: "owner-a"))
         let b = try #require(await policy.replicaSet(
             projectUUID: projectUUID, ownerDeviceID: "owner-b"))
+        // Independence is the property, not `a != b`: on a small roster two writers can legitimately
+        // rendezvous onto the same members, and asserting the outcome differs would only be testing
+        // this particular hash. Assert instead that each lane is exactly the pure primitive applied
+        // to its own `(projectUUID, ownerDeviceID)` — so neither computation can consume the other's
+        // owner, whatever the sets happen to come out as.
+        let members = ["owner-a", "owner-b", "self"].map {
+            HydrangeaPlacement.Member(hostID: $0)
+        }
+        #expect(a == HydrangeaPlacement.replicaSet(
+            projectUUID: projectUUID, members: members, ownerHostID: "owner-a"))
+        #expect(b == HydrangeaPlacement.replicaSet(
+            projectUUID: projectUUID, members: members, ownerHostID: "owner-b"))
+        #expect(!a.contains("owner-a"))  // an owner is never a replica of its own lane
+        #expect(!b.contains("owner-b"))
         #expect(await policy.knownOwners(projectUUID: projectUUID) == ["owner-a", "owner-b"])
         #expect(await policy.replicaSet(projectUUID: projectUUID) == a.union(b))
         #expect(await policy.holdDecision(projectUUID: projectUUID) == .replica)
@@ -184,6 +198,13 @@ struct HydrangeaStoragePolicyTests {
         #expect(try #require(await policy.replicaSet(projectUUID: projectUUID)).contains("self"))
         await policy.noteVerifiedOwner(projectUUID: projectUUID, ownerDeviceID: "self")
         #expect(await policy.holdDecision(projectUUID: projectUUID) == .replica)
+    }
+
+    @Test func anUnverifiedEmptyOwnerCannotCreateAPlacementLane() async {
+        let policy = HydrangeaStoragePolicy(selfDeviceID: "self")
+        await policy.noteVerifiedOwner(projectUUID: projectUUID, ownerDeviceID: "")
+        #expect(await policy.knownOwners(projectUUID: projectUUID).isEmpty)
+        #expect(await policy.replicaSet(projectUUID: projectUUID) == nil)
     }
 
     @Test func soleOwnershipIsAnOwnerHold() async {

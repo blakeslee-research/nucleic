@@ -148,6 +148,7 @@ struct SettingsView: View {
         case .control: ControlSettingsTab()
         case .git: GitSettingsTab()
         case .obsidian: ObsidianSettingsTab()
+        case .mcpServers: MCPServersSettingsTab()
         case .hydrangeaStorage: HydrangeaStorageSettingsTab()
         case .hydrangeaNetwork: HydrangeaNetworkSettingsTab()
         case .hydrangeaDevices: HydrangeaDevicesSettingsTab()
@@ -182,6 +183,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
     case hydrangeaDiagnostics = 15
     case obsidian = 16
     case diskSpace = 17
+    case mcpServers = 18
 
     var id: Int { rawValue }
 
@@ -204,6 +206,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
         case .hydrangeaDevices: "Devices"
         case .hydrangeaDiagnostics: "Diagnostics"
         case .usage: "Usage"
+        case .mcpServers: "MCP Servers"
         }
     }
 
@@ -226,6 +229,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
         case .hydrangeaDevices: "laptopcomputer.and.iphone"
         case .hydrangeaDiagnostics: "stethoscope"
         case .usage: "gauge.with.dots.needle.67percent"
+        case .mcpServers: "server.rack"
         }
     }
 }
@@ -256,7 +260,7 @@ private enum SettingsGroup: Int, Identifiable, CaseIterable {
         case .interface: [.general, .appearance, .notifications, .chats]
         case .agents: [.agents, .usage, .intelligence]
         case .environments: [.sandbox, .virtualMachines, .diskSpace]
-        case .connectivity: [.git, .obsidian]
+        case .connectivity: [.git, .obsidian, .mcpServers]
         // Hydrangea is what everything else in Nucleic stands on — one pane per facet (what this
         // Mac keeps, how it reaches your other machines, which machines those are, and how to
         // diagnose it) — and Control, which is who may reach it, sits with them.
@@ -712,6 +716,7 @@ private struct SandboxSettingsTab: View {
 
     @AppStorage(ContainerServiceSettings.sandboxByDefaultKey) private var sandboxByDefault = false
     @AppStorage(ContainerServiceSettings.hostExecEnabledKey) private var hostExecEnabled = true
+    @AppStorage(ContainerServiceSettings.hostExecAutoApproveKey) private var hostExecAutoApprove = false
     @AppStorage(ContainerServiceSettings.sessionContainerCPUsKey)
     private var sessionCPUs = ContainerServiceSettings.defaultContainerCPUs
     @AppStorage(ContainerServiceSettings.sessionContainerMemoryGiBKey)
@@ -799,6 +804,33 @@ private struct SandboxSettingsTab: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
+
+                Toggle(isOn: $hostExecAutoApprove) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Auto-approve host commands in Auto chats")
+                        Text("Auto normally stops at the sandbox boundary: even an Auto chat asks "
+                             + "before every host command. Turn this on and a chat running in Auto "
+                             + "runs them unprompted — useful for a long Swift/Xcode build loop, or "
+                             + "an unwatched chat that would otherwise stall waiting on you. Chats "
+                             + "not in Auto keep asking.")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("The command still has to earn it: reading a .env file is refused "
+                             + "outright, anything that plainly belongs in the container (npm, "
+                             + "python3, cargo, git, …) is sent back there, and every call must "
+                             + "state why the container can't do the work.")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if hostExecAutoApprove && hostExecEnabled {
+                            Label(
+                                "An Auto chat can run commands on your Mac without asking.",
+                                systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption).foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .disabled(!hostExecEnabled)
             }
 
             // Per-session sandbox resource controls aren't wired up yet; show them disabled and
@@ -3185,8 +3217,8 @@ private struct AgentsSettingsTab: View {
     @AppStorage(ACPAgent.genericArgumentsDefaultsKey) private var genericACPArguments = ""
     @AppStorage(ContainerServiceSettings.gptViaClaudeEnabledKey) private var gptViaClaude = false
     @AppStorage(ContainerServiceSettings.grokViaClaudeEnabledKey) private var grokViaClaude = false
-    @AppStorage(AgentContextWindowSettings.gpt56SolOneMillionEnabledKey)
-    private var gpt56SolOneMillionContext = false
+    @AppStorage(AgentContextWindowSettings.gpt6SolOneMillionEnabledKey)
+    private var gpt6SolOneMillionContext = false
 
     /// Live install + auth state per provider, populated by an async probe on appearance and
     /// re-run whenever this tab comes back into view (so logging in/out elsewhere reflects).
@@ -3324,9 +3356,9 @@ private struct AgentsSettingsTab: View {
             }
 
             Section("Model context") {
-                Toggle("1M Context for GPT-5.6 Sol", isOn: $gpt56SolOneMillionContext)
+                Toggle("1M Context for GPT-6 Sol", isOn: $gpt6SolOneMillionContext)
                 Text(
-                    "Gives GPT-5.6 Sol a one-million-token context budget and compacts around "
+                    "Gives GPT-6 Sol a one-million-token context budget and compacts around "
                         + "900K, leaving headroom for the response. Applies to Codex and to GPT "
                         + "sessions running in the Claude Code harness. Takes effect on the next "
                         + "agent turn; long-context requests can use substantially more quota.")
@@ -3378,13 +3410,20 @@ private struct AgentsSettingsTab: View {
             }
 
             Section("External integrations") {
-                integrationModelsRow("MCP servers", selection: $externalMCPModels)
+                integrationModelsRow("Let agents read their native MCP config (advanced)", selection: $externalMCPModels)
                 integrationModelsRow("Skills", selection: $externalSkillsModels)
                 integrationModelsRow("Plugins", selection: $externalPluginModels)
                 Text(
-                    "Use provider-configured integrations from your agent homes. Choose one or "
+                    "This controls passthrough of each harness’s native configuration. Manage "
+                        + "Nucleic user MCP servers in Settings → Connectivity → MCP Servers. Use provider-configured integrations from your agent homes. Choose one or "
                         + "more models for each category. Skills retain their existing all-model "
-                        + "behavior; MCP servers and plugins are explicit opt-ins.")
+                        + "behavior; MCP servers and plugins are explicit opt-ins.\n"
+                        + "With native MCP passthrough on for a model, the agent loads that "
+                        + "configuration itself and Nucleic stops injecting the same entries, so "
+                        + "they run ungated by Nucleic’s approvals: Claude sessions take their own "
+                        + "~/.claude.json, project Claude config and .mcp.json servers, and Codex "
+                        + "sessions take their own ~/.codex/config.toml servers. Nucleic-owned "
+                        + "servers are still injected and still gated.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -3472,7 +3511,7 @@ private struct AgentsSettingsTab: View {
         .onChange(of: projectMisrouteEnabled) { _, _ in pushDefaults() }
         .onChange(of: defaultIntelligenceLevel) { _, _ in pushDefaults() }
         .onChange(of: intelligencePinnedProvider) { _, _ in pushDefaults() }
-        .onChange(of: gpt56SolOneMillionContext) { _, _ in pushDefaults() }
+        .onChange(of: gpt6SolOneMillionContext) { _, _ in pushDefaults() }
     }
 
     @ViewBuilder

@@ -77,10 +77,29 @@ public struct HydrangeaLockFence: Sendable {
     // MARK: - Layer 1: chain held
 
     private func chainHeld(_ head: HydrangeaHead) async -> Bool {
-        guard let local = await store.heads(projectUUID: head.key.projectUUID)[head.key]
+        guard let heads = try? await store.strictWriterHeads(
+                projectUUID: head.key.projectUUID)
         else { return false }
-        // At-or-past suffices: heads are cumulative (a later head's chain contains the
-        // required manifest), and a stale-generation local head never counts (§10).
+        let local: HydrangeaHead?
+        if head.ownerDeviceID == nil {
+            // A peer that predates writer discrimination releases with no writer named, so
+            // `HydrangeaStoredHeadKey(head:)` would build `(streamKey, nil)` and miss every named
+            // lane — the release could never be satisfied and the lock parks in `releasing`
+            // forever. Resolve it the one non-arbitrary way `HydrangeaShardStore.legacyProjection`
+            // does: a bare key names a lane only when the project has exactly one lane for that
+            // stream. Two or more and there is no winner to pick, so the fence still refuses.
+            let lanes = heads.filter { $0.key.streamKey == head.key }
+            // An unattributed lane (writerDeviceID == nil) proves that some head is at this
+            // position, not that the writer's is — only a single NAMED lane can stand in.
+            local = (lanes.count == 1 && lanes.first?.key.writerDeviceID != nil)
+                ? lanes.values.first : nil
+        } else {
+            local = heads[HydrangeaStoredHeadKey(head: head)]
+        }
+        guard let local, (local.keyGeneration ?? 1) == (head.keyGeneration ?? 1)
+        else { return false }
+        // At-or-past suffices only inside the exact writer/key-generation lane: heads are
+        // cumulative there, while a foreign writer's higher tuple proves nothing about this pin.
         return local.ownerGeneration > head.ownerGeneration
             || (local.ownerGeneration == head.ownerGeneration
                 && local.snapshotSeq >= head.snapshotSeq)

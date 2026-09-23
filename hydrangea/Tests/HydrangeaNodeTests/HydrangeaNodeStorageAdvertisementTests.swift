@@ -107,11 +107,19 @@ struct HydrangeaNodeStorageAdvertisementTests {
                 label: "Peer B",
                 connected: false),
         ])
-        while await durability.recordedPlacementRosters().last?.members.map(\.deviceID)
-            != ["peer-a", "peer-b"]
-        {
+        var delivered = false
+        for _ in 0..<10_000 {
+            let connections = await durability.recordedPeerConnectionUpdates().last
+            let events = Array(await durability.recordedStorageLifecycleEvents().suffix(3))
+            if connections == ["peer-a": true, "peer-b": false],
+               events == ["roster", "connections", "reconcile"]
+            {
+                delivered = true
+                break
+            }
             await Task.yield()
         }
+        try #require(delivered)
 
         let roster = try #require(await durability.recordedPlacementRosters().last)
         #expect(roster.members.map(\.deviceID) == ["peer-a", "peer-b"])
@@ -133,7 +141,7 @@ struct HydrangeaNodeStorageAdvertisementTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let usage = StorageAdvertisementUsageProbe(total: 0, counted: 0)
         let recorder = StorageAdvertisementRecorder()
-        let service = HydrangeaService(
+        let service = HydrangeaService.unsafeUnlatchedForTesting(
             root: root,
             ownerDeviceID: { "self" },
             usageProvider: { await usage.read() },
@@ -205,7 +213,8 @@ struct HydrangeaNodeStorageAdvertisementTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let projectUUID = UUID()
         let head = storageAdvertisementTestHead(projectUUID: projectUUID)
-        let service = HydrangeaService(root: root, ownerDeviceID: { "self" })
+        let service = HydrangeaService.unsafeUnlatchedForTesting(
+            root: root, ownerDeviceID: { "self" })
         service.activateReplication(transport: HydrangeaSyncCoordinator.PeerTransport(
             fetchHeads: { peer, _ in peer == "peer" ? [head] : nil },
             fetchManifests: { _, _, _ in [:] },

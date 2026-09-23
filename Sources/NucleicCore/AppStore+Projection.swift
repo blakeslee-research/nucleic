@@ -353,7 +353,7 @@ extension AppStore {
         }
         guard !projectionFoldScheduled else { return }
         projectionFoldScheduled = true
-        Task { @MainActor [weak self] in
+        projectionPendingFoldTask = Task { @MainActor [weak self] in
             await Task.yield()
             guard let self else { return }
             self.projectionFoldScheduled = false
@@ -390,9 +390,20 @@ extension AppStore {
     /// Viewer-only state the wire never carries. Sourced from this Mac's own records (which the
     /// owner half writes through `upsertSummary`, not from the projection — so this is a feed,
     /// not a cycle) plus the answered-approval mirror the composer maintains.
+    ///
+    /// Memoised on its three inputs. Every fold calls this, and it walks every local summary and
+    /// re-splits every keyword string to do it — work that only changes when the summaries, the
+    /// overlay store or this Mac's id change, none of which a streaming turn touches. The key is
+    /// three scalars, so a hit costs a comparison rather than O(sessions) of allocation.
     func projectionOverlaySnapshot() -> NucleicViewerOverlays {
-        var sessions = projectionOverlays.snapshot.sessions
         let hostID = projectionLocalHostID
+        let key = ProjectionOverlayCacheKey(
+            summariesGeneration: summariesGeneration,
+            overlayGeneration: projectionOverlays.generation,
+            localHostID: hostID)
+        if projectionOverlayCacheKey == key, let cached = projectionOverlayCache { return cached }
+
+        var sessions = projectionOverlays.snapshot.sessions
         for summary in summaries {
             let key = NucleicProjectionSessionKey(hostID: hostID, sessionID: summary.id)
             sessions[key] = NucleicViewerSessionOverlay(
@@ -401,7 +412,10 @@ extension AppStore {
                 keywords: Self.projectionKeywords(summary.keywords),
                 answeredApprovalIDs: sessions[key]?.answeredApprovalIDs ?? [])
         }
-        return NucleicViewerOverlays(sessions: sessions)
+        let overlays = NucleicViewerOverlays(sessions: sessions)
+        projectionOverlayCacheKey = key
+        projectionOverlayCache = overlays
+        return overlays
     }
 
     /// Record the composer's answered-approval set against the open chat's origin key, so the
@@ -475,10 +489,18 @@ extension AppStore {
 
     /// Wait through the task that owns `sequence`. Capturing the current tail before the await
     /// deliberately does not wait for unrelated broadcasts enqueued later.
+    ///
+    /// Then wait through the scheduled fold. Application no longer implies publication — a loopback
+    /// apply schedules a coalesced fold instead of folding inline — and the awaitable form of this
+    /// (`broadcastSessionListChangedAndWait`) promises callers that the fold has published the
+    /// revision, not merely that the store holds it. The fold wait is outside the early return
+    /// above for the same reason: an already-applied sequence can still have its publish pending.
     func projectionAwaitLocalApplication(_ sequence: UInt64) async {
-        guard projectionLocalAppliedSequence < sequence else { return }
-        let task = projectionLocalApplicationTask
-        await task?.value
+        if projectionLocalAppliedSequence < sequence {
+            let task = projectionLocalApplicationTask
+            await task?.value
+        }
+        await projectionPendingFoldTask?.value
     }
 
     private func projectionApplyLocalBroadcastInOrder(
@@ -539,7 +561,13 @@ extension AppStore {
         }
 
         projectionLocalAppliedSequence = max(projectionLocalAppliedSequence, sequence)
-        if changesRows { await projectionPublish() }
+        // Scheduled, not immediate. These events arrive one per row change — a streaming turn emits
+        // `.sessionUpdated` several times a second, and a mesh-wide `.sessionList` once per peer —
+        // and folding inline meant one whole-mesh fold per event with no chance to coalesce. The
+        // scheduler folds once per main-actor turn from the newest snapshot, so a burst costs one
+        // fold; `projectionAwaitLocalApplication` awaits that task, so the awaitable broadcast
+        // still does not return before its rows are published.
+        if changesRows { projectionScheduleFold() }
     }
 
     private func projectionApplyLocalSessions(_ list: [WireSessionSummary]) async {
@@ -951,14 +979,19 @@ extension AppStore {
 
     /// The rows of one project, whatever host owns it, in the shared sidebar order.
     public func projectionRows(for project: ProjectSummary) -> [NucleicSessionRow] {
+        let key = ProjectionBridgeProjectKey(projectID: project.id, hostID: project.hostID)
+        projectionBridgeRefreshEpoch()
+        if let cached = projectionBridgeProjectRows[key] { return cached }
         let hostID = project.hostID
-        return projection.sessionRows
+        let rows = projection.sessionRows
             .filter { row in
                 guard row.projectID == project.id else { return false }
                 guard let hostID else { return true }   // a local project folds mesh rows in
                 return row.hostID == hostID
             }
             .sorted(by: NucleicProjectProjection.sidebarOrder)
+        projectionBridgeProjectRows[key] = rows
+        return rows
     }
 
     /// The worker rows of one lineage, oldest first — the Workers panel's list.
@@ -982,25 +1015,65 @@ extension AppStore {
     }
 
     // MARK: Bridged reads (the SwiftUI step still speaks `SessionSummary`)
+    //
+    // Every read below is called from a view body — once per project section, per sidebar pass —
+    // and each one scans the whole mesh, sorts the survivors and allocates a `SessionSummary` per
+    // row. With a dozen projects and a few hundred mesh rows that is the sidebar's dominant cost,
+    // and every call in a pass returns the same answer: the results are a pure function of the
+    // published projection plus, for the two that read this Mac's own records, `summaries`. So they
+    // are memoised per publication — see `ProjectionBridgeEpoch`.
+
+    /// Drop the memos when their epoch passes. Called at the top of each memoised read rather than
+    /// from the publisher, so the invalidation cannot be forgotten by a new publication path: a
+    /// counter this doesn't recognise is a miss, and a miss re-derives.
+    private func projectionBridgeRefreshEpoch() {
+        let epoch = ProjectionBridgeEpoch(
+            foldCount: projectionFoldCount,
+            summariesGeneration: summariesGeneration,
+            meshNamingGeneration: meshNamingGeneration,
+            localHostID: projectionLocalHostID)
+        guard projectionBridgeEpoch != epoch else { return }
+        projectionBridgeEpoch = epoch
+        projectionBridgeProjectRows.removeAll(keepingCapacity: true)
+        projectionBridgeProjectSummaries.removeAll(keepingCapacity: true)
+        projectionBridgeLocalProjectSummaries.removeAll(keepingCapacity: true)
+        projectionBridgeSessionPools.removeAll(keepingCapacity: true)
+        projectionBridgeRecentRows = nil
+        projectionBridgeRecentSummaries = nil
+        projectionBridgeRemoteSummaries = nil
+    }
 
     func projectionSummaries(for project: ProjectSummary) -> [SessionSummary]? {
         guard projectionAnswers else { return nil }
+        let key = ProjectionBridgeProjectKey(projectID: project.id, hostID: project.hostID)
+        projectionBridgeRefreshEpoch()
+        if let cached = projectionBridgeProjectSummaries[key] { return cached }
         let local = projectionLocalHostID
-        return projectionRows(for: project).map { SessionSummary(row: $0, localHostID: local) }
+        let bridged = projectionRows(for: project).map {
+            SessionSummary(row: $0, localHostID: local)
+        }
+        projectionBridgeProjectSummaries[key] = bridged
+        return bridged
     }
 
     func projectionSummaries(
         forProjectID projectID: ProjectID, includingArchived: Bool = false
     ) -> [SessionSummary]? {
         guard projectionAnswers else { return nil }
+        let key = ProjectionBridgeLocalProjectKey(
+            projectID: projectID, includingArchived: includingArchived)
+        projectionBridgeRefreshEpoch()
+        if let cached = projectionBridgeLocalProjectSummaries[key] { return cached }
         let local = projectionLocalHostID
-        return projection.sessionRows
+        let bridged = projection.sessionRows
             .filter { row in
                 row.hostID == local && row.projectID == projectID
                     && (includingArchived || !row.archived)
             }
             .sorted(by: NucleicProjectProjection.sidebarOrder)
             .map { SessionSummary(row: $0, localHostID: local) }
+        projectionBridgeLocalProjectSummaries[key] = bridged
+        return bridged
     }
 
     /// The whole pool a project's sidebar section draws from, folded once across origins: this
@@ -1008,10 +1081,28 @@ extension AppStore {
     /// the caller passes in (their mirror bookkeeping is local-only, so it can't come from the
     /// fold). A remote project's section is just that host's rows. Deduped by session id with the
     /// later origin winning, matching the dictionary fold this replaces.
+    ///
+    /// Memoised like its siblings, and the reason the epoch carries `meshNamingGeneration`: the
+    /// local-project branch resolves every peer row against every local project, so the sidebar paid
+    /// O(projects × mesh rows) per pass to answer the same question for each section. `cloud` is a
+    /// closure, not an array, so a memo hit also skips deriving it — it is the caller's own walk of
+    /// the cloud mirror and the connected runners' lists, and it reads only state the naming
+    /// generation covers, which is why it does not have to appear in the key.
     func projectionSessionPool(
-        of project: ProjectSummary, cloud: [SessionSummary]
+        of project: ProjectSummary, cloud: () -> [SessionSummary]
     ) -> [SessionSummary]? {
         guard projectionAnswers else { return nil }
+        let key = ProjectionBridgeProjectKey(projectID: project.id, hostID: project.hostID)
+        projectionBridgeRefreshEpoch()
+        if let cached = projectionBridgeSessionPools[key] { return cached }
+        let pool = projectionSessionPoolUncached(of: project, cloud: cloud())
+        projectionBridgeSessionPools[key] = pool
+        return pool
+    }
+
+    private func projectionSessionPoolUncached(
+        of project: ProjectSummary, cloud: [SessionSummary]
+    ) -> [SessionSummary] {
         let local = projectionLocalHostID
 
         if let hostID = project.hostID {
@@ -1039,6 +1130,14 @@ extension AppStore {
     /// Every non-archived row across the mesh, newest first — the Recents feed. Deduped by
     /// session id with a local row winning, matching the old `remoteSummaries()` contract.
     func projectionRecentRows() -> [NucleicSessionRow] {
+        projectionBridgeRefreshEpoch()
+        if let cached = projectionBridgeRecentRows { return cached }
+        let rows = projectionRecentRowsUncached()
+        projectionBridgeRecentRows = rows
+        return rows
+    }
+
+    private func projectionRecentRowsUncached() -> [NucleicSessionRow] {
         var seen: Set<SessionID> = []
         var result: [NucleicSessionRow] = []
         let localHostID = projectionLocalHostID
@@ -1055,12 +1154,18 @@ extension AppStore {
     /// caller keeps its `summaries + remoteSummaries()` derivation.
     func projectionRecentSummaries() -> [SessionSummary]? {
         guard projectionAnswers else { return nil }
+        projectionBridgeRefreshEpoch()
+        if let cached = projectionBridgeRecentSummaries { return cached }
         let local = projectionLocalHostID
-        return projectionRecentRows().map { SessionSummary(row: $0, localHostID: local) }
+        let bridged = projectionRecentRows().map { SessionSummary(row: $0, localHostID: local) }
+        projectionBridgeRecentSummaries = bridged
+        return bridged
     }
 
     func projectionRemoteSummaries() -> [SessionSummary]? {
         guard projectionAnswers else { return nil }
+        projectionBridgeRefreshEpoch()
+        if let cached = projectionBridgeRemoteSummaries { return cached }
         let local = projectionLocalHostID
         var seen = Set(summaries.lazy.filter { !$0.archived }.map(\.id))
         var result: [SessionSummary] = []
@@ -1068,6 +1173,7 @@ extension AppStore {
             guard seen.insert(row.sessionID).inserted else { continue }
             result.append(SessionSummary(row: row, localHostID: local))
         }
+        projectionBridgeRemoteSummaries = result
         return result
     }
 
@@ -1091,7 +1197,7 @@ extension AppStore {
         guard projectionAnswers else { return nil }
         let key = NucleicProjectionSessionKey(
             hostID: openHostID ?? projectionLocalHostID, sessionID: sessionID)
-        guard let row = projection.sessionRows.first(where: { $0.id == key }) else { return nil }
+        guard let row = projection.sessionRow(key) else { return nil }
         return row.workerRootSessionID ?? row.workerParentSessionID ?? sessionID
     }
 
@@ -1744,4 +1850,41 @@ struct ProjectionFoldInputs: Equatable {
         self.overlays = overlays
         self.workerTokenTallies = workerTokenTallies
     }
+}
+
+/// When a memoised bridged read was derived. `projectionFoldCount` advances on every publication
+/// (the only two assignments to `projection` each bump it), `summariesGeneration` on every mutation
+/// of this Mac's own records, `meshNamingGeneration` on every mutation of the state that decides
+/// which local project a peer's chat belongs under, and the host id changes when the identity source
+/// resolves — so an unchanged epoch means an unchanged answer for every read keyed on it.
+///
+/// One epoch covers every memo rather than one key per read. A read that ignores part of it pays an
+/// occasional needless re-derivation; a read that is missing part of its key serves a stale sidebar,
+/// so the shared epoch takes the union.
+struct ProjectionBridgeEpoch: Equatable {
+    let foldCount: Int
+    let summariesGeneration: UInt64
+    let meshNamingGeneration: UInt64
+    let localHostID: String
+}
+
+/// One project section, origin included: the same `ProjectID` can exist on this Mac and on a peer,
+/// and the two sections are different pools (`nil` is a local project, which folds mesh rows in).
+struct ProjectionBridgeProjectKey: Hashable {
+    let projectID: ProjectID
+    let hostID: String?
+}
+
+struct ProjectionBridgeLocalProjectKey: Hashable {
+    let projectID: ProjectID
+    let includingArchived: Bool
+}
+
+/// The three inputs `projectionOverlaySnapshot()` reads, as three scalars. Comparing the overlays
+/// it produces would be O(sessions) — the cost the memo exists to avoid — so the key compares the
+/// generations that *cause* a change instead of the value that results from one.
+struct ProjectionOverlayCacheKey: Equatable {
+    let summariesGeneration: UInt64
+    let overlayGeneration: UInt64
+    let localHostID: String
 }

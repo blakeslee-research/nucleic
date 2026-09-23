@@ -16,6 +16,74 @@ enum HydrangeaAnchorRefLeaf: String, CaseIterable, Sendable {
     case idx
 }
 
+public enum HydrangeaProjectHistoryBudgetDimension: String, Sendable, Equatable {
+    case objectCount
+    case expandedObjectBytes
+    case singleObjectBytes
+    case ciphertextBytes
+    case segmentCount
+    case elapsedSeconds
+}
+
+public struct HydrangeaProjectHistoryCaptureBudget: Sendable, Equatable {
+    public let maxTraversedObjects: UInt64
+    public let maxExpandedObjectBytes: UInt64
+    public let maxSingleObjectBytes: UInt64
+    public let maxCiphertextBytes: UInt64
+    public let maxSegments: UInt32
+    public let maxElapsedSeconds: UInt64
+
+    public init(
+        maxTraversedObjects: UInt64,
+        maxExpandedObjectBytes: UInt64,
+        maxSingleObjectBytes: UInt64,
+        maxCiphertextBytes: UInt64,
+        maxSegments: UInt32,
+        maxElapsedSeconds: UInt64
+    ) {
+        self.maxTraversedObjects = maxTraversedObjects
+        self.maxExpandedObjectBytes = maxExpandedObjectBytes
+        self.maxSingleObjectBytes = maxSingleObjectBytes
+        self.maxCiphertextBytes = maxCiphertextBytes
+        self.maxSegments = maxSegments
+        self.maxElapsedSeconds = maxElapsedSeconds
+    }
+
+    public static let standard = HydrangeaProjectHistoryCaptureBudget(
+        maxTraversedObjects: 2_000_000,
+        maxExpandedObjectBytes: 8_589_934_592,
+        maxSingleObjectBytes: 268_435_456,
+        maxCiphertextBytes: 2_147_483_648,
+        maxSegments: 512,
+        maxElapsedSeconds: 900)
+}
+
+/// Why a segmented project-history capture refused to produce a group. Every case leaves the
+/// lane's previous head exactly as it was.
+public enum HydrangeaProjectHistoryError: Error, Sendable, Equatable {
+    /// The segmented producer was handed a session. Session history keeps its own semantics.
+    case sessionScoped
+    /// The ref is not a well-formed full `refs/heads/...` name.
+    case invalidBranchRef(String)
+    /// `rev-parse` answered something that is not an object ID; it never reaches another command.
+    case invalidObjectID(String)
+    /// `cat-file --batch-check` could not fully describe an object (`missing`, or unparsable).
+    /// A segment built from a list git could not describe would not be self-contained.
+    case unresolvedObject(String)
+    /// More segments than a `UInt32` can index.
+    case tooManySegments(Int)
+    /// A checked `UInt64` sum of ciphertext sizes overflowed.
+    case byteCountOverflow
+    /// The lane's snapshot sequence would wrap.
+    case sequenceOverflow
+    /// Internal invariant: a group ended up with no segment at all.
+    case emptyGroup
+    case captureBudgetExceeded(
+        dimension: HydrangeaProjectHistoryBudgetDimension,
+        limit: UInt64,
+        observedAtLeast: UInt64)
+}
+
 public enum HydrangeaAnchorRefError: Error, Sendable, Equatable {
     /// The session ID can't be embedded in a ref name safely (§7.4 hardening). Never thrown for
     /// an ID Nucleic itself minted — those are UUIDs.
@@ -196,7 +264,9 @@ public actor HydrangeaSnapshotter {
         _ = try await store.ensureRetentionLedger(project: projectUUID)
 
         // Previous snapshot in this chain (nil at chain start / after a generation bump).
-        let previous = try await latestManifest(key: streamKey, generation: context.ownerGeneration)
+        let previous = try await latestManifest(
+            key: streamKey, writerDeviceID: context.ownerDeviceID,
+            generation: context.ownerGeneration)
 
         // Can we still build on it? Archive drops this session's anchor refs (§7.3 rule 6), so
         // the repo's own `git gc` may since have reclaimed the commits the previous manifest
@@ -246,43 +316,21 @@ public actor HydrangeaSnapshotter {
         // severed root is pinned against is the new manifest, whose id does not exist yet.
         let retention = await advertisedRetention(key: streamKey, previousHead: previousHead)
 
-        // 2. Index tree from the session's REAL index (read-only; may refresh cache-tree).
-        var indexUnavailable = false
-        var indexTree: String?
-        let wtResult = try await git.run(["write-tree"], in: wt)
-        if wtResult.ok {
-            indexTree = wtResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        } else if wtResult.stderr.contains("unmerged") {
-            indexUnavailable = true  // capture working files anyway; restore leaves all unstaged
-        } else {
-            throw GitError.commandFailed(
-                command: "git write-tree", status: wtResult.status, stderr: wtResult.stderr)
-        }
-
-        // 3. Worktree tree via a scratch index — never touch the session's real index. The
-        //    scratch index is PERSISTENT (one file per session, in the worktree's own git dir,
-        //    so `git worktree remove` reclaims it): a throwaway index re-seeded from `branchTip`
-        //    each tick had no stat cache, so `add -A` re-read and re-hashed every tracked and
-        //    untracked byte of the worktree — minutes of CPU/disk per tick on a multi-GB
-        //    checkout, which blew GitRunner's wall-clock bound under load and turned the
-        //    cadence into a kill/retry storm (2026-08-03 canary). Reusing the index makes each
-        //    tick incremental: only files whose stat changed since the last tick are re-hashed.
-        //    Correctness is unchanged — `add -A` converges the index to the worktree's current
-        //    contents (including deletions) no matter what state the index starts in, so the
-        //    `branchTip` seed is only needed once, when the file doesn't exist yet.
+        // 2-3. Both trees, through the shared routine the root-checkout capture also uses. The
+        //    session policy is the persistent per-session scratch index and the deliberate
+        //    unmerged-index single-tree fallback; the root policy differs on both counts.
+        //
+        //    The branch tip is resolved *before* the trees are built because it is the scratch
+        //    index's seed. That is the only ordering change from when this block was inline, and
+        //    it strictly widens the window the tip-move guard below covers: a ship that races us
+        //    is now caught in more interleavings, never fewer.
         let branchTip = try await git.checked(
             ["rev-parse", "refs/heads/\(context.branch)"], in: wt)
-        let scratchIndex = try await scratchIndexPath(worktree: wt)
-        // This actor is the scratch index's only writer and ticks are serial, so a lock file
-        // present now is a leftover from a killed tick (git removes it on SIGTERM, but not
-        // SIGKILL) — swept here so one killed tick can't wedge every later one.
-        try? FileManager.default.removeItem(atPath: scratchIndex + ".lock")
-        let scratchEnv = ["GIT_INDEX_FILE": scratchIndex]
-        if !FileManager.default.fileExists(atPath: scratchIndex) {
-            try await git.checked(["read-tree", branchTip], in: wt, env: scratchEnv)
-        }
-        try await git.checked(["add", "-A"], in: wt, env: scratchEnv)
-        let worktreeTree = try await git.checked(["write-tree"], in: wt, env: scratchEnv)
+        let trees = try await buildTwoTreeSnapshot(
+            worktree: wt, seedTip: branchTip, policy: .persistentSession)
+        let indexTree = trees.indexTree
+        let indexUnavailable = trees.indexUnavailable
+        let worktreeTree = trees.worktreeTree
 
         // Abort if a ship raced us and moved the tip mid-capture.
         let tipNow = try await git.checked(["rev-parse", "refs/heads/\(context.branch)"], in: wt)
@@ -422,6 +470,587 @@ public actor HydrangeaSnapshotter {
         return .snapshotted(manifestID: manifestID)
     }
 
+    // MARK: - Two-tree capture (shared by the session and root-checkout streams)
+
+    /// The pair of trees one capture records: what is staged (built from the repository's REAL
+    /// index, read-only) and what is on disk (built through a scratch index, so the real one is
+    /// never written). Both streams record exactly this pair; they differ only in *which* scratch
+    /// index the working-file tree goes through and in what an unmerged real index means.
+    struct TwoTreeSnapshot: Sendable, Equatable {
+        /// The staged tree, or nil when the real index is unmerged and the policy tolerates it.
+        let indexTree: String?
+        /// True only in that tolerated case — restore then leaves everything unstaged.
+        let indexUnavailable: Bool
+        /// The working-files tree, built through the policy's scratch index.
+        let worktreeTree: String
+    }
+
+    /// Which scratch index ``buildTwoTreeSnapshot(worktree:seedTip:policy:)`` builds the
+    /// working-file tree through, and how strict it is about an unmerged real index.
+    enum TwoTreeIndexPolicy: Sendable, Equatable {
+        /// The persistent per-session scratch index, reused tick after tick for its stat cache,
+        /// and the deliberate single-tree fallback: an unmerged real index still captures working
+        /// files, and restore leaves them all unstaged. This is the session stream's long-standing
+        /// behavior and is preserved verbatim.
+        case persistentSession
+        /// A throwaway index created for this one observation and deleted with its `.lock` on
+        /// every exit path. It has no stat cache, so `add -A` re-reads and re-hashes the whole
+        /// tree — which is the point: two observations built this way share neither the file nor
+        /// the cache, so agreement between them is real evidence and not a cached echo. An
+        /// unmerged real index is a refusal here, because a root capture that silently dropped
+        /// the staged half would be an inexact record of the user's checkout.
+        case freshValidation
+        /// The persistent per-*project* root-probe index: one file, reused tick after tick, kept
+        /// strictly apart from the session indexes above so a session capture and a root probe can
+        /// never converge one index against two different worktrees. It exists to answer a single
+        /// question cheaply — *has anything moved since the last tick?* — and its stat cache is
+        /// what makes that answer cost a stat per file instead of a re-hash of the checkout.
+        /// Refuses an unmerged index exactly as `.freshValidation` does: a probe that answered
+        /// "nothing moved" about a tree the real capture would refuse is worse than no probe.
+        case persistentRootProbe
+    }
+
+    /// How many `.freshValidation` tree builds this instance has performed — the whole-checkout
+    /// re-hash the root probe exists to avoid. Read by tests, which is the only honest way to
+    /// assert that a quiet project did not re-hash itself: wall-clock timing on a small fixture
+    /// measures nothing.
+    public private(set) var freshValidationTreeBuilds = 0
+
+    /// The last root probe this launch took, per project. In-memory and per-launch on purpose: a
+    /// probe is evidence about a moment, and a new process has no business trusting one it did not
+    /// take itself. So the first tick after a restart pays for a full observation, and every quiet
+    /// tick after it does not.
+    private var rootProbes: [UUID: RootObservation] = [:]
+
+    /// Forget probe observations for projects no longer in the caller's admitted inventory.
+    func forgetRootProbes(notIn retained: Set<UUID>) {
+        rootProbes = rootProbes.filter { retained.contains($0.key) }
+    }
+
+    /// Build both trees for `worktree`. `seedTip` seeds a scratch index that does not exist yet;
+    /// an existing persistent index is converged by `add -A` regardless of what it held, so the
+    /// seed only matters on the first tick (and on every fresh-validation observation, which is
+    /// always a first tick by construction).
+    private func buildTwoTreeSnapshot(
+        worktree wt: String, seedTip: String, policy: TwoTreeIndexPolicy
+    ) async throws -> TwoTreeSnapshot {
+        // Index tree from the REAL index (read-only; may refresh its cache-tree).
+        var indexUnavailable = false
+        var indexTree: String?
+        let wtResult = try await git.run(["write-tree"], in: wt)
+        if wtResult.ok {
+            indexTree = wtResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if wtResult.stderr.contains("unmerged") {
+            guard policy == .persistentSession else {
+                throw HydrangeaProjectCaptureError.ineligible(.unmergedIndex)
+            }
+            indexUnavailable = true  // capture working files anyway; restore leaves all unstaged
+        } else {
+            throw GitError.commandFailed(
+                command: "git write-tree", status: wtResult.status, stderr: wtResult.stderr)
+        }
+
+        // Worktree tree via a scratch index — never touch the real index. The session's scratch
+        // index is PERSISTENT (one file per session, in the worktree's own git dir, so
+        // `git worktree remove` reclaims it): a throwaway index re-seeded from `seedTip` each
+        // tick had no stat cache, so `add -A` re-read and re-hashed every tracked and untracked
+        // byte of the worktree — minutes of CPU/disk per tick on a multi-GB checkout, which blew
+        // GitRunner's wall-clock bound under load and turned the cadence into a kill/retry storm
+        // (2026-08-03 canary). Reusing the index makes each tick incremental: only files whose
+        // stat changed since the last tick are re-hashed. Correctness is unchanged — `add -A`
+        // converges the index to the worktree's current contents (including deletions) no matter
+        // what state the index starts in, so the seed is only needed once, when the file doesn't
+        // exist yet. A `.freshValidation` observation deliberately pays that full re-hash.
+        let persistentScratch = try await scratchIndexPath(worktree: wt)
+        // Suffixed off the persistent path rather than named separately: it is already inside this
+        // worktree's own git dir (so `git worktree remove` reclaims a leaked one), and no two
+        // observations can collide. The root probe's suffix is fixed rather than a UUID, which is
+        // exactly what makes it persistent and therefore stat-cached.
+        let scratchIndex: String
+        switch policy {
+        case .persistentSession: scratchIndex = persistentScratch
+        case .persistentRootProbe: scratchIndex = persistentScratch + "-root-probe"
+        case .freshValidation:
+            freshValidationTreeBuilds += 1
+            scratchIndex = persistentScratch + "-" + UUID().uuidString
+        }
+        defer {
+            if policy == .freshValidation {
+                try? FileManager.default.removeItem(atPath: scratchIndex)
+                try? FileManager.default.removeItem(atPath: scratchIndex + ".lock")
+            }
+        }
+        // This actor is the scratch index's only writer and ticks are serial, so a lock file
+        // present now is a leftover from a killed tick (git removes it on SIGTERM, but not
+        // SIGKILL) — swept here so one killed tick can't wedge every later one.
+        try? FileManager.default.removeItem(atPath: scratchIndex + ".lock")
+        let scratchEnv = ["GIT_INDEX_FILE": scratchIndex]
+        if !FileManager.default.fileExists(atPath: scratchIndex) {
+            try await git.checked(["read-tree", seedTip], in: wt, env: scratchEnv)
+        }
+        try await git.checked(["add", "-A"], in: wt, env: scratchEnv)
+        let worktreeTree = try await git.checked(["write-tree"], in: wt, env: scratchEnv)
+        return TwoTreeSnapshot(
+            indexTree: indexTree, indexUnavailable: indexUnavailable, worktreeTree: worktreeTree)
+    }
+
+    // MARK: - Root checkout (nil-session worktreeSnapshot)
+
+    /// One root-checkout capture as the lane now records it.
+    public struct RootCheckout: Sendable, Equatable {
+        public let manifestID: String
+        public let head: HydrangeaHead
+        /// Short branch name, exactly as `git symbolic-ref --quiet --short HEAD` reported it.
+        public let branch: String
+        public let tipSHA: String
+    }
+
+    public enum RootCheckoutOutcome: Sendable, Equatable {
+        /// The lane's current manifest already records this exact branch, tip and both trees, so
+        /// nothing was written. Still pin-worthy: see the reasoning at the fast path below.
+        case unchanged(RootCheckout)
+        case captured(RootCheckout)
+        /// The two independent observations disagreed — the checkout moved under the capture.
+        /// Nothing is stored and no head advances; the caller retries the whole barrier.
+        case unstable
+    }
+
+    public struct PreparedRootCheckout: Sendable, Equatable {
+        public let checkout: RootCheckout
+    }
+
+    public enum PreparedRootCheckoutOutcome: Sendable, Equatable {
+        case unstable
+        case unchanged(RootCheckout)
+        case prepared(PreparedRootCheckout)
+    }
+
+    /// Capture the project's registered root checkout as the nil-session `worktreeSnapshot` lane,
+    /// under the exact capture barrier of the materialization design: every observation the
+    /// capture rests on is made twice, through independent scratch indexes, and a disagreement
+    /// throws the capture away rather than publishing a torn tree.
+    ///
+    /// `rootPath` is the project's registered root and nothing else — never a session worktree
+    /// inferred from the same project. Typed refusals (`detachedHEAD`, `operationInProgress`,
+    /// `unmergedIndex`, `notGitWorktree`, `bareRepository`) surface as
+    /// ``HydrangeaProjectCaptureError``; the service owns the admission, enrolment, owner and key
+    /// half of the same barrier.
+    ///
+    /// Callers must NOT already hold the project activity lease — this takes it, exactly as
+    /// ``snapshotProjectHistoryGroup(project:sessionID:repoPath:ref:ownerDeviceID:ownerGeneration:keyGeneration:reseed:)``
+    /// does.
+    ///
+    /// `exact` refuses the stat-cached change probe's verdict and makes the two fresh observations
+    /// unconditionally. The periodic pass leaves it false — that is the whole point of the probe —
+    /// and the dispatch barrier sets it, because a pin promises a *specific* working tree to
+    /// another device and must not rest an `unchanged` on a stat cache.
+    public func captureStableRootCheckout(
+        project: HydrangeaManifest.ProjectRef, rootPath: String, ownerDeviceID: String,
+        ownerGeneration: UInt64, keyGeneration: UInt64? = nil, exact: Bool = false
+    ) async throws -> RootCheckoutOutcome {
+        try await store.withProjectActivity(project: project.uuid) { [self] in
+            switch try await captureStableRootCheckoutWithActivity(
+                project: project, rootPath: rootPath, ownerDeviceID: ownerDeviceID,
+                ownerGeneration: ownerGeneration, keyGeneration: keyGeneration, exact: exact,
+                forceCheckpoint: false)
+            {
+            case .unstable:
+                return .unstable
+            case .unchanged(let checkout):
+                return .unchanged(checkout)
+            case .prepared(let prepared):
+                let storedKey = HydrangeaStoredHeadKey(head: prepared.checkout.head)
+                let hadPrevious = try await store.strictWriterHeads(projectUUID: project.uuid)[
+                    storedKey] != nil
+                if hadPrevious,
+                    prepared.checkout.head.retention?.v == HydrangeaHeadRetention.version,
+                    try await store.manifest(
+                        id: prepared.checkout.manifestID,
+                        projectUUID: project.uuid)?.parentManifest == nil
+                {
+                    try await store.advanceHeadWithRetention(prepared.checkout.head)
+                } else {
+                    try await store.advanceHead(prepared.checkout.head)
+                }
+                return .captured(prepared.checkout)
+            }
+        }
+    }
+
+    package func prepareStableRootCheckout(
+        project: HydrangeaManifest.ProjectRef, rootPath: String, ownerDeviceID: String,
+        ownerGeneration: UInt64, keyGeneration: UInt64? = nil, exact: Bool,
+        forceCheckpoint: Bool
+    ) async throws -> PreparedRootCheckoutOutcome {
+        try await store.withProjectActivity(project: project.uuid) { [self] in
+            try await captureStableRootCheckoutWithActivity(
+                project: project, rootPath: rootPath, ownerDeviceID: ownerDeviceID,
+                ownerGeneration: ownerGeneration, keyGeneration: keyGeneration, exact: exact,
+                forceCheckpoint: forceCheckpoint)
+        }
+    }
+
+    private func captureStableRootCheckoutWithActivity(
+        project: HydrangeaManifest.ProjectRef, rootPath: String, ownerDeviceID: String,
+        ownerGeneration: UInt64, keyGeneration: UInt64?, exact: Bool, forceCheckpoint: Bool
+    ) async throws -> PreparedRootCheckoutOutcome {
+        let projectUUID = project.uuid
+        guard let key = keyProvider(projectUUID) else {
+            throw HydrangeaStoreError.keyMissing(projectUUID)
+        }
+        let crypto = HydrangeaCrypto(projectKey: key)
+        let normalizedKeyGeneration = keyGeneration ?? 1
+
+        // Barrier step 1, the half git answers. `"true"`/`"false"` here are git's own output
+        // values, not Hydrangea vocabulary.
+        let insideResult = try await git.run(["rev-parse", "--is-inside-work-tree"], in: rootPath)
+        guard insideResult.ok,
+            insideResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "true"
+        else { throw HydrangeaProjectCaptureError.ineligible(.notGitWorktree) }
+        let bare = try await git.checked(["rev-parse", "--is-bare-repository"], in: rootPath)
+        guard bare == "false" else {
+            throw HydrangeaProjectCaptureError.ineligible(.bareRepository)
+        }
+        // Step 3's path half: THIS root's own git directory. A linked worktree's `.git` is a
+        // pointer file, and its in-progress operation markers and scratch indexes live in the
+        // directory that file names — not in the shared repository root.
+        guard let gitDirectory = HydrangeaGitWorktreeStateProbe.gitDirectory(
+            ofWorktree: rootPath)
+        else { throw HydrangeaProjectCaptureError.ineligible(.notGitWorktree) }
+
+        // Steps 2-6, through the persistent stat-cached index: the change probe. This runs *before*
+        // the observations the publish rests on because those are `.freshValidation` — no stat
+        // cache, so `add -A` re-reads and re-hashes every tracked and untracked byte. Running them
+        // unconditionally meant a project nobody had touched in a week re-hashed its entire
+        // multi-gigabyte checkout twice every cadence interval, forever, to conclude what a few
+        // thousand `stat` calls conclude here: nothing moved.
+        //
+        // Note what the probe does *not* do: it cannot authorize a capture. Everything below the
+        // fast path is unreached unless the probe found a change, and once reached, the two
+        // independent fresh observations run exactly as they always have.
+        let probe = try await observeRootState(
+            rootPath: rootPath, gitDirectory: gitDirectory, seedTip: nil,
+            policy: .persistentRootProbe)
+        let previousProbe = rootProbes[projectUUID]
+        rootProbes[projectUUID] = probe
+
+        // Lane state, read the same way the session stream reads its own.
+        let streamKey = HydrangeaStreamKey(
+            projectUUID: projectUUID, stream: .worktreeSnapshot, sessionID: nil)
+        let storedKey = HydrangeaStoredHeadKey(
+            streamKey: streamKey, writerDeviceID: ownerDeviceID)
+        _ = try await store.ensureRetentionLedger(project: projectUUID)
+        let previousHead = try await store.strictWriterHeads(projectUUID: projectUUID)[storedKey]
+        let laneHead = try await latestManifest(
+            key: streamKey, writerDeviceID: ownerDeviceID, generation: ownerGeneration)
+        // A head sealed under a different key generation is a different lane: nothing of it may be
+        // extended or negated from here. Same rule the segmented history producer applies.
+        let lane = (laneHead?.manifest.keyGeneration ?? 1) == normalizedKeyGeneration
+            ? laneHead : nil
+
+        // Unchanged: the lane's current manifest already records exactly this branch, tip and both
+        // trees, *and* nothing has moved since the probe this launch last took. Deliberately
+        // stricter than the session stream's tree-only comparison, so an unchanged root is still a
+        // faithful answer to "what is checked out here".
+        //
+        // This is not a weaker guarantee than the two-observation barrier below, it is the same
+        // one: the stored manifest's trees were themselves published only after two independent
+        // observations agreed, and the probe is a third, present-tense observation that agrees
+        // with them. What the barrier rules out is a tree that moved *during* a capture; two
+        // agreeing observations separated by the whole life of the manifest rule out strictly more
+        // than two separated by one pack.
+        //
+        // `quiet` is what keeps the probe's stat cache out of that argument. A probe that differs
+        // from the one before it — or the first probe of a launch, which has nothing to differ
+        // from — falls through to the fresh observations, so the cache is only ever trusted to
+        // confirm a state it already reported once and that the lane independently records.
+        let quiet = !exact && !forceCheckpoint && previousProbe == probe
+        let anchorsIntact = try await previousAnchorsExist(lane, in: rootPath)
+        if quiet, anchorsIntact, let lane, let previousHead, previousHead.manifestID == lane.id,
+            lane.manifest.branch == probe.branch, lane.manifest.branchTipSHA == probe.tipSHA,
+            lane.manifest.worktreeTreeSHA == probe.worktreeTree,
+            lane.manifest.indexTreeSHA == probe.indexTree
+        {
+            return .unchanged(
+                RootCheckout(
+                    manifestID: lane.id, head: previousHead, branch: probe.branch,
+                    tipSHA: probe.tipSHA))
+        }
+
+        // Steps 2-6: the first complete observation, through an index with no stat cache.
+        let first = try await observeRootState(
+            rootPath: rootPath, gitDirectory: gitDirectory, seedTip: nil)
+        // A publish rests on the fresh observations alone, so the probe must not outlive the one
+        // this capture is about to make: remembering `first` (which the second will confirm) is
+        // what lets the *next* tick compare like with like.
+        rootProbes[projectUUID] = first
+        // The fresh observation may disagree with the probe — a tree that moved between them, or a
+        // stat cache that was stale. Either way the lane may now already record this exact state,
+        // in which case there is nothing to pack.
+        if !forceCheckpoint, anchorsIntact, let lane, let previousHead,
+            previousHead.manifestID == lane.id,
+            lane.manifest.branch == first.branch, lane.manifest.branchTipSHA == first.tipSHA,
+            lane.manifest.worktreeTreeSHA == first.worktreeTree,
+            lane.manifest.indexTreeSHA == first.indexTree
+        {
+            return .unchanged(
+                RootCheckout(
+                    manifestID: lane.id, head: previousHead, branch: first.branch,
+                    tipSHA: first.tipSHA))
+        }
+
+        // Chain/checkpoint decisions, identical in shape to the session stream's: a chain whose
+        // anchor commits the repository's own `git gc` has reclaimed cannot be built on, a head
+        // with no recognised retention assertion has never been checkpointed, and a segment that
+        // has reached the cadence is cut before it grows deeper. One root capture is one snapshot
+        // group, so `segmentDepth` counting manifests *is* counting groups.
+        let chainCandidate = anchorsIntact ? lane : nil
+        let legacyChainHead =
+            previousHead.map {
+                $0.ownerGeneration <= ownerGeneration
+                    && $0.retention?.v != HydrangeaHeadRetention.version
+            } ?? false
+        let severed = chainCandidate == nil && previousHead != nil
+        var periodic = false
+        if chainCandidate != nil {
+            periodic =
+                try await segmentDepth(from: lane, projectUUID: projectUUID)
+                >= Self.checkpointSegmentDepth
+        }
+        let isCheckpoint = forceCheckpoint || legacyChainHead || severed || periodic
+        let chain = isCheckpoint ? nil : chainCandidate
+        let retention = await rootAdvertisedRetention(
+            storedKey: storedKey, previousHead: previousHead)
+
+        // Step 7: anchor commits, then the thin pack against the branch tip. Root history is
+        // produced before the root checkout, so `^tip` is a negative the restoring side provably
+        // holds — the same D1 coupling the session stream rides.
+        let seq = (laneHead?.manifest.snapshotSeq ?? 0) + 1
+        let env = Self.identityEnv
+        var wtArgs = ["-c", "commit.gpgsign=false", "commit-tree", first.worktreeTree]
+        if let prev = chain?.manifest.wtCommitSHA { wtArgs += ["-p", prev] }
+        wtArgs += ["-p", first.tipSHA, "-m", "hydrangea root wt snapshot seq=\(seq)"]
+        let wtCommit = try await git.checked(wtArgs, in: rootPath, env: env)
+
+        var idxArgs = ["-c", "commit.gpgsign=false", "commit-tree", first.indexTree]
+        if let prev = chain?.manifest.idxCommitSHA { idxArgs += ["-p", prev] }
+        idxArgs += ["-m", "hydrangea root idx snapshot seq=\(seq)"]
+        let idxCommit = try await git.checked(idxArgs, in: rootPath, env: env)
+
+        try await updateRootCheckoutAnchors(
+            projectUUID: projectUUID, wtCommit: wtCommit, idxCommit: idxCommit,
+            repoPath: rootPath)
+
+        var revs = [wtCommit, idxCommit]
+        if let prev = chain?.manifest.wtCommitSHA { revs.append("^\(prev)") }
+        if let prev = chain?.manifest.idxCommitSHA { revs.append("^\(prev)") }
+        revs.append("^\(first.tipSHA)")
+        let pack = try await packObjects(revs: revs, in: rootPath)
+
+        // Step 8: the second, independent observation. Scratch index B is seeded from the tip the
+        // first observation captured, so a moved tip shows up as a tip mismatch rather than as an
+        // unexplained tree difference. Nothing above this point has been stored or announced.
+        let second = try await observeRootState(
+            rootPath: rootPath, gitDirectory: gitDirectory, seedTip: first.tipSHA)
+        guard second == first else { return .unstable }
+
+        // Step 10: persist under the exact local writer epoch.
+        let shards = try await HydrangeaPayload.shard(
+            pack, projectUUID: projectUUID, crypto: crypto, store: store)
+        let manifest = HydrangeaManifest(
+            project: project, stream: .worktreeSnapshot, sessionID: nil, branch: first.branch,
+            ownerDeviceID: ownerDeviceID, ownerGeneration: ownerGeneration, snapshotSeq: seq,
+            parentManifest: chain?.id, branchTipSHA: first.tipSHA, wtCommitSHA: wtCommit,
+            worktreeTreeSHA: first.worktreeTree, idxCommitSHA: idxCommit,
+            indexTreeSHA: first.indexTree, payloadKind: .gitPack, shards: shards,
+            createdAtMs: Self.nowMs(), keyGeneration: keyGeneration)
+        let manifestID = try await putManifest(manifest, crypto: crypto)
+        // Built from the manifest's own head, never from the retention-only helper the session
+        // stream uses: this lane is writer-discriminated, so dropping `ownerDeviceID` or
+        // `keyGeneration` here would publish into a keyless lane beside the writer's own.
+        let base = manifest.head(manifestID: manifestID)
+        let newHead = HydrangeaHead(
+            key: base.key, manifestID: base.manifestID, ownerGeneration: base.ownerGeneration,
+            snapshotSeq: base.snapshotSeq, keyMissing: base.keyMissing,
+            retention: isCheckpoint
+                ? Self.checkpointRetention(
+                    base: retention, severing: previousHead, successor: manifestID)
+                : retention,
+            ownerDeviceID: base.ownerDeviceID, keyGeneration: base.keyGeneration)
+        return .prepared(
+            PreparedRootCheckout(
+                checkout: RootCheckout(
+                manifestID: manifestID, head: newHead, branch: first.branch,
+                tipSHA: first.tipSHA)))
+    }
+
+    /// Everything two independent passes must agree on before a root capture may be persisted.
+    /// Operation markers and unmerged entries are deliberately absent: they are *refusals*, not
+    /// comparisons — a capture never proceeds far enough to compare them.
+    private struct RootObservation: Equatable {
+        let branch: String
+        let tipSHA: String
+        /// Digest of the raw `status --porcelain=v2 --no-renames --untracked-files=all` bytes.
+        let porcelainDigest: String
+        /// The staged tree. Never nil: an unmerged real index is refused before this is built.
+        let indexTree: String
+        /// Digest of the real index file's bytes, taken after `write-tree` completed.
+        let indexFileDigest: String
+        /// The working-files tree, built through a fresh throwaway index.
+        let worktreeTree: String
+    }
+
+    /// One complete root observation — barrier steps 2 through 6, in that order. `seedTip` seeds
+    /// the fresh scratch index; nil means "seed from the tip this observation just resolved",
+    /// which is right for the first observation and wrong for the second (which must be seeded
+    /// from the first's tip so a moved tip is reported as a tip mismatch).
+    ///
+    /// `policy` is `.freshValidation` for the two observations a publish rests on and
+    /// `.persistentRootProbe` for the cheap change probe that decides whether to make them. The
+    /// steps are identical either way — same refusals, same fields, in the same order — because
+    /// the probe has to be able to stand in for an observation in the one place it is trusted:
+    /// deciding that nothing has changed.
+    private func observeRootState(
+        rootPath: String, gitDirectory: String, seedTip: String?,
+        policy: TwoTreeIndexPolicy = .freshValidation
+    ) async throws -> RootObservation {
+        // Step 2. A failed symbolic ref is a detached HEAD; a branch is never fabricated.
+        let branchResult = try await git.run(
+            ["symbolic-ref", "--quiet", "--short", "HEAD"], in: rootPath)
+        let branch = branchResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard branchResult.ok, !branch.isEmpty else {
+            throw HydrangeaProjectCaptureError.ineligible(.detachedHEAD)
+        }
+        let tipSHA = try await git.checked(["rev-parse", "HEAD"], in: rootPath)
+
+        // Step 3. Mid-flight multi-step operations make the working tree a record of git's
+        // scratch state rather than of the user's work.
+        if let operation = HydrangeaGitWorktreeStateProbe.operationInProgress(
+            atGitDirectory: gitDirectory)
+        {
+            throw HydrangeaProjectCaptureError.ineligible(
+                .operationInProgress(operation.rawValue))
+        }
+
+        // Step 4. Root exactness never collapses stage 1/2/3 entries into one.
+        let unmerged = try await git.checked(["ls-files", "-u"], in: rootPath)
+        guard unmerged.isEmpty else {
+            throw HydrangeaProjectCaptureError.ineligible(.unmergedIndex)
+        }
+
+        // Steps 5 and 6. Porcelain bytes first (it may refresh the real index), then both trees,
+        // then the real index file's digest — which is what "after `write-tree` has completed"
+        // requires. The scratch work in between cannot touch the real index: it runs entirely
+        // under `GIT_INDEX_FILE`.
+        let porcelainDigest = try await rootPorcelainDigest(rootPath: rootPath)
+        let trees = try await buildTwoTreeSnapshot(
+            worktree: rootPath, seedTip: seedTip ?? tipSHA, policy: policy)
+        guard let indexTree = trees.indexTree, !trees.indexUnavailable else {
+            throw HydrangeaProjectCaptureError.ineligible(.unmergedIndex)
+        }
+        let indexPath = try await git.checked(
+            ["rev-parse", "--path-format=absolute", "--git-path", "index"], in: rootPath)
+        let indexBytes = (try? Data(contentsOf: URL(fileURLWithPath: indexPath))) ?? Data()
+
+        return RootObservation(
+            branch: branch, tipSHA: tipSHA, porcelainDigest: porcelainDigest,
+            indexTree: indexTree, indexFileDigest: HydrangeaCrypto.blobID(indexBytes),
+            worktreeTree: trees.worktreeTree)
+    }
+
+    /// The porcelain v2 bytes, hashed rather than held: an untracked-files=all listing of a large
+    /// checkout is arbitrarily long, and only equality between two observations is ever asked.
+    private func rootPorcelainDigest(rootPath: String) async throws -> String {
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hydrangea-root-status-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let result = try await git.runRedirected(
+            ["status", "--porcelain=v2", "--no-renames", "--untracked-files=all"],
+            in: rootPath, stdoutFile: file)
+        guard result.ok else {
+            throw GitError.commandFailed(
+                command: "git status --porcelain=v2 --no-renames --untracked-files=all",
+                status: result.status, stderr: result.stderr)
+        }
+        return HydrangeaCrypto.blobID((try? Data(contentsOf: file)) ?? Data())
+    }
+
+    /// The root lane's anchor refs, scoped by canonical uppercase project UUID. The UUID scoping
+    /// is load-bearing: two separately registered linked worktrees of one repository share an
+    /// object database, so an unscoped name would have each overwrite the other's anchor.
+    ///
+    /// Deliberately not routed through ``isSafeAnchorRefComponent(_:)``: that helper exists to
+    /// contain caller-supplied *session IDs*, and neither component here is caller-supplied —
+    /// `"root-checkout"` is a literal and `UUID.uuidString` is canonical uppercase hex by
+    /// construction.
+    private static let rootCheckoutAnchorComponent = "root-checkout"
+
+    private func legacyRootCheckoutAnchorRef(
+        projectUUID: UUID, leaf: HydrangeaAnchorRefLeaf
+    ) -> String {
+        "refs/nucleic/carbon/\(Self.rootCheckoutAnchorComponent)/\(projectUUID.uuidString)/"
+            + leaf.rawValue
+    }
+
+    private func currentRootCheckoutAnchorRef(
+        projectUUID: UUID, leaf: HydrangeaAnchorRefLeaf
+    ) -> String {
+        "refs/nucleic/hydrangea/\(Self.rootCheckoutAnchorComponent)/\(projectUUID.uuidString)/"
+            + leaf.rawValue
+    }
+
+    /// Point the root lane's anchors at this capture's commits. Carbon remains authoritative
+    /// during dual maintenance, exactly as for session anchors.
+    private func updateRootCheckoutAnchors(
+        projectUUID: UUID, wtCommit: String, idxCommit: String, repoPath: String
+    ) async throws {
+        guard dualRefMaintenanceActivated else {
+            try await git.checked(
+                [
+                    "update-ref",
+                    legacyRootCheckoutAnchorRef(projectUUID: projectUUID, leaf: .wt), wtCommit,
+                ], in: repoPath)
+            try await git.checked(
+                [
+                    "update-ref",
+                    legacyRootCheckoutAnchorRef(projectUUID: projectUUID, leaf: .idx), idxCommit,
+                ], in: repoPath)
+            return
+        }
+        try await runAnchorRefTransaction(
+            [
+                .update(
+                    ref: legacyRootCheckoutAnchorRef(projectUUID: projectUUID, leaf: .wt),
+                    oid: wtCommit),
+                .update(
+                    ref: currentRootCheckoutAnchorRef(projectUUID: projectUUID, leaf: .wt),
+                    oid: wtCommit),
+                .update(
+                    ref: legacyRootCheckoutAnchorRef(projectUUID: projectUUID, leaf: .idx),
+                    oid: idxCommit),
+                .update(
+                    ref: currentRootCheckoutAnchorRef(projectUUID: projectUUID, leaf: .idx),
+                    oid: idxCommit),
+            ], repoPath: repoPath)
+    }
+
+    /// ``advertisedRetention(key:previousHead:)`` for a writer-discriminated lane. The stream-key
+    /// projection that one uses resolves only when a stream has exactly one page, which is
+    /// precisely what a project-scoped stream with several writers does not have.
+    private func rootAdvertisedRetention(
+        storedKey: HydrangeaStoredHeadKey, previousHead: HydrangeaHead?
+    ) async -> HydrangeaHeadRetention {
+        if let page = await store.retentionLedger(project: storedKey.streamKey.projectUUID)?[
+            storedKey], !page.legacyWriterGap, let rehydrated = page.rehydratedRetention()
+        {
+            return Self.sortedRetention(rehydrated.retainedRestoreRoots)
+        }
+        if let declared = previousHead?.retention, declared.v == HydrangeaHeadRetention.version {
+            return Self.sortedRetention(declared.retainedRestoreRoots)
+        }
+        return HydrangeaHeadRetention(retainedRestoreRoots: [])
+    }
+
     // MARK: - history (§6.6)
 
     /// Produce a history manifest when a branch tip moved. `ref` is a session branch (with
@@ -454,7 +1083,8 @@ public actor HydrangeaSnapshotter {
         let crypto = HydrangeaCrypto(projectKey: key)
         let chainKey = HydrangeaStreamKey(
             projectUUID: projectUUID, stream: .history, sessionID: sessionID)
-        let previous = try await latestManifest(key: chainKey, generation: ownerGeneration)
+        let previous = try await latestManifest(
+            key: chainKey, writerDeviceID: ownerDeviceID, generation: ownerGeneration)
 
         let newTip = try await git.checked(["rev-parse", ref], in: repoPath)
         // Dedup against the newest manifest covering THIS ref: the per-project chain
@@ -486,6 +1116,745 @@ public actor HydrangeaSnapshotter {
         return try await persist(manifest, crypto: crypto)
     }
 
+    // MARK: - Segmented self-contained project history
+
+    /// One stored capture group: every segment of it, in sorted segment order.
+    public struct ProjectHistoryGroup: Sendable, Equatable {
+        /// Canonical uppercase UUID shared by every segment of this group.
+        public let captureID: String
+        /// Full `refs/heads/...` ref this group promises.
+        public let ref: String
+        public let branchTipSHA: String
+        public let coverage: HydrangeaHistoryCoverage
+        /// Segment manifest IDs in segment order; the last one is the new lane head.
+        public let segmentManifestIDs: [String]
+        public let firstSnapshotSeq: UInt64
+        public let lastSnapshotSeq: UInt64
+        /// Summed ciphertext of every segment (checked).
+        public let totalCiphertextBytes: UInt64
+        /// Segments whose ciphertext exceeds the relay limit because they hold a single
+        /// indivisible object: legal, but reachable only over a direct link.
+        public let directLinkRequiredSegments: [UInt32]
+
+        /// The manifest the lane head now names.
+        public var headManifestID: String { segmentManifestIDs[segmentManifestIDs.count - 1] }
+    }
+
+    public enum ProjectHistoryOutcome: Sendable, Equatable {
+        /// The exact lane already represents this ref at this tip and no reseed is owed.
+        case unchanged
+        case captured(ProjectHistoryGroup)
+    }
+
+    public struct PreparedProjectHistoryCapture: Sendable, Equatable {
+        public let head: HydrangeaHead
+        public let groups: [ProjectHistoryGroup]
+        public let branchIndexWriter: HydrangeaHistoryBranchIndex.Writer
+    }
+
+    public enum PreparedProjectHistoryCaptureOutcome: Sendable, Equatable {
+        case unchanged
+        case prepared(PreparedProjectHistoryCapture)
+    }
+
+    private final class ProjectHistoryBudgetMeter: @unchecked Sendable {
+        let budget: HydrangeaProjectHistoryCaptureBudget
+        let startedAt: UInt64
+        var traversedObjects: UInt64 = 0
+        var expandedObjectBytes: UInt64 = 0
+        var ciphertextBytes: UInt64 = 0
+        var segments: UInt64 = 0
+
+        init(_ budget: HydrangeaProjectHistoryCaptureBudget) {
+            self.budget = budget
+            self.startedAt = DispatchTime.now().uptimeNanoseconds
+        }
+
+        func remainingSeconds() throws -> TimeInterval {
+            let now = DispatchTime.now().uptimeNanoseconds
+            let elapsedNanos = now >= startedAt ? now - startedAt : 0
+            let limitNanos = budget.maxElapsedSeconds.multipliedReportingOverflow(by: 1_000_000_000)
+            if limitNanos.overflow || elapsedNanos < limitNanos.partialValue {
+                if limitNanos.overflow { return GitRunner.defaultTimeout }
+                return max(0.001, Double(limitNanos.partialValue - elapsedNanos) / 1_000_000_000)
+            }
+            throw elapsedError(elapsedNanos: elapsedNanos)
+        }
+
+        func elapsedError(elapsedNanos: UInt64? = nil) -> HydrangeaProjectHistoryError {
+            let elapsed = elapsedNanos ?? max(
+                DispatchTime.now().uptimeNanoseconds, startedAt) - startedAt
+            let roundedUp = elapsed == 0 ? 0 : (elapsed - 1) / 1_000_000_000 + 1
+            let crossed = budget.maxElapsedSeconds.addingReportingOverflow(1)
+            return .captureBudgetExceeded(
+                dimension: .elapsedSeconds, limit: budget.maxElapsedSeconds,
+                observedAtLeast: max(roundedUp, crossed.overflow ? UInt64.max : crossed.partialValue))
+        }
+
+        func recordObject(expandedBytes: UInt64) throws {
+            if expandedBytes > budget.maxSingleObjectBytes {
+                throw HydrangeaProjectHistoryError.captureBudgetExceeded(
+                    dimension: .singleObjectBytes, limit: budget.maxSingleObjectBytes,
+                    observedAtLeast: expandedBytes)
+            }
+            traversedObjects = try checkedTotal(
+                traversedObjects, adding: 1, limit: budget.maxTraversedObjects,
+                dimension: .objectCount)
+            expandedObjectBytes = try checkedTotal(
+                expandedObjectBytes, adding: expandedBytes,
+                limit: budget.maxExpandedObjectBytes, dimension: .expandedObjectBytes)
+        }
+
+        func recordSegment(ciphertext: UInt64) throws {
+            segments = try checkedTotal(
+                segments, adding: 1, limit: UInt64(budget.maxSegments), dimension: .segmentCount)
+            ciphertextBytes = try checkedTotal(
+                ciphertextBytes, adding: ciphertext, limit: budget.maxCiphertextBytes,
+                dimension: .ciphertextBytes)
+        }
+
+        private func checkedTotal(
+            _ current: UInt64, adding value: UInt64, limit: UInt64,
+            dimension: HydrangeaProjectHistoryBudgetDimension
+        ) throws -> UInt64 {
+            let sum = current.addingReportingOverflow(value)
+            guard !sum.overflow, sum.partialValue <= limit else {
+                throw HydrangeaProjectHistoryError.captureBudgetExceeded(
+                    dimension: dimension, limit: limit,
+                    observedAtLeast: sum.overflow ? UInt64.max : sum.partialValue)
+            }
+            return sum.partialValue
+        }
+    }
+
+    private struct PreparedProjectHistoryGroupState {
+        let group: ProjectHistoryGroup
+        let head: HydrangeaHead
+        let manifest: HydrangeaManifest
+        let branchIndexWriter: HydrangeaHistoryBranchIndex.Writer
+    }
+
+    /// Capture one project-history group for `ref`: a set of packs each of which indexes on its
+    /// own, sharded, stored, and published as **one** head — the group's final segment.
+    ///
+    /// Project-only by construction. A session's history keeps the origin-safe thin-pack behavior
+    /// of ``snapshotHistory(project:sessionID:repoPath:ref:baseSHA:originSafeSHA:ownerDeviceID:ownerGeneration:)``,
+    /// so a non-nil `sessionID` is refused here rather than quietly given segmented semantics.
+    ///
+    /// `reseed` forces `full` coverage (parentless) for a lane that already has a head; a lane
+    /// with no head at this generation is a new writer epoch and is always `full`.
+    ///
+    /// `laneRestarted` says that *this pass* has already restarted the lane (or is about to), so
+    /// the unchanged fast path below must not fire for this ref. It is separate from `reseed`
+    /// because exactly one ref in a reseeding pass carries the `full`, and every other promised
+    /// ref still has to be re-proven against the chain that ref just started: its tip has not
+    /// moved, so without this it would be skipped, and the restarted chain would hold nothing
+    /// proving it. A pin promises every branch it lists, so one reseed pass has to leave every
+    /// promised ref proven — a half-reseeded set is a project that is silently never ready.
+    public func snapshotProjectHistoryGroup(
+        project: HydrangeaManifest.ProjectRef, sessionID: String?, repoPath: String, ref: String,
+        ownerDeviceID: String, ownerGeneration: UInt64, keyGeneration: UInt64? = nil,
+        reseed: Bool = false, laneRestarted: Bool = false
+    ) async throws -> ProjectHistoryOutcome {
+        guard sessionID == nil else { throw HydrangeaProjectHistoryError.sessionScoped }
+        return try await store.withProjectActivity(project: project.uuid) { [self] in
+            let meter = ProjectHistoryBudgetMeter(.standard)
+            let outcome = try await prepareProjectHistoryCaptureWithActivity(
+                project: project, repoPath: repoPath, refs: [ref],
+                ownerDeviceID: ownerDeviceID, ownerGeneration: ownerGeneration,
+                keyGeneration: keyGeneration, reseed: reseed, meter: meter,
+                forceCaptureExistingRefs: laneRestarted)
+            switch outcome {
+            case .unchanged:
+                return .unchanged
+            case .prepared(let prepared):
+                try await store.advanceHead(prepared.head)
+                let index = (await store.historyBranchIndex(projectUUID: project.uuid)
+                    ?? HydrangeaHistoryBranchIndex(writers: []))
+                    .replacing(writer: prepared.branchIndexWriter)
+                try await store.replaceHistoryBranchIndex(index, projectUUID: project.uuid)
+                guard let group = prepared.groups.last else {
+                    throw HydrangeaProjectHistoryError.emptyGroup
+                }
+                return .captured(group)
+            }
+        }
+    }
+
+    package func prepareProjectHistoryCapture(
+        project: HydrangeaManifest.ProjectRef,
+        repoPath: String,
+        refs: [String],
+        ownerDeviceID: String,
+        ownerGeneration: UInt64,
+        keyGeneration: UInt64? = nil,
+        reseed: Bool,
+        budget: HydrangeaProjectHistoryCaptureBudget
+    ) async throws -> PreparedProjectHistoryCaptureOutcome {
+        let meter = ProjectHistoryBudgetMeter(budget)
+        return try await withThrowingTaskGroup(
+            of: PreparedProjectHistoryCaptureOutcome.self
+        ) { group in
+            group.addTask { [self] in
+                try await store.withProjectActivity(project: project.uuid) { [self] in
+                    try await prepareProjectHistoryCaptureWithActivity(
+                        project: project, repoPath: repoPath, refs: refs,
+                        ownerDeviceID: ownerDeviceID, ownerGeneration: ownerGeneration,
+                        keyGeneration: keyGeneration, reseed: reseed, meter: meter,
+                        forceCaptureExistingRefs: false)
+                }
+            }
+            group.addTask {
+                let seconds = budget.maxElapsedSeconds
+                if seconds > UInt64.max / 1_000_000_000 {
+                    try await Task.sleep(nanoseconds: UInt64.max)
+                } else if seconds > 0 {
+                    try await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+                }
+                throw meter.elapsedError()
+            }
+            guard let first = try await group.next() else {
+                throw HydrangeaProjectHistoryError.emptyGroup
+            }
+            group.cancelAll()
+            return first
+        }
+    }
+
+    private func prepareProjectHistoryCaptureWithActivity(
+        project: HydrangeaManifest.ProjectRef, repoPath: String, refs: [String],
+        ownerDeviceID: String, ownerGeneration: UInt64, keyGeneration: UInt64?, reseed: Bool,
+        meter: ProjectHistoryBudgetMeter, forceCaptureExistingRefs: Bool
+    ) async throws -> PreparedProjectHistoryCaptureOutcome {
+        if refs.isEmpty {
+            if reseed { throw HydrangeaProjectHistoryError.emptyGroup }
+            return .unchanged
+        }
+        let normalizedKeyGeneration = keyGeneration ?? 1
+        let chainKey = HydrangeaStreamKey(
+            projectUUID: project.uuid, stream: .history, sessionID: nil)
+        let durableLaneHead = try await latestManifest(
+            key: chainKey, writerDeviceID: ownerDeviceID, generation: ownerGeneration)
+        var lane = (durableLaneHead?.manifest.keyGeneration ?? 1) == normalizedKeyGeneration
+            ? durableLaneHead : nil
+        var branchWriter = try await latestProjectHistoryByBranch(
+            projectUUID: project.uuid, laneHead: lane, writerDeviceID: ownerDeviceID,
+            ownerGeneration: ownerGeneration, keyGeneration: normalizedKeyGeneration)
+        var groups: [ProjectHistoryGroup] = []
+        var finalHead: HydrangeaHead?
+
+        for (index, ref) in refs.enumerated() {
+            try Task.checkCancellation()
+            _ = try meter.remainingSeconds()
+            let prepared = try await prepareProjectHistoryGroupWithActivity(
+                project: project, repoPath: repoPath, ref: ref,
+                ownerDeviceID: ownerDeviceID, ownerGeneration: ownerGeneration,
+                keyGeneration: keyGeneration, reseed: reseed && index == 0,
+                laneRestarted: forceCaptureExistingRefs || reseed, laneHead: lane,
+                durableLaneHead: durableLaneHead, laneBranches: branchWriter, meter: meter)
+            guard let prepared else { continue }
+            groups.append(prepared.group)
+            finalHead = prepared.head
+            lane = (prepared.head.manifestID, prepared.manifest)
+            branchWriter = prepared.branchIndexWriter
+        }
+        guard let finalHead else { return .unchanged }
+        return .prepared(
+            PreparedProjectHistoryCapture(
+                head: finalHead, groups: groups, branchIndexWriter: branchWriter))
+    }
+
+    private func prepareProjectHistoryGroupWithActivity(
+        project: HydrangeaManifest.ProjectRef, repoPath: String, ref: String,
+        ownerDeviceID: String, ownerGeneration: UInt64, keyGeneration: UInt64?, reseed: Bool,
+        laneRestarted: Bool,
+        laneHead: (id: String, manifest: HydrangeaManifest)?,
+        durableLaneHead: (id: String, manifest: HydrangeaManifest)?,
+        laneBranches: HydrangeaHistoryBranchIndex.Writer,
+        meter: ProjectHistoryBudgetMeter
+    ) async throws -> PreparedProjectHistoryGroupState? {
+        let projectUUID = project.uuid
+        guard let key = keyProvider(projectUUID) else {
+            throw HydrangeaStoreError.keyMissing(projectUUID)
+        }
+        guard HydrangeaHistoryBranchIndex.isFullBranchRef(ref) else {
+            throw HydrangeaProjectHistoryError.invalidBranchRef(ref)
+        }
+        let crypto = HydrangeaCrypto(projectKey: key)
+        // Step 1: resolve the tip once, and validate it before it is ever handed to git again.
+        let newTip = try await historyChecked(["rev-parse", ref], in: repoPath, meter: meter)
+        guard Self.isObjectID(newTip) else {
+            throw HydrangeaProjectHistoryError.invalidObjectID(newTip)
+        }
+
+        let sameRef = laneBranches.branches.first { $0.ref == ref }
+        if !reseed, !laneRestarted, laneHead != nil, sameRef?.tipSHA == newTip { return nil }
+
+        // Step 2: coverage and parent are fixed *before* enumeration, so the negatives below can
+        // never disagree with what the group claims to cover.
+        let coverage: HydrangeaHistoryCoverage =
+            (reseed || laneHead == nil) ? .full : .selfContainedDelta
+        let parentManifest: String? = coverage == .full ? nil : laneHead?.id
+        var negatives: [String] = []
+        if coverage == .selfContainedDelta {
+            // Only tips this exact lane proves it already holds: the prior group tip, and the
+            // prior same-ref tip. The cache contributed the latter only after being validated
+            // against this lane head — it is never a negative on its own authority.
+            if let priorGroupTip = laneHead?.manifest.branchTipSHA,
+                Self.isObjectID(priorGroupTip)
+            {
+                negatives.append(priorGroupTip)
+            }
+            if let sameRefTip = sameRef?.tipSHA, Self.isObjectID(sameRefTip),
+                !negatives.contains(sameRefTip)
+            {
+                negatives.append(sameRefTip)
+            }
+        }
+
+        let scratch = try Self.makeScratchDirectory()
+        var retainedPacks: [URL] = []
+        defer {
+            for pack in retainedPacks { try? FileManager.default.removeItem(at: pack) }
+            try? FileManager.default.removeItem(at: scratch)
+        }
+
+        // Steps 3-5: enumerate, normalize with a bounded external merge, and plan the batches
+        // from git's own reported sizes.
+        let objects = try await enumerateProjectHistoryObjects(
+            tip: newTip, negatives: negatives, in: repoPath, scratch: scratch, meter: meter)
+        let batches = try await planProjectHistoryBatches(
+            objects: objects, in: repoPath, scratch: scratch, meter: meter)
+
+        // Steps 6-9: repack, shard, and bisect until every segment fits — or is one object.
+        var segments: [SegmentPayload] = []
+        for batch in batches {
+            segments += try await packProjectHistorySegments(
+                batch: batch, in: repoPath, scratch: scratch, projectUUID: projectUUID,
+                crypto: crypto, meter: meter)
+        }
+        retainedPacks = segments.compactMap(\.packFile)
+        if segments.isEmpty {
+            // A moved-but-nothing-new ref is still a real capture: one zero-shard metadata
+            // segment represents it rather than the group vanishing.
+            segments = [
+                SegmentPayload(shards: [], ciphertextBytes: 0, objectCount: 0, packFile: nil)
+            ]
+            try meter.recordSegment(ciphertext: 0)
+        }
+        guard segments.count <= UInt32.max else {
+            throw HydrangeaProjectHistoryError.tooManySegments(segments.count)
+        }
+        let count = UInt32(segments.count)
+
+        // Step 10: one capture ID, sorted segment order, contiguous checked sequences.
+        let captureID = UUID().uuidString
+        // Sequences belong to the *head*, not to the key generation: the stored head key is
+        // (stream, writer) alone, so a re-keyed lane still has to climb above what the old key
+        // published or the store rejects it as stale. Only a new owner generation — which
+        // `latestManifest` filters out entirely — opens an epoch that restarts at 1.
+        var seq = durableLaneHead?.manifest.snapshotSeq ?? 0
+        if let stagedSeq = laneHead?.manifest.snapshotSeq { seq = max(seq, stagedSeq) }
+        var parent = parentManifest
+        var manifestIDs: [String] = []
+        var total: UInt64 = 0
+        var directLinkRequired: [UInt32] = []
+        var finalManifest: HydrangeaManifest?
+        for (offset, segment) in segments.enumerated() {
+            try Task.checkCancellation()
+            _ = try meter.remainingSeconds()
+            let (next, overflow) = seq.addingReportingOverflow(1)
+            guard !overflow else { throw HydrangeaProjectHistoryError.sequenceOverflow }
+            seq = next
+            let (sum, sumOverflow) = total.addingReportingOverflow(segment.ciphertextBytes)
+            guard !sumOverflow else { throw HydrangeaProjectHistoryError.byteCountOverflow }
+            total = sum
+            if segment.ciphertextBytes > HydrangeaSyncCoordinator.defaultRelayPayloadLimit {
+                directLinkRequired.append(UInt32(offset))
+            }
+            let manifest = HydrangeaManifest(
+                project: project, stream: .history, sessionID: nil, branch: ref,
+                ownerDeviceID: ownerDeviceID, ownerGeneration: ownerGeneration, snapshotSeq: seq,
+                parentManifest: parent, branchTipSHA: newTip, payloadKind: .gitPack,
+                shards: segment.shards, createdAtMs: Self.nowMs(), keyGeneration: keyGeneration,
+                historySegment: HydrangeaHistorySegment(
+                    captureID: captureID, index: UInt32(offset), count: count,
+                    coverage: coverage))
+            // Step 11: every segment is stored, and none of them is announced. Only the final
+            // manifest, below, becomes a head — a throw anywhere in this loop leaves the old one.
+            let id = try await putManifest(manifest, crypto: crypto)
+            manifestIDs.append(id)
+            parent = id
+            finalManifest = manifest
+        }
+        guard let headManifest = finalManifest, let headID = manifestIDs.last else {
+            throw HydrangeaProjectHistoryError.emptyGroup
+        }
+        let head = headManifest.head(manifestID: headID)
+
+        // Step 12: the cache candidate is returned without publication. The caller writes it only
+        // cache describing the previous head — stale, discarded, and rebuilt. What goes back is
+        // the lane view this capture actually used (rebuilt from manifests when the file was
+        // missing or untrustworthy), so a destroyed cache is repaired rather than replaced by a
+        // one-ref stub. Other writers' lanes are carried across untouched.
+        //
+        // A `full` group is the exception, and it has to be: it is parentless, so the chain it
+        // starts reaches none of the manifests the old chain's entries name. Carrying those
+        // entries forward left every *other* ref in the cache pointing at a pre-restart tip, and
+        // the next capture of one of those refs happily negated against it — producing a group
+        // labelled `selfContainedDelta` whose negative is not in its own chain, which is to say
+        // not self-contained at all, and which `validatedProjectPin` then declared ready. The
+        // restart empties the lane so the only entries in it are ones this chain actually proves.
+        let laneBefore = coverage == .full
+            ? HydrangeaHistoryBranchIndex.Writer(
+                writerDeviceID: laneBranches.writerDeviceID,
+                ownerGeneration: laneBranches.ownerGeneration,
+                keyGeneration: laneBranches.keyGeneration, branches: [])
+            : laneBranches
+        let updatedWriter = laneBefore.replacing(
+            branch: HydrangeaHistoryBranchIndex.Branch(
+                ref: ref, manifestID: headID, tipSHA: newTip, snapshotSeq: seq))
+
+        return PreparedProjectHistoryGroupState(
+            group: ProjectHistoryGroup(
+                captureID: captureID, ref: ref, branchTipSHA: newTip, coverage: coverage,
+                segmentManifestIDs: manifestIDs,
+                firstSnapshotSeq: seq - UInt64(segments.count) + 1, lastSnapshotSeq: seq,
+                totalCiphertextBytes: total, directLinkRequiredSegments: directLinkRequired),
+            head: head, manifest: headManifest, branchIndexWriter: updatedWriter)
+    }
+
+    /// One packed, sharded segment awaiting its manifest.
+    private struct SegmentPayload {
+        let shards: [HydrangeaManifest.ShardRef]
+        let ciphertextBytes: UInt64
+        let objectCount: Int
+        /// Retained until the whole group's bisection has settled and `count` is known.
+        let packFile: URL?
+    }
+
+    /// A candidate segment's object IDs, newline-delimited on disk in sorted order. Batches live
+    /// in files, never in arrays: the whole point of the producer is that its memory does not
+    /// scale with how much history it is capturing.
+    private struct ObjectBatch {
+        let url: URL
+        let count: Int
+    }
+
+    private func historyChecked(
+        _ args: [String], in repoPath: String, meter: ProjectHistoryBudgetMeter
+    ) async throws -> String {
+        let remaining = try meter.remainingSeconds()
+        do {
+            return try await git.checked(
+                args, in: repoPath, timeout: min(GitRunner.defaultTimeout, remaining))
+        } catch let error as GitError {
+            if case .timedOut = error, remaining <= GitRunner.defaultTimeout {
+                throw meter.elapsedError()
+            }
+            throw error
+        }
+    }
+
+    private func historyRunRedirected(
+        _ args: [String], in repoPath: String, stdinFile: URL? = nil,
+        stdoutFile: URL? = nil, meter: ProjectHistoryBudgetMeter
+    ) async throws -> GitCommandResult {
+        let remaining = try meter.remainingSeconds()
+        do {
+            return try await git.runRedirected(
+                args, in: repoPath, stdinFile: stdinFile, stdoutFile: stdoutFile,
+                timeout: min(GitRunner.defaultTimeout, remaining))
+        } catch let error as GitError {
+            if case .timedOut = error, remaining <= GitRunner.defaultTimeout {
+                throw meter.elapsedError()
+            }
+            throw error
+        }
+    }
+
+    /// Steps 3 and 4: enumerate the group's objects and normalize them to one sorted, deduplicated,
+    /// newline-delimited file, using fixed-size in-memory runs and a streaming k-way merge. The
+    /// complete list is never an `[String]` or a `Data`, and the order is raw-byte order rather
+    /// than anything a locale could reinterpret.
+    private func enumerateProjectHistoryObjects(
+        tip: String, negatives: [String], in repoPath: String, scratch: URL,
+        meter: ProjectHistoryBudgetMeter
+    ) async throws -> ObjectBatch {
+        let raw = scratch.appendingPathComponent("objects-raw")
+        var args = ["rev-list", "--objects", "--no-object-names", tip]
+        args += negatives.map { "^\($0)" }
+        let result = try await historyRunRedirected(
+            args, in: repoPath, stdoutFile: raw, meter: meter)
+        guard result.ok else {
+            throw GitError.commandFailed(
+                command: "git rev-list --objects --no-object-names", status: result.status,
+                stderr: result.stderr)
+        }
+        defer { try? FileManager.default.removeItem(at: raw) }
+
+        // Pass 1: fixed-size runs, sorted and deduplicated bytewise in memory.
+        var runs: [URL] = []
+        var run: [[UInt8]] = []
+        run.reserveCapacity(Self.historyRunObjectLimit)
+        let reader = try ByteLineReader(url: raw)
+        defer { reader.close() }
+        func flushRun() throws {
+            guard !run.isEmpty else { return }
+            run.sort { Self.bytesLess($0, $1) }
+            let url = scratch.appendingPathComponent("objects-run-\(runs.count)")
+            let writer = try ByteLineWriter(url: url)
+            var previous: [UInt8]?
+            for line in run where line != previous {
+                try writer.write(line)
+                previous = line
+            }
+            try writer.finish()
+            runs.append(url)
+            run.removeAll(keepingCapacity: true)
+        }
+        while let line = try reader.next() {
+            try Task.checkCancellation()
+            _ = try meter.remainingSeconds()
+            run.append(line)
+            if run.count == Self.historyRunObjectLimit { try flushRun() }
+        }
+        try flushRun()
+        reader.close()
+
+        // Pass 2: streaming k-way merge into one sorted, deduplicated file.
+        let sorted = scratch.appendingPathComponent("objects-sorted")
+        defer { for url in runs { try? FileManager.default.removeItem(at: url) } }
+        let count = try Self.mergeSortedRuns(runs, into: sorted)
+        return ObjectBatch(url: sorted, count: count)
+    }
+
+    /// Step 5: ask git for every object's real size and cut the initial batches greedily in sorted
+    /// order. The comparison is `nextSize > limit - runningSize` — subtraction on the limit, so a
+    /// pathological size can never wrap a sum into looking small.
+    private func planProjectHistoryBatches(
+        objects: ObjectBatch, in repoPath: String, scratch: URL,
+        meter: ProjectHistoryBudgetMeter
+    ) async throws -> [ObjectBatch] {
+        guard objects.count > 0 else { return [] }
+        let checked = scratch.appendingPathComponent("objects-checked")
+        let result = try await historyRunRedirected(
+            ["cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)"],
+            in: repoPath, stdinFile: objects.url, stdoutFile: checked, meter: meter)
+        guard result.ok else {
+            throw GitError.commandFailed(
+                command: "git cat-file --batch-check", status: result.status, stderr: result.stderr)
+        }
+        defer { try? FileManager.default.removeItem(at: checked) }
+
+        let limit = HydrangeaSyncCoordinator.defaultRelayPayloadLimit
+        var batches: [ObjectBatch] = []
+        var writer: ByteLineWriter?
+        var currentURL: URL?
+        var currentCount = 0
+        var running: UInt64 = 0
+        func closeBatch() throws {
+            guard let writer, let currentURL, currentCount > 0 else { return }
+            try writer.finish()
+            batches.append(ObjectBatch(url: currentURL, count: currentCount))
+        }
+        let reader = try ByteLineReader(url: checked)
+        defer { reader.close() }
+        while let line = try reader.next() {
+            try Task.checkCancellation()
+            _ = try meter.remainingSeconds()
+            let fields = String(decoding: line, as: UTF8.self).split(
+                separator: " ", omittingEmptySubsequences: false)
+            guard fields.count == 3, let size = UInt64(fields[2]), Self.isObjectID(String(fields[0]))
+            else {
+                // `<name> missing` and anything else unparsable fail the whole group: a segment
+                // built from a list git could not fully describe would not be self-contained.
+                throw HydrangeaProjectHistoryError.unresolvedObject(
+                    String(decoding: line, as: UTF8.self))
+            }
+            try meter.recordObject(expandedBytes: size)
+            let name = Array(fields[0].utf8)
+            if currentCount > 0, size > limit - min(running, limit) {
+                try closeBatch()
+                writer = nil
+                currentURL = nil
+                currentCount = 0
+                running = 0
+            }
+            if writer == nil {
+                let url = scratch.appendingPathComponent("batch-\(batches.count)-\(currentCount)")
+                writer = try ByteLineWriter(url: url)
+                currentURL = url
+            }
+            try writer?.write(name)
+            currentCount += 1
+            let (sum, overflow) = running.addingReportingOverflow(size)
+            running = overflow ? UInt64.max : sum
+        }
+        try closeBatch()
+        reader.close()
+        return batches
+    }
+
+    /// Steps 6-8: repack one candidate batch, shard it straight off disk, and bisect the sorted ID
+    /// interval at its exact midpoint (left before right) when the result is over the relay limit.
+    /// Segments are defined by *repacking*, never by slicing bytes, so each one indexes alone.
+    private func packProjectHistorySegments(
+        batch: ObjectBatch, in repoPath: String, scratch: URL, projectUUID: UUID,
+        crypto: HydrangeaCrypto, meter: ProjectHistoryBudgetMeter
+    ) async throws -> [SegmentPayload] {
+        let packFile = scratch.appendingPathComponent("pack-\(UUID().uuidString)")
+        let result = try await historyRunRedirected(
+            ["pack-objects", "--stdout", "--threads=1", "--no-reuse-delta", "--no-reuse-object"],
+            in: repoPath, stdinFile: batch.url, stdoutFile: packFile, meter: meter)
+        guard result.ok else {
+            try? FileManager.default.removeItem(at: packFile)
+            throw GitError.commandFailed(
+                command: "git pack-objects", status: result.status, stderr: result.stderr)
+        }
+        let shards = try await HydrangeaPayload.shard(
+            fileURL: packFile, projectUUID: projectUUID, crypto: crypto, store: store)
+        var total: UInt64 = 0
+        for shard in shards {
+            let (sum, overflow) = total.addingReportingOverflow(shard.byteCount)
+            guard !overflow else { throw HydrangeaProjectHistoryError.byteCountOverflow }
+            total = sum
+        }
+        if total > HydrangeaSyncCoordinator.defaultRelayPayloadLimit, batch.count > 1 {
+            // The candidate's shards stay on disk as unheaded immutable orphans; only the pack
+            // is discarded, because the segments are about to be defined by a different pack.
+            try? FileManager.default.removeItem(at: packFile)
+            let (left, right) = try Self.bisect(batch, scratch: scratch)
+            var out = try await packProjectHistorySegments(
+                batch: left, in: repoPath, scratch: scratch, projectUUID: projectUUID,
+                crypto: crypto, meter: meter)
+            out += try await packProjectHistorySegments(
+                batch: right, in: repoPath, scratch: scratch, projectUUID: projectUUID,
+                crypto: crypto, meter: meter)
+            return out
+        }
+        // A single object over the limit is legal and stays whole: cutting its ciphertext into
+        // 2 MiB shards would not make the manifest relay-safe, so it is reported direct-only.
+        try meter.recordSegment(ciphertext: total)
+        return [
+            SegmentPayload(
+                shards: shards, ciphertextBytes: total, objectCount: batch.count,
+                packFile: packFile)
+        ]
+    }
+
+    /// The exact midpoint of a sorted ID interval — the only split rule, so two runs over the same
+    /// history cut in the same places regardless of sizes, timing, or pack layout.
+    private static func bisect(_ batch: ObjectBatch, scratch: URL) throws -> (ObjectBatch, ObjectBatch) {
+        let mid = batch.count / 2
+        let leftURL = scratch.appendingPathComponent("bisect-l-\(UUID().uuidString)")
+        let rightURL = scratch.appendingPathComponent("bisect-r-\(UUID().uuidString)")
+        let reader = try ByteLineReader(url: batch.url)
+        defer { reader.close() }
+        let left = try ByteLineWriter(url: leftURL)
+        let right = try ByteLineWriter(url: rightURL)
+        var seen = 0
+        while let line = try reader.next() {
+            try (seen < mid ? left : right).write(line)
+            seen += 1
+        }
+        try left.finish()
+        try right.finish()
+        return (ObjectBatch(url: leftURL, count: mid), ObjectBatch(url: rightURL, count: seen - mid))
+    }
+
+    /// The exact writer lane's branch entries: the validated cache when it still describes this
+    /// lane head, and otherwise a rebuild that walks the lane itself.
+    ///
+    /// A cache entry earns its place by naming a manifest this store holds, on this exact
+    /// `(writer, owner generation, key generation)` lane, carrying that ref and tip — and by being
+    /// **reachable from the current lane head along parent links**, proven by the same bounded walk
+    /// the rebuild performs. Anything else is discarded rather than trusted.
+    ///
+    /// Sequence order used to stand in for that proof: an entry at or below the head's sequence was
+    /// taken to be behind it in one strictly appended chain. A parentless `full` group breaks that
+    /// premise — it restarts the chain *above* the old sequences while reaching none of them — so
+    /// after a reseed every pre-reseed entry still passed, and the next capture of another ref
+    /// negated against a tip its own chain did not contain. The group said `selfContainedDelta`,
+    /// was not self-contained, and the pin that rested on it was declared ready. Sequence survives
+    /// only as the cheap pre-filter it always was; reachability is the rule.
+    private func latestProjectHistoryByBranch(
+        projectUUID: UUID, laneHead: (id: String, manifest: HydrangeaManifest)?,
+        writerDeviceID: String, ownerGeneration: UInt64, keyGeneration: UInt64
+    ) async throws -> HydrangeaHistoryBranchIndex.Writer {
+        func lane(
+            _ branches: [HydrangeaHistoryBranchIndex.Branch]
+        ) -> HydrangeaHistoryBranchIndex.Writer {
+            HydrangeaHistoryBranchIndex.Writer(
+                writerDeviceID: writerDeviceID, ownerGeneration: ownerGeneration,
+                keyGeneration: keyGeneration, branches: branches)
+        }
+        guard let laneHead else { return lane([]) }
+
+        // Field agreement first, because it is one store read per entry and rejects a cache that
+        // could never be trusted without walking anything at all.
+        var candidate: [HydrangeaHistoryBranchIndex.Branch]?
+        var unproven = Set<String>()
+        if let cached = await store.historyBranchIndex(projectUUID: projectUUID)?.writers.first(
+            where: {
+                $0.writerDeviceID == writerDeviceID && $0.ownerGeneration == ownerGeneration
+                    && $0.keyGeneration == keyGeneration
+            })
+        {
+            var verified: [HydrangeaHistoryBranchIndex.Branch] = []
+            var trustworthy = true
+            for entry in cached.branches {
+                guard entry.snapshotSeq <= laneHead.manifest.snapshotSeq,
+                    let manifest = try await store.manifest(
+                        id: entry.manifestID, projectUUID: projectUUID),
+                    manifest.stream == .history, manifest.sessionID == nil,
+                    manifest.ownerDeviceID == writerDeviceID,
+                    manifest.ownerGeneration == ownerGeneration,
+                    (manifest.keyGeneration ?? 1) == keyGeneration,
+                    manifest.branch == entry.ref, manifest.branchTipSHA == entry.tipSHA,
+                    manifest.snapshotSeq == entry.snapshotSeq
+                else {
+                    trustworthy = false
+                    break
+                }
+                verified.append(entry)
+                unproven.insert(entry.manifestID)
+            }
+            if trustworthy { candidate = verified }
+        }
+        // A lane cached as empty asserts nothing, so there is nothing to reach.
+        if let candidate, unproven.isEmpty { return lane(candidate) }
+
+        // One walk of the exact lane, newest-first, doing both jobs at once: it strikes cached
+        // manifests off as it reaches them, and it accumulates the rebuild that is needed anyway
+        // if some entry is never reached. A valid cache stops it early — which is the whole reason
+        // the file exists — and an invalid one has already paid for its own replacement.
+        var branches: [String: HydrangeaHistoryBranchIndex.Branch] = [:]
+        var cursor: (id: String, manifest: HydrangeaManifest)? = laneHead
+        while let entry = cursor {
+            let manifest = entry.manifest
+            guard manifest.ownerDeviceID == writerDeviceID,
+                manifest.ownerGeneration == ownerGeneration,
+                (manifest.keyGeneration ?? 1) == keyGeneration
+            else { break }
+            if let ref = manifest.branch, let tip = manifest.branchTipSHA,
+                HydrangeaHistoryBranchIndex.isFullBranchRef(ref), branches[ref] == nil,
+                manifest.historySegment.map({ $0.index == $0.count - 1 }) ?? true
+            {
+                branches[ref] = HydrangeaHistoryBranchIndex.Branch(
+                    ref: ref, manifestID: entry.id, tipSHA: tip, snapshotSeq: manifest.snapshotSeq)
+            }
+            unproven.remove(entry.id)
+            if let candidate, unproven.isEmpty { return lane(candidate) }
+            guard let parentID = manifest.parentManifest,
+                let parent = try await store.manifest(id: parentID, projectUUID: projectUUID)
+            else { break }
+            cursor = (parentID, parent)
+        }
+        return lane(
+            branches.values.sorted { HydrangeaHistoryBranchIndex.utf8Less($0.ref, $1.ref) })
+    }
+
     // MARK: - nativeTranscript (§6.5)
 
     /// Ship the native resume file's growth since the last manifest as a byte segment; a
@@ -510,7 +1879,9 @@ public actor HydrangeaSnapshotter {
         let crypto = HydrangeaCrypto(projectKey: key)
         let chainKey = HydrangeaStreamKey(
             projectUUID: projectUUID, stream: .nativeTranscript, sessionID: context.sessionID)
-        let previous = try await latestManifest(key: chainKey, generation: context.ownerGeneration)
+        let previous = try await latestManifest(
+            key: chainKey, writerDeviceID: context.ownerDeviceID,
+            generation: context.ownerGeneration)
 
         guard let data = try? Data(contentsOf: fileURL) else { return nil }
         let size = UInt64(data.count)
@@ -803,6 +2174,163 @@ public actor HydrangeaSnapshotter {
         try await git.checked(["rev-parse", "--absolute-git-dir"], in: worktree)
     }
 
+    // MARK: - Bounded object-list plumbing (project-history producer)
+
+    /// Object IDs held in memory at once during normalization. One run of this many 40/64-byte
+    /// IDs is the producer's list-side memory ceiling; everything larger goes through disk.
+    static let historyRunObjectLimit = 100_000
+
+    /// A 40- or 64-hex-character object ID, lowercase. Anything else never reaches a git argument.
+    private static func isObjectID(_ value: String) -> Bool {
+        guard value.count == 40 || value.count == 64 else { return false }
+        for unit in value.utf8 {
+            let hex = (unit >= 0x30 && unit <= 0x39) || (unit >= 0x61 && unit <= 0x66)
+            if !hex { return false }
+        }
+        return true
+    }
+
+    /// Raw-byte lexicographic order, stated explicitly: `String`'s own `<` is Unicode ordering,
+    /// which would let two builds disagree about batch boundaries.
+    private static func bytesLess(_ lhs: [UInt8], _ rhs: [UInt8]) -> Bool {
+        let shared = min(lhs.count, rhs.count)
+        var index = 0
+        while index < shared {
+            if lhs[index] != rhs[index] { return lhs[index] < rhs[index] }
+            index += 1
+        }
+        return lhs.count < rhs.count
+    }
+
+    private static func makeScratchDirectory() throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hydrangea-history-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    /// Streaming k-way merge of already-sorted runs into one sorted, deduplicated file. Only one
+    /// line per run is resident, so the merge's memory is the number of runs and not the number
+    /// of objects. Returns how many unique IDs were written.
+    private static func mergeSortedRuns(_ runs: [URL], into destination: URL) throws -> Int {
+        let writer = try ByteLineWriter(url: destination)
+        guard !runs.isEmpty else {
+            try writer.finish()
+            return 0
+        }
+        var readers: [ByteLineReader] = []
+        defer { for reader in readers { reader.close() } }
+        var fronts: [[UInt8]?] = []
+        for run in runs {
+            let reader = try ByteLineReader(url: run)
+            readers.append(reader)
+            fronts.append(try reader.next())
+        }
+        var written = 0
+        var previous: [UInt8]?
+        while true {
+            try Task.checkCancellation()
+            var pick: Int?
+            for (index, front) in fronts.enumerated() {
+                guard let front else { continue }
+                if let current = pick, !bytesLess(front, fronts[current]!) { continue }
+                pick = index
+            }
+            guard let pick, let line = fronts[pick] else { break }
+            if line != previous {
+                try writer.write(line)
+                previous = line
+                written += 1
+            }
+            fronts[pick] = try readers[pick].next()
+        }
+        try writer.finish()
+        return written
+    }
+
+    /// A buffered newline-delimited reader. Reads a fixed chunk at a time and hands back one line
+    /// as raw bytes — never the whole file.
+    private final class ByteLineReader {
+        private let handle: FileHandle
+        private let chunkSize: Int
+        private var buffer: [UInt8] = []
+        private var position = 0
+        private var atEOF = false
+        private var closed = false
+
+        init(url: URL, chunkSize: Int = 1 << 20) throws {
+            self.handle = try FileHandle(forReadingFrom: url)
+            self.chunkSize = chunkSize
+        }
+
+        func next() throws -> [UInt8]? {
+            while true {
+                if let newline = buffer[position...].firstIndex(of: 0x0A) {
+                    let line = Array(buffer[position..<newline])
+                    position = newline + 1
+                    if line.isEmpty { continue }
+                    return line
+                }
+                if atEOF {
+                    let line = Array(buffer[position...])
+                    position = buffer.count
+                    return line.isEmpty ? nil : line
+                }
+                if position > 0 {
+                    buffer.removeFirst(position)
+                    position = 0
+                }
+                guard let chunk = try handle.read(upToCount: chunkSize), !chunk.isEmpty else {
+                    atEOF = true
+                    continue
+                }
+                buffer.append(contentsOf: chunk)
+            }
+        }
+
+        func close() {
+            guard !closed else { return }
+            closed = true
+            try? handle.close()
+        }
+    }
+
+    /// A buffered newline-delimited writer. Flushes every `flushThreshold` bytes so a list of any
+    /// size costs one buffer, and propagates every write failure (a full disk included).
+    private final class ByteLineWriter {
+        private let handle: FileHandle
+        private var buffer: Data
+        private let flushThreshold: Int
+        private var finished = false
+
+        init(url: URL, flushThreshold: Int = 1 << 20) throws {
+            FileManager.default.createFile(atPath: url.path, contents: nil)
+            self.handle = try FileHandle(forWritingTo: url)
+            self.buffer = Data()
+            self.flushThreshold = flushThreshold
+            self.buffer.reserveCapacity(flushThreshold + 128)
+        }
+
+        func write(_ line: [UInt8]) throws {
+            buffer.append(contentsOf: line)
+            buffer.append(0x0A)
+            if buffer.count >= flushThreshold { try flush() }
+        }
+
+        private func flush() throws {
+            guard !buffer.isEmpty else { return }
+            try handle.write(contentsOf: buffer)
+            buffer.removeAll(keepingCapacity: true)
+        }
+
+        func finish() throws {
+            guard !finished else { return }
+            finished = true
+            try flush()
+            try handle.close()
+        }
+    }
+
     private func packObjects(revs: [String], in repoPath: String) async throws -> Data {
         let tmpDir = FileManager.default.temporaryDirectory
         let revsFile = tmpDir.appendingPathComponent("hydrangea-revs-\(UUID().uuidString)")
@@ -826,12 +2354,18 @@ public actor HydrangeaSnapshotter {
     /// prior owner's chain; this owner starts a fresh chain (seq 1) rather than extending a
     /// chain it cannot fence (§10).
     private func latestManifest(
-        key: HydrangeaStreamKey, generation: UInt64
+        key: HydrangeaStreamKey, writerDeviceID: String, generation: UInt64
     ) async throws -> (id: String, manifest: HydrangeaManifest)? {
-        guard let head = await store.heads(projectUUID: key.projectUUID)[key],
+        let storedKey = HydrangeaStoredHeadKey(
+            streamKey: key, writerDeviceID: writerDeviceID)
+        guard let head = try await store.strictWriterHeads(
+                projectUUID: key.projectUUID)[storedKey],
             head.ownerGeneration == generation,
             let manifest = try await store.manifest(
-                id: head.manifestID, projectUUID: key.projectUUID)
+                id: head.manifestID, projectUUID: key.projectUUID),
+            !HydrangeaStoredHeadKey.isWriterDiscriminated(key)
+                || (head.ownerDeviceID == writerDeviceID
+                    && manifest.ownerDeviceID == writerDeviceID)
         else { return nil }
         return (head.manifestID, manifest)
     }

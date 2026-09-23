@@ -74,6 +74,17 @@ struct GitTestRepo {
         return path
     }
 
+    /// Add a syntactically publishable network origin for routing-only tests. The reserved
+    /// `.invalid` TLD guarantees that accidentally spending it can never reach a real forge.
+    @discardableResult
+    func addPublishablePlaceholderOrigin(
+        name: String = "origin", repository: String
+    ) async throws -> String {
+        let url = "https://example.invalid/\(repository).git"
+        try await git.checked(["remote", "add", name, url], in: root)
+        return url
+    }
+
     func cleanup() {
         try? FileManager.default.removeItem(atPath: container)
     }

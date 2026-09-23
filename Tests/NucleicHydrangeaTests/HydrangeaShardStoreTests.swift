@@ -61,13 +61,14 @@ struct HydrangeaShardStoreTests {
     private func putManifest(
         _ store: HydrangeaShardStore, stream: HydrangeaStreamKind, sessionID: String?,
         ownerDeviceID: String = "host-A", gen: UInt64, seq: UInt64,
-        parent: String? = nil, shards: [HydrangeaManifest.ShardRef]
+        parent: String? = nil, shards: [HydrangeaManifest.ShardRef],
+        keyGeneration: UInt64? = nil
     ) async throws -> (id: String, manifest: HydrangeaManifest) {
         let manifest = HydrangeaManifest(
             project: .init(uuid: projectUUID), stream: stream, sessionID: sessionID,
             ownerDeviceID: ownerDeviceID, ownerGeneration: gen, snapshotSeq: seq,
             parentManifest: parent, payloadKind: .gitPack, shards: shards,
-            createdAtMs: 1_752_000_000_000 + seq)
+            createdAtMs: 1_752_000_000_000 + seq, keyGeneration: keyGeneration)
         let sealed = try manifest.sealed(with: crypto)
         try await store.putManifest(
             ciphertext: sealed.ciphertext, expectedID: sealed.id, projectUUID: projectUUID)
@@ -158,6 +159,784 @@ struct HydrangeaShardStoreTests {
         let reopened = makeStore(root: root)
         #expect(await reopened.heads(projectUUID: projectUUID)[streamKey]?.snapshotSeq == 1)
         #expect(await reopened.heads(projectUUID: projectUUID)[streamKey]?.ownerGeneration == 2)
+    }
+
+    @Test func projectContentHeadsAreIndependentWriterLanesWithNonArbitraryProjection() async throws {
+        let root = try tempRoot()
+        let store = makeStore(root: root)
+        let streamKey = HydrangeaStreamKey(
+            projectUUID: projectUUID, stream: .history, sessionID: nil)
+        let headA = HydrangeaHead(
+            key: streamKey, manifestID: "writer-a-1", ownerGeneration: 1, snapshotSeq: 1,
+            ownerDeviceID: "writer-A", keyGeneration: 2)
+        let headB = HydrangeaHead(
+            key: streamKey, manifestID: "writer-b-1", ownerGeneration: 1, snapshotSeq: 1,
+            ownerDeviceID: "writer-B", keyGeneration: 3)
+        try await store.advanceHead(headA)
+        #expect(await store.heads(projectUUID: projectUUID)[streamKey] == headA)
+        try await store.advanceHead(headB)
+
+        let keyA = HydrangeaStoredHeadKey(head: headA)
+        let keyB = HydrangeaStoredHeadKey(head: headB)
+        var writerHeads = try await store.strictWriterHeads(projectUUID: projectUUID)
+        #expect(writerHeads == [keyA: headA, keyB: headB])
+        #expect(await store.heads(projectUUID: projectUUID)[streamKey] == nil)
+        #expect(try await store.strictHeads(projectUUID: projectUUID)[streamKey] == nil)
+        let suppliedDigest = try await store.writerHeadsDigest(of: writerHeads)
+        let durableDigest = try await store.headsDigest(project: projectUUID)
+        #expect(suppliedDigest == durableDigest)
+        #expect(try await store.writerHeadsDigest(of: [keyB: headB, keyA: headA])
+            == suppliedDigest)
+        #expect(try await store.writerHeadsDigest(of: [keyA: headA]) != suppliedDigest)
+        let durableHeads = try JSONDecoder().decode(
+            [HydrangeaHead].self,
+            from: Data(contentsOf: root.appendingPathComponent(projectUUID.uuidString)
+                .appendingPathComponent("heads.json")))
+        #expect(durableHeads.map(\.ownerDeviceID) == ["writer-A", "writer-B"])
+        #expect(try await makeStore(root: root).strictWriterHeads(
+            projectUUID: projectUUID).count == 2)
+
+        let headA2 = HydrangeaHead(
+            key: streamKey, manifestID: "writer-a-2", ownerGeneration: 1, snapshotSeq: 2,
+            ownerDeviceID: "writer-A", keyGeneration: 2)
+        try await store.advanceHead(headA2)
+        let conflictA2 = HydrangeaHead(
+            key: streamKey, manifestID: "writer-a-conflict", ownerGeneration: 1, snapshotSeq: 2,
+            ownerDeviceID: "writer-A", keyGeneration: 2)
+        await #expect(throws: (any Error).self) { try await store.advanceHead(conflictA2) }
+        writerHeads = await store.writerHeads(projectUUID: projectUUID)
+        #expect(writerHeads[keyA] == headA2)
+        #expect(writerHeads[keyB] == headB)
+    }
+
+    private func projectContentPair(
+        _ store: HydrangeaShardStore, seq: UInt64, token: String,
+        retaining previousRoot: HydrangeaHead? = nil
+    ) async throws -> (history: HydrangeaHead, root: HydrangeaHead) {
+        let tip = String(repeating: token.first ?? "a", count: 40)
+        let historyManifest = HydrangeaManifest(
+            project: .init(uuid: projectUUID), stream: .history, sessionID: nil,
+            branch: "refs/heads/main", ownerDeviceID: "host-A", ownerGeneration: 1,
+            snapshotSeq: seq, parentManifest: nil, branchTipSHA: tip,
+            payloadKind: .gitPack, shards: [], createdAtMs: 1_752_000_100_000 + seq,
+            historySegment: HydrangeaHistorySegment(
+                captureID: "CAPTURE-\(token)", index: 0, count: 1, coverage: .full))
+        let sealedHistory = try historyManifest.sealed(with: crypto)
+        try await store.putManifest(
+            ciphertext: sealedHistory.ciphertext, expectedID: sealedHistory.id,
+            projectUUID: projectUUID)
+        let history = historyManifest.head(manifestID: sealedHistory.id)
+
+        let rootManifest = HydrangeaManifest(
+            project: .init(uuid: projectUUID), stream: .worktreeSnapshot, sessionID: nil,
+            branch: "main", ownerDeviceID: "host-A", ownerGeneration: 1,
+            snapshotSeq: seq, parentManifest: nil, branchTipSHA: tip,
+            payloadKind: .gitPack, shards: [], createdAtMs: 1_752_000_200_000 + seq)
+        let sealedRoot = try rootManifest.sealed(with: crypto)
+        try await store.putManifest(
+            ciphertext: sealedRoot.ciphertext, expectedID: sealedRoot.id,
+            projectUUID: projectUUID)
+        let bareRoot = rootManifest.head(manifestID: sealedRoot.id)
+        let roots = previousRoot.map {
+            [retainedRoot($0, successor: sealedRoot.id)]
+        } ?? []
+        return (history, checkpointHead(bareRoot, retaining: roots))
+    }
+
+    @Test func projectContentHeadPairCommitsInOneHeadMapReplacement() async throws {
+        let root = try tempRoot()
+        let writer = HydrangeaHeadsWriteProbe()
+        let store = HydrangeaShardStore(
+            root: root, keyProvider: { [key] _ in key },
+            writeHeads: { try writer.write($0, to: $1) })
+        let pair = try await projectContentPair(store, seq: 1, token: "a")
+
+        try await store.advanceProjectContentHeads(history: pair.history, root: pair.root)
+
+        #expect(writer.writeCount == 1)
+        let heads = try await store.strictWriterHeads(projectUUID: projectUUID)
+        #expect(heads[HydrangeaStoredHeadKey(head: pair.history)] == pair.history)
+        #expect(heads[HydrangeaStoredHeadKey(head: pair.root)] == pair.root)
+        let replacement = try #require(writer.lastWrite)
+        let durable = try Data(contentsOf: headsURL(root: root))
+        #expect(replacement == durable)
+        #expect(try JSONDecoder().decode([HydrangeaHead].self, from: durable).count == 2)
+    }
+
+    @Test func aStaleOrInvalidSecondHeadLeavesBothOldHeadsByteIdentical() async throws {
+        let root = try tempRoot()
+        let store = makeStore(root: root)
+        let old = try await projectContentPair(store, seq: 1, token: "a")
+        try await store.advanceProjectContentHeads(history: old.history, root: old.root)
+        let before = try Data(contentsOf: headsURL(root: root))
+        let next = try await projectContentPair(
+            store, seq: 2, token: "b", retaining: old.root)
+
+        await #expect(throws: (any Error).self) {
+            try await store.advanceProjectContentHeads(history: next.history, root: old.root)
+        }
+        #expect(try Data(contentsOf: headsURL(root: root)) == before)
+
+        let invalidRoot = HydrangeaHead(
+            key: next.root.key, manifestID: next.root.manifestID,
+            ownerGeneration: next.root.ownerGeneration, snapshotSeq: next.root.snapshotSeq,
+            retention: next.root.retention, ownerDeviceID: "host-B",
+            keyGeneration: next.root.keyGeneration)
+        await #expect(throws: (any Error).self) {
+            try await store.advanceProjectContentHeads(
+                history: next.history, root: invalidRoot)
+        }
+        #expect(try Data(contentsOf: headsURL(root: root)) == before)
+        let heads = try await store.strictWriterHeads(projectUUID: projectUUID)
+        #expect(heads[HydrangeaStoredHeadKey(head: old.history)] == old.history)
+        #expect(heads[HydrangeaStoredHeadKey(head: old.root)] == old.root)
+    }
+
+    @Test func aFailureAfterRetentionWriteCanOnlyOverRetainAndPublishesNeitherHead() async throws {
+        let root = try tempRoot()
+        let writer = HydrangeaHeadsWriteProbe()
+        let store = HydrangeaShardStore(
+            root: root, keyProvider: { [key] _ in key },
+            writeHeads: { try writer.write($0, to: $1) })
+        let old = try await projectContentPair(store, seq: 1, token: "a")
+        try await store.advanceProjectContentHeads(history: old.history, root: old.root)
+        let before = try Data(contentsOf: headsURL(root: root))
+        let next = try await projectContentPair(
+            store, seq: 2, token: "b", retaining: old.root)
+
+        writer.failNextWrite()
+        await #expect(throws: HydrangeaHeadsWriteProbe.Refusal.self) {
+            try await store.advanceProjectContentHeads(history: next.history, root: next.root)
+        }
+
+        #expect(try Data(contentsOf: headsURL(root: root)) == before)
+        let heads = try await store.strictWriterHeads(projectUUID: projectUUID)
+        #expect(heads[HydrangeaStoredHeadKey(head: old.history)] == old.history)
+        #expect(heads[HydrangeaStoredHeadKey(head: old.root)] == old.root)
+        let ledger = try #require(await store.readRetentionLedger(project: projectUUID))
+        #expect(ledger[HydrangeaStoredHeadKey(head: old.root)]?.ledger.contains(where: {
+            $0.root.manifestID == old.root.manifestID
+        }) == true)
+    }
+
+    @Test func concurrentProjectContentReadersSeeOnlyTheOldPairOrTheNewPair() async throws {
+        let root = try tempRoot()
+        let store = makeStore(root: root)
+        let old = try await projectContentPair(store, seq: 1, token: "a")
+        try await store.advanceProjectContentHeads(history: old.history, root: old.root)
+        let next = try await projectContentPair(
+            store, seq: 2, token: "b", retaining: old.root)
+        let oldMap = try await store.strictWriterHeads(projectUUID: projectUUID)
+
+        async let commit: Void = store.advanceProjectContentHeads(
+            history: next.history, root: next.root)
+        async let firstRead = store.writerHeads(projectUUID: projectUUID)
+        async let secondRead = store.writerHeads(projectUUID: projectUUID)
+        let observations = await [firstRead, secondRead]
+        try await commit
+        let newMap = try await store.strictWriterHeads(projectUUID: projectUUID)
+
+        for observed in [oldMap] + observations + [newMap] {
+            #expect(observed == oldMap || observed == newMap)
+            let history = observed[HydrangeaStoredHeadKey(head: old.history)]
+            let root = observed[HydrangeaStoredHeadKey(head: old.root)]
+            #expect((history == old.history) == (root == old.root))
+            #expect((history == next.history) == (root == next.root))
+        }
+    }
+
+    @Test func legacyProjectHeadAndRetentionPageMigrateAtomicallyToManifestWriter() async throws {
+        let root = try tempRoot()
+        let store = makeStore(root: root)
+        let shard = try await putShard(store, payload: "legacy named migration")
+        let (manifestID, manifest) = try await putManifest(
+            store, stream: .worktreeSnapshot, sessionID: nil,
+            ownerDeviceID: "writer-A", gen: 4, seq: 7, shards: [shard], keyGeneration: 3)
+        let legacy = HydrangeaHead(
+            key: manifest.head(manifestID: manifestID).key, manifestID: manifestID,
+            ownerGeneration: 4, snapshotSeq: 7, keyGeneration: 3)
+        let projectDir = root.appendingPathComponent(projectUUID.uuidString)
+        let headsURL = projectDir.appendingPathComponent("heads.json")
+        try JSONEncoder().encode([legacy]).write(to: headsURL)
+        var page = HydrangeaRetentionStreamLedger(key: legacy.key)
+        page.head = HydrangeaRetentionHeadStamp(legacy)
+        let ledgerURL = projectDir.appendingPathComponent("retention-roots.json")
+        try JSONEncoder().encode(HydrangeaRetentionLedger(streams: [page])).write(to: ledgerURL)
+
+        let migrated = try await store.strictWriterHeads(projectUUID: projectUUID)
+        let storedKey = HydrangeaStoredHeadKey(
+            streamKey: legacy.key, writerDeviceID: "writer-A")
+        #expect(migrated[storedKey]?.ownerDeviceID == "writer-A")
+        #expect(migrated[storedKey]?.keyGeneration == 3)
+        let durableHeads = try JSONDecoder().decode(
+            [HydrangeaHead].self, from: Data(contentsOf: headsURL))
+        #expect(durableHeads.map(\.ownerDeviceID) == ["writer-A"])
+        let durableLedger = try JSONDecoder().decode(
+            HydrangeaRetentionLedger.self, from: Data(contentsOf: ledgerURL))
+        #expect(durableLedger.streams.first?.writerDeviceID == "writer-A")
+        #expect(durableLedger[storedKey]?.head?.manifestID == manifestID)
+    }
+
+    @Test func failedLegacyMigrationHeadWriteLeavesOnlyTheWriterLedgerAhead() async throws {
+        let root = try tempRoot()
+        let writer = HydrangeaHeadsWriteProbe()
+        let store = HydrangeaShardStore(
+            root: root, keyProvider: { [key] _ in key },
+            writeHeads: { try writer.write($0, to: $1) })
+        let shard = try await putShard(store, payload: "migration transaction")
+        let (manifestID, manifest) = try await putManifest(
+            store, stream: .worktreeSnapshot, sessionID: nil,
+            ownerDeviceID: "writer-A", gen: 1, seq: 1, shards: [shard])
+        let legacy = HydrangeaHead(
+            key: manifest.head(manifestID: manifestID).key, manifestID: manifestID,
+            ownerGeneration: 1, snapshotSeq: 1)
+        let projectDir = root.appendingPathComponent(projectUUID.uuidString)
+        let headsURL = projectDir.appendingPathComponent("heads.json")
+        let legacyBytes = try JSONEncoder().encode([legacy])
+        try legacyBytes.write(to: headsURL)
+        let page = HydrangeaRetentionStreamLedger(
+            key: legacy.key, head: HydrangeaRetentionHeadStamp(legacy))
+        let ledgerURL = projectDir.appendingPathComponent("retention-roots.json")
+        try JSONEncoder().encode(HydrangeaRetentionLedger(streams: [page])).write(to: ledgerURL)
+
+        writer.failNextWrite()
+        await #expect(throws: (any Error).self) {
+            _ = try await store.strictWriterHeads(projectUUID: projectUUID)
+        }
+        #expect(try Data(contentsOf: headsURL) == legacyBytes)
+        let aheadLedger = try JSONDecoder().decode(
+            HydrangeaRetentionLedger.self, from: Data(contentsOf: ledgerURL))
+        #expect(aheadLedger.streams.first?.writerDeviceID == "writer-A")
+
+        // The failed write leaves exactly the crash window the additive order is designed around:
+        // ledger ahead, heads behind. Recovery is not a repair pass — the next strict load
+        // recomputes the whole migration from the durable heads file and writes both files again,
+        // so the tear converges instead of persisting. (The prospective head a mutation hands to
+        // the load participates in that computation but is never itself persisted here, which is
+        // why replaying the load twice is stable.)
+        let namedKey = HydrangeaStoredHeadKey(streamKey: legacy.key, writerDeviceID: "writer-A")
+        let recovered = try await store.strictWriterHeads(projectUUID: projectUUID)
+        #expect(recovered.count == 1)
+        #expect(recovered[namedKey]?.ownerDeviceID == "writer-A")
+        #expect(recovered[namedKey]?.manifestID == manifestID)
+        #expect(try JSONDecoder().decode([HydrangeaHead].self, from: Data(contentsOf: headsURL))
+            .map(\.ownerDeviceID) == ["writer-A"])
+        let settled = try JSONDecoder().decode(
+            HydrangeaRetentionLedger.self, from: Data(contentsOf: ledgerURL))
+        #expect(settled.streams.count == 1)
+        #expect(settled.streams.first?.writerDeviceID == "writer-A")
+
+        // A store that opens the settled files cold has nothing left to migrate and agrees.
+        let reopened = makeStore(root: root)
+        #expect(try await reopened.strictWriterHeads(projectUUID: projectUUID) == recovered)
+        #expect(try Data(contentsOf: headsURL) != legacyBytes)
+    }
+
+    @Test func corruptLegacyWriterManifestBlocksMigrationAndLeavesHeadsUntouched() async throws {
+        let root = try tempRoot()
+        let store = makeStore(root: root)
+        let shard = try await putShard(store, payload: "corrupt migration")
+        let (manifestID, manifest) = try await putManifest(
+            store, stream: .history, sessionID: nil, ownerDeviceID: "writer-A",
+            gen: 1, seq: 1, shards: [shard])
+        let legacy = HydrangeaHead(
+            key: manifest.head(manifestID: manifestID).key, manifestID: manifestID,
+            ownerGeneration: 1, snapshotSeq: 1)
+        let headsURL = root.appendingPathComponent(projectUUID.uuidString)
+            .appendingPathComponent("heads.json")
+        let headsBytes = try JSONEncoder().encode([legacy])
+        try headsBytes.write(to: headsURL)
+        try Data("corrupt".utf8).write(
+            to: blobURL(root: root, kind: "manifests", id: manifestID))
+
+        await #expect(throws: (any Error).self) {
+            _ = try await store.strictWriterHeads(projectUUID: projectUUID)
+        }
+        await #expect(throws: (any Error).self) {
+            try await store.advanceHead(HydrangeaHead(
+                key: legacy.key, manifestID: "writer-b", ownerGeneration: 1,
+                snapshotSeq: 1, ownerDeviceID: "writer-B"))
+        }
+        #expect(try Data(contentsOf: headsURL) == headsBytes)
+        try backdateFiles(in: root, to: Date().addingTimeInterval(-3600))
+        let report = await store.collectGarbage(
+            project: projectUUID, policy: HydrangeaRetention(sweepMinAge: 0), mode: .orphanOnly)
+        #expect(report.outcome == .blockedUnreadableManifest)
+        #expect(report.manifestFilesRemoved == 0)
+        #expect(report.shardFilesRemoved == 0)
+    }
+
+    @Test func keylessLegacyProjectHeadStaysAnUnknownLaneWithoutRewrite() async throws {
+        let root = try tempRoot()
+        let writer = makeStore(root: root)
+        let shard = try await putShard(writer, payload: "unknown writer root")
+        let (manifestID, manifest) = try await putManifest(
+            writer, stream: .history, sessionID: nil, gen: 1, seq: 1, shards: [shard])
+        let legacy = HydrangeaHead(
+            key: manifest.head(manifestID: manifestID).key, manifestID: manifestID,
+            ownerGeneration: 1, snapshotSeq: 1)
+        let headsURL = root.appendingPathComponent(projectUUID.uuidString)
+            .appendingPathComponent("heads.json")
+        let bytes = try JSONEncoder().encode([legacy])
+        try bytes.write(to: headsURL)
+
+        let keyless = makeStore(root: root, keyKnown: false)
+        let held = await keyless.writerHeads(projectUUID: projectUUID)
+        #expect(held[HydrangeaStoredHeadKey(streamKey: legacy.key)] == legacy)
+        #expect(try Data(contentsOf: headsURL) == bytes)
+        let named = HydrangeaHead(
+            key: legacy.key, manifestID: "named-writer", ownerGeneration: 1,
+            snapshotSeq: 1, ownerDeviceID: "writer-B")
+        try await keyless.advanceHead(named)
+        let both = await keyless.writerHeads(projectUUID: projectUUID)
+        #expect(both.count == 2)
+        #expect(both[HydrangeaStoredHeadKey(streamKey: legacy.key)] == legacy)
+        #expect(both[HydrangeaStoredHeadKey(head: named)] == named)
+        #expect(await keyless.heads(projectUUID: projectUUID)[legacy.key] == nil)
+        let report = await keyless.collectGarbage(
+            project: projectUUID, policy: HydrangeaRetention(sweepMinAge: 0), mode: .orphanOnly)
+        #expect(report.outcome == .skippedKeyMissing)
+        #expect(await keyless.manifestBlob(id: manifestID, projectUUID: projectUUID) != nil)
+    }
+
+    @Test func ambiguousLegacyWriterMigrationBlocksAdvanceAndGarbageCollection() async throws {
+        let root = try tempRoot()
+        let store = makeStore(root: root)
+        let firstShard = try await putShard(store, payload: "ambiguous first")
+        let (firstID, firstManifest) = try await putManifest(
+            store, stream: .history, sessionID: nil, ownerDeviceID: "writer-A",
+            gen: 1, seq: 1, shards: [firstShard])
+        let secondShard = try await putShard(store, payload: "ambiguous second")
+        let (secondID, secondManifest) = try await putManifest(
+            store, stream: .history, sessionID: nil, ownerDeviceID: "writer-A",
+            gen: 1, seq: 2, shards: [secondShard])
+        let legacyHeads = [
+            HydrangeaHead(
+                key: firstManifest.head(manifestID: firstID).key, manifestID: firstID,
+                ownerGeneration: 1, snapshotSeq: 1),
+            HydrangeaHead(
+                key: secondManifest.head(manifestID: secondID).key, manifestID: secondID,
+                ownerGeneration: 1, snapshotSeq: 2),
+        ]
+        let headsURL = root.appendingPathComponent(projectUUID.uuidString)
+            .appendingPathComponent("heads.json")
+        let bytes = try JSONEncoder().encode(legacyHeads)
+        try bytes.write(to: headsURL)
+        let attempted = HydrangeaHead(
+            key: legacyHeads[0].key, manifestID: "new-writer", ownerGeneration: 1,
+            snapshotSeq: 1, ownerDeviceID: "writer-B")
+
+        await #expect(throws: (any Error).self) {
+            _ = try await store.strictWriterHeads(projectUUID: projectUUID)
+        }
+        await #expect(throws: (any Error).self) { try await store.advanceHead(attempted) }
+        #expect(try Data(contentsOf: headsURL) == bytes)
+        try backdateFiles(in: root, to: Date().addingTimeInterval(-3600))
+        let report = await store.collectGarbage(
+            project: projectUUID, policy: HydrangeaRetention(sweepMinAge: 0), mode: .orphanOnly)
+        #expect(report.outcome == .blockedHeadsUnreadable)
+        #expect(report.manifestFilesRemoved == 0)
+        #expect(report.shardFilesRemoved == 0)
+    }
+
+    /// A writer-less project head is resolved to the lane its manifest seals *before* anything
+    /// durable keys off it. Left unresolved, one pass persists `(streamKey, nil)` and
+    /// `(streamKey, "writer-A")` side by side for a single manifest owner — and that pair is
+    /// permanent: the next strict load migrates the keyless entry onto the named one, collides on
+    /// the duplicate key, and throws for the rest of the file's life, after which
+    /// ``HydrangeaShardStore/writerHeads(projectUUID:)`` swallows the error and serves nothing.
+    @Test func writerlessProjectHeadAdvancesIntoTheLaneItsManifestProves() async throws {
+        let root = try tempRoot()
+        let store = makeStore(root: root)
+        let shard = try await putShard(store, payload: "lane resolved before the key is taken")
+        let (manifestID, manifest) = try await putManifest(
+            store, stream: .history, sessionID: nil, ownerDeviceID: "writer-A",
+            gen: 2, seq: 5, shards: [shard], keyGeneration: 1)
+        let streamKey = manifest.head(manifestID: manifestID).key
+        try await store.advanceHead(HydrangeaHead(
+            key: streamKey, manifestID: manifestID, ownerGeneration: 2, snapshotSeq: 5))
+
+        let named = HydrangeaStoredHeadKey(streamKey: streamKey, writerDeviceID: "writer-A")
+        let heads = try await store.strictWriterHeads(projectUUID: projectUUID)
+        #expect(heads.count == 1)
+        #expect(heads[named]?.ownerDeviceID == "writer-A")
+        // Both stamps come from the manifest, not from the advertisement: the head arrived with
+        // neither field set.
+        #expect(heads[named]?.keyGeneration == 1)
+        #expect(heads[HydrangeaStoredHeadKey(streamKey: streamKey)] == nil)
+        // Cold read of the same file — the whole point is that it still loads.
+        #expect(try await makeStore(root: root).strictWriterHeads(
+            projectUUID: projectUUID).count == 1)
+
+        // With the key in hand an unresolvable head can only ever become a durable keyless lane
+        // beside a named one, so it is refused at the door instead: no local manifest to prove it…
+        await #expect(throws: (any Error).self) {
+            try await store.advanceHead(HydrangeaHead(
+                key: streamKey, manifestID: String(repeating: "a", count: 64),
+                ownerGeneration: 2, snapshotSeq: 6))
+        }
+        // …and a manifest that does not describe the position claimed proves nothing either.
+        let other = try await putShard(store, payload: "different position")
+        let (otherID, _) = try await putManifest(
+            store, stream: .history, sessionID: nil, ownerDeviceID: "writer-A",
+            gen: 2, seq: 7, shards: [other], keyGeneration: 1)
+        await #expect(throws: (any Error).self) {
+            try await store.advanceHead(HydrangeaHead(
+                key: streamKey, manifestID: otherID, ownerGeneration: 2, snapshotSeq: 6))
+        }
+        #expect(try await store.strictWriterHeads(projectUUID: projectUUID).count == 1)
+    }
+
+    /// The same rule seen from a member that cannot resolve anything: with no project key there is
+    /// no manifest to open, so a writer-less head may still take the unknown lane — but only where
+    /// it is genuinely a separately rooted fact. Once a named lane holds that very manifest, a
+    /// keyless copy of it beside that lane is exactly the pair that bricks the file, so it is
+    /// refused as stale rather than rooted a second time.
+    @Test func unknownLaneIsRefusedWhenANamedLaneAlreadyHoldsThatManifest() async throws {
+        let keyless = makeStore(root: try tempRoot(), keyKnown: false)
+        let streamKey = HydrangeaStreamKey(
+            projectUUID: projectUUID, stream: .history, sessionID: nil)
+        let named = HydrangeaHead(
+            key: streamKey, manifestID: "writer-a-1", ownerGeneration: 1, snapshotSeq: 1,
+            ownerDeviceID: "writer-A")
+        try await keyless.advanceHead(named)
+
+        await #expect(throws: (any Error).self) {
+            try await keyless.advanceHead(HydrangeaHead(
+                key: streamKey, manifestID: "writer-a-1", ownerGeneration: 1, snapshotSeq: 1))
+        }
+        #expect(await keyless.writerHeads(projectUUID: projectUUID)
+            == [HydrangeaStoredHeadKey(head: named): named])
+
+        // A head this store has no other account of stays a separately rooted fact.
+        let independent = HydrangeaHead(
+            key: streamKey, manifestID: "writer-b-1", ownerGeneration: 1, snapshotSeq: 1)
+        try await keyless.advanceHead(independent)
+        let both = await keyless.writerHeads(projectUUID: projectUUID)
+        #expect(both.count == 2)
+        #expect(both[HydrangeaStoredHeadKey(streamKey: streamKey)] == independent)
+    }
+
+    /// A legacy retention page's lane comes from a manifest or from nowhere. Counting lanes is not
+    /// proof: "the only head on this stream right now" says nothing about who wrote the page, so a
+    /// headless page is resolved from the roots it actually pins, and a page nothing proves stays
+    /// in the unknown lane rather than being adopted by the lane standing next to it. Over-pinning
+    /// a root is the safe direction; guessing an owner is not.
+    @Test func headlessLegacyRetentionPageTakesItsLaneFromItsRootsOrStaysUnknown() async throws {
+        let root = try tempRoot()
+        let seed = makeStore(root: root)
+        let streamKey = HydrangeaStreamKey(
+            projectUUID: projectUUID, stream: .history, sessionID: nil)
+        let liveShard = try await putShard(seed, payload: "live tip")
+        let (liveID, _) = try await putManifest(
+            seed, stream: .history, sessionID: nil, ownerDeviceID: "writer-A",
+            gen: 1, seq: 2, shards: [liveShard])
+        let rootShard = try await putShard(seed, payload: "severed root")
+        let (rootID, _) = try await putManifest(
+            seed, stream: .history, sessionID: nil, ownerDeviceID: "writer-B",
+            gen: 1, seq: 1, shards: [rootShard])
+        let projectDir = root.appendingPathComponent(projectUUID.uuidString)
+        try JSONEncoder().encode([
+            HydrangeaHead(
+                key: streamKey, manifestID: liveID, ownerGeneration: 1, snapshotSeq: 2,
+                ownerDeviceID: "writer-A")
+        ]).write(to: projectDir.appendingPathComponent("heads.json"))
+        let ledgerURL = projectDir.appendingPathComponent("retention-roots.json")
+        try JSONEncoder().encode(HydrangeaRetentionLedger(streams: [
+            HydrangeaRetentionStreamLedger(
+                key: streamKey,
+                ledger: [
+                    .init(
+                        root: .init(
+                            manifestID: rootID, ownerGeneration: 1, snapshotSeq: 1,
+                            successorCheckpointManifestID: liveID),
+                        state: .active)
+                ])
+        ])).write(to: ledgerURL)
+
+        // "writer-A" is the only lane on this stream, and the old count-the-candidates rule would
+        // have handed it the page. The root the page pins was sealed by writer-B.
+        _ = try await makeStore(root: root).strictWriterHeads(projectUUID: projectUUID)
+        let migrated = try JSONDecoder().decode(
+            HydrangeaRetentionLedger.self, from: Data(contentsOf: ledgerURL))
+        #expect(migrated.streams.count == 1)
+        let provenPage = try #require(migrated.streams.first)
+        #expect(provenPage.writerDeviceID == "writer-B")
+
+        // A page whose roots this member no longer holds proves nothing, and the one lane beside
+        // it is not evidence: it stays exactly where it is, still pinning what it pinned.
+        let orphanRoot = try tempRoot()
+        let orphanSeed = makeStore(root: orphanRoot)
+        let orphanShard = try await putShard(orphanSeed, payload: "orphan tip")
+        let (orphanLiveID, _) = try await putManifest(
+            orphanSeed, stream: .history, sessionID: nil, ownerDeviceID: "writer-A",
+            gen: 1, seq: 2, shards: [orphanShard])
+        let orphanDir = orphanRoot.appendingPathComponent(projectUUID.uuidString)
+        try JSONEncoder().encode([
+            HydrangeaHead(
+                key: streamKey, manifestID: orphanLiveID, ownerGeneration: 1, snapshotSeq: 2,
+                ownerDeviceID: "writer-A")
+        ]).write(to: orphanDir.appendingPathComponent("heads.json"))
+        let orphanLedgerURL = orphanDir.appendingPathComponent("retention-roots.json")
+        try JSONEncoder().encode(HydrangeaRetentionLedger(streams: [
+            HydrangeaRetentionStreamLedger(
+                key: streamKey,
+                ledger: [
+                    .init(
+                        root: .init(
+                            manifestID: String(repeating: "b", count: 64), ownerGeneration: 1,
+                            snapshotSeq: 1, successorCheckpointManifestID: orphanLiveID),
+                        state: .active)
+                ])
+        ])).write(to: orphanLedgerURL)
+
+        _ = try await makeStore(root: orphanRoot).strictWriterHeads(projectUUID: projectUUID)
+        let unresolved = try JSONDecoder().decode(
+            HydrangeaRetentionLedger.self, from: Data(contentsOf: orphanLedgerURL))
+        let page = try #require(unresolved.streams.first)
+        #expect(page.writerDeviceID == nil)
+        #expect(page.ledger.count == 1)
+    }
+
+    /// A stamped page's own manifest — the head it was written against — can be absent from this
+    /// member's store (a shard it never received) without proving anything about the writer, so it
+    /// stays in the unknown lane and the rest of the project still loads. A manifest that IS
+    /// present but corrupt is a different fact entirely and still fails the whole load closed.
+    @Test func stampedLegacyRetentionPageWithAbsentManifestStaysUnknownButCorruptOneBlocks()
+        async throws
+    {
+        let root = try tempRoot()
+        let seed = makeStore(root: root)
+        let streamKey = HydrangeaStreamKey(
+            projectUUID: projectUUID, stream: .history, sessionID: nil)
+        let liveShard = try await putShard(seed, payload: "live tip")
+        let (liveID, _) = try await putManifest(
+            seed, stream: .history, sessionID: nil, ownerDeviceID: "writer-A",
+            gen: 1, seq: 1, shards: [liveShard])
+        let projectDir = root.appendingPathComponent(projectUUID.uuidString)
+        try JSONEncoder().encode([
+            HydrangeaHead(
+                key: streamKey, manifestID: liveID, ownerGeneration: 1, snapshotSeq: 1,
+                ownerDeviceID: "writer-A")
+        ]).write(to: projectDir.appendingPathComponent("heads.json"))
+        let ledgerURL = projectDir.appendingPathComponent("retention-roots.json")
+        let missingManifestID = String(repeating: "e", count: 64)
+        try JSONEncoder().encode(HydrangeaRetentionLedger(streams: [
+            HydrangeaRetentionStreamLedger(
+                key: streamKey,
+                head: HydrangeaRetentionHeadStamp(
+                    manifestID: missingManifestID, ownerGeneration: 1, snapshotSeq: 9))
+        ])).write(to: ledgerURL)
+
+        // Absent stamped manifest: the page stays in the unknown lane, the project still loads.
+        let heads = try await makeStore(root: root).strictWriterHeads(projectUUID: projectUUID)
+        #expect(heads.count == 1)
+        let migrated = try JSONDecoder().decode(
+            HydrangeaRetentionLedger.self, from: Data(contentsOf: ledgerURL))
+        let page = try #require(migrated.streams.first)
+        #expect(page.writerDeviceID == nil)
+
+        // Present but corrupt: the same shape, now stamped against a manifest that IS on disk but
+        // bit-rotted, still fails closed instead of silently adopting the unknown lane.
+        let corruptRoot = try tempRoot()
+        let corruptSeed = makeStore(root: corruptRoot)
+        let corruptShard = try await putShard(corruptSeed, payload: "corrupt tip")
+        let (corruptID, _) = try await putManifest(
+            corruptSeed, stream: .history, sessionID: nil, ownerDeviceID: "writer-A",
+            gen: 1, seq: 9, shards: [corruptShard])
+        let corruptDir = corruptRoot.appendingPathComponent(projectUUID.uuidString)
+        try JSONEncoder().encode([
+            HydrangeaHead(
+                key: streamKey, manifestID: liveID, ownerGeneration: 1, snapshotSeq: 1,
+                ownerDeviceID: "writer-A")
+        ]).write(to: corruptDir.appendingPathComponent("heads.json"))
+        let corruptLedgerURL = corruptDir.appendingPathComponent("retention-roots.json")
+        try JSONEncoder().encode(HydrangeaRetentionLedger(streams: [
+            HydrangeaRetentionStreamLedger(
+                key: streamKey,
+                head: HydrangeaRetentionHeadStamp(
+                    manifestID: corruptID, ownerGeneration: 1, snapshotSeq: 9))
+        ])).write(to: corruptLedgerURL)
+        let manifestFile = corruptDir
+            .appendingPathComponent("manifests", isDirectory: true)
+            .appendingPathComponent(String(corruptID.prefix(2)), isDirectory: true)
+            .appendingPathComponent(corruptID)
+        var bytes = try Data(contentsOf: manifestFile)
+        bytes[bytes.count / 2] ^= 0xFF
+        try bytes.write(to: manifestFile)
+
+        await #expect(throws: (any Error).self) {
+            _ = try await makeStore(root: corruptRoot).strictWriterHeads(projectUUID: projectUUID)
+        }
+    }
+
+    /// The fail-closed edge of the same migration, and the property that makes fail-closed
+    /// survivable: it must be *reachable*, it must block mutation and collection rather than
+    /// letting either proceed on a guess, and it must never rewrite the file it refused — a store
+    /// that rewrote on the way out would destroy the evidence a later build needs to recover.
+    /// Two named lanes on one stream, a headless page whose roots this member no longer holds:
+    /// nothing proves the lane, and picking one would silently repoint a live pin.
+    @Test func unprovableLegacyRetentionPageBlocksMutationAndCollectionWithoutRewriting()
+        async throws
+    {
+        let root = try tempRoot()
+        let seed = makeStore(root: root)
+        let streamKey = HydrangeaStreamKey(
+            projectUUID: projectUUID, stream: .history, sessionID: nil)
+        let aShard = try await putShard(seed, payload: "fork A")
+        let (aID, _) = try await putManifest(
+            seed, stream: .history, sessionID: nil, ownerDeviceID: "writer-A",
+            gen: 1, seq: 1, shards: [aShard])
+        let bShard = try await putShard(seed, payload: "fork B")
+        let (bID, _) = try await putManifest(
+            seed, stream: .history, sessionID: nil, ownerDeviceID: "writer-B",
+            gen: 1, seq: 1, shards: [bShard])
+        let projectDir = root.appendingPathComponent(projectUUID.uuidString)
+        let headsURL = projectDir.appendingPathComponent("heads.json")
+        let headsBytes = try JSONEncoder().encode([
+            HydrangeaHead(
+                key: streamKey, manifestID: aID, ownerGeneration: 1, snapshotSeq: 1,
+                ownerDeviceID: "writer-A"),
+            HydrangeaHead(
+                key: streamKey, manifestID: bID, ownerGeneration: 1, snapshotSeq: 1,
+                ownerDeviceID: "writer-B"),
+        ])
+        try headsBytes.write(to: headsURL)
+        let ledgerURL = projectDir.appendingPathComponent("retention-roots.json")
+        let ledgerBytes = try JSONEncoder().encode(HydrangeaRetentionLedger(streams: [
+            HydrangeaRetentionStreamLedger(
+                key: streamKey,
+                ledger: [
+                    .init(
+                        root: .init(
+                            manifestID: String(repeating: "c", count: 64), ownerGeneration: 1,
+                            snapshotSeq: 1, successorCheckpointManifestID: aID),
+                        state: .active)
+                ])
+        ]))
+        try ledgerBytes.write(to: ledgerURL)
+
+        let store = makeStore(root: root)
+        await #expect(throws: (any Error).self) {
+            _ = try await store.strictWriterHeads(projectUUID: projectUUID)
+        }
+        await #expect(throws: (any Error).self) {
+            try await store.advanceHead(HydrangeaHead(
+                key: streamKey, manifestID: aID, ownerGeneration: 1, snapshotSeq: 2,
+                ownerDeviceID: "writer-A"))
+        }
+        #expect(try Data(contentsOf: headsURL) == headsBytes)
+        #expect(try Data(contentsOf: ledgerURL) == ledgerBytes)
+        try backdateFiles(in: root, to: Date().addingTimeInterval(-3600))
+        let report = await store.collectGarbage(
+            project: projectUUID, policy: HydrangeaRetention(sweepMinAge: 0), mode: .orphanOnly)
+        #expect(report.outcome == .blockedHeadsUnreadable)
+        #expect(report.manifestFilesRemoved == 0)
+        #expect(report.shardFilesRemoved == 0)
+        #expect(try Data(contentsOf: ledgerURL) == ledgerBytes)
+
+        // The stamped-page edge of the same file: a page linked to a head that lives in a named
+        // lane may not stay in the unknown one, and refusing that is likewise inert on disk.
+        let linkedRoot = try tempRoot()
+        let linkedSeed = makeStore(root: linkedRoot)
+        let linkedShard = try await putShard(linkedSeed, payload: "linked tip")
+        let (linkedID, _) = try await putManifest(
+            linkedSeed, stream: .history, sessionID: nil, ownerDeviceID: "writer-A",
+            gen: 1, seq: 1, shards: [linkedShard])
+        let linkedDir = linkedRoot.appendingPathComponent(projectUUID.uuidString)
+        let linkedHead = HydrangeaHead(
+            key: streamKey, manifestID: linkedID, ownerGeneration: 1, snapshotSeq: 1,
+            ownerDeviceID: "writer-A")
+        try JSONEncoder().encode([linkedHead, HydrangeaHead(
+            key: streamKey, manifestID: bID, ownerGeneration: 1, snapshotSeq: 1,
+            ownerDeviceID: "writer-B")])
+            .write(to: linkedDir.appendingPathComponent("heads.json"))
+        let linkedLedgerURL = linkedDir.appendingPathComponent("retention-roots.json")
+        let linkedLedgerBytes = try JSONEncoder().encode(HydrangeaRetentionLedger(streams: [
+            HydrangeaRetentionStreamLedger(
+                key: streamKey, head: HydrangeaRetentionHeadStamp(linkedHead))
+        ]))
+        try linkedLedgerBytes.write(to: linkedLedgerURL)
+
+        // No key: nothing can be opened, so the stamped page follows the one head it is stamped
+        // against into that head's lane — a link, not an attribution.
+        let keyless = makeStore(root: linkedRoot, keyKnown: false)
+        #expect(try await keyless.strictWriterHeads(projectUUID: projectUUID).count == 2)
+        let followed = try JSONDecoder().decode(
+            HydrangeaRetentionLedger.self, from: Data(contentsOf: linkedLedgerURL))
+        let followedPage = try #require(followed.streams.first)
+        #expect(followedPage.writerDeviceID == "writer-A")
+    }
+
+    @Test func writerEpochsPersistPerWriterAndRejectInvalidFilesAndOverflow() async throws {
+        let root = try tempRoot()
+        let store = makeStore(root: root)
+        #expect(try await store.writerEpoch(
+            projectUUID: projectUUID, writerDeviceID: "writer-A") == nil)
+        #expect(try await store.ensureWriterEpoch(
+            projectUUID: projectUUID, writerDeviceID: "writer-A", updatedAtMs: 10)
+            .ownerGeneration == 1)
+        #expect(try await store.ensureWriterEpoch(
+            projectUUID: projectUUID, writerDeviceID: "writer-A", atLeast: 4,
+            updatedAtMs: 11).ownerGeneration == 4)
+        #expect(try await store.ensureWriterEpoch(
+            projectUUID: projectUUID, writerDeviceID: "writer-A", atLeast: 2,
+            updatedAtMs: 12).ownerGeneration == 4)
+        #expect(try await store.incrementWriterEpoch(
+            projectUUID: projectUUID, writerDeviceID: "writer-B", updatedAtMs: 20)
+            .ownerGeneration == 1)
+        let reopened = makeStore(root: root)
+        #expect(try await reopened.writerEpoch(
+            projectUUID: projectUUID, writerDeviceID: "writer-A")?.ownerGeneration == 4)
+        #expect(try await reopened.writerEpoch(
+            projectUUID: projectUUID, writerDeviceID: "writer-B")?.updatedAtMs == 20)
+
+        let epochsURL = root.appendingPathComponent(projectUUID.uuidString)
+            .appendingPathComponent(HydrangeaWriterEpochRecord.fileName)
+        let invalidRecords = [
+            HydrangeaWriterEpochRecord(
+                projectUUID: UUID(), writerDeviceID: "writer-A",
+                ownerGeneration: 1, updatedAtMs: 1),
+            HydrangeaWriterEpochRecord(
+                projectUUID: projectUUID, writerDeviceID: "",
+                ownerGeneration: 1, updatedAtMs: 1),
+            HydrangeaWriterEpochRecord(
+                projectUUID: projectUUID, writerDeviceID: "writer-A",
+                ownerGeneration: 0, updatedAtMs: 1),
+        ]
+        for invalid in invalidRecords {
+            try JSONEncoder().encode([invalid]).write(to: epochsURL)
+            await #expect(throws: (any Error).self) {
+                _ = try await reopened.writerEpoch(
+                    projectUUID: projectUUID, writerDeviceID: "writer-A")
+            }
+        }
+        let duplicate = [
+            HydrangeaWriterEpochRecord(
+                projectUUID: projectUUID, writerDeviceID: "writer-A",
+                ownerGeneration: 1, updatedAtMs: 1),
+            HydrangeaWriterEpochRecord(
+                projectUUID: projectUUID, writerDeviceID: "writer-A",
+                ownerGeneration: 2, updatedAtMs: 2),
+        ]
+        try JSONEncoder().encode(duplicate).write(to: epochsURL)
+        await #expect(throws: (any Error).self) {
+            _ = try await reopened.writerEpoch(
+                projectUUID: projectUUID, writerDeviceID: "writer-A")
+        }
+        let overflow = [HydrangeaWriterEpochRecord(
+            projectUUID: projectUUID, writerDeviceID: "writer-A",
+            ownerGeneration: .max, updatedAtMs: 3)]
+        try JSONEncoder().encode(overflow).write(to: epochsURL)
+        await #expect(throws: (any Error).self) {
+            _ = try await reopened.incrementWriterEpoch(
+                projectUUID: projectUUID, writerDeviceID: "writer-A", updatedAtMs: 4)
+        }
+        try Data("{".utf8).write(to: epochsURL)
+        await #expect(throws: (any Error).self) {
+            _ = try await reopened.writerEpoch(
+                projectUUID: projectUUID, writerDeviceID: "writer-A")
+        }
     }
 
     @Test func headAdvanceRejectsMalformedDurableHeadsWithoutEndangeringChains() async throws {
@@ -324,6 +1103,43 @@ struct HydrangeaShardStoreTests {
         for ref in perManifestShards + [shared, historyShard] {
             #expect(await store.shard(id: ref.id, projectUUID: projectUUID) != nil)
         }
+    }
+
+    @Test func gcRootsEveryWriterLaneParentClosureAndSharedObject() async throws {
+        let root = try tempRoot()
+        let store = makeStore(root: root)
+        let shared = try await putShard(store, payload: "shared writer object")
+        var allReachable: [(String, HydrangeaManifest.ShardRef)] = []
+        for writer in ["writer-A", "writer-B"] {
+            let baseShard = try await putShard(store, payload: "\(writer) base")
+            let (baseID, _) = try await putManifest(
+                store, stream: .history, sessionID: nil, ownerDeviceID: writer,
+                gen: 1, seq: 1, shards: [baseShard, shared])
+            let tipShard = try await putShard(store, payload: "\(writer) tip")
+            let (tipID, tip) = try await putManifest(
+                store, stream: .history, sessionID: nil, ownerDeviceID: writer,
+                gen: 1, seq: 2, parent: baseID, shards: [tipShard, shared])
+            try await store.advanceHead(tip.head(manifestID: tipID))
+            allReachable.append(contentsOf: [(baseID, baseShard), (tipID, tipShard)])
+        }
+        let orphanShard = try await putShard(store, payload: "unreachable writer object")
+        let (orphanID, _) = try await putManifest(
+            store, stream: .history, sessionID: nil, ownerDeviceID: "writer-C",
+            gen: 1, seq: 1, shards: [orphanShard])
+        try backdateFiles(in: root, to: Date().addingTimeInterval(-3600))
+
+        let report = await store.collectGarbage(
+            project: projectUUID, policy: HydrangeaRetention(sweepMinAge: 0), mode: .orphanOnly)
+
+        #expect(report.outcome == .completed)
+        #expect((try await store.strictWriterHeads(projectUUID: projectUUID)).count == 2)
+        for (manifestID, shard) in allReachable {
+            #expect(await store.manifestBlob(id: manifestID, projectUUID: projectUUID) != nil)
+            #expect(await store.shard(id: shard.id, projectUUID: projectUUID) != nil)
+        }
+        #expect(await store.shard(id: shared.id, projectUUID: projectUUID) != nil)
+        #expect(await store.manifestBlob(id: orphanID, projectUUID: projectUUID) == nil)
+        #expect(await store.shard(id: orphanShard.id, projectUUID: projectUUID) == nil)
     }
 
     @Test func gcWithoutKeyRetainsEverything() async throws {
@@ -958,7 +1774,8 @@ struct HydrangeaShardStoreTests {
         HydrangeaHead(
             key: head.key, manifestID: head.manifestID, ownerGeneration: head.ownerGeneration,
             snapshotSeq: head.snapshotSeq, keyMissing: head.keyMissing,
-            retention: HydrangeaHeadRetention(retainedRestoreRoots: roots))
+            retention: HydrangeaHeadRetention(retainedRestoreRoots: roots),
+            ownerDeviceID: head.ownerDeviceID, keyGeneration: head.keyGeneration)
     }
 
     private func retainedRoot(
@@ -1522,6 +2339,8 @@ struct HydrangeaShardStoreTests {
             key: .init(
                 projectUUID: projectUUID, stream: .worktreeSnapshot, sessionID: "s1"))
         #expect(page.rehydratedRetention() == nil)
+        let encoded = try! JSONEncoder().encode(page)
+        #expect(!String(decoding: encoded, as: UTF8.self).contains("writerDeviceID"))
     }
 
     /// A *newer* bare head is a writer that cannot speak retention moving the stream on. What it
@@ -1734,7 +2553,7 @@ struct HydrangeaShardStoreTests {
     @discardableResult
     private func makeSegmentedWorktreeStream(
         _ store: HydrangeaShardStore,
-        sessionID: String = "s1",
+        sessionID: String? = "s1",
         ownerDeviceID: String = "host-A",
         gen: UInt64 = 1,
         segments sizes: [Int],
@@ -1750,7 +2569,8 @@ struct HydrangeaShardStoreTests {
         for (segment, size) in sizes.enumerated() {
             var ids: [String] = []
             for position in 0..<size {
-                var refs = [try await putShard(store, payload: "\(sessionID)/g\(gen)/s\(seq)")]
+                var refs = [try await putShard(
+                    store, payload: "\(sessionID ?? "project")/g\(gen)/s\(seq)")]
                 refs.append(contentsOf: sharedShards)
                 let parent = position == 0 ? nil : ids.last
                 let (id, manifest) = try await putManifest(
@@ -1781,6 +2601,71 @@ struct HydrangeaShardStoreTests {
         }
         return GCSegmentedStream(
             segments: built, boundaryRoots: boundaries, head: try #require(head), nodes: nodes)
+    }
+
+    @Test func retentionPagesAndProjectRootLifecycleStayWriterDiscriminated() async throws {
+        let root = try tempRoot()
+        let store = makeStore(root: root)
+        let writerA = try await makeSegmentedWorktreeStream(
+            store, sessionID: nil, ownerDeviceID: "host-A", segments: [4, 4, 4])
+        let writerB = try await makeSegmentedWorktreeStream(
+            store, sessionID: nil, ownerDeviceID: "host-B", segments: [4, 1])
+        let ledger = try #require(await store.retentionLedger(project: projectUUID))
+        let keyA = HydrangeaStoredHeadKey(head: writerA.head)
+        let keyB = HydrangeaStoredHeadKey(head: writerB.head)
+
+        #expect(ledger.streams.count == 2)
+        #expect(ledger[keyA]?.writerDeviceID == "host-A")
+        #expect(ledger[keyA]?.ledger.map(\.root.manifestID) == writerA.boundaryRoots)
+        #expect(ledger[keyB]?.writerDeviceID == "host-B")
+        #expect(ledger[keyB]?.ledger.map(\.root.manifestID) == [writerB.boundaryRoots[0]])
+        #expect(ledger[writerA.head.key] == nil)
+
+        let active = fullModePolicy(k: 1)
+        #expect(active.lifecycle(of: keyA) == .projectRootSnapshot)
+        #expect(fullModePolicy(project: .archived).lifecycle(of: keyA) == .archived)
+        #expect(fullModePolicy(project: .unknown).lifecycle(of: keyA) == .unknown)
+
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        try backdateFiles(in: root, to: now.addingTimeInterval(-86_400))
+        let report = await store.collectGarbage(
+            project: projectUUID, policy: HydrangeaRetention(sweepMinAge: 0),
+            mode: .full, now: now, fullModePolicy: active)
+        #expect(report.outcome == .completed)
+        let retired = try #require(await store.retentionLedger(project: projectUUID))
+        #expect(retired[keyA]?.ledger.first {
+            $0.root.manifestID == writerA.boundaryRoots[0]
+        }?.state == .retired)
+        #expect(retired[keyA]?.ledger.first {
+            $0.root.manifestID == writerA.boundaryRoots[1]
+        }?.state != .retired)
+        #expect(retired[keyB]?.ledger.first {
+            $0.root.manifestID == writerB.boundaryRoots[0]
+        }?.state != .retired)
+    }
+
+    @Test func projectRootSnapshotUsesFixedRetentionKOfEight() async throws {
+        let root = try tempRoot()
+        let store = makeStore(root: root)
+        let stream = try await makeSegmentedWorktreeStream(
+            store, sessionID: nil, ownerDeviceID: "host-A", segments: [4, 4, 4])
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        try backdateFiles(in: root, to: now.addingTimeInterval(-86_400))
+
+        let report = await store.collectGarbage(
+            project: projectUUID, policy: HydrangeaRetention(sweepMinAge: 0),
+            mode: .full, now: now, fullModePolicy: fullModePolicy(k: 1))
+
+        #expect(report.outcome == .completed)
+        #expect(report.fullMode?.kProtectedManifests == 8)
+        let ledger = try #require(await store.retentionLedger(project: projectUUID))
+        let page = try #require(ledger[HydrangeaStoredHeadKey(head: stream.head)])
+        #expect(page.ledger.first {
+            $0.root.manifestID == stream.boundaryRoots[0]
+        }?.state == .retired)
+        #expect(page.ledger.first {
+            $0.root.manifestID == stream.boundaryRoots[1]
+        }?.state != .retired)
     }
 
     /// Full mode's admission gate. Every refusal here is decided before a single blob is read, so
@@ -2597,6 +3482,19 @@ private final class HydrangeaHeadsWriteProbe: @unchecked Sendable {
 
     private let lock = NSLock()
     private var failNext = false
+    private var writes: [Data] = []
+
+    var writeCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return writes.count
+    }
+
+    var lastWrite: Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return writes.last
+    }
 
     func failNextWrite() {
         lock.lock()
@@ -2608,8 +3506,12 @@ private final class HydrangeaHeadsWriteProbe: @unchecked Sendable {
         lock.lock()
         let shouldFail = failNext
         failNext = false
+        if shouldFail {
+            lock.unlock()
+            throw Refusal()
+        }
+        writes.append(data)
         lock.unlock()
-        if shouldFail { throw Refusal() }
         try FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: url, options: .atomic)

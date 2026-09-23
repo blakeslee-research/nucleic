@@ -31,11 +31,11 @@ import Testing
 
     @Test func lookupFindsTheCellForAPurposeAndLevel() {
         let catalog = Self.catalog(routes: [
-            Self.route(.debugging, 3, "claude-opus-5"),
-            Self.route(.writing, 3, "gpt-5.6-luna"),
+            Self.route(.debugging, 3, "claude-opus-5-5"),
+            Self.route(.writing, 3, "gpt-6-luna"),
         ])
-        #expect(catalog.route(purpose: .debugging, level: 3)?.model == "claude-opus-5")
-        #expect(catalog.route(purpose: .writing, level: 3)?.model == "gpt-5.6-luna")
+        #expect(catalog.route(purpose: .debugging, level: 3)?.model == "claude-opus-5-5")
+        #expect(catalog.route(purpose: .writing, level: 3)?.model == "gpt-6-luna")
     }
 
     /// A purpose the host didn't send must fall back to the conservative `general` row rather than
@@ -70,7 +70,7 @@ import Testing
     }
 
     @Test func quotaBlockedCellsSurviveTheRoundTrip() throws {
-        let catalog = Self.catalog(routes: [Self.route(.debugging, 5, "claude-opus-5", available: false)])
+        let catalog = Self.catalog(routes: [Self.route(.debugging, 5, "claude-opus-5-5", available: false)])
         let decoded = try JSONDecoder().decode(
             WireIntelligenceCatalog.self, from: JSONEncoder().encode(catalog))
         #expect(decoded.route(purpose: .debugging, level: 5)?.isAvailable == false)
@@ -127,7 +127,7 @@ import Testing
         let summary = SessionSummary(
             sessionID: SessionID(rawValue: "s"), projectID: "p", projectName: "P",
             backend: .claudeCode, status: .running, title: "T", branch: "b", lastSeq: 1,
-            diffStat: nil, model: "claude-opus-5", effort: "high",
+            diffStat: nil, model: "claude-opus-5-5", effort: "high",
             routedLevel: 4, routedPurpose: "debugging", updatedAt: Date())
         let decoded = try JSONDecoder().decode(
             SessionSummary.self, from: JSONEncoder().encode(summary))
@@ -142,16 +142,16 @@ import Testing
         let legacy = Data("""
             {"sessionID":"s","projectID":"p","projectName":"P","backend":"claudeCode",
              "status":"running","title":"T","branch":"b","lastSeq":1,
-             "updatedAt":0,"model":"claude-opus-5","effort":"high"}
+             "updatedAt":0,"model":"claude-opus-5-5","effort":"high"}
             """.utf8)
         let decoded = try JSONDecoder().decode(SessionSummary.self, from: legacy)
         #expect(decoded.routedLevel == nil)
         #expect(decoded.routedPurpose == nil)
-        #expect(decoded.model == "claude-opus-5")
+        #expect(decoded.model == "claude-opus-5-5")
     }
 
     @Test func intelligenceCatalogPushRoundTripsThroughTheEnvelope() throws {
-        let catalog = Self.catalog(routes: [Self.route(.planning, 1, "gpt-5.6-terra")])
+        let catalog = Self.catalog(routes: [Self.route(.planning, 1, "gpt-6-luna")])
         let decoded = try JSONDecoder().decode(
             HostMsg.self, from: JSONEncoder().encode(HostMsg.intelligenceCatalog(catalog)))
         guard case .intelligenceCatalog(let pushed) = decoded else {

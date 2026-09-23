@@ -878,6 +878,46 @@ struct WorktreeManagerTests {
         #expect(inGit.contains { GitWorktreeManager.canonical($0.path ?? "") == GitWorktreeManager.canonical(real.path) })
         #expect(inDB.contains { $0.branch == "nucleic/ghost" })
     }
+
+    // MARK: operationInProgress
+
+    /// The shared `HydrangeaGitWorktreeStateProbe` answers this for both lock release and the
+    /// Hydrangea root-checkout barrier, so the two can never disagree. Two things it fixed are
+    /// asserted here: a bisect is an operation (it leaves no `*_HEAD`, only `BISECT_*`), and the
+    /// markers are read from the *linked worktree's own* Git directory rather than from the shared
+    /// repository root — assuming `.git` is a directory reported "settled" for every worktree.
+    @Test func operationInProgressReportsBisectFromTheWorktreeOwnGitDirectory() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let wt = try await manager.create(
+            for: .generate(), in: repo.project(), base: "main", slug: "probe")
+        #expect(try await manager.operationInProgress(of: wt) == nil)
+
+        try await repo.run(["bisect", "start"], in: wt.path)
+        #expect(try await manager.operationInProgress(of: wt) == "bisect")
+
+        // The marker really is in the worktree's own git dir, not the repository's.
+        let worktreeGitDir = try #require(
+            HydrangeaGitWorktreeStateProbe.gitDirectory(ofWorktree: wt.path))
+        let repoGitDir = try #require(
+            HydrangeaGitWorktreeStateProbe.gitDirectory(ofWorktree: repo.root))
+        #expect(worktreeGitDir != repoGitDir)
+        #expect(HydrangeaGitWorktreeStateProbe.operationInProgress(ofWorktree: repo.root) == nil)
+
+        try await repo.run(["bisect", "reset"], in: wt.path)
+        #expect(try await manager.operationInProgress(of: wt) == nil)
+
+        // Order is load-bearing for the compound states: a conflicted interactive rebase leaves
+        // both `rebase-merge` and `MERGE_HEAD`, and it is a rebase.
+        let merge = (worktreeGitDir as NSString).appendingPathComponent("MERGE_HEAD")
+        try Data("0\n".utf8).write(to: URL(fileURLWithPath: merge))
+        #expect(try await manager.operationInProgress(of: wt) == "merge")
+        try FileManager.default.createDirectory(
+            atPath: (worktreeGitDir as NSString).appendingPathComponent("rebase-merge"),
+            withIntermediateDirectories: true)
+        #expect(try await manager.operationInProgress(of: wt) == "rebase")
+    }
 }
 
 @Suite("WorktreeManager — pure parsing & slugs")
@@ -1048,4 +1088,125 @@ private actor SignedCapture {
     private(set) var count = 0
     private(set) var sha: String?
     func capture(_ s: String) { count += 1; sha = s }
+}
+
+/// HYDRANGEA_MATERIALIZATION §6: a materialized start bases its worktree on the exact commit the
+/// origin pinned, not on wherever the branch of the same name happens to point.
+///
+/// The divergence case is the reason the parameter exists at all: §5.6 deliberately *preserves* a
+/// destination's divergent local branch rather than moving it, so at start time `refs/heads/main`
+/// names the user's work and the pin names the origin's. Resolving the name would silently run
+/// the dispatched chat against unrelated code.
+@Suite("WorktreeManager — pinned base SHA")
+struct WorktreeManagerPinnedBaseTests {
+    private func manager() -> GitWorktreeManager {
+        GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+    }
+
+    @Test func aPinnedBaseWinsOverTheBranchOfTheSameName() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let pinned = try await repo.revParse("HEAD")
+        // The local branch moves on, exactly as a preserved divergence would have it.
+        try repo.write("local.txt", "the destination's own work\n")
+        try await repo.run(["add", "-A"])
+        try await repo.run(["commit", "-m", "local divergence"])
+        let localTip = try await repo.revParse("refs/heads/main")
+        #expect(localTip != pinned)
+
+        let wt = try await manager().create(
+            for: .generate(), in: repo.project(), base: "main", slug: "pinned start",
+            baseSHA: pinned)
+
+        #expect(wt.baseSHA == pinned)
+        #expect(
+            try await GitRunner().checked(["rev-parse", "HEAD"], in: wt.path) == pinned)
+        // The divergent local branch was neither read nor moved.
+        #expect(try await repo.revParse("refs/heads/main") == localTip)
+        #expect(
+            !FileManager.default.fileExists(
+                atPath: (wt.path as NSString).appendingPathComponent("local.txt")))
+    }
+
+    /// Passing nil is the ordinary path, byte for byte: every existing caller goes through the
+    /// four-argument convenience, which must keep resolving the ref.
+    @Test func noPinnedBaseResolvesTheRefAsBefore() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let tip = try await repo.revParse("refs/heads/main")
+
+        let explicit = try await manager().create(
+            for: .generate(), in: repo.project(), base: "main", slug: "explicit nil",
+            baseSHA: nil)
+        let convenience = try await manager().create(
+            for: .generate(), in: repo.project(), base: "main", slug: "convenience")
+
+        #expect(explicit.baseSHA == tip)
+        #expect(convenience.baseSHA == tip)
+    }
+
+    /// A SHA that names nothing here is not a base. Failing is the point: silently falling back
+    /// to the branch would start the chat on the wrong commit, which is worse than not starting.
+    @Test func aPinnedBaseThatIsNotAnExistingCommitFails() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let project = repo.project()
+        let unknown = String(repeating: "0", count: 39) + "1"
+
+        await #expect(throws: (any Error).self) {
+            _ = try await manager().create(
+                for: .generate(), in: project, base: "main", slug: "unknown sha",
+                baseSHA: unknown)
+        }
+        // Nothing partial was left behind for the failed slug.
+        let branches = try await repo.run(["branch", "--list", "nucleic/unknown-sha"]).stdout
+        #expect(branches.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+
+    /// The pinned value reaches a command line, so it is validated as a full object ID rather
+    /// than handed to git as whatever it happens to be.
+    @Test func aPinnedBaseMustBeAFullObjectID() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let project = repo.project()
+        let tip = try await repo.revParse("HEAD")
+
+        for bad in ["HEAD", "main", String(tip.prefix(12)), tip.uppercased(), "--all", ""] {
+            await #expect(throws: (any Error).self) {
+                _ = try await manager().create(
+                    for: .generate(), in: project, base: "main", slug: "bad-\(bad.count)",
+                    baseSHA: bad)
+            }
+        }
+        // An abbreviation that *would* resolve is still refused: only the full ID is unambiguous.
+        #expect(try await repo.revParse("HEAD") == tip)
+    }
+
+    /// A detached commit that no branch points at is still a legitimate base — which is the
+    /// normal shape of a preserved-divergent materialization, where the pinned tip lives only
+    /// under the hidden `refs/nucleic/materialized/` namespace.
+    @Test func aPinnedBaseReachableOnlyFromAHiddenRefStillWorks() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let git = GitRunner()
+        try repo.write("incoming.txt", "the origin's work\n")
+        try await repo.run(["add", "-A"])
+        try await repo.run(["commit", "-m", "incoming"])
+        let incoming = try await repo.revParse("HEAD")
+        try await repo.run(["reset", "--hard", "HEAD~1"])
+        try await repo.run([
+            "update-ref", "refs/nucleic/materialized/acq-1/main", incoming,
+        ])
+        #expect(try await repo.revParse("refs/heads/main") != incoming)
+
+        let wt = try await manager().create(
+            for: .generate(), in: repo.project(), base: "main", slug: "hidden base",
+            baseSHA: incoming)
+
+        #expect(wt.baseSHA == incoming)
+        #expect(try await git.checked(["rev-parse", "HEAD"], in: wt.path) == incoming)
+        #expect(
+            FileManager.default.fileExists(
+                atPath: (wt.path as NSString).appendingPathComponent("incoming.txt")))
+    }
 }

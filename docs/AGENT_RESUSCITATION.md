@@ -270,9 +270,24 @@ All changes are additive, decode-defaulted, and gated so old peers bounce cleanl
 3. **Clonable origin URL on the descriptor.** `ProjectDescriptor.normalizedRemote`
    ([`TransferMessages.swift:161-189`](../Sources/NucleicProtocol/Sync/TransferMessages.swift)) is a
    *fingerprint* (scheme + creds stripped, `TransferGit.swift:90-106`) — **not clonable**. Add
-   `ProjectDescriptor.cloneURL: String?` (the real `origin`) so a resuscitator that has never seen
+   `ProjectDescriptor.cloneURL: String?` (a credential-stripped, publishable `origin`) so a
+   resuscitator that has never seen
    the project can `createProject` it (`AppStore.swift:9676-9696`). Gossiped in a new lightweight
-   `ResuscitableSessionInfo` (below).
+   `ResuscitableSessionInfo` (below). It remains nil for `localOnly`: a Mac with the exact pinned
+   `history` and root `worktreeSnapshot` heads, `canMaterializeProjects`, and the advertised
+   decryptable key generation may instead acquire that Project as `.materialized` (or `.held` on
+   an exact retry). That self-contained path covers every enrolled full worktree, including forge
+   clones; shallow, partial/promisor, and LFS sources remain clone-only. Linux runners materialize
+   on the same terms as Macs — there is no build gate
+   ([HYDRANGEA_MATERIALIZATION.md](HYDRANGEA_MATERIALIZATION.md)).
+   The published `cloneURL` is **credential-free by construction**: URL credentials and the scp
+   username are stripped at publication, publication is network-only (password-shaped scp
+   authorities, `localhost:/...`, `file://` and bare local paths are never published), and a
+   leading `-`, whitespace/control characters and a scheme-position `ext::` prefix are refused
+   outright. The **receiver** restores Git's conventional SSH user at the execution boundary via
+   `ProjectDescriptor.receiverCloneURL(_:)`: a userless scp form defaults to `git@`, a URL-form
+   remote is unchanged, and any refusal is `nil` rather than a best-effort string. A resuscitator
+   must therefore clone the *receiver* form, not the gossiped one.
 4. **Claim coordination verbs** (for automatic mode; the manual rung needs none of these):
    - `ClientMsg.resuscitationClaim(ResuscitationClaim {sessionID, ownerDeviceID, ownerGeneration,
      roomID})` — broadcast to the mesh at the moment of claim, gated on the *receivers*
@@ -338,8 +353,18 @@ source:
 1. **Claim** — `store.claimSession(id:owner:self:generation:max+1)` (§4.3); add to
    `resuscitatingSessions`.
 2. **Ensure the project** — `resolveTransferProject` (`AppStore.swift:9063-9077`) by UUID / root
-   commit / normalized remote; if absent, `createProject(cloneURL)` (§5.3) — the one reason we add
-   `cloneURL` to the gossip.
+   commit / normalized remote. If absent and `cloneURL` exists, use `createProject(cloneURL)`
+   (§5.3). For any enrolled project with a valid exact-key pin, run the project-materialization
+   journal through `.staging`, `.objectsVerified`, `.destinationReserved`, `.renamed`, and
+   `.registered`, reproduce the root checkout, then commit `.materialized` tenancy. The resulting
+   acquisition is `.materialized`; an exact already-applied pin is `.held`. A terminal absence of
+   both paths remains unavailable rather than inventing an origin. A capture-budget refusal has no
+   pin and therefore uses only that sanitized clone fallback, cloned through the receiver form
+   (§5 item 3), which defaults a userless scp remote to `git@`.
+   **This bootstraps a missing *project*; it is not a session move.** It does not replace or alter
+   session transfer, it is not a transfer item kind, and it added **no project-materialization
+   progress verb** — nothing here reports capture or apply progress on the wire. Once the Project
+   exists, reconstruction simply resumes at the next step.
 3. **Place the transcript** — copy the local `TranscriptMirrorStore` file to
    `transcriptsDir/<sessionID>/transcript.jsonl` and rewrite its header for the new worktree via
    `TranscriptHeaderRewriter.destinationHeader` (exactly `SessionTransferImporter.swift:358-397`). If
@@ -350,6 +375,9 @@ source:
    restore (HYDRANGEA_SHARDING §9.1: apply `history` + `worktreeSnapshot` packs, branch at the
    recorded tip, re-dirty the tree and replay the index — uncommitted and staged edits
    byte-recovered).
+   This project bootstrap does not replace or modify session transfer. Once the Project exists,
+   reconstruction resumes here, and an already-running session still uses the existing two-phase
+   transfer destination path unchanged.
 5. **Native memory** — if a peer can serve `<backendSessionID>.jsonl` (§5.5) place it and keep the
    id; else drop the id → fresh-context fallback (`SessionTransferImporter.swift:368-390`), agent
    re-primes from the Nucleic transcript.

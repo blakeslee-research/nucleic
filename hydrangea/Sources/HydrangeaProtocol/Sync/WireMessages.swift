@@ -323,6 +323,9 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// `canAcknowledgeDispatch`, which gates *dispatch* — the same reply frame, a different
     /// feature and delegate. Omitted ⇒ `false`.
     public let canStartChatDirect: Bool
+    /// Whether `startChatDirect` honors `StartChatRequest.startOnRequestingDevice` by resolving the
+    /// project on the authenticated requester and forwarding the start there. Omitted ⇒ `false`.
+    public let canStartChatOnRequestingDevice: Bool
     /// Whether this device can *open* a v2-sealed Hydrangea blob (SDK design §7.1.1, §7.4 step 5).
     /// Unlike every capability above it this gates **no verb** — nothing is sent or withheld on
     /// account of it, so do not go looking for the message it unlocks. It is a fleet-readiness
@@ -368,6 +371,10 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     public let canRouteAppMessages: Bool
     /// Whether this host serves the unified generic projection contract.
     public let canServeUnifiedProjection: Bool
+    /// The host's receive-direction promise that it understands writer-discriminated project
+    /// content heads and can complete a project materialization. There is deliberately no second
+    /// host bit for writer-head reads: this one carries both. Omitted ⇒ `false`.
+    public let canMaterializeProjects: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
@@ -391,6 +398,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canMarkSessionDone: Bool = false,
         canRouteIntelligence: Bool = false,
         canStartChatDirect: Bool = false,
+        canStartChatOnRequestingDevice: Bool = false,
         canOpenSealedV2: Bool = false,
         maxDecodableWireDialect: Int = SyncProtocol.version,
         canRestoreHydrangeaRetainedRootsV1: Bool = false,
@@ -400,7 +408,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canReleaseLocks: Bool = false,
         canServeTreeApprovals: Bool = false,
         canRouteAppMessages: Bool = false,
-        canServeUnifiedProjection: Bool = false
+        canServeUnifiedProjection: Bool = false,
+        canMaterializeProjects: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
@@ -431,6 +440,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canMarkSessionDone = canMarkSessionDone
         self.canRouteIntelligence = canRouteIntelligence
         self.canStartChatDirect = canStartChatDirect
+        self.canStartChatOnRequestingDevice = canStartChatOnRequestingDevice
         self.canOpenSealedV2 = canOpenSealedV2
         self.maxDecodableWireDialect = maxDecodableWireDialect
         self.canRestoreHydrangeaRetainedRootsV1 = canRestoreHydrangeaRetainedRootsV1
@@ -441,6 +451,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canServeTreeApprovals = canServeTreeApprovals
         self.canRouteAppMessages = canRouteAppMessages
         self.canServeUnifiedProjection = canServeUnifiedProjection
+        self.canMaterializeProjects = canMaterializeProjects
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -463,12 +474,14 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canMarkSessionDone
         case canRouteIntelligence
         case canStartChatDirect
+        case canStartChatOnRequestingDevice
         // Must stay spelled exactly as `HydrangeaCryptoFloor.capabilityKey`.
         case canOpenSealedV2
         case maxDecodableWireDialect
         case canRestoreHydrangeaRetainedRootsV1
         case canSkipToolCall, canRevertSession, canStopBackgroundWatches, canReleaseLocks
         case canServeTreeApprovals, canRouteAppMessages, canServeUnifiedProjection
+        case canMaterializeProjects
     }
 
     public init(from decoder: Decoder) throws {
@@ -527,6 +540,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canRouteIntelligence) ?? false
         self.canStartChatDirect =
             try c.decodeIfPresent(Bool.self, forKey: .canStartChatDirect) ?? false
+        self.canStartChatOnRequestingDevice =
+            try c.decodeIfPresent(Bool.self, forKey: .canStartChatOnRequestingDevice) ?? false
         self.canOpenSealedV2 =
             try c.decodeIfPresent(Bool.self, forKey: .canOpenSealedV2) ?? false
         self.maxDecodableWireDialect =
@@ -545,6 +560,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canRouteAppMessages) ?? false
         self.canServeUnifiedProjection =
             try c.decodeIfPresent(Bool.self, forKey: .canServeUnifiedProjection) ?? false
+        self.canMaterializeProjects =
+            try c.decodeIfPresent(Bool.self, forKey: .canMaterializeProjects) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -581,6 +598,9 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         try c.encode(canMarkSessionDone, forKey: .canMarkSessionDone)
         try c.encode(canRouteIntelligence, forKey: .canRouteIntelligence)
         try c.encode(canStartChatDirect, forKey: .canStartChatDirect)
+        if canStartChatOnRequestingDevice {
+            try c.encode(true, forKey: .canStartChatOnRequestingDevice)
+        }
         try c.encode(canOpenSealedV2, forKey: .canOpenSealedV2)
         try c.encode(maxDecodableWireDialect, forKey: .maxDecodableWireDialect)
         try c.encode(
@@ -592,6 +612,9 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         try c.encode(canServeTreeApprovals, forKey: .canServeTreeApprovals)
         try c.encode(canRouteAppMessages, forKey: .canRouteAppMessages)
         try c.encode(canServeUnifiedProjection, forKey: .canServeUnifiedProjection)
+        if canMaterializeProjects {
+            try c.encode(true, forKey: .canMaterializeProjects)
+        }
     }
 }
 

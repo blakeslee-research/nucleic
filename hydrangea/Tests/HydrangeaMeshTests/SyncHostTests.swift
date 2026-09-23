@@ -31,6 +31,28 @@ import HydrangeaProtocol
             pendingApprovals: [], cursor: 10)
     }
 
+    /// `start` is the readiness boundary its lifecycle callers use. In particular, the Hydrangea
+    /// node publishes a running generation after it returns. Pin that the host has subscribed to
+    /// every bridge event before crossing that boundary; acquiring the stream later in an
+    /// unstructured task loses any session/event emitted in the gap.
+    @Test func startWaitsForBroadcastSubscription() async throws {
+        let bridge = FakeSyncBridge(
+            sessions: [], broadcastRegistrationDelay: .milliseconds(50))
+        let host = SyncHost(identity: DeviceIdentity(), bridge: bridge)
+        let listener = ManualListener()
+
+        let start = Task { try await host.start(listener: listener) }
+        while await bridge.broadcastSubscriptionStartedCount == 0 {
+            await Task.yield()
+        }
+
+        #expect(listener.startCount == 0)
+        try await start.value
+        #expect(await bridge.broadcastSubscriptionCount == 1)
+        #expect(listener.startCount == 1)
+        await host.stop()
+    }
+
     /// Spin up host + client over an in-memory pipe and pair them, returning everything the
     /// test needs to drive the conversation.
     private func makePaired(

@@ -233,7 +233,9 @@ struct HydrangeaSyncCoordinatorAdmissionTests {
         #expect(probe.manifestRequests == 1)
         #expect(probe.shardRequests == 0)
         #expect(probe.owners == ["manifest-owner"])
-        #expect(await coordinator.chainsDeclinedNotAssigned() == [made.head.key])
+        #expect(
+            await coordinator.chainsDeclinedNotAssigned()
+                == [HydrangeaStoredHeadKey(head: made.head)])
         #expect(await store.manifestBlob(
             id: made.manifestID, projectUUID: projectUUID) == nil)
 
@@ -274,7 +276,9 @@ struct HydrangeaSyncCoordinatorAdmissionTests {
         await relayCoordinator.observeHeadAdvanced(relayMade.head, from: "relay")
         #expect(relayProbe.plans.isEmpty)
         #expect(relayProbe.shardRequests == 0)
-        #expect(await relayCoordinator.chainsAwaitingDirectLink() == [relayMade.head.key])
+        #expect(
+            await relayCoordinator.chainsAwaitingDirectLink()
+                == [HydrangeaStoredHeadKey(head: relayMade.head)])
         #expect(await relayStore.manifestBlob(
             id: relayMade.manifestID, projectUUID: projectUUID) == nil)
 
@@ -296,7 +300,7 @@ struct HydrangeaSyncCoordinatorAdmissionTests {
             plan.additionalBytes
                 == UInt64(capMade.manifestBlob.count) + UInt64(shardBlob.count) + 4_096)
         let deferral = try #require(
-            await capCoordinator.chainsAwaitingDiskBudget()[capMade.head.key])
+            await capCoordinator.chainsAwaitingDiskBudget()[HydrangeaStoredHeadKey(head: capMade.head)])
         #expect(deferral.target == capMade.head)
         #expect(deferral.requiredBytes == 777)
         #expect(deferral.availableBytes == 12)
@@ -353,7 +357,9 @@ struct HydrangeaSyncCoordinatorAdmissionTests {
 
         await coordinator.observeHeadAdvanced(made.head, from: "direct")
 
-        #expect(await coordinator.chainsDeferredLedgerWrite() == [made.head.key])
+        #expect(
+            await coordinator.chainsDeferredLedgerWrite()
+                == [HydrangeaStoredHeadKey(head: made.head)])
         #expect(await store.heads(projectUUID: projectUUID)[made.head.key] == nil)
         #expect(await store.outstandingReservedBytes() == 0)
         if case .present = await store.holdingLedger(project: projectUUID) {
@@ -401,7 +407,9 @@ struct HydrangeaSyncCoordinatorAdmissionTests {
             root: retryRoot, probe: retryProbe)
 
         await retryCoordinator.observeHeadAdvanced(retryMade.head, from: "direct")
-        #expect(await retryCoordinator.chainsAwaitingDiskBudget()[retryMade.head.key] != nil)
+        #expect(
+            await retryCoordinator.chainsAwaitingDiskBudget()[
+                HydrangeaStoredHeadKey(head: retryMade.head)] != nil)
 
         retryProbe.setAdmission(.admit)
         await retryCoordinator.observeHeadAdvanced(retryMade.head, from: "direct")
@@ -430,7 +438,9 @@ struct HydrangeaSyncCoordinatorAdmissionTests {
 
         await coordinator.observeHeadAdvanced(target.head, from: "direct")
 
-        #expect(await coordinator.chainsDeferredBulk() == [target.head.key])
+        #expect(
+            await coordinator.chainsDeferredBulk()
+                == [HydrangeaStoredHeadKey(head: target.head)])
         #expect(probe.plans.isEmpty)
         #expect(probe.manifestRequests == 4_096)
         #expect(await store.manifestBlob(
@@ -451,7 +461,9 @@ struct HydrangeaSyncCoordinatorAdmissionTests {
         let (store, coordinator) = makeCoordinator(root: root, probe: probe)
 
         await coordinator.observeHeadAdvanced(made.head, from: "direct")
-        #expect(await coordinator.chainsAwaitingDiskBudget()[made.head.key] != nil)
+        #expect(
+            await coordinator.chainsAwaitingDiskBudget()[HydrangeaStoredHeadKey(head: made.head)]
+                != nil)
         #expect(probe.plans.count == 1)
 
         probe.setDecision(.owner)

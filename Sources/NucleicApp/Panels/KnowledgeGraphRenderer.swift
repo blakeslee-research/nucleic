@@ -424,6 +424,19 @@ final class KnowledgeGraphRenderer: NSObject {
 
     // MARK: Nodes — sphere impostors
 
+    // How much light a bead's own colour swallows per radius of glass, for the Beer-Lambert term
+    // below. Tuned so a mid-saturation tint is noticeably deeper through the middle than at the
+    // rim without the middle going to mud.
+    constant float kBeadAbsorption = 0.85;
+    // The mean chord across a sphere's disc, in radii — ∫2√(1−r²) over the unit disc, ÷ its area.
+    // Absorption is measured from *here* rather than from zero, so the middle of a bead is darker
+    // than its colour and the edge is lighter, instead of the whole bead being darker than the
+    // colour it was handed. That matters beyond taste: the type colour is one of the picture's
+    // channels and the palette resolves the untyped bucket to the same mid grey the list rows
+    // show, so a material that quietly took every tint two stops down would be answering the
+    // "what type is this" question wrong.
+    constant float kBeadMeanChord = 4.0 / 3.0;
+
     struct NodeVaryings {
         float4 position [[position]];
         float2 uv;
@@ -431,6 +444,9 @@ final class KnowledgeGraphRenderer: NSObject {
         float4 ring;
         float radiusPx;
         float fog;
+        /// How much of the glass this bead gets: 1 in focus, less as it recedes. Not opacity —
+        /// see `KnowledgeGraphFrame.Node.color`.
+        float emphasis;
     };
 
     vertex NodeVaryings nodeVertex(uint vid [[vertex_id]], uint iid [[instance_id]],
@@ -457,21 +473,72 @@ final class KnowledgeGraphRenderer: NSObject {
         out.ring = n.ring;
         out.radiusPx = radiusPx;
         out.fog = fogFactor(depth, u);
+        out.emphasis = n.color.a;
         return out;
     }
 
+    /// A bead of coloured glass, entirely analytic — no texture read, no framebuffer read, so the
+    /// interior stays opaque and the spheres still never need sorting against each other.
+    ///
+    /// An impostor is the ideal shape for this: it knows its own normal exactly, and for a sphere
+    /// it also knows the *chord* a view ray cuts, which is what turns Beer-Lambert absorption — the
+    /// term that actually makes glass look like glass rather than like plastic — into one `exp()`
+    /// instead of a ray march.
+    ///
+    /// The Fresnel rim is a readability channel, not decoration. At the zoom where a few hundred
+    /// beads overlap, that bright edge is the only thing separating one silhouette from the next;
+    /// without it, spheres of a similar tint merge into a single mass, which is the failure this
+    /// material exists to fix. It is pushed away from the background rather than toward white, so
+    /// it reads as an outline on a light window as well as a dark one.
     fragment float4 nodeFragment(NodeVaryings in [[stage_in]], constant Uniforms& u [[buffer(1)]]) {
         float d2 = dot(in.uv, in.uv);
         float d = sqrt(d2);
         float aa = u.viewport.w / max(in.radiusPx, 1.0);
         float coverage = 1.0 - smoothstep(1.0 - aa, 1.0 + aa, d);
         if (coverage <= 0.003) discard_fragment();
-        float3 normal = float3(in.uv, sqrt(saturate(1.0 - d2)));
-        float3 light = normalize(u.light.xyz);
-        float diffuse = max(dot(normal, light), 0.0);
-        float3 halfway = normalize(light + float3(0.0, 0.0, 1.0));
-        float specular = pow(max(dot(normal, halfway), 0.0), 26.0) * 0.14;
-        float3 lit = in.color * (0.5 + 0.5 * diffuse) + specular;
+
+        float3 tint = in.color;
+        float3 rim = mix(tint, saturate(1.0 - u.background.rgb), 0.55);
+        float3 lit;
+
+        if (in.radiusPx < 4.0 * u.viewport.w) {
+            // Too small to shade. A one-pixel highlight is aliasing sparkle, not glass, and at the
+            // zoom where the whole graph is on screen most beads are here. Absorption measured
+            // from the mean chord cancels at the mean chord, so the flat colour is just the tint,
+            // plus a hint of rim to keep the dot from disappearing into the background.
+            lit = mix(tint, rim, 0.22);
+        } else {
+            float3 N = float3(in.uv, sqrt(saturate(1.0 - d2)));
+            float3 V = float3(0.0, 0.0, 1.0);   // the impostor faces the eye, so N.z is N·V
+            float3 L = normalize(u.light.xyz);
+            float emphasis = saturate(in.emphasis);
+
+            // Absorption over the glass this ray actually crosses — 2·N.z radii of it, thick
+            // through the middle and thin at the rim, relative to the average bead. Pale and
+            // washed at the edge, deep and rich in the centre: the gradient a bead has and a
+            // Lambert ball does not, and on a saturated tint it is the channel the tint has
+            // most room in that swings furthest.
+            float3 transmitted = tint
+                * exp(-(1.0 - tint) * kBeadAbsorption * (2.0 * N.z - kBeadMeanChord));
+            // Sky above, ground below, in view space, rather than one headlight term — so a bead
+            // is lit by the room it sits in and its top and bottom are told apart at a glance.
+            lit = transmitted * mix(0.66, 1.12, 0.5 + 0.5 * N.y);
+
+            // The focus the bead makes of the light on its own far wall, seen back through the
+            // glass. On a sphere it sits opposite the surface highlight and a little in from the
+            // rim; the refracted view ray says how much glass this pixel looks through, which is
+            // what fades the spot out toward the edge where there is barely any.
+            float3 refracted = refract(-V, N, 1.0 / 1.48);
+            float2 spot = in.uv + normalize(L.xy + 1e-5) * 0.52;
+            lit += rim * exp(-26.0 * dot(spot, spot)) * saturate(-refracted.z) * 0.5 * emphasis;
+
+            // A tight reflection off the front surface, and Schlick's grazing-angle rim — which on
+            // a sphere is exactly its silhouette.
+            lit += pow(saturate(dot(N, normalize(L + V))), 64.0) * 0.55 * emphasis;
+            float fresnel = 0.04 + 0.96 * pow(1.0 - saturate(N.z), 5.0);
+            lit = mix(lit, rim, saturate(fresnel * emphasis));
+        }
+
         if (in.ring.w > 0.0) {
             float ringWidth = min(in.ring.w * u.viewport.w / max(in.radiusPx, 1.0), 0.38);
             float inner = 1.0 - ringWidth;
@@ -781,6 +848,12 @@ final class KnowledgeGraphMetalView: MTKView {
         default:
             switch event.charactersIgnoringModifiers ?? "" {
             case "f": scene.fit()
+            // How far out from the selection to keep drawing: 0 is the whole graph again. The
+            // digit is the count, which is the whole mnemonic.
+            case "0": scene.setHopLimit(nil)
+            case "1": scene.setHopLimit(1)
+            case "2": scene.setHopLimit(2)
+            case "3": scene.setHopLimit(3)
             case "\u{1B}": scene.onSelect?(nil)
             default: super.keyDown(with: event)
             }

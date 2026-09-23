@@ -57,6 +57,7 @@ public enum StorageRelocationError: Error, LocalizedError, Equatable {
     /// The copy finished but the destination doesn't match the source. Nothing is deleted when
     /// this fires — the original is still the location of record.
     case verificationFailed(String)
+    case authorityTransitionFailed(String)
     case journalFailed(String)
     case cancelled
 
@@ -84,6 +85,9 @@ public enum StorageRelocationError: Error, LocalizedError, Equatable {
         case .verificationFailed(let detail):
             "The copy didn’t match the original (\(detail)), so Nucleic stopped and kept your "
                 + "data where it was."
+        case .authorityTransitionFailed(let detail):
+            "Nucleic couldn’t transfer Hydrangea’s root authority (\(detail)), so the new "
+                + "location was not activated."
         case .journalFailed(let detail):
             "Nucleic couldn’t record the move before starting it (\(detail)), so it didn’t start. "
                 + "An unrecorded move can’t be recovered if the app quits partway."
@@ -152,17 +156,25 @@ public struct StorageRelocationPlan: Sendable, Equatable {
 /// is to move a hundred gigabytes of the only copy of someone's work.
 public actor StorageRelocator {
     private let store: StorageLocationStore
+    private let projectKeyAuthorityStore: (any ProjectKeyStoreAuthorityPersistence)?
     private let fileManager: FileManager
     private let now: @Sendable () -> Date
+    private let sourceRetirementForTesting: (@Sendable (URL) throws -> Void)?
 
     public init(
         store: StorageLocationStore = StorageLocationStore(),
+        projectKeyAuthorityStore: (any ProjectKeyStoreAuthorityPersistence)? = nil,
         fileManager: FileManager = .default,
-        now: @escaping @Sendable () -> Date = Date.init
+        now: @escaping @Sendable () -> Date = Date.init,
+        sourceRetirementForTesting: (@Sendable (URL) throws -> Void)? = nil
     ) {
         self.store = store
+        self.projectKeyAuthorityStore = projectKeyAuthorityStore ?? (try? GRDBMetadataStore(
+            path: store.fileURL.deletingLastPathComponent()
+                .appendingPathComponent("nucleic.sqlite").path))
         self.fileManager = fileManager
         self.now = now
+        self.sourceRetirementForTesting = sourceRetirementForTesting
     }
 
     // MARK: Planning
@@ -231,7 +243,7 @@ public actor StorageRelocator {
             }
         }
 
-        let manifest = try measure(source)
+        let manifest = try relocationManifest(source, domain: domain)
         let available = availableCapacity(at: parent)
         let sameVolume = isSameVolume(parent, source)
 
@@ -284,6 +296,7 @@ public actor StorageRelocator {
     ) async throws {
         guard !plan.isNoOp else { return }
         let strategy: PendingStorageMove.Strategy = plan.isSameVolume ? .rename : .copy
+        let hydrangeaAuthority = try await prepareHydrangeaAuthorityTransition(for: plan)
 
         progress(.init(phase: .preparing, totalBytes: plan.sourceBytes))
         // Journal first: a move that isn't recorded before it starts is a move that can't be
@@ -325,6 +338,40 @@ public actor StorageRelocator {
             throw Self.wrap(error)
         }
 
+        // A Hydrangea destination is not merely a byte-for-byte copy. The source binding is
+        // retired and a fresh destination authority is installed before storage-locations.json
+        // can make the destination active. The authority file is deliberately excluded from a
+        // cross-volume copy; a same-volume rename replaces the moved source file in place.
+        var authorityRelocation: ProjectKeyStoreAuthorityRelocation?
+        var destinationAuthorityID: UUID?
+        if let hydrangeaAuthority {
+            let freshIdentifier = UUID()
+            destinationAuthorityID = freshIdentifier
+            do {
+                try StorageVolumeIdentity.replaceRootAuthorityIdentifier(
+                    at: plan.destination,
+                    expected: strategy == .rename ? hydrangeaAuthority.sourceAuthorityID : nil,
+                    with: freshIdentifier, fileManager: fileManager)
+                let destinationCanonicalRoot = StorageVolumeIdentity.canonicalComparisonPath(
+                    for: plan.destination)
+                authorityRelocation = try await hydrangeaAuthority.store
+                    .relocateProjectKeyStoreAuthority(
+                        sourceCanonicalRoot: hydrangeaAuthority.sourceCanonicalRoot,
+                        sourceAuthorityID: hydrangeaAuthority.sourceAuthorityID,
+                        destinationCanonicalRoot: destinationCanonicalRoot,
+                        destinationAuthorityID: freshIdentifier)
+            } catch {
+                let rollbackFailure = await restoreSourceAfterFailedHydrangeaActivation(
+                    plan: plan, strategy: strategy, authority: hydrangeaAuthority,
+                    destinationAuthorityID: destinationAuthorityID,
+                    relocation: authorityRelocation)
+                try? store.update { $0.pendingMove = nil }
+                let detail = String(describing: error)
+                    + (rollbackFailure.map { "; rollback also failed: \($0)" } ?? "")
+                throw StorageRelocationError.authorityTransitionFailed(detail)
+            }
+        }
+
         // Swap. From here the destination is the truth, so the journal moves to `.committed`
         // before the source is touched — a crash in between retires the source on next launch
         // instead of resurrecting a location nobody is writing to.
@@ -336,11 +383,22 @@ public actor StorageRelocator {
                 document.pendingMove?.phase = .committed
             }
         } catch {
-            // The copy is verified but unrecorded; discard it and keep the original authoritative
-            // rather than leave two live-looking roots.
-            try? fileManager.removeItem(at: plan.destination)
+            // The copy is verified but unrecorded. Restore the authority binding and source tree;
+            // if either rollback fails, the mirror/root mismatch keeps startup closed.
+            let rollbackFailure: String?
+            if let hydrangeaAuthority {
+                rollbackFailure = await restoreSourceAfterFailedHydrangeaActivation(
+                    plan: plan, strategy: strategy, authority: hydrangeaAuthority,
+                    destinationAuthorityID: destinationAuthorityID,
+                    relocation: authorityRelocation)
+            } else {
+                try? fileManager.removeItem(at: plan.destination)
+                rollbackFailure = nil
+            }
             try? store.update { $0.pendingMove = nil }
-            throw StorageRelocationError.journalFailed(error.localizedDescription)
+            throw StorageRelocationError.journalFailed(
+                error.localizedDescription
+                    + (rollbackFailure.map { "; authority rollback failed: \($0)" } ?? ""))
         }
 
         progress(
@@ -349,6 +407,89 @@ public actor StorageRelocator {
         try? store.update { $0.pendingMove = nil }
         progress(
             .init(phase: .finished, copiedBytes: plan.sourceBytes, totalBytes: plan.sourceBytes))
+    }
+
+    private struct HydrangeaRelocationAuthority: Sendable {
+        let store: any ProjectKeyStoreAuthorityPersistence
+        let sourceCanonicalRoot: String
+        let sourceAuthorityID: UUID
+    }
+
+    private func prepareHydrangeaAuthorityTransition(
+        for plan: StorageRelocationPlan
+    ) async throws -> HydrangeaRelocationAuthority? {
+        guard plan.domain == .hydrangeaStore else { return nil }
+        guard let projectKeyAuthorityStore else {
+            throw StorageRelocationError.authorityTransitionFailed(
+                "the boot-volume authority store is unavailable")
+        }
+        let sourceCanonicalRoot = StorageVolumeIdentity.canonicalComparisonPath(for: plan.source)
+        guard let sourceAuthorityID = try StorageVolumeIdentity.readRootAuthorityIdentifier(
+            at: plan.source, fileManager: fileManager)
+        else {
+            throw StorageRelocationError.authorityTransitionFailed(
+                "the source has no control/store-authority")
+        }
+        let bindings = try await projectKeyAuthorityStore.projectKeyStoreAuthorityBindings()
+        if bindings.isEmpty {
+            _ = try await projectKeyAuthorityStore.initializeProjectKeyStoreAuthority(
+                canonicalRoot: sourceCanonicalRoot, authorityID: sourceAuthorityID)
+        } else {
+            guard bindings.contains(where: {
+                StorageVolumeIdentity.canonicalPathsEqual(
+                    $0.canonicalRoot, sourceCanonicalRoot, volumeContaining: plan.source)
+                    && $0.authorityID == sourceAuthorityID && $0.state == .active
+            }) else {
+                throw StorageRelocationError.authorityTransitionFailed(
+                    "the source root is not the active root-keyed authority")
+            }
+        }
+        return HydrangeaRelocationAuthority(
+            store: projectKeyAuthorityStore, sourceCanonicalRoot: sourceCanonicalRoot,
+            sourceAuthorityID: sourceAuthorityID)
+    }
+
+    private func restoreSourceAfterFailedHydrangeaActivation(
+        plan: StorageRelocationPlan,
+        strategy: PendingStorageMove.Strategy,
+        authority: HydrangeaRelocationAuthority,
+        destinationAuthorityID: UUID?,
+        relocation: ProjectKeyStoreAuthorityRelocation?
+    ) async -> String? {
+        var failures: [String] = []
+        if let relocation {
+            do {
+                try await authority.store.rollbackProjectKeyStoreAuthorityRelocation(relocation)
+            } catch {
+                failures.append("mirror: \(error)")
+            }
+        }
+        if strategy == .copy {
+            do {
+                if fileManager.fileExists(atPath: plan.destination.path) {
+                    try fileManager.removeItem(at: plan.destination)
+                }
+            } catch {
+                failures.append("destination cleanup: \(error)")
+            }
+        } else if fileManager.fileExists(atPath: plan.destination.path),
+                  !fileManager.fileExists(atPath: plan.source.path)
+        {
+            do {
+                if let destinationAuthorityID,
+                   try StorageVolumeIdentity.readRootAuthorityIdentifier(
+                        at: plan.destination, fileManager: fileManager) == destinationAuthorityID
+                {
+                    try StorageVolumeIdentity.replaceRootAuthorityIdentifier(
+                        at: plan.destination, expected: destinationAuthorityID,
+                        with: authority.sourceAuthorityID, fileManager: fileManager)
+                }
+                try fileManager.moveItem(at: plan.destination, to: plan.source)
+            } catch {
+                failures.append("source restore: \(error)")
+            }
+        }
+        return failures.isEmpty ? nil : failures.joined(separator: "; ")
     }
 
     /// Record a new location without moving anything — for reverting to the default after the
@@ -387,7 +528,7 @@ public actor StorageRelocator {
         _ plan: StorageRelocationPlan,
         progress: @Sendable @escaping (StorageRelocationProgress) -> Void
     ) async throws {
-        let manifest = try measure(plan.source)
+        let manifest = try relocationManifest(plan.source, domain: plan.domain)
         try fileManager.createDirectory(at: plan.destination, withIntermediateDirectories: true)
 
         // Directories first, so a file never lands before its parent exists.
@@ -444,8 +585,8 @@ public actor StorageRelocator {
     /// for a class of corruption (a filesystem that reports a successful write of wrong bytes)
     /// that the copy itself has no way to cause — and the source is still there either way.
     private func verify(_ plan: StorageRelocationPlan) throws {
-        let source = try measure(plan.source)
-        let destination = try measure(plan.destination)
+        let source = try relocationManifest(plan.source, domain: plan.domain)
+        let destination = try relocationManifest(plan.destination, domain: plan.domain)
 
         let sourcePaths = Set(source.files.map(\.relativePath))
         let destinationPaths = Set(destination.files.map(\.relativePath))
@@ -484,6 +625,10 @@ public actor StorageRelocator {
         // A rename already consumed the source; there is nothing left to remove, and a stray
         // delete of whatever now sits at that path would be a bug with teeth.
         guard strategy == .copy else { return }
+        if let sourceRetirementForTesting {
+            try? sourceRetirementForTesting(source)
+            return
+        }
         try? fileManager.removeItem(at: source)
     }
 
@@ -529,6 +674,21 @@ public actor StorageRelocator {
                 manifest.files.append(.init(relativePath: relative, size: size))
                 manifest.totalBytes += size
             }
+        }
+        return manifest
+    }
+
+    /// A copied Hydrangea root receives a newly generated authority after verification. Excluding
+    /// the source authority from both sides keeps structural verification exact without ever
+    /// making the copied UUID visible at the destination.
+    private func relocationManifest(_ root: URL, domain: StorageDomain) throws -> Manifest {
+        var manifest = try measure(root)
+        guard domain == .hydrangeaStore else { return manifest }
+        let authorityPath = StorageVolumeIdentity.rootAuthorityRelativePath
+        manifest.files.removeAll { entry in
+            guard entry.relativePath == authorityPath else { return false }
+            manifest.totalBytes -= entry.size
+            return true
         }
         return manifest
     }

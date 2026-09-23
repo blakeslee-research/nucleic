@@ -299,7 +299,10 @@ struct HydrangeaNodeLockAuthorityTests {
             runtimeBox: box,
             ownerDeviceIDProvider: provider)
         let service = try #require(await box.withRuntime { $0 } as? HydrangeaService)
-        _ = service.custody.ensureKey(for: projectUUID)
+        // This host is the producer in this scenario; the `.none` seam is only here to keep the
+        // Keychain out of the test. Say so explicitly now that custody enforces mint authority.
+        service.custody.bindMintAuthority(canMintProjectKeys: true)
+        _ = try service.custody.ensureKey(for: projectUUID)
         let project = HydrangeaManifest.ProjectRef(uuid: projectUUID)
 
         // Host B opened the chain: it is the authority for this project's domains, so this host
@@ -359,7 +362,10 @@ struct HydrangeaNodeLockAuthorityTests {
             ownerDeviceIDProvider: provider,
             knownMembers: { await roster.value() })
         let service = try #require(await box.withRuntime { $0 } as? HydrangeaService)
-        _ = service.custody.ensureKey(for: projectUUID)
+        // This host is the producer in this scenario; the `.none` seam is only here to keep the
+        // Keychain out of the test. Say so explicitly now that custody enforces mint authority.
+        service.custody.bindMintAuthority(canMintProjectKeys: true)
+        _ = try service.custody.ensureKey(for: projectUUID)
         _ = try await service.lockLedger.append(
             HydrangeaLockEvent(kind: .authorityChanged, deviceID: "host-B"),
             project: HydrangeaManifest.ProjectRef(uuid: projectUUID),

@@ -53,14 +53,21 @@ public struct SessionTransferLock: Codable, Sendable, Equatable {
     public var state: SessionTransferState
     public let createdAt: Date
     public var updatedAt: Date
+    /// The project this session belonged to when the transfer started, so a relaunch can retake
+    /// the project writer before the session writer without consulting live state. Nil on rows
+    /// written before this field existed; recovery then falls back to resolving the session, and
+    /// a row that still cannot be attributed closes periodic capture rather than being ignored.
+    public let projectUUID: UUID?
 
     private enum CodingKeys: String, CodingKey {
         case transferID, sessionID, direction, peerDeviceID, state, createdAt, updatedAt
+        case projectUUID
     }
 
     public init(
         transferID: String, sessionID: SessionID, direction: TransferDirection,
-        peerDeviceID: String, state: SessionTransferState, createdAt: Date, updatedAt: Date
+        peerDeviceID: String, state: SessionTransferState, createdAt: Date, updatedAt: Date,
+        projectUUID: UUID? = nil
     ) {
         self.transferID = transferID
         self.sessionID = sessionID
@@ -69,6 +76,7 @@ public struct SessionTransferLock: Codable, Sendable, Equatable {
         self.state = state
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+        self.projectUUID = projectUUID
     }
 }
 

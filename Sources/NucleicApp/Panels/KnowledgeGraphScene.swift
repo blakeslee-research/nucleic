@@ -14,15 +14,24 @@ import simd
 ///
 /// ## How the picture reads
 ///
-/// * **Position** is the layout: connected groups as separate balls, the loose cloud beside them.
+/// * **Position** is the layout: each **community** as its own ball, communities of one component
+///   as touching lobes, the loose cloud beside them. Zoomed out far enough that names are rationed
+///   away, each ball gets one caption naming its hub, so the reader can tell what part of the graph
+///   they are looking at before reading a single node.
 /// * **Color** is the entity's type, from ``KnowledgeGraphStyle``, the same in the list and legend.
-/// * **Size** is how much is recorded about the entity — the layout's own sphere, so no two overlap.
+/// * **Size** is how much of the graph reads through the entity — degree first, then how much is
+///   recorded about it — inside the layout's own sphere, so no two overlap. Hubs are the landmarks.
 /// * **Depth** is cued three ways at once, because a flat screen offers none for free: perspective
 ///   (near spheres are larger), fog (far spheres fade toward the background), and motion — the
 ///   reader turns the picture, and the renderer keeps that cheap enough to do constantly.
 /// * **Focus and context** on selection: the selected entity and its neighbors stay at full
 ///   strength and everything else recedes toward the background, so a dense graph answers "what
 ///   does this connect to?" without hiding the rest of the shape. Filtering dims the same way.
+/// * **Hop focus** is the one control that *removes* rather than dims: with a selection and a hop
+///   limit, everything outside that many relations of the selected entity is left out of the frame
+///   and the camera refits to what is left. Recession answers "what is near this?" while keeping
+///   the shape; removal answers "show me only this neighborhood", which no amount of dimming can,
+///   because the rest of the graph still occludes it.
 /// * **Direction** of a relation is an arrowhead at its head end, sized in pixels so it reads at any
 ///   zoom, and a line that brightens from tail to head.
 /// * **Names** are rationed by ``KnowledgeGraphLabels`` in screen space, nearer band first, so the
@@ -48,6 +57,13 @@ final class KnowledgeGraphScene {
     /// True when the renderer failed to come up — no Metal device, or the shaders didn't compile —
     /// so the chrome can say so instead of showing a blank.
     var rendererFailure: String?
+    /// How many relations out from the selection the picture is cut off at, or nil for the whole
+    /// graph. Observed, because the control that sets it shows which one is on.
+    private(set) var hopLimit: Int?
+    /// Entities the hop focus is leaving out, for the chrome to report ("2 hops · 41 of 365 shown").
+    /// Kept here rather than on the frame because it is a function of the selection and the graph
+    /// alone — the camera cannot change it — so it is settled once per change instead of per draw.
+    private(set) var hiddenByFocus = 0
 
     // MARK: Model state (heavy, not observed)
 
@@ -57,6 +73,10 @@ final class KnowledgeGraphScene {
     @ObservationIgnored private var nodesByName: [String: KnowledgeGraphSnapshot.Node] = [:]
     /// Adjacency, for focus-and-context: which entities keep full strength when one is selected.
     @ObservationIgnored private var neighbors: [String: Set<String>] = [:]
+    /// The entities hop focus leaves on screen, or nil when the whole graph is shown. Derived from
+    /// the selection, the hop limit and `neighbors`; recomputed only when one of those changes,
+    /// because everything that consults it — the frame, the picking, the bounds — runs per draw.
+    @ObservationIgnored private var focused: Set<String>?
     @ObservationIgnored private(set) var selection: String?
     @ObservationIgnored private var filterTokens: [String] = []
     @ObservationIgnored private var typeFilter: String?
@@ -106,6 +126,21 @@ final class KnowledgeGraphScene {
     /// natural size the flat canvas used for a badge; a node with more recorded about it is
     /// allowed proportionally more, so the size encoding survives the cap.
     static let naturalRadiusPoints: Float = 17
+    /// Share of the entities on screen that must still be able to carry their own name for the
+    /// community captions to stay off. Below it, ``KnowledgeGraphLabels`` is rationing most names
+    /// away and the picture reads as unlabelled lobes — which is exactly when saying what each lobe
+    /// *is* earns the text. This is measured from the rationing pass rather than inferred from the
+    /// drawn radius, because how many names fit depends on how tightly a particular graph clumps
+    /// and not only on how far out the camera is: a real 368-entity graph fitted to the window
+    /// draws ~6.5 pt beads — roomy, by a radius test — and still keeps only 35 names.
+    private static let groupCaptionNamedShare = 1.0 / 3
+    /// Communities smaller than this get no caption. A three-node lobe is read by its own nodes'
+    /// names, and captioning it spends the spacing that a real cluster's caption needs.
+    private static let groupCaptionMinimumSize = 4
+    /// Spacing and cap for the group captions, sized to their own (larger) plate rather than to a
+    /// node caption's. They are placed by the same rationing pass, on their own grid, first.
+    private static let groupCaptionSpacing = CGSize(width: 168, height: 34)
+    private static let groupCaptionLimit = 16
     /// Yaw/pitch per point of drag. About a half-turn across a typical canvas width.
     private static let orbitRate: Float = 0.0075
     /// Auto-rotation, radians per second — a full turn in about fifty seconds, slow enough to read
@@ -139,6 +174,7 @@ final class KnowledgeGraphScene {
         sim.sync(with: snapshot, seed: seed)
         pinnedCount = sim.pinnedNames.count
         if let hovered, nodesByName[hovered] == nil { self.hovered = nil }
+        refreshFocus()
         refreshBounds()
         // A picture appearing from nothing snaps to fit; one that grew eases there.
         if wasEmpty, !isManuallyFramed {
@@ -152,13 +188,76 @@ final class KnowledgeGraphScene {
         selection = name
         let fromPicture = requestedSelection == .some(name)
         requestedSelection = nil
-        // A selection made elsewhere — the list, or a relation row in the inspector — is a request
-        // to *see* that entity, so the camera turns to put it in the middle. A click on the picture
-        // already has it in view and must not yank the camera around.
-        if let name, !fromPicture, sim.position(of: name) != nil {
+        let wasFocused = focused != nil
+        refreshFocus()
+        if wasFocused || focused != nil {
+            // Hop focus changed which entities exist as far as the picture is concerned, so the
+            // frame it was fitted to is gone. Refitting to what is left also puts the selection in
+            // the middle, which is what the reveal below would have been for.
+            refit()
+        } else if let name, !fromPicture, sim.position(of: name) != nil {
+            // A selection made elsewhere — the list, or a relation row in the inspector — is a
+            // request to *see* that entity, so the camera turns to put it in the middle. A click on
+            // the picture already has it in view and must not yank the camera around.
             focus(on: name)
         }
         onChange?()
+    }
+
+    /// Cut the picture off `hops` relations out from the selection, or show the whole graph with
+    /// nil. The chosen count is kept when the selection is cleared, so clearing and picking another
+    /// entity stays in the same reading mode rather than silently reverting to the whole graph.
+    func setHopLimit(_ hops: Int?) {
+        let clamped = hops.map { max($0, 1) }
+        guard clamped != hopLimit else { return }
+        hopLimit = clamped
+        refreshFocus()
+        refit()
+        onChange?()
+    }
+
+    /// Recompute the hop-focus set. Breadth-first over `neighbors`, which is what "hops" means:
+    /// the ball of radius `hopLimit` around the selection in the relation graph, regardless of
+    /// which way any individual relation points — you are asking what this connects to, and a
+    /// relation you are the target of connects you just as much as one you are the source of.
+    private func refreshFocus() {
+        guard let selection, let hopLimit, nodesByName[selection] != nil else {
+            focused = nil
+            if hiddenByFocus != 0 { hiddenByFocus = 0 }
+            return
+        }
+        var seen: Set<String> = [selection]
+        var frontier: [String] = [selection]
+        for _ in 0..<hopLimit {
+            var next: [String] = []
+            for name in frontier {
+                for neighbor in neighbors[name] ?? [] where !seen.contains(neighbor) {
+                    seen.insert(neighbor)
+                    next.append(neighbor)
+                }
+            }
+            if next.isEmpty { break }
+            frontier = next
+        }
+        focused = seen
+        let hidden = max(nodesByName.count - seen.count, 0)
+        if hiddenByFocus != hidden { hiddenByFocus = hidden }
+    }
+
+    /// Whether `name` is drawn at all. Hop focus is the only thing that answers no — the filter
+    /// dims, it does not remove.
+    private func isVisible(_ name: String) -> Bool {
+        focused?.contains(name) ?? true
+    }
+
+    /// Frame whatever is on screen now, however the reader had framed the last thing. Removing
+    /// entities is not a camera move the reader made, so the "they've taken over the framing" rule
+    /// does not apply: leaving them zoomed into empty space where a hidden cluster used to be is
+    /// the failure mode this exists to avoid.
+    private func refit() {
+        refreshBounds()
+        isManuallyFramed = false
+        cameraTarget = nil
     }
 
     /// Ask the model for a selection on the reader's behalf, remembering that it was this picture
@@ -199,7 +298,8 @@ final class KnowledgeGraphScene {
         var radii: [Float] = []
         centers.reserveCapacity(sim.nodeCount)
         radii.reserveCapacity(sim.nodeCount)
-        sim.forEachNode { _, point, radius in
+        sim.forEachNode { name, point, radius in
+            guard isVisible(name) else { return }
             centers.append(SIMD3(Float(point.x), Float(point.y), Float(point.z)))
             radii.append(Float(radius))
         }
@@ -347,11 +447,13 @@ final class KnowledgeGraphScene {
 
     /// The entity under a point, or nil. Picks the *nearest to the eye* among those whose sphere
     /// contains the point, so clicking where two overlap selects the one in front — which is the
-    /// one the reader can see.
+    /// one the reader can see. Entities hop focus is hiding are not pickable: you cannot select
+    /// what is not drawn.
     func pick(at point: CGPoint, viewport: CGSize) -> String? {
         var best: (name: String, depth: Float, distance: CGFloat)?
         let height = Float(viewport.height)
         sim.forEachNode { name, position, radius in
+            guard isVisible(name) else { return }
             let world = SIMD3<Float>(Float(position.x), Float(position.y), Float(position.z))
             let (screen, depth) = camera.project(world, viewport: viewport)
             guard depth > 0.01 else { return }
@@ -502,14 +604,42 @@ final class KnowledgeGraphScene {
             var depth: Float
             var alpha: Float
         }
+        /// A community's caption names its highest-degree member: on a relation graph the entity
+        /// the rest of the lobe reads through is the landmark, the same rule the label ranking uses.
+        struct Hub {
+            var name: String
+            var relations: Int
+            var observations: Int
+
+            func outranks(_ other: Hub) -> Bool {
+                if relations != other.relations { return relations > other.relations }
+                if observations != other.observations { return observations > other.observations }
+                return name < other.name
+            }
+        }
         var placed: [String: Placed] = [:]
         placed.reserveCapacity(sim.nodeCount)
         var nodes: [(depth: Float, node: KnowledgeGraphFrame.Node)] = []
         nodes.reserveCapacity(sim.nodeCount)
+        // The community captions need a centroid and a hub each; both fall out of the pass that
+        // places the nodes, so they cost a lookup per node rather than a second walk of the graph.
+        let clusterCount = sim.clusterCount
+        var clusterSums = [SIMD3<Float>](repeating: .zero, count: clusterCount)
+        var clusterCounts = [Int](repeating: 0, count: clusterCount)
+        var clusterHubs = [Hub?](repeating: nil, count: clusterCount)
         let height = Float(viewport.height)
         sim.forEachNode { name, position, radius in
-            guard let node = nodesByName[name] else { return }
+            guard isVisible(name), let node = nodesByName[name] else { return }
             let world = SIMD3<Float>(Float(position.x), Float(position.y), Float(position.z))
+            if let cluster = sim.cluster(of: name), cluster < clusterCount {
+                clusterSums[cluster] += world
+                clusterCounts[cluster] += 1
+                let hub = Hub(
+                    name: name, relations: node.relationCount, observations: node.observationCount)
+                if clusterHubs[cluster].map({ hub.outranks($0) }) ?? true {
+                    clusterHubs[cluster] = hub
+                }
+            }
             // The selection is drawn a little larger: the one node the reader is asking about has
             // to be findable in a picture of hundreds after the camera has turned.
             let drawn = drawnRadius(layout: radius, viewport: viewport) * (name == selection ? 1.25 : 1)
@@ -535,7 +665,7 @@ final class KnowledgeGraphScene {
                 depth,
                 KnowledgeGraphFrame.Node(
                     position: SIMD4(world.x, world.y, world.z, drawn),
-                    color: SIMD4(color.x, color.y, color.z, 1),
+                    color: SIMD4(color.x, color.y, color.z, alpha),
                     ring: ring)))
         }
         // Back to front, so the soft anti-aliased rim of a near sphere blends over the far one
@@ -568,6 +698,7 @@ final class KnowledgeGraphScene {
 
         // Labels: rationed in screen space, nearer band first.
         let canvas = CGRect(origin: .zero, size: viewport)
+
         var candidates: [KnowledgeGraphLabels.Candidate] = []
         candidates.reserveCapacity(placed.count)
         for (name, place) in placed {
@@ -579,14 +710,83 @@ final class KnowledgeGraphScene {
                 isContext: selection != nil && neighborhood.contains(name),
                 depthRank: place.depth > centerDepth ? 1 : 0))
         }
-        let captioned: Set<String>? = snapshot.nodes.count > KnowledgeGraphLabels.declutterAbove
+        let unaided: Set<String>? = snapshot.nodes.count > KnowledgeGraphLabels.declutterAbove
             ? KnowledgeGraphLabels.visible(candidates, in: canvas)
             : nil
+
+        // Group captions, placed before the names because they outrank them. The trigger is the
+        // rationing pass's own answer rather than a proxy for it: when the picture can keep a name
+        // on fewer than `groupCaptionNamedShare` of the entities on screen, most of the graph is
+        // anonymous beads, and one caption per community — named for its hub — says what each lobe
+        // *is* before any single name is legible. Measuring it instead of guessing from the drawn
+        // radius matters, because how many names fit depends on how tightly this particular graph
+        // clumps, not only on how far out the camera is: on a real 368-entity graph fitted to the
+        // window the beads are ~6.5 pt across and only 35 names survive, which a radius threshold
+        // reads as "roomy" and the reader reads as unlabelled. Zooming in still turns the captions
+        // off, because zooming in is what makes the names fit. Off while hop focus is on: the
+        // visible set is then a neighborhood cut across communities, and captioning the fragments
+        // would name clusters that are mostly not on screen.
+        var reserved: [CGPoint] = []
+        var captionedHubs: Set<String> = []
+        if focused == nil, let unaided,
+            Double(unaided.count)
+                < Double(KnowledgeGraphLabels.considered(candidates, in: canvas))
+                    * Self.groupCaptionNamedShare
+        {
+            struct Group {
+                var hub: String
+                var center: CGPoint
+                var depth: Float
+                var relations: Int
+            }
+            var groups: [Group] = []
+            for id in 0..<clusterCount where !sim.isCloud(id) {
+                guard clusterCounts[id] >= Self.groupCaptionMinimumSize, let hub = clusterHubs[id]
+                else { continue }
+                let centroid = clusterSums[id] / Float(clusterCounts[id])
+                let (screen, depth) = camera.project(centroid, viewport: viewport)
+                guard depth > 0.01 else { continue }
+                groups.append(Group(hub: hub.name, center: screen, depth: depth, relations: hub.relations))
+            }
+            // Hub names are entity names and every entity is in one community, so no two groups can
+            // claim the same name and the accepted set is unambiguous.
+            let accepted = KnowledgeGraphLabels.visible(
+                groups.map {
+                    KnowledgeGraphLabels.Candidate(
+                        name: $0.hub, center: $0.center, relationCount: $0.relations,
+                        depthRank: $0.depth > centerDepth ? 1 : 0)
+                },
+                in: canvas, spacing: Self.groupCaptionSpacing, limit: Self.groupCaptionLimit)
+            for group in groups.sorted(by: { $0.hub < $1.hub }) where accepted.contains(group.hub) {
+                reserved.append(group.center)
+                captionedHubs.insert(group.hub)
+                frame.labels.append(KnowledgeGraphFrame.Label(
+                    text: KnowledgeGraphStyle.wrappable(group.hub), style: .group,
+                    anchor: group.center, placement: .centered, color: palette.text,
+                    alpha: 1 - fog(group.depth) * 0.5))
+            }
+        }
+
+        // The unaided pass above is the answer whenever no caption was placed, which is the common
+        // case; only captions that actually landed change what the names may have, and only then is
+        // the ranking worth running a second time. A hub whose community *is* captioned drops out of
+        // that second pass: its name is already on the screen in larger type a moment away, and
+        // printing it again under its own bead spends a label on text the reader has just read. It
+        // stays in when it is forced — the entity the reader picked is answered where they picked it.
+        let named: [KnowledgeGraphLabels.Candidate]
+        let captioned: Set<String>?
+        if reserved.isEmpty {
+            named = candidates
+            captioned = unaided
+        } else {
+            named = candidates.filter { $0.isForced || !captionedHubs.contains($0.name) }
+            captioned = KnowledgeGraphLabels.visible(named, in: canvas, reserved: reserved)
+        }
         // Where text already is, so a relation's type is never printed over an entity's name.
-        var occupied: [CGPoint] = []
+        var occupied: [CGPoint] = reserved
         // Deterministic order, so the atlas is filled and the labels drawn in the same sequence
         // every frame.
-        for candidate in candidates.sorted(by: { $0.name < $1.name })
+        for candidate in named.sorted(by: { $0.name < $1.name })
         where captioned?.contains(candidate.name) ?? true {
             guard let place = placed[candidate.name] else { continue }
             let radiusPoints = place.radius * camera.pointsPerUnit(atDepth: place.depth, viewportHeight: height)
@@ -629,7 +829,10 @@ struct KnowledgeGraphFrame {
     struct Node {
         /// xyz = center in unit space, w = drawn radius.
         var position: SIMD4<Float>
-        /// rgb, already pulled toward the background for dimming; a = 1.
+        /// rgb, already pulled toward the background for dimming; a = **material emphasis**, not
+        /// opacity — how much of the glass (rim, caustic, specular) the shader gives this bead.
+        /// Dimming is the color mix, so spheres stay opaque and never need sorting; this is the
+        /// separate business of keeping a receded bead from sparkling at the reader.
         var color: SIMD4<Float>
         /// rgb = ring color, w = ring width in points (0 = no ring).
         var ring: SIMD4<Float>
@@ -650,6 +853,9 @@ struct KnowledgeGraphFrame {
     enum LabelStyle: Hashable {
         case caption
         case captionEmphasized
+        /// A community's caption, over the middle of its lobe. Larger than a node's name, because
+        /// it labels a region rather than a dot and is read at a zoom where the names are gone.
+        case group
         case edge
     }
 

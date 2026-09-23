@@ -106,7 +106,7 @@ public struct CodexCLIIntelligenceBackend: IntelligenceGenerationBackend {
     public let model: String
     private let queue: AFMRequestQueue
 
-    public init(executable: String = "codex", model: String = "gpt-5.6-luna") {
+    public init(executable: String = "codex", model: String = "gpt-6-luna") {
         self.executable = executable
         self.model = model
         self.queue = AFMRequestQueue(maxConcurrent: 1)

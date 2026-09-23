@@ -240,7 +240,7 @@ struct PurposeMLClassifierTests {
             purpose: .review, confidence: .high, source: .heuristic,
             reason: "review request")
         let displayed = IntelligenceRouter.Resolution(
-            model: "claude-opus-5", effort: "high", purpose: .review,
+            model: "claude-opus-5-5", effort: "high", purpose: .review,
             level: .deep, reason: "Review · Deep")
 
         // A stale verdict may remain while a changed draft is being classified. The route line

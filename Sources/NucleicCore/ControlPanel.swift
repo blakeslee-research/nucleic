@@ -408,11 +408,14 @@ public struct ControlSnapshot: Sendable, Equatable {
     /// The per-session guest VMs currently running, with status + resource usage. Empty when the host
     /// can't run guests or none are up.
     public let vms: [ControlVMEntry]
+    /// User-configured MCP servers currently known to the host bridge and container runtime.
+    public var mcpServers: [MCPServerStatus] = []
 
     public init(
         container: ControlContainerInfo, autoship: [AutoshipEntry],
         locks: LockQueueSnapshot, activity: [GitInterceptorEvent],
-        commands: [CommandInterceptorEvent] = [], vms: [ControlVMEntry] = []
+        commands: [CommandInterceptorEvent] = [], vms: [ControlVMEntry] = [],
+        mcpServers: [MCPServerStatus] = []
     ) {
         self.container = container
         self.autoship = autoship
@@ -420,5 +423,6 @@ public struct ControlSnapshot: Sendable, Equatable {
         self.activity = activity
         self.commands = commands
         self.vms = vms
+        self.mcpServers = mcpServers
     }
 }

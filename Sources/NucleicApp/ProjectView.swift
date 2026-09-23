@@ -14,6 +14,7 @@ struct ProjectView: View {
     /// Full session records (with cached summary blurbs), most-recent first.
     @State private var sessions: [Session] = []
     @State private var showingSettings = false
+    @State private var projectSettingsMaximumHeight: CGFloat?
 
     private var active: [Session] { sessions.filter { !$0.archived } }
     /// Chats blocked on the user — what to deal with first. A chat whose agent simply
@@ -46,9 +47,16 @@ struct ProjectView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .scrollContentBackground(.hidden)
+        .onGeometryChange(for: CGFloat.self) { geometry in
+            geometry.size.height * 0.75
+        } action: { projectSettingsMaximumHeight = $0 }
         .task(id: project.id) { sessions = await store.sessions(for: project.id) }
         .task { await store.loadTodos() }
-        .sheet(isPresented: $showingSettings) { ProjectSettingsSheet(project: project) }
+        .sheet(isPresented: $showingSettings) {
+            ProjectSettingsSheet(
+                project: project,
+                maximumHeight: projectSettingsMaximumHeight)
+        }
     }
 
     /// The sections, stacked in a single column: Needs-your-attention, the to-do

@@ -47,7 +47,7 @@ public struct TranslationTarget: Sendable, Hashable {
             provider = .openAI
             defaultBaseURL = URL(string: "https://api.openai.com")!
             overrideName = "NUCLEIC_TRANSLATION_OPENAI_UPSTREAM"
-            backgroundModelID = "gpt-5.6-luna"
+            backgroundModelID = "gpt-6-luna"
         case .grok:
             provider = .xAI
             defaultBaseURL = URL(string: "https://api.x.ai")!

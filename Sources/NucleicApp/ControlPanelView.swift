@@ -139,14 +139,18 @@ struct SidebarControlPanel: View {
         let activity = searching ? snapshot.activity.filter { matchesQuery(q, sessionID: $0.sessionID, title: $0.sessionTitle) } : snapshot.activity
         let commands = searching ? snapshot.commands.filter { matchesQuery(q, sessionID: $0.sessionID, title: $0.sessionTitle) } : snapshot.commands
         let locks = searching ? filteredLocks(snapshot.locks, q) : snapshot.locks
+        let mcpServers = searching
+            ? snapshot.mcpServers.filter { q.matches($0.name) || q.matches($0.containerName ?? "") }
+            : snapshot.mcpServers
         let nothingMatches = searching && locks.isEmpty && vms.isEmpty && containers.isEmpty
-            && autoship.isEmpty && activity.isEmpty && commands.isEmpty
+            && autoship.isEmpty && activity.isEmpty && commands.isEmpty && mcpServers.isEmpty
         if !searching {
             sectionTitle("hydrangea", "Hydrangea", topPadding: 2)
             row("hydrangea") { SidebarHydrangeaSection() }
         }
         vmSection(vms, searching: searching, allEmpty: snapshot.vms.isEmpty)
         containerSection(snapshot.container, entries: containers, searching: searching)
+        if !mcpServers.isEmpty { mcpServersSection(mcpServers) }
         if !autoship.isEmpty { autoshipSection(autoship) }
         // Locks stay always-shown when not searching (as before); under a search only when some
         // file's holder/waiter matches.
@@ -265,6 +269,77 @@ struct SidebarControlPanel: View {
                     .padding(.bottom, 4)
             }
         }
+    }
+
+    // MARK: - MCP Servers
+
+    @ViewBuilder
+    private func mcpServersSection(_ servers: [MCPServerStatus]) -> some View {
+        sectionTitle("mcp", "MCP Servers")
+        let host = servers.filter { $0.placement == .host }
+        if !host.isEmpty {
+            ForEach(host) { status in row("mcp.host.\(status.id)") { mcpRow(status) } }
+        }
+        // Group by the container the servers actually live in. A status reported before the sandbox
+        // name was known falls back to its session, which still separates one run's servers from
+        // another's — the old shared "Container" bucket merged unrelated sessions into one list.
+        let grouped = Dictionary(grouping: servers.filter { $0.placement == .container }, by: Self.mcpContainerGroup)
+        ForEach(grouped.keys.sorted(), id: \.self) { container in
+            row("mcp.container.\(container)") {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 5) {
+                        Text(container).font(.caption).foregroundStyle(.secondary)
+                        // Only the Claude Code harness reports container-local MCP state back to
+                        // Nucleic today; Codex/Grok/ACP runs launch their servers without one.
+                        Text("reported by Claude Code").font(.caption2).foregroundStyle(.tertiary)
+                    }
+                    ForEach(grouped[container] ?? []) { status in mcpRow(status) }
+                }
+            }
+        }
+    }
+
+    private static func mcpContainerGroup(_ status: MCPServerStatus) -> String {
+        if let name = status.containerName, !name.isEmpty { return name }
+        guard let session = status.attachedSessionIDs.first else { return "Container" }
+        return "Session \(session.uuidString.prefix(8))"
+    }
+
+    private func mcpRow(_ status: MCPServerStatus) -> some View {
+        HStack(alignment: .top, spacing: 7) {
+            Circle().fill(mcpColor(status.state)).frame(width: 8, height: 8).padding(.top, 4)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack { Text(status.name).font(.callout); Text(Self.mcpStateLabel(status)).font(.caption2).foregroundStyle(.secondary) }
+                Text(mcpDetail(status)).font(.caption2).foregroundStyle(.secondary)
+                if let error = status.lastError, !error.isEmpty { Text(error).font(.caption2).foregroundStyle(.red).lineLimit(2) }
+            }
+            Spacer(minLength: 4)
+            if status.placement == .host {
+                VStack(spacing: 3) {
+                    Button("Stop") { Task { await store.mcpStop(serverID: status.serverID); await store.refreshSystemsSnapshots() } }.buttonStyle(.borderless).font(.caption)
+                    Button("Restart") { Task { await store.mcpRestart(serverID: status.serverID); await store.refreshSystemsSnapshots() } }.buttonStyle(.borderless).font(.caption)
+                }
+            }
+        }
+    }
+
+    /// A bare `failed` reads as "it will come back"; once the bridge has spent its restart budget
+    /// nothing will retry it on its own, so the row says so and points at the button that will.
+    private static func mcpStateLabel(_ status: MCPServerStatus) -> String {
+        status.restartsExhausted ? "failed — gave up, Restart to retry" : status.state.rawValue
+    }
+
+    private func mcpColor(_ state: MCPServerStatus.State) -> Color {
+        switch state { case .running: palette.success; case .failed, .missingRuntime: palette.danger; case .starting: palette.attention; case .idle, .stopped: .secondary }
+    }
+
+    private func mcpDetail(_ status: MCPServerStatus) -> String {
+        var detail: [String] = []
+        if let pid = status.pid { detail.append("pid \(pid)") }
+        if let startedAt = status.startedAt { detail.append("started \(Self.relative(startedAt))") }
+        detail.append("\(status.attachedSessionIDs.count) session\(status.attachedSessionIDs.count == 1 ? "" : "s")")
+        if let tools = status.toolCount { detail.append("\(tools) tools") }
+        return detail.joined(separator: " · ")
     }
 
     /// The containers section's placeholder line — a search that matched nothing reads differently

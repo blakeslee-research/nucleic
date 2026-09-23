@@ -248,8 +248,7 @@ struct HydrangeaRebalanceTests {
             title: "Managed",
             projectID: projectID,
             backend: nil,
-            originDeviceID: origin,
-            cloneURL: "https://example.test/repo.git")
+            originDeviceID: origin)
     }
 
     private static func runningNode(

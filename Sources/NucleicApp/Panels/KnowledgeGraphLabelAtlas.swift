@@ -124,6 +124,11 @@ final class KnowledgeGraphLabelAtlas {
         case .captionEmphasized:
             font = .systemFont(ofSize: 10, weight: .semibold)
             maxWidth = Self.captionWidth
+        case .group:
+            // Bigger than a node's name and wider before it wraps: it labels a whole lobe, and it
+            // is read at a zoom where nothing else on the picture is text.
+            font = .systemFont(ofSize: 12, weight: .semibold)
+            maxWidth = 150
         case .edge:
             font = .systemFont(ofSize: 9, weight: .medium)
             maxWidth = 240

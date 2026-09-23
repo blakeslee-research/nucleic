@@ -9,20 +9,20 @@ enum ModelCatalog {
     /// the backend (`BackendID.forModel`): the Claude SKUs run on Claude Code, the `gpt-*` SKUs
     /// on Codex (`codex app-server`), and the `grok-*` SKUs on the first-class `grok -p` backend.
     static let models: [String] = [
-        "claude-opus-5",
+        "claude-opus-5-5",
         "claude-fable-5-1",
         "claude-opus-4-8[1m]",
         "claude-opus-4-8",
         "claude-sonnet-5",
         "claude-sonnet-4-6",
         "claude-haiku-4-5",
-        "gpt-5.6-sol",
-        "gpt-5.6-terra",
-        "gpt-5.6-luna",
+        "gpt-6-astra",
+        "gpt-6-sol",
+        "gpt-6-luna",
         "gpt-5.5",
         "gpt-5.4",
         "gpt-5.4-mini",
-        "grok-4.5",
+        "grok-4.7",
         "grok-build",
         "opencode",
         "openclaw",
@@ -42,8 +42,9 @@ enum ModelCatalog {
     /// inference, effort ladder, display name, context window) still has to be correct for these,
     /// because a chat started on one is an ordinary chat from that point on.
     ///
-    /// `gpt-6-astra` runs on Codex (`BackendID.forModel` infers `.codex` from the `gpt` prefix).
-    static let overrideOnlyModels: [String] = ["gpt-6-astra"]
+    /// Currently empty: `gpt-6-astra` sat here while it was uncharacterized, and graduated into
+    /// `models` once the routing matrix scored it. The list stays as the seam for the next one.
+    static let overrideOnlyModels: [String] = []
 
     /// Every SKU the `/override:` directive may name — the picker's models plus the unlisted ones.
     static var overrideModels: [String] { models + overrideOnlyModels }
@@ -60,7 +61,7 @@ enum ModelCatalog {
     /// The capability rules themselves live in Core's `EffortLadder` (shared with the
     /// Intelligence router and its tests); these wrappers keep the catalog the app-side face.
     static let efforts: [String] = EffortLadder.efforts
-    /// Codex's wire value for the Pro-only GPT-5.6 Sol mode. The product surface calls this
+    /// Codex's wire value for the Pro-only GPT-6 Sol mode. The product surface calls this
     /// reasoning level “Pro”; Codex names the underlying supported effort `ultra`.
     static let proEffort = EffortLadder.proEffort
 
@@ -192,23 +193,20 @@ enum ModelCatalog {
     /// best-effort prettifier for unknown SKUs.
     static func displayName(_ sku: String) -> String {
         switch sku {
-        case "claude-opus-5": return "Opus 5"
+        case "claude-opus-5-5": return "Opus 5.5"
         case "claude-fable-5-1": return "Fable 5.1"
         case "claude-opus-4-8[1m]": return "Opus 4.8"
         case "claude-opus-4-8": return "Opus 4.8"
         case "claude-sonnet-5": return "Sonnet 5"
         case "claude-sonnet-4-6": return "Sonnet 4.6"
         case "claude-haiku-4-5": return "Haiku 4.5"
-        case "gpt-5.6-terra": return "GPT-5.6 Terra"
-        case "gpt-5.6-luna": return "GPT-5.6 Luna"
-        case "gpt-5.6-sol": return "GPT-5.6 Sol"
+        case "gpt-6-astra": return "GPT-6 Astra"
+        case "gpt-6-sol": return "GPT-6 Sol"
+        case "gpt-6-luna": return "GPT-6 Luna"
         case "gpt-5.5": return "GPT-5.5"
         case "gpt-5.4": return "GPT-5.4"
         case "gpt-5.4-mini": return "GPT-5.4 Mini"
-        // Unlisted (`overrideOnlyModels`) — named here anyway, because a chat started through
-        // `/override:` renders its model everywhere a listed one does.
-        case "gpt-6-astra": return "GPT-6 Astra"
-        case "grok-4.5": return "Grok 4.5"
+        case "grok-4.7": return "Grok 4.7"
         case "grok-build": return "Grok Build"
         case "opencode": return "OpenCode"
         case "openclaw": return "OpenClaw"
@@ -234,7 +232,7 @@ enum ModelCatalog {
         return version.isEmpty ? "\(familyName)\(suffix)" : "\(familyName) \(version)\(suffix)"
     }
 
-    static let fallbackModel = "claude-opus-5"
+    static let fallbackModel = "claude-opus-5-5"
     static let fallbackEffort = EffortLadder.fallbackEffort
 
     /// SKUs dropped from `models` mapped to the SKU that replaced them. Only for a *strict*
@@ -242,7 +240,21 @@ enum ModelCatalog {
     /// remap is silent: Fable 5.1 supersedes Fable 5 (same lane, same 1M window, same price),
     /// so an install that had chosen Fable keeps choosing Fable rather than being dropped onto
     /// `fallbackModel` or left pointing at a SKU the picker no longer offers.
-    static let supersededModels: [String: String] = ["claude-fable-5": "claude-fable-5-1"]
+    ///
+    /// The generational renames are the same shape: Opus 5.5, GPT-6 Sol, GPT-6 Luna and Grok 4.7
+    /// each replace their predecessor in the same lane at the same price point. Terra is the one
+    /// entry that is *not* a like-for-like successor — GPT-6 folded the mid-tier into Sol, so a
+    /// stored Terra lands on Sol rather than on `fallbackModel`, which changes cost tier. That is
+    /// still the closest the new lineup gets, and the alternative (dropping to Opus) crosses
+    /// providers.
+    static let supersededModels: [String: String] = [
+        "claude-fable-5": "claude-fable-5-1",
+        "claude-opus-5": "claude-opus-5-5",
+        "gpt-5.6-sol": "gpt-6-sol",
+        "gpt-5.6-luna": "gpt-6-luna",
+        "gpt-5.6-terra": "gpt-6-sol",
+        "grok-4.5": "grok-4.7",
+    ]
 
     /// `sku` with a superseded SKU replaced by its successor; anything else is returned as-is.
     /// Applied when *reading* the stored defaults rather than by rewriting UserDefaults, so the
@@ -256,8 +268,9 @@ enum ModelCatalog {
     /// second control, since the only supervisor efforts worth offering are the top two.
     ///
     /// The list is deliberately short. A supervisor plans, delegates, and synthesizes — long-horizon
-    /// reasoning work — so it is offered only the two models that lead that lane (Fable 5.1 on the
-    /// Claude side, GPT-5.6 Sol on the GPT side), one per provider, rather than the whole catalog.
+    /// reasoning work — so it is offered only the models that lead that lane rather than the whole
+    /// catalog: Fable 5.1 on the Claude side, and on the GPT side both Astra (which tops the
+    /// Planning and Adversarial-review Max cells) and Sol.
     struct SupervisorChoice: Hashable, Identifiable {
         let model: String
         /// The API effort this choice conducts at — `xhigh` for Deep, `max` for Max.
@@ -273,8 +286,10 @@ enum ModelCatalog {
     static let supervisorChoices: [SupervisorChoice] = [
         SupervisorChoice(model: "claude-fable-5-1", effort: "xhigh", levelName: "Deep"),
         SupervisorChoice(model: "claude-fable-5-1", effort: "max", levelName: "Max"),
-        SupervisorChoice(model: "gpt-5.6-sol", effort: "xhigh", levelName: "Deep"),
-        SupervisorChoice(model: "gpt-5.6-sol", effort: "max", levelName: "Max"),
+        SupervisorChoice(model: "gpt-6-astra", effort: "xhigh", levelName: "Deep"),
+        SupervisorChoice(model: "gpt-6-astra", effort: "max", levelName: "Max"),
+        SupervisorChoice(model: "gpt-6-sol", effort: "xhigh", levelName: "Deep"),
+        SupervisorChoice(model: "gpt-6-sol", effort: "max", levelName: "Max"),
     ]
 
     /// Fable 5.1 at `xhigh` — the Claude lane's long-horizon model at the effort Orchestra has
@@ -285,7 +300,7 @@ enum ModelCatalog {
 
     /// The choice matching a stored (model, effort) pair. Falls back to the default for anything
     /// unrecognized — including a model stored before the list was shortened (an install that had
-    /// picked Opus 5 as its supervisor lands on Fable 5.1 (Deep) rather than on an empty picker).
+    /// picked Opus 5.5 as its supervisor lands on Fable 5.1 (Deep) rather than on an empty picker).
     static func supervisorChoice(model: String?, effort: String?) -> SupervisorChoice {
         if let exact = supervisorChoices.first(where: { $0.model == model && $0.effort == effort }) {
             return exact
@@ -344,11 +359,11 @@ enum ModelCatalog {
 
     /// Per-provider default model + effort, **highest priority first**, used to pick a new-chat
     /// default the user can actually run. The first provider the user has connected wins: Claude
-    /// → Opus 5 at high effort, then Codex → GPT-5.5 at medium, then Grok → Grok Build at
+    /// → Opus 5.5 at high effort, then Codex → GPT-5.5 at medium, then Grok → Grok Build at
     /// "auto" (its only reasoning mode). Consulted by `resolvedDefault` when the stored default's
     /// backend isn't connected — so the default is never a model on a provider the user lacks.
     static let providerDefaults: [(backend: BackendID, model: String, effort: String)] = [
-        (.claudeCode, "claude-opus-5", "high"),
+        (.claudeCode, "claude-opus-5-5", "high"),
         (.codex, "gpt-5.5", "medium"),
         (.grok, "grok-build", "high"),
         (.opencode, "opencode", "auto"),
@@ -361,14 +376,17 @@ enum ModelCatalog {
     /// A comparable model on the *other* provider, for status-driven failover: each SKU pairs
     /// with its nearest-tier counterpart across the Claude ↔ GPT line, so when one provider
     /// reports an incident the app can offer a like-for-like default on the other (Opus ↔
-    /// GPT-5.5, Sonnet ↔ GPT-5.4, Haiku ↔ GPT-5.4 Mini). Nil for an unrecognized SKU.
+    /// GPT-6 Sol, Sonnet ↔ GPT-5.4, Haiku ↔ GPT-6 Luna). Nil for an unrecognized SKU.
     static func crossProviderAlternative(for sku: String) -> String? {
         switch sku {
-        case "claude-opus-5": return "gpt-5.5"
-        case "claude-fable-5-1": return "gpt-5.5"
+        case "claude-opus-5-5": return "gpt-6-sol"
+        case "claude-fable-5-1": return "gpt-6-astra"
         case "claude-opus-4-8[1m]", "claude-opus-4-8": return "gpt-5.5"
         case "claude-sonnet-5", "claude-sonnet-4-6": return "gpt-5.4"
-        case "claude-haiku-4-5": return "gpt-5.4-mini"
+        case "claude-haiku-4-5": return "gpt-6-luna"
+        case "gpt-6-astra": return "claude-fable-5-1"
+        case "gpt-6-sol": return "claude-opus-5-5"
+        case "gpt-6-luna": return "claude-haiku-4-5"
         case "gpt-5.5": return "claude-opus-4-8[1m]"
         case "gpt-5.4": return "claude-sonnet-5"
         case "gpt-5.4-mini": return "claude-haiku-4-5"
@@ -377,7 +395,7 @@ enum ModelCatalog {
     }
 
     /// Approximate input context-window size (tokens) for a model SKU, used by the
-    /// composer's session context-usage indicator. The opted-in GPT-5.6 Sol and `[1m]` Claude
+    /// composer's session context-usage indicator. The opted-in GPT-6 Sol and `[1m]` Claude
     /// variants get the 1M window; standard Opus 4.8 gets 256K.
     static func contextWindow(
         for sku: String,
@@ -389,11 +407,14 @@ enum ModelCatalog {
         if sku.contains("[1m]") { return 1_000_000 }
         if sku.hasPrefix("claude-fable") { return 1_000_000 }  // Fable 5.1: 1M (max and default)
         if sku.hasPrefix("claude-sonnet-5") { return 1_000_000 }  // Sonnet 5: 1M
-        if sku.hasPrefix("claude-opus-5") { return 1_000_000 }  // Opus 5: 1M
+        if sku.hasPrefix("claude-opus-5-5") { return 1_000_000 }  // Opus 5.5: 1M
         if sku.hasPrefix("claude-opus-4-8") { return 256_000 }
         if sku.hasPrefix("gpt-5") { return 350_000 }  // codex gpt-5.x window (~353K observed)
-        // GPT-6 Astra is unlisted and hasn't been measured; inherit the gpt-5.x window rather than
-        // the 200K floor, and rather than assuming a larger one the indicator would then overstate.
+        // The GPT-6 lineup hasn't been measured beyond Sol's opt-in 1M; inherit the gpt-5.x window
+        // rather than the 200K floor, and rather than assuming a larger one the indicator would
+        // then understate usage against. Note this is *window*, not pricing: past 272K input the
+        // GPT-6 models bill long-context rates, which is why the matrix parks repository-scale
+        // work on Opus 5.5 instead (see `IntelligenceRouter`).
         if sku.hasPrefix("gpt-6") { return 350_000 }
         if sku.hasPrefix("grok") { return 256_000 }  // grok-build window (inferred)
         // ACP wrapper agents are model-agnostic; use a conservative default window for the
@@ -406,7 +427,7 @@ enum ModelCatalog {
     }
 
     /// Short, grayed annotation shown beside a SKU in the model picker to call out
-    /// its context window — "1M" for Opus 5 and the `[1m]` Opus 4.8, "256K" for the
+    /// its context window — "1M" for Opus 5.5 and the `[1m]` Opus 4.8, "256K" for the
     /// standard Opus 4.8 — so the flagship models' windows are legible at a glance and
     /// the two same-named Opus 4.8 entries are distinguishable. Nil for other models.
     static func contextBadge(
@@ -417,7 +438,7 @@ enum ModelCatalog {
             return "1M"
         }
         switch sku {
-        case "claude-opus-5": return "1M"
+        case "claude-opus-5-5": return "1M"
         case "claude-opus-4-8[1m]": return "1M"
         case "claude-opus-4-8": return "256K"
         default: return nil

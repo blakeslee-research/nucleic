@@ -306,7 +306,7 @@ the wiring, decoder, approval bridge, and tests are hermetic:
   vsock control plane (§5 Phase 4). Nucleic now also *originates* the login rather than only
   inheriting it — OAuth broker, signed-out detection, remote sign-in, mesh propagation, and the
   xAI API-key path are §6.3.
-- **Phase 5 — catalog & effort.** `grok-4.5` and `grok-build` expose low/medium/high reasoning.
+- **Phase 5 — catalog & effort.** `grok-4.7` and `grok-build` expose low/medium/high reasoning.
   The selected value is passed directly as `--reasoning-effort`; legacy Auto and Orchestra values
   resolve to high for CLI compatibility.
 - **Phase 6 — wiring.** Factory dispatches `.grok → GrokBuildBackend`; Settings names Grok Build.

@@ -15,9 +15,34 @@ public struct MeshDispatchRecord: Codable, Sendable, Equatable {
     public let auto: Bool?
     public let createdAt: Date
 
+    // MARK: Sticky assignment
+    //
+    // All five are nil together on an unassigned row, which is every row parked before slice 3 and
+    // every freshly parked one. They become nonnil only when a side effect has been *sent* to one
+    // host, so that an ambiguous outcome (double timeout, disconnect) can be reconciled against
+    // exactly that host with exactly the request that was sent, rather than reranked or rebuilt
+    // out of project state that may have moved on. Nothing else may rerank an assigned row.
+
+    /// The single host this dispatch is stuck to until it returns something terminal.
+    public let assignedHostID: String?
+    /// The acquisition request as sent. Replayed verbatim so its request ID stays the idempotency
+    /// key for the one side effect.
+    public let assignedCreateRequest: WireCreateProjectRequest?
+    /// The start request as sent, present only once acquisition resolved.
+    public let assignedStartRequest: StartChatRequest?
+    /// How the destination reported it came to hold the project.
+    public let assignedAcquisition: HydrangeaProjectAcquisition?
+    /// Carried so a resumed landing reports the same runner kind the original pass would have.
+    public let assignedIsCloudRunner: Bool?
+
     public init(
         id: String, projectID: ProjectID, message: String, model: String?,
-        effort: String?, auto: Bool?, createdAt: Date
+        effort: String?, auto: Bool?, createdAt: Date,
+        assignedHostID: String? = nil,
+        assignedCreateRequest: WireCreateProjectRequest? = nil,
+        assignedStartRequest: StartChatRequest? = nil,
+        assignedAcquisition: HydrangeaProjectAcquisition? = nil,
+        assignedIsCloudRunner: Bool? = nil
     ) {
         self.id = id
         self.projectID = projectID
@@ -26,6 +51,11 @@ public struct MeshDispatchRecord: Codable, Sendable, Equatable {
         self.effort = effort
         self.auto = auto
         self.createdAt = createdAt
+        self.assignedHostID = assignedHostID
+        self.assignedCreateRequest = assignedCreateRequest
+        self.assignedStartRequest = assignedStartRequest
+        self.assignedAcquisition = assignedAcquisition
+        self.assignedIsCloudRunner = assignedIsCloudRunner
     }
 }
 

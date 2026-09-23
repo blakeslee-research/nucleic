@@ -78,7 +78,13 @@ extension HydrangeaNode {
         }
     }
 
-    func dispatchCandidates() -> [MeshDispatchScorer.Candidate] {
+    /// Join the node's own folded presence cards with the three facts only the host observes
+    /// (§3.1). Every one of them defaults to its *pre-slice-3* value when unobserved, so a host
+    /// with no dispatch delegate — or one that reports `.unobserved` — ranks exactly as it did
+    /// before: readiness unconstrained, nobody welcome-capable, nobody a proven pin holder.
+    func dispatchCandidates(
+        facts: HydrangeaPlacementFacts = .unobserved
+    ) -> [MeshDispatchScorer.Candidate] {
         guard let peerSnapshot else { return [] }
         let peers = Dictionary(
             peerSnapshot.peers.map { ($0.deviceID, $0) },
@@ -90,7 +96,14 @@ extension HydrangeaNode {
                 presence: presence,
                 live: peer.connected,
                 canAcknowledgeDispatch: peer.canAcknowledgeDispatch,
-                canReceiveSessionTransfer: peer.canReceiveSessionTransfer)
+                canReceiveSessionTransfer: peer.canReceiveSessionTransfer,
+                welcomeCanMaterializeProjects:
+                    facts.materializeCapableHostIDs.contains(hostID),
+                // A nonnil ready set is authoritative and a peer absent from it is ineligible in
+                // every tier; `nil` means this host does not observe readiness at all.
+                projectionHostIsReady: facts.readyHostIDs?.contains(hostID) ?? true,
+                // Absent ⇒ `.unknown`: never optimistic holder eligibility.
+                heldPinnedState: facts.heldPinnedStateByHost[hostID] ?? .unknown)
         }.sorted { $0.hostID < $1.hostID }
     }
 
@@ -168,5 +181,9 @@ extension HydrangeaNode {
             && lhs.backends == rhs.backends
             && lhs.projects == rhs.projects
             && lhs.canCreateProjects == rhs.canCreateProjects
+            // Both slice-3 fields are scoring inputs on every peer, so a change in either has to
+            // republish; omitting them here would strand the mesh on a stale materializer set.
+            && lhs.canMaterializeProjects == rhs.canMaterializeProjects
+            && lhs.decryptableProjectKeyGenerations == rhs.decryptableProjectKeyGenerations
     }
 }

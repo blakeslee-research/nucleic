@@ -94,6 +94,15 @@ extension AppStore {
             intelligence: HydrangeaAppStoreIntelligenceExecutor(store: self),
             transferPayloads: self)
         let durabilityRuntimeFactory = HydrangeaDurabilityRuntimeFactory.live
+        // A runner has no Keychain to escrow to and mints nothing: the keys it can read arrived
+        // over the credential mesh, so the recover half of its seam reads the vault and the escrow
+        // half stays nil (slice-4 §4.2). A cockpit Mac has no vault and keeps `HydrangeaKeyEscrow`.
+        let projectKeyVault = runnerCredentialVault
+        let runnerRecoverGeneration = projectKeyVault?.custodyRecoveryGeneration
+        let durabilityEscrow = HydrangeaDurabilityEscrowSeam.makeLive(
+            projectKeyServiceActivated: HydrangeaProjectKeyServiceMigration.newServiceActivated,
+            runnerRecoverGeneration: runnerRecoverGeneration,
+            startLatched: true)
         let transfer = hydrangeaNodeTransferDependencies()
         let liveDependencies = HydrangeaNodeServerDependencies(
             identityLoader: .live(
@@ -112,7 +121,7 @@ extension AppStore {
             supplementalListeners: additionalListeners,
             clientDependencies: hydrangeaNodeClientDependencies(),
             durabilityRuntimeFactory: durabilityRuntimeFactory,
-            durabilityEscrow: .live,
+            durabilityEscrow: durabilityEscrow,
             ownerDeviceIDProvider: hydrangeaOwnerDeviceIDProvider,
             transferPersistence: transfer.persistence,
             transferRepository: transfer.repository,
@@ -169,6 +178,7 @@ extension AppStore {
         snapshot explicitSnapshot: HydrangeaServerDiagnostics? = nil,
         lease: HydrangeaNodeServerLease? = nil
     ) async {
+        let couldMaterializeBeforeFold = canMaterializeProjectsHere
         if let lease {
             syncHostID = lease.identity.hostID
             syncHost = lease.host
@@ -234,6 +244,12 @@ extension AppStore {
                 // Both local production and a completed generation-scoped peer observe can
                 // satisfy a release fence. Wire fan-out remains wholly inside the node.
                 await recheckHydrangeaLockFences()
+                // A *locally produced* head is also the coarse half of project-key trigger 3
+                // (slice-4 §3.3): it is the one signal that arrives even on the very first
+                // enrollment, before any runner manifest has armed the precise inventory
+                // observer. Debounced there, and only for a head — a lock-ledger append changes
+                // no key material.
+                if case .headAdvanced = event { noteHydrangeaHeadAdvancedForCredentialSync() }
             case .transferClaimsChanged:
                 // The synchronous projection port installed the snapshot before this diagnostic
                 // event was yielded. There is deliberately no second asynchronous state write.
@@ -298,6 +314,9 @@ extension AppStore {
                 recordInboundDeviceChanges(from: previousInbound, to: inboundConnectedDeviceIDs)
             }
         }
+        if couldMaterializeBeforeFold != canMaterializeProjectsHere {
+            publishRunnerPresence()
+        }
     }
 
     /// Load after startup reconciliation, when the mutable legacy representation has already won
@@ -333,6 +352,67 @@ extension AppStore {
 
 extension AppStore {
     public func hydrangeaHeads(projectUUID: UUID?) async -> [HydrangeaHead] { [] }
+
+    /// The applied-pin markers this Mac can prove at reply time (§7.1).
+    ///
+    /// Unlike the head and blob answers above — which the node adapter serves from the shard store
+    /// — this one is genuinely the host's, and the node adapter forwards to it: proof is a
+    /// statement about a *checkout* and the metadata database that records it, and the node has
+    /// neither. Mirrored ciphertext is never an input here, by construction: the only candidates
+    /// are durable `hydrangea_applied_project_pin` rows, and each is re-probed against the
+    /// project's live object database before it may be attached to a reply.
+    ///
+    /// A record whose probe fails is retired in the background. It is *not* retired synchronously:
+    /// the reply already omits it, and blocking a peer's heads fetch on a local write would make
+    /// serving slower in exactly the case that is already going wrong.
+    public func hydrangeaAppliedProjectPins(
+        projectUUID: UUID?
+    ) async -> [HydrangeaAppliedProjectPin] {
+        guard let records = try? await database.hydrangeaAppliedProjectPins(),
+              !records.isEmpty
+        else { return [] }
+        func identity(_ pin: HydrangeaAppliedProjectPin) -> String {
+            [
+                pin.projectID.rawValue, pin.sourceProjectUUID.uuidString, pin.writerDeviceID,
+                pin.historyManifestID, pin.rootCheckoutManifestID,
+            ].joined(separator: "\u{1}")
+        }
+        var candidates: [HydrangeaAppliedPinProofCandidate] = []
+        var byPin: [String: HydrangeaAppliedProjectPinRecord] = [:]
+        for record in records {
+            // The repository path comes from the project's *current* row, never from the record:
+            // a project the user moved has objects somewhere else now, and resolving from the
+            // record would prove a stale location still holds them.
+            guard let project = projects.first(where: { $0.id == record.localProjectID })
+                ?? archivedProjects.first(where: { $0.id == record.localProjectID })
+            else { continue }
+            candidates.append(HydrangeaAppliedPinProofCandidate(
+                pin: record.appliedPin,
+                repositoryPath: project.rootPath,
+                commonGitDirectory: record.commonGitDirectory,
+                promisedCommitSHAs: record.promisedCommitSHAs,
+                promisedTreeSHAs: record.promisedTreeSHAs))
+            byPin[identity(record.appliedPin)] = record
+        }
+        guard !candidates.isEmpty else { return [] }
+        let result = await HydrangeaAppliedPinProver.shared.proofs(
+            candidates, projectUUID: projectUUID)
+        if !result.stale.isEmpty {
+            let stale = result.stale.compactMap { byPin[identity($0)] }
+            let database = self.database
+            Task.detached {
+                for record in stale {
+                    try? await database.deleteHydrangeaAppliedProjectPin(
+                        localProjectID: record.localProjectID,
+                        sourceProjectUUID: record.sourceProjectUUID,
+                        sourceDeviceID: record.sourceDeviceID,
+                        historyManifestID: record.historyManifestID,
+                        rootCheckoutManifestID: record.rootCheckoutManifestID)
+                }
+            }
+        }
+        return result.pins
+    }
     public func hydrangeaManifestBlob(id: String, projectUUID: UUID) async -> Data? { nil }
     public func hydrangeaShardBlob(id: String, projectUUID: UUID) async -> Data? { nil }
     public func hydrangeaLockWouldBlock(
@@ -351,12 +431,172 @@ extension AppStore {
 extension AppStore: HydrangeaDispatchDelegate, HydrangeaSessionDiagnosticsProviding {
     public func runDispatchedChat(
         _ request: StartChatRequest,
-        requestID: String
+        requestID: String,
+        from sourceDeviceID: String
     ) async -> WireChatStarted {
-        await startChatAcknowledged(request, requestID: requestID)
+        await startChatAcknowledged(request, requestID: requestID, from: sourceDeviceID)
     }
 
+    public func canMaterializeProjectsNow() async -> Bool {
+        canMaterializeProjectsHere
+    }
+
+    /// Reproduce the sender's project here from pinned Hydrangea content (§5), or say why not.
+    ///
+    /// Only the materialization shape is handled: a request carrying `materialize` describes
+    /// content, not a remote to clone, and its `gitURL` must be exactly empty. A request that
+    /// carries both is malformed rather than ambiguous — honoring one of them would be this host
+    /// deciding which project the dispatcher meant, which is not its call. A plain clone request
+    /// is still refused, so a dispatcher that picks this host as a materializer and sends the
+    /// wrong shape reranks immediately instead of burning its budget.
+    ///
+    /// `requestID` must equal `materialize.acquisitionRequestID`: they are the same idempotency
+    /// key seen from the wire and from the journal, and a mismatch would let one retry be
+    /// deduplicated on one of them and not the other.
+    ///
+    /// The pin's own `sourceDeviceID` must be the device on the other end of this connection,
+    /// mirroring the dispatched-start check. Everything downstream — the namespace binding this
+    /// writes, the fetch candidates, the applied-pin marker — names a device, and a pin is
+    /// payload: without this, any paired peer could present a third device's pin and have this
+    /// host bind its namespace to a device that never sent anything.
+    public func materializeProject(
+        _ request: WireCreateProjectRequest,
+        from sourceDeviceID: String
+    ) async throws -> WireProjectCreated {
+        guard let materialize = request.materialize else {
+            throw WireError(
+                code: .unsupported,
+                message: "This host only accepts materialization requests, not clones.")
+        }
+        guard request.gitURL.isEmpty else {
+            throw WireError(
+                code: .malformed,
+                message: "A materialization request can't also name a git URL.")
+        }
+        guard let requestID = request.requestID,
+            requestID == materialize.acquisitionRequestID
+        else {
+            throw WireError(
+                code: .malformed,
+                message: "A materialization request's ID must match its acquisition ID.")
+        }
+        guard materialize.pin.sourceDeviceID == sourceDeviceID else {
+            throw WireError(
+                code: .unauthorized,
+                message: "That dispatch claims an origin device it isn't sending from.")
+        }
+        guard let lease = beginProjectMaterializationLease() else {
+            throw Self.transientMaterializationRefusal(
+                "This host is temporarily unavailable for project materialization.")
+        }
+        defer { finishProjectMaterializationLease(lease) }
+        let outcome = try await materializeHydrangeaProject(
+            materialize, from: sourceDeviceID, lease: lease.token)
+        return WireProjectCreated(
+            requestID: requestID, projectID: outcome.projectID, name: outcome.name,
+            acquisition: outcome.acquisition)
+    }
+
+    /// The host-observed half of the ranking snapshot (§3.1), built by the *same* function the
+    /// cockpit's preview uses, so the composer and the engine can never join different facts onto
+    /// the same presence cards.
+    ///
+    /// `pin` scopes the receiver-authored applied-pin proof to this dispatch snapshot. The node
+    /// probes hosts whose per-generation evidence is unknown or expired within one three-second
+    /// deadline; complete evidence promotes an exact holder, while an incomplete proof remains a
+    /// proved mismatch and absence remains unknown.
+    public func placementFacts(pin: HydrangeaMaterializationPin?) async -> HydrangeaPlacementFacts {
+        let observed = meshDispatchPlacementFacts()
+        guard let pin, let hydrangeaNode else { return observed }
+        let hostIDs = Set(meshDispatchCandidates(facts: observed).map(\.hostID))
+        let held = await hydrangeaNode.appliedPinPlacementStates(for: pin, hostIDs: hostIDs)
+        return HydrangeaPlacementFacts(
+            readyHostIDs: observed.readyHostIDs,
+            materializeCapableHostIDs: observed.materializeCapableHostIDs,
+            heldPinnedStateByHost: held)
+    }
+
+    /// Rerun the §4.1 capture barrier before a parked row is reranked. A pin captured at park time
+    /// describes a checkout the user has very likely moved on from, so it is never reused: the
+    /// drain either gets a fresh pin, gives up the materialization claim in favour of the clone
+    /// route, or leaves the row parked.
+    public func recaptureForDispatch(
+        _ chat: HydrangeaChatDispatch
+    ) async -> HydrangeaDispatchRecapture {
+        guard let project = resolvedProject(chat.projectID) else {
+            // Nothing to capture and nothing to clone *from* — the local project this chat was
+            // issued against is gone, so no later drain can improve on this.
+            return .terminal(reason: "This project is no longer on this Mac.")
+        }
+        switch await captureProjectPinForDispatch(project) {
+        case .pinned(let pin):
+            return .recaptured(Self.chatDispatch(chat, pin: pin))
+        case .unpinned(let reason):
+            // The clone route is unaffected by a failed capture, so a cloneable project simply
+            // drops its materialization claim and ranks exactly as it did before slice 3.
+            if chat.cloneURL != nil { return .recaptured(Self.chatDispatch(chat, pin: nil)) }
+            if reason == .unenrolledWithoutClone {
+                return .terminal(reason: "This project isn't enrolled in Hydrangea.")
+            }
+            // Busy, mid-mutation, or excluded by a content policy the user may yet widen: stay
+            // parked rather than destroy the chat. Never route on the stale parked pin.
+            return .retryLater
+        }
+    }
+
+    /// `chat` with its materialization claim replaced wholesale. All four claim fields move
+    /// together so a recaptured request can never carry a pin from one capture and a head branch
+    /// from another.
+    private static func chatDispatch(
+        _ chat: HydrangeaChatDispatch,
+        pin: HydrangeaMaterializationPin?
+    ) -> HydrangeaChatDispatch {
+        HydrangeaChatDispatch(
+            projectID: chat.projectID,
+            projectName: chat.projectName,
+            project: chat.project,
+            cloneURL: chat.cloneURL,
+            cloneBranch: chat.cloneBranch,
+            message: chat.message,
+            model: chat.model,
+            effort: chat.effort,
+            auto: chat.auto,
+            reveal: chat.reveal,
+            sshOverCloudflared: chat.sshOverCloudflared,
+            context: chat.context,
+            projectUUID: pin?.projectUUID,
+            headBranch: pin?.headBranch,
+            materializationPin: pin,
+            hasDurableHeads: pin != nil)
+    }
+
+    /// This host's advertised capability card, including the §9 materialization bit. Built by
+    /// `localRunnerPresence()`, which derives that bit from the same predicate the Welcome uses.
     public func presenceCard() async -> RunnerPresence {
+        if let hydrangeaDurabilityPort {
+            for project in projects
+            where !project.isArchived && project.id != Self.ephemeralProjectID
+                && hydrangeaDispatchPinCache[project.id] == nil
+                && !hydrangeaDispatchPinReadinessChecked.contains(project.id)
+            {
+                let projectUUID = UUID(uuidString: project.id.rawValue)
+                    ?? HydrangeaService.derivedUUID(fromLegacyID: project.id.rawValue)
+                let input = HydrangeaService.ProjectInput(
+                    uuid: projectUUID, displayName: project.name, rootPath: project.rootPath,
+                    defaultBranch: project.defaultBranch.value)
+                guard let result = await hydrangeaDurabilityPort.existingDurablePin(for: input)
+                else { continue }
+                switch result {
+                case .success(let pin?):
+                    hydrangeaDispatchPinCache[project.id] = pin
+                    hydrangeaDispatchPinReadinessChecked.remove(project.id)
+                case .success(nil):
+                    hydrangeaDispatchPinReadinessChecked.insert(project.id)
+                case .failure:
+                    hydrangeaDispatchPinReadinessChecked.insert(project.id)
+                }
+            }
+        }
         guard let card = await localRunnerPresence() else {
             preconditionFailure("The AppStore presence builder unexpectedly returned no card")
         }
@@ -408,8 +648,14 @@ extension AppStore {
     func foldHydrangeaDurabilityDiagnostics(_ diagnostics: HydrangeaDurabilityDiagnostics) {
         if let failure = diagnostics.lastError { lastError = failure.message }
         guard diagnostics != hydrangeaDurabilityDiagnostics else { return }
+        let couldMaterializeBeforeFold = canMaterializeProjectsHere
         let previousState = hydrangeaDurabilityDiagnostics.state
+        let previousTick = hydrangeaDurabilityDiagnostics.lastTickAt
         hydrangeaDurabilityDiagnostics = diagnostics
+        let readinessMayHaveChanged = previousTick != diagnostics.lastTickAt
+        if readinessMayHaveChanged {
+            hydrangeaDispatchPinReadinessChecked.removeAll()
+        }
         if previousState != diagnostics.state {
             switch diagnostics.state {
             case .running:
@@ -418,6 +664,9 @@ extension AppStore {
             case .off:
                 meshDiag(.peer, "Hydrangea durability stopped")
             }
+        }
+        if readinessMayHaveChanged || couldMaterializeBeforeFold != canMaterializeProjectsHere {
+            publishRunnerPresence()
         }
     }
 
@@ -544,6 +793,8 @@ extension AppStore: HydrangeaDurabilityDataSource {
         }
 
         let owned = Set(rows.projects.map { projectUUID($0.id) })
+        let tenancy = await hydrangeaTenantedProjectUUIDs(
+            liveProjects: rows.projects, projectUUID: projectUUID)
         var sessions = rows.sessions.map { session in
             HydrangeaStorageInventorySnapshot.Session(
                 sessionID: session.id.rawValue,
@@ -567,10 +818,67 @@ extension AppStore: HydrangeaDurabilityDataSource {
         }
         return HydrangeaStorageInventorySnapshot(
             capturedAt: capturedAt,
-            isComplete: true,
+            // Completeness now spans the tenancy reads too (§7.2). A projects/sessions read that
+            // succeeded while the binding, journal, or applied-pin read failed describes a device
+            // whose user data is only partly accounted for, and an eviction planner told that
+            // inventory is complete would treat the unread tenancy as absent.
+            isComplete: tenancy.isComplete,
             ownedProjectUUIDs: owned,
             openProjectUUIDs: openProjects,
-            sessions: sessions.sorted { $0.sessionID < $1.sessionID })
+            sessions: sessions.sorted { $0.sessionID < $1.sessionID },
+            tenantedProjectUUIDs: tenancy.projectUUIDs)
+    }
+
+    /// Every project UUID this device tenants, from the four durable sources §7.2 names: live
+    /// Project rows, materialized namespace bindings, nonterminal acquisition journals, and
+    /// registered applied-pin markers.
+    ///
+    /// Bindings, journals, and markers all contribute *two* UUIDs: the source namespace the
+    /// content actually lives under, and the local project's own namespace. A materialized project
+    /// keeps writing under its own identity once it has a local writer lane, and protecting only
+    /// the source namespace would leave that new lane's shards collectable.
+    ///
+    /// Every read is independent and every failure only clears `isComplete` — never the set. An
+    /// orphan binding (no matching live Project row) still contributes: a binding whose row is
+    /// missing is a materialization that half-landed, and refusing to protect it would collect the
+    /// content the repair would need.
+    private func hydrangeaTenantedProjectUUIDs(
+        liveProjects: [Project],
+        projectUUID: (ProjectID) -> UUID
+    ) async -> (projectUUIDs: Set<UUID>, isComplete: Bool) {
+        var tenanted = Set(liveProjects.map { projectUUID($0.id) })
+        var isComplete = true
+
+        if let bindings = try? await database.hydrangeaNamespaceBindings() {
+            for binding in bindings {
+                tenanted.insert(binding.sourceProjectUUID)
+                tenanted.insert(projectUUID(binding.localProjectID))
+            }
+        } else {
+            isComplete = false
+        }
+
+        if let acquisitions = try? await database.unfinishedHydrangeaAcquisitions() {
+            for acquisition in acquisitions {
+                tenanted.insert(acquisition.sourceProjectUUID)
+                if let local = acquisition.localProjectID {
+                    tenanted.insert(projectUUID(local))
+                }
+            }
+        } else {
+            isComplete = false
+        }
+
+        if let pins = try? await database.hydrangeaAppliedProjectPins() {
+            for pin in pins {
+                tenanted.insert(pin.sourceProjectUUID)
+                tenanted.insert(projectUUID(pin.localProjectID))
+            }
+        } else {
+            isComplete = false
+        }
+
+        return (tenanted, isComplete)
     }
 
     public func retentionInventory() async -> [HydrangeaRetentionProjectInventory] {
@@ -780,6 +1088,7 @@ private extension PeerClient.PeerPresence {
             // "the peer can't do it" everywhere — which is what silently pushed every remote
             // start onto the legacy `startChat` arm even against a peer that answers directly.
             canStartChatDirect: peer.canStartChatDirect,
+            canStartChatOnRequestingDevice: peer.canStartChatOnRequestingDevice,
             canResolveProcessStall: peer.canResolveProcessStall,
             // Same argument, one capability at a time: each of these gates a verb the viewer
             // offers on a peer-owned chat, and `canServeUnifiedProjection` is the generic half of
@@ -792,6 +1101,7 @@ private extension PeerClient.PeerPresence {
             canServeTreeApprovals: peer.canServeTreeApprovals,
             canRouteAppMessages: peer.canRouteAppMessages,
             canServeUnifiedProjection: peer.canServeUnifiedProjection,
+            canMaterializeProjects: peer.canMaterializeProjects,
             hydrangeaStorage: peer.hydrangeaStorage,
             lastError: peer.lastError)
     }
@@ -809,24 +1119,130 @@ extension AppStore: HydrangeaCredentialDelegate {
         tombstones: [CredentialTombstone]
     ) async -> CredentialManifest? {
         let deviceID = credentialProviderDeviceID
+        // Both reads happen here, on the actor, because the provider is built inside a detached
+        // task that must not reach back across actors (slice-4 §3.2): the producer inventory
+        // lives behind the node's durability actor, and the vault is actor-isolated state.
+        let projectKeyBundle = await hydrangeaProducerProjectKeyBundle()
+        let vault = runnerCredentialVault
         return await Task.detached(priority: .userInitiated) {
             // Keychain reads stay off the main actor (the Settings beach-ball lesson).
-            CredentialProvider(deviceID: deviceID, tombstones: tombstones).manifest()
+            let manifest = CredentialProvider(
+                deviceID: deviceID, tombstones: tombstones,
+                projectKeyBundle: projectKeyBundle).manifest()
+            guard let vault else { return manifest }
+            // A runner advertises the key it can actually *open* with. `CredentialProvider`'s key
+            // is the device sealing key (`com.nucleic.device.credential-sealing`) — the recipient
+            // key for a `credentialUpdate` mirrored back to a Mac, which only ever flows
+            // runner → Mac. Everything that lands *here* opens with the vault's own key
+            // (`com.nucleic.runner.credential-sealing`), so advertising the provider's key would
+            // have peers seal to a key this runner cannot read. It is also the key a Mac learns
+            // for this device, and therefore the one its authenticated seal authorizes a project
+            // bundle against (slice-4 §3.3) — nil rather than a fallback if the vault key is
+            // unreadable, so a peer skips this recipient instead of sealing into the void.
+            let sealingPublicKey = vault.sealingPublicKey
+            // A runner's project keys live in its own vault file, which the provider cannot read
+            // (and must not: the provider's copy is the *producer* bundle, and a runner has none).
+            // The held descriptor remains ordinary availability metadata. Delivery acknowledgement
+            // is separate and producer-specific: `landedProjectKeyRevisions` below reports the
+            // durable merge clocks, so another producer advancing this aggregate timestamp cannot
+            // acknowledge this producer's push. Neither projection carries project IDs, generations,
+            // or key bytes.
+            let descriptor = vault.projectKeyDescriptor(deviceID: deviceID).flatMap { held in
+                (tombstones.first { $0.kind == held.kind }?
+                    .suppresses(recordUpdatedAt: held.updatedAt) ?? false) ? nil : held
+            }
+            return CredentialManifest(
+                records: manifest.records + (descriptor.map { [$0] } ?? []),
+                leases: manifest.leases,
+                sealingPublicKey: sealingPublicKey.isEmpty ? nil : sealingPublicKey,
+                tombstones: manifest.tombstones,
+                landedProjectKeyRevisions: vault.landedProjectKeyRevisions())
         }.value
     }
 
+    /// Answers a need whose requester this device cannot identify. Every field of `need` is
+    /// peer-supplied — including the key the material would be sealed to — so the project-key
+    /// bundle is neither injected nor sealed here: its audience is one class of recipient, and
+    /// this path cannot tell who is asking (slice-4 §3.3). Other kinds are unchanged.
     public func sealCredentials(
         for need: WireCredentialNeed,
         tombstones: [CredentialTombstone]
     ) async -> SealedCredentialEnvelope? {
-        let deviceID = credentialProviderDeviceID
-        return await Task.detached(priority: .userInitiated) {
-            CredentialProvider(deviceID: deviceID, tombstones: tombstones)
-                .sealedEnvelope(for: need)
-        }.value
+        await sealCredentials(for: need, tombstones: tombstones, recipient: nil)
     }
 
-    /// A runner mirrored a rotated credential back (`credentialUpdate`).
+    /// Answers a need that arrived on an authenticated connection. `deviceID` is the pin-verified
+    /// peer and `kind` the kind *this* device pinned for it; neither is read out of the need. Only
+    /// an authorized recipient — still paired, exactly `.cloud`, asking to be sealed to the key
+    /// this device learned from that peer's own manifest — can draw the project-key bundle, and
+    /// the bundle is not even read out of durability for anyone else (slice-4 §3.3).
+    public func sealCredentials(
+        for need: WireCredentialNeed,
+        requestedBy deviceID: String,
+        kind: PeerKind,
+        tombstones: [CredentialTombstone]
+    ) async -> SealedCredentialEnvelope? {
+        await sealCredentials(
+            for: need, tombstones: tombstones,
+            recipient: projectKeyRecipient(for: deviceID, authenticatedAs: kind))
+    }
+
+    private func sealCredentials(
+        for need: WireCredentialNeed,
+        tombstones: [CredentialTombstone],
+        recipient: CredentialProvider.ProjectKeyRecipient?
+    ) async -> SealedCredentialEnvelope? {
+        let deviceID = credentialProviderDeviceID
+        // Authorize before reading: an unauthorized requester never causes the producer bundle to
+        // be materialized at all, so the only defence that matters is not the last one.
+        let authorized = recipient?.authorizesProjectKeys(sealingTo: need.sealingPublicKey) ?? false
+        let distributionEpoch = authorized ? captureProjectKeyDistributionEpoch() : nil
+        // Same reason as `credentialManifest`: read the inventory on the actor, then seal off it.
+        // `sealedEnvelope` still seals only the kinds the need names, so a bundle is never
+        // opportunistically appended to an unrelated need (slice-4 §3.2).
+        let projectKeyBundle = authorized
+            ? await hydrangeaProducerProjectKeyBundle(
+                distributionEpoch: distributionEpoch)
+            : nil
+        if let distributionEpoch, projectKeyBundle != nil,
+           let reason = projectKeyDistributionRefusalReason(distributionEpoch)
+        {
+            noteProjectKeyDistributionRefusal(reason, at: "seal-preflight")
+            rescheduleProjectKeyDistribution()
+            return nil
+        }
+        let envelope = await Task.detached(priority: .userInitiated) {
+            CredentialProvider(
+                deviceID: deviceID, tombstones: tombstones,
+                projectKeyBundle: projectKeyBundle)
+                .sealedEnvelope(answering: need, requestedBy: recipient)
+        }.value
+        // Sealing runs detached. A revoke can therefore advance distribution authority while the
+        // ciphertext is being made; discard it rather than returning a pre-revoke bundle.
+        if let distributionEpoch, projectKeyBundle != nil,
+           let reason = projectKeyDistributionRefusalReason(distributionEpoch)
+        {
+            noteProjectKeyDistributionRefusal(reason, at: "seal-postflight")
+            rescheduleProjectKeyDistribution()
+            return nil
+        }
+        // An authorized recipient that drew no bundle at all is the other silent nil: the need
+        // named the project-key kind, the recipient was authorized for it, and nothing came back.
+        // Record why, so a fenced-off or empty export is distinguishable in the log from a seal
+        // failure. Reason code only — nothing here touches the bundle's contents.
+        if authorized, projectKeyBundle == nil,
+           need.kinds.contains(.hydrangeaProjectKeyBundle)
+        {
+            noteProjectKeyDistributionRefusal(
+                "no-producer-bundle", at: "seal-authorized-empty")
+        }
+        return envelope
+    }
+
+    /// A runner mirrored a rotated credential back (`credentialUpdate`), with no way to tell which
+    /// peer sent it. Opens against this device's own sealing key and lands into the Keychain stores
+    /// the Settings UI reads; `CredentialProvider.landUpdate` has no project-key arm, so nothing
+    /// recipient- or producer-restricted can arrive this way.
     public func landCredentialUpdate(
         _ envelope: SealedCredentialEnvelope,
         tombstones: [CredentialTombstone]
@@ -840,16 +1256,56 @@ extension AppStore: HydrangeaCredentialDelegate {
         return HydrangeaCredentialLandingResult(landedKinds: landed)
     }
 
+    /// The same verb from an **authenticated** sender: `deviceID` is the pin-verified pusher and
+    /// `kind` the kind this device pinned for it, neither read from the envelope.
+    ///
+    /// On a runner this is the only landing that works at all. A runner advertises its *vault's*
+    /// sealing key (slice-4 §3.3), so a pushed envelope is sealed to the vault and the device-key
+    /// path above cannot open it — and a project-key record has to merge against the producer that
+    /// sealed it, which only an authenticated identity supplies. Anywhere else (a cockpit Mac with
+    /// no vault) the identity adds nothing and the identity-free landing answers.
+    public func landCredentialUpdate(
+        _ envelope: SealedCredentialEnvelope,
+        from deviceID: String,
+        kind: PeerKind,
+        tombstones: [CredentialTombstone]
+    ) async -> HydrangeaCredentialLandingResult {
+        guard let vault = runnerCredentialVault else {
+            return await landCredentialUpdate(envelope, tombstones: tombstones)
+        }
+        // `kind` is the transport's pinned kind for this peer. It is deliberately *not* the
+        // authority check: `landCredentialUpdateIntoVault` re-reads the pairing for the project-key
+        // record, so a device unpaired between the welcome and this envelope lands nothing.
+        _ = kind
+        let landed = await landCredentialUpdateIntoVault(
+            envelope, from: deviceID, vault: vault, tombstones: tombstones)
+        return HydrangeaCredentialLandingResult(landedKinds: landed)
+    }
+
     /// Freshness of what this device actually holds, so the node can absorb it into a deletion
     /// before recording — the app-side equivalent of `applyTombstones`' absorption step.
+    ///
+    /// A runner's project keys live in the vault aggregate, not in any `CredentialProvider` store,
+    /// so the provider reports *nothing held* for that kind and a whole-kind deletion would be
+    /// recorded at its minted instant — leaving every bundle revision the runner had already landed
+    /// strictly newer than the stone, and therefore free to be replayed back in (slice-4 §17). The
+    /// aggregate's own durable revision is folded in here so the recorded stone covers what this
+    /// device actually holds, exactly as absorption does for every file-backed kind.
     public func credentialRevisionStamps(
         for kinds: [CredentialKind]
     ) async -> [HydrangeaCredentialRevisionStamp] {
         let deviceID = credentialProviderDeviceID
+        let vault = runnerCredentialVault
         return await Task.detached(priority: .userInitiated) {
             let provider = CredentialProvider(deviceID: deviceID)
             return kinds.compactMap { kind in
-                provider.heldFreshness(of: kind).map {
+                var stamp = provider.heldFreshness(of: kind)
+                if kind == .hydrangeaProjectKeyBundle,
+                   let aggregate = vault?.projectKeyDescriptor(deviceID: deviceID)?.updatedAt
+                {
+                    stamp = max(stamp ?? aggregate, aggregate)
+                }
+                return stamp.map {
                     HydrangeaCredentialRevisionStamp(kind: kind, updatedAt: $0)
                 }
             }
@@ -865,18 +1321,101 @@ extension AppStore: HydrangeaCredentialDelegate {
     ) async {
         let tombstones = batch.tombstones
         guard !tombstones.isEmpty else { return }
+        let includesProjectKeys = tombstones.contains {
+            $0.kind == .hydrangeaProjectKeyBundle
+        }
+        var lifecycleOwner = includesProjectKeys
+            ? beginProjectKeyLifecycleTransaction()
+            : nil
+        defer {
+            if let lifecycleOwner {
+                finishProjectKeyLifecycleTransaction(lifecycleOwner)
+            }
+        }
         let deviceID = credentialProviderDeviceID
         let vault = runnerCredentialVault
+        // Same fail-safe as `applyCredentialRevocation`: nothing in this build mints a whole-kind
+        // stone for project keys, so one can only arrive from an older or hostile peer. Erase the
+        // aggregate rather than fail open, and capture the slots first so the presence/redrain
+        // step still runs and the runner stops advertising what it no longer holds (§5.1).
+        var completedTombstones = tombstones
+        var purgedProjectSlots: [HydrangeaDecryptableProjectKey] = []
+        if includesProjectKeys {
+            var capturedSlots = Set(vault?.projectKeyGenerations() ?? [])
+            if let custody = await localHydrangeaKeyCustody() {
+                capturedSlots.formUnion(custody.suppressedSlots())
+                do {
+                    let held = try custody.heldKeySlots()
+                    capturedSlots.formUnion(held)
+                } catch {
+                    deferProjectKeyDeletionAfterUndurableQuarantine(tombstones)
+                    lastError = "Credential deletion could not inventory project-key custody: "
+                        + "\(error). The node remains ineligible and deletion will retry."
+                    return
+                }
+            }
+            purgedProjectSlots = capturedSlots.sorted {
+                let left = $0.projectUUID.uuidString.uppercased()
+                let right = $1.projectUUID.uuidString.uppercased()
+                return left == right ? $0.generation < $1.generation : left < right
+            }
+            await hydrangeaNode?.publishPresenceNow()
+            guard await drainProjectMaterializationLeases() else {
+                deferProjectKeyDeletionAfterUndurableQuarantine(tombstones)
+                lastError = "Credential deletion timed out waiting for in-flight project "
+                    + "materialization; retrying."
+                return
+            }
+            _ = await suppressProjectKeySlotsBeforePurge(purgedProjectSlots)
+            do {
+                let purged = try await purgeAllProjectKeyMaterial(reopenGate: false)
+                purgedProjectSlots = Array(Set(purgedProjectSlots).union(purged)).sorted {
+                    let left = $0.projectUUID.uuidString.uppercased()
+                    let right = $1.projectUUID.uuidString.uppercased()
+                    return left == right ? $0.generation < $1.generation : left < right
+                }
+            } catch {
+                if !(await quarantineProjectKeysAfterPurgeFailure(
+                    error, context: "Credential deletion could not verify project-key purge"))
+                {
+                    // The node ledger authenticated and recorded this batch before invoking its
+                    // material delegate. Keep a local retry obligation and do not report the
+                    // project-key material half complete when neither deletion nor restart-safe
+                    // quarantine was established.
+                    deferProjectKeyDeletionAfterUndurableQuarantine(tombstones)
+                    completedTombstones.removeAll {
+                        $0.kind == .hydrangeaProjectKeyBundle
+                    }
+                    purgedProjectSlots = []
+                }
+            }
+        }
+        let deletionsToComplete = completedTombstones
         await Task.detached(priority: .userInitiated) {
-            CredentialProvider(deviceID: deviceID).deleteLocalMaterial(for: tombstones)
+            CredentialProvider(deviceID: deviceID).deleteLocalMaterial(for: deletionsToComplete)
             if let vault {
-                for stone in tombstones { vault.remove(stone.kind) }
+                for stone in deletionsToComplete where stone.kind != .hydrangeaProjectKeyBundle {
+                    _ = try? vault.remove(stone.kind)
+                }
             }
         }.value
+        if let owner = lifecycleOwner {
+            finishProjectKeyLifecycleTransaction(owner)
+            lifecycleOwner = nil
+        }
+        if !purgedProjectSlots.isEmpty {
+            await hydrangeaProjectKeysDidLand(HydrangeaProjectKeyMergeOutcome(
+                changed: true, added: [], removed: purgedProjectSlots,
+                available: [], aggregateRevisedAt: nil))
+        } else if includesProjectKeys {
+            await retryProjectKeyQuarantineAtStartup()
+        }
         // A deleted kind must not be "mirrored back" from a digest ghost.
-        for stone in tombstones { credentialMirrorDigests[stone.kind] = nil }
-        print("nucleic: credential deleted mesh-wide: "
-            + Set(tombstones.map(\.kind.rawValue)).sorted().joined(separator: ", "))
+        for stone in completedTombstones { credentialMirrorDigests[stone.kind] = nil }
+        if !completedTombstones.isEmpty {
+            print("nucleic: credential deleted mesh-wide: "
+                + Set(completedTombstones.map(\.kind.rawValue)).sorted().joined(separator: ", "))
+        }
         await rebroadcastAgentAuthStatus()
     }
 

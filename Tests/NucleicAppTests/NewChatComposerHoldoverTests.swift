@@ -2,6 +2,7 @@ import Foundation
 import Testing
 
 @testable import NucleicApp
+@testable import NucleicCore
 
 @Suite("New-chat composer holdover")
 @MainActor
@@ -85,5 +86,37 @@ struct NewChatComposerHoldoverTests {
 
         #expect(!holdover.hasHeldContents)
         #expect(holdover.resume() == nil)
+    }
+
+    /// The §8 reason copy is frozen wording, not a derived fact — pin every spelling here so a
+    /// rewording is a deliberate edit to this test, not a silent drift.
+    @Test func destinationNoteCopyIsPinned() {
+        #expect(NewChatComposer.destinationNoteText(for: .holder(hostName: "Mac mini")) == nil)
+        #expect(NewChatComposer.destinationNoteText(for: .unattributed) == nil)
+        #expect(
+            NewChatComposer.destinationNoteText(for: .materializer(hostName: "Mac mini"))
+                == "The first run will materialize this project on Mac mini.")
+        #expect(
+            NewChatComposer.destinationNoteText(for: .cloner(hostName: "Mac mini"))
+                == "Mac mini will clone this repository first.")
+        #expect(
+            NewChatComposer.destinationNoteText(for: .unavailable(reason: .noDurableProjectState))
+                == "This project has no complete Hydrangea snapshot yet.")
+        #expect(
+            NewChatComposer.destinationNoteText(for: .unavailable(reason: .noDecryptingHost))
+                == "No free mesh host can decrypt this project yet.")
+        #expect(
+            NewChatComposer.destinationNoteText(for: .unavailable(reason: .unenrolledWithoutClone))
+                == "This project isn't enrolled in Hydrangea, and has no remote to clone from.")
+        #expect(
+            NewChatComposer.destinationNoteText(
+                for: .unavailable(reason: .projectContentPolicyExcluded))
+                == "Hydrangea doesn't send this project's contents yet.")
+        #expect(
+            NewChatComposer.destinationNoteText(for: .unavailable(reason: .captureBudgetExceeded))
+                == "This project’s Git history is too large to shard safely, and it has no publishable origin to clone.")
+        #expect(
+            NewChatComposer.destinationNoteText(for: .unavailable(reason: .noFreeHost))
+                == "No host on your mesh is free right now.")
     }
 }

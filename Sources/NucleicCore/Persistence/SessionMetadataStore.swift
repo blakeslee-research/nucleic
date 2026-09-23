@@ -74,6 +74,323 @@ public struct ToolSummaryCacheEntry: Sendable, Equatable {
     }
 }
 
+/// The local project a foreign device's project namespace was materialized into.
+///
+/// A dispatch names the project by the *origin's* `ProjectID`. The destination may already have
+/// that repository under a different local ID, or may have had to allocate one, so the mapping
+/// has to be durable: without it a second dispatch from the same origin cannot tell "already
+/// materialized here" from "never seen", and would either duplicate the checkout or adopt an
+/// unrelated local row.
+public struct HydrangeaMaterializedNamespaceBinding: Sendable, Codable, Equatable {
+    public let localProjectID: ProjectID
+    public let sourceProjectUUID: UUID
+    public let sourceDeviceID: String
+    public let createdAt: Date
+
+    public init(
+        localProjectID: ProjectID, sourceProjectUUID: UUID,
+        sourceDeviceID: String, createdAt: Date
+    ) {
+        self.localProjectID = localProjectID
+        self.sourceProjectUUID = sourceProjectUUID
+        self.sourceDeviceID = sourceDeviceID
+        self.createdAt = createdAt
+    }
+}
+
+/// The durable journal of one project acquisition, keyed by `(sourceDeviceID,
+/// acquisitionRequestID)`.
+///
+/// `payloadDigest` is immutable for the life of the key and covers every fact the request is
+/// allowed to assert. A retry that arrives with the same key and a different digest is a
+/// different request wearing an old name, and is rejected *before* any fetch, Git, filesystem,
+/// project-cache, binding, or presence mutation — which is the whole reason the digest is stored
+/// rather than recomputed and compared loosely.
+public struct HydrangeaProjectAcquisitionRecord: Sendable, Codable, Equatable {
+    public let sourceDeviceID: String
+    public let acquisitionRequestID: String
+    public let payloadDigest: String
+    public let phase: HydrangeaAcquisitionJournalPhase
+    /// Deterministic hidden directory this request owns. Cleanup may delete this path and
+    /// nothing else — and only when `adoptedExistingProject` is false.
+    public let stagingPath: String
+    /// True when this request resolved to a project that already existed on this host, in which
+    /// case `stagingPath` is that project's own root and belongs to the *user*, not the request.
+    ///
+    /// The decision has to be durable because it is made before any phase advances: an adopt row
+    /// sits at `staging` for as long as the fetch takes and never reaches `renamed`, so a crash
+    /// recovery that reads only the phase ladder cannot tell "half-built scratch directory" from
+    /// "the user's project", and would delete the latter.
+    public let adoptedExistingProject: Bool
+    /// Reserved from `destinationReserved` onward; nil before.
+    public let finalPath: String?
+    /// Destination-local project ID, known from `destinationReserved` onward.
+    public let localProjectID: ProjectID?
+    /// The ID the origin knows the project by, which may differ from `localProjectID`.
+    public let originProjectID: ProjectID
+    public let sourceProjectUUID: UUID
+    /// The exact pin this request was validated against.
+    public let pin: HydrangeaMaterializationPin
+    /// Set only in `registered`.
+    public let terminalAcquisition: HydrangeaProjectAcquisition?
+    /// Set only in `failed`.
+    public let terminalError: String?
+    public let createdAt: Date
+    public let updatedAt: Date
+
+    public init(
+        sourceDeviceID: String, acquisitionRequestID: String, payloadDigest: String,
+        phase: HydrangeaAcquisitionJournalPhase, stagingPath: String,
+        adoptedExistingProject: Bool = false, finalPath: String? = nil,
+        localProjectID: ProjectID? = nil, originProjectID: ProjectID, sourceProjectUUID: UUID,
+        pin: HydrangeaMaterializationPin, terminalAcquisition: HydrangeaProjectAcquisition? = nil,
+        terminalError: String? = nil, createdAt: Date, updatedAt: Date
+    ) {
+        self.sourceDeviceID = sourceDeviceID
+        self.acquisitionRequestID = acquisitionRequestID
+        self.payloadDigest = payloadDigest
+        self.phase = phase
+        self.stagingPath = stagingPath
+        self.adoptedExistingProject = adoptedExistingProject
+        self.finalPath = finalPath
+        self.localProjectID = localProjectID
+        self.originProjectID = originProjectID
+        self.sourceProjectUUID = sourceProjectUUID
+        self.pin = pin
+        self.terminalAcquisition = terminalAcquisition
+        self.terminalError = terminalError
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+}
+
+/// A destination's durable proof that it applied one exact writer-lane pair into one specific
+/// object database.
+///
+/// The common Git directory is part of the record because the proof is about *objects*, not about
+/// a project row: a project whose repository was replaced or re-pointed no longer holds what this
+/// record claims, and comparing the recorded directory is how that is noticed. `verifiedAt` is
+/// when the promised objects last passed a live probe — the record is evidence of a past check,
+/// never a substitute for the next one.
+public struct HydrangeaAppliedProjectPinRecord: Sendable, Codable, Equatable {
+    public let localProjectID: ProjectID
+    public let sourceProjectUUID: UUID
+    /// The *origin* this host bound the namespace to (`pin.sourceDeviceID`), so that this marker
+    /// and the namespace binding for the same materialization are keyed alike. It is deliberately
+    /// not the content's writer lane — see `appliedPin`, which carries that separately.
+    public let sourceDeviceID: String
+    public let historyManifestID: String
+    public let rootCheckoutManifestID: String
+    /// The canonical pin this record proves.
+    public let pin: HydrangeaMaterializationPin
+    /// Absolute `--git-common-dir` of the project whose objects were verified.
+    public let commonGitDirectory: String
+    /// Every promised commit object, including the pinned head tip.
+    public let promisedCommitSHAs: [String]
+    /// The root checkout's worktree tree and, when present, its index tree.
+    public let promisedTreeSHAs: [String]
+    public let verifiedAt: Date
+
+    public init(
+        localProjectID: ProjectID, sourceProjectUUID: UUID, sourceDeviceID: String,
+        historyManifestID: String, rootCheckoutManifestID: String,
+        pin: HydrangeaMaterializationPin, commonGitDirectory: String,
+        promisedCommitSHAs: [String], promisedTreeSHAs: [String], verifiedAt: Date
+    ) {
+        self.localProjectID = localProjectID
+        self.sourceProjectUUID = sourceProjectUUID
+        self.sourceDeviceID = sourceDeviceID
+        self.historyManifestID = historyManifestID
+        self.rootCheckoutManifestID = rootCheckoutManifestID
+        self.pin = pin
+        self.commonGitDirectory = commonGitDirectory
+        self.promisedCommitSHAs = promisedCommitSHAs
+        self.promisedTreeSHAs = promisedTreeSHAs
+        self.verifiedAt = verifiedAt
+    }
+
+    /// The wire-facing proof this record backs.
+    ///
+    /// `writerDeviceID` is read from the stored pin's history lane, not from this record's
+    /// `sourceDeviceID` key: a peer matches the proof against `pin.history.writerDeviceID` when it
+    /// decides whether remote custody covers this content, so the field has to mean the lane the
+    /// content was written on even once that stops being the origin that dispatched it.
+    public var appliedPin: HydrangeaAppliedProjectPin {
+        HydrangeaAppliedProjectPin(
+            projectID: localProjectID, sourceProjectUUID: sourceProjectUUID,
+            writerDeviceID: pin.history.writerDeviceID, historyManifestID: historyManifestID,
+            rootCheckoutManifestID: rootCheckoutManifestID)
+    }
+}
+
+/// Why a dispatched start was refused, and therefore whether the sender's *same* dispatch ID may
+/// be presented again.
+///
+/// Without this every refusal was terminal, so a host that happened to have no durable runtime
+/// yet, or that failed one storage write, poisoned `(sourceDeviceID, dispatchIntentID)` forever:
+/// the sender's retry replayed the stored failure rather than re-attempting, and the only way
+/// through was a new intent ID — which is exactly the key that must not change, because changing
+/// it is how one dispatch becomes two sessions.
+///
+/// Terminal is the default everywhere, including for a refusal nobody classified: an unmarked
+/// error must never provoke a retry loop.
+public enum HydrangeaStartRefusalClass: String, Sendable, Codable, Equatable {
+    /// This host's answer will not change: an identity conflict, a policy exclusion, a malformed
+    /// or structurally impossible request. The stored receipt is the answer to every retry.
+    case terminal
+    /// This host couldn't answer *yet* — no durable runtime, a write that didn't land, a delivery
+    /// already in flight. The receipt stays incomplete, so the same dispatch ID re-attempts.
+    case transient
+
+    /// The class a peer should read off a refusal's wire text.
+    ///
+    /// `WireChatStarted` is frozen at three fields, so the class rides the one field that already
+    /// crosses, as the prefix `HydrangeaDispatchRefusalClass.transientPrefix`. That constant is the
+    /// single definition of the marker, shared with the dispatching node (which re-attempts the same
+    /// intent ID only for a reply carrying it) and twinned into the standalone Hydrangea package —
+    /// so it is spelled here exactly once, by reference. Absence of the prefix means `.terminal`,
+    /// which is what every peer built before the marker existed already assumed.
+    public static func classify(wireError: String) -> HydrangeaStartRefusalClass {
+        HydrangeaDispatchRefusalClass.isTransient(wireError) ? .transient : .terminal
+    }
+
+    /// `message` marked for the wire in this class.
+    public func wireError(_ message: String) -> String {
+        self == .transient ? HydrangeaDispatchRefusalClass.transientPrefix + message : message
+    }
+}
+
+/// The durable receipt for one acknowledged dispatched start, keyed by `(sourceDeviceID,
+/// dispatchIntentID)`.
+///
+/// Reserved *before* any side effect. A row with neither `sessionID` nor `terminalError` means the
+/// receiver began and did not finish: it must reconcile that one side effect, not create a second
+/// session. The in-memory recent-dispatch cache is an optimization over this row, never authority.
+public struct HydrangeaDispatchStartReceipt: Sendable, Codable, Equatable {
+    public let sourceDeviceID: String
+    public let dispatchIntentID: String
+    public let payloadDigest: String
+    /// The one session this start produced, once it exists.
+    public let sessionID: SessionID?
+    public let terminalError: String?
+    /// Why `terminalError` was refused, when one is recorded. Nil alongside a nil `terminalError`
+    /// (nothing was refused) and nil on a row written before the class existed — both of which
+    /// read as `.terminal`, the fail-closed answer.
+    public let refusalClass: HydrangeaStartRefusalClass?
+    public let createdAt: Date
+    public let updatedAt: Date
+
+    public init(
+        sourceDeviceID: String, dispatchIntentID: String, payloadDigest: String,
+        sessionID: SessionID? = nil, terminalError: String? = nil,
+        refusalClass: HydrangeaStartRefusalClass? = nil,
+        createdAt: Date, updatedAt: Date
+    ) {
+        self.sourceDeviceID = sourceDeviceID
+        self.dispatchIntentID = dispatchIntentID
+        self.payloadDigest = payloadDigest
+        self.sessionID = sessionID
+        self.terminalError = terminalError
+        self.refusalClass = refusalClass
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    /// A receipt is complete once it carries an outcome the key will keep: a session, or a refusal
+    /// this host will give again. A transiently refused row is *not* complete — it records an
+    /// attempt that failed, and the same dispatch ID is free to re-attempt against it.
+    public var isTerminal: Bool {
+        if sessionID != nil { return true }
+        guard terminalError != nil else { return false }
+        return refusalClass != .transient
+    }
+}
+
+/// Everything that must land in one transaction when a materialization is registered: the
+/// compare-and-insert of the project row (absent for a strict match into an existing project),
+/// the namespace binding, the applied-pin marker, and the journal's `registered` transition.
+///
+/// It is one value rather than four calls because a crash between any two of them leaves a
+/// destination that is registered but unprovable, or provable but unregistered — and both states
+/// have to fail closed rather than be repaired by guesswork.
+public struct HydrangeaMaterializedRegistration: Sendable, Equatable {
+    /// The project row to insert, or nil when registering into an existing strict match.
+    public let project: Project?
+    public let binding: HydrangeaMaterializedNamespaceBinding
+    public let appliedPin: HydrangeaAppliedProjectPinRecord
+    public let sourceDeviceID: String
+    public let acquisitionRequestID: String
+    public let acquisition: HydrangeaProjectAcquisition
+    public let finalPath: String
+    public let at: Date
+
+    public init(
+        project: Project?, binding: HydrangeaMaterializedNamespaceBinding,
+        appliedPin: HydrangeaAppliedProjectPinRecord, sourceDeviceID: String,
+        acquisitionRequestID: String, acquisition: HydrangeaProjectAcquisition,
+        finalPath: String, at: Date
+    ) {
+        self.project = project
+        self.binding = binding
+        self.appliedPin = appliedPin
+        self.sourceDeviceID = sourceDeviceID
+        self.acquisitionRequestID = acquisitionRequestID
+        self.acquisition = acquisition
+        self.finalPath = finalPath
+        self.at = at
+    }
+}
+
+/// What a registration transaction actually did.
+///
+/// `insertedProject` alone cannot carry this: it is false for three unrelated reasons — an adopt
+/// registration that had no project row to insert and committed everything else, a lost
+/// project-ID race that committed nothing, and a journal row that was already terminal and so
+/// committed nothing either. Reading the flag as "lost the race" made the fresh path delete the
+/// directory it had just promoted on a request that had simply already finished. `disposition`
+/// says which of the three happened; the flag says only whether a row was written.
+public struct HydrangeaMaterializedRegistrationOutcome: Sendable, Equatable {
+    /// Which of the three exits the transaction took.
+    public enum Disposition: String, Sendable, Equatable {
+        /// The transaction landed: journal `registered`, binding and applied marker written, and
+        /// the project row inserted when the registration carried one.
+        case registered
+        /// Another writer owns that project ID. Nothing was committed, and the winner's row — not
+        /// this call's promoted directory — is the answer.
+        case projectIDTaken
+        /// The journal row had already reached a terminal phase. Nothing was committed, and the
+        /// stored result is the answer to this request.
+        case journalTerminal
+    }
+
+    public let insertedProject: Bool
+    public let record: HydrangeaProjectAcquisitionRecord
+    public let disposition: Disposition
+
+    public init(
+        insertedProject: Bool, record: HydrangeaProjectAcquisitionRecord,
+        disposition: Disposition = .registered
+    ) {
+        self.insertedProject = insertedProject
+        self.record = record
+        self.disposition = disposition
+    }
+}
+
+/// Durable-idempotency failures. Both are terminal for the request that raised them: the caller
+/// must not retry the same key with different content, and must not invent a new key to get past
+/// a conflict.
+public enum HydrangeaDurableRequestError: Error, Equatable, Sendable {
+    /// The key exists with a different immutable payload digest.
+    case digestConflict(key: String, stored: String, offered: String)
+    /// The journal row named by an advance/finish does not exist.
+    case unknownAcquisition(sourceDeviceID: String, acquisitionRequestID: String)
+    /// The receipt row named by a finish does not exist.
+    case unknownStartReceipt(sourceDeviceID: String, dispatchIntentID: String)
+    /// A journal phase transition that is not monotonic, or leaves a terminal phase.
+    case nonMonotonicPhase(from: HydrangeaAcquisitionJournalPhase, to: HydrangeaAcquisitionJournalPhase)
+}
+
 /// The metadata persistence surface (RUNTIME §4) — the public API of Nucleic's **Hydrangea**
 /// layer, the data layer. Event bodies stay in the JSONL transcript; this stores only what must
 /// be *queried* — session lists, status, resume pointers, the live approval queue, and the
@@ -83,10 +400,82 @@ public struct ToolSummaryCacheEntry: Sendable, Equatable {
 ///
 /// SessionController depends on this protocol, not on GRDB directly, so the event
 /// pipeline stays storage-agnostic and tests can use an in-memory fake.
-public protocol SessionMetadataStore: HydrangeaTransferPersistence, Sendable {
+public struct ProjectKeyStoreAuthorityBinding: Equatable, Sendable {
+    public enum State: String, Equatable, Sendable {
+        case active
+        case retired
+    }
+
+    public let canonicalRoot: String
+    public let authorityID: UUID
+    public let epoch: UInt64
+    public let state: State
+
+    public init(canonicalRoot: String, authorityID: UUID, epoch: UInt64, state: State) {
+        self.canonicalRoot = canonicalRoot
+        self.authorityID = authorityID
+        self.epoch = epoch
+        self.state = state
+    }
+}
+
+public struct ProjectKeyStoreAuthorityRelocation: Equatable, Sendable {
+    public let sourceBefore: ProjectKeyStoreAuthorityBinding
+    public let destinationBefore: ProjectKeyStoreAuthorityBinding?
+    public let sourceAfter: ProjectKeyStoreAuthorityBinding
+    public let destinationAfter: ProjectKeyStoreAuthorityBinding
+
+    public init(
+        sourceBefore: ProjectKeyStoreAuthorityBinding,
+        destinationBefore: ProjectKeyStoreAuthorityBinding?,
+        sourceAfter: ProjectKeyStoreAuthorityBinding,
+        destinationAfter: ProjectKeyStoreAuthorityBinding
+    ) {
+        self.sourceBefore = sourceBefore
+        self.destinationBefore = destinationBefore
+        self.sourceAfter = sourceAfter
+        self.destinationAfter = destinationAfter
+    }
+}
+
+public enum ProjectKeyTombstoneRetryPersistenceError: Error, Sendable, Equatable {
+    case malformedState
+    case unexpectedKind(String)
+    case verificationFailed
+}
+
+public protocol ProjectKeyStoreAuthorityPersistence: Sendable {
+    func projectKeyStoreAuthorityBindings() async throws
+        -> [ProjectKeyStoreAuthorityBinding]
+    func initializeProjectKeyStoreAuthority(
+        canonicalRoot: String, authorityID: UUID
+    ) async throws -> ProjectKeyStoreAuthorityBinding
+    func reactivateProjectKeyStoreAuthorityAfterVerifiedPurge(
+        canonicalRoot: String, authorityID: UUID
+    ) async throws -> ProjectKeyStoreAuthorityBinding
+    func relocateProjectKeyStoreAuthority(
+        sourceCanonicalRoot: String, sourceAuthorityID: UUID,
+        destinationCanonicalRoot: String, destinationAuthorityID: UUID
+    ) async throws -> ProjectKeyStoreAuthorityRelocation
+    func rollbackProjectKeyStoreAuthorityRelocation(
+        _ relocation: ProjectKeyStoreAuthorityRelocation
+    ) async throws
+}
+
+public protocol SessionMetadataStore:
+    HydrangeaTransferPersistence, ProjectKeyStoreAuthorityPersistence, Sendable
+{
     func saveProject(_ project: Project) async throws
     func loadProjects() async throws -> [Project]
     func deleteProject(id: ProjectID) async throws
+
+    /// Nucleic-owned MCP servers and user choices applied to imported MCP entries.
+    func saveMCPServer(_ server: MCPServerConfig) async throws
+    func loadMCPServers() async throws -> [MCPServerConfig]
+    func deleteMCPServer(id: String) async throws
+    func saveMCPServerOverride(_ override: MCPServerOverride) async throws
+    func loadMCPServerOverrides() async throws -> [MCPServerOverride]
+    func deleteMCPServerOverride(serverID: String) async throws
 
     /// Insert-or-update a session row (the SessionController calls this as metadata
     /// changes — status transitions, lastSeq, diffstat).
@@ -169,4 +558,93 @@ public protocol SessionMetadataStore: HydrangeaTransferPersistence, Sendable {
     /// DTO-only destination edge: map and insert the staged session and advance its transfer row
     /// to `.activated` in the same database writer transaction.
     func activateDestination(_ activation: TransferDestinationActivation) async throws
+
+    // MARK: - Hydrangea project materialization (slice 3)
+
+    /// Independent restart obligation for a project-key deletion whose physical cleanup has not
+    /// yet been verified. This lives in the metadata database rather than custody's control
+    /// directory so one filesystem failure cannot erase both reasons to keep admission closed.
+    /// The backing state is a strict singleton: missing, duplicate, or malformed rows throw, and
+    /// callers must keep startup custody/admission latched on any read or write failure.
+    func projectKeyMaterialCleanupPending() async throws -> Bool
+    func setProjectKeyMaterialCleanupPending(_ pending: Bool) async throws
+    func pendingProjectKeyCredentialTombstone() async throws -> CredentialTombstone?
+    func setPendingProjectKeyCredentialTombstone(
+        _ tombstone: CredentialTombstone?
+    ) async throws
+    /// The root-keyed boot-volume mirror of `control/store-authority`. Every binding carries an
+    /// epoch and an explicit active/retired state. At most one root is active; selecting a retired
+    /// or unknown root cannot make it active except after a verified whole-store purge.
+
+    /// Insert a project row, or report that the ID was already taken. Never updates any existing
+    /// column — which is the entire difference from `saveProject`, whose upsert would silently
+    /// overwrite a local project's name, root path, sandbox, and nvrsion settings with an origin
+    /// device's copy of them.
+    func insertProjectIfAbsent(_ project: Project) async throws -> Bool
+
+    /// The acquisition journal row for one request key, or nil if the request is new here.
+    func hydrangeaAcquisition(
+        sourceDeviceID: String, acquisitionRequestID: String
+    ) async throws -> HydrangeaProjectAcquisitionRecord?
+    /// Every acquisition whose phase is not terminal — the boot-recovery scan.
+    func unfinishedHydrangeaAcquisitions() async throws -> [HydrangeaProjectAcquisitionRecord]
+    /// Compare-and-insert the journal row. Returns the stored row when the key already exists
+    /// (so a retry reads its own history); throws `digestConflict` when the stored digest differs.
+    func reserveHydrangeaAcquisition(
+        _ record: HydrangeaProjectAcquisitionRecord
+    ) async throws -> HydrangeaProjectAcquisitionRecord
+    /// Move the journal forward. Rejects non-monotonic transitions and any move out of a terminal
+    /// phase; the optional fields are recorded only when supplied, so an advance never erases a
+    /// path or ID an earlier phase reserved.
+    func advanceHydrangeaAcquisition(
+        sourceDeviceID: String, acquisitionRequestID: String,
+        to phase: HydrangeaAcquisitionJournalPhase, stagingPath: String?, finalPath: String?,
+        localProjectID: ProjectID?, at: Date
+    ) async throws -> HydrangeaProjectAcquisitionRecord
+    /// Commit the journal's terminal phase: `registered` with an acquisition, or `failed` with an
+    /// error. Idempotent — re-finishing an already-terminal row returns the stored result.
+    func finishHydrangeaAcquisition(
+        sourceDeviceID: String, acquisitionRequestID: String,
+        acquisition: HydrangeaProjectAcquisition?, localProjectID: ProjectID?,
+        finalPath: String?, terminalError: String?, at: Date
+    ) async throws -> HydrangeaProjectAcquisitionRecord
+    /// The compare-and-insert registration transaction (§5.2): project insert, binding insert,
+    /// applied-marker insert, and the journal's `registered` transition, all or nothing.
+    func registerMaterializedProject(
+        _ registration: HydrangeaMaterializedRegistration
+    ) async throws -> HydrangeaMaterializedRegistrationOutcome
+
+    /// The start receipt for one dispatch-intent key, or nil if this start is new here.
+    func hydrangeaStartReceipt(
+        sourceDeviceID: String, dispatchIntentID: String
+    ) async throws -> HydrangeaDispatchStartReceipt?
+    /// Compare-and-insert the receipt before any side effect. Returns the stored receipt when the
+    /// key exists; throws `digestConflict` when the stored digest differs.
+    func reserveHydrangeaStartReceipt(
+        _ receipt: HydrangeaDispatchStartReceipt
+    ) async throws -> HydrangeaDispatchStartReceipt
+    /// Commit the receipt's one outcome. Idempotent against a *terminal* row — a second finish
+    /// returns the stored result rather than replacing it, so a reconciled retry can never relabel
+    /// a started session. A transiently refused row is not terminal, so the re-attempt it invites
+    /// does overwrite it; that is the whole point of the class.
+    func finishHydrangeaStartReceipt(
+        sourceDeviceID: String, dispatchIntentID: String,
+        sessionID: SessionID?, terminalError: String?,
+        refusalClass: HydrangeaStartRefusalClass?, at: Date
+    ) async throws -> HydrangeaDispatchStartReceipt
+
+    func hydrangeaNamespaceBindings() async throws -> [HydrangeaMaterializedNamespaceBinding]
+    func upsertHydrangeaNamespaceBinding(
+        _ binding: HydrangeaMaterializedNamespaceBinding
+    ) async throws
+    func deleteHydrangeaNamespaceBinding(
+        localProjectID: ProjectID, sourceProjectUUID: UUID, sourceDeviceID: String
+    ) async throws
+
+    func hydrangeaAppliedProjectPins() async throws -> [HydrangeaAppliedProjectPinRecord]
+    func upsertHydrangeaAppliedProjectPin(_ record: HydrangeaAppliedProjectPinRecord) async throws
+    func deleteHydrangeaAppliedProjectPin(
+        localProjectID: ProjectID, sourceProjectUUID: UUID, sourceDeviceID: String,
+        historyManifestID: String, rootCheckoutManifestID: String
+    ) async throws
 }

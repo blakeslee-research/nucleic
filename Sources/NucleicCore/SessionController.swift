@@ -82,6 +82,11 @@ public actor SessionController {
     private let pullRequestReviewHandlers: PullRequestReviewHandlers?
     /// App-wide serialized Claude OAuth broker. Nil in tests and host-only configurations.
     private let claudeCredentialBroker: ClaudeCredentialBroker?
+    /// Per-turn MCP import/registry/placement resolver. Nil keeps pure pipeline tests and callers
+    /// without AppStore wiring on the historical no-user-MCP path.
+    private let mcpLaunchResolver: (any MCPLaunchResolving)?
+    /// Shared sandbox lifecycle owner used only for the quick container-local runtime preflight.
+    private let containerManager: ContainerManager?
 
     private(set) var session: Session
     private var pendingApprovals: [ApprovalID: ApprovalRequest] = [:]
@@ -176,6 +181,8 @@ public actor SessionController {
         knowledgeDigestProvider: KnowledgeDigestProvider? = nil,
         pullRequestReviewHandlers: PullRequestReviewHandlers? = nil,
         claudeCredentialBroker: ClaudeCredentialBroker? = nil,
+        mcpLaunchResolver: (any MCPLaunchResolving)? = nil,
+        containerManager: ContainerManager? = nil,
         initialHistory: [AgentEvent] = [],
         initialPendingApprovals: [ApprovalRequest] = [],
         now: @escaping @Sendable () -> Date = { Date() }
@@ -204,6 +211,8 @@ public actor SessionController {
         self.knowledgeDigestProvider = knowledgeDigestProvider
         self.pullRequestReviewHandlers = pullRequestReviewHandlers
         self.claudeCredentialBroker = claudeCredentialBroker
+        self.mcpLaunchResolver = mcpLaunchResolver
+        self.containerManager = containerManager
         self.history = initialHistory  // replayed transcript for a resumed session
         self.latestContextSwitchDividerSeq = initialHistory.last(
             where: Self.isContextSwitchDivider)?.seq
@@ -411,8 +420,9 @@ public actor SessionController {
     ///
     /// `onBackgroundWait` fires each time the run parks on a watch, before this call re-parks, so the
     /// caller can say so on the supervisor's channel. Returns nil when the stream closed without a
-    /// terminal event, or when the wait was abandoned (``cancelWorkerRun()``,
-    /// ``stopBackgroundWatches()``) — the caller then reports whatever the transcript already holds.
+    /// terminal event, the worker entered the terminal Error state, or the wait was abandoned
+    /// (``cancelWorkerRun()``, ``stopBackgroundWatches()``) — the caller then reports whatever the
+    /// transcript already holds.
     public func joinSettled(
         onBackgroundWait: @Sendable () async -> Void = {}
     ) async -> RunFinished? {
@@ -455,12 +465,16 @@ public actor SessionController {
     }
 
     /// Await the current turn's canonical terminal event, without requiring the backend stream to
-    /// close. Returns `nil` when the stream closes without one (the same malformed-stream fallback
-    /// `finishRun` already handles). `historyCount` closes the subscribe-after-start race: a very
-    /// fast run may have finished before this actor is entered, in which case its replayed event is
-    /// found directly in history.
+    /// close. Returns `nil` when a worker enters Error or the stream closes without a terminal event
+    /// (the same malformed-stream fallback `finishRun` already handles). `historyCount` closes the
+    /// subscribe-after-start race: a very fast run may have finished before this actor is entered,
+    /// in which case its replayed event is found directly in history.
     func waitForTurnEnd(afterHistoryCount historyCount: Int) async -> RunFinished? {
         if let finished = terminalOutcome(afterHistoryCount: historyCount) { return finished }
+        // A non-recoverable error is itself a terminal worker outcome even when a malformed or
+        // lingering backend never follows it with `runFinished`. Check before and during waiter
+        // registration to close both sides of the error-before-subscribe race.
+        if isOrchestraWorker, session.status == .error { return nil }
         guard runTask != nil else { return nil }
 
         let id = UUID()
@@ -470,6 +484,8 @@ public actor SessionController {
             // parking this continuation (all three operations serialize on this actor).
             if let finished = terminalOutcome(afterHistoryCount: historyCount) {
                 continuation.resume(returning: finished)
+            } else if isOrchestraWorker, session.status == .error {
+                continuation.resume(returning: nil)
             } else if runTask == nil {
                 continuation.resume(returning: nil)
             } else {
@@ -481,10 +497,12 @@ public actor SessionController {
     /// Await the next canonical terminal event after `historyCount`, parking even when **no run is
     /// in flight**. That is exactly the shape a background wait needs and the one `waitForTurnEnd`
     /// refuses: the turn that armed the watch has already ended, and the run that answers it does
-    /// not exist until the watch fires. Returns nil only when the wait is abandoned
-    /// (``abandonWorkerWait()``) or a later run's stream dies without a terminal event.
+    /// not exist until the watch fires. Returns nil when the wait is abandoned
+    /// (``abandonWorkerWait()``), the worker enters Error, or a later run's stream dies without a
+    /// terminal event.
     private func waitForNextTurnEnd(afterHistoryCount historyCount: Int) async -> RunFinished? {
         if let finished = terminalOutcome(afterHistoryCount: historyCount) { return finished }
+        if isOrchestraWorker, session.status == .error { return nil }
         if workerWaitAbandoned { return nil }
 
         let id = UUID()
@@ -494,6 +512,8 @@ public actor SessionController {
             // operations serialize on this actor, so nothing can land between the scan and the park.
             if let finished = terminalOutcome(afterHistoryCount: historyCount) {
                 continuation.resume(returning: finished)
+            } else if isOrchestraWorker, session.status == .error {
+                continuation.resume(returning: nil)
             } else if workerWaitAbandoned {
                 continuation.resume(returning: nil)
             } else {
@@ -536,6 +556,15 @@ public actor SessionController {
         guard ContainerServiceSettings.hostExecEnabled else { return false }
         guard let sandbox = project?.effectiveSandbox, sandbox.enabled else { return false }
         return sandbox.allowHostExec
+    }
+
+    /// Whether this session's `host_exec` calls run without an approval prompt: the chat is in Auto
+    /// AND the user extended Auto over host execution app-wide. Used only to keep the system prompt
+    /// honest about who authorizes a call — the gate itself lives in
+    /// `ClaudeCodeBackend.handleHostExecCall`, which re-reads both conditions per call. Recomputed
+    /// on every start/resume, so toggling Auto mid-chat is reflected on the next turn.
+    private var autoApprovesHostExec: Bool {
+        allowsHostExec && session.auto && ContainerServiceSettings.hostExecAutoApprove
     }
 
     /// macOS-VM opt-in: exposes the `mac_vm_exec` tool (an isolated per-session macOS VM) only when the
@@ -603,6 +632,7 @@ public actor SessionController {
             allowMacVMComputer: allowsMacVMComputer,
             allowLinuxVMExec: allowsLinuxVMExec, allowLinuxVMComputer: allowsLinuxVMComputer,
             allowAgentContainers: allowsAgentContainers,
+            hostExecAutoApproved: autoApprovesHostExec,
             defaultComputerUseVMType: MacVMSettings.defaultComputerUseVMType,
             maxConcurrentVMs: MacVMSettings.maxConcurrentVMs)
     }
@@ -900,10 +930,14 @@ public actor SessionController {
     /// `xcodebuild`, `codesign`) to the host via `host_exec` when that's permitted. The Swift split
     /// is the point: pure-Swift packages build in-container, anything importing an Apple framework
     /// cannot, because Linux has no Apple SDKs.
+    ///
+    /// `hostExecAutoApproved` only changes *how the host_exec paragraph describes authorization* —
+    /// whether a call surfaces an approval or just runs. It grants nothing; the gate itself is
+    /// `ClaudeCodeBackend.handleHostExecCall`.
     static func sandboxBuildGuidance(
         allowHostExec: Bool, allowMacVMExec: Bool = false, allowMacVMComputer: Bool = false,
         allowLinuxVMExec: Bool = false, allowLinuxVMComputer: Bool = false,
-        allowAgentContainers: Bool = false,
+        allowAgentContainers: Bool = false, hostExecAutoApproved: Bool = false,
         defaultComputerUseVMType: ComputerUseVMType = .linux,
         maxConcurrentVMs: Int = MacVMSettings.defaultMaxConcurrentVMs
     ) -> String {
@@ -1168,28 +1202,57 @@ public actor SessionController {
         let tail = macVM + computer + macVMControl + container + linuxVM + linuxComputer
             + linuxVMControl + ladder
         if allowHostExec {
+            // How the call is authorized, which is the one thing that differs between an ordinary
+            // chat (every call surfaces an approval) and one where the user has extended Auto over
+            // host execution (calls just run). Both land in the same place — CALL the tool, don't
+            // ask in prose — but promising an approval prompt that won't appear would teach the
+            // agent to treat host_exec as reviewed when nobody is reviewing it.
+            let authorization =
+                hostExecAutoApproved
+                ? """
+                    The one thing to remember: nothing gates these calls. This chat runs in Auto \
+                    and the user has extended Auto over host execution, so a host_exec call runs on \
+                    their real Mac immediately, with no approval prompt and nobody necessarily \
+                    watching. That makes the tool cheap to call, not free: keep each command scoped \
+                    to the build or test you actually need, never reach for the host for work the \
+                    container can do, and don't run something you wouldn't be willing to have run \
+                    unattended on someone's laptop. Give a clear `reason` on every call — it is \
+                    recorded in the transcript the user reads afterwards — and prefer one combined \
+                    command, e.g. `swift build && swift test` (or the project's Makefile targets, \
+                    e.g. `make` / `make test`, which invoke swift). Some commands are still refused \
+                    outright by policy; when one is, adapt rather than re-running the same thing.
+                    """
+                : """
+                    The one thing to remember: calling host_exec IS how you request permission. The \
+                    call itself surfaces the approval prompt to the user — nothing runs on the host \
+                    until they approve. So when the task needs the host, just CALL host_exec. Never \
+                    end your turn by asking in prose for permission or for the user to run the \
+                    command themselves; that stalls the task, because the tool call is the only \
+                    thing that actually asks. Give a clear `reason` on the call (the user sees it \
+                    when approving) and prefer one combined command, e.g. `swift build && swift \
+                    test` (or the project's Makefile targets, e.g. `make` / `make test`, which \
+                    invoke swift). If the user denies a call, adapt rather than re-requesting the \
+                    same command.
+                    """
+            let safeToCall =
+                hostExecAutoApproved
+                ? "calling it is never the wrong move when the task needs the host toolchain"
+                : "the tool is safe to call because the user approves each invocation before it "
+                    + "runs, so calling it is never the wrong move when the task needs the host "
+                    + "toolchain"
             return base + " " + """
                 A `host_exec` tool runs a command on the macOS host (in this session's worktree) \
                 where Swift and Xcode live. This is the normal, expected way to do Swift/macOS work \
                 — building or running a Swift package, a SwiftUI/AppKit app, or an \
-                `xcodebuild`/`codesign`/`xcrun` step. Use it freely for that: the tool is safe to \
-                call because the user approves each invocation before it runs, so calling it is \
-                never the wrong move when the task needs the host toolchain. Don't run \
+                `xcodebuild`/`codesign`/`xcrun` step. Use it freely for that: \(safeToCall). \
+                Don't run \
                 `xcodebuild`, or a `swift`/`make` build of an app or package that imports Apple \
                 frameworks, directly in the container: the container's Swift is a Linux \
                 toolchain with no Apple SDKs, so those fail on missing imports (or a missing \
                 `xcodebuild`) rather than building. Run them via host_exec instead — and keep \
                 using the container for Swift that really is portable.
 
-                The one thing to remember: calling host_exec IS how you request permission. The \
-                call itself surfaces the approval prompt to the user — nothing runs on the host \
-                until they approve. So when the task needs the host, just CALL host_exec. Never end \
-                your turn by asking in prose for permission or for the user to run the command \
-                themselves; that stalls the task, because the tool call is the only thing that \
-                actually asks. Give a clear `reason` on the call (the user sees it when approving) \
-                and prefer one combined command, e.g. `swift build && swift test` (or the \
-                project's Makefile targets, e.g. `make` / `make test`, which invoke swift). If the \
-                user denies a call, adapt rather than re-requesting the same command.
+                \(authorization)
 
                 For everything else, Linux is already equipped and faster: it builds and \
                 tests JavaScript/TypeScript, Python, and C/C++, and handles all ordinary shell, \
@@ -1594,6 +1657,144 @@ public actor SessionController {
         }
     }
 
+    /// Resolve user MCP configuration for this turn and, when the run is sandboxed, verify that
+    /// every container-local stdio executable exists before handing the spec to the harness.
+    private func preparedMCPLaunchSpec(container: ContainerSpec?) async -> MCPLaunchSpec? {
+        guard let mcpLaunchResolver else { return nil }
+        let importWorktree = worktreePath.isEmpty ? project?.rootPath : worktreePath
+        let resolution: MCPLaunchResolution
+        do {
+            resolution = try await mcpLaunchResolver.resolve(
+                project: project,
+                worktree: importWorktree,
+                sandboxed: container != nil,
+                environment: MCPConfigImporter.defaultEnvironment())
+        } catch {
+            await note(MCPLaunchNotes.failureNote(error), icon: "exclamationmark.triangle")
+            return nil
+        }
+        for text in MCPLaunchNotes.warningNotes(for: resolution) {
+            await note(text, icon: "exclamationmark.triangle")
+        }
+
+        // The model-scoped native-MCP opt-in hands the harness its own configuration, ungated.
+        // Injecting the same entries again would start a second copy of each server, so drop the
+        // sources this harness reads for itself and say which ones went that way.
+        let passthrough = MCPNativePassthrough.applying(
+            harness: nativeMCPPassthroughHarness(), to: resolution.spec)
+        if let warning = passthrough.warning {
+            await note("MCP: \(warning)", icon: "info.circle")
+        }
+
+        var spec = passthrough.spec
+        if let container, !spec.containerLocal.isEmpty {
+            spec = await preflightContainerMCP(spec, container: container)
+        }
+        return spec.isEmpty ? nil : spec
+    }
+
+    /// The harness whose native MCP configuration this session is allowed to read for itself, or
+    /// nil when the opt-in is off for this model (or the backend has no native MCP config to read).
+    private func nativeMCPPassthroughHarness() -> MCPNativeConfigHarness? {
+        guard ExternalAgentIntegrationSettings.allows(.mcp, model: session.model) else { return nil }
+        switch session.backend {
+        case .claudeCode: return .claude
+        case .codex, .codexExec: return .codex
+        default: return nil
+        }
+    }
+
+    private func preflightContainerMCP(
+        _ spec: MCPLaunchSpec,
+        container: ContainerSpec
+    ) async -> MCPLaunchSpec {
+        guard let containerManager else { return spec }
+        let running: (name: String, hostGateway: String)
+        do {
+            running = try await containerManager.ensureRunning(container)
+        } catch {
+            // Container startup remains the backend's authority. Keep every server so the normal
+            // launch path can surface the underlying sandbox error instead of masking it here.
+            if let sessionID = UUID(uuidString: session.id.rawValue) {
+                await MCPContainerStatusBoard.shared.report(
+                    sessionID: sessionID,
+                    containerName: container.name,
+                    servers: spec.containerLocal.map {
+                        MCPContainerServerReport(
+                            name: $0.name, serverID: $0.id, state: .idle, error: "\(error)")
+                    })
+            }
+            return spec
+        }
+
+        let commands = Set(spec.containerLocal.map(\.command))
+        let probes = await withTaskGroup(
+            of: (String, MCPContainerCommandProbeResult).self,
+            returning: [String: MCPContainerCommandProbeResult].self
+        ) { group in
+            for command in commands {
+                group.addTask {
+                    let result = await Self.probeContainerCommand(
+                        command,
+                        containerName: running.name,
+                        container: container,
+                        manager: containerManager)
+                    return (command, result)
+                }
+            }
+            var results: [String: MCPContainerCommandProbeResult] = [:]
+            for await (command, result) in group { results[command] = result }
+            return results
+        }
+        await containerManager.finished(name: running.name)
+
+        let preflight = MCPContainerPreflight.applying(probes, to: spec)
+        if let sessionID = UUID(uuidString: session.id.rawValue) {
+            await MCPContainerStatusBoard.shared.report(
+                sessionID: sessionID,
+                containerName: running.name,
+                servers: preflight.reports)
+        }
+        return preflight.spec
+    }
+
+    private static func probeContainerCommand(
+        _ command: String,
+        containerName: String,
+        container: ContainerSpec,
+        manager: ContainerManager
+    ) async -> MCPContainerCommandProbeResult {
+        let cache = MCPContainerRuntimeProbeCache.shared
+        if let cached = await cache.result(containerName: containerName, command: command) {
+            return cached
+        }
+
+        let result: MCPContainerCommandProbeResult
+        do {
+            let handle = try await manager.exec(
+                name: containerName,
+                workdir: container.workdir,
+                env: container.env,
+                argv: [
+                    "/bin/sh", "-c", "command -v \"$1\" >/dev/null 2>&1",
+                    "mcp-preflight", command,
+                ],
+                uid: container.runAsUID,
+                gid: container.runAsGID)
+            if await handle.waitForExit(within: 10_000_000_000) {
+                result = await handle.wait() == 0 ? .available : .missing
+            } else {
+                await handle.terminate(graceNanos: 100_000_000)
+                result = .timedOut
+            }
+        } catch {
+            // A failed/slow probe is not proof the runtime is missing. Let the harness try it.
+            result = .timedOut
+        }
+        await cache.store(result, containerName: containerName, command: command)
+        return result
+    }
+
     /// The host this project's ssh should reach through a Cloudflare tunnel — its `origin` remote's
     /// ssh host — or `nil` when the project has "SSH over cloudflared" off or its origin isn't an ssh
     /// URL (an https origin has no host to tunnel; the checkbox says so).
@@ -1855,6 +2056,7 @@ public actor SessionController {
         }
         await syncParentBeforeRestart(ifLastTurnAutoshipped: restartingAfterAutoship)
         let container = await preparedContainerSpec()
+        let mcp = await preparedMCPLaunchSpec(container: container)
         // The same async seam the container spec uses: the knowledge digest is read once per turn,
         // here, and threaded into the (synchronous) briefing assembly below.
         let knowledgeBriefing = await knowledgeBriefingText()
@@ -1896,6 +2098,7 @@ public actor SessionController {
             obsidianEvents: obsidianEventSink,
             pullRequestReview: activePullRequestReviewHandlers,
             monitorEventSink: monitorEventSink,
+            mcp: mcp,
             appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: knowledgeBriefing))
         // The user's turn is already in the transcript (echoed above, before the preparation
         // awaits), so nothing is injected here.
@@ -1914,6 +2117,7 @@ public actor SessionController {
         session.updatedAt = now()
         await syncParentBeforeRestart(ifLastTurnAutoshipped: restartingAfterAutoship)
         let container = await preparedContainerSpec()
+        let mcp = await preparedMCPLaunchSpec(container: container)
         let knowledgeBriefing = await knowledgeBriefingText()
         preparingTurn = false
         guard runTask == nil, !session.status.isTerminal else { return }
@@ -1945,6 +2149,7 @@ public actor SessionController {
             obsidianEvents: obsidianEventSink,
             pullRequestReview: activePullRequestReviewHandlers,
             monitorEventSink: monitorEventSink,
+            mcp: mcp,
             appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: knowledgeBriefing))
         consume(backend.resume(spec), injectingUserChunk: nil)
     }
@@ -2106,6 +2311,7 @@ public actor SessionController {
         session.updatedAt = now()
         await syncParentBeforeRestart(ifLastTurnAutoshipped: restartingAfterAutoship)
         let container = await preparedContainerSpec()
+        let mcp = await preparedMCPLaunchSpec(container: container)
         let knowledgeBriefing = await knowledgeBriefingText()
         preparingTurn = false
         guard runTask == nil, !session.status.isTerminal else { return }
@@ -2141,6 +2347,7 @@ public actor SessionController {
                 obsidianEvents: obsidianEventSink,
                 pullRequestReview: activePullRequestReviewHandlers,
                 monitorEventSink: monitorEventSink,
+                mcp: mcp,
                 appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: knowledgeBriefing))
             consume(backend.resume(spec), injectingUserChunk: nil)
         } else {
@@ -2170,6 +2377,7 @@ public actor SessionController {
                 obsidianEvents: obsidianEventSink,
                 pullRequestReview: activePullRequestReviewHandlers,
                 monitorEventSink: monitorEventSink,
+                mcp: mcp,
                 appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: knowledgeBriefing))
             consume(backend.start(run), injectingUserChunk: nil)
         }
@@ -3359,6 +3567,12 @@ public actor SessionController {
             // A terminal outcome, especially `.interrupted`, is the turn boundary. Do not make
             // Orchestra wait for a harness transport that lingers after reporting it.
             resolveTurnEndWaiters(finished)
+        } else if isOrchestraWorker, statusBefore != .error, session.status == .error {
+            // Some backends can emit a fatal error without a `runFinished` bookend (or can linger
+            // indefinitely before emitting it). The worker is already terminal in the session state
+            // machine, so release its Orchestra runner now. It will turn the transcript error into a
+            // failed coordinator event, waking a supervisor parked in `nucleic_supervise`.
+            resolveTurnEndWaiters(nil)
         }
         if Self.isContextSwitchDivider(canonical) {
             latestContextSwitchDividerSeq = canonical.seq

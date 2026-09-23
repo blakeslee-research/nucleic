@@ -567,17 +567,31 @@ public enum HydrangeaKeyEscrow {
         }
     }
 
-    public static func escrow(_ key: HydrangeaCrypto.ProjectKey, projectUUID: UUID) throws {
+    /// The Keychain account one project key generation is filed under.
+    ///
+    /// Generation 1 is the bare UUID, byte for byte as it has always been: a Mac restoring from
+    /// escrow after a total loss finds its pre-rotation keys only if this spelling never moved.
+    /// Later generations get a suffix, and there is deliberately no other spelling — two devices
+    /// that disagree about the account name for a generation simply cannot exchange that key.
+    public static func account(projectUUID: UUID, generation: UInt64) -> String {
+        generation > 1
+            ? "\(projectUUID.uuidString)#\(generation)" : projectUUID.uuidString
+    }
+
+    public static func escrow(
+        _ key: HydrangeaCrypto.ProjectKey, projectUUID: UUID, generation: UInt64 = 1
+    ) throws {
         try escrow(
-            key, projectUUID: projectUUID,
+            key, projectUUID: projectUUID, generation: generation,
             activated: HydrangeaProjectKeyServiceMigration.newServiceActivated)
     }
 
     public static func escrow(
-        _ key: HydrangeaCrypto.ProjectKey, projectUUID: UUID, activated: Bool
+        _ key: HydrangeaCrypto.ProjectKey, projectUUID: UUID, generation: UInt64 = 1,
+        activated: Bool
     ) throws {
         guard activated else {
-            let account = projectUUID.uuidString
+            let account = account(projectUUID: projectUUID, generation: generation)
             var query: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: service,
@@ -593,7 +607,7 @@ public enum HydrangeaKeyEscrow {
             return
         }
 
-        let account = projectUUID.uuidString
+        let account = account(projectUUID: projectUUID, generation: generation)
         do {
             try migrationCoordinator.escrow(key.bytes, account: account)
         } catch let failure as HydrangeaProjectKeyServiceMigration.Failure {
@@ -601,20 +615,23 @@ public enum HydrangeaKeyEscrow {
         }
     }
 
-    public static func recover(projectUUID: UUID) throws -> HydrangeaCrypto.ProjectKey? {
+    public static func recover(
+        projectUUID: UUID, generation: UInt64 = 1
+    ) throws -> HydrangeaCrypto.ProjectKey? {
         try recover(
-            projectUUID: projectUUID,
+            projectUUID: projectUUID, generation: generation,
             activated: HydrangeaProjectKeyServiceMigration.newServiceActivated)
     }
 
-    public static func recover(projectUUID: UUID, activated: Bool) throws
-        -> HydrangeaCrypto.ProjectKey?
-    {
+    public static func recover(
+        projectUUID: UUID, generation: UInt64 = 1, activated: Bool
+    ) throws -> HydrangeaCrypto.ProjectKey? {
         guard activated else {
             let query: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: service,
-                kSecAttrAccount as String: projectUUID.uuidString,
+                kSecAttrAccount as String: account(
+                    projectUUID: projectUUID, generation: generation),
                 kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
                 kSecReturnData as String: true,
             ]
@@ -627,7 +644,7 @@ public enum HydrangeaKeyEscrow {
             return try HydrangeaCrypto.ProjectKey(bytes: data)
         }
 
-        let account = projectUUID.uuidString
+        let account = account(projectUUID: projectUUID, generation: generation)
         do {
             guard let data = try migrationCoordinator.recover(account: account) else { return nil }
             return try HydrangeaCrypto.ProjectKey(bytes: data)

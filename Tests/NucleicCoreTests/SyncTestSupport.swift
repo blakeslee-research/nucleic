@@ -56,12 +56,20 @@ final class OneShotListener: SyncListener, @unchecked Sendable {
 /// like reconnect). `start()` runs synchronously inside `SyncHost.start`, so the
 /// continuation is set before any `push`.
 final class ManualListener: SyncListener, @unchecked Sendable {
+    private let lock = NSLock()
     private var continuation: AsyncStream<any FrameChannel>.Continuation?
+    private var starts = 0
+    var startCount: Int { lock.withLock { starts } }
     func start() throws -> AsyncStream<any FrameChannel> {
-        AsyncStream { self.continuation = $0 }
+        lock.withLock { starts += 1 }
+        return AsyncStream { continuation in
+            lock.withLock { self.continuation = continuation }
+        }
     }
-    func push(_ connection: any FrameChannel) { continuation?.yield(connection) }
-    func stop() { continuation?.finish() }
+    func push(_ connection: any FrameChannel) {
+        lock.withLock { continuation }?.yield(connection)
+    }
+    func stop() { lock.withLock { continuation }?.finish() }
 }
 
 /// Scriptable host authority for sync tests: fixed session list/snapshot, a broadcast
@@ -77,6 +85,9 @@ actor FakeSyncBridge: SyncHostBridge {
     private var snapshots: [SessionID: SessionSnapshot]
     private var peers: [PeerSummary]
     private var broadcastContinuation: AsyncStream<HostBroadcast>.Continuation?
+    private let broadcastRegistrationDelay: Duration?
+    private(set) var broadcastSubscriptionStartedCount = 0
+    private(set) var broadcastSubscriptionCount = 0
 
     private(set) var respondedApprovals: [(ApprovalID, Decision, String)] = []
     private(set) var resolvedOwnedApprovals: [(ApprovalID, Decision, String)] = []
@@ -119,7 +130,8 @@ actor FakeSyncBridge: SyncHostBridge {
         releaseChannel: ReleaseChannel? = nil,
         localAddresses: PeerAddresses? = nil,
         hydrangeaStore: HydrangeaShardStore? = nil,
-        lockManager: HydrangeaLockManager? = nil
+        lockManager: HydrangeaLockManager? = nil,
+        broadcastRegistrationDelay: Duration? = nil
     ) {
         self.hostInfo = hostInfo
         self.capabilities = capabilities
@@ -131,6 +143,7 @@ actor FakeSyncBridge: SyncHostBridge {
         self.peers = peers
         self.hydrangeaStore = hydrangeaStore
         self.lockManager = lockManager
+        self.broadcastRegistrationDelay = broadcastRegistrationDelay
     }
 
     // Hydrangea replication serving (HYDRANGEA_SHARDING §8.1) — real store when provided, else the
@@ -348,8 +361,13 @@ actor FakeSyncBridge: SyncHostBridge {
         await intelligenceSends[deviceID]?(request)
     }
 
-    func broadcasts() -> AsyncStream<HostBroadcast> {
-        AsyncStream { continuation in broadcastContinuation = continuation }
+    func broadcasts() async -> AsyncStream<HostBroadcast> {
+        broadcastSubscriptionStartedCount += 1
+        if let broadcastRegistrationDelay {
+            try? await Task.sleep(for: broadcastRegistrationDelay)
+        }
+        broadcastSubscriptionCount += 1
+        return AsyncStream { continuation in broadcastContinuation = continuation }
     }
     func push(_ broadcast: HostBroadcast) { broadcastContinuation?.yield(broadcast) }
     func setFailApproval(_ error: WireError?) { failApprovalWith = error }

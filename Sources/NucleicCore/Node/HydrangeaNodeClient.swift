@@ -22,6 +22,7 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
     /// Whether this peer answers `ClientMsg.startChatDirect` with the created session's id —
     /// what lets this Mac's composer start a chat in one of the peer's projects and reveal it.
     public let canStartChatDirect: Bool
+    public let canStartChatOnRequestingDevice: Bool
     /// Whether this peer answers `ClientMsg.resolveProcessStall` — what lets a viewer press
     /// Kill / Keep waiting on a hung-command card in one of *this peer's* chats.
     public let canResolveProcessStall: Bool
@@ -32,6 +33,11 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
     public let canServeTreeApprovals: Bool
     public let canRouteAppMessages: Bool
     public let canServeUnifiedProjection: Bool
+    /// Whether this peer can *receive* a Hydrangea project materialization, as learned from its
+    /// welcome. The receive-direction bit, deliberately separate from the send-direction
+    /// `RunnerPresence.canMaterializeProjects` on its presence card; the dispatch scorer reads
+    /// this one for the materializer tier.
+    public let canMaterializeProjects: Bool
     public let hydrangeaStorage: WireHydrangeaStoragePresence?
     public let lastError: String?
 
@@ -50,6 +56,7 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         canAcknowledgeDispatch: Bool = false,
         canTransferOnRequest: Bool = false,
         canStartChatDirect: Bool = false,
+        canStartChatOnRequestingDevice: Bool = false,
         canResolveProcessStall: Bool = false,
         canSkipToolCall: Bool = false,
         canRevertSession: Bool = false,
@@ -58,6 +65,7 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         canServeTreeApprovals: Bool = false,
         canRouteAppMessages: Bool = false,
         canServeUnifiedProjection: Bool = false,
+        canMaterializeProjects: Bool = false,
         hydrangeaStorage: WireHydrangeaStoragePresence? = nil,
         lastError: String? = nil
     ) {
@@ -75,6 +83,7 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         self.canAcknowledgeDispatch = canAcknowledgeDispatch
         self.canTransferOnRequest = canTransferOnRequest
         self.canStartChatDirect = canStartChatDirect
+        self.canStartChatOnRequestingDevice = canStartChatOnRequestingDevice
         self.canResolveProcessStall = canResolveProcessStall
         self.canSkipToolCall = canSkipToolCall
         self.canRevertSession = canRevertSession
@@ -83,15 +92,18 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         self.canServeTreeApprovals = canServeTreeApprovals
         self.canRouteAppMessages = canRouteAppMessages
         self.canServeUnifiedProjection = canServeUnifiedProjection
+        self.canMaterializeProjects = canMaterializeProjects
         self.hydrangeaStorage = hydrangeaStorage
         self.lastError = lastError
     }
     private enum CodingKeys: String, CodingKey {
         case deviceID, label, kind, connected, transport, grantedScope, remotePeers, sessions
         case dashboard, appFacets, canReceiveSessionTransfer, canAcknowledgeDispatch
-        case canTransferOnRequest, canStartChatDirect, canResolveProcessStall
+        case canTransferOnRequest, canStartChatDirect, canStartChatOnRequestingDevice
+        case canResolveProcessStall
         case canSkipToolCall, canRevertSession, canStopBackgroundWatches, canReleaseLocks
-        case canServeTreeApprovals, canRouteAppMessages, canServeUnifiedProjection, hydrangeaStorage
+        case canServeTreeApprovals, canRouteAppMessages, canServeUnifiedProjection
+        case canMaterializeProjects, hydrangeaStorage
         case lastError
     }
 
@@ -115,6 +127,8 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
             try c.decodeIfPresent(Bool.self, forKey: .canTransferOnRequest) ?? false
         self.canStartChatDirect =
             try c.decodeIfPresent(Bool.self, forKey: .canStartChatDirect) ?? false
+        self.canStartChatOnRequestingDevice =
+            try c.decodeIfPresent(Bool.self, forKey: .canStartChatOnRequestingDevice) ?? false
         self.canResolveProcessStall =
             try c.decodeIfPresent(Bool.self, forKey: .canResolveProcessStall) ?? false
         self.canSkipToolCall =
@@ -131,6 +145,8 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
             try c.decodeIfPresent(Bool.self, forKey: .canRouteAppMessages) ?? false
         self.canServeUnifiedProjection =
             try c.decodeIfPresent(Bool.self, forKey: .canServeUnifiedProjection) ?? false
+        self.canMaterializeProjects =
+            try c.decodeIfPresent(Bool.self, forKey: .canMaterializeProjects) ?? false
         self.hydrangeaStorage =
             try c.decodeIfPresent(WireHydrangeaStoragePresence.self, forKey: .hydrangeaStorage)
         self.lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
@@ -152,6 +168,9 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         try c.encode(canAcknowledgeDispatch, forKey: .canAcknowledgeDispatch)
         try c.encode(canTransferOnRequest, forKey: .canTransferOnRequest)
         try c.encode(canStartChatDirect, forKey: .canStartChatDirect)
+        if canStartChatOnRequestingDevice {
+            try c.encode(true, forKey: .canStartChatOnRequestingDevice)
+        }
         try c.encode(canResolveProcessStall, forKey: .canResolveProcessStall)
         try c.encode(canSkipToolCall, forKey: .canSkipToolCall)
         try c.encode(canRevertSession, forKey: .canRevertSession)
@@ -160,6 +179,9 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         try c.encode(canServeTreeApprovals, forKey: .canServeTreeApprovals)
         try c.encode(canRouteAppMessages, forKey: .canRouteAppMessages)
         try c.encode(canServeUnifiedProjection, forKey: .canServeUnifiedProjection)
+        if canMaterializeProjects {
+            try c.encode(true, forKey: .canMaterializeProjects)
+        }
         try c.encodeIfPresent(hydrangeaStorage, forKey: .hydrangeaStorage)
         try c.encodeIfPresent(lastError, forKey: .lastError)
     }

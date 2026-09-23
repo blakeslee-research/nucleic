@@ -103,6 +103,20 @@ struct KnowledgeGraphLabelsTests {
 
     // MARK: - Bounds and budget
 
+    /// `considered` is the denominator the scene's group-caption gate divides by, so it has to
+    /// count exactly what `visible` is choosing from — off-canvas candidates excluded, the caption's
+    /// own margin included. If the two disagreed the gate would compare a share against the wrong
+    /// whole and turn the captions on at a zoom where every name already fits.
+    @Test func consideredCountsExactlyWhatVisibleChoosesFrom() {
+        let candidates = [
+            candidate("Offscreen", -4000, 300, relations: 50),
+            candidate("JustPastTheEdge", -40, 300, relations: 4),
+            candidate("Onscreen", 450, 300, relations: 1),
+        ]
+        #expect(KnowledgeGraphLabels.considered(candidates, in: canvas, spacing: spacing) == 2)
+        #expect(visible(candidates).isSubset(of: ["JustPastTheEdge", "Onscreen"]))
+    }
+
     /// Off-canvas text is not drawn, and letting it claim spacing would blank out the labels along
     /// the edge of what the reader is actually looking at.
     @Test func nodesScrolledOffTheCanvasAreNotConsidered() {
@@ -155,6 +169,37 @@ struct KnowledgeGraphLabelsTests {
             candidate("Fine", 400, 300),
         ])
         #expect(chosen == ["Fine"])
+    }
+
+    // MARK: - Reserved space
+
+    /// The group captions are placed first and handed back here as `reserved`, so a per-node name
+    /// cannot be printed over one. It is the same placement rule run twice rather than two rules
+    /// that have to agree about what "too close" means.
+    @Test func reservedTextBlocksACaptionUnderneathIt() {
+        let hub = candidate("Hub", 400, 300, relations: 30)
+        #expect(visible([hub]) == ["Hub"])
+        #expect(KnowledgeGraphLabels.visible(
+            [hub], in: canvas, spacing: spacing, reserved: [CGPoint(x: 410, y: 305)]).isEmpty)
+    }
+
+    /// Only underneath it, though — a name a plate away from a group caption is still drawn, or
+    /// zooming out would blank the picture's text instead of thinning it.
+    @Test func reservedTextLeavesRoomBesideIt() {
+        let chosen = KnowledgeGraphLabels.visible(
+            [candidate("Near", 400, 300, relations: 5), candidate("Far", 620, 300, relations: 5)],
+            in: canvas, spacing: spacing, reserved: [CGPoint(x: 400, y: 300)])
+        #expect(chosen == ["Far"])
+    }
+
+    /// A forced label is the one exception, as it is to every other spacing rule: the selected and
+    /// hovered entities are what the reader is actually asking about, and a group caption naming the
+    /// lobe they are standing in is not worth losing that answer over.
+    @Test func aForcedLabelOutranksReservedText() {
+        let chosen = KnowledgeGraphLabels.visible(
+            [candidate("Picked", 400, 300, forced: true)],
+            in: canvas, spacing: spacing, reserved: [CGPoint(x: 405, y: 302)])
+        #expect(chosen == ["Picked"])
     }
 
     // MARK: - Depth and context

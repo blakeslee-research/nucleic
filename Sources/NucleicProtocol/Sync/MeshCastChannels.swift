@@ -320,11 +320,20 @@ public struct RunnerPresence: CastPayload, Equatable {
     /// Whether this host accepts `createProject` (dispatch-time acquisition, v1.5+).
     public let canCreateProjects: Bool
     public let updatedAt: Date
+    /// The host's policy bit for reproducing a project from pinned Hydrangea content, distinct
+    /// from the Welcome capability of the same name.
+    public let canMaterializeProjects: Bool
+    /// Project key generations this host has actually read out of custody — normalized,
+    /// de-duplicated, and sorted by uppercase UUID string then generation before encoding.
+    public let decryptableProjectKeyGenerations: [HydrangeaDecryptableProjectKey]
 
     public init(
         hostName: String, kind: PeerKind, canRunAgents: Bool, acceptsMeshDispatch: Bool,
         activeSessionCount: Int, maxConcurrent: Int? = nil, backends: [BackendID],
-        projects: [ProjectDescriptor], canCreateProjects: Bool = false, updatedAt: Date
+        projects: [ProjectDescriptor], canCreateProjects: Bool = false,
+        updatedAt: Date,
+        canMaterializeProjects: Bool = false,
+        decryptableProjectKeyGenerations: [HydrangeaDecryptableProjectKey] = []
     ) {
         self.hostName = hostName
         self.kind = kind
@@ -336,11 +345,14 @@ public struct RunnerPresence: CastPayload, Equatable {
         self.projects = projects
         self.canCreateProjects = canCreateProjects
         self.updatedAt = updatedAt
+        self.canMaterializeProjects = canMaterializeProjects
+        self.decryptableProjectKeyGenerations = decryptableProjectKeyGenerations
     }
 
     private enum CodingKeys: String, CodingKey {
         case hostName, kind, canRunAgents, acceptsMeshDispatch, activeSessionCount
         case maxConcurrent, backends, projects, canCreateProjects, updatedAt
+        case canMaterializeProjects, decryptableProjectKeyGenerations
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -360,6 +372,35 @@ public struct RunnerPresence: CastPayload, Equatable {
         self.canCreateProjects =
             try c.decodeIfPresent(Bool.self, forKey: .canCreateProjects) ?? false
         self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? .distantPast
+        self.canMaterializeProjects =
+            try c.decodeIfPresent(Bool.self, forKey: .canMaterializeProjects) ?? false
+        self.decryptableProjectKeyGenerations = try c.decodeIfPresent(
+            [HydrangeaDecryptableProjectKey].self,
+            forKey: .decryptableProjectKeyGenerations) ?? []
+    }
+
+    /// Writes every legacy field in the order and with the optionality the synthesized encoder
+    /// used, then the two slice-3 additions only when they are non-default — so a presence card
+    /// from a host that cannot materialize is byte-identical to its pre-slice-3 encoding.
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(hostName, forKey: .hostName)
+        try c.encode(kind, forKey: .kind)
+        try c.encode(canRunAgents, forKey: .canRunAgents)
+        try c.encode(acceptsMeshDispatch, forKey: .acceptsMeshDispatch)
+        try c.encode(activeSessionCount, forKey: .activeSessionCount)
+        try c.encodeIfPresent(maxConcurrent, forKey: .maxConcurrent)
+        try c.encode(backends, forKey: .backends)
+        try c.encode(projects, forKey: .projects)
+        try c.encode(canCreateProjects, forKey: .canCreateProjects)
+        try c.encode(updatedAt, forKey: .updatedAt)
+        if canMaterializeProjects {
+            try c.encode(true, forKey: .canMaterializeProjects)
+        }
+        if !decryptableProjectKeyGenerations.isEmpty {
+            try c.encode(
+                decryptableProjectKeyGenerations, forKey: .decryptableProjectKeyGenerations)
+        }
     }
 }
 

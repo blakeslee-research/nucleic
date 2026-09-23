@@ -388,9 +388,103 @@ struct HydrangeaViewerView: View {
                     .font(.caption2).foregroundStyle(.tertiary)
                     .padding(.leading, 22)
             }
+            rootCheckoutDisclosure(project)
             rebuildDisclosure(project)
         }
         .padding(.vertical, 2)
+    }
+
+    /// One writer's root-checkout lane for a project, as the viewer lists it.
+    ///
+    /// Its own disclosure rather than a section inside "Session snapshots" because the two answer
+    /// different questions: a session snapshot is one worktree a person was working in, while a
+    /// root checkout is the project directory itself, and each device that captures it keeps a
+    /// separate lane. Folding them together made a second Mac's root lane read as a mysterious
+    /// extra session.
+    struct RootCheckoutLane: Identifiable {
+        /// nil for legacy or unattributed heads — the lane that sorts last.
+        let writerDeviceID: String?
+        let heads: [HydrangeaHead]
+        var id: String { writerDeviceID.map { "writer:" + $0 } ?? "writer:(unknown)" }
+        var label: String { writerDeviceID ?? "unknown writer" }
+    }
+
+    /// Partition a project's heads into root-checkout lanes: known writers bytewise, the
+    /// unattributed lane last, newest head first inside each lane.
+    ///
+    /// Pure and static so the ordering is testable without a window. Bytewise rather than
+    /// localized ordering on purpose — a device ID is an opaque identifier, and a locale-sensitive
+    /// sort would list the same mesh differently on two Macs.
+    static func rootCheckoutLanes(_ heads: [HydrangeaHead]) -> [RootCheckoutLane] {
+        let roots = heads.filter {
+            $0.key.stream == .worktreeSnapshot && $0.key.sessionID == nil
+        }
+        var byWriter: [String?: [HydrangeaHead]] = [:]
+        for head in roots { byWriter[head.ownerDeviceID, default: []].append(head) }
+        return byWriter.map { writer, lane in
+            RootCheckoutLane(
+                writerDeviceID: writer,
+                heads: lane.sorted {
+                    if $0.ownerGeneration != $1.ownerGeneration {
+                        return $0.ownerGeneration > $1.ownerGeneration
+                    }
+                    if $0.snapshotSeq != $1.snapshotSeq { return $0.snapshotSeq > $1.snapshotSeq }
+                    return $0.manifestID < $1.manifestID
+                })
+        }
+        .sorted {
+            switch ($0.writerDeviceID, $1.writerDeviceID) {
+            case let (lhs?, rhs?): return lhs < rhs
+            case (_?, nil): return true
+            case (nil, _?): return false
+            case (nil, nil): return false
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func rootCheckoutDisclosure(
+        _ project: HydrangeaStoreSnapshot.ProjectHoldings
+    ) -> some View {
+        let lanes = Self.rootCheckoutLanes(project.heads)
+        let count = lanes.reduce(0) { $0 + $1.heads.count }
+        if count > 0 {
+            DisclosureGroup("Root checkouts (\(count))") {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(lanes) { lane in
+                        Text(lane.label)
+                            .font(.caption2).fontWeight(.semibold)
+                            .foregroundStyle(.secondary)
+                        ForEach(lane.heads, id: \.self) { head in
+                            rootCheckoutRow(head)
+                        }
+                    }
+                }
+                .padding(.top, 3)
+            }
+            .font(.caption)
+            .padding(.leading, 22)
+        }
+    }
+
+    @ViewBuilder
+    private func rootCheckoutRow(_ head: HydrangeaHead) -> some View {
+        // The stored key, not the stream key: two writers' root lanes share a stream key and would
+        // collapse into one row under it.
+        let key = HydrangeaStoredHeadKey(head: head)
+        Text(Self.rootCheckoutRowLabel(key: key, head: head))
+            .font(.caption2).foregroundStyle(.secondary)
+            .padding(.leading, 10)
+    }
+
+    /// The one-line description of a root-checkout head. `keyGeneration` is normalized here
+    /// because absent means generation 1 on the wire, and showing "—" for the commonest case reads
+    /// as missing data.
+    static func rootCheckoutRowLabel(key: HydrangeaStoredHeadKey, head: HydrangeaHead) -> String {
+        let writer = key.writerDeviceID ?? "unknown writer"
+        let manifest = String(head.manifestID.prefix(12))
+        return "\(writer) — epoch \(head.ownerGeneration), snapshot #\(head.snapshotSeq), "
+            + "key gen \(head.keyGeneration ?? 1), manifest \(manifest)"
     }
 
     @ViewBuilder
@@ -665,6 +759,7 @@ extension HydrangeaViewerView {
     static func holdingReasonLabel(_ reason: HydrangeaHoldingReason) -> String {
         switch reason {
         case .owner: "Owner"
+        case .materialized: "Materialized"
         case .pinned: "Pinned"
         case .replica: "Replica"
         case .unassigned: "Unassigned"

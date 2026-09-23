@@ -8,23 +8,23 @@ import Testing
         let defaults = isolatedDefaults()
 
         #expect(AgentContextWindowSettings.codexLaunchArguments(
-            for: "gpt-5.6-sol", defaults: defaults).isEmpty)
+            for: "gpt-6-sol", defaults: defaults).isEmpty)
         #expect(AgentContextWindowSettings.claudeLaunchArguments(
-            for: "gpt-5.6-sol", defaults: defaults).isEmpty)
+            for: "gpt-6-sol", defaults: defaults).isEmpty)
     }
 
     @Test func enabledSolGetsMatchingCodexAndClaudeCompactionBudgets() {
         let defaults = isolatedDefaults()
         defaults.set(
-            true, forKey: AgentContextWindowSettings.gpt56SolOneMillionEnabledKey)
+            true, forKey: AgentContextWindowSettings.gpt6SolOneMillionEnabledKey)
 
         #expect(AgentContextWindowSettings.codexLaunchArguments(
-            for: "gpt-5.6-sol", defaults: defaults) == [
+            for: "gpt-6-sol", defaults: defaults) == [
                 "-c", "model_context_window=1000000",
                 "-c", "model_auto_compact_token_limit=900000",
             ])
         #expect(AgentContextWindowSettings.claudeLaunchArguments(
-            for: "gpt-5.6-sol", defaults: defaults) == [
+            for: "gpt-6-sol", defaults: defaults) == [
                 "--autocompact", "900000",
             ])
     }
@@ -32,9 +32,9 @@ import Testing
     @Test func enabledSettingNeverLeaksToAnotherModel() {
         let defaults = isolatedDefaults()
         defaults.set(
-            true, forKey: AgentContextWindowSettings.gpt56SolOneMillionEnabledKey)
+            true, forKey: AgentContextWindowSettings.gpt6SolOneMillionEnabledKey)
 
-        for model in ["gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "claude-opus-5"] {
+        for model in ["gpt-6-astra", "gpt-6-luna", "gpt-5.5", "claude-opus-5-5"] {
             #expect(!AgentContextWindowSettings.usesOneMillionContext(
                 for: model, defaults: defaults))
             #expect(AgentContextWindowSettings.codexLaunchArguments(

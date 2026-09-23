@@ -22,7 +22,7 @@ from pathlib import Path
 
 args = sys.argv[1:]
 model_index = args.index("--model")
-if args[model_index + 1] != os.environ.get("EXPECTED_MODEL", "gpt-5.6-terra"):
+if args[model_index + 1] != os.environ.get("EXPECTED_MODEL", "gpt-6-luna"):
     raise SystemExit("wrong model")
 expected_effort = os.environ.get("EXPECTED_REASONING_EFFORT", "low")
 if f'model_reasoning_effort="{expected_effort}"' not in args:
@@ -247,13 +247,13 @@ class LabelNucleicPromptsTests(unittest.TestCase):
                 root / "labeled.jsonl",
                 fake_codex,
                 "--model",
-                "gpt-5.6-sol",
+                "gpt-6-sol",
                 "--reasoning-effort",
                 "high",
             )
 
             self.assertEqual(0, result.returncode, result.stderr)
-            self.assertIn("model=gpt-5.6-sol reasoning=high", result.stdout)
+            self.assertIn("model=gpt-6-sol reasoning=high", result.stdout)
 
     def test_head_tail_excerpt_is_bounded(self):
         prompt = "HEAD" + ("x" * 4_000) + "TAIL"

@@ -126,6 +126,33 @@
 
 ## 0. Status
 
+> **Project-materialization boundary (shipped; hardening complete).** macOS hosts and Linux headless `.cloud`
+> runners can materialize any enrolled full worktree with a durable exact-key pin, including a
+> forge-cloned project; the shard closure is preferred over cloning. A runner remains clone-only until the
+> canonical all-project `hydrangea-project-key-bundle` has landed in its real
+> `RunnerCredentialVault`; it then advertises `canMaterializeProjects` plus only the exact
+> `(projectUUID, generation)` pairs that custody can recover. The aggregate survives a daemon
+> restart in `$HOME/.nucleic/hydrangea-project-keys.json` (0600 under a 0700 directory). A
+> per-project tombstone purges the affected local custody generations and removes those pairs
+> from presence, suppressing further local use. Admission is checked both before the node forwards
+> an inbound request and again in the AppStore delegate; an admitted materialization holds a lease
+> whose phase-boundary checks abort transiently if landing or revocation closes the live gate. A
+> shallow, partial/promisor, LFS, or capture-budget-refused source advertises no materialization
+> pin; non-holders may only use a sanitized clone fallback, and no fallback reports its typed
+> unavailable reason rather than treating clone as a shard source. This is not a remote-erasure
+> guarantee for an offline or untrusted runner, and session transfer is unchanged.
+>
+> Linux readiness is **permanent**: the temporary build gate is deleted, and the single predicate
+> is a compile-time `#if os(macOS) || os(Linux)` branch plus live runtime conjuncts read by both
+> capability producers (Windows is compiled `false`). Custody is hardened —
+> advisory directory locks with a once-per-directory `unsupportedSingleDaemonFallback`,
+> descriptor-bound (TOCTOU-safe) reads, eight typed `HydrangeaKeyReadDiagnostic` reasons, the v52
+> tombstone-retry intent, physical-media root proof, and process-group teardown for every git
+> child. The normative reference is
+> [HYDRANGEA_MATERIALIZATION.md](HYDRANGEA_MATERIALIZATION.md); rotation, generation retirement,
+> Windows custody, transfer integration and a progress wire are **named follow-ups** there (§11),
+> not work in progress.
+
 ### 0.1 Done (implemented + verified)
 
 | Piece | Where | State |
@@ -375,6 +402,8 @@ Pairing and dispatch reuse mesh mechanics verbatim:
   git URL as a controlled repo, gated on `WireCapabilities.canCreateProjects` — any
   AppStore-backed host advertises it, cockpit or runner) or by boot-time seeding (§9); the new
   project reaches devices through the dashboard broadcast.
+  In slice 3 this clone path is the runner's only fresh-project acquisition: runners must not
+  advertise `canMaterializeProjects` or any `decryptableProjectKeyGenerations` until slice 4.
 - **Unified representation.** A runner publishes the same generic summaries, lineage, paths,
   liveness, opaque facets and `canServeUnifiedProjection` capability as a Mac owner
   (HYDRANGEA_SDK_DESIGN §10). Mac and iOS admit those rows to `HydrangeaProjectionStore` under the
@@ -656,9 +685,273 @@ containers per turn, and refreshed tokens are synced *back* (`syncClaudeLoginBac
   ChaChaPoly-AEAD, context `nucleic-sealed-credential-v1`, recipient key + kind bound as AAD).
   The relay and control plane only ever carry ciphertext — same posture as sandboxed sessions
   today, where the host seeds credential files straight into the container.
+  A `credentialNeeded` is a *request*, not an authorization: the responder decides each kind
+  against the **authenticated** remote device ID the transport reports, never against anything in
+  the request. Agent/platform kinds are still sealed to whatever key the asker names, but
+  `hydrangea-project-key-bundle` (HYDRANGEA_SHARDING §4.3) is sealed only when that authenticated
+  peer is currently paired, its *local pin* is exactly `.cloud`, and the requested
+  `sealingPublicKey` equals the key that peer advertised in its own `credentialManifest` — so a
+  `.mac` or phone peer, an unpaired or unpinned peer, and a paired runner naming an attacker's key
+  all get an envelope with no project-key record. Nothing learned yet fails closed.
+  Project-key distribution has its own monotonic epoch, separate from materialization leases and
+  landing admission. Revoke (live or whole-kind), leave, reset, and node-owned deletion advance it
+  synchronously. Export captures the epoch, revalidates after the durability read and immediately
+  before each reactive seal or proactive seal/send, and discards plus reschedules stale work.
+  Export itself refuses while quarantine, the independent cleanup obligation, tombstone
+  persistence, or an enclosing lifecycle transaction is pending.
+  Every refusal — distribution and landing alike — is logged as a stable reason code naming the site
+  that refused, plus the `#function` of each lifecycle verb currently holding the gate. A refused
+  landing is transient and the producer retries, so without that line "the bundle never arrived" and
+  "the bundle was refused while a lifecycle verb held the gate" are the same observation, and
+  "a transaction is open" is not an attributable state. Reason codes only; nothing on these paths
+  reads, formats, or approaches key material.
 - **On the runner.** Records land as 0600 files/env exactly where the local sandbox seeding
   puts them (`.credentials.json`, `~/.codex/auth.json`, agent homes, `GITHUB_TOKEN`), then flow
-  into session sandboxes through the existing per-turn seeding.
+  into session sandboxes through the existing per-turn seeding. After a project-key bundle lands,
+  the runner immediately sends a fresh authenticated `CredentialManifest` whose optional
+  `landedProjectKeyRevisions` maps each producer device ID to its highest durably merged revision.
+  The producing Mac keeps a per-authenticated-runner `{pending, acked}` watermark: a successful
+  transport push records `pending(revision)`, but only that runner's manifest entry for this Mac's
+  producer device ID can advance `acked`. Every reconnect clears pending and re-pushes unless the
+  exact producer revision is acknowledged; the aggregate bundle timestamp never counts as an ack.
+  With no pending delivery, a cold manifest can reconstruct a watermark only inside the contiguous
+  revision range this Mac has actually produced. A value ahead of the current local producer
+  revision is ignored and diagnosed, so a paired runner cannot report `UInt64.max` once and suppress
+  every future push. A pending delivery retains the stronger proof: an acknowledgement at or beyond
+  that pending revision satisfies only the revision actually sent, while an older report leaves the
+  newer bundle needing another push.
+  The existing managed-credential coalescer retries pending delivery or security work with
+  exponential backoff from two seconds, capped at 30 seconds.
+  Project-key aggregate bytes are not a general vault read API: the vault exposes one internal
+  generation-recovery closure, installed only at the custody binding boundary. Custody remains the
+  sole authority that applies startup latching and durable suppression before returning a key.
+- **Project-key quarantine and purge.** A tombstone landing durably suppresses every covered slot
+  before the runner aggregate merge is allowed to write the tombstone. The vault first runs the
+  store's complete-candidate preflight; a validation or conflict failure suppresses nothing. Only
+  the exact slots in a successful preflight plan are suppressed, and its aggregate-state digest is
+  required at commit. A changed digest causes a bounded three-attempt re-preflight; suppression is
+  reconciled monotonically to the newest plan, and older-plan-only suppression remains explicit
+  unresolved security work rather than being silently undone. Revoked generations are also
+  suppressed in memory before the
+  suppression list is persisted and read back. A failed suppression write records the affected
+  slots in a slot-bearing `suppression-unverified` marker in the independent custody-control
+  location; a failed whole-store purge writes and reads back `purge-pending` there before the
+  failure may be treated as quarantined. Either verified marker makes every project-key read fail
+  closed, keeps the runner clone-only, and removes every decryptable pair from presence.
+
+  Every AppStore production custody and the standalone `.live` seam are constructed with
+  `startLatched: true`, and that is now also the *default* for `HydrangeaKeyCustody.init` and
+  `HydrangeaService.init` and the `HydrangeaDurabilityEscrowSeam` memberwise initializer: a caller
+  gets a latched authority unless it opts out by name. The only
+  unlatched construction paths are the explicitly named
+  `HydrangeaKeyCustody.unsafeUnlatchedForTesting(...)` and
+  `HydrangeaService.unsafeUnlatchedForTesting(...)` statics, which exist for fixtures that must
+  observe pre-latch behaviour; no production site uses them. `.none` remains unlatched only because
+  it constructs no custody at all, and standalone
+  recover-only construction without reconstruction authority fails. Before producer callbacks,
+  dispatch ticks, transport-driven project-key work, direct custody reads, or admission can use a
+  key, the app first runs the explicit suppression retry—which revalidates directory identity and
+  the complete control authority—and then unions slots
+  from the suppression marker with revoked identities reconstructed from durable state and writes
+  that suppression back. Runners use the recipient aggregate. Macs ordinarily use
+  `revokedKeyGenerations()` from the producer inventory: that inventory retains revocation as the
+  authority for future exports while custody suppression independently prevents local reads. An
+  absent aggregate/inventory is genuinely empty; malformed or unreadable state and an undecodable
+  marker are errors, not empty sets. Only a verified reconstruction/suppression pass releases the
+  custody latch; on any failure direct reads, capability, and pair advertisement stay closed, the
+  error is surfaced, and the coalesced security retry repeats the full pass.
+
+  Before landing, leave, reset, whole-kind revocation, or node-owned project-key deletion performs
+  its first suspension, it synchronously closes the live admission gate and invalidates every
+  materialization lease. Empty presence is published, the leases receive a bounded drain, and only
+  then may key material be purged. Each acquisition-journal phase boundary checks its lease; a
+  closed lease returns the protocol's transient refusal so the origin can retry another host.
+  This close/publish/drain boundary, active-slot capture and suppression, and verified custody
+  purge are unconditional on Macs and runners alike; only deletion of the runner-only vault
+  aggregate is conditional on a runner vault existing. A distinct landing epoch is captured at
+  authenticated entry and checked again immediately before merge and at the post-merge boundary;
+  the shared predicate also refuses while quarantine, v49 cleanup, or tombstone persistence is
+  pending. Stale work and work entering after the last lifecycle owner releases but before those
+  durable obligations clear are refused with the protocol transient prefix and never merge.
+
+  Landing also honours the whole-kind tombstones the authenticated verb is already holding. Both
+  entry points — the provision arm and the pushed-update arm — thread their tombstone list into
+  `landProjectKeyBundle`, which applies the same `deletedAt`-monotonic freshness rejection as
+  generic vault landing **before** the sealed box is opened. A bundle covered by a durable
+  whole-kind tombstone is therefore never decrypted, so a generation this runner has never censused
+  cannot re-enter the aggregate by replay after the material was purged. Tombstone absorption reads
+  the runner aggregate's durable revision alongside the provider's, and the node delegate's revision
+  stamps include it, so absorption can never mint a stone older than material the aggregate holds.
+
+  The shared whole-store purge helper is itself a lifecycle transaction. Closing the materialization
+  gate was not sufficient: landing admission consults the owner set and the landing epoch, not that
+  flag, so a push or a queued provision could land a fresh slot between the census/suppression and
+  the cleanup-obligation clear — including on the coalesced retry path, which runs with default
+  reopening while the node is still connected. The helper now acquires its own owner before its
+  first suspension and advances both epochs; that owner is always distinct from an enclosing
+  transaction's, so a nested purge cannot reopen the enclosing verb's gate, and the reopen decision
+  is taken only once the complete owner set is empty.
+
+  Reset advances both epochs and re-arms the installed custody latch as its first suspension, then
+  stops and invalidates the node and sync-host credential channels before purge. Only after purge
+  does it mutate identity, reconstruct under the fresh identity, release the latch/gate, and start.
+  Leave likewise advances both epochs, purges, and only then retires membership, while its owner
+  fences the still-live credential channels. An authenticated push arriving after either purge
+  began is therefore stale and cannot repopulate the old aggregate into the new authority.
+
+  A live producer revoke uses the same boundary: close and drain first, then call
+  `HydrangeaService.purgeProjectKeys(projectUUID:throughGeneration:)` to suppress and durably
+  unlink the old local generation before committing and announcing the producer-inventory revoke.
+  That entry point is legal only after every protected shard has been re-keyed to the successor
+  generation. Admission reopens only when the call returns; failure leaves the gate closed and the
+  retry/error visible. Exactly one revoke attempt per project is in flight at a time: the obligation
+  is recorded before the first suspension and the coalesced worker sweeps the same map, so a sweep
+  that found a parked revoke used to start a second attempt whose lifecycle transaction outlived the
+  call the caller awaited — leaving distribution closed, and every later seal refused, after the
+  revoke had been observed to finish. The sweep now skips a project already in flight; the
+  obligation stays recorded and the owning attempt either clears it or rearms the sweep.
+
+  A failed purge permits leave or reset to proceed only after the independent v49 cleanup
+  obligation in the boot-volume metadata store has been written and separately read back. If live
+  custody is reachable, `quarantineAllProjectKeys()` also attempts to durably verify
+  `purge-pending`, and any failure remains visible for diagnosis and retry; the independently
+  verified v49 row alone is the restart-safe transition authority. The transition may continue,
+  but admission remains closed and startup keeps retrying the purge. If the v49 write or read-back fails, the
+  lifecycle transition aborts before identity or pairing mutation. The bounded lease-drain timeout
+  follows the same rule and carries any obligation failure out in its error rather than swallowing
+  it.
+
+  A missing durability runtime never proves the disk empty. For the **default** Hydrangea root
+  under Application Support, no absence or filesystem-UUID proof is needed. The purge creates or
+  opens the startup-latched runtime-independent custody and disk-backed producer inventory (an
+  absent `keys/` or `control/` directory is harmless), unions `heldKeySlots()`,
+  `heldKeyGenerations()`, suppressed and unresolved slots, suppresses that union durably, and runs
+  verified `purgeAllKeys()` before clearing v49. A fresh Linux runner therefore takes a real
+  verified purge even when `/dev/disk/by-uuid` is unavailable. Failure to create or read the
+  default root's parent, or to enumerate and write its parent/root, is `.unprobeable`.
+
+  An **effectively overridden** root may be removable or bind-mounted and keeps an instance-owned
+  launch proof. Preflight canonicalizes only the trusted Application Support data root, then
+  appends the entire computed-default suffix lexically. The symlink-followed Hydrangea root is
+  compared with that lexical default, so a redirect at the root or any parent below the trusted
+  boundary is an override even without a settings entry; the returned `ResolvedStorageLocations`
+  also fixes the Hydrangea root at that canonical target for the process lifetime. The resolver canonicalizes the nearest existing ancestor, reattaches every missing
+  component as a directory, and compares normalized paths so creation of the leaf cannot change
+  authority through a trailing slash. Darwin uses the filesystem's canonical spelling and folds
+  case only when that volume reports case-insensitive names; Linux comparisons remain exact.
+  Darwin records `st_dev` plus
+  `URLResourceKey.volumeUUIDStringKey`. Linux records `st_dev`, the filesystem UUID resolved from
+  `/dev/disk/by-uuid`, and the owning `/proc/self/mountinfo` entry's zero-based `fields[3]` (`root`)
+  and `fields[4]` (mount point), the one-based fourth and fifth fields. A disappeared bind mount that exposes its underlying empty directory therefore
+  has different provenance. Any unavailable or changed component, missing root, vanished symlink
+  target, or absent instance-owned proof is `.unprobeable`. When every field and the canonical root
+  match and the root exists, the purge opens disk-backed custody/inventory and performs the same
+  full census, suppression and verified purge as the default path; emptiness alone never clears
+  v49.
+
+  On an unprobeable override, a verified v49 obligation lets leave/reset continue while the
+  surfaced error explains that cleanup remains pending. Startup reads that obligation before an
+  absent-runtime shortcut, keeps custody latched and admission closed, and retries. When the volume
+  returns, material is censused, suppressed and destroyed before v49 clears and the latch opens. A
+  runner aggregate without custody remains a broken pairing once this obligation retry has had its
+  chance. Accepted residual for slice 6: a bit-identical block-level clone substituted at the same
+  mount path with recycled `st_dev`, filesystem UUID and mount provenance can pass this proof; the
+  clone's copy is still destroyed, while physical device identity (`/dev/disk/by-id` / IORegistry
+  media UUID) is needed to bind a later-returning original.
+
+  Both default and effectively overridden roots are additionally bound to an incarnation UUID in
+  the owner-only, directory-durable `control/store-authority` file, encoded exactly as
+  `hydrangea-store-authority-v1:<lowercase UUID>\n`. Preflight creates or reads the file with
+  `SecretFile`. GRDB migration v51 supersedes v50's global mirror with strict, root-keyed
+  `(canonical root, authority UUID, epoch, active|retired)` bindings and read-back verification.
+  A Hydrangea-root relocation first retires the source binding, installs a freshly generated
+  destination authority file and active binding, and only then publishes the destination in
+  `storage-locations.json`; copying explicitly excludes the source authority file. Any authority
+  transition failure leaves the old root active and the destination inert. Source deletion remains
+  best-effort, but a surviving source stays retired. Selecting a retired or unknown root through
+  recovery is therefore cleanup-only: startup keeps custody and admission latched until a verified
+  census, suppression, and purge reactivates the root with a new epoch. A same-volume rename-aside
+  plus empty replacement is likewise `.unprobeable`. A bit-identical block clone still copies the
+  UUID and remains the accepted physical-device-identity residual.
+
+  The coalesced retry handles v49 through the runtime-independent verified purge before asking for
+  live custody, then reacquires custody for per-slot work. Returned storage can therefore be purged
+  and its obligation cleared even when no durability runtime has been installed yet.
+  The purge also reacquires live custody after its awaited root probe and constructs fallback
+  custody only if no runtime appeared during that suspension. A custody instance joining a
+  coordinator whose startup latch was already released does not re-latch it; only the explicit
+  `rearmStartupLatch()` transition may do that. A coordinator that has never released remains
+  latched as before.
+
+  Leaving the mesh does not stop the node. The lifecycle owner leave holds across its whole body,
+  plus the second one the purge holds while it advances both epochs, already refuse every
+  authenticated landing at admission and every in-flight seal on the distribution epoch — without
+  depending on transport state, so a provision already queued behind the connection is refused too
+  rather than delivered after a restart. Leave therefore runs on one uninterrupted node generation:
+  drain, verified purge, tombstone through the live host, retire the projection, remove mirrors and
+  casts, reconcile the roster on the generation that held it, release. Reset still stops and
+  restarts the node, because a fresh identity has to be minted with it down.
+  Whole-kind revocation is different: its authenticated tombstone is always attempted in the
+  durable revocation ledger even when cleanup fails. A separate singleton
+  `projectKeyMaterialCleanupPending` obligation in the session metadata database is written ahead
+  of the two-store purge, is reconstructed at startup independently of custody's control directory,
+  and is cleared only after directory-durable custody unlink plus the runner aggregate unlink when
+  that store exists. Its v49 table is a strict singleton: a missing, duplicate, malformed, or
+  unconfirmed row is an error that keeps the startup latch and admission closed; setting the
+  obligation uses an upsert followed by read-back. Thus marker failure
+  cannot make a restart forget the cleanup. The in-memory gate remains closed, the surfaced error
+  directs the operator to the runner key-store disk and permissions, and a coalesced purge retry
+  remains armed. Captured slots are also recorded in monotonic custody suppression before the
+  ledger write, so a failed ledger commit cannot briefly re-enable materialization or let a restored
+  old aggregate re-arm a purged key. The generic vault `remove` API refuses the project-key kind;
+  callers must use the verified aggregate purge as part of the two-store lifecycle operation.
+  Whole-store cleanup on a Mac also calls the producer inventory's identity-only
+  `heldKeyGenerations()` census, which includes active, retained, and revoked generations. That
+  union is durably suppressed before `purgeAllKeys()` and before v49 is cleared, so a generation
+  present only in Keychain plus producer inventory cannot be recovered after deletion. Startup
+  under a durable whole-kind tombstone repeats the all-generation inventory census rather than
+  reconstructing revoked generations alone.
+  Project-key writers accept `SecretFile.write(_:to:) throws -> SecretFile.CommitState` only when
+  it returns `.committed`; its `.notCommitted`, `.committedButNotDurable`, and `.notOwnerOnly`
+  errors remain failures. In particular, a committed-but-not-durable rename must not trigger
+  deletion of the installed destination.
+- **Custody hardening (shipped).** Full statement in
+  [HYDRANGEA_MATERIALIZATION.md §5](HYDRANGEA_MATERIALIZATION.md#5-project-key-custody-and-distribution);
+  on a runner it means five concrete things.
+  **Descriptor-bound custody IO** — a key read is `openat(dirfd, name, O_RDONLY | O_CLOEXEC |
+  O_NOFOLLOW)` (`ENOENT` ⇒ nil), `fstat` on the opened descriptor requiring `S_IFREG`,
+  `st_uid == geteuid()` and `mode & 0o7177 == 0`, an `fstatat(..., AT_SYMLINK_NOFOLLOW)` comparing
+  **both `st_dev` and `st_ino`**, an exact-length read, and a directory-identity revalidation
+  before *and* after; writes are `openat(..., O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+  0o600)`. A failed read is a typed `HydrangeaKeyReadDiagnostic` — `startupLatched`,
+  `suppressionUnreadable`, `directoryIdentityChanged`, `directoryLockUnavailable`, `unsafeKeyFile`,
+  `malformedKeyFile`, `recoveryFailed`, `persistenceFailed` — logged as
+  `hydrangea: project-key-read-failed project=… generation=… reason=…`.
+  **Process locks and the fallback diagnostic** — custody takes `registryLock` →
+  `Coordinator.lock` → keys-directory flock, each bundle store takes its static process lock
+  **before** the directory flock (shared for reads, exclusive for mutations), and a platform that
+  cannot provide the lock logs `unsupportedSingleDaemonFallback(canonicalDirectory:errno:)` exactly
+  **once per canonical directory** and proceeds single-daemon. The directory itself must `fstat` as
+  a directory owned by this euid at mode exactly `0o700`.
+  **v52 tombstone recovery** — the pending-tombstone intent is written and read back *before* any
+  lease drain (on persist failure **no key material is purged**), survives the physical purge and
+  the ledger commit, and is cleared only once the ledger tombstone is read back and covers it.
+  A daemon that dies anywhere in that window comes back with materialization closed and replays.
+  **Physical root proof** — a purge of an *overridden* Hydrangea root is bound to real media via
+  `StorageVolumeIdentity.physicalDeviceID` (`linux-by-id:` resolved through `/proc/self/mountinfo`
+  → `/dev/disk/by-uuid` → `/dev/disk/by-id`, exact partition match, priority `wwn-` >
+  `nvme-eui.` > `ata-` > `scsi-` > lexical) and fails closed when that identity is unavailable;
+  the **default** Application Support root needs no such proof and still purges on a container
+  without `/dev/disk/by-uuid`.
+  **Process-group teardown** — every git child is spawned into its own process group
+  (`posix_spawnattr_setpgroup`), and a timeout or cancellation sends SIGTERM to the group, waits
+  3 s, then SIGKILL, so no grandchild survives a refused capture or a half-staged clone on a
+  long-lived daemon.
+- **Receiver clone URLs.** Published URLs are credential-free and network-only; the runner clones
+  the **receiver** form from `ProjectDescriptor.receiverCloneURL(_:)`, which defaults a userless
+  scp remote to `git@` and returns `nil` for anything refused (leading `-`, whitespace/control
+  characters, a scheme-position case-insensitive `ext::`, a bare local path). Bracketed IPv6
+  authorities are accepted like any other host.
 - **Refresh, one member for the group.** OAuth refresh rotates refresh tokens, so concurrent
   refreshers revoke each other (the exact race `codexControlAuthMode == .apiKey` exists to
   dodge). The mesh elects **one refresher per credential kind** via a
@@ -759,6 +1052,16 @@ SwiftNIO (corelibs' URLSession WS rides libcurl's experimental WS, absent from d
   normalized origin remote, and a failed seed logs and moves on rather than blocking boot.
 - **Same single-writer runtime.** It drives the same `AppStore`-rooted object graph headlessly
   (the CLOUD_RUNTIME "no TS twin / no fork" commitment) — identical semantics local and cloud.
+- **Project materialization is permanently on here (shipped; hardening complete).** A Linux
+  runner acquires a project from the mesh on the same terms as a Mac: the temporary
+  staged-rollout build gate was deleted from both trees, and eligibility
+  is the single as-built predicate `AppStore.canMaterializeProjectsHere` — `#if os(macOS) ||
+  os(Linux)` plus live runtime conjuncts (Hydrangea enabled, a usable store, a decryptable
+  project key for the requested generation). `NUCLEIC_RUNNER_PROJECTS` cloning stays as the
+  last-resort rung: the scorer prefers an exact applied holder, then an exact-key materializer,
+  then a sanitized-URL cloner. Windows compiles the predicate to `false`
+  (`HydrangeaWindowsProjectKeyCustody`). Normative reference:
+  [docs/HYDRANGEA_MATERIALIZATION.md](HYDRANGEA_MATERIALIZATION.md).
 
 ## 10. Risks / honesty notes
 
@@ -777,6 +1080,21 @@ SwiftNIO (corelibs' URLSession WS rides libcurl's experimental WS, absent from d
   fallback first-class (`controlAuthMode == .apiKey` already exists end-to-end).
 - **SE overclaim hazard:** the SE wraps the vault at rest; sealing keys are Curve25519 in the
   Keychain. Copy must not blur this (see §6).
+- **Project materialization: slice-6 hardening is complete, and what is left is named, not
+  "almost done."** Shipped and closed: descriptor-bound custody IO (`openat` `O_NOFOLLOW`,
+  `fstat` regular-file/euid/`mode & 0o7177 == 0`, same-`st_dev`/`st_ino` `fstatat`, exact-length
+  reads, pre/post directory revalidation), `HydrangeaAdvisoryDirectoryLock` with its documented
+  lock orders and the once-per-directory `unsupportedSingleDaemonFallback` diagnostic, the eight
+  `HydrangeaKeyReadDiagnostic` reasons, the v52 tombstone-retry intent state machine,
+  `StorageVolumeIdentity.physicalDeviceID` root proof, and GitRunner process-group teardown.
+  Explicitly **not** shipped, each tracked as its own follow-up rather than as pending polish on
+  this one: `HydrangeaProjectKeyRotationTransaction` (atomic cross-store rotation),
+  `HydrangeaProjectKeyGenerationRetirement` (generations are retained, never collected),
+  `HydrangeaWindowsProjectKeyCustody` (Windows materializes nothing),
+  `HydrangeaTransferMaterializationIntegration` (rebalance/transfer stays holder-only), and
+  `HydrangeaMaterializationProgressWire` (no progress `HostMsg` was added — a materializing
+  acquisition is silent until it registers or fails). Copy must not imply a runner "syncs
+  projects live"; it acquires one, once, at dispatch time.
 
 ## 11. Handoff — field notes for the next agent
 
@@ -931,6 +1249,24 @@ this ships, either press Stop then Provision, or just Provision (stale-recovery 
 - **`swift build` takes ONE `--product`** — repeated flags silently keep only the last one
   (this shipped a stale `nucleicd` mid-verification once). Build products in separate
   invocations.
+- **Don't reintroduce a materialization build gate.** Eligibility is one predicate,
+  `AppStore.canMaterializeProjectsHere`, and it is a platform `#if` plus live runtime conjuncts.
+  If a runner won't materialize, the answer is in the runtime conjuncts (Hydrangea disabled, no
+  usable store, no decryptable key for the pinned generation) or in a typed unavailable reason
+  (`.projectContentPolicyExcluded`, `.unenrolledWithoutClone`, `.noDurableProjectState`,
+  `.captureBudgetExceeded`, `.noDecryptingHost`, `.noFreeHost`) — never in a compile flag.
+- **Custody failures are diagnosed, not guessed.** A refused project-key read emits
+  `hydrangea: project-key-read-failed project=… generation=… reason=…` with one of the eight
+  `HydrangeaKeyReadDiagnostic` reasons; read that line before theorising. A key file whose mode
+  has any bit in `0o7177`, or whose directory changed identity mid-read, is *deliberately*
+  refused — fix the permissions, don't loosen the predicate.
+- **Lock order is project before session** (`HydrangeaProjectMutationFence`), and within custody
+  it is registryLock → Coordinator.lock → keys-directory flock, with the store taking its static
+  process lock before the store-directory flock. Reads take `shared`, mutations `exclusive`.
+  Inverting either order deadlocks two daemons on the same volume.
+- **The capture budget charges traversals, not unique objects** (`maxTraversedObjects`, 2,000,000,
+  `adding: 1` per traversal). A repository that busts it is not broken — the host declines to
+  materialize and the acquisition falls back to the sanitized-URL clone rung.
 
 ### 11.4 The additive-wire-change recipe (used for all runner verbs; reuse it)
 

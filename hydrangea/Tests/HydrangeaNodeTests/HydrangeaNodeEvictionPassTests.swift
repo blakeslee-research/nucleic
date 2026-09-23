@@ -32,7 +32,7 @@ struct HydrangeaNodeEvictionPassTests {
             .appendingPathComponent("hydrangea-pass-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         func makeService() -> HydrangeaService {
-            HydrangeaService(
+            HydrangeaService.unsafeUnlatchedForTesting(
                 root: root,
                 ownerDeviceID: { "self" },
                 usageProvider: {
@@ -44,7 +44,7 @@ struct HydrangeaNodeEvictionPassTests {
         var headsByProject: [UUID: [HydrangeaHead]] = [:]
         for index in 0..<projectCount {
             let project = UUID()
-            let key = builder.custody.ensureKey(for: project)
+            let key = try builder.custody.ensureKey(for: project)
             let crypto = HydrangeaCrypto(projectKey: key)
             let manifest = HydrangeaManifest(
                 project: .init(uuid: project),
@@ -203,8 +203,10 @@ struct HydrangeaNodeEvictionPassTests {
     func placementFailuresKeep() async throws {
         let unknown = try await makeFixture(knownOwner: false)
         defer { try? FileManager.default.removeItem(at: unknown.root) }
-        #expect(await run(unknown).evicted == nil)
-        #expect(await run(unknown).kept.contains { $0.reason == .decisionUnknown })
+        // The first pass manifest-proves and caches the owner, so assert both facts on that pass.
+        let unknownReport = await run(unknown)
+        #expect(unknownReport.evicted == nil)
+        #expect(unknownReport.kept.contains { $0.reason == .decisionUnknown })
 
         let empty = try await makeFixture(rosterPeers: [], respondingPeers: [])
         defer { try? FileManager.default.removeItem(at: empty.root) }
@@ -374,7 +376,8 @@ struct HydrangeaNodeEvictionPassTests {
 
         let provider = HydrangeaOwnerDeviceIDProvider()
         provider.install("self")
-        let replacement = HydrangeaService(root: fixture.root, ownerDeviceID: { "self" })
+        let replacement = HydrangeaService.unsafeUnlatchedForTesting(
+            root: fixture.root, ownerDeviceID: { "self" })
         let box = HydrangeaDurabilityRuntimeBox()
         try await box.installIfNeeded(
             factory: .init { _, _, _ in replacement },
@@ -479,11 +482,12 @@ struct HydrangeaNodeEvictionPassTests {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("hydrangea-admission-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
-        let service = HydrangeaService(root: root, ownerDeviceID: { "self" })
+        let service = HydrangeaService.unsafeUnlatchedForTesting(
+            root: root, ownerDeviceID: { "self" })
         let mine = UUID(uuidString: "E0000000-0000-4000-8000-000000000001")!
         let theirs = UUID(uuidString: "E0000000-0000-4000-8000-000000000002")!
         for (project, owner) in [(mine, "self"), (theirs, "peer-B")] {
-            let crypto = HydrangeaCrypto(projectKey: service.custody.ensureKey(for: project))
+            let crypto = HydrangeaCrypto(projectKey: try service.custody.ensureKey(for: project))
             let manifest = HydrangeaManifest(
                 project: .init(uuid: project), stream: .history, ownerDeviceID: owner,
                 ownerGeneration: 1, snapshotSeq: 1, payloadKind: .gitPack, shards: [],
@@ -504,7 +508,8 @@ struct HydrangeaNodeEvictionPassTests {
 
         // A key-less mirror can verify nothing at all, so it has no evidence either way.
         try? FileManager.default.removeItem(at: root.appendingPathComponent("keys"))
-        let mirror = HydrangeaService(root: root, ownerDeviceID: { "self" })
+        let mirror = HydrangeaService.unsafeUnlatchedForTesting(
+            root: root, ownerDeviceID: { "self" })
         #expect(await mirror.captureAdmission(projectUUID: mine) == .blockedUnverifiableHead)
     }
 
@@ -631,8 +636,8 @@ struct HydrangeaNodeEvictionPassTests {
     }
 
     /// §Confirmation: the manual port used to hand the pass an empty peer set, which sounds safe
-    /// and is the opposite — with nobody reachable, `min(2, replicaSet.count)` confirmations can
-    /// never be gathered, so the seam could delete a project's last copies without a single peer
+    /// and is the opposite — with nobody reachable, a lane's `min(2, laneSet.count)` confirmations
+    /// can never be gathered, so the seam could delete a project's last copies without a single peer
     /// ever being asked whether it held one. The box caches live connectivity; the port spends it.
     @Test("Manual cleanup runs against the runtime's currently connected peers")
     func manualPortPassesConnectedPeers() async throws {
