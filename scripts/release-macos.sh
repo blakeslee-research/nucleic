@@ -86,6 +86,40 @@ $(scripts/bump-version.sh "$BUMP")
 EOF
 echo "▸ Version: $REL_VERSION (build $REL_BUILD)   [bump=$BUMP]"
 
+# 0a. A build number the feed already publishes is SPENT — refuse to mint it twice. Sparkle keys
+#     an update on CFBundleVersion alone, so a second DMG carrying the same build (even under a
+#     new marketing version) makes generate_appcast reject the whole feed with "Duplicate updates
+#     are not supported" — at step 5, after the build and notarization have already burned.
+#     That is exactly how 0.9.0 (999) happened on 2026-09-23: ./VERSION on canary still read 998
+#     while 999 was live on R2 (the 999 release's bump never landed on this branch), so the next
+#     bump minted a second 999. Check before building, not after. A retry of a release that FAILED
+#     is unaffected: its build never reached the feed, and the EXIT trap already restored ./VERSION.
+#     Consult the locally generated feed and the live one — either alone can miss a build published
+#     from the other machine — and treat an unreachable feed as "no opinion" rather than an error.
+FEED_BASE="${NUCLEIC_FEED_BASE:-https://updates.nucleic.blakeslee.xyz}"
+published_builds=""
+[ -f "$ROOT/dist/appcast-$CHANNEL.xml" ] \
+  && published_builds="$(grep -oE '<sparkle:version>[0-9]+' "$ROOT/dist/appcast-$CHANNEL.xml" | grep -oE '[0-9]+$' || true)"
+if command -v curl >/dev/null 2>&1; then
+  published_builds="$published_builds
+$(curl -fsS --max-time 20 "$FEED_BASE/appcast-$CHANNEL.xml" 2>/dev/null | grep -oE '<sparkle:version>[0-9]+' | grep -oE '[0-9]+$' || true)"
+fi
+if printf '%s\n' "$published_builds" | grep -qx "$REL_BUILD"; then
+  MAX_PUBLISHED="$(printf '%s\n' "$published_builds" | grep -E '^[0-9]+$' | sort -n | tail -1)"
+  cat >&2 <<EOF
+release-macos: build $REL_BUILD is already published in the $CHANNEL feed — refusing to reuse it.
+
+Sparkle identifies an update by its build number (CFBundleVersion) alone, so shipping a second
+DMG numbered $REL_BUILD would collide with the published one no matter what marketing version it
+carries. ./VERSION is behind what has actually shipped (newest published build: $MAX_PUBLISHED).
+
+Set ./VERSION's build number to the newest published one, so this release mints the next:
+    NUCLEIC_BUILD_NUMBER=$MAX_PUBLISHED
+Commit that correction (a failed release restores ./VERSION from git), then re-run the release.
+EOF
+  exit 1
+fi
+
 # 1. Build + assemble + Developer-ID-sign the .app (picks up the bumped ./VERSION).
 scripts/package-app.sh "$CHANNEL"
 

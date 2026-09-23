@@ -99,6 +99,22 @@ shopt -s nullglob
 dist_dmgs=("$ROOT/dist/${SLUG}-"*.dmg)
 shopt -u nullglob
 [ "${#dist_dmgs[@]}" -gt 0 ] || { echo "generate-appcast: no ${SLUG}-*.dmg in dist/ — build a release first" >&2; exit 1; }
+
+# Build number -> the DMG the feed has already signed for it, so a dist DMG that reuses a spent
+# build number is caught below by name. generate_appcast would catch it too, but only after
+# mounting and signing everything, and its message ("Duplicate updates are not supported. Found
+# archives X and Y …") names no fix. Each item's first .dmg enclosure is the update itself; the
+# rest are .delta.
+feed_builds=""
+if [ -f "$STAGE/$APPCAST_NAME" ]; then
+  feed_builds="$(awk '
+    /<item[ >]/ { v = ""; f = "" }
+    match($0, /<sparkle:version>[0-9]+/)      { v = substr($0, RSTART + 17, RLENGTH - 17) }
+    f == "" && match($0, /url="[^"]*\.dmg"/)  { f = substr($0, RSTART + 5, RLENGTH - 6); sub(/.*\//, "", f) }
+    /<\/item>/ { if (v != "" && f != "") print v "\t" f }
+  ' "$STAGE/$APPCAST_NAME")"
+fi
+
 staged=0
 for dmg in "${dist_dmgs[@]}"; do
   base="$(basename "$dmg")"
@@ -128,6 +144,24 @@ for dmg in "${dist_dmgs[@]}"; do
   if [ -e "$STAGE/old_updates/$base" ]; then
     rm -f "$STAGE/$base"
     continue
+  fi
+  # A NEW DMG whose build number the feed already publishes under a different name can never be
+  # shipped: Sparkle identifies an update by CFBundleVersion alone, so the two are the same update
+  # to every client, and staging it only makes generate_appcast fail on the whole feed. Refuse it
+  # here, where we can say which file has to go. (release-macos.sh checks the same invariant before
+  # it builds; this catches a stray DMG already sitting in dist/ — e.g. left by a release that
+  # minted a duplicate build before that check existed.)
+  build="$(printf '%s' "${base%.dmg}" | sed -E 's/.*\.([0-9]+)$/\1/')"
+  clash="$(printf '%s\n' "$feed_builds" | awk -F'\t' -v b="$build" '$1 == b { print $2; exit }')"
+  if [ -n "$clash" ] && [ "$clash" != "$base" ]; then
+    cat >&2 <<EOF
+generate-appcast: $base reuses build $build, already published as $clash.
+
+Sparkle keys an update on its build number (CFBundleVersion), so only one of these two can ever
+exist in the feed — and it must be the one already signed and published, $clash.
+Move $base out of dist/ (it is unpublishable under that name) and release a new build number.
+EOF
+    exit 1
   fi
   [ -e "$STAGE/$base" ] || ln "$dmg" "$STAGE/$base" 2>/dev/null || cp "$dmg" "$STAGE/$base"
   staged=$((staged + 1))
