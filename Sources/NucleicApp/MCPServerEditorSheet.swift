@@ -231,8 +231,9 @@ struct MCPServerEditorSheet: View {
     }
 
     @ViewBuilder private var valueRows: some View {
-        ForEach($draft.values) { $row in
-            MCPServerValueRow(row: $row, transport: draft.transport, remove: remove)
+        // `{ row in }`, not `{ $row in }`: see MCPServerValueRow.
+        ForEach($draft.values) { row in
+            MCPServerValueRow(row: row, transport: draft.transport, remove: remove)
         }
         Button { draft.values.append(.init()) } label: {
             Label(draft.transport == .stdio ? "Add Variable" : "Add Header", systemImage: "plus")
@@ -253,11 +254,17 @@ struct MCPServerEditorSheet: View {
 
 /// One environment variable / header row.
 ///
-/// Kept as its own view rather than inlined into the sheet's `ForEach` body: written inline, the
-/// row's nested closures (a delete button whose action closes over another closure) crash
-/// swift-frontend in the optimized build with "LocalDiscriminator is set multiple times". Deletion
-/// is passed in as a plain function for the same reason — it keeps the `ForEach` body free of
-/// nested closures.
+/// Exists because of a swift-frontend crash on the pinned 6.4 snapshot: a `ForEach($binding)` body
+/// written with the `$row` binding shorthand asserts "LocalDiscriminator is set multiple times" as
+/// soon as that body contains *any* closure — a button action, or even a bare function reference
+/// passed as an argument, which the type checker wraps in an implicit one. Reduced against the
+/// snapshot: the shorthand is the trigger (`{ row in }` with the same nested closures compiles),
+/// and it fires at `-Onone` as well as `-O`.
+///
+/// So the sheet's `ForEach` binds `row` the long way and hands the `Binding` down here, where the
+/// row's own closures sit in an ordinary `body` and the shorthand's `$row` is just this view's
+/// projected value. Deletion arrives as a function rather than a closure literal for the same
+/// reason.
 private struct MCPServerValueRow: View {
     @Binding var row: MCPServerDraft.Value
     let transport: MCPServerDraft.Transport
