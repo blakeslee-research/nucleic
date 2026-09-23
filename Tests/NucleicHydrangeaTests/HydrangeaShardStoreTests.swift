@@ -1686,20 +1686,112 @@ struct HydrangeaShardStoreTests {
         #expect(usage.bytes >= a.byteCount + b.byteCount)
     }
 
-    /// The tally is rate-limited so a polling viewer can't rewalk tens of thousands of blobs
-    /// every tick — but each refresh is a fresh walk, so the numbers can't drift from disk.
-    @Test func usageIsRateLimitedButNeverDrifts() async throws {
-        let store = makeStore(root: try tempRoot())
+    /// A fresh store over the same directory measures from scratch — the ground truth an
+    /// incrementally maintained account has to agree with.
+    private func expectAccountMatchesFreshWalk(
+        _ store: HydrangeaShardStore, root: URL,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) async throws {
+        let fresh = makeStore(root: root)
+        let accounted = await store.usage(project: projectUUID)
+        let walked = await fresh.usage(project: projectUUID)
+        #expect(accounted == walked, sourceLocation: sourceLocation)
+        let accountedTotal = try await store.strictTotalUsage()
+        let walkedTotal = try await fresh.strictTotalUsage()
+        #expect(accountedTotal == walkedTotal, sourceLocation: sourceLocation)
+    }
+
+    /// Usage is measured once and then moved by exactly what each store mutation changed. A
+    /// polled store used to be re-walked every few seconds, which on a replica holding hundreds of
+    /// thousands of blobs read terabytes of filesystem metadata a day; this pins both halves —
+    /// the figures stay exact, and no further walk happens.
+    @Test func usageAccountFollowsEveryMutationWithoutRewalking() async throws {
+        let root = try tempRoot()
+        let store = makeStore(root: root)
+        _ = await store.usage(project: projectUUID)
+        #expect(await store.usageMeasurementCount == 1)
+
+        let a = try await putShard(store, payload: "account one")
+        let b = try await putShard(store, payload: "account two")
+        try await putManifest(
+            store, stream: .history, sessionID: nil, gen: 1, seq: 1, shards: [a, b])
+        #expect(await store.usage(project: projectUUID).shardCount == 2)
+        #expect(await store.usage(project: projectUUID).manifestCount == 1)
+        try await expectAccountMatchesFreshWalk(store, root: root)
+
+        // Same-size corruption, so the only change on disk is the store's own quarantine move.
+        let file = blobURL(root: root, kind: "objects", id: a.id)
+        var bytes = try Data(contentsOf: file)
+        bytes[bytes.count / 2] ^= 0xFF
+        try bytes.write(to: file)
+        #expect(await store.shard(id: a.id, projectUUID: projectUUID) == nil)
+        #expect(await store.usage(project: projectUUID).quarantinedCount == 1)
+        try await expectAccountMatchesFreshWalk(store, root: root)
+
+        try backdateFiles(in: root, to: Date().addingTimeInterval(-3600))
+        let report = await store.collectGarbage(
+            project: projectUUID, policy: HydrangeaRetention(sweepMinAge: 60),
+            mode: .orphanOnly)
+        #expect(report.shardFilesRemoved + report.manifestFilesRemoved
+            + report.quarantineFilesRemoved > 0)
+        try await expectAccountMatchesFreshWalk(store, root: root)
+
+        let streamKey = HydrangeaStreamKey(
+            projectUUID: projectUUID, stream: .worktreeSnapshot, sessionID: "s1")
+        try await store.advanceHead(HydrangeaHead(
+            key: streamKey, manifestID: "m-1-1", ownerGeneration: 1, snapshotSeq: 1))
+        try await store.advanceHead(HydrangeaHead(
+            key: streamKey, manifestID: "m-1-2-longer", ownerGeneration: 1, snapshotSeq: 2))
+        try await store.writeHoldingLedger(HydrangeaHoldingLedger(
+            projectUUID: projectUUID, holdingReason: .replica, updatedAt: Date()))
+        try await expectAccountMatchesFreshWalk(store, root: root)
+
+        #expect(await store.usageMeasurementCount == 1)
+    }
+
+    /// The account only sees the store's own mutations; a periodic re-measure bounds how long an
+    /// edit made behind its back can go unseen.
+    @Test func usageAccountReconcilesExternalEditsOnItsInterval() async throws {
+        let root = try tempRoot()
+        let store = makeStore(root: root)
         let t0 = Date()
-        _ = try await putShard(store, payload: "first")
+        _ = try await putShard(store, payload: "measured")
         #expect(await store.usage(project: projectUUID, now: t0).shardCount == 1)
 
-        _ = try await putShard(store, payload: "second")
-        // Inside the TTL: the cached tally is served, so the new shard isn't visible yet.
+        let stray = blobURL(root: root, kind: "objects", id: String(repeating: "ab", count: 32))
+        try FileManager.default.createDirectory(
+            at: stray.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("stray".utf8).write(to: stray)
         #expect(await store.usage(project: projectUUID, now: t0).shardCount == 1)
-        // Past it: rewalked from the filesystem, which is the only source of truth.
-        let later = t0.addingTimeInterval(HydrangeaShardStore.usageCacheTTL + 1)
+
+        let later = t0.addingTimeInterval(HydrangeaShardStore.usageReconcileInterval + 1)
         #expect(await store.usage(project: projectUUID, now: later).shardCount == 2)
+        #expect(await store.usageMeasurementCount == 2)
+    }
+
+    /// A walk that fails must not turn into a walk on every query: the failure is remembered
+    /// for the retry interval, and the viewer gets the lenient tally meanwhile.
+    @Test func failedUsageMeasurementIsNotRetriedOnEveryQuery() async throws {
+        let root = try tempRoot()
+        let store = makeStore(root: root)
+        _ = try await putShard(store, payload: "beside a dangling link")
+        let link = root.appendingPathComponent(projectUUID.uuidString, isDirectory: true)
+            .appendingPathComponent("dangling")
+        try FileManager.default.createSymbolicLink(
+            at: link, withDestinationURL: root.appendingPathComponent("nowhere"))
+
+        let t0 = Date()
+        await #expect(throws: (any Error).self) { _ = try await store.strictTotalUsage(now: t0) }
+        await #expect(throws: (any Error).self) {
+            _ = try await store.strictTotalUsage(now: t0.addingTimeInterval(1))
+        }
+        #expect(await store.usage(project: projectUUID, now: t0).shardCount == 1)
+        #expect(await store.usageMeasurementCount == 1)
+
+        try FileManager.default.removeItem(at: link)
+        let later = t0.addingTimeInterval(HydrangeaShardStore.usageMeasurementRetryInterval + 1)
+        #expect(try await store.strictTotalUsage(now: later).bytesTotal > 0)
+        #expect(await store.usageMeasurementCount == 2)
     }
 
     @Test func evictClearsTheUsageTally() async throws {
@@ -1708,7 +1800,7 @@ struct HydrangeaShardStoreTests {
         _ = try await putShard(store, payload: "evict me")
         #expect(await store.usage(project: projectUUID, now: t0).shardCount == 1)
         try await store.evict(project: projectUUID)
-        // Same instant, so only invalidation (not the TTL) can make this honest.
+        // Same instant, so only dropping the account (not its reconcile interval) is honest.
         #expect(await store.usage(project: projectUUID, now: t0).isEmpty)
     }
 

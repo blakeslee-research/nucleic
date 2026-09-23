@@ -87,9 +87,18 @@ public actor HydrangeaShardStore {
     /// have landed. GC never consults it — it strict-loads, so an unreadable ledger blocks the
     /// pass instead of being papered over by a cached predecessor.
     private var retentionLedgerCache: [UUID: HydrangeaRetentionLedger] = [:]
-    /// Last computed ``usage(project:now:)`` per project, with when it was walked — see
-    /// ``usageCacheTTL``. Purely a rate limiter on the directory walk; never a source of truth.
-    private var usageCache: [UUID: (usage: HydrangeaStoreUsage, computedAt: Date)] = [:]
+    /// Exact per-project usage: measured by one directory walk, then kept current by every
+    /// mutation this actor makes (see ``accounted(_:body:)``). Absent means "not measured yet" —
+    /// the next query walks. Re-measured after ``usageReconcileInterval`` regardless, so an edit
+    /// made behind the store's back cannot skew the figures for longer than that.
+    private var usageAccounts: [UUID: HydrangeaUsageAccount] = [:]
+    /// A project whose strict measurement failed, with when and a lenient legacy tally to show in
+    /// its place. Retried only after ``usageMeasurementRetryInterval``: a walk that fails every
+    /// time must not become a walk on every query.
+    private var usageMeasurementFailures: [UUID: HydrangeaUsageMeasurementFailure] = [:]
+    /// Full project walks performed. Test observability for the "measure once, then account"
+    /// invariant; never consulted by production logic.
+    private(set) var usageMeasurementCount = 0
     /// Counted across complete multi-call operations. The increment/check contain no suspension
     /// point, so either an operation has acquired its lease or GC has begun its synchronous pass.
     private var projectActivityCounts: [UUID: Int] = [:]
@@ -506,7 +515,7 @@ public actor HydrangeaShardStore {
             if let normalized {
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = [.sortedKeys]
-                try Self.atomicWrite(
+                try accountedAtomicWrite(
                     try encoder.encode(normalized), to: retentionLedgerURL(projectUUID))
             }
             // Exactly one encoded map and one atomic replacement publishes both candidates.
@@ -941,7 +950,6 @@ public actor HydrangeaShardStore {
             return report
         }
 
-        var deletedAnything = false
         func recordFailure(_ candidate: Candidate, kind: HydrangeaGCDeletionFailure.Kind, _ error: Error) {
             report.deletionFailures += 1
             guard report.deletionFailureSamples.count < HydrangeaGCProjectReport.maximumFailureSamples
@@ -954,8 +962,7 @@ public actor HydrangeaShardStore {
         // payload this pass already removed. A failed manifest delete dynamically protects shards.
         for candidate in manifestCandidates {
             do {
-                try removeItem(candidate.url)
-                deletedAnything = true
+                try accountedRemove(candidate.url)
                 report.manifestFilesRemoved += 1
                 report.manifestBytesRemoved += candidate.bytes
             } catch {
@@ -978,8 +985,7 @@ public actor HydrangeaShardStore {
         }
         for candidate in actionableShardCandidates {
             do {
-                try removeItem(candidate.url)
-                deletedAnything = true
+                try accountedRemove(candidate.url)
                 report.shardFilesRemoved += 1
                 report.shardBytesRemoved += candidate.bytes
             } catch {
@@ -991,15 +997,13 @@ public actor HydrangeaShardStore {
         report.quarantineBytesEligible = quarantineCandidates.reduce(0) { $0 + $1.bytes }
         for candidate in quarantineCandidates {
             do {
-                try removeItem(candidate.url)
-                deletedAnything = true
+                try accountedRemove(candidate.url)
                 report.quarantineFilesRemoved += 1
                 report.quarantineBytesRemoved += candidate.bytes
             } catch {
                 recordFailure(candidate, kind: .quarantine, error)
             }
         }
-        if deletedAnything { usageCache[project] = nil }
         report.fullMode = fullModeDetail
         return report
     }
@@ -1283,38 +1287,41 @@ public actor HydrangeaShardStore {
 
     // MARK: - Usage (spec §12 — what the Hydrangea Viewer reports)
 
-    /// How long a computed usage tally is served before the directories are walked again.
-    /// The viewer polls faster than this on purpose: heads and peer lag stay live, while the
-    /// blob counts — which move slowly and cost a full directory walk on a store holding tens
-    /// of thousands of blobs — refresh on their own, slower cadence.
-    static let usageCacheTTL: TimeInterval = 10
-
-    /// Blob counts + bytes on disk for one project. A directory walk, never a decrypt: this
-    /// needs no project key, so a keyless mirror can still report honestly what it is holding.
+    /// How long a measured usage account is trusted before the project is walked again. The
+    /// account is exact for every mutation this actor makes, so this only bounds how long an edit
+    /// made *behind* the store's back (or a temp file a failed cleanup left) can go unseen.
     ///
-    /// Recomputed from the filesystem at most every ``usageCacheTTL``, so a viewer polling on a
-    /// short cadence can't starve the producer of this actor — and because each refresh is a
-    /// fresh walk rather than a running total, the figures can never drift from what's on disk.
+    /// It is deliberately hours, not seconds. A walk costs one metadata read per file, and a
+    /// replica store holds hundreds of thousands of blobs: re-walking on a seconds cadence read
+    /// terabytes of filesystem metadata a day off a mostly idle disk.
+    static let usageReconcileInterval: TimeInterval = 6 * 60 * 60
+
+    /// How long a failed strict measurement is reported as failed before it is attempted again.
+    static let usageMeasurementRetryInterval: TimeInterval = 5 * 60
+
+    /// Blob counts + bytes on disk for one project. Never a decrypt: this needs no project key,
+    /// so a keyless mirror can still report honestly what it is holding.
+    ///
+    /// Served from the project's usage account, which is measured once and then moved by exactly
+    /// what each store mutation changed on disk — so polling it costs nothing, and the figures
+    /// match a fresh walk. A project whose strict walk fails reports a lenient tally instead.
     public func usage(project: UUID, now: Date = Date()) -> HydrangeaStoreUsage {
-        if let cached = usageCache[project],
-            now.timeIntervalSince(cached.computedAt) < Self.usageCacheTTL
-        {
-            return cached.usage
+        do {
+            let account = try accountedUsage(project, now: now)
+            return HydrangeaStoreUsage(
+                shardCount: account.shardCount,
+                manifestCount: account.manifestCount,
+                quarantinedCount: account.quarantinedCount,
+                bytes: account.blobBytes)
+        } catch {
+            return usageMeasurementFailures[project]?.fallback ?? HydrangeaStoreUsage()
         }
-        let objects = tally(objectsDir(project))
-        let manifests = tally(manifestsDir(project))
-        let usage = HydrangeaStoreUsage(
-            shardCount: objects.live,
-            manifestCount: manifests.live,
-            quarantinedCount: objects.quarantined + manifests.quarantined,
-            bytes: objects.bytes + manifests.bytes)
-        usageCache[project] = (usage, now)
-        return usage
     }
 
-    /// Recursive count/size of a fan-out directory, splitting `quarantine/` out from the live
+    /// Lenient count/size of a fan-out directory, splitting `quarantine/` out from the live
     /// blobs — quarantined bytes are still on disk, but this holder has stopped claiming them
-    /// (§7.2), so they must not inflate the "held" counts.
+    /// (§7.2), so they must not inflate the "held" counts. Only the fallback for a project whose
+    /// strict walk fails; the classification matches ``HydrangeaUsageAccount/Kind``.
     private func tally(_ dir: URL) -> (live: Int, quarantined: Int, bytes: UInt64) {
         let keys: [URLResourceKey] = [.fileSizeKey, .isRegularFileKey]
         guard let walker = FileManager.default.enumerator(
@@ -1367,13 +1374,21 @@ public actor HydrangeaShardStore {
         return projects.sorted { $0.uuidString < $1.uuidString }
     }
 
-    /// Uncached logical bytes for every regular file below every project directory. This includes
+    /// Logical bytes for every regular file below every project directory. This includes
     /// quarantine and all per-project bookkeeping, and fails closed on an incomplete walk.
-    public func strictTotalUsage() throws -> HydrangeaStoreTotalUsage {
+    ///
+    /// The project inventory is listed fresh on every call; each project's bytes come from its
+    /// usage account (see ``usage(project:now:)``), so a call costs one directory listing rather
+    /// than a walk of every file the store holds.
+    public func strictTotalUsage(now: Date = Date()) throws -> HydrangeaStoreTotalUsage {
+        let projects = try strictKnownProjects()
+        let present = Set(projects)
+        usageAccounts = usageAccounts.filter { present.contains($0.key) }
+        usageMeasurementFailures = usageMeasurementFailures.filter { present.contains($0.key) }
         var bytesByProject: [UUID: UInt64] = [:]
         var bytesTotal: UInt64 = 0
-        for project in try strictKnownProjects() {
-            let bytes = try strictLogicalSize(of: projectDir(project))
+        for project in projects {
+            let bytes = try accountedUsage(project, now: now).totalBytes
             bytesByProject[project] = bytes
             let sum = bytesTotal.addingReportingOverflow(bytes)
             guard !sum.overflow else {
@@ -1469,8 +1484,8 @@ public actor HydrangeaShardStore {
         let validated = try ledger.validated()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        try writeHeads(try encoder.encode(validated), holdingLedgerURL(validated.projectUUID))
-        usageCache[validated.projectUUID] = nil
+        try accountedWriteHeads(
+            try encoder.encode(validated), to: holdingLedgerURL(validated.projectUUID))
     }
 
     public func evictionHistory() -> HydrangeaEvictionHistoryState {
@@ -1552,7 +1567,7 @@ public actor HydrangeaShardStore {
             if case .unreadable(let message) = holdingLedger(project: project) {
                 return .unreadable(message)
             }
-            let bytesBefore = try strictLogicalSize(of: projectDir(project))
+            let bytesBefore = try accountedUsage(project, now: Date()).totalBytes
             var history = try loadEvictionHistoryStrict()
                 ?? HydrangeaEvictionHistory(v: HydrangeaEvictionHistory.version, records: [])
             let token = UUID()
@@ -1563,7 +1578,7 @@ public actor HydrangeaShardStore {
             try persistEvictionHistory(history)
             pendingEvictions[project] = token
             do {
-                try writeHeads(savedHeadsData, evictingHeadsURL(project))
+                try accountedWriteHeads(savedHeadsData, to: evictingHeadsURL(project))
                 try persistHeads([:], projectUUID: project)
             } catch {
                 headsCache[project] = nil
@@ -1599,11 +1614,13 @@ public actor HydrangeaShardStore {
         let dir = projectDir(prepared.projectUUID)
         if try projectDirectoryExists(prepared.projectUUID) {
             // Synchronous actor-isolated check + removal: no lease can be admitted between them.
+            // Forgotten first, so a removal that fails halfway is re-measured, not trusted.
+            forgetUsage(prepared.projectUUID)
             try removeItem(dir)
         }
         headsCache[prepared.projectUUID] = nil
         retentionLedgerCache[prepared.projectUUID] = nil
-        usageCache[prepared.projectUUID] = nil
+        forgetUsage(prepared.projectUUID)
 
         history.records[index].state = .completed
         history.records[index].completedAt = Date()
@@ -1649,7 +1666,7 @@ public actor HydrangeaShardStore {
                 throw HydrangeaStoreError.evictionRestoreUnsafe(project: project, reason: reason)
             }
         }
-        try writeHeads(parked, headsURL(project))
+        try accountedWriteHeads(parked, to: headsURL(project))
         history.records.remove(at: index)
         try persistEvictionHistory(history)
         pendingEvictions[project] = nil
@@ -1659,7 +1676,7 @@ public actor HydrangeaShardStore {
         // The reverse order left a record with no sidecar, and the next recovery read that as
         // "prepare crashed before parking the heads" and finalized an intact project.
         if FileManager.default.fileExists(atPath: saved.path) {
-            try FileManager.default.removeItem(at: saved)
+            try accounted(saved) { try FileManager.default.removeItem(at: saved) }
         }
     }
 
@@ -1692,7 +1709,7 @@ public actor HydrangeaShardStore {
                         pendingEvictions[record.projectUUID] = nil
                         headsCache[record.projectUUID] = nil
                         retentionLedgerCache[record.projectUUID] = nil
-                        usageCache[record.projectUUID] = nil
+                        forgetUsage(record.projectUUID)
                         report.finalized.append(record.projectUUID)
                     }
                 } catch {
@@ -1719,7 +1736,7 @@ public actor HydrangeaShardStore {
         for project in (try? strictKnownProjects()) ?? [] where pendingEvictions[project] == nil {
             let saved = evictingHeadsURL(project)
             guard FileManager.default.fileExists(atPath: saved.path) else { continue }
-            try? FileManager.default.removeItem(at: saved)
+            accounted(saved) { try? FileManager.default.removeItem(at: saved) }
         }
     }
 
@@ -1763,7 +1780,7 @@ public actor HydrangeaShardStore {
         }
 
         if let restorable {
-            try writeHeads(restorable, headsURL(project))
+            try accountedWriteHeads(restorable, to: headsURL(project))
             // Same ordering rule as `cancelEviction`: the record is removed before the sidecar, so
             // a crash in between leaves stale residue (swept) rather than a prepared record with
             // nothing parked behind it (which the next recovery would finalize).
@@ -1772,14 +1789,14 @@ public actor HydrangeaShardStore {
             pendingEvictions[project] = nil
             headsCache[project] = nil
             if FileManager.default.fileExists(atPath: saved.path) {
-                try FileManager.default.removeItem(at: saved)
+                try accounted(saved) { try FileManager.default.removeItem(at: saved) }
             }
             return .restored
         }
 
         try persistHeads([:], projectUUID: project)
         if FileManager.default.fileExists(atPath: saved.path) {
-            try FileManager.default.removeItem(at: saved)
+            try accounted(saved) { try FileManager.default.removeItem(at: saved) }
         }
         history.records[index].state = .completed
         history.records[index].completedAt = Date()
@@ -1789,7 +1806,6 @@ public actor HydrangeaShardStore {
         pendingEvictions[project] = nil
         headsCache[project] = nil
         retentionLedgerCache[project] = nil
-        usageCache[project] = nil
         return .finalized(unsafeReason)
     }
 
@@ -1873,40 +1889,176 @@ public actor HydrangeaShardStore {
             throw HydrangeaStoreError.evictionPending(project)
         }
         let dir = projectDir(project)
+        forgetUsage(project)
         if FileManager.default.fileExists(atPath: dir.path) {
             try FileManager.default.removeItem(at: dir)
         }
         headsCache[project] = nil
         retentionLedgerCache[project] = nil
-        usageCache[project] = nil
+        forgetUsage(project)
     }
 
-    private func strictLogicalSize(of directory: URL) throws -> UInt64 {
-        let directoryValues = try directory.resourceValues(forKeys: [.isDirectoryKey])
-        guard directoryValues.isDirectory == true else {
-            throw HydrangeaStoreError.io("usage root is not a directory: \(directory.path)")
+    // MARK: - Usage accounting
+
+    /// The project's usage account, measured by a strict walk when it is missing or older than
+    /// ``usageReconcileInterval``. A failed walk throws, and keeps throwing without re-walking
+    /// until ``usageMeasurementRetryInterval`` has passed.
+    private func accountedUsage(_ project: UUID, now: Date) throws -> HydrangeaUsageAccount {
+        if let account = usageAccounts[project],
+           now.timeIntervalSince(account.measuredAt) < Self.usageReconcileInterval
+        {
+            return account
         }
-        var total: UInt64 = 0
-        let entries = try FileManager.default.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .fileSizeKey],
-            options: [])
-        for entry in entries {
-            let values = try entry.resourceValues(
-                forKeys: [.isDirectoryKey, .isRegularFileKey, .fileSizeKey])
-            let bytes: UInt64
-            if values.isDirectory == true {
-                bytes = try strictLogicalSize(of: entry)
-            } else if values.isRegularFile == true, let fileSize = values.fileSize, fileSize >= 0 {
-                bytes = UInt64(fileSize)
-            } else {
-                throw HydrangeaStoreError.io("usage entry has unsupported type: \(entry.path)")
+        if let failure = usageMeasurementFailures[project],
+           abs(now.timeIntervalSince(failure.at)) < Self.usageMeasurementRetryInterval
+        {
+            throw HydrangeaStoreError.io(failure.message)
+        }
+        do {
+            let account = try measureUsage(project, now: now)
+            usageAccounts[project] = account
+            usageMeasurementFailures[project] = nil
+            return account
+        } catch {
+            usageAccounts[project] = nil
+            let objects = tally(objectsDir(project))
+            let manifests = tally(manifestsDir(project))
+            usageMeasurementFailures[project] = HydrangeaUsageMeasurementFailure(
+                message: String(describing: error), at: now,
+                fallback: HydrangeaStoreUsage(
+                    shardCount: objects.live,
+                    manifestCount: manifests.live,
+                    quarantinedCount: objects.quarantined + manifests.quarantined,
+                    bytes: objects.bytes &+ manifests.bytes))
+            throw error
+        }
+    }
+
+    /// One strict walk of the project directory. Every regular file counts toward
+    /// ``HydrangeaUsageAccount/totalBytes``; any entry that is neither a directory nor a regular file, an
+    /// unreadable directory, or an overflow fails the whole measurement.
+    private func measureUsage(_ project: UUID, now: Date) throws -> HydrangeaUsageAccount {
+        usageMeasurementCount += 1
+        var account = HydrangeaUsageAccount(measuredAt: now)
+        guard try projectDirectoryExists(project) else { return account }
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .fileSizeKey]
+        func walk(_ directory: URL, relative: [String]) throws {
+            let entries = try FileManager.default.contentsOfDirectory(
+                at: directory, includingPropertiesForKeys: keys, options: [])
+            for entry in entries {
+                let values = try entry.resourceValues(forKeys: Set(keys))
+                let path = relative + [entry.lastPathComponent]
+                if values.isDirectory == true {
+                    try walk(entry, relative: path)
+                } else if values.isRegularFile == true, let size = values.fileSize, size >= 0 {
+                    guard account.add(UInt64(size), kind: HydrangeaUsageAccount.Kind(relativePath: path))
+                    else { throw HydrangeaStoreError.io("project usage exceeds UInt64") }
+                } else {
+                    throw HydrangeaStoreError.io("usage entry has unsupported type: \(entry.path)")
+                }
             }
-            let sum = total.addingReportingOverflow(bytes)
-            guard !sum.overflow else { throw HydrangeaStoreError.io("project usage exceeds UInt64") }
-            total = sum.partialValue
         }
-        return total
+        try walk(projectDir(project), relative: [])
+        return account
+    }
+
+    /// Drop a project's account and any remembered failure: the next query measures afresh.
+    /// For whole-directory removals, which no per-file delta can describe.
+    private func forgetUsage(_ project: UUID) {
+        usageAccounts[project] = nil
+        usageMeasurementFailures[project] = nil
+    }
+
+    /// The project a store path belongs to, and the path's components below the project
+    /// directory. `nil` for anything outside a project (the store root's own files).
+    private func usageLocation(of url: URL) -> (project: UUID, relativePath: [String])? {
+        let rootComponents = root.standardizedFileURL.pathComponents
+        let components = url.standardizedFileURL.pathComponents
+        guard components.count > rootComponents.count + 1,
+              Array(components.prefix(rootComponents.count)) == rootComponents,
+              let project = UUID(uuidString: components[rootComponents.count])
+        else { return nil }
+        return (project, Array(components.dropFirst(rootComponents.count + 1)))
+    }
+
+    /// Run one filesystem mutation of the files at `urls` and move the owning projects' usage
+    /// accounts by exactly what it changed. Each file is statted before and after — the after
+    /// side even when `body` throws, since a failed write or removal may still have changed the
+    /// disk — so the account follows what *happened*, not what was intended. A path whose state
+    /// cannot be read, or a delta that would drive the account negative, drops the account so the
+    /// next query re-measures instead of trusting a figure that no longer adds up.
+    ///
+    /// Projects with no account yet are not statted at all: their first query walks anyway.
+    @discardableResult
+    private func accounted<T>(_ urls: URL..., body: () throws -> T) rethrows -> T {
+        let tracked = urls.compactMap { url -> (url: URL, project: UUID, kind: HydrangeaUsageAccount.Kind)? in
+            guard let location = usageLocation(of: url),
+                  usageAccounts[location.project] != nil
+            else { return nil }
+            return (url, location.project, HydrangeaUsageAccount.Kind(relativePath: location.relativePath))
+        }
+        guard !tracked.isEmpty else { return try body() }
+        let before = tracked.map { accountedFileState($0.url) }
+        defer {
+            for (index, entry) in tracked.enumerated() {
+                applyUsageDelta(
+                    project: entry.project, kind: entry.kind,
+                    from: before[index], to: accountedFileState(entry.url))
+            }
+        }
+        return try body()
+    }
+
+    private func accountedAtomicWrite(_ data: Data, to url: URL) throws {
+        try accounted(url) { try Self.atomicWrite(data, to: url) }
+    }
+
+    private func accountedWriteHeads(_ data: Data, to url: URL) throws {
+        try accounted(url) { try writeHeads(data, url) }
+    }
+
+    private func accountedRemove(_ url: URL) throws {
+        try accounted(url) { try removeItem(url) }
+    }
+
+    private enum AccountedFileState {
+        case absent
+        case file(UInt64)
+        /// Unreadable, or not a regular file: no delta can be trusted.
+        case unknown
+    }
+
+    /// `attributesOfItem` rather than URL resource values: those are cached on the URL, and the
+    /// whole point here is to see the same path before and after it changed.
+    private func accountedFileState(_ url: URL) -> AccountedFileState {
+        do {
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular,
+                  let size = (attributes[.size] as? NSNumber)?.uint64Value
+            else { return .unknown }
+            return .file(size)
+        } catch {
+            return isMissingFileError(error) ? .absent : .unknown
+        }
+    }
+
+    private func applyUsageDelta(
+        project: UUID, kind: HydrangeaUsageAccount.Kind,
+        from old: AccountedFileState, to new: AccountedFileState
+    ) {
+        guard var account = usageAccounts[project] else { return }
+        var consistent = true
+        switch old {
+        case .absent: break
+        case .file(let bytes): consistent = consistent && account.remove(bytes, kind: kind)
+        case .unknown: consistent = false
+        }
+        switch new {
+        case .absent: break
+        case .file(let bytes): consistent = consistent && account.add(bytes, kind: kind)
+        case .unknown: consistent = false
+        }
+        usageAccounts[project] = consistent ? account : nil
     }
 
     private func projectDirectoryExists(_ project: UUID) throws -> Bool {
@@ -1940,7 +2092,7 @@ public actor HydrangeaShardStore {
         }
         let dst = blobURL(expectedID, in: dir)
         if FileManager.default.fileExists(atPath: dst.path) { return }  // idempotent
-        try Self.atomicWrite(ciphertext, to: dst)
+        try accountedAtomicWrite(ciphertext, to: dst)
     }
 
     private func verifiedRead(id: String, in dir: URL) -> Data? {
@@ -1957,8 +2109,10 @@ public actor HydrangeaShardStore {
         let qDir = dir.appendingPathComponent("quarantine", isDirectory: true)
         try? FileManager.default.createDirectory(at: qDir, withIntermediateDirectories: true)
         let dst = qDir.appendingPathComponent(url.lastPathComponent)
-        try? FileManager.default.removeItem(at: dst)
-        try? FileManager.default.moveItem(at: url, to: dst)
+        accounted(url, dst) {
+            try? FileManager.default.removeItem(at: dst)
+            try? FileManager.default.moveItem(at: url, to: dst)
+        }
     }
 
     /// Temp-in-destination-directory + fsync + `rename(2)`: a crash leaves either the old
@@ -2121,7 +2275,7 @@ public actor HydrangeaShardStore {
             }
             return $0.writerDeviceID < $1.writerDeviceID
         }
-        try Self.atomicWrite(try encoder.encode(sorted), to: writerEpochsURL(projectUUID))
+        try accountedAtomicWrite(try encoder.encode(sorted), to: writerEpochsURL(projectUUID))
     }
 
     private func headsURL(_ uuid: UUID) -> URL {
@@ -2184,7 +2338,7 @@ public actor HydrangeaShardStore {
             if let migratedLedger {
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = [.sortedKeys]
-                try Self.atomicWrite(
+                try accountedAtomicWrite(
                     try encoder.encode(migratedLedger.normalized()),
                     to: retentionLedgerURL(uuid))
             }
@@ -2389,7 +2543,7 @@ public actor HydrangeaShardStore {
     private func persistHeads(
         _ heads: [HydrangeaStoredHeadKey: HydrangeaHead], projectUUID: UUID
     ) throws {
-        try writeHeads(try encodedHeads(heads), headsURL(projectUUID))
+        try accountedWriteHeads(try encodedHeads(heads), to: headsURL(projectUUID))
     }
 
     fileprivate static func storedKeyPrecedes(
@@ -2800,7 +2954,7 @@ public actor HydrangeaShardStore {
             {
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = [.sortedKeys]
-                try Self.atomicWrite(
+                try accountedAtomicWrite(
                     try encoder.encode(normalizedLedger), to: retentionLedgerURL(projectUUID))
             }
         }
@@ -3142,7 +3296,7 @@ public actor HydrangeaShardStore {
         let validated = try index.validated()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        try Self.atomicWrite(
+        try accountedAtomicWrite(
             try encoder.encode(validated), to: historyBranchIndexURL(projectUUID))
     }
 }
@@ -3389,6 +3543,93 @@ public struct HydrangeaRetention: Sendable {
 /// What one project occupies in a member's store (spec §12's read-only view). Counts are of
 /// *blobs held*, so a quarantined blob is tallied apart from the live ones even though its
 /// bytes are still on disk — `bytes` is the honest disk footprint, `shardCount` the honest claim.
+/// Exact on-disk usage of one project, as ``HydrangeaShardStore`` maintains it between walks.
+struct HydrangeaUsageAccount: Equatable {
+    /// Where a file sits in the project layout, which decides which figures it moves.
+    enum Kind: Equatable {
+        case shard
+        case manifest
+        case quarantined
+        /// Bookkeeping, temp files, anything hidden: counted in ``totalBytes`` only.
+        case other
+
+        /// Mirrors the viewer's historic tally: non-hidden files at any depth below `objects/`
+        /// or `manifests/`, quarantined when their parent directory is `quarantine`.
+        init(relativePath path: [String]) {
+            guard path.count >= 2, !path.contains(where: { $0.hasPrefix(".") }) else {
+                self = .other
+                return
+            }
+            if path[path.count - 2] == "quarantine",
+               path[0] == "objects" || path[0] == "manifests"
+            {
+                self = .quarantined
+                return
+            }
+            switch path[0] {
+            case "objects": self = .shard
+            case "manifests": self = .manifest
+            default: self = .other
+            }
+        }
+    }
+
+    /// Every regular file below the project directory — ``HydrangeaShardStore/strictTotalUsage(now:)``.
+    var totalBytes: UInt64 = 0
+    var shardCount = 0
+    var manifestCount = 0
+    var quarantinedCount = 0
+    /// Shards, manifests and quarantine — ``HydrangeaStoreUsage/bytes``.
+    var blobBytes: UInt64 = 0
+    var measuredAt: Date
+
+    /// `false` on overflow, leaving the account unusable.
+    mutating func add(_ bytes: UInt64, kind: Kind) -> Bool {
+        let total = totalBytes.addingReportingOverflow(bytes)
+        guard !total.overflow else { return false }
+        totalBytes = total.partialValue
+        guard kind != .other else { return true }
+        let blob = blobBytes.addingReportingOverflow(bytes)
+        guard !blob.overflow else { return false }
+        blobBytes = blob.partialValue
+        switch kind {
+        case .shard: shardCount += 1
+        case .manifest: manifestCount += 1
+        case .quarantined: quarantinedCount += 1
+        case .other: break
+        }
+        return true
+    }
+
+    /// `false` when the file was never counted — the account has drifted from the disk.
+    mutating func remove(_ bytes: UInt64, kind: Kind) -> Bool {
+        guard totalBytes >= bytes else { return false }
+        totalBytes -= bytes
+        guard kind != .other else { return true }
+        guard blobBytes >= bytes else { return false }
+        blobBytes -= bytes
+        switch kind {
+        case .shard:
+            guard shardCount > 0 else { return false }
+            shardCount -= 1
+        case .manifest:
+            guard manifestCount > 0 else { return false }
+            manifestCount -= 1
+        case .quarantined:
+            guard quarantinedCount > 0 else { return false }
+            quarantinedCount -= 1
+        case .other: break
+        }
+        return true
+    }
+}
+
+struct HydrangeaUsageMeasurementFailure {
+    var message: String
+    var at: Date
+    var fallback: HydrangeaStoreUsage
+}
+
 public struct HydrangeaStoreUsage: Codable, Sendable, Equatable {
     public var shardCount: Int
     public var manifestCount: Int
