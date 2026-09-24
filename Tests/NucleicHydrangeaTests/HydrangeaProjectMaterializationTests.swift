@@ -832,9 +832,8 @@ struct HydrangeaProjectMaterializationTests {
                 pin, projectID: ProjectID(rawValue: diagnosticProjectUUID.uuidString),
                 repositoryPath: f.destination)
         }
-        #expect(diagnostics.values.map(\.reason) == [
-            .malformedKeyFile, .malformedKeyFile, .malformedKeyFile,
-        ])
+        // One per key read: the strict head load reads the key once, not once per helper.
+        #expect(diagnostics.values.map(\.reason) == [.malformedKeyFile, .malformedKeyFile])
     }
 
     @MainActor

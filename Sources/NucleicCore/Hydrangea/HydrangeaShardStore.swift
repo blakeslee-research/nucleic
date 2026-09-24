@@ -87,6 +87,17 @@ public actor HydrangeaShardStore {
     /// have landed. GC never consults it — it strict-loads, so an unreadable ledger blocks the
     /// pass instead of being papered over by a cached predecessor.
     private var retentionLedgerCache: [UUID: HydrangeaRetentionLedger] = [:]
+    /// The last strict head load per project, together with exactly what it was a function of:
+    /// the identity of both files it read and the project key it migrated with. Unlike
+    /// ``headsCache`` this is never trusted on its own — every hit re-stats both files, so an
+    /// edit made behind the store's back (a new inode, size, or mtime) still reloads, and a load
+    /// that fails is never remembered. Every mutation this actor makes under a project directory
+    /// drops the project's entry (see ``accounted(_:body:)``), because the migration also reads
+    /// manifests. Without it, every diagnostic poll re-decoded and re-migrated both files.
+    private var strictHeadsMemo: [UUID: StrictHeadsMemo] = [:]
+    /// Strict head loads that actually read and decoded `heads.json`. Test observability for
+    /// the memo; never consulted by production logic.
+    private(set) var strictHeadsDecodeCount = 0
     /// Exact per-project usage: measured by one directory walk, then kept current by every
     /// mutation this actor makes (see ``accounted(_:body:)``). Absent means "not measured yet" —
     /// the next query walks. Re-measured after ``usageReconcileInterval`` regardless, so an edit
@@ -803,18 +814,28 @@ public actor HydrangeaShardStore {
         var reachedManifestIDs = Set<String>()
         var reachedShardIDs = Set<String>()
         /// Marks one root set, returning the id whose closure this store cannot complete.
+        ///
+        /// A shard counts as present when it is a regular file of exactly the size its manifest
+        /// declares — metadata only, never its bytes. The mark used to read and re-hash every
+        /// reachable shard, so each pass re-read the project's entire object store: on a 117 GB
+        /// replica that was 117 GB of physical reads an hour, per project, forever. Content is
+        /// already proven where it can change: shards are content-addressed and immutable, `put`
+        /// verifies before the atomic rename, and every read re-verifies and quarantines a
+        /// mismatch — after which the file is gone and this mark refuses on the next pass. What
+        /// a size check cannot see is same-size bit rot nobody has read yet, and GC is the wrong
+        /// place to scrub for it: refusing to reclaim *unreachable* blobs does not repair it.
         func mark(roots: [String]) -> String? {
             var pending = roots.sorted(by: >)
             while let id = pending.popLast() {
                 guard let entry = manifests[id] else { return id }
                 guard reachedManifestIDs.insert(id).inserted else { continue }
-                for shard in entry.manifest.shards {
+                for shard in entry.manifest.shards where !reachedShardIDs.contains(shard.id) {
                     let shardURL = blobURL(shard.id, in: objectsDir(project))
                     guard let values = try? shardURL.resourceValues(
-                              forKeys: [.isRegularFileKey]),
+                              forKeys: [.isRegularFileKey, .fileSizeKey]),
                           values.isRegularFile == true,
-                          let blob = try? Data(contentsOf: shardURL),
-                          HydrangeaCrypto.blobID(blob) == shard.id
+                          let size = values.fileSize,
+                          UInt64(size) == shard.byteCount
                     else { return id }
                     reachedShardIDs.insert(shard.id)
                 }
@@ -1963,10 +1984,12 @@ public actor HydrangeaShardStore {
     }
 
     /// Drop a project's account and any remembered failure: the next query measures afresh.
-    /// For whole-directory removals, which no per-file delta can describe.
+    /// For whole-directory removals, which no per-file delta can describe — and which take the
+    /// files a strict head load was memoised against with them.
     private func forgetUsage(_ project: UUID) {
         usageAccounts[project] = nil
         usageMeasurementFailures[project] = nil
+        strictHeadsMemo[project] = nil
     }
 
     /// The project a store path belongs to, and the path's components below the project
@@ -1989,12 +2012,15 @@ public actor HydrangeaShardStore {
     /// next query re-measures instead of trusting a figure that no longer adds up.
     ///
     /// Projects with no account yet are not statted at all: their first query walks anyway.
+    ///
+    /// This is also the one place every file mutation under a project passes through, so it
+    /// drops the project's ``strictHeadsMemo`` entry too.
     @discardableResult
     private func accounted<T>(_ urls: URL..., body: () throws -> T) rethrows -> T {
         let tracked = urls.compactMap { url -> (url: URL, project: UUID, kind: HydrangeaUsageAccount.Kind)? in
-            guard let location = usageLocation(of: url),
-                  usageAccounts[location.project] != nil
-            else { return nil }
+            guard let location = usageLocation(of: url) else { return nil }
+            strictHeadsMemo[location.project] = nil
+            guard usageAccounts[location.project] != nil else { return nil }
             return (url, location.project, HydrangeaUsageAccount.Kind(relativePath: location.relativePath))
         }
         guard !tracked.isEmpty else { return try body() }
@@ -2300,14 +2326,39 @@ public actor HydrangeaShardStore {
     private func loadHeadsStrict(
         _ uuid: UUID, prospectiveHead: HydrangeaHead? = nil
     ) throws -> [HydrangeaStoredHeadKey: HydrangeaHead] {
+        // Statted before reading, so a file that changes mid-load leaves a memo that no longer
+        // matches and the next call reloads. A prospective head feeds the migration, so a load
+        // that carries one is neither answered from nor recorded in the memo.
+        let projectKey = keyProvider(uuid)
+        let headsFile = fileFingerprint(headsURL(uuid))
+        let ledgerFile = fileFingerprint(retentionLedgerURL(uuid))
+        if prospectiveHead == nil, let memo = strictHeadsMemo[uuid],
+           let headsFile, let ledgerFile,
+           memo.headsFile == headsFile, memo.ledgerFile == ledgerFile,
+           memo.projectKey == projectKey
+        {
+            return memo.heads
+        }
+        func remembered(
+            _ heads: [HydrangeaStoredHeadKey: HydrangeaHead]
+        ) -> [HydrangeaStoredHeadKey: HydrangeaHead] {
+            if prospectiveHead == nil, let headsFile, let ledgerFile {
+                strictHeadsMemo[uuid] = StrictHeadsMemo(
+                    heads: heads, headsFile: headsFile, ledgerFile: ledgerFile,
+                    projectKey: projectKey)
+            }
+            return heads
+        }
+
         let data: Data
         do {
             data = try Data(contentsOf: headsURL(uuid))
         } catch {
-            if isMissingFileError(error) { return [:] }
+            if isMissingFileError(error) { return remembered([:]) }
             throw error
         }
-        let decoded = try decodeHeadsResult(data, project: uuid)
+        strictHeadsDecodeCount += 1
+        let decoded = try decodeHeadsResult(data, project: uuid, projectKey: projectKey)
         // The ledger migration is allowed to read the head the caller is *about* to make durable,
         // because an incoming head often carries the only proof of a legacy page's lane. It is
         // never allowed to *persist* it: only `decoded.heads` is written below, so a tear between
@@ -2324,12 +2375,12 @@ public actor HydrangeaShardStore {
         let hasWriterDiscriminatedHeads = migrationHeads.keys.contains {
             HydrangeaStoredHeadKey.isWriterDiscriminated($0.streamKey)
         }
-        guard hasWriterDiscriminatedHeads else { return decoded.heads }
+        guard hasWriterDiscriminatedHeads else { return remembered(decoded.heads) }
         let existingLedger = try loadRetentionLedgerStrict(uuid)
         let migratedLedger = try migratedRetentionLedger(
-            existingLedger, heads: migrationHeads, project: uuid)
+            existingLedger, heads: migrationHeads, project: uuid, projectKey: projectKey)
         let needsRewrite = decoded.needsRewrite || migratedLedger != existingLedger
-        guard needsRewrite else { return decoded.heads }
+        guard needsRewrite else { return remembered(decoded.heads) }
 
         do {
             // Ledger first, heads second — Stage 2a's additive order. A tear here can only leave
@@ -2358,19 +2409,50 @@ public actor HydrangeaShardStore {
         var needsRewrite: Bool
     }
 
+    private struct StrictHeadsMemo {
+        var heads: [HydrangeaStoredHeadKey: HydrangeaHead]
+        var headsFile: FileFingerprint
+        var ledgerFile: FileFingerprint
+        var projectKey: HydrangeaCrypto.ProjectKey?
+    }
+
+    /// Enough of a file's identity to tell that it changed without reading it. Every write this
+    /// store makes is a rename onto the path, which always changes the inode.
+    private enum FileFingerprint: Equatable {
+        case absent
+        case file(device: UInt64, inode: UInt64, size: UInt64, modified: Date)
+    }
+
+    /// nil when the file's state cannot be read: such a load is never memoised.
+    private func fileFingerprint(_ url: URL) -> FileFingerprint? {
+        do {
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular,
+                  let device = (attributes[.systemNumber] as? NSNumber)?.uint64Value,
+                  let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value,
+                  let size = (attributes[.size] as? NSNumber)?.uint64Value,
+                  let modified = attributes[.modificationDate] as? Date
+            else { return nil }
+            return .file(device: device, inode: inode, size: size, modified: modified)
+        } catch {
+            return isMissingFileError(error) ? .absent : nil
+        }
+    }
+
     private func decodeHeads(
         _ data: Data, project uuid: UUID
     ) throws -> [HydrangeaStoredHeadKey: HydrangeaHead] {
-        try decodeHeadsResult(data, project: uuid).heads
+        try decodeHeadsResult(data, project: uuid, projectKey: keyProvider(uuid)).heads
     }
 
+    /// - Parameter projectKey: The caller's single read of the key, so one load never asks the
+    ///   provider — which reads key custody — more than once.
     private func decodeHeadsResult(
-        _ data: Data, project uuid: UUID
+        _ data: Data, project uuid: UUID, projectKey: HydrangeaCrypto.ProjectKey?
     ) throws -> DecodedHeadsResult {
         let list = try JSONDecoder().decode([HydrangeaHead].self, from: data)
         var map: [HydrangeaStoredHeadKey: HydrangeaHead] = [:]
         var needsRewrite = false
-        let projectKey = keyProvider(uuid)
         for original in list {
             var head = original
             guard head.key.projectUUID == uuid else {
@@ -2810,22 +2892,29 @@ public actor HydrangeaShardStore {
     private func migratedRetentionLedger(
         _ ledger: HydrangeaRetentionLedger?,
         heads: [HydrangeaStoredHeadKey: HydrangeaHead],
-        project: UUID
+        project: UUID, projectKey: HydrangeaCrypto.ProjectKey?
     ) throws -> HydrangeaRetentionLedger? {
         guard let ledger else { return nil }
-        let projectKey = keyProvider(project)
         var migrated = ledger
         var pages: [HydrangeaRetentionStreamLedger] = []
         var seen = Set<HydrangeaStoredHeadKey>()
         var changed = false
+        // Every page only ever looks at the lanes of its own stream. Scanning the whole head map
+        // per page made this pages × heads — millions of head copies for a large project, on
+        // every strict load. Buckets keep the map's iteration order, so `first` picks the same
+        // head the full scan did.
+        var lanesByStream: [HydrangeaStreamKey: [(key: HydrangeaStoredHeadKey, value: HydrangeaHead)]] = [:]
+        for lane in heads {
+            lanesByStream[lane.key.streamKey, default: []].append(lane)
+        }
 
         for original in ledger.streams {
             var page = original
+            let lanes = lanesByStream[page.key] ?? []
             if HydrangeaStoredHeadKey.isWriterDiscriminated(page.key), page.writerDeviceID == nil {
-                let candidates = heads.filter { storedKey, head in
-                    guard storedKey.streamKey == page.key else { return false }
+                let candidates = lanes.filter { lane in
                     guard let stamp = page.head else { return true }
-                    return stamp.matches(head)
+                    return stamp.matches(lane.value)
                 }
                 // A lane is taken from a manifest wherever a manifest can be opened. Counting
                 // lanes proves nothing on its own — "the only head on this stream right now" is a
@@ -2887,9 +2976,7 @@ public actor HydrangeaShardStore {
                     "retention-roots.json migration creates a duplicate stored head key")
             }
             if let stamp = page.head {
-                let matchingHead = heads.first {
-                    $0.key.streamKey == page.key && stamp.matches($0.value)
-                }
+                let matchingHead = lanes.first { stamp.matches($0.value) }
                 guard matchingHead?.key == nil || matchingHead?.key == storedKey else {
                     throw HydrangeaStoreError.io(
                         "retention-roots.json page is linked to another writer lane")
