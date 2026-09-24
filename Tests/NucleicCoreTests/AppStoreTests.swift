@@ -2240,6 +2240,82 @@ struct AppStoreTests {
             atPath: compressedDir.appendingPathComponent("transcript.jsonl").path))
     }
 
+    @Test func archiveSlimSweepRewritesLegacyArchivesOnceAndWritesMarker() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let db = try GRDBMetadataStore(path: nil)
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"), isDirectory: true)
+        let store = AppStore(
+            database: db, worktrees: GitWorktreeManager(now: { t0 }),
+            transcriptsDir: transcriptsDir, now: { t0 }
+        ) { _ in ScriptedBackend { _, _ in } }
+        let project = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+
+        /// A session packed by an older build: whole-directory tar, plugin payload included.
+        func seedLegacyArchive(_ title: String) async throws -> URL {
+            let id = SessionID.generate()
+            let dir = transcriptsDir.appendingPathComponent(id.rawValue, isDirectory: true)
+            let payload = dir.appendingPathComponent("claude-home/plugins/cache/p", isDirectory: true)
+            try FileManager.default.createDirectory(at: payload, withIntermediateDirectories: true)
+            try Data("payload".utf8).write(to: payload.appendingPathComponent("x"))
+            try Data("canonical".utf8).write(to: dir.appendingPathComponent("transcript.jsonl"))
+            let tar = Process()
+            tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+            tar.arguments = [
+                "-czf", SessionStorageArchiver.archiveURL(forSessionDir: dir).path,
+                "-C", transcriptsDir.path, id.rawValue,
+            ]
+            try tar.run()
+            tar.waitUntilExit()
+            try FileManager.default.removeItem(at: dir)
+            try await db.saveSession(Session(
+                id: id, projectID: project.id, backend: .claudeCode, title: title,
+                status: .finished,
+                transcriptPath: dir.appendingPathComponent("transcript.jsonl").path,
+                createdAt: t0, updatedAt: t0))
+            return dir
+        }
+
+        let eligible = try await seedLegacyArchive("eligible")
+        let held = try await seedLegacyArchive("transfer")
+        let marker = transcriptsDir.appendingPathComponent(
+            ".archive-slim-v\(SessionStorageArchiver.archiveSlimVersion)")
+        // An in-flight transfer (not an open chat — opening one unpacks it) holds a session out.
+        try await db.beginTransfer(SessionTransferLock(
+            transferID: "archive-slim-transfer", sessionID: SessionID(rawValue: held.lastPathComponent),
+            direction: .outbound, peerDeviceID: "peer", state: .streaming,
+            createdAt: t0, updatedAt: t0))
+
+        await store.sweepSlimmableSessionArchives()
+        await waitFor { !SessionStorageArchiver.containsSlimmableContent(sessionDir: eligible) }
+        #expect(SessionStorageArchiver.isArchived(sessionDir: eligible))
+        // The held chat is skipped, so the pass isn't done and the marker is withheld.
+        #expect(SessionStorageArchiver.containsSlimmableContent(sessionDir: held))
+        await store.sweepSlimmableSessionArchives()
+        #expect(!FileManager.default.fileExists(atPath: marker.path))
+
+        try await db.clearTransfer(transferID: "archive-slim-transfer")
+        await store.sweepSlimmableSessionArchives()
+        await waitFor { !SessionStorageArchiver.containsSlimmableContent(sessionDir: held) }
+        #expect(SessionStorageArchiver.isArchived(sessionDir: held))
+        // The marker lands on the first pass that sees the rewrite settled.
+        for _ in 0..<300 where !FileManager.default.fileExists(atPath: marker.path) {
+            await store.sweepSlimmableSessionArchives()
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(FileManager.default.fileExists(atPath: marker.path))
+        // Done for good: later passes do no work at all.
+        #expect(!(await store.sweepSlimmableSessionArchives()).madeProgress)
+        #expect(SessionStorageArchiver.ensureUnpacked(sessionDir: eligible))
+        #expect(try String(contentsOf: eligible.appendingPathComponent("transcript.jsonl"), encoding: .utf8)
+                == "canonical")
+        #expect(!FileManager.default.fileExists(
+            atPath: eligible.appendingPathComponent("claude-home/plugins/cache").path))
+    }
+
     @Test func deleteSessionPurgesTranscriptStorage() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }

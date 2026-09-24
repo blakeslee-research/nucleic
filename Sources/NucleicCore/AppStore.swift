@@ -1533,6 +1533,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Positive archive/home probes waiting for the bounded mutation queue. Keeping these results
     /// avoids re-listing a large gzip archive every minute while earlier migrations drain.
     @ObservationIgnored private var runtimePrunePendingUpdates: [SessionID: Date] = [:]
+    /// One-time archive re-slim bookkeeping (`sweepSlimmableSessionArchives`): sessions already
+    /// listed (or rewritten) this launch, positive probes awaiting a rewrite slot, whether any
+    /// rewrite failed (which withholds the done-marker so the next launch retries), and whether
+    /// the marker is already known to be written.
+    @ObservationIgnored private var archiveSlimChecked: Set<SessionID> = []
+    @ObservationIgnored private var archiveSlimPending: Set<SessionID> = []
+    @ObservationIgnored private var archiveSlimFailed = false
+    @ObservationIgnored private var archiveSlimFinished = false
     /// Sessions whose storage is being read *outside* the controller/hydration funnels right now
     /// (mesh transcript serving, the dashboard's stale-cache repair). Storage-maintenance sweeps
     /// skip them, closing the one gap where pruning/tar could otherwise mutate files under an
@@ -16169,12 +16177,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 // As do pruning regenerable Codex runtime caches and compressing long-idle
                 // session storage (a day at the shortest)…
                 await self?.sweepPrunableSessionRuntime()
+                // …the one-time re-slim of archives packed before their exclusions existed…
+                await self?.sweepSlimmableSessionArchives()
                 await self?.sweepCompressibleSessionStorage()
                 // …and retention over archived chats' data (a month at the shortest, opt-in).
                 await self?.sweepExpiredSessionData()
                 // …and reclaiming container rootfs clones, whose only other collection point is
                 // launch — so without this a Mac left open for a week frees nothing.
                 await self?.sweepIdleContainers()
+                await self?.pruneUnusedContainerImages()
+                await self?.sweepGitTempObjects()
+                await self?.sweepCompactableSessionHistories()
                 try? await Task.sleep(for: self?.autoArchiveSweepInterval ?? .seconds(60))
             }
         }
@@ -16390,6 +16403,83 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         return keep
     }
 
+    private var lastContainerImagePruneAt: Date = .distantPast
+
+    /// Agents may pull arbitrary images into scratch containers; each leaves a multi-GB rootfs
+    /// cache plus its blobs behind that nothing else ever deletes. Keeps the default image, every
+    /// sandboxed project's image, and anything used within the engine's retention window.
+    /// Independent of the clone-retention settings: "Never" there is about live chats' sandboxes,
+    /// not about images no chat has touched in weeks. Throttled to hourly unless `force`.
+    func pruneUnusedContainerImages(force: Bool = false) async {
+        guard force || now().timeIntervalSince(lastContainerImagePruneAt) >= 60 * 60 else { return }
+        lastContainerImagePruneAt = now()
+        let projectImages = Set(
+            projects.compactMap { $0.sandbox.flatMap { $0.enabled ? $0.resolvedImage : nil } })
+        await containerManager?.pruneUnusedImages(projectImages: projectImages)
+    }
+
+    private var lastGitTempObjectSweepAt: Date = .distantPast
+
+    /// Removes abandoned `tmp_pack_*`/`tmp_obj_*` files from every project repo's object store
+    /// (see ``GitTempObjectSweeper``). Daily: the files only appear when a gc/fetch is killed.
+    func sweepGitTempObjects() async {
+        guard now().timeIntervalSince(lastGitTempObjectSweepAt) >= 24 * 60 * 60 else { return }
+        lastGitTempObjectSweepAt = now()
+        let gitDirs = projects.map {
+            URL(fileURLWithPath: $0.rootPath, isDirectory: true).appendingPathComponent(".git")
+        }
+        await Task.detached(priority: .utility) {
+            for gitDir in gitDirs { GitTempObjectSweeper.sweep(gitDir: gitDir) }
+        }.value
+    }
+
+    /// Archived chats whose Hydrangea history chain this launch has already offered for
+    /// compaction. Per launch like `hydrangeaSweptRetiredSessions`: the snapshotter declines a
+    /// chain it already found not worth re-cutting without repacking it, so a relaunch re-offering
+    /// each chat costs a manifest walk, and gives a compaction that failed a natural retry.
+    private var hydrangeaCompactionOfferedSessions: Set<SessionID> = []
+    private var hydrangeaCompactionTask: Task<Void, Never>?
+    /// Each compaction can repack a whole repository's history, so a pass takes a few chats and
+    /// runs them one after another, off the sweep loop.
+    private static let hydrangeaCompactionsPerPass = 4
+
+    /// Compact the Hydrangea session-history chains of archived chats this Mac owns.
+    ///
+    /// Chains cut before session packs were thin against the project lane open with a whole-repo
+    /// pack; one per chat was the bulk of a ~120 GB store. Compaction re-cuts such a chain as a
+    /// single pack of only what the lane lacks and advances the head past the old chain, which
+    /// orphan-only GC then frees here and on every peer that adopts the new head. Lossless: see
+    /// `HydrangeaSnapshotter.compactSessionHistory`. Archived chats only — nothing appends to
+    /// their chains, so the head the pack was cut against is the head it lands on — and never one
+    /// that moved to another Mac or is mid-transfer, whose chain this device no longer writes.
+    func sweepCompactableSessionHistories() async {
+        guard hydrangeaCompactionTask == nil, let node = hydrangeaNode else { return }
+        let transferring = Set((try? await database.allActiveTransfers())?.map(\.sessionID) ?? [])
+        var batch: [(sessionID: SessionID, projectUUID: UUID, repoPath: String)] = []
+        for session in (try? await database.loadAllSessions()) ?? []
+        where batch.count < Self.hydrangeaCompactionsPerPass
+            && session.archived && session.movedToDeviceID == nil
+            && !transferring.contains(session.id)
+            && !hydrangeaCompactionOfferedSessions.contains(session.id)
+        {
+            guard let project = projectsByID[session.projectID],
+                let input = hydrangeaProjectInput(for: project)
+            else { continue }
+            hydrangeaCompactionOfferedSessions.insert(session.id)
+            batch.append((session.id, input.uuid, project.rootPath))
+        }
+        guard !batch.isEmpty else { return }
+        hydrangeaCompactionTask = Task { @MainActor [weak self] in
+            for entry in batch {
+                guard !Task.isCancelled else { break }
+                _ = await node.compactDurabilitySession(
+                    entry.sessionID.rawValue, projectUUID: entry.projectUUID,
+                    repoPath: entry.repoPath)
+            }
+            self?.hydrangeaCompactionTask = nil
+        }
+    }
+
     /// Archive listing itself decompresses the gzip stream, so bound both discovery and mutation.
     /// Rewriting two legacy archives at a time avoids multiplying their temporary expanded size;
     /// positive probes beyond that cap stay cached for the next minute's pass.
@@ -16476,6 +16566,104 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             started += 1
         }
         progress.started = started
+        return progress
+    }
+
+    /// The most archive listings / rewrites one re-slim pass performs. Listing is a gzip read
+    /// and a rewrite a full extract + re-pack, so the backlog trickles through at background
+    /// pace rather than pinning the disk.
+    private static let maxArchiveSlimChecksPerSweep = 8
+    private static let maxArchiveSlimsPerSweep = 2
+
+    /// The marker proving every archive in `transcriptsDir` has been slimmed to
+    /// `SessionStorageArchiver.archiveSlimVersion`. Lives beside the archives, so it moves with a
+    /// relocated sessions root and a fresh root re-runs the (then trivial) pass.
+    private var archiveSlimMarkerURL: URL {
+        transcriptsDir.appendingPathComponent(
+            ".archive-slim-v\(SessionStorageArchiver.archiveSlimVersion)", isDirectory: false)
+    }
+
+    /// The one-time re-slim of session archives written before `archiveHomeExclusions` existed
+    /// (or grew): rewrites each such `sessions/<id>.tar.gz` without the excluded plugin payloads,
+    /// toolchains and caches (`SessionStorageArchiver.slimArchive`). Rides the auto-archive loop
+    /// and the manual reclamation pass; bounded per pass, detached at background priority, and
+    /// behind the same safety gate as compression. Idempotent — an archive with nothing
+    /// excluded inside is left byte-identical — and done for good once the version marker is
+    /// written, which happens only after a pass finds every session checked, none in flight,
+    /// and no rewrite failed (a failure leaves the original archive intact and is retried next
+    /// launch). Cancel-safe: an interrupted rewrite never touches the original archive before
+    /// its atomic replacement.
+    @discardableResult
+    func sweepSlimmableSessionArchives(
+        checkLimit: Int = AppStore.maxArchiveSlimChecksPerSweep,
+        limit: Int = AppStore.maxArchiveSlimsPerSweep
+    ) async -> SessionStorageSweepProgress {
+        guard !archiveSlimFinished else { return .init() }
+        let marker = archiveSlimMarkerURL
+        if FileManager.default.fileExists(atPath: marker.path) {
+            archiveSlimFinished = true
+            return .init()
+        }
+        var progress = SessionStorageSweepProgress()
+        let transferring = Set((try? await database.allActiveTransfers())?.map(\.sessionID) ?? [])
+        let allSessions = (try? await database.loadAllSessions()) ?? []
+        let unchecked = allSessions.filter {
+            !archiveSlimChecked.contains($0.id) && !archiveSlimPending.contains($0.id)
+        }
+        // Off-main: a stat per session, plus a gzip listing per archived one — only the latter
+        // count against the limit, so unpacked sessions (the common case) clear in one pass.
+        let probed = await Task.detached(priority: .background) {
+            var results: [(SessionID, Bool)] = []
+            var listed = 0
+            for session in unchecked {
+                let dir = URL(fileURLWithPath: session.transcriptPath).deletingLastPathComponent()
+                guard SessionStorageArchiver.isArchived(sessionDir: dir) else {
+                    results.append((session.id, false))
+                    continue
+                }
+                guard listed < checkLimit else { break }
+                listed += 1
+                results.append(
+                    (session.id, SessionStorageArchiver.containsSlimmableContent(sessionDir: dir)))
+            }
+            return results
+        }.value
+        progress.examined = probed.count
+        for (id, slimmable) in probed {
+            if slimmable { archiveSlimPending.insert(id) } else { archiveSlimChecked.insert(id) }
+        }
+
+        var started = 0
+        for session in allSessions where archiveSlimPending.contains(session.id) {
+            guard started < limit else { break }
+            guard let dir = eligibleSessionStorageDirectory(
+                    for: session, transferring: transferring, allowingArchive: true)
+            else { continue }
+            let id = session.id
+            sessionStorageMaintenanceTasks[id] = Task { [weak self] in
+                let failed = await Task.detached(priority: .background) {
+                    do {
+                        try SessionStorageArchiver.slimArchive(sessionDir: dir)
+                        return false
+                    } catch {
+                        return true
+                    }
+                }.value
+                if failed { self?.archiveSlimFailed = true }
+                self?.archiveSlimPending.remove(id)
+                self?.archiveSlimChecked.insert(id)
+                self?.sessionStorageMaintenanceTasks[id] = nil
+            }
+            started += 1
+        }
+        progress.started = started
+
+        let allChecked = allSessions.allSatisfy { archiveSlimChecked.contains($0.id) }
+        if allChecked, archiveSlimPending.isEmpty, !archiveSlimFailed {
+            try? Data().write(to: marker)
+            archiveSlimFinished = true
+            archiveSlimChecked = []
+        }
         return progress
     }
 
@@ -16752,14 +16940,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 interval: compressionInterval,
                 checkLimit: Self.manualSessionSweepLimit * 4,
                 pruneLimit: Self.manualSessionSweepLimit)
+            let slimmed = await sweepSlimmableSessionArchives(
+                checkLimit: Self.manualSessionSweepLimit * 4, limit: Self.manualSessionSweepLimit)
             let packed = await sweepCompressibleSessionStorage(
                 interval: compressionInterval, limit: Self.manualSessionSweepLimit)
-            report.sessionsRuntimePruned += pruned.started
+            report.sessionsRuntimePruned += pruned.started + slimmed.started
             report.sessionsCompressed += packed.started
             publish(
                 "Compressing chat storage… "
                     + "\(report.sessionsCompressed + report.sessionsRuntimePruned) processed")
-            guard (pruned + packed).madeProgress else { break }
+            guard (pruned + slimmed + packed).madeProgress else { break }
             // Each sweep hands its work to a detached task and returns; without waiting, the next
             // round would find every candidate already holding a maintenance slot and skip it.
             await drainSessionStorageMaintenance()
@@ -16805,6 +16995,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             cloneCutoff: containerCloneRetentionInterval.map { now().addingTimeInterval(-$0) }
                 ?? .distantPast,
             scratchIdleRetention: scratchContainerRetentionInterval)
+        await pruneUnusedContainerImages(force: true)
         report.containerBytesReclaimed =
             max(0, containersBefore - (await measureAllocatedBytes(containerRoot)))
 

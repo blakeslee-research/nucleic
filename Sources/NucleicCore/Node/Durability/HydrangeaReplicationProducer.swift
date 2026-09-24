@@ -914,6 +914,44 @@ public extension HydrangeaNode {
         await transferClaimAuthority.releaseDurabilityCapture(capture)
         if let projectLease { await projectMutationFence.releaseReader(projectLease) }
     }
+
+    /// Compact an idle session's history chain into one pack thin against the project lane,
+    /// returning the superseded bytes (nil when nothing was compacted).
+    ///
+    /// Takes the same nonblocking project reader and session capture claim as a turn-boundary
+    /// capture, because it writes that session's history head: a session a transfer or rebuild
+    /// holds is skipped, never waited for, and simply retried by the next sweep. `repoPath` is
+    /// caller-supplied — the sessions worth compacting are archived, so the capturable batch
+    /// cannot name them — and the project root serves as well as the worktree, since both share
+    /// one object store.
+    func compactDurabilitySession(
+        _ sessionID: String, projectUUID: UUID, repoPath: String
+    ) async -> UInt64? {
+        guard
+            let project = await delegates.durability.projectInputs()
+                .first(where: { $0.uuid == projectUUID })
+        else { return nil }
+        let transferSessionID = SessionID(rawValue: sessionID)
+        let projectLease = await projectMutationFence.tryAcquireReaders(
+            projectUUIDs: [projectUUID])
+        guard projectLease.projectUUIDs.contains(projectUUID) else {
+            await projectMutationFence.releaseReader(projectLease)
+            return nil
+        }
+        let capture = await transferClaimAuthority.acquireDurabilityCapture(
+            sessionIDs: [transferSessionID])
+        guard capture.sessionIDs.contains(transferSessionID) else {
+            await transferClaimAuthority.releaseDurabilityCapture(capture)
+            await projectMutationFence.releaseReader(projectLease)
+            return nil
+        }
+        let saved = await durabilityRuntimeBox.withProducingRuntime { runtime in
+            await runtime.compactSessionHistory(sessionID, project: project, repoPath: repoPath)
+        }
+        await transferClaimAuthority.releaseDurabilityCapture(capture)
+        await projectMutationFence.releaseReader(projectLease)
+        return saved ?? nil
+    }
 }
 
 private extension HydrangeaDurabilityAnnouncement {

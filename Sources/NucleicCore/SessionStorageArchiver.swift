@@ -1,5 +1,11 @@
 import Foundation
 
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
+
 /// Compresses one session's on-disk storage — the `…/sessions/<id>/` directory holding the
 /// canonical `transcript.jsonl`, its render sidecars, and the agent home (`claude-home/`) — into
 /// a sibling `…/sessions/<id>.tar.gz`, and transparently unpacks it the moment anything needs
@@ -35,6 +41,56 @@ public enum SessionStorageArchiver {
         "plugins/.remote-plugin-install-staging",
         "plugins/.plugin-appserver",
     ]
+
+    /// Paths under `<session>/claude-home` that never go into an archive. Everything here is
+    /// regenerable: plugin payloads the next turn re-links from the host (see
+    /// `SessionController.seedClaudeHomeTemplate`), toolchains and package caches agents install
+    /// into `$HOME`, Codex's plugin/runtime caches (re-seeded from the host on the next turn), and
+    /// Claude's per-process scratch. The resume state hydrate depends on — Claude's
+    /// `projects/**.jsonl`, Codex's `.codex/sessions`, the `.claude.json` / auth files — and every
+    /// Nucleic transcript/render file at the session root are deliberately absent.
+    ///
+    /// Growing this list must bump ``archiveSlimVersion`` so existing archives are re-slimmed.
+    public static let archiveHomeExclusions: [String] = [
+        // Claude plugin payloads (the plugin *configuration* files beside them are kept).
+        "plugins/marketplaces", "plugins/cache",
+        ".claude/plugins/marketplaces", ".claude/plugins/cache",
+        // Claude scratch: debug logs, edit backups, paste buffers, shell snapshots.
+        "debug", "file-history", "paste-cache", "shell-snapshots",
+        // Toolchains and package caches.
+        ".rustup", ".cargo/registry", ".cargo/git", ".cache", ".npm", ".local/lib",
+        ".local/share/pnpm", "go/pkg/mod",
+        // Codex plugin payloads and runtime caches.
+        ".codex/plugins", ".codex/cache",
+    ] + codexRuntimePrunePaths.filter { !$0.hasPrefix("plugins/") }.map { ".codex/" + $0 }
+
+    /// Path components excluded wherever they appear under `claude-home` — dependency trees that
+    /// `npm`/`pnpm` rebuild from a lockfile.
+    public static let archiveHomeExcludedComponents: Set<String> = ["node_modules"]
+
+    /// The exclusion generation existing archives were last slimmed to. Stored as a marker in the
+    /// sessions root by the one-time re-slim pass (`AppStore.sweepSlimmableSessionArchives`).
+    public static let archiveSlimVersion = 1
+
+    /// Whether `relativePath` (relative to `<session>/claude-home`, no leading slash) is excluded
+    /// from archives — itself, or through an excluded ancestor.
+    static func isExcludedFromArchive(homeRelativePath relativePath: String) -> Bool {
+        let path = relativePath.hasSuffix("/") ? String(relativePath.dropLast()) : relativePath
+        guard !path.isEmpty else { return false }
+        if path.split(separator: "/").contains(where: {
+            archiveHomeExcludedComponents.contains(String($0))
+        }) { return true }
+        return archiveHomeExclusions.contains { path == $0 || path.hasPrefix($0 + "/") }
+    }
+
+    /// Whether an archive member name (`<id>/claude-home/…`, as `tar -t` prints it) is excluded.
+    static func isExcludedArchiveMember(_ member: String, sessionName: String) -> Bool {
+        var name = member
+        if name.hasPrefix("./") { name.removeFirst(2) }
+        let prefix = sessionName + "/claude-home/"
+        guard name.hasPrefix(prefix) else { return false }
+        return isExcludedFromArchive(homeRelativePath: String(name.dropFirst(prefix.count)))
+    }
 
     public enum ArchiveError: Error, LocalizedError {
         case tarNotFound
@@ -240,31 +296,7 @@ public enum SessionStorageArchiver {
         }
 
         let partial = partialURL(forSessionDir: dir)
-        try? fm.removeItem(at: partial)
-        // Relative member paths (`-C <parent> <name>`) so the archive re-roots wherever the
-        // sessions tree lives — a support-dir move or a test fixture both extract cleanly.
-        try runTar([
-            "-czf", partial.path,
-            "-C", dir.deletingLastPathComponent().path,
-            dir.lastPathComponent,
-        ])
-        let size = ((try? fm.attributesOfItem(atPath: partial.path))?[.size] as? Int) ?? 0
-        guard size > 0 else {
-            try? fm.removeItem(at: partial)
-            throw ArchiveError.emptyArchive(partial.path)
-        }
-        // Data-integrity gate: the directory is only removed below if the just-written archive
-        // proves *listable* — a truncated or corrupt gzip stream fails `tar -tzf` here rather
-        // than being discovered at restore time, when the directory is long gone.
-        do {
-            try runTar(["-tzf", partial.path])
-        } catch {
-            try? fm.removeItem(at: partial)
-            throw error
-        }
-        // The agent home inside can carry credential material (`.nucleic-git-credentials`),
-        // so the archive keeps it owner-only like the directory it replaces.
-        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: partial.path)
+        try writeValidatedArchive(of: dir, to: partial)
 
         // A stale archive here means an earlier pass died between rename and directory
         // removal — the directory stayed authoritative, so replace the archive wholesale.
@@ -279,6 +311,144 @@ public enum SessionStorageArchiver {
             try? fm.removeItem(at: archive)
             throw error
         }
+    }
+
+    /// Write `dir` (minus ``archiveHomeExclusions``) as a gzip tarball at `partial`, then prove
+    /// it listable and restrict it to the owner. Throws — with `partial` removed — on any
+    /// failure; never touches `dir`.
+    private static func writeValidatedArchive(of dir: URL, to partial: URL) throws {
+        let fm = FileManager.default
+        try? fm.removeItem(at: partial)
+        // The member list is walked here rather than expressed as `--exclude` patterns, whose
+        // anchoring and wildcard rules differ between bsdtar (macOS, Windows) and GNU tar.
+        // Relative member paths (tar runs in `<parent>`) so the archive re-roots wherever the
+        // sessions tree lives — a support-dir move or a test fixture both extract cleanly.
+        let parent = dir.deletingLastPathComponent()
+        let list = parent.appendingPathComponent(".\(dir.lastPathComponent).members", isDirectory: false)
+        defer { try? fm.removeItem(at: list) }
+        try archiveMemberList(of: dir).write(to: list)
+        do {
+            // `--null`/`--no-recursion` precede `-T`: GNU tar applies them positionally.
+            try runTar(
+                ["--null", "--no-recursion", "-czf", partial.path, "-T", list.path],
+                in: parent)
+        } catch {
+            try? fm.removeItem(at: partial)
+            throw error
+        }
+        let size = ((try? fm.attributesOfItem(atPath: partial.path))?[.size] as? Int) ?? 0
+        guard size > 0 else {
+            try? fm.removeItem(at: partial)
+            throw ArchiveError.emptyArchive(partial.path)
+        }
+        // Data-integrity gate: the directory is only removed after this if the just-written
+        // archive proves *listable* — a truncated or corrupt gzip stream fails `tar -tzf` here
+        // rather than being discovered at restore time, when the directory is long gone.
+        do {
+            try runTar(["-tzf", partial.path])
+        } catch {
+            try? fm.removeItem(at: partial)
+            throw error
+        }
+        // The agent home inside can carry credential material (`.nucleic-git-credentials`),
+        // so the archive keeps it owner-only like the directory it replaces.
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: partial.path)
+    }
+
+    /// The NUL-separated, parent-relative member list for `dir`: every entry except the
+    /// excluded agent-home paths. The enumerator does not descend through symlinks (they are
+    /// archived as links, exactly as a recursive tar would), and an excluded directory is
+    /// skipped whole rather than walked.
+    private static func archiveMemberList(of dir: URL) throws -> Data {
+        let name = dir.lastPathComponent
+        guard let walker = FileManager.default.enumerator(atPath: dir.path) else {
+            throw ArchiveError.missingDirectory(dir.path)
+        }
+        var list = Data(name.utf8)
+        list.append(0)
+        while let relative = walker.nextObject() as? String {
+            if relative == "claude-home" || relative.hasPrefix("claude-home/"),
+               isExcludedFromArchive(homeRelativePath: String(relative.dropFirst("claude-home".count + 1)))
+            {
+                walker.skipDescendants()
+                continue
+            }
+            list.append(contentsOf: Array("\(name)/\(relative)".utf8))
+            list.append(0)
+        }
+        return list
+    }
+
+    /// Rewrite an existing archive without its ``archiveHomeExclusions`` — the one-time slim of
+    /// archives written before those paths were excluded. Returns whether the archive was
+    /// rewritten; `false` (nothing excluded inside, not archived, unreadable) leaves it
+    /// untouched, which is what makes repeated passes idempotent.
+    ///
+    /// The original stays authoritative until the replacement is fully written and validated:
+    /// the archive is extracted into a dot-prefixed staging directory beside it (never as
+    /// `<id>/`, so no reader can mistake the staging copy for the live session), the filtered
+    /// tarball is written to the usual `.partial`, and a single `rename(2)` swaps it in. A
+    /// failure at any earlier step leaves the original byte-identical; the staging copy is
+    /// always removed. Nothing else in the archive changes — every kept member is re-archived
+    /// from an extraction that preserved its bytes, mode and mtime.
+    @discardableResult
+    public static func slimArchive(sessionDir dir: URL) throws -> Bool {
+        let lock = lock(for: dir)
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard containsSlimmableContentUnlocked(sessionDir: dir) else { return false }
+        let fm = FileManager.default
+        let parent = dir.deletingLastPathComponent()
+        let archive = archiveURL(forSessionDir: dir)
+        let staging = parent.appendingPathComponent(".\(dir.lastPathComponent).slim", isDirectory: true)
+        try? fm.removeItem(at: staging)
+        defer { try? fm.removeItem(at: staging) }
+        try fm.createDirectory(at: staging, withIntermediateDirectories: false)
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: staging.path)
+        try runTar(["-xpzf", archive.path, "-C", staging.path])
+        let extracted = staging.appendingPathComponent(dir.lastPathComponent, isDirectory: true)
+        guard isPlainDirectory(extracted) else { return false }
+
+        let partial = partialURL(forSessionDir: dir)
+        try writeValidatedArchive(of: extracted, to: partial)
+        // A concurrent unpack is excluded by the lock, but a directory that appeared anyway is
+        // authoritative — never replace the archive under it.
+        guard isArchived(sessionDir: dir) else {
+            try? fm.removeItem(at: partial)
+            return false
+        }
+        #if os(Windows)
+        _ = try fm.replaceItemAt(archive, withItemAt: partial)
+        #else
+        guard rename(partial.path, archive.path) == 0 else {
+            let code = errno
+            try? fm.removeItem(at: partial)
+            throw CocoaError(.fileWriteUnknown, userInfo: [
+                NSFilePathErrorKey: archive.path,
+                NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(code)),
+            ])
+        }
+        #endif
+        return true
+    }
+
+    /// Whether the session is archived with members ``slimArchive(sessionDir:)`` would drop.
+    /// An unreadable archive reports `false` — the slim pass skips it rather than failing.
+    public static func containsSlimmableContent(sessionDir dir: URL) -> Bool {
+        let lock = lock(for: dir)
+        lock.lock()
+        defer { lock.unlock() }
+
+        return containsSlimmableContentUnlocked(sessionDir: dir)
+    }
+
+    private static func containsSlimmableContentUnlocked(sessionDir dir: URL) -> Bool {
+        guard isArchived(sessionDir: dir),
+              let listing = try? tarListing(archiveURL(forSessionDir: dir))
+        else { return false }
+        let name = dir.lastPathComponent
+        return listing.contains { isExcludedArchiveMember($0, sessionName: name) }
     }
 
     /// Restore `sessions/<id>/` from its archive if — and only if — the directory itself is
@@ -356,11 +526,12 @@ public enum SessionStorageArchiver {
             .map(String.init)
     }
 
-    private static func runTar(_ arguments: [String]) throws {
+    private static func runTar(_ arguments: [String], in directory: URL? = nil) throws {
         guard let tarURL else { throw ArchiveError.tarNotFound }
         let process = Process()
         process.executableURL = tarURL
         process.arguments = arguments
+        if let directory { process.currentDirectoryURL = directory }
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         let stderrPipe = Pipe()

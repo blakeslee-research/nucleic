@@ -109,6 +109,24 @@ public struct HydrangeaRestore: Sendable {
             }
             if let head = heads[key] {
                 required += try await chain(from: head.manifestID, projectUUID: projectUUID)
+            } else if chainSession == nil,
+                let lane = await sessionOwnerProjectLane(
+                    projectUUID: projectUUID, sessionID: sessionID, heads: heads),
+                let closure = try? await chain(from: lane, projectUUID: projectUUID)
+            {
+                // A session chain captured while its owner was the project's only history writer
+                // is thin against that owner's lane (`projectLaneNegatives`). A second writer
+                // since then removes the lane from the projection above, so offer the owner's
+                // lane directly — additive and best-effort, exactly like a retained base.
+                var complete = true
+                for entry in closure
+                where entry.manifest.payloadKind == .gitPack && !entry.manifest.shards.isEmpty {
+                    if !(await store.missingShards(for: entry.manifest)).isEmpty {
+                        complete = false
+                        break
+                    }
+                }
+                if complete { retainedBases += closure }
             }
         }
         required += snapshotChain
@@ -831,6 +849,24 @@ public struct HydrangeaRestore: Sendable {
             throw HydrangeaRestoreError.keyMissing(projectUUID)
         }
         return HydrangeaCrypto(projectKey: projectKey)
+    }
+
+    /// The project-history lane head of whichever device wrote `sessionID`'s history chain, for a
+    /// restore whose legacy projection no longer names a single project lane. `nil` when the
+    /// session has no history head, or its writer has no lane here.
+    private func sessionOwnerProjectLane(
+        projectUUID: UUID, sessionID: String, heads: [HydrangeaStreamKey: HydrangeaHead]
+    ) async -> String? {
+        let sessionKey = HydrangeaStreamKey(
+            projectUUID: projectUUID, stream: .history, sessionID: sessionID)
+        guard let sessionHead = heads[sessionKey],
+            let manifest = try? await store.manifest(
+                id: sessionHead.manifestID, projectUUID: projectUUID)
+        else { return nil }
+        let laneKey = HydrangeaStoredHeadKey(
+            streamKey: HydrangeaStreamKey(projectUUID: projectUUID, stream: .history, sessionID: nil),
+            writerDeviceID: manifest.ownerDeviceID)
+        return await store.writerHeads(projectUUID: projectUUID)[laneKey]?.manifestID
     }
 
     /// Walk `parentManifest` links from a head to the chain start; returns oldest → newest.

@@ -241,6 +241,11 @@ protocol HydrangeaDurabilityRuntime: AnyObject, Sendable {
     /// session is by definition absent from `capturableSessions()`, so there is nothing left to
     /// resolve it from — the same shape as `produceBaseHistoryNow`'s app-supplied inputs.
     func retireSession(_ sessionID: String, repoPath: String) async
+    /// Re-cut an idle session's history chain against the project lane; the superseded bytes, or
+    /// nil when nothing was compacted. `repoPath` is caller-supplied, as for `retireSession`.
+    func compactSessionHistory(
+        _ sessionID: String, project: HydrangeaService.ProjectInput, repoPath: String
+    ) async -> UInt64?
     func fetchCopies(
         projectUUID: UUID, candidates: [String],
         progress: @escaping @Sendable (HydrangeaBackfillProgress) -> Void
@@ -352,6 +357,9 @@ extension HydrangeaDurabilityRuntime {
         await tick(sessions: sessions, projects: projects, now: now)
     }
     func tickProject(_ project: HydrangeaService.ProjectInput, now: Date) async {}
+    func compactSessionHistory(
+        _ sessionID: String, project: HydrangeaService.ProjectInput, repoPath: String
+    ) async -> UInt64? { nil }
     func runStorageEvictionPass(
         inventory: HydrangeaStorageInventorySnapshot?, connectedPeers: Set<String>,
         now: Date, inspectAll: Bool
