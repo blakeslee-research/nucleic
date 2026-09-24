@@ -1455,6 +1455,40 @@ struct HydrangeaShardStoreTests {
         #expect(await store.shard(id: orphanShard.id, projectUUID: projectUUID) != nil)
     }
 
+    /// The mark proves a reachable shard is present from metadata alone. It used to read and
+    /// re-hash every reachable shard, so each hourly pass re-read the whole object store — 117 GB
+    /// an hour on one real replica. A shard whose bytes cannot be read at all, but which is the
+    /// declared size, must therefore not stop the pass; reading it is the verified read path's
+    /// job, which quarantines a mismatch.
+    @Test func gcMarkNeverReadsReachableShardContent() async throws {
+        let root = try tempRoot()
+        let store = makeStore(root: root)
+        let rootedShard = try await putShard(store, payload: "reachable, never read by gc")
+        let (rootedID, rootedManifest) = try await putManifest(
+            store, stream: .history, sessionID: "rooted", gen: 1, seq: 1,
+            shards: [rootedShard])
+        try await store.advanceHead(rootedManifest.head(manifestID: rootedID))
+        let orphan = try await putShard(store, payload: "unreachable, reclaimed")
+        try backdateFiles(in: root, to: Date().addingTimeInterval(-3600))
+        let rootedShardURL = blobURL(root: root, kind: "objects", id: rootedShard.id)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o000], ofItemAtPath: rootedShardURL.path)
+        defer {
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o644], ofItemAtPath: rootedShardURL.path)
+        }
+
+        let report = await store.collectGarbage(
+            project: projectUUID, policy: HydrangeaRetention(sweepMinAge: 0),
+            mode: .orphanOnly)
+
+        #expect(report.outcome == .completed)
+        #expect(report.shardFilesRemoved == 1)
+        #expect(FileManager.default.fileExists(atPath: rootedShardURL.path))
+        #expect(!FileManager.default.fileExists(
+            atPath: blobURL(root: root, kind: "objects", id: orphan.id).path))
+    }
+
     @Test func gcFullModeBlocksUntilRetentionCapabilityExists() async throws {
         let store = makeStore(root: try tempRoot())
         let report = await store.collectGarbage(project: projectUUID, mode: .full)
@@ -1792,6 +1826,78 @@ struct HydrangeaShardStoreTests {
         let later = t0.addingTimeInterval(HydrangeaShardStore.usageMeasurementRetryInterval + 1)
         #expect(try await store.strictTotalUsage(now: later).bytesTotal > 0)
         #expect(await store.usageMeasurementCount == 2)
+    }
+
+    /// Lock fences and presence cards poll `strictWriterHeads` several times a second; each call
+    /// used to re-decode heads.json and re-run the retention-ledger migration, which on a project
+    /// with thousands of heads pinned a core. The load is remembered only for as long as both
+    /// files it read are byte-for-byte the files it read — any store mutation, or any edit made
+    /// behind the store's back, reloads.
+    @Test func strictHeadLoadIsMemoisedUntilAFileItReadChanges() async throws {
+        let root = try tempRoot()
+        let store = makeStore(root: root)
+        let streamKey = HydrangeaStreamKey(
+            projectUUID: projectUUID, stream: .history, sessionID: nil)
+        let headA = HydrangeaHead(
+            key: streamKey, manifestID: "writer-a-1", ownerGeneration: 1, snapshotSeq: 1,
+            ownerDeviceID: "writer-A", keyGeneration: 2)
+        try await store.advanceHead(headA)
+        let keyA = HydrangeaStoredHeadKey(head: headA)
+
+        let before = await store.strictHeadsDecodeCount
+        #expect(try await store.strictWriterHeads(projectUUID: projectUUID) == [keyA: headA])
+        #expect(try await store.strictWriterHeads(projectUUID: projectUUID) == [keyA: headA])
+        #expect(await store.strictHeadsDecodeCount == before + 1)
+
+        // Same bytes, new inode: the store cannot tell it is the same file without reading it.
+        let headsFile = root.appendingPathComponent(projectUUID.uuidString)
+            .appendingPathComponent("heads.json")
+        try Data(contentsOf: headsFile).write(to: headsFile, options: .atomic)
+        #expect(try await store.strictWriterHeads(projectUUID: projectUUID) == [keyA: headA])
+        #expect(await store.strictHeadsDecodeCount == before + 2)
+
+        // A real edit behind the store's back is seen, not answered from memory.
+        try Data("[]".utf8).write(to: headsFile, options: .atomic)
+        #expect(try await store.strictWriterHeads(projectUUID: projectUUID).isEmpty)
+        #expect(await store.strictHeadsDecodeCount == before + 3)
+
+        // The store's own head write drops the memo.
+        try await store.advanceHead(headA)
+        let afterAdvance = await store.strictHeadsDecodeCount
+        #expect(try await store.strictWriterHeads(projectUUID: projectUUID) == [keyA: headA])
+        #expect(await store.strictHeadsDecodeCount == afterAdvance + 1)
+
+        // So does any other mutation under the project, since the migration reads manifests.
+        _ = try await putShard(store, payload: "invalidates the memo")
+        #expect(try await store.strictWriterHeads(projectUUID: projectUUID) == [keyA: headA])
+        #expect(try await store.strictWriterHeads(projectUUID: projectUUID) == [keyA: headA])
+        #expect(await store.strictHeadsDecodeCount == afterAdvance + 2)
+    }
+
+    /// A load that fails is never remembered: every poll keeps failing closed until the file is
+    /// readable again, rather than one success or failure standing in for later loads.
+    @Test func failedStrictHeadLoadIsNotMemoised() async throws {
+        let root = try tempRoot()
+        let store = makeStore(root: root)
+        let headA = HydrangeaHead(
+            key: HydrangeaStreamKey(projectUUID: projectUUID, stream: .history, sessionID: nil),
+            manifestID: "writer-a-1", ownerGeneration: 1, snapshotSeq: 1,
+            ownerDeviceID: "writer-A", keyGeneration: 2)
+        try await store.advanceHead(headA)
+        let headsFile = root.appendingPathComponent(projectUUID.uuidString)
+            .appendingPathComponent("heads.json")
+        let good = try Data(contentsOf: headsFile)
+
+        try Data("not json".utf8).write(to: headsFile, options: .atomic)
+        await #expect(throws: (any Error).self) {
+            _ = try await store.strictWriterHeads(projectUUID: projectUUID)
+        }
+        await #expect(throws: (any Error).self) {
+            _ = try await store.strictWriterHeads(projectUUID: projectUUID)
+        }
+
+        try good.write(to: headsFile, options: .atomic)
+        #expect(try await store.strictWriterHeads(projectUUID: projectUUID).count == 1)
     }
 
     @Test func evictClearsTheUsageTally() async throws {
