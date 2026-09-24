@@ -16185,6 +16185,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 // …and reclaiming container rootfs clones, whose only other collection point is
                 // launch — so without this a Mac left open for a week frees nothing.
                 await self?.sweepIdleContainers()
+                await self?.pruneUnusedContainerImages()
+                await self?.sweepGitTempObjects()
+                await self?.sweepCompactableSessionHistories()
                 try? await Task.sleep(for: self?.autoArchiveSweepInterval ?? .seconds(60))
             }
         }
@@ -16398,6 +16401,83 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         await containerManager?.reclaimIdleClones(
             keepSessions: keep, scratchIdleRetention: scratchIdleRetention)
         return keep
+    }
+
+    private var lastContainerImagePruneAt: Date = .distantPast
+
+    /// Agents may pull arbitrary images into scratch containers; each leaves a multi-GB rootfs
+    /// cache plus its blobs behind that nothing else ever deletes. Keeps the default image, every
+    /// sandboxed project's image, and anything used within the engine's retention window.
+    /// Independent of the clone-retention settings: "Never" there is about live chats' sandboxes,
+    /// not about images no chat has touched in weeks. Throttled to hourly unless `force`.
+    func pruneUnusedContainerImages(force: Bool = false) async {
+        guard force || now().timeIntervalSince(lastContainerImagePruneAt) >= 60 * 60 else { return }
+        lastContainerImagePruneAt = now()
+        let projectImages = Set(
+            projects.compactMap { $0.sandbox.flatMap { $0.enabled ? $0.resolvedImage : nil } })
+        await containerManager?.pruneUnusedImages(projectImages: projectImages)
+    }
+
+    private var lastGitTempObjectSweepAt: Date = .distantPast
+
+    /// Removes abandoned `tmp_pack_*`/`tmp_obj_*` files from every project repo's object store
+    /// (see ``GitTempObjectSweeper``). Daily: the files only appear when a gc/fetch is killed.
+    func sweepGitTempObjects() async {
+        guard now().timeIntervalSince(lastGitTempObjectSweepAt) >= 24 * 60 * 60 else { return }
+        lastGitTempObjectSweepAt = now()
+        let gitDirs = projects.map {
+            URL(fileURLWithPath: $0.rootPath, isDirectory: true).appendingPathComponent(".git")
+        }
+        await Task.detached(priority: .utility) {
+            for gitDir in gitDirs { GitTempObjectSweeper.sweep(gitDir: gitDir) }
+        }.value
+    }
+
+    /// Archived chats whose Hydrangea history chain this launch has already offered for
+    /// compaction. Per launch like `hydrangeaSweptRetiredSessions`: the snapshotter declines a
+    /// chain it already found not worth re-cutting without repacking it, so a relaunch re-offering
+    /// each chat costs a manifest walk, and gives a compaction that failed a natural retry.
+    private var hydrangeaCompactionOfferedSessions: Set<SessionID> = []
+    private var hydrangeaCompactionTask: Task<Void, Never>?
+    /// Each compaction can repack a whole repository's history, so a pass takes a few chats and
+    /// runs them one after another, off the sweep loop.
+    private static let hydrangeaCompactionsPerPass = 4
+
+    /// Compact the Hydrangea session-history chains of archived chats this Mac owns.
+    ///
+    /// Chains cut before session packs were thin against the project lane open with a whole-repo
+    /// pack; one per chat was the bulk of a ~120 GB store. Compaction re-cuts such a chain as a
+    /// single pack of only what the lane lacks and advances the head past the old chain, which
+    /// orphan-only GC then frees here and on every peer that adopts the new head. Lossless: see
+    /// `HydrangeaSnapshotter.compactSessionHistory`. Archived chats only — nothing appends to
+    /// their chains, so the head the pack was cut against is the head it lands on — and never one
+    /// that moved to another Mac or is mid-transfer, whose chain this device no longer writes.
+    func sweepCompactableSessionHistories() async {
+        guard hydrangeaCompactionTask == nil, let node = hydrangeaNode else { return }
+        let transferring = Set((try? await database.allActiveTransfers())?.map(\.sessionID) ?? [])
+        var batch: [(sessionID: SessionID, projectUUID: UUID, repoPath: String)] = []
+        for session in (try? await database.loadAllSessions()) ?? []
+        where batch.count < Self.hydrangeaCompactionsPerPass
+            && session.archived && session.movedToDeviceID == nil
+            && !transferring.contains(session.id)
+            && !hydrangeaCompactionOfferedSessions.contains(session.id)
+        {
+            guard let project = projectsByID[session.projectID],
+                let input = hydrangeaProjectInput(for: project)
+            else { continue }
+            hydrangeaCompactionOfferedSessions.insert(session.id)
+            batch.append((session.id, input.uuid, project.rootPath))
+        }
+        guard !batch.isEmpty else { return }
+        hydrangeaCompactionTask = Task { @MainActor [weak self] in
+            for entry in batch {
+                guard !Task.isCancelled else { break }
+                _ = await node.compactDurabilitySession(
+                    entry.sessionID.rawValue, projectUUID: entry.projectUUID,
+                    repoPath: entry.repoPath)
+            }
+            self?.hydrangeaCompactionTask = nil
+        }
     }
 
     /// Archive listing itself decompresses the gzip stream, so bound both discovery and mutation.
@@ -16915,6 +16995,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             cloneCutoff: containerCloneRetentionInterval.map { now().addingTimeInterval(-$0) }
                 ?? .distantPast,
             scratchIdleRetention: scratchContainerRetentionInterval)
+        await pruneUnusedContainerImages(force: true)
         report.containerBytesReclaimed =
             max(0, containersBefore - (await measureAllocatedBytes(containerRoot)))
 

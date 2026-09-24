@@ -1947,6 +1947,49 @@ public final class HydrangeaService {
         await snapshotter.dropAnchorRefs(sessionID: sessionID, repoPath: repoPath)
     }
 
+    /// Re-cut an idle session's history chain as one pack thin against the project lane
+    /// (``HydrangeaSnapshotter/compactSessionHistory(project:sessionID:repoPath:originSafeSHA:ownerDeviceID:ownerGeneration:minimumSavings:)``),
+    /// announcing the new head so peers adopt it and their orphan GC drops the old chain too.
+    ///
+    /// Gated like a capture — admission, enrollment, custody key, owner — because it writes a
+    /// head. `repoPath` is caller-supplied for the same reason as ``retireSession(_:repoPath:)``:
+    /// the sessions worth compacting are the archived ones `capturableSessions()` leaves out.
+    /// Returns the superseded bytes, or nil when nothing was compacted. Never throws: a failure
+    /// leaves the chain exactly as it was, and the next sweep simply tries again.
+    @discardableResult
+    public func compactSessionHistory(
+        _ sessionID: String, project: ProjectInput, repoPath: String
+    ) async -> UInt64? {
+        guard await captureAdmission(projectUUID: project.uuid) == .admitted,
+            await enrollmentState(for: project) == .enrolled,
+            custodyKeyEnsured(for: project)
+        else { return nil }
+        guard let owner = ownerDeviceID() else {
+            skipProduction("compactSessionHistory")
+            return nil
+        }
+        let ref = await projectRef(for: project)
+        // The fork base the chain recorded, so origin-safe resolves exactly as capture did.
+        let storedKey = HydrangeaStoredHeadKey(
+            streamKey: HydrangeaStreamKey(
+                projectUUID: project.uuid, stream: .history, sessionID: sessionID),
+            writerDeviceID: owner)
+        guard let headID = await store.writerHeads(projectUUID: project.uuid)[storedKey]?.manifestID
+        else { return nil }
+        let baseSHA = (try? await store.manifest(id: headID, projectUUID: project.uuid))?.baseSHA
+        let originSafe = await originSafeSHA(
+            project: project, ref: ref, baseSHA: baseSHA, repoPath: repoPath)
+        guard
+            let compaction = try? await snapshotter.compactSessionHistory(
+                project: ref, sessionID: sessionID, repoPath: repoPath,
+                originSafeSHA: originSafe, ownerDeviceID: owner,
+                ownerGeneration: ownerGeneration)
+        else { return nil }
+        await announceHead(
+            stream: .history, sessionID: sessionID, project: project.uuid, owner: owner)
+        return compaction.supersededBytes
+    }
+
     // MARK: - Lock ledger (§17.2–17.5)
 
     /// Append one lock-table mutation to the owning project's ledger — the
