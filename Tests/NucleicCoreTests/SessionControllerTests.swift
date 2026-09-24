@@ -163,6 +163,141 @@ struct SessionControllerTests {
         }
     }
 
+    @Test func codexHomeRefillsArchiveOmittedPluginsIntoExistingHome() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nucleic-codex-refill-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hostHome = root.appendingPathComponent("host", isDirectory: true)
+        let writableHome = root.appendingPathComponent("session-home", isDirectory: true)
+        for relativePath in [".codex/config.toml", ".codex/plugins/installed/plugin.json",
+                             ".codex/plugins/.plugin-appserver/codex", ".codex/skills/s/SKILL.md"] {
+            let url = hostHome.appendingPathComponent(relativePath)
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(relativePath.utf8).write(to: url)
+        }
+        // A rehydrated home: `.codex` exists (with session-edited config) but the archive
+        // dropped `plugins`.
+        let seeded = writableHome.appendingPathComponent(".codex", isDirectory: true)
+        try FileManager.default.createDirectory(at: seeded, withIntermediateDirectories: true)
+        try Data("session".utf8).write(to: seeded.appendingPathComponent("config.toml"))
+
+        SessionController.seedAgentHome(
+            hostDir: ".codex", skipping: SessionController.codexSeedExclusions,
+            refillingMissing: ["plugins"], into: writableHome.path, hostHome: hostHome.path)
+
+        #expect(FileManager.default.fileExists(
+            atPath: seeded.appendingPathComponent("plugins/installed/plugin.json").path))
+        #expect(!FileManager.default.fileExists(
+            atPath: seeded.appendingPathComponent("plugins/.plugin-appserver").path))
+        // Only the named entries are refilled; existing files are never overwritten.
+        #expect(!FileManager.default.fileExists(atPath: seeded.appendingPathComponent("skills").path))
+        #expect(try String(contentsOf: seeded.appendingPathComponent("config.toml"), encoding: .utf8)
+                == "session")
+    }
+
+    /// A host `~/.claude` holding both user config and the per-process state it accumulates.
+    private func makeHostClaudeHome(in root: URL) throws -> URL {
+        let hostHome = root.appendingPathComponent("host", isDirectory: true)
+        let claude = hostHome.appendingPathComponent(".claude", isDirectory: true)
+        let files = [
+            // Config the sandbox inherits.
+            "settings.json", "settings.local.json", "CLAUDE.md", "keybindings.json",
+            "agents/reviewer.md", "commands/ship.md", "output-styles/terse.md", "hooks/pre.sh",
+            "skills/deploy/SKILL.md",
+            "plugins/installed_plugins.json", "plugins/known_marketplaces.json",
+            "plugins/marketplaces/official/marketplace.json", "plugins/cache/official/p/1.0/big.bin",
+            // State it must never copy.
+            "file-history/sess/abc@v1", "debug/latest", "logs/x.log", "paste-cache/p.txt",
+            "session-env/s/env", "cache/changelog.md", "history.jsonl", "projects/cwd/t.jsonl",
+            "todos/t.json", "statsig/s.json", "shell-snapshots/snap.sh", "ide/1.lock",
+            ".credentials.json",
+        ]
+        for relativePath in files {
+            let url = claude.appendingPathComponent(relativePath)
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(relativePath.utf8).write(to: url)
+        }
+        return hostHome
+    }
+
+    @Test func claudeHomeSeedCopiesOnlyAllowlistedConfig() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nucleic-claude-seed-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hostHome = try makeHostClaudeHome(in: root)
+        let claudeHome = root.appendingPathComponent("claude-home", isDirectory: true)
+        try FileManager.default.createDirectory(at: claudeHome, withIntermediateDirectories: true)
+
+        SessionController.seedClaudeHomeTemplate(
+            into: claudeHome.path, external: [.skills, .plugins], hostHome: hostHome.path)
+
+        let seeded = Set(try FileManager.default.contentsOfDirectory(atPath: claudeHome.path))
+        #expect(seeded == [
+            "settings.json", "settings.local.json", "CLAUDE.md", "keybindings.json", "agents",
+            "commands", "output-styles", "hooks", "skills", "plugins",
+        ])
+        #expect(!seeded.contains("file-history"))
+        // Plugin configuration only — the payload trees are shared read-only, never copied.
+        #expect(Set(try FileManager.default.contentsOfDirectory(
+            atPath: claudeHome.appendingPathComponent("plugins").path))
+            == ["installed_plugins.json", "known_marketplaces.json"])
+        #expect(try String(contentsOf: claudeHome.appendingPathComponent("agents/reviewer.md"),
+                           encoding: .utf8) == "agents/reviewer.md")
+        #expect(SessionController.hostClaudePluginsDirectory(hostHome: hostHome.path)
+                == hostHome.appendingPathComponent(".claude/plugins").path)
+
+        // External skills/plugins off: neither is seeded.
+        let gated = root.appendingPathComponent("gated-home", isDirectory: true)
+        try FileManager.default.createDirectory(at: gated, withIntermediateDirectories: true)
+        SessionController.seedClaudeHomeTemplate(into: gated.path, external: [], hostHome: hostHome.path)
+        let gatedEntries = Set(try FileManager.default.contentsOfDirectory(atPath: gated.path))
+        #expect(!gatedEntries.contains("skills"))
+        #expect(!gatedEntries.contains("plugins"))
+        #expect(gatedEntries.contains("settings.json"))
+    }
+
+    @Test func claudeHomeSeedRefillsMissingEntriesWithoutOverwriting() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nucleic-claude-reseed-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hostHome = try makeHostClaudeHome(in: root)
+        let sessionDir = root.appendingPathComponent("11111111-2222-3333-4444-555555555555", isDirectory: true)
+        let claudeHome = sessionDir.appendingPathComponent("claude-home", isDirectory: true)
+        try FileManager.default.createDirectory(at: claudeHome, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: sessionDir.appendingPathComponent("transcript.jsonl"))
+        SessionController.seedClaudeHomeTemplate(
+            into: claudeHome.path, external: [.plugins], hostHome: hostHome.path)
+        // Session-local edits and resume state accumulated during turns.
+        try Data("session edit".utf8).write(to: claudeHome.appendingPathComponent("settings.json"))
+        try FileManager.default.createDirectory(
+            at: claudeHome.appendingPathComponent("projects/cwd"), withIntermediateDirectories: true)
+        try Data("resume".utf8).write(to: claudeHome.appendingPathComponent("projects/cwd/t.jsonl"))
+        // An older build seeded the whole template, including payloads the archive now drops.
+        try FileManager.default.createDirectory(
+            at: claudeHome.appendingPathComponent("plugins/cache/p"), withIntermediateDirectories: true)
+        try Data("payload".utf8).write(to: claudeHome.appendingPathComponent("plugins/cache/p/x"))
+        try FileManager.default.removeItem(at: claudeHome.appendingPathComponent("CLAUDE.md"))
+
+        // Archive → hydrate → next turn's seed.
+        try SessionStorageArchiver.compress(sessionDir: sessionDir)
+        #expect(SessionStorageArchiver.ensureUnpacked(sessionDir: sessionDir))
+        #expect(!FileManager.default.fileExists(
+            atPath: claudeHome.appendingPathComponent("plugins/cache").path))
+        SessionController.seedClaudeHomeTemplate(
+            into: claudeHome.path, external: [.plugins], hostHome: hostHome.path)
+
+        #expect(try String(contentsOf: claudeHome.appendingPathComponent("CLAUDE.md"), encoding: .utf8)
+                == "CLAUDE.md")
+        #expect(try String(contentsOf: claudeHome.appendingPathComponent("settings.json"), encoding: .utf8)
+                == "session edit")
+        #expect(try String(contentsOf: claudeHome.appendingPathComponent("projects/cwd/t.jsonl"),
+                           encoding: .utf8) == "resume")
+        #expect(FileManager.default.fileExists(
+            atPath: claudeHome.appendingPathComponent("plugins/installed_plugins.json").path))
+    }
+
     private func handoverTarget() -> ContextSwitchTarget {
         ContextSwitchTarget(
             fromPurpose: .backendImpl,
