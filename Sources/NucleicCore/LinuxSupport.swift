@@ -218,6 +218,8 @@ public actor ContainerManager {
         ContainerKillDiagnosis(containerRunning: false, oomKills: nil, sample: nil)
     }
     public func reconcile(activeSessions: [SessionID]) async {}
+    @discardableResult
+    public func pruneUnusedImages(projectImages: Set<String>) async -> Int { 0 }
     public func reclaimIdleClones(
         keepSessions: [SessionID], scratchIdleRetention: TimeInterval?
     ) async {}

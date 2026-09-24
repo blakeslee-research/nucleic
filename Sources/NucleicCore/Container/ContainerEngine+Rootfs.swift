@@ -203,6 +203,7 @@ extension ContainerEngine {
             {
                 await discardCachedRootfs(imageRef: imageRef)
             } else {
+                markRootfsUsed(cacheURL)
                 return cacheURL
             }
         }
@@ -441,6 +442,87 @@ extension ContainerEngine {
                 try? FileManager.default.removeItem(at: file.appendingPathExtension("digest"))
             }
         }
+    }
+
+    /// How long an image's cached rootfs may go unused before ``pruneUnusedImages(keeping:now:)``
+    /// drops it. Long enough that a project used weekly never re-pulls; short enough that the one-off
+    /// images agents start `linux_container` boxes from (each a multi-GB rootfs plus its blobs) don't
+    /// accumulate forever — measured at ~20 images, ~69 GB, on one Mac.
+    static let unusedImageRetention: TimeInterval = 14 * 24 * 60 * 60
+
+    /// The cached rootfs files (by filename) to drop: every `.ext4` that is not a `keep` image's
+    /// cache and was last used before `cutoff`. Pure, so the policy is testable without an engine.
+    static func unusedRootfsCaches(
+        _ files: [(name: String, lastUsed: Date)], keeping keep: Set<String>, cutoff: Date
+    ) -> Set<String> {
+        let kept = Set(keep.map { sanitizeRef($0) + ".ext4" })
+        return Set(files.filter { $0.name.hasSuffix(".ext4") && !kept.contains($0.name)
+            && $0.lastUsed < cutoff }.map(\.name))
+    }
+
+    /// Stamp a cached rootfs as just used. A clone never touches its base, and APFS doesn't keep
+    /// access times, so the cache's modification date is the last-use clock
+    /// ``pruneUnusedImages(keeping:now:)`` reads. Best-effort.
+    private func markRootfsUsed(_ cacheURL: URL) {
+        try? FileManager.default.setAttributes(
+            [.modificationDate: Date()], ofItemAtPath: cacheURL.path)
+    }
+
+    /// Drop every cached image nothing needs: its rootfs, digest sidecar, and image-store entry
+    /// (with a blob GC), when the image is neither in `keep` — the caller's default and per-project
+    /// images — nor used within ``unusedImageRetention``. Store entries with no rootfs behind them
+    /// (an interrupted unpack) go too, except the VM init image, which lives in the same store.
+    ///
+    /// Existing containers never depend on a cache: each runs a full clone of it. The only reader is
+    /// a start between its pull and its clone, so the whole pass stands down while any pull or start
+    /// is in flight. Returns the number of images dropped.
+    @discardableResult
+    public func pruneUnusedImages(keeping keep: Set<String>, now: Date = Date()) async -> Int {
+        guard pulling.isEmpty, !isStarting,
+            let files = try? FileManager.default.contentsOfDirectory(
+                at: rootfsDir, includingPropertiesForKeys: [.contentModificationDateKey])
+        else { return 0 }
+        let doomed = Self.unusedRootfsCaches(
+            files.map { file in
+                let date = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?
+                    .contentModificationDate
+                return (file.lastPathComponent, date ?? .distantFuture)
+            },
+            keeping: keep, cutoff: now.addingTimeInterval(-Self.unusedImageRetention))
+        for name in doomed {
+            let file = rootfsDir.appendingPathComponent(name)
+            try? FileManager.default.removeItem(at: file)
+            try? FileManager.default.removeItem(at: file.appendingPathExtension("digest"))
+        }
+        if let store = try? sharedImageStore(), let images = try? await store.list() {
+            let protected = Set(
+                keep.union([Self.vminitReference]).flatMap { Self.referenceSpellings($0) })
+            let liveCaches = Set(files.map(\.lastPathComponent)).subtracting(doomed)
+            for image in images {
+                let spellings = Self.referenceSpellings(image.reference)
+                guard protected.isDisjoint(with: spellings),
+                    liveCaches.isDisjoint(with: spellings.map { Self.sanitizeRef($0) + ".ext4" })
+                else { continue }
+                // `list()` suspended the actor; a start or pull may have begun meanwhile.
+                guard pulling.isEmpty, !isStarting else { break }
+                try? await store.delete(reference: image.reference, performCleanup: true)
+            }
+        }
+        return doomed.count
+    }
+
+    /// The ways one image may be spelled: the store keeps references normalized
+    /// (`docker.io/library/swift:latest`) while callers and cache filenames use whatever was
+    /// requested (`swift`), so matching needs both.
+    static func referenceSpellings(_ reference: String) -> Set<String> {
+        var spellings: Set<String> = [reference]
+        for prefix in ["docker.io/library/", "docker.io/"] where reference.hasPrefix(prefix) {
+            spellings.insert(String(reference.dropFirst(prefix.count)))
+        }
+        for spelling in spellings where spelling.hasSuffix(":latest") {
+            spellings.insert(String(spelling.dropLast(":latest".count)))
+        }
+        return spellings
     }
 
     // MARK: - Asset auto-update check (base image)

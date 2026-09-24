@@ -1103,6 +1103,13 @@ public actor HydrangeaSnapshotter {
             revs.append("^\(sameRefTip)")  // held by any chain holder; shrinks the pack
         }
         if let originSafeSHA { revs.append("^\(originSafeSHA)") }
+        if sessionID != nil {
+            for tip in try await projectLaneNegatives(
+                projectUUID: projectUUID, ownerDeviceID: ownerDeviceID, repoPath: repoPath)
+            where tip != newTip && !revs.contains("^\(tip)") {
+                revs.append("^\(tip)")
+            }
+        }
         let pack = try await packObjects(revs: revs, in: repoPath)
 
         let shards = try await HydrangeaPayload.shard(
@@ -1114,6 +1121,183 @@ public actor HydrangeaSnapshotter {
             parentManifest: previous?.id, branchTipSHA: newTip, payloadKind: .gitPack,
             shards: shards, createdAtMs: Self.nowMs())
         return try await persist(manifest, crypto: crypto)
+    }
+
+    /// Branch tips of this owner's project-history lane, as negatives for a session-history pack.
+    ///
+    /// Without them a session chain's first pack is bounded only by `originSafeSHA`, and that is
+    /// nil for a `localOnly` project or a clone that has never fetched its default branch — so
+    /// every new chat re-shipped the entire repository history (measured: ~117 whole-repo packs,
+    /// ~120 GB, in one store). Even with an origin, locally merged but unpushed base-branch work
+    /// rode along in every chat forked from it. The project lane already holds all of that.
+    ///
+    /// Sound only while this lane is the one a restore applies ahead of every session chain:
+    /// `materializeWorktree` requires the *projected* `(project, history, nil)` head's closure, so
+    /// the lane contributes negatives only when that projection is exactly this owner's head. A
+    /// tip the repo no longer has is dropped — `pack-objects` refuses an unknown negative.
+    ///
+    /// The lane is read at *its own* writer generation, not the session chain's: project content
+    /// runs on a durable writer epoch that can move past the fixed generation session streams are
+    /// written at, and matching on the session's would silently drop every negative after a bump.
+    ///
+    /// RESIDUAL: a session pack stays thin against the lane tips it was cut against. Should the
+    /// lane later be reseeded parentless after a force-rewrite of a promised branch, a tip the
+    /// rewrite orphaned is no longer in the lane closure a restore applies. Compaction
+    /// (``compactSessionHistory(project:sessionID:repoPath:originSafeSHA:ownerDeviceID:ownerGeneration:minimumSavings:)``)
+    /// re-cuts a chain against the lane as it is now, which repairs exactly that case.
+    private func projectLaneNegatives(
+        projectUUID: UUID, ownerDeviceID: String, repoPath: String
+    ) async throws -> [String] {
+        let laneKey = HydrangeaStreamKey(projectUUID: projectUUID, stream: .history, sessionID: nil)
+        let storedKey = HydrangeaStoredHeadKey(streamKey: laneKey, writerDeviceID: ownerDeviceID)
+        guard
+            let laneHead = try await store.strictWriterHeads(projectUUID: projectUUID)[storedKey],
+            let lane = try await latestManifest(
+                key: laneKey, writerDeviceID: ownerDeviceID, generation: laneHead.ownerGeneration),
+            await store.heads(projectUUID: projectUUID)[laneKey]?.manifestID == lane.id
+        else { return [] }
+        let branches = try await latestProjectHistoryByBranch(
+            projectUUID: projectUUID, laneHead: lane, writerDeviceID: ownerDeviceID,
+            ownerGeneration: lane.manifest.ownerGeneration,
+            keyGeneration: lane.manifest.keyGeneration ?? 1)
+        var tips: [String] = []
+        for tip in [lane.manifest.branchTipSHA].compactMap({ $0 }) + branches.branches.map(\.tipSHA)
+        where Self.isObjectID(tip) && !tips.contains(tip) {
+            let present = try? await git.run(
+                ["cat-file", "-e", "\(tip)^{commit}"], in: repoPath)
+            if present?.ok == true { tips.append(tip) }
+        }
+        return tips
+    }
+
+    // MARK: - Session history compaction
+
+    /// Savings below which a compaction is not worth a new pack plus a mesh-wide re-fetch.
+    public static let historyCompactionMinimumSavings: UInt64 = 64 << 20
+    /// Longest chain a compaction walks; a deeper one is left alone rather than walked unbounded.
+    static let historyCompactionMaxDepth = 4096
+
+    public struct HistoryCompaction: Sendable, Equatable {
+        public let manifestID: String
+        /// Summed shard bytes of the chain the new head supersedes: once every holder's orphan GC
+        /// has run, this is what the mesh stops storing, less `packBytes`.
+        public let supersededBytes: UInt64
+        public let packBytes: UInt64
+    }
+
+    /// Chain heads already found not worth compacting, so an idle session is packed at most once
+    /// per launch rather than once per sweep. Keyed by head: any advance makes it eligible again.
+    private var historyCompactionDeclined: Set<String> = []
+
+    /// Replace a session's history chain with one parentless manifest cut against the project lane.
+    ///
+    /// Chains cut before ``projectLaneNegatives(projectUUID:ownerDeviceID:repoPath:)`` existed
+    /// open with a whole-repository pack, and every later link only adds to it — a chat that made
+    /// one commit still costs the mesh the full history, for as long as its heads are kept. This
+    /// re-cuts the chain losslessly: every tip the chain ever shipped is a positive, so the new
+    /// pack reaches everything the old packs did, minus only what the projected project lane (and
+    /// origin, exactly as ``snapshotHistory`` already assumes) supplies to any restore ahead of
+    /// the session chain. The worktree stream's `^branchTip` packs therefore keep their bases.
+    ///
+    /// The new manifest continues the chain's `snapshotSeq` without a parent — the same restart
+    /// shape as a worktree checkpoint — so the superseded manifests fall out of every head's
+    /// closure and orphan-only GC reclaims them on each holder. `advanceHead` fences this against
+    /// a concurrent producer pass: whichever lands second is refused as stale and nothing is lost.
+    ///
+    /// Returns nil (skipping) unless this owner's chain is the projected head, the lane or origin
+    /// contributes a negative, and the saving clears `minimumSavings`. Throws on store or git
+    /// failures; a tip the repository no longer has fails the pack and so also compacts nothing.
+    public func compactSessionHistory(
+        project: HydrangeaManifest.ProjectRef, sessionID: String, repoPath: String,
+        originSafeSHA: String?, ownerDeviceID: String, ownerGeneration: UInt64,
+        minimumSavings: UInt64 = historyCompactionMinimumSavings
+    ) async throws -> HistoryCompaction? {
+        try await store.withProjectActivity(project: project.uuid) { [self] in
+            try await compactSessionHistoryWithActivity(
+                project: project, sessionID: sessionID, repoPath: repoPath,
+                originSafeSHA: originSafeSHA, ownerDeviceID: ownerDeviceID,
+                ownerGeneration: ownerGeneration, minimumSavings: minimumSavings)
+        }
+    }
+
+    private func compactSessionHistoryWithActivity(
+        project: HydrangeaManifest.ProjectRef, sessionID: String, repoPath: String,
+        originSafeSHA: String?, ownerDeviceID: String, ownerGeneration: UInt64,
+        minimumSavings: UInt64
+    ) async throws -> HistoryCompaction? {
+        let projectUUID = project.uuid
+        guard let key = keyProvider(projectUUID) else {
+            throw HydrangeaStoreError.keyMissing(projectUUID)
+        }
+        let chainKey = HydrangeaStreamKey(
+            projectUUID: projectUUID, stream: .history, sessionID: sessionID)
+        guard
+            let head = try await latestManifest(
+                key: chainKey, writerDeviceID: ownerDeviceID, generation: ownerGeneration),
+            !historyCompactionDeclined.contains(head.id),
+            await store.heads(projectUUID: projectUUID)[chainKey]?.manifestID == head.id,
+            let tip = head.manifest.branchTipSHA, Self.isObjectID(tip)
+        else { return nil }
+
+        var positives = [tip]
+        var supersededBytes: UInt64 = 0
+        var cursor: (id: String, manifest: HydrangeaManifest)? = head
+        var depth = 0
+        while let entry = cursor {
+            guard entry.manifest.stream == .history, entry.manifest.sessionID == sessionID,
+                entry.manifest.payloadKind == .gitPack
+            else { return nil }
+            supersededBytes += entry.manifest.shards.reduce(0) { $0 + $1.byteCount }
+            if let chainTip = entry.manifest.branchTipSHA, !positives.contains(chainTip) {
+                guard Self.isObjectID(chainTip) else { return nil }
+                positives.append(chainTip)
+            }
+            depth += 1
+            guard let parentID = entry.manifest.parentManifest else { break }
+            guard depth < Self.historyCompactionMaxDepth,
+                let parent = try await store.manifest(id: parentID, projectUUID: projectUUID)
+            else { return nil }
+            cursor = (parentID, parent)
+        }
+        guard supersededBytes >= minimumSavings else {
+            historyCompactionDeclined.insert(head.id)
+            return nil
+        }
+
+        // A negative equal to a positive would drop that tip's own commit from the pack; the
+        // lane supplies it either way, but the chain keeps its tips self-evident, as capture does.
+        var negatives: [String] = []
+        for negative in [originSafeSHA].compactMap({ $0 })
+            + (try await projectLaneNegatives(
+                projectUUID: projectUUID, ownerDeviceID: ownerDeviceID, repoPath: repoPath))
+        where !positives.contains(negative) && !negatives.contains(negative) {
+            negatives.append(negative)
+        }
+        guard !negatives.isEmpty else {
+            historyCompactionDeclined.insert(head.id)
+            return nil
+        }
+
+        let pack = try await packObjects(
+            revs: positives + negatives.map { "^\($0)" }, in: repoPath)
+        let packBytes = UInt64(pack.count)
+        guard packBytes + minimumSavings <= supersededBytes else {
+            historyCompactionDeclined.insert(head.id)
+            return nil
+        }
+        let crypto = HydrangeaCrypto(projectKey: key)
+        let shards = try await HydrangeaPayload.shard(
+            pack, projectUUID: projectUUID, crypto: crypto, store: store)
+        let manifest = HydrangeaManifest(
+            project: project, stream: .history, sessionID: sessionID,
+            branch: head.manifest.branch, baseSHA: head.manifest.baseSHA,
+            ownerDeviceID: ownerDeviceID, ownerGeneration: ownerGeneration,
+            snapshotSeq: head.manifest.snapshotSeq + 1, parentManifest: nil,
+            branchTipSHA: tip, payloadKind: .gitPack, shards: shards,
+            createdAtMs: Self.nowMs())
+        let id = try await persist(manifest, crypto: crypto)
+        return HistoryCompaction(
+            manifestID: id, supersededBytes: supersededBytes, packBytes: packBytes)
     }
 
     // MARK: - Segmented self-contained project history

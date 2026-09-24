@@ -23,6 +23,147 @@ struct SessionStorageArchiverTests {
         return (root, dir)
     }
 
+    /// Pack `dir` the way builds before `archiveHomeExclusions` did — a plain recursive tar of
+    /// the whole directory — and remove the directory, leaving only the archive.
+    private func packLegacyArchive(_ dir: URL) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        process.arguments = [
+            "-czf", SessionStorageArchiver.archiveURL(forSessionDir: dir).path,
+            "-C", dir.deletingLastPathComponent().path, dir.lastPathComponent,
+        ]
+        try process.run()
+        process.waitUntilExit()
+        #expect(process.terminationStatus == 0)
+        try FileManager.default.removeItem(at: dir)
+    }
+
+    /// Write `relativePath`'s own name as its contents under `base`, creating parents.
+    private func writeFiles(_ relativePaths: [String], under base: URL) throws {
+        for relativePath in relativePaths {
+            let url = base.appendingPathComponent(relativePath)
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(relativePath.utf8).write(to: url)
+        }
+    }
+
+    /// Paths under `claude-home` every archive must drop (a sample of each exclusion family).
+    private let excludedHomePaths = [
+        "plugins/marketplaces/official/plugin.json", "plugins/cache/official/big.bin",
+        "file-history/abc/1.txt", "debug/latest.txt", "paste-cache/p.txt",
+        "shell-snapshots/snap.sh", ".rustup/toolchains/stable/bin/rustc",
+        ".cargo/registry/index/crate", ".cargo/git/db/repo", ".cache/pip/wheel",
+        ".npm/_cacache/blob", ".local/lib/python3/site.py", ".local/share/pnpm/store/blob",
+        ".codex/plugins/installed/plugin.json", ".codex/cache/models.json", ".codex/.tmp/bundle",
+        "work/app/node_modules/left-pad/index.js",
+    ]
+
+    /// Resume state and user config every archive must keep.
+    private let keptHomePaths = [
+        "projects/cwd/backend-session.jsonl", ".codex/sessions/2026/native-thread.jsonl",
+        ".codex/auth.json", ".codex/config.toml", "plugins/installed_plugins.json",
+        "settings.json", ".cargo/config.toml", ".local/bin/tool", "work/app/package.json",
+    ]
+
+    @Test func compressOmitsRegenerablePathsAndKeepsResumeState() throws {
+        let (root, dir) = try makeSessionDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let home = dir.appendingPathComponent("claude-home", isDirectory: true)
+        try writeFiles(excludedHomePaths + keptHomePaths, under: home)
+        try writeFiles(["transcript.render-index.jsonl"], under: dir)
+
+        try SessionStorageArchiver.compress(sessionDir: dir)
+        #expect(!SessionStorageArchiver.containsSlimmableContent(sessionDir: dir))
+        #expect(SessionStorageArchiver.ensureUnpacked(sessionDir: dir))
+
+        for relativePath in excludedHomePaths {
+            #expect(!FileManager.default.fileExists(atPath: home.appendingPathComponent(relativePath).path),
+                    "\(relativePath) should be excluded")
+        }
+        for relativePath in keptHomePaths {
+            #expect(try String(contentsOf: home.appendingPathComponent(relativePath), encoding: .utf8)
+                    == relativePath)
+        }
+        #expect(try String(contentsOf: dir.appendingPathComponent("transcript.jsonl"), encoding: .utf8)
+                == "{\"header\":true}\n{\"seq\":1}\n")
+        #expect(FileManager.default.fileExists(
+            atPath: dir.appendingPathComponent("transcript.render-index.jsonl").path))
+        #expect(FileManager.default.fileExists(atPath: home.appendingPathComponent(".claude.json").path))
+    }
+
+    @Test func slimArchiveShrinksLegacyArchivePreservingEverythingElse() throws {
+        let (root, dir) = try makeSessionDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let home = dir.appendingPathComponent("claude-home", isDirectory: true)
+        try writeFiles(excludedHomePaths + keptHomePaths, under: home)
+        // A payload big enough that shedding it visibly shrinks the archive even after gzip.
+        var noise = Data(count: 512 * 1024)
+        for index in noise.indices { noise[index] = UInt8.random(in: 0...255) }
+        try noise.write(to: home.appendingPathComponent("plugins/cache/official/big.bin"))
+        // An executable bit and an old mtime, to prove metadata survives the rewrite.
+        let tool = home.appendingPathComponent(".local/bin/tool")
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        let mtime = Date(timeIntervalSince1970: 1_700_000_000)
+        try FileManager.default.setAttributes([.modificationDate: mtime], ofItemAtPath: tool.path)
+        // Snapshot every kept file's bytes before packing.
+        var expected: [String: Data] = [:]
+        for relativePath in keptHomePaths + [".claude.json"] {
+            expected["claude-home/" + relativePath] =
+                try Data(contentsOf: home.appendingPathComponent(relativePath))
+        }
+        expected["transcript.jsonl"] = try Data(contentsOf: dir.appendingPathComponent("transcript.jsonl"))
+        try packLegacyArchive(dir)
+        let archive = SessionStorageArchiver.archiveURL(forSessionDir: dir)
+        let legacySize = try #require(
+            try FileManager.default.attributesOfItem(atPath: archive.path)[.size] as? Int)
+
+        #expect(SessionStorageArchiver.containsSlimmableContent(sessionDir: dir))
+        #expect(try SessionStorageArchiver.slimArchive(sessionDir: dir))
+        #expect(SessionStorageArchiver.isArchived(sessionDir: dir))
+        let slimSize = try #require(
+            try FileManager.default.attributesOfItem(atPath: archive.path)[.size] as? Int)
+        #expect(slimSize < legacySize / 2)
+        // No staging, partial, or member-list leftovers beside the archive.
+        #expect(try FileManager.default.contentsOfDirectory(atPath: root.path)
+                == [archive.lastPathComponent])
+
+        // Idempotent: a second pass finds nothing to drop and leaves the bytes untouched.
+        let slimBytes = try Data(contentsOf: archive)
+        #expect(!SessionStorageArchiver.containsSlimmableContent(sessionDir: dir))
+        #expect(try SessionStorageArchiver.slimArchive(sessionDir: dir) == false)
+        #expect(try Data(contentsOf: archive) == slimBytes)
+
+        #expect(SessionStorageArchiver.ensureUnpacked(sessionDir: dir))
+        for (relativePath, bytes) in expected {
+            #expect(try Data(contentsOf: dir.appendingPathComponent(relativePath)) == bytes)
+        }
+        for relativePath in excludedHomePaths {
+            #expect(!FileManager.default.fileExists(atPath: home.appendingPathComponent(relativePath).path))
+        }
+        let attributes = try FileManager.default.attributesOfItem(atPath: tool.path)
+        #expect((attributes[.posixPermissions] as? Int).map { $0 & 0o777 } == 0o755)
+        #expect(attributes[.modificationDate] as? Date == mtime)
+    }
+
+    @Test func slimArchiveSkipsUnpackedAndUnreadableSessions() throws {
+        let (root, dir) = try makeSessionDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try writeFiles(["file-history/abc/1.txt"], under: dir.appendingPathComponent("claude-home"))
+        // A live directory is never slimmed (only archives are rewritten).
+        #expect(try SessionStorageArchiver.slimArchive(sessionDir: dir) == false)
+        #expect(FileManager.default.fileExists(
+            atPath: dir.appendingPathComponent("claude-home/file-history/abc/1.txt").path))
+
+        // A corrupt archive is skipped and left exactly as found — never deleted.
+        try FileManager.default.removeItem(at: dir)
+        let archive = SessionStorageArchiver.archiveURL(forSessionDir: dir)
+        try Data("not a gzip stream".utf8).write(to: archive)
+        #expect(!SessionStorageArchiver.containsSlimmableContent(sessionDir: dir))
+        #expect(try SessionStorageArchiver.slimArchive(sessionDir: dir) == false)
+        #expect(try Data(contentsOf: archive) == Data("not a gzip stream".utf8))
+    }
+
     @Test func compressThenUnpackRoundTripsContents() throws {
         let (root, dir) = try makeSessionDir()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -133,7 +274,8 @@ struct SessionStorageArchiverTests {
                 at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data(relativePath.utf8).write(to: url)
         }
-        try SessionStorageArchiver.compress(sessionDir: dir)
+        // `compress` now drops these paths itself, so build the archive an older build wrote.
+        try packLegacyArchive(dir)
         let archive = SessionStorageArchiver.archiveURL(forSessionDir: dir)
         #expect(SessionStorageArchiver.isArchived(sessionDir: dir))
         #expect(SessionStorageArchiver.containsPrunableCodexRuntime(sessionDir: dir))

@@ -675,6 +675,189 @@ struct HydrangeaSnapshotRestoreTests {
             == sealedForeign.id)
     }
 
+    /// A project lane holding `main` (with an incompressible payload), then a session forked from
+    /// it and captured with no origin bound — the `localOnly` / never-fetched case.
+    private func captureLaneThenOriginlessSession(
+        _ f: Fixture, snapshotter: HydrangeaSnapshotter
+    ) async throws -> (lane: String, session: String, ctx: HydrangeaSnapshotter.SessionContext) {
+        try Data((0..<262_144).map { _ in UInt8.random(in: 0...255) }).write(
+            to: URL(fileURLWithPath: f.repoA).appendingPathComponent("blob.bin"))
+        try await f.sh(["add", "blob.bin"], in: f.repoA)
+        try await f.sh(["commit", "-m", "large history"], in: f.repoA)
+        let lane = try #require(try await snapshotter.snapshotHistory(
+            project: projectRef(), sessionID: nil, repoPath: f.repoA,
+            ref: "refs/heads/main", originSafeSHA: nil,
+            ownerDeviceID: "host-A", ownerGeneration: 1))
+        let (baseSHA, ctx) = try await populateSession(f)
+        let session = try #require(try await snapshotter.snapshotHistory(
+            project: projectRef(), sessionID: ctx.sessionID, repoPath: f.sessionWT,
+            ref: "refs/heads/\(ctx.branch)", baseSHA: baseSHA, originSafeSHA: nil,
+            ownerDeviceID: "host-A", ownerGeneration: 1))
+        guard case .snapshotted = try await snapshotter.snapshotWorktree(ctx) else {
+            throw HydrangeaRestoreError.noSnapshotForSession(ctx.sessionID)
+        }
+        try FileManager.default.createDirectory(
+            at: URL(fileURLWithPath: f.repoB), withIntermediateDirectories: true)
+        try await f.sh(["init", "-b", "main"], in: f.repoB)
+        return (lane, session, ctx)
+    }
+
+    @Test func anOriginlessSessionPackIsThinAgainstItsOwnersProjectLane() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+        let (lane, session, ctx) = try await captureLaneThenOriginlessSession(
+            f, snapshotter: snapshotter)
+
+        // The session's first pack no longer re-ships the repository the lane already holds.
+        func bytes(_ id: String) async throws -> UInt64 {
+            try #require(try await store.manifest(id: id, projectUUID: projectUUID))
+                .shards.reduce(0) { $0 + $1.byteCount }
+        }
+        #expect(try await bytes(lane) > 200_000)
+        #expect(try await bytes(session) < 20_000)
+
+        // An empty repository restores it from the lane plus the session chain alone.
+        let before = try await f.fingerprint(of: f.sessionWT, branch: ctx.branch)
+        _ = try await makeRestore(store).materializeWorktree(
+            projectRepoPath: f.repoB, projectUUID: projectUUID, sessionID: ctx.sessionID,
+            at: f.restoredWT)
+        #expect(try await f.fingerprint(of: f.restoredWT, branch: ctx.branch) == before)
+    }
+
+    @Test func aSecondProjectWriterDoesNotStrandASessionThinAgainstTheFirstLane() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+        let (_, _, ctx) = try await captureLaneThenOriginlessSession(f, snapshotter: snapshotter)
+
+        // Another device's lane appears afterwards: the legacy projection now names no project
+        // lane, so the restore must reach the session owner's lane on its own.
+        let foreign = HydrangeaManifest(
+            project: projectRef(), stream: .history, sessionID: nil,
+            ownerDeviceID: "host-B", ownerGeneration: 20, snapshotSeq: 4,
+            payloadKind: .gitPack, shards: [], createdAtMs: 20)
+        let sealed = try foreign.sealed(with: HydrangeaCrypto(projectKey: key))
+        try await store.putManifest(
+            ciphertext: sealed.ciphertext, expectedID: sealed.id, projectUUID: projectUUID)
+        try await store.advanceHead(foreign.head(manifestID: sealed.id))
+        #expect(await store.heads(projectUUID: projectUUID)[
+            HydrangeaStreamKey(projectUUID: projectUUID, stream: .history, sessionID: nil)] == nil)
+
+        let before = try await f.fingerprint(of: f.sessionWT, branch: ctx.branch)
+        _ = try await makeRestore(store).materializeWorktree(
+            projectRepoPath: f.repoB, projectUUID: projectUUID, sessionID: ctx.sessionID,
+            at: f.restoredWT)
+        #expect(try await f.fingerprint(of: f.restoredWT, branch: ctx.branch) == before)
+    }
+
+    // MARK: - Session history compaction
+
+    /// A chain cut the pre-lane way: the session's first pack carries the whole repository, and
+    /// the branch is then rewound and recommitted, so the chain's first tip is *not* an ancestor
+    /// of its head. Returns the rewound-away tip alongside the context.
+    private func captureLegacyRewoundSessionChain(
+        _ f: Fixture, snapshotter: HydrangeaSnapshotter
+    ) async throws -> (rewoundTip: String, ctx: HydrangeaSnapshotter.SessionContext) {
+        try Data((0..<262_144).map { _ in UInt8.random(in: 0...255) }).write(
+            to: URL(fileURLWithPath: f.repoA).appendingPathComponent("blob.bin"))
+        try await f.sh(["add", "blob.bin"], in: f.repoA)
+        try await f.sh(["commit", "-m", "large history"], in: f.repoA)
+        let (baseSHA, ctx) = try await populateSession(f)
+        let sessionRef = "refs/heads/\(ctx.branch)"
+        _ = try #require(try await snapshotter.snapshotHistory(
+            project: projectRef(), sessionID: ctx.sessionID, repoPath: f.sessionWT,
+            ref: sessionRef, baseSHA: baseSHA, originSafeSHA: nil,
+            ownerDeviceID: "host-A", ownerGeneration: 1))
+        _ = try #require(try await snapshotter.snapshotHistory(
+            project: projectRef(), sessionID: nil, repoPath: f.repoA,
+            ref: "refs/heads/main", originSafeSHA: nil,
+            ownerDeviceID: "host-A", ownerGeneration: 1))
+        let rewoundTip = try await f.sh(["rev-parse", sessionRef], in: f.sessionWT)
+        try await f.sh(["reset", "--soft", "HEAD~1"], in: f.sessionWT)
+        try await f.sh(["commit", "-m", "session work, reworded"], in: f.sessionWT)
+        _ = try #require(try await snapshotter.snapshotHistory(
+            project: projectRef(), sessionID: ctx.sessionID, repoPath: f.sessionWT,
+            ref: sessionRef, baseSHA: baseSHA, originSafeSHA: nil,
+            ownerDeviceID: "host-A", ownerGeneration: 1))
+        guard case .snapshotted = try await snapshotter.snapshotWorktree(ctx) else {
+            throw HydrangeaRestoreError.noSnapshotForSession(ctx.sessionID)
+        }
+        try FileManager.default.createDirectory(
+            at: URL(fileURLWithPath: f.repoB), withIntermediateDirectories: true)
+        try await f.sh(["init", "-b", "main"], in: f.repoB)
+        return (rewoundTip, ctx)
+    }
+
+    @Test func compactingAWholeRepoSessionChainIsLosslessAndLetsOrphanGCReclaimIt() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+        let (rewoundTip, ctx) = try await captureLegacyRewoundSessionChain(
+            f, snapshotter: snapshotter)
+        let chainKey = HydrangeaStreamKey(
+            projectUUID: projectUUID, stream: .history, sessionID: ctx.sessionID)
+        let oldHead = try #require(await store.heads(projectUUID: projectUUID)[chainKey])
+
+        let compaction = try #require(try await snapshotter.compactSessionHistory(
+            project: projectRef(), sessionID: ctx.sessionID, repoPath: f.sessionWT,
+            originSafeSHA: nil, ownerDeviceID: "host-A", ownerGeneration: 1,
+            minimumSavings: 100_000))
+        #expect(compaction.supersededBytes > 200_000)
+        #expect(compaction.packBytes < 20_000)
+        let newHead = try #require(await store.heads(projectUUID: projectUUID)[chainKey])
+        #expect(newHead.manifestID == compaction.manifestID)
+        #expect(newHead.snapshotSeq == oldHead.snapshotSeq + 1)
+        let compacted = try #require(
+            try await store.manifest(id: compaction.manifestID, projectUUID: projectUUID))
+        #expect(compacted.parentManifest == nil)
+
+        // A head already compacted is not repacked on the next sweep.
+        #expect(try await snapshotter.compactSessionHistory(
+            project: projectRef(), sessionID: ctx.sessionID, repoPath: f.sessionWT,
+            originSafeSHA: nil, ownerDeviceID: "host-A", ownerGeneration: 1,
+            minimumSavings: 100_000) == nil)
+
+        // The superseded chain is orphaned, so orphan-only GC past its floor takes it...
+        let gc = await store.collectGarbage(
+            project: projectUUID, mode: .orphanOnly, now: Date().addingTimeInterval(3 * 86_400))
+        #expect(gc.outcome == .completed)
+        #expect(gc.manifestFilesRemoved == 2)
+        #expect(gc.shardBytesRemoved > 200_000)
+        #expect((try? await store.manifest(id: oldHead.manifestID, projectUUID: projectUUID)) == nil)
+
+        // ...and the lane plus the compacted chain still restore the session exactly, including
+        // the tip the branch was rewound away from.
+        let before = try await f.fingerprint(of: f.sessionWT, branch: ctx.branch)
+        _ = try await makeRestore(store).materializeWorktree(
+            projectRepoPath: f.repoB, projectUUID: projectUUID, sessionID: ctx.sessionID,
+            at: f.restoredWT)
+        #expect(try await f.fingerprint(of: f.restoredWT, branch: ctx.branch) == before)
+        try await f.sh(["cat-file", "-e", "\(rewoundTip)^{commit}"], in: f.repoB)
+    }
+
+    @Test func aSessionChainAlreadyThinAgainstTheLaneIsNotRecompacted() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+        let (_, session, ctx) = try await captureLaneThenOriginlessSession(
+            f, snapshotter: snapshotter)
+
+        for minimumSavings in [HydrangeaSnapshotter.historyCompactionMinimumSavings, 1] {
+            #expect(try await snapshotter.compactSessionHistory(
+                project: projectRef(), sessionID: ctx.sessionID, repoPath: f.sessionWT,
+                originSafeSHA: nil, ownerDeviceID: "host-A", ownerGeneration: 1,
+                minimumSavings: minimumSavings) == nil)
+        }
+        #expect(await store.heads(projectUUID: projectUUID)[
+            HydrangeaStreamKey(projectUUID: projectUUID, stream: .history, sessionID: ctx.sessionID)
+        ]?.manifestID == session)
+    }
+
     // MARK: - Native transcript chain
 
     @Test func nativeTranscriptSegmentsAndRebaseRoundTrip() async throws {

@@ -1339,14 +1339,13 @@ public actor SessionController {
         let installGitInterceptor = project.isNucleicControlled
 
         // Per-session writable claude-home (sibling of the session's transcript), seeded
-        // host-side: copy the user's ~/.claude as a template the first time, and refresh the
+        // host-side: fill in the user's ~/.claude config allowlist, and refresh the
         // login credentials every turn. On macOS the Claude Code login (OAuth) lives in the
         // Keychain, not a file, so it must be exported as `.credentials.json` (the file claude
         // reads on Linux) or the containerized claude reports "Not logged in". Never touches
         // the host's real ~/.claude.
         let sessionDir = (session.transcriptPath as NSString).deletingLastPathComponent
         let writableHost = claudeHomePath()
-        let isNewHome = !FileManager.default.fileExists(atPath: writableHost)
         try? FileManager.default.createDirectory(
             atPath: writableHost, withIntermediateDirectories: true)
         // Per-agent auth seeding into the per-session writable home (the agent runs non-root and
@@ -1363,7 +1362,8 @@ public actor SessionController {
         let external = ExternalAgentIntegrationSettings.enabledIntegrations(for: session.model)
         switch session.backend {
         case .claudeCode:
-            if isNewHome { Self.seedClaudeHomeTemplate(into: writableHost, external: external) }
+            // Every turn, fill-missing only: tops up a home rehydrated from a slimmed archive.
+            Self.seedClaudeHomeTemplate(into: writableHost, external: external)
             if translationTarget == nil {
                 Self.exportLoginCredentials(into: writableHost)
             }
@@ -1376,15 +1376,19 @@ public actor SessionController {
             var skipped = Self.codexSeedExclusions
             if external.contains(.skills) == false { skipped.insert("skills") }
             if external.contains(.plugins) == false { skipped.insert("plugins") }
+            // Session archives omit `.codex/plugins`; re-seed it after a rehydrate.
+            let refill: Set<String> = skipped.contains("plugins") ? [] : ["plugins"]
             if codexAPIKey != nil {
                 // API-key auth: seed the rest of `~/.codex` (config, skills…) but never the OAuth
                 // login, and drop any `auth.json` a prior OAuth turn left behind — else `codex` would
                 // prefer the (rotating, revocable) ChatGPT token over the static key.
                 skipped.insert("auth.json")
-                Self.seedAgentHome(hostDir: ".codex", skipping: skipped, into: writableHost)
+                Self.seedAgentHome(
+                    hostDir: ".codex", skipping: skipped, refillingMissing: refill, into: writableHost)
                 try? FileManager.default.removeItem(atPath: containerAuth)
             } else {
-                Self.seedAgentHome(hostDir: ".codex", skipping: skipped, into: writableHost)
+                Self.seedAgentHome(
+                    hostDir: ".codex", skipping: skipped, refillingMissing: refill, into: writableHost)
                 // Push the freshest host login into the container before it runs — the host may have
                 // rotated the refresh token since this session was first seeded; the post-turn
                 // `syncCodexLoginBack()` writes any in-container rotation back. (LOGIN SYNC.)
@@ -1468,6 +1472,16 @@ public actor SessionController {
             env["GROK_CODE_XAI_API_KEY"] = xaiAPIKey
         }
 
+        // Claude plugin payloads are shared read-only at their identical host path rather than
+        // copied per session (see `seedClaudeHomeTemplate`): the seeded `installed_plugins.json` /
+        // `known_marketplaces.json` reference them by absolute path, and the seed dir lets
+        // `claude` fall back to them for anything its own `plugins/` lacks.
+        let hostPlugins = Self.hostClaudePluginsDirectory().map { canon($0) }
+        let sharesClaudePlugins = session.backend == .claudeCode && external.contains(.plugins)
+        if sharesClaudePlugins, let hostPlugins {
+            env["CLAUDE_CODE_PLUGIN_SEED_DIR"] = hostPlugins
+        }
+
         let name: String
         let image: String
         let writablePath: String
@@ -1497,6 +1511,13 @@ public actor SessionController {
             // (the host uid), so `/root` is not writable — its `$HOME` must be a dir it owns.
             writablePath = writableHost
             env["CLAUDE_CONFIG_DIR"] = writableHost
+            // The shared box outlives any one session (and serves every model), and mounts only
+            // apply at creation — so the plugin tree is mounted whenever it exists, independent of
+            // this session's integration settings; `CLAUDE_CODE_PLUGIN_SEED_DIR` below is what
+            // gates whether a session actually uses it.
+            if let hostPlugins {
+                mounts.append(.init(host: hostPlugins, container: hostPlugins, readOnly: true))
+            }
             // Control container auth: by default reuse the host OAuth login (the
             // `.credentials.json` seeded above). If the user chose API-key auth for Control and
             // saved a key, forward it — claude prefers ANTHROPIC_API_KEY over OAuth, so it takes
@@ -1528,6 +1549,9 @@ public actor SessionController {
             mounts.append(.init(host: worktreeBase, container: worktreeBase, readOnly: false))
             mounts.append(.init(host: writableHost, container: writableHost, readOnly: false))
             env["CLAUDE_CONFIG_DIR"] = writablePath
+            if sharesClaudePlugins, let hostPlugins {
+                mounts.append(.init(host: hostPlugins, container: hostPlugins, readOnly: true))
+            }
             name = ContainerManager.containerName(for: session.id)
             image = sandbox.resolvedImage
             cpus = ContainerServiceSettings.sessionContainerCPUs
@@ -1874,9 +1898,11 @@ public actor SessionController {
     /// authenticates as the user (`$HOME/.codex`, `$HOME/.grok`). Best-effort and host-side only:
     /// skipped when the source is absent or the dest already exists (so accumulated session state
     /// survives later turns); `skip` drops large/per-session subdirs (e.g. Codex `sessions`). The
-    /// host dir is never mutated.
+    /// host dir is never mutated. `refill` names top-level entries that are re-copied into an
+    /// *existing* home when missing — the ones session archives omit (Codex `plugins`), so a
+    /// rehydrated home is topped back up from the current host.
     static let codexSeedExclusions: Set<String> = {
-        var paths: Set<String> = ["sessions", "log", "logs"]
+        var paths: Set<String> = ["sessions", "log", "logs", "cache"]
         paths.formUnion(SessionStorageArchiver.codexRuntimePrunePaths)
         return paths
     }()
@@ -1884,15 +1910,25 @@ public actor SessionController {
     static func seedAgentHome(
         hostDir dirName: String,
         skipping skip: Set<String>,
+        refillingMissing refill: Set<String> = [],
         into writableHome: String,
         hostHome: String = NSHomeDirectory()
     ) {
         let fm = FileManager.default
         let source = (hostHome as NSString).appendingPathComponent(dirName)
         let dest = (writableHome as NSString).appendingPathComponent(dirName)
-        guard fm.fileExists(atPath: source), !fm.fileExists(atPath: dest),
+        guard fm.fileExists(atPath: source),
             let entries = try? fm.contentsOfDirectory(atPath: source)
         else { return }
+        if fm.fileExists(atPath: dest) {
+            for entry in entries where refill.contains(entry)
+                && (try? fm.attributesOfItem(atPath: (dest as NSString).appendingPathComponent(entry))) == nil
+            {
+                copySeedEntry(
+                    relativePath: entry, sourceRoot: source, destinationRoot: dest, skipping: skip)
+            }
+            return
+        }
         try? fm.createDirectory(atPath: dest, withIntermediateDirectories: true)
         for entry in entries {
             copySeedEntry(
@@ -1936,27 +1972,76 @@ public actor SessionController {
         }
     }
 
-    /// Seed a fresh per-session claude-home by copying the user's `~/.claude` into it as a
-    /// template, so the containerized `claude` starts from the user's config (settings,
-    /// plugins) while keeping a writable HOME it can persist session/transcript files into —
-    /// the host `~/.claude` is never mutated. Best-effort and only on first use of a home
-    /// (later turns skip it, preserving the container's accumulated session state). The
-    /// per-session subdirs (`projects/`, `todos/`, `statsig/`) are skipped to keep the copy
-    /// small and avoid leaking other projects' transcripts into the sandbox.
-    private static func seedClaudeHomeTemplate(
-        into claudeHome: String, external: Set<ExternalAgentIntegration>
+    /// The user-authored configuration in `~/.claude` a sandboxed `claude` should inherit. An
+    /// allowlist, not a denylist: `~/.claude` also accumulates per-process state (`file-history`,
+    /// `debug`, `paste-cache`, `shell-snapshots`, `session-env`, `projects`, `todos`, caches,
+    /// history) that grows without bound and would otherwise be duplicated into — and archived
+    /// with — every session. `skills` and the plugin configuration are added separately, gated
+    /// by the External Agent integration settings.
+    static let claudeHomeSeedEntries: [String] = [
+        "settings.json", "settings.local.json", "CLAUDE.md", "keybindings.json",
+        "agents", "commands", "output-styles", "hooks",
+    ]
+
+    /// Fill a per-session claude-home from the user's `~/.claude` template, so the containerized
+    /// `claude` starts from the user's config while keeping a writable HOME it persists
+    /// session/transcript files into — the host `~/.claude` is never mutated. Runs every turn but
+    /// only *adds* entries that are missing, never overwriting what the session already has, so
+    /// accumulated session state survives and a home rehydrated from a slimmed archive (or seeded
+    /// by an older build) is topped back up from the current host template.
+    ///
+    /// Plugins are shared, not copied: only the plugin *configuration* files at the top of
+    /// `~/.claude/plugins` (`installed_plugins.json`, `known_marketplaces.json`, …) are seeded.
+    /// The payload trees they reference by absolute host path (`plugins/cache`,
+    /// `plugins/marketplaces`) are bind-mounted read-only at that same path by the container
+    /// spec, and also offered as `CLAUDE_CODE_PLUGIN_SEED_DIR`.
+    static func seedClaudeHomeTemplate(
+        into claudeHome: String,
+        external: Set<ExternalAgentIntegration>,
+        hostHome: String = NSHomeDirectory()
     ) {
         let fm = FileManager.default
-        let source = (NSHomeDirectory() as NSString).appendingPathComponent(".claude")
-        guard let entries = try? fm.contentsOfDirectory(atPath: source) else { return }
-        var skip: Set<String> = ["projects", "todos", "statsig", "shell-snapshots", ".credentials.json"]
-        if external.contains(.skills) == false { skip.insert("skills") }
-        if external.contains(.plugins) == false { skip.insert("plugins") }
-        for entry in entries where !skip.contains(entry) {
-            let from = (source as NSString).appendingPathComponent(entry)
-            let to = (claudeHome as NSString).appendingPathComponent(entry)
-            try? fm.copyItem(atPath: from, toPath: to)
+        let source = (hostHome as NSString).appendingPathComponent(".claude")
+        var entries = claudeHomeSeedEntries
+        if external.contains(.skills) { entries.append("skills") }
+        for entry in entries {
+            copySeedEntryIfMissing(
+                (source as NSString).appendingPathComponent(entry),
+                to: (claudeHome as NSString).appendingPathComponent(entry))
         }
+        guard external.contains(.plugins) else { return }
+        let pluginsSource = (source as NSString).appendingPathComponent("plugins")
+        let pluginsDest = (claudeHome as NSString).appendingPathComponent("plugins")
+        guard let pluginEntries = try? fm.contentsOfDirectory(atPath: pluginsSource) else { return }
+        try? fm.createDirectory(atPath: pluginsDest, withIntermediateDirectories: true)
+        for entry in pluginEntries {
+            let from = (pluginsSource as NSString).appendingPathComponent(entry)
+            guard (try? fm.attributesOfItem(atPath: from))?[.type] as? FileAttributeType
+                == .typeRegular
+            else { continue }
+            copySeedEntryIfMissing(from, to: (pluginsDest as NSString).appendingPathComponent(entry))
+        }
+    }
+
+    /// Copy `source` to `destination` unless something (even a dangling symlink) already
+    /// occupies the destination name.
+    private static func copySeedEntryIfMissing(_ source: String, to destination: String) {
+        let fm = FileManager.default
+        guard (try? fm.attributesOfItem(atPath: destination)) == nil,
+              (try? fm.attributesOfItem(atPath: source)) != nil
+        else { return }
+        try? fm.copyItem(atPath: source, toPath: destination)
+    }
+
+    /// The host's Claude plugin tree, if present — the payload shared read-only into sandboxes
+    /// instead of being copied into every session (see `seedClaudeHomeTemplate`).
+    static func hostClaudePluginsDirectory(hostHome: String = NSHomeDirectory()) -> String? {
+        let path = (hostHome as NSString).appendingPathComponent(".claude/plugins")
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory),
+              isDirectory.boolValue
+        else { return nil }
+        return path
     }
 
     /// Ensure `<claudeHome>/.claude.json` exists — the top-level config file Claude Code reads

@@ -208,6 +208,67 @@ import Testing
 
         #expect(keep == [kept.id])
     }
+
+    /// Scratch boxes can pull any image; their rootfs caches must not accumulate forever, but a
+    /// project's own image and anything used recently stay, however old.
+    @Test func unusedRootfsCachesDropOnlyStaleImagesOutsideTheKeepSet() {
+        let now = Date()
+        let cutoff = now.addingTimeInterval(-ContainerEngine.unusedImageRetention)
+        let stale = now.addingTimeInterval(-30 * 24 * 60 * 60)
+        let project = "ghcr.io/acme/app:1"
+        let doomed = ContainerEngine.unusedRootfsCaches(
+            [
+                (ContainerEngine.sanitizeRef(project) + ".ext4", stale),
+                (ContainerEngine.sanitizeRef("docker.io/library/swift:6.2") + ".ext4", stale),
+                (ContainerEngine.sanitizeRef("mcr.microsoft.com/playwright:v1") + ".ext4", now),
+                (ContainerEngine.sanitizeRef("docker.io/library/swift:6.2") + ".ext4.digest", stale),
+            ],
+            keeping: [project], cutoff: cutoff)
+
+        #expect(doomed == [ContainerEngine.sanitizeRef("docker.io/library/swift:6.2") + ".ext4"])
+    }
+
+    /// The image store normalizes references, so a project image configured as `swift` must
+    /// still match its store entry `docker.io/library/swift:latest` or its blobs get dropped.
+    @Test func storeReferencesMatchTheShortSpellingsCachesAreNamedBy() {
+        #expect(ContainerEngine.referenceSpellings("docker.io/library/swift:latest")
+            == ["docker.io/library/swift:latest", "swift:latest", "library/swift:latest", "swift",
+                "docker.io/library/swift", "library/swift"])
+        #expect(ContainerEngine.referenceSpellings("ghcr.io/acme/app:1") == ["ghcr.io/acme/app:1"])
+    }
+
+    /// An interrupted repack's temp pack is reclaimed; a fresh one (a writer may still be
+    /// appending), real packs, and a linked worktree's `.git` file are left alone.
+    @Test func gitTempObjectSweepRemovesOnlyStaleTempFiles() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("tmp-sweep-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        let gitDir = root.appendingPathComponent(".git")
+        let pack = gitDir.appendingPathComponent("objects/pack")
+        try fm.createDirectory(at: pack, withIntermediateDirectories: true)
+        let old = Date().addingTimeInterval(-2 * GitTempObjectSweeper.minimumAge)
+        func write(_ url: URL, bytes: Int, modified: Date) throws {
+            try Data(count: bytes).write(to: url)
+            try fm.setAttributes([.modificationDate: modified], ofItemAtPath: url.path)
+        }
+        try write(pack.appendingPathComponent("tmp_pack_abc"), bytes: 4_096, modified: old)
+        try write(pack.appendingPathComponent("tmp_idx_abc"), bytes: 512, modified: old)
+        try write(gitDir.appendingPathComponent("objects/tmp_obj_x"), bytes: 64, modified: old)
+        try write(pack.appendingPathComponent("tmp_pack_live"), bytes: 128, modified: Date())
+        try write(pack.appendingPathComponent("pack-1.pack"), bytes: 256, modified: old)
+
+        let freed = GitTempObjectSweeper.sweep(gitDir: gitDir)
+
+        #expect(freed == 4_096 + 512 + 64)
+        #expect(Set(try fm.contentsOfDirectory(atPath: pack.path)) == ["tmp_pack_live", "pack-1.pack"])
+        #expect(!fm.fileExists(atPath: gitDir.appendingPathComponent("objects/tmp_obj_x").path))
+
+        let worktree = root.appendingPathComponent("wt")
+        try fm.createDirectory(at: worktree, withIntermediateDirectories: true)
+        try "gitdir: \(gitDir.path)".write(
+            to: worktree.appendingPathComponent(".git"), atomically: true, encoding: .utf8)
+        #expect(GitTempObjectSweeper.sweep(gitDir: worktree.appendingPathComponent(".git")) == 0)
+    }
 }
 
 /// Records what the policy layer asks of the mechanism. Nothing here boots a VM: the reclamation

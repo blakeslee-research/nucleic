@@ -1512,6 +1512,16 @@ public actor ContainerManager {
         agentContainerSpecs.removeAll()
     }
 
+    /// Drop cached sandbox images that neither the default nor any project in `projectImages` uses
+    /// and that no container has started from recently (``ContainerEngine/pruneUnusedImages``).
+    /// The default image is always kept, whatever the caller passes.
+    @discardableResult
+    public func pruneUnusedImages(projectImages: Set<String>) async -> Int {
+        guard let engine = engine as? ContainerEngine else { return 0 }
+        return await engine.pruneUnusedImages(
+            keeping: projectImages.union([ProjectSandbox.defaultImage]))
+    }
+
     /// Periodic in-session disk reclamation — the running-app counterpart to the launch-time
     /// ``reconcile(activeSessions:)``, which is otherwise the *only* thing that ever deletes a rootfs
     /// clone that teardown missed. Without it a Mac left open for a week reclaims nothing.
