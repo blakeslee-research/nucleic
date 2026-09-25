@@ -741,7 +741,9 @@ public actor GitWorktreeManager: WorktreeManaging {
     ) async throws {
         switch commit {
         case .auto(let message):
-            try await git.checked(["add", "-A"], in: worktree.path)
+            // Everything but untracked build output the repo doesn't ignore, which would otherwise
+            // live on in the chat's branch and its Hydrangea history.
+            try await GeneratedOutputGuard.stageAll(in: worktree.path, git: git)
             let staged = try await git.run(["diff", "--cached", "--quiet"], in: worktree.path)
             if staged.status != 0 {  // 1 ⇒ there are staged changes to commit
                 // Commit as the Managed Git identity, signed with the configured Managed Git key. For

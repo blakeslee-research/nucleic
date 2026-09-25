@@ -926,14 +926,38 @@ public extension HydrangeaNode {
     /// holds is skipped, never waited for, and simply retried by the next sweep. `repoPath` is
     /// caller-supplied — the sessions worth compacting are archived, so the capturable batch
     /// cannot name them — and the project root serves as well as the worktree, since both share
-    /// one object store.
+    /// one object store. `project` is caller-supplied for the same reason: the durability project
+    /// inputs leave out archived projects, whose chats are exactly the ones worth compacting.
     func compactDurabilitySession(
-        _ sessionID: String, projectUUID: UUID, repoPath: String
+        _ sessionID: String, project: HydrangeaService.ProjectInput, repoPath: String
     ) async -> UInt64? {
-        guard
-            let project = await delegates.durability.projectInputs()
-                .first(where: { $0.uuid == projectUUID })
-        else { return nil }
+        await withSessionStreamsClaim(sessionID, projectUUID: project.uuid) { runtime in
+            await runtime.compactSessionHistory(sessionID, project: project, repoPath: repoPath)
+        } ?? nil
+    }
+
+    /// Delete a session's Hydrangea data — its streams this device heads, advanced to tombstones
+    /// that peers adopt — returning the number of streams retired (nil when refused or skipped).
+    ///
+    /// For a chat deleted here, never one that moved to another Mac: the caller decides that. Takes
+    /// the same nonblocking claims as ``compactDurabilitySession(_:project:repoPath:)``, for the
+    /// same reason; a skipped deletion stays listed by ``ownedSessionIDs(projectUUID:)`` and the
+    /// storage sweep retries it.
+    func deleteDurabilitySession(
+        _ sessionID: String, project: HydrangeaService.ProjectInput
+    ) async -> Int? {
+        await withSessionStreamsClaim(sessionID, projectUUID: project.uuid) { runtime in
+            await runtime.deleteSessionStreams(sessionID, project: project)
+        } ?? nil
+    }
+
+    /// Run `body` against the producing runtime holding the project reader lease and the session's
+    /// capture claim a turn-boundary capture takes, since `body` writes the session's heads: a
+    /// session a transfer or rebuild holds is skipped (nil), never waited for.
+    private func withSessionStreamsClaim<T: Sendable>(
+        _ sessionID: String, projectUUID: UUID,
+        _ body: @escaping @Sendable @MainActor (any HydrangeaDurabilityRuntime) async -> T
+    ) async -> T? {
         let transferSessionID = SessionID(rawValue: sessionID)
         let projectLease = await projectMutationFence.tryAcquireReaders(
             projectUUIDs: [projectUUID])
@@ -948,12 +972,21 @@ public extension HydrangeaNode {
             await projectMutationFence.releaseReader(projectLease)
             return nil
         }
-        let saved = await durabilityRuntimeBox.withProducingRuntime { runtime in
-            await runtime.compactSessionHistory(sessionID, project: project, repoPath: repoPath)
+        let result = await durabilityRuntimeBox.withProducingRuntime { runtime in
+            await body(runtime)
         }
         await transferClaimAuthority.releaseDurabilityCapture(capture)
         await projectMutationFence.releaseReader(projectLease)
-        return saved ?? nil
+        return result
+    }
+
+    /// Sessions whose streams in `projectUUID` this device heads and has not deleted — the full
+    /// compaction and deletion candidate set, including chats deleted here before deletion retired
+    /// their streams, whose heads the chat list no longer names.
+    func ownedSessionIDs(projectUUID: UUID) async -> [String] {
+        await durabilityRuntimeBox.withRuntime { runtime in
+            await runtime.ownedSessionIDs(projectUUID: projectUUID)
+        } ?? []
     }
 }
 
