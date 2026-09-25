@@ -41,11 +41,6 @@ AGENT_USER="agent"
 AGENT_HOME="$(/usr/bin/dscl . -read "/Users/$AGENT_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || true)"
 AGENT_HOME="${AGENT_HOME:-/Users/$AGENT_USER}"
 
-# Xcode itself is copied from the host rather than downloaded in the guest (Apple gates this URL
-# behind an interactive Apple Account sign-in). Keep the current beta URL here only so a retired
-# component catalog can give the operator a direct, actionable host-side upgrade path.
-XCODE_27_BETA_5_URL="https://developer.apple.com/services-account/download?path=/Developer_Tools/Xcode_27_beta_5/Xcode_27_beta_5.xip"
-
 # Where this script itself is staged. Everything the host stages for us (hydrashell, NucleicVMAgent.app,
 # install-packages.sh, user-apps/) sits beside it, so this is the anchor for those lookups.
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -178,7 +173,7 @@ install_app_archive() {  # $1 = staged <Name>.app.tar, $2 = destination bundle p
 # `ditto` CANNOT copy a symlink that lives on the share. copyfile(3) carries a link's own metadata by
 # opening the LINK (open(2) with O_SYMLINK), and a virtiofs vnode doesn't support being opened as a
 # symlink, so the kernel answers ELOOP — "Too many levels of symbolic links". It is not a link cycle:
-# a staged Xcode-beta.app failed on all 11152 of its symlinks (one error each, every regular file
+# a staged Xcode.app failed on all 11152 of its symlinks (one error each, every regular file
 # copied fine), including same-directory links like Contents/Developer/usr/bin/g++ → clang++ that
 # cannot loop. `ditto` then exits 1 and Phase 7½ aborts the whole base build on the required Xcode.
 # `cp -R` is immune: it re-creates a link with readlink(2)+symlink(2) and never opens it.
@@ -187,7 +182,7 @@ install_app_archive() {  # $1 = staged <Name>.app.tar, $2 = destination bundle p
 # still reads its xattrs through copyfile(3), so it errors on all 11160 of Xcode's symlinks; bsdtar
 # reading the share warns once per symlink ("Could not pack extended attributes"), EXITS 0 REGARDLESS,
 # and produced an Xcode whose `xcodebuild` was SIGKILLed by the kernel's code-signing check the moment
-# it ran — the "Xcode-beta is damaged and can't be opened" copy. That is why the engine now stages an
+# it ran — the "Xcode is damaged and can't be opened" copy. That is why the engine now stages an
 # ARCHIVE (`install_app_archive` above) and this helper is only the fallback for a HAND-STAGED bundle
 # directory: nothing routinely reads a bundle tree off the share any more.
 #
@@ -794,7 +789,11 @@ if [ -d "$USER_APPS_DIR" ]; then
     fi
     dest="/Applications/$name"
     required=0
-    case "$name" in Xcode*.app) required=1 ;; esac
+    # Only the released Xcode.app is ever installed; any other flavor (e.g. Xcode-beta.app) is skipped.
+    case "$name" in
+      Xcode.app)  required=1 ;;
+      Xcode*.app) echo "  ⚠ skipping $name — only Xcode.app is supported." >&2; continue ;;
+    esac
     installed=0
     if [ -n "$app" ]; then
       if install_app_bundle "$app" "$dest"; then installed=1; fi
@@ -933,12 +932,12 @@ fi
 # ══════════════════════════════════════════════════════════════════════════════════════════════════
 # ── Phase 7⅞: FULL Xcode license + first-launch + Metal toolchain (bake in, not per-run) ────────────
 # ══════════════════════════════════════════════════════════════════════════════════════════════════
-# Every base gets a FULL Xcode: the host's own /Applications/Xcode[-beta].app is staged automatically
+# Every base gets a FULL Xcode: the host's own /Applications/Xcode.app is staged automatically
 # alongside the operator's "Included apps" (MacVMEngine+Provision.swift → `addingHostXcode`) and lands
 # in Phase 7½. This phase finishes its one-time setup so every disposable session clone is born
 # build-ready. Without this, the first agent turn that builds a full-Xcode / Metal target pays for the
 # first-launch component install AND the Metal toolchain download itself — on EVERY clone, since clones
-# are thrown away. That's the "Xcode[-beta] needs its first-launch component install, then retry the
+# are thrown away. That's the "Xcode needs its first-launch component install, then retry the
 # Metal toolchain download" churn this phase eliminates.
 #
 # It is also the ONLY way this guest can have a `metal` compiler at all. The Command Line Tools ship no
@@ -951,56 +950,14 @@ fi
 # a publication gate: a base without a working Apple SDK is not a successful macOS development base.
 # `run_timeout` bounds network/toolchain steps so a wedged download fails the build rather than hanging.
 echo "▸ [7⅞/8] Finalizing and verifying required full Xcode (license, SDK, SwiftUI, Metal) …"
-# Locate a FULL Xcode by BUNDLE, not by a fixed name — it may be "Xcode.app" (stable) or "Xcode-beta.app"
-# (beta channel), and the operator could stage either depending on their OS version/channel. Accept any
-# /Applications/Xcode*.app that carries a real xcodebuild, and when several are present select the
-# NEWEST by marketing version (CFBundleShortVersionString). Which name is newer is not knowable from the
-# name: on a macOS beta the beta Xcode is the only one that builds against the new SDK, while a leftover
-# "Xcode-beta.app" from a past cycle is OLDER than the shipped Xcode beside it. A re-provision can also
-# find a previous build's Xcode already in /Applications next to the one just staged — same rule picks
-# the newer. Ties (or unreadable versions) keep the listed order, i.e. stable before beta.
-
-# Marketing version of an app bundle ("26.1"), or "0" when it can't be read as a dotted number.
-xcode_short_version() {
-  local v
-  v="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
-        "$1/Contents/version.plist" 2>/dev/null || true)"
-  [ -n "$v" ] || v="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
-        "$1/Contents/Info.plist" 2>/dev/null || true)"
-  case "$v" in "" | *[!0-9.]*) echo "0" ;; *) echo "$v" ;; esac
-}
-
-# 0 (true) when dotted version $1 is STRICTLY newer than $2; components pad with zeros.
-version_newer() {
-  awk -v a="$1" -v b="$2" 'BEGIN {
-    na = split(a, A, "."); nb = split(b, B, ".");
-    n = (na > nb) ? na : nb;
-    for (i = 1; i <= n; i++) {
-      x = (i <= na) ? A[i] + 0 : 0; y = (i <= nb) ? B[i] + 0 : 0;
-      if (x != y) exit !(x > y);
-    }
-    exit 1
-  }'
-}
-
+# The base's Xcode is always /Applications/Xcode.app — the released Xcode staged from the host. No
+# other Xcode*.app (e.g. a leftover Xcode-beta.app) is ever selected.
 XCODE_APP=""
-XCODE_VER="0"
-for cand in /Applications/Xcode.app /Applications/Xcode-beta.app /Applications/Xcode*.app; do
-  [ -x "$cand/Contents/Developer/usr/bin/xcodebuild" ] || continue
-  cand_ver="$(xcode_short_version "$cand")"
-  # Strictly-newer-only, so the glob re-listing the two named paths can never displace an equal one and
-  # the first-listed (stable) wins a tie.
-  if [ -z "$XCODE_APP" ] || version_newer "$cand_ver" "$XCODE_VER"; then
-    XCODE_APP="$cand"
-    XCODE_VER="$cand_ver"
-  fi
-done
-if [ -n "$XCODE_APP" ]; then
-  for cand in /Applications/Xcode*.app; do
-    if [ "$cand" != "$XCODE_APP" ] && [ -x "$cand/Contents/Developer/usr/bin/xcodebuild" ]; then
-      echo "  ⚠︎ ignoring older $cand ($(xcode_short_version "$cand")) — still on disk here." >&2
-    fi
-  done
+XCODE_VER=""
+if [ -x "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild" ]; then
+  XCODE_APP="/Applications/Xcode.app"
+  XCODE_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
+    "$XCODE_APP/Contents/version.plist" 2>/dev/null || true)"
 fi
 
 if [ -z "$XCODE_APP" ]; then
@@ -1156,16 +1113,8 @@ else
       echo "    ✓ Metal toolchain downloaded (-downloadComponent)."
     else
       echo "    ✗ Metal toolchain download failed/timed out — refusing to defer this to every clone." >&2
-      if [ "$XCODE_BUILD" = "27A5228h" ]; then
-        echo "      This is Xcode 27 beta 4, whose MetalToolchain MobileAsset catalog is no longer" >&2
-        echo "      available. Nucleic copies Xcode-beta.app from the host; it does not download Xcode" >&2
-        echo "      inside the guest. Install Xcode 27 beta 5 on the host at" >&2
-        echo "      /Applications/Xcode-beta.app, then rebuild the macOS base image:" >&2
-        echo "      $XCODE_27_BETA_5_URL" >&2
-      else
-        echo "      Selected Xcode build: ${XCODE_BUILD:-unknown}. Check the guest network and make sure" >&2
-        echo "      the host's Xcode is a current release whose component catalog Apple still serves." >&2
-      fi
+      echo "      Selected Xcode build: ${XCODE_BUILD:-unknown}. Check the guest network and make sure" >&2
+      echo "      the host's Xcode is a current release whose component catalog Apple still serves." >&2
       exit 1
     fi
   fi

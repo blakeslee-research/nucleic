@@ -793,12 +793,10 @@ extension MacVMEngine {
         // than an operator choice to carry forward. A missing host Xcode is fatal: publishing a base
         // without the Apple SDKs merely defers the failure to every session clone and defeats the
         // macOS build surface. Fail while building the base, where the remedy is actionable.
-        // With both Xcode.app and Xcode-beta.app on the host, the NEWEST wins (by version, not by
-        // name — a leftover beta from a past cycle is older than the shipped Xcode beside it).
-        let hostXcode = Self.preferredHostXcode()
+        // Only the released Xcode.app is ever used — never Xcode-beta.app or another Xcode*.app.
+        let hostXcode = Self.hostXcode()
         let operatorXcode = userApps.first { path in
-            let leaf = URL(fileURLWithPath: path).lastPathComponent
-            return leaf.hasPrefix("Xcode") && leaf.hasSuffix(".app")
+            URL(fileURLWithPath: path).lastPathComponent == Self.xcodeBundleName
                 && FileManager.default.isExecutableFile(
                     atPath: URL(fileURLWithPath: path)
                         .appendingPathComponent("Contents/Developer/usr/bin/xcodebuild").path)
@@ -806,16 +804,14 @@ extension MacVMEngine {
         guard let requiredXcode = operatorXcode ?? hostXcode else {
             throw MacVMError.provisionFailed(
                 "a full Xcode is required for macOS VM builds, but no usable "
-                    + "/Applications/Xcode.app or Xcode-beta.app was found on the host. "
+                    + "/Applications/Xcode.app was found on the host. "
                     + "Install Xcode on the host (or select a full Xcode.app under Included apps), "
                     + "then rebuild the macOS base image.")
         }
         // Always stage exactly one known-good Xcode. Drop named-but-incomplete operator bundles
-        // instead of letting their leaf name suppress the usable host copy.
-        let optionalApps = userApps.filter { path in
-            let leaf = URL(fileURLWithPath: path).lastPathComponent
-            return !(leaf.hasPrefix("Xcode") && leaf.hasSuffix(".app"))
-        }
+        // instead of letting their leaf name suppress the usable host copy, and never stage any other
+        // Xcode flavor (e.g. an operator-selected Xcode-beta.app) beside it.
+        let optionalApps = userApps.filter { !Self.isAnyXcodeBundle($0) }
         let stagedApps = optionalApps + [requiredXcode]
         if !stagedApps.isEmpty {
             let userAppsDir = stageDir.appendingPathComponent("user-apps", isDirectory: true)

@@ -506,47 +506,17 @@ import UniformTypeIdentifiers
         #expect(!fm.fileExists(atPath: share.appendingPathComponent("Absent.app.tar").path))
     }
 
-    @Test func preferredHostXcodePicksTheNewestAndNeedsXcodebuild() {
+    @Test func hostXcodeIsOnlyTheReleasedXcodeAndNeedsXcodebuild() {
         // A full Xcode is identified by the `xcodebuild` the Command Line Tools don't ship — that
-        // binary is the only supported Metal-toolchain installer, so a candidate without it is useless.
-        let both: (String) -> Bool = { path in
-            path.hasPrefix("/Applications/Xcode.app") || path.hasPrefix("/Applications/Xcode-beta.app")
-        }
-        let versions: (String) -> ((String) -> String?) = { betaVersion in
-            { $0 == "/Applications/Xcode-beta.app" ? betaVersion : "26.1" }
-        }
-        // A host on a macOS beta runs a NEWER Xcode-beta — that one, not the released Xcode that can't
-        // build against the new SDK.
+        // binary is the only supported Metal-toolchain installer, so a bundle without it is useless.
+        #expect(MacVMEngine.hostXcode(exists: { _ in true }) == "/Applications/Xcode.app")
+        // Xcode-beta is never consulted, even when it's the only full Xcode on the host.
         #expect(
-            MacVMEngine.preferredHostXcode(exists: both, version: versions("27.0"))
-                == "/Applications/Xcode-beta.app")
-        // …and the inverse: a leftover beta from a past cycle is OLDER than the shipped Xcode beside it.
-        #expect(
-            MacVMEngine.preferredHostXcode(exists: both, version: versions("26.0"))
-                == "/Applications/Xcode.app")
-        // Same version under both names, or versions we can't read at all → stable, the listed first.
-        #expect(
-            MacVMEngine.preferredHostXcode(exists: both, version: versions("26.1"))
-                == "/Applications/Xcode.app")
-        #expect(
-            MacVMEngine.preferredHostXcode(exists: both, version: { _ in nil })
-                == "/Applications/Xcode.app")
-        // Only the beta installed → the beta, whatever its version: it's the only full Xcode there.
-        #expect(
-            MacVMEngine.preferredHostXcode(
-                exists: { $0.hasPrefix("/Applications/Xcode-beta.app") }, version: versions("1.0"))
-                == "/Applications/Xcode-beta.app")
+            MacVMEngine.hostXcode(exists: { $0.hasPrefix("/Applications/Xcode-beta.app") }) == nil)
         // A bare bundle with no xcodebuild (a CLT-only host, or a stub) is not a full Xcode.
-        #expect(MacVMEngine.preferredHostXcode(exists: { _ in false }) == nil)
-    }
-
-    @Test func compareVersionStringsOrdersXcodeMarketingVersions() {
-        #expect(MacVMEngine.compareVersionStrings("27.0", "26.4") == 1)
-        #expect(MacVMEngine.compareVersionStrings("26.4", "26.10") == -1)  // not a string compare
-        #expect(MacVMEngine.compareVersionStrings("26", "26.0") == 0)  // shorter pads with zeros
-        #expect(MacVMEngine.compareVersionStrings("26.1", "26.0.1") == 1)
-        #expect(MacVMEngine.compareVersionStrings("26.0b3", "26.0") == 0)  // junk in a component drops
-        #expect(MacVMEngine.compareVersionStrings("", "0") == 0)  // unreadable sorts oldest
+        #expect(MacVMEngine.hostXcode(exists: { _ in false }) == nil)
+        #expect(MacVMEngine.isAnyXcodeBundle("/Volumes/x/Xcode-beta.app"))
+        #expect(!MacVMEngine.isAnyXcodeBundle("/Applications/Foo.app"))
     }
 
     @Test func addingHostXcodeAppendsUnlessTheOperatorStagedTheirOwn() {
@@ -557,8 +527,8 @@ import UniformTypeIdentifiers
         // An operator-staged Xcode wins — never two Xcodes in one /Applications.
         #expect(
             MacVMEngine.addingHostXcode(
-                ["/Volumes/x/Xcode-beta.app"], hostXcode: "/Applications/Xcode.app")
-                == ["/Volumes/x/Xcode-beta.app"])
+                ["/Volumes/x/Xcode.app"], hostXcode: "/Applications/Xcode.app")
+                == ["/Volumes/x/Xcode.app"])
         // No host Xcode ⇒ the staged set is untouched (the base builds, just without `metal`).
         #expect(MacVMEngine.addingHostXcode(["/Applications/Foo.app"], hostXcode: nil)
             == ["/Applications/Foo.app"])
@@ -1662,22 +1632,22 @@ import UniformTypeIdentifiers
         #expect(!script.contains(#"$XCODE_DEVDIR/usr/bin/xcrun"#))
     }
 
-    @Test func macOSGuestProvisionerDiagnosesRetiredXcode27Beta4MetalCatalog() throws {
+    @Test func macOSGuestProvisionerUsesOnlyReleasedXcode() throws {
         let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let script = try String(
             contentsOf: repoRoot.appendingPathComponent("scripts/provision-macos-guest.sh"),
             encoding: .utf8)
 
-        // Xcode itself is Apple-Account-gated and is copied from the host. When Apple's component
-        // service retires a beta's exact Metal catalog, identify the affected build and send the
-        // operator to the current host-side beta instead of reporting only an opaque timeout.
-        #expect(script.contains(#"[ "$XCODE_BUILD" = "27A5228h" ]"#))
-        #expect(script.contains("Nucleic copies Xcode-beta.app from the host"))
-        #expect(script.contains(
-            "https://developer.apple.com/services-account/download?path=/Developer_Tools/"
-                + "Xcode_27_beta_5/Xcode_27_beta_5.xip"))
-        #expect(script.contains("then rebuild the macOS base image"))
+        // macOS 27 (the minimum) has shipped, so the base only ever selects the released Xcode.app —
+        // no Xcode-beta lookup, no newest-of-several version race, no beta-specific recovery path.
+        #expect(script.contains(#"XCODE_APP="/Applications/Xcode.app""#))
+        #expect(!script.contains("/Applications/Xcode-beta.app"))
+        #expect(!script.contains("/Applications/Xcode*.app"))
+        #expect(!script.contains("XCODE_27_BETA_5_URL"))
+        #expect(!script.contains("27A5228h"))
+        // A hand-staged non-Xcode.app flavor is skipped rather than installed.
+        #expect(script.contains("only Xcode.app is supported"))
     }
 
     @Test func macOSGuestProvisionerRequiresAUsableXcodeAndSwiftUIFrontend() throws {
@@ -1705,9 +1675,9 @@ import UniformTypeIdentifiers
 
     /// `ditto` cannot copy a symlink that lives on the virtiofs provisioning share: copyfile(3) opens
     /// the link itself (O_SYMLINK) to carry its metadata, virtiofs vnodes can't be opened that way, and
-    /// the kernel answers ELOOP. A staged Xcode-beta.app failed on all 11152 of its symlinks — one
+    /// the kernel answers ELOOP. A staged Xcode bundle failed on all 11152 of its symlinks — one
     /// error each, every regular file fine — so `ditto` exited 1 and Phase 7½ aborted every base build
-    /// at "failed to install required Xcode-beta.app". No bundle may be dittoed straight off the share.
+    /// at "failed to install required Xcode". No bundle may be dittoed straight off the share.
     @Test func macOSGuestProvisionerCopiesSharedBundlesWithoutDittoingSymlinks() throws {
         let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
@@ -3042,7 +3012,7 @@ import UniformTypeIdentifiers
             provisioned: true, agent: false, grants: true), os: .macOS))
         #expect(MacVMEngine.baseIsUsable(status(provisioned: true, agent: false), os: .linux))
         #expect(!MacVMEngine.baseIsUsable(status(provisioned: false, agent: false), os: .linux))
-        #expect(MacVMEngine.macOSProvisioningRecipe == 17)
+        #expect(MacVMEngine.macOSProvisioningRecipe == 18)
     }
 
     /// Clone-time admission duplicates the current-recipe publication invariant: neither a stale
