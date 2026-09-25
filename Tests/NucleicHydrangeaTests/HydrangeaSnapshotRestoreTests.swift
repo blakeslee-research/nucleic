@@ -839,6 +839,53 @@ struct HydrangeaSnapshotRestoreTests {
         try await f.sh(["cat-file", "-e", "\(rewoundTip)^{commit}"], in: f.repoB)
     }
 
+    /// An archived chat's chain once archive has retired its anchors and the branch is gone: the
+    /// repository's own gc has collected every tip, so compaction must read them back out of the
+    /// chain's packs — without growing the repository by the chain it already let go.
+    @Test func compactionRecutsAChainWhoseTipsTheRepositoryHasCollected() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+        let (rewoundTip, ctx) = try await captureLegacyRewoundSessionChain(
+            f, snapshotter: snapshotter)
+        let before = try await f.fingerprint(of: f.sessionWT, branch: ctx.branch)
+        let headTip = try await f.sh(["rev-parse", "refs/heads/\(ctx.branch)"], in: f.sessionWT)
+
+        await snapshotter.dropAnchorRefs(sessionID: ctx.sessionID, repoPath: f.sessionWT)
+        try await f.sh(["worktree", "remove", "--force", f.sessionWT], in: f.repoA)
+        try await f.sh(["branch", "-D", ctx.branch], in: f.repoA)
+        try await f.sh(["reflog", "expire", "--expire=now", "--all"], in: f.repoA)
+        try await f.sh(["gc", "--prune=now", "--quiet"], in: f.repoA)
+        for tip in [headTip, rewoundTip] {
+            await #expect(throws: (any Error).self) {
+                try await f.sh(["cat-file", "-e", "\(tip)^{commit}"], in: f.repoA)
+            }
+        }
+        let packDir = f.repoA + "/.git/objects/pack"
+        let packsBefore = try FileManager.default.contentsOfDirectory(atPath: packDir).sorted()
+
+        let compaction = try #require(try await snapshotter.compactSessionHistory(
+            project: projectRef(), sessionID: ctx.sessionID, repoPath: f.repoA,
+            originSafeSHA: nil, ownerDeviceID: "host-A", ownerGeneration: 1,
+            minimumSavings: 100_000))
+        #expect(compaction.supersededBytes > 200_000)
+        #expect(compaction.packBytes < 20_000)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: packDir).sorted() == packsBefore)
+        await #expect(throws: (any Error).self) {
+            try await f.sh(["cat-file", "-e", "\(headTip)^{commit}"], in: f.repoA)
+        }
+
+        let gc = await store.collectGarbage(
+            project: projectUUID, mode: .orphanOnly, now: Date().addingTimeInterval(3 * 86_400))
+        #expect(gc.shardBytesRemoved > 200_000)
+        _ = try await makeRestore(store).materializeWorktree(
+            projectRepoPath: f.repoB, projectUUID: projectUUID, sessionID: ctx.sessionID,
+            at: f.restoredWT)
+        #expect(try await f.fingerprint(of: f.restoredWT, branch: ctx.branch) == before)
+        try await f.sh(["cat-file", "-e", "\(rewoundTip)^{commit}"], in: f.repoB)
+    }
+
     @Test func aSessionChainAlreadyThinAgainstTheLaneIsNotRecompacted() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }

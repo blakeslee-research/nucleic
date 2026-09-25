@@ -1206,7 +1206,8 @@ public actor HydrangeaSnapshotter {
     ///
     /// Returns nil (skipping) unless this owner's chain is the projected head, the lane or origin
     /// contributes a negative, and the saving clears `minimumSavings`. Throws on store or git
-    /// failures; a tip the repository no longer has fails the pack and so also compacts nothing.
+    /// failures. A tip the repository no longer has is re-read from the chain's own packs
+    /// (``stageChainObjects(_:positives:crypto:repoPath:)``) rather than failing the pack.
     public func compactSessionHistory(
         project: HydrangeaManifest.ProjectRef, sessionID: String, repoPath: String,
         originSafeSHA: String?, ownerDeviceID: String, ownerGeneration: UInt64,
@@ -1241,12 +1242,14 @@ public actor HydrangeaSnapshotter {
 
         var positives = [tip]
         var supersededBytes: UInt64 = 0
+        var chain: [HydrangeaManifest] = []
         var cursor: (id: String, manifest: HydrangeaManifest)? = head
         var depth = 0
         while let entry = cursor {
             guard entry.manifest.stream == .history, entry.manifest.sessionID == sessionID,
                 entry.manifest.payloadKind == .gitPack
             else { return nil }
+            chain.append(entry.manifest)
             supersededBytes += entry.manifest.shards.reduce(0) { $0 + $1.byteCount }
             if let chainTip = entry.manifest.branchTipSHA, !positives.contains(chainTip) {
                 guard Self.isObjectID(chainTip) else { return nil }
@@ -1278,14 +1281,17 @@ public actor HydrangeaSnapshotter {
             return nil
         }
 
+        let crypto = HydrangeaCrypto(projectKey: key)
+        let staged = try await stageChainObjects(
+            chain, positives: positives, crypto: crypto, repoPath: repoPath)
+        defer { if let staged { try? FileManager.default.removeItem(at: staged.directory) } }
         let pack = try await packObjects(
-            revs: positives + negatives.map { "^\($0)" }, in: repoPath)
+            revs: positives + negatives.map { "^\($0)" }, in: repoPath, env: staged?.env ?? [:])
         let packBytes = UInt64(pack.count)
         guard packBytes + minimumSavings <= supersededBytes else {
             historyCompactionDeclined.insert(head.id)
             return nil
         }
-        let crypto = HydrangeaCrypto(projectKey: key)
         let shards = try await HydrangeaPayload.shard(
             pack, projectUUID: projectUUID, crypto: crypto, store: store)
         let manifest = HydrangeaManifest(
@@ -1298,6 +1304,72 @@ public actor HydrangeaSnapshotter {
         let id = try await persist(manifest, crypto: crypto)
         return HistoryCompaction(
             manifestID: id, supersededBytes: supersededBytes, packBytes: packBytes)
+    }
+
+    /// Stage a chain's own packs where `pack-objects` can read them, when the repository has lost
+    /// any of the chain's tips; nil when it still has them all.
+    ///
+    /// The chains worth compacting are archived chats', and archive retires their anchor refs
+    /// (``HydrangeaService/retireSession(_:repoPath:)``) and usually deletes the branch, so the
+    /// repo's `git gc` has since dropped the very commits compaction must pack — by design, since
+    /// the shard store is their authoritative copy. On a long-lived store that was most chains.
+    ///
+    /// The packs are indexed into a scratch object directory that the repository backs as an
+    /// alternate: `--fix-thin` still completes thin packs from the repo, and `pack-objects` run
+    /// with the returned `env` sees the union, but the repository itself never grows by a chain
+    /// it has already let go. The caller removes `directory` once the pack is cut.
+    private func stageChainObjects(
+        _ chain: [HydrangeaManifest], positives: [String], crypto: HydrangeaCrypto,
+        repoPath: String
+    ) async throws -> (directory: URL, env: [String: String])? {
+        var complete = true
+        for tip in positives {
+            let present = try? await git.run(["cat-file", "-e", "\(tip)^{commit}"], in: repoPath)
+            if present?.ok != true { complete = false; break }
+        }
+        guard !complete else { return nil }
+        let common = try await git.run(
+            ["rev-parse", "--path-format=absolute", "--git-common-dir"], in: repoPath)
+        guard common.ok else {
+            throw GitError.commandFailed(
+                command: "git rev-parse", status: common.status, stderr: common.stderr)
+        }
+        let objects = URL(
+            fileURLWithPath: common.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
+            .appendingPathComponent("objects").path
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hydrangea-compact-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(
+            at: directory.appendingPathComponent("pack"), withIntermediateDirectories: true)
+        let env = [
+            "GIT_OBJECT_DIRECTORY": directory.path, "GIT_ALTERNATE_OBJECT_DIRECTORIES": objects,
+        ]
+        let store = self.store
+        do {
+            // Oldest first, as a restore applies them: a later link's thin pack may delta
+            // against objects only an earlier link carried.
+            for manifest in chain.reversed() where !manifest.shards.isEmpty {
+                let result = try await git.runStreamingInput(
+                    ["index-pack", "--fix-thin", "--stdin"], in: repoPath, env: env,
+                    timeout: HydrangeaRestore.packStreamIdleTimeout
+                ) { sink in
+                    try await HydrangeaPayload.decryptedChunks(
+                        manifest.shards, projectUUID: manifest.project.uuid,
+                        crypto: crypto, store: store
+                    ) { chunk in
+                        try await sink.write(chunk)
+                    }
+                }
+                guard result.ok else {
+                    throw GitError.commandFailed(
+                        command: "git index-pack", status: result.status, stderr: result.stderr)
+                }
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: directory)
+            throw error
+        }
+        return (directory, env)
     }
 
     // MARK: - Segmented self-contained project history
@@ -2515,7 +2587,9 @@ public actor HydrangeaSnapshotter {
         }
     }
 
-    private func packObjects(revs: [String], in repoPath: String) async throws -> Data {
+    private func packObjects(
+        revs: [String], in repoPath: String, env: [String: String] = [:]
+    ) async throws -> Data {
         let tmpDir = FileManager.default.temporaryDirectory
         let revsFile = tmpDir.appendingPathComponent("hydrangea-revs-\(UUID().uuidString)")
         let packFile = tmpDir.appendingPathComponent("hydrangea-pack-\(UUID().uuidString)")
@@ -2526,7 +2600,7 @@ public actor HydrangeaSnapshotter {
         try Data((revs.joined(separator: "\n") + "\n").utf8).write(to: revsFile)
         let result = try await git.runRedirected(
             ["pack-objects", "--revs", "--thin", "--delta-base-offset", "--stdout"],
-            in: repoPath, stdinFile: revsFile, stdoutFile: packFile)
+            in: repoPath, env: env, stdinFile: revsFile, stdoutFile: packFile)
         guard result.ok else {
             throw GitError.commandFailed(
                 command: "git pack-objects", status: result.status, stderr: result.stderr)
