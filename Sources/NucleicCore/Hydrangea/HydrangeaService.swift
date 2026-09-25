@@ -1,6 +1,13 @@
 import Foundation
 import NucleicProtocol
 
+// os.Logger on Darwin; the stderr shim in Support/PortableLogging.swift elsewhere.
+#if canImport(os)
+import os
+#endif
+
+private let compactionLog = Logger(subsystem: "com.nucleic", category: "storage")
+
 private func reportHydrangeaKeyReadDiagnostic(_ diagnostic: HydrangeaKeyReadDiagnostic) {
     HydrangeaKeyReadDiagnosticSink.report(diagnostic)
 }
@@ -1947,6 +1954,28 @@ public final class HydrangeaService {
         await snapshotter.dropAnchorRefs(sessionID: sessionID, repoPath: repoPath)
     }
 
+    /// Session IDs whose history head in `projectUUID` this device wrote, at the generation
+    /// compaction writes at — every chain ``compactSessionHistory(_:project:repoPath:)`` may
+    /// re-cut, including those of chats deleted here, whose heads outlive the chat row (deletion
+    /// retires anchor refs, not heads) and so were never offered for compaction at all.
+    ///
+    /// The owner is read from each head's manifest rather than the head: session heads are not
+    /// writer-discriminated, and a chain another Mac writes must never be re-stamped as ours.
+    public func ownedSessionHistoryIDs(projectUUID: UUID) async -> [String] {
+        guard let owner = ownerDeviceID() else { return [] }
+        var ids: [String] = []
+        for (key, head) in await store.heads(projectUUID: projectUUID)
+        where key.stream == .history && head.ownerGeneration == ownerGeneration {
+            guard let sessionID = key.sessionID,
+                let manifest = try? await store.manifest(
+                    id: head.manifestID, projectUUID: projectUUID),
+                manifest.ownerDeviceID == owner
+            else { continue }
+            ids.append(sessionID)
+        }
+        return ids.sorted()
+    }
+
     /// Re-cut an idle session's history chain as one pack thin against the project lane
     /// (``HydrangeaSnapshotter/compactSessionHistory(project:sessionID:repoPath:originSafeSHA:ownerDeviceID:ownerGeneration:minimumSavings:)``),
     /// announcing the new head so peers adopt it and their orphan GC drops the old chain too.
@@ -1979,12 +2008,24 @@ public final class HydrangeaService {
         let baseSHA = (try? await store.manifest(id: headID, projectUUID: project.uuid))?.baseSHA
         let originSafe = await originSafeSHA(
             project: project, ref: ref, baseSHA: baseSHA, repoPath: repoPath)
-        guard
-            let compaction = try? await snapshotter.compactSessionHistory(
+        let compaction: HydrangeaSnapshotter.HistoryCompaction?
+        do {
+            compaction = try await snapshotter.compactSessionHistory(
                 project: ref, sessionID: sessionID, repoPath: repoPath,
                 originSafeSHA: originSafe, ownerDeviceID: owner,
                 ownerGeneration: ownerGeneration)
-        else { return nil }
+        } catch {
+            // Silent before: a chain that could never compact looked exactly like one not yet
+            // offered, which is how ~90 GB of compactable history sat unnoticed.
+            compactionLog.notice(
+                "HYDRANGEA compaction failed session=\(sessionID, privacy: .public) error=\(String(describing: error), privacy: .public)"
+            )
+            return nil
+        }
+        guard let compaction else { return nil }
+        compactionLog.notice(
+            "HYDRANGEA compacted session=\(sessionID, privacy: .public) superseded=\(compaction.supersededBytes) pack=\(compaction.packBytes)"
+        )
         await announceHead(
             stream: .history, sessionID: sessionID, project: project.uuid, owner: owner)
         return compaction.supersededBytes

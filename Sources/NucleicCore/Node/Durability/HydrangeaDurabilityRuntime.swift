@@ -246,6 +246,8 @@ protocol HydrangeaDurabilityRuntime: AnyObject, Sendable {
     func compactSessionHistory(
         _ sessionID: String, project: HydrangeaService.ProjectInput, repoPath: String
     ) async -> UInt64?
+    /// Sessions whose history chain in `projectUUID` this device wrote, deleted chats included.
+    func ownedSessionHistoryIDs(projectUUID: UUID) async -> [String]
     func fetchCopies(
         projectUUID: UUID, candidates: [String],
         progress: @escaping @Sendable (HydrangeaBackfillProgress) -> Void
@@ -360,6 +362,7 @@ extension HydrangeaDurabilityRuntime {
     func compactSessionHistory(
         _ sessionID: String, project: HydrangeaService.ProjectInput, repoPath: String
     ) async -> UInt64? { nil }
+    func ownedSessionHistoryIDs(projectUUID: UUID) async -> [String] { [] }
     func runStorageEvictionPass(
         inventory: HydrangeaStorageInventorySnapshot?, connectedPeers: Set<String>,
         now: Date, inspectAll: Bool

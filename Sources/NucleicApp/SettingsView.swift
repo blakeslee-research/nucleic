@@ -1992,6 +1992,9 @@ private struct DiskSpaceSettingsTab: View {
         if report.sessionsRuntimePruned > 0 {
             parts.append("\(report.sessionsRuntimePruned) runtime caches pruned")
         }
+        if report.sessionHistoriesCompacted > 0 {
+            parts.append("\(report.sessionHistoriesCompacted) chat histories compacted")
+        }
         if report.shardProjectsCollected > 0 {
             parts.append("\(report.shardFilesRemoved) shard files from "
                          + "\(report.shardProjectsCollected) projects")
