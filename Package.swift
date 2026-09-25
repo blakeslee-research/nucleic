@@ -219,6 +219,7 @@ let darwinOnlyTargets: [Target] = [
         // Contents/MacOS/<test> to SwiftPM's products directory to find the framework.
         linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@loader_path/../../.."])]),
     .executableTarget(name: "nucleic-spike", dependencies: ["NucleicCore"]),
+    .executableTarget(name: "carbon-audit", dependencies: ["NucleicCore", "NucleicProtocol"]),
     // Standalone de-risking spike for the container rework: drives the real `ContainerEngine`
     // end-to-end — pulls an image from a registry, boots the VM, execs a process, and streams
     // its stdout through `ContainerizedProcessHandle` (the agent's path). Run signed with
