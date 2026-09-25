@@ -1995,6 +1995,12 @@ private struct DiskSpaceSettingsTab: View {
         if report.sessionHistoriesCompacted > 0 {
             parts.append("\(report.sessionHistoriesCompacted) chat histories compacted")
         }
+        if report.deletedSessionHistoriesRemoved > 0 {
+            parts.append("\(report.deletedSessionHistoriesRemoved) deleted chats' histories removed")
+        }
+        if report.archivedSessionHistoriesRemoved > 0 {
+            parts.append("\(report.archivedSessionHistoriesRemoved) archived chats' histories removed")
+        }
         if report.shardProjectsCollected > 0 {
             parts.append("\(report.shardFilesRemoved) shard files from "
                          + "\(report.shardProjectsCollected) projects")
@@ -3053,6 +3059,7 @@ private struct ChatSettingsTab: View {
     @AppStorage(ArchivedWorktreeCleanupPolicy.storageKey) private var worktreeCleanupRaw = ArchivedWorktreeCleanupPolicy.fallback.rawValue
     @AppStorage(ArchivedWorktreeCleanupPolicy.deletesBranchKey) private var worktreeCleanupDeletesBranch = ArchivedWorktreeCleanupPolicy.deletesBranchFallback
     @AppStorage(SessionDataRetentionPolicy.storageKey) private var dataRetentionRaw = SessionDataRetentionPolicy.fallback.rawValue
+    @AppStorage(ArchivedChatHistoryRetentionPolicy.storageKey) private var historyRetentionRaw = ArchivedChatHistoryRetentionPolicy.fallback.rawValue
     @AppStorage(EphemeralChatPolicy.savedByDefaultKey) private var scratchSavedByDefault = true
 
     private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .modifierSends }
@@ -3062,6 +3069,9 @@ private struct ChatSettingsTab: View {
     }
     private var dataRetentionPolicy: SessionDataRetentionPolicy {
         SessionDataRetentionPolicy(rawValue: dataRetentionRaw) ?? .fallback
+    }
+    private var historyRetentionPolicy: ArchivedChatHistoryRetentionPolicy {
+        ArchivedChatHistoryRetentionPolicy(rawValue: historyRetentionRaw) ?? .fallback
     }
     private var hydrangeaStorageMode: HydrangeaStorageMode {
         store.hydrangeaSettings.storageMode
@@ -3120,6 +3130,18 @@ private struct ChatSettingsTab: View {
                             + "Settings \u{2192} Hydrangea to compress instead of delete.")
                         .settingsCaption()
                 }
+
+                Picker("Delete archived chat history", selection: $historyRetentionRaw) {
+                    ForEach(ArchivedChatHistoryRetentionPolicy.allCases) { Text($0.label).tag($0.rawValue) }
+                }
+                Text(historyRetentionPolicy == .never
+                    ? "Hydrangea keeps every archived chat's history, so it can be rebuilt from "
+                        + "Copies or moved to another Mac."
+                    : "A chat archived this long keeps its conversation and branch, but its "
+                        + "Hydrangea history is deleted: it can no longer be rebuilt from Copies "
+                        + "or moved to another Mac. Chats whose branch was deleted keep their "
+                        + "history, since it's the only copy of their work.")
+                    .settingsCaption()
             }
 
             Section("Scratch chats") {
@@ -3137,6 +3159,7 @@ private struct ChatSettingsTab: View {
         .onChange(of: worktreeCleanupRaw) { _, _ in pushDefaults() }
         .onChange(of: worktreeCleanupDeletesBranch) { _, _ in pushDefaults() }
         .onChange(of: dataRetentionRaw) { _, _ in pushDefaults() }
+        .onChange(of: historyRetentionRaw) { _, _ in pushDefaults() }
         .onChange(of: store.hydrangeaSettings.storageMode) { _, _ in pushDefaults() }
     }
 
@@ -3148,6 +3171,7 @@ private struct ChatSettingsTab: View {
         store.archivedWorktreeCleanupDeletesBranch =
             worktreeCleanupPolicy != .never && worktreeCleanupDeletesBranch
         store.sessionDataRetentionInterval = dataRetentionPolicy.interval
+        store.archivedChatHistoryRetentionInterval = historyRetentionPolicy.interval
         store.hydrangeaFullStorageEnabled = hydrangeaStorageMode == .all
     }
 }
