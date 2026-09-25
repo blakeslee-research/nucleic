@@ -601,6 +601,44 @@ struct HydrangeaSnapshotRestoreTests {
                     .path))
     }
 
+    @Test func untrackedBuildOutputIsLeftUnstagedButTrackedFilesNeverAre() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let fm = FileManager.default
+        func put(_ path: String, _ contents: String = "x\n") throws {
+            let url = URL(fileURLWithPath: f.repoA).appendingPathComponent(path)
+            try fm.createDirectory(
+                at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(contents.utf8).write(to: url)
+        }
+        // Tracked under a generated-output name: still staged when it changes.
+        try put("node_modules/vendored.js", "v1\n")
+        try put("App/App.csproj", "<Project/>\n")
+        try await f.sh(["add", "-A"], in: f.repoA)
+        try await f.sh(["commit", "-m", "tracked"], in: f.repoA)
+        try put("node_modules/vendored.js", "v2\n")
+
+        try put("Sources/new.swift")                      // new source: staged
+        try put("bin/tool.sh")                            // `bin` with no project beside it
+        try put(".build/debug/app")                       // tool-owned name
+        try put(".linux-verify/spm/CACHEDIR.TAG")         // tagged scratch, nested
+        try put(".linux-verify/spm/out/big.o")
+        try put(".linux-verify/notes.txt")                // its untagged sibling: staged
+        try put("App/bin/App.dll")                        // .NET output beside App.csproj
+        try put("App/obj/project.assets.json")
+        try put("web/node_modules/dep/index.js")          // generated, one level down
+
+        let skipped = try await GeneratedOutputGuard.stageAll(in: f.repoA, git: f.git)
+        #expect(Set(skipped) == [
+            ".build", ".linux-verify/spm", "App/bin", "App/obj", "web/node_modules",
+        ])
+        let staged = try await f.sh(["diff", "--cached", "--name-only"], in: f.repoA)
+        #expect(Set(staged.split(separator: "\n").map(String.init)) == [
+            "node_modules/vendored.js", "Sources/new.swift", "bin/tool.sh",
+            ".linux-verify/notes.txt",
+        ])
+    }
+
     // MARK: - History chain
 
     @Test func historyChainExtendsPerTipMoveAndSkipsCovered() async throws {
@@ -805,7 +843,7 @@ struct HydrangeaSnapshotRestoreTests {
         let compaction = try #require(try await snapshotter.compactSessionHistory(
             project: projectRef(), sessionID: ctx.sessionID, repoPath: f.sessionWT,
             originSafeSHA: nil, ownerDeviceID: "host-A", ownerGeneration: 1,
-            minimumSavings: 100_000))
+            minimumSavings: 100_000).compaction)
         #expect(compaction.supersededBytes > 200_000)
         #expect(compaction.packBytes < 20_000)
         let newHead = try #require(await store.heads(projectUUID: projectUUID)[chainKey])
@@ -819,7 +857,7 @@ struct HydrangeaSnapshotRestoreTests {
         #expect(try await snapshotter.compactSessionHistory(
             project: projectRef(), sessionID: ctx.sessionID, repoPath: f.sessionWT,
             originSafeSHA: nil, ownerDeviceID: "host-A", ownerGeneration: 1,
-            minimumSavings: 100_000) == nil)
+            minimumSavings: 100_000).compaction == nil)
 
         // The superseded chain is orphaned, so orphan-only GC past its floor takes it...
         let gc = await store.collectGarbage(
@@ -839,6 +877,53 @@ struct HydrangeaSnapshotRestoreTests {
         try await f.sh(["cat-file", "-e", "\(rewoundTip)^{commit}"], in: f.repoB)
     }
 
+    /// An archived chat's chain once archive has retired its anchors and the branch is gone: the
+    /// repository's own gc has collected every tip, so compaction must read them back out of the
+    /// chain's packs — without growing the repository by the chain it already let go.
+    @Test func compactionRecutsAChainWhoseTipsTheRepositoryHasCollected() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+        let (rewoundTip, ctx) = try await captureLegacyRewoundSessionChain(
+            f, snapshotter: snapshotter)
+        let before = try await f.fingerprint(of: f.sessionWT, branch: ctx.branch)
+        let headTip = try await f.sh(["rev-parse", "refs/heads/\(ctx.branch)"], in: f.sessionWT)
+
+        await snapshotter.dropAnchorRefs(sessionID: ctx.sessionID, repoPath: f.sessionWT)
+        try await f.sh(["worktree", "remove", "--force", f.sessionWT], in: f.repoA)
+        try await f.sh(["branch", "-D", ctx.branch], in: f.repoA)
+        try await f.sh(["reflog", "expire", "--expire=now", "--all"], in: f.repoA)
+        try await f.sh(["gc", "--prune=now", "--quiet"], in: f.repoA)
+        for tip in [headTip, rewoundTip] {
+            await #expect(throws: (any Error).self) {
+                try await f.sh(["cat-file", "-e", "\(tip)^{commit}"], in: f.repoA)
+            }
+        }
+        let packDir = f.repoA + "/.git/objects/pack"
+        let packsBefore = try FileManager.default.contentsOfDirectory(atPath: packDir).sorted()
+
+        let compaction = try #require(try await snapshotter.compactSessionHistory(
+            project: projectRef(), sessionID: ctx.sessionID, repoPath: f.repoA,
+            originSafeSHA: nil, ownerDeviceID: "host-A", ownerGeneration: 1,
+            minimumSavings: 100_000).compaction)
+        #expect(compaction.supersededBytes > 200_000)
+        #expect(compaction.packBytes < 20_000)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: packDir).sorted() == packsBefore)
+        await #expect(throws: (any Error).self) {
+            try await f.sh(["cat-file", "-e", "\(headTip)^{commit}"], in: f.repoA)
+        }
+
+        let gc = await store.collectGarbage(
+            project: projectUUID, mode: .orphanOnly, now: Date().addingTimeInterval(3 * 86_400))
+        #expect(gc.shardBytesRemoved > 200_000)
+        _ = try await makeRestore(store).materializeWorktree(
+            projectRepoPath: f.repoB, projectUUID: projectUUID, sessionID: ctx.sessionID,
+            at: f.restoredWT)
+        #expect(try await f.fingerprint(of: f.restoredWT, branch: ctx.branch) == before)
+        try await f.sh(["cat-file", "-e", "\(rewoundTip)^{commit}"], in: f.repoB)
+    }
+
     @Test func aSessionChainAlreadyThinAgainstTheLaneIsNotRecompacted() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
@@ -851,11 +936,78 @@ struct HydrangeaSnapshotRestoreTests {
             #expect(try await snapshotter.compactSessionHistory(
                 project: projectRef(), sessionID: ctx.sessionID, repoPath: f.sessionWT,
                 originSafeSHA: nil, ownerDeviceID: "host-A", ownerGeneration: 1,
-                minimumSavings: minimumSavings) == nil)
+                minimumSavings: minimumSavings).compaction == nil)
         }
         #expect(await store.heads(projectUUID: projectUUID)[
             HydrangeaStreamKey(projectUUID: projectUUID, stream: .history, sessionID: ctx.sessionID)
         ]?.manifestID == session)
+    }
+
+    // MARK: - Session stream retirement
+
+    @Test func deletingASessionRetiresItsStreamsAndLetsOrphanGCReclaimThem() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+        let (_, ctx) = try await captureLegacyRewoundSessionChain(f, snapshotter: snapshotter)
+        let historyKey = HydrangeaStreamKey(
+            projectUUID: projectUUID, stream: .history, sessionID: ctx.sessionID)
+        let laneKey = HydrangeaStreamKey(projectUUID: projectUUID, stream: .history, sessionID: nil)
+        let oldHead = try #require(await store.heads(projectUUID: projectUUID)[historyKey])
+        let lane = try #require(await store.heads(projectUUID: projectUUID)[laneKey])
+        #expect(await snapshotter.ownedSessionIDs(
+            projectUUID: projectUUID, ownerDeviceID: "host-A", ownerGeneration: 1)
+            == [ctx.sessionID])
+
+        let retired = try await snapshotter.retireSessionStreams(
+            project: projectRef(), sessionID: ctx.sessionID, ownerDeviceID: "host-A",
+            ownerGeneration: 1)
+        #expect(Set(retired) == [.history, .worktreeSnapshot])
+        let tombstoneHead = try #require(await store.heads(projectUUID: projectUUID)[historyKey])
+        #expect(tombstoneHead.snapshotSeq == oldHead.snapshotSeq + 1)
+        let tombstone = try #require(
+            try await store.manifest(id: tombstoneHead.manifestID, projectUUID: projectUUID))
+        #expect(HydrangeaSnapshotter.isRetiredStream(tombstone))
+        #expect(await store.heads(projectUUID: projectUUID)[laneKey]?.manifestID == lane.manifestID)
+
+        // Deleted chats are neither listed as owned nor retired twice, and never re-cut.
+        #expect(await snapshotter.ownedSessionIDs(
+            projectUUID: projectUUID, ownerDeviceID: "host-A", ownerGeneration: 1).isEmpty)
+        #expect(try await snapshotter.retireSessionStreams(
+            project: projectRef(), sessionID: ctx.sessionID, ownerDeviceID: "host-A",
+            ownerGeneration: 1).isEmpty)
+        #expect(try await snapshotter.compactSessionHistory(
+            project: projectRef(), sessionID: ctx.sessionID, repoPath: f.sessionWT,
+            originSafeSHA: nil, ownerDeviceID: "host-A", ownerGeneration: 1,
+            minimumSavings: 100_000) == .declined(.retired))
+
+        // The whole chain is orphaned; the project lane is untouched.
+        let gc = await store.collectGarbage(
+            project: projectUUID, mode: .orphanOnly, now: Date().addingTimeInterval(3 * 86_400))
+        #expect(gc.outcome == .completed)
+        #expect(gc.shardBytesRemoved > 200_000)
+        #expect((try? await store.manifest(id: oldHead.manifestID, projectUUID: projectUUID)) == nil)
+        #expect(try await store.manifest(id: lane.manifestID, projectUUID: projectUUID) != nil)
+    }
+
+    @Test func retirementNeverTouchesAChainAnotherOwnerWrites() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+        let (_, ctx) = try await captureLegacyRewoundSessionChain(f, snapshotter: snapshotter)
+        let before = await store.heads(projectUUID: projectUUID)
+
+        #expect(await snapshotter.ownedSessionIDs(
+            projectUUID: projectUUID, ownerDeviceID: "host-B", ownerGeneration: 1).isEmpty)
+        #expect(try await snapshotter.retireSessionStreams(
+            project: projectRef(), sessionID: ctx.sessionID, ownerDeviceID: "host-B",
+            ownerGeneration: 1).isEmpty)
+        #expect(try await snapshotter.retireSessionStreams(
+            project: projectRef(), sessionID: ctx.sessionID, ownerDeviceID: "host-A",
+            ownerGeneration: 2).isEmpty)
+        #expect(await store.heads(projectUUID: projectUUID) == before)
     }
 
     // MARK: - Native transcript chain

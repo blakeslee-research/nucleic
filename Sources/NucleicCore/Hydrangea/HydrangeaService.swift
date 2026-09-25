@@ -1954,26 +1954,15 @@ public final class HydrangeaService {
         await snapshotter.dropAnchorRefs(sessionID: sessionID, repoPath: repoPath)
     }
 
-    /// Session IDs whose history head in `projectUUID` this device wrote, at the generation
-    /// compaction writes at — every chain ``compactSessionHistory(_:project:repoPath:)`` may
-    /// re-cut, including those of chats deleted here, whose heads outlive the chat row (deletion
-    /// retires anchor refs, not heads) and so were never offered for compaction at all.
-    ///
-    /// The owner is read from each head's manifest rather than the head: session heads are not
-    /// writer-discriminated, and a chain another Mac writes must never be re-stamped as ours.
-    public func ownedSessionHistoryIDs(projectUUID: UUID) async -> [String] {
+    /// Session IDs whose Hydrangea streams in `projectUUID` this device heads, at the generation
+    /// it writes at, and has not deleted — every chat
+    /// ``compactSessionHistory(_:project:repoPath:)`` may re-cut and
+    /// ``deleteSessionStreams(_:project:)`` may retire, including chats deleted before deletion
+    /// retired their streams, whose heads outlived the chat row.
+    public func ownedSessionIDs(projectUUID: UUID) async -> [String] {
         guard let owner = ownerDeviceID() else { return [] }
-        var ids: [String] = []
-        for (key, head) in await store.heads(projectUUID: projectUUID)
-        where key.stream == .history && head.ownerGeneration == ownerGeneration {
-            guard let sessionID = key.sessionID,
-                let manifest = try? await store.manifest(
-                    id: head.manifestID, projectUUID: projectUUID),
-                manifest.ownerDeviceID == owner
-            else { continue }
-            ids.append(sessionID)
-        }
-        return ids.sorted()
+        return await snapshotter.ownedSessionIDs(
+            projectUUID: projectUUID, ownerDeviceID: owner, ownerGeneration: ownerGeneration)
     }
 
     /// Re-cut an idle session's history chain as one pack thin against the project lane
@@ -2008,9 +1997,9 @@ public final class HydrangeaService {
         let baseSHA = (try? await store.manifest(id: headID, projectUUID: project.uuid))?.baseSHA
         let originSafe = await originSafeSHA(
             project: project, ref: ref, baseSHA: baseSHA, repoPath: repoPath)
-        let compaction: HydrangeaSnapshotter.HistoryCompaction?
+        let outcome: HydrangeaSnapshotter.HistoryCompactionOutcome
         do {
-            compaction = try await snapshotter.compactSessionHistory(
+            outcome = try await snapshotter.compactSessionHistory(
                 project: ref, sessionID: sessionID, repoPath: repoPath,
                 originSafeSHA: originSafe, ownerDeviceID: owner,
                 ownerGeneration: ownerGeneration)
@@ -2022,13 +2011,66 @@ public final class HydrangeaService {
             )
             return nil
         }
-        guard let compaction else { return nil }
+        switch outcome {
+        case .declined(let reason):
+            // Once per head: the snapshotter remembers a chain's decline, and a repeat reports as
+            // `alreadyDeclined`, which is not noteworthy.
+            if reason.isNoteworthy {
+                compactionLog.notice(
+                    "HYDRANGEA compaction declined session=\(sessionID, privacy: .public) reason=\(reason.description, privacy: .public)"
+                )
+            }
+            return nil
+        case .compacted(let compaction):
+            compactionLog.notice(
+                "HYDRANGEA compacted session=\(sessionID, privacy: .public) superseded=\(compaction.supersededBytes) pack=\(compaction.packBytes)"
+            )
+            await announceHead(
+                stream: .history, sessionID: sessionID, project: project.uuid, owner: owner)
+            return compaction.supersededBytes
+        }
+    }
+
+    /// Delete a session's Hydrangea data
+    /// (``HydrangeaSnapshotter/retireSessionStreams(project:sessionID:ownerDeviceID:ownerGeneration:)``),
+    /// announcing each tombstone head so peers adopt it and their orphan GC drops the chains too.
+    ///
+    /// For a chat deleted on this Mac, never one that moved to another: the caller owns that
+    /// distinction, and the snapshotter additionally refuses any stream this device does not head.
+    /// Gated like ``compactSessionHistory(_:project:repoPath:)``. Returns the number of streams
+    /// retired, or nil when the gate or the store refused. Never throws — an unretired chain stays
+    /// listed by ``ownedSessionIDs(projectUUID:)``, so the next sweep tries again.
+    @discardableResult
+    public func deleteSessionStreams(_ sessionID: String, project: ProjectInput) async -> Int? {
+        guard await captureAdmission(projectUUID: project.uuid) == .admitted,
+            await enrollmentState(for: project) == .enrolled,
+            custodyKeyEnsured(for: project)
+        else { return nil }
+        guard let owner = ownerDeviceID() else {
+            skipProduction("deleteSessionStreams")
+            return nil
+        }
+        let ref = await projectRef(for: project)
+        let retired: [HydrangeaStreamKind]
+        do {
+            retired = try await snapshotter.retireSessionStreams(
+                project: ref, sessionID: sessionID, ownerDeviceID: owner,
+                ownerGeneration: ownerGeneration)
+        } catch {
+            compactionLog.notice(
+                "HYDRANGEA session delete failed session=\(sessionID, privacy: .public) error=\(String(describing: error), privacy: .public)"
+            )
+            return nil
+        }
+        guard !retired.isEmpty else { return 0 }
         compactionLog.notice(
-            "HYDRANGEA compacted session=\(sessionID, privacy: .public) superseded=\(compaction.supersededBytes) pack=\(compaction.packBytes)"
+            "HYDRANGEA deleted session=\(sessionID, privacy: .public) streams=\(retired.map(\.rawValue).joined(separator: ","), privacy: .public)"
         )
-        await announceHead(
-            stream: .history, sessionID: sessionID, project: project.uuid, owner: owner)
-        return compaction.supersededBytes
+        for stream in retired {
+            await announceHead(
+                stream: stream, sessionID: sessionID, project: project.uuid, owner: owner)
+        }
+        return retired.count
     }
 
     // MARK: - Lock ledger (§17.2–17.5)

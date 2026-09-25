@@ -248,6 +248,13 @@ protocol HydrangeaDurabilityRuntime: AnyObject, Sendable {
     func compactSessionHistory(
         _ sessionID: String, project: HydrangeaService.ProjectInput, repoPath: String
     ) async -> UInt64?
+    /// Delete a session's streams this device heads, as tombstone heads; the number of streams
+    /// retired, or nil when refused.
+    func deleteSessionStreams(_ sessionID: String, project: HydrangeaService.ProjectInput) async
+        -> Int?
+    /// Sessions whose streams in `projectUUID` this device heads and has not deleted, chats deleted
+    /// before deletion retired their streams included.
+    func ownedSessionIDs(projectUUID: UUID) async -> [String]
     func fetchCopies(
         projectUUID: UUID, candidates: [String],
         progress: @escaping @Sendable (HydrangeaBackfillProgress) -> Void
@@ -362,6 +369,9 @@ extension HydrangeaDurabilityRuntime {
     func compactSessionHistory(
         _ sessionID: String, project: HydrangeaService.ProjectInput, repoPath: String
     ) async -> UInt64? { nil }
+    func deleteSessionStreams(_ sessionID: String, project: HydrangeaService.ProjectInput) async
+        -> Int? { nil }
+    func ownedSessionIDs(projectUUID: UUID) async -> [String] { [] }
     func runStorageEvictionPass(
         inventory: HydrangeaStorageInventorySnapshot?, connectedPeers: Set<String>,
         now: Date, inspectAll: Bool

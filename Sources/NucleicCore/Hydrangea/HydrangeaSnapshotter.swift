@@ -588,7 +588,7 @@ public actor HydrangeaSnapshotter {
         if !FileManager.default.fileExists(atPath: scratchIndex) {
             try await git.checked(["read-tree", seedTip], in: wt, env: scratchEnv)
         }
-        try await git.checked(["add", "-A"], in: wt, env: scratchEnv)
+        try await GeneratedOutputGuard.stageAll(in: wt, git: git, env: scratchEnv)
         let worktreeTree = try await git.checked(["write-tree"], in: wt, env: scratchEnv)
         return TwoTreeSnapshot(
             indexTree: indexTree, indexUnavailable: indexUnavailable, worktreeTree: worktreeTree)
@@ -1185,9 +1185,82 @@ public actor HydrangeaSnapshotter {
         public let packBytes: UInt64
     }
 
+    /// Why a compaction left a chain as it was. Surfaced so a chain that never shrinks can be
+    /// told apart from one never offered — the two looked identical while ~80 GB sat unreclaimed.
+    public enum HistoryCompactionDecline: Sendable, Equatable, CustomStringConvertible {
+        /// This owner has no head for the chain at this generation: nothing of ours to re-cut.
+        case noOwnedHead
+        /// Already found not worth re-cutting at this head this launch.
+        case alreadyDeclined
+        /// Another compaction or retirement of this session is running.
+        case inFlight
+        /// The chain was deleted (``retireSessionStreams(project:sessionID:ownerDeviceID:ownerGeneration:)``).
+        case retired
+        /// The owned head is not the one this store projects — a newer writer has moved it.
+        case notProjectedHead
+        /// The head records no tip to pack towards.
+        case noTip
+        /// A link belongs to another stream, session or payload kind, or records a malformed tip.
+        case foreignLink
+        /// The chain runs deeper than ``historyCompactionMaxDepth`` or names a parent this store
+        /// does not hold.
+        case unwalkable
+        /// The whole chain is smaller than the minimum saving.
+        case belowMinimum(supersededBytes: UInt64)
+        /// Neither origin nor the project lane supplies anything the chain carries.
+        case noNegatives(supersededBytes: UInt64)
+        /// The re-cut pack would not save enough: the chain's content is its own.
+        case insufficientSavings(supersededBytes: UInt64, packBytes: UInt64)
+
+        public var description: String {
+            switch self {
+            case .noOwnedHead: "no-owned-head"
+            case .alreadyDeclined: "already-declined"
+            case .inFlight: "in-flight"
+            case .retired: "retired"
+            case .notProjectedHead: "not-projected-head"
+            case .noTip: "no-tip"
+            case .foreignLink: "foreign-link"
+            case .unwalkable: "unwalkable"
+            case .belowMinimum(let superseded): "below-minimum superseded=\(superseded)"
+            case .noNegatives(let superseded): "no-negatives superseded=\(superseded)"
+            case .insufficientSavings(let superseded, let pack):
+                "insufficient-savings superseded=\(superseded) pack=\(pack)"
+            }
+        }
+
+        /// Whether the decline says something about the chain worth logging, rather than being a
+        /// repeat or not our chain at all.
+        public var isNoteworthy: Bool {
+            switch self {
+            case .noOwnedHead, .alreadyDeclined: false
+            default: true
+            }
+        }
+    }
+
+    public enum HistoryCompactionOutcome: Sendable, Equatable {
+        case compacted(HistoryCompaction)
+        case declined(HistoryCompactionDecline)
+
+        public var compaction: HistoryCompaction? {
+            if case .compacted(let compaction) = self { compaction } else { nil }
+        }
+    }
+
     /// Chain heads already found not worth compacting, so an idle session is packed at most once
     /// per launch rather than once per sweep. Keyed by head: any advance makes it eligible again.
     private var historyCompactionDeclined: Set<String> = []
+
+    /// Sessions with a compaction or retirement running. Both write the session's next head from
+    /// the one they read, across awaits on this actor, so two at once cut the same chain twice and
+    /// the loser's pack is written only to be refused as stale — 1.4 GB once, when Clean Up and the
+    /// background sweep overlapped. Keyed by project and session.
+    private var sessionStreamsInFlight: Set<HydrangeaStreamKey> = []
+
+    private static func inFlightKey(projectUUID: UUID, sessionID: String) -> HydrangeaStreamKey {
+        HydrangeaStreamKey(projectUUID: projectUUID, stream: .history, sessionID: sessionID)
+    }
 
     /// Replace a session's history chain with one parentless manifest cut against the project lane.
     ///
@@ -1204,16 +1277,20 @@ public actor HydrangeaSnapshotter {
     /// closure and orphan-only GC reclaims them on each holder. `advanceHead` fences this against
     /// a concurrent producer pass: whichever lands second is refused as stale and nothing is lost.
     ///
-    /// Returns nil (skipping) unless this owner's chain is the projected head, the lane or origin
-    /// contributes a negative, and the saving clears `minimumSavings`. Throws on store or git
-    /// failures. A tip the repository no longer has is re-read from the chain's own packs
+    /// Declines (with the reason) unless this owner's chain is the projected head, the lane or
+    /// origin contributes a negative, and the saving clears `minimumSavings`; and while another
+    /// compaction or retirement of the session is running. Throws on store or git failures. A tip
+    /// the repository no longer has is re-read from the chain's own packs
     /// (``stageChainObjects(_:positives:crypto:repoPath:)``) rather than failing the pack.
     public func compactSessionHistory(
         project: HydrangeaManifest.ProjectRef, sessionID: String, repoPath: String,
         originSafeSHA: String?, ownerDeviceID: String, ownerGeneration: UInt64,
         minimumSavings: UInt64 = historyCompactionMinimumSavings
-    ) async throws -> HistoryCompaction? {
-        try await store.withProjectActivity(project: project.uuid) { [self] in
+    ) async throws -> HistoryCompactionOutcome {
+        let flight = Self.inFlightKey(projectUUID: project.uuid, sessionID: sessionID)
+        guard sessionStreamsInFlight.insert(flight).inserted else { return .declined(.inFlight) }
+        defer { sessionStreamsInFlight.remove(flight) }
+        return try await store.withProjectActivity(project: project.uuid) { [self] in
             try await compactSessionHistoryWithActivity(
                 project: project, sessionID: sessionID, repoPath: repoPath,
                 originSafeSHA: originSafeSHA, ownerDeviceID: ownerDeviceID,
@@ -1225,7 +1302,7 @@ public actor HydrangeaSnapshotter {
         project: HydrangeaManifest.ProjectRef, sessionID: String, repoPath: String,
         originSafeSHA: String?, ownerDeviceID: String, ownerGeneration: UInt64,
         minimumSavings: UInt64
-    ) async throws -> HistoryCompaction? {
+    ) async throws -> HistoryCompactionOutcome {
         let projectUUID = project.uuid
         guard let key = keyProvider(projectUUID) else {
             throw HydrangeaStoreError.keyMissing(projectUUID)
@@ -1234,11 +1311,24 @@ public actor HydrangeaSnapshotter {
             projectUUID: projectUUID, stream: .history, sessionID: sessionID)
         guard
             let head = try await latestManifest(
-                key: chainKey, writerDeviceID: ownerDeviceID, generation: ownerGeneration),
-            !historyCompactionDeclined.contains(head.id),
-            await store.heads(projectUUID: projectUUID)[chainKey]?.manifestID == head.id,
-            let tip = head.manifest.branchTipSHA, Self.isObjectID(tip)
-        else { return nil }
+                key: chainKey, writerDeviceID: ownerDeviceID, generation: ownerGeneration)
+        else { return .declined(.noOwnedHead) }
+        guard !historyCompactionDeclined.contains(head.id) else {
+            return .declined(.alreadyDeclined)
+        }
+        // Every decline below is a property of this head, so it is remembered against it.
+        func decline(_ reason: HistoryCompactionDecline) -> HistoryCompactionOutcome {
+            historyCompactionDeclined.insert(head.id)
+            return .declined(reason)
+        }
+        guard !Self.isRetiredStream(head.manifest) else { return decline(.retired) }
+        guard await store.heads(projectUUID: projectUUID)[chainKey]?.manifestID == head.id else {
+            // Not remembered: projection can change without this owner's head moving.
+            return .declined(.notProjectedHead)
+        }
+        guard let tip = head.manifest.branchTipSHA, Self.isObjectID(tip) else {
+            return decline(.noTip)
+        }
 
         var positives = [tip]
         var supersededBytes: UInt64 = 0
@@ -1248,23 +1338,25 @@ public actor HydrangeaSnapshotter {
         while let entry = cursor {
             guard entry.manifest.stream == .history, entry.manifest.sessionID == sessionID,
                 entry.manifest.payloadKind == .gitPack
-            else { return nil }
+            else { return decline(.foreignLink) }
             chain.append(entry.manifest)
             supersededBytes += entry.manifest.shards.reduce(0) { $0 + $1.byteCount }
             if let chainTip = entry.manifest.branchTipSHA, !positives.contains(chainTip) {
-                guard Self.isObjectID(chainTip) else { return nil }
+                guard Self.isObjectID(chainTip) else { return decline(.foreignLink) }
                 positives.append(chainTip)
             }
             depth += 1
             guard let parentID = entry.manifest.parentManifest else { break }
             guard depth < Self.historyCompactionMaxDepth,
                 let parent = try await store.manifest(id: parentID, projectUUID: projectUUID)
-            else { return nil }
+            else {
+                // A missing parent may yet arrive from a peer, so this one is not remembered.
+                return .declined(.unwalkable)
+            }
             cursor = (parentID, parent)
         }
         guard supersededBytes >= minimumSavings else {
-            historyCompactionDeclined.insert(head.id)
-            return nil
+            return decline(.belowMinimum(supersededBytes: supersededBytes))
         }
 
         // A negative equal to a positive would drop that tip's own commit from the pack; the
@@ -1277,8 +1369,7 @@ public actor HydrangeaSnapshotter {
             negatives.append(negative)
         }
         guard !negatives.isEmpty else {
-            historyCompactionDeclined.insert(head.id)
-            return nil
+            return decline(.noNegatives(supersededBytes: supersededBytes))
         }
 
         let crypto = HydrangeaCrypto(projectKey: key)
@@ -1289,8 +1380,8 @@ public actor HydrangeaSnapshotter {
             revs: positives + negatives.map { "^\($0)" }, in: repoPath, env: staged?.env ?? [:])
         let packBytes = UInt64(pack.count)
         guard packBytes + minimumSavings <= supersededBytes else {
-            historyCompactionDeclined.insert(head.id)
-            return nil
+            return decline(
+                .insufficientSavings(supersededBytes: supersededBytes, packBytes: packBytes))
         }
         let shards = try await HydrangeaPayload.shard(
             pack, projectUUID: projectUUID, crypto: crypto, store: store)
@@ -1302,8 +1393,115 @@ public actor HydrangeaSnapshotter {
             branchTipSHA: tip, payloadKind: .gitPack, shards: shards,
             createdAtMs: Self.nowMs())
         let id = try await persist(manifest, crypto: crypto)
-        return HistoryCompaction(
-            manifestID: id, supersededBytes: supersededBytes, packBytes: packBytes)
+        return .compacted(
+            HistoryCompaction(manifestID: id, supersededBytes: supersededBytes, packBytes: packBytes))
+    }
+
+    // MARK: - Session stream retirement
+
+    /// `branch` of a retired session stream's tombstone. A real session branch is a short name
+    /// (`nucleic/...`), never a full ref, so no capture can ever produce this.
+    public static let retiredStreamBranch = "refs/nucleic/retired"
+
+    /// The session streams a chat owns, all of which its deletion retires.
+    public static let retirableSessionStreams: [HydrangeaStreamKind] = [
+        .history, .worktreeSnapshot, .nativeTranscript,
+    ]
+
+    /// Whether `manifest` is the tombstone ``retireSessionStreams(project:sessionID:ownerDeviceID:ownerGeneration:)``
+    /// writes: parentless, shardless, and on the retired branch.
+    public static func isRetiredStream(_ manifest: HydrangeaManifest) -> Bool {
+        manifest.sessionID != nil && manifest.branch == retiredStreamBranch
+            && manifest.parentManifest == nil && manifest.shards.isEmpty
+    }
+
+    /// Delete a session's Hydrangea data: advance each of its streams this owner heads to an empty,
+    /// parentless tombstone, so every manifest and shard the chat ever wrote falls out of every
+    /// head's closure and orphan-only GC reclaims it — here, and on each peer that adopts the
+    /// tombstone heads. Heads replicate monotonically, so a peer holding an older head cannot bring
+    /// the chain back, and the tombstone itself is a few hundred bytes.
+    ///
+    /// Deletion used to retire only the chat's anchor refs, leaving its chains rooted by their heads
+    /// for good: ~21 GB of a store where no chat row remained to reach them from.
+    ///
+    /// A tombstone is an ordinary manifest (the schema is frozen): no tip, no worktree commits, no
+    /// shards, which restore already treats as nothing to restore. The worktree stream's head also
+    /// declares an empty retention assertion, withdrawing every checkpoint root it pinned.
+    ///
+    /// Only a stream this owner heads at `ownerGeneration`, and whose projected head is that one, is
+    /// retired — never a chain another Mac writes. Idempotent: an already-retired stream is
+    /// skipped. Waits out a compaction of the same session rather than racing it for the next seq.
+    /// Returns the streams whose heads advanced, for the caller to announce.
+    public func retireSessionStreams(
+        project: HydrangeaManifest.ProjectRef, sessionID: String, ownerDeviceID: String,
+        ownerGeneration: UInt64
+    ) async throws -> [HydrangeaStreamKind] {
+        let flight = Self.inFlightKey(projectUUID: project.uuid, sessionID: sessionID)
+        while !sessionStreamsInFlight.insert(flight).inserted {
+            try await Task.sleep(nanoseconds: 250_000_000)
+        }
+        defer { sessionStreamsInFlight.remove(flight) }
+        return try await store.withProjectActivity(project: project.uuid) { [self] in
+            guard let key = keyProvider(project.uuid) else {
+                throw HydrangeaStoreError.keyMissing(project.uuid)
+            }
+            let crypto = HydrangeaCrypto(projectKey: key)
+            let projected = await store.heads(projectUUID: project.uuid)
+            var retired: [HydrangeaStreamKind] = []
+            for stream in Self.retirableSessionStreams {
+                let streamKey = HydrangeaStreamKey(
+                    projectUUID: project.uuid, stream: stream, sessionID: sessionID)
+                guard
+                    let head = try await latestManifest(
+                        key: streamKey, writerDeviceID: ownerDeviceID, generation: ownerGeneration),
+                    head.manifest.ownerDeviceID == ownerDeviceID,
+                    projected[streamKey]?.manifestID == head.id,
+                    !Self.isRetiredStream(head.manifest)
+                else { continue }
+                let tombstone = HydrangeaManifest(
+                    project: project, stream: stream, sessionID: sessionID,
+                    branch: Self.retiredStreamBranch, ownerDeviceID: ownerDeviceID,
+                    ownerGeneration: ownerGeneration,
+                    snapshotSeq: head.manifest.snapshotSeq + 1, parentManifest: nil,
+                    payloadKind: head.manifest.payloadKind,
+                    segmentOffset: head.manifest.payloadKind == .jsonlSegment ? 0 : nil,
+                    shards: [], createdAtMs: Self.nowMs())
+                let id = try await putManifest(tombstone, crypto: crypto)
+                if stream == .worktreeSnapshot {
+                    try await store.advanceHead(
+                        Self.head(
+                            tombstone, manifestID: id,
+                            retention: HydrangeaHeadRetention(retainedRestoreRoots: [])))
+                } else {
+                    try await advanceHead(tombstone, manifestID: id)
+                }
+                retired.append(stream)
+            }
+            return retired
+        }
+    }
+
+    /// Session IDs in `projectUUID` whose streams this owner heads at `ownerGeneration`, not yet
+    /// retired — every chat whose Hydrangea data this device may compact or delete.
+    ///
+    /// The owner is read from each head's manifest rather than the head: session heads are not
+    /// writer-discriminated, and a chain another Mac writes must never be re-stamped as ours.
+    public func ownedSessionIDs(
+        projectUUID: UUID, ownerDeviceID: String, ownerGeneration: UInt64
+    ) async -> [String] {
+        var ids: Set<String> = []
+        for (key, head) in await store.heads(projectUUID: projectUUID)
+        where Self.retirableSessionStreams.contains(key.stream)
+            && head.ownerGeneration == ownerGeneration
+        {
+            guard let sessionID = key.sessionID, !ids.contains(sessionID),
+                let manifest = try? await store.manifest(
+                    id: head.manifestID, projectUUID: projectUUID),
+                manifest.ownerDeviceID == ownerDeviceID, !Self.isRetiredStream(manifest)
+            else { continue }
+            ids.insert(sessionID)
+        }
+        return ids.sorted()
     }
 
     /// Stage a chain's own packs where `pack-objects` can read them, when the repository has lost
@@ -2210,6 +2408,9 @@ public actor HydrangeaSnapshotter {
         _ previous: (id: String, manifest: HydrangeaManifest)?, in repoPath: String
     ) async throws -> Bool {
         guard let previous else { return true }
+        // A deleted stream's tombstone anchors nothing: the chat's first capture after it (an
+        // archived chat whose history retention lapsed, then unarchived) starts a checkpoint.
+        guard !Self.isRetiredStream(previous.manifest) else { return false }
         for sha in [previous.manifest.wtCommitSHA, previous.manifest.idxCommitSHA] {
             guard let sha else { continue }
             let result = try await git.run(["cat-file", "-e", "\(sha)^{commit}"], in: repoPath)
@@ -2781,5 +2982,91 @@ public actor HydrangeaSnapshotter {
 
     private static func nowMs() -> UInt64 {
         UInt64(Date().timeIntervalSince1970 * 1000)
+    }
+}
+
+/// `git add -A` for the stagings Nucleic makes on its own — a session's worktree snapshot, and the
+/// WIP commit that saves a chat's work before its checkout is reclaimed — minus untracked build
+/// output the repository forgot to ignore.
+///
+/// A plain `add -A` takes whatever the repo doesn't ignore, so one un-ignored scratch build became
+/// part of a chat's history for good: a SwiftPM tree and a staged toolchain (4.67 GB of files in
+/// four commits on one chat), `windows/*/bin|obj`. No compaction can shed that, since it is real
+/// content of a past state. Only wholly-untracked directories that are unambiguously regenerable
+/// are left out: a tool-owned name (`directoryNames`), a directory tagged with the standard
+/// `CACHEDIR.TAG` marker (SwiftPM and Cargo write one into every scratch path, however it is
+/// named), or a .NET `bin`/`obj` beside its project file. A new `build/`, `out/` or `bin/` an
+/// agent wrote is as likely source as output, so those names alone never qualify. Tracked files
+/// are staged exactly as before — nothing already in the index can be skipped — and the skipped
+/// directories are only ever regenerable, so the reclaim that force-removes them loses nothing.
+enum GeneratedOutputGuard {
+    /// Directory names that only ever hold generated output or fetched dependencies.
+    static let directoryNames: Set<String> = [
+        ".build", "DerivedData", ".derivedData", "node_modules", "__pycache__", ".gradle",
+        ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache", ".pytest_cache",
+        ".mypy_cache", ".ruff_cache",
+    ]
+    private static let dotnetProjectExtensions: Set<String> = ["csproj", "fsproj", "vbproj"]
+    /// How far below a wholly-untracked directory to look for generated output: deep enough for a
+    /// scratch tree staged under a new directory (`.linux-verify/spm`), bounded because this runs
+    /// on every snapshot tick.
+    private static let searchDepth = 2
+
+    /// Stage everything in `cwd` into the index `env` selects, as `git add -A` would, except
+    /// untracked generated output. Returns the repo-relative paths it left unstaged.
+    @discardableResult
+    static func stageAll(
+        in cwd: String, git: GitRunner, env: [String: String] = [:]
+    ) async throws -> [String] {
+        // `--directory` reports a directory with nothing tracked beneath it as one entry, so
+        // everything below an entry is untracked and excluding it can't skip a tracked change.
+        let untracked = try await git.checked(
+            ["ls-files", "-z", "--others", "--exclude-standard", "--directory"], in: cwd, env: env)
+        let skipped = untracked.split(separator: "\0").map(String.init)
+            .filter { $0.hasSuffix("/") }
+            .flatMap { generatedOutput(under: String($0.dropLast()), root: cwd, depth: 0) }
+        guard !skipped.isEmpty else {
+            try await git.checked(["add", "-A"], in: cwd, env: env)
+            return []
+        }
+        try await git.checked(
+            ["add", "-A", "--", "."] + skipped.map { ":(exclude,literal)\($0)" }, in: cwd, env: env)
+        return skipped
+    }
+
+    /// `path` itself when it is generated output, else whatever generated output lies within
+    /// `searchDepth` levels beneath it.
+    private static func generatedOutput(under path: String, root: String, depth: Int) -> [String] {
+        let fm = FileManager.default
+        let url = URL(fileURLWithPath: root).appendingPathComponent(path)
+        if isGeneratedOutput(url, fm: fm) { return [path] }
+        guard depth < searchDepth,
+            let children = try? fm.contentsOfDirectory(
+                at: url, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        else { return [] }
+        return children.filter { child in
+            let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            return values?.isDirectory == true && values?.isSymbolicLink != true
+        }
+        .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        .flatMap {
+            generatedOutput(
+                under: path + "/" + $0.lastPathComponent, root: root, depth: depth + 1)
+        }
+    }
+
+    private static func isGeneratedOutput(_ directory: URL, fm: FileManager) -> Bool {
+        let name = directory.lastPathComponent
+        if directoryNames.contains(name) { return true }
+        if fm.fileExists(atPath: directory.appendingPathComponent("CACHEDIR.TAG").path) {
+            return true
+        }
+        guard name == "bin" || name == "obj",
+            let siblings = try? fm.contentsOfDirectory(
+                atPath: directory.deletingLastPathComponent().path)
+        else { return false }
+        return siblings.contains {
+            dotnetProjectExtensions.contains(URL(fileURLWithPath: $0).pathExtension.lowercased())
+        }
     }
 }
