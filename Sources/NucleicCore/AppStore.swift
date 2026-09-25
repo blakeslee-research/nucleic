@@ -16454,21 +16454,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// that moved to another Mac or is mid-transfer, whose chain this device no longer writes.
     func sweepCompactableSessionHistories() async {
         guard hydrangeaCompactionTask == nil, let node = hydrangeaNode else { return }
-        let transferring = Set((try? await database.allActiveTransfers())?.map(\.sessionID) ?? [])
-        var batch: [(sessionID: SessionID, projectUUID: UUID, repoPath: String)] = []
-        for session in (try? await database.loadAllSessions()) ?? []
-        where batch.count < Self.hydrangeaCompactionsPerPass
-            && session.archived && session.movedToDeviceID == nil
-            && !transferring.contains(session.id)
-            && !hydrangeaCompactionOfferedSessions.contains(session.id)
-        {
-            guard let project = projectsByID[session.projectID],
-                let input = hydrangeaProjectInput(for: project)
-            else { continue }
-            hydrangeaCompactionOfferedSessions.insert(session.id)
-            batch.append((session.id, input.uuid, project.rootPath))
-        }
+        let batch = await hydrangeaCompactionCandidates(
+            node: node, limit: Self.hydrangeaCompactionsPerPass)
         guard !batch.isEmpty else { return }
+        for entry in batch { hydrangeaCompactionOfferedSessions.insert(entry.sessionID) }
         hydrangeaCompactionTask = Task { @MainActor [weak self] in
             for entry in batch {
                 guard !Task.isCancelled else { break }
@@ -16478,6 +16467,82 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             }
             self?.hydrangeaCompactionTask = nil
         }
+    }
+
+    /// Projects whose deleted chats' chains have been listed this launch. Listing reads every
+    /// session head's manifest, so the background sweep does it once per project per launch; a
+    /// chat deleted since is picked up by the next launch or by Clean Up, which always relists.
+    private var hydrangeaCompactionListedProjects: Set<UUID> = []
+
+    /// Chains worth offering for compaction, not yet offered this launch unless `reoffer`.
+    ///
+    /// Archived chats this Mac still owns, plus chains of chats deleted here: deletion retires a
+    /// chat's anchor refs but not its Hydrangea heads, so those chains stay reachable — and were
+    /// half the ~120 GB store — while no chat row remained to offer them from. Never a chat that
+    /// moved to another Mac or is mid-transfer, whose chain this device no longer writes.
+    private func hydrangeaCompactionCandidates(
+        node: HydrangeaNode, limit: Int = .max, reoffer: Bool = false
+    ) async -> [(sessionID: SessionID, projectUUID: UUID, repoPath: String)] {
+        let transferring = Set((try? await database.allActiveTransfers())?.map(\.sessionID) ?? [])
+        let sessions = (try? await database.loadAllSessions()) ?? []
+        let known = Set(sessions.map(\.id))
+        var batch: [(sessionID: SessionID, projectUUID: UUID, repoPath: String)] = []
+        func offerable(_ id: SessionID) -> Bool {
+            batch.count < limit && !transferring.contains(id)
+                && (reoffer || !hydrangeaCompactionOfferedSessions.contains(id))
+                && !batch.contains { $0.sessionID == id }
+        }
+        for session in sessions
+        where session.archived && session.movedToDeviceID == nil && offerable(session.id) {
+            guard let project = projectsByID[session.projectID],
+                let input = hydrangeaProjectInput(for: project)
+            else { continue }
+            batch.append((session.id, input.uuid, project.rootPath))
+        }
+        for project in projects + archivedProjects where batch.count < limit {
+            guard let input = hydrangeaProjectInput(for: project),
+                reoffer || !hydrangeaCompactionListedProjects.contains(input.uuid)
+            else { continue }
+            let owned = await node.ownedSessionHistoryIDs(projectUUID: input.uuid)
+            var exhausted = true
+            for raw in owned {
+                let id = SessionID(rawValue: raw)
+                guard !known.contains(id) else { continue }
+                guard offerable(id) else {
+                    if batch.count >= limit { exhausted = false }
+                    continue
+                }
+                batch.append((id, input.uuid, project.rootPath))
+            }
+            if exhausted { hydrangeaCompactionListedProjects.insert(input.uuid) }
+        }
+        return batch
+    }
+
+    /// Compact every candidate chain now, for Clean Up: the background sweep takes a few chats a
+    /// minute, and until a chain is compacted the orphan GC that follows has nothing to free.
+    /// Waits out a background batch first, so two compactions never contend for one chain.
+    private func compactAllSessionHistories(
+        progress: (_ done: Int, _ total: Int) -> Void
+    ) async -> (compacted: Int, supersededBytes: UInt64) {
+        guard let node = hydrangeaNode else { return (0, 0) }
+        if let running = hydrangeaCompactionTask { await running.value }
+        let candidates = await hydrangeaCompactionCandidates(node: node, reoffer: true)
+        var compacted = 0
+        var superseded: UInt64 = 0
+        for (index, entry) in candidates.enumerated() {
+            guard !Task.isCancelled else { break }
+            progress(index, candidates.count)
+            hydrangeaCompactionOfferedSessions.insert(entry.sessionID)
+            if let saved = await node.compactDurabilitySession(
+                entry.sessionID.rawValue, projectUUID: entry.projectUUID,
+                repoPath: entry.repoPath)
+            {
+                compacted += 1
+                superseded += saved
+            }
+        }
+        return (compacted, superseded)
     }
 
     /// Archive listing itself decompresses the gzip stream, so bound both discovery and mutation.
@@ -16955,11 +17020,18 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             await drainSessionStorageMaintenance()
         }
         report.sessionBytesReclaimed = max(0, sessionsBefore - (await measureAllocatedBytes(sessionsRoot)))
-        publish("Collecting Hydrangea shards…")
+        publish("Compacting Hydrangea session histories…")
 
         // ── Hydrangea shard store ───────────────────────────────────────────────────────────
         let storeRoot = hydrangeaDurabilityStoreRoot
         let hydrangeaBefore = await measureAllocatedBytes(storeRoot)
+        // Compaction first: every legacy chain is head-reachable, so orphan GC alone frees
+        // nothing until a compacted head has superseded it.
+        let compaction = await compactAllSessionHistories { done, total in
+            publish("Compacting Hydrangea session histories… \(done)/\(total)")
+        }
+        report.sessionHistoriesCompacted = compaction.compacted
+        publish("Collecting Hydrangea shards…")
         if let port = hydrangeaDurabilityPort {
             let known = Set(
                 (projects + archivedProjects).compactMap { hydrangeaProjectInput(for: $0)?.uuid })

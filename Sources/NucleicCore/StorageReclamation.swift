@@ -22,6 +22,9 @@ public struct StorageReclamationReport: Sendable, Equatable {
     /// Projects the shard collector ran over in this pass. The hourly producer does one; this
     /// does all of them.
     public var shardProjectsCollected = 0
+    /// Session history chains re-cut as one thin pack ahead of the collector, whose superseded
+    /// packs the collector then frees.
+    public var sessionHistoriesCompacted = 0
     /// Blobs (manifests + shards + quarantine) the collector actually removed.
     public var shardFilesRemoved = 0
     /// Sessions whose `sessions/<id>/` directory was packed into `sessions/<id>.tar.gz`.
@@ -53,6 +56,7 @@ public struct StorageReclamationReport: Sendable, Equatable {
     /// "Reclaimed 0 bytes" — the two read very differently after a five-minute wait.
     public var foundNothing: Bool {
         totalBytesReclaimed == 0 && orphanedProjectStoresEvicted == 0 && shardFilesRemoved == 0
+            && sessionHistoriesCompacted == 0
             && sessionsCompressed == 0 && sessionsRuntimePruned == 0
             && orphanedScratchDirsRemoved == 0
     }

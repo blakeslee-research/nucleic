@@ -952,6 +952,14 @@ public extension HydrangeaNode {
         await projectMutationFence.releaseReader(projectLease)
         return saved ?? nil
     }
+
+    /// Sessions whose history chain in `projectUUID` this device wrote — the full compaction
+    /// candidate set, including chats deleted here whose heads the chat list no longer names.
+    func ownedSessionHistoryIDs(projectUUID: UUID) async -> [String] {
+        await durabilityRuntimeBox.withRuntime { runtime in
+            await runtime.ownedSessionHistoryIDs(projectUUID: projectUUID)
+        } ?? []
+    }
 }
 
 private extension HydrangeaDurabilityAnnouncement {
