@@ -25,7 +25,7 @@ extension MacVMEngine {
     //     /etc/zshenv PATH, so every clone is born build-ready for JS/Python/Rust/Go/C++.
     // v3: disable window restoration (so clones don't reopen the base build's `nucleic-bootstrap.sh`
     //     Terminal window) and bake in a LaunchAgent that clears NotificationCenter at login + every 60s.
-    // v4: if a FULL Xcode (Xcode.app OR Xcode-beta.app) is baked into the base, finish its one-time
+    // v4: if a FULL Xcode is baked into the base, finish its one-time
     //     setup during provisioning — xcode-select it, accept the license, run `-runFirstLaunch`, and
     //     pre-download the Metal toolchain — so clones don't pay first-launch + Metal on every run.
     // v5: re-staged the rebuilt NucleicVMAgent (`ExecSession`: exit frame never blocks on pipe EOF,
@@ -104,7 +104,11 @@ extension MacVMEngine {
     //      value. Force any v15 base through the exact license gate (failed bases retry regardless,
     //      while this also corrects any base that happened to get stamped around the bad heuristic).
     // v17: the v3 guest agent supports detached long-running exec with PID and log handoff.
-    public static let macOSProvisioningRecipe = 17
+    // v18: Xcode-beta is retired now that macOS 27 (the minimum) has shipped. The host stages only
+    //      /Applications/Xcode.app and Phase 7⅞ selects only /Applications/Xcode.app — no Xcode-beta
+    //      lookup, version race, or beta-specific recovery path remains. Bases sealed around an
+    //      Xcode-beta must re-provision onto the released Xcode.
+    public static let macOSProvisioningRecipe = 18
 
     /// The current Linux base **provisioning-recipe version**. Bump when the bundled Linux provisioning
     /// assets change in a way that must re-provision an already-built base — a new step in

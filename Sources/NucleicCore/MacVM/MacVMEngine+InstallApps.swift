@@ -51,7 +51,7 @@ extension MacVMEngine {
     }
 
     /// The file name a `.app` bundle is staged under in the provisioning share's `user-apps/` —
-    /// `Xcode-beta.app` → `Xcode-beta.app.tar`. The provisioner keys on the `.app.tar` suffix and
+    /// `Xcode.app` → `Xcode.app.tar`. The provisioner keys on the `.app.tar` suffix and
     /// strips it back off to get the install name (`provision-macos-guest.sh` §7½).
     static func stagedArchiveName(forBundleAt source: URL) -> String {
         "\(source.lastPathComponent).tar"
@@ -111,81 +111,41 @@ extension MacVMEngine {
         return destination
     }
 
-    /// Where a FULL Xcode can live on the host. Order is only a tiebreak — which one gets baked in is
-    /// decided by VERSION (``preferredHostXcode(_:exists:version:)``), not by this list.
-    static let hostXcodeSearchPaths = ["/Applications/Xcode.app", "/Applications/Xcode-beta.app"]
+    /// The bundle name of the full Xcode baked into every base. Only the released `Xcode.app` is used;
+    /// any other `Xcode*.app` (e.g. a leftover `Xcode-beta.app`) is never staged or selected.
+    static let xcodeBundleName = "Xcode.app"
 
-    /// The marketing version (`CFBundleShortVersionString`, e.g. `"26.1"`) of the `.app` bundle at
-    /// `path`, or nil when neither of its plists is readable. `Contents/version.plist` is the one Xcode
-    /// itself stamps; `Info.plist` is the fallback for a bundle that lacks it.
-    static func appShortVersion(atBundlePath path: String) -> String? {
-        for plist in ["Contents/version.plist", "Contents/Info.plist"] {
-            guard let data = FileManager.default.contents(atPath: "\(path)/\(plist)"),
-                let object = try? PropertyListSerialization.propertyList(
-                    from: data, options: [], format: nil),
-                let value = (object as? [String: Any])?["CFBundleShortVersionString"] as? String,
-                !value.isEmpty
-            else { continue }
-            return value
-        }
-        return nil
-    }
+    /// Where the host's full Xcode lives.
+    static let hostXcodePath = "/Applications/\(xcodeBundleName)"
 
-    /// Compare dotted numeric versions component-by-component (`-1`/`0`/`1`), padding the shorter with
-    /// zeros so `"26"` == `"26.0"` and `"26.1" > "26.0.1"`. Non-numeric leftovers in a component are
-    /// ignored (`"26.0b3"` → `26.0`), and an unparseable component counts as `0` — a version string is
-    /// a sort key here, not something to validate.
-    static func compareVersionStrings(_ lhs: String, _ rhs: String) -> Int {
-        func parts(_ value: String) -> [Int] {
-            value.split(separator: ".").map { Int($0.prefix(while: \.isNumber)) ?? 0 }
-        }
-        let (l, r) = (parts(lhs), parts(rhs))
-        for index in 0..<max(l.count, r.count) {
-            let a = index < l.count ? l[index] : 0
-            let b = index < r.count ? r[index] : 0
-            if a != b { return a < b ? -1 : 1 }
-        }
-        return 0
-    }
-
-    /// The **newest** full Xcode among `candidates` — the one baked into every base.
+    /// The host's full Xcode — the one baked into every base — or nil when it isn't installed.
     ///
-    /// A candidate counts only if it carries an `xcodebuild`, which the Command Line Tools do **not**
-    /// ship at all. That binary is the whole point: it's the only supported installer for the Metal
-    /// toolchain (`xcodebuild -downloadComponent metalToolchain`), and the Metal compiler only resolves
-    /// through `xcrun` when a full Xcode is the selected developer dir — so a CLT-only guest can neither
-    /// install nor use `metal`.
-    ///
-    /// With BOTH `Xcode.app` and `Xcode-beta.app` installed, the higher `CFBundleShortVersionString`
-    /// wins rather than stable-always. A host on a macOS beta typically needs the Xcode beta (the
-    /// released Xcode can't build against the new SDK), and the guest is cut from that same macOS — but
-    /// the reverse is just as common: an `Xcode-beta.app` left behind from a previous cycle is OLDER
-    /// than the shipped Xcode beside it, and baking that stale copy into every clone is exactly the bug.
-    /// Comparing versions handles both, and neither is distinguishable by bundle name. Exact ties (same
-    /// version shipped under both names) and unreadable versions fall back to `candidates` order, i.e.
-    /// stable first.
-    static func preferredHostXcode(
-        _ candidates: [String] = hostXcodeSearchPaths,
-        exists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) },
-        version: (String) -> String? = { appShortVersion(atBundlePath: $0) }
+    /// It counts only if it carries an `xcodebuild`, which the Command Line Tools do **not** ship at
+    /// all. That binary is the whole point: it's the only supported installer for the Metal toolchain
+    /// (`xcodebuild -downloadComponent metalToolchain`), and the Metal compiler only resolves through
+    /// `xcrun` when a full Xcode is the selected developer dir — so a CLT-only guest can neither install
+    /// nor use `metal`.
+    static func hostXcode(
+        at path: String = hostXcodePath,
+        exists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
     ) -> String? {
-        let full = candidates.filter { exists("\($0)/Contents/Developer/usr/bin/xcodebuild") }
-        guard let first = full.first else { return nil }
-        return full.dropFirst().reduce(first) { best, candidate in
-            compareVersionStrings(version(candidate) ?? "0", version(best) ?? "0") > 0
-                ? candidate : best
-        }
+        exists("\(path)/Contents/Developer/usr/bin/xcodebuild") ? path : nil
+    }
+
+    /// Whether `path` names an `Xcode*.app` bundle of any flavor (`Xcode.app`, `Xcode-beta.app`, …).
+    static func isAnyXcodeBundle(_ path: String) -> Bool {
+        let leaf = URL(fileURLWithPath: path).lastPathComponent
+        return leaf.hasPrefix("Xcode") && leaf.hasSuffix(".app")
     }
 
     /// Append the host's full Xcode to the `.app` bundles being baked into the base, so every session
-    /// clone is born able to compile Metal (see ``preferredHostXcode(_:exists:)`` and the provisioner's
-    /// Phase 7⅞). No host Xcode ⇒ unchanged, and an operator who already staged an `Xcode*.app` of
+    /// clone is born able to compile Metal (see ``hostXcode(at:exists:)`` and the provisioner's
+    /// Phase 7⅞). No host Xcode ⇒ unchanged, and an operator who already staged an `Xcode.app` of
     /// their own wins — we never stage a second Xcode alongside theirs.
     static func addingHostXcode(_ staged: [String], hostXcode: String?) -> [String] {
         guard let hostXcode else { return staged }
-        let alreadyStaged = staged.contains { path in
-            let leaf = URL(fileURLWithPath: path).lastPathComponent
-            return leaf.hasPrefix("Xcode") && leaf.hasSuffix(".app")
+        let alreadyStaged = staged.contains {
+            URL(fileURLWithPath: $0).lastPathComponent == xcodeBundleName
         }
         return alreadyStaged ? staged : staged + [hostXcode]
     }

@@ -499,7 +499,7 @@ Settings → "macOS virtual machines":
 - **Common packages** (`selectedPackages`) — curated, well-known *optional* tools the guest fetches and
   installs itself (`MacVMPackage.catalog`). Currently only **Xcode**, and it's grayed out because
   Xcode is no longer optional: Apple gates its download behind an Apple ID, so the base build copies
-  the *host's* `/Applications/Xcode[-beta].app` in instead (see "Xcode and the Metal compiler" below).
+  the *host's* `/Applications/Xcode.app` in instead (see "Xcode and the Metal compiler" below).
   `MacVMPackage.installShell(forIDs:)` is the single source
   of truth for the guest-side install shell: the engine writes it into the share as
   `install-packages.sh`, which the provisioner runs (`provision-macos-guest.sh` §7¾). With no
@@ -523,20 +523,16 @@ source `.app` no longer exists on the host is skipped, exactly as at first insta
 
 ### 9.2 Xcode and the Metal compiler
 
-Every base bakes in the **host's own full Xcode**. `MacVMEngine.preferredHostXcode()` considers
-`/Applications/Xcode.app` and `/Applications/Xcode-beta.app` — a candidate counts only if it carries an
-`xcodebuild` — and with both installed picks the **newest by `CFBundleShortVersionString`**, not the
-stable one. Neither name tells you which is newer: a host on a macOS beta needs the beta Xcode (the
-released one can't build against the new SDK, and the guest is cut from that same macOS), while a
-leftover `Xcode-beta.app` from a past cycle is *older* than the shipped Xcode beside it. Exact ties and
-unreadable versions fall back to stable. `addingHostXcode` then appends the winner to the staged
-"Included apps" — unless the operator already staged an `Xcode*.app` of their own, who wins. It is
+Every base bakes in the **host's own released Xcode**: `MacVMEngine.hostXcode()` looks only at
+`/Applications/Xcode.app`, which counts only if it carries an `xcodebuild`. `Xcode-beta.app` is never
+consulted — it was only needed while Nucleic required a macOS beta, and macOS 27 (the minimum) has
+shipped. An operator-selected `Xcode.app` under "Included apps" takes precedence over the host copy;
+any other `Xcode*.app` flavor in "Included apps" is dropped rather than staged. The host Xcode is
 deliberately **not** recorded in `installedAppPaths`: it's re-derived from the host on every build
 rather than an operator choice to carry forward.
 
-In-guest, `provision-macos-guest.sh` §7⅞ applies the same rule to `/Applications/Xcode*.app` (newest
-wins, stable breaks a tie) instead of taking the first match, so a re-provision that lands a newer Xcode
-next to a previous build's copy selects the new one; the older bundle is left in place and logged.
+In-guest, `provision-macos-guest.sh` §7½ installs only a staged `Xcode.app` (another hand-staged
+`Xcode*.app` is skipped) and §7⅞ selects only `/Applications/Xcode.app`.
 
 This is what gives a guest a `metal` compiler, and there is no alternative:
 
@@ -570,16 +566,8 @@ probe: Xcode 27 prints its version and exits successfully while its license is s
 `DevToolsSecurity -enable` and adds the agent to the `_developer` group, so the first debug/test run in
 a clone doesn't pop the "Developer Tools Access needs to take control" authentication panel.
 
-Apple removes the MobileAsset catalog for superseded Xcode betas. In particular, Xcode 27 beta 4
-(`27A5228h`) fails the Metal step with *"Failed fetching catalog … RequestedBuild = 27A5228h"* after
-beta 5 replaces it. Nucleic cannot repair that from inside the guest: it copies the host's Xcode and
-Apple Account authentication prevents an unattended Xcode download. Install
-[Xcode 27 beta 5](https://developer.apple.com/services-account/download?path=/Developer_Tools/Xcode_27_beta_5/Xcode_27_beta_5.xip)
-as `/Applications/Xcode-beta.app` on the host, then rebuild the macOS base image. The provisioner
-recognizes beta 4's build number and prints this recovery path in the failure tail.
-
 Xcode is a base-publication invariant, not a best-effort extra. Host-side staging errors propagate;
-the guest unpacks the staged `Xcode*.app.tar` with `install_app_archive` (see the virtiofs note
+the guest unpacks the staged `Xcode.app.tar` with `install_app_archive` (see the virtiofs note
 below), and §7⅞ aborts
 the build if Xcode is missing/incomplete, license or first-launch setup fails, Metal cannot compile a
 probe, or the selected macOS SDK cannot typecheck a minimal `import SwiftUI` view. The same pass
@@ -590,7 +578,7 @@ Budget roughly **6 GB** of base disk for this (Xcode ≈ 3.6 GB, the Metal toolc
 > **A bundle cannot be copied file-by-file off the virtiofs share — it is staged as an archive.**
 > `copyfile(3)` carries a link's own metadata by opening the *link* (`open(2)` with `O_SYMLINK`); a
 > virtiofs vnode doesn't support being opened that way, so the kernel answers `ELOOP` — *"Too many
-> levels of symbolic links"*. It is not a link cycle: a staged `Xcode-beta.app` failed on **all 11160**
+> levels of symbolic links"*. It is not a link cycle: a staged `Xcode.app` failed on **all 11160**
 > of its symlinks (one error each, every regular file copied fine), including same-directory links like
 > `Contents/Developer/usr/bin/g++ → clang++` that cannot loop.
 >
