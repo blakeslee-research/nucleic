@@ -1105,8 +1105,20 @@ else
   # `xcrun` is the macOS system shim at /usr/bin/xcrun; it is NOT stored under an Xcode
   # Contents/Developer directory. Pin it to this copied Xcode explicitly so the probe cannot inherit
   # a stale developer-dir choice even if xcode-select changes underneath us.
-  if DEVELOPER_DIR="$XCODE_DEVDIR" /usr/bin/xcrun --find metal >/dev/null 2>&1; then
-    echo "    ✓ Metal toolchain already present (xcrun found 'metal') — skipping download."
+  #
+  # "Present" means a probe kernel COMPILES, never that `xcrun --find metal` resolves. Release Xcode 27
+  # ships a real `metal` launcher in XcodeDefault.xctoolchain/usr/bin that only execs into the cryptex,
+  # so `--find` succeeds on every fresh Xcode 27 whether or not the toolchain is installed. Gating the
+  # download on it skipped the download and failed the compile below with "cannot execute tool 'metal'
+  # due to missing Metal Toolchain" (2026-09-25).
+  METAL_PROBE="$(mktemp -d)"
+  printf '#include <metal_stdlib>\nkernel void nucleic_probe() {}\n' > "$METAL_PROBE/probe.metal"
+  metal_probe_compiles() {
+    run_timeout 300 /usr/bin/env DEVELOPER_DIR="$XCODE_DEVDIR" /usr/bin/xcrun -sdk macosx metal \
+      -c "$METAL_PROBE/probe.metal" -o "$METAL_PROBE/probe.air"
+  }
+  if metal_probe_compiles >/dev/null 2>&1; then
+    echo "    ✓ Metal toolchain already installed (probe kernel compiled) — skipping download."
   else
     echo "    downloading the Metal toolchain …"
     if run_timeout 1800 "$XCODE_DEVDIR/usr/bin/xcodebuild" -downloadComponent metalToolchain; then
@@ -1124,35 +1136,34 @@ else
   # toolchain is really installed and matched to this Xcode.
   # `xcodebuild` can finish the asset download just before cryptexd publishes its mount. Asking Xcode
   # to show the component nudges registration/remount and gives that bounded handoff a chance to settle;
-  # xcrun remains the authority, because `-showComponent` may say "installed" for an unmounted asset.
+  # the probe compile remains the authority, because `-showComponent` may say "installed" for an
+  # unmounted asset and `xcrun --find` resolves the launcher stub regardless (see above).
   run_timeout 60 "$XCODE_DEVDIR/usr/bin/xcodebuild" \
     -showComponent metalToolchain >/dev/null 2>&1 || true
-  METAL_BIN=""
+  METAL_OK=0
   METAL_RESOLVE_ATTEMPTS=0
   while [ "$METAL_RESOLVE_ATTEMPTS" -lt 12 ]; do
-    METAL_BIN="$(DEVELOPER_DIR="$XCODE_DEVDIR" /usr/bin/xcrun --find metal 2>/dev/null || true)"
-    [ -n "$METAL_BIN" ] && break
+    if metal_probe_compiles >/dev/null 2>&1; then METAL_OK=1; break; fi
     METAL_RESOLVE_ATTEMPTS=$((METAL_RESOLVE_ATTEMPTS + 1))
     [ "$METAL_RESOLVE_ATTEMPTS" -lt 12 ] && sleep 5
   done
-  if [ -z "$METAL_BIN" ]; then
-    echo "    ✗ 'metal' is STILL unresolvable via xcrun — this base cannot compile shaders." >&2
+  METAL_BIN="$(DEVELOPER_DIR="$XCODE_DEVDIR" /usr/bin/xcrun --find metal 2>/dev/null || true)"
+  if [ "$METAL_OK" -eq 1 ]; then
+    echo "    ✓ metal verified — $METAL_BIN compiled a probe kernel."
+  else
+    if [ -z "$METAL_BIN" ]; then
+      echo "    ✗ 'metal' is STILL unresolvable via xcrun — this base cannot compile shaders." >&2
+    else
+      # One more unredirected attempt so the compiler's own words land in the log.
+      metal_probe_compiles >&2 || true
+      echo "    ✗ 'metal' resolves ($METAL_BIN) but failed to compile a trivial kernel." >&2
+    fi
     echo "      Metal component state:" >&2
     run_timeout 60 "$XCODE_DEVDIR/usr/bin/xcodebuild" -showComponent metalToolchain >&2 || true
-    exit 1
-  else
-    METAL_PROBE="$(mktemp -d)"
-    printf '#include <metal_stdlib>\nkernel void nucleic_probe() {}\n' > "$METAL_PROBE/probe.metal"
-    if run_timeout 300 /usr/bin/env DEVELOPER_DIR="$XCODE_DEVDIR" /usr/bin/xcrun -sdk macosx metal \
-         -c "$METAL_PROBE/probe.metal" -o "$METAL_PROBE/probe.air"; then
-      echo "    ✓ metal verified — $METAL_BIN compiled a probe kernel."
-    else
-      echo "    ✗ 'metal' resolves ($METAL_BIN) but failed to compile a trivial kernel." >&2
-      rm -rf "$METAL_PROBE"
-      exit 1
-    fi
     rm -rf "$METAL_PROBE"
+    exit 1
   fi
+  rm -rf "$METAL_PROBE"
 
   # A working xcodebuild and a Metal compiler still do not prove the Swift frontend can see the
   # macOS SDK. Typecheck a minimal SwiftUI view through this exact selected Xcode; this catches a

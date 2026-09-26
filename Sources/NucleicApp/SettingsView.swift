@@ -1123,6 +1123,17 @@ private struct MacVMSettingsTab: View {
                     .fixedSize()
                     .disabled(!supported)
                 }
+                // The persisted reason, not `buildError`: that dies with this tab and is never set by a
+                // launch-time re-provision, which left only "rebuild" with no why. Suppressed when this
+                // tab's own error is showing below, which says the same thing.
+                if !baseStatus.provisioned, buildError == nil,
+                    let failure = baseStatus.lastProvisionFailure
+                {
+                    Text("Last provisioning attempt failed: \(failure)")
+                        .font(.caption).foregroundStyle(.red)
+                        .lineLimit(12)
+                        .textSelection(.enabled)
+                }
             } else {
                 Button {
                     Task { await runBaseBuild() }

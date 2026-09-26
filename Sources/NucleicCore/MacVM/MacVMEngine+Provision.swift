@@ -170,13 +170,55 @@ extension MacVMEngine {
     /// (re)provisioned — the same base on a reentrant re-provision, or the *old* base a from-scratch
     /// rebuild is replacing. They're unioned with the current Settings selections when staging so apps
     /// the user had installed here survive a rebuild that replaces the base (docs/MACOS_VM.md §9.1).
+    ///
+    /// A failure is also recorded on the base as ``MacVMBaseStatus/lastProvisionFailure`` (with the
+    /// host build log's path), so the settings panel can still explain an unprovisioned base after the
+    /// tab that started the build is gone — or when nothing in the UI started it (launch re-provision).
     func provisionAndFinalize(
         bundle: MacVMBundle, base: MacVMBaseStatus, declarativeFirstBoot: Bool,
         carryAppPaths: [String] = [], carryPackageIDs: [String] = []
     ) async throws {
-        var status = base
         startBuildHostLog(bundle: bundle, label: "macOS provision (lane=\(MacVMSettings.policyLane))")
+        let logURL = buildLogURL
         defer { hostLog("── provisionAndFinalize returned ──"); buildLogURL = nil }
+        // Drop the previous attempt's reason now, not at the first phase write minutes from now, so a
+        // retry in flight isn't captioned with the failure it's retrying.
+        var cleared = readBaseStatus(bundle)
+        if cleared.lastProvisionFailure != nil {
+            cleared.lastProvisionFailure = nil
+            writeBaseStatus(bundle, cleared)
+        }
+        do {
+            try await provisionAndFinalizePhases(
+                bundle: bundle, base: base, declarativeFirstBoot: declarativeFirstBoot,
+                carryAppPaths: carryAppPaths, carryPackageIDs: carryPackageIDs)
+        } catch {
+            var status = readBaseStatus(bundle)
+            status.lastProvisionFailure = Self.provisionFailureSummary(error, logURL: logURL)
+            writeBaseStatus(bundle, status)
+            throw error
+        }
+    }
+
+    /// The persisted form of a provisioning failure: the error's description, bounded so a guest log
+    /// tail embedded in it can't bloat `bundle.json` (the head names the phase, the tail holds the
+    /// script's final `✗` lines), followed by the host build log to read for the full story.
+    static func provisionFailureSummary(_ error: Error, logURL: URL?) -> String {
+        var text = String(describing: error)
+        let limit = 4000
+        if text.count > limit {
+            text = String(text.prefix(1000)) + "\n…\n" + String(text.suffix(limit - 1000))
+        }
+        if let logURL { text += "\nBuild log: \(logURL.path)" }
+        return text
+    }
+
+    private func provisionAndFinalizePhases(
+        bundle: MacVMBundle, base: MacVMBaseStatus, declarativeFirstBoot: Bool,
+        carryAppPaths: [String], carryPackageIDs: [String]
+    ) async throws {
+        var status = base
+        status.lastProvisionFailure = nil
 
         // Phase 1: create/reuse the account and land only the control plane needed by Mode A. No
         // protected custom mount or heavyweight network/toolchain work occurs before MDM policy.

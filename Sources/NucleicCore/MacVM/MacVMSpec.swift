@@ -363,6 +363,11 @@ public struct MacVMBaseStatus: Sendable, Equatable {
     /// Ids of the "Common packages" (``MacVMPackage``) installed into THIS base, recorded for the same
     /// carry-forward-on-rebuild reason as ``installedAppPaths``.
     public var installedPackageIDs: [String]
+    /// Why the most recent provisioning pass on this base failed (the thrown error plus the host build
+    /// log's path), cleared when the next pass starts. Persisted rather than held by the settings tab
+    /// that started the build: that tab's state dies when the view is rebuilt, and a launch-time
+    /// re-provision has no UI caller at all — both left the panel saying only "rebuild".
+    public var lastProvisionFailure: String?
 
     /// Computer use (screenshot + click/type/scroll) works host-side on ANY installed base — no
     /// provisioning, no SIP. So "computer-use-ready" is simply "installed".
@@ -374,7 +379,8 @@ public struct MacVMBaseStatus: Sendable, Equatable {
         osVersion: String? = nil, buildVersion: String? = nil, os: GuestOS = .macOS,
         provisioningRecipe: Int? = nil, installedAppPaths: [String] = [],
         installedPackageIDs: [String] = [], mdmEnrolled: Bool = false,
-        profilesInstalled: Bool = false, policyGrantsVerified: Bool = false
+        profilesInstalled: Bool = false, policyGrantsVerified: Bool = false,
+        lastProvisionFailure: String? = nil
     ) {
         self.installed = installed
         self.accountProvisioned = accountProvisioned
@@ -391,6 +397,7 @@ public struct MacVMBaseStatus: Sendable, Equatable {
         self.mdmEnrolled = mdmEnrolled
         self.profilesInstalled = profilesInstalled
         self.policyGrantsVerified = policyGrantsVerified
+        self.lastProvisionFailure = lastProvisionFailure
     }
 
     /// Parse from a decoded `bundle.json` dictionary, defaulting any keys an older base predates.
@@ -411,7 +418,8 @@ public struct MacVMBaseStatus: Sendable, Equatable {
             installedPackageIDs: json["installedPackageIDs"] as? [String] ?? [],
             mdmEnrolled: json["mdmEnrolled"] as? Bool ?? false,
             profilesInstalled: json["profilesInstalled"] as? Bool ?? false,
-            policyGrantsVerified: json["policyGrantsVerified"] as? Bool ?? false)
+            policyGrantsVerified: json["policyGrantsVerified"] as? Bool ?? false,
+            lastProvisionFailure: json["lastProvisionFailure"] as? String)
     }
 
     /// Serialize back to the `bundle.json` dictionary shape (JSON-safe values only).
@@ -430,6 +438,7 @@ public struct MacVMBaseStatus: Sendable, Equatable {
         if mdmEnrolled { d["mdmEnrolled"] = mdmEnrolled }
         if profilesInstalled { d["profilesInstalled"] = profilesInstalled }
         if policyGrantsVerified { d["policyGrantsVerified"] = policyGrantsVerified }
+        if let lastProvisionFailure { d["lastProvisionFailure"] = lastProvisionFailure }
         return d
     }
 
