@@ -299,6 +299,72 @@ import Testing
         }
     }
 
+    /// Grok is a fallback lane: it ranks last in every cell, and no score, cost tier, quota
+    /// pressure or provider incident on a primary lane routes to it while an Anthropic or OpenAI
+    /// candidate in the cell can still run.
+    @Test func grokIsOnlyAFallbackLane() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let window: TimeInterval = 10_000
+        let halfway = IntelligenceRouter.Limits.ResetHorizon(
+            resetsAt: now.addingTimeInterval(window * 0.5), windowLength: window)
+        let pressures: [IntelligenceRouter.Limits] = [
+            .init(),
+            .init(
+                providerUtilization: [.claudeCode: 95, .codex: 95, .grok: 0],
+                providerResets: [.claudeCode: halfway, .codex: halfway, .grok: halfway],
+                asOf: now),
+        ]
+        let primaryCombos = connectedCombos.filter { !$0.isDisjoint(with: [.claudeCode, .codex]) }
+        for purpose in allPurposes {
+            for level in allLevels {
+                let cell = IntelligenceRouter.matrix[purpose]?[level] ?? []
+                let firstGrok = cell.firstIndex { BackendID.forModel($0.sku) == .grok }
+                let lastPrimary = cell.lastIndex { BackendID.forModel($0.sku) != .grok }
+                if let firstGrok, let lastPrimary {
+                    #expect(firstGrok > lastPrimary, "\(purpose)/\(level) ranks Grok above a primary lane")
+                }
+                for connected in primaryCombos {
+                    for limits in pressures {
+                        for degraded in [Set<BackendID>(), [.claudeCode, .codex]] {
+                            let r = IntelligenceRouter.route(
+                                purpose: purpose, level: level, connected: connected,
+                                degraded: degraded, limits: limits, fallback: fallback)
+                            #expect(
+                                BackendID.forModel(r.model) != .grok,
+                                "\(purpose)/\(level) on \(connected) routed to \(r.model)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// …but it still carries a Grok-only account, a Grok pin, and an account whose primary
+    /// lanes are out of quota.
+    @Test func grokStillCarriesRoutesThePrimaryLanesCannot() {
+        let all: Set<BackendID> = [.claudeCode, .codex, .grok]
+        for purpose in allPurposes {
+            for level in allLevels {
+                let grokOnly = IntelligenceRouter.route(
+                    purpose: purpose, level: level, connected: [.grok], fallback: fallback)
+                #expect(grokOnly.model == "grok-4.7")
+                #expect(grokOnly.reason.contains("fallback lane"))
+
+                let pinned = IntelligenceRouter.route(
+                    purpose: purpose, level: level, connected: all, pinned: .grok,
+                    fallback: fallback)
+                #expect(pinned.model == "grok-4.7")
+                #expect(!pinned.reason.contains("no Anthropic or OpenAI model is available"))
+
+                let exhausted = IntelligenceRouter.route(
+                    purpose: purpose, level: level, connected: all,
+                    limits: .init(providers: [.claudeCode, .codex]), fallback: fallback)
+                #expect(exhausted.model == "grok-4.7")
+                #expect(exhausted.reason.contains("usage limit"))
+            }
+        }
+    }
+
     /// The swap this change exists to make: outside `frontendImpl`, Sonnet is never what a
     /// multi-provider account routes to — Luna at `max` measures above it and costs a tier
     /// less. Sonnet stays *in* those cells as the Claude lane, which the next test pins.
