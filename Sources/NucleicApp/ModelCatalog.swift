@@ -834,49 +834,6 @@ enum SessionDataRetentionPolicy: Int, CaseIterable, Identifiable {
     }
 }
 
-/// How long a chat may stay *archived* before Nucleic deletes its **Hydrangea history** — the
-/// snapshots of its worktree and agent transcript that let it be rebuilt from Copies or moved to
-/// another Mac. The chat itself stays: its row, its transcript on this Mac and its branch are
-/// untouched, so it still opens, reads and unarchives as before (a cleaned-up worktree comes back
-/// from the branch). A chat whose branch is gone keeps its history, since Hydrangea is then the
-/// only copy of its code. Archived chats' history was most of a long-lived store (~80 GB of
-/// ~130 GB on one Mac), and nothing else ever let it go.
-///
-/// Only history this Mac writes is deleted. A chat unarchived later starts a fresh history.
-/// Separate from `SessionDataRetentionPolicy`, which deletes (or compresses) the whole chat.
-/// `.never` (0) is the fallback: discarding restorable history must be an explicit opt-in.
-enum ArchivedChatHistoryRetentionPolicy: Int, CaseIterable, Identifiable {
-    case never = 0
-    case afterWeek = 604_800
-    case afterMonth = 2_592_000
-    case after3Months = 7_776_000
-    case after6Months = 15_552_000
-
-    var id: Int { rawValue }
-
-    var label: String {
-        switch self {
-        case .never: "Never"
-        case .afterWeek: "After 7 days"
-        case .afterMonth: "After 1 month"
-        case .after3Months: "After 3 months"
-        case .after6Months: "After 6 months"
-        }
-    }
-
-    /// Threshold in seconds the `AppStore` sweeps against, or nil to disable.
-    var interval: TimeInterval? { self == .never ? nil : TimeInterval(rawValue) }
-
-    static let storageKey = "nucleic.archivedChatHistoryRetentionPolicy"
-    static let fallback = ArchivedChatHistoryRetentionPolicy.never
-
-    static var stored: ArchivedChatHistoryRetentionPolicy {
-        guard UserDefaults.standard.object(forKey: storageKey) != nil else { return fallback }
-        return ArchivedChatHistoryRetentionPolicy(
-            rawValue: UserDefaults.standard.integer(forKey: storageKey)) ?? fallback
-    }
-}
-
 /// How long a chat may sit idle before Nucleic deletes its **sandbox container's rootfs clone**.
 /// Unlike its archiving siblings this reclaims nothing the user can see: the clone is a cache of
 /// the sandbox image plus whatever the agent installed inside it, and the next turn recreates it.

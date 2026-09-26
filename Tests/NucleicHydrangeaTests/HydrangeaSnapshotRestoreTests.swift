@@ -943,6 +943,65 @@ struct HydrangeaSnapshotRestoreTests {
         ]?.manifestID == session)
     }
 
+    /// A chain an older build cut into fixed 2 MiB slices shares no shard with anything cut since,
+    /// so it is re-cut once — with nothing for a pack to drop, and far below the usual saving —
+    /// and, once content-defined, is left alone.
+    @Test func aFixedSizeCutChainIsRecutOnceIntoContentDefinedShards() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+        var random = SystemRandomNumberGenerator()
+        let words = (0..<(10 << 20) / 8).map { _ in random.next() as UInt64 }
+        try words.withUnsafeBytes { Data($0) }.write(
+            to: URL(fileURLWithPath: f.repoA).appendingPathComponent("blob.bin"))
+        try await f.sh(["add", "blob.bin"], in: f.repoA)
+        try await f.sh(["commit", "-m", "large history"], in: f.repoA)
+        let (baseSHA, ctx) = try await populateSession(f)
+        try await HydrangeaChunker.$fixedSizeForTesting.withValue(true) {
+            _ = try #require(try await snapshotter.snapshotHistory(
+                project: projectRef(), sessionID: ctx.sessionID, repoPath: f.sessionWT,
+                ref: "refs/heads/\(ctx.branch)", baseSHA: baseSHA, originSafeSHA: nil,
+                ownerDeviceID: "host-A", ownerGeneration: 1))
+        }
+        guard case .snapshotted = try await snapshotter.snapshotWorktree(ctx) else {
+            throw HydrangeaRestoreError.noSnapshotForSession(ctx.sessionID)
+        }
+        let chainKey = HydrangeaStreamKey(
+            projectUUID: projectUUID, stream: .history, sessionID: ctx.sessionID)
+        let legacyHead = try #require(await store.heads(projectUUID: projectUUID)[chainKey])
+        let legacy = try #require(
+            try await store.manifest(id: legacyHead.manifestID, projectUUID: projectUUID))
+        #expect(HydrangeaChunker.isFixedSizeCut(legacy.shards))
+
+        // No lane and no origin: the pack drops nothing, and the chain is well under 64 MiB.
+        let compaction = try #require(try await snapshotter.compactSessionHistory(
+            project: projectRef(), sessionID: ctx.sessionID, repoPath: f.sessionWT,
+            originSafeSHA: nil, ownerDeviceID: "host-A", ownerGeneration: 1).compaction)
+        #expect(compaction.rechunked)
+        #expect(compaction.addedBytes <= compaction.supersededBytes + compaction.supersededBytes / 8)
+        let recut = try #require(
+            try await store.manifest(id: compaction.manifestID, projectUUID: projectUUID))
+        #expect(!HydrangeaChunker.isFixedSizeCut(recut.shards))
+        #expect(Set(recut.shards.map(\.id)).isDisjoint(with: legacy.shards.map(\.id)))
+
+        #expect(try await snapshotter.compactSessionHistory(
+            project: projectRef(), sessionID: ctx.sessionID, repoPath: f.sessionWT,
+            originSafeSHA: nil, ownerDeviceID: "host-A", ownerGeneration: 1).compaction == nil)
+
+        let gc = await store.collectGarbage(
+            project: projectUUID, mode: .orphanOnly, now: Date().addingTimeInterval(3 * 86_400))
+        #expect(gc.shardBytesRemoved >= UInt64(8 << 20))
+        try FileManager.default.createDirectory(
+            at: URL(fileURLWithPath: f.repoB), withIntermediateDirectories: true)
+        try await f.sh(["init", "-b", "main"], in: f.repoB)
+        let before = try await f.fingerprint(of: f.sessionWT, branch: ctx.branch)
+        _ = try await makeRestore(store).materializeWorktree(
+            projectRepoPath: f.repoB, projectUUID: projectUUID, sessionID: ctx.sessionID,
+            at: f.restoredWT)
+        #expect(try await f.fingerprint(of: f.restoredWT, branch: ctx.branch) == before)
+    }
+
     // MARK: - Session stream retirement
 
     @Test func deletingASessionRetiresItsStreamsAndLetsOrphanGCReclaimThem() async throws {
@@ -982,7 +1041,15 @@ struct HydrangeaSnapshotRestoreTests {
             originSafeSHA: nil, ownerDeviceID: "host-A", ownerGeneration: 1,
             minimumSavings: 100_000) == .declined(.retired))
 
-        // The whole chain is orphaned; the project lane is untouched.
+        // The 48 h floor holds: a freshly orphaned chain is still on disk a day later, so a shard
+        // that landed ahead of its manifest (or a peer mid-fetch) is never raced.
+        let early = await store.collectGarbage(
+            project: projectUUID, mode: .orphanOnly, now: Date().addingTimeInterval(86_400))
+        #expect(early.outcome == .completed)
+        #expect(early.shardBytesRemoved == 0)
+        #expect(try await store.manifest(id: oldHead.manifestID, projectUUID: projectUUID) != nil)
+
+        // Past it the whole chain is orphaned; the project lane is untouched.
         let gc = await store.collectGarbage(
             project: projectUUID, mode: .orphanOnly, now: Date().addingTimeInterval(3 * 86_400))
         #expect(gc.outcome == .completed)
@@ -3781,15 +3848,17 @@ struct HydrangeaSnapshotRestoreTests {
         let present = try await f.git.run(["cat-file", "-e", "\(tip)^{commit}"], in: dest)
         #expect(present.ok)
 
-        // The premise, then the claim — the same pair the producer test makes.
+        // The premise, then the claim — the same pair the producer test makes. Shards are cut at
+        // content-defined boundaries, so the bound is the shard limit rather than one exact size.
         #expect(large.totalPlaintextBytes > UInt64(32 << 20))
         #expect(large.totalPlaintextBytes > small.totalPlaintextBytes * 5)
-        #expect(small.maxHeldPlaintextBytes == chunk)
-        #expect(large.maxHeldPlaintextBytes == chunk)
-        #expect(large.maxPlaintextChunkBytes == chunk)
+        #expect(small.maxHeldPlaintextBytes <= chunk)
+        #expect(large.maxHeldPlaintextBytes <= chunk)
+        #expect(large.maxPlaintextChunkBytes <= chunk)
         // Nothing re-accumulated between the shard walk and the child: the pump is capacity one,
         // and the largest thing it ever parked is one decrypted shard.
-        #expect(large.maxPumpBufferedBytes == chunk)
+        #expect(large.maxPumpBufferedBytes <= chunk)
+        #expect(large.maxPumpBufferedBytes == large.maxPlaintextChunkBytes)
     }
 
     // MARK: - Streaming stdin: the idle deadline and shard-granular cancellation
@@ -3904,11 +3973,10 @@ struct HydrangeaSnapshotRestoreTests {
         defer { try? FileManager.default.removeItem(at: f.root) }
         let store = makeStore(f)
         let crypto = HydrangeaCrypto(projectKey: key)
-        let slices = 3
         let refs = try await HydrangeaPayload.shard(
-            randomish(slices * HydrangeaPayload.maxShardPlaintextBytes, seed: 0xC0FFEE),
+            randomish(3 * HydrangeaPayload.maxShardPlaintextBytes, seed: 0xC0FFEE),
             projectUUID: projectUUID, crypto: crypto, store: store)
-        #expect(refs.count == slices)
+        #expect(refs.count >= 3)
 
         let gate = ChunkGate()
         let uuid = projectUUID
@@ -3964,7 +4032,8 @@ struct HydrangeaSnapshotRestoreTests {
     }
 
     /// Slice `index` of the synthetic file below: exactly one shard's plaintext, and distinct from
-    /// every other slice so the deterministic AEAD gives each one its own shard ID.
+    /// every other slice so the deterministic AEAD gives each one its own shard ID. A run of one
+    /// byte holds no content-defined cut point, so the chunker slices it at the shard limit.
     private static func distinctSlice(_ index: Int) -> Data {
         var slice = Data(
             repeating: UInt8(index & 0xFF), count: HydrangeaPayload.maxShardPlaintextBytes)

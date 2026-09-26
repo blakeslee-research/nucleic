@@ -1174,15 +1174,24 @@ public actor HydrangeaSnapshotter {
 
     /// Savings below which a compaction is not worth a new pack plus a mesh-wide re-fetch.
     public static let historyCompactionMinimumSavings: UInt64 = 64 << 20
+    /// Smallest fixed-size-cut chain worth re-cutting into content-defined shards. A few shards
+    /// share too little with anything for the re-fetch to pay.
+    public static let historyRechunkMinimumBytes: UInt64 = 8 << 20
     /// Longest chain a compaction walks; a deeper one is left alone rather than walked unbounded.
     static let historyCompactionMaxDepth = 4096
 
     public struct HistoryCompaction: Sendable, Equatable {
         public let manifestID: String
         /// Summed shard bytes of the chain the new head supersedes: once every holder's orphan GC
-        /// has run, this is what the mesh stops storing, less `packBytes`.
+        /// has run, this is what the mesh stops storing, less `addedBytes`.
         public let supersededBytes: UInt64
         public let packBytes: UInt64
+        /// The re-cut pack's shard bytes the store did not already hold. Content-defined shards
+        /// a sibling chain already carries cost nothing, so this can be far below `packBytes`.
+        public let addedBytes: UInt64
+        /// Whether the chain was cut by the fixed-size slicer older builds used, so the new head
+        /// is (also) a re-cut into content-defined shards.
+        public let rechunked: Bool
     }
 
     /// Why a compaction left a chain as it was. Surfaced so a chain that never shrinks can be
@@ -1209,8 +1218,9 @@ public actor HydrangeaSnapshotter {
         case belowMinimum(supersededBytes: UInt64)
         /// Neither origin nor the project lane supplies anything the chain carries.
         case noNegatives(supersededBytes: UInt64)
-        /// The re-cut pack would not save enough: the chain's content is its own.
-        case insufficientSavings(supersededBytes: UInt64, packBytes: UInt64)
+        /// The re-cut would not save enough: the shards it adds to the store come too close to
+        /// the chain shards it frees — the chain's content is its own.
+        case insufficientSavings(freedBytes: UInt64, addedBytes: UInt64)
 
         public var description: String {
             switch self {
@@ -1224,8 +1234,8 @@ public actor HydrangeaSnapshotter {
             case .unwalkable: "unwalkable"
             case .belowMinimum(let superseded): "below-minimum superseded=\(superseded)"
             case .noNegatives(let superseded): "no-negatives superseded=\(superseded)"
-            case .insufficientSavings(let superseded, let pack):
-                "insufficient-savings superseded=\(superseded) pack=\(pack)"
+            case .insufficientSavings(let freed, let added):
+                "insufficient-savings freed=\(freed) added=\(added)"
             }
         }
 
@@ -1332,6 +1342,8 @@ public actor HydrangeaSnapshotter {
 
         var positives = [tip]
         var supersededBytes: UInt64 = 0
+        var chainShards: [String: UInt64] = [:]
+        var rechunk = false
         var chain: [HydrangeaManifest] = []
         var cursor: (id: String, manifest: HydrangeaManifest)? = head
         var depth = 0
@@ -1341,6 +1353,8 @@ public actor HydrangeaSnapshotter {
             else { return decline(.foreignLink) }
             chain.append(entry.manifest)
             supersededBytes += entry.manifest.shards.reduce(0) { $0 + $1.byteCount }
+            for shard in entry.manifest.shards { chainShards[shard.id] = shard.byteCount }
+            rechunk = rechunk || HydrangeaChunker.isFixedSizeCut(entry.manifest.shards)
             if let chainTip = entry.manifest.branchTipSHA, !positives.contains(chainTip) {
                 guard Self.isObjectID(chainTip) else { return decline(.foreignLink) }
                 positives.append(chainTip)
@@ -1355,7 +1369,11 @@ public actor HydrangeaSnapshotter {
             }
             cursor = (parentID, parent)
         }
-        guard supersededBytes >= minimumSavings else {
+        // A chain cut by the fixed-size slicer shares no shard with anything cut since, so it is
+        // re-cut once however little a pack would drop — the saving is the dedup against sibling
+        // chains afterwards, not this chain's own size.
+        let floor = rechunk ? min(minimumSavings, Self.historyRechunkMinimumBytes) : minimumSavings
+        guard supersededBytes >= floor else {
             return decline(.belowMinimum(supersededBytes: supersededBytes))
         }
 
@@ -1368,7 +1386,7 @@ public actor HydrangeaSnapshotter {
         where !positives.contains(negative) && !negatives.contains(negative) {
             negatives.append(negative)
         }
-        guard !negatives.isEmpty else {
+        guard !negatives.isEmpty || rechunk else {
             return decline(.noNegatives(supersededBytes: supersededBytes))
         }
 
@@ -1379,9 +1397,31 @@ public actor HydrangeaSnapshotter {
         let pack = try await packObjects(
             revs: positives + negatives.map { "^\($0)" }, in: repoPath, env: staged?.env ?? [:])
         let packBytes = UInt64(pack.count)
-        guard packBytes + minimumSavings <= supersededBytes else {
-            return decline(
-                .insufficientSavings(supersededBytes: supersededBytes, packBytes: packBytes))
+
+        // Count what the store would actually gain and lose, not pack against chain: a
+        // content-defined shard some sibling chain already holds costs nothing to add. `freed` is
+        // an upper bound — a chain shard another head also reaches is not reclaimed.
+        let planned = try HydrangeaPayload.plannedShards(pack, crypto: crypto)
+        var plannedIDs: Set<String> = []
+        var addedBytes: UInt64 = 0
+        for shard in planned where plannedIDs.insert(shard.id).inserted {
+            if chainShards[shard.id] == nil,
+                !(await store.hasShard(id: shard.id, projectUUID: projectUUID))
+            {
+                addedBytes += shard.byteCount
+            }
+        }
+        let freedBytes = chainShards.reduce(UInt64(0)) {
+            plannedIDs.contains($1.key) ? $0 : $0 + $1.value
+        }
+        // A re-cut of a chain with nothing to drop grows the store by at most the pack's
+        // compression jitter, once, in exchange for shards the next chain can share.
+        let worthIt =
+            rechunk
+            ? freedBytes > 0 && addedBytes <= freedBytes + freedBytes / 8
+            : addedBytes + minimumSavings <= freedBytes
+        guard worthIt else {
+            return decline(.insufficientSavings(freedBytes: freedBytes, addedBytes: addedBytes))
         }
         let shards = try await HydrangeaPayload.shard(
             pack, projectUUID: projectUUID, crypto: crypto, store: store)
@@ -1394,7 +1434,9 @@ public actor HydrangeaSnapshotter {
             createdAtMs: Self.nowMs())
         let id = try await persist(manifest, crypto: crypto)
         return .compacted(
-            HistoryCompaction(manifestID: id, supersededBytes: supersededBytes, packBytes: packBytes))
+            HistoryCompaction(
+                manifestID: id, supersededBytes: supersededBytes, packBytes: packBytes,
+                addedBytes: addedBytes, rechunked: rechunk))
     }
 
     // MARK: - Session stream retirement

@@ -2023,7 +2023,7 @@ public final class HydrangeaService {
             return nil
         case .compacted(let compaction):
             compactionLog.notice(
-                "HYDRANGEA compacted session=\(sessionID, privacy: .public) superseded=\(compaction.supersededBytes) pack=\(compaction.packBytes)"
+                "HYDRANGEA compacted session=\(sessionID, privacy: .public) superseded=\(compaction.supersededBytes) pack=\(compaction.packBytes) added=\(compaction.addedBytes) rechunked=\(compaction.rechunked)"
             )
             await announceHead(
                 stream: .history, sessionID: sessionID, project: project.uuid, owner: owner)
@@ -2037,19 +2037,37 @@ public final class HydrangeaService {
     ///
     /// For a chat deleted on this Mac, never one that moved to another: the caller owns that
     /// distinction, and the snapshotter additionally refuses any stream this device does not head.
-    /// Gated like ``compactSessionHistory(_:project:repoPath:)``. Returns the number of streams
-    /// retired, or nil when the gate or the store refused. Never throws — an unretired chain stays
-    /// listed by ``ownedSessionIDs(projectUUID:)``, so the next sweep tries again.
+    /// Returns the number of streams retired — 0 when there is provably nothing here to retire
+    /// (the project's store is empty or evicted, or no head in it is this device's), so the
+    /// caller's durable retire obligation can be cleared — or nil for a skip worth retrying. Never
+    /// throws: an unretired chain stays listed by ``ownedSessionIDs(projectUUID:)`` and its
+    /// obligation stays pending, so the next sweep tries again.
+    ///
+    /// Gated like ``compactSessionHistory(_:project:repoPath:)`` except for enrollment, which
+    /// probes the repository: a deleted project may no longer have one, and a retire reads
+    /// nothing from it.
     @discardableResult
     public func deleteSessionStreams(_ sessionID: String, project: ProjectInput) async -> Int? {
-        guard await captureAdmission(projectUUID: project.uuid) == .admitted,
-            await enrollmentState(for: project) == .enrolled,
-            custodyKeyEnsured(for: project)
-        else { return nil }
         guard let owner = ownerDeviceID() else {
             skipProduction("deleteSessionStreams")
             return nil
         }
+        switch await captureAdmission(projectUUID: project.uuid) {
+        case .admitted:
+            break
+        case .blockedLocallyEvicted:
+            return 0
+        case .blockedHistoryUnreadable:
+            let heads = try? await store.strictHeads(projectUUID: project.uuid)
+            return heads?.isEmpty == true ? 0 : nil
+        case .blockedUnverifiableHead:
+            // Owner resolved above, so a readable key means no head here is ours.
+            let key = custody.key(for: project.uuid, onFailure: reportHydrangeaKeyReadDiagnostic)
+            return key == nil ? nil : 0
+        }
+        // Nothing stored for the project: nothing to retire, and no key worth minting for it.
+        guard !(await store.heads(projectUUID: project.uuid)).isEmpty else { return 0 }
+        guard custodyKeyEnsured(for: project) else { return nil }
         let ref = await projectRef(for: project)
         let retired: [HydrangeaStreamKind]
         do {

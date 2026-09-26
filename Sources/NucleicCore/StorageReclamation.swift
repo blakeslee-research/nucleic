@@ -25,12 +25,9 @@ public struct StorageReclamationReport: Sendable, Equatable {
     /// Session history chains re-cut as one thin pack ahead of the collector, whose superseded
     /// packs the collector then frees.
     public var sessionHistoriesCompacted = 0
-    /// Chats deleted before deletion removed their Hydrangea data, whose streams this pass
-    /// retired so the collector could free them.
+    /// Deleted chats whose Hydrangea streams this pass retired so the collector could free them —
+    /// a retire still pending from the delete, or a chat deleted before deletion did that itself.
     public var deletedSessionHistoriesRemoved = 0
-    /// Chats archived longer than the archived-chat history retention setting allows, whose
-    /// Hydrangea history this pass retired (the chats themselves stay).
-    public var archivedSessionHistoriesRemoved = 0
     /// Blobs (manifests + shards + quarantine) the collector actually removed.
     public var shardFilesRemoved = 0
     /// Sessions whose `sessions/<id>/` directory was packed into `sessions/<id>.tar.gz`.
@@ -63,7 +60,6 @@ public struct StorageReclamationReport: Sendable, Equatable {
     public var foundNothing: Bool {
         totalBytesReclaimed == 0 && orphanedProjectStoresEvicted == 0 && shardFilesRemoved == 0
             && sessionHistoriesCompacted == 0 && deletedSessionHistoriesRemoved == 0
-            && archivedSessionHistoriesRemoved == 0
             && sessionsCompressed == 0 && sessionsRuntimePruned == 0
             && orphanedScratchDirsRemoved == 0
     }

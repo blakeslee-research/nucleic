@@ -1415,19 +1415,6 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// "reclaimed" means depends on `hydrangeaFullStorageEnabled` — see `sweepExpiredSessionData`.
     public var sessionDataRetentionInterval: TimeInterval?
 
-    /// How long a chat may stay archived before its Hydrangea history is deleted, in seconds (set
-    /// by the app from Settings — `ArchivedChatHistoryRetentionPolicy`). The chat stays; only the
-    /// streams that restore or move it go, through the same storage sweep that deletes a deleted
-    /// chat's (`sweepCompactableSessionHistories`). `nil` — "Never", the default — keeps them.
-    public var archivedChatHistoryRetentionInterval: TimeInterval? {
-        // Chats already offered for compaction this launch are offered again under the new rule.
-        didSet {
-            if archivedChatHistoryRetentionInterval != oldValue {
-                hydrangeaCompactionOfferedSessions.removeAll()
-            }
-        }
-    }
-
     /// Whether this Mac's Hydrangea storage role is "All Copies" (full-storage), set by the app
     /// from the Hydrangea settings (`HydrangeaStorageMode`). Governs how `sweepExpiredSessionData`
     /// reclaims an expired chat: compressed in place when true (full-storage means keep
@@ -7135,7 +7122,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                     baseSHA: baseSHA, createdAt: session.createdAt)
                 try? await worktrees.discard(worktree, in: project, force: true)
             }
-            try? await database.deleteSession(id: session.id)
+            // As in `deleteSession`: the retire obligation lands with the row. Each one also
+            // holds the project's store back from eviction (`storageInventory`) until its
+            // tombstones are down, so peers get them before this Mac lets the project go.
+            let retirement = hydrangeaRetirement(for: session, in: project)
+            let rowDeleted =
+                (try? await database.deleteSession(id: session.id, retiring: retirement)) != nil
             try? await hydrangeaNode?.removeSessionAttribution(sessionID: session.id)
             // This cascade deliberately doesn't route through `deleteSession`, so it needs its
             // own retire or a deleted project leaks every chat's anchor refs. Aimed at the
@@ -7143,7 +7135,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // resolved the worktree path before that discard and then handed the retire a dead
             // directory, so every ref it was meant to drop survived the project's deletion.
             retireHydrangeaAnchorRefs(sessionID: session.id, repoPath: project.rootPath)
-            deleteHydrangeaSessionStreams(session)
+            if rowDeleted { retireHydrangeaSessionStreams(retirement) }
             // Deleting the project is permanent for its chats too — drop each one's transcript
             // files (and compressed archive, if the storage sweep packed it away) plus any
             // local Hydrangea-mirror copy, same as a direct `deleteSession`.
@@ -15502,24 +15494,63 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
     }
 
+    /// The retire obligation a chat's delete records alongside its row delete
+    /// (`SessionMetadataStore.deleteSession(id:retiring:)`); nil when it has none to record.
+    ///
+    /// Never for a chat that moved to another Mac: its streams are that Mac's now, and a delete
+    /// here only removes the leftover row.
+    private func hydrangeaRetirement(
+        for record: Session?, in project: Project?
+    ) -> HydrangeaPendingRetirement? {
+        guard let record, record.movedToDeviceID == nil, let project,
+            let input = hydrangeaProjectInput(for: project)
+        else { return nil }
+        return HydrangeaPendingRetirement(sessionID: record.id, project: input, createdAt: now())
+    }
+
     /// Delete a deleted chat's Hydrangea data: retire each session stream this Mac owns behind a
     /// tombstone head, which leaves the old chain unreachable so the orphan collector frees it
     /// here and on every peer that adopts the tombstone. Retiring anchor refs alone freed only the
     /// project repo's copy; the chain's shards stayed rooted by its head for good.
     ///
-    /// Never for a chat that moved to another Mac: its streams are that Mac's now, and a delete
-    /// here only removes the leftover row. Unawaited and best-effort like the rest of the delete;
-    /// anything skipped (Hydrangea not yet running, a capture holding the project) is found again
-    /// by the storage sweep, which deletes owned streams no chat row names.
-    private func deleteHydrangeaSessionStreams(_ record: Session?) {
-        guard let record, record.movedToDeviceID == nil, let node = hydrangeaNode,
-            let project = project(record.projectID),
-            let input = hydrangeaProjectInput(for: project)
-        else { return }
-        let sessionID = record.id
+    /// Runs as soon as the row is gone and clears the obligation that delete recorded once the
+    /// tombstones are down. Unawaited like the rest of the delete; anything skipped (Hydrangea not
+    /// yet running, a transfer holding the session) or cut short by a quit stays recorded, and
+    /// `drainHydrangeaRetirements` retries it on every storage sweep.
+    private func retireHydrangeaSessionStreams(_ pending: HydrangeaPendingRetirement?) {
+        guard let pending, let node = hydrangeaNode else { return }
+        let database = database
         Task { @MainActor in
-            _ = await node.deleteDurabilitySession(sessionID.rawValue, project: input)
+            guard
+                await node.deleteDurabilitySession(
+                    pending.sessionID.rawValue, project: pending.project) != nil
+            else { return }
+            try? await database.clearHydrangeaRetirement(sessionID: pending.sessionID)
         }
+    }
+
+    /// Retire every chat whose delete recorded a retire obligation that hasn't landed, clearing
+    /// each one that does; the number retired or found already gone. An entry whose chat row is
+    /// back (a move home under the same id) is dropped unretired: that chat is live again.
+    @discardableResult
+    private func drainHydrangeaRetirements(node: HydrangeaNode) async -> Int {
+        guard let pending = try? await database.pendingHydrangeaRetirements(), !pending.isEmpty,
+            let live = try? await database.loadAllSessions().map(\.id)
+        else { return 0 }
+        let liveIDs = Set(live)
+        var drained = 0
+        for entry in pending {
+            guard !Task.isCancelled else { break }
+            if !liveIDs.contains(entry.sessionID) {
+                guard
+                    await node.deleteDurabilitySession(
+                        entry.sessionID.rawValue, project: entry.project) != nil
+                else { continue }
+                drained += 1
+            }
+            try? await database.clearHydrangeaRetirement(sessionID: entry.sessionID)
+        }
+        return drained
     }
 
     /// Cascade re-target (LOCKING §5.2): when a parent session is removed, re-point each child's
@@ -15618,7 +15649,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         hydrashellEvents.forget(sessionID: id)  // the shell feed is keyed by session; nothing can view it now
         forgetShipState(id)
         autoshipPRSuggestions.removeAll(sessionID: id)
-        try? await database.deleteSession(id: id)
+        // The row and the obligation to retire its Hydrangea streams go down in one transaction,
+        // so the streams are retired whatever interrupts the rest of this teardown. A delete that
+        // didn't land leaves the chat to come back on relaunch, streams intact.
+        let retirement = hydrangeaRetirement(
+            for: hydrangeaRetireRecord, in: hydrangeaRetireRecord.flatMap { project($0.projectID) })
+        let rowDeleted =
+            (try? await database.deleteSession(id: id, retiring: retirement)) != nil
         try? await hydrangeaNode?.removeSessionAttribution(sessionID: id)
         // Same anchor-ref drop as archive, but permanent — there's no un-archive to come back
         // for, so nothing will ever re-anchor these objects. Aimed at the project root, because
@@ -15629,7 +15666,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         {
             retireHydrangeaAnchorRefs(sessionID: id, repoPath: hydrangeaRetirePath)
         }
-        deleteHydrangeaSessionStreams(hydrangeaRetireRecord)
+        if rowDeleted { retireHydrangeaSessionStreams(retirement) }
         // Delete is permanent — drop the transcript files (jsonl + render sidecars + agent home),
         // the compressed archive if the storage sweep packed them away, and any Hydrangea-mirror
         // copy this Mac cached from a peer; none is reachable once the DB row is gone. In-flight
@@ -16483,22 +16520,21 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     private static let hydrangeaCompactionsPerPass = 4
 
     /// A chat whose Hydrangea data the storage sweep will shrink: re-cut an archived chat's
-    /// history, or delete the streams of a chat whose row is gone or whose archived-history
-    /// retention lapsed.
+    /// history, or delete the streams of a chat whose row is gone.
     private struct HydrangeaStorageCandidate {
-        enum Kind { case compact, deleted, expired }
+        enum Kind { case compact, deleted }
         var sessionID: SessionID
         var project: HydrangeaService.ProjectInput
         var repoPath: String
-        /// `.deleted`: no chat row names this session any more — it was deleted before deletion
-        /// removed its Hydrangea data. `.expired`: archived past
-        /// `archivedChatHistoryRetentionInterval`. Both delete the streams rather than compact.
+        /// `.deleted`: no chat row names this session any more, and its delete left no retire
+        /// obligation — it was deleted before deletion removed its Hydrangea data. Deletes the
+        /// streams rather than compacting them.
         var kind: Kind
     }
 
-    /// Compact the Hydrangea session-history chains of archived chats this Mac owns, and delete
-    /// the Hydrangea data of chats deleted here before deletion did that itself, and of archived
-    /// chats past `archivedChatHistoryRetentionInterval`.
+    /// Retire the Hydrangea streams of deleted chats whose retire hasn't landed yet
+    /// (`drainHydrangeaRetirements`), then compact the session-history chains of archived chats
+    /// this Mac owns and delete those of chats deleted here before deletion did that itself.
     ///
     /// Chains cut before session packs were thin against the project lane open with a whole-repo
     /// pack; one per chat was the bulk of a ~120 GB store. Compaction re-cuts such a chain as a
@@ -16507,17 +16543,25 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// `HydrangeaSnapshotter.compactSessionHistory`. Archived chats only — nothing appends to
     /// their chains, so the head the pack was cut against is the head it lands on — and never one
     /// that moved to another Mac or is mid-transfer, whose chain this device no longer writes.
+    ///
+    /// An archived chat's history is kept for as long as the chat is: it goes with the chat, by
+    /// deletion or by `sessionDataRetentionInterval`, never on its own.
     func sweepCompactableSessionHistories() async {
         guard hydrangeaCompactionTask == nil, !hydrangeaCompactionExclusive,
             let node = hydrangeaNode
         else { return }
+        let pendingRetirements = (try? await database.pendingHydrangeaRetirements()) ?? []
         let batch = await hydrangeaCompactionCandidates(
             node: node, limit: Self.hydrangeaCompactionsPerPass)
         // Re-checked: Clean Up may have started while the candidates were being listed.
-        guard !batch.isEmpty, hydrangeaCompactionTask == nil, !hydrangeaCompactionExclusive
+        guard !batch.isEmpty || !pendingRetirements.isEmpty, hydrangeaCompactionTask == nil,
+            !hydrangeaCompactionExclusive
         else { return }
         for entry in batch { hydrangeaCompactionOfferedSessions.insert(entry.sessionID) }
         hydrangeaCompactionTask = Task { @MainActor [weak self] in
+            if !pendingRetirements.isEmpty {
+                await self?.drainHydrangeaRetirements(node: node)
+            }
             for entry in batch {
                 guard !Task.isCancelled else { break }
                 _ = await Self.shrinkHydrangeaSession(entry, node: node)
@@ -16531,7 +16575,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     private static func shrinkHydrangeaSession(
         _ entry: HydrangeaStorageCandidate, node: HydrangeaNode
     ) async -> UInt64? {
-        if entry.kind != .compact {
+        if entry.kind == .deleted {
             guard
                 let retired = await node.deleteDurabilitySession(
                     entry.sessionID.rawValue, project: entry.project),
@@ -16553,17 +16597,20 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Archived chats this Mac still owns, for compaction, plus chats deleted here before deletion
     /// removed their Hydrangea data: their heads outlived the chat row, so the chains stayed
     /// reachable — about a fifth of the store — while no row remained to offer them from. Those
-    /// are deleted. Never a chat that moved to another Mac or is mid-transfer, whose chain this
-    /// device no longer writes: a moved chat keeps its row (`movedToDeviceID`), so it is never
-    /// mistaken for a deleted one, and a stream another Mac heads is never listed as owned.
+    /// are deleted. A one-time catch-up now that a delete records its own retire obligation: a
+    /// chat that has one is the drain's, not listed here. Never a chat that moved to another Mac
+    /// or is mid-transfer, whose chain this device no longer writes: a moved chat keeps its row
+    /// (`movedToDeviceID`), so it is never mistaken for a deleted one, and a stream another Mac
+    /// heads is never listed as owned.
     private func hydrangeaCompactionCandidates(
         node: HydrangeaNode, limit: Int = .max, reoffer: Bool = false
     ) async -> [HydrangeaStorageCandidate] {
         let transferring = Set((try? await database.allActiveTransfers())?.map(\.sessionID) ?? [])
         // A failed read is not an empty chat list: every owned chain would look deleted.
-        guard let sessions = try? await database.loadAllSessions() else { return [] }
-        let known = Set(sessions.map(\.id))
-        let cutoff = archivedChatHistoryRetentionInterval.map { now().addingTimeInterval(-$0) }
+        guard let sessions = try? await database.loadAllSessions(),
+            let pending = try? await database.pendingHydrangeaRetirements()
+        else { return [] }
+        let known = Set(sessions.map(\.id)).union(pending.map(\.sessionID))
         var batch: [HydrangeaStorageCandidate] = []
         func offerable(_ id: SessionID) -> Bool {
             batch.count < limit && !transferring.contains(id) && !deletingSessions.contains(id)
@@ -16577,8 +16624,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             else { continue }
             batch.append(.init(
                 sessionID: session.id, project: input, repoPath: project.rootPath,
-                kind: await historyRetentionLapsed(session, project: project, cutoff: cutoff)
-                    ? .expired : .compact))
+                kind: .compact))
         }
         for project in projects + archivedProjects where batch.count < limit {
             guard let input = hydrangeaProjectInput(for: project),
@@ -16602,39 +16648,21 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         return batch
     }
 
-    /// Whether an archived chat has outlived `archivedChatHistoryRetentionInterval`, so its
-    /// Hydrangea history is deleted rather than compacted. The chat row, its transcript and its
-    /// branch stay. Spared like `sweepExpiredSessionData` spares a chat — favorited or open — and,
-    /// beyond that, whenever Hydrangea may hold the only copy of its code: unarchiving restores a
-    /// cleaned-up worktree from the branch, and only rebuilds from Copies once
-    /// `archivedWorktreeCleanupDeletesBranch` has deleted it, so a chat whose branch is gone (or
-    /// can't be checked) keeps its history.
-    private func historyRetentionLapsed(
-        _ session: Session, project: Project, cutoff: Date?
-    ) async -> Bool {
-        guard let cutoff, !session.favorite, session.id != openSessionID,
-            let archivedAt = session.archivedAt, archivedAt <= cutoff
-        else { return false }
-        guard let branch = session.branch else { return session.worktreePath == nil }
-        return (try? await worktrees.branchExists(branch, in: project)) == true
-    }
-
-    /// Compact every archived chat's chain and delete every deleted chat's streams now, for Clean
+    /// Retire every pending deleted chat and compact every archived chat's chain now, for Clean
     /// Up: the background sweep takes a few chats a minute, and until a chain is superseded the
     /// orphan GC that follows has nothing to free. Holds the background sweep off for the whole
     /// pass and waits out a batch already running, so no two passes ever contend for one chain.
     private func compactAllSessionHistories(
         progress: (_ done: Int, _ total: Int) -> Void
-    ) async -> (compacted: Int, deleted: Int, expired: Int, supersededBytes: UInt64) {
-        guard let node = hydrangeaNode, !hydrangeaCompactionExclusive else { return (0, 0, 0, 0) }
+    ) async -> (compacted: Int, deleted: Int, supersededBytes: UInt64) {
+        guard let node = hydrangeaNode, !hydrangeaCompactionExclusive else { return (0, 0, 0) }
         hydrangeaCompactionExclusive = true
         defer { hydrangeaCompactionExclusive = false }
         if let running = hydrangeaCompactionTask { await running.value }
+        var deleted = await drainHydrangeaRetirements(node: node)
         let candidates = await hydrangeaCompactionCandidates(node: node, reoffer: true)
         for entry in candidates { hydrangeaCompactionOfferedSessions.insert(entry.sessionID) }
         var compacted = 0
-        var deleted = 0
-        var expired = 0
         var superseded: UInt64 = 0
         for (index, entry) in candidates.enumerated() {
             guard !Task.isCancelled else { break }
@@ -16645,10 +16673,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 compacted += 1
                 superseded += result
             case .deleted: deleted += 1
-            case .expired: expired += 1
             }
         }
-        return (compacted, deleted, expired, superseded)
+        return (compacted, deleted, superseded)
     }
 
     /// Archive listing itself decompresses the gzip stream, so bound both discovery and mutation.
@@ -17138,7 +17165,6 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
         report.sessionHistoriesCompacted = compaction.compacted
         report.deletedSessionHistoriesRemoved = compaction.deleted
-        report.archivedSessionHistoriesRemoved = compaction.expired
         publish("Collecting Hydrangea shards…")
         if let port = hydrangeaDurabilityPort {
             let known = Set(
