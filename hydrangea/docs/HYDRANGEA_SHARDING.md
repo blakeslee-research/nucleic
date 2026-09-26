@@ -73,6 +73,8 @@
 | D21 | Budget advertisement *(2026-09-03)* | Members advertise `hydrangeaStorage` in presence (both dialects, additive): mode, **remaining budget rounded DOWN to 256 MiB buckets**, `acceptsNewPlacements`, `alwaysOn`; **raw disk size is never sent**, and a live `hydrangeaStorageChanged` host→client message republishes on change. `acceptsNewPlacements` carries **advertiser-side hysteresis** (false below 256 MiB effective remaining, true again only at ≥ 512 MiB); **observers never recompute hysteresis**, and the bucket is **diagnostic only — never a placement weight**. A member with **no** advertisement is ineligible for **new** placement | §5.1, §5.4 |
 | D22 | Eviction *(2026-09-03)* | A budgeted Mac may release **whole projects** it is not assigned to hold — never individual objects (that stays the §7.3 object GC, unchanged). Requires: idle 14 days, a **known** hold decision outside {pinned, replica}, absence from every current head's replica set, complete strict-loaded heads, **holder confirmation from ≥ min(2, replica-set size) other connected devices via a live full head fetch at the decision edge**, and either the 14-day unassigned grace or **store pressure**. **Owner-held projects are candidates only under pressure** — the per-Mac cap exceeded by peer-held bytes, or the volume's effective remaining below the **256 MiB low-water mark** on an **Optimized** Mac — **never on elapsed time**, and never without the same never-evict checks and the same holder confirmation. Two-phase (**prepare — journal, park heads, retract, stop serving and refuse writes — → live holder confirmation → commit**, cancel on any failure), at most one project per hourly pass, cancel/crash restores after a parked-head audit. **No "evict now" and no "heads changed" verbs** — D11 preserved | §7.3 |
 | D23 | Retention coupling *(2026-09-03)* | Unchanged behavior, now normative: **All Copies compresses** expired archived chats; **Optimized deletes** them past the user's retention setting | §7.3, §12 |
+| D24 | Content-defined chunking *(2026-09-26)* | Payloads are cut into shards by **normalized gear-hash CDC** (FastCDC: min 256 KiB, target 1 MiB, max 2 MiB; SplitMix64 gear table from a fixed seed, pinned by golden vectors), not fixed 2 MiB slices, so bytes two payloads share dedup wherever they sit. Producer-only: manifests stay ordered shard lists; restore, replication and GC are unchanged, and fixed-size manifests stay valid. Compaction re-cuts an archived chat's fixed-size history chain once, as an ordinary head advance | §6.1, §6.7 |
+| D25 | Lifecycle coupling *(2026-09-26)* | A chat's Hydrangea streams live exactly as long as its chat row. Deleting the row records a **durable retire obligation in the same DB transaction**. The owner then writes tombstone heads, clearing the obligation only on success and retrying on every maintenance pass. A pending obligation holds the project's store back from eviction. Only the owner retires; mirrors reclaim through their own GC (D11). There is no separate archived-history expiry | §7.3.3 |
 
 ---
 
@@ -137,7 +139,8 @@ Substrate facts an implementor must know before writing code:
   [MESH_TRANSFER.md](MESH_TRANSFER.md) invariant #1). Only owners produce.
 - **Replica set** — the deterministic set of eligible members assigned to hold a project's
   shards (§5). The owner holds its own data implicitly and is *not* counted in R.
-- **Shard** — immutable encrypted blob ≤ 2 MiB, ID = SHA-256 hex of its ciphertext.
+- **Shard** — immutable encrypted blob of ≤ 2 MiB plaintext cut at a content-defined boundary
+  (D24), ID = SHA-256 hex of its ciphertext.
 - **Manifest** — immutable encrypted CBOR document describing one snapshot event; ID = SHA-256
   hex of its ciphertext.
 - **Head** — the newest manifest of a stream: `(manifestID, ownerGeneration, snapshotSeq)`.
@@ -695,7 +698,7 @@ shown, never pushed).
    The `^branchTipSHA` negative is safe **because the `history` stream (§6.6) guarantees the
    tip's objects are independently sharded** — this coupling is the reason D1 requires both
    streams. Typical agent-cadence packs: KBs to a few hundred KB.
-7. **Shard + manifest + notify:** split the pack into ≤ 2 MiB plaintext slices → encrypt each
+7. **Shard + manifest + notify:** cut the pack into ≤ 2 MiB content-defined chunks (D24, §6.7) → encrypt each
    (§4.2) → `HydrangeaShardStore.put` each blob → build + encrypt + `put` the manifest (§6.3) →
    advance the local head → send `hydrangeaHeadAdvanced` to the replica set (§8.2).
 
@@ -749,7 +752,7 @@ transferring/integrating and while the app is quiescing for shutdown.
 ### 6.5 `nativeTranscript` producer
 
 On each turn boundary (piggyback the §6.4 trigger): `stat` the native file; if
-`size > lastOffset`, read `[lastOffset, size)`, slice to ≤ 2 MiB plaintext shards, manifest
+`size > lastOffset`, read `[lastOffset, size)`, cut into ≤ 2 MiB content-defined shards (§6.7), manifest
 with `payloadKind = jsonlSegment`, `segmentOffset = lastOffset`. If `size < lastOffset` (CLI
 rewrote/compacted the file): emit a **rebase manifest** — `segmentOffset = 0`, whole file,
 `parentManifest = nil` (chain restart); mirrors GC the orphaned old chain normally.
@@ -802,6 +805,51 @@ Every git child runs in **its own process group** (`posix_spawnattr_setpgroup(&a
 and a timeout or cancellation tears down that group — SIGTERM, a 3-second grace
 (`killGraceNanos = 3_000_000_000`), then SIGKILL — so no grandchild outlives a refused capture or
 a half-staged clone.
+
+### 6.7 Content-defined chunking *(added 2026-09-26, D24)*
+
+Every payload a producer shards — `history` and snapshot packs, transcript segments — is cut by
+`HydrangeaChunker` (`HydrangeaPayload.swift`). It is normalized gear-hash CDC (FastCDC, Xia et al.
+2016):
+
+- no cut before **256 KiB**;
+- a strict mask (22 leading zero bits) up to the **1 MiB** target, and a loose one (18 bits) after
+  it;
+- a forced cut at **2 MiB**, the §2 shard limit.
+
+The gear table is 256 SplitMix64 words from the fixed seed `0x6879_6472_616E_6765` ("hydrange").
+
+**Why.** With fixed 2 MiB slices, a shard's bytes depended on where they sat in the payload, so the
+same git objects in two packs almost never sealed to the same shard. On one measured 130 GB store,
+96% of history bytes were objects some other chat's chain already carried. A CDC cut depends only on
+the bytes just before it, so a shared run re-synchronizes within one chunk, seals to an identical
+plaintext, and the deterministic AEAD (§4.2) stores it once.
+
+**Producer-only.** A manifest is still an ordered shard list whose concatenation is the payload,
+however it was cut. So:
+
+- restore (§9.1), replication (§8), verification (§7.2) and GC (§7.3) are unchanged;
+- manifests cut by the old fixed-size slicer remain valid and restorable;
+- no wire or capability change is needed.
+
+The streaming path (`shard(fileURL:)`) holds one 2 MiB window and cuts at the same boundaries as the
+in-memory path, byte for byte.
+
+**The parameters are dedup identity.** Changing any of them cuts every new payload differently from
+every old one. `HydrangeaChunkerTests` pins them with golden vectors; a vector change is a store
+format decision, not a test fix.
+
+**Re-cutting existing chains.** Archived-chat compaction (`compactSessionHistory`) detects a chain
+cut fixed-size (`HydrangeaPayload.isFixedSizeCut`). It re-cuts that chain as a single CDC pack and
+advances the head past it — an ordinary head advance, so mirrors adopt it and orphan GC frees the
+old chain everywhere (D11). A re-cut is skipped:
+
+- for a chain under `historyRechunkMinimumBytes` (8 MiB; an ordinary compaction needs 64 MiB of
+  savings);
+- when it would add more than it supersedes (`insufficientSavings`).
+
+**Residual.** Only session `history` chains are re-cut. Snapshot and transcript chains, and the
+project lane, dedup with CDC only for payloads written after D24.
 
 ---
 
@@ -1065,6 +1113,62 @@ Behavior is unchanged; it was simply never written down here. Expired archived c
 Mac's storage mode: **All Copies compresses** them; **Optimized deletes** them past the user's
 retention setting. The Settings copy must say so plainly (§12) — a user in Optimized is choosing
 deletion, and must be told that in the same place they choose it.
+
+A deletion here is a chat deletion, so it also retires the chat's Hydrangea streams (§7.3.3, D25).
+All Copies compression leaves them in place; an archived chat's history chain is only compacted
+(§6.7).
+
+### 7.3.3 Lifecycle coupling — retire obligations *(added 2026-09-26, D25)*
+
+A chat's Hydrangea data lives exactly as long as the chat. There is no separate archived-history
+expiry: the archived chat's chain goes when the chat goes, by an explicit delete or by the §7.3.2
+retention sweep, which deletes through the same path.
+
+**Durable obligation.** `AppStore.deleteSession` deletes the chat row and inserts a
+`hydrangea_pending_retirement` entry (migration `v53`) in **one** `GRDBMetadataStore` write
+transaction. The entry holds the session ID, the project UUID and the encoded `ProjectInput`. A
+crash can leave a retire undone, but never forgotten.
+
+Once the transaction commits, the owner retires immediately: it writes tombstone heads for every
+owned stream of the session (`HydrangeaService.deleteSessionStreams`). `deleteSessionStreams`
+returns one of:
+
+- a count, including **0** when there is provably nothing to retire (no heads, the project store
+  locally evicted, or an unverifiable head for a key we do hold). The entry is cleared.
+- **nil** for a retryable skip (no owner identity, custody key unavailable, or unreadable eviction
+  history). The entry stays.
+
+Pending entries are drained:
+
+- ahead of each background storage sweep;
+- at the start of Clean Up.
+
+An entry whose chat row exists again is cleared without retiring.
+
+**Who retires.**
+
+- Only the owner, and only for a chat that has not moved to another Mac (`movedToDeviceID == nil`).
+  A moved chat keeps its row, so it is never mistaken for a deleted one.
+- A viewer's delete travels to the host as `MessageEnvelope.deleteSession` and is recorded there.
+- Mirrors adopt the tombstone heads and reclaim through their own orphan GC (D11). There are no
+  delete verbs on the wire.
+- The 48 h sweep floor (§7.3 rule 5) still applies: a retired chain's shards are freed on the first
+  GC pass after they have aged past it.
+
+**Project delete.** `deleteProject` records an obligation for each chat through the same path.
+While any obligation for a project is pending, `storageInventory` still reports the project as
+owned, which holds its store back from eviction until the tombstones exist. After that, the
+deleted project is an ordinary eviction candidate, under §7.3.1's holder-confirmation safeguards.
+
+**Catch-up.** Chats deleted before D25 left owned heads with no chat row and no obligation. The
+storage sweep lists these (heads this Mac owns, for a session that is neither a chat row nor a
+pending obligation) and retires them. Each project is listed once per launch; Clean Up always
+relists.
+
+**Residual.** The project lane (the `history` stream with no session) is **not** tombstoned when a
+project is deleted: a chat moved to another Mac may restore thin against it
+(`sessionOwnerProjectLane`). Locally it goes with the project store's eviction; on mirrors it
+remains until their own project-level rules release it.
 
 ### 7.4 Store API (as built, phase 1 — `Sources/NucleicCore/Hydrangea/HydrangeaShardStore.swift`)
 

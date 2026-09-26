@@ -438,6 +438,30 @@ import UniformTypeIdentifiers
         #expect(MacVMBaseStatus(installed: true).dictionary["installedPackageIDs"] == nil)
     }
 
+    @Test func baseStatusPersistsLastProvisionFailure() {
+        // The failure reason must outlive the settings tab that started the build, so it lives in
+        // bundle.json: round-trips when set, absent from the dictionary (and nil) when not.
+        var failed = MacVMBaseStatus(installed: true, accountProvisioned: true)
+        failed.lastProvisionFailure = "provisionFailed(\"metal\")\nBuild log: /tmp/build.log"
+        #expect(MacVMBaseStatus(json: failed.dictionary) == failed)
+        #expect(MacVMBaseStatus(installed: true).dictionary["lastProvisionFailure"] == nil)
+        #expect(MacVMBaseStatus(json: ["installed": true]).lastProvisionFailure == nil)
+    }
+
+    @Test func provisionFailureSummaryIsBoundedAndNamesTheLog() {
+        struct Boom: Error, CustomStringConvertible { let description: String }
+        let log = URL(fileURLWithPath: "/tmp/Provisioning/build-x.log")
+        let short = MacVMEngine.provisionFailureSummary(Boom(description: "phase 3 failed"), logURL: log)
+        #expect(short == "phase 3 failed\nBuild log: /tmp/Provisioning/build-x.log")
+        // A huge guest-log tail is cut in the middle: the head (which phase) and the tail (the
+        // script's final ✗ lines) both survive.
+        let long = "HEAD" + String(repeating: "x", count: 20_000) + "✗ TAIL"
+        let bounded = MacVMEngine.provisionFailureSummary(Boom(description: long), logURL: nil)
+        #expect(bounded.count < 4_100)
+        #expect(bounded.hasPrefix("HEAD"))
+        #expect(bounded.hasSuffix("✗ TAIL"))
+    }
+
     @Test func orderedUnionDedupesPreservingFirstSeenOrder() {
         // Settings selection wins order; a value in both appears once; new carried values append.
         #expect(
@@ -1605,9 +1629,16 @@ import UniformTypeIdentifiers
 
         let metalDownloaded = try #require(
             script.range(of: "-downloadComponent metalToolchain", options: .backwards))
-        let probeCompiled = try #require(script.range(of: "probe.metal", options: .backwards))
+        let probeCompiled = try #require(
+            script.range(of: "if metal_probe_compiles", options: .backwards))
         #expect(metalDownloaded.upperBound < probeCompiled.lowerBound)
         #expect(script.contains("--find metal"))
+        // Release Xcode 27 ships a `metal` launcher stub that `xcrun --find` resolves with no toolchain
+        // installed, so "already present" must be decided by a compile too — gating the download on
+        // `--find` skipped it and failed the 2026-09-25 base build.
+        let presenceGate = try #require(script.range(of: "if metal_probe_compiles"))
+        #expect(presenceGate.upperBound < metalDownloaded.lowerBound)
+        #expect(!script.contains(#"if DEVELOPER_DIR="$XCODE_DEVDIR" /usr/bin/xcrun --find metal"#))
         // The component is a per-caller MobileAsset/cryptex registration. Downloading it as root can
         // succeed but leave the agent unable to resolve the tool, so installation and verification
         // must share the same user context. `-downloadPlatform macOS` is not a Metal installer.

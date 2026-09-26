@@ -792,7 +792,19 @@ extension AppStore: HydrangeaDurabilityDataSource {
                 ?? HydrangeaService.derivedUUID(fromLegacyID: projectID.rawValue)
         }
 
+        // A deleted chat's retire obligation keeps its project's store as owned as a live row
+        // would: eviction must wait until its tombstone heads exist to reach peers, or their
+        // copies of the chain stay rooted for good. Unreadable obligations are not "none".
+        guard let retiring = try? await database.pendingHydrangeaRetirements() else {
+            return HydrangeaStorageInventorySnapshot(
+                capturedAt: capturedAt,
+                isComplete: false,
+                ownedProjectUUIDs: [],
+                openProjectUUIDs: [],
+                sessions: [])
+        }
         let owned = Set(rows.projects.map { projectUUID($0.id) })
+            .union(retiring.map(\.project.uuid))
         let tenancy = await hydrangeaTenantedProjectUUIDs(
             liveProjects: rows.projects, projectUUID: projectUUID)
         var sessions = rows.sessions.map { session in

@@ -3617,12 +3617,19 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// notices that were parked waiting for a ride (see ``deliverMonitorNotice(_:label:)``). Every
     /// monitor delivery goes through here, so a parked notice always leaves on the next real event
     /// instead of buying a turn of its own.
+    ///
+    /// The sink runs in its own task so the wake-up never inherits the caller's cancellation. The
+    /// end paths deliver from the very task that ``claimMonitor(id:)`` just cancelled — the pump on a
+    /// natural exit or over-cap stop, the stall watch or WebSocket idle timer on a reap — and a turn
+    /// started from a cancelled task used to lose its MCP servers ("MCP configuration could not be
+    /// resolved: CancellationError()").
     private func deliverMonitorTurn(label: String, lines: [String]) async {
         guard let sink = monitorEventSink else { return }
         let parked = takePendingMonitorNotices()
         let all = parked + lines
         guard !all.isEmpty else { return }
-        await sink(label, all.joined(separator: "\n"))
+        let text = all.joined(separator: "\n")
+        await Task { await sink(label, text) }.value
     }
 
     /// Whether an administrative monitor notice can be parked to ride out with a later event, instead

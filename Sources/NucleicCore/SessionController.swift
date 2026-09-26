@@ -2117,6 +2117,34 @@ public actor SessionController {
             worktree, parentRef: parent, requestedFiles: [])
     }
 
+    private struct TurnPreparation: Sendable {
+        var container: ContainerSpec?
+        var mcp: MCPLaunchSpec?
+        var knowledgeBriefing: String?
+    }
+
+    /// Everything a turn needs before its backend starts: the parent refresh, the container spec
+    /// (with brokered credentials), the MCP launch spec and the knowledge briefing.
+    ///
+    /// Run in its own unstructured task so it does NOT inherit the caller's cancellation. Once a turn
+    /// is accepted it belongs to this controller, but callers routinely deliver input from tasks that
+    /// are being torn down — most often a `nucleic_monitor` pump whose watch just ended, since
+    /// claiming the monitor cancels the very task that then delivers its closing notice. The
+    /// preparation steps honour cancellation (GRDB reads throw `CancellationError`, the digest
+    /// timeout returns nil), so a cancelled caller used to start the turn silently degraded: no user
+    /// MCP servers ("MCP configuration could not be resolved: CancellationError()"), no briefing.
+    private func prepareTurn(restartingAfterAutoship: Bool) async -> TurnPreparation {
+        await Task {
+            await syncParentBeforeRestart(ifLastTurnAutoshipped: restartingAfterAutoship)
+            let container = await preparedContainerSpec()
+            let mcp = await preparedMCPLaunchSpec(container: container)
+            // The same async seam the container spec uses: the knowledge digest is read once per
+            // turn, here, and threaded into the (synchronous) briefing assembly by the caller.
+            let knowledgeBriefing = await knowledgeBriefingText()
+            return TurnPreparation(container: container, mcp: mcp, knowledgeBriefing: knowledgeBriefing)
+        }.value
+    }
+
     /// Begin a fresh run. Idempotent: a second call while running is a no-op.
     public func start(prompt: AgentInput) async {
         guard runTask == nil, !preparingTurn, !switchingEngine else { return }
@@ -2139,12 +2167,9 @@ public actor SessionController {
             fanoutFinished = false
             await ingest(synthetic(.userText(userChunk)))
         }
-        await syncParentBeforeRestart(ifLastTurnAutoshipped: restartingAfterAutoship)
-        let container = await preparedContainerSpec()
-        let mcp = await preparedMCPLaunchSpec(container: container)
-        // The same async seam the container spec uses: the knowledge digest is read once per turn,
-        // here, and threaded into the (synchronous) briefing assembly below.
-        let knowledgeBriefing = await knowledgeBriefingText()
+        let prepared = await prepareTurn(restartingAfterAutoship: restartingAfterAutoship)
+        let (container, mcp, knowledgeBriefing) =
+            (prepared.container, prepared.mcp, prepared.knowledgeBriefing)
         preparingTurn = false
         guard runTask == nil, !session.status.isTerminal else {
             // Abandoning the turn after reopening the fan-out above: with no run to feed them,
@@ -2200,10 +2225,9 @@ public actor SessionController {
         session.status = .running
         session.lastTurnDisposition = nil  // new turn — the prior turn's disposition is stale
         session.updatedAt = now()
-        await syncParentBeforeRestart(ifLastTurnAutoshipped: restartingAfterAutoship)
-        let container = await preparedContainerSpec()
-        let mcp = await preparedMCPLaunchSpec(container: container)
-        let knowledgeBriefing = await knowledgeBriefingText()
+        let prepared = await prepareTurn(restartingAfterAutoship: restartingAfterAutoship)
+        let (container, mcp, knowledgeBriefing) =
+            (prepared.container, prepared.mcp, prepared.knowledgeBriefing)
         preparingTurn = false
         guard runTask == nil, !session.status.isTerminal else { return }
         let spec = ResumeSpec(
@@ -2394,10 +2418,9 @@ public actor SessionController {
         await LockWaitRecoveryMonitor.shared.register(self, sessionID: session.id)
         session.status = .running
         session.updatedAt = now()
-        await syncParentBeforeRestart(ifLastTurnAutoshipped: restartingAfterAutoship)
-        let container = await preparedContainerSpec()
-        let mcp = await preparedMCPLaunchSpec(container: container)
-        let knowledgeBriefing = await knowledgeBriefingText()
+        let prepared = await prepareTurn(restartingAfterAutoship: restartingAfterAutoship)
+        let (container, mcp, knowledgeBriefing) =
+            (prepared.container, prepared.mcp, prepared.knowledgeBriefing)
         preparingTurn = false
         guard runTask == nil, !session.status.isTerminal else { return }
         // An accepted Context Switch left a handover brief waiting rather than spending a turn on
