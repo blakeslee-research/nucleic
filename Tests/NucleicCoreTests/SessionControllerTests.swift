@@ -16,6 +16,7 @@ private func makeController(
     // Supplying this marks the run as a machine-spawned Orchestra worker — it is the sole
     // discriminator `SessionController.isOrchestraWorker` reads.
     orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
+    mcpLaunchResolver: (any MCPLaunchResolving)? = nil,
     now: @escaping @Sendable () -> Date = { fixedNow }
 ) throws -> (controller: SessionController, transcriptURL: URL, cleanup: @Sendable () -> Void) {
     let dir = (NSTemporaryDirectory() as NSString)
@@ -35,8 +36,20 @@ private func makeController(
         session: session, backend: backend, transcript: writer,
         worktreeManager: worktreeManager, project: project, worktree: worktree,
         metadataStore: metadataStore, conversational: conversational,
-        orchestraAskSupervisorHandler: orchestraAskSupervisorHandler, now: now)
+        orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
+        mcpLaunchResolver: mcpLaunchResolver, now: now)
     return (controller, url, { try? FileManager.default.removeItem(atPath: dir) })
+}
+
+/// Behaves like the GRDB-backed resolver under cancellation: a read from a cancelled task throws
+/// `CancellationError` instead of returning the configuration.
+private struct CancellationSensitiveMCPResolver: MCPLaunchResolving {
+    func resolve(
+        project: Project?, worktree: String?, sandboxed: Bool, environment: [String: String]
+    ) async throws -> MCPLaunchResolution {
+        try Task.checkCancellation()
+        return MCPLaunchResolution(spec: .empty, warnings: ["resolved"])
+    }
 }
 
 /// A clock that ticks one second forward per read, so a restamp of any date field is
@@ -332,6 +345,36 @@ struct SessionControllerTests {
         #expect(snap.session.backendSessionID == "be-123")
         #expect(snap.session.model == "claude-opus-4-8")
         #expect(snap.pendingApprovals.isEmpty)
+    }
+
+    /// A turn started from a cancelled task must still be prepared in full. The common caller is a
+    /// `nucleic_monitor` pump: claiming the ended watch cancels the pump task, which then delivers
+    /// the closing notice as a new turn. Before turn preparation was detached from the caller, the
+    /// MCP resolve threw and the transcript read "MCP configuration could not be resolved:
+    /// CancellationError()" while the turn ran without the user's MCP servers.
+    @Test func turnPreparationIgnoresCallerCancellation() async throws {
+        let backend = ScriptedBackend { e, _ in simpleTurn(e) }
+        let (controller, _, cleanup) = try makeController(
+            backend: backend, mcpLaunchResolver: CancellationSensitiveMCPResolver())
+        defer { cleanup() }
+
+        let stream = await controller.subscribe()
+        let collected = Task { () -> [AgentEvent] in
+            var events: [AgentEvent] = []
+            for await event in stream { events.append(event) }
+            return events
+        }
+        let caller = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            await controller.start(prompt: AgentInput(text: "hi"))
+        }
+        await caller.value
+        let notes = await collected.value.compactMap { event -> String? in
+            if case .note(let note) = event.kind { note.text } else { nil }
+        }
+
+        #expect(notes.contains("MCP: resolved"))
+        #expect(!notes.contains { $0.hasPrefix("MCP configuration could not be resolved") })
     }
 
     /// Subscribing after a one-shot run has already ended must hand back a stream that
