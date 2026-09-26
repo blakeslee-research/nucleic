@@ -156,6 +156,28 @@ import Testing
         }
     }
 
+    /// Opus 5.5 at `high` or above is more capable than any Astra variant. Wherever Opus runs
+    /// at `high`, `xhigh` or `max`, it must outscore and outrank every Astra candidate in the
+    /// same cell, whatever effort Astra runs at.
+    @Test func opusAtHighOrAboveOutclassesEveryAstraVariant() {
+        let heavy: Set<String> = ["high", "xhigh", "max"]
+        for (purpose, row) in IntelligenceRouter.matrix {
+            for (level, cell) in row {
+                for (opusRank, opus) in cell.enumerated()
+                where opus.sku == "claude-opus-5-5" && heavy.contains(opus.effort) {
+                    for (astraRank, astra) in cell.enumerated() where astra.sku == "gpt-6-astra" {
+                        #expect(
+                            opus.competence > astra.competence,
+                            "\(purpose)/\(level): Opus@\(opus.effort) scores at or under Astra@\(astra.effort)")
+                        #expect(
+                            opusRank < astraRank,
+                            "\(purpose)/\(level): Opus@\(opus.effort) ranks under Astra@\(astra.effort)")
+                    }
+                }
+            }
+        }
+    }
+
     /// Haiku is currently unused by the matrix; this stays as a forward guard so a future
     /// edit can't put it anywhere it couldn't carry the work.
     @Test func haikuOnlyOnLightReviewAndWritingCells() {
@@ -448,7 +470,7 @@ import Testing
     }
 
     /// GPT-6 Astra is the analytical specialist: it is fully routed and listed in the picker, it
-    /// owns the top of the Adversarial review row, and it carries the full GPT ladder up to `max`
+    /// is the Codex lane's Adversarial review model, and it carries the full GPT ladder up to `max`
     /// — but `ultra` stays Sol's alone, because that wire mode is a Sol-only Pro feature.
     @Test func gpt6AstraIsRoutedAndCarriesMaxButNotUltra() {
         #expect(EffortLadder.supportsMaxEffort("gpt-6-astra"))
@@ -695,8 +717,8 @@ import Testing
         #expect(limits.contains(model: "claude-fable-5-1"))
         #expect(!limits.contains(model: "claude-opus-5-5"))
 
-        // The top of the planning row is the one cell Fable still holds, and Astra outranks it
-        // there, so an account with both lanes never notices the exhausted window.
+        // The top of the planning row is the one cell Fable still holds, and Astra sits right
+        // behind it there, so an account with both lanes never notices the exhausted window.
         let unpinned = IntelligenceRouter.route(
             purpose: .planning, level: .max,
             connected: [.claudeCode, .codex], limits: limits,
@@ -936,10 +958,10 @@ import Testing
     }
 
     /// The specialist cells are no exception once the gap is genuinely marginal: at the top of
-    /// the planning row Astra at 99 and Fable at 98 sit a single point apart, well inside the
-    /// band, so a nearly-exhausted Codex window is a real reason to take the equivalent route on
-    /// the idle provider — even though Fable is a cost tier dearer. Grok, 15 points back, is
-    /// never in that conversation.
+    /// the planning row Fable at 99 and Astra at 97 sit inside the band, so with both providers
+    /// fresh the cheaper Astra takes the equivalent route — and a nearly-exhausted Codex window
+    /// is a real reason to hand it back to Fable on the idle provider, even though Fable is a
+    /// cost tier dearer. Grok, 15 points back, is never in that conversation.
     @Test func marginalSpecialistGapYieldsToAPressuredProvider() {
         let now = Date(timeIntervalSince1970: 1_000_000)
         let window: TimeInterval = 10_000
@@ -954,15 +976,15 @@ import Testing
             fallback: fallback)
 
         #expect(resolution.model == "claude-fable-5-1")
-        #expect(resolution.reason.contains("using quota faster than its period is passing"))
 
-        // With both providers fresh, the specialist cell still holds its rank.
+        // With both providers fresh, the in-band cost call hands the cell to Astra.
         let rested = IntelligenceRouter.route(
             purpose: .planning, level: .max,
             connected: [.claudeCode, .codex, .grok],
             limits: .init(providerUtilization: [.claudeCode: 0, .codex: 0]),
             fallback: fallback)
         #expect(rested.model == "gpt-6-astra")
+        #expect(rested.reason.contains("one cost tier cheaper"))
     }
 
     @Test func familyCapacityContributesToModelWorthwhileScore() {
@@ -1156,8 +1178,8 @@ import Testing
         model: "claude-fable-5-1", reason: "reserved for the supervisor")
 
     /// The first stop is a sibling at the *same* level — the slider's ask is preserved, only the
-    /// SKU moves. Planning · Max is where that is visible: excluding its preferred Astra leaves
-    /// Fable, one point back in the very same cell.
+    /// SKU moves. Planning · Max is where that is visible: excluding Astra, which a fresh connected
+    /// account would otherwise swap to, leaves Fable, the preferred entry of the very same cell.
     @Test func excludedPreferredResolvesToASiblingInTheSameCell() {
         let resolution = IntelligenceRouter.route(
             purpose: .planning, level: .max, connected: [.claudeCode, .codex, .grok],
@@ -1171,7 +1193,6 @@ import Testing
             IntelligenceRouter.matrix[.planning]?[.max]?
                 .contains { $0.sku == resolution.model } == true,
             "an exclusion should not move the route out of the requested cell")
-        #expect(resolution.reason.contains("gpt-6-astra is reserved for the supervisor"))
     }
 
     /// With one provider connected the sibling doesn't exist, so the walk drops a level within the
