@@ -328,6 +328,84 @@ struct HydrangeaNodeReplicationProducerRaceTests {
         await node.stop()
     }
 
+    /// A chat started on a peer arrives as a presence emission; it must reach the app while an
+    /// earlier emission's replication reconcile is still waiting on a peer's heads. Replication
+    /// runs only the newest roster and never re-runs for a change that touches sessions alone.
+    @Test("P5: presence publishes past a stuck reconcile, which runs only the newest roster")
+    func presenceIsNotHeldBehindAStuckReplicationReconcile() async throws {
+        let clock = NodeTestClockProbe()
+        let provider = HydrangeaOwnerDeviceIDProvider()
+        let durability = await MainActor.run {
+            NodeTestDurabilityRuntime(ownerDeviceID: provider)
+        }
+        let runtime = NodeTestRuntime(
+            suspension: .hydrangeaHeadFetch,
+            durabilityRuntimeFactory: NodeTestDurabilityFactoryProbe(runtime: durability).factory,
+            ownerDeviceIDProvider: provider,
+            timeoutClock: clock)
+        let node = runtime.makeNode(enabled: [.lan])
+        let events = NodeTestEventLog()
+        let eventTask = Task {
+            for await event in node.events { await events.record(event) }
+        }
+        defer { eventTask.cancel() }
+
+        await node.start()
+        await runtime.clientCommitSignal.waitUntilCount()
+        let client = runtime.client(generation: 1)
+        client.emitPresence([presencePeer("peer-a")])
+        await client.hydrangeaHeadFetchSignal.waitUntilCount()
+
+        // The reconcile for peer-a is parked in its heads fetch. A new chat on peer-a still
+        // reaches the app.
+        client.emitPresence([presencePeer("peer-a", sessions: [presenceSession("new-chat")])])
+        #expect(await eventually {
+            await events.peerSnapshots().last?.peers.first?.sessions.map(\.sessionID)
+                == [SessionID(rawValue: "new-chat")]
+        })
+
+        // Two roster changes queue behind the stuck fetch; only the newer one is reconciled.
+        let diagnosticsBefore = await clientDiagnosticsCount(events)
+        client.emitPresence([presencePeer("peer-a"), presencePeer("peer-b")])
+        client.emitPresence([
+            presencePeer("peer-a"), presencePeer("peer-b"), presencePeer("peer-c"),
+        ])
+        #expect(await eventually {
+            await events.snapshot().contains {
+                guard case .clientDiagnosticsChanged(let diagnostics) = $0 else { return false }
+                return diagnostics.peerCount == 3
+            }
+        })
+        #expect(await clientDiagnosticsCount(events) > diagnosticsBefore)
+        // The client's empty start-up presence may or may not have reconciled before peer-a's
+        // arrived; either way peer-a's is the one in flight.
+        let blocked = await durability.snapshot().reconciles
+        #expect(blocked.last == ["peer-a"])
+        await runtime.gate.release()
+        await durability.reconcileEntered.waitUntilCount(blocked.count + 1)
+        #expect(await Array(durability.snapshot().reconciles.dropFirst(blocked.count))
+            == [["peer-a", "peer-b", "peer-c"]])
+
+        // A session-only change is published without a reconcile; the next roster change is.
+        let diagnosticsBeforeSessionChange = await clientDiagnosticsCount(events)
+        client.emitPresence([
+            presencePeer("peer-a", sessions: [presenceSession("new-chat", lastSeq: 2)]),
+            presencePeer("peer-b"), presencePeer("peer-c"),
+        ])
+        #expect(await eventually {
+            await clientDiagnosticsCount(events) > diagnosticsBeforeSessionChange
+        })
+        client.emitPresence([
+            presencePeer("peer-a"), presencePeer("peer-b"),
+            presencePeer("peer-c", connected: false),
+        ])
+        await durability.reconcileEntered.waitUntilCount(blocked.count + 2)
+        #expect(await Array(durability.snapshot().reconciles.dropFirst(blocked.count))
+            == [["peer-a", "peer-b", "peer-c"], ["peer-a", "peer-b"]])
+
+        await node.stop()
+    }
+
     @Test("GC cadence: delayed jittered start, one due project per turn, hourly retry")
     func garbageCollectionCadenceIsFairAndPerProject() async throws {
         let first = UUID(uuidString: "11111111-1111-1111-1111-111111111111")!
@@ -1136,6 +1214,40 @@ private func waitUntilProjectWriterQueued(
         await Task.yield()
     }
     return await fence.hasPendingWriter(projectUUID: projectUUID)
+}
+
+private func presencePeer(
+    _ deviceID: String, connected: Bool = true, sessions: [WireSessionSummary] = []
+) -> PeerClient.PeerPresence {
+    PeerClient.PeerPresence(
+        deviceID: deviceID,
+        label: deviceID,
+        connected: connected,
+        transport: connected ? .lan : nil,
+        sessions: sessions)
+}
+
+private func presenceSession(_ id: String, lastSeq: UInt64 = 1) -> WireSessionSummary {
+    WireSessionSummary(
+        sessionID: SessionID(rawValue: id), projectID: "project", projectName: "Project",
+        backend: .claudeCode, status: .running, title: id, branch: "nucleic/\(id)",
+        lastSeq: lastSeq, diffStat: nil, updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
+}
+
+private func clientDiagnosticsCount(_ events: NodeTestEventLog) async -> Int {
+    await events.snapshot().filter {
+        guard case .clientDiagnosticsChanged = $0 else { return false }
+        return true
+    }.count
+}
+
+/// Bounded so a regression fails the test instead of hanging it.
+private func eventually(_ condition: () async -> Bool) async -> Bool {
+    for _ in 0..<500 {
+        if await condition() { return true }
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    return await condition()
 }
 
 private func releaseProducerTurn(_ clock: NodeTestClockProbe) async {

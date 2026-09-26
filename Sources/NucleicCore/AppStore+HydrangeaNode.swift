@@ -242,8 +242,9 @@ extension AppStore {
                 foldHydrangeaDurabilityDiagnostics(diagnostics)
             case .headAdvanced, .lockLedgerAdvanced:
                 // Both local production and a completed generation-scoped peer observe can
-                // satisfy a release fence. Wire fan-out remains wholly inside the node.
-                await recheckHydrangeaLockFences()
+                // satisfy a release fence. Wire fan-out remains wholly inside the node. The
+                // check runs beside the pump, so it never delays the next event.
+                requestHydrangeaLockFenceRecheck()
                 // A *locally produced* head is also the coarse half of project-key trigger 3
                 // (slice-4 §3.3): it is the one signal that arrives even on the very first
                 // enrollment, before any runner manifest has armed the precise inventory

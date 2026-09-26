@@ -1719,6 +1719,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Internal so tests can shorten it.
     var lockFenceRecheckInterval: TimeInterval = 30
     private var lastLockFenceRecheck: Date?
+    /// The fence recheck the node event pump requested, and whether another head landed while it
+    /// ran. A parked fence costs git spawns per check, so a burst of heads folds into one rerun
+    /// rather than holding the pump's next event (a peer snapshot, say) behind each check.
+    private var hydrangeaLockFenceRecheckTask: Task<Void, Never>?
+    private var hydrangeaLockFenceRecheckRequested = false
     /// Live ship status per session, mirrored from the merge queue for the UI's status pill.
     /// Write through `setShipStatus` so the retire clock (`shippedAt`) stays in sync.
     public private(set) var shipStatuses: [SessionID: ShipStatus] = [:]
@@ -9267,6 +9272,22 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     func recheckHydrangeaLockFences() async {
         await lockManager.recheckFences()
+    }
+
+    /// The node event pump's form of `recheckHydrangeaLockFences`: returns at once, runs one
+    /// check at a time, and reruns once if heads landed during it — every head that arrived is
+    /// covered by a check that started after it.
+    func requestHydrangeaLockFenceRecheck() {
+        hydrangeaLockFenceRecheckRequested = true
+        guard hydrangeaLockFenceRecheckTask == nil else { return }
+        hydrangeaLockFenceRecheckTask = Task { [weak self] in
+            guard let self else { return }
+            while hydrangeaLockFenceRecheckRequested {
+                hydrangeaLockFenceRecheckRequested = false
+                await lockManager.recheckFences()
+            }
+            hydrangeaLockFenceRecheckTask = nil
+        }
     }
 
     private func selectedHydrangeaProducerIsRunning() async -> Bool {
