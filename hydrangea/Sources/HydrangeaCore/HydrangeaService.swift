@@ -229,6 +229,21 @@ public final class HydrangeaService {
     private let usageProvider: (@Sendable () async -> (total: UInt64, counted: UInt64)?)?
     private let volumeFreeProvider: @Sendable () -> UInt64?
     private var placementRoster: HydrangeaPlacementRosterSnapshot?
+    /// The local inputs to this member's hold and admission decisions as last applied. A change
+    /// can turn a chain declined as not-assigned, or deferred for disk cap or bulk, into one this
+    /// member should now hold — so it re-offers what peers already reported instead of waiting
+    /// for the next periodic reconcile.
+    private struct PlacementInputs: Equatable {
+        let role: HydrangeaStorageRole?
+        let capBytes: UInt64?
+        let acceptsNewPlacements: Bool
+        let alwaysOn: Bool
+    }
+    private var lastPlacementInputs: PlacementInputs?
+    /// Single-flight, coalescing: a burst of setting changes costs one pass plus at most one more.
+    private var replicationRefreshTask: Task<Void, Never>?
+    private var replicationRefreshRequested = false
+    private var reofferRequested = false
     /// The resuscitation-fence stamp (spec §10). Constant 1 until the fence ships (phase 4),
     /// which will thread the real per-session generation through here. Project-content writers
     /// use their durable per-device epochs instead.
@@ -553,6 +568,54 @@ public final class HydrangeaService {
             advertisedRemainingBytes: lastBudget?.advertisedRemainingBytes)
         await storagePolicyState.replaceRoster(
             placementRoster, selfAdvertisement: selfAdvertisement)
+        // Roster changes need no trigger here: they arrive with peer presence, whose consumer
+        // reconciles against every peer right after replacing the roster. Local inputs have no
+        // such follow-up, which is why flipping this device to All Copies used to sit idle.
+        let inputs = PlacementInputs(
+            role: policy?.role, capBytes: policy?.capBytes,
+            acceptsNewPlacements: selfAdvertisement.acceptsNewPlacements,
+            alwaysOn: selfAlwaysOn)
+        guard inputs != lastPlacementInputs else { return }
+        lastPlacementInputs = inputs
+        scheduleReplicationRefresh()
+    }
+
+    /// `reoffer: false` asks only for the bulk back-fill — after a reconcile, which has just
+    /// offered every head itself.
+    private func scheduleReplicationRefresh(reoffer: Bool = true) {
+        guard coordinator != nil else { return }
+        if reoffer { reofferRequested = true }
+        replicationRefreshRequested = true
+        guard replicationRefreshTask == nil else { return }
+        replicationRefreshTask = Task { [weak self] in
+            while let self, let reoffer = self.takeReplicationRefreshRequest() {
+                await self.refreshReplication(reoffer: reoffer)
+            }
+        }
+    }
+
+    /// The next pass to run (whether it re-offers), or nil when the queue is empty.
+    private func takeReplicationRefreshRequest() -> Bool? {
+        // A cancelled task was already detached by `deactivateReplication`; leave the slot alone
+        // so it cannot clear a successor's.
+        guard !Task.isCancelled else { return nil }
+        guard replicationRefreshRequested, coordinator != nil else {
+            replicationRefreshTask = nil
+            return nil
+        }
+        let reoffer = reofferRequested
+        replicationRefreshRequested = false
+        reofferRequested = false
+        return reoffer
+    }
+
+    /// Re-offer retained peer heads under the current policy, then pull any bulk chains an owner
+    /// or All Copies member should hold. No network round trip for the re-offer itself.
+    private func refreshReplication(reoffer: Bool) async {
+        guard let coordinator else { return }
+        if reoffer { await coordinator.reofferObservedHeads() }
+        await coordinator.backfillDeferredBulkChains(
+            candidates: await coordinator.connectedPeers())
     }
 
     private func cadence(for sessionID: String) -> HydrangeaCadence {
@@ -3204,6 +3267,10 @@ public final class HydrangeaService {
     }
 
     public func deactivateReplication() {
+        replicationRefreshTask?.cancel()
+        replicationRefreshTask = nil
+        replicationRefreshRequested = false
+        reofferRequested = false
         coordinator = nil
     }
 
@@ -3317,6 +3384,12 @@ public final class HydrangeaService {
     public func reconcile(peers: [String]) async {
         guard let coordinator else { return }
         await coordinator.reconcile(projectUUID: nil, peers: peers)
+        // Bulk chains the pass just deferred would otherwise wait for a manual Fetch Copies. Off
+        // the caller's path: the presence consumer awaits this, and a bulk walk is long. Back-off
+        // inside the coordinator keeps an unservable closure off every tick.
+        if await !coordinator.chainsDeferredBulk().isEmpty {
+            scheduleReplicationRefresh(reoffer: false)
+        }
     }
 
     public func updatePeerConnections(_ connections: [String: Bool]) async {
@@ -3345,6 +3418,7 @@ public final class HydrangeaService {
         let diskBudget = await coordinator?.chainsAwaitingDiskBudget() ?? [:]
         let declinedNotAssigned = await coordinator?.chainsDeclinedNotAssigned() ?? []
         let awaitingDirect = await coordinator?.chainsAwaitingDirectLink() ?? []
+        let awaitingKey = await coordinator?.chainsAwaitingProjectKey() ?? []
         let declinedForCap = Set(diskBudget.keys.map(\.streamKey.projectUUID))
         let connectedPeers = Set(peers)
         let underPressure = lastBudget.map {
@@ -3433,7 +3507,8 @@ public final class HydrangeaService {
                 declinedNotAssigned: declinedNotAssigned.contains {
                     $0.streamKey.projectUUID == uuid
                 },
-                awaitingDirectLink: awaitingDirect.contains { $0.streamKey.projectUUID == uuid }))
+                awaitingDirectLink: awaitingDirect.contains { $0.streamKey.projectUUID == uuid },
+                awaitingProjectKey: awaitingKey.contains { $0.streamKey.projectUUID == uuid }))
         }
 
         let peerRows = peers.map { deviceID -> HydrangeaStoreSnapshot.PeerHoldings in
@@ -3875,6 +3950,9 @@ public struct HydrangeaStoreSnapshot: Codable, Sendable, Equatable {
         public let graceDeadline: Date?
         public let declinedNotAssigned: Bool
         public let awaitingDirectLink: Bool
+        /// Set when a peer offered a newer chain for this project that this member can't pull yet
+        /// because it has no project key. The periodic reconcile retries once the key is recovered.
+        public let awaitingProjectKey: Bool
 
         public init(
             uuid: UUID, usage: HydrangeaStoreUsage, heads: [HydrangeaHead],
@@ -3883,7 +3961,8 @@ public struct HydrangeaStoreSnapshot: Codable, Sendable, Equatable {
             durability: HydrangeaDurabilityStatus = .notProtected(reason: "unknown"),
             graceDeadline: Date? = nil,
             declinedNotAssigned: Bool = false,
-            awaitingDirectLink: Bool = false
+            awaitingDirectLink: Bool = false,
+            awaitingProjectKey: Bool = false
         ) {
             self.uuid = uuid
             self.usage = usage
@@ -3894,6 +3973,7 @@ public struct HydrangeaStoreSnapshot: Codable, Sendable, Equatable {
             self.graceDeadline = graceDeadline
             self.declinedNotAssigned = declinedNotAssigned
             self.awaitingDirectLink = awaitingDirectLink
+            self.awaitingProjectKey = awaitingProjectKey
         }
 
         /// Set when this member holds the chain but not the project key (§4.3): it can mirror,
@@ -3903,7 +3983,7 @@ public struct HydrangeaStoreSnapshot: Codable, Sendable, Equatable {
 
         private enum CodingKeys: String, CodingKey {
             case uuid, usage, heads, holdingReason, holderCount, durability, graceDeadline
-            case declinedNotAssigned, awaitingDirectLink
+            case declinedNotAssigned, awaitingDirectLink, awaitingProjectKey
         }
 
         public init(from decoder: Decoder) throws {
@@ -3922,7 +4002,9 @@ public struct HydrangeaStoreSnapshot: Codable, Sendable, Equatable {
                 declinedNotAssigned: try container.decodeIfPresent(
                     Bool.self, forKey: .declinedNotAssigned) ?? false,
                 awaitingDirectLink: try container.decodeIfPresent(
-                    Bool.self, forKey: .awaitingDirectLink) ?? false)
+                    Bool.self, forKey: .awaitingDirectLink) ?? false,
+                awaitingProjectKey: try container.decodeIfPresent(
+                    Bool.self, forKey: .awaitingProjectKey) ?? false)
         }
     }
 

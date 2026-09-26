@@ -325,6 +325,59 @@ struct HydrangeaStorageModeLoopbackTests {
         #expect(await fixture.c.store.outstandingReservedBytes() == 0)
     }
 
+    @Test("Switching to All Copies pulls declined chains without waiting for a reconcile")
+    func allCopiesTakesEffectImmediately() async throws {
+        let fixture = try await fourMembers()
+        defer { fixture.mesh.cleanup() }
+        let made = try await fixture.mesh.produce(
+            owner: fixture.a, project: project, sessionID: sessionID, bytes: 64)
+        try await fixture.mesh.gossip(project: project)
+        #expect(await fixture.d.store.heads(projectUUID: project)[made.head.key] == nil)
+        #expect(
+            await fixture.d.coordinator.chainsDeclinedNotAssigned()
+                == [HydrangeaStoredHeadKey(head: made.head)])
+
+        fixture.d.setRole(.all)
+        fixture.d.setCapBytes(nil)
+        await fixture.mesh.refreshRosters()
+        #expect(await fixture.d.policy.holdDecision(
+            projectUUID: project, ownerDeviceID: fixture.a.deviceID) == .pinned)
+        // What the service's settings-change refresh runs: no new push, no peer round trip.
+        await fixture.d.coordinator.reofferObservedHeads()
+
+        #expect(await fixture.d.store.heads(projectUUID: project)[made.head.key] == made.head)
+        for shardID in made.shardIDs {
+            #expect(await fixture.d.store.shard(id: shardID, projectUUID: project) != nil)
+        }
+        #expect(await fixture.d.coordinator.chainsDeclinedNotAssigned().isEmpty)
+        guard case .present(let ledger) = await fixture.d.store.holdingLedger(project: project)
+        else {
+            Issue.record("expected the admitted chain to write a holding ledger")
+            return
+        }
+        #expect(ledger.holdingReason == .pinned)
+    }
+
+    @Test("Raising the disk cap re-offers the deferred chain without a new push")
+    func capIncreaseTakesEffectImmediately() async throws {
+        let fixture = try await fourMembers(cCap: 1)
+        defer { fixture.mesh.cleanup() }
+        let made = try await fixture.mesh.produce(
+            owner: fixture.a, project: project, sessionID: sessionID,
+            bytes: 128 * 1024)
+        try await fixture.mesh.gossip(project: project)
+        #expect(
+            await fixture.c.coordinator.chainsAwaitingDiskBudget()[
+                HydrangeaStoredHeadKey(head: made.head)] != nil)
+
+        fixture.c.setCapBytes(LoopbackMesh.largeCap)
+        await fixture.c.coordinator.reofferObservedHeads()
+
+        #expect(await fixture.c.coordinator.chainsAwaitingDiskBudget().isEmpty)
+        #expect(await fixture.c.store.heads(projectUUID: project)[made.head.key] == made.head)
+        #expect(await fixture.c.store.outstandingReservedBytes() == 0)
+    }
+
     @Test("Restore back-fill clears eviction marker; oversized relay waits for direct")
     func restoreBackfillAndRelayGate() async throws {
         let fixture = try await fourMembers()
