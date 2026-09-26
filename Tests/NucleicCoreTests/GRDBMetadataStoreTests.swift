@@ -395,6 +395,37 @@ struct GRDBMetadataStoreTests {
         #expect(try await store.loadSession(id: s2.id) != nil)
     }
 
+    /// The retire obligation lands with the row delete and outlives both the row and its project
+    /// — including across a reopen, which is what a crash between delete and retire looks like.
+    @Test func deletingASessionRecordsItsHydrangeaRetirementDurably() async throws {
+        let path = FileManager.default.temporaryDirectory
+            .appendingPathComponent("retire-\(UUID().uuidString).sqlite").path
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let project = makeProject()
+        let kept = makeSession(projectID: project.id)
+        let deleted = makeSession(projectID: project.id)
+        let input = HydrangeaService.ProjectInput(
+            uuid: UUID(), displayName: project.name, rootPath: project.rootPath,
+            defaultBranch: "main")
+        let pending = HydrangeaPendingRetirement(
+            sessionID: deleted.id, project: input, createdAt: Date(timeIntervalSince1970: 1_000))
+        do {
+            let store = try GRDBMetadataStore(path: path)
+            try await store.saveProject(project)
+            try await store.saveSession(kept)
+            try await store.saveSession(deleted)
+            try await store.deleteSession(id: kept.id)
+            try await store.deleteSession(id: deleted.id, retiring: pending)
+            try await store.deleteProject(id: project.id)
+            #expect(try await store.loadSession(id: deleted.id) == nil)
+        }
+        let reopened = try GRDBMetadataStore(path: path)
+        // A plain delete records nothing; the retiring one survives its row and project.
+        #expect(try await reopened.pendingHydrangeaRetirements() == [pending])
+        try await reopened.clearHydrangeaRetirement(sessionID: deleted.id)
+        #expect(try await reopened.pendingHydrangeaRetirements().isEmpty)
+    }
+
     @Test func todoRoundTripsAndDeletes() async throws {
         let store = try GRDBMetadataStore(path: nil)
         let project = makeProject()

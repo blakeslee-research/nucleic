@@ -609,6 +609,19 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
                 );
                 """)
         }
+        migrator.registerMigration("v53-hydrangea-pending-retirement") { db in
+            // A deleted chat's Hydrangea streams still to be tombstoned, inserted in the
+            // transaction that deletes its session row and removed once the retire lands. No
+            // foreign key: the row this names is gone by design, and so may be its project.
+            try db.execute(sql: """
+                CREATE TABLE hydrangea_pending_retirement (
+                  session_id TEXT PRIMARY KEY NOT NULL,
+                  project_uuid TEXT NOT NULL,
+                  project_json TEXT NOT NULL,
+                  created_at REAL NOT NULL
+                );
+                """)
+        }
         return migrator
     }
 
@@ -722,8 +735,58 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
     }
 
     public func deleteSession(id: SessionID) async throws {
-        _ = try await writer.write { db in
+        try await deleteSession(id: id, retiring: nil)
+    }
+
+    public func deleteSession(id: SessionID, retiring: HydrangeaPendingRetirement?) async throws {
+        let projectJSON = try retiring.map {
+            String(decoding: try JSONEncoder().encode($0.project), as: UTF8.self)
+        }
+        try await writer.write { db in
             try SessionRow.deleteOne(db, key: id.rawValue)
+            guard let retiring, let projectJSON else { return }
+            try db.execute(
+                sql: """
+                    INSERT INTO hydrangea_pending_retirement (
+                      session_id, project_uuid, project_json, created_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(session_id) DO UPDATE SET
+                      project_uuid = excluded.project_uuid,
+                      project_json = excluded.project_json
+                    """,
+                arguments: [
+                    retiring.sessionID.rawValue, retiring.project.uuid.uuidString, projectJSON,
+                    retiring.createdAt.timeIntervalSince1970,
+                ])
+        }
+    }
+
+    public func pendingHydrangeaRetirements() async throws -> [HydrangeaPendingRetirement] {
+        try await writer.read { db in
+            try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT session_id, project_json, created_at
+                    FROM hydrangea_pending_retirement
+                    ORDER BY created_at ASC, session_id ASC
+                    """
+            ).map { row in
+                let json: String = row["project_json"]
+                let createdAt: Double = row["created_at"]
+                return HydrangeaPendingRetirement(
+                    sessionID: SessionID(rawValue: row["session_id"]),
+                    project: try JSONDecoder().decode(
+                        HydrangeaService.ProjectInput.self, from: Data(json.utf8)),
+                    createdAt: Date(timeIntervalSince1970: createdAt))
+            }
+        }
+    }
+
+    public func clearHydrangeaRetirement(sessionID: SessionID) async throws {
+        try await writer.write { db in
+            try db.execute(
+                sql: "DELETE FROM hydrangea_pending_retirement WHERE session_id = ?",
+                arguments: [sessionID.rawValue])
         }
     }
 

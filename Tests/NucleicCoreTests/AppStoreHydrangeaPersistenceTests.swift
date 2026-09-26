@@ -113,6 +113,34 @@ struct AppStoreHydrangeaPersistenceTests {
         }))
     }
 
+    @Test("a chat or project deleted before Hydrangea runs leaves its retire obligations durable")
+    func deletesRecordRetireObligationsWithoutANode() async throws {
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        #expect(fixture.store.hydrangeaNode == nil)
+        let project = try #require(await fixture.store.addProject(
+            name: "Retiring", rootPath: fixture.repo.root, defaultBranch: "main"))
+        let projectUUID = UUID(uuidString: project.id.rawValue)
+            ?? HydrangeaService.derivedUUID(fromLegacyID: project.id.rawValue)
+        let deleted = try await fixture.store.createSession(
+            in: project, title: "Deleted alone", useWorktree: false, startRun: false)
+        let cascaded = try await fixture.store.createSession(
+            in: project, title: "Deleted with its project", useWorktree: false, startRun: false)
+
+        // No node to retire through — the window a quit or crash leaves open. The obligation
+        // committed with the row delete, so the next sweep still owes the retire.
+        await fixture.store.deleteSession(deleted)
+        #expect(try await fixture.database.loadSession(id: deleted) == nil)
+        var pending = try await fixture.database.pendingHydrangeaRetirements()
+        #expect(pending.map(\.sessionID) == [deleted])
+        #expect(pending.first?.project.uuid == projectUUID)
+
+        await fixture.store.deleteProject(project.id)
+        pending = try await fixture.database.pendingHydrangeaRetirements()
+        #expect(Set(pending.map(\.sessionID)) == [deleted, cascaded])
+        #expect(pending.allSatisfy { $0.project.uuid == projectUUID })
+    }
+
     @Test("session creation reconciles with a transfer committed before activation attribution")
     func concurrentCreateAndTransferActivationPreserveBothAttributions() async throws {
         let fixture = try await AppStoreHydrangeaFixture()

@@ -306,6 +306,21 @@ public struct HydrangeaDispatchStartReceipt: Sendable, Codable, Equatable {
     }
 }
 
+/// A deleted chat whose Hydrangea streams this Mac still has to retire, written in the same
+/// transaction as the row delete and cleared once the tombstone heads are down. The project is
+/// carried whole because the project row may be gone too by the time the retire runs.
+public struct HydrangeaPendingRetirement: Sendable, Equatable {
+    public let sessionID: SessionID
+    public let project: HydrangeaService.ProjectInput
+    public let createdAt: Date
+
+    public init(sessionID: SessionID, project: HydrangeaService.ProjectInput, createdAt: Date) {
+        self.sessionID = sessionID
+        self.project = project
+        self.createdAt = createdAt
+    }
+}
+
 /// Everything that must land in one transaction when a materialization is registered: the
 /// compare-and-insert of the project row (absent for a strict match into an existing project),
 /// the namespace binding, the applied-pin marker, and the journal's `registered` transition.
@@ -486,6 +501,13 @@ public protocol SessionMetadataStore:
     /// so the sidebar and dashboard load without a per-project round-trip.
     func loadAllSessions() async throws -> [Session]
     func deleteSession(id: SessionID) async throws
+    /// Delete a session row and, in the same transaction, record that its Hydrangea streams are
+    /// still to be retired — so a crash, quit or skipped retire between the two can't leave the
+    /// chat's chains rooted with no row left to find them from. `retiring` nil deletes only.
+    func deleteSession(id: SessionID, retiring: HydrangeaPendingRetirement?) async throws
+    /// Chats deleted here whose Hydrangea streams are not yet retired, oldest first.
+    func pendingHydrangeaRetirements() async throws -> [HydrangeaPendingRetirement]
+    func clearHydrangeaRetirement(sessionID: SessionID) async throws
 
     /// Complete legacy attribution column, including rows whose origin is null. These are the
     /// only mutation methods allowed to write `covalence_origin_device_id`; ordinary session
