@@ -456,6 +456,14 @@ opens a `HandoffSheet` — a select-all-by-default checklist of eligible chats w
 action. Test: `AppStoreSyncBridgeTests.bulkHandoffListsEligibleAndRollsUpFailures` (eligibility,
 archived exclusion, unreachable-peer rollup + restore).
 
+> **Scheduled (2026-09-26) — rebuilt on the evacuation path.** This flow is the manual,
+> single-peer ancestor of "Evacuate this Mac". [AGENT_EVACUATION.md](AGENT_EVACUATION.md) R11
+> generalizes `HandoffSheet` into the evacuation plan preview and rebuilds
+> `transferableSessions` / `moveSessionsToPeer` on the evacuation path, so there is one mass-move
+> implementation, not two. Its triggers (low battery, lid closed off AC) are R4. It keeps the
+> source-driven 2PC above unchanged and needs no fence. Not started. Until R11 lands, this
+> section describes the shipping behaviour.
+
 **Arrived-from provenance (done + tested):** the mirror of moved-to, on the destination. GRDB **v24**
 adds `arrived_from_device_id` / `arrived_at` to `session`; the importer stamps them at staging (source
 = the inbound offer's device id); `Session` carries the fields. Wire: additive

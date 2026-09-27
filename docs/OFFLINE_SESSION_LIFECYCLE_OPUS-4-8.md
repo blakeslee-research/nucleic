@@ -8,6 +8,14 @@
 > **Goal.** Deleting, archiving, and viewing a session should work from any device regardless
 > of whether the session's owning Mac is online. The owning Mac picks up the new state when it
 > reconnects.
+>
+> **Note (2026-09-26).** The code citations below predate September 2026, and the `AppStore.swift`
+> line numbers have moved. `transferringSessions` (§5.2, §9) no longer exists: a node-mediated
+> transfer claim replaced it. `deleteSession` (now `AppStore.swift:15602`) still refuses
+> mid-transfer, twice, through `sessionIsTransferClaimed`. Read "when `transferringSessions`
+> clears" as "when the transfer claim is released". [AGENT_EVACUATION.md](AGENT_EVACUATION.md) adds
+> bursts of transfers when a host leaves, so a delete or archive that arrives mid-evacuation must
+> defer (§5.2) and follow the session to its refuge.
 
 ---
 

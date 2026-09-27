@@ -2370,6 +2370,27 @@ new persistence documents live below its `hydrangea/` child. The runner-pool cre
 Phase 11 with the runner personality; Phase 7 neither imports it nor treats it as an optional
 ninth gate.
 
+**Evacuation and resuscitation (scheduled 2026-09-26; not started).** Both belong to this SDK.
+[AGENT_EVACUATION.md](../../docs/AGENT_EVACUATION.md) moves every session off a host that is
+leaving; [AGENT_RESUSCITATION.md](../../docs/AGENT_RESUSCITATION.md) recovers the sessions of a
+host that died. Evacuation's sweep, trigger policy and run record live in a new
+`HydrangeaNode/Evacuation/` directory beside `Dispatch/`, and the app supplies session facts
+through an optional `HydrangeaEvacuationDelegate`. The capability is keyed by that delegate, not by
+`Profile`, which governs dispatch only (§5.6). Resuscitation's `ResuscitationMonitor` and
+`SessionResuscitator` also live in the node, and its owner-generation fence persists through a
+port the node defines and the app implements, like `HydrangeaTransferPersistence`. Neither feature
+is an extraction phase in the table above. Each has its own phasing
+([AGENT_EVACUATION §4](../../docs/AGENT_EVACUATION.md#4-phasing),
+[AGENT_RESUSCITATION §10](../../docs/AGENT_RESUSCITATION.md#10-phasing-ordered-work-queue)), and
+until Phase 8 each new node file needs an app twin. Phases 11–13 set their reach on each platform.
+Developers rehearse both with drills
+([AGENT_EVACUATION R19](../../docs/AGENT_EVACUATION.md#r19-drills-rehearsing-emergencies)). The
+seam is an optional `drills` field on `HydrangeaNode.Configuration`, nil by default, so a node does
+nothing drill-related unless its host opts in; Nucleic opts in only in `dev`-channel builds. The
+simulated condition source, the fault points and an owner-only control endpoint live in
+`HydrangeaNode/Drills/`. `hydrangea-drill`, the command-line tool that drives that endpoint, will
+be the package's first developer executable, beside the planned `hydrangead` (Phase 11).
+
 > REVIEW: Phase 2 is still too large to be a credible single shippable change: it simultaneously
 > replaces server lifecycle, ten client handlers, replication wiring and the producer, all with
 > new actor isolation. Split it into releasable compatibility checkpoints (node-owned server;

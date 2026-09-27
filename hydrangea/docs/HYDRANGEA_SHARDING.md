@@ -43,6 +43,13 @@
 > a budgeted Mac may **evict whole projects** it is not assigned to hold, under holder confirmation
 > and a grace period (D22). Retention coupling is unchanged behavior, now written down (D23). The
 > normative text is the new §5.4, with eviction in §7.3.
+>
+> **Still unbuilt (noted 2026-09-26).** Phase 4, resuscitation integration (§9.2), waits on the
+> resuscitation fence. The §17.3 successor election is not built either.
+> [AGENT_EVACUATION.md](../../docs/AGENT_EVACUATION.md) moves sessions off a host that is leaving
+> without needing either; the end of §15 lists where it touches this plan. The directory named
+> above has since grown to 20 files, adding storage modes, eviction, project materialization and
+> runner key custody. In this repository they live in `Sources/HydrangeaCore/`.
 
 ---
 
@@ -81,7 +88,7 @@
 ## 1. Thesis and substrate (read once, then build)
 
 **Hydrangea's job changes from *moving* a copy on request (`SessionHydrangeaCopy`,
-[`SessionHydrangeaCopy.swift:11-17`](../Sources/NucleicCore/Transfer/SessionHydrangeaCopy.swift)) to
+[`SessionCopy.swift:35`](../Sources/HydrangeaTransfer/SessionCopy.swift)) to
 *maintaining* copies continuously.** Three facts make it cheap:
 
 1. **Git is already a content-addressed store.** A snapshot taken with a throwaway index
@@ -1439,7 +1446,7 @@ was added. Those are the named follow-ups `HydrangeaTransferMaterializationInteg
 7. **Native memory:** concatenate the `nativeTranscript` chain segments (honor
    `segmentOffset`; a rebase manifest restarts the file) to the CLI's expected path; keep
    `backendSessionID` ⇒ true `claude --resume`. Chain absent/incomplete ⇒ drop the id, use the
-   existing fresh-context fallback (`SessionTransferImporter.swift:368-390`).
+   existing fresh-context fallback (`SessionTransferImporter.swift:513-526`).
 
 Post-conditions to assert in tests (§16): `git status --porcelain=v2` output equals the
 producer's at capture; file bytes equal; branch tip and `baseSHA` equal.
@@ -1515,7 +1522,7 @@ Hydrangea is its own **top-level Settings tab** (symbol `atom`), a *sibling* of 
 Control in the "Core" section — not a pane nested under Hydrangea
 ([`SettingsView.swift:161,179,214`](../Sources/NucleicApp/SettingsView.swift)). The Hydrangea
 Viewer window is likewise the sibling of the Hydrangea Mesh Viewer
-([`HydrangeaViewerWindow.swift:74-75`](../Sources/NucleicApp/Panels/HydrangeaViewerWindow.swift)).
+([`HydrangeaStoreViewerWindow.swift:63-64`](../Sources/NucleicApp/Panels/HydrangeaStoreViewerWindow.swift)).
 
 - **No master toggle, no per-project opt-out — Hydrangea is mandatory (D17, 2026-07-21).** Every
   project enrolls; the only non-enrolled states are honest *inabilities* (repo shape, disk
@@ -1659,6 +1666,30 @@ Each phase lands only with its acceptance criteria green.
    matrix passes unchanged against `HydrangeaLockManager` on a single host (degenerate case);
    3-member contention loopback — never a double grant, release invisible without content, a
    partitioned straggler keeps seeing "held".
+
+> **Evacuation amendment (2026-09-26).** [AGENT_EVACUATION.md](../../docs/AGENT_EVACUATION.md)
+> specifies moving every session off a host that is leaving: low battery, lid closed off AC power,
+> a runner being stopped. It is not started. Where it touches this plan:
+>
+> - **It does not wait on phase 4.** A departing owner is still alive, so it moves each session
+>   through the transfer engine's source-driven 2PC and needs no fence. Resuscitation still needs
+>   one, and phase 4 stays gated on it. Session manifests are still stamped with the constant
+>   generation 1 (`HydrangeaService.ownerGeneration`).
+> - **§6.4 gains a "pre-departure" state** (R9). An Advisory trigger, such as losing AC power,
+>   tightens the cadence so that a later move sends only a tail.
+> - **Native-transcript adoption is shared** (R9). Evacuation lets a refuge adopt the native
+>   transcript from shards; phase 4 needs the same for §9.1 step 7. Build it once, in the importer.
+>   `HydrangeaRestore.restoreNativeTranscript` exists, but only tests call it.
+> - **Refuge ranking reads placement** (R6). It prefers members that already hold the session's
+>   shards, so there is least to send.
+> - **Stranded sessions become phase 4's candidates** (R13). A session that cannot leave stays
+>   owned by the departed host, with a final snapshot flushed if there is time.
+> - **Lock authority (§17.3, §17.5).** The successor election reuses the AGENT_RESUSCITATION §6.2
+>   election, which is not built. Only off-roster succession exists
+>   (`HydrangeaService.claimLockAuthority`). So a departing authority hands over instead (R15),
+>   through a handover verb to be added under §17.5.
+> - **Phase 5.** Retiring a Mac or leaving the mesh relies on phase 5's replaced-device and
+>   ex-member backfill (R15).
 
 ## 16. Tests (required deliverables, per house discipline)
 

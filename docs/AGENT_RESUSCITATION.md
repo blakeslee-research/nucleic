@@ -17,6 +17,28 @@
 > [HYDRANGEA_SHARDING.md](HYDRANGEA_SHARDING.md)** (encrypted, content-addressed shards of the repo
 > delta + worktree/index snapshots, replicated to a deterministic replica set). §7 below is
 > kept as a superseded stub.
+>
+> **Status update (2026-09-26): the substrate is built; resuscitation itself is not.** The shard
+> layer ships every [HYDRANGEA_SHARDING.md](HYDRANGEA_SHARDING.md) phase except phase 4, which is
+> the integration into this doc. So each dirty worktree is snapshotted about every 20 s, and the
+> native transcript is mirrored to the replica set. Nothing in §4–§6 exists yet: not the fence
+> (`ownerGeneration` is still the constant 1,
+> [`HydrangeaService.swift:250`](../Sources/NucleicCore/Hydrangea/HydrangeaService.swift)), not
+> detection or election, and not the reconstruction path. Two directions have changed since this
+> draft:
+> 1. **Layer.** The owner placed this work at the Hydrangea SDK layer (`HydrangeaNode`), so the
+>    types marked "new, in NucleicCore" below (`ResuscitationMonitor`, `SessionResuscitator`)
+>    belong in `hydrangea/`. Nucleic supplies product policy through delegates.
+> 2. **Role.** This is now the *reactive* half of continuity.
+>    [AGENT_EVACUATION.md](AGENT_EVACUATION.md) is the proactive half: a host that knows it is
+>    leaving moves its own sessions first. Resuscitation covers sudden loss, plus whatever an
+>    evacuation strands. The rule is "evacuate first; resuscitate only what couldn't leave."
+>
+> **Drills (2026-09-27).** [AGENT_EVACUATION R19](AGENT_EVACUATION.md#r19-drills-rehearsing-emergencies)
+> specifies a developer tool that rehearses sudden loss by crashing, freezing and partitioning hosts
+> on a disposable mesh. §10 and §12 say which drill scenarios ship with which items here.
+>
+> Code anchors in §1–§10 predate 2026-09 unless marked, and many have moved. §11 has current ones.
 
 Builds on [MESH_TRANSFER.md](MESH_TRANSFER.md) (the transfer engine whose **destination half** is
 reused verbatim), [HYDRANGEA_RUNNER.md](HYDRANGEA_RUNNER.md) (the runner-pool epoch fence this
@@ -36,7 +58,7 @@ invariant is protected:
 | | Session Transfer (built) | Agent Resuscitation (this doc) |
 |---|---|---|
 | Source host | **alive**, drives a 2-phase commit | **dead / unreachable** |
-| Payload producer | live source packages a git bundle + transcript ([`SessionHydrangeaCopy`](../Sources/NucleicCore/Transfer/SessionHydrangeaCopy.swift)) | a surviving mesh member reconstructs from its **local mirror** + the git **remote** |
+| Payload producer | live source packages a git bundle + transcript ([`SessionHydrangeaCopy`](../Sources/NucleicCore/Transfer/SessionCopy.swift)) | a surviving mesh member reconstructs from its **local mirror** + the git **remote** |
 | Trigger | user picks "Move to Mac" | host confirmed **offline** → elected resuscitator claims |
 | Single-writer safety | cooperative `movedToDeviceID` tombstone written by the live source | **new per-session owner-generation fence** — the returning original detects supersession and goes inert *before it writes* |
 | Destination code | importer, staging, `createFromTransfer`, `activateTransferredSession`, stranded-recovery | **the same code, unchanged** |
@@ -70,8 +92,8 @@ source.
   files now also exist as convergent package twins under
   `hydrangea/Sources/HydrangeaMirror/`, and the line numbers above hold in either copy.)*
 - **The agent's native `--resume` id and worktree shape.** The mirrored **header** carries
-  `SessionHeader.backendSessionID` ([`Transcript.swift:16`](../Sources/NucleicCore/Transcript.swift)),
-  `worktree` (`:17`), `model` (`:18`), and `nativeTranscriptPath` (`:19`). A Mac that mirrored a
+  `SessionHeader.backendSessionID` ([`SessionHeader.swift:17`](../Sources/NucleicCore/Transcript/SessionHeader.swift)),
+  `worktree` (`:18`), `model` (`:19`), and `nativeTranscriptPath` (`:20`). A Mac that mirrored a
   session durably holds the id needed for `claude --resume`.
 - **Session metadata gossip.**
   [`SessionSummary`](../Sources/NucleicProtocol/Sync/WireMessages.swift) (`:444-510`) carries
@@ -99,6 +121,14 @@ source.
    re-primes from the Nucleic transcript, which is fully present. Proactively mirroring the native
    file to lift this to true `--resume` fidelity is §7 follow-up.
 
+   *Update 2026-09-26: the mirroring half is done.* The shard layer's `nativeTranscript` stream
+   now replicates the native file, and `HydrangeaRestore.restoreNativeTranscript`
+   ([`HydrangeaRestore.swift:347`](../Sources/NucleicCore/Hydrangea/HydrangeaRestore.swift))
+   reassembles it and returns the id to resume with (HYDRANGEA_SHARDING §9.1 step 7). Nothing
+   calls it for a rebuild yet; that is SHARDING phase 4. Until then the fresh-context fallback
+   applies. It now lives at `SessionTransferImporter.swift:519`, where the id is kept only if a
+   payload that restores the backend session was placed.
+
 ---
 
 ## 2. The three gaps a dead source forces
@@ -123,6 +153,22 @@ from its own recollection; the gap is closed by the **Hydrangea shard layer**
 ([HYDRANGEA_SHARDING.md](HYDRANGEA_SHARDING.md)) — cadence snapshots of each dirty worktree, sharded
 content-addressed across the mesh, restorable to within one snapshot interval (RPO ≈ 20 s).
 
+*Update 2026-09-26.* The shard layer's producer now runs. `HydrangeaSnapshotter` captures every
+dirty worktree on the D8 cadence: 20 s while dirty, backing off to 2 min, and always at a turn
+boundary ([`HydrangeaCadence.swift:8`](../Sources/NucleicCore/Hydrangea/HydrangeaCadence.swift)).
+It anchors each snapshot on hidden `refs/nucleic/hydrangea/…` refs, never on the session branch.
+So the data this section says is lost now survives on the replica set. What is still missing is
+the path that restores it after an owner dies (SHARDING phase 4). Three statements above still
+hold:
+- There is no periodic WIP commit on the session branch.
+- The transfer quiesce is best-effort. It is now
+  [`AppStore.swift:25050`](../Sources/NucleicCore/AppStore.swift), a
+  `try? finalize(commit: .auto(…))`.
+- `nucleicd`'s SIGTERM handler is still a clean shutdown only
+  ([`Nucleicd.swift:256-273`](../Sources/nucleicd/Nucleicd.swift)). It neither takes a final
+  snapshot nor moves its sessions. Moving them first is specified in
+  [AGENT_EVACUATION.md](AGENT_EVACUATION.md) R4 and R18.
+
 ### 2.2 There is no per-session fencing epoch in the Swift core
 
 The single-writer invariant ([MESH_TRANSFER.md](MESH_TRANSFER.md) locked invariant #1) is upheld
@@ -134,12 +180,27 @@ written on the **source** row by the **live** source during a 2-phase commit. A 
 never writes it — so if a resuscitating host simply rebuilds the session and the original later
 returns (it was partitioned, not destroyed), **both would be live writers**: split-brain.
 
+*Update 2026-09-26.* The argument is unchanged, but the anchors moved:
+- The tombstone field is [`Session.swift:165`](../Sources/NucleicCore/Session.swift).
+- `loadSessions` is at [`AppStore.swift:4246`](../Sources/NucleicCore/AppStore.swift), and its
+  `movedToDeviceID` guards are at `:4258` and `:4282`.
+- The in-memory `transferringSessions` set no longer exists. SDK Phase 4 replaced it with a
+  node-mediated claim, `HydrangeaTransferClaimAuthority`. The app reads it through
+  `sessionIsTransferClaimed` (`AppStore.swift:2621`, a view of `transferClaimSnapshot`).
+  Wherever this doc says "mirroring `transferringSessions`", read "alongside the node's transfer
+  claim".
+
+The fence itself remains unbuilt: `ownerGeneration` is the constant 1
+([`HydrangeaService.swift:250`](../Sources/NucleicCore/Hydrangea/HydrangeaService.swift)).
+
 The primitive that already solves this exists, but only in the **runner pool**, at host grain:
 a monotonic `epoch` stamped at boot ([`pool.ts:72-74`](../cloud/nucleic-runner/src/pool.ts),
 `bumpEpoch` `:203-205`); a heartbeat with a stale epoch gets **HTTP 409** (`:377-389`); nucleicd
 maps 409 → `.fenced` → `exit(75)` **before it writes** ([`Nucleicd.swift:196-204`](../Sources/nucleicd/Nucleicd.swift),
 `:360-378`). §4 generalizes exactly this to **session grain in the Swift core** — the one new
-safety primitive the feature requires.
+safety primitive the feature requires. *(2026-09-26: those anchors are now `pool.ts:84`,
+`bumpEpoch` `:197`, the 409 at `:370-371`, and `Nucleicd.swift:232-234` / `:364`. Under the
+SDK direction the session-grain fence belongs in `HydrangeaNode`, not "the Swift core" of the app.)*
 
 ### 2.3 Offline detection is edge-triggered, with no grace timer
 
@@ -152,6 +213,17 @@ room ([`RelayTransport.swift:99`](../Sources/NucleicProtocol/Sync/RelayTransport
 fail-fast at `:586-587`), which reflects whether the host holds *any* socket in its own room
 (`roomID == DeviceIdentity.hostID`, [`RelayAccess.swift:68-69`](../Sources/NucleicCore/Sync/RelayAccess.swift))
 rather than one dialer's reachability.
+
+*Update 2026-09-26.* Still edge-triggered. The anchors are now:
+- the presence drop: [`PeerClient.swift:1461-1469`](../Sources/NucleicCore/Sync/PeerClient.swift);
+- the backoff: `:1470-1474`;
+- `RelayPresence.hasHost`: [`RelayTransport.swift:126`](../Sources/NucleicProtocol/Sync/RelayTransport.swift);
+- the fail-fast: `:688`;
+- the room: `RelayAccess.roomID` ([`RelayAccess.swift:93`](../Sources/NucleicCore/Sync/RelayAccess.swift)).
+
+Each file has a `hydrangea/` twin. [AGENT_EVACUATION.md](AGENT_EVACUATION.md) R8 adds a
+`departing` presence field. It is advisory only: it never shortens `T_dead` and never lets a
+peer seize a session. Its `strandedSessionIDs` let survivors plan a resuscitation in advance.
 
 ---
 
@@ -249,6 +321,17 @@ observation of a higher value.
   (exactly the existing "Moved to <Mac>" read-only surface), so the UX for "this session left me"
   is already built — resuscitation just reaches it via the fence instead of a cooperative move.
 
+*Update 2026-09-26.*
+- **The migration slot.** "v25" is taken: `v25-subagent-parent` is a different migration, and
+  the latest is `v53-hydrangea-pending-retirement`. The columns take the next free slot.
+- **The SDK direction.** The store methods become a persistence port that the node defines and
+  the host implements. That is how the transfer engine already works:
+  `HydrangeaTransferPersistence` has `tombstoneSource` and `activateDestination`
+  ([`HydrangeaTransferPersistence.swift:4`](../hydrangea/Sources/HydrangeaTransfer/HydrangeaTransferPersistence.swift)).
+  The app keeps the GRDB columns behind that port.
+- **Current anchors.** `tombstoneSession` is now `GRDBMetadataStore.swift:1016`, and
+  `activateTransferredSession` is `:1055`. The `loadSessions` guard is described in §2.2.
+
 ---
 
 ## 5. Wire additions (additive, capability-gated — the HYDRANGEA_RUNNER §11.4 recipe)
@@ -316,7 +399,10 @@ every new case is **inert** (a phone neither resuscitates nor is resuscitated).
 
 ## 6. Detection, election, and the reconstruction sequence
 
-### 6.1 Confirming "truly offline" (`ResuscitationMonitor`, new, in NucleicCore)
+### 6.1 Confirming "truly offline" (`ResuscitationMonitor`, new, in `HydrangeaNode`)
+
+*(Placed in NucleicCore by the 2026-07-13 draft. Moved to the node by the 2026-09-26 owner
+direction; see the status note.)*
 
 A host is a **resuscitation candidate target** when, for a debounce window `T_dead` (default 45 s,
 Settings-tunable), **both**:
@@ -343,12 +429,25 @@ then lowest `hostID`. The winner claims; others
 observe the claim (§5.4) or the bumped generation (§4) and stand down. `resuscitatingSessions:
 Set<SessionID>` is the in-memory single-flight guard, mirroring `transferringSessions`
 (`AppStore.swift:1181`). Ties/races are *safe* by §4.2, not merely *rare* by election.
+*(2026-09-26: `transferringSessions` no longer exists. The guard belongs in the node, beside its
+transfer claim (`HydrangeaTransferClaimAuthority`), so a session cannot be both resuscitating and
+transferring.)*
 
 ### 6.3 Reconstruction (reuses the transfer destination half wholesale)
 
 Once elected and claimed, the resuscitator runs a `SessionResuscitator` (new, NucleicCore) that is
 the importer's `stage → activate` pipeline with a **local/remote producer** instead of a network
-source:
+source. *(2026-09-26: `SessionResuscitator` now belongs in the SDK. `HydrangeaNode` drives it and
+reuses `HydrangeaTransfer`'s destination half. Resolving the project and rebuilding the controller
+stay app-side, behind the delegate the transfer destination already calls:
+`HydrangeaTransferPayloadDelegate`, with `resolveTransferDestinationProject` and
+`activateTransferredSession`. Current app anchors:*
+- *`resolveTransferProject`: `AppStore.swift:24754`;*
+- *`reconstructController`: `:5208`;*
+- *`activateTransferredSession`: `:24825` and `:24857`;*
+- *`recoverInterruptedTransfers`: `:24717`;*
+- *the importer's `stage`: `SessionTransferImporter.swift:474-540`. It places the transcript at
+  `:484-490` and rewrites the header at `:521-526`.)*
 
 1. **Claim** — `store.claimSession(id:owner:self:generation:max+1)` (§4.3); add to
    `resuscitatingSessions`.
@@ -458,8 +557,8 @@ to committed+pushed state.
 - **Automatic mode is opt-in and reversible.** Ship the manual "Resuscitate" action first (§6.3
   steps 2-7, user-initiated); enable automatic failover per-host/per-project in Settings only after
   the fence is proven, because an over-eager auto-seizure is worse than a missed one.
-- **Runner interplay.** A runner already self-fences on the pool epoch (`Nucleicd.swift:196`); the
-  session fence composes with it (a runner that `exit(75)`s has its sessions resuscitated by the
+- **Runner interplay.** A runner already self-fences on the pool epoch (`Nucleicd.swift:196`,
+  now `:232-234`); the session fence composes with it (a runner that `exit(75)`s has its sessions resuscitated by the
   mesh; a runner that returns finds its sessions superseded and stays inert). Keep the two fences
   independent — host-grain (pool) and session-grain (this doc) — never conflate them.
 
@@ -482,6 +581,29 @@ to committed+pushed state.
 
 ## 10. Phasing (ordered work queue)
 
+> **Where this stands (2026-09-26).** Items 1–5 are not started. Item 6 is mostly built: the shard
+> layer ships every phase except phase 4, and phase 4 waits on items 1–2 here. One more thing
+> waits on this list. The lock ledger's successor election after an authority dies
+> ([SHARDING §17.3](HYDRANGEA_SHARDING.md#173-the-lock-authority)) reuses §6.2 here, so it is
+> unbuilt too. Only the off-roster succession exists. So the next resuscitation work is item 1,
+> the fence.
+>
+> The order relative to [AGENT_EVACUATION.md](AGENT_EVACUATION.md) is **evacuation first**. Its
+> phases E1–E4 need nothing from this list. Its E5 shares the native-transcript adoption with
+> SHARDING phase 4. Its E7 starts after items 1–4 here and after SHARDING phase 4. The work below
+> now belongs in the SDK (`HydrangeaNode`), per the status note. In item 1, "GRDB v25" means the
+> next free migration slot, behind a node-defined persistence port (§4.3).
+>
+> **Drills.** Items 2–4 each ship with their drill scenarios from
+> [AGENT_EVACUATION R19](AGENT_EVACUATION.md#r19-drills-rehearsing-emergencies), run on a drill
+> mesh where real processes are killed, frozen and partitioned:
+> - item 2: `sudden-death`, which gives manual reconstruction a truly dead host to work against;
+> - item 3: `asleep-in-bag` (a frozen host, then its return) and `observer-partition` (an
+>   observer's own outage must not seize);
+> - item 4: all three, run unattended, plus `battery-lies` (an evacuation cut short).
+>
+> `T_dead` may be shortened only on a drill mesh or for drill sessions, never for a real one.
+
 1. **The session fence (§4).** GRDB v25 columns + `claimSession`/`sessionOwnership` + the
    `reconstructController`/`loadSessions` supersession guard + `SessionSummary` ownership fields
    (§5.2). Tests first — this is the safety core and must be bullet-proof before anything seizes.
@@ -500,12 +622,36 @@ to committed+pushed state.
 6. **The Hydrangea shard layer** ([HYDRANGEA_SHARDING.md](HYDRANGEA_SHARDING.md), its own phased queue) —
    the uncommitted-work fidelity upgrade; the largest, last, and fully additive. Its phase 4 is
    the integration point back into §6.3 step 4 and the §6.2 election preference.
+   *(2026-09-26: built ahead of items 1–5, except for phase 4. So item 5 can be skipped: the
+   `nativeTranscript` stream and `HydrangeaRestore.restoreNativeTranscript` already provide the
+   native memory, once phase 4 calls them.)*
 
 ---
 
 ## 11. Handoff — the seams to build against
 
 Everything the four-lane reconnaissance surfaced, so the next agent starts from map, not search.
+
+> **Current anchors (re-verified 2026-09-26).** The lists below this box are from 2026-07 and
+> many line numbers have moved. Use these first. Paths are app-side unless they start with
+> `hydrangea/`. Most transfer, mirror, mesh and protocol files also have a `hydrangea/` twin; look
+> the symbol up there rather than assuming the same line.
+>
+> | What | Where now |
+> |---|---|
+> | Fence placeholder | `ownerGeneration = 1`, [`HydrangeaService.swift:250`](../Sources/NucleicCore/Hydrangea/HydrangeaService.swift) |
+> | Tombstone field; `loadSessions` guards | [`Session.swift:165`](../Sources/NucleicCore/Session.swift); [`AppStore.swift:4246`](../Sources/NucleicCore/AppStore.swift) (`:4258`, `:4282`) |
+> | Transfer claim (replaced `transferringSessions`) | [`HydrangeaTransferClaimAuthority.swift`](../hydrangea/Sources/HydrangeaTransfer/HydrangeaTransferClaimAuthority.swift); app view `sessionIsTransferClaimed`, `AppStore.swift:2621` |
+> | Destination half | `resolveTransferProject` `AppStore.swift:24754`; `activateTransferredSession` `:24825` / `:24857`; `reconstructController` `:5208`; `recoverInterruptedTransfers` `:24717`; `transcriptEvents` (mirror fallback) `:25431` |
+> | Importer staging; fresh-context fallback | `stage`, [`SessionTransferImporter.swift:474-540`](../Sources/NucleicCore/Transfer/SessionTransferImporter.swift); `effectiveBackendSessionID` `:519` |
+> | Host-implemented ports | [`HydrangeaTransferPersistence.swift:4`](../hydrangea/Sources/HydrangeaTransfer/HydrangeaTransferPersistence.swift); `HydrangeaTransferPayloadDelegate` ([file](../hydrangea/Sources/HydrangeaTransfer/HydrangeaTransferPayloadDelegate.swift)) |
+> | GRDB store | `tombstoneSession` [`GRDBMetadataStore.swift:1016`](../Sources/NucleicCore/Persistence/GRDBMetadataStore.swift), `activateTransferredSession` `:1055`; latest migration `v53-hydrangea-pending-retirement` |
+> | Shard restore | [`HydrangeaRestore.swift`](../Sources/NucleicCore/Hydrangea/HydrangeaRestore.swift); native memory `restoreNativeTranscript` `:347` |
+> | Runner fence | [`pool.ts:84`](../cloud/nucleic-runner/src/pool.ts), `bumpEpoch` `:197`, 409 `:370-371`; [`Nucleicd.swift:232-234`](../Sources/nucleicd/Nucleicd.swift) (`exit(75)`), `:364` (409 → `.fenced`); SIGTERM `:256-273` |
+> | Offline signal | [`PeerClient.swift:1461-1474`](../Sources/NucleicCore/Sync/PeerClient.swift); [`RelayTransport.swift:126`](../Sources/NucleicProtocol/Sync/RelayTransport.swift) (`hasHost`), `:688`; [`RelayAccess.swift:93`](../Sources/NucleicCore/Sync/RelayAccess.swift) (`roomID`) |
+>
+> For the node-side seams resuscitation shares with Evacuation (presence, the rebalance sweep,
+> node settings), see [AGENT_EVACUATION §8](AGENT_EVACUATION.md#8-handoff-anchors).
 
 **Reuse verbatim (destination half of transfer):**
 - Importer pipeline & staging — [`SessionTransferImporter.swift`](../Sources/NucleicCore/Transfer/SessionTransferImporter.swift):
@@ -529,7 +675,7 @@ Everything the four-lane reconnaissance surfaced, so the next agent starts from 
   coordinator is node-owned (`HydrangeaMirrorPolicy`); the **store** stays app-owned and
   node-borrowed on every route, so resuscitation reads the same file set regardless.
 - `SessionHeader.backendSessionID`/`worktree`/`model` —
-  [`Transcript.swift:16-19`](../Sources/NucleicCore/Transcript.swift).
+  [`SessionHeader.swift:17-20`](../Sources/NucleicCore/Transcript/SessionHeader.swift).
 - `SessionSummary` `:444-510`, `fetchTranscript` verbs
   [`TranscriptSyncMessages.swift`](../Sources/NucleicProtocol/Sync/TranscriptSyncMessages.swift)
   `:27/:52/:77-81`, native resume path
@@ -555,6 +701,8 @@ Everything the four-lane reconnaissance surfaced, so the next agent starts from 
 - The "never runs in two places" gap the transfer review found (`transferringSessions`, tombstone
   hides from `sessionSummaries`/`snapshot`, refuses `sendInput`) is *exactly* the property the fence
   must give resuscitation — port that discipline, don't reinvent it (MESH_TRANSFER Phase 5 hardening).
+  *(2026-09-26: `transferringSessions` is now the node-mediated `HydrangeaTransferClaimAuthority`;
+  see the anchors box above.)*
 - `resolveTransferProject`'s UUID fast-path must not match an archived project; the importer validates
   `transferID`/`sessionID`/branch as safe path components before building any filesystem path
   (path-traversal fix, MESH_TRANSFER Phase 5) — reuse both guards.
@@ -575,3 +723,9 @@ Everything the four-lane reconnaissance surfaced, so the next agent starts from 
   `recoverInterruptedTransfers` on relaunch, never double-running S.
 - **Cross-platform:** protocol + core suites green on **Linux** (the runner is a first-class
   resuscitator/target) and Darwin; iOS builds under `xcodebuild` with every new case inert.
+- **Drills** ([AGENT_EVACUATION R19](AGENT_EVACUATION.md#r19-drills-rehearsing-emergencies)):
+  `sudden-death`, `asleep-in-bag`, `observer-partition` and `battery-lies` on a drill mesh, with
+  real processes killed, frozen and partitioned. Throughout each run, every session has exactly one
+  owner, and an observer's own outage seizes nothing. Every timer here (`T_dead`, the debounce,
+  election jitter) reads the node's injected clock, so the same scenarios also run on virtual time
+  in `make test`.
