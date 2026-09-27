@@ -846,6 +846,7 @@ extension AppStore {
             canAcknowledgeDispatch: peer.canAcknowledgeDispatch,
             canResolveProcessStall: peer.canResolveProcessStall,
             canTransferOnRequest: peer.canTransferOnRequest,
+            canRouteIntelligence: peer.canRouteIntelligence,
             canStartChatDirect: peer.canStartChatDirect,
             canSkipToolCall: peer.canSkipToolCall,
             canRevertSession: peer.canRevertSession,

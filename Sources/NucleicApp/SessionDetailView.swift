@@ -1048,6 +1048,12 @@ struct SessionDetailView: View {
             sliderOrchestraSelected = isOrchestra
             return
         }
+        // A peer-owned chat: the owner routes the stop and records it, so the phone and every
+        // other viewer see the stop this rail shows.
+        if await store.setOpenSessionIntelligence(level) {
+            reconcileSessionSelections()
+            return
+        }
         await store.setOpenSessionModel(resolution.model)
         await store.setOpenSessionEffort(resolution.effort)
         await store.setOpenSessionRoutingNote(RoutingNote(resolution))
@@ -1403,45 +1409,25 @@ struct SessionDetailView: View {
     /// `/override:`). It is *wrong* when seeding a chat that just opened: the rail still holds the
     /// outgoing chat's stop, so anchoring there leaks the previous chat's position into this one.
     /// `seedIntelligenceRail` therefore passes a session-independent anchor.
+    ///
+    /// The scoring lives in the store (`AppStore.closestIntelligenceLevel`), which is also what a
+    /// host uses to publish the stop of a chat with no recorded one. The phone then shows the same
+    /// position this rail does.
     private func closestSessionIntelligenceLevel(
         toModel model: String,
         effort: String,
         purpose: PromptPurpose,
         anchoredAt anchor: IntelligenceLevel? = nil
     ) -> IntelligenceLevel {
-        let requestedBackend = BackendID.forModel(model)
         let anchor = anchor ?? sliderIntelligenceLevel
-        var closest = anchor
-        var closestScore: [Int]?
-
-        for level in IntelligenceLevel.allCases {
-            guard let candidate = routedResolution(for: level, purpose: purpose) else { continue }
-            let score = [
-                candidate.model == model ? 0 : 1,
-                BackendID.forModel(candidate.model) == requestedBackend ? 0 : 1,
-                abs(IntelligenceRouter.costTier(of: candidate.model)
-                    - IntelligenceRouter.costTier(of: model)),
-                abs(sessionEffortRank(candidate.effort) - sessionEffortRank(effort)),
-                abs(level.rawValue - anchor.rawValue),
-            ]
-            if closestScore == nil || score.lexicographicallyPrecedes(closestScore!) {
-                closest = level
-                closestScore = score
-            }
-        }
-        return closest
+        guard let backend = session?.backend else { return anchor }
+        return store.closestIntelligenceLevel(
+            toModel: model, effort: effort, purpose: purpose,
+            backendLock: backend, anchoredAt: anchor)
     }
 
     private func sessionEffortRank(_ effort: String) -> Int {
-        switch effort {
-        case "low": return 0
-        case "medium": return 1
-        case "high", "auto": return 2
-        case "xhigh": return 3
-        case "max": return 4
-        case ModelCatalog.proEffort: return 5
-        default: return 2
-        }
+        AppStore.effortRank(effort)
     }
 
     /// Optical trim on the Intelligence stack. The rail's 28pt frame carries dead space above the

@@ -39,6 +39,8 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
     /// `RunnerPresence.canMaterializeProjects` on its presence card; the dispatch scorer reads
     /// this one for the materializer tier.
     public let canMaterializeProjects: Bool
+    /// Whether this peer answers `ClientMsg.setSessionIntelligence` for its own chats.
+    public let canRouteIntelligence: Bool
     public let hydrangeaStorage: WireHydrangeaStoragePresence?
     public let lastError: String?
 
@@ -67,6 +69,7 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         canRouteAppMessages: Bool = false,
         canServeUnifiedProjection: Bool = false,
         canMaterializeProjects: Bool = false,
+        canRouteIntelligence: Bool = false,
         hydrangeaStorage: WireHydrangeaStoragePresence? = nil,
         lastError: String? = nil
     ) {
@@ -94,6 +97,7 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         self.canRouteAppMessages = canRouteAppMessages
         self.canServeUnifiedProjection = canServeUnifiedProjection
         self.canMaterializeProjects = canMaterializeProjects
+        self.canRouteIntelligence = canRouteIntelligence
         self.hydrangeaStorage = hydrangeaStorage
         self.lastError = lastError
     }
@@ -104,7 +108,7 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         case canResolveProcessStall
         case canSkipToolCall, canRevertSession, canStopBackgroundWatches, canReleaseLocks
         case canServeTreeApprovals, canRouteAppMessages, canServeUnifiedProjection
-        case canMaterializeProjects, hydrangeaStorage
+        case canMaterializeProjects, canRouteIntelligence, hydrangeaStorage
         case lastError
     }
 
@@ -148,6 +152,8 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
             try c.decodeIfPresent(Bool.self, forKey: .canServeUnifiedProjection) ?? false
         self.canMaterializeProjects =
             try c.decodeIfPresent(Bool.self, forKey: .canMaterializeProjects) ?? false
+        self.canRouteIntelligence =
+            try c.decodeIfPresent(Bool.self, forKey: .canRouteIntelligence) ?? false
         self.hydrangeaStorage =
             try c.decodeIfPresent(WireHydrangeaStoragePresence.self, forKey: .hydrangeaStorage)
         self.lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
@@ -182,6 +188,9 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         try c.encode(canServeUnifiedProjection, forKey: .canServeUnifiedProjection)
         if canMaterializeProjects {
             try c.encode(true, forKey: .canMaterializeProjects)
+        }
+        if canRouteIntelligence {
+            try c.encode(true, forKey: .canRouteIntelligence)
         }
         try c.encodeIfPresent(hydrangeaStorage, forKey: .hydrangeaStorage)
         try c.encodeIfPresent(lastError, forKey: .lastError)

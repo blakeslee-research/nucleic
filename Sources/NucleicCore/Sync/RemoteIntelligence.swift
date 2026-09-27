@@ -54,19 +54,108 @@ extension AppStore {
     /// decision — preview projection and authoritative send alike — goes through, so the
     /// catalog the phone previews from and the choice its send actually gets can't disagree
     /// about anything except the classifier that named the purpose.
+    ///
+    /// The Settings pin applies only to an unlocked route. An existing chat's lane is fixed, and
+    /// the pin is a preference among lanes. Applying a pin for another lane on top of the lock
+    /// filtered out every candidate, so each stop fell back to the default model. The Mac's
+    /// in-session rail never passes the pin, so this also keeps the two rails on the same model.
     func routeRemote(
-        purpose: PromptPurpose, level: IntelligenceLevel, backendLock: BackendID? = nil
+        purpose: PromptPurpose, level: IntelligenceLevel, backendLock: BackendID? = nil,
+        fallback: (model: String, effort: String)? = nil
     ) -> IntelligenceRouter.Resolution {
         IntelligenceRouter.route(
             purpose: purpose,
             level: level,
             connected: connectedProviders,
-            pinned: intelligencePinnedProvider,
+            pinned: backendLock == nil ? intelligencePinnedProvider : nil,
             backendLock: backendLock,
             degraded: degradedRoutingProviders,
             limits: intelligenceRoutingLimits,
             codexPro: isCodexPro,
-            fallback: routingFallback)
+            fallback: fallback ?? routingFallback)
+    }
+
+    // MARK: - Rail position
+
+    /// The rail stop whose route best reproduces a concrete `model`/`effort` pair inside
+    /// `backendLock`'s lane. This is the one inference the Mac's in-session rail and the published
+    /// summary both use, so a chat with no recorded stop shows the same position everywhere.
+    ///
+    /// Candidates are ranked by, in order: the exact model, then the same backend, then the
+    /// nearest cost tier, then the nearest effort, then the nearest stop to `anchor`. The anchor
+    /// breaks ties between stops that resolve to the same pair. Callers pass a value that doesn't
+    /// depend on the session, such as the app default. Otherwise one chat could land on different
+    /// stops depending on what was open before it.
+    public func closestIntelligenceLevel(
+        toModel model: String,
+        effort: String,
+        purpose: PromptPurpose,
+        backendLock: BackendID,
+        anchoredAt anchor: IntelligenceLevel
+    ) -> IntelligenceLevel {
+        let requestedBackend = BackendID.forModel(model)
+        // Fall back to the pair itself, as the Mac rail does. An unreachable lane then scores as
+        // an exact match at the anchor, rather than as the app default at some other stop.
+        let fallback = (model, OrchestrationMode.resolvedEffort(effort) ?? EffortLadder.fallbackEffort)
+        var closest = anchor
+        var closestScore: [Int]?
+        for level in IntelligenceLevel.allCases {
+            let candidate = routeRemote(
+                purpose: purpose, level: level, backendLock: backendLock, fallback: fallback)
+            let score = [
+                candidate.model == model ? 0 : 1,
+                BackendID.forModel(candidate.model) == requestedBackend ? 0 : 1,
+                abs(IntelligenceRouter.costTier(of: candidate.model)
+                    - IntelligenceRouter.costTier(of: model)),
+                abs(Self.effortRank(candidate.effort) - Self.effortRank(effort)),
+                abs(level.rawValue - anchor.rawValue),
+            ]
+            if closestScore == nil || score.lexicographicallyPrecedes(closestScore!) {
+                closest = level
+                closestScore = score
+            }
+        }
+        return closest
+    }
+
+    /// Effort ordering for `closestIntelligenceLevel`. Unknown values sort with `high`.
+    public static func effortRank(_ effort: String) -> Int {
+        switch effort {
+        case "low": return 0
+        case "medium": return 1
+        case "high", "auto": return 2
+        case "xhigh": return 3
+        case "max": return 4
+        case EffortLadder.proEffort: return 5
+        default: return 2
+        }
+    }
+
+    /// The stop this host publishes for `session` as `routedLevel`. That is the recorded stop when
+    /// there is one. Otherwise it is the stop the Mac's rail infers from the chat's model and
+    /// effort: the chat was started before routing, or its pair was picked by hand. Publishing the
+    /// inference means a phone shows the stop the Mac shows. Before this, each device guessed the
+    /// stop from the pair on its own, and the guesses could differ.
+    ///
+    /// Nil when no stop applies: routing is off, the chat's lane isn't in the matrix, or the chat
+    /// runs Orchestra, which the rail shows separately.
+    func railIntelligenceLevel(for session: Session) -> Int? {
+        if let recorded = session.routedLevel { return recorded }
+        guard intelligenceRoutingEnabled,
+              IntelligenceRouter.supportsInSessionRouting(on: session.backend),
+              !OrchestrationMode.isOrchestra(session.effort),
+              let model = session.model ?? defaultModel
+        else { return nil }
+        let effort = EffortLadder.clampedEffort(
+            session.effort ?? defaultEffort ?? EffortLadder.fallbackEffort,
+            for: model, codexPro: isCodexPro)
+        return closestIntelligenceLevel(
+            toModel: model,
+            effort: effort,
+            purpose: session.routedPurpose.flatMap(PromptPurpose.init(rawValue:)) ?? .general,
+            backendLock: session.backend,
+            anchoredAt: defaultIntelligenceLevel
+        ).rawValue
     }
 
     // MARK: - Catalog projection
@@ -235,9 +324,10 @@ extension AppStore {
         // Reuse the purpose the chat was routed under, exactly as the Mac's in-session rail does:
         // moving the rail changes the *budget*, not what the chat is for, so re-classifying here
         // could quietly swap lanes mid-conversation. A chat with no recorded purpose (started
-        // before routing, or pinned by hand) gets one from its title.
-        let purpose = snapshot.routedPurpose.flatMap(PromptPurpose.init(rawValue:))
-            ?? HeuristicPurposeClassifier.classify(snapshot.title).purpose
+        // before routing, or pinned by hand) routes as `.general`, the same default the Mac's rail
+        // and the phone's preview use. Classifying the title here made the phone preview one
+        // model and land on another.
+        let purpose = snapshot.routedPurpose.flatMap(PromptPurpose.init(rawValue:)) ?? .general
         let resolution = routeRemote(
             purpose: purpose, level: level, backendLock: snapshot.backend)
         guard resolution.isAvailable else {

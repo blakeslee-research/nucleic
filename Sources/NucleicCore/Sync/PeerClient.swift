@@ -277,6 +277,11 @@ public actor PeerClient {
         /// that predates the capability advertises nothing and stays `false`, which keeps it out
         /// of the materializer tier entirely.
         public var canMaterializeProjects: Bool
+        /// Whether this peer routes the Intelligence rail itself and answers
+        /// `ClientMsg.setSessionIntelligence`. When it does, moving the rail on one of this peer's
+        /// chats names the stop, and the owner records it where every viewer reads it. A peer that
+        /// predates this capability, or has routing off, gets the concrete model/effort pair instead.
+        public var canRouteIntelligence: Bool
         /// The peer's current Hydrangea storage posture, learned from Welcome or a live update.
         public var hydrangeaStorage: WireHydrangeaStoragePresence?
         public var lastError: String?
@@ -301,6 +306,7 @@ public actor PeerClient {
             canRouteAppMessages: Bool = false,
             canServeUnifiedProjection: Bool = false,
             canMaterializeProjects: Bool = false,
+            canRouteIntelligence: Bool = false,
             hydrangeaStorage: WireHydrangeaStoragePresence? = nil,
             lastError: String? = nil
         ) {
@@ -328,6 +334,7 @@ public actor PeerClient {
             self.canRouteAppMessages = canRouteAppMessages
             self.canServeUnifiedProjection = canServeUnifiedProjection
             self.canMaterializeProjects = canMaterializeProjects
+            self.canRouteIntelligence = canRouteIntelligence
             self.hydrangeaStorage = hydrangeaStorage
             self.lastError = lastError
         }
@@ -1528,6 +1535,7 @@ public actor PeerClient {
                     $0.canRouteAppMessages = welcome.capabilities.canRouteAppMessages
                     $0.canServeUnifiedProjection = welcome.capabilities.canServeUnifiedProjection
                     $0.canMaterializeProjects = welcome.capabilities.canMaterializeProjects
+                    $0.canRouteIntelligence = welcome.capabilities.canRouteIntelligence
                     $0.hydrangeaStorage = welcome.capabilities.hydrangeaStorage
                     $0.lastError = nil
                 }

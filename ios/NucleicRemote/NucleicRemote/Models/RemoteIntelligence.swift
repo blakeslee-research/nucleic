@@ -26,7 +26,8 @@ extension RemoteStore {
     }
 
     /// The rail's opening stop for a fresh composer: the host's own default, so the phone and the
-    /// Mac open on the same rung.
+    /// Mac open on the same rung. A new chat always opens here. The phone used to remember the
+    /// last stop picked, which put it on a different rung from the Mac for the same host.
     var defaultIntelligenceLevel: Int { intelligenceCatalog.defaultLevel }
 
     /// Classify a draft and resolve what the host would run for it at `level`. `nil` while the
@@ -52,39 +53,6 @@ extension RemoteStore {
             + modelCatalog.effortDisplayName(route.effort)
     }
 
-    // MARK: - The new-chat rail's remembered stop
-
-    private static let newChatLevelKey = "nucleic.newChatIntelligence"
-    private static let newChatOrchestraKey = "nucleic.newChatOrchestra"
-
-    /// The rail's stop for a new chat — **one value, not one per project**. How much capability
-    /// you want is a property of the person and the moment, not of the repo; keying it per project
-    /// meant the bar jumped every time the picker moved and silently discarded a level just chosen.
-    ///
-    /// Falls back to the host's default, so a first-ever composer opens where the Mac would, and
-    /// re-falls-back if a stored value names a rung this host's ladder doesn't have.
-    var newChatIntelligenceLevel: Int {
-        let stored = UserDefaults.standard.integer(forKey: Self.newChatLevelKey)
-        guard stored != 0, intelligenceCatalog.level(stored) != nil else {
-            return defaultIntelligenceLevel
-        }
-        return stored
-    }
-
-    func setNewChatIntelligenceLevel(_ level: Int) {
-        UserDefaults.standard.set(level, forKey: Self.newChatLevelKey)
-    }
-
-    /// Whether the new-chat rail sits on the constellation, remembered alongside the stop and for
-    /// the same reason.
-    var newChatOrchestra: Bool {
-        UserDefaults.standard.bool(forKey: Self.newChatOrchestraKey)
-    }
-
-    func setNewChatOrchestra(_ on: Bool) {
-        UserDefaults.standard.set(on, forKey: Self.newChatOrchestraKey)
-    }
-
     /// Turn Orchestra on for an open chat. It rides the existing effort sentinel rather than a
     /// stop of its own (the host resolves the sentinel to xhigh plus standing worker consent),
     /// so this is the ordinary effort verb — which also means an older host honors it.
@@ -96,11 +64,11 @@ extension RemoteStore {
     /// chat, straight off the wire. This is the same number the Mac's own rail reads, which is
     /// what keeps the two devices on the same stop.
     ///
-    /// The fallback only covers a chat that was never routed (started before routing, or with a
-    /// model pinned by hand): there it matches the pair back through the route table, exactly as
-    /// the Mac's `closestSessionIntelligenceLevel` does. That inference is *only* a fallback —
-    /// using it for routed chats was the bug that let the two devices disagree, since several
-    /// stops legitimately share a model.
+    /// A chat that was never routed (started before routing, or with a model picked by hand) has no
+    /// recorded stop. A current host publishes the stop its own rail infers for it, in the same
+    /// `routedLevel` field, so the phone doesn't guess. The pair lookup below only covers an older
+    /// host that leaves the field empty. It is only a fallback: a flat route table can't reproduce
+    /// the Mac's lane-locked inference, since several stops legitimately share a model.
     func sessionIntelligenceLevel(_ summary: WireSessionSummary) -> Int {
         guard routesIntelligence else { return defaultIntelligenceLevel }
         if let routed = summary.routedLevel, intelligenceCatalog.level(routed) != nil {
@@ -124,7 +92,7 @@ extension RemoteStore {
     /// chat against its recorded purpose (moving the rail changes the budget, not what the chat is
     /// for), so classifying the follow-up draft here instead produced a different row of the matrix
     /// and named a model the Mac never picked. A chat with no recorded purpose falls back to the
-    /// conservative `general` row — which is also what the host falls back to.
+    /// conservative `general` row, which is also what the host and the Mac fall back to.
     func sessionIntelligenceRoute(
         _ summary: WireSessionSummary, level: Int
     ) -> WireIntelligenceCatalog.Route? {

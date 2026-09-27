@@ -801,6 +801,7 @@ extension MeshPeer {
             canRouteAppMessages: presence.canRouteAppMessages,
             canServeUnifiedProjection: presence.canServeUnifiedProjection,
             canMaterializeProjects: presence.canMaterializeProjects,
+            canRouteIntelligence: presence.canRouteIntelligence,
             hydrangeaStorage: presence.hydrangeaStorage,
             lastError: presence.lastError)
     }

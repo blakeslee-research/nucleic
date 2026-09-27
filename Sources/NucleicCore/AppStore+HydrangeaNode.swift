@@ -1115,6 +1115,7 @@ private extension PeerClient.PeerPresence {
             canRouteAppMessages: peer.canRouteAppMessages,
             canServeUnifiedProjection: peer.canServeUnifiedProjection,
             canMaterializeProjects: peer.canMaterializeProjects,
+            canRouteIntelligence: peer.canRouteIntelligence,
             hydrangeaStorage: peer.hydrangeaStorage,
             lastError: peer.lastError)
     }
