@@ -7,8 +7,8 @@ import Testing
 /// Locks the Intelligence router's research-derived invariants: every purpose × level cell
 /// resolves to a real, supported (model, effort) for every connected-provider combination;
 /// cost never decreases as the slider rises; and the per-model rules hold for the whole
-/// matrix (Fable only on the one long-horizon Planning Max cell, Sonnet never off the frontend
-/// row, frontend never off the Claude lane, Luna only ever at `max` because its top rung costs
+/// matrix (Fable only on the one long-horizon Planning Max cell, Sonnet never at `max` and
+/// routed only on the middle stops it leads, frontend never off the Claude lane, Luna only ever at `max` because its top rung costs
 /// what its middle one does, the top of every other model's ladder reserved for the top of the
 /// slider, `ultra` only for a Pro account at Max on Sol) — so a future matrix edit can't
 /// silently reintroduce the misrouting failure modes the slider exists to prevent. Where the
@@ -365,25 +365,50 @@ import Testing
         }
     }
 
-    /// The swap this change exists to make: outside `frontendImpl`, Sonnet is never what a
-    /// multi-provider account routes to — Luna at `max` measures above it and costs a tier
-    /// less. Sonnet stays *in* those cells as the Claude lane, which the next test pins.
-    @Test func sonnetIsNotRoutedOutsideTheFrontendRow() {
-        for purpose in allPurposes where purpose != .frontendImpl {
+    /// Where Sonnet 5.5 is the route on a fresh, fully connected account: the middle of the
+    /// slider on the execution rows it measures at or above Opus on, and the frontend row up to
+    /// Deep. Everywhere else it stays in the cell as the Claude lane — inside the band behind
+    /// Luna on the Quick stops and `quickFix`, and behind Opus on the reasoning-heavy stops.
+    @Test func sonnetCarriesTheMiddleStopsOfTheExecutionRows() {
+        let expected: [PromptPurpose: Set<IntelligenceLevel>] = [
+            .planning: [.light],
+            .backendImpl: [.light, .balanced],
+            .frontendImpl: [.quick, .light, .balanced, .deep],
+            .refactor: [.light],
+            .debugging: [.light, .balanced],
+            .writing: [.light, .balanced],
+            .general: [.light, .balanced],
+        ]
+        for purpose in allPurposes {
             for level in allLevels {
                 let r = IntelligenceRouter.route(
                     purpose: purpose, level: level,
                     connected: [.claudeCode, .codex, .grok], fallback: fallback)
+                let routesSonnet = r.model.hasPrefix("claude-sonnet")
                 #expect(
-                    !r.model.hasPrefix("claude-sonnet"),
-                    "\(purpose)/\(level) still routes to \(r.model)")
+                    routesSonnet == (expected[purpose]?.contains(level) ?? false),
+                    "\(purpose)/\(level) routes to \(r.model)")
             }
         }
     }
 
-    /// …and a Claude-only account still gets Sonnet on exactly the cells it used to, at its own
-    /// level. Luna replacing Sonnet as the *route* must not cost the Claude lane its coverage.
-    @Test func claudeOnlyAccountsKeepSonnetOnTheLightStops() {
+    /// Sonnet 5.5 spends more and scores lower at `max` than at `xhigh` (FrontierCode 46.2 vs
+    /// 52.1), so no cell may ask for it, even at the Max stop.
+    @Test func sonnetIsNeverRoutedAtMaxEffort() {
+        for (purpose, row) in IntelligenceRouter.matrix {
+            for (level, cell) in row {
+                for candidate in cell where candidate.sku.hasPrefix("claude-sonnet") {
+                    #expect(
+                        candidate.effort != "max",
+                        "\(purpose)/\(level): Sonnet at max costs more for less")
+                }
+            }
+        }
+    }
+
+    /// …and a Claude-only account gets the cell's single Claude candidate at its own level, so
+    /// Luna or Sol taking the *route* never costs the Claude lane its coverage.
+    @Test func claudeOnlyAccountsKeepTheirLaneInEveryCell() {
         for purpose in allPurposes {
             for level in allLevels {
                 let claudeCandidates = (IntelligenceRouter.matrix[purpose]?[level] ?? [])
@@ -607,18 +632,18 @@ import Testing
     }
 
     @Test func degradedLaneIsDemotedNeverDropped() {
-        // Balanced backend work prefers Sol; a Codex incident flips it to the Claude lane.
+        // Deep review prefers Sol; a Codex incident flips it to the Claude lane.
         let healthy = IntelligenceRouter.route(
-            purpose: .backendImpl, level: .balanced, connected: [.claudeCode, .codex],
+            purpose: .review, level: .deep, connected: [.claudeCode, .codex],
             fallback: fallback)
         #expect(healthy.model == "gpt-6-sol")
         let demoted = IntelligenceRouter.route(
-            purpose: .backendImpl, level: .balanced, connected: [.claudeCode, .codex],
+            purpose: .review, level: .deep, connected: [.claudeCode, .codex],
             degraded: [.codex], fallback: fallback)
         #expect(BackendID.forModel(demoted.model) == .claudeCode)
         // Everything degraded → the original ranking stands rather than resolving nothing.
         let allDown = IntelligenceRouter.route(
-            purpose: .backendImpl, level: .balanced, connected: [.claudeCode, .codex],
+            purpose: .review, level: .deep, connected: [.claudeCode, .codex],
             degraded: [.claudeCode, .codex], fallback: fallback)
         #expect(allDown.model == healthy.model)
     }
@@ -760,7 +785,7 @@ import Testing
 
     @Test func limitedPreferredProviderFallsThroughToOtherRankedLane() {
         let resolution = IntelligenceRouter.route(
-            purpose: .backendImpl, level: .balanced,
+            purpose: .review, level: .deep,
             connected: [.claudeCode, .codex], limits: .init(providers: [.codex]),
             fallback: fallback)
         #expect(BackendID.forModel(resolution.model) == .claudeCode)
@@ -811,7 +836,7 @@ import Testing
         let limits = IntelligenceRouter.Limits(
             providerUtilization: [.claudeCode: 0, .codex: 90])
         let resolution = IntelligenceRouter.route(
-            purpose: .backendImpl, level: .balanced,
+            purpose: .review, level: .deep,
             connected: [.claudeCode, .codex], limits: limits,
             fallback: fallback)
 
@@ -824,7 +849,7 @@ import Testing
             providerUtilization: [.claudeCode: 0, .codex: 0],
             planWeights: [.claudeCode: 6, .codex: 2])
         let resolution = IntelligenceRouter.route(
-            purpose: .backendImpl, level: .balanced,
+            purpose: .review, level: .deep,
             connected: [.claudeCode, .codex], limits: limits,
             fallback: fallback)
 
@@ -848,7 +873,7 @@ import Testing
             ],
             asOf: now)
         let resolution = IntelligenceRouter.route(
-            purpose: .backendImpl, level: .balanced,
+            purpose: .review, level: .deep,
             connected: [.claudeCode, .codex], limits: limits,
             fallback: fallback)
 
@@ -877,7 +902,7 @@ import Testing
             claudeRateLimit: nil, now: now)
 
         let resolution = IntelligenceRouter.route(
-            purpose: .backendImpl, level: .balanced,
+            purpose: .review, level: .deep,
             connected: [.claudeCode, .codex], limits: limits,
             fallback: fallback)
         #expect(resolution.model == "claude-opus-5-5")
@@ -899,7 +924,7 @@ import Testing
             ],
             asOf: now)
         let resolution = IntelligenceRouter.route(
-            purpose: .backendImpl, level: .balanced,
+            purpose: .review, level: .deep,
             connected: [.claudeCode, .codex], limits: limits,
             fallback: fallback)
 
@@ -924,7 +949,7 @@ import Testing
             ],
             asOf: now)
         let resolution = IntelligenceRouter.route(
-            purpose: .backendImpl, level: .balanced,
+            purpose: .review, level: .deep,
             connected: [.claudeCode, .codex], limits: limits,
             fallback: fallback)
 
@@ -1000,9 +1025,9 @@ import Testing
     }
 
     /// The other half of the cost/benefit rule: a *significant* competence gap keeps the
-    /// preferred model no matter how lopsided the quota picture is. Deep frontend ranks Opus at
-    /// 95 against Astra at 90, Sol at 89 and Grok at 84 — the nearest of them 5 points back,
-    /// one past the band — so a Claude account at 99% still routes to Opus rather than
+    /// preferred model no matter how lopsided the quota picture is. Deep frontend ranks Sonnet 5.5
+    /// at 95 against Astra at 90, Sol at 89 and Grok at 84 — the nearest of them 5 points back,
+    /// one past the band — so a Claude account at 99% still routes to Sonnet rather than
     /// downgrading the work. That ≥5 gap is the whole reason the frontend row is spelled the
     /// way it is.
     @Test func significantCompetenceGapResistsEvenExtremeQuotaPressure() {
@@ -1018,7 +1043,7 @@ import Testing
             connected: [.claudeCode, .codex, .grok], limits: limits,
             fallback: fallback)
 
-        #expect(resolution.model == "claude-opus-5-5")
+        #expect(resolution.model == "claude-sonnet-5-5")
         #expect(resolution.competence == 95)
         #expect(!resolution.reason.contains("using quota faster"))
     }
@@ -1061,7 +1086,7 @@ import Testing
             abs((limits.availableCapacity(forModel: "claude-opus-5-5") ?? -1) - 0.05)
                 < 0.000_001)
         #expect(
-            abs((limits.availableCapacity(forModel: "claude-sonnet-5") ?? -1) - 0.9)
+            abs((limits.availableCapacity(forModel: "claude-sonnet-5-5") ?? -1) - 0.9)
                 < 0.000_001)
         #expect(
             abs((limits.availableCapacity(forModel: "gpt-6-sol") ?? -1) - 0.8)
@@ -1081,7 +1106,7 @@ import Testing
             asOf: now)
 
         #expect(abs(limits.pacingScore(forModel: "claude-opus-5-5") - 0.8) < 0.000_001)
-        #expect(limits.pacingScore(forModel: "claude-sonnet-5") == 1)
+        #expect(limits.pacingScore(forModel: "claude-sonnet-5-5") == 1)
     }
 
     @Test func quotaTemporarilyOverridesProviderPin() {
@@ -1098,7 +1123,7 @@ import Testing
             purpose: .planning, level: .balanced,
             connected: [.claudeCode], pinned: .claudeCode,
             limits: .init(models: ["claude-opus-5-5"]), fallback: fallback)
-        #expect(resolution.model == "claude-sonnet-5")
+        #expect(resolution.model == "claude-sonnet-5-5")
         #expect(resolution.isAvailable)
         #expect(resolution.reason.contains("nearest available match"))
     }
@@ -1114,25 +1139,25 @@ import Testing
 
     // MARK: Mixed-intent blend
 
-    /// Light is the stop where Writing and Debugging still sit a tier apart on the Claude
-    /// lane (Balanced puts both on the same tier, so it exercises the no-raise branch).
+    /// Balanced is a stop where Writing and Refactor sit a tier apart on the Claude lane:
+    /// Sonnet 5.5 carries Balanced writing, while Balanced refactoring is already Opus work.
     @Test func mixedIntentRaisesPrimaryToSecondaryCostFloor() {
         let primary = IntelligenceRouter.route(
-            purpose: .writing, level: .light, connected: [.claudeCode],
+            purpose: .writing, level: .balanced, connected: [.claudeCode],
             fallback: fallback)
         let secondary = IntelligenceRouter.route(
-            purpose: .debugging, level: .light, connected: [.claudeCode],
+            purpose: .refactor, level: .balanced, connected: [.claudeCode],
             fallback: fallback)
         let mixed = IntelligenceRouter.routeMixed(
-            primary: .writing, secondary: .debugging, level: .light,
+            primary: .writing, secondary: .refactor, level: .balanced,
             connected: [.claudeCode], fallback: fallback)
 
         #expect(IntelligenceRouter.costTier(of: primary.model) == 1)
         #expect(IntelligenceRouter.costTier(of: secondary.model) == 2)
         #expect(IntelligenceRouter.costTier(of: mixed.model) == 2)
         #expect(mixed.purpose == .writing)
-        #expect(mixed.level == .light)
-        #expect(mixed.reason.contains("\(PromptPurpose.writing.displayName) + \(PromptPurpose.debugging.displayName)"))
+        #expect(mixed.level == .balanced)
+        #expect(mixed.reason.contains("\(PromptPurpose.writing.displayName) + \(PromptPurpose.refactor.displayName)"))
         #expect(mixed.reason.contains("secondary intent's cost tier"))
     }
 

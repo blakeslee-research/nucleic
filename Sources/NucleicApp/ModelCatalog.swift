@@ -13,7 +13,7 @@ enum ModelCatalog {
         "claude-fable-5-1",
         "claude-opus-4-8[1m]",
         "claude-opus-4-8",
-        "claude-sonnet-5",
+        "claude-sonnet-5-5",
         "claude-sonnet-4-6",
         "claude-haiku-4-5",
         "gpt-6-astra",
@@ -197,7 +197,7 @@ enum ModelCatalog {
         case "claude-fable-5-1": return "Fable 5.1"
         case "claude-opus-4-8[1m]": return "Opus 4.8"
         case "claude-opus-4-8": return "Opus 4.8"
-        case "claude-sonnet-5": return "Sonnet 5"
+        case "claude-sonnet-5-5": return "Sonnet 5.5"
         case "claude-sonnet-4-6": return "Sonnet 4.6"
         case "claude-haiku-4-5": return "Haiku 4.5"
         case "gpt-6-astra": return "GPT-6 Astra"
@@ -241,8 +241,8 @@ enum ModelCatalog {
     /// so an install that had chosen Fable keeps choosing Fable rather than being dropped onto
     /// `fallbackModel` or left pointing at a SKU the picker no longer offers.
     ///
-    /// The generational renames are the same shape: Opus 5.5, GPT-6 Sol, GPT-6 Luna and Grok 4.7
-    /// each replace their predecessor in the same lane at the same price point. Terra is the one
+    /// The generational renames are the same shape: Opus 5.5, Sonnet 5.5, GPT-6 Sol, GPT-6 Luna
+    /// and Grok 4.7 each replace their predecessor in the same lane at the same price point. Terra is the one
     /// entry that is *not* a like-for-like successor — GPT-6 folded the mid-tier into Sol, so a
     /// stored Terra lands on Sol rather than on `fallbackModel`, which changes cost tier. That is
     /// still the closest the new lineup gets, and the alternative (dropping to Opus) crosses
@@ -250,6 +250,7 @@ enum ModelCatalog {
     static let supersededModels: [String: String] = [
         "claude-fable-5": "claude-fable-5-1",
         "claude-opus-5": "claude-opus-5-5",
+        "claude-sonnet-5": "claude-sonnet-5-5",
         "gpt-5.6-sol": "gpt-6-sol",
         "gpt-5.6-luna": "gpt-6-luna",
         "gpt-5.6-terra": "gpt-6-sol",
@@ -382,13 +383,13 @@ enum ModelCatalog {
         case "claude-opus-5-5": return "gpt-6-sol"
         case "claude-fable-5-1": return "gpt-6-astra"
         case "claude-opus-4-8[1m]", "claude-opus-4-8": return "gpt-5.5"
-        case "claude-sonnet-5", "claude-sonnet-4-6": return "gpt-5.4"
+        case "claude-sonnet-5-5", "claude-sonnet-4-6": return "gpt-5.4"
         case "claude-haiku-4-5": return "gpt-6-luna"
         case "gpt-6-astra": return "claude-fable-5-1"
         case "gpt-6-sol": return "claude-opus-5-5"
         case "gpt-6-luna": return "claude-haiku-4-5"
         case "gpt-5.5": return "claude-opus-4-8[1m]"
-        case "gpt-5.4": return "claude-sonnet-5"
+        case "gpt-5.4": return "claude-sonnet-5-5"
         case "gpt-5.4-mini": return "claude-haiku-4-5"
         default: return nil
         }
@@ -406,7 +407,7 @@ enum ModelCatalog {
         }
         if sku.contains("[1m]") { return 1_000_000 }
         if sku.hasPrefix("claude-fable") { return 1_000_000 }  // Fable 5.1: 1M (max and default)
-        if sku.hasPrefix("claude-sonnet-5") { return 1_000_000 }  // Sonnet 5: 1M
+        if sku.hasPrefix("claude-sonnet-5-5") { return 1_000_000 }  // Sonnet 5.5: 1M
         if sku.hasPrefix("claude-opus-5-5") { return 1_000_000 }  // Opus 5.5: 1M
         if sku.hasPrefix("claude-opus-4-8") { return 256_000 }
         if sku.hasPrefix("gpt-5") { return 350_000 }  // codex gpt-5.x window (~353K observed)

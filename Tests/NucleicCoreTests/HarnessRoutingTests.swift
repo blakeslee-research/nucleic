@@ -9,7 +9,7 @@ import Testing
         "claude-fable-5-1",
         "claude-opus-4-8[1m]",
         "claude-opus-4-8",
-        "claude-sonnet-5",
+        "claude-sonnet-5-5",
         "claude-sonnet-4-6",
         "claude-haiku-4-5",
         "gpt-6-astra",
@@ -72,7 +72,7 @@ import Testing
         for sku in ["gpt-6-sol", "gpt-5.5", "gpt-5.4-mini", "grok-4.7", "grok-build"] {
             #expect(routed(sku, defaults: defaults) == .claudeCode)
         }
-        #expect(routed("claude-sonnet-5", defaults: defaults) == .claudeCode)
+        #expect(routed("claude-sonnet-5-5", defaults: defaults) == .claudeCode)
     }
 
     @Test func injectedEnvironmentOverridesDefaultsWithoutMutatingProcessState() {

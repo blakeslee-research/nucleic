@@ -314,7 +314,7 @@ import Testing
         await server.registerOrchestraWorker(token: "orchestra") { call in
             #expect(call.task == "scan")
             #expect(call.prompt == "check it")
-            return .spawned(workerID: childID, title: "scan", model: "claude-sonnet-5")
+            return .spawned(workerID: childID, title: "scan", model: "claude-sonnet-5-5")
         }
         let orchestraList = try await post(
             ["jsonrpc": "2.0", "id": 3, "method": "tools/list"], port: port, token: "orchestra")
@@ -334,7 +334,7 @@ import Testing
             ], port: port, token: "orchestra")
         #expect(call.status == 200)
         #expect(call.body?["result"]?["content"]?[0]?["text"]?.stringValue
-            == #"{"model":"claude-sonnet-5","ok":true,"status":"running","title":"scan","worker_id":"child-1"}"#)
+            == #"{"model":"claude-sonnet-5-5","ok":true,"status":"running","title":"scan","worker_id":"child-1"}"#)
     }
 
     /// The spawn's pre-rename wire name still dispatches. A CLI resumed from a session recorded
@@ -350,7 +350,7 @@ import Testing
         await server.register(token: "orchestra") { _ in .deny(message: "n/a") }
         await server.registerOrchestraWorker(token: "orchestra") { call in
             #expect(call.task == "scan")
-            return .spawned(workerID: childID, title: "scan", model: "claude-sonnet-5")
+            return .spawned(workerID: childID, title: "scan", model: "claude-sonnet-5-5")
         }
 
         let list = try await post(
@@ -370,7 +370,7 @@ import Testing
             ], port: port, token: "orchestra")
         #expect(call.status == 200)
         #expect(call.body?["result"]?["content"]?[0]?["text"]?.stringValue
-            == #"{"model":"claude-sonnet-5","ok":true,"status":"running","title":"scan","worker_id":"child-legacy"}"#)
+            == #"{"model":"claude-sonnet-5-5","ok":true,"status":"running","title":"scan","worker_id":"child-legacy"}"#)
     }
 
     /// The plan tool is the supervisor's primary dispatch path: advertised only for a supervisor run,

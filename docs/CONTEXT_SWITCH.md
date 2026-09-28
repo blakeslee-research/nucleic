@@ -23,7 +23,7 @@ level → (model, effort), and the purpose is deliberately frozen for the chat's
 explicit). Real work drifts: a backend chat finishes the API and the user starts asking for
 the settings UI. Today nothing notices — the chat keeps running on the backend lane's model
 (e.g. GPT-6 Sol/xhigh) doing frontend work the matrix would have routed to the Claude
-lane (e.g. Sonnet 5/medium at Balanced).
+lane (e.g. Sonnet 5.5/medium at Balanced).
 
 **Context Switch** closes that gap:
 
@@ -33,7 +33,7 @@ lane (e.g. Sonnet 5/medium at Balanced).
    as a different purpose than the chat's routed purpose, and the routing matrix picks a
    different model for that purpose at the chat's level, offer a switch.
 2. **Offer** — an inline card in the composer's glass reveal slot (the approval-bar
-   pattern): *"This is looking like frontend work — switch to Claude Sonnet 5 (Medium)?"*
+   pattern): *"This is looking like frontend work — switch to Claude Sonnet 5.5 (Medium)?"*
    with **Switch** / **Not now**.
 3. **Hand over** — on accept, the **outgoing agent writes a handover brief** as one
    machine-injected *private* turn (its context is cache-hot; it knows its own decisions
@@ -320,9 +320,9 @@ blocker):
 │ (GPT-6 Sol · Extra). The last turn reads like Frontend               │
 │ implementation.                                                        │
 │                                                                        │
-│ Balanced level → Claude Sonnet 5 · Medium effort                       │
+│ Balanced level → Claude Sonnet 5.5 · Medium effort                     │
 │                                                                        │
-│ (⋯)                          [ Not now ]   [ Switch to Claude Sonnet 5 ]│
+│ (⋯)                        [ Not now ]   [ Switch to Claude Sonnet 5.5 ]│
 └────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -338,7 +338,7 @@ blocker):
   reveal `VStack`, and add an `.animation(…, value: store.openContextSwitchOffer?.id)`
   line beside :3107. `.id(offer.id)` + `ComposerMotion.inputTransition` for card swaps.
 - **Phases** (one card, morphing): `.offered` (above) → `.preparing` — spinner row
-  *"Preparing handover — the current agent is writing a brief for Claude Sonnet 5…"*
+  *"Preparing handover — the current agent is writing a brief for Claude Sonnet 5.5…"*
   with **Cancel** → on failure `.failed(message)` with **Use digest instead** / dismiss
   (§5.2). Accepting flips the composer's status line to the preparing copy the same way
   `progressText` (:2864) swaps today.
@@ -380,7 +380,7 @@ On **Switch**:
    `backendSessionID`/`nativeTranscriptPath` cleared, model/effort set, routing note
    rewritten, divider note ingested:
    `⇄ Context switched — Backend implementation → Frontend implementation ·
-   GPT-6 Sol (Extra) → Claude Sonnet 5 (Medium) · your next message carries the handover
+   GPT-6 Sol (Extra) → Claude Sonnet 5.5 (Medium) · your next message carries the handover
    brief`.
 6. **Hold the brief:** `controller.setPendingHandover(brief)` — stored on
    `Session.pendingHandover` and persisted. **Nothing runs.** The new engine sits idle and

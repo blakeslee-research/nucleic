@@ -41,14 +41,14 @@ import Testing
     /// A purpose the host didn't send must fall back to the conservative `general` row rather than
     /// showing nothing — a phone whose classifier is newer than its Mac still has to name a route.
     @Test func unknownPurposeFallsBackToTheGeneralRow() {
-        let catalog = Self.catalog(routes: [Self.route(.general, 4, "claude-sonnet-5")])
-        #expect(catalog.route(purpose: .refactor, level: 4)?.model == "claude-sonnet-5")
+        let catalog = Self.catalog(routes: [Self.route(.general, 4, "claude-sonnet-5-5")])
+        #expect(catalog.route(purpose: .refactor, level: 4)?.model == "claude-sonnet-5-5")
     }
 
     /// …but only within the same level. Borrowing `general` from a *different* rung would show a
     /// route the user's chosen budget never asked for.
     @Test func fallbackNeverCrossesLevels() {
-        let catalog = Self.catalog(routes: [Self.route(.general, 2, "claude-sonnet-5")])
+        let catalog = Self.catalog(routes: [Self.route(.general, 2, "claude-sonnet-5-5")])
         #expect(catalog.route(purpose: .refactor, level: 5) == nil)
     }
 

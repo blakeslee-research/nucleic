@@ -58,7 +58,7 @@ struct IntelligenceRail: View {
     /// The draft. Its edits pause the shimmer (a control that keeps twinkling under the sentence
     /// you're typing is noise), which resumes after three quiet seconds — the Mac's rule exactly.
     var composerText: String = ""
-    /// What this stop currently resolves to ("Sonnet 5, effort high"), folded into the
+    /// What this stop currently resolves to ("Sonnet 5.5, effort high"), folded into the
     /// accessibility value so VoiceOver learns the consequence of a stop without hunting for the
     /// separate route line.
     var routeDescription: String? = nil

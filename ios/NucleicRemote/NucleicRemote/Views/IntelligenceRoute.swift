@@ -43,7 +43,7 @@ struct IntelligenceRouteLine: View {
 
     private var railLeadingInset: CGFloat { railNubSize / 2 - railTrackHeight / 2 }
 
-    /// "Sonnet 5 · High" — just the concrete pair, not the stop's name ("Balanced", "Deep", …),
+    /// "Sonnet 5.5 · High" — just the concrete pair, not the stop's name ("Balanced", "Deep", …),
     /// which the rail above already shows. Orchestra states its mode rather than a pair — the
     /// supervisor model isn't the interesting fact there.
     private var summary: String {
