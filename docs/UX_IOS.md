@@ -139,7 +139,7 @@ three rows, in reach order: **context → what → how much.**
 │ 📁 auth-refactor              ⚡Auto   ⋯  │  context (project, Auto, rare settings)
 │ 📎 │ Send a follow-up…             ⏹  ⬆︎ │  the field
 │ ●━━━━━━━━━━━━━━◗· ·          ⁘           │  the Intelligence rail
-│ Balanced · Sonnet 5 · High            ⌄   │  the route line (also the menu)
+│ Balanced · Sonnet 5.5 · High          ⌄   │  the route line (also the menu)
 └──────────────────────────────────────────┘
 ```
 

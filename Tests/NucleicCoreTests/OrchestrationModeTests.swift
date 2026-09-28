@@ -74,7 +74,7 @@ struct OrchestrationModeTests {
     @Test func intelligentWorkerSentinelIsRecognizedAndIsNotASKU() {
         #expect(OrchestrationMode.isIntelligentWorkerModel(OrchestrationMode.intelligentWorkerModel))
         #expect(OrchestrationMode.isIntelligentWorkerModel("  Nucleic-Intelligent  "))
-        #expect(OrchestrationMode.isIntelligentWorkerModel("claude-sonnet-5") == false)
+        #expect(OrchestrationMode.isIntelligentWorkerModel("claude-sonnet-5-5") == false)
         #expect(OrchestrationMode.isIntelligentWorkerModel(nil) == false)
         // No provider claims it — which is exactly why it must never be passed through as `--model`.
         #expect(BackendID.forModel(OrchestrationMode.intelligentWorkerModel) == nil)

@@ -44,7 +44,7 @@ extension RemoteStore {
         return intelligenceCatalog.route(purpose: verdict.purpose, level: level)
     }
 
-    /// The route spoken to VoiceOver as part of the rail's value ("Sonnet 5, effort High"), so
+    /// The route spoken to VoiceOver as part of the rail's value ("Sonnet 5.5, effort High"), so
     /// assistive tech learns what a stop will actually run without navigating to the route line.
     func intelligenceRouteDescription(for draft: String, level: Int) -> String? {
         guard let route = intelligenceRoute(for: draft, level: level) else { return nil }
