@@ -13,8 +13,8 @@ enum HydrangeaStorageModeLoopbackError: Error {
 
 final class LoopbackMember: @unchecked Sendable {
     fileprivate final class Settings: @unchecked Sendable {
-        let role: HydrangeaStorageRole
         private let lock = NSLock()
+        private var roleValue: HydrangeaStorageRole
         private var capBytesValue: UInt64?
         private var acceptsValue: Bool
         private var remainingBytesValue: UInt64?
@@ -23,18 +23,23 @@ final class LoopbackMember: @unchecked Sendable {
             role: HydrangeaStorageRole, capBytes: UInt64?, accepts: Bool,
             remainingBytes: UInt64?
         ) {
-            self.role = role
+            self.roleValue = role
             self.capBytesValue = capBytes
             self.acceptsValue = accepts
             self.remainingBytesValue = remainingBytes
         }
 
+        var role: HydrangeaStorageRole { lock.withLock { roleValue } }
         var capBytes: UInt64? { lock.withLock { capBytesValue } }
         var accepts: Bool { lock.withLock { acceptsValue } }
         var remainingBytes: UInt64? { lock.withLock { remainingBytesValue } }
 
         func setCapBytes(_ value: UInt64?) {
             lock.withLock { capBytesValue = value }
+        }
+
+        func setRole(_ value: HydrangeaStorageRole) {
+            lock.withLock { roleValue = value }
         }
 
         func setAdvertisement(accepts: Bool, remainingBytes: UInt64?) {
@@ -46,7 +51,7 @@ final class LoopbackMember: @unchecked Sendable {
     }
 
     let deviceID: String
-    let role: HydrangeaStorageRole
+    var role: HydrangeaStorageRole { settings.role }
     let root: URL
     let store: HydrangeaShardStore
     let policy: HydrangeaStoragePolicy
@@ -59,7 +64,6 @@ final class LoopbackMember: @unchecked Sendable {
         settings: Settings
     ) {
         self.deviceID = deviceID
-        self.role = settings.role
         self.root = root
         self.store = store
         self.policy = policy
@@ -69,6 +73,12 @@ final class LoopbackMember: @unchecked Sendable {
 
     func setCapBytes(_ value: UInt64?) {
         settings.setCapBytes(value)
+    }
+
+    /// Changes the storage mode the member advertises and admits under. Takes effect on the
+    /// next `refreshRosters`, as a real settings change does on the next placement roster.
+    func setRole(_ value: HydrangeaStorageRole) {
+        settings.setRole(value)
     }
 
     func projectDirectoryExists(_ projectUUID: UUID) -> Bool {

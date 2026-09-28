@@ -204,7 +204,27 @@ public actor HydrangeaSyncCoordinator {
     private var verifiedOwnersByHead: [HydrangeaStoredHeadKey: VerifiedOwner] = [:]
     private var declinedNotAssigned: Set<HydrangeaStoredHeadKey> = []
     private var deferredForDiskCap: [HydrangeaStoredHeadKey: HydrangeaDiskCapDeferral] = [:]
-    private var deferredBulk: Set<HydrangeaStoredHeadKey> = []
+    private struct DeferredBulkChain: Sendable {
+        var target: HydrangeaHead
+        var ownerDeviceID: String
+    }
+
+    /// Chains too large for the bounded steady-state planner, with the verified owner the hold
+    /// decision was made against, so `backfillDeferredBulkChains` can re-decide without re-walking.
+    private var deferredBulk: [HydrangeaStoredHeadKey: DeferredBulkChain] = [:]
+    /// Per-project back-off for bulk back-fill that failed or left a chain behind, so a holder
+    /// that cannot serve the closure is not re-walked on every reconcile tick.
+    private var bulkBackfillBackoff: [UUID: (failures: Int, retryAt: Date)] = [:]
+    /// Chains that are ahead of us but whose project key this member does not hold yet. Mirroring
+    /// needs the key to walk the chain; these are re-offered once the key arrives.
+    private var deferredKeyMissing: Set<HydrangeaStoredHeadKey> = []
+    /// Chains that arrived while every slot was busy or their lane was already in flight. The
+    /// newest target per lane wins; whichever sync frees a slot drains the queue.
+    private var queuedChains: [HydrangeaStoredHeadKey: QueuedChain] = [:]
+    private struct QueuedChain: Sendable {
+        var target: HydrangeaHead
+        var holders: [String]
+    }
     /// Chains whose payload landed but whose holding-ledger write failed. The head is deliberately
     /// *not* advanced for these, so the next reconcile sees the chain as still behind and retries
     /// the whole admit → write → advance sequence.
@@ -264,6 +284,106 @@ public actor HydrangeaSyncCoordinator {
         }
     }
 
+    /// Re-offer every head retained from connected peers' last full reports, without a network
+    /// round trip. Heads are state (§8.2), so the answer to "what should I hold now?" after a
+    /// policy, budget, roster or key change is already here: chains declined as not-assigned,
+    /// deferred for disk cap or awaiting a key simply run through admission again. Without this,
+    /// flipping a member to All Copies waited for the next periodic reconcile to take effect.
+    public func reofferObservedHeads() async {
+        let connected = connectedPeers()
+        for peer in connected {
+            guard let observation = peerObservations[peer], observation.connected else { continue }
+            let holders = [peer] + connected.filter { $0 != peer }
+            for project in observation.projects.values {
+                for (storedKey, head) in project.heads.sorted(by: {
+                    Self.storedHeadKeyLessThan($0.key, $1.key)
+                }) where !project.conflictedKeys.contains(storedKey) {
+                    guard !Task.isCancelled else { return }
+                    await syncChainIfNeeded(to: head, holders: holders)
+                }
+            }
+        }
+    }
+
+    /// Pull the chains the steady-state planner deferred as bulk, on the members that must hold
+    /// the whole project anyway: its owner and pinned (All Copies) members. Back-fill walks with
+    /// the larger manifest bound and does not pass capacity admission, which is right for exactly
+    /// those two — owner bytes and an All Copies member are uncapped — and wrong for an Optimized
+    /// replica, whose bulk chains stay deferred for an explicit Fetch Copies.
+    ///
+    /// A project whose pass fails, or leaves a deferred lane behind, backs off exponentially so
+    /// a holder that cannot serve the closure is not re-walked on every reconcile. Returns the
+    /// projects this pass brought current.
+    @discardableResult
+    public func backfillDeferredBulkChains(
+        candidates: [String], now: Date = Date()
+    ) async -> [UUID] {
+        guard !deferredBulk.isEmpty, !candidates.isEmpty else { return [] }
+        var eligible: [UUID: HydrangeaHoldDecision] = [:]
+        for (storedKey, chain) in deferredBulk.sorted(by: {
+            Self.storedHeadKeyLessThan($0.key, $1.key)
+        }) {
+            let projectUUID = storedKey.streamKey.projectUUID
+            switch await holdDecision(projectUUID, chain.ownerDeviceID) {
+            case .notAssigned:
+                deferredBulk.removeValue(forKey: storedKey)
+                declinedNotAssigned.insert(storedKey)
+            case .owner:
+                eligible[projectUUID] = .owner
+            case .pinned:
+                if eligible[projectUUID] == nil { eligible[projectUUID] = .pinned }
+            case .replica, .unknown:
+                continue
+            }
+        }
+
+        // A project this member evicted on purpose comes back only through an explicit Fetch
+        // Copies or the producer's evicted guard; re-pulling it here would undo the eviction that
+        // freed the space. An unreadable eviction history fails closed the same way.
+        guard let evicted = await store.locallyEvictedProjects() else { return [] }
+        var current: [UUID] = []
+        for (projectUUID, decision) in eligible.sorted(by: {
+            $0.key.uuidString < $1.key.uuidString
+        }) where !evicted.contains(projectUUID) {
+            guard !Task.isCancelled else { break }
+            if let backoff = bulkBackfillBackoff[projectUUID], backoff.retryAt > now { continue }
+            var completed = false
+            do {
+                // Same order as a steady-state chain: the ledger write is what makes these bytes
+                // counted bytes, so it precedes the heads the back-fill advances.
+                try await ledgerWriter(projectUUID, decision, now)
+                switch try await ensureProjectCurrent(
+                    projectUUID: projectUUID, candidates: candidates, progress: { _ in })
+                {
+                case .ready, .nothingToRestore: completed = true
+                case .needsDirectLink: completed = false
+                }
+            } catch {}
+            let localHeads = await store.writerHeads(projectUUID: projectUUID)
+            for (storedKey, chain) in deferredBulk
+            where storedKey.streamKey.projectUUID == projectUUID {
+                if let local = localHeads[storedKey], !Self.headIsBehind(local, chain.target) {
+                    deferredBulk.removeValue(forKey: storedKey)
+                }
+            }
+            let behind = deferredBulk.keys.contains { $0.streamKey.projectUUID == projectUUID }
+            if completed && !behind {
+                bulkBackfillBackoff.removeValue(forKey: projectUUID)
+                current.append(projectUUID)
+            } else {
+                let failures = (bulkBackfillBackoff[projectUUID]?.failures ?? 0) + 1
+                let delay = min(
+                    Self.bulkBackfillBaseBackoff * pow(2, Double(min(failures - 1, 16))),
+                    Self.bulkBackfillMaxBackoff)
+                bulkBackfillBackoff[projectUUID] = (failures, now.addingTimeInterval(delay))
+            }
+        }
+        return current
+    }
+
+    static let bulkBackfillBaseBackoff: TimeInterval = 60
+    static let bulkBackfillMaxBackoff: TimeInterval = 3_600
+
     /// Atomically replace one peer's full head snapshot for a project. Omitted streams are
     /// removed. An equal-position manifest rewrite is kept as a conflict until the next clean
     /// full reply, so equivocation cannot become holder evidence merely by winning dictionary
@@ -284,6 +404,12 @@ public actor HydrangeaSyncCoordinator {
 
     public func markPeerConnected(_ peer: String) {
         peerObservations[peer, default: PeerObservation()].connected = true
+    }
+
+    /// Peers currently marked connected, sorted — the holder candidates for a refresh that runs
+    /// outside a reconcile pass.
+    public func connectedPeers() -> [String] {
+        peerObservations.filter { $0.value.connected }.keys.sorted()
     }
 
     /// Fetches fresh, project-scoped head state at the eviction decision edge. The caller must
@@ -449,17 +575,24 @@ public actor HydrangeaSyncCoordinator {
     public func chainsAwaitingDirectLink() -> Set<HydrangeaStoredHeadKey> { deferredAwaitingDirect }
 
     /// Placement declines are expected policy outcomes. The caller re-offers observed targets
-    /// through `reconcile` after any roster or policy change.
+    /// through ``reofferObservedHeads()`` after any roster or policy change.
     public func chainsDeclinedNotAssigned() -> Set<HydrangeaStoredHeadKey> { declinedNotAssigned }
 
-    /// Capacity failures remain retryable. Budget and storage changes trigger the caller's
-    /// ordinary reconcile pass, which re-offers the retained peer-head state.
+    /// Capacity failures remain retryable. Budget and storage changes make the caller re-offer
+    /// the retained peer-head state through ``reofferObservedHeads()``.
     public func chainsAwaitingDiskBudget() -> [HydrangeaStoredHeadKey: HydrangeaDiskCapDeferral] {
         deferredForDiskCap
     }
 
-    /// Chains too large for the bounded steady-state planner are left for explicit back-fill.
-    public func chainsDeferredBulk() -> Set<HydrangeaStoredHeadKey> { deferredBulk }
+    /// Chains too large for the bounded steady-state planner. Owner and pinned members pull them
+    /// through ``backfillDeferredBulkChains(candidates:now:)``; replicas wait for explicit back-fill.
+    public func chainsDeferredBulk() -> Set<HydrangeaStoredHeadKey> { Set(deferredBulk.keys) }
+
+    /// Chains ahead of us whose project key has not arrived. Re-offered when it does.
+    public func chainsAwaitingProjectKey() -> Set<HydrangeaStoredHeadKey> { deferredKeyMissing }
+
+    /// Chains waiting for a free sync slot (or for their lane's in-flight sync to finish).
+    public func chainsQueued() -> Set<HydrangeaStoredHeadKey> { Set(queuedChains.keys) }
 
     /// Chains whose holding-ledger write failed after the payload landed. The head was not
     /// advanced, so the ordinary reconcile pass retries them like any other chain that is behind.
@@ -620,26 +753,78 @@ public actor HydrangeaSyncCoordinator {
     }
 
     private func syncChainIfNeeded(to target: HydrangeaHead, holders: [String]) async {
+        guard await chainNeedsSync(target) else { return }
+        enqueueChain(target, holders: holders)
+        await drainQueuedChains()
+    }
+
+    /// Whether `target` is worth a chain sync right now. Records a missing project key rather
+    /// than dropping the chain on the floor.
+    private func chainNeedsSync(_ target: HydrangeaHead) async -> Bool {
         let storedKey = HydrangeaStoredHeadKey(head: target)
         let streamKey = storedKey.streamKey
         // §10 fencing at the door: a target at or below our head is nothing to do; a
         // stale-generation target must never advance us.
-        if let local = await store.writerHeads(projectUUID: streamKey.projectUUID)[storedKey] {
-            let ahead =
-                target.ownerGeneration > local.ownerGeneration
-                || (target.ownerGeneration == local.ownerGeneration
-                    && target.snapshotSeq > local.snapshotSeq)
-            guard ahead else { return }
+        if let local = await store.writerHeads(projectUUID: streamKey.projectUUID)[storedKey],
+            !Self.headIsBehind(local, target)
+        {
+            deferredKeyMissing.remove(storedKey)
+            return false
         }
         // Mirroring requires the project key: chain walking decrypts manifests to find
-        // parents (§8.2 step 2). A keyless member reports `keyMissing` via gossip instead.
-        guard keyProvider(streamKey.projectUUID) != nil else { return }
-        guard activeCount < maxConcurrentChains, !inFlight.contains(storedKey) else { return }
-        inFlight.insert(storedKey)
+        // parents (§8.2 step 2). A keyless member reports `keyMissing` via gossip instead, and
+        // keeps the lane here so the key's arrival can re-offer it.
+        guard keyProvider(streamKey.projectUUID) != nil else {
+            deferredKeyMissing.insert(storedKey)
+            return false
+        }
+        deferredKeyMissing.remove(storedKey)
+        return true
+    }
+
+    /// One pending target per lane: a newer head replaces an older one, and the holders of both
+    /// stay candidates.
+    private func enqueueChain(_ target: HydrangeaHead, holders: [String]) {
+        let storedKey = HydrangeaStoredHeadKey(head: target)
+        guard var queued = queuedChains[storedKey] else {
+            queuedChains[storedKey] = QueuedChain(target: target, holders: holders)
+            return
+        }
+        if Self.headIsBehind(queued.target, target) {
+            queued.target = target
+            queued.holders = holders + queued.holders.filter { !holders.contains($0) }
+        } else {
+            queued.holders += holders.filter { !queued.holders.contains($0) }
+        }
+        queuedChains[storedKey] = queued
+    }
+
+    /// Claim a slot if one is free and run queued chains until none is runnable. A chain whose
+    /// lane is in flight stays queued; the sync holding that lane picks it up when it finishes,
+    /// because releasing the lane and taking the next chain happen with no suspension between.
+    /// Previously a chain arriving at a full coordinator was silently dropped until the next
+    /// periodic reconcile happened to offer it again.
+    private func drainQueuedChains() async {
+        guard activeCount < maxConcurrentChains else { return }
         activeCount += 1
-        await runChainSync(target: target, holders: holders)
-        inFlight.remove(storedKey)
-        activeCount -= 1
+        defer { activeCount -= 1 }
+        while !Task.isCancelled, let chain = takeRunnableChain() {
+            let storedKey = HydrangeaStoredHeadKey(head: chain.target)
+            if await chainNeedsSync(chain.target) {
+                await runChainSync(target: chain.target, holders: chain.holders)
+            }
+            inFlight.remove(storedKey)
+        }
+    }
+
+    private func takeRunnableChain() -> QueuedChain? {
+        guard let storedKey = queuedChains.keys
+            .filter({ !inFlight.contains($0) })
+            .min(by: Self.storedHeadKeyLessThan),
+            let chain = queuedChains.removeValue(forKey: storedKey)
+        else { return nil }
+        inFlight.insert(storedKey)
+        return chain
     }
 
     private func runChainSync(target: HydrangeaHead, holders: [String]) async {
@@ -661,12 +846,16 @@ public actor HydrangeaSyncCoordinator {
         let decision = await holdDecision(projectUUID, owner.ownerDeviceID)
         switch decision {
         case .notAssigned:
+            // A decline supersedes whatever deferral an earlier assignment left behind: those
+            // are retry queues for chains this member should hold, and it no longer should.
             declinedNotAssigned.insert(storedKey)
+            deferredForDiskCap.removeValue(forKey: storedKey)
+            deferredBulk.removeValue(forKey: storedKey)
             return
         case .unknown:
             return
         case .owner, .pinned, .replica:
-            break
+            declinedNotAssigned.remove(storedKey)
         }
 
         let preflight = await preflightSegment(
@@ -677,8 +866,10 @@ public actor HydrangeaSyncCoordinator {
         switch preflight {
         case .ready(let entries):
             segment = entries
+            deferredBulk.removeValue(forKey: storedKey)
         case .deferredBulk:
-            deferredBulk.insert(storedKey)
+            deferredBulk[storedKey] = DeferredBulkChain(
+                target: target, ownerDeviceID: owner.ownerDeviceID)
             return
         case .unavailable:
             return
@@ -704,16 +895,12 @@ public actor HydrangeaSyncCoordinator {
             // Admitting it through the capacity gate deferred a user's own sessions from syncing
             // to their own machine whenever the cap was full of mirrored replicas.
             reservation = nil
-            declinedNotAssigned.remove(storedKey)
             deferredForDiskCap.removeValue(forKey: storedKey)
-            deferredBulk.remove(storedKey)
         } else {
             switch await capacityAdmission(plan) {
             case .admitted(let admitted):
                 reservation = admitted
-                declinedNotAssigned.remove(storedKey)
                 deferredForDiskCap.removeValue(forKey: storedKey)
-                deferredBulk.remove(storedKey)
             case .deferredDiskCap(let requiredBytes, let availableBytes):
                 deferredForDiskCap[storedKey] = HydrangeaDiskCapDeferral(
                     target: target, requiredBytes: requiredBytes, availableBytes: availableBytes,
@@ -1659,7 +1846,19 @@ public actor HydrangeaSyncCoordinator {
         } else {
             try await advanceBackfilledHeads(advances)
         }
-        deferredAwaitingDirect.subtract(Set(selectedHeads.keys).union(resolvedHeads.keys))
+        let backfilledKeys = Set(selectedHeads.keys).union(resolvedHeads.keys)
+        deferredAwaitingDirect.subtract(backfilledKeys)
+        if staging == nil {
+            // Published heads settle any bulk deferral they reached; a staged restore has not
+            // published anything yet, so its lanes stay deferred until commit.
+            for storedKey in backfilledKeys {
+                if let chain = deferredBulk[storedKey], let head = resolvedHeads[storedKey]
+                    ?? selectedHeads[storedKey], !Self.headIsBehind(head, chain.target)
+                {
+                    deferredBulk.removeValue(forKey: storedKey)
+                }
+            }
+        }
         progress(.materializing)
 
         let locator: String

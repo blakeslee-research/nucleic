@@ -44,9 +44,13 @@ struct StartChatComposer: View {
     @State private var autoOverride: Bool?
     @State private var model: String?
     @State private var effort = MobileEfforts.fallback
-    /// The Intelligence rail's stop for the chat about to start. Seeded from the remembered
-    /// per-project choice (falling back to the host's default) once a project resolves.
+    /// The Intelligence rail's stop for the chat about to start. Opens at the host's default each
+    /// time, the same stop the Mac's new-chat composer opens at.
     @State private var intelligence = IntelligenceLevel.fallback.rawValue
+    /// Whether the rail has been seeded from the host's catalog for this composer. The catalog is
+    /// re-sent whenever the host's routing posture moves. Seeding only once keeps that from
+    /// resetting a stop the user just picked.
+    @State private var seededIntelligence = false
     /// Orchestra — the constellation past Max. Mirrored into `effort` as the wire sentinel on
     /// change, so the existing start path carries it unchanged.
     @State private var orchestra = false
@@ -111,13 +115,19 @@ struct StartChatComposer: View {
         // Mac composer's `effectiveBranch`), rather than sitting as an empty placeholder.
         .onAppear(perform: syncToProject)
         .onChange(of: projectID) { _, _ in syncToProject() }
-        // Restore the rail once the host's ladder is in hand. Keyed on the catalog because it
-        // arrives with the welcome, often after this view first appears — seeding on `onAppear`
-        // alone would clamp a remembered stop against an empty ladder and fall back to the default.
+        // Open the rail at the host's default once the host's ladder is in hand, as the Mac's
+        // new-chat composer does. Keyed on the catalog because it arrives with the welcome, often
+        // after this view first appears. A later catalog only moves the rail if its stop left the
+        // ladder.
         .task(id: store.intelligenceCatalog) {
             guard store.routesIntelligence else { return }
-            intelligence = store.newChatIntelligenceLevel
-            orchestra = store.newChatOrchestra
+            if !seededIntelligence {
+                seededIntelligence = true
+                intelligence = store.defaultIntelligenceLevel
+                orchestra = false
+            } else if store.intelligenceCatalog.level(intelligence) == nil {
+                intelligence = store.defaultIntelligenceLevel
+            }
         }
         // Orchestra is a rail position on screen but the effort sentinel on the wire; keep the two
         // in step here so the start path below needs no special case.
@@ -125,11 +135,6 @@ struct StartChatComposer: View {
             effort = on
                 ? store.modelCatalog.orchestraSentinelOrFallback
                 : (store.modelCatalog.offeredEfforts(forModel: model).last ?? MobileEfforts.fallback)
-            store.setNewChatOrchestra(on)
-        }
-        // One remembered stop for the composer, not one per project — see `newChatIntelligenceLevel`.
-        .onChange(of: intelligence) { _, level in
-            store.setNewChatIntelligenceLevel(level)
         }
         // Switching to a model with a lower effort cap can't leave an unsupported level selected.
         .onChange(of: model) { _, newModel in

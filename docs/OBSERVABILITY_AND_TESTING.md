@@ -253,6 +253,22 @@ config in the repo), the **privacy-lint** (A.2) that would fail on `.public` ove
 values, and a strict-concurrency build gate. The package already builds under Swift 6 strict
 concurrency locally; what's missing is anything that *enforces* it on a push.
 
+### B.11 Drills: rehearsing emergencies (specified 2026-09-27, not built)
+
+[AGENT_EVACUATION R19](AGENT_EVACUATION.md#r19-drills-rehearsing-emergencies) specifies a dev-only
+system for simulating what makes the mesh move sessions automatically: a low battery, a closed lid,
+an OS shutdown, a runner SIGTERM, or a host that crashes, freezes or is partitioned. It fits the
+tiers above:
+- **Tier 0 and Tier 1.** One scenario file runs through the pure trigger and ranking functions, and
+  through the fake mesh on virtual time. Both run in `make test`. Virtual time needs B.2's rule
+  applied to every evacuation and resuscitation timer: they read the node's injected
+  `HydrangeaNodeClock`, never `Date()` or `Task.sleep`.
+- **Live drills.** The same scenario runs against a dev build, or a disposable drill mesh of
+  `nucleicd` nodes with fake-claude as the backend. Like Tier 3, live drills are opt-in and manual.
+  Unlike Tier 3, they need no credentials and cost no tokens.
+- **Recorder.** It captures real power events into scenario files, the same capture-to-fixture loop
+  as §C.
+
 ---
 
 ## C. The loop that ties it together

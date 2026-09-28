@@ -18,6 +18,37 @@
 > materialization tier and additive capability/presence fields. Old peers decode them as false or
 > empty; `SyncProtocol.version` and the existing transfer protocol remain unchanged.
 
+> **Evacuation amendment (2026-09-26).** [AGENT_EVACUATION.md](../../docs/AGENT_EVACUATION.md) specifies
+> moving every session off a host that is leaving (low battery, lid closed off AC, a runner being
+> stopped). It is not started. Four statements below were already out of date:
+>
+> - **§3 is node-owned.** `rebalanceHydrangeaSession` no longer exists. The sweep, its 3 s
+>   debounce, the 120 s cooldown and the single-flight guard live on the node
+>   ([`HydrangeaNodeRebalance.swift`](../Sources/HydrangeaNode/Dispatch/HydrangeaNodeRebalance.swift)).
+>   The app only lists eligible sessions (`AppStore.nodeRebalanceCandidates`). A candidate needs a
+>   persisted origin, so a Here session never rebalances.
+> - **§4, native transcripts.** The shard layer now mirrors them, but the importer adopts only the
+>   canonical mirror, so they still stream. Adopting them is AGENT_EVACUATION R9.
+> - **§6, autoship.** Autoship chats are excluded from rebalance only. The transfer accepts them,
+>   so a manual move works.
+> - **§6, "no such wire verb".** It exists: `requestSessionTransfer` asks an owner to move a
+>   session, gated by `canTransferOnRequest`. The owner's `requireTransferPeer`
+>   ([ConnectionHandler.swift:993](../Sources/HydrangeaMesh/ConnectionHandler.swift))
+>   accepts it only from a `.control` peer that can own sessions, so a phone's request is refused.
+>
+> When evacuation lands, it changes these:
+>
+> - **§1 and §7, Here sessions.** Evacuation moves them, because it is not optimization: the host
+>   is leaving. It also moves autoship chats once their merge pipeline finishes. Its only excluded
+>   refuge is the departing host, so a Hydrangea session can land on its origin; §1's invariant 1
+>   binds dispatch and rebalance, not evacuation. The return hand-off (R12) offers to bring
+>   evacuees home, which honours the Here choice.
+> - **§6, load signal.** The battery field §6 anticipates is R8: `powerSource`, `batteryBucket`,
+>   `alwaysOn` and a `departing` notice on `RunnerPresence`. Every scorer skips a departing host.
+> - **§6, the phone.** R12 adds `requestEvacuation`, which a phone may send.
+> - **§6, sessions that stay where they land.** An evacuation reports each one as stranded, with
+>   its reason (R13). Resuscitation is their fallback once its fence exists.
+
 ## 1. What it is
 
 > **Amended 2026-07-21: Hydrangea is mandatory.** The mesh stack — pairing, presence, casts,

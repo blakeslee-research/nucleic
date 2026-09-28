@@ -30,6 +30,7 @@ struct HydrangeaSyncCoordinatorAdmissionTests {
         private var ownersValue: [String] = []
         private var ledgerResult: (HydrangeaHoldDecision, Bool, Bool, Bool)?
         private var ledgerFailing = false
+        private var keyHeldValue = true
         private var expected: (String?, String?, HydrangeaStreamKey?) = (nil, nil, nil)
 
         func addManifest(_ id: String, _ blob: Data) {
@@ -109,6 +110,12 @@ struct HydrangeaSyncCoordinatorAdmissionTests {
             lock.withLock { ledgerFailing }
         }
 
+        func setKeyHeld(_ held: Bool) {
+            lock.withLock { keyHeldValue = held }
+        }
+
+        var keyHeld: Bool { lock.withLock { keyHeldValue } }
+
         func resetRequests() {
             lock.withLock {
                 manifestRequestsValue = 0
@@ -163,7 +170,7 @@ struct HydrangeaSyncCoordinatorAdmissionTests {
 
     private func makeCoordinator(
         root: URL, probe: Probe, relayPayloadLimit: UInt64 = UInt64.max,
-        servedHeads: [HydrangeaHead] = []
+        servedHeads: [HydrangeaHead] = [], maxConcurrentChains: Int = 3
     ) -> (HydrangeaShardStore, HydrangeaSyncCoordinator) {
         let store = HydrangeaShardStore(root: root, keyProvider: { [key] _ in key })
         let transport = HydrangeaSyncCoordinator.PeerTransport(
@@ -172,7 +179,8 @@ struct HydrangeaSyncCoordinatorAdmissionTests {
             fetchShards: { _, _, ids in probe.fetchShards(ids) },
             transportClass: { peer in probe.transportClass(peer) })
         let coordinator = HydrangeaSyncCoordinator(
-            store: store, keyProvider: { [key] _ in key }, transport: transport,
+            store: store, keyProvider: { [key] _ in probe.keyHeld ? key : nil },
+            transport: transport, maxConcurrentChains: maxConcurrentChains,
             relayPayloadLimit: relayPayloadLimit,
             holdDecision: { _, owner in probe.decision(owner: owner) },
             capacityAdmission: { plan in
@@ -446,6 +454,141 @@ struct HydrangeaSyncCoordinatorAdmissionTests {
         #expect(await store.manifestBlob(
             id: target.manifestID, projectUUID: projectUUID) == nil)
         #expect(await store.heads(projectUUID: projectUUID)[target.head.key] == nil)
+    }
+
+    @Test func pinnedMemberBackfillsDeferredBulkChainButReplicaDoesNot() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let probe = Probe()
+        probe.setDecision(.replica)
+        var parent: String?
+        var newest: Fixture?
+        for sequence in UInt64(1)...UInt64(4_097) {
+            let made = try fixture(
+                probe: probe, sequence: sequence, parent: parent, payload: nil)
+            parent = made.manifestID
+            newest = made
+        }
+        let target = try #require(newest)
+        let storedKey = HydrangeaStoredHeadKey(head: target.head)
+        let (store, coordinator) = makeCoordinator(
+            root: root, probe: probe, servedHeads: [target.head])
+
+        await coordinator.observeHeadAdvanced(target.head, from: "direct")
+        #expect(await coordinator.chainsDeferredBulk() == [storedKey])
+
+        // An Optimized replica's bulk chain bypasses capacity admission if back-filled, so it
+        // stays deferred for an explicit Fetch Copies.
+        probe.resetRequests()
+        #expect(await coordinator.backfillDeferredBulkChains(candidates: ["direct"]).isEmpty)
+        #expect(await coordinator.chainsDeferredBulk() == [storedKey])
+        #expect(probe.manifestRequests == 0)
+        #expect(await store.heads(projectUUID: projectUUID)[target.head.key] == nil)
+
+        // Flipping the member to All Copies makes the same deferred chain its to hold.
+        probe.setDecision(.pinned)
+        #expect(
+            await coordinator.backfillDeferredBulkChains(candidates: ["direct"])
+                == [projectUUID])
+        #expect(await coordinator.chainsDeferredBulk().isEmpty)
+        #expect(await store.heads(projectUUID: projectUUID)[target.head.key] == target.head)
+        #expect(probe.ledger?.0 == .pinned)
+    }
+
+    @Test func notAssignedBulkChainMovesToDeclinedInsteadOfBackfilling() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let probe = Probe()
+        probe.setDecision(.replica)
+        var parent: String?
+        var newest: Fixture?
+        for sequence in UInt64(1)...UInt64(4_097) {
+            let made = try fixture(
+                probe: probe, sequence: sequence, parent: parent, payload: nil)
+            parent = made.manifestID
+            newest = made
+        }
+        let target = try #require(newest)
+        let storedKey = HydrangeaStoredHeadKey(head: target.head)
+        let (store, coordinator) = makeCoordinator(
+            root: root, probe: probe, servedHeads: [target.head])
+        await coordinator.observeHeadAdvanced(target.head, from: "direct")
+        #expect(await coordinator.chainsDeferredBulk() == [storedKey])
+
+        probe.setDecision(.notAssigned)
+        #expect(await coordinator.backfillDeferredBulkChains(candidates: ["direct"]).isEmpty)
+        #expect(await coordinator.chainsDeferredBulk().isEmpty)
+        #expect(await coordinator.chainsDeclinedNotAssigned() == [storedKey])
+        #expect(await store.heads(projectUUID: projectUUID)[target.head.key] == nil)
+    }
+
+    @Test func keylessChainIsTrackedAndReofferedOnceTheKeyArrives() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let probe = Probe()
+        probe.setKeyHeld(false)
+        let made = try fixture(probe: probe)
+        let storedKey = HydrangeaStoredHeadKey(head: made.head)
+        let (store, coordinator) = makeCoordinator(root: root, probe: probe)
+
+        await coordinator.observeHeadAdvanced(made.head, from: "direct")
+        #expect(await coordinator.chainsAwaitingProjectKey() == [storedKey])
+        #expect(probe.manifestRequests == 0)
+        #expect(await store.heads(projectUUID: projectUUID)[made.head.key] == nil)
+
+        probe.setKeyHeld(true)
+        await coordinator.reofferObservedHeads()
+        #expect(await coordinator.chainsAwaitingProjectKey().isEmpty)
+        #expect(await store.heads(projectUUID: projectUUID)[made.head.key] == made.head)
+    }
+
+    @Test func reofferAdmitsChainsDeclinedBeforeAPolicyChange() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let probe = Probe()
+        probe.setDecision(.notAssigned)
+        let made = try fixture(probe: probe)
+        let (store, coordinator) = makeCoordinator(root: root, probe: probe)
+
+        await coordinator.observeHeadAdvanced(made.head, from: "direct")
+        #expect(
+            await coordinator.chainsDeclinedNotAssigned()
+                == [HydrangeaStoredHeadKey(head: made.head)])
+
+        // No new push and no reconcile: the retained observation alone carries the chain once
+        // the local policy says to hold it.
+        probe.setDecision(.pinned)
+        await coordinator.reofferObservedHeads()
+        #expect(await coordinator.chainsDeclinedNotAssigned().isEmpty)
+        #expect(await store.heads(projectUUID: projectUUID)[made.head.key] == made.head)
+
+        // A disconnected peer's retained report is not a holder to pull from.
+        let later = try fixture(probe: probe, sequence: 2, parent: made.manifestID)
+        await coordinator.observeHeadAdvanced(later.head, from: "offline")
+        await coordinator.markPeerDisconnected("offline")
+        #expect(await coordinator.connectedPeers() == ["direct"])
+    }
+
+    @Test func chainsBeyondTheConcurrencyCapQueueInsteadOfDropping() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let probe = Probe()
+        let first = try fixture(probe: probe)
+        let second = try fixture(probe: probe, sequence: 2, parent: first.manifestID)
+        let third = try fixture(probe: probe, sequence: 3, parent: second.manifestID)
+        let (store, coordinator) = makeCoordinator(
+            root: root, probe: probe, maxConcurrentChains: 1)
+
+        await withTaskGroup(of: Void.self) { group in
+            for made in [first, second, third] {
+                group.addTask {
+                    await coordinator.observeHeadAdvanced(made.head, from: "direct")
+                }
+            }
+        }
+
+        #expect(await coordinator.chainsQueued().isEmpty)
+        #expect(await store.heads(projectUUID: projectUUID)[third.head.key] == third.head)
     }
 
     /// §Capacity: the byte cap governs what this device holds *for other devices*. Our own

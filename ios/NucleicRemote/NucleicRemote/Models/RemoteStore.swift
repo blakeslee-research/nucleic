@@ -1053,27 +1053,40 @@ final class RemoteStore: ObservableObject {
     /// representative live host (one with a populated catalog, falling back to any live/any host).
     private var contextConnection: HostConnection? {
         if let id = openSessionHostID, let conn = connections[id] { return conn }
-        return connections.values.first { $0.connectivity.isLive && !$0.modelCatalog.groups.isEmpty }
-            ?? connections.values.first { $0.connectivity.isLive }
-            ?? connections.values.first
+        let ordered = orderedConnections
+        return ordered.first { $0.connectivity.isLive && !$0.modelCatalog.groups.isEmpty }
+            ?? ordered.first { $0.connectivity.isLive }
+            ?? ordered.first
+    }
+
+    /// Every connection in a stable order (by host id). Dictionary order changes from launch to
+    /// launch, so reading `connections.values.first` could pick a different Mac each time. With
+    /// several Macs that meant a different catalog, default stop and copy of a chat's summary.
+    private var orderedConnections: [HostConnection] {
+        connections.keys.sorted().compactMap { connections[$0] }
     }
 
     /// A live connection to fall back on for host-agnostic intents (e.g. a project-less to-do
     /// capture, which has no owning Mac).
     private var firstLiveConnection: HostConnection? {
-        connections.values.first { $0.connectivity.isLive } ?? connections.values.first
+        let ordered = orderedConnections
+        return ordered.first { $0.connectivity.isLive } ?? ordered.first
     }
 
     // MARK: Intent routing (mesh P3) — resolve the Mac that owns a session / project / to-do.
 
+    /// Prefers the Mac that still runs the chat. A chat moved between Macs is listed by both: the
+    /// old owner keeps a tombstone (`movedTo` set) that can no longer act on it.
     private func connection(owningSession id: SessionID) -> HostConnection? {
-        connections.values.first { $0.sessions.contains { $0.sessionID == id } }
+        let ordered = orderedConnections
+        return ordered.first { $0.sessions.contains { $0.sessionID == id && $0.movedTo == nil } }
+            ?? ordered.first { $0.sessions.contains { $0.sessionID == id } }
     }
     private func connection(owningProject id: ProjectID) -> HostConnection? {
-        connections.values.first { $0.dashboard.projects.contains { $0.id == id } }
+        orderedConnections.first { $0.dashboard.projects.contains { $0.id == id } }
     }
     private func connection(owningTodo id: TodoID) -> HostConnection? {
-        connections.values.first { $0.dashboard.todos.contains { $0.id == id } }
+        orderedConnections.first { $0.dashboard.todos.contains { $0.id == id } }
     }
     /// Send to every live connection — for host-agnostic pulls (list sessions/dashboard) and as the
     /// safety fallback for an approval whose owning Mac isn't known (a notification-driven decision).
@@ -2039,12 +2052,23 @@ final class RemoteStore: ObservableObject {
 
     /// The flat sessions list: every connected Mac's sessions, deduped by id (ids are globally
     /// unique). Views handle sorting/grouping.
+    /// One summary per chat across every Mac. When two Macs list the same chat, the live owner's
+    /// copy wins over a moved chat's tombstone, since only the owner's copy carries the current
+    /// model, effort and rail stop. Otherwise the first Mac by host id wins, so the pick doesn't
+    /// change from launch to launch.
     private func aggregatedSessions() -> [WireSessionSummary] {
-        var seen = Set<SessionID>()
+        var index: [SessionID: Int] = [:]
         var result: [WireSessionSummary] = []
-        for conn in connections.values {
-            for summary in conn.sessions where seen.insert(summary.sessionID).inserted {
-                result.append(summary)
+        for conn in orderedConnections {
+            for summary in conn.sessions {
+                if let existing = index[summary.sessionID] {
+                    if result[existing].movedTo != nil, summary.movedTo == nil {
+                        result[existing] = summary
+                    }
+                } else {
+                    index[summary.sessionID] = result.count
+                    result.append(summary)
+                }
             }
         }
         return result

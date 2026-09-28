@@ -34,6 +34,10 @@
 # re-run. Some steps (Remote Login, first-launch) may prompt or need Full Disk Access for Terminal.
 
 set -euo pipefail
+# Everything installed here is read or executed by other accounts (the agent's LaunchAgent, Xcode,
+# /usr/local tools). A restrictive inherited umask — a reentrant base's shell ran with 077 — turns
+# every non-`-p` copy and mkdir into a root-only file.
+umask 022
 
 # The account Nucleic logs in as. Must match MacVMSettings.defaultSSHUser; also the account you
 # created in Setup Assistant. Provision under this user even if invoked via sudo.
@@ -701,6 +705,16 @@ else
   # under `set -e`. A base with no agent has no control plane; don't carry on and seal one.
   if [ ! -d "$AGENT_APP_DEST" ]; then
     echo "    ✗ could not install $AGENT_APP_DEST from $AGENT_APP_SRC — aborting." >&2
+    exit 1
+  fi
+  # The LaunchAgent runs this as $AGENT_USER, not root, and modes are outside the code signature: a
+  # bundle copied under a restrictive umask (or `-p` from a source that was) verifies fine and still
+  # fails to spawn with EX_CONFIG. Normalise so the install is right whatever the copy inherited.
+  sudo /usr/sbin/chown -R root:wheel "$AGENT_APP_DEST" || true
+  sudo /bin/chmod -R u=rwX,go=rX "$AGENT_APP_DEST" || true
+  if ! sudo -u "$AGENT_USER" /bin/test -x "$AGENT_APP_DEST/Contents/MacOS/NucleicVMAgent"; then
+    echo "    ✗ $AGENT_APP_DEST is not executable by $AGENT_USER — the agent would never launch." >&2
+    ls -le "$AGENT_APP_DEST/Contents/MacOS" >&2 || true
     exit 1
   fi
   if sudo /usr/bin/codesign -v "$AGENT_APP_DEST" 2>/dev/null; then

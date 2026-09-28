@@ -12,6 +12,15 @@ final class HydrangeaCommittedClient: @unchecked Sendable {
     let pathMonitor: (any HydrangeaPathMonitorRuntime)?
     let appliedPinPlacementCache = HydrangeaAppliedPinPlacementCache()
     var presenceTask: Task<Void, Never>?
+    var presencePumpTask: Task<Void, Never>?
+    /// Replication and transcript mirroring reached from presence. Each is a latest-wins lane, so
+    /// a slow heads fetch never holds up the next `.peersChanged`.
+    let replicationReconciles = HydrangeaLatestWinsLane<[MeshPeer]>()
+    let mirrorReconciles = HydrangeaLatestWinsLane<HydrangeaPeerSnapshot>()
+    /// What the last submission to each lane depended on. Presence re-emits on every remote
+    /// session update; only a change to these keys is worth another reconcile.
+    var lastReplicationKey: HydrangeaReplicationPresenceKey?
+    var lastMirrorKey: [HydrangeaMirrorPresenceKey]?
     var lanAddressTask: Task<Void, Never>?
     var tailnetAddressTask: Task<Void, Never>?
     var hydrangeaReconcileTask: Task<Void, Never>?
@@ -32,6 +41,109 @@ final class HydrangeaCommittedClient: @unchecked Sendable {
         self.runtime = runtime
         self.discovery = discovery
         self.pathMonitor = pathMonitor
+    }
+}
+
+/// A serial lane that runs only the newest submitted value: while one run is in flight, later
+/// submissions replace each other and the survivor runs next. `submit` is synchronous so the
+/// caller's order is the lane's order; an actor hop per submission could reorder them.
+final class HydrangeaLatestWinsLane<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending: (value: Value, run: @Sendable (Value) async -> Void)?
+    private var worker: Task<Void, Never>?
+    private var closed = false
+
+    func submit(_ value: Value, run: @escaping @Sendable (Value) async -> Void) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else { return }
+        pending = (value, run)
+        guard worker == nil else { return }
+        worker = Task { await self.drain() }
+    }
+
+    private func drain() async {
+        while let next = takePending() {
+            await next.run(next.value)
+        }
+    }
+
+    /// Clears `worker` under the same lock that finds nothing pending, so a submission either
+    /// lands before this and is run, or sees no worker and starts one.
+    private func takePending() -> (value: Value, run: @Sendable (Value) async -> Void)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed, let next = pending else {
+            worker = nil
+            return nil
+        }
+        pending = nil
+        return next
+    }
+
+    /// Drops anything pending and waits out the run in flight, so nothing reaches a retired
+    /// generation after this returns.
+    func close() async {
+        let worker: Task<Void, Never>? = lock.withLock {
+            closed = true
+            pending = nil
+            return self.worker
+        }
+        await worker?.value
+    }
+}
+
+/// The presence fields replication reads: candidates and connection state, the placement
+/// roster, and which replication generation they were handed to.
+struct HydrangeaReplicationPresenceKey: Equatable {
+    struct Peer: Equatable {
+        let deviceID: String
+        let connected: Bool
+        let transport: SyncTransportHint?
+        let placement: HydrangeaPlacementPeerAdvertisement
+    }
+
+    let replication: ObjectIdentifier?
+    let peers: [Peer]
+
+    init(replication: HydrangeaReplicationGeneration?, peers: [MeshPeer]) {
+        self.replication = replication.map(ObjectIdentifier.init)
+        self.peers = peers.map {
+            Peer(
+                deviceID: $0.deviceID,
+                connected: $0.connected,
+                transport: $0.transport,
+                placement: $0.hydrangeaPlacementAdvertisement)
+        }
+    }
+}
+
+/// The presence fields `HydrangeaMirrorPolicy` reads: direct-candidate eligibility and each
+/// connected peer's session heads.
+struct HydrangeaMirrorPresenceKey: Equatable {
+    struct Session: Equatable {
+        let sessionID: SessionID
+        let lastSeq: UInt64
+        let revertEpoch: UInt64?
+        let archived: Bool
+    }
+
+    let deviceID: String
+    let connected: Bool
+    let transport: SyncTransportHint?
+    let sessions: [Session]
+
+    init(_ peer: MeshPeer) {
+        deviceID = peer.deviceID
+        connected = peer.connected
+        transport = peer.transport
+        sessions = peer.sessions.map {
+            Session(
+                sessionID: $0.sessionID,
+                lastSeq: $0.lastSeq,
+                revertEpoch: $0.revertEpoch,
+                archived: $0.archived)
+        }
     }
 }
 
@@ -238,9 +350,20 @@ extension HydrangeaNode {
         }
 
         // `PeerClient.start()` may have emitted already. Nobody drains its buffered stream until
-        // after the commit above, so a half-installed client can never reach app state.
-        committed.presenceTask = Task { [weak self] in
+        // after the commit above, so a half-installed client can never reach app state. Every
+        // emission is the complete presence list, so the pump keeps only the newest one: a burst
+        // of remote session updates folds into one snapshot rather than a queue of stale ones.
+        let latestPresence = AsyncStream<[PeerClient.PeerPresence]>.makeStream(
+            bufferingPolicy: .bufferingNewest(1))
+        committed.presencePumpTask = Task {
             for await peers in presenceStream {
+                guard !Task.isCancelled else { break }
+                latestPresence.continuation.yield(peers)
+            }
+            latestPresence.continuation.finish()
+        }
+        committed.presenceTask = Task { [weak self] in
+            for await peers in latestPresence.stream {
                 guard !Task.isCancelled else { return }
                 await self?.receivePeerPresence(peers, generationID: generationID)
             }
@@ -400,11 +523,15 @@ extension HydrangeaNode {
     func stopCommittedClient(_ committed: HydrangeaCommittedClient) async {
         await serverDependencies.transferTransport.retire(
             generationID: committed.generationID)
+        committed.presencePumpTask?.cancel()
         committed.presenceTask?.cancel()
         committed.lanAddressTask?.cancel()
         committed.tailnetAddressTask?.cancel()
         committed.hydrangeaReconcileTask?.cancel()
+        await committed.replicationReconciles.close()
+        await committed.mirrorReconciles.close()
         await committed.mirrorPolicy?.stop()
+        await committed.presencePumpTask?.value
         await committed.presenceTask?.value
         await committed.lanAddressTask?.value
         await committed.tailnetAddressTask?.value
@@ -460,16 +587,11 @@ extension HydrangeaNode {
         else { return }
         let peers = presences.map(MeshPeer.init)
         publishPeerSnapshot(peers, generationID: generationID)
-        let roster = HydrangeaPlacementRosterSnapshot(
-            members: peers.map(\.hydrangeaPlacementAdvertisement))
-        await durabilityRuntimeBox.replacePlacementRoster(roster)
         await diagnostics.replaceDurabilityPeers(peers.map(\.deviceID))
-        if let replication = currentReplicationGeneration {
-            await replication.reconcile(peers)
-        }
-        if let mirrorPolicy = committed.mirrorPolicy, let snapshot = peerSnapshot {
-            await mirrorPolicy.reconcile(from: snapshot)
-        }
+        // Replication and mirroring run on their own lanes: a heads fetch to a slow peer must
+        // not delay the next snapshot, which is how a new remote chat reaches the app.
+        submitPresenceReplication(peers, committed: committed)
+        submitPresenceMirror(committed: committed)
         requestDispatchDrain()
         scheduleRebalanceSweep()
         await publishClientDiagnostics(
@@ -477,6 +599,45 @@ extension HydrangeaNode {
             generationID: generationID,
             peerCount: peers.count,
             lastError: nil)
+    }
+
+    private func submitPresenceReplication(
+        _ peers: [MeshPeer], committed: HydrangeaCommittedClient
+    ) {
+        let key = HydrangeaReplicationPresenceKey(
+            replication: currentReplicationGeneration, peers: peers)
+        guard committed.lastReplicationKey != key else { return }
+        committed.lastReplicationKey = key
+        let generationID = committed.generationID
+        committed.replicationReconciles.submit(peers) { [weak self] peers in
+            await self?.reconcilePresenceReplication(peers, generationID: generationID)
+        }
+    }
+
+    private func reconcilePresenceReplication(
+        _ peers: [MeshPeer], generationID: UInt64
+    ) async {
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return }
+        let roster = HydrangeaPlacementRosterSnapshot(
+            members: peers.map(\.hydrangeaPlacementAdvertisement))
+        await durabilityRuntimeBox.replacePlacementRoster(roster)
+        guard let replication = currentReplicationGeneration,
+              currentCommittedClient(expectedGenerationID: generationID) != nil
+        else { return }
+        await replication.reconcile(peers)
+    }
+
+    private func submitPresenceMirror(committed: HydrangeaCommittedClient) {
+        guard let mirrorPolicy = committed.mirrorPolicy,
+              let snapshot = peerSnapshot,
+              snapshot.generationID == committed.generationID
+        else { return }
+        let key = snapshot.peers.map(HydrangeaMirrorPresenceKey.init)
+        guard committed.lastMirrorKey != key else { return }
+        committed.lastMirrorKey = key
+        committed.mirrorReconciles.submit(snapshot) { snapshot in
+            await mirrorPolicy.reconcile(from: snapshot)
+        }
     }
 
     func publishPeerSnapshot(_ peers: [MeshPeer], generationID: UInt64) {
@@ -640,6 +801,7 @@ extension MeshPeer {
             canRouteAppMessages: presence.canRouteAppMessages,
             canServeUnifiedProjection: presence.canServeUnifiedProjection,
             canMaterializeProjects: presence.canMaterializeProjects,
+            canRouteIntelligence: presence.canRouteIntelligence,
             hydrangeaStorage: presence.hydrangeaStorage,
             lastError: presence.lastError)
     }

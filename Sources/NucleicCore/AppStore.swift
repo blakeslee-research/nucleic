@@ -1719,6 +1719,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Internal so tests can shorten it.
     var lockFenceRecheckInterval: TimeInterval = 30
     private var lastLockFenceRecheck: Date?
+    /// The fence recheck the node event pump requested, and whether another head landed while it
+    /// ran. A parked fence costs git spawns per check, so a burst of heads folds into one rerun
+    /// rather than holding the pump's next event (a peer snapshot, say) behind each check.
+    private var hydrangeaLockFenceRecheckTask: Task<Void, Never>?
+    private var hydrangeaLockFenceRecheckRequested = false
     /// Live ship status per session, mirrored from the merge queue for the UI's status pill.
     /// Write through `setShipStatus` so the retire clock (`shippedAt`) stays in sync.
     public private(set) var shipStatuses: [SessionID: ShipStatus] = [:]
@@ -9269,6 +9274,22 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         await lockManager.recheckFences()
     }
 
+    /// The node event pump's form of `recheckHydrangeaLockFences`: returns at once, runs one
+    /// check at a time, and reruns once if heads landed during it — every head that arrived is
+    /// covered by a check that started after it.
+    func requestHydrangeaLockFenceRecheck() {
+        hydrangeaLockFenceRecheckRequested = true
+        guard hydrangeaLockFenceRecheckTask == nil else { return }
+        hydrangeaLockFenceRecheckTask = Task { [weak self] in
+            guard let self else { return }
+            while hydrangeaLockFenceRecheckRequested {
+                hydrangeaLockFenceRecheckRequested = false
+                await lockManager.recheckFences()
+            }
+            hydrangeaLockFenceRecheckTask = nil
+        }
+    }
+
     private func selectedHydrangeaProducerIsRunning() async -> Bool {
         return await hydrangeaDurabilityPort?.producerIsRunning() ?? false
     }
@@ -14972,9 +14993,27 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
     }
 
+    /// Move the rail on a chat a peer Mac owns by naming the stop
+    /// (`ClientMsg.setSessionIntelligence`), the same verb the phone sends. The owner routes the
+    /// stop in the chat's lane, applies the pair, and records the stop in the `routedLevel` every
+    /// viewer reads. Forwarding only the pair left the owner's recorded stop stale, so the phone
+    /// kept showing the old position.
+    ///
+    /// Returns false when the open chat is local, or its owner doesn't route Intelligence (an
+    /// older build, or routing turned off there). The caller then applies the concrete pair
+    /// itself, as before.
+    public func setOpenSessionIntelligence(_ level: IntelligenceLevel) async -> Bool {
+        guard let hostID = openHostID,
+              meshPeers.first(where: { $0.deviceID == hostID })?.canRouteIntelligence == true
+        else { return false }
+        return await sendToOpenSessionOwner({ .setSessionIntelligence($0, level.rawValue) },
+            onSent: { if var s = openSession { s.routedLevel = level.rawValue; openSession = s } })
+    }
+
     /// Record (or clear) the Intelligence router's provenance for the open session's next
-    /// turn. Local-only by design: the note is transparency metadata that doesn't ride the
-    /// wire (additive constraint), so a peer Mac's mirrored chat keeps manual pickers.
+    /// turn. This only reaches a local chat. On a peer-owned chat the owner keeps its own note:
+    /// `setOpenSessionIntelligence` has it record the routed stop, and a manual model or effort
+    /// pick clears it there (`setSessionModel` / `setSessionEffort`).
     public func setOpenSessionRoutingNote(_ note: RoutingNote?) async {
         await mutateOpenSession { await $0.setRoutingNote(note) }
     }
@@ -23923,10 +23962,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             queuedMessages: session.queuedMessages,
             model: session.model,
             effort: session.effort,
-            // The router's decision, not just its result — a remote rail reads its stop from this
+            // The router's decision, not just its result. A remote rail reads its stop from this
             // rather than guessing it back out of the pair, and previews with the same purpose the
-            // host routes on, so the two devices can't name different models for one stop.
-            routedLevel: session.routedLevel,
+            // host routes on, so the two devices can't name different models for one stop. A chat
+            // with no recorded stop publishes the one this host's rail infers from its pair, with
+            // `routedPurpose` left nil. Nothing reads the pair of fields as a routing decision
+            // except the owner's own controller, and that reads the session, not this summary.
+            routedLevel: railIntelligenceLevel(for: session),
             routedPurpose: session.routedPurpose,
             auto: session.auto,
             autoShip: session.autoShip,
@@ -23977,7 +24019,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                     dependsOnWorkerID: $0.dependsOnWorkerID)
             },
             autoShip: session.autoShip,
-            routedLevel: session.routedLevel,
+            routedLevel: railIntelligenceLevel(for: session),
             routedPurpose: session.routedPurpose,
             autoShipFailed: session.autoShipFailed,
             autoShipConflict: session.autoShipConflict,
@@ -26692,22 +26734,47 @@ extension AppStore: SyncHostBridge {
 
     // MARK: Mid-session model / reasoning / automation (control scope)
 
+    /// A model or effort named over the wire is a manual pick, so it also clears the routing
+    /// note, as the Mac's own manual pick does. Otherwise the chat keeps publishing the old
+    /// `routedLevel`, and every viewer's rail stays on a stop the chat no longer runs. An Orchestra
+    /// chat refuses the pick and keeps its note.
     public func setSessionModel(_ id: SessionID, _ model: String?) async throws {
-        try await mutateSessionForRemote(id) { await $0.setModel(model) }
+        try await mutateSessionForRemote(id) {
+            await $0.setModel(model)
+            await Self.clearRoutingNoteAfterManualPick(on: $0)
+        }
     }
     /// "Orchestra" arriving over the wire names the *mode*, not a (model, effort) pair: the
     /// supervisor behind it is this host's Settings choice, because this is where the fan-out
     /// runs. So the sentinel is resolved here rather than trusting whatever the sender computed —
-    /// which is also what lets a peer Mac's mirrored chat enter the mode correctly.
+    /// which is also what lets a peer Mac's mirrored chat enter the mode correctly. The note is
+    /// recorded here too, the one the Mac records when it enters the mode on a chat it owns, so
+    /// every viewer's rail shows the chat at Max.
     public func setSessionEffort(_ id: SessionID, _ effort: String?) async throws {
         guard OrchestrationMode.isOrchestra(effort) else {
-            try await mutateSessionForRemote(id) { await $0.setEffort(effort) }
+            try await mutateSessionForRemote(id) {
+                await $0.setEffort(effort)
+                await Self.clearRoutingNoteAfterManualPick(on: $0)
+            }
             return
         }
         let supervisor = orchestraSupervisorSelection(fallback: nil)
         try await mutateSessionForRemote(id) {
             await $0.enterOrchestra(model: supervisor.model, effortSentinel: supervisor.effort)
+            let session = await $0.snapshot.session
+            guard OrchestrationMode.isOrchestra(session.effort) else { return }
+            let purpose = session.routedPurpose.flatMap(PromptPurpose.init(rawValue:)) ?? .general
+            await $0.setRoutingNote(RoutingNote(
+                purpose: purpose,
+                level: .max,
+                reason: "\(purpose.displayName) · Orchestra — the supervisor from Settings, "
+                    + "with managed workers"))
         }
+    }
+
+    private static func clearRoutingNoteAfterManualPick(on controller: SessionController) async {
+        guard !OrchestrationMode.isOrchestra(await controller.snapshot.session.effort) else { return }
+        await controller.setRoutingNote(nil)
     }
     public func setSessionAuto(_ id: SessionID, _ auto: Bool) async throws {
         try await mutateSessionForRemote(id) { await $0.setAuto(auto) }

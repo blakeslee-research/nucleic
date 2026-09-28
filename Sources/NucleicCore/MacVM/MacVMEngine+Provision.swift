@@ -404,6 +404,11 @@ extension MacVMEngine {
         SHARE="\(entry)"
         exec > >(/usr/bin/tee "$SHARE/provision.log") 2>&1
         touch "$SHARE/STARTED" 2>/dev/null || true
+        # The Terminal shell this is typed into is not ours to trust: on a reentrant base it is
+        # hydrashell, and a live run inherited umask 077 from it. `cp -R` without -p applies the umask
+        # (and sudo unions it with its own), which installed a 0700/0600 root-owned agent bundle the
+        # agent user could not execute — launchd EX_CONFIG, then a 300s vsock-ping timeout.
+        umask 022
         PW="$(cat "$SHARE/password")"
         CODE=0
         run_required() {
@@ -423,9 +428,22 @@ extension MacVMEngine {
         run_required sudo /bin/chmod 0755 /usr/local/bin/hydrashell
         run_required sudo /usr/bin/dscl . -create "/Users/\(user)" UserShell /usr/local/bin/hydrashell
 
+        AGENT_UID="$(/usr/bin/id -u "\(user)")"
+        # A reentrant base has the previous agent running out of the bundle about to be replaced.
+        sudo /bin/launchctl bootout "gui/$AGENT_UID/xyz.blakeslee.nucleic.vmagent" 2>/dev/null || true
         run_required sudo /bin/rm -rf /Applications/NucleicVMAgent.app
         run_required sudo /bin/cp -R "$SHARE/NucleicVMAgent.app" /Applications/NucleicVMAgent.app
         sudo /usr/bin/xattr -dr com.apple.quarantine /Applications/NucleicVMAgent.app 2>/dev/null || true
+        # Modes are not covered by the code signature, so normalise them regardless of the umask the
+        # copy ran under: the LaunchAgent executes this bundle as \(user), not root.
+        run_required sudo /usr/sbin/chown -R root:wheel /Applications/NucleicVMAgent.app
+        run_required sudo /bin/chmod -R u=rwX,go=rX /Applications/NucleicVMAgent.app
+        if ! sudo -u "\(user)" /bin/test -x /Applications/NucleicVMAgent.app/Contents/MacOS/NucleicVMAgent; then
+          echo "✗ the installed agent is not executable by \(user):" >&2
+          /bin/ls -le /Applications/NucleicVMAgent.app/Contents /Applications/NucleicVMAgent.app/Contents/MacOS >&2
+          CODE=1
+        fi
+        run_required /usr/bin/codesign -v /Applications/NucleicVMAgent.app
         run_required sudo /bin/cp "$SHARE/xyz.blakeslee.nucleic.vmagent.plist" "\(plist)"
         run_required sudo /usr/sbin/chown root:wheel "\(plist)"
         run_required sudo /bin/chmod 0644 "\(plist)"
@@ -439,13 +457,29 @@ extension MacVMEngine {
         else
           echo "⚠ Auto-login refresh reported an error; the next-boot agent probe will verify it." >&2
         fi
-        AGENT_UID="$(/usr/bin/id -u "\(user)")"
         sudo /bin/launchctl bootout "gui/$AGENT_UID/xyz.blakeslee.nucleic.vmagent" 2>/dev/null || true
         # bootstrap may race launchd's automatic /Library/LaunchAgents load. Its exit status is not
         # authoritative; the final service lookup below is.
         sudo /bin/launchctl bootstrap "gui/$AGENT_UID" "\(plist)" 2>/dev/null || true
-        /bin/sleep 2
+        # A loaded service is not a running one: an agent launchd cannot spawn stays loaded in
+        # "spawn scheduled" with "last exit code = 78: EX_CONFIG", and the only later symptom is the
+        # next boot's vsock ping timing out. Wait for `state = running` and fail here instead.
+        AGENT_RUNNING=0
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+          /bin/sleep 2
+          if sudo /bin/launchctl print "gui/$AGENT_UID/xyz.blakeslee.nucleic.vmagent" 2>/dev/null \\
+            | /usr/bin/grep -q "state = running"; then
+            AGENT_RUNNING=1
+            break
+          fi
+        done
         run_required sudo /bin/launchctl print "gui/$AGENT_UID/xyz.blakeslee.nucleic.vmagent"
+        if [ "$AGENT_RUNNING" -ne 1 ]; then
+          echo "✗ the NucleicVMAgent LaunchAgent is loaded but not running (see its state and last" >&2
+          echo "  exit code above; 78 = EX_CONFIG means launchd could not spawn the executable)." >&2
+          /bin/ls -le /Applications/NucleicVMAgent.app/Contents/MacOS >&2
+          CODE=1
+        fi
 
         # ── System trust for the Nucleic MDM CA ───────────────────────────────────────────────────
         # This boot is the ONLY place the guest can gain trust in our CA, and it must happen before
@@ -1212,6 +1246,8 @@ extension MacVMEngine {
         # The HID-typed launch can only reach Apple's automount, so that's where we enter.
         SHARE="\(entry)"
         touch "$SHARE/STARTED" 2>/dev/null || true
+        # Don't inherit the Terminal shell's umask (a reentrant base's hydrashell ran with 077).
+        umask 022
         PW="$(cat "$SHARE/password")"
         # Install durable passwordless sudo for the agent account. Provisioning and later agent turns
         # are both non-interactive, so neither can satisfy a password prompt.

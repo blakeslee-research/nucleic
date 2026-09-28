@@ -2158,6 +2158,36 @@ import UniformTypeIdentifiers
         #expect(parsed?["Label"] as? String == "xyz.blakeslee.nucleic.vmagent")
     }
 
+    /// A reentrant run inherited umask 077 from the Terminal shell, so `cp -R` installed a root-only
+    /// 0700/0600 agent bundle. launchd refused it (EX_CONFIG) while the script still reported
+    /// success, and the failure only surfaced as a 300s vsock-ping timeout blamed on auto-login.
+    @Test func minimalAgentBootstrapInstallsAnExecutableRunningAgent() throws {
+        let script = MacVMEngine.minimalAgentBootstrapScript(user: "agent")
+        let umask = try #require(script.range(of: "umask 022"))
+        let copy = try #require(script.range(of: "/bin/cp -R \"$SHARE/NucleicVMAgent.app\""))
+        #expect(umask.lowerBound < copy.lowerBound)
+
+        let bootout = try #require(script.range(of: "launchctl bootout"))
+        #expect(bootout.lowerBound < copy.lowerBound)
+
+        let chmod = try #require(
+            script.range(of: "chmod -R u=rwX,go=rX /Applications/NucleicVMAgent.app"))
+        #expect(copy.upperBound < chmod.lowerBound)
+        #expect(script.contains("chown -R root:wheel /Applications/NucleicVMAgent.app"))
+        #expect(script.contains(
+            "sudo -u \"agent\" /bin/test -x /Applications/NucleicVMAgent.app/Contents/MacOS/NucleicVMAgent"))
+        #expect(script.contains("codesign -v /Applications/NucleicVMAgent.app"))
+
+        // Loaded is not running: the script waits for `state = running` and fails otherwise.
+        let bootstrap = try #require(script.range(of: "launchctl bootstrap"))
+        let running = try #require(script.range(of: "grep -q \"state = running\""))
+        #expect(bootstrap.lowerBound < running.lowerBound)
+        #expect(script.contains("loaded but not running"))
+
+        #expect(MacVMEngine.provisionBootstrapScript(user: "agent", mountTag: nil)
+            .contains("umask 022"))
+    }
+
     @Test func onlyACompleteMDMOutcomeCanMarkBasePolicyReady() {
         let base = MacVMBaseStatus(
             installed: true, accountProvisioned: true, agentInstalled: true)
