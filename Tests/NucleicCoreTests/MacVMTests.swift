@@ -1347,7 +1347,10 @@ import UniformTypeIdentifiers
         #expect(script.contains("> \"$SHARE/STATUS\""))                   // writes the readback
         #expect(script.contains("Full provisioning failed (exit $CODE)")) // labels failed shutdown
         #expect(script.contains("shutdown -h now"))                       // powers off when done
-        #expect(!script.contains("ssh"))                                  // never touches SSH
+        // The final terminal step clears the screen/scrollback, immediately before powering off.
+        let clearAt = try! #require(script.range(of: "\nclear\n")).lowerBound
+        #expect(clearAt < script.range(of: "sudo shutdown -h now")!.lowerBound)
+        #expect(!script.contains("ssh"))                                // never touches SSH
         // With no custom-mountpoint device attached the whole run stays on Apple's automount.
         #expect(script.contains("SHARE=\"/Volumes/My Shared Files/nucleic-provision\""))
         #expect(!script.contains("mount_virtiofs"))
