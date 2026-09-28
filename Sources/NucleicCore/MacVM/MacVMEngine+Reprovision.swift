@@ -108,7 +108,10 @@ extension MacVMEngine {
     //      /Applications/Xcode.app and Phase 7⅞ selects only /Applications/Xcode.app — no Xcode-beta
     //      lookup, version race, or beta-specific recovery path remains. Bases sealed around an
     //      Xcode-beta must re-provision onto the released Xcode.
-    public static let macOSProvisioningRecipe = 18
+    // v19: the bootstrap's final terminal step is `clear`, and the base shutdown deletes the agent's
+    //      shell history, so Terminal in a clone shows nothing of the provisioning run. Bases sealed
+    //      earlier still carry that history and must re-provision.
+    public static let macOSProvisioningRecipe = 19
 
     /// The current Linux base **provisioning-recipe version**. Bump when the bundled Linux provisioning
     /// assets change in a way that must re-provision an already-built base — a new step in
