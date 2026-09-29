@@ -448,6 +448,13 @@ extension MacVMEngine {
                         + ". Clones of it would break the same way; fix the cause and rebuild.")
             }
             consentLog.error("base readiness PASSED (\(report.summary, privacy: .public))")
+            // This is the base's last boot: whatever sits in the notification store now is what every
+            // clone's first login shows. Silence Apple's sources and dismiss everything delivered,
+            // immediately before the power-off (MacVMEngine+QuietNotifications).
+            baseMaintenance = MacVMMaintenanceInfo(
+                name: Self.baseConsentSurfaceName, os: .macOS,
+                activity: "Clearing notifications…", booting: false)
+            await quietBaseNotifications(instance: instance, label: Self.baseConsentSurfaceName)
             await surface.detach(name: Self.baseConsentSurfaceName)
             await shutdownBaseGuest(instance)  // clean power-off so the disk quiesces before cloning
         } catch {

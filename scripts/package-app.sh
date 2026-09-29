@@ -229,6 +229,9 @@ cp "$ROOT/scripts/provision-macos-guest.sh" "$MACVM_RES/"
 # over vsock during its transient SIP-off boot. Bundled like the provisioner so the shipped app needs
 # no source checkout at runtime.
 cp "$ROOT/scripts/macvm-policy-grants.sh" "$MACVM_RES/"
+# Run over vsock as the readiness boot's last step: silences Apple's notification sources and dismisses
+# everything delivered, so no provisioning-time alert is baked into every clone's first login.
+cp "$ROOT/scripts/macvm-quiet-notifications.sh" "$MACVM_RES/"
 # The MDM policy profiles remain bundled for the Lane A (nucleic.macvm.policyLane=mdm) fallback.
 cp "$ROOT/scripts/macos-notification-fix/nucleic-vmagent-fda.mobileconfig" "$MACVM_RES/"
 cp "$ROOT/scripts/macos-notification-fix/nucleic-suppress-notifications.mobileconfig" "$MACVM_RES/"

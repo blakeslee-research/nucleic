@@ -1530,9 +1530,73 @@ import UniformTypeIdentifiers
         #expect(script.contains("POLICY_GRANTS_OK"))
         // Notification SOURCES disabled surgically (docs' preferred path), never a blanket DND.
         #expect(script.contains("com.apple.tipsd"))
-        #expect(script.contains("com.apple.BTMNotificationAgent"))
         #expect(script.contains("launchctl disable"))
         #expect(!script.lowercased().contains("do not disturb"))
+        // `com.apple.BTMNotificationAgent` is a notification bundle id, not a launchd label — disabling
+        // it was a silent no-op. It may only appear in comments now.
+        for line in script.split(separator: "\n") where line.contains("launchctl") {
+            #expect(!line.contains("BTMNotificationAgent"), "not a launchd label: \(line)")
+        }
+        #expect(!script.contains("for label in com.apple.tipsd com.apple.BTMNotificationAgent"))
+    }
+
+    // MARK: - Base seal — quiet notifications (MacVMEngine+QuietNotifications)
+
+    /// The seal script flips only Apple's per-app "Allow notifications" bit (25), spares Safari/WebKit
+    /// (browser push) and every third-party app, empties usernoted's delivered/pending store, and
+    /// reports a verdict marker the host logs.
+    @Test func quietNotificationsScriptDisablesAppleSourcesAndClearsDelivered() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let script = try String(
+            contentsOf: repoRoot.appendingPathComponent("scripts/macvm-quiet-notifications.sh"),
+            encoding: .utf8)
+        #expect(script.contains("group.com.apple.usernoted.plist"))
+        #expect(script.contains("0x2000000"))
+        #expect(script.contains("com.apple.Safari*|com.apple.WebKit*)"))
+        #expect(script.contains("com.apple.*|_SYSTEM_CENTER_:*)"))
+        #expect(script.contains("DELETE FROM record"))
+        #expect(script.contains("DELETE FROM requests"))
+        #expect(script.contains("killall usernoted NotificationCenter"))
+        #expect(script.contains("QUIET_NOTIFICATIONS_OK"))
+        // Registrations stay, so nothing re-prompts; and it runs as the user (the agent's FDA), not root.
+        #expect(!script.contains("DELETE FROM app"))
+        for line in script.split(separator: "\n") {
+            let code = line.drop(while: { $0 == " " })
+            guard !code.hasPrefix("#") else { continue }
+            #expect(!code.contains("sudo"), "the seal script runs as the login user: \(code)")
+        }
+        #expect(!script.lowercased().contains("do not disturb"))
+    }
+
+    @Test func quietNotificationsRemoteBodyPipesScriptWithoutSudo() {
+        let body = MacVMEngine.quietNotificationsRemoteBody(scriptBase64: "QUJD")
+        #expect(body == "printf %s 'QUJD' | /usr/bin/base64 --decode | /bin/bash")
+    }
+
+    @Test func parseQuietNotificationsMarkersReadsSettingsDeliveredAndVerdict() {
+        let ok = MacVMEngine.parseQuietNotificationsMarkers(
+            """
+            NOTIF_SETTINGS disabled=23 kept=1 skipped=none
+            NOTIF_DELIVERED before=3 after=0
+            QUIET_NOTIFICATIONS_OK
+            """)
+        #expect(ok.ok)
+        #expect(ok.disabled == 23)
+        #expect(ok.settingsSkipped == nil)
+        #expect(ok.deliveredBefore == "3")
+        #expect(ok.deliveredAfter == "0")
+
+        let bad = MacVMEngine.parseQuietNotificationsMarkers(
+            """
+            NOTIF_SETTINGS disabled=0 kept=0 skipped=export-failed
+            NOTIF_DELIVERED before=? after=?
+            QUIET_NOTIFICATIONS_FAIL: ? delivered notification(s) remain (db unreadable if '?')
+            """)
+        #expect(!bad.ok)
+        #expect(bad.settingsSkipped == "export-failed")
+        #expect(bad.deliveredAfter == "?")
+        #expect(bad.failReason?.hasPrefix("?") == true)
     }
 
     /// The vsock invocation pipes the base64'd script over stdin into `sudo bash` and passes its
@@ -3132,7 +3196,7 @@ import UniformTypeIdentifiers
             provisioned: true, agent: false, grants: true), os: .macOS))
         #expect(MacVMEngine.baseIsUsable(status(provisioned: true, agent: false), os: .linux))
         #expect(!MacVMEngine.baseIsUsable(status(provisioned: false, agent: false), os: .linux))
-        #expect(MacVMEngine.macOSProvisioningRecipe == 19)
+        #expect(MacVMEngine.macOSProvisioningRecipe == 20)
     }
 
     /// Clone-time admission duplicates the current-recipe publication invariant: neither a stale
