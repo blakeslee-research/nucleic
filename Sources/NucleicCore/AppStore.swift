@@ -2175,6 +2175,20 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public internal(set) var pairingQR: String?
     /// Labels of currently paired devices (for the Settings list).
     public internal(set) var pairedDevices: [PairedDevice] = []
+    /// Which paired Macs this Mac may seal project keys to for a dispatch (HYDRANGEA_MATERIALIZATION
+    /// §5.1), keyed by device ID. Persisted on every change; see `ProjectKeySharingSettings`.
+    public internal(set) var projectKeySharingGrants: [String: ProjectKeySharingGrant] =
+        ProjectKeySharingSettings.load()
+    {
+        didSet { ProjectKeySharingSettings.save(projectKeySharingGrants) }
+    }
+    /// The one open "share this project's key with that Mac?" question, or nil.
+    public internal(set) var projectKeySharingRequest: ProjectKeySharingRequest?
+    @ObservationIgnored var projectKeySharingContinuation:
+        CheckedContinuation<ProjectKeySharingDecision?, Never>?
+    /// When each `host|project` pair was last asked, so a dispatch that re-ranks after an
+    /// unanswered prompt does not ask again on every pass.
+    @ObservationIgnored var projectKeySharingAskedAt: [String: Date] = [:]
     /// The shared paired-device store the running sync server + peer dialer both use (mesh "join").
     /// Held here so the roster merge / gossip can read and mutate it. Rides the server lifecycle.
     var syncPairedStore: (any PairedDeviceStore)?
@@ -2529,7 +2543,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// A project's repo identity for matching, from the cache the presence publisher warms. Falls
     /// back to a UUID-only descriptor until that first publish, so matching degrades rather than
     /// crashing into a git probe on the main actor.
-    private func descriptor(for project: Project) -> ProjectDescriptor {
+    func descriptor(for project: Project) -> ProjectDescriptor {
         projectDescriptorCache[project.id] ?? ProjectDescriptor(
             projectID: project.id, name: project.name, rootCommitSHA: nil,
             normalizedRemote: nil, defaultBranch: project.defaultBranch.value)
@@ -5807,6 +5821,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 staging: adopted == nil ? workingPath : nil,
                 message: "This host has no durable Hydrangea runtime.")
         }
+        // §5.1 delivery: keys the origin sealed to this Mac for this very request land in custody
+        // before the engine reads them. A box that won't open or a slot that disagrees ends the
+        // request here — the engine would only fail later on the same missing key.
+        if let failure = await installDeliveredProjectKeys(source, from: sourceDeviceID) {
+            throw await failMaterialization(
+                sourceDeviceID: sourceDeviceID, requestID: requestID,
+                staging: adopted == nil ? workingPath : nil, message: failure)
+        }
         // The authenticated sender leads the fetch order whatever the payload says: the candidate
         // list is payload, and a request naming only third parties would have this host spend its
         // acquisition budget on devices that never asked it for anything. The rest of the list is
@@ -5835,14 +5857,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 throw Self.transientMaterializationRefusal(
                     "Project-key authority changed while this materialization was running.")
             }
-            // §5.8. The pinned route gave way, and a degraded clone is still a project the
-            // dispatch can run in — so it is offered before the request is called terminal, but
-            // only when the origin published a URL to clone.
-            if let cloned = await cloneFallbackForMaterialization(
-                source, from: sourceDeviceID, staging: adopted == nil ? workingPath : nil,
-                after: error) {
-                return cloned
-            }
+            // §5.8. Terminal: the destination never falls back to cloning. The origin decides
+            // what happens next — it demotes this host out of the materializer tier and reranks,
+            // so a host that *can* clone is reached as a cloner rather than this one guessing.
             throw await failMaterialization(
                 sourceDeviceID: sourceDeviceID, requestID: requestID,
                 staging: adopted == nil ? workingPath : nil,
@@ -6074,49 +6091,6 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             acquisition: nil, localProjectID: nil, finalPath: nil,
             terminalError: message, at: now())
         return WireError(code: .unsupported, message: message)
-    }
-
-    /// §5.8's last rung: clone the origin's published URL instead of reproducing its pinned
-    /// content. Offered only when the origin published a URL *and* the failure was not an identity
-    /// conflict — a conflict is a disagreement about which project this is, and a clone would bury
-    /// that rather than answer it.
-    ///
-    /// The URL is a *peer-supplied argument to a subprocess*, so it goes through
-    /// `ProjectDescriptor.receiverCloneURL` — the allowlist of `validatedCloneURL` plus the `git@`
-    /// restoration publication stripped — before it can reach `git`: the allowlist is what keeps
-    /// a sender from spending this host's fallback on an `ext::` remote helper (arbitrary command
-    /// execution) or an option-shaped string. A URL the allowlist rejects returns nil, which lands
-    /// the caller on `failMaterialization` — a terminal refusal. Nothing is ever cloned from a
-    /// string this host could not read, and the judgement happens *before* the staging directory is
-    /// removed, so a rejection leaves the caller's failure path exactly the one it would have taken
-    /// had no URL been published at all.
-    func cloneFallbackForMaterialization(
-        _ source: WireHydrangeaMaterializeSource, from sourceDeviceID: String, staging: String?,
-        after error: any Error
-    ) async -> HydrangeaMaterializationOutcome? {
-        guard let offered = source.fallbackCloneURL,
-            let url = ProjectDescriptor.receiverCloneURL(offered)
-        else { return nil }
-        if let materialization = error as? HydrangeaMaterializationError,
-            case .identityConflict = materialization {
-            return nil
-        }
-        if let staging { removeUnregisteredMaterializationDirectory(staging) }
-        guard let project = await addClonedProject(
-            name: source.project.name, gitURL: url, nucleicControl: true,
-            destinationParent: nil, branch: GitRef(source.project.defaultBranch))
-        else { return nil }
-        // No namespace binding and no applied-pin marker: a clone is emphatically *not* the
-        // origin's pinned content, and recording it as if it were would let a later prepared start
-        // trust a checkout nobody proved.
-        _ = try? await database.finishHydrangeaAcquisition(
-            sourceDeviceID: sourceDeviceID, acquisitionRequestID: source.acquisitionRequestID,
-            acquisition: .cloned, localProjectID: project.id, finalPath: project.rootPath,
-            terminalError: nil, at: now())
-        meshDiag(
-            .dispatch, level: .warning, "materialization fell back to clone", detail: project.name)
-        return HydrangeaMaterializationOutcome(
-            projectID: project.id, name: project.name, acquisition: .cloned)
     }
 
     /// §5.3 identity. Three rungs, strictest first: a namespace binding this host already wrote
@@ -23603,6 +23577,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // next handshake to us fails `.unauthorized`; it also stops being dialed.
         await hydrangeaNode?.revokePairedDevice(id: deviceID)
         await hydrangeaNodeClientLease?.reconcile()
+        // Consent to seal project keys to it (§5.1) goes with the pairing: a re-paired device is
+        // asked again.
+        projectKeySharingGrants[deviceID] = nil
         // Drop every transcript mirror synced from the revoked device (full-transcript mesh sync)
         // — a single directory removal; we no longer trust or serve its history.
         await mirrorStore.removeSource(deviceID)
@@ -23657,6 +23634,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         await projectKeyLifecycleDidPurgeForTesting?()
         for deviceID in departingDeviceIDs {
             await syncHost?.tombstone(deviceID: deviceID)
+            projectKeySharingGrants[deviceID] = nil
         }
         // The node owns durable membership, but this projection can still be populated while the
         // server is stopped (and therefore has no SyncHost callback to refresh it). Retire exactly
@@ -24338,22 +24316,34 @@ extension AppStore: SyncHostBridge {
             // The generic half of unified-projection readiness (§10.7). Its product half is the
             // `com.nucleic.projection` facet in `hostInfo`; a viewer requires both.
             canServeUnifiedProjection: true,
-            // Receive-direction Hydrangea materialization. One predicate feeds both producers, so
-            // the Welcome and the presence card can never disagree about it.
-            canMaterializeProjects: canMaterializeProjectsHere)
+            // Receive-direction Hydrangea materialization, as a *build* capability (§4.3). The
+            // Welcome is sent once per connection, so a live predicate here froze whatever the
+            // receiver's readiness was at connect time — typically `false`, because sync and
+            // durability come up after the listener — and kept the host out of the materializer
+            // tier for the life of the connection. Live readiness rides the presence card.
+            canMaterializeProjects: Self.buildCanMaterializeProjects)
     }
 
-    /// Whether this build, on this platform, can *receive* a Hydrangea project materialization —
-    /// the single §9 predicate behind both capability producers (`capabilities` for the Welcome,
-    /// `localRunnerPresence` for the presence cast). Two producers deriving the same bit
-    /// independently is how a host ends up advertising an ability on one channel and denying it on
-    /// the other, so there is exactly one answer and both read it.
+    /// Whether this build, on this platform, has a Hydrangea materialization receiver at all —
+    /// the static half of the §9 predicate. `canMaterializeProjectsHere` is the live half.
+    static var buildCanMaterializeProjects: Bool {
+#if os(macOS) || os(Linux)
+        true
+#else
+        false
+#endif
+    }
+
+    /// Whether this host can *receive* a Hydrangea project materialization right now — the live
+    /// half of the §9 predicate, behind the presence cast (`localRunnerPresence`) and the node's
+    /// ingress gate (`canMaterializeProjectsNow`). The Welcome carries only the static
+    /// `buildCanMaterializeProjects`, since it is never re-sent when this changes.
     ///
     /// It is enabled only on a supported platform when every live receiver prerequisite agrees:
     /// the node and durability port exist, sync is running, and the current durability generation
-    /// reports itself running. Both capability producers therefore fail closed together until the
-    /// complete materialization path is available, and neither can advertise a receiver that has
-    /// no runtime able to apply the request.
+    /// reports itself running. The presence card therefore fails closed until the complete
+    /// materialization path is available, and cannot advertise a receiver that has no runtime able
+    /// to apply the request.
     var canMaterializeProjectsHere: Bool {
 #if os(macOS) || os(Linux)
         !projectKeyQuarantineActive
@@ -27092,8 +27082,8 @@ extension AppStore: SyncHostBridge {
             backends: [],
             projects: await projectDescriptors(),
             canCreateProjects: true, updatedAt: now(),
-            // §9: the presence card and the Welcome publish the *same* predicate, so a peer can
-            // never read one answer from the socket handshake and a different one from the cast.
+            // §4.3: live readiness. The Welcome carries only the static build capability, since
+            // it is never re-sent; the materializer tier requires both.
             canMaterializeProjects: canMaterializeProjectsHere,
             // A custody read is the only authority. Merely seeing a head or being paired never
             // advertises a generation, and `key(for:generation:)` never mints one.
@@ -27131,12 +27121,19 @@ extension AppStore: SyncHostBridge {
     /// table. `heldPinnedState` is `.unknown` for every host this slice — the applied-pin proof is
     /// not folded here yet, and `.unknown` is precisely "may materialize, may not hold", which is
     /// the honest answer rather than a guess in either direction.
-    func meshDispatchPlacementFacts() -> HydrangeaPlacementFacts {
+    ///
+    /// Key supply is the synchronous half of §5.1 (consent, pairing, a learned sealing key); the
+    /// dispatch path narrows it to generations this Mac actually holds in `placementFacts(pin:)`.
+    func meshDispatchPlacementFacts(
+        pin: HydrangeaMaterializationPin? = nil
+    ) -> HydrangeaPlacementFacts {
         HydrangeaPlacementFacts(
             readyHostIDs: Set(meshPeers.map(\.deviceID).filter(projectionHostIsReady)),
             materializeCapableHostIDs: Set(
                 meshPeers.filter(\.canMaterializeProjects).map(\.deviceID)),
-            heldPinnedStateByHost: [:])
+            heldPinnedStateByHost: [:],
+            keySupplyHostIDs: pin.map { projectKeySharingHostIDs(for: $0, consented: true) }
+                ?? [])
     }
 
     /// Rankable dispatch candidates from this Mac's own view of the mesh: every peer's presence
@@ -27168,7 +27165,8 @@ extension AppStore: SyncHostBridge {
                 welcomeCanMaterializeProjects:
                     facts.materializeCapableHostIDs.contains(hostID),
                 projectionHostIsReady: facts.readyHostIDs?.contains(hostID) ?? true,
-                heldPinnedState: facts.heldPinnedStateByHost[hostID] ?? .unknown)
+                heldPinnedState: facts.heldPinnedStateByHost[hostID] ?? .unknown,
+                originCanSupplyProjectKey: facts.keySupplyHostIDs.contains(hostID))
         }.sorted { $0.hostID < $1.hostID }
     }
 
@@ -27201,7 +27199,7 @@ extension AppStore: SyncHostBridge {
         // not authoritative — the send re-captures — but it is the only way a synchronous menu can
         // tell a materializable project from one with nothing durable behind it.
         let pin = hydrangeaDispatchPinCache[project.id]
-        let candidates = meshDispatchCandidates(facts: meshDispatchPlacementFacts())
+        let candidates = meshDispatchCandidates(facts: meshDispatchPlacementFacts(pin: pin))
         guard let pick = MeshDispatchScorer.rank(
             candidates: candidates, project: descriptor, backend: nil,
             excluding: [castOriginID], cloneURL: cloneURL, pin: pin, mode: .dispatch).first

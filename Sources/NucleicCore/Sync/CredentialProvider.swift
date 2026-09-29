@@ -70,6 +70,17 @@ public struct CredentialProvider: Sendable {
         return key.publicKey.rawRepresentation
     }
 
+    /// Open a project key another Mac sealed to this device for one materialization request
+    /// (HYDRANGEA_MATERIALIZATION §5.1). `additionalData` binds it to that request, so nil means
+    /// a wrong audience, a replay onto a different request, or tampering — never a key.
+    public func openDeliveredProjectKey(
+        _ box: SealedCredentialBox, additionalData: Data
+    ) -> Data? {
+        guard let key = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: sealingKeyBytes)
+        else { return nil }
+        return try? box.open(with: key, additionalData: additionalData)
+    }
+
     /// The credential kinds this device can currently serve, with their freshness — the
     /// `CredentialManifest` a device gossips so a runner (and peers) know what it can provide.
     /// Carries this device's sealing key so a runner can mirror a rotated credential back.

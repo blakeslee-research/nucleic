@@ -256,6 +256,8 @@ enum HydrangeaAdvisoryDirectoryLock {
 public enum HydrangeaKeyCustodyError: Error, Equatable, @unchecked Sendable {
     case mintNotPermitted(projectUUID: UUID, generation: UInt64)
     case keyUnavailable(projectUUID: UUID, generation: UInt64)
+    /// A delivered key disagrees with the key this device already holds for the slot.
+    case deliveredKeyConflict(projectUUID: UUID, generation: UInt64)
     case startupLatched
     case keyFileSecurityFailed(file: String, underlying: any Error)
     case keyPersistenceFailed(file: String, underlying: any Error)
@@ -272,7 +274,9 @@ public enum HydrangeaKeyCustodyError: Error, Equatable, @unchecked Sendable {
         case let (.mintNotPermitted(lUUID, lGeneration),
                   .mintNotPermitted(rUUID, rGeneration)),
              let (.keyUnavailable(lUUID, lGeneration),
-                  .keyUnavailable(rUUID, rGeneration)):
+                  .keyUnavailable(rUUID, rGeneration)),
+             let (.deliveredKeyConflict(lUUID, lGeneration),
+                  .deliveredKeyConflict(rUUID, rGeneration)):
             return lUUID == rUUID && lGeneration == rGeneration
         case (.startupLatched, .startupLatched):
             return true
@@ -1151,6 +1155,98 @@ public final class HydrangeaKeyCustody: @unchecked Sendable {
         lockCoordinator()
         defer { unlockCoordinator() }
         return escrowFailed.contains { $0.uuid == uuid }
+    }
+
+    // MARK: - Delivered (foreign) keys
+
+    /// Persist a project key another Mac sealed to this device for one materialization
+    /// (HYDRANGEA_MATERIALIZATION §5.1). The key is foreign: it is never escrowed to this device's
+    /// iCloud Keychain, and `isDeliveredKey` lets enrollment refuse to re-seal it to this device's
+    /// runners. The slot is recorded in `delivered.json` before the key file is written, so a
+    /// crash in between leaves the slot marked foreign rather than an unmarked key.
+    ///
+    /// Idempotent for identical bytes; a different key already held for the slot throws
+    /// `deliveredKeyConflict` and changes nothing. Refused, like any other write, while custody is
+    /// latched, its control state is unreadable, or the slot is quarantined or suppressed.
+    /// Entries outlive a purge of their key file, which only ever errs toward treating a later
+    /// copy of the same slot as foreign.
+    public func installDeliveredKey(
+        _ key: HydrangeaCrypto.ProjectKey, projectUUID: UUID, generation: UInt64
+    ) throws {
+        let slot = Self.slot(projectUUID, generation)
+        lockCoordinator()
+        defer { unlockCoordinator() }
+        synchronizeEpochLocked()
+        try withKeyDirectoryLockLocked(mode: .exclusive) { descriptor in
+            let suppressed = try readableSuppressionLocked()
+            guard !coordinator.quarantine.contains(slot), !suppressed.contains(slot) else {
+                throw HydrangeaKeyCustodyError.keyUnavailable(
+                    projectUUID: slot.uuid, generation: slot.generation)
+            }
+            let held = try cache[slot] ?? readKeyFile(slot, directoryDescriptor: descriptor)
+            if let held {
+                guard held.bytes == key.bytes else {
+                    throw HydrangeaKeyCustodyError.deliveredKeyConflict(
+                        projectUUID: slot.uuid, generation: slot.generation)
+                }
+                cache[slot] = held
+                return
+            }
+            var delivered = try loadDeliveredSlotsLocked()
+            if delivered.insert(slot).inserted {
+                try writeAndVerifyDeliveredSlotsLocked(delivered)
+            }
+            try persistLocked(key, for: slot, directoryDescriptor: descriptor)
+        }
+    }
+
+    /// Whether this slot arrived by delivery from another Mac rather than by mint or escrow
+    /// recovery. Throws when the record is unreadable, so a caller deciding whether a key may
+    /// leave this device fails closed.
+    public func isDeliveredKey(projectUUID: UUID, generation: UInt64) throws -> Bool {
+        try deliveredKeySlots().contains(
+            HydrangeaDecryptableProjectKey(
+                projectUUID: projectUUID, generation: max(generation, 1)))
+    }
+
+    /// Every slot ever installed by `installDeliveredKey` on this store.
+    public func deliveredKeySlots() throws -> Set<HydrangeaDecryptableProjectKey> {
+        lockCoordinator()
+        defer { unlockCoordinator() }
+        synchronizeEpochLocked()
+        return try withCustodyDirectoryLockLocked(mode: .shared) { _ in
+            Set(Self.ordered(try loadDeliveredSlotsLocked()))
+        }
+    }
+
+    private var deliveredURL: URL {
+        keysDir.appendingPathComponent("delivered.json")
+    }
+
+    private func loadDeliveredSlotsLocked() throws -> Set<KeySlot> {
+        guard try pathExists(deliveredURL) else { return [] }
+        do {
+            try SecretFile.verifyOwnerOnly(path: deliveredURL.path, isDirectory: false)
+            return try Self.decodeMarkerSlots(Data(contentsOf: deliveredURL))
+        } catch {
+            throw HydrangeaKeyCustodyError.keyFileSecurityFailed(
+                file: deliveredURL.lastPathComponent, underlying: error)
+        }
+    }
+
+    private func writeAndVerifyDeliveredSlotsLocked(_ slots: Set<KeySlot>) throws {
+        do {
+            let data = try Self.encodeSlots(slots)
+            try SecretFile.write(data, to: deliveredURL)
+            try synchronizeFile(at: deliveredURL)
+            try SecretFile.verifyOwnerOnly(path: deliveredURL.path, isDirectory: false)
+            guard try Self.decodeMarkerSlots(Data(contentsOf: deliveredURL)) == slots else {
+                throw QuarantinePersistenceError.verificationFailed
+            }
+        } catch {
+            throw HydrangeaKeyCustodyError.keyPersistenceFailed(
+                file: deliveredURL.lastPathComponent, underlying: error)
+        }
     }
 
     func installTestingHooks(_ hooks: TestingHooks?) {

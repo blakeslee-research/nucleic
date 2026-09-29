@@ -254,30 +254,45 @@ The node scorer and the durable queue use the same three tiers for preview and f
 this order:
 
 1. an **exact applied holder** whose pin passes live proof;
-2. a **projection-ready host** advertising `canMaterializeProjects` **and** custody for **every**
-   exact pinned generation;
-3. a **`canCreateProjects` cloner** with a sanitized clone URL.
+2. a **projection-ready host** whose build advertises `canMaterializeProjects` in its Welcome,
+   whose presence card says it is ready to materialize **now**, and which either advertises
+   custody for **every** exact pinned generation **or** is a paired Mac the origin may deliver
+   those keys to (§5.1.1, `Candidate.originCanSupplyProjectKey`);
+3. a **`canCreateProjects` cloner** with a sanitized clone URL — last among them, any host whose
+   materialization already failed during this dispatch (`materializeExcluding`).
 
 A cloned enrolled project with a complete exact-key pin is **materialized before any cloner is
 considered**. An absent or invalid pin, an unavailable key, or a budget refusal leaves the
-sanitized clone fallback as the only path.
+sanitized clone fallback as the only path. That fallback is the **origin's** choice of a cloner
+host; a materializer that fails never clones on its own (§6.7).
+
+Whenever the tier is missed, the node logs one line naming every gate each host failed —
+`dispatch: materializer tier missed (cloning on <host>|no host); <host>: noKeyCustody,presenceNotReady; …`
+— from `MeshDispatchScorer.materializerMisses`, which reads the same gates `rank` applies. Each host
+is reported once per dispatch.
 
 ### 4.2 Capability bits
 
 | Bit | Carrier | Rule |
 |---|---|---|
-| `WireCapabilities.canMaterializeProjects` | **Welcome only** | The host's receive-direction promise that it understands writer-discriminated project content heads *and* can complete a materialization transaction. There is deliberately **no second host bit** for writer-head reads: this one carries both. Omitted ⇒ `false`. |
+| `WireCapabilities.canMaterializeProjects` | **Welcome only** | The host **build's** receive-direction promise that it understands writer-discriminated project content heads *and* can complete a materialization transaction. Static: a Welcome is sent once per connection. There is deliberately **no second host bit** for writer-head reads: this one carries both. Omitted ⇒ `false`. |
 | `WireClientCapabilities.canReadHydrangeaWriterHeads` | **Hello only** | Whether this *client* can receive more than one writer-discriminated head for a bare stream key. Omitted ⇒ `false`, which is what makes mixed-version serving safe. |
-| `RunnerPresence.canMaterializeProjects` | presence card | Derived from the same predicate as the Welcome bit. **Omitted unless true.** |
+| `RunnerPresence.canMaterializeProjects` | presence card | The **live** readiness predicate (§4.3); republished whenever it changes. **Omitted unless true.** |
 | `RunnerPresence.decryptableProjectKeyGenerations` | presence card | Normalized, de-duplicated, sorted `HydrangeaDecryptableProjectKey` pairs. **Omitted when empty.** Claims only generations a custody read actually recovered — advertisement never creates a key. |
 
 **Omission semantics are uniform**: absent decodes to false/empty. True-only encoding on the
 presence card keeps an old peer's card byte-identical.
 
-### 4.3 The single predicate
+### 4.3 Build capability and live readiness
 
-Both capability producers read one property, `AppStore.canMaterializeProjectsHere`
-(`Sources/NucleicCore/AppStore.swift`), so the Welcome and the presence card can never disagree:
+The two bits answer different questions and the materializer tier requires both. The Welcome
+carries the static `AppStore.buildCanMaterializeProjects` — `true` on macOS and Linux, `false`
+elsewhere. Until 2026-09 it carried the live predicate below, and because a Welcome is sent once per
+connection, a peer that connected before its durability runtime finished starting kept `false` for
+the life of that connection and silently fell to the cloner tier.
+
+The presence card carries the live half, `AppStore.canMaterializeProjectsHere`
+(`Sources/NucleicCore/AppStore.swift`), republished whenever a conjunct changes:
 
 ```swift
 #if os(macOS) || os(Linux)
@@ -297,8 +312,8 @@ Both capability producers read one property, `AppStore.canMaterializeProjectsHer
 
 This is a **permanent compile-time platform branch plus live runtime conjuncts**. The temporary
 staged-rollout build gate that stood here during slices 1–5 is deleted from both
-trees; there is no rollout flag, no settings toggle, and nothing left to flip. Both producers fail
-closed together whenever any conjunct is false.
+trees; there is no rollout flag, no settings toggle, and nothing left to flip. The presence card
+fails closed whenever any conjunct is false.
 
 ### 4.4 Writer-head proxy fences
 
@@ -370,6 +385,49 @@ device ID the transport reports — never against anything in the request:
 A `.mac` peer, a phone, an unpaired or unpinned peer, and a paired runner naming an attacker's key
 all receive an envelope **with no project-key record**. Only an authenticated, paired `.mac` is a
 producer.
+
+### 5.1.1 Per-dispatch delivery to a paired Mac
+
+A Mac never receives the bundle, so a Mac that never enrolled a project cannot decrypt its shards.
+With the user's consent, the origin seals that project's keys to the destination Mac inside the
+materialization request instead (`WireHydrangeaMaterializeSource.sealedProjectKeys`, omitted from the
+wire when empty).
+
+**Consent** is per paired Mac and device-local (`AppStore.projectKeySharingGrants`, UserDefaults
+`nucleic.hydrangea.projectKeySharing`): allowed for individual projects, or for all projects via
+the per-Mac toggle in Remote Access ▸ Peers. The app asks only when no host could take the dispatch
+as a holder or materializer without delivery. It asks about one Mac at a time, at most once per
+Mac and project every ten minutes, and waits 120 s before proceeding without it. A decline is
+remembered, but "all projects" overrides it. Revoking the pairing or leaving the mesh drops the
+grant. "All projects" means automatic delivery on each dispatch, **not** a bundle push.
+
+**Eligibility** (`projectKeySharingHostIDs`): the pin names this device as its source; the host is
+paired as a Mac and its presence card says `.mac`; its 32-byte sealing key was learned from its own
+credential manifest; and its card does not already advertise every required generation. At seal
+time the origin re-checks consent and reads custody. It delivers the required generations plus
+generation 1 when held (the destination's enrollment probe reads generation 1). It delivers nothing
+when a required generation is missing, **or when any of those keys was itself delivered to this
+Mac**. An empty seal fails the attempt, and the node re-places the chat.
+
+**Binding.** Each key is a `SealedCredentialBox` under the device sealing key. Its AAD is
+`WireHydrangeaSealedProjectKey.additionalData`: the purpose string, project UUID, generation,
+destination device, source device and acquisition request ID, each length-prefixed. So a box
+lifted from one request cannot be replayed into another, sent by a different peer, or aimed at a
+different Mac. The destination opens the boxes after the acquisition journal row is reserved and
+before the engine runs, with the *authenticated* sender as the source. A box that won't open,
+a key for another project, or a custody refusal is a terminal failure of that request.
+
+**Foreign-key guard.** `HydrangeaKeyCustody.installDeliveredKey` records the slot in
+`delivered.json`. A delivered key is:
+
+- usable for decryption;
+- **never** escrowed to the destination's iCloud Keychain;
+- **never** entered into its producer inventory (`HydrangeaService.recordKeyEnrollment` skips it),
+  so it is never sealed into a bundle for its runners;
+- **never** re-delivered to another Mac.
+
+Installing a different key into an occupied slot throws `deliveredKeyConflict`, and a suppressed or
+quarantined slot throws `keyUnavailable`. Reinstalling the same key is idempotent.
 
 ### 5.2 Generations
 
@@ -621,6 +679,14 @@ recognizable.
 
 The fallback is a **sanitized** clone URL, and publication is **network-only**.
 
+The fallback is taken **only by the origin**, by placing the chat on a cloner (§4.1). A destination
+whose materialization fails ends the request there, as a terminal failure. The origin demotes that
+host (`materializeExcluding`) and reranks. Until 2026-09 the destination instead cloned
+`fallbackCloneURL` itself. On a host that could not reach the forge, that turned one materialization
+failure into a second, slower clone failure, and the origin sat on "Cloning this project" the whole
+time. Current origins leave `fallbackCloneURL` nil; it is still decoded, and ignored, so an older
+origin's request stays readable.
+
 `ProjectDescriptor.validatedCloneURL` (`Sources/NucleicProtocol/Sync/TransferMessages.swift`)
 rejects: empty values; a leading `-` (argument injection); a **scheme-position, case-insensitive**
 `ext::` prefix (`value.lowercased().hasPrefix("ext::")`) — the guard is scoped to the scheme
@@ -747,7 +813,9 @@ These are invariants, not guidelines. A change that violates one is a defect.
 |---|---|
 | Capture budget exhausted | No pin, no head for that fingerprint. Sanitized clone fallback if publishable, else `captureBudgetExceeded`. |
 | Pin absent, incomplete, or not exactly matched | Not a materialization candidate. Fall through to the cloner tier. |
-| Key unavailable for any pinned generation | Host is not eligible; `noDecryptingHost` when no other host is. |
+| Key unavailable for any pinned generation | Host is not eligible unless it is a consented paired Mac the origin can deliver to (§5.1.1); `noDecryptingHost` when no other host is. |
+| Delivered key won't open, names another project, or conflicts in custody | Terminal on the destination; the origin demotes it and reranks. |
+| Materialization fails on the destination | Terminal; never a destination-side clone. The origin demotes the host below every cloner and reranks (§6.7). |
 | Custody read fails | Typed `HydrangeaKeyReadDiagnostic.Reason`; capability and decryptable-pair advertisement both go false; coalesced retry stays armed. |
 | Directory lock unsupported on this platform | `unsupportedSingleDaemonFallback(canonicalDirectory:errno:)`, reported **once** per canonical directory; single-daemon operation proceeds. |
 | Directory identity changes mid-read | `directoryIdentityChanged`; the read fails rather than returning a value from the substituted directory. |
@@ -810,6 +878,9 @@ Order of operations, in `AppStore`:
 - **Dispatch:** the queue's phase vocabulary (`.capturing`, `.materializing`, `.cloning`,
   `.starting`, `.waiting`) and the acquisition result (`.held` / `.materialized` / `.cloned`).
 - **Refusals:** one typed unavailable reason per parked job (§4.6).
+- **Placement:** `dispatch: materializer tier missed …`, naming each host's failed gates (§4.1), and
+  the key-delivery lines `sealed project keys for materialization` /
+  `installed delivered project keys` in the dispatch diagnostics.
 - **Custody:** `hydrangea: project-key-read-failed project=… generation=… reason=…`, plus the
   once-only `unsupportedSingleDaemonFallback` line per canonical directory.
 - **Lifecycle:** a stable reason code naming the refusing site plus the `#function` of every

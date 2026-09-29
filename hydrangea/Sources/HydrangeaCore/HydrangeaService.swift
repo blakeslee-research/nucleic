@@ -2411,9 +2411,16 @@ public final class HydrangeaService {
 
     /// Record enrollment only once the key is genuinely in custody — never on the way in, where a
     /// failed persist would leave the inventory claiming a key this device cannot actually produce.
+    ///
+    /// A key another Mac delivered for one materialization (HYDRANGEA_MATERIALIZATION §5.1) is
+    /// never enrolled: the inventory is what this device seals to its own runners, and the origin
+    /// consented to this Mac opening the project, not to it handing the key on. An unreadable
+    /// delivery record skips too (without latching the enrollment), so the check fails closed.
     private func recordKeyEnrollment(_ projectUUID: UUID, key: HydrangeaCrypto.ProjectKey) {
         guard let inventory = projectKeyInventory,
               !recordedKeyEnrollments.contains(projectUUID)
+        else { return }
+        guard (try? custody.isDeliveredKey(projectUUID: projectUUID, generation: 1)) == false
         else { return }
         recordedKeyEnrollments.insert(projectUUID)
         do {

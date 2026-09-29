@@ -506,15 +506,21 @@ extension AppStore: HydrangeaDispatchDelegate, HydrangeaSessionDiagnosticsProvid
     /// probes hosts whose per-generation evidence is unknown or expired within one three-second
     /// deadline; complete evidence promotes an exact holder, while an incomplete proof remains a
     /// proved mismatch and absence remains unknown.
+    ///
+    /// Key supply (§5.1) is the paired Macs this Mac may seal the pin's keys to, confirmed against
+    /// custody here; when nothing else could take the dispatch without it, this may ask the user
+    /// once about sharing the key with one more Mac.
     public func placementFacts(pin: HydrangeaMaterializationPin?) async -> HydrangeaPlacementFacts {
-        let observed = meshDispatchPlacementFacts()
+        let observed = meshDispatchPlacementFacts(pin: pin)
         guard let pin, let hydrangeaNode else { return observed }
         let hostIDs = Set(meshDispatchCandidates(facts: observed).map(\.hostID))
         let held = await hydrangeaNode.appliedPinPlacementStates(for: pin, hostIDs: hostIDs)
+        let keySupply = await projectKeySupplyHostIDs(for: pin, observed: observed, held: held)
         return HydrangeaPlacementFacts(
             readyHostIDs: observed.readyHostIDs,
             materializeCapableHostIDs: observed.materializeCapableHostIDs,
-            heldPinnedStateByHost: held)
+            heldPinnedStateByHost: held,
+            keySupplyHostIDs: keySupply)
     }
 
     /// Rerun the §4.1 capture barrier before a parked row is reranked. A pin captured at park time

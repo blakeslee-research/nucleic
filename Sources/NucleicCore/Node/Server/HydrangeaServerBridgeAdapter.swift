@@ -663,10 +663,9 @@ extension WireCapabilities {
             // Carried through, not forced. Unlike `canOpenSealedV2`, this is not a fact about the
             // binary: linking the node does not mean the embedder can reproduce a pinned checkout,
             // and this same bit is also the host's writer-head *receive* promise, which peers use
-            // to decide whether a writer-bearing lock release may be proxied here. Forcing it true
-            // would advertise a materializer that immediately refuses, burning the 900 s budget on
-            // every dispatch. It stays whatever the embedder asserts — `false` until the AppStore
-            // materializer lands.
+            // to decide whether a writer-bearing lock release may be proxied here. The embedder
+            // asserts its static *build* capability (§4.3): a Welcome is sent once per connection,
+            // so live readiness rides the presence card instead, where it can change.
             canMaterializeProjects: canMaterializeProjects)
     }
 }

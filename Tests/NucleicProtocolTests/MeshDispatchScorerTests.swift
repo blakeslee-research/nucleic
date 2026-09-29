@@ -62,13 +62,14 @@ import Testing
     private func candidate(
         _ hostID: String, _ presence: RunnerPresence, live: Bool = true, acks: Bool = true,
         canTransfer: Bool = false, welcomeMaterialize: Bool = false, ready: Bool = true,
-        held: MeshDispatchScorer.HeldPinnedState = .unknown
+        held: MeshDispatchScorer.HeldPinnedState = .unknown, originSuppliesKeys: Bool = false
     ) -> MeshDispatchScorer.Candidate {
         MeshDispatchScorer.Candidate(
             hostID: hostID, presence: presence, live: live, canAcknowledgeDispatch: acks,
             canReceiveSessionTransfer: canTransfer,
             welcomeCanMaterializeProjects: welcomeMaterialize,
-            projectionHostIsReady: ready, heldPinnedState: held)
+            projectionHostIsReady: ready, heldPinnedState: held,
+            originCanSupplyProjectKey: originSuppliesKeys)
     }
 
     private let cloneURL = "https://github.com/x/demo.git"
@@ -252,6 +253,90 @@ import Testing
             candidates: [candidate(
                 "peer", presence(name: "p", projectID: "p-remote"), held: .complete)],
             project: repo, backend: nil, pin: pin()).isEmpty)
+    }
+
+    @Test func keysTheOriginWillDeliverQualifyAMaterializerButNeverAHolder() {
+        // No advertised custody: the origin's promise to seal the keys admits the materializer
+        // tier, but a host that merely will receive a key has proved nothing it holds.
+        let supplied = MeshDispatchScorer.rank(
+            candidates: [candidate(
+                "mac",
+                presence(name: "m", projectID: "p-remote", canMaterialize: true),
+                welcomeMaterialize: true, held: .complete, originSuppliesKeys: true)],
+            project: repo, backend: nil, pin: pin(historyGeneration: 2, rootGeneration: 3))
+        #expect(supplied.map(\.acquisition) == [
+            .materialize(existingProjectID: ProjectID(rawValue: "p-remote")),
+        ])
+        // Without the supply the same host only clones.
+        let unsupplied = MeshDispatchScorer.rank(
+            candidates: [candidate(
+                "mac",
+                presence(name: "m", holdsRepo: false, canCreate: true, canMaterialize: true),
+                welcomeMaterialize: true)],
+            project: repo, backend: nil, cloneURL: cloneURL, pin: pin())
+        #expect(unsupplied.map(\.acquisition) == [.clone])
+        // And the supply never stands in for the live readiness or build capability bits.
+        #expect(MeshDispatchScorer.rank(
+            candidates: [candidate(
+                "mac", presence(name: "m", holdsRepo: false), welcomeMaterialize: true,
+                originSuppliesKeys: true)],
+            project: repo, backend: nil, pin: pin()).isEmpty)
+    }
+
+    @Test func aFailedMaterializerClonesOnlyAfterEveryOtherCloner() {
+        let failed = candidate(
+            "aa-failed",
+            presence(
+                name: "f", holdsRepo: false, canCreate: true, canMaterialize: true,
+                keys: [key(1)]),
+            welcomeMaterialize: true)
+        let cloner = candidate(
+            "zz-cloner", presence(name: "c", active: 7, holdsRepo: false, canCreate: true))
+        let picks = MeshDispatchScorer.rank(
+            candidates: [failed, cloner], project: repo, backend: nil,
+            materializeExcluding: ["aa-failed"], cloneURL: cloneURL, pin: pin())
+        // The busier cloner still goes first; the failed host is the last-resort cloner, never
+        // offered materialization again.
+        #expect(picks.map(\.hostID) == ["zz-cloner", "aa-failed"])
+        #expect(picks.map(\.acquisition) == [.clone, .clone])
+        // With no clone URL the failed host drops out entirely.
+        #expect(MeshDispatchScorer.rank(
+            candidates: [failed], project: repo, backend: nil,
+            materializeExcluding: ["aa-failed"], pin: pin()).isEmpty)
+    }
+
+    @Test func materializerMissesNameEveryFailedGate() {
+        let qualified = candidate(
+            "ok",
+            presence(name: "o", holdsRepo: false, canMaterialize: true, keys: [key(1)]),
+            welcomeMaterialize: true)
+        let bare = candidate("bare", presence(name: "b", holdsRepo: false), live: false)
+        let supplied = candidate(
+            "supplied", presence(name: "s", holdsRepo: false, canMaterialize: true),
+            welcomeMaterialize: true, originSuppliesKeys: true)
+        let conflicted = candidate(
+            "conflict",
+            presence(
+                name: "c", rootCommitSHA: "other-root", canMaterialize: true, keys: [key(1)]),
+            welcomeMaterialize: true)
+
+        let diagnoses = MeshDispatchScorer.materializerMisses(
+            candidates: [supplied, qualified, conflicted, bare], project: repo, backend: nil,
+            materializeExcluding: ["ok"], pin: pin())
+        #expect(diagnoses.map(\.hostID) == ["bare", "conflict", "ok", "supplied"])
+        #expect(diagnoses[0].misses == [
+            .notLive, .noKeyCustody, .presenceNotReady, .welcomeIncapable,
+        ])
+        #expect(diagnoses[1].misses == [.identityConflict])
+        #expect(diagnoses[2].misses == [.materializeFailed])
+        #expect(diagnoses[3].misses.isEmpty)
+        #expect(diagnoses[0].summary == "bare: notLive,noKeyCustody,presenceNotReady,welcomeIncapable")
+        #expect(diagnoses[3].summary == "supplied: ok")
+
+        // A pinless pass names the missing pin rather than inventing a key verdict.
+        let pinless = MeshDispatchScorer.materializerMisses(
+            candidates: [qualified], project: repo, backend: nil, pin: nil)
+        #expect(pinless.first?.misses == [.noPin])
     }
 
     @Test func materializeRequiresBothTheHostAndThePresenceBits() {

@@ -522,6 +522,29 @@ private struct MeshMacsView: View {
         store.pairedDevices.contains { $0.kind.canOwnSessions }
     }
 
+    /// Per-Mac consent for §5.1 key delivery. Off still lets individual projects be allowed from
+    /// the dispatch prompt; turning it off withdraws those too.
+    @ViewBuilder
+    private func projectKeySharingToggle(for mac: PairedDevice) -> some View {
+        let grant = store.projectKeySharingGrants[mac.deviceID]
+        Toggle(isOn: .init(
+            get: { grant?.allProjects ?? false },
+            set: { store.setProjectKeySharing(allProjects: $0, for: mac.deviceID) })
+        ) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Share project keys for all projects")
+                    .font(.caption)
+                let individually = grant?.projects.count ?? 0
+                Text(grant?.allProjects == true || individually == 0
+                     ? "Lets this Mac open your projects from the mesh when you send it a chat."
+                     : "Shared for \(individually) project\(individually == 1 ? "" : "s").")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+        .toggleStyle(.switch)
+        .controlSize(.mini)
+    }
+
     var body: some View {
         Group {
             ForEach(pairedMacs, id: \.deviceID) { mac in
@@ -553,6 +576,7 @@ private struct MeshMacsView: View {
                             .font(.caption).foregroundStyle(.orange)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                    projectKeySharingToggle(for: mac)
                 }
             }
 

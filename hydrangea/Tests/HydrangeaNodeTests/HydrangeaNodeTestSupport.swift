@@ -257,6 +257,8 @@ actor FakeDispatchDelegate: HydrangeaDispatchDelegate, HydrangeaSessionDiagnosti
     private var placementFactsPins: [HydrangeaMaterializationPin?] = []
     private var recaptureResult: HydrangeaDispatchRecapture?
     private var recaptureCalls: [HydrangeaChatDispatch] = []
+    private var sealResult: [WireHydrangeaSealedProjectKey] = []
+    private var sealCalls: [(String, String)] = []
     private var candidates: [HydrangeaRebalanceCandidate]
     private var sessionDiagnosticRows: [HydrangeaSessionDiagnostic]
     private var candidateReads = 0
@@ -334,6 +336,15 @@ actor FakeDispatchDelegate: HydrangeaDispatchDelegate, HydrangeaSessionDiagnosti
         return recaptureResult ?? .recaptured(chat)
     }
 
+    func sealProjectKeys(
+        for pin: HydrangeaMaterializationPin,
+        to hostID: String,
+        acquisitionRequestID: String
+    ) async -> [WireHydrangeaSealedProjectKey] {
+        sealCalls.append((hostID, acquisitionRequestID))
+        return sealResult
+    }
+
     func presenceCard() async -> RunnerPresence { card }
 
     func rebalanceCandidates() async -> [HydrangeaRebalanceCandidate] {
@@ -361,6 +372,9 @@ actor FakeDispatchDelegate: HydrangeaDispatchDelegate, HydrangeaSessionDiagnosti
 
     func setRecapture(_ value: HydrangeaDispatchRecapture) { recaptureResult = value }
     func setPlacementFacts(_ value: HydrangeaPlacementFacts) { placementFactsValue = value }
+    func setSealResult(_ value: [WireHydrangeaSealedProjectKey]) { sealResult = value }
+    /// `(hostID, acquisitionRequestID)` for every key-sealing request, in order.
+    func recordedSealCalls() -> [(String, String)] { sealCalls }
 
     func recordedRunCallCount() -> Int { runCalls.count }
     func recordedRunRequestIDs() -> [String] { runCalls.map(\.1) }

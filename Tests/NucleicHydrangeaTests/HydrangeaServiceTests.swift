@@ -2927,6 +2927,30 @@ struct HydrangeaServiceTests {
         expectEqual(inventory.producerRevision(), firstRevision)
     }
 
+    /// A key another Mac delivered for one materialization (HYDRANGEA_MATERIALIZATION §5.1.1)
+    /// captures like any held key but is never enrolled: the inventory is what this device seals
+    /// to its own runners, and the origin consented to this Mac opening the project, not to it
+    /// handing the key on.
+    @MainActor
+    @Test func aDeliveredKeyCapturesButIsNeverEnrolled() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let service = makeService(f)
+        let inventory = HydrangeaProjectKeyProducerInventory(root: f.hydrangeaRoot)
+        service.installProjectKeyInventory(inventory)
+        let delivered = try HydrangeaCrypto.ProjectKey(bytes: Data(repeating: 0xD1, count: 32))
+        try service.custody.installDeliveredKey(delivered, projectUUID: projectUUID, generation: 1)
+
+        let session = try await makeSession(f)
+        await service.tickSession(session)
+
+        // Capture used the delivered key rather than minting a substitute…
+        #expect(service.custody.key(for: projectUUID)?.bytes == delivered.bytes)
+        // …and nothing about it reached the producer inventory or the runner bundle.
+        #expect((inventory.producerRevision() ?? 0) == 0)
+        #expect(try await service.projectKeyBundle(producerDeviceID: "host-A") == nil)
+    }
+
     /// Recovery is recorded only when the escrow callback produced the key — the one read that
     /// says something new about where the key lives. A cache or on-disk hit records nothing.
     @MainActor

@@ -611,23 +611,35 @@ extension HydrangeaNode {
                 welcomeCanMaterializeProjects:
                     facts.materializeCapableHostIDs.contains($0.hostID),
                 projectionHostIsReady: facts.readyHostIDs?.contains($0.hostID) ?? true,
-                heldPinnedState: facts.heldPinnedStateByHost[$0.hostID] ?? .unknown)
+                heldPinnedState: facts.heldPinnedStateByHost[$0.hostID] ?? .unknown,
+                originCanSupplyProjectKey: facts.keySupplyHostIDs.contains($0.hostID))
         } ?? []
         let candidates = nodeCandidates.isEmpty ? requestCandidates : nodeCandidates
 
         var excluded = Set(chat.context?.excludedHostIDs ?? [])
         excluded.insert(originDeviceID)
+        // Hosts whose materialization failed terminally. They stay eligible to clone, but only
+        // behind every other host (tier 3); the destination itself never falls back to Git.
+        var materializeExcluded: Set<String> = []
+        var loggedMisses: Set<String> = []
 
         while let pick = MeshDispatchScorer.rank(
             candidates: candidates,
             project: chat.project,
             backend: nil,
             excluding: excluded,
+            materializeExcluding: materializeExcluded,
             cloneURL: chat.cloneURL,
             pin: pin,
             mode: .dispatch
         ).first {
             let hostID = pick.hostID
+            if pin != nil, case .clone = pick.acquisition {
+                logMaterializerMisses(
+                    candidates: candidates, chat: chat, pin: pin, excluding: excluded,
+                    materializeExcluding: materializeExcluded, pickedHostID: hostID,
+                    logged: &loggedMisses)
+            }
             let isCloudRunner =
                 candidates.first { $0.hostID == hostID }?.presence.kind == .cloud
             let targetProjectID: ProjectID
@@ -651,6 +663,25 @@ extension HydrangeaNode {
                 }
                 let acquisitionID = Self.acquisitionRequestID(
                     intentID: intentID, hostID: hostID, mode: "materialize", pin: pin)
+                // A key-supply host reached this tier only because this origin offered to seal it
+                // the keys (§5.1). If the host no longer will (consent withdrawn, key gone), the
+                // destination could only fail, so demote it here instead of asking.
+                var sealedKeys: [WireHydrangeaSealedProjectKey] = []
+                if facts.keySupplyHostIDs.contains(hostID) {
+                    sealedKeys = await sealProjectKeys(
+                        for: pin, to: hostID, acquisitionRequestID: acquisitionID)
+                    guard !sealedKeys.isEmpty else {
+                        diagnosticsLog.append(
+                            subsystem: .client,
+                            message: "dispatch: no project key sealed for "
+                                + "\(hostID.prefix(8)); skipping materialization there",
+                            at: serverDependencies.clock.now())
+                        materializeExcluded.insert(hostID)
+                        continue
+                    }
+                }
+                // No `fallbackCloneURL`: a failed materialization is terminal on the destination
+                // and comes back here, where the host is demoted to the last-resort clone tier.
                 let request = WireCreateProjectRequest(
                     gitURL: "",
                     branch: pin.headBranch,
@@ -659,12 +690,12 @@ extension HydrangeaNode {
                     materialize: WireHydrangeaMaterializeSource(
                         project: chat.project,
                         pin: pin,
-                        fallbackCloneURL: chat.cloneURL,
                         acquisitionRequestID: acquisitionID,
                         sourceCandidates: Self.sourceCandidates(
                             originDeviceID: originDeviceID,
                             destinationHostID: hostID,
-                            candidates: candidates)))
+                            candidates: candidates),
+                        sealedProjectKeys: sealedKeys))
                 createRequest = request
                 await progress?(.acquiring(hostID: hostID, acquisition: .materialized))
                 guard await persistDispatchAssignment(
@@ -686,7 +717,12 @@ extension HydrangeaNode {
                         intentID: intentID, chat: chat, createdAt: createdAt,
                         assignment: nil, durable: durable)
                     else { return nil }
-                    excluded.insert(hostID)
+                    diagnosticsLog.append(
+                        subsystem: .client,
+                        message: "dispatch: materialization failed on \(hostID.prefix(8)); "
+                            + "it may still clone after every other host",
+                        at: serverDependencies.clock.now())
+                    materializeExcluded.insert(hostID)
                     continue
                 case .succeeded(let created):
                     guard let projectID = created.projectID else {
@@ -694,7 +730,7 @@ extension HydrangeaNode {
                             intentID: intentID, chat: chat, createdAt: createdAt,
                             assignment: nil, durable: durable)
                         else { return nil }
-                        excluded.insert(hostID)
+                        materializeExcluded.insert(hostID)
                         continue
                     }
                     targetProjectID = projectID
@@ -790,8 +826,60 @@ extension HydrangeaNode {
                     acquisition: acquisition)
             }
         }
+        if pin != nil {
+            logMaterializerMisses(
+                candidates: candidates, chat: chat, pin: pin, excluding: excluded,
+                materializeExcluding: materializeExcluded, pickedHostID: nil,
+                logged: &loggedMisses)
+        }
         await progress?(.waitingForHost)
         return nil
+    }
+
+    /// Record, once per host per dispatch attempt, every gate that kept each candidate out of the
+    /// materializer tier (§3.1) whenever a pinned dispatch settles for a clone or for nothing.
+    /// This is what makes "Cloning this project on <host>" explicable from the diagnostics log.
+    private func logMaterializerMisses(
+        candidates: [MeshDispatchScorer.Candidate],
+        chat: HydrangeaChatDispatch,
+        pin: HydrangeaMaterializationPin?,
+        excluding: Set<String>,
+        materializeExcluding: Set<String>,
+        pickedHostID: String?,
+        logged: inout Set<String>
+    ) {
+        let diagnoses = MeshDispatchScorer.materializerMisses(
+            candidates: candidates, project: chat.project, backend: nil,
+            excluding: excluding, materializeExcluding: materializeExcluding, pin: pin)
+            .filter { !$0.misses.isEmpty }
+        let fresh = diagnoses.filter { logged.insert($0.hostID).inserted }
+        let detail: String
+        if !fresh.isEmpty {
+            detail = fresh.map { diagnosis in
+                "\(diagnosis.hostID.prefix(8)): "
+                    + diagnosis.misses.map(\.rawValue).joined(separator: ",")
+            }.joined(separator: "; ")
+        } else if diagnoses.isEmpty, logged.insert("").inserted {
+            // The empty ID is the "said so once already" marker for the no-candidate case.
+            detail = candidates.isEmpty ? "no candidates" : "no candidate missed a gate"
+        } else {
+            return
+        }
+        let outcome = pickedHostID.map { "cloning on \($0.prefix(8))" } ?? "no host"
+        diagnosticsLog.append(
+            subsystem: .client,
+            message: "dispatch: materializer tier missed (\(outcome)); \(detail)",
+            at: serverDependencies.clock.now())
+    }
+
+    private func sealProjectKeys(
+        for pin: HydrangeaMaterializationPin,
+        to hostID: String,
+        acquisitionRequestID: String
+    ) async -> [WireHydrangeaSealedProjectKey] {
+        guard let dispatch = delegates.dispatch else { return [] }
+        return await dispatch.sealProjectKeys(
+            for: pin, to: hostID, acquisitionRequestID: acquisitionRequestID)
     }
 
     /// Reconcile an assignment an ambiguous side effect left behind. Only the persisted requests

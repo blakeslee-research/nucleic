@@ -434,6 +434,20 @@ struct RootView: View {
         ) {
             if let prompt = store.pendingConflict { ConflictSheet(prompt: prompt) }
         }
+        // §5.1 key delivery: asked only when no host could take a dispatch without it. Dismissing
+        // declines, and the dispatch proceeds without that Mac.
+        .alert(
+            "Share “\(store.projectKeySharingRequest?.projectName ?? "")” with \(store.projectKeySharingRequest?.deviceName ?? "that Mac")?",
+            isPresented: .init(
+                get: { store.projectKeySharingRequest != nil },
+                set: { if !$0, store.projectKeySharingRequest != nil { store.answerProjectKeySharing(.decline) } })
+        ) {
+            Button("Allow for This Project") { store.answerProjectKeySharing(.thisProject) }
+            Button("Allow All Projects") { store.answerProjectKeySharing(.allProjects) }
+            Button("Don't Allow", role: .cancel) { store.answerProjectKeySharing(.decline) }
+        } message: {
+            Text("That Mac can rebuild this project from the mesh if this Mac sends it the project's encryption key. It keeps the key but never backs it up to its own iCloud Keychain or passes it on. You can change this in Remote Access.")
+        }
         .alert("Rename project", isPresented: .init(
             get: { renamingProject != nil },
             set: { if !$0 { renamingProject = nil } })

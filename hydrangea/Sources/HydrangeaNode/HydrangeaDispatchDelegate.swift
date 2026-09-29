@@ -11,24 +11,31 @@ public struct HydrangeaPlacementFacts: Sendable, Equatable {
     /// at all, and every peer keeps the pre-slice-3 "ready" treatment.
     public let readyHostIDs: Set<String>?
     /// Hosts whose Welcome advertised `WireCapabilities.canMaterializeProjects`. This is the
-    /// receive-direction bit, distinct from the sender-side presence card.
+    /// receive-direction *build* capability, distinct from the sender-side presence card, which
+    /// carries live readiness (HYDRANGEA_MATERIALIZATION §4.3).
     public let materializeCapableHostIDs: Set<String>
     /// The last folded applied-pin proof per host for the pin this pass is ranking. An absent host
     /// is `.unknown`, which §3.2 lets become a materializer but never a pinned holder.
     public let heldPinnedStateByHost: [String: MeshDispatchScorer.HeldPinnedState]
+    /// Hosts this origin may seal the pin's project keys to for this dispatch (§5.1): paired Macs
+    /// the user consented to, whose sealing key is known, and which advertise no custody of their
+    /// own. Stands in for custody in the materializer tier only.
+    public let keySupplyHostIDs: Set<String>
 
     public init(
         readyHostIDs: Set<String>? = nil,
         materializeCapableHostIDs: Set<String> = [],
-        heldPinnedStateByHost: [String: MeshDispatchScorer.HeldPinnedState] = [:]
+        heldPinnedStateByHost: [String: MeshDispatchScorer.HeldPinnedState] = [:],
+        keySupplyHostIDs: Set<String> = []
     ) {
         self.readyHostIDs = readyHostIDs
         self.materializeCapableHostIDs = materializeCapableHostIDs
         self.heldPinnedStateByHost = heldPinnedStateByHost
+        self.keySupplyHostIDs = keySupplyHostIDs
     }
 
-    /// A host that observes none of the three: readiness is unconstrained, nobody advertises the
-    /// Welcome bit, and no applied proof has been folded.
+    /// A host that observes none of these: readiness is unconstrained, nobody advertises the
+    /// Welcome bit, no applied proof has been folded, and no key is offered to anyone.
     public static let unobserved = HydrangeaPlacementFacts()
 }
 
@@ -77,6 +84,16 @@ public protocol HydrangeaDispatchDelegate: Sendable {
         pin: HydrangeaMaterializationPin?
     ) async -> HydrangeaPlacementFacts
 
+    /// Seal the pin's project keys to `hostID` for one materialization request (§5.1), bound to
+    /// `acquisitionRequestID`. Called only for a host that `placementFacts` put in
+    /// `keySupplyHostIDs`; the host re-checks consent and custody and returns `[]` when it no
+    /// longer may, in which case the destination fails and the node re-places the chat.
+    func sealProjectKeys(
+        for pin: HydrangeaMaterializationPin,
+        to hostID: String,
+        acquisitionRequestID: String
+    ) async -> [WireHydrangeaSealedProjectKey]
+
     /// Rerun the §4.1 origin capture barrier for a parked dispatch before any new ranking. The
     /// node never re-derives a pin itself, and never reranks a parked row without this call.
     func recaptureForDispatch(
@@ -108,5 +125,15 @@ public extension HydrangeaDispatchDelegate {
     /// capability authority. AppStore overrides this with its synchronous quarantine/lease gate.
     func canMaterializeProjectsNow() async -> Bool {
         (await presenceCard()).canMaterializeProjects
+    }
+
+    /// Embedders that never deliver keys (every one but AppStore) also never report a key-supply
+    /// host, so this is unreachable for them.
+    func sealProjectKeys(
+        for pin: HydrangeaMaterializationPin,
+        to hostID: String,
+        acquisitionRequestID: String
+    ) async -> [WireHydrangeaSealedProjectKey] {
+        []
     }
 }

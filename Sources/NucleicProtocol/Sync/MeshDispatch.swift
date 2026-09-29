@@ -61,13 +61,19 @@ public enum MeshDispatchScorer {
         public let projectionHostIsReady: Bool
         /// The folded applied-pin probe result for the pin this pass is ranking against.
         public let heldPinnedState: HeldPinnedState
+        /// The dispatcher holds every key generation the pin needs and will seal them to this
+        /// host with the materialization request (per-dispatch key delivery). It stands in for
+        /// advertised custody in the materializer tier only: a host that merely *will* receive a
+        /// key has proved nothing about content it holds, so it never becomes a pinned holder.
+        public let originCanSupplyProjectKey: Bool
 
         public init(
             hostID: String, presence: RunnerPresence, live: Bool,
             canAcknowledgeDispatch: Bool, canReceiveSessionTransfer: Bool = false,
             welcomeCanMaterializeProjects: Bool = false,
             projectionHostIsReady: Bool = true,
-            heldPinnedState: HeldPinnedState = .unknown
+            heldPinnedState: HeldPinnedState = .unknown,
+            originCanSupplyProjectKey: Bool = false
         ) {
             self.hostID = hostID
             self.presence = presence
@@ -77,6 +83,64 @@ public enum MeshDispatchScorer {
             self.welcomeCanMaterializeProjects = welcomeCanMaterializeProjects
             self.projectionHostIsReady = projectionHostIsReady
             self.heldPinnedState = heldPinnedState
+            self.originCanSupplyProjectKey = originCanSupplyProjectKey
+        }
+    }
+
+    /// Why a candidate did not qualify for the materializer tier. Diagnostic only: `rank` is the
+    /// authority, and `materializerMisses` reads the same fields afterwards to say which gates
+    /// each host failed, so a dispatch that falls through to cloning can log why no host
+    /// reproduced the project from shards.
+    public enum MaterializerMiss: String, Sendable, Codable, Equatable, CaseIterable {
+        /// Excluded by the caller (cooldown, an earlier failed attempt, or the origin itself).
+        case excluded
+        /// No live connection to the host.
+        case notLive
+        /// The host's welcome did not advertise `canAcknowledgeDispatch`.
+        case cannotAcknowledgeDispatch
+        /// The host's presence card declines mesh dispatch.
+        case notAcceptingMeshDispatch
+        /// The host cannot run agents.
+        case cannotRunAgents
+        /// The host's kind cannot own sessions.
+        case cannotOwnSessions
+        /// The host's unified projection is not caught up.
+        case projectionNotReady
+        /// The requested backend is not available on the host.
+        case backendUnavailable
+        /// The host is at its session capacity.
+        case atCapacity
+        /// The ranking pass is between-turn rebalancing, which never acquires a project.
+        case holderOnlyMode
+        /// The dispatch carries no pin, so there is no content to materialize from.
+        case noPin
+        /// An earlier materialization attempt on this host failed during this dispatch.
+        case materializeFailed
+        /// A local project on the host disagrees with the dispatched project's identity.
+        case identityConflict
+        /// The host advertises no custody of the pinned key generations and the dispatcher
+        /// cannot deliver them.
+        case noKeyCustody
+        /// The host's presence card says it cannot materialize right now (not yet running,
+        /// quarantined, or mid key lifecycle).
+        case presenceNotReady
+        /// The host's build does not support materialization.
+        case welcomeIncapable
+    }
+
+    /// One host's materializer-tier verdict: empty `misses` means it qualified.
+    public struct MaterializerDiagnosis: Sendable, Equatable {
+        public let hostID: String
+        public let misses: [MaterializerMiss]
+
+        public init(hostID: String, misses: [MaterializerMiss]) {
+            self.hostID = hostID
+            self.misses = misses
+        }
+
+        /// `hostID: reason,reason` (or `hostID: ok`) for a one-line diagnostic.
+        public var summary: String {
+            "\(hostID): " + (misses.isEmpty ? "ok" : misses.map(\.rawValue).joined(separator: ","))
         }
     }
 
@@ -119,17 +183,25 @@ public enum MeshDispatchScorer {
     /// 1. **Holder.** With a pin: a strictly matched local descriptor, `heldPinnedState ==
     ///    .complete`, and custody advertised for every normalized generation the pin needs. With
     ///    no pin: the legacy descriptor match, with no applied proof required.
-    /// 2. **Materializer.** `mode == .dispatch`, a pin exists, both the presence and welcome
-    ///    materialize bits are set, custody is advertised for both pinned lanes, and any existing
-    ///    local descriptor passed strict identity.
+    /// 2. **Materializer.** `mode == .dispatch`, a pin exists, the host is not in
+    ///    `materializeExcluding`, both the presence (live readiness) and welcome (build
+    ///    capability) materialize bits are set, custody is advertised for both pinned lanes or the
+    ///    dispatcher will deliver the keys (`originCanSupplyProjectKey`), and any existing local
+    ///    descriptor passed strict identity.
     /// 3. **Clone.** `mode == .dispatch`, the candidate advertises `canCreateProjects`, and
     ///    `cloneURL` is nonempty. Pin-independent.
+    ///
+    /// `materializeExcluding` removes hosts from the materializer tier only. A host whose
+    /// materialization failed may still be the last-resort cloner, but only after every other
+    /// host's clone tier, so one bad host never turns a shard-reproducible project back into a git
+    /// clone on itself while another host could still take the dispatch.
     ///
     /// Within a tier the comparator is unchanged: load ratio (active / maxConcurrent, unbounded ⇒
     /// assume 8), a Mac-over-cloud bias on near ties (within 0.1), then lower load, then hostID.
     public static func rank(
         candidates: [Candidate], project: ProjectDescriptor, backend: BackendID?,
-        excluding: Set<String> = [], cloneURL: String? = nil,
+        excluding: Set<String> = [], materializeExcluding: Set<String> = [],
+        cloneURL: String? = nil,
         pin: HydrangeaMaterializationPin? = nil,
         mode: Mode = .dispatch
     ) -> [Pick] {
@@ -140,26 +212,12 @@ public enum MeshDispatchScorer {
             let kind: PeerKind
             let hostID: String
         }
-        let requiredGenerations: Set<HydrangeaDecryptableProjectKey> = pin.map { pin in
-            Set([pin.history, pin.rootCheckout].map {
-                HydrangeaDecryptableProjectKey(
-                    projectUUID: pin.projectUUID, generation: normalized($0.keyGeneration))
-            })
-        } ?? []
+        let requiredGenerations = pin?.requiredKeyGenerations ?? []
         let usableCloneURL = (cloneURL?.isEmpty == false) ? cloneURL : nil
 
         let scored: [Scored] = candidates.compactMap { candidate in
-            guard candidate.live, candidate.canAcknowledgeDispatch,
-                  !excluding.contains(candidate.hostID),
-                  candidate.presence.acceptsMeshDispatch,
-                  candidate.presence.canRunAgents,
-                  candidate.presence.kind.canOwnSessions,
-                  candidate.projectionHostIsReady
+            guard commonMisses(candidate, backend: backend, excluding: excluding).isEmpty
             else { return nil }
-            if let backend, !candidate.presence.backends.isEmpty,
-               !candidate.presence.backends.contains(backend) { return nil }
-            if let cap = candidate.presence.maxConcurrent,
-               candidate.presence.activeSessionCount >= cap { return nil }
 
             let acquisition: Acquisition
             let tier: Int
@@ -176,7 +234,9 @@ public enum MeshDispatchScorer {
                 if let matched, candidate.heldPinnedState == .complete, custody {
                     acquisition = .holder(projectID: matched.projectID)
                     tier = 0
-                } else if mode == .dispatch, !conflicted, custody,
+                } else if mode == .dispatch, !conflicted,
+                          !materializeExcluding.contains(candidate.hostID),
+                          custody || candidate.originCanSupplyProjectKey,
                           candidate.presence.canMaterializeProjects,
                           candidate.welcomeCanMaterializeProjects {
                     acquisition = .materialize(existingProjectID: matched?.projectID)
@@ -184,7 +244,9 @@ public enum MeshDispatchScorer {
                 } else if mode == .dispatch, usableCloneURL != nil,
                           candidate.presence.canCreateProjects {
                     acquisition = .clone
-                    tier = 2
+                    // A host whose materialization already failed clones only after every other
+                    // host has had its chance (see `materializeExcluding`).
+                    tier = materializeExcluding.contains(candidate.hostID) ? 3 : 2
                 } else {
                     return nil
                 }
@@ -211,7 +273,8 @@ public enum MeshDispatchScorer {
                 hostID: candidate.hostID)
         }
         return scored.sorted { a, b in
-            if a.tier != b.tier { return a.tier < b.tier }  // holders, then materializers, then cloners
+            // Holders, then materializers, then cloners, then failed materializers as cloners.
+            if a.tier != b.tier { return a.tier < b.tier }
             // Near-tied load (within 0.1): prefer a Mac over a cloud runner.
             if abs(a.loadRatio - b.loadRatio) <= 0.1, a.kind != b.kind {
                 if a.kind == .mac { return true }
@@ -222,8 +285,66 @@ public enum MeshDispatchScorer {
         }.map(\.pick)
     }
 
+    /// Per-host reasons each candidate missed the materializer tier, sorted by host ID. Reads the
+    /// same gates `rank` applies and reports every one that failed rather than the first, so a
+    /// single log line says everything a host would need to change.
+    public static func materializerMisses(
+        candidates: [Candidate], project: ProjectDescriptor, backend: BackendID?,
+        excluding: Set<String> = [], materializeExcluding: Set<String> = [],
+        pin: HydrangeaMaterializationPin?, mode: Mode = .dispatch
+    ) -> [MaterializerDiagnosis] {
+        let requiredGenerations = pin?.requiredKeyGenerations ?? []
+        return candidates.map { candidate in
+            var misses = commonMisses(candidate, backend: backend, excluding: excluding)
+            if mode != .dispatch { misses.append(.holderOnlyMode) }
+            if pin == nil {
+                misses.append(.noPin)
+            } else {
+                if materializeExcluding.contains(candidate.hostID) {
+                    misses.append(.materializeFailed)
+                }
+                if candidate.presence.projects.contains(where: {
+                    $0.materializationIdentityMatch(project) == .conflict
+                }) {
+                    misses.append(.identityConflict)
+                }
+                if !advertises(requiredGenerations, on: candidate.presence),
+                   !candidate.originCanSupplyProjectKey {
+                    misses.append(.noKeyCustody)
+                }
+            }
+            if !candidate.presence.canMaterializeProjects { misses.append(.presenceNotReady) }
+            if !candidate.welcomeCanMaterializeProjects { misses.append(.welcomeIncapable) }
+            return MaterializerDiagnosis(hostID: candidate.hostID, misses: misses)
+        }.sorted { $0.hostID < $1.hostID }
+    }
+
+    /// The tier-independent eligibility gates (§3.1), each failure named. `rank` admits a
+    /// candidate only when this is empty.
+    private static func commonMisses(
+        _ candidate: Candidate, backend: BackendID?, excluding: Set<String>
+    ) -> [MaterializerMiss] {
+        var misses: [MaterializerMiss] = []
+        if excluding.contains(candidate.hostID) { misses.append(.excluded) }
+        if !candidate.live { misses.append(.notLive) }
+        if !candidate.canAcknowledgeDispatch { misses.append(.cannotAcknowledgeDispatch) }
+        if !candidate.presence.acceptsMeshDispatch { misses.append(.notAcceptingMeshDispatch) }
+        if !candidate.presence.canRunAgents { misses.append(.cannotRunAgents) }
+        if !candidate.presence.kind.canOwnSessions { misses.append(.cannotOwnSessions) }
+        if !candidate.projectionHostIsReady { misses.append(.projectionNotReady) }
+        if let backend, !candidate.presence.backends.isEmpty,
+           !candidate.presence.backends.contains(backend) {
+            misses.append(.backendUnavailable)
+        }
+        if let cap = candidate.presence.maxConcurrent,
+           candidate.presence.activeSessionCount >= cap {
+            misses.append(.atCapacity)
+        }
+        return misses
+    }
+
     /// Absent or zero means generation 1 (§2.1); the wire never carries a zero.
-    private static func normalized(_ keyGeneration: UInt64?) -> UInt64 {
+    fileprivate static func normalized(_ keyGeneration: UInt64?) -> UInt64 {
         guard let keyGeneration, keyGeneration > 0 else { return 1 }
         return keyGeneration
     }
@@ -277,5 +398,17 @@ public enum MeshDispatchScorer {
             return nil
         }
         return best
+    }
+}
+
+extension HydrangeaMaterializationPin {
+    /// Every project key generation a host must be able to read to walk this pin: one per lane,
+    /// normalized (absent or zero means generation 1), collapsing to one when the lanes share it.
+    public var requiredKeyGenerations: Set<HydrangeaDecryptableProjectKey> {
+        Set([history, rootCheckout].map {
+            HydrangeaDecryptableProjectKey(
+                projectUUID: projectUUID,
+                generation: MeshDispatchScorer.normalized($0.keyGeneration))
+        })
     }
 }
