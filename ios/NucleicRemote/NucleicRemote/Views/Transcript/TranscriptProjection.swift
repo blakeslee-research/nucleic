@@ -39,9 +39,10 @@ struct TranscriptItem: Identifiable, Equatable {
         /// for every non-lock note (and lock notes with no paths). `processStall` carries the
         /// "host command looks hung" alert payload when this note is one (or its resolution), so the
         /// row can render the amber Kill / Keep-waiting alert (control parity with the Mac); `nil`
-        /// for every other note.
+        /// for every other note. `vmMonitor` marks the note a VM open drops, which the row renders
+        /// with a View button onto the live screen.
         case note(text: String, icon: String?, lockEvent: Bool, lock: NoteLock? = nil,
-                  processStall: ProcessStallNote? = nil)
+                  processStall: ProcessStallNote? = nil, vmMonitor: Bool = false)
         case raw(type: String, body: String)
     }
 
@@ -274,7 +275,7 @@ enum TranscriptProjection {
         var locksByCall: [String: [NoteLock]] = [:]
         var folded = Set<Int>()
         for (i, item) in flat.enumerated() {
-            guard case .note(_, _, true, let noteLock, _) = item.kind,
+            guard case .note(_, _, true, let noteLock, _, _) = item.kind,
                   let lock = noteLock, !lock.paths.isEmpty else { continue }
             // Route each path to the nearest preceding edit card that touches it, so a multi-file
             // note brackets each file's own card. Fold only when *every* path lands on a card; a
@@ -608,7 +609,8 @@ enum TranscriptProjection {
                 items.append(.init(id: "note-\(event.seq)", seq: event.seq,
                                    kind: .note(text: note.text, icon: note.icon,
                                                lockEvent: note.lockEvent, lock: note.lock,
-                                               processStall: note.processStall)))
+                                               processStall: note.processStall,
+                                               vmMonitor: note.vmMonitor)))
             case .raw(let raw):
                 guard showRaw else { break }
                 items.append(.init(id: "raw-\(event.seq)", seq: event.seq,

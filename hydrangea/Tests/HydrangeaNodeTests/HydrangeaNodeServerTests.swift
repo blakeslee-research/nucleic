@@ -407,6 +407,35 @@ struct HydrangeaNodeMirrorTests {
         #expect(await adapter.transcriptEvents(Self.mirrored, afterSeq: 0) == nil)
     }
 
+    /// The app injects itself as the host bridge, so the node's live-view delegate never reaches
+    /// `HydrangeaHostDelegateBridge`. The adapter must advertise it anyway, or every viewer hides
+    /// its live panels (Screen, Shell, Terminal, Files).
+    @Test("A node live-view delegate advertises live views over any host bridge")
+    func adapterAdvertisesTheNodeLiveViewDelegate() async {
+        struct RefusingLiveViews: HydrangeaLiveViewDelegate {
+            func openLiveView(
+                _ request: HydrangeaLiveViewRequest, sink: HydrangeaLiveViewSink
+            ) async throws -> any HydrangeaLiveViewProducer {
+                throw LiveViewTerminated(reason: .unsupported)
+            }
+        }
+        let delegate = NodeTestOwningHostDelegate(
+            owned: SessionID(rawValue: "owned-s1"),
+            batch: HydrangeaTranscriptBatch(header: nil, revertEpoch: 0, events: []))
+        let node = NodeTestRuntime().makeNode(enabled: [.lan])
+        func adapter(liveViews: (any HydrangeaLiveViewDelegate)?) -> HydrangeaServerBridgeAdapter {
+            HydrangeaServerBridgeAdapter(
+                node: node,
+                generationID: 1,
+                hostBridge: HydrangeaHostDelegateBridge(observation: delegate, control: nil),
+                transferPayloadsAvailable: false,
+                liveViews: liveViews)
+        }
+
+        #expect(await adapter(liveViews: nil).capabilities.canServeLiveViews == false)
+        #expect(await adapter(liveViews: RefusingLiveViews()).capabilities.canServeLiveViews)
+    }
+
     @Test("The mirrored copy is consulted only for a session the bridge declines")
     func adapterConsultsTheMirrorOnlyAfterTheBridgeDeclines() async throws {
         let root = Self.mirrorRoot()

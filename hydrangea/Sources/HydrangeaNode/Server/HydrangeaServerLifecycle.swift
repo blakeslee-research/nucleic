@@ -330,6 +330,7 @@ extension HydrangeaNode {
                 generationID: generationID,
                 hostBridge: serverDependencies.hostBridge,
                 transferPayloadsAvailable: delegates.transferPayloads != nil,
+                liveViews: delegates.liveViews,
                 mirrorServing: serverDependencies.mirrorServing,
                 storageAdvertisementProvider: { [durabilityRuntimeBox] in
                     await durabilityRuntimeBox.withRuntime { runtime in

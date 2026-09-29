@@ -11,6 +11,11 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     private let generationID: UInt64
     private let hostBridge: any SyncHostBridge
     private let transferPayloadsAvailable: Bool
+    /// The node's live-view delegate. When present it answers every open and forces
+    /// `canServeLiveViews` on, whatever the host bridge says: the app injects itself as the host
+    /// bridge, so the delegate would otherwise reach neither the Welcome nor an open, and every
+    /// viewer would hide its live panels. Nil carries the host bridge's bit and opens through.
+    private let liveViews: (any HydrangeaLiveViewDelegate)?
     /// Tier 3 of the transcript fetch, present only when the node borrows a mirror store. nil
     /// everywhere else, and a nil serving is exactly a no-op: the fetch answer is then whatever the
     /// host bridge returned, including its nil.
@@ -29,6 +34,7 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
         generationID: UInt64,
         hostBridge: any SyncHostBridge,
         transferPayloadsAvailable: Bool,
+        liveViews: (any HydrangeaLiveViewDelegate)? = nil,
         mirrorServing: HydrangeaMirrorServing? = nil,
         storageAdvertisementProvider: @escaping @Sendable () async ->
             WireHydrangeaStoragePresence? = { nil }
@@ -38,6 +44,7 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
         self.generationID = generationID
         self.hostBridge = hostBridge
         self.transferPayloadsAvailable = transferPayloadsAvailable
+        self.liveViews = liveViews
         self.mirrorServing = mirrorServing
         self.storageAdvertisementProvider = storageAdvertisementProvider
         self.broadcastStream = channel.stream
@@ -56,15 +63,18 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
         get async {
             let base = await hostBridge.capabilities
             let storageAdvertisement = await storageAdvertisementProvider()
+            let liveViewsServed: Bool? = liveViews == nil ? nil : true
             guard let enabled = await node?.directPathEnabled(generationID: generationID) else {
                 return base.replacingTransferEnabled(
                     transferPayloadsAvailable,
-                    hydrangeaStorage: .replaced(storageAdvertisement))
+                    hydrangeaStorage: .replaced(storageAdvertisement),
+                    liveViewsServed: liveViewsServed)
             }
             return base.replacingNodeCapabilities(
                 directPathEnabled: enabled,
                 transferEnabled: transferPayloadsAvailable,
-                hydrangeaStorage: .replaced(storageAdvertisement))
+                hydrangeaStorage: .replaced(storageAdvertisement),
+                liveViewsServed: liveViewsServed)
         }
     }
     var hostKind: PeerKind { get async { await hostBridge.hostKind } }
@@ -125,7 +135,10 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     func openLiveView(
         _ request: SyncLiveViewRequest, sink: SyncLiveViewSink
     ) async throws -> any SyncLiveViewProducer {
-        try await hostBridge.openLiveView(request, sink: sink)
+        guard let liveViews else { return try await hostBridge.openLiveView(request, sink: sink) }
+        let producer = try await liveViews.openLiveView(
+            HydrangeaLiveViewRequest(request), sink: HydrangeaLiveViewSink(sink))
+        return HydrangeaLiveViewProducerAdapter(producer)
     }
     func cancelQueuedMessage(_ id: SessionID, _ messageID: UUID) async throws {
         try await hostBridge.cancelQueuedMessage(id, messageID)
@@ -589,12 +602,14 @@ enum WireHydrangeaStorageOverlay {
 extension WireCapabilities {
     func replacingTransferEnabled(
         _ enabled: Bool,
-        hydrangeaStorage: WireHydrangeaStorageOverlay = .unchanged
+        hydrangeaStorage: WireHydrangeaStorageOverlay = .unchanged,
+        liveViewsServed: Bool? = nil
     ) -> WireCapabilities {
         replacingNodeCapabilities(
             directPathEnabled: canDirectConnect,
             transferEnabled: enabled,
-            hydrangeaStorage: hydrangeaStorage)
+            hydrangeaStorage: hydrangeaStorage,
+            liveViewsServed: liveViewsServed)
     }
 
     func replacingNodeCapabilities(
