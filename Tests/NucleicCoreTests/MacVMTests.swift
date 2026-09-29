@@ -51,6 +51,62 @@ import UniformTypeIdentifiers
         #expect(!ioReason.isEmpty)
     }
 
+    /// Restore is configuration-exact, and the resuming caller builds its spec from the *current*
+    /// Settings. The manifest's hardware must win, or a CPU/memory change made while the guest sat
+    /// suspended refuses the restore (VZErrorRestore, code 12) and cold-boots it.
+    @Test func savedStateManifestRestoresTheSavedHardwareNotCurrentSettings() throws {
+        let share = MacVMSpec.Mount(host: "/Users/me/repo", name: "workspace", readOnly: false)
+        let suspended = MacVMSpec(
+            name: "nucleic-mac-abc", cpus: 4, memoryGiB: 8, mounts: [share], workdir: "/Users/me/repo")
+        let manifest = MacVMSavedStateManifest(
+            bootSpec: suspended, hostOSVersion: "Version 27.0 (Build 26A428)", appBuild: "1.0 (100)")
+
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SavedState-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try manifest.write(to: url)
+        let loaded = try #require(MacVMSavedStateManifest.load(from: url))
+        #expect(loaded.cpus == 4 && loaded.memoryGiB == 8 && loaded.mounts == [share])
+
+        let resuming = MacVMSpec(
+            name: "nucleic-mac-abc", cpus: 6, memoryGiB: 16, mounts: [], workdir: "/Users/me/repo",
+            env: ["K": "V"], computerUse: true)
+        let restored = loaded.restoring(resuming)
+        #expect(restored.cpus == 4)
+        #expect(restored.memoryGiB == 8)
+        #expect(restored.mounts == [share])
+        // Non-hardware fields are the caller's.
+        #expect(restored.env == ["K": "V"])
+        #expect(restored.computerUse)
+    }
+
+    /// Once the hardware is restored exactly, what's left to explain a refusal is what changed on the
+    /// host since the save — the notice should name it rather than leave the user guessing.
+    @Test func restoreFailureReasonNamesWhatChangedSinceTheSave() {
+        let manifest = MacVMSavedStateManifest(
+            bootSpec: MacVMSpec(name: "nucleic-mac-abc"),
+            hostOSVersion: "Version 27.0 (Build 26A428)", appBuild: "1.0 (100)")
+        let vz = NSError(domain: "VZErrorDomain", code: 12, userInfo: [
+            NSLocalizedFailureReasonErrorKey: "invalid argument"
+        ])
+
+        let osChanged = MacVMEngine.restoreFailureReason(
+            vz, savedUnder: manifest, currentHostOSVersion: "Version 27.1 (Build 26B12)",
+            currentAppBuild: "1.0 (100)")
+        #expect(osChanged.contains("code 12: invalid argument"))
+        #expect(osChanged.contains("26A428") && osChanged.contains("26B12"))
+
+        let appChanged = MacVMEngine.restoreFailureReason(
+            vz, savedUnder: manifest, currentHostOSVersion: "Version 27.0 (Build 26A428)",
+            currentAppBuild: "1.0 (101)")
+        #expect(appChanged.contains("Nucleic was updated"))
+
+        let nothingChanged = MacVMEngine.restoreFailureReason(
+            vz, savedUnder: manifest, currentHostOSVersion: "Version 27.0 (Build 26A428)",
+            currentAppBuild: "1.0 (100)")
+        #expect(!nothingChanged.contains("likely because"))
+    }
+
     // MARK: - VM lifecycle tool (mac_vm_control / linux_vm_control) reply framing
 
     @Test func staleStopEventCannotMatchReplacementInstance() {
