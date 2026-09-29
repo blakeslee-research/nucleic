@@ -491,6 +491,15 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         }.value
     }
 
+    /// The remote screen path: the same grab, handed over undecoded at the backing size. The
+    /// caller scales it straight to its tier, skipping `capture`'s 1920×1200 JPEG entirely.
+    func captureImage(name: String) async -> UncheckedSendableBox<CGImage>? {
+        guard let boxed = await grabFramebuffer(name), let image = boxed.value.cgImage else {
+            return nil
+        }
+        return UncheckedSendableBox(value: image)
+    }
+
     /// Grab the guest framebuffer into a fresh `NSBitmapImageRep`, respecting the app-wide main-thread
     /// budget. Boxed for the hop off the main actor: the rep is freshly allocated per call and touched
     /// nowhere else once filled, so the hand-off is safe even though `NSBitmapImageRep` isn't

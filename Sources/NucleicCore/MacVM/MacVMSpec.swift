@@ -30,7 +30,7 @@ public struct MacVMSpec: Sendable, Equatable {
     /// are custom-tagged single-directory devices mounted directly at their original host path;
     /// auxiliary opt-outs retain Apple's `/Volumes/My Shared Files/<name>` automount. A share may
     /// instead name an explicit ``Mount/guestPath`` — a custom mountpoint decoupled from both.
-    public struct Mount: Sendable, Equatable {
+    public struct Mount: Sendable, Equatable, Codable {
         /// Host directory to share (the session's repo / worktree).
         public let host: String
         /// Logical share name. Used as the automount leaf for opt-outs; direct mounts use the
@@ -142,6 +142,94 @@ public struct MacVMSpec: Sendable, Equatable {
         MacVMSpec(
             name: newName, os: os, cpus: cpus, memoryGiB: memoryGiB, mounts: mounts, workdir: workdir,
             env: env, idleTimeout: idleTimeout, sshUser: sshUser, computerUse: computerUse)
+    }
+}
+
+/// What a suspend-to-disk save was taken **from**, written beside the save file
+/// (`MacVMBundle.savedStateManifestURL`) so the restore can rebuild the exact virtual hardware.
+///
+/// VZ restore is configuration-exact: a `VZVirtualMachineConfiguration` that differs at all from the
+/// saved one fails with `VZErrorRestore` (code 12, "invalid argument"). The resuming caller's spec is
+/// built fresh from the *current* Settings (CPUs, memory) and worktree, so a Settings change made
+/// while a guest sat suspended turned every later resume into a cold boot. Restoring from the
+/// recorded hardware keeps that state; new Settings take effect at the next cold boot, the same as
+/// for a running guest.
+///
+/// The host OS and app build are recorded for diagnosis only. VZ can also refuse a save after a
+/// host software update, and a Nucleic update can change the device set ``MacVMEngine`` builds;
+/// neither is fixable here, but naming the change tells the user why the state was lost.
+public struct MacVMSavedStateManifest: Codable, Sendable, Equatable {
+    public var os: GuestOS
+    public var cpus: Int
+    public var memoryGiB: Int
+    public var mounts: [MacVMSpec.Mount]
+    public var hostOSVersion: String
+    public var appBuild: String
+    public var savedAt: Date
+
+    public init(
+        bootSpec: MacVMSpec, hostOSVersion: String = Self.currentHostOSVersion,
+        appBuild: String = Self.currentAppBuild, savedAt: Date = Date()
+    ) {
+        self.os = bootSpec.os
+        self.cpus = bootSpec.cpus
+        self.memoryGiB = bootSpec.memoryGiB
+        self.mounts = bootSpec.mounts
+        self.hostOSVersion = hostOSVersion
+        self.appBuild = appBuild
+        self.savedAt = savedAt
+    }
+
+    /// e.g. "Version 27.0 (Build 26A428)" — carries the build, so a point update registers too.
+    public static var currentHostOSVersion: String {
+        ProcessInfo.processInfo.operatingSystemVersionString
+    }
+
+    public static var currentAppBuild: String {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = info?["CFBundleVersion"] as? String ?? "?"
+        return "\(version) (\(build))"
+    }
+
+    /// `spec` with its configuration-shaping fields (CPUs, memory, shares) replaced by the ones the
+    /// state was saved under. Everything else (workdir, env, computer use) stays the caller's: those
+    /// only shape exec and the surface, never the VZ configuration.
+    public func restoring(_ spec: MacVMSpec) -> MacVMSpec {
+        MacVMSpec(
+            name: spec.name, os: os, cpus: cpus, memoryGiB: memoryGiB, mounts: mounts,
+            workdir: spec.workdir, env: spec.env, idleTimeout: spec.idleTimeout,
+            sshUser: spec.sshUser, computerUse: spec.computerUse)
+    }
+
+    /// The environment change most likely to explain a refused restore, or `nil` when the host and app
+    /// are unchanged since the save. The host OS comes first: Apple documents host software updates as
+    /// a cause of restore failure.
+    public func likelyRestoreFailureCause(
+        currentHostOSVersion: String = Self.currentHostOSVersion,
+        currentAppBuild: String = Self.currentAppBuild
+    ) -> String? {
+        if hostOSVersion != currentHostOSVersion {
+            return "the host's macOS changed since the suspend (\(hostOSVersion) → \(currentHostOSVersion))"
+        }
+        if appBuild != currentAppBuild {
+            return "Nucleic was updated since the suspend (\(appBuild) → \(currentAppBuild)), which can change the VM's virtual hardware"
+        }
+        return nil
+    }
+
+    public static func load(from url: URL) -> MacVMSavedStateManifest? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try? decoder.decode(Self.self, from: data)
+    }
+
+    public func write(to url: URL) throws {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(self).write(to: url, options: .atomic)
     }
 }
 

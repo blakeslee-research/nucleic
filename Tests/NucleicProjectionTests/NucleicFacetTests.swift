@@ -95,6 +95,46 @@ struct NucleicFacetTests {
         #expect(decoded?.orchestraBatch == nil)
     }
 
+    @Test("side-panel fields round-trip: worker activity, lock trail, pull request")
+    func sidePanelRoundTrip() {
+        let facet = NucleicSessionFacet(
+            workerActivity: NucleicWorkerActivityFacet(
+                kind: "tool", verb: "Editing", detail: "Sources/App.swift", toolName: "Edit",
+                sinceMs: 1_700_000_000_123),
+            workerLocks: [
+                NucleicWorkerLockFacet(state: "waiting", paths: ["a.swift"]),
+                NucleicWorkerLockFacet(state: "acquired", paths: ["a.swift", "b.swift"]),
+            ],
+            pullRequest: NucleicPullRequestFacet(
+                number: 42, title: "Ship it", state: "open", checks: "pass",
+                url: "https://github.com/o/r/pull/42", repo: "o/r", host: "github.com"))
+
+        let map = NucleicFacetCodec.setting(facet, namespace: NucleicFacetNamespace.session)
+        let decoded: NucleicSessionFacet? = NucleicFacetCodec.decode(
+            from: map, namespace: NucleicFacetNamespace.session)
+            .value
+        #expect(decoded == facet)
+    }
+
+    @Test("malformed side-panel fields read as absent without rejecting the facet")
+    func malformedSidePanelFields() {
+        let map: [String: JSONValue] = [
+            NucleicFacetNamespace.session: [
+                "version": 1,
+                "orchestra": true,
+                "workerActivity": ["kind": "tool"],
+                "pullRequest": ["number": "forty-two"],
+            ]
+        ]
+        let decoded: NucleicSessionFacet? = NucleicFacetCodec.decode(
+            from: map, namespace: NucleicFacetNamespace.session)
+            .value
+        #expect(decoded?.orchestra == true)
+        #expect(decoded?.workerActivity == nil)
+        #expect(decoded?.pullRequest == nil)
+        #expect(decoded?.workerLocks == nil)
+    }
+
     @Test("missing or malformed required fields reject the facet without throwing")
     func malformedRequired() {
         let wrong: [String: JSONValue] = [

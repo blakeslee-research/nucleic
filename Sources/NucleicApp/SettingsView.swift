@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 import NucleicCore
+import NucleicLiveViews
 import NucleicProtocol
 
 /// App settings. A source-list sidebar groups the panes into sections — Interface, Agents & AI,
@@ -3722,9 +3723,25 @@ private struct HydrangeaDevicesSettingsTab: View {
     // lives under Hydrangea.
     @AppStorage(MeshDispatchSettings.acceptsKey) private var acceptsMeshDispatch = true
     @AppStorage(MeshMessagingSettings.enabledKey) private var meshMessagingEnabled = false
+    @AppStorage(RemoteStreamingSettings.optimizeKey) private var optimizeRemoteStreaming = true
+    @AppStorage(TerminalSharingSettings.allowPairedDevicesKey) private var shareTerminals = true
 
     var body: some View {
         Form {
+            Section("Remote Panels") {
+                Toggle("Optimize remote streaming", isOn: $optimizeRemoteStreaming)
+                Text("When watching another Mac's chat, compresses shell rows, terminal output, "
+                    + "and files, and streams VM screens as H.264 that only sends what changed. "
+                    + "Turn off to troubleshoot, or for per-frame JPEG sharpness on a fast network. "
+                    + "Applies to panels opened after toggling.")
+                    .settingsCaption()
+                Toggle("Let paired devices use this Mac's terminals", isOn: $shareTerminals)
+                Text("Lets your iPhone and other Macs with control access open and type into "
+                    + "the terminals of this Mac's chats — the same shells its Terminal panel "
+                    + "shows. Turning this off refuses terminals opened after toggling.")
+                    .settingsCaption()
+            }
+
             Section("Dispatch") {
                 Toggle("Accept Hydrangea-dispatched chats", isOn: $acceptsMeshDispatch)
                 Text("Lets the composer's \"Hydrangea\" destination on your other devices "

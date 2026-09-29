@@ -137,20 +137,13 @@ enum PullRequestChatLinks {
     /// and, when it ships somewhere other than the project default, the branch it merges into.
     /// Blank names are dropped — they'd match the many sessions that have no branch at all.
     static func branches(of session: Session) -> [String] {
-        [session.branch, session.shipBranch]
-            .compactMap { $0 }
-            .filter { !$0.isEmpty }
+        session.pullRequestLinkBranches
     }
 
     /// Every pull-request number `session` claims: the PR its own work opened, and the PR it was
     /// opened *for*. In that order — a chat that opened a PR is primarily about that PR, even if it
     /// also started life reviewing another one.
     static func numbers(of session: Session) -> [Int] {
-        var numbers: [Int] = []
-        if let number = session.pullRequestNumber { numbers.append(number) }
-        if let handoff = session.pullRequestHandoff, !numbers.contains(handoff.number) {
-            numbers.append(handoff.number)
-        }
-        return numbers
+        session.pullRequestLinkNumbers
     }
 }

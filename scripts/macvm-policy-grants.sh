@@ -82,11 +82,15 @@ if [ "$VERIFY_ONLY" != "1" ]; then
 
   # ── Notification sources (disable the SOURCE, not the alert — docs/MACOS_VM_POLICY_ALTERNATIVE.md).
   # `launchctl disable` writes a PERSISTENT override into the base image, so every clone inherits it.
-  # Tips posts "Learn how to take a screenshot"; BTMNotificationAgent posts "Multiple Extensions
-  # Added". Disabling these two agents stops those banners at the source without touching the
-  # notification framework a tester's own app may use, and without the version-fragile ncprefs format.
+  # Tips posts "Learn how to take a screenshot"; disabling tipsd stops it at the source without touching
+  # the notification framework a tester's own app may use.
+  # Background Task Management's "… Extensions Added" / "App Background Activity" alerts are NOT
+  # handled here: `com.apple.BTMNotificationAgent` is only its notification bundle id, not a launchd
+  # label, and the real agent (`com.apple.backgroundtaskmanagement.agent`) also serves login-item
+  # approval, which apps under test rely on. Its delivered alerts are cleared when the base is sealed
+  # instead (scripts/macvm-quiet-notifications.sh).
   AGENT_UID="$(id -u "$AGENT_USER" 2>/dev/null || echo 0)"
-  for label in com.apple.tipsd com.apple.BTMNotificationAgent; do
+  for label in com.apple.tipsd; do
     launchctl disable "gui/$AGENT_UID/$label" 2>/dev/null || true
     launchctl bootout "gui/$AGENT_UID/$label" 2>/dev/null || true
   done
@@ -118,7 +122,7 @@ done
 if [ "$VERIFY_ONLY" != "1" ]; then
   AGENT_UID="$(id -u "$AGENT_USER" 2>/dev/null || echo 0)"
   disabled_list="$(launchctl print-disabled "gui/$AGENT_UID" 2>/dev/null || true)"
-  for label in com.apple.tipsd com.apple.BTMNotificationAgent; do
+  for label in com.apple.tipsd; do
     if printf '%s' "$disabled_list" | grep -q "\"$label\" => \(disabled\|true\)"; then
       echo "NOTIF $label=disabled"
     else

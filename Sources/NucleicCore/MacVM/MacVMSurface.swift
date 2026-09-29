@@ -1,4 +1,8 @@
 import Foundation
+#if canImport(CoreGraphics)
+import CoreGraphics
+import ImageIO
+#endif
 
 /// **Host-side computer-use surface** for a macOS guest (docs/MACOS_VM.md §12). A computer-use VM is
 /// registered with a main-actor `VZVirtualMachineView` host; Nucleic materializes that view on demand,
@@ -40,6 +44,15 @@ public protocol MacVMSurfaceHost: AnyObject, Sendable {
     ///
     /// Default: ``capture(name:)``, so a surface with no higher-fidelity path still works.
     func captureForRecognition(name: String) async -> Data?
+    #if canImport(CoreGraphics)
+    /// Capture the current framebuffer as an undecoded image at the surface's native backing size,
+    /// or `nil` when unavailable — the remote VM screen's path (docs/REMOTE_LIVE_VIEWS.md §6.2),
+    /// which scales and encodes once per tier itself and would only lose quality and time to
+    /// ``capture(name:)``'s JPEG round-trip. Not 1:1 with the input space.
+    ///
+    /// Default: ``capture(name:)`` decoded.
+    func captureImage(name: String) async -> UncheckedSendableBox<CGImage>?
+    #endif
     /// Inject one input action into `name`; no-op when `name` has no surface.
     func send(name: String, _ input: MacVMSurfaceInput) async
     /// The host-tracked pointer position (we synthesize the moves, so we know it), for `cursor_position`.
@@ -77,7 +90,25 @@ extension MacVMSurfaceHost {
     public func presentOperatorAssist(name: String, visible: Bool) async {}
     /// Surfaces with no invisible-render path inherit a no-op (rely on plain off-screen rendering).
     public func setHeadlessRendering(name: String, enabled: Bool) async {}
+    #if canImport(CoreGraphics)
+    /// Surfaces with no raw path decode their screenshot.
+    public func captureImage(name: String) async -> UncheckedSendableBox<CGImage>? {
+        guard let data = await capture(name: name) else { return nil }
+        return MacVMScreenImage.decode(data).map { UncheckedSendableBox(value: $0) }
+    }
+    #endif
 }
+
+#if canImport(CoreGraphics)
+/// JPEG ⇄ `CGImage` for the screen paths that start from an encoded still.
+public enum MacVMScreenImage {
+    public static func decode(_ data: Data) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return CGImageSourceCreateImageAtIndex(
+            source, 0, [kCGImageSourceShouldCache: false] as CFDictionary)
+    }
+}
+#endif
 
 extension Notification.Name {
     /// Posted (on the main thread) when the user closes an on-screen surface window — the base-build

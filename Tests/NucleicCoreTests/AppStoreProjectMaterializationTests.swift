@@ -608,13 +608,12 @@ struct AppStoreProjectMaterializationTests {
         #expect(FileManager.default.fileExists(atPath: archivedRoot))
     }
 
-    @Test("a published clone URL is not spent when the host has no runtime")
-    func aFallbackCloneURLIsNotSpentWhenTheHostHasNoRuntime() async throws {
+    @Test("a published clone URL is never spent by the destination")
+    func aFallbackCloneURLIsNeverSpentByTheDestination() async throws {
         let fixture = try await AppStoreHydrangeaFixture()
         defer { fixture.cleanup() }
-        // §5.8's last rung answers an *engine* failure. A host with no durable runtime never
-        // reached the engine, so cloning here would hand the dispatcher a degraded project it
-        // was never offered the pinned route for.
+        // §5.8: a failed materialization is terminal on the destination. An older origin may
+        // still publish a clone URL; it is decoded and ignored, and the origin re-places the chat.
         let source = makeSource(
             pin: makePin(projectUUID: UUID()),
             originProjectID: ProjectID(rawValue: "origin-side"),
@@ -629,92 +628,54 @@ struct AppStoreProjectMaterializationTests {
         #expect(row.terminalAcquisition == nil)
     }
 
-    @Test("a clone URL this host can't read is refused rather than handed to git")
-    func aCloneURLTheAllowlistRejectsIsNeverSpent() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let staging = (fixture.repo.container as NSString)
-            .appendingPathComponent("staging-rejected")
-        try FileManager.default.createDirectory(
-            atPath: staging, withIntermediateDirectories: true)
-        // The fallback URL is a peer-supplied argument to a subprocess. `ext::` is git's
-        // remote-helper escape and runs the rest of the string as a shell command; a leading `-` is
-        // an option the clone would read as its own; an embedded control character splits one
-        // argument into several. None of these is a repository, and the point of the allowlist is
-        // that this host never has to decide that by looking at what the string *does*.
-        let sentinel = (fixture.repo.container as NSString).appendingPathComponent("executed")
-        let unreadable = [
-            "ext::sh -c 'touch \(sentinel)'",
-            "--upload-pack=touch \(sentinel)",
-            "-u./payload",
-            "https://example.com/a\nb.git",
-            "   ",
-        ]
-        for offered in unreadable {
-            // Spelled through the shared authority rather than re-stated here: a local copy of the
-            // rule would go on agreeing with this test long after it stopped agreeing with the
-            // guard, which is the only place the judgement matters.
-            #expect(ProjectDescriptor.validatedCloneURL(offered) == nil)
-            let outcome = await fixture.store.cloneFallbackForMaterialization(
-                makeSource(
-                    pin: makePin(projectUUID: UUID()),
-                    originProjectID: ProjectID(rawValue: "origin-side"),
-                    fallbackCloneURL: offered),
-                from: "origin-host", staging: staging,
-                after: HydrangeaMaterializationError.repositoryUnavailable("the engine gave way"))
-            // nil is what lands the caller on `failMaterialization` — a terminal refusal.
-            #expect(outcome == nil)
-        }
-        // The security claim, stated as a fact about this filesystem rather than about the string:
-        // the sender's command did not run. Without the allowlist, `ext::` hands git a remote
-        // helper and git runs it, so this file would be here.
-        #expect(!FileManager.default.fileExists(atPath: sentinel))
-        #expect(fixture.store.projects.isEmpty)
-        // Nothing was journaled as a clone either: the rung was never taken, so there is no row
-        // claiming this host acquired the project by some other route.
-        #expect(
-            try await fixture.database.hydrangeaAcquisition(
-                sourceDeviceID: "origin-host", acquisitionRequestID: "acq-1") == nil)
-        // The judgement happens before the staging removal, so a rejected URL leaves the caller on
-        // exactly the failure path it would have taken had the origin published nothing at all.
-        #expect(FileManager.default.fileExists(atPath: staging))
+    @Test("key-sharing consent: a decline never outranks all-projects, and old rows decode")
+    func projectKeySharingGrantSemantics() throws {
+        let project = UUID()
+        let other = UUID()
+        var grant = ProjectKeySharingGrant(projects: [project])
+        #expect(grant.allows(project))
+        #expect(!grant.allows(other))
 
-        // The allowlist discriminates rather than refusing everything: a well-formed URL passes it
-        // and is then judged on its merits — stopped here by the identity-conflict rung, which sits
-        // *after* the URL guard and so is only reachable by a URL this host could read.
-        #expect(ProjectDescriptor.validatedCloneURL("https://example.com/origin.git") != nil)
-        let conflict = await fixture.store.cloneFallbackForMaterialization(
-            makeSource(
-                pin: makePin(projectUUID: UUID()),
-                originProjectID: ProjectID(rawValue: "origin-side"),
-                fallbackCloneURL: "https://example.com/origin.git"),
-            from: "origin-host", staging: staging,
-            after: HydrangeaMaterializationError.identityConflict("two local rows"))
-        #expect(conflict == nil)
-        #expect(fixture.store.projects.isEmpty)
+        grant = ProjectKeySharingGrant(allProjects: true, declinedProjects: [other])
+        #expect(grant.allows(other))
+        #expect(!grant.isEmpty)
+        #expect(ProjectKeySharingGrant().isEmpty)
+
+        let decoded = try JSONDecoder().decode(
+            ProjectKeySharingGrant.self, from: Data(#"{"allProjects":true}"#.utf8))
+        #expect(decoded == ProjectKeySharingGrant(allProjects: true))
     }
 
-    @Test func cloneFallbackPassesReceiverNormalizedScpURLToGit() async throws {
+    @Test("delivered keys for another project are refused before anything is opened")
+    func deliveredKeysForAnotherProjectAreRefused() async throws {
         let fixture = try await AppStoreHydrangeaFixture()
         defer { fixture.cleanup() }
-        let offered = "127.0.0.1:/missing-\(UUID().uuidString).git"
-        let source = makeSource(
-            pin: makePin(projectUUID: UUID()),
-            originProjectID: ProjectID(rawValue: "origin-side"),
-            fallbackCloneURL: offered)
+        let pin = makePin(projectUUID: UUID())
+        // Never opened: the shape check runs first, so the box's bytes are beside the point.
+        let box = SealedCredentialBox(
+            ephemeralPublicKey: Data(repeating: 9, count: 32),
+            ciphertext: Data(repeating: 7, count: 64))
+        func source(_ keys: [WireHydrangeaSealedProjectKey]) -> WireHydrangeaMaterializeSource {
+            WireHydrangeaMaterializeSource(
+                project: ProjectDescriptor(
+                    projectID: ProjectID(rawValue: "origin-side"), name: "Origin",
+                    rootCommitSHA: nil, normalizedRemote: nil, defaultBranch: "main"),
+                pin: pin, acquisitionRequestID: "acq-1", sourceCandidates: ["origin-host"],
+                sealedProjectKeys: keys)
+        }
 
-        let outcome = await fixture.store.cloneFallbackForMaterialization(
-            source, from: "origin-host", staging: nil,
-            after: HydrangeaMaterializationError.repositoryUnavailable("retry by clone"))
-
-        #expect(outcome == nil)
-        #expect(fixture.store.lastError?.contains("git@127.0.0.1:/missing-") == true)
-        // Spelled with the flag git was actually given: this rung clones the origin's default
-        // branch, so the URL is argv[3], not argv[1]. A bare `clone <url>` substring would be
-        // asserting that the fallback *forgot* the branch. (Loopback is deliberate — the reserved
-        // -host predicate belongs to `publishableCloneURL`, the publication boundary; the receiver
-        // allowlist takes 127.0.0.1 and this fixture wants a remote that refuses at once.)
-        #expect(fixture.store.lastError?.contains("clone --branch main git@127.0.0.1:") == true)
+        // Nothing sealed is the ordinary case: the destination holds its own keys.
+        #expect(await fixture.store.installDeliveredProjectKeys(
+            source([]), from: "origin-host") == nil)
+        // A box naming another project, or the invalid generation zero, never reaches custody.
+        for key in [
+            WireHydrangeaSealedProjectKey(projectUUID: UUID(), generation: 1, box: box),
+            WireHydrangeaSealedProjectKey(projectUUID: pin.projectUUID, generation: 0, box: box),
+        ] {
+            #expect(await fixture.store.installDeliveredProjectKeys(
+                source([key]), from: "origin-host")
+                == "The origin sent keys that don't belong to this project.")
+        }
     }
 
     @Test func createProjectPassesReceiverNormalizedScpURLToGit() async throws {

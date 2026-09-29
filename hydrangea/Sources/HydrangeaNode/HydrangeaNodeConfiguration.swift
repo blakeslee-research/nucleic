@@ -145,6 +145,8 @@ public extension HydrangeaNode {
         public var hostControl: (any HydrangeaHostControlDelegate)?
         /// Nil refuses opaque application requests and emits no application events.
         public var appMessages: (any HydrangeaAppMessageDelegate)?
+        /// Nil serves no live views and advertises no live-view capability.
+        public var liveViews: (any HydrangeaLiveViewDelegate)?
         public var durability: any HydrangeaDurabilityDataSource
         /// Nil offers and lands no credential material. Node-owned tombstones are still retained
         /// and gossiped so a later delegate cannot resurrect a deleted revision.
@@ -166,7 +168,8 @@ public extension HydrangeaNode {
             appMessages: (any HydrangeaAppMessageDelegate)? = nil,
             credentials: (any HydrangeaCredentialDelegate)? = nil,
             intelligence: (any HydrangeaIntelligenceExecutor)? = nil,
-            transferPayloads: (any HydrangeaTransferPayloadDelegate)? = nil
+            transferPayloads: (any HydrangeaTransferPayloadDelegate)? = nil,
+            liveViews: (any HydrangeaLiveViewDelegate)? = nil
         ) {
             self.hostObservation = host
             self.hostControl = host
@@ -176,6 +179,7 @@ public extension HydrangeaNode {
             self.credentials = credentials
             self.intelligence = intelligence
             self.transferPayloads = transferPayloads
+            self.liveViews = liveViews
         }
 
         /// Scope-separated construction. Passing one object as both arguments is exactly
@@ -188,7 +192,8 @@ public extension HydrangeaNode {
             appMessages: (any HydrangeaAppMessageDelegate)? = nil,
             credentials: (any HydrangeaCredentialDelegate)? = nil,
             intelligence: (any HydrangeaIntelligenceExecutor)? = nil,
-            transferPayloads: (any HydrangeaTransferPayloadDelegate)? = nil
+            transferPayloads: (any HydrangeaTransferPayloadDelegate)? = nil,
+            liveViews: (any HydrangeaLiveViewDelegate)? = nil
         ) {
             self.hostObservation = hostObservation
             self.hostControl = hostControl
@@ -198,6 +203,7 @@ public extension HydrangeaNode {
             self.credentials = credentials
             self.intelligence = intelligence
             self.transferPayloads = transferPayloads
+            self.liveViews = liveViews
         }
     }
 }

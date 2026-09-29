@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 import os
 #if arch(arm64)
 import Virtualization
@@ -92,6 +93,10 @@ public actor MacVMEngine {
         /// when `false` it degrades to a plain RAM-pause (keeps the slot). Practically always `true` on
         /// the supported OS floor — the flag exists so an unexpected unsupported config never crashes.
         var canSaveState: Bool = false
+        /// The spec this instance's VZ configuration was actually built from. Suspend records ITS
+        /// hardware, not ``MacVMEngine/lastSpec``'s: every reuse overwrites `lastSpec` with a spec
+        /// built from the current Settings, which can differ from the hardware the guest is running.
+        let bootSpec: MacVMSpec
     }
 
     /// A guest **suspended to disk**: its runtime state is saved in `bundle.savedStateURL`, its host RAM
@@ -484,71 +489,91 @@ public actor MacVMEngine {
             mac = try cloneBase(base, to: bundle, os: spec.os)
         }
 
-        let config: VZVirtualMachineConfiguration
-        do {
-            config = try Self.makeConfiguration(
-                bundle: bundle, os: spec.os, cpus: spec.cpus, memoryGiB: spec.memoryGiB, mac: mac,
-                mounts: spec.mounts)
-        } catch {
-            throw MacVMError.startFailed("configuration: \(error)")
-        }
-
-        // Whether this guest can be suspended to disk (frees its RAM + slot). Probed once here from the
-        // config; practically always true on the supported OS floor. Falsy only degrades suspend to a
-        // RAM-pause — it never fails the boot.
-        let canSaveState = (try? config.validateSaveRestoreSupport()) != nil
-
         // The VM always boots on its own dedicated background queue (see `MacVMInstance.init`); the
         // main thread is never used for guest I/O, even for displayed VMs. A host-side surface capability
         // is registered for every VM whenever a surface host is present, so capture/HID can materialize
         // a `VZVirtualMachineView` on demand. Registration itself creates no AppKit objects; the concrete
         // host keeps headless VMs off the main-thread render path.
         let willRegisterSurface = surfaceHost != nil
-        let instance = MacVMInstance(configuration: config, label: spec.name)
+        // Build a (not yet started) instance for `s`. Also reports whether its config can be suspended
+        // to disk (frees RAM + slot) — practically always true on the supported OS floor; false only
+        // degrades suspend to a RAM-pause, never fails the boot.
+        func makeInstance(_ s: MacVMSpec) throws -> (MacVMInstance, Bool) {
+            let config: VZVirtualMachineConfiguration
+            do {
+                config = try Self.makeConfiguration(
+                    bundle: bundle, os: s.os, cpus: s.cpus, memoryGiB: s.memoryGiB, mac: mac,
+                    mounts: s.mounts)
+            } catch {
+                throw MacVMError.startFailed("configuration: \(error)")
+            }
+            let canSaveState = (try? config.validateSaveRestoreSupport()) != nil
+            return (MacVMInstance(configuration: config, label: s.name), canSaveState)
+        }
+
+        // The spec the running instance's configuration is built from: the caller's, unless a restore
+        // below rebuilds the hardware the saved state was taken under.
+        var bootSpec = spec
+        let instance: MacVMInstance
+        let canSaveState: Bool
         do {
             // Resume-from-disk vs cold boot: if a prior suspend-to-disk left a saved-state file in the
             // clone, reconstruct the guest from it (byte-for-byte RAM + device state) instead of booting
-            // fresh. The save is consumed on success — the writable disk diverges the instant the guest
-            // runs again, so the old RAM image would be inconsistent with it. Any restore error (a stale
-            // file from a previous app/config, corruption) falls back to a clean cold boot from the
-            // clone: exactly today's stop→reboot, just losing the in-RAM state we couldn't restore.
+            // fresh. The save is consumed either way — the writable disk diverges the instant the guest
+            // runs again, so the old RAM image would be inconsistent with it. A restore error falls back
+            // to a clean cold boot from the clone, losing the in-RAM state we couldn't restore.
             if FileManager.default.fileExists(atPath: bundle.savedStateURL.path) {
+                // Restore is config-exact: VZ rejects (VZErrorRestore, code 12, "invalid argument") a
+                // saved state whose configuration differs at all from the restoring one. The caller's
+                // spec comes from the *current* Settings, so a CPU/memory change made while the guest
+                // sat suspended used to fail every resume. Rebuild the hardware the save recorded; the
+                // new Settings apply at the next cold boot, as they would for a running guest.
+                let manifest = MacVMSavedStateManifest.load(from: bundle.savedStateManifestURL)
+                let restoreSpec = manifest.map { $0.restoring(spec) } ?? spec
                 do {
-                    try await instance.restore(from: bundle.savedStateURL)
-                    try? FileManager.default.removeItem(at: bundle.savedStateURL)
+                    let candidate = try makeInstance(restoreSpec)
+                    try await candidate.0.restore(from: bundle.savedStateURL)
+                    (instance, canSaveState) = candidate
+                    bootSpec = restoreSpec
+                    Self.discardSavedState(in: bundle)
                     // Restore leaves the guest paused; run it. A rare resume failure leaves it paused, so
                     // the `awaitAgentReady` gate below times out and tears it down — no special-casing.
                     _ = await instance.resume()
                     macvmLog.info("restored \(spec.name, privacy: .public) from saved state")
                 } catch {
-                    // Restore is config-exact: VZ rejects a saved state whose configuration differs at
-                    // all from the restoring one (observed: VZErrorDomain code 12 "invalid argument"
-                    // when the CPU-count setting changed between suspend and resume). The cold boot
-                    // below is the right fallback, but it discards the guest's entire runtime state —
-                    // never let that happen silently.
+                    // What remains: a save from a different host or host OS build, a Nucleic update that
+                    // changed the device set, or a corrupt file. The cold boot discards the guest's entire
+                    // runtime state — never let that happen silently.
                     macvmLog.error(
                         "restore \(spec.name, privacy: .public) from saved state failed — discarding it and cold-booting: \(String(describing: error), privacy: .public)"
                     )
                     // Tell the caller, not just the log. Suspend promised this state would come back;
                     // it isn't coming back, and a silently-fresh guest reads as "my files vanished".
-                    restoreFailures[spec.name] = Self.restoreFailureReason(error)
-                    try? FileManager.default.removeItem(at: bundle.savedStateURL)
+                    restoreFailures[spec.name] = Self.restoreFailureReason(error, savedUnder: manifest)
+                    Self.discardSavedState(in: bundle)
+                    // A fresh instance with the caller's current spec: the restore candidate may have
+                    // been built from different (recorded) hardware, and a cold boot takes new Settings.
+                    (instance, canSaveState) = try makeInstance(spec)
                     try await instance.start()
                 }
             } else {
+                (instance, canSaveState) = try makeInstance(spec)
                 try await instance.start()
             }
+        } catch let error as MacVMError {
+            throw error
         } catch {
             throw MacVMError.startFailed(String(describing: error))
         }
 
-        let memoryBytes = UInt64(spec.memoryGiB) * 1024 * 1024 * 1024
+        let memoryBytes = UInt64(bootSpec.memoryGiB) * 1024 * 1024 * 1024
         let lifecycleID = UUID()
         live[spec.name] = LiveVM(
             lifecycleID: lifecycleID, instance: instance, os: spec.os, bundle: bundle,
             macAddress: mac, sshUser: spec.sshUser,
             ipAddress: nil, memoryCeilingBytes: memoryBytes, startedAt: Date(),
-            computerUse: spec.computerUse, hasSurface: willRegisterSurface, canSaveState: canSaveState)
+            computerUse: spec.computerUse, hasSurface: willRegisterSurface, canSaveState: canSaveState,
+            bootSpec: bootSpec)
         // The guest is live again — it's no longer disk-suspended, and its frozen still is stale.
         diskSuspended[spec.name] = nil
         pauseFrames[spec.name] = nil
@@ -578,7 +603,8 @@ public actor MacVMEngine {
             // Re-create the repo's original host path inside the guest (a direct virtiofs mount on
             // macOS, bind-mount on Linux) so absolute build paths resolve. A macOS mount is required
             // readiness: without it there is intentionally no `/Volumes` fallback.
-            try await recreateHostPaths(spec)
+            // The shares actually attached: a restored guest carries the ones it was saved with.
+            try await recreateHostPaths(bootSpec)
             // Best-effort NAT IP for the settings-panel display only; never gates readiness.
             let ip = Self.leaseIP(forMAC: mac) ?? ""
             live[spec.name]?.ipAddress = ip.isEmpty ? nil : ip
@@ -852,7 +878,7 @@ public actor MacVMEngine {
         // state so the clone cold-boots next time (matching the stop→reboot contract). Its slot was
         // already freed when it suspended, so there's none to signal here.
         if let suspended = diskSuspended.removeValue(forKey: name) {
-            try? FileManager.default.removeItem(at: suspended.bundle.savedStateURL)
+            Self.discardSavedState(in: suspended.bundle)
             pauseFrames[name] = nil
             clearBackgroundLog(name: name)
             emitRegistryChanged()  // the suspended entry just left the listing
@@ -916,17 +942,22 @@ public actor MacVMEngine {
 
         // No disk save possible (unsupported config, or we lost the spec needed to restore) → leave the
         // guest RAM-paused. State is preserved; the slot is not freed. This is the safety-net path.
-        guard entry.canSaveState, let spec = lastSpec[name] else { return true }
+        guard entry.canSaveState else { return true }
+        let spec = lastSpec[name] ?? entry.bootSpec
 
         // Suspend-to-disk: persist the runtime state, then power the (paused) guest off to reclaim its
-        // RAM and — crucially — its slot. A save failure keeps the guest RAM-paused instead.
+        // RAM and — crucially — its slot. A save failure keeps the guest RAM-paused instead. The
+        // manifest records the hardware the guest is running on, which the restore must rebuild
+        // exactly; a save without it would be restored against whatever Settings say at resume time.
         do {
             try await entry.instance.save(to: entry.bundle.savedStateURL)
+            try MacVMSavedStateManifest(bootSpec: entry.bootSpec)
+                .write(to: entry.bundle.savedStateManifestURL)
         } catch {
             macvmLog.error(
                 "suspend \(name, privacy: .public): saving state to disk failed — leaving the guest RAM-paused (slot NOT freed): \(String(describing: error), privacy: .public)"
             )
-            try? FileManager.default.removeItem(at: entry.bundle.savedStateURL)
+            Self.discardSavedState(in: entry.bundle)
             return true
         }
         // Saved. This is `stop(name:)`'s teardown, minus clearing the frozen frame (the monitor keeps
@@ -997,13 +1028,39 @@ public actor MacVMEngine {
     }
 
     /// Condense a VZ restore error into something a caller can act on. The framework's own message is
-    /// generic ("invalid argument") — the useful part is that a restore was attempted and refused.
-    nonisolated static func restoreFailureReason(_ error: Error) -> String {
+    /// generic ("invalid argument") — the useful parts are that a restore was attempted and refused,
+    /// VZ's failure reason when it gives one, and what changed since the save (`manifest`), which is
+    /// the usual explanation once the hardware itself is restored exactly.
+    nonisolated static func restoreFailureReason(
+        _ error: Error, savedUnder manifest: MacVMSavedStateManifest? = nil,
+        currentHostOSVersion: String = MacVMSavedStateManifest.currentHostOSVersion,
+        currentAppBuild: String = MacVMSavedStateManifest.currentAppBuild
+    ) -> String {
         let ns = error as NSError
+        var reason: String
         if ns.domain == "VZErrorDomain" {
-            return "the virtualization framework rejected the saved state, code \(ns.code)"
+            reason = "the virtualization framework rejected the saved state, code \(ns.code)"
+            if let detail = ns.localizedFailureReason ?? (ns.userInfo[NSUnderlyingErrorKey] as? NSError)?
+                .localizedDescription, !detail.isEmpty
+            {
+                reason += ": \(detail)"
+            }
+        } else {
+            reason = ns.localizedDescription
         }
-        return ns.localizedDescription
+        if let cause = manifest?.likelyRestoreFailureCause(
+            currentHostOSVersion: currentHostOSVersion, currentAppBuild: currentAppBuild)
+        {
+            reason += "; likely because \(cause)"
+        }
+        return reason
+    }
+
+    /// Delete a clone's saved state and its manifest together — a manifest outliving its save would
+    /// describe hardware for a state that no longer exists.
+    nonisolated static func discardSavedState(in bundle: MacVMBundle) {
+        try? FileManager.default.removeItem(at: bundle.savedStateURL)
+        try? FileManager.default.removeItem(at: bundle.savedStateManifestURL)
     }
 
     /// Whether the named VM is currently suspended — either RAM-paused (still in ``live``) or
@@ -1281,6 +1338,20 @@ public actor MacVMEngine {
         if entry.paused { return pauseFrames[name] }
         guard hasCaptureSurface(name) else { return nil }
         return await surfaceHost?.capture(name: name)
+    }
+
+    /// The named guest's framebuffer undecoded, for the remote VM screen (docs/REMOTE_LIVE_VIEWS.md
+    /// §6.2), which scales and encodes it itself. Same rules as ``captureScreenData(name:)``; a
+    /// suspended guest's still is decoded from its JPEG.
+    public func captureScreenImage(name: String) async -> UncheckedSendableBox<CGImage>? {
+        guard let entry = live[name] else { return nil }
+        if entry.paused {
+            return pauseFrames[name].flatMap(MacVMScreenImage.decode).map {
+                UncheckedSendableBox(value: $0)
+            }
+        }
+        guard hasCaptureSurface(name) else { return nil }
+        return await surfaceHost?.captureImage(name: name)
     }
 
     /// On app launch, reconcile on-disk clone bundles: keep only the active sessions' clones and drop

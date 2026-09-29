@@ -51,6 +51,62 @@ import UniformTypeIdentifiers
         #expect(!ioReason.isEmpty)
     }
 
+    /// Restore is configuration-exact, and the resuming caller builds its spec from the *current*
+    /// Settings. The manifest's hardware must win, or a CPU/memory change made while the guest sat
+    /// suspended refuses the restore (VZErrorRestore, code 12) and cold-boots it.
+    @Test func savedStateManifestRestoresTheSavedHardwareNotCurrentSettings() throws {
+        let share = MacVMSpec.Mount(host: "/Users/me/repo", name: "workspace", readOnly: false)
+        let suspended = MacVMSpec(
+            name: "nucleic-mac-abc", cpus: 4, memoryGiB: 8, mounts: [share], workdir: "/Users/me/repo")
+        let manifest = MacVMSavedStateManifest(
+            bootSpec: suspended, hostOSVersion: "Version 27.0 (Build 26A428)", appBuild: "1.0 (100)")
+
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SavedState-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try manifest.write(to: url)
+        let loaded = try #require(MacVMSavedStateManifest.load(from: url))
+        #expect(loaded.cpus == 4 && loaded.memoryGiB == 8 && loaded.mounts == [share])
+
+        let resuming = MacVMSpec(
+            name: "nucleic-mac-abc", cpus: 6, memoryGiB: 16, mounts: [], workdir: "/Users/me/repo",
+            env: ["K": "V"], computerUse: true)
+        let restored = loaded.restoring(resuming)
+        #expect(restored.cpus == 4)
+        #expect(restored.memoryGiB == 8)
+        #expect(restored.mounts == [share])
+        // Non-hardware fields are the caller's.
+        #expect(restored.env == ["K": "V"])
+        #expect(restored.computerUse)
+    }
+
+    /// Once the hardware is restored exactly, what's left to explain a refusal is what changed on the
+    /// host since the save — the notice should name it rather than leave the user guessing.
+    @Test func restoreFailureReasonNamesWhatChangedSinceTheSave() {
+        let manifest = MacVMSavedStateManifest(
+            bootSpec: MacVMSpec(name: "nucleic-mac-abc"),
+            hostOSVersion: "Version 27.0 (Build 26A428)", appBuild: "1.0 (100)")
+        let vz = NSError(domain: "VZErrorDomain", code: 12, userInfo: [
+            NSLocalizedFailureReasonErrorKey: "invalid argument"
+        ])
+
+        let osChanged = MacVMEngine.restoreFailureReason(
+            vz, savedUnder: manifest, currentHostOSVersion: "Version 27.1 (Build 26B12)",
+            currentAppBuild: "1.0 (100)")
+        #expect(osChanged.contains("code 12: invalid argument"))
+        #expect(osChanged.contains("26A428") && osChanged.contains("26B12"))
+
+        let appChanged = MacVMEngine.restoreFailureReason(
+            vz, savedUnder: manifest, currentHostOSVersion: "Version 27.0 (Build 26A428)",
+            currentAppBuild: "1.0 (101)")
+        #expect(appChanged.contains("Nucleic was updated"))
+
+        let nothingChanged = MacVMEngine.restoreFailureReason(
+            vz, savedUnder: manifest, currentHostOSVersion: "Version 27.0 (Build 26A428)",
+            currentAppBuild: "1.0 (100)")
+        #expect(!nothingChanged.contains("likely because"))
+    }
+
     // MARK: - VM lifecycle tool (mac_vm_control / linux_vm_control) reply framing
 
     @Test func staleStopEventCannotMatchReplacementInstance() {
@@ -1347,7 +1403,10 @@ import UniformTypeIdentifiers
         #expect(script.contains("> \"$SHARE/STATUS\""))                   // writes the readback
         #expect(script.contains("Full provisioning failed (exit $CODE)")) // labels failed shutdown
         #expect(script.contains("shutdown -h now"))                       // powers off when done
-        #expect(!script.contains("ssh"))                                  // never touches SSH
+        // The final terminal step clears the screen/scrollback, immediately before powering off.
+        let clearAt = try! #require(script.range(of: "\nclear\n")).lowerBound
+        #expect(clearAt < script.range(of: "sudo shutdown -h now")!.lowerBound)
+        #expect(!script.contains("ssh"))                                // never touches SSH
         // With no custom-mountpoint device attached the whole run stays on Apple's automount.
         #expect(script.contains("SHARE=\"/Volumes/My Shared Files/nucleic-provision\""))
         #expect(!script.contains("mount_virtiofs"))
@@ -1471,9 +1530,73 @@ import UniformTypeIdentifiers
         #expect(script.contains("POLICY_GRANTS_OK"))
         // Notification SOURCES disabled surgically (docs' preferred path), never a blanket DND.
         #expect(script.contains("com.apple.tipsd"))
-        #expect(script.contains("com.apple.BTMNotificationAgent"))
         #expect(script.contains("launchctl disable"))
         #expect(!script.lowercased().contains("do not disturb"))
+        // `com.apple.BTMNotificationAgent` is a notification bundle id, not a launchd label — disabling
+        // it was a silent no-op. It may only appear in comments now.
+        for line in script.split(separator: "\n") where line.contains("launchctl") {
+            #expect(!line.contains("BTMNotificationAgent"), "not a launchd label: \(line)")
+        }
+        #expect(!script.contains("for label in com.apple.tipsd com.apple.BTMNotificationAgent"))
+    }
+
+    // MARK: - Base seal — quiet notifications (MacVMEngine+QuietNotifications)
+
+    /// The seal script flips only Apple's per-app "Allow notifications" bit (25), spares Safari/WebKit
+    /// (browser push) and every third-party app, empties usernoted's delivered/pending store, and
+    /// reports a verdict marker the host logs.
+    @Test func quietNotificationsScriptDisablesAppleSourcesAndClearsDelivered() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let script = try String(
+            contentsOf: repoRoot.appendingPathComponent("scripts/macvm-quiet-notifications.sh"),
+            encoding: .utf8)
+        #expect(script.contains("group.com.apple.usernoted.plist"))
+        #expect(script.contains("0x2000000"))
+        #expect(script.contains("com.apple.Safari*|com.apple.WebKit*)"))
+        #expect(script.contains("com.apple.*|_SYSTEM_CENTER_:*)"))
+        #expect(script.contains("DELETE FROM record"))
+        #expect(script.contains("DELETE FROM requests"))
+        #expect(script.contains("killall usernoted NotificationCenter"))
+        #expect(script.contains("QUIET_NOTIFICATIONS_OK"))
+        // Registrations stay, so nothing re-prompts; and it runs as the user (the agent's FDA), not root.
+        #expect(!script.contains("DELETE FROM app"))
+        for line in script.split(separator: "\n") {
+            let code = line.drop(while: { $0 == " " })
+            guard !code.hasPrefix("#") else { continue }
+            #expect(!code.contains("sudo"), "the seal script runs as the login user: \(code)")
+        }
+        #expect(!script.lowercased().contains("do not disturb"))
+    }
+
+    @Test func quietNotificationsRemoteBodyPipesScriptWithoutSudo() {
+        let body = MacVMEngine.quietNotificationsRemoteBody(scriptBase64: "QUJD")
+        #expect(body == "printf %s 'QUJD' | /usr/bin/base64 --decode | /bin/bash")
+    }
+
+    @Test func parseQuietNotificationsMarkersReadsSettingsDeliveredAndVerdict() {
+        let ok = MacVMEngine.parseQuietNotificationsMarkers(
+            """
+            NOTIF_SETTINGS disabled=23 kept=1 skipped=none
+            NOTIF_DELIVERED before=3 after=0
+            QUIET_NOTIFICATIONS_OK
+            """)
+        #expect(ok.ok)
+        #expect(ok.disabled == 23)
+        #expect(ok.settingsSkipped == nil)
+        #expect(ok.deliveredBefore == "3")
+        #expect(ok.deliveredAfter == "0")
+
+        let bad = MacVMEngine.parseQuietNotificationsMarkers(
+            """
+            NOTIF_SETTINGS disabled=0 kept=0 skipped=export-failed
+            NOTIF_DELIVERED before=? after=?
+            QUIET_NOTIFICATIONS_FAIL: ? delivered notification(s) remain (db unreadable if '?')
+            """)
+        #expect(!bad.ok)
+        #expect(bad.settingsSkipped == "export-failed")
+        #expect(bad.deliveredAfter == "?")
+        #expect(bad.failReason?.hasPrefix("?") == true)
     }
 
     /// The vsock invocation pipes the base64'd script over stdin into `sudo bash` and passes its
@@ -3073,7 +3196,7 @@ import UniformTypeIdentifiers
             provisioned: true, agent: false, grants: true), os: .macOS))
         #expect(MacVMEngine.baseIsUsable(status(provisioned: true, agent: false), os: .linux))
         #expect(!MacVMEngine.baseIsUsable(status(provisioned: false, agent: false), os: .linux))
-        #expect(MacVMEngine.macOSProvisioningRecipe == 18)
+        #expect(MacVMEngine.macOSProvisioningRecipe == 20)
     }
 
     /// Clone-time admission duplicates the current-recipe publication invariant: neither a stale

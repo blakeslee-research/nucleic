@@ -40,7 +40,7 @@ Lane B is now the **default** base-build policy lane. Where it lands:
 |---|---|---|
 | **Full Disk Access** for `NucleicVMAgent` | removes "Data Access Blocked" | PPPC (MDM) or a TCC.db row |
 | **Network Volumes** for `NucleicVMAgent` | removes the virtioFS custom-mount prompt | PPPC (MDM) or a TCC.db row |
-| **Notification suppression** (`com.apple.tips`, `com.apple.BTMNotificationAgent`) | removes Tips / "Multiple Extensions Added" | `notificationsettings` (MDM), an `ncprefs` write, or disabling the source |
+| **Notification suppression** (`com.apple.tips`, `com.apple.BTMNotificationAgent`) | removes Tips / "Multiple Extensions Added" | `notificationsettings` (MDM), or — as built today — disabling tipsd plus the seal-time `macvm-quiet-notifications.sh` pass (per-app off in usernoted's store + delivered store emptied) |
 | *(optional)* Screen Recording / Accessibility for the in-guest agent's legacy fallbacks | semantic AX / `screencapture` path | **Screen Recording can never be granted by any profile** — only a TCC.db row or a user click |
 
 ## Correcting the premise: plain configuration profiles do **not** work here
@@ -112,6 +112,11 @@ or SQL operation — no screen reading, no Apple online service, no push.
      tipsd's job and set `defaults write com.apple.Tips …`) and the BTM notifier. Where an alert
      store write is unavoidable, write `~/Library/Preferences/com.apple.ncprefs.plist` flags for the
      two bundle ids. Pin whichever is chosen with an on-guest read-back assertion.
+     *As built:* this step disables only `tipsd` (`com.apple.BTMNotificationAgent` is a notification
+     bundle id, not a launchd label, and the real BTM agent also serves login-item approval). On
+     macOS 27 the per-app switch lives in usernoted's FDA-protected group container, not `ncprefs`;
+     `scripts/macvm-quiet-notifications.sh` flips it for Apple sources and empties the delivered
+     store over the agent at the end of the readiness boot, which is what clears BTM's alert.
    - **Verify in-guest, not by exit code:** re-open TCC.db read-only and assert each expected row is
      present with `auth_value = 2` and a non-null `csreq`; the build fails here, named, if not.
 3. **Recovery boot → re-enable SIP.** `csrutil enable`, reboot.

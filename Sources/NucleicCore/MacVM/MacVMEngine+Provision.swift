@@ -1267,6 +1267,9 @@ extension MacVMEngine {
           echo "✗ Full provisioning failed (exit $CODE); status and log were synced before shutdown." >&2
         fi
         \(unmount)
+        # Last terminal step: wipe the screen and scrollback so the sealed base's Terminal shows no
+        # trace of the provisioning run.
+        clear
         sudo shutdown -h now
         """
     }

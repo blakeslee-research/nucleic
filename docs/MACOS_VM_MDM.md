@@ -309,7 +309,13 @@ Delivered as Mode A payloads, already authored and `plutil`-clean:
 Plus the non-MDM hygiene already done: the `killall NotificationCenter` sweeper
 is removed from provisioning (ineffective + it would dismiss a tester's own
 notifications), and the base must still be **sealed with any pending alert
-dismissed** so the snapshot doesn't replay it.
+dismissed** so the snapshot doesn't replay it. That seal step is automated for
+every lane: `scripts/macvm-quiet-notifications.sh` runs over the agent as the
+readiness boot's last step, turning Apple's own notification sources off
+(Safari/WebKit and third-party apps untouched) and emptying usernoted's delivered
+store. Without MDM that is the only defense against BTM's alerts: its
+notification bundle re-authorizes itself on every connect, and a hand-written
+managed-preferences override is wiped at boot.
 
 ## 7. Phased plan
 

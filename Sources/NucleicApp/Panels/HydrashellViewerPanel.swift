@@ -24,6 +24,11 @@ import NucleicCore
 /// opening a chat from a previous run shows the history it recorded then rather than an empty
 /// panel. "Clear Retained Rows" is what drops it, on disk as well as on screen.
 ///
+/// For a chat owned by a peer Mac the rows come from that Mac's shell live view instead
+/// (``RemoteHydrashellFeed``, docs/REMOTE_LIVE_VIEWS.md §6.1), open only while this panel is on
+/// screen. Everything else is the same panel; Clear there only hides what this Mac has seen, since
+/// the owner's log is the owner's to drop.
+///
 /// ``pinnedEnvironment`` narrows the whole panel to one emitter, which is how the VM Monitor shows
 /// a guest's shell under that guest's screen.
 struct HydrashellViewerPanel: View {
@@ -46,9 +51,12 @@ struct HydrashellViewerPanel: View {
     @State private var follow = true
     @State private var expanded: Set<UInt64> = []
 
+    private var feed: any HydrashellFeed { store.hydrashellFeed(for: session?.id) }
+    private var remoteFeed: RemoteHydrashellFeed? { store.remoteHydrashellFeed(for: session?.id) }
+
     private var allEvents: [HydrashellEvent] {
         guard let session else { return [] }
-        let events = store.hydrashellEvents.events(for: session.id)
+        let events = feed.events(for: session.id)
         guard let pinnedEnvironment else { return events }
         return events.filter { $0.environment == pinnedEnvironment }
     }
@@ -56,7 +64,7 @@ struct HydrashellViewerPanel: View {
     private var environments: [HydrashellEnvironment] {
         guard let session else { return [] }
         if let pinnedEnvironment { return [pinnedEnvironment] }
-        var available = Set(store.hydrashellEvents.environments(for: session.id))
+        var available = Set(feed.environments(for: session.id))
         // Keep the session's primary environment available before its first emission and after a
         // clear. Also retain the current choice if clearing removed its last retained event.
         available.insert(.agent)
@@ -99,7 +107,7 @@ struct HydrashellViewerPanel: View {
     /// The commands hydrashell saw as each stage of this row's pipeline. Empty for every kind but `pipe`.
     private func stages(for event: HydrashellEvent) -> [Int: HydrashellPipelineStage] {
         guard event.kind == .pipe, let session, let key = event.pipelineKey else { return [:] }
-        return store.hydrashellEvents.stages(for: session.id, pipeline: key)
+        return feed.stages(for: session.id, pipeline: key)
     }
 
     var body: some View {
@@ -115,11 +123,40 @@ struct HydrashellViewerPanel: View {
                 VStack(spacing: 0) {
                     controls(tally(retained), total: retained.count, visible: visible)
                     Divider()
+                    if let remoteFeed { remoteStatus(remoteFeed) }
                     list(visible, retainedCount: retained.count)
                 }
             }
         }
         .onChange(of: session?.id) { clearFilters() }
+        // Keeps the owner's view open exactly while this panel is on screen.
+        .task(id: remoteFeed.map(ObjectIdentifier.init)) { await remoteFeed?.attach() }
+    }
+
+    /// A peer-owned chat's connection state, when there's something to say about it.
+    @ViewBuilder
+    private func remoteStatus(_ feed: RemoteHydrashellFeed) -> some View {
+        let message: String? = switch feed.status {
+        case .live: nil
+        case .connecting: "Connecting to the host…"
+        case .reconnecting: "Reconnecting to the host…"
+        case .unavailable(let reason): reason
+        }
+        if let message {
+            HStack(spacing: 5) {
+                if case .unavailable = feed.status {
+                    Image(systemName: "exclamationmark.triangle").font(.system(size: 9))
+                } else {
+                    ProgressView().controlSize(.mini)
+                }
+                Text(message).font(.caption).lineLimit(2)
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            Divider()
+        }
     }
 
     private func clearFilters() {
@@ -251,7 +288,7 @@ struct HydrashellViewerPanel: View {
                 pinnedEnvironment == nil ? "Clear Retained Rows" : "Clear All Retained Rows",
                 role: .destructive
             ) {
-                if let id = session?.id { store.hydrashellEvents.clear(sessionID: id) }
+                if let id = session?.id { feed.clear(sessionID: id) }
                 expanded.removeAll()
             }
         } label: {
@@ -371,7 +408,12 @@ struct HydrashellViewerPanel: View {
     }
 
     private func toggle(_ event: HydrashellEvent) {
-        if expanded.contains(event.id) { expanded.remove(event.id) } else { expanded.insert(event.id) }
+        if expanded.contains(event.id) {
+            expanded.remove(event.id)
+        } else {
+            expanded.insert(event.id)
+            feed.loadPayload(of: event)
+        }
     }
 
     private func placeholder(title: String, message: String) -> some View {

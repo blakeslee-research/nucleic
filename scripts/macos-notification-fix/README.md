@@ -9,6 +9,39 @@ over the screenshotted desktop:
 | **Multiple Extensions Added** — "Xcode-beta added multiple extensions" | Background Task Management (`com.apple.BTMNotificationAgent`) | BTM already records Xcode-beta as `notified`, so it will **not** re-post — see "replay" below. |
 | **Tips** — "Learn how to take a screenshot" | Tips (`com.apple.tips` / `tipsd`) | `tipsd` runs and the Tips window auto-launches despite the Phase 5¾ `launchctl disable`. |
 
+## What the base build does today (recipe v20)
+
+The seal step below ("dismiss before the final shutdown") is automated:
+`scripts/macvm-quiet-notifications.sh` runs over the in-guest agent's vsock exec
+channel as the last step of the readiness boot, right before the base powers off
+(`MacVMEngine+QuietNotifications.swift`). It:
+
+1. Turns **Allow Notifications** off for every Apple source registered in
+   usernoted (`com.apple.*` and `_SYSTEM_CENTER_:*`), **except Safari/WebKit**
+   (browser push stays on). Third-party apps are untouched. The switch is bit 25
+   (`0x2000000`) of each entry's `flags` in
+   `~/Library/Group Containers/group.com.apple.usernoted/Library/Preferences/group.com.apple.usernoted.plist`.
+2. Empties the delivered/pending store (`…/group.com.apple.usernoted/db2/db`:
+   `record`, `requests`, `delivered`, `displayed`) and restarts `usernoted` +
+   `NotificationCenter`. This is what stops the per-login replay, and it survives
+   reboot.
+
+Findings from macOS 27 that shaped this (so nobody re-tries them):
+
+- The group container is readable only by a **Full Disk Access** process — the
+  agent has FDA; the provisioning Terminal does not. Hence the agent channel.
+- Hidden, auto-authorizing bundles (`com.apple.BTMNotificationAgent`,
+  `SoftwareUpdateNotification`, …) are re-enabled by usernoted each time they
+  connect, so step 1 can't durably silence them. Step 2 is what clears the BTM
+  "… Extensions Added" alert.
+- A hand-written `/Library/Managed Preferences/com.apple.notificationsettings.plist`
+  *is* honored live, but that directory is regenerated at boot and the file is
+  wiped. Legacy MCX (`dscl . -mcximport`) imports but is never materialized. There
+  is no durable non-MDM per-app override.
+- BTM's launchd label is `com.apple.backgroundtaskmanagement.agent`
+  (`com.apple.BTMNotificationAgent` is only its notification bundle id). It is
+  deliberately **not** disabled: it also serves login-item approval.
+
 ## Two things must be true — and the constraints are tight
 
 This was verified on a live macOS 27 clone of the current base:

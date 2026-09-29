@@ -103,7 +103,8 @@ extension HydrangeaNode {
                 // every tier; `nil` means this host does not observe readiness at all.
                 projectionHostIsReady: facts.readyHostIDs?.contains(hostID) ?? true,
                 // Absent ⇒ `.unknown`: never optimistic holder eligibility.
-                heldPinnedState: facts.heldPinnedStateByHost[hostID] ?? .unknown)
+                heldPinnedState: facts.heldPinnedStateByHost[hostID] ?? .unknown,
+                originCanSupplyProjectKey: facts.keySupplyHostIDs.contains(hostID))
         }.sorted { $0.hostID < $1.hostID }
     }
 

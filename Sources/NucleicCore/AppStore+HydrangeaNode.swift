@@ -92,7 +92,8 @@ extension AppStore {
             appMessages: self,
             credentials: self,
             intelligence: HydrangeaAppStoreIntelligenceExecutor(store: self),
-            transferPayloads: self)
+            transferPayloads: self,
+            liveViews: NucleicLiveViewService(store: self))
         let durabilityRuntimeFactory = HydrangeaDurabilityRuntimeFactory.live
         // A runner has no Keychain to escrow to and mints nothing: the keys it can read arrived
         // over the credential mesh, so the recover half of its seam reads the vault and the escrow
@@ -245,6 +246,7 @@ extension AppStore {
                 // satisfy a release fence. Wire fan-out remains wholly inside the node. The
                 // check runs beside the pump, so it never delays the next event.
                 requestHydrangeaLockFenceRecheck()
+                if case .lockLedgerAdvanced = event { requestMeshLockIndicatorRefresh() }
                 // A *locally produced* head is also the coarse half of project-key trigger 3
                 // (slice-4 §3.3): it is the one signal that arrives even on the very first
                 // enrollment, before any runner manifest has armed the precise inventory
@@ -506,15 +508,21 @@ extension AppStore: HydrangeaDispatchDelegate, HydrangeaSessionDiagnosticsProvid
     /// probes hosts whose per-generation evidence is unknown or expired within one three-second
     /// deadline; complete evidence promotes an exact holder, while an incomplete proof remains a
     /// proved mismatch and absence remains unknown.
+    ///
+    /// Key supply (§5.1) is the paired Macs this Mac may seal the pin's keys to, confirmed against
+    /// custody here; when nothing else could take the dispatch without it, this may ask the user
+    /// once about sharing the key with one more Mac.
     public func placementFacts(pin: HydrangeaMaterializationPin?) async -> HydrangeaPlacementFacts {
-        let observed = meshDispatchPlacementFacts()
+        let observed = meshDispatchPlacementFacts(pin: pin)
         guard let pin, let hydrangeaNode else { return observed }
         let hostIDs = Set(meshDispatchCandidates(facts: observed).map(\.hostID))
         let held = await hydrangeaNode.appliedPinPlacementStates(for: pin, hostIDs: hostIDs)
+        let keySupply = await projectKeySupplyHostIDs(for: pin, observed: observed, held: held)
         return HydrangeaPlacementFacts(
             readyHostIDs: observed.readyHostIDs,
             materializeCapableHostIDs: observed.materializeCapableHostIDs,
-            heldPinnedStateByHost: held)
+            heldPinnedStateByHost: held,
+            keySupplyHostIDs: keySupply)
     }
 
     /// Rerun the §4.1 capture barrier before a parked row is reranked. A pin captured at park time

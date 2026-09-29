@@ -423,6 +423,73 @@ struct HydrangeaKeyCustodyTests {
         }
     }
 
+    // MARK: - Delivered (foreign) keys (HYDRANGEA_MATERIALIZATION §5.1.1)
+
+    @Test("A delivered key is readable, marked foreign across restarts, and never escrowed")
+    func deliveredKeyInstallsWithoutEscrow() throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let escrowed = LockedCounter()
+        let custody = HydrangeaKeyCustody.unsafeUnlatchedForTesting(root: root)
+        custody.bindGenerationAware(
+            escrow: { _, _, _ in escrowed.increment() }, recover: { _, _ in nil })
+        let delivered = try HydrangeaCrypto.ProjectKey(bytes: Data(repeating: 0xD2, count: 32))
+
+        try custody.installDeliveredKey(delivered, projectUUID: projectA, generation: 2)
+        #expect(custody.key(for: projectA, generation: 2)?.bytes == delivered.bytes)
+        #expect(try custody.isDeliveredKey(projectUUID: projectA, generation: 2))
+        #expect(try !custody.isDeliveredKey(projectUUID: projectA, generation: 1))
+        // Idempotent for the same bytes.
+        try custody.installDeliveredKey(delivered, projectUUID: projectA, generation: 2)
+        #expect(try custody.deliveredKeySlots() == [
+            HydrangeaDecryptableProjectKey(projectUUID: projectA, generation: 2),
+        ])
+        // The foreign mark is durable, so a restarted custody still refuses to let it leave.
+        let rebooted = HydrangeaKeyCustody.unsafeUnlatchedForTesting(root: root)
+        #expect(try rebooted.isDeliveredKey(projectUUID: projectA, generation: 2))
+        #expect(rebooted.key(for: projectA, generation: 2)?.bytes == delivered.bytes)
+        // Escrowing it would publish another Mac's key to this device's iCloud Keychain.
+        #expect(escrowed.count == 0)
+        #expect(!custody.escrowPending(for: projectA))
+    }
+
+    @Test("A delivered key never replaces a different held key and is never marked over it")
+    func deliveredKeyConflictChangesNothing() throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let custody = HydrangeaKeyCustody.unsafeUnlatchedForTesting(root: root)
+        let minted = try custody.ensureKey(for: projectA)
+        let other = try HydrangeaCrypto.ProjectKey(bytes: Data(repeating: 0xEE, count: 32))
+
+        #expect(throws: HydrangeaKeyCustodyError.deliveredKeyConflict(
+            projectUUID: projectA, generation: 1)) {
+            try custody.installDeliveredKey(other, projectUUID: projectA, generation: 1)
+        }
+        #expect(custody.key(for: projectA)?.bytes == minted.bytes)
+        #expect(try !custody.isDeliveredKey(projectUUID: projectA, generation: 1))
+        // The same bytes the device already owns are accepted without becoming foreign.
+        try custody.installDeliveredKey(minted, projectUUID: projectA, generation: 1)
+        #expect(try !custody.isDeliveredKey(projectUUID: projectA, generation: 1))
+    }
+
+    @Test("A suppressed slot refuses delivery like any other key source")
+    func deliveredKeyRespectsSuppression() throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let custody = HydrangeaKeyCustody.unsafeUnlatchedForTesting(root: root)
+        let slot = HydrangeaDecryptableProjectKey(projectUUID: projectB, generation: 1)
+        try custody.suppress([slot])
+        let delivered = try HydrangeaCrypto.ProjectKey(bytes: Data(repeating: 0xB1, count: 32))
+
+        #expect(throws: HydrangeaKeyCustodyError.keyUnavailable(
+            projectUUID: projectB, generation: 1)) {
+            try custody.installDeliveredKey(delivered, projectUUID: projectB, generation: 1)
+        }
+        #expect(custody.key(for: projectB) == nil)
+        #expect(try custody.deliveredKeySlots().isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: keyFile(root, projectB).path))
+    }
+
     // MARK: - Purge (§4.3)
 
     @Test("Purging reports what was held and proves the file is gone")

@@ -375,6 +375,10 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// content heads and can complete a project materialization. There is deliberately no second
     /// host bit for writer-head reads: this one carries both. Omitted ⇒ `false`.
     public let canMaterializeProjects: Bool
+    /// Whether this host serves live views (docs/REMOTE_LIVE_VIEWS.md §4). A client sends a
+    /// `view*` verb only when this is set and its own Hello advertised `canReceiveLiveViews`.
+    /// Omitted ⇒ `false`.
+    public let canServeLiveViews: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
@@ -409,7 +413,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canServeTreeApprovals: Bool = false,
         canRouteAppMessages: Bool = false,
         canServeUnifiedProjection: Bool = false,
-        canMaterializeProjects: Bool = false
+        canMaterializeProjects: Bool = false,
+        canServeLiveViews: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
@@ -452,6 +457,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canRouteAppMessages = canRouteAppMessages
         self.canServeUnifiedProjection = canServeUnifiedProjection
         self.canMaterializeProjects = canMaterializeProjects
+        self.canServeLiveViews = canServeLiveViews
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -481,7 +487,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canRestoreHydrangeaRetainedRootsV1
         case canSkipToolCall, canRevertSession, canStopBackgroundWatches, canReleaseLocks
         case canServeTreeApprovals, canRouteAppMessages, canServeUnifiedProjection
-        case canMaterializeProjects
+        case canMaterializeProjects, canServeLiveViews
     }
 
     public init(from decoder: Decoder) throws {
@@ -562,6 +568,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canServeUnifiedProjection) ?? false
         self.canMaterializeProjects =
             try c.decodeIfPresent(Bool.self, forKey: .canMaterializeProjects) ?? false
+        self.canServeLiveViews =
+            try c.decodeIfPresent(Bool.self, forKey: .canServeLiveViews) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -614,6 +622,9 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         try c.encode(canServeUnifiedProjection, forKey: .canServeUnifiedProjection)
         if canMaterializeProjects {
             try c.encode(true, forKey: .canMaterializeProjects)
+        }
+        if canServeLiveViews {
+            try c.encode(true, forKey: .canServeLiveViews)
         }
     }
 }

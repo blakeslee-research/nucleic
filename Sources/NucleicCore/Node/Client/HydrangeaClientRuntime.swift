@@ -205,6 +205,14 @@ protocol HydrangeaPeerClientRuntime: Sendable {
         sinceSeq: UInt64?
     ) async -> AsyncStream<PeerClient.RemoteSessionUpdate>
     func closeRemoteSession() async
+    func openLiveView(
+        namespace: String,
+        sessionID: SessionID?,
+        params: JSONValue,
+        resume: LiveViewResume?,
+        paused: Bool,
+        on deviceID: String
+    ) async throws -> LiveView
     func sendRemoteInput(
         _ input: AgentInput,
         to sessionID: SessionID,
@@ -283,6 +291,17 @@ extension HydrangeaPeerClientRuntime {
         guard let heads = await fetchHydrangeaHeads(projectUUID: projectUUID, from: deviceID)
         else { return nil }
         return HydrangeaHeadsReply(requestID: "", heads: heads)
+    }
+
+    func openLiveView(
+        namespace: String,
+        sessionID: SessionID?,
+        params: JSONValue,
+        resume: LiveViewResume?,
+        paused: Bool,
+        on deviceID: String
+    ) async throws -> LiveView {
+        throw WireError(code: .unsupported, message: "live views unavailable")
     }
 }
 
@@ -369,6 +388,18 @@ private struct HydrangeaLivePeerClientRuntime: HydrangeaPeerClientRuntime {
         await client.openRemoteSession(sessionID, on: deviceID, sinceSeq: sinceSeq)
     }
     func closeRemoteSession() async { await client.closeRemoteSession() }
+    func openLiveView(
+        namespace: String,
+        sessionID: SessionID?,
+        params: JSONValue,
+        resume: LiveViewResume?,
+        paused: Bool,
+        on deviceID: String
+    ) async throws -> LiveView {
+        try await client.openLiveView(
+            namespace: namespace, sessionID: sessionID, params: params, resume: resume,
+            paused: paused, on: deviceID)
+    }
     func sendRemoteInput(
         _ input: AgentInput,
         to sessionID: SessionID,

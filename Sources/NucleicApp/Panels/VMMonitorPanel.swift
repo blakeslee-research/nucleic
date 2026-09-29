@@ -58,6 +58,12 @@ struct VMMonitorPanel: View {
     /// the window's occlusion state; when false (minimized, fully covered, or on another Space) ``poll()``
     /// stands its capture loop down so an unseen monitor never spends the main thread.
     @State private var windowVisible = true
+    /// For a peer-owned chat, the owner's screen (docs/REMOTE_LIVE_VIEWS.md §6.2). The monitor then
+    /// renders straight from the feed instead of capturing, and the `@State` above stays idle.
+    @State private var remoteFeed: RemoteVMScreenFeed?
+    /// The stage's size in points, kept so a feed attached after layout still learns it.
+    @State private var stageSize: CGSize = .zero
+    @Environment(\.displayScale) private var displayScale
     /// Target time between the *start* of consecutive live-frame captures — a 15 Hz budget. 15 fps is
     /// plenty for a live monitor thumbnail and keeps the main thread far clearer than a 30/60 Hz spin:
     /// the one main-actor step left in a capture is `cacheDisplay`, a full software render of the VM
@@ -92,6 +98,56 @@ struct VMMonitorPanel: View {
         case noSignal      // VM is running but capture came back empty (unprovisioned guest / VZ bug)
         case live          // showing a frame
         case handedToPiP   // the floating PiP is showing this guest; this docked copy stopped capturing
+        case connecting    // a peer-owned chat's screen: reaching the owner
+        case unavailable(String)  // the owner can't stream it, and why
+    }
+
+    // What the monitor shows: the local capture's state, or the owner's for a peer-owned chat.
+
+    private var shownFrame: NSImage? {
+        guard let remoteFeed else { return frame }
+        guard let image = remoteFeed.picture?.image else { return nil }
+        return NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+    }
+
+    private var shownStatus: Status {
+        guard let remoteFeed else { return status }
+        switch remoteFeed.status {
+        case .unavailable(let message):
+            return .unavailable(message)
+        case .connecting, .reconnecting, .live:
+            if remoteFeed.picture != nil { return .live }
+            switch remoteFeed.screenStatus {
+            case .notRunning: return .notRunning
+            case .booting: return .booting
+            case .noSignal: return .noSignal
+            case nil: return .connecting
+            }
+        }
+    }
+
+    private var shownPaused: Bool {
+        guard let remoteFeed else { return paused }
+        return remoteFeed.picture != nil && remoteFeed.overlay == .paused
+    }
+
+    private var shownWaiting: Bool {
+        guard let remoteFeed else { return waiting }
+        return remoteFeed.picture != nil && remoteFeed.overlay == .waiting
+    }
+
+    private var shownWorkingInBackground: Bool {
+        guard let remoteFeed else { return workingInBackground }
+        return remoteFeed.picture != nil && remoteFeed.overlay == .background
+    }
+
+    private var shownEnvironment: HydrashellEnvironment? {
+        guard let remoteFeed else { return vmEnvironment }
+        guard let session, let guest = remoteFeed.picture?.guest else { return nil }
+        // The owner names its guests from the session the same way this build does.
+        return guest == "linux"
+            ? .linuxVM(name: MacVMManager.linuxVMName(for: session.id))
+            : .macVM(name: MacVMManager.vmName(for: session.id))
     }
 
     /// The VM name(s) to track: the open chat's per-session guests — both the macOS (`nucleic-mac-<short>…`)
@@ -157,21 +213,25 @@ struct VMMonitorPanel: View {
     /// instant the guest went idle would take them away exactly when they became readable.
     private var showShellLog: Bool {
         guard !isPictureInPicture, !regionKinds.contains(.hydrashellViewer),
-            let session, let vmEnvironment
+            let session, let vmEnvironment = shownEnvironment
         else { return false }
-        return workingInBackground
-            || store.hydrashellEvents.environments(for: session.id).contains(vmEnvironment)
+        return shownWorkingInBackground
+            || store.hydrashellFeed(for: session.id).environments(for: session.id).contains(vmEnvironment)
     }
 
     /// The live framebuffer's aspect, with the VM's standard 16:10 display as the pre-frame fallback.
     private var monitorAspectRatio: CGFloat {
-        guard let frame, frame.size.height > 0 else { return 16.0 / 10.0 }
+        guard let frame = shownFrame, frame.size.height > 0 else { return 16.0 / 10.0 }
         return frame.size.width / frame.size.height
     }
 
     /// The monitor proper — the black stage with the letterboxed guest frame, overlays, and click flashes.
     private var monitorStage: some View {
-        ZStack {
+        let frame = shownFrame
+        let paused = shownPaused
+        let workingInBackground = shownWorkingInBackground
+        let waiting = shownWaiting
+        return ZStack {
             // A black stage, like a physical monitor: the guest screen sits letterboxed in it, and the
             // placeholder reads as an "off" display when nothing's live. The floating PiP omits this
             // behind a live frame so its edges are the guest image itself: the window is exactly the
@@ -228,6 +288,12 @@ struct VMMonitorPanel: View {
             guard frame != nil else { return }
             clickFlashes.append(ClickFlash())
         }
+        // A remote screen is encoded no larger than the stage shows it, so tell the owner the
+        // stage's size in device pixels; the feed forwards only tier crossings.
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+            stageSize = size
+            resizeRemoteFeed()
+        }
     }
 
     /// The guest's shell, under the guest's screen: a ``HydrashellViewerPanel`` pinned to this VM's hydrashell
@@ -240,9 +306,15 @@ struct VMMonitorPanel: View {
     /// (docs/HYDRASHELL.md §5). The viewer's filters and search come with it, so a busy guest is narrowable
     /// instead of a wall of scrolling text.
     private var shellLog: some View {
-        HydrashellViewerPanel(session: session, pinnedEnvironment: vmEnvironment)
+        HydrashellViewerPanel(session: session, pinnedEnvironment: shownEnvironment)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .transition(.move(edge: .bottom).combined(with: .opacity))
+    }
+
+    private func resizeRemoteFeed() {
+        remoteFeed?.resize(
+            pixelWidth: Int((stageSize.width * displayScale).rounded()),
+            pixelHeight: Int((stageSize.height * displayScale).rounded()))
     }
 
     private func removeClickFlash(_ id: UUID) {
@@ -257,7 +329,7 @@ struct VMMonitorPanel: View {
                 .font(.callout).foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
-            if status == .booting {
+            if shownStatus == .booting || shownStatus == .connecting {
                 ProgressView().controlSize(.small)
             }
         }
@@ -295,6 +367,25 @@ struct VMMonitorPanel: View {
         vmEnvironment = nil
         paused = false
         waiting = false
+        remoteFeed = nil
+        // A peer-owned chat's guests run on the owner: watch its encoded screen instead of capturing.
+        // The feed pauses whenever it's detached, so hold it only while the window is on screen.
+        if !isPictureInPicture, let feed = store.remoteVMScreenFeed(for: session?.id) {
+            remoteFeed = feed
+            resizeRemoteFeed()
+            while !Task.isCancelled {
+                guard windowVisible else {
+                    try? await Task.sleep(for: Self.dormantPollInterval)
+                    continue
+                }
+                let attached = Task { await feed.attach() }
+                while windowVisible, !Task.isCancelled {
+                    try? await Task.sleep(for: Self.dormantPollInterval)
+                }
+                attached.cancel()
+            }
+            return
+        }
         let candidates = candidateVMNames
         guard !candidates.isEmpty, store.macVMSupported else {
             status = .idle
@@ -400,16 +491,21 @@ struct VMMonitorPanel: View {
     }
 
     private var placeholderIcon: String {
-        switch status {
+        switch shownStatus {
         case .idle, .notRunning, .noSignal: "power"
         case .booting: "hourglass"
-        case .live: "display"
+        case .live, .connecting: "display"
         case .handedToPiP: "pip"
+        case .unavailable: "exclamationmark.triangle"
         }
     }
 
     private var placeholderMessage: String {
-        switch status {
+        switch shownStatus {
+        case .connecting:
+            "Connecting to the host's VM…"
+        case .unavailable(let message):
+            message
         case .idle, .notRunning, .noSignal:
             "No VM is running for this chat. It appears here once the agent uses one."
         case .booting:

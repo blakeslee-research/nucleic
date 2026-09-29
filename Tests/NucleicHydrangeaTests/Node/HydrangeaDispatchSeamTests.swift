@@ -386,6 +386,150 @@ struct HydrangeaDispatchSeamTests {
         await node.stop()
     }
 
+    @Test("A key-supply host materializes with the keys this origin sealed to it")
+    func keySupplyHostReceivesSealedKeys() async throws {
+        let pin = Self.pin()
+        let store = InMemoryMeshDispatchStore()
+        let sealed = WireHydrangeaSealedProjectKey(
+            projectUUID: pin.projectUUID, generation: 1,
+            box: SealedCredentialBox(
+                ephemeralPublicKey: Data(repeating: 1, count: 32),
+                ciphertext: Data(repeating: 2, count: 64)))
+        let delegate = FakeDispatchDelegate(
+            dispatchStore: store,
+            placementFacts: HydrangeaPlacementFacts(
+                readyHostIDs: ["peer-a"], materializeCapableHostIDs: ["peer-a"],
+                keySupplyHostIDs: ["peer-a"]))
+        await delegate.setSealResult([sealed])
+        let runtime = NodeTestRuntime(
+            durabilityRuntimeFactory: .nodeTestInert, dispatchDelegate: delegate)
+        let node = runtime.makeNode(enabled: [.lan])
+        await Self.announceMaterializerPeer(on: node, runtime: runtime, heldKey: nil)
+
+        let progress = HydrangeaDispatchProgressProbe()
+        let task = Task {
+            await node.dispatch(
+                chat: Self.nodeOwnedChat(materializationPin: pin),
+                progress: { await progress.record($0) })
+        }
+        let createID = try await Self.nextProjectRequestID(runtime: runtime, sends: 1)
+        let row = try #require(await store.snapshot().first)
+        #expect(row.assignedCreateRequest?.materialize?.sealedProjectKeys == [sealed])
+        #expect(row.assignedCreateRequest?.materialize?.fallbackCloneURL == nil)
+        let seals = await delegate.recordedSealCalls()
+        #expect(seals.map(\.0) == ["peer-a"])
+        #expect(seals.map(\.1) == [createID])
+
+        await runtime.client(generation: 1).emitProjectCreated(
+            WireProjectCreated(
+                requestID: createID, projectID: Self.targetProjectID,
+                acquisition: .materialized),
+            from: "peer-a")
+        try await Self.landStart(runtime: runtime, sends: 2)
+        guard case .landed = await task.value else {
+            Issue.record("key-supplied dispatch did not land")
+            await node.stop()
+            return
+        }
+        #expect(await progress.snapshot() == [
+            .acquiring(hostID: "peer-a", acquisition: .materialized),
+            .starting(hostID: "peer-a"),
+        ])
+        await node.stop()
+    }
+
+    @Test("A key-supply host this origin will no longer seal to is never asked to materialize")
+    func emptySealSkipsMaterialization() async throws {
+        let pin = Self.pin()
+        let store = InMemoryMeshDispatchStore()
+        let delegate = FakeDispatchDelegate(
+            dispatchStore: store,
+            placementFacts: HydrangeaPlacementFacts(
+                readyHostIDs: ["peer-a"], materializeCapableHostIDs: ["peer-a"],
+                keySupplyHostIDs: ["peer-a"]))
+        let runtime = NodeTestRuntime(
+            durabilityRuntimeFactory: .nodeTestInert, dispatchDelegate: delegate)
+        let node = runtime.makeNode(enabled: [.lan])
+        await Self.announceMaterializerPeer(on: node, runtime: runtime, heldKey: nil)
+
+        let progress = HydrangeaDispatchProgressProbe()
+        let task = Task {
+            await node.dispatch(
+                chat: Self.nodeOwnedChat(materializationPin: pin),
+                progress: { await progress.record($0) })
+        }
+        let createID = try await Self.nextProjectRequestID(runtime: runtime, sends: 1)
+        #expect(await delegate.recordedSealCalls().map(\.0) == ["peer-a"])
+        let row = try #require(await store.snapshot().first)
+        #expect(row.assignedCreateRequest?.materialize == nil)
+        #expect(row.assignedCreateRequest?.gitURL == "https://example.test/repo.git")
+
+        await runtime.client(generation: 1).emitProjectCreated(
+            WireProjectCreated(
+                requestID: createID, projectID: Self.targetProjectID, acquisition: .cloned),
+            from: "peer-a")
+        try await Self.landStart(runtime: runtime, sends: 2)
+        guard case .landed = await task.value else {
+            Issue.record("demoted dispatch did not land")
+            await node.stop()
+            return
+        }
+        #expect(await progress.snapshot() == [
+            .acquiring(hostID: "peer-a", acquisition: .cloned),
+            .starting(hostID: "peer-a"),
+        ])
+        await node.stop()
+    }
+
+    @Test("A terminal materialization failure is retried only as a last-resort clone")
+    func failedMaterializationFallsToLastResortClone() async throws {
+        let pin = Self.pin()
+        let store = InMemoryMeshDispatchStore()
+        let delegate = FakeDispatchDelegate(
+            dispatchStore: store,
+            placementFacts: HydrangeaPlacementFacts(
+                readyHostIDs: ["peer-a"], materializeCapableHostIDs: ["peer-a"]))
+        let runtime = NodeTestRuntime(
+            durabilityRuntimeFactory: .nodeTestInert, dispatchDelegate: delegate)
+        let node = runtime.makeNode(enabled: [.lan])
+        await Self.announceMaterializerPeer(
+            on: node, runtime: runtime,
+            heldKey: HydrangeaDecryptableProjectKey(projectUUID: pin.projectUUID, generation: 1))
+
+        let progress = HydrangeaDispatchProgressProbe()
+        let task = Task {
+            await node.dispatch(
+                chat: Self.nodeOwnedChat(materializationPin: pin),
+                progress: { await progress.record($0) })
+        }
+        let materializeID = try await Self.nextProjectRequestID(runtime: runtime, sends: 1)
+        await runtime.client(generation: 1).emitProjectCreated(
+            WireProjectCreated(requestID: materializeID, error: "shard fetch failed"),
+            from: "peer-a")
+        let cloneID = try await Self.nextProjectRequestID(runtime: runtime, sends: 2)
+        #expect(cloneID != materializeID)
+        let row = try #require(await store.snapshot().first)
+        #expect(row.assignedCreateRequest?.materialize == nil)
+        #expect(row.assignedCreateRequest?.gitURL == "https://example.test/repo.git")
+
+        await runtime.client(generation: 1).emitProjectCreated(
+            WireProjectCreated(
+                requestID: cloneID, projectID: Self.targetProjectID, acquisition: .cloned),
+            from: "peer-a")
+        try await Self.landStart(runtime: runtime, sends: 3)
+        guard case .landed = await task.value else {
+            Issue.record("last-resort clone did not land")
+            await node.stop()
+            return
+        }
+        #expect(await progress.snapshot() == [
+            .acquiring(hostID: "peer-a", acquisition: .materialized),
+            .acquiring(hostID: "peer-a", acquisition: .cloned),
+            .starting(hostID: "peer-a"),
+        ])
+        await node.stop()
+    }
+
     @Test("A doubly timed-out start sticks the intent to the host it was sent to")
     func ambiguousStartPersistsItsAssignment() async throws {
         let clock = NodeTestClockProbe()
@@ -920,6 +1064,68 @@ struct HydrangeaDispatchSeamTests {
             headBranch: materializationPin?.headBranch,
             materializationPin: materializationPin,
             hasDurableHeads: materializationPin != nil)
+    }
+
+    /// Start `node` and make `peer-a` a live, Welcome-capable materializer whose presence card
+    /// advertises `heldKey` custody, or none at all.
+    private static func announceMaterializerPeer(
+        on node: HydrangeaNode,
+        runtime: NodeTestRuntime,
+        heldKey: HydrangeaDecryptableProjectKey?
+    ) async {
+        await node.start()
+        await runtime.clientCommitSignal.waitUntilCount()
+        runtime.client(generation: 1).emitPresence([
+            PeerClient.PeerPresence(
+                deviceID: "peer-a", label: "Peer A", connected: true,
+                canAcknowledgeDispatch: true, canMaterializeProjects: true),
+        ])
+        while await node.diagnostics.clientSnapshot().peerCount != 1 { await Task.yield() }
+        let card = RunnerPresence(
+            hostName: "Peer A", kind: .mac, canRunAgents: true, acceptsMeshDispatch: true,
+            activeSessionCount: 0, backends: [], projects: [], canCreateProjects: true,
+            updatedAt: Date(timeIntervalSince1970: 1_704_164_645),
+            canMaterializeProjects: true,
+            decryptableProjectKeyGenerations: heldKey.map { [$0] } ?? [])
+        await runtime.client(generation: 1).emitCast(
+            .live([WireCast(
+                originHostID: "peer-a", channel: MeshCastChannel.runnerPresence,
+                castSeq: 1, mode: .state, key: "peer-a", typeID: RunnerPresence.typeID,
+                payload: card.encodedCastPayload()!,
+                sentAt: Date(timeIntervalSince1970: 1_704_164_645))]),
+            from: "peer-a")
+    }
+
+    /// Wait for the `sends`th command to be awaiting a project reply and return its request ID.
+    private static func nextProjectRequestID(
+        runtime: NodeTestRuntime,
+        sends: Int
+    ) async throws -> String {
+        await runtime.sendSignal.waitUntilCount(sends)
+        while (await runtime.snapshotWithNodeState()).outstandingProjectWaiters != 1 {
+            await Task.yield()
+        }
+        return try #require(
+            runtime.client(generation: 1).snapshot().sentCommands.compactMap { command in
+                if case .project(let requestID) = command.kind { return requestID }
+                return nil
+            }.last ?? nil)
+    }
+
+    /// Answer the start request sent as the `sends`th command with a started session.
+    private static func landStart(runtime: NodeTestRuntime, sends: Int) async throws {
+        await runtime.sendSignal.waitUntilCount(sends)
+        while (await runtime.snapshotWithNodeState()).outstandingChatWaiters != 1 {
+            await Task.yield()
+        }
+        let startID = try #require(
+            runtime.client(generation: 1).snapshot().sentCommands.compactMap { command in
+                if case .chat(let requestID) = command.kind { return requestID }
+                return nil
+            }.last ?? nil)
+        await runtime.client(generation: 1).emitChatStarted(
+            WireChatStarted(requestID: startID, sessionID: SessionID(rawValue: "landed-session")),
+            from: "peer-a")
     }
 
     private static func presenceCast(hostID: String, sequence: UInt64) -> WireCast {

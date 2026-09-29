@@ -7,6 +7,7 @@ import SwiftUI
 struct PanelHost: View {
     let instance: PanelInstance
     let session: Session?
+    @Environment(AppStore.self) private var store
 
     var body: some View {
         content
@@ -20,11 +21,15 @@ struct PanelHost: View {
     private var content: some View {
         switch instance.kind {
         case .fileExplorer:
-            FileExplorerPanel(root: session?.worktreePath, instanceID: instance.id)
+            FileExplorerPanel(
+                root: session?.worktreePath, instanceID: instance.id,
+                // A peer-owned chat's worktree lives on its host; browse it through the owner.
+                remote: session?.worktreePath == nil
+                    ? store.remoteWorktreeFiles(for: session?.id) : nil)
         case .editor:
             EditorPanel()
         case .terminal:
-            TerminalPanel(workingDirectory: session?.worktreePath)
+            TerminalPanel(session: session)
         case .vmMonitor:
             VMMonitorPanel(session: session)
         case .workers:

@@ -59,6 +59,10 @@ public struct MacVMBundle: Sendable, Equatable {
     /// instant it's restored (the writable disk diverges once the guest runs again) or the clone is
     /// removed. OS-agnostic: a macOS and a Linux clone both use the same filename.
     public var savedStateURL: URL { root.appendingPathComponent("SavedState.vzvmsave") }
+    /// The ``MacVMSavedStateManifest`` describing the hardware ``savedStateURL`` was saved under.
+    /// Lives and dies with the save file; a save without one (from an older build) restores against
+    /// the caller's current spec.
+    public var savedStateManifestURL: URL { root.appendingPathComponent("SavedState.json") }
 
     // Linux-guest artifacts (`VZLinuxBootLoader` boots an external kernel + initrd; there is no
     // in-disk bootloader). The kernel is an *uncompressed* arm64 `Image`; the cmdline is persisted so

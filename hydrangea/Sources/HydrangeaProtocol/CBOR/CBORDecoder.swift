@@ -120,7 +120,11 @@ private struct CBORSingleValueDecoding: SingleValueDecodingContainer {
     func decode(_ type: UInt32.Type) throws -> UInt32 { UInt32(try CBORNumber.uint64(value, codingPath)) }
     func decode(_ type: UInt64.Type) throws -> UInt64 { try CBORNumber.uint64(value, codingPath) }
     func decode<T: Decodable>(_ type: T.Type) throws -> T {
-        try T(from: _CBORDecoder(value: value, codingPath: codingPath))
+        // A byte string only ever comes from `CBORByteString`, whose decoder asks for `Data`.
+        if type == Data.self, case .bytes(let bytes) = value, let data = Data(bytes) as? T {
+            return data
+        }
+        return try T(from: _CBORDecoder(value: value, codingPath: codingPath))
     }
 }
 

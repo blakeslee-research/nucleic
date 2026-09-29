@@ -57,6 +57,27 @@ import Testing
             canServeTreeApprovals: true, canRouteAppMessages: true,
             canServeUnifiedProjection: true))
 
+    private static let viewOpenWithResume = ClientMsg.viewOpen(LiveViewOpen(
+        viewID: "view-1", namespace: "com.example.screen", sessionID: sid,
+        params: ["tier": 2, "codecs": ["h264", "jpeg"]],
+        resume: LiveViewResume(epoch: "enc-7", afterSeq: 41), window: 6, paused: true))
+
+    private static let viewFramesEveryMode = HostMsg.viewFrames(LiveViewFrameBatch(frames: [
+        LiveViewFrame(
+            viewID: "view-1", seq: 42, epoch: "enc-8", mode: .replace, body: ["w": 800, "h": 500],
+            blob: Data([0x00, 0x00, 0x00, 0x01, 0x65])),
+        LiveViewFrame(
+            viewID: "view-1", seq: 43, epoch: "enc-8", mode: .append,
+            blob: Data([0x00, 0x00, 0x00, 0x01, 0x41])),
+        LiveViewFrame(
+            viewID: "view-2", seq: 7, epoch: "rows", mode: .event,
+            body: ["inputRejected": 3, "reason": "forbidden"]),
+    ]))
+
+    private static let helloReceivingLiveViews = Hello(
+        protocolVersion: 1, deviceID: "device-1", deviceLabel: "Client",
+        clientCaps: WireClientCapabilities(mesh: 1, canReceiveLiveViews: true))
+
     // Filled with exact, reviewed codec output. The JSON pins lexicographic key order and each
     // CBOR hex string pins deterministic encoded-key map order.
     private static let goldens: [String: [Int: Golden]] = [
@@ -116,6 +137,30 @@ import Testing
                 json: #"{"clientCaps":{"alwaysOn":false,"canCast":false,"canDirectConnect":false,"canHost":true,"canMirrorCarbon":true,"canMirrorHydrangea":true,"canOpenSealedV2":false,"canProvideIntelligence":false,"canRestoreHydrangeaRetainedRootsV1":false,"canRouteAppMessages":true,"canRunAgents":false,"canServeTreeApprovals":true,"canServeUnifiedProjection":true,"canSyncRoster":false,"maxDecodableWireDialect":2,"mesh":1},"deviceID":"device-1","deviceLabel":"Client","protocolVersion":1,"scopeClaim":"approve"}"#,
                 cbor: "a5686465766963654944686465766963652d316a636c69656e7443617073b0646d657368016763616e43617374f46763616e486f7374f568616c776179734f6ef46c63616e52756e4167656e7473f46d63616e53796e63526f73746572f46f63616e4d6972726f72436172626f6ef56f63616e4f70656e5365616c65645632f47063616e446972656374436f6e6e656374f47263616e4d6972726f7248796472616e676561f57363616e526f7574654170704d65737361676573f57563616e536572766554726565417070726f76616c73f57663616e50726f76696465496e74656c6c6967656e6365f4776d61784465636f6461626c65576972654469616c65637402781963616e5365727665556e696669656450726f6a656374696f6ef5782263616e526573746f726548796472616e67656152657461696e6564526f6f74735631f46a73636f7065436c61696d67617070726f76656b6465766963654c6162656c66436c69656e746f70726f746f636f6c56657273696f6e01"),
         ],
+        "view-open-resume": [
+            1: Golden(
+                json: #"{"t":"viewOpen","view":{"namespace":"com.example.screen","params":{"codecs":["h264","jpeg"],"tier":2},"paused":true,"resume":{"afterSeq":41,"epoch":"enc-7"},"sessionID":"worker-1","viewID":"view-1","window":6}}"#,
+                cbor: "a2617468766965774f70656e6476696577a766706172616d73a264746965720266636f64656373826468323634646a70656766706175736564f566726573756d65a26565706f636865656e632d3768616674657253657118296676696577494466766965772d316677696e646f7706696e616d65737061636572636f6d2e6578616d706c652e73637265656e6973657373696f6e494468776f726b65722d31"),
+            2: Golden(
+                json: #"{"t":"viewOpen","view":{"namespace":"com.example.screen","params":{"codecs":["h264","jpeg"],"tier":2},"paused":true,"resume":{"afterSeq":41,"epoch":"enc-7"},"sessionID":"worker-1","viewID":"view-1","window":6}}"#,
+                cbor: "a2617468766965774f70656e6476696577a766706172616d73a264746965720266636f64656373826468323634646a70656766706175736564f566726573756d65a26565706f636865656e632d3768616674657253657118296676696577494466766965772d316677696e646f7706696e616d65737061636572636f6d2e6578616d706c652e73637265656e6973657373696f6e494468776f726b65722d31"),
+        ],
+        "view-frames-modes": [
+            1: Golden(
+                json: #"{"t":"viewFrames","view":{"frames":[{"blob":"AAAAAWU=","body":{"h":500,"w":800},"epoch":"enc-8","mode":"replace","seq":42,"viewID":"view-1"},{"blob":"AAAAAUE=","body":null,"epoch":"enc-8","mode":"append","seq":43,"viewID":"view-1"},{"body":{"inputRejected":3,"reason":"forbidden"},"epoch":"rows","mode":"event","seq":7,"viewID":"view-2"}]}}"#,
+                cbor: "a261746a766965774672616d65736476696577a1666672616d657383a663736571182a64626c6f6245000000016564626f6479a261681901f46177190320646d6f6465677265706c6163656565706f636865656e632d386676696577494466766965772d31a663736571182b64626c6f6245000000014164626f6479f6646d6f646566617070656e646565706f636865656e632d386676696577494466766965772d31a5637365710764626f6479a266726561736f6e69666f7262696464656e6d696e70757452656a656374656403646d6f6465656576656e746565706f636864726f77736676696577494466766965772d32"),
+            2: Golden(
+                json: #"{"t":"viewFrames","view":{"frames":[{"blob":"AAAAAWU=","body":{"h":500,"w":800},"epoch":"enc-8","mode":"replace","seq":42,"viewID":"view-1"},{"blob":"AAAAAUE=","body":null,"epoch":"enc-8","mode":"append","seq":43,"viewID":"view-1"},{"body":{"inputRejected":3,"reason":"forbidden"},"epoch":"rows","mode":"event","seq":7,"viewID":"view-2"}]}}"#,
+                cbor: "a261746a766965774672616d65736476696577a1666672616d657383a663736571182a64626c6f6245000000016564626f6479a261681901f46177190320646d6f6465677265706c6163656565706f636865656e632d386676696577494466766965772d31a663736571182b64626c6f6245000000014164626f6479f6646d6f646566617070656e646565706f636865656e632d386676696577494466766965772d31a5637365710764626f6479a266726561736f6e69666f7262696464656e6d696e70757452656a656374656403646d6f6465656576656e746565706f636864726f77736676696577494466766965772d32"),
+        ],
+        "hello-live-views": [
+            1: Golden(
+                json: #"{"clientCaps":{"alwaysOn":false,"canCast":false,"canDirectConnect":false,"canHost":false,"canMirrorCarbon":false,"canOpenSealedV2":false,"canProvideIntelligence":false,"canReceiveLiveViews":true,"canRestoreHydrangeaRetainedRootsV1":false,"canRouteAppMessages":false,"canRunAgents":false,"canServeTreeApprovals":false,"canServeUnifiedProjection":false,"canSyncRoster":false,"maxDecodableWireDialect":2,"mesh":1},"deviceID":"device-1","deviceLabel":"Client","protocolVersion":1,"scopeClaim":"approve"}"#,
+                cbor: "a5686465766963654944686465766963652d316a636c69656e7443617073b0646d657368016763616e43617374f46763616e486f7374f468616c776179734f6ef46c63616e52756e4167656e7473f46d63616e53796e63526f73746572f46f63616e4d6972726f72436172626f6ef46f63616e4f70656e5365616c65645632f47063616e446972656374436f6e6e656374f47363616e526563656976654c6976655669657773f57363616e526f7574654170704d65737361676573f47563616e536572766554726565417070726f76616c73f47663616e50726f76696465496e74656c6c6967656e6365f4776d61784465636f6461626c65576972654469616c65637402781963616e5365727665556e696669656450726f6a656374696f6ef4782263616e526573746f726548796472616e67656152657461696e6564526f6f74735631f46a73636f7065436c61696d67617070726f76656b6465766963654c6162656c66436c69656e746f70726f746f636f6c56657273696f6e01"),
+            2: Golden(
+                json: #"{"clientCaps":{"alwaysOn":false,"canCast":false,"canDirectConnect":false,"canHost":false,"canMirrorCarbon":false,"canMirrorHydrangea":false,"canOpenSealedV2":false,"canProvideIntelligence":false,"canReceiveLiveViews":true,"canRestoreHydrangeaRetainedRootsV1":false,"canRouteAppMessages":false,"canRunAgents":false,"canServeTreeApprovals":false,"canServeUnifiedProjection":false,"canSyncRoster":false,"maxDecodableWireDialect":2,"mesh":1},"deviceID":"device-1","deviceLabel":"Client","protocolVersion":1,"scopeClaim":"approve"}"#,
+                cbor: "a5686465766963654944686465766963652d316a636c69656e7443617073b1646d657368016763616e43617374f46763616e486f7374f468616c776179734f6ef46c63616e52756e4167656e7473f46d63616e53796e63526f73746572f46f63616e4d6972726f72436172626f6ef46f63616e4f70656e5365616c65645632f47063616e446972656374436f6e6e656374f47263616e4d6972726f7248796472616e676561f47363616e526563656976654c6976655669657773f57363616e526f7574654170704d65737361676573f47563616e536572766554726565417070726f76616c73f47663616e50726f76696465496e74656c6c6967656e6365f4776d61784465636f6461626c65576972654469616c65637402781963616e5365727665556e696669656450726f6a656374696f6ef4782263616e526573746f726548796472616e67656152657461696e6564526f6f74735631f46a73636f7065436c61696d67617070726f76656b6465766963654c6162656c66436c69656e746f70726f746f636f6c56657273696f6e01"),
+        ],
     ]
 
     @Test(arguments: HydrangeaWireDialect.allCases)
@@ -165,6 +210,40 @@ import Testing
         try Self.assertGolden(
             Self.helloWithProjectionCapabilities,
             named: "hello-client-capabilities", wireDialect: wireDialect)
+    }
+
+    @Test(arguments: HydrangeaWireDialect.allCases)
+    func liveViewOpenWithResumeAndPausedPrefetch(wireDialect: HydrangeaWireDialect) throws {
+        try Self.assertGolden(
+            Self.viewOpenWithResume, named: "view-open-resume", wireDialect: wireDialect)
+    }
+
+    @Test(arguments: HydrangeaWireDialect.allCases)
+    func liveViewFramesInEveryModeWithAndWithoutBlob(wireDialect: HydrangeaWireDialect) throws {
+        try Self.assertGolden(
+            Self.viewFramesEveryMode, named: "view-frames-modes", wireDialect: wireDialect)
+    }
+
+    @Test(arguments: HydrangeaWireDialect.allCases)
+    func helloReceivingLiveViews(wireDialect: HydrangeaWireDialect) throws {
+        try Self.assertGolden(
+            Self.helloReceivingLiveViews, named: "hello-live-views", wireDialect: wireDialect)
+    }
+
+    /// The raw strings are wire contract; an unknown one decodes to the safe reading.
+    @Test func liveViewEnumSpellingsAndUnknownFallbacks() throws {
+        #expect(LiveViewCloseReason.allCases.map(\.rawValue) == [
+            "complete", "unsupported", "forbidden", "notFound", "ownerGone", "tooManyViews",
+            "budget", "replaced", "error",
+        ])
+        #expect(LiveViewFrameMode.allCases.map(\.rawValue) == ["replace", "append", "event"])
+        let closed = try ProtocolJSON.decode(
+            LiveViewClosed.self, from: Data(#"{"reason":"sunspots","viewID":"v"}"#.utf8))
+        #expect(closed.reason == .error)
+        let frame = try ProtocolJSON.decode(
+            LiveViewFrame.self,
+            from: Data(#"{"body":null,"epoch":"e","mode":"hologram","seq":1,"viewID":"v"}"#.utf8))
+        #expect(frame.mode == .replace)
     }
 
     private static func assertGolden<T: Codable & Equatable & Sendable>(

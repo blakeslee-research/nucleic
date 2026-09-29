@@ -34,10 +34,10 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
     public let canServeTreeApprovals: Bool
     public let canRouteAppMessages: Bool
     public let canServeUnifiedProjection: Bool
-    /// Whether this peer can *receive* a Hydrangea project materialization, as learned from its
-    /// welcome. The receive-direction bit, deliberately separate from the send-direction
-    /// `RunnerPresence.canMaterializeProjects` on its presence card; the dispatch scorer reads
-    /// this one for the materializer tier.
+    /// Whether this peer's build can *receive* a Hydrangea project materialization, as learned
+    /// from its welcome. A static build capability, deliberately separate from the live readiness
+    /// in `RunnerPresence.canMaterializeProjects` on its presence card; the materializer tier
+    /// requires both.
     public let canMaterializeProjects: Bool
     /// Whether this peer answers `ClientMsg.setSessionIntelligence` for its own chats.
     public let canRouteIntelligence: Bool

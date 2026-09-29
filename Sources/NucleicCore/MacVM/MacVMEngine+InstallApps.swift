@@ -422,6 +422,7 @@ extension MacVMEngine {
                 + "/usr/bin/defaults write com.apple.loginwindow TALLogoutSavesState -bool false 2>/dev/null || true; "
                 + "/usr/bin/killall Terminal 2>/dev/null || true; /bin/sleep 1; "
                 + "/bin/rm -rf \"$HOME/Library/Saved Application State/com.apple.Terminal.savedState\" 2>/dev/null || true; "
+                + "/bin/rm -rf \"$HOME/.zsh_sessions\" \"$HOME/.zsh_history\" \"$HOME/.bash_history\" 2>/dev/null || true; "
             let body = cleanup
                 + "printf '%s\\n' \(Self.shQuote(password)) | /usr/bin/sudo -S -k /sbin/shutdown -h now"
             // Fire-and-forget: the connection dies as the guest powers down, so don't await an exit.

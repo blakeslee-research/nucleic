@@ -60,6 +60,8 @@ PROTOCOL_FILES = (
     "Sync/IntelligenceCatalog.swift",
     "Sync/IntelligenceDelegation.swift",
     "Sync/LiveActivity.swift",
+    "Sync/LiveViewMessages.swift",
+    "Sync/LiveViewClient.swift",
     "Sync/MeshCastChannels.swift",
     "Sync/MeshDispatch.swift",
     "Sync/MessageEnvelope.swift",
@@ -215,6 +217,7 @@ MESH_FILES = (
     "LANAddress.swift",
     "LANBrowser.swift",
     "LANTransport.swift",
+    "LiveViewMux.swift",
     "MeshIntelligence.swift",
     "MeshPathMonitor.swift",
     "MeshRosterMerge.swift",
@@ -241,6 +244,7 @@ MESH_TEST_FILES = (
     "HydrangeaRendezvousRuntimeTests.swift",
     "HydrangeaWireLoopbackTests.swift",
     "LANAddressTests.swift",
+    "LiveViewSyncTests.swift",
     "MeshDispatchSyncTests.swift",
     "MeshIntelligenceQueueTests.swift",
     "MeshRosterMergeTests.swift",
@@ -272,6 +276,7 @@ NODE_FILES = (
     "HydrangeaDurabilityDataSource.swift",
     "HydrangeaHostDelegate.swift",
     "HydrangeaAppMessageDelegate.swift",
+    "HydrangeaLiveViewDelegate.swift",
     "HydrangeaNode.swift",
     "HydrangeaNodeClient.swift",
     "HydrangeaNodeConfiguration.swift",
@@ -955,6 +960,16 @@ PINNED_FILE_DIFFERENCES = {
         ),
     ),
     (
+        "hydrangea/Sources/HydrangeaNode/HydrangeaLiveViewDelegate.swift",
+        "Sources/NucleicCore/Node/HydrangeaLiveViewDelegate.swift",
+    ): (
+        (
+            "import Foundation\nimport HydrangeaProtocol\nimport HydrangeaMesh\n",
+            "import Foundation\nimport NucleicProtocol\n",
+            "package protocol and mesh imports collapse inside NucleicCore",
+        ),
+    ),
+    (
         "hydrangea/Sources/HydrangeaNode/Dispatch/HydrangeaNodeRebalance.swift",
         "Sources/NucleicCore/Node/Dispatch/HydrangeaNodeRebalance.swift",
     ): (
@@ -1533,18 +1548,18 @@ PINNED_FILE_DIFFERENCES = {
 }
 
 EXPECTED_GROUP_COUNTS = {
-    "protocol sources": 71,
+    "protocol sources": 73,
     "tailnet sources": 4,
     "protocol tests": 35,
     "core sources": 20,
     "core tests": 24,
     "continuity sources": 10,
     "continuity tests": 7,
-    "mesh sources": 24,
-    "mesh tests": 18,
+    "mesh sources": 25,
+    "mesh tests": 19,
     "mirror sources": 2,
     "mirror tests": 1,
-    "node sources": 37,
+    "node sources": 38,
     "node tests": 33,
     "transfer sources": 12,
     "transfer tests": 4,

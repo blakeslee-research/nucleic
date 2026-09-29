@@ -510,6 +510,55 @@ import Crypto
         #expect(!encoded.contains("fallbackCloneURL"))
     }
 
+    @Test func sealedProjectKeysRoundTripAndAreOmittedWhenEmpty() throws {
+        // Empty (the destination already holds custody) never reaches the wire, so an older
+        // receiver sees exactly the request it always did.
+        let plain = Self.materializeSource()
+        #expect(plain.sealedProjectKeys.isEmpty)
+        let plainJSON = String(decoding: try JSONEncoder().encode(plain), as: UTF8.self)
+        #expect(!plainJSON.contains("sealedProjectKeys"))
+        #expect(try roundTrip(plain).sealedProjectKeys.isEmpty)
+
+        let box = SealedCredentialBox(
+            ephemeralPublicKey: Data(repeating: 7, count: 32),
+            ciphertext: Data(repeating: 9, count: 60))
+        let keys = [
+            WireHydrangeaSealedProjectKey(
+                projectUUID: Self.materializePin.projectUUID, generation: 1, box: box),
+            WireHydrangeaSealedProjectKey(
+                projectUUID: Self.materializePin.projectUUID, generation: 2, box: box),
+        ]
+        let sealed = WireHydrangeaMaterializeSource(
+            project: plain.project, pin: plain.pin, acquisitionRequestID: "acq-1",
+            sourceCandidates: ["device-origin"], sealedProjectKeys: keys)
+        #expect(try roundTrip(sealed).sealedProjectKeys == keys)
+    }
+
+    @Test func sealedProjectKeyAdditionalDataBindsEveryField() {
+        let uuid = Self.materializePin.projectUUID
+        func aad(
+            project: UUID? = nil, generation: UInt64 = 2, destination: String = "dest",
+            source: String = "src", acquisition: String = "acq-1"
+        ) -> Data {
+            WireHydrangeaSealedProjectKey.additionalData(
+                projectUUID: project ?? uuid, generation: generation,
+                destinationDeviceID: destination, sourceDeviceID: source,
+                acquisitionRequestID: acquisition)
+        }
+        let base = aad()
+        #expect(base == aad())
+        for variant in [
+            aad(project: UUID()), aad(generation: 3), aad(destination: "other"),
+            aad(source: "other"), aad(acquisition: "acq-2"),
+        ] {
+            #expect(variant != base)
+        }
+        // Length prefixes keep a boundary shift from colliding: "de"+"stsrc" ≠ "dest"+"src".
+        #expect(aad(destination: "de", source: "stsrc") != aad(destination: "dest", source: "src"))
+        // The UUID is canonicalized, so either spelling of the same project binds identically.
+        #expect(base.range(of: Data(uuid.uuidString.lowercased().utf8)) != nil)
+    }
+
     @Test func invalidCreateProjectFormsDecodeSoTheReceiverCanRejectThem() throws {
         // §2.3 makes neither-form, both-forms, an ID mismatch, and a nil materialization request
         // ID terminal *validation* errors at the receiver. The wire layer must therefore carry

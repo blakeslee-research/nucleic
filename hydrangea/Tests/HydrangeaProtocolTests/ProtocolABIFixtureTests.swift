@@ -354,6 +354,15 @@ import Testing
         .appRequest(namespace: "com.example.command", body: [
             "requestID": "request-1", "unknown": ["nested": true],
         ]),
+        .viewOpen(LiveViewOpen(
+            viewID: "view-1", namespace: "com.example.terminal", sessionID: sid,
+            params: ["rows": 24], resume: LiveViewResume(epoch: "epoch-1", afterSeq: 3),
+            window: 4, paused: true)),
+        .viewUpdate(LiveViewUpdate(viewID: "view-1", params: ["rows": 40], paused: false)),
+        .viewInput(LiveViewInput(
+            viewID: "view-1", inputSeq: 1, body: ["type": "keys"], blob: Data([0x6c, 0x73]))),
+        .viewAck(LiveViewAck(acks: [.init(viewID: "view-1", throughSeq: 5)])),
+        .viewClose(LiveViewClose(viewID: "view-1")),
     ] }
 
     private static func hostMessages(protocolVersion: Int) -> [HostMsg] { [
@@ -453,6 +462,10 @@ import Testing
         .appEvent(namespace: "com.example.command", body: [
             "requestID": "request-1", "type": "completed",
         ]),
+        .viewFrames(LiveViewFrameBatch(frames: [LiveViewFrame(
+            viewID: "view-1", seq: 5, epoch: "epoch-1", mode: .append, body: ["cols": 80],
+            blob: Data([0x68, 0x69]))])),
+        .viewClosed(LiveViewClosed(viewID: "view-1", reason: .complete)),
         .error(WireError(code: .backpressure, message: "busy", sessionID: sid)),
         .pong,
     ] }

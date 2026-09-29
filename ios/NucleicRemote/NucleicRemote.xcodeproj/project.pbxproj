@@ -10,6 +10,8 @@
 		BF00000000000000000001 /* NucleicProtocol in Frameworks */ = {isa = PBXBuildFile; productRef = PD00000000000000000001 /* NucleicProtocol */; };
 		BF00000000000000000002 /* NucleicRemoteWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = FR00000000000000000002 /* NucleicRemoteWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		BF00000000000000000003 /* NucleicTailnet in Frameworks */ = {isa = PBXBuildFile; productRef = PD00000000000000000002 /* NucleicTailnet */; };
+		BF00000000000000000004 /* NucleicLiveViews in Frameworks */ = {isa = PBXBuildFile; productRef = PD00000000000000000003 /* NucleicLiveViews */; };
+		BF00000000000000000005 /* SwiftTerm in Frameworks */ = {isa = PBXBuildFile; productRef = PD00000000000000000004 /* SwiftTerm */; };
 		E7D43FF12FF0806800BF2407 /* app-logo-file.icon in Resources */ = {isa = PBXBuildFile; fileRef = E7D43FF02FF0806800BF2407 /* app-logo-file.icon */; };
 		E7D43FF12FF0806800BF2408 /* app-logo-canary.icon in Resources */ = {isa = PBXBuildFile; fileRef = E7D43FF02FF0806800BF2408 /* app-logo-canary.icon */; };
 		E7D43FF12FF0806800BF2409 /* app-logo-beta.icon in Resources */ = {isa = PBXBuildFile; fileRef = E7D43FF02FF0806800BF2409 /* app-logo-beta.icon */; };
@@ -95,6 +97,8 @@
 			files = (
 				BF00000000000000000001 /* NucleicProtocol in Frameworks */,
 				BF00000000000000000003 /* NucleicTailnet in Frameworks */,
+				BF00000000000000000004 /* NucleicLiveViews in Frameworks */,
+				BF00000000000000000005 /* SwiftTerm in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -156,6 +160,8 @@
 			packageProductDependencies = (
 				PD00000000000000000001 /* NucleicProtocol */,
 				PD00000000000000000002 /* NucleicTailnet */,
+				PD00000000000000000003 /* NucleicLiveViews */,
+				PD00000000000000000004 /* SwiftTerm */,
 			);
 			productName = NucleicRemote;
 			productReference = FR00000000000000000001 /* NucleicRemote.app */;
@@ -211,6 +217,7 @@
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
 				PR00000000000000000001 /* XCLocalSwiftPackageReference "../.." */,
+				PR00000000000000000002 /* XCRemoteSwiftPackageReference "SwiftTerm" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = GR00000000000000000002 /* Products */;
@@ -509,6 +516,17 @@
 		};
 /* End XCLocalSwiftPackageReference section */
 
+/* Begin XCRemoteSwiftPackageReference section */
+		PR00000000000000000002 /* XCRemoteSwiftPackageReference "SwiftTerm" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/migueldeicaza/SwiftTerm.git";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 1.2.0;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
 /* Begin XCSwiftPackageProductDependency section */
 		PD00000000000000000001 /* NucleicProtocol */ = {
 			isa = XCSwiftPackageProductDependency;
@@ -517,6 +535,15 @@
 		PD00000000000000000002 /* NucleicTailnet */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = NucleicTailnet;
+		};
+		PD00000000000000000003 /* NucleicLiveViews */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = NucleicLiveViews;
+		};
+		PD00000000000000000004 /* SwiftTerm */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = PR00000000000000000002 /* XCRemoteSwiftPackageReference "SwiftTerm" */;
+			productName = SwiftTerm;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

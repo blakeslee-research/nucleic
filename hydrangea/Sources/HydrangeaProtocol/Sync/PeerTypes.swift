@@ -380,6 +380,9 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
     /// Whether this client can receive more than one writer-discriminated project-content head
     /// for a bare stream key. Omitted means `false` for mixed-version serving.
     public let canReadHydrangeaWriterHeads: Bool
+    /// Whether this client consumes live views: it accepts `viewFrames`/`viewClosed` pushes and
+    /// returns credit (docs/REMOTE_LIVE_VIEWS.md §4). Omitted ⇒ `false`.
+    public let canReceiveLiveViews: Bool
 
     public init(
         mesh: Int = 0, canHost: Bool = false, canRunAgents: Bool = false,
@@ -396,7 +399,8 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         canServeTreeApprovals: Bool = false,
         canRouteAppMessages: Bool = false,
         canServeUnifiedProjection: Bool = false,
-        canReadHydrangeaWriterHeads: Bool = false
+        canReadHydrangeaWriterHeads: Bool = false,
+        canReceiveLiveViews: Bool = false
     ) {
         self.mesh = mesh
         self.canHost = canHost
@@ -416,6 +420,7 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         self.canRouteAppMessages = canRouteAppMessages
         self.canServeUnifiedProjection = canServeUnifiedProjection
         self.canReadHydrangeaWriterHeads = canReadHydrangeaWriterHeads
+        self.canReceiveLiveViews = canReceiveLiveViews
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -433,7 +438,7 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         case maxDecodableWireDialect
         case canRestoreHydrangeaRetainedRootsV1
         case canServeTreeApprovals, canRouteAppMessages, canServeUnifiedProjection
-        case canReadHydrangeaWriterHeads
+        case canReadHydrangeaWriterHeads, canReceiveLiveViews
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -468,6 +473,8 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canServeUnifiedProjection) ?? false
         self.canReadHydrangeaWriterHeads =
             try c.decodeIfPresent(Bool.self, forKey: .canReadHydrangeaWriterHeads) ?? false
+        self.canReceiveLiveViews =
+            try c.decodeIfPresent(Bool.self, forKey: .canReceiveLiveViews) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -495,6 +502,9 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         try c.encode(canServeUnifiedProjection, forKey: .canServeUnifiedProjection)
         if canReadHydrangeaWriterHeads {
             try c.encode(true, forKey: .canReadHydrangeaWriterHeads)
+        }
+        if canReceiveLiveViews {
+            try c.encode(true, forKey: .canReceiveLiveViews)
         }
     }
 }

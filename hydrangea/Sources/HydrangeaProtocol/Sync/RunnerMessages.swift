@@ -119,27 +119,36 @@ public struct WireIntelligenceResult: Sendable, Codable, Equatable {
 public struct WireHydrangeaMaterializeSource: Sendable, Codable, Equatable {
     public let project: ProjectDescriptor
     public let pin: HydrangeaMaterializationPin
-    /// Credential-stripped URL for explicit degraded clone fallback.
+    /// Credential-stripped URL for explicit degraded clone fallback. Current senders leave it nil:
+    /// a failed materialization is terminal on the destination and the origin re-places the chat
+    /// (HYDRANGEA_MATERIALIZATION §5.8). Still decoded so an older origin's request is readable.
     public let fallbackCloneURL: String?
     /// Stable for every retry of this acquisition on this host.
     public let acquisitionRequestID: String
     /// Ordered origin-first source device IDs; duplicates are removed by the sender.
     public let sourceCandidates: [String]
+    /// Project key generations the origin sealed to this destination because it had consented to
+    /// that Mac opening the project and the Mac advertised no custody of its own (§5.1). Empty
+    /// when the destination already holds the keys. Omitted from the wire when empty.
+    public let sealedProjectKeys: [WireHydrangeaSealedProjectKey]
 
     public init(
         project: ProjectDescriptor, pin: HydrangeaMaterializationPin,
         fallbackCloneURL: String? = nil, acquisitionRequestID: String,
-        sourceCandidates: [String]
+        sourceCandidates: [String],
+        sealedProjectKeys: [WireHydrangeaSealedProjectKey] = []
     ) {
         self.project = project
         self.pin = pin
         self.fallbackCloneURL = fallbackCloneURL
         self.acquisitionRequestID = acquisitionRequestID
         self.sourceCandidates = sourceCandidates
+        self.sealedProjectKeys = sealedProjectKeys
     }
 
     private enum CodingKeys: String, CodingKey {
         case project, pin, fallbackCloneURL, acquisitionRequestID, sourceCandidates
+        case sealedProjectKeys
     }
 
     public init(from decoder: Decoder) throws {
@@ -149,6 +158,62 @@ public struct WireHydrangeaMaterializeSource: Sendable, Codable, Equatable {
         self.fallbackCloneURL = try c.decodeIfPresent(String.self, forKey: .fallbackCloneURL)
         self.acquisitionRequestID = try c.decode(String.self, forKey: .acquisitionRequestID)
         self.sourceCandidates = try c.decode([String].self, forKey: .sourceCandidates)
+        self.sealedProjectKeys = try c.decodeIfPresent(
+            [WireHydrangeaSealedProjectKey].self, forKey: .sealedProjectKeys) ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(project, forKey: .project)
+        try c.encode(pin, forKey: .pin)
+        try c.encodeIfPresent(fallbackCloneURL, forKey: .fallbackCloneURL)
+        try c.encode(acquisitionRequestID, forKey: .acquisitionRequestID)
+        try c.encode(sourceCandidates, forKey: .sourceCandidates)
+        if !sealedProjectKeys.isEmpty {
+            try c.encode(sealedProjectKeys, forKey: .sealedProjectKeys)
+        }
+    }
+}
+
+/// One project key generation sealed by the origin Mac to a destination Mac's device sealing key
+/// (`SealedCredentialBox`), riding a single materialization request. The AAD binds the box to
+/// this exact project, generation, destination, source and acquisition, so a box lifted from one
+/// request opens nowhere else. A delivered key is foreign on the destination: it is never escrowed
+/// to that device's iCloud Keychain and never re-sealed to that device's runners.
+public struct WireHydrangeaSealedProjectKey: Sendable, Codable, Equatable {
+    public let projectUUID: UUID
+    public let generation: UInt64
+    public let box: SealedCredentialBox
+
+    public init(projectUUID: UUID, generation: UInt64, box: SealedCredentialBox) {
+        self.projectUUID = projectUUID
+        self.generation = generation
+        self.box = box
+    }
+
+    public static let purpose = "nucleic-hydrangea-project-key-delivery-v1"
+
+    /// The additional data both ends feed the box: each field as a 4-byte big-endian length then
+    /// its UTF-8 bytes, so no field value can be confused with a field boundary.
+    public static func additionalData(
+        projectUUID: UUID, generation: UInt64, destinationDeviceID: String,
+        sourceDeviceID: String, acquisitionRequestID: String
+    ) -> Data {
+        var data = Data()
+        for field in [
+            purpose,
+            projectUUID.uuidString.lowercased(),
+            String(generation),
+            destinationDeviceID,
+            sourceDeviceID,
+            acquisitionRequestID,
+        ] {
+            let bytes = Data(field.utf8)
+            var length = UInt32(bytes.count).bigEndian
+            withUnsafeBytes(of: &length) { data.append(contentsOf: $0) }
+            data.append(bytes)
+        }
+        return data
     }
 }
 

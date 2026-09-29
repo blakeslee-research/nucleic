@@ -50,6 +50,10 @@ actor ConnectionHandler {
     private var clientRoutesAppMessages = false
     private var clientServesUnifiedProjection = false
     private var appEventTask: Task<Void, Never>?
+    /// This connection's live-view scheduler (docs/REMOTE_LIVE_VIEWS.md §4). Created at hello only
+    /// when we advertise `canServeLiveViews` and the client advertised `canReceiveLiveViews`; nil
+    /// means every `view*` verb is answered `unsupported`.
+    private var liveViews: LiveViewMux?
     /// Whether both ends of this connection can run the direct-path upgrade (Hydrangea direct,
     /// SYNC §3.3): the peer advertised `canDirectConnect`, we advertise it, and the connection
     /// arrived on the relay wrapped in a `MultipathFrameChannel`. Set (and the mux armed) at
@@ -178,6 +182,7 @@ actor ConnectionHandler {
         closed = true
         livenessTask?.cancel(); livenessTask = nil
         appEventTask?.cancel(); appEventTask = nil
+        liveViews?.shutdown(); liveViews = nil
         withdrawIntelligenceWorker()
         await host?.unregister(self, deviceID: deviceID)
         connection.close()
@@ -432,6 +437,9 @@ actor ConnectionHandler {
             && hello.clientCaps?.canRouteAppMessages == true
         self.clientServesUnifiedProjection = capabilities.canServeUnifiedProjection
             && hello.clientCaps?.canServeUnifiedProjection == true
+        if capabilities.canServeLiveViews, hello.clientCaps?.canReceiveLiveViews == true {
+            self.liveViews = makeLiveViewMux()
+        }
         let bridgeHostInfo = await bridge.hostInfo
         let welcome = Welcome(
             protocolVersion: protocolVersion,
@@ -565,6 +573,19 @@ actor ConnectionHandler {
                     SyncAppMessage(namespace: namespace, body: body),
                     from: self.appMessagePeer)
             }
+        case .viewOpen(let open):
+            // View scope is the floor; a producer that needs more refuses with `forbidden`.
+            guard let liveViews = requireLiveViews() else { return }
+            liveViews.open(open)
+        case .viewUpdate(let update):
+            requireLiveViews()?.update(update)
+        case .viewInput(let input):
+            // Scope is checked by the mux, which answers on the view rather than the connection.
+            requireLiveViews()?.input(input)
+        case .viewAck(let ack):
+            requireLiveViews()?.ack(ack)
+        case .viewClose(let close):
+            requireLiveViews()?.close(close)
         case .resolveProcessStall(let id, let stallID, let kill):
             // A remote surface resolved a "host command looks hung" alert — Kill (tear down the
             // command's process tree) or Keep-waiting (dismiss). Control scope, matching the Mac's
@@ -1422,6 +1443,35 @@ actor ConnectionHandler {
     private func deliverAppEvent(_ message: SyncAppMessage) {
         guard SyncAppMessage.isValidNamespace(message.namespace) else { return }
         send(.appEvent(namespace: message.namespace, body: message.body))
+    }
+
+    private func makeLiveViewMux() -> LiveViewMux {
+        let bridge = self.bridge
+        let transport = self.transport
+        let muxChannel = self.muxChannel
+        return LiveViewMux(
+            peer: appMessagePeer,
+            // The mux re-reads this at every tick, so a relay→direct upgrade (or a failback)
+            // re-tiers open views without anyone owning `onPathChanged`.
+            transport: { muxChannel?.activePath ?? transport },
+            opener: { request, sink in try await bridge.openLiveView(request, sink: sink) },
+            send: { [weak self] message in await self?.sendLiveViewMessage(message) })
+    }
+
+    private func sendLiveViewMessage(_ message: HostMsg) {
+        guard !closed else { return }
+        send(message)
+    }
+
+    /// A `view*` verb on a connection that never negotiated live views is a client bug, answered
+    /// once per verb rather than silently dropped.
+    @discardableResult
+    private func requireLiveViews() -> LiveViewMux? {
+        guard let liveViews else {
+            send(.error(WireError(code: .unsupported, message: "live views not negotiated")))
+            return nil
+        }
+        return liveViews
     }
 
     private func send(_ msg: HostMsg) {

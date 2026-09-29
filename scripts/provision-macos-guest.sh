@@ -532,10 +532,14 @@ echo "  ✓ window restoration disabled for $AGENT_USER."
 #      KeepAlive, and RE-DRAWS them the instant it relaunches (`killall usernoted` doesn't clear them
 #      either). They are actually REPLAYED from the sealed base snapshot — the real fix is to seal the
 #      base with them dismissed and to kill their SOURCES (see scripts/macos-notification-fix/README.md).
+#      The host now does exactly that as the readiness boot's last step: scripts/macvm-quiet-notifications.sh
+#      (over the FDA'd agent — this Terminal can't open usernoted's store) switches Apple's own sources
+#      off and empties the delivered store, once, before the base powers off.
 #   2. It is HARMFUL. A session may be exercising an app's OWN notifications; a blanket 60s sweep would
 #      dismiss those too. The base must leave the notification framework intact and remove only the
-#      specific noise sources (Full Disk Access for the agent → no "Data Access Blocked"; Tips
-#      notifications off → no "Tips").
+#      specific noise sources (Full Disk Access for the agent → no "Data Access Blocked"; Apple's
+#      notification sources off at seal → no "Tips" / "… Extensions Added"; third-party apps and
+#      Safari/WebKit keep their notifications).
 # So this step now GUARANTEES the sweeper is gone: boot out any live instance and delete the plist.
 echo "▸ [5⅞+/8] Removing the old NotificationCenter-clearing LaunchAgent (ineffective + harmful) …"
 KILLNC_PLIST="/Library/LaunchAgents/xyz.blakeslee.nucleic.killnotificationcenter.plist"

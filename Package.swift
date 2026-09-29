@@ -145,6 +145,7 @@ let darwinOnlyTargets: [Target] = [
         name: "NucleicApp",
         dependencies: [
             "NucleicCore",
+            "NucleicLiveViews",
             "NucleicPowerProtocol",
             "NucleicExceptionGuard",
             .product(name: "SwiftTerm", package: "SwiftTerm"),
@@ -203,7 +204,7 @@ let darwinOnlyTargets: [Target] = [
     .executableTarget(name: "fake-grok", dependencies: ["NucleicCore"]),
     .testTarget(
         name: "NucleicCoreTests",
-        dependencies: ["NucleicCore", "NucleicTailnet", "NucleicProjection"],
+        dependencies: ["NucleicCore", "NucleicTailnet", "NucleicProjection", "NucleicLiveViews"],
         resources: [.copy("Fixtures")],
         // The TailscaleKit binary framework is staged at the build-products root, which
         // executables reach via their default rpath but .xctest bundles do not (their
@@ -301,6 +302,9 @@ let coreProducts: [Product] = [
         // links the same folding the host uses.
         .library(name: "HydrangeaProjectionStore", targets: ["HydrangeaProjectionStore"]),
         .library(name: "NucleicProjection", targets: ["NucleicProjection"]),
+        // Nucleic's live-view schemas (docs/REMOTE_LIVE_VIEWS.md): NucleicProtocol-only, so the
+        // iPhone decodes exactly what the host's producers encode.
+        .library(name: "NucleicLiveViews", targets: ["NucleicLiveViews"]),
         // Headless mesh client for runner smoke tests (docs/HYDRANGEA_RUNNER.md §0.2 item 2):
         // pairs from a pairing code, dials the relay, starts a chat, answers approvals over the
         // wire. NucleicProtocol-only, so it builds everywhere — incl. the static musl target.
@@ -490,6 +494,16 @@ let nucleicProjectionTestsTarget: Target = .testTarget(
     name: "NucleicProjectionTests",
     dependencies: ["NucleicProjection", "NucleicProtocol", "HydrangeaProjectionStore"])
 
+// Nucleic's live-view wire schemas and blob codec (docs/REMOTE_LIVE_VIEWS.md §5–§6).
+// NucleicProtocol-only: the host's producers and every viewer, iOS included, share it.
+let nucleicLiveViewsTarget: Target = .target(
+    name: "NucleicLiveViews",
+    dependencies: ["NucleicProtocol"])
+
+let nucleicLiveViewsTestsTarget: Target = .testTarget(
+    name: "NucleicLiveViewsTests",
+    dependencies: ["NucleicLiveViews", "NucleicProtocol"])
+
 let crossPlatformTargets: [Target] = [
         protocolTarget,
         // The Tailnet sync transport (SYNC_PROTOCOL §3): an embedded tsnet node
@@ -527,6 +541,13 @@ let crossPlatformTargets: [Target] = [
                 // product fold the app's viewer surfaces read instead of deriving rows themselves.
                 "HydrangeaProjectionStore",
                 "NucleicProjection",
+                // Live-view schemas (docs/REMOTE_LIVE_VIEWS.md): the host's producers encode them.
+                "NucleicLiveViews",
+                // `LocalProcess`, the PTY behind `TerminalHost`'s shared shells (§7). macOS-only:
+                // a Linux runner serves no terminal view.
+                .product(
+                    name: "SwiftTerm", package: "SwiftTerm",
+                    condition: .when(platforms: [.macOS])),
                 .product(name: "GRDB", package: "GRDB.swift"),
                 // In-process container runtime (host-only, macOS-conditioned: on Linux the cloud
                 // container IS the sandbox — `RunSpec.container` stays nil and the Container/*
@@ -581,6 +602,8 @@ let crossPlatformTargets: [Target] = [
         projectionStoreTestsTarget,
         nucleicProjectionTarget,
         nucleicProjectionTestsTarget,
+        nucleicLiveViewsTarget,
+        nucleicLiveViewsTestsTarget,
         // Hydrangea's shard/crypto suites (docs/HYDRANGEA_SHARDING.md §16), split out of the
         // Darwin-only NucleicCoreTests because phase acceptance requires them green on macOS
         // AND Linux (the frozen vectors pin CryptoKit and swift-crypto byte-for-byte).
