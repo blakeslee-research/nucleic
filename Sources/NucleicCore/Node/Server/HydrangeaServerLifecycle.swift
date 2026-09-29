@@ -172,7 +172,8 @@ struct HydrangeaNodeServerDependencies: Sendable {
     static func live(
         hostObservation: any HydrangeaHostObservationDelegate,
         hostControl: (any HydrangeaHostControlDelegate)?,
-        appMessages: (any HydrangeaAppMessageDelegate)? = nil
+        appMessages: (any HydrangeaAppMessageDelegate)? = nil,
+        liveViews: (any HydrangeaLiveViewDelegate)? = nil
     ) -> Self {
         let persistenceRuntime = HydrangeaPersistenceRuntime.live
         return HydrangeaNodeServerDependencies(
@@ -186,7 +187,8 @@ struct HydrangeaNodeServerDependencies: Sendable {
             clock: .continuous,
             persistenceRuntime: persistenceRuntime,
             hostBridge: HydrangeaHostDelegateBridge(
-                observation: hostObservation, control: hostControl, appMessages: appMessages),
+                observation: hostObservation, control: hostControl, appMessages: appMessages,
+                liveViews: liveViews),
             migrationHook: HydrangeaNoopNodeMigrationHook(),
             supplementalListeners: [],
             durabilityRuntimeFactory: .live,

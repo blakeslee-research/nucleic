@@ -14,9 +14,9 @@ public struct CBOREncoder: Sendable {
     }
 
     public func encode<T: Encodable>(_ value: T) throws -> Data {
-        let encoder = _CBOREncoder(codingPath: [], wireDialect: wireDialect)
-        try value.encode(to: encoder)
-        return Data(encoder.finalValue().serialized())
+        // Through `encodeChild` so a top-level leaf takes the same path as a nested one.
+        let root = try encodeChild(value, codingPath: [], wireDialect: wireDialect)
+        return Data(root.resolve().serialized())
     }
 }
 
@@ -103,6 +103,7 @@ private func boxPrimitive(_ value: Encodable) -> CBORValue? {
     case let v as UInt16: return .unsigned(UInt64(v))
     case let v as UInt32: return .unsigned(UInt64(v))
     case let v as UInt64: return .unsigned(v)
+    case let v as CBORByteString: return .bytes(Array(v.data))
     default: return nil
     }
 }

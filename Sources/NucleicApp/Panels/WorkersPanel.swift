@@ -11,8 +11,9 @@ import NucleicProjection
 /// The list itself is the open chat's `NucleicWorkerTree` (design §10): the lineage, its grouping,
 /// each worker's run state and the header's counts are all derived once, in the projection, from
 /// rows the owner published. So a fan-out running on a *peer* Mac lists here exactly as one running
-/// on this Mac does — the only things that stay local reads are the two this Mac genuinely owns,
-/// the live activity line and the lock trail, which are simply absent for a peer's worker.
+/// on this Mac does. The live activity line and the lock trail are read locally for this Mac's
+/// own workers and from the owner's session facet (`workerActivity`, `workerLocks`) for a peer's,
+/// because a peer never receives a worker's events.
 struct WorkersPanel: View {
     let session: Session?
     @Environment(AppStore.self) private var store
@@ -97,7 +98,8 @@ struct WorkersPanel: View {
         return WorkerPanelRow(
             node: node,
             summary: summary,
-            activity: store.activity(for: node.row.sessionID),
+            activity: store.activity(for: node.row.sessionID)
+                ?? node.row.facet?.workerActivity.map(SessionActivity.init(facet:)),
             // Origin-qualified: two Macs' workers can share a raw id, and matching on id alone
             // would highlight both.
             isSelected: store.openProjection?.key == node.id,
@@ -314,6 +316,11 @@ struct WorkersPanel: View {
 
 /// One worker in the panel: the shared sidebar row (so a worker reads like any other chat),
 /// a disclosure chevron, and — when open — the detail a one-line row can't carry.
+private struct LockTrailKey: Equatable {
+    let updatedAt: Date
+    let published: [NucleicWorkerLockFacet]?
+}
+
 private struct WorkerPanelRow: View {
     @Environment(\.appPalette) private var palette
     @Environment(AppStore.self) private var store
@@ -324,8 +331,8 @@ private struct WorkerPanelRow: View {
     /// The same row in the summary shape the shared `SessionRow` chrome still takes.
     let summary: SessionSummary
     /// What this worker is doing right now, if it's mid-turn — the whole point of the row's
-    /// second line. Nil between turns, for a finished worker, and for a peer's worker (live
-    /// activity is folded from this Mac's own event stream and isn't published on the mesh).
+    /// second line. Nil between turns and for a finished worker. A peer's worker reads it from
+    /// the owner's session facet.
     let activity: SessionActivity?
     let isSelected: Bool
     let isExpanded: Bool
@@ -377,11 +384,18 @@ private struct WorkerPanelRow: View {
             if showLockEvents, !lockEvents.isEmpty { lockEventList }
             if isExpanded { detail }
         }
-        .task(id: row.updatedAt) {
-            // A local read by construction: lock lifecycle is persisted in *this* Mac's worker
-            // transcripts and isn't published on the mesh, so `workerLockEvents` answers `[]` for
-            // a worker it doesn't hold and the trail is simply absent for a peer's fan-out.
-            lockEvents = await store.workerLockEvents(for: row.sessionID)
+        // Re-read when the row moves or the owner republishes a peer worker's trail — the facet
+        // can change without `updatedAt` moving.
+        .task(id: LockTrailKey(updatedAt: row.updatedAt, published: row.facet?.workerLocks)) {
+            // This Mac's own workers read the full trail from their transcripts. `workerLockEvents`
+            // answers `[]` for a worker it doesn't hold, so a peer's fan-out falls back to the
+            // bounded trail the owner publishes in the session facet.
+            let local = await store.workerLockEvents(for: row.sessionID)
+            lockEvents = local.isEmpty
+                ? (row.facet?.workerLocks ?? []).compactMap { lock in
+                    NoteLock.State(rawValue: lock.state).map { NoteLock(state: $0, paths: lock.paths) }
+                }
+                : local
         }
     }
 

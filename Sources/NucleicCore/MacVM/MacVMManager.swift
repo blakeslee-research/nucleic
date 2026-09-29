@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
 import NucleicProtocol
 
 /// One running guest VM, for the VM settings panel and the Control panel's Virtual Machines section.
@@ -605,6 +608,11 @@ public actor MacVMManager {
     /// or `nil` when it isn't running / can't be captured. No lifecycle effect.
     public func captureScreenData(name: String) async -> Data? {
         await engine.captureScreenData(name: name)
+    }
+
+    /// The named VM's framebuffer undecoded, for the remote VM screen. No lifecycle effect.
+    public func captureScreenImage(name: String) async -> UncheckedSendableBox<CGImage>? {
+        await engine.captureScreenImage(name: name)
     }
 
     /// Best-effort CPU/RAM sample of the named running VM for the Control panel's resource meters, or

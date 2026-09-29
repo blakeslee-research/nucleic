@@ -1,5 +1,6 @@
 import SwiftUI
 import CoreImage.CIFilterBuiltins
+import NucleicLiveViews
 import NucleicProtocol
 import NucleicTailnet
 import UIKit
@@ -15,6 +16,7 @@ struct SettingsView: View {
     @AppStorage("nucleic.showRawEvents") private var showRaw = false
     @AppStorage("nucleic.showLockEvents") private var showLockEvents = true
     @AppStorage(HeartbeatSettings.shareAnonymousUsageKey) private var shareAnonymousUsage = true
+    @AppStorage(RemoteStreamingSettings.optimizeKey) private var optimizeRemoteStreaming = true
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
     @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
@@ -147,6 +149,16 @@ struct SettingsView: View {
                     Text("Advanced detail surfaces model thought traces, per-turn token counts, "
                          + "rate-limit notices, turn markers, and raw events. Hidden by default "
                          + "so conversations stay focused and consecutive tool calls read as one group.")
+                }
+
+                Section {
+                    Toggle("Optimize remote streaming", isOn: $optimizeRemoteStreaming)
+                } header: {
+                    Text("Remote panels")
+                } footer: {
+                    Text("Compress shell output and stream VM screens as H.264 video that only "
+                         + "sends what changed, adapting quality to the connection. Uses far less "
+                         + "data; turn off only to troubleshoot.")
                 }
 
                 Section {

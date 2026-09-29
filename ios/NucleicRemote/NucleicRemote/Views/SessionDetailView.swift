@@ -1,4 +1,5 @@
 import SwiftUI
+import NucleicLiveViews
 import NucleicProtocol
 
 /// One session: a full-height transcript with a status-driven action bar floating over it on
@@ -10,6 +11,17 @@ struct SessionDetailView: View {
     // Diff sheet visibility; NUCLEIC_DETAIL_TAB=1 opens it for offline UI previews,
     // matching NUCLEIC_TAB / NUCLEIC_DEMO_SESSION.
     @State private var showDiff = ProcessInfo.processInfo.environment["NUCLEIC_DETAIL_TAB"] == "1"
+    // The Mac's hydrashell rows for this chat, streamed while the sheet is up (`ShellLiveSheet`).
+    @State private var showShell = false
+    // The Mac's VM screen for this chat, streamed while the sheet is up (`ScreenLiveSheet`).
+    @State private var showScreen = false
+    // The chat's worktree on its Mac, browsed and edited while the sheet is up (`FilesLiveSheet`).
+    @State private var showFiles = false
+    @State private var showTerminal = false
+    // The Mac's side panels, as sheets (`ChatPanelSheets`): Workers, Plan and Pull Request.
+    @State private var showWorkers = false
+    @State private var showPlan = false
+    @State private var showPullRequest = false
     @State private var draft = ""
     // Mesh composer streaming bookkeeping for `draft`: the text this composer last took from the
     // mesh (so a draft consumed on another device clears only what came from there, never what
@@ -130,6 +142,33 @@ struct SessionDetailView: View {
                     ToolbarItem(placement: .topBarTrailing) { sessionMenu }
                 }
                 .sheet(isPresented: $showDiff) { diffSheet }
+                .sheet(isPresented: $showShell) {
+                    ShellLiveSheet(
+                        sessionID: sessionID, opener: store.liveViewOpener(session: sessionID))
+                }
+                .fullScreenCover(isPresented: $showScreen) {
+                    ScreenLiveSheet(
+                        sessionID: sessionID, opener: store.liveViewOpener(session: sessionID))
+                }
+                .sheet(isPresented: $showTerminal) {
+                    TerminalLiveSheet(
+                        terminal: store.remoteTerminal(session: sessionID),
+                        hostName: store.hostName(owningSession: sessionID))
+                }
+                .sheet(isPresented: $showFiles) {
+                    FilesLiveSheet(
+                        files: store.worktreeFiles(session: sessionID),
+                        hostName: store.hostName(owningSession: sessionID))
+                }
+                .sheet(isPresented: $showWorkers) { WorkersSheet(sessionID: sessionID) }
+                .sheet(isPresented: $showPlan) {
+                    if let plan = PlanSheet.latestPlan(in: store.openEvents) { PlanSheet(plan: plan) }
+                }
+                .sheet(isPresented: $showPullRequest) {
+                    if let pullRequest = summary?.sessionFacet?.pullRequest {
+                        PullRequestSheet(pullRequest: pullRequest)
+                    }
+                }
                 .alert("Rename chat", isPresented: $showRename) {
                     TextField("Title", text: $renameDraft)
                     Button("Cancel", role: .cancel) {}
@@ -326,13 +365,49 @@ struct SessionDetailView: View {
         }
     }
 
-    /// The ⋯ menu: the diff viewer for everyone, then — at control scope — the next-turn model /
+    /// The ⋯ menu: the diff viewer for everyone, the shell viewer when the Mac serves it, then — at
+    /// control scope — the next-turn model /
     /// effort selectors (moved off the composer to keep it compact) and the session actions.
     @ViewBuilder
     private var sessionMenu: some View {
         Menu {
             Button { showDiff = true } label: {
                 Label(diffLabel, systemImage: "plus.forwardslash.minus")
+            }
+            if store.servesLiveView(\.shell, session: sessionID) {
+                Button { showShell = true } label: {
+                    Label("Shell", systemImage: "terminal")
+                }
+            }
+            if store.servesLiveView(\.terminal, session: sessionID) {
+                Button { showTerminal = true } label: {
+                    Label("Terminal", systemImage: "apple.terminal")
+                }
+            }
+            if store.servesLiveView(\.files, session: sessionID) {
+                Button { showFiles = true } label: {
+                    Label("Files", systemImage: "folder")
+                }
+            }
+            if store.servesLiveView(\.vmScreen, session: sessionID) {
+                Button { showScreen = true } label: {
+                    Label("Screen", systemImage: "display")
+                }
+            }
+            if !store.workers(of: sessionID).isEmpty {
+                Button { showWorkers = true } label: {
+                    Label("Workers", systemImage: "person.2")
+                }
+            }
+            if PlanSheet.latestPlan(in: store.openEvents) != nil {
+                Button { showPlan = true } label: {
+                    Label("Plan", systemImage: "list.bullet.clipboard")
+                }
+            }
+            if let pullRequest = summary?.sessionFacet?.pullRequest {
+                Button { showPullRequest = true } label: {
+                    Label("Pull Request #\(pullRequest.number)", systemImage: "arrow.triangle.pull")
+                }
             }
             if let summary, store.canControl {
                 Divider()

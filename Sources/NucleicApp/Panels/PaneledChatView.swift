@@ -1,6 +1,7 @@
 import AppKit
 import NucleicProjection
 import NucleicCore
+import NucleicLiveViews
 import SwiftUI
 
 /// Wraps the chat (`SessionDetailView`) in a paneling system: the chat is always
@@ -58,7 +59,13 @@ struct PaneledChatView: View {
     /// headers (both are rooted there), echoing the chat header's status line so the
     /// pane headers are the same height.
     private var worktreeName: String {
-        guard let path = session?.worktreePath else { return "No worktree" }
+        guard let path = session?.worktreePath else {
+            // A peer-owned chat's worktree is on its host.
+            if let files = store.remoteWorktreeFiles(for: session?.id) {
+                return "On \(store.remoteHostName(files.hostID) ?? "the host")"
+            }
+            return "No worktree"
+        }
         return (path as NSString).lastPathComponent
     }
 
@@ -68,7 +75,7 @@ struct PaneledChatView: View {
         case .fileExplorer, .terminal, .vmMonitor:
             worktreeName
         case .editor:
-            fileSelection.selected.map { ($0.path as NSString).lastPathComponent } ?? "No file open"
+            fileSelection.displayName ?? "No file open"
         case .workers:
             workersSubtitle
         case .hydrashellViewer:
@@ -86,10 +93,21 @@ struct PaneledChatView: View {
     private var pullRequestSubtitle: String {
         guard let session else { return "No chat open" }
         let root = store.project(session.projectID)?.rootPath
-        let resolved = PullRequestChatLinks.pullRequest(for: session) { branch in
-            root.flatMap { store.githubPullRequest(forBranch: branch, root: $0) }
+        let resolved = root.flatMap { root in
+            PullRequestChatLinks.pullRequest(for: session) { branch in
+                store.githubPullRequest(forBranch: branch, root: root)
+            }
         }
-        guard let resolved else { return "No pull request" }
+        guard let resolved else {
+            // A peer's chat: the PR its owner published in the session facet.
+            guard let row = store.openProjection?.row, row.sessionID == session.id,
+                  let published = row.facet?.pullRequest
+            else { return "No pull request" }
+            guard let lifecycle = PullRequestRemoteLink.lifecycle(published) else {
+                return "#\(published.number)"
+            }
+            return "#\(published.number) · \(lifecycle.rawValue)"
+        }
         guard let live = resolved.summary else { return "#\(resolved.number)" }
         return "#\(live.number) · \(PullRequestPresentation.lifecycle(live).rawValue)"
     }
@@ -112,7 +130,8 @@ struct PaneledChatView: View {
     /// rather than costing a row of the narrow panel to display.
     private var hydrashellViewerSubtitle: String {
         guard let id = session?.id else { return "No chat open" }
-        let count = store.hydrashellEvents.total(for: id)
+        let feed = store.hydrashellFeed(for: id)
+        let count = feed.total(for: id)
         let emissions = switch count {
         case 0: "No emissions"
         case 1: "1 emission"
@@ -120,7 +139,7 @@ struct PaneledChatView: View {
         }
         // Retained rows only: the lifetime totals count events, not their sizes, and re-deriving
         // bytes past the ring trim would need payloads that were deliberately dropped.
-        let bytes = store.hydrashellEvents.events(for: id)
+        let bytes = feed.events(for: id)
             .filter(\.kind.carriesPayload)
             .reduce(0) { $0 + ($1.bytes ?? 0) }
         guard bytes > 0 else { return emissions }

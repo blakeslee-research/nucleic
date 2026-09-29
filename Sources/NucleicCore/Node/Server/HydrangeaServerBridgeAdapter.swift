@@ -119,6 +119,11 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     func appEvents(for peer: SyncAppMessagePeer) -> AsyncStream<SyncAppMessage> {
         hostBridge.appEvents(for: peer)
     }
+    func openLiveView(
+        _ request: SyncLiveViewRequest, sink: SyncLiveViewSink
+    ) async throws -> any SyncLiveViewProducer {
+        try await hostBridge.openLiveView(request, sink: sink)
+    }
     func cancelQueuedMessage(_ id: SessionID, _ messageID: UUID) async throws {
         try await hostBridge.cancelQueuedMessage(id, messageID)
     }
@@ -592,7 +597,8 @@ extension WireCapabilities {
     func replacingNodeCapabilities(
         directPathEnabled: Bool,
         transferEnabled: Bool,
-        hydrangeaStorage: WireHydrangeaStorageOverlay = .unchanged
+        hydrangeaStorage: WireHydrangeaStorageOverlay = .unchanged,
+        liveViewsServed: Bool? = nil
     ) -> WireCapabilities {
         let hydrangeaStorage = hydrangeaStorage.applied(to: self.hydrangeaStorage)
         return WireCapabilities(
@@ -666,7 +672,11 @@ extension WireCapabilities {
             // to decide whether a writer-bearing lock release may be proxied here. The embedder
             // asserts its static *build* capability (§4.3): a Welcome is sent once per connection,
             // so live readiness rides the presence card instead, where it can change.
-            canMaterializeProjects: canMaterializeProjects)
+            canMaterializeProjects: canMaterializeProjects,
+            // Carried through unless overridden: whether a live-view producer exists is the
+            // embedder's to say, and `HydrangeaHostDelegateBridge` says it from whether a
+            // live-view delegate was supplied.
+            canServeLiveViews: liveViewsServed ?? canServeLiveViews)
     }
 }
 
@@ -692,15 +702,18 @@ final class HydrangeaHostDelegateBridge: SyncHostBridge, @unchecked Sendable {
     private let observation: any HydrangeaHostObservationDelegate
     private let controlDelegate: (any HydrangeaHostControlDelegate)?
     private let appMessageDelegate: (any HydrangeaAppMessageDelegate)?
+    private let liveViewDelegate: (any HydrangeaLiveViewDelegate)?
 
     init(
         observation: any HydrangeaHostObservationDelegate,
         control: (any HydrangeaHostControlDelegate)?,
-        appMessages: (any HydrangeaAppMessageDelegate)? = nil
+        appMessages: (any HydrangeaAppMessageDelegate)? = nil,
+        liveViews: (any HydrangeaLiveViewDelegate)? = nil
     ) {
         self.observation = observation
         self.controlDelegate = control
         self.appMessageDelegate = appMessages
+        self.liveViewDelegate = liveViews
     }
 
     /// A full-scope witness populates both halves — identical behavior to the pre-split bridge —
@@ -709,7 +722,8 @@ final class HydrangeaHostDelegateBridge: SyncHostBridge, @unchecked Sendable {
     convenience init(delegate: any HydrangeaHostDelegate) {
         self.init(
             observation: delegate, control: delegate,
-            appMessages: delegate as? any HydrangeaAppMessageDelegate)
+            appMessages: delegate as? any HydrangeaAppMessageDelegate,
+            liveViews: delegate as? any HydrangeaLiveViewDelegate)
     }
 
     private func control() throws -> any HydrangeaHostControlDelegate {
@@ -718,8 +732,18 @@ final class HydrangeaHostDelegateBridge: SyncHostBridge, @unchecked Sendable {
     }
 
     var hostInfo: HostInfo { get async { await observation.hostSnapshot().hostInfo } }
+    /// The live-view bit is the one capability this bridge decides rather than the snapshot:
+    /// it is true exactly when a delegate exists to answer an open, so an embedder cannot
+    /// advertise views it has no producer for, nor supply a producer nobody learns about.
     var capabilities: WireCapabilities {
-        get async { await observation.hostSnapshot().capabilities }
+        get async {
+            let base = await observation.hostSnapshot().capabilities
+            return base.replacingNodeCapabilities(
+                directPathEnabled: base.canDirectConnect,
+                // Transfer bits are ANDed with this flag, so `true` carries them through.
+                transferEnabled: true,
+                liveViewsServed: liveViewDelegate != nil)
+        }
     }
     var hostKind: PeerKind { get async { await observation.hostSnapshot().hostKind } }
     var modelCatalog: WireModelCatalog {
@@ -780,6 +804,14 @@ final class HydrangeaHostDelegateBridge: SyncHostBridge, @unchecked Sendable {
             }
             continuation.onTermination = { _ in task.cancel() }
         }
+    }
+    func openLiveView(
+        _ request: SyncLiveViewRequest, sink: SyncLiveViewSink
+    ) async throws -> any SyncLiveViewProducer {
+        guard let liveViewDelegate else { throw LiveViewTerminated(reason: .unsupported) }
+        let producer = try await liveViewDelegate.openLiveView(
+            HydrangeaLiveViewRequest(request), sink: HydrangeaLiveViewSink(sink))
+        return HydrangeaLiveViewProducerAdapter(producer)
     }
     func cancelQueuedMessage(_ id: SessionID, _ messageID: UUID) async throws {
         try await control().cancelQueuedMessage(id, messageID)

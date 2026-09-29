@@ -100,4 +100,17 @@ import Testing
         bogus.append(Data(repeating: 0, count: 10))
         #expect(throws: FrameAccumulator.FramingError.self) { try acc.push(bogus) }
     }
+
+    @Test func byteStringIsMajorTypeTwoAndStaysOptIn() throws {
+        let bytes = Data([0x00, 0x18, 0xff, 0x65])
+        let wrapped = try CBOREncoder().encode(CBORByteString(bytes))
+        #expect(wrapped == Data([0x44, 0x00, 0x18, 0xff, 0x65]))
+        #expect(try CBORDecoder().decode(CBORByteString.self, from: wrapped).data == bytes)
+        // Plain `Data` keeps its integer-array form; the wrapper still reads it.
+        let plain = try CBOREncoder().encode(bytes)
+        #expect(plain == Data([0x84, 0x00, 0x18, 0x18, 0x18, 0xff, 0x18, 0x65]))
+        #expect(try CBORDecoder().decode(CBORByteString.self, from: plain).data == bytes)
+        // JSON sees plain Data: base64.
+        #expect(try ProtocolJSON.encode(CBORByteString(bytes)) == Data(#""ABj/ZQ==""#.utf8))
+    }
 }

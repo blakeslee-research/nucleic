@@ -123,6 +123,11 @@ public protocol SyncHostBridge: Sendable {
     func releaseLocks(_ id: SessionID) async throws
     func handleAppRequest(_ message: SyncAppMessage, from peer: SyncAppMessagePeer) async throws
     func appEvents(for peer: SyncAppMessagePeer) -> AsyncStream<SyncAppMessage>
+    /// Start producing one live view (docs/REMOTE_LIVE_VIEWS.md §4). Throw `LiveViewTerminated`
+    /// to refuse it with a reason. Reached only on a connection that negotiated live views.
+    func openLiveView(
+        _ request: SyncLiveViewRequest, sink: SyncLiveViewSink
+    ) async throws -> any SyncLiveViewProducer
 
     /// Cancel one queued (not-yet-sent) follow-up by id (scope ≥ control).
     func cancelQueuedMessage(_ id: SessionID, _ messageID: UUID) async throws
@@ -505,6 +510,11 @@ extension SyncHostBridge {
     }
     public func appEvents(for peer: SyncAppMessagePeer) -> AsyncStream<SyncAppMessage> {
         AsyncStream { $0.finish() }
+    }
+    public func openLiveView(
+        _ request: SyncLiveViewRequest, sink: SyncLiveViewSink
+    ) async throws -> any SyncLiveViewProducer {
+        throw LiveViewTerminated(reason: .unsupported)
     }
     public func snapshot(
         _ id: SessionID,

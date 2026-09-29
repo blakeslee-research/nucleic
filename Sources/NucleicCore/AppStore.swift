@@ -1,5 +1,6 @@
 import Foundation
 import HydrangeaProjectionStore
+import NucleicLiveViews
 import NucleicProjection
 import NucleicTailnet
 import Observation
@@ -1956,6 +1957,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// owns `PeerClient`, so every app-side read/send goes through this lease — the app holds
     /// no dialer of its own.
     @ObservationIgnored var hydrangeaNodeClientLease: HydrangeaNodeClientLease?
+    /// Peer-owned chats' hydrashell rows, keyed by `RemoteHydrashellFeed.key`. An entry drops
+    /// itself once no panel has watched it for a while (AppStore+LiveViews.swift).
+    @ObservationIgnored var remoteHydrashellFeeds: [String: RemoteHydrashellFeed] = [:]
+    #if canImport(VideoToolbox)
+    /// Peer-owned chats' VM screens, keyed the same way (RemoteVMScreenFeed.swift).
+    @ObservationIgnored var remoteVMScreenFeeds: [String: RemoteVMScreenFeed] = [:]
+    #endif
+    #if canImport(SwiftTerm) && os(macOS)
+    /// The chats' shells, shared by the local Terminal panel and paired devices (TerminalHost.swift).
+    @ObservationIgnored public let terminalHost = TerminalHost()
+    #endif
     /// Last client state folded from the node's client diagnostics, so a repeated snapshot (the
     /// node republishes on every presence update) doesn't re-log a transition that didn't happen.
     @ObservationIgnored var hydrangeaNodeClientState: HydrangeaClientState = .off
@@ -2850,7 +2862,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// nothing new (a repo doesn't change every minute), so an unconditional assignment would
     /// invalidate every observing view once a minute for nothing.
     public private(set) var githubSnapshots: [String: GitHubProjectSnapshot] = [:] {
-        didSet { githubRecomputeNeedsAttentionBadgeCount() }
+        didSet {
+            githubRecomputeNeedsAttentionBadgeCount()
+            schedulePullRequestFacetRepublish()
+        }
     }
 
     /// Recent writes that can change an open PR detail page. Native actions emit started and
@@ -6844,7 +6859,6 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         guard let macVMManager else { return nil }
         return await macVMManager.captureScreenData(name: name)
     }
-
     /// Whether the named per-session VM is running a headless `mac_vm_exec` / `linux_vm_exec` command
     /// right now with no screen-driving computer action in flight — the guest is working but its screen
     /// is static. The live monitor polls this to overlay a "Working in the background…" hint so a frozen
@@ -12850,6 +12864,18 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         sessionActivities[sessionID]
     }
 
+    /// Each worker's recent lock moments, folded from the same batches as `sessionActivities` and
+    /// published in its session facet — a peer never receives a worker's events, and the ledger
+    /// attributes the locks to the supervisor, so the facet is the only way a remote Workers panel
+    /// can show them. Capped at `NucleicSessionFacet.workerLockLimit`, newest last. The local
+    /// panel keeps reading the full transcript through `workerLockEvents(for:)`.
+    @ObservationIgnored private var workerLockTrails: [SessionID: [NoteLock]] = [:]
+
+    /// The pull-request facet each local chat last published, so a GitHub poll republishes only
+    /// the chats whose PR actually changed (`republishPullRequestFacets()`).
+    @ObservationIgnored private var publishedPullRequestFacets: [SessionID: NucleicPullRequestFacet] = [:]
+    @ObservationIgnored private var pullRequestFacetRepublishTask: Task<Void, Never>?
+
     // MARK: - Session lifecycle
 
     /// Create a randomly-named chat under a project and open it. The session's
@@ -15658,8 +15684,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         runtimePrunePendingUpdates[id] = nil
         sessionActivities[id] = nil  // nothing left to be doing anything
         workerTokenTallies[id] = nil  // …and nothing left to have cost anything
+        workerLockTrails[id] = nil
+        publishedPullRequestFacets[id] = nil
         controllerHydrationTasks.removeValue(forKey: id)?.cancel()
         hydrashellEvents.forget(sessionID: id)  // the shell feed is keyed by session; nothing can view it now
+        #if canImport(SwiftTerm) && os(macOS)
+        terminalHost.closeAll(id)  // its shells outlive panels, not the chat
+        #endif
         forgetShipState(id)
         autoshipPRSuggestions.removeAll(sessionID: id)
         // The row and the obligation to retire its Hydrangea streams go down in one transaction,
@@ -17699,6 +17730,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             let next = SessionActivity.advanced(
                 from: current, by: batch, relativeTo: snapshot.session.worktreePath)
             if next != current { sessionActivities[sessionID] = next }
+            // …the lock moments a remote Workers panel shows (published in the facet below)…
+            let locks = batch.compactMap { event -> NoteLock? in
+                guard case .note(let note) = event.kind else { return nil }
+                return note.lock
+            }
+            if !locks.isEmpty {
+                let trail = (workerLockTrails[sessionID] ?? []) + locks
+                workerLockTrails[sessionID] = Array(trail.suffix(NucleicSessionFacet.workerLockLimit))
+            }
             // …and what it has cost so far, so the supervisor's header token count follows its
             // workers' spend live rather than only after a relaunch's transcript fold.
             advanceWorkerTokens(sessionID, by: batch)
@@ -24019,7 +24059,68 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 NucleicAutoshipPRSuggestionFacet(
                     suggestionID: Self.autoshipSuggestionID(suggestion.id),
                     branch: suggestion.branch)
-            })
+            },
+            workerActivity: sessionActivities[session.id]?.facet,
+            workerLocks: workerLockTrails[session.id].map { trail in
+                trail.map { NucleicWorkerLockFacet(state: $0.state.rawValue, paths: $0.paths) }
+            },
+            pullRequest: pullRequestFacet(for: session))
+    }
+
+    /// The pull request `session` is on, resolved here on the owner exactly as the local Pull
+    /// Request panel resolves it (`PullRequestChatLinks.pullRequest(for:live:)`): a live PR on one
+    /// of its branches first, then a number the chat claims. A remote renders its summary card from
+    /// this without needing a GitHub token or a checkout of its own.
+    func pullRequestFacet(for session: Session) -> NucleicPullRequestFacet? {
+        let root = projectsByID[session.projectID]?.rootPath
+        let snapshot = root.flatMap { githubSnapshots[$0] }
+        let repo = snapshot?.repoID
+        let live = session.pullRequestLinkBranches.lazy.compactMap {
+            snapshot?.pullRequest(forBranch: $0)
+        }.first
+        guard let number = live?.number ?? session.pullRequestLinkNumbers.first else { return nil }
+        let state: String? = live.map { pull in
+            if pull.draft == true { return "draft" }
+            if pull.merged == true { return "merged" }
+            return pull.isOpen ? "open" : "closed"
+        }
+        let checks: String? = live.flatMap { snapshot?.checks(forPR: $0.number)?.state }.flatMap {
+            state -> String? in
+            switch state {
+            case .passing: "pass"
+            case .failing: "fail"
+            case .pending: "pending"
+            case .none: nil
+            }
+        }
+        let url = live?.htmlURL
+            ?? repo?.htmlURL.map { $0.appendingPathComponent("pull/\(number)").absoluteString }
+        return NucleicPullRequestFacet(
+            number: number, title: live?.title, state: state, checks: checks, url: url,
+            repo: repo?.fullName, host: repo?.host)
+    }
+
+    /// A GitHub poll moved some PR's state or checks: republish the summary of every live local
+    /// chat whose pull-request facet changed, so a remote's PR card follows without the chat
+    /// itself doing anything. Coalesced — a burst of snapshot writes runs one pass.
+    private func schedulePullRequestFacetRepublish() {
+        guard pullRequestFacetRepublishTask == nil else { return }
+        pullRequestFacetRepublishTask = Task { [weak self] in
+            await Task.yield()
+            await self?.republishPullRequestFacets()
+        }
+    }
+
+    private func republishPullRequestFacets() async {
+        pullRequestFacetRepublishTask = nil
+        for (sessionID, controller) in controllers {
+            let snapshot = await controller.snapshot
+            let facet = pullRequestFacet(for: snapshot.session)
+            guard facet != publishedPullRequestFacets[sessionID] else { continue }
+            publishedPullRequestFacets[sessionID] = facet
+            broadcast(.sessionUpdated(wireSummary(
+                for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
+        }
     }
 
     /// The card id a remote echoes back on `autoshipPRSuggestion` — the card's own identity
@@ -24189,9 +24290,14 @@ extension AppStore: SyncHostBridge {
         // the two are minted from the same place and move together.
         HostInfo(
             hostID: syncHostID ?? syncHostName, hostName: syncHostName,
-            appFacets: NucleicFacetCodec.setting(
-                NucleicPeerFacet(version: 1, sessionFacet: 1, projectFacet: 1),
-                namespace: NucleicFacetNamespace.projection))
+            // The live views this host serves (docs/REMOTE_LIVE_VIEWS.md §3), beside the
+            // projection facet: a viewer offers a remote panel only when this names it.
+            appFacets: NucleicViewsFacet.hosting(
+                vmScreen: servesVMScreenLiveView, terminal: servesTerminalLiveView
+            ).setting(
+                in: NucleicFacetCodec.setting(
+                    NucleicPeerFacet(version: 1, sessionFacet: 1, projectFacet: 1),
+                    namespace: NucleicFacetNamespace.projection)))
     }
 
     /// This host's mesh kind, stamped into `Welcome.hostKind` so a device pairing directly with
@@ -25366,6 +25472,27 @@ extension AppStore: SyncHostBridge {
             // Seed the peer with any Bash summary lines already computed for this session (mesh
             // session sync) — non-empty only when this Mac has it open, the only one it summarizes.
             toolSummaries: toolSummaryLinesForSnapshot(id))
+    }
+
+    /// Whether a peer may open a live view on session `id` (docs/REMOTE_LIVE_VIEWS.md §4): the
+    /// rules `sessionSummaries` and `snapshot` apply, read from the in-memory roster so opening a
+    /// view never builds a controller.
+    func liveViewServesSession(_ id: SessionID) -> Bool {
+        guard let session = persistedSessionRecords[id] else { return false }
+        return projectsByID[session.projectID] != nil
+            && !sessionIsTransferClaimed(id)
+            && !isEphemeral(session)
+    }
+
+    /// The worktree a files view on session `id` is confined to, when it exists on disk. Callers
+    /// have already checked ``liveViewServesSession(_:)``.
+    func liveViewWorktreeRoot(_ id: SessionID) -> String? {
+        guard let path = persistedSessionRecords[id]?.worktreePath else { return nil }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory),
+            isDirectory.boolValue
+        else { return nil }
+        return path
     }
 
     /// A session's pending approvals *without* building a snapshot — the point of the requirement

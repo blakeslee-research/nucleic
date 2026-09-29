@@ -174,6 +174,11 @@ extension ProtocolJSON {
         case .agentLoginCallback: "agentLoginCallback"
         case .agentLoginCancel: "agentLoginCancel"
         case .appRequest: "appRequest"
+        case .viewOpen: "viewOpen"
+        case .viewUpdate: "viewUpdate"
+        case .viewInput: "viewInput"
+        case .viewAck: "viewAck"
+        case .viewClose: "viewClose"
         }
     }
 
@@ -245,6 +250,8 @@ extension ProtocolJSON {
         case .agentLoginResult: "agentLoginResult"
         case .agentAuthStatus: "agentAuthStatus"
         case .appEvent: "appEvent"
+        case .viewFrames: "viewFrames"
+        case .viewClosed: "viewClosed"
         case .error: "error"
         case .pong: "pong"
         case .unknown: "unknown"

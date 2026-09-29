@@ -286,6 +286,18 @@ actor FakeSyncBridge: SyncHostBridge {
         appEventContinuations[deviceID]?.yield(message)
     }
     func appEventSubscriberCount() -> Int { appEventContinuations.count }
+
+    typealias LiveViewOpener = @Sendable (
+        SyncLiveViewRequest, SyncLiveViewSink
+    ) async throws -> any SyncLiveViewProducer
+    private var liveViewOpener: LiveViewOpener?
+    func setLiveViewOpener(_ opener: @escaping LiveViewOpener) { liveViewOpener = opener }
+    func openLiveView(
+        _ request: SyncLiveViewRequest, sink: SyncLiveViewSink
+    ) async throws -> any SyncLiveViewProducer {
+        guard let liveViewOpener else { throw LiveViewTerminated(reason: .unsupported) }
+        return try await liveViewOpener(request, sink)
+    }
     private(set) var cancelledQueued: [(SessionID, UUID)] = []
     func cancelQueuedMessage(_ id: SessionID, _ messageID: UUID) async throws {
         cancelledQueued.append((id, messageID))

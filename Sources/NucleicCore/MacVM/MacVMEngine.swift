@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 import os
 #if arch(arm64)
 import Virtualization
@@ -1281,6 +1282,20 @@ public actor MacVMEngine {
         if entry.paused { return pauseFrames[name] }
         guard hasCaptureSurface(name) else { return nil }
         return await surfaceHost?.capture(name: name)
+    }
+
+    /// The named guest's framebuffer undecoded, for the remote VM screen (docs/REMOTE_LIVE_VIEWS.md
+    /// §6.2), which scales and encodes it itself. Same rules as ``captureScreenData(name:)``; a
+    /// suspended guest's still is decoded from its JPEG.
+    public func captureScreenImage(name: String) async -> UncheckedSendableBox<CGImage>? {
+        guard let entry = live[name] else { return nil }
+        if entry.paused {
+            return pauseFrames[name].flatMap(MacVMScreenImage.decode).map {
+                UncheckedSendableBox(value: $0)
+            }
+        }
+        guard hasCaptureSurface(name) else { return nil }
+        return await surfaceHost?.captureImage(name: name)
     }
 
     /// On app launch, reconcile on-disk clone bundles: keep only the active sessions' clones and drop

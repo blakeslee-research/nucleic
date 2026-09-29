@@ -92,7 +92,8 @@ extension AppStore {
             appMessages: self,
             credentials: self,
             intelligence: HydrangeaAppStoreIntelligenceExecutor(store: self),
-            transferPayloads: self)
+            transferPayloads: self,
+            liveViews: NucleicLiveViewService(store: self))
         let durabilityRuntimeFactory = HydrangeaDurabilityRuntimeFactory.live
         // A runner has no Keychain to escrow to and mints nothing: the keys it can read arrived
         // over the credential mesh, so the recover half of its seam reads the vault and the escrow

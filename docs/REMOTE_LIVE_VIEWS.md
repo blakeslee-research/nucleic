@@ -1,10 +1,22 @@
 # Remote Live Views — Shell Viewer, VM Monitor and the other side panels, on remote devices
 
-Status: **design, not implemented** (2026-09-29).
-Scope decided with the owner: **iPhone and peer Macs**, **view-only** (there is no remote input
-into a VM or terminal), VM frames **allowed over the cloud relay at a capped low tier**, and remote
-views for **every side panel** (Shell Viewer, VM Monitor, Terminal, Files, Editor, Workers, Plan,
-Pull Request).
+Status: **approved design, implementation in progress** (revised 2026-09-29).
+Scope decided with the owner:
+
+- **Targets:** iPhone and peer Macs.
+- **Panels:** every side panel (Shell Viewer, VM Monitor, Terminal, Files, Editor, Workers, Plan,
+  Pull Request).
+- **Remote should feel identical to local.** Anything the local panel can *write*, the remote
+  panel can write too, at control scope:
+  - **Terminal:** full interactive shells hosted on the owner.
+  - **Editor:** save.
+  - **VM:** stays view-only. The local VM Monitor is read-only, and agents drive the VM through
+    tools.
+- **Relay cap:** VM frames may travel over the cloud relay at a **fixed** low tier (800 px, 1 fps,
+  64 KB/s per connection). It is **not user-adjustable**.
+- **Bandwidth optimizations** (H.264, change detection, compression, adaptive bitrate) are **on by
+  default**. A single user-facing toggle turns them off (§10.1).
+- **Terminal access for paired devices** is on by default.
 
 Related: [SYNC_PROTOCOL.md](SYNC_PROTOCOL.md) §3/§5/§9,
 [HYDRANGEA_SDK_DESIGN.md](../hydrangea/docs/HYDRANGEA_SDK_DESIGN.md) §3.3/§10.6/§10.7/§10.9,
@@ -47,7 +59,7 @@ potentially high-rate, and worthless once nobody is looking**. It needs its own 
    remote viewer has a *visible* panel subscribed. Hidden, backgrounded or occluded viewers pause
    their views.
 2. **Demand-driven production.** A producer asks for credit before doing expensive work (VM
-   capture and JPEG encode). Congestion never causes wasted encodes, only fewer of them.
+   capture and H.264/JPEG encode). Congestion never causes wasted encodes, only fewer of them.
 3. **Coalesce before encrypt.** Batching happens host-side per subscriber, before sealing. One
    sealed frame per flush tick, not one per event (the §5.5 `Verbosity` precedent).
 4. **Send at the viewer's resolution, not the source's.** The viewer states its pane size; the host
@@ -60,6 +72,9 @@ potentially high-rate, and worthless once nobody is looking**. It needs its own 
    `hydrangea/Sources` (purity gate, §10.9).
 7. **Additive and capability-gated.** Old hosts and old clients interoperate. Nothing breaks an
    exhaustive `switch` downstream.
+8. **Remote feels local.** A remote panel reads what the local panel reads, and writes what the
+   local panel writes. Input rides the same view (`viewInput`) at control scope, so there is no
+   parallel verb family per panel.
 
 ## 3. Architecture
 
@@ -69,9 +84,10 @@ potentially high-rate, and worthless once nobody is looking**. It needs its own 
  Panel UI  ──▶ RemoteViewModel (@Observable)     NucleicLiveViewProvider (HydrangeaLiveViewDelegate)
                  │  NucleicLiveViews schemas        ├─ ShellViewProducer   ← HydrashellEventLog
                  ▼                                  ├─ VMScreenProducer    ← VMScreenCaptureHub
- SyncClient.openView(…) ──── viewOpen ─────────▶    ├─ TerminalProducer    ← TerminalMirrorRegistry
+ SyncClient.openView(…) ──── viewOpen ─────────▶    ├─ TerminalProducer    ← TerminalHost (PTYs)
      AsyncThrowingStream ◀── viewFrames (batch) ─   ├─ FilesProducer       ← worktree (confined)
      auto viewAck        ──── viewAck ─────────▶    └─ (Workers/Plan/PR: projection + facets, §9)
+     LiveView.send(input) ─── viewInput ───────▶       (control scope; keys, resize, save)
                                                         ▲ sink.emit / sink.waitForCredit
                                                  HydrangeaMesh LiveViewMux (per connection)
                                                    credit window · coalescing · batching · budget
@@ -91,13 +107,20 @@ Three layers:
 
 New file `hydrangea/Sources/HydrangeaProtocol/Sync/LiveViewMessages.swift`, with a byte-convergent
 twin at `Sources/NucleicProtocol/Sync/LiveViewMessages.swift` (enforced by
-`tools/hydrangea-convergence/check.py`). All messages are CBOR on the wire, so `blob` is a native
-byte string with no base64.
+`tools/hydrangea-convergence/check.py`). All messages are CBOR on the wire, and `blob` is a native
+CBOR byte string (major type 2) with no base64.
+
+That takes an explicit opt-in. `Data`'s default `Codable` form, which the CBOR codec keeps for every
+existing field because it is wire contract, is an array of integers. That form costs about 1.9× on
+random bytes such as H.264 or deflate output. `LiveViewFrame` and `LiveViewInput` encode `blob`
+through `CBORByteString` (`HydrangeaProtocol/CBOR/CBORValue.swift`), which the encoder writes as
+major type 2. Its decoder also accepts the integer-array form, and JSON sees plain base64 `Data`.
 
 ```swift
 // Client → host
 case viewOpen(LiveViewOpen)
 case viewUpdate(LiveViewUpdate)
+case viewInput(LiveViewInput)     // control scope; keystrokes, resize, save …
 case viewAck(LiveViewAck)
 case viewClose(LiveViewClose)
 
@@ -116,6 +139,9 @@ public struct LiveViewOpen: Sendable, Codable, Equatable {
 }
 
 public struct LiveViewUpdate { viewID; params: JSONValue?; paused: Bool? }  // nil ⇒ unchanged
+public struct LiveViewInput  { viewID; inputSeq: UInt64; body: JSONValue; blob: Data? }
+// inputSeq is per-view, client-assigned, monotonic; the host applies inputs in order and
+// ignores a seq it has already applied (reconnect replays are harmless).
 public struct LiveViewAck    { acks: [Item] }  // Item { viewID, throughSeq } — one ack per batch
 public struct LiveViewClose  { viewID }
 
@@ -123,7 +149,7 @@ public struct LiveViewFrame: Sendable, Codable, Equatable {
     public let viewID: String
     public let seq: UInt64               // per-view, host-assigned, monotonic within `epoch`
     public let epoch: String             // producer-defined continuity token
-    public let mode: LiveViewFrameMode   // .replace | .append (raw-string backed, unknown ⇒ replace)
+    public let mode: LiveViewFrameMode   // .replace | .append | .event (raw-string, unknown ⇒ replace)
     public let body: JSONValue           // small namespace header
     public let blob: Data?               // bulk bytes (JPEG, compact CBOR rows, VT bytes, file data)
 }
@@ -143,6 +169,10 @@ possible:
 - **`append`**: a delta onto held state, which must not be dropped. When a view's pending append
   bytes exceed its queue cap (256 KiB, or 64 KiB on the relay), the mux discards the pending
   appends and calls the producer's `resync()`. The producer answers with a fresh `replace`.
+  H.264 P-frames are appends, and their IDR keyframes are replaces (§6.2).
+- **`event`**: a side-channel message that is not view state, such as a save result or an input
+  rejection. It is never coalesced, never dropped by a later `replace`, and still counts against
+  the credit window.
 
 One-shot reads (a directory listing, file contents, a full shell payload) use the same primitive:
 the producer emits one `replace` and the host sends `viewClosed(.complete)`. This avoids adding a
@@ -151,12 +181,18 @@ second request/response verb family.
 ### 4.2 Capabilities, scope, limits
 
 - `WireCapabilities.canServeLiveViews` (Welcome) and `WireClientCapabilities.canReceiveLiveViews`
-  (Hello). They follow §10.7 exactly: an absent key decodes as false, and the encoder always writes
-  every key. The host throws on an unknown `ClientMsg`, so a client never sends `view*` without the
-  host bit. The host never emits `viewFrames` or `viewClosed` to a client without the Hello bit.
+  (Hello). An absent key decodes as false, and the encoder writes each key **only when true**, so
+  no existing Welcome or Hello fixture changes. The host throws on an unknown `ClientMsg`, so a
+  client never sends `view*` without the host bit. The host never emits `viewFrames` or `viewClosed` to a client without the Hello bit.
 - **Scope floor: view.** This is the explicit read-only scope design §10.6 asks for. It does not
   weaken `appRequest`, which stays at control scope. The delegate receives the peer's granted
   scope and may impose a **stricter per-namespace floor** (the terminal requires control, §7).
+- **Input floor: control.** The mux drops `viewInput` from a view-scope peer before it reaches the
+  producer, and answers with an `event` frame `{inputRejected: inputSeq, reason: "forbidden"}`.
+  This matches the `appRequest` floor, so a read-only device can watch but never type or save. A
+  namespace may be stricter still (the terminal also checks the owner setting). Input for an
+  unknown `viewID` is ignored, because it races with close. Each input is capped at 1 MiB of
+  `blob`, and the mux caps un-applied inputs at 64 per view, rejecting more with `busy`.
 - **Live views come from the owner only.** A mirroring third Mac holds transcripts, not live state.
   The mux answers `.notFound` for a session this host doesn't own, and the client routes to the
   owning host's connection. The phone already holds one connection per host. A peer Mac uses its
@@ -177,7 +213,12 @@ queue, paused }`.
 - **Batching tick.** Frames emitted between flushes are sealed into **one** `viewFrames` message.
   The tick is 50 ms on LAN, tailnet or direct and 200 ms on the relay. A frame is flushed early
   when it would push the batch past 512 KiB. When nothing is pending, the tick is idle and no
-  timer runs.
+  timer runs. Two cases skip the tick, because the frame would gain nothing by waiting:
+  - **Leading edge.** An emit into an idle mux, a full tick after the last flush, goes out at once.
+    That keeps keystroke echo in the interactive terminal off the 50/200 ms tick. The rest of a
+    burst still coalesces.
+  - **Credit release.** An ack that frees window for already-pending frames flushes them
+    immediately. With a 2-frame window, 40 frames drain in about 0.15 s instead of about 1.2 s.
 - **Byte budget.** A token bucket per connection covers all views together: unlimited on LAN, 8 MB/s
   on tailnet or direct, **64 KB/s on the relay**. When the bucket is empty the view counts as
   congested, and the same coalescing rules apply.
@@ -191,70 +232,104 @@ queue, paused }`.
 `Delegates` gets a new optional slot `liveViews: (any HydrangeaLiveViewDelegate)?`. When the slot
 is nil, the node does not advertise `canServeLiveViews`.
 
+As built (`HydrangeaNode/HydrangeaLiveViewDelegate.swift`):
+
 ```swift
 public protocol HydrangeaLiveViewDelegate: Sendable {
-    /// Validate and start a producer. Throwing `HydrangeaLiveViewError.{unsupported, forbidden,
-    /// notFound}` maps to the matching close reason; anything else → `.error` (sanitized).
-    func openView(_ request: HydrangeaLiveViewRequest, sink: HydrangeaLiveViewSink) async throws
-        -> any HydrangeaLiveViewProducer
+    /// Throw `LiveViewTerminated(reason:)` to refuse: `.unsupported` (namespace not served),
+    /// `.forbidden` (scope below the namespace floor), `.notFound` (no such session). A
+    /// `WireError` maps the same way; anything else closes with `.error`.
+    func openLiveView(_ request: HydrangeaLiveViewRequest, sink: HydrangeaLiveViewSink)
+        async throws -> any HydrangeaLiveViewProducer
 }
 
-public struct HydrangeaLiveViewRequest: Sendable {
-    public let namespace: String; public let sessionID: SessionID?; public let params: JSONValue
-    public let resume: LiveViewResume?; public let peer: HydrangeaAppMessagePeer  // scope included
+public struct HydrangeaLiveViewRequest: Sendable, Equatable {
+    viewID, namespace, sessionID: SessionID?, params: JSONValue, resume: LiveViewResume?,
+    paused: Bool,                       // opened as a prefetch; produce nothing until unpaused
+    peer: HydrangeaAppMessagePeer,      // deviceID, deviceName, grantedScope
+    path: LiveViewPath                  // path at open; changes arrive via pathChanged
 }
 
-public protocol HydrangeaLiveViewProducer: Sendable {
-    func update(params: JSONValue?, paused: Bool?) async
-    func pathChanged(_ path: HydrangeaLiveViewPath) async
+public protocol HydrangeaLiveViewProducer: AnyObject, Sendable {
+    func update(params: JSONValue) async                 // default: no-op
+    func setPaused(_ paused: Bool) async                  // default: no-op
+    func handleInput(_ input: LiveViewInput) async throws // default: rejects (.unsupported)
     func resync() async          // mux discarded pending appends; emit a fresh replace
-    func cancel() async          // close, disconnect, or owner teardown
+    func pathChanged(_ path: LiveViewPath) async          // default: no-op
+    func cancel() async          // close, replace, disconnect, or owner teardown
 }
+// update/setPaused/handleInput run serially per view, in arrival order. Only a control-scope
+// peer's input reaches handleInput; a thrown error becomes an `event` frame
+// {inputRejected: inputSeq, reason}, and the view stays open.
 
-/// Handed to the producer; all methods are cheap and non-blocking except `waitForCredit`.
-public protocol HydrangeaLiveViewSink: Sendable {
-    var path: HydrangeaLiveViewPath { get }          // .local / .relayed + budget bytes/s
-    var isCongested: Bool { get }                     // window full, paused, or budget empty
-    func waitForCredit() async                        // resumes when a frame could be sent now
-    func emit(_ mode: LiveViewFrameMode, epoch: String, body: JSONValue, blob: Data?)
-    func finish()                                     // one-shot done → viewClosed(.complete)
+/// Handed to the producer. Every member is cheap and thread-safe except `waitForCredit`.
+public final class HydrangeaLiveViewSink: Sendable {
+    var viewID: String; var path: LiveViewPath; var isOpen: Bool
+    var isCongested: Bool                  // paused, window full, or budget spent
+    func waitForCredit() async             // resumes when uncongested or gone; cancellation-safe
+    @discardableResult func emit(epoch:mode:body:blob:) -> UInt64?  // seq, or nil if not queued
+    func finish(_ reason: LiveViewCloseReason = .complete)  // after queued frames drain
 }
 ```
+
+`emit` returns nil when the view is gone, or when it is an `append` the mux is discarding until the
+producer's next `replace`. A blob over 2 MiB, or an epoch over 64 bytes, closes the view with
+`.error`.
 
 Push and pull both work through the same sink. Cheap producers such as shell rows just `emit`, and
 the mux coalesces them. Expensive producers such as the VM screen `await waitForCredit()` *before*
 capturing, so a slow viewer lowers the capture rate instead of wasting encodes.
 
 Server lifecycle. `HydrangeaServerBridgeAdapter` and `HydrangeaServerLifecycle` wire the delegate
-the same way they wire `appMessages`. The legacy (non-node) route adds a matching
-`SyncHostBridge.liveViews` accessor, so the feature works on every rollout profile.
+the same way they wire `appMessages`. The mux talks to `SyncHostBridge.openLiveView`, whose default
+implementation throws `.unsupported`, so a bridge without a delegate refuses every view and the
+legacy (non-node) route can serve views by implementing that one method.
 
 ### 4.5 Client half (`SyncClient`)
 
 `SyncClient.Event` is a public enum, so a new case would break exhaustive downstream switches.
 The client API is therefore an **actor method**, not an event:
 
+As built (`HydrangeaProtocol/Sync/LiveViewClient.swift`):
+
 ```swift
-public func openView(_ open: LiveViewOpen) throws -> LiveView   // throws .unsupported w/o host bit
-public struct LiveView: Sendable {
-    public let frames: AsyncThrowingStream<LiveViewFrame, Error>  // ends on viewClosed / disconnect
-    public func update(params: JSONValue?, paused: Bool?) async
-    public func close() async
+extension SyncClient {
+    /// Throws WireError(.unsupported) unless both capability bits were negotiated.
+    public func openView(namespace: String, sessionID: SessionID? = nil,
+                         params: JSONValue = .null, resume: LiveViewResume? = nil,
+                         window: Int = 4, paused: Bool = false) throws -> LiveView
+}
+public final class LiveView: Sendable {
+    let viewID: String, namespace: String
+    var frames: Frames                      // AsyncSequence of LiveViewFrame; single consumer
+    var resumePoint: LiveViewResume?        // (epoch, seq) of the last frame pulled
+    func update(params: JSONValue? = nil, paused: Bool? = nil) async
+    @discardableResult func send(_ body: JSONValue, blob: Data? = nil) async throws -> UInt64
+    func close() async
 }
 ```
 
-`SyncClient` routes `viewFrames` by `viewID`. It **acks automatically when the consumer pulls a
-frame** from the stream, so credit tracks actual rendering speed rather than socket speed. Acks
-for several views collapse into one `viewAck` per 50 ms. On reconnect it re-opens every live view
-with `resume` set to the last `(epoch, seq)` it consumed.
+- **View IDs** are minted client-side as UUIDs and never reused. A late frame or `viewClosed` for
+  an earlier view therefore can't be mistaken for a live one, and `.replaced` is ignored.
+- **Credit.** `SyncClient` routes `viewFrames` by `viewID` and **acks when the consumer pulls a
+  frame**, so credit tracks rendering speed rather than socket speed. Acks for all views collapse
+  into one `viewAck`, sent once half a view's window has been pulled, or otherwise after 50 ms.
+  A consumer that stops iterating (its task is cancelled) closes the view.
+- **Endings.**
+  - `frames` finishes normally on `.complete` or on a local `close()`.
+  - It throws `LiveViewTerminated(reason:)` for every other close reason.
+  - A dropped connection throws `LiveViewTerminated(reason: nil)`.
+- **Reconnect** is the caller's job. The panel model re-opens on the new connection with
+  `resume: view.resumePoint`; a producer that still holds that epoch continues with deltas.
 
 ### 4.6 Fixtures and ABI
 
-Six new discriminator tags, `viewOpen viewUpdate viewAck viewClose viewFrames viewClosed`, give
-6 × v1/v2 × `.json`/`.cbor.hex` × 2 trees = **48 new files**. The Welcome key changes 8 existing
-files and the Hello key changes 4, per the §10.7 arithmetic. Multi-value vectors go into
-`ProtocolProjectionVectorTests`: every close reason, append/replace, blob present or absent, and
-resume present or absent. The purity gate adds no allowlist rows, because Hydrangea source names
+Seven new discriminator tags, `viewOpen viewUpdate viewInput viewAck viewClose viewFrames
+viewClosed`, give 7 × v1/v2 × `.json`/`.cbor.hex` × 2 trees = **56 new files**. Because the
+capability keys are written only when true, no existing fixture changes. One Welcome bit
+covers all seven tags: a host that serves views also accepts input, and gates input by scope.
+Multi-value vectors go into `ProtocolProjectionVectorTests`: every close reason, every frame mode,
+blob present or absent, and resume present or absent. The purity gate adds no allowlist rows, because Hydrangea source names
 no product namespace.
 
 ## 5. Nucleic product layer
@@ -274,145 +349,302 @@ This is the shared namespace constants and codecs. Bulk payloads use **compact C
 with short integer keys, not `JSONValue`. That keeps repeated per-row key names off the wire, which
 matters for a 1000-row shell tail. `body` stays a small human-debuggable header.
 
-| Namespace | Mode pattern | Epoch | Scope floor |
-| --- | --- | --- | --- |
-| `com.nucleic.view.shell` | snapshot `replace`, then `append` deltas | host launch ID + ring-clear generation | view |
-| `com.nucleic.view.shell-payload` | one-shot `replace` | same as shell | view |
-| `com.nucleic.view.vm-screen` | `replace` only (latest wins); v2 tile patches `append` | capture-session ID | view |
-| `com.nucleic.view.terminal` | snapshot `replace`, then `append` VT bytes | terminal instance ID | **control** + owner setting |
-| `com.nucleic.view.files` | one-shot listing/content, optional live `replace` | file identity + mtime | view |
+| Namespace | Mode pattern | Epoch | Read floor | Input |
+| --- | --- | --- | --- | --- |
+| `com.nucleic.view.shell` | snapshot `replace`, then `append` deltas | host launch ID + ring-clear generation | view | none |
+| `com.nucleic.view.shell-payload` | one-shot `replace` | same as shell | view | none |
+| `com.nucleic.view.vm-screen` | H.264: IDR `replace` + P-frame `append`; JPEG: `replace` | encoder-session ID | view | none (view-only, like local) |
+| `com.nucleic.view.terminal` | ring `replace`, then `append` VT bytes | terminal instance ID | **control** + owner setting | keys, resize, terminate |
+| `com.nucleic.view.files` | one-shot listing/content, optional live `replace` | file identity + mtime | view | save (control) |
+
+**Compression (optimizations on).** Text-heavy blobs (shell row batches, VT output, file content)
+over 1 KiB are raw-DEFLATEd when that saves at least 10%. `body = {kind, z: 1, n: inflatedLength}`
+marks a compressed blob; the declared length bounds the inflate buffer (capped at 16 MiB), so a
+hostile blob can't balloon. `LiveViewBlobCodec` uses `Compression.framework`, which every host and
+viewer ships, so no dependency is added. `LiveViewBlobCodec.canDeflate` is false where it's missing
+(a Linux build), and a viewer only asks for deflate (the `deflate` param) when it can inflate, so
+such a build sends and receives raw blobs. The VM screen is never compressed a second time. Shell
+rows and VT output typically shrink 3–6×.
 
 ## 6. Shell Viewer and VM Monitor
 
 ### 6.1 Shell events (`com.nucleic.view.shell`)
 
-**Params:** `{ sessionID, environment?: {kind,id}, kinds?: [String], tail: Int, previewHead: Int }`.
-The phone defaults to `tail` 200 and a Mac to 1000 (the ring capacity). `previewHead` defaults to
-160 bytes. The VM Monitor's embedded log opens the same namespace **with `environment` set**, so the
+**Params** (`ShellViewParams`): `{ environment?: {kind,id}, kinds?: [String], tail: Int,
+previewHead: Int, deflate: Bool }`; the session is the open's own `sessionID`. The phone defaults
+to `tail` 200 and a Mac to 1000 (the ring capacity, and the cap). `previewHead` defaults to 160
+bytes, capped at 4096. `deflate` is the viewer's "Optimize remote streaming" setting (§10.1),
+forced off where the viewer can't inflate. Malformed params parse as the defaults rather than a
+refusal. The VM Monitor's embedded log opens the same namespace **with `environment` set**, so the
 host filters server-side and never sends agent-shell rows to a VM-only view. Free-text search and
 the kind toggles in the header stay client-side over the held tail.
 
-**Producer** (`ShellViewProducer`, NucleicCore):
+**Serving** (`NucleicLiveViewService`, the app's `HydrangeaLiveViewDelegate`): a session is served
+only when `AppStore.liveViewServesSession` holds — persisted, its project known, not
+transfer-claimed, not ephemeral. That is the same set the host lists to peers. Anything else is
+`notFound`, never `forbidden`, so a peer can't probe for sessions it isn't shown. The floor is
+`view`. A cold session's history is hydrated from GRDB before the producer starts.
 
-- **Source.** `HydrashellEventLog` gets a subscription hook: an `AsyncStream` of
-  `(sessionID, Change)`, where `Change` is `.upsert(event)`, `.trimmed(belowSeq)` or `.cleared`.
-  Today the panel observes the whole `@Observable` log, and a remote producer must not diff arrays.
-  The hook fires from the existing `append`, `retireRunningRow` and `clear` paths, and costs
-  nothing without subscribers.
-- **Snapshot.** The newest `tail` rows of the in-memory ring, plus lifetime per-kind totals, bytes
-  intercepted and the environment list. The snapshot does **no GRDB read**: the ring is already
-  hydrated.
-- **Resume.** `HydrashellEvent.seq` is *not durable* across launches (it is renumbered on reload),
-  so the epoch is `launchID:clearGeneration`. A matching epoch with `afterSeq ≥ oldest held seq`
-  sends only rows past `afterSeq`. Anything else sends a fresh snapshot.
-- **Coalescing** before `emit`, per view, over a 100 ms window (400 ms on the relay):
+**Producer** (`ShellViewProducer`, NucleicCore, main actor):
+
+- **Source.** `HydrashellEventLog.addObserver(for:_:)`, a per-session callback delivering
+  `.upserted([HydrashellEvent])` or `.reset`. It fires from `record` (one call per hydrashell
+  batch), from running-row retirement, and from `clear`/rehydration. It costs nothing without
+  observers. The panel's `@Observable` path is unchanged. A remote producer never diffs arrays.
+- **Snapshot.** The newest `tail` rows of the in-memory ring, plus lifetime per-kind totals, the
+  pipeline stages the rows name, and the environment list (every environment first, so indices are
+  stable). The snapshot does **no GRDB read**: the ring is already hydrated. A snapshot whose blob
+  would exceed `LiveViewLimits.maxFrameBlobBytes` drops its oldest half of rows until it fits.
+- **Epoch and resume.** `HydrashellEvent.seq` is *not durable* across launches (it is renumbered
+  on reload), so the epoch is the log's `launchID`. A resume position is deliberately ignored: the
+  producer keeps no history of what it sent, and a tail snapshot is cheaper than the bookkeeping
+  that would avoid one. Open, resume, `resync`, unpause-after-changes, a params change, a crossing
+  of the relay boundary in `pathChanged`, and a log `.reset` all send a fresh snapshot.
+- **Coalescing** before `emit`, per view. The window is 100 ms on a LAN path, 200 ms on a
+  budgeted local path, and 400 ms on the relay:
   - Multiple upserts of one `seq` collapse to the last. An `exec-start` that finishes inside the
-    window arrives as a single finished row. The running→finished rewrite is an upsert keyed by
-    `seq`, which is exactly how the local panel updates the row in place.
-  - Totals are sent once per window as absolute values, not increments, so a dropped window is
-    self-healing.
-  - A burst above 500 rows per window (a `find /` pipeline) collapses to the newest 500 plus a
+    window arrives as a single finished row. The running→finished rewrite keeps the row's `seq`, so
+    it is an upsert, which is exactly how the local panel updates the row in place.
+  - Totals are sent only when they changed since the last frame, as absolute values, not
+    increments, so a dropped window is self-healing.
+  - A burst above 500 pending rows (a `find /` pipeline) keeps the newest 500 plus a
     `gap: {count, fromSeq, toSeq}` marker. The panel renders the marker as "‹n› rows skipped while
     streaming". It can re-fetch them by resyncing, which sends a snapshot of the newest tail.
-- **Payload previews stay lazy.** Rows carry `previewHead` bytes (enough for a collapsed row),
-  `bytes`, `truncated` and `hash`. Expanding a row opens a one-shot
-  `com.nucleic.view.shell-payload {seq, epoch}` and receives the full redacted preview (≤ 64 KB,
-  already redacted in-guest per HYDRASHELL.md). Most previews are never expanded, so this removes
-  most shell-view bytes.
-- **Row wire shape** (CBOR int keys): seq, at (ms since epoch), env index (into the snapshot's
-  environment table; a delta adds new environments inline), shellID index (interned the same way),
-  kind, summary, detail?, details (the same enum the local panel lays out), previewHead?, bytes?,
-  truncated, hash?, isRunning. A typical `exec` row is about 120–200 bytes.
+  - **Credit.** When the sink reports congestion, the flush parks on `waitForCredit()` and keeps
+    accumulating, so a slow viewer gets fewer, larger deltas rather than a backlog.
+  - **Paused** (prefetch, or the panel is hidden): nothing is collected; unpausing sends one
+    snapshot if anything changed.
+  - Encoding and deflate run on a detached utility task, chained so frames stay in order. The
+    main actor only snapshots rows.
+- **Relay caps.** On a relayed path the snapshot tail is capped at 200 and `previewHead` at 160,
+  whatever the viewer asked for.
+- **Payload previews stay lazy.** Rows carry `previewHead` bytes (enough for a collapsed row, cut
+  on a character boundary), `previewMore`, `bytes`, `truncated` and `hash`. Expanding a row opens a
+  one-shot `com.nucleic.view.shell-payload {seq, epoch, deflate}` (`ShellPayloadProducer`), which
+  emits the full redacted preview (≤ 64 KB, already redacted in-guest per HYDRASHELL.md) as one
+  `replace` and finishes `complete`. A seq from another epoch is `notFound`. Most previews are
+  never expanded, so this removes most shell-view bytes.
+- **Row wire shape** (CBOR positional arrays, not keyed maps): seq, at (ms since epoch), env index
+  (into the snapshot's environment table; a delta appends new environments), shellID index
+  (interned the same way), kind, summary, detail?, details (the same enum the local panel lays out),
+  previewHead?, previewMore, bytes?, truncated, hash?, isRunning. Trailing fields a newer sender adds
+  decode as defaults on an older viewer. A typical `exec` row is about 100–180 bytes.
 
-**Viewer.** `HydrashellViewerPanel` currently reads `store.hydrashellEvents` directly. Refactor it to
-read through a `HydrashellFeed` protocol (`events`, `environments`, `stages(pipeline:)`, `totals`,
-`clear`), with two conformers: `LocalHydrashellFeed` (the existing log) and `RemoteHydrashellFeed`
-(folds snapshot and deltas from a `LiveView`, and stitches pipelines client-side using the same
-`HydrashellPipelineKey` logic). `HydrashellEventRow` is reused unchanged. The row's `worktreeRoot`
-comes from `SessionSummary.worktreePath` (a path on the owner), used only to shorten displayed
-paths. The remote **Clear** button hides rows locally. It does not clear the owner's log.
+**Viewer (as built).** Frame decoding and folding are shared. `ShellViewFrame(_:)` (in
+`NucleicLiveViews`) unpacks a frame into `.snapshot`, `.delta` or `.ignored` (an unknown kind from a
+newer host). `ShellViewTimeline` is a value type that folds those frames into a capped tail. A
+snapshot replaces everything. A delta from another epoch is dropped. Otherwise a delta upserts by
+`seq`, appends to the interned tables and accumulates gap counts until the next snapshot. The
+timeline also tracks the local **Clear** watermark, which a new epoch resets. Both viewers decode
+off the main actor and fold on it.
+
+- **Peer Mac.** `HydrashellViewerPanel` and the per-kind subtitles in `PaneledChatView` read
+  through the `HydrashellFeed` protocol (`events`, `environments`, `total`, `stages`, `clear`,
+  `loadPayload`). `HydrashellEventLog` conforms directly for owned chats.
+  `RemoteHydrashellFeed` serves peer-owned chats. `AppStore.hydrashellFeed(for:)` hands one out
+  per session, and panels retain and release it, so a view is open only while some panel shows
+  it. The remote feed rebuilds `HydrashellEvent`s from wire rows, so `HydrashellEventRow` and
+  client-side pipeline stitching are reused unchanged.
+- **iPhone.** `ShellLiveModel` wraps a `ShellViewTimeline` in a reopen loop that passes the resume
+  point and backs off from 1 s to 30 s. `ShellLiveSheet`, reached from the chat's ⋯ menu, shows
+  rows newest first. It offers the same filter groups as the Mac panel, fetches a row's full
+  payload when the row expands, and stays open only while the sheet is up and the app is active
+  (a `.task` keyed on `scenePhase`). The menu item appears only when the owning connection
+  advertises `canServeLiveViews` and the host's `com.nucleic.views` facet serves `shell`.
+
+The row's `worktreeRoot` comes from `SessionSummary.worktreePath` (a path on the owner), and is
+used only to shorten displayed paths. The remote **Clear** button hides rows locally; it does not
+clear the owner's log.
 
 ### 6.2 VM screen (`com.nucleic.view.vm-screen`)
 
-**Params:** `{ sessionID, vm: "mac"|"linux", maxPixelWidth, maxPixelHeight, maxFps?, codec: ["jpeg"] }`.
-The viewer sends its **pane size in device pixels**, and a `viewUpdate` when the pane resizes or
-goes fullscreen.
+**Params** (`VMScreenParams`): `{ maxPixelWidth, maxPixelHeight, maxFps?, codecs, optimize,
+needKeyframe? }`. The session comes from the open request. There is no VM selector: a session
+runs at most one guest at a time, and the host tracks whichever is up, naming it in
+`body.guest` (`"mac"` or `"linux"`). The viewer sends its **pane size in device pixels**, and a
+`viewUpdate` only when a resize crosses a tier (so a live window drag sends one update, not
+hundreds). `codecs` is the viewer's preference list: `["h264","jpeg"]` when optimizations are on,
+`["jpeg"]` when they are off. The host picks the first one it can produce and names it in
+`body.codec`. Out-of-range values are clamped; malformed ones fall back to defaults.
 
-**Host: `VMScreenCaptureHub`** (NucleicCore, new). This is the single owner of framebuffer
-capture per VM. It **replaces the direct polling** in `VMMonitorPanel` and `VMMonitorPiPController`,
-so local and remote consumers share one capture loop.
+**Host: `VMScreenCaptureHub`** (NucleicCore, `VMScreenProducer.swift`). There is one per session
+with remote views, created on the first open and dropped when its last producer leaves. It is
+the single capture loop for all of that session's remote views. The local panel and PiP keep
+their own loop, which a later phase can move onto the hub.
 
-- **Consumers** register with `{ tier, maxFps, paused }`: the local panel, the PiP, and each remote
-  view. The capture rate is `min(state ceiling, max over consumers of maxFps)`. The rate is **zero
-  when every consumer is paused or gone**, so no `cacheDisplay` calls happen at all. That subsumes
-  today's `VMMonitorPiPState.visibleSessionID` double-capture guard.
-- **State ceilings** (the existing overlay state): live 15 Hz, working-in-background 4 Hz, idle 0.5 Hz,
-  waiting or paused 0.5 Hz (the overlay badge rides in `body`).
-- **Tier ladder.** The requested size is quantized to the nearest ladder width at or above it:
-  **480, 800, 1280, 1920**. The relay caps at 800. N viewers therefore produce at most four encodes
-  per captured frame, typically one or two. Aspect ratio is preserved and there is never an upscale.
-- **Change detection.** After the (main-actor) capture, the hub computes a 64×40 luma thumbnail
-  off-main (~10 µs) and compares it to the last *emitted* thumbnail for each tier. If it is
-  unchanged (mean absolute difference below a threshold), the hub **encodes nothing and sends
-  nothing**. Every 5 s it sends a heartbeat `replace` with `{unchanged: true, overlay}` and no blob,
-  so the viewer's overlay and staleness indicator stay truthful. An agent staring at a static
+- **Demand-driven.** Each tick, the hub asks every subscribed producer whether it is ready for a
+  frame: not paused, not congested (optimizations on), and past its own `1/fps` pacing. With
+  none ready it captures nothing. With every producer paused the loop exits and costs nothing
+  until one resumes.
+- **State ceilings** (the existing overlay state): live 15 Hz, working-in-background 4 Hz,
+  waiting or paused 0.5 Hz. The overlay rides in `body.overlay`.
+- **No guest.** When no VM is running, or it has no picture yet, the producer sends one
+  `.event` with `status: notRunning | booting | noSignal`, sent only when the status changes, and
+  the hub re-checks once a second.
+- **Tier ladder** (`VMScreenTier`). The requested size is quantized to the nearest ladder width
+  at or above it: **480, 800, 1280, 1920**. The relay caps at 800. Aspect ratio is preserved,
+  dimensions are even, and there is never an upscale.
+- **Change detection** (optimizations on, `VMScreenChange`). With the capture, the hub computes
+  a 64×40 luma thumbnail off the main actor. Each producer compares it to the last thumbnail it
+  *sent*. If no thumbnail pixel moved past a small noise floor, it **encodes nothing and sends
+  nothing**. Captures of one framebuffer are deterministic, so the floor only absorbs scaling
+  jitter. It is deliberately not an average: a heartbeat carries no picture, so a small change an
+  average smoothed away (one typed character) would never reach the viewer. Every 5 s, or at once
+  when the overlay changes, the producer sends a heartbeat `.event` `{unchanged: true, overlay}`
+  with no blob, so the viewer's overlay and staleness stay truthful. An agent staring at a static
   dialog costs close to zero bytes.
-- **Credit-first capture.** Each remote consumer's loop is `await sink.waitForCredit()`, then take
-  the hub's latest frame for its tier (encoding lazily and at most once per tier per capture), then
-  `emit(.replace, blob: jpeg)`. A slow link lowers the effective fps. It never queues stale frames,
-  and the mux drops any superseded replace anyway.
-- **Path budgets:**
+- **Credit-first.** A congested producer declines the frame instead of capturing it, so a slow
+  link lowers the effective fps rather than queueing stale frames. Because a declined frame is
+  never encoded, the H.264 reference chain stays intact.
 
-  | Path | Max tier | Max fps | JPEG quality | Typical frame |
+#### H.264 (default codec)
+
+A desktop is mostly static with small moving regions (a cursor, a typing caret, a scrolling log),
+which is exactly where inter-frame coding wins. An H.264 P-frame for a caret blink is a few hundred
+bytes, where a JPEG re-sends the entire screen.
+
+- **One encoder per view** (`actor VMScreenEncoder`), fed by the session's shared capture hub.
+  Views of one session at the same tier are rare (one phone and one Mac is the common case), so
+  a per-view encoder keeps each view's reference chain, keyframes, and bitrate independent. It
+  also costs no more than a shared one would. The `VTCompressionSession` is configured with:
+  - `RealTime = true`, `AllowFrameReordering = false` (no B-frames, so no decode latency);
+  - `ProfileLevel = ConstrainedHigh_AutoLevel`, falling back to `Main_AutoLevel`;
+  - `EnableLowLatencyRateControl` in the encoder specification;
+  - `MaxKeyFrameIntervalDuration` of 10 s, with on-demand IDR through `ForceKeyFrame`;
+  - `AverageBitRate`, plus `DataRateLimits` at 1.5× the average per second, from the path
+    budget table below, and `ExpectedFrameRate` at the view's fps;
+  - BT.709 color tags.
+- **Scaling.** The captured `CGImage` is drawn at the tier's size, with CoreGraphics, into an
+  IOSurface-backed BGRA `CVPixelBuffer` from the session's pool. VideoToolbox converts it to YUV
+  on the media engine. The encode is synchronous: `EncodeFrame` then `CompleteFrames`, so one
+  capture produces one output with no callback bookkeeping. The session is rebuilt only when the
+  size changes; a bitrate or fps change is applied in place.
+- **Framing.** The output is AVCC (length-prefixed NAL units, the VideoToolbox default).
+  - An **IDR** is emitted as a `replace`. Its `blob` starts with the SPS and PPS, each behind a
+    2-byte big-endian length, followed by the frame's NAL units (`VMScreenH264`), so no
+    parameter set is ever base64'd. A `replace` drops any queued P-frames, which is exactly right.
+  - A **P-frame** is emitted as an `append`. The body carries `capturedAt` (ms).
+  - A new view, `resync()`, a size or guest change, a path budget change, unpausing, or an
+    `emit` the mux refused forces an IDR. A viewer's `needKeyframe` is honoured at most once a
+    second.
+- **Variable frame rate.** Change detection skips the encode entirely when the screen is static,
+  so a static screen costs zero bytes apart from the 5 s heartbeat (body only).
+- **Adaptive bitrate** (optimizations on, `VMScreenBitrateController`). Each frame the producer
+  records whether its view was congested. Once a second, if at least half the frames were,
+  it lowers the bitrate by 20%, floored at 25% of the path target. After 5 calm seconds it raises
+  the bitrate by 10%, up to the target.
+- **Viewer decode** (`VMScreenReceiver`, NucleicLiveViews, shared by the Mac and iOS). Both
+  platforms decode in hardware. `CMVideoFormatDescriptionCreateFromH264ParameterSets` builds the
+  format from the keyframe's parameter sets. The session is rebuilt only when they change. Each
+  frame goes through a `VTDecompressionSession` to a BGRA `CGImage`, off the main actor, which
+  both UIs draw as a plain image. A P-frame with no reference, or a decode error, makes the
+  receiver call `update` with `{needKeyframe: true}`, at most once a second.
+- **JPEG fallback.** When the viewer's list is `["jpeg"]` (optimizations off), or when no H.264
+  encoder can be created, each frame is an independent JPEG `replace` (`CGImageDestination`,
+  quality in the table below). A view with optimizations off also skips change detection and
+  adaptive bitrate, and sends every captured frame at the fps ceiling that its credit allows.
+  That is the "raw" mode the toggle promises.
+
+- **Path budgets** (fixed; not user-adjustable):
+
+  | Path | Max tier | Max fps | H.264 target | JPEG quality |
   | --- | --- | --- | --- | --- |
-  | LAN / tailnet / direct | 1920 (as requested) | 10 remote (15 local) | 0.65 | 60–180 KB at 1280 |
-  | Relay | 800 | **1** | 0.45 | 25–45 KB |
+  | LAN | 1920 (as requested) | 15 | 4 Mbps | 0.65 |
+  | Tailnet / direct | 1920 (as requested) | 10 | 2 Mbps | 0.6 |
+  | Relay | **800** | **1** | **256 kbps** | 0.45 |
 
-  At 1 fps and 800 px, a relayed viewer is about 35 KB/s worst case, inside the 64 KB/s relay
-  budget, with room left for a shell view. Change detection usually makes it far less.
-- **Body:** `{ w, h, capturedAt, overlay: "live"|"background"|"waiting"|"paused", vmState, unchanged? }`.
-  The viewer shows "updated ‹n› s ago" when heartbeats say the screen is unchanged.
-- **Future codecs (not in v1).** `codec` is negotiated as a list so a later version can add
-  `"tiles"` (64 px dirty tiles as `append` patches with a periodic keyframe `replace`, a large win
-  for terminal-like guests) or `"h264"` (VideoToolbox, which suits motion-heavy screens). v1 ships
-  JPEG plus change detection. That is simple, stateless, and resync-trivial.
+  On the relay, H.264 at 800 px and 1 fps averages about 5–15 KB/s on an active screen, against
+  about 35 KB/s for JPEG. Both fit inside the 64 KB/s relay budget, with room left for a shell view.
+- **Body** (`VMScreenHeader`): `{ kind: "vm-screen", codec, w, h, capturedAt, overlay:
+  "live"|"background"|"waiting"|"paused", guest: "mac"|"linux", keyframe?, unchanged?, status? }`.
+  A picture carries a blob. A heartbeat has `unchanged: true` and no blob. A `status` says there
+  is no picture. The producer's epoch is fixed for its life, so the viewer drops its decoder
+  state whenever the epoch changes.
 
-**Viewer.** `VMMonitorPanel` reads through a `VMScreenFeed` protocol with two conformers:
-`LocalVMScreenFeed`, a hub consumer, and `RemoteVMScreenFeed`. The panel's candidate VM names come
-from `MacVMManager.vmName(for:)` and `linuxVMName(for:)` locally. For a remote session they come
-from `body.vmState` after opening both `vm` kinds; the host immediately closes a VM that isn't
-running with `.notFound`. The embedded shell log is a second view, `shell` with `environment` set.
-The `panelRegionKinds` rule still hides it when a full Shell Viewer shares the region. Visibility
-drives `paused`: `WindowVisibilityReader` on the Mac, and `scenePhase` plus
-`onAppear`/`onDisappear` on iOS.
+**Viewer.** On the Mac, `VMMonitorPanel` for a peer-owned chat reads `RemoteVMScreenFeed`
+(`AppStore.remoteVMScreenFeed(for:)`, keyed and gated like the shell feed) instead of capturing.
+The panel maps the feed's picture, overlay, and status onto its existing stage and placeholders,
+and names the under-screen shell log's environment from `body.guest`. It holds the feed only while
+its window is on screen (`WindowVisibilityReader`). A detached feed pauses the view at once and
+closes it after a 20 s linger, so switching tabs resumes on the next keyframe rather than
+reopening. The stage's size in device pixels feeds `resize`, which reaches the host only on a
+tier change. On iOS, "Screen" in the chat's ⋯ menu opens `ScreenLiveSheet`, a full-screen cover
+with pinch-zoom (the stream's tier follows the stage size, not the zoom) and the same overlay
+labels. It is open only while the scene is active.
 
-## 7. Terminal (read-only mirror)
+## 7. Terminal (shared, interactive)
 
-Today a terminal is a **view-local PTY**. Each Terminal panel forks its own login shell in the
-worktree. A remote "terminal view" therefore mirrors **the owner's open terminal panels** for that
-session. It does not start a shell on the owner; that would be remote execution, which is out of
-scope.
+Today a terminal is a **view-local PTY**: each Terminal panel's `LocalProcessTerminalView` forks
+its own login shell in the worktree, and the shell dies with the view. For a remote device to type
+into "the same terminal" as the Mac, the PTY has to move out of the view.
 
-- **`TerminalMirrorRegistry`** (NucleicCore) keeps, for each live terminal
-  `(sessionID, panel instance id)`: a 256 KiB ring of raw output bytes, cols×rows, and a title. The
-  tap is a `LocalProcessTerminalView` subclass overriding `dataReceived(slice:)`, which records into
-  the ring and then calls super. Registration ends when the panel closes. **Nothing is recorded
-  until a first remote viewer subscribes to that session.** Before that, the tap is a single branch.
-- **Params:** `{ sessionID, terminalID? }`. The snapshot lists the session's live terminals and, for
-  the selected one, sends the ring (`replace`). Deltas are raw VT bytes (`append`), coalesced over
-  33 ms (250 ms on the relay). A resize is a small `replace` of the metadata. When the mux asks for
-  a resync (the viewer fell behind by more than the append cap), the producer sends the ring again.
-  Ring replay reconstructs the screen, because terminals are replayable byte streams.
-- **Scope:** **control**, plus an owner setting, *Settings → Devices → "Let paired devices watch
-  open terminals"* (default **on** for control-scope devices). A terminal is the user's personal
-  shell and can show things the transcript never did. A view-scope device gets `.forbidden`.
-- **Viewer:** the peer Mac renders with SwiftTerm `TerminalView` with input disabled. The iPhone
-  adds the **SwiftTerm** package (it supports UIKit) to the NucleicRemote target and renders
-  read-only with pinch-to-zoom. If the owner has no terminal open for the session, the viewer shows
-  "No terminal open on ‹host›". On a peer Mac, **opening a Terminal panel for a peer-owned chat now
-  shows this mirror** instead of the owner-only placeholder (SD08).
+- **`TerminalHost`** (NucleicCore, new). It owns the PTYs, keyed by `(sessionID, terminalID)`. It
+  spawns `$SHELL -l` in the session's worktree with the same environment the panel uses today,
+  through SwiftTerm's `LocalProcess` (already a root package dependency). For each terminal it
+  keeps a 256 KiB ring of raw output bytes, the current cols×rows, the title (OSC 0/2), and the
+  exit status. The shell lives until it exits, the user terminates it, or the chat is deleted. It
+  no longer dies when a panel closes. This is also a local improvement: reopening the Terminal
+  panel reattaches to the running shell instead of starting over.
+- **Local panel becomes a client.** `TerminalPanel` renders a plain SwiftTerm `TerminalView` fed
+  from `TerminalHost`: the ring on attach, then live bytes. Keystrokes go to `TerminalHost.write`.
+  `TerminalCommandBus` targets the host instead of a view. The local and remote paths therefore
+  share one implementation, and a local panel and a remote device attached to the same terminal
+  see exactly the same session.
+- **Params:** `{ sessionID, terminalID? | new: true, cols, rows }`.
+  - `terminalID` attaches to a running shell. With neither field set, the host attaches to the
+    session's most recently used terminal, or starts one if there are none.
+  - `new: true` starts a shell, up to 8 per session.
+  - The first frame is a `replace` holding the ring, prefixed with `ESC c` (RIS), so replay
+    reconstructs the screen on a clean emulator. The body lists the session's terminals
+    `[{id, title, isRunning}]`, so the viewer can offer a switcher.
+  - Deltas are raw VT bytes (`append`). When the mux asks for a resync, the producer sends the ring
+    again.
+- **Input** (`viewInput`, control scope plus the owner setting):
+  - `{op: "keys"}` with the bytes in `blob`, written verbatim to the PTY. The viewer's emulator
+    produces them, so bracketed paste, arrow keys and control keys behave as they do locally.
+  - `{op: "resize", cols, rows}`. The size of the **most recently active client** wins, as in
+    tmux's `latest` mode. A local panel counts as a client.
+  - `{op: "reply"}` with the bytes in `blob`: what the viewer's emulator sent back while it was
+    being fed, which answers a query in the output (cursor position, device attributes). Every
+    attached emulator answers the same query, so the host writes a reply only from the active
+    client. A viewer never replies to a replayed screen; that query was answered long ago.
+  - `{op: "terminate"}` sends SIGHUP to the shell's process group.
+- **Latency-aware coalescing.** Output is coalesced over 33 ms on a local path (250 ms on the
+  relay). If input arrived on this view in the last 250 ms, the window drops to 16 ms (50 ms on the
+  relay), so echo feels immediate while typing and bulk output (`cargo build`) is still batched.
+- **Scope:** **control**, plus an owner setting, *Settings → Devices → "Let paired devices use this
+  Mac's terminals"* (default **on**). A terminal is a personal shell. A view-scope device, or any
+  device while the setting is off, gets `.forbidden`.
+- **Viewer:** the peer Mac uses the same SwiftTerm `TerminalView` the local panel uses. The iPhone
+  adds the **SwiftTerm** package (it supports UIKit) to the NucleicRemote target. It gets the
+  system keyboard and SwiftTerm's accessory bar for Esc, Tab, Ctrl and the arrow keys. On a peer
+  Mac, **opening a Terminal panel for a peer-owned chat now attaches to the owner's shells** instead
+  of showing the owner-only placeholder (SD08).
 
-## 8. Files and Editor (read-only)
+**As built.**
+
+- `TerminalHost` / `SharedTerminal` (`Sources/NucleicCore/LiveViews/TerminalHost.swift`) own the
+  shells. The local panel (`LocalTerminalModel`) and each `TerminalViewProducer` are equal clients.
+  Closing a panel only detaches it. An exited shell stays listed while a client watches it, so
+  the viewer can read the last screen and the status. The panel shows "Shell exited with status N"
+  and a Restart button.
+- SwiftTerm's `LocalProcess.terminate()` cancels its own exit monitor, so `processTerminated`
+  never fires for a shell hung up from here. `SharedTerminal.terminate` records the exit itself,
+  then reaps the child in a detached task, escalating to SIGKILL after 5 s. A shell hung up from
+  here has no exit status. A shell that exits on its own reports its status, or 128 plus the
+  signal that killed it.
+- With no client attached, nothing would answer a cursor-position query (`ESC[6n`). Some shells,
+  hydrashell among them, give up and exit when that happens. So `SharedTerminal` answers
+  `ESC[1;1R` itself whenever it has no clients.
+- The viewer side is `RemoteTerminal` (`NucleicLiveViews`), shared by the peer-Mac panel and the
+  iOS `TerminalLiveSheet`. It keeps its own 256 KiB mirror, so a sheet or panel that comes and
+  goes rebuilds without asking the host. It merges runs of keystrokes into one input and a run of
+  resizes into the last one, and reconnects with 1–30 s backoff.
+- The owner switch is `TerminalSharingSettings.allowPairedDevicesKey`, in the Mac's *Settings →
+  Devices → Remote Panels*. When it's off, the facet stops listing the terminal and opens are
+  refused.
+
+## 8. Files and Editor (read and save)
 
 `com.nucleic.view.files` supports two request shapes:
 
@@ -428,29 +660,87 @@ scope.
   (`realpath`), the path must remain inside the worktree root. Otherwise the view closes with
   `.forbidden`. `.git/` internals are denied. Reads use the owner's worktree, so it must be
   provisioned; otherwise the view closes with `.notFound`.
-- **Viewer.** `FileExplorerPanel` and `EditorPanel` go through a `WorktreeFileSource` protocol
-  (local `FileManager` or remote). The editor is read-only for remote sessions: syntax highlighting
-  as today, no save, and a "Viewing ‹host›'s copy" chip.
+- **Save** (`viewInput` on a content view, control scope). The local editor's only write is
+  `save()`, so the remote gets exactly that: `{op: "save", baseSHA256, force?}`, with the full new
+  content in `blob` (zlib-compressed when optimizations are on).
+  - The producer hashes the file on disk. If the hash differs from `baseSHA256` and `force` is not
+    set, it answers with an `event` frame `{op: "save", result: "conflict", sha256, mtime}` and
+    writes nothing.
+  - Otherwise it writes atomically (the same `write(to:atomically:)` the local editor uses) and
+    answers `{op: "save", result: "ok", sha256, mtime}`.
+  - The same confinement applies. A path the save would create must have an existing parent inside
+    the worktree.
+  - On a conflict the editor shows **Reload** (discard local edits, take the owner's copy) or
+    **Overwrite** (resend with `force: true`).
+  - A live content view suppresses the watcher echo of its own save.
+- **Host.** `FilesListingProducer` (one-shot) and `FilesContentProducer` are in
+  `NucleicCore/LiveViews/FilesViewProducer.swift`. `WorktreeConfinement` resolves paths and
+  `FilesDisk` does the reads and saves, off the main actor. A content read carries its `sha256`
+  only when it is whole; a truncated or binary read is never `writable`. `writable` also requires
+  the viewer's scope to be at least control. On non-Darwin hosts the watcher falls back to a 2 s
+  poll.
+- **Viewer.** `RemoteWorktreeFiles` and `RemoteFileDocument` (in `NucleicLiveViews/RemoteFiles.swift`)
+  are shared by the Mac and the phone.
+  - `list(path)` opens a listing view and returns its one frame.
+  - A `RemoteFileDocument` keeps a live content view open while a task runs it, and reconnects
+    with backoff.
+  - `save(data, base:, force:)` sends the input and awaits the matching `saveResult` or
+    `inputRejected` event, keyed by `inputSeq`.
+- **Mac.** `FileSelectionStore` holds a `Target`: either `.local(URL)` or `.remote(RemoteFileRef)`.
+  - For a peer-owned chat, `FileExplorerPanel` draws a `RemoteFileTree`. It lists each directory
+    when it opens, and lists it again when it reopens.
+  - `EditorModel` gains a remote backing:
+    - While the buffer is clean, it follows the document.
+    - Once the buffer has edits, it notes that the host's copy changed instead.
+    - Save sends the buffer's base hash. A conflict offers **Reload** and **Overwrite**.
+    - The header shows a network chip, "Editing ‹host›'s copy".
+  - Highlighting, preview and ⌘S behave as they do locally. Save is disabled while the host says
+    the file isn't writable.
+  - Several Editor panels on one file share one live view, and the last panel to leave closes it.
+- **Phone.** The ⋯ menu has a **Files** sheet (`FilesLiveSheet`) with a navigation stack of
+  directories (pull to refresh). A file opens live in a monospaced editor:
+  - **Save** appears only when the file is writable.
+  - A conflict raises a Reload/Overwrite alert.
+  - A file that isn't writable is shown read-only, with a note explaining why.
 
 ## 9. Workers, Plan, Pull Request (no new stream)
 
 These panels are served by the **unified projection** and session facets that are already mirrored.
 
-- **Workers.** Fix A06/A07/A09/A10/A12. Replace `WorkersPanel`'s owner-only reads (`store.activity`,
-  `store.workerLockEvents`, `store.openSession`) with projection-derived fields
-  (`openProjection.workerTree`, worker rows' status and step from the `com.nucleic.session`
-  Orchestra facets, and lock state from the Hydrangea lock fold, which peers already observe). On
-  iOS, add a Workers list to `SessionDetailView` built from `NucleicWorkerTree`.
-- **Plan.** It already works on peer Macs. On iOS, add a Plan tab rendering the latest
-  `ExitPlanMode` card and the plan's to-dos from the transcript. Answering goes through the existing
-  `approvalRespond`.
-- **Pull Request.** Extend the `com.nucleic.session` facet (additive, `decodeIfPresent`) with
-  `pullRequest: { number, url, state, title, isDraft, checks: "pass"|"fail"|"pending"|nil }`,
-  resolved on the owner by `PullRequestChatLinks.pullRequest(for:live:)`. It rides the existing
-  `sessionUpdated` path, so nothing new streams. A peer Mac with GitHub auth renders the full
-  `PullRequestDetailView` using the owner's repo slug and number through its **own** `gh`. The
-  iPhone shows a summary card with "Open on GitHub". PR diff and discussion are not proxied through
-  the owner.
+All three ride the `com.nucleic.session` facet. The owner already broadcasts `sessionUpdated` on
+every event batch, so the new fields add a few dozen bytes to frames that were going out anyway.
+Every new field is optional and decoded leniently: a malformed field reads as absent, and an older
+peer ignores it.
+
+- **Workers.** The worker tree, status and Orchestra placement already came from the projection.
+  Two owner-only reads needed the facet, because a peer never receives a worker's events:
+  - `workerActivity` (`NucleicWorkerActivityFacet`: `kind`, `verb`, `detail`, `toolName`,
+    `sinceMs`) is the owner's `SessionActivity`. `WorkersPanel` prefers the local reading and falls
+    back to the facet (`SessionActivity(facet:)`).
+  - `workerLocks` (`[NucleicWorkerLockFacet]`) is the worker's own lock trail, the newest
+    `NucleicSessionFacet.workerLockLimit` (16) moments. The ledger fold can't be used here: the
+    supervisor holds the ledger's locks, so the fold can't attribute them to a worker. The owner
+    collects each worker's `note.lock` moments in `ingestUI`. The trail starts empty after the
+    owner relaunches, until the worker takes its next lock.
+  - On iOS, `SessionDetailView`'s menu gains **Workers** (a sheet listing the chat's workers with
+    status, live line, placement and the latest held or awaited lock).
+- **Plan.** It already works on peer Macs: `openTranscript`/`openApprovals` are populated for a
+  peer chat and `respondToOpenApproval` routes to the owner. On iOS, the menu gains **Plan**, which
+  renders the newest `ExitPlanMode` card from the transcript. A plan still awaiting review is
+  answered from the chat bar's existing plan card.
+- **Pull Request.** `pullRequest` (`NucleicPullRequestFacet`: `number`, `title`, `state`
+  (`open|draft|merged|closed`), `checks` (`pass|fail|pending`), `url`, `repo`, `host`) is resolved
+  on the owner from its GitHub snapshot. It uses the same branch-then-number join as
+  `PullRequestChatLinks` (`Session.pullRequestLinkBranches` / `pullRequestLinkNumbers`). The owner
+  republishes a session's summary when its GitHub poll changes that session's PR facet; the
+  republish is coalesced and diffed per session.
+  - A peer Mac's `PullRequestPanel` falls back to the facet whenever local resolution finds nothing,
+    which is always the case for a peer chat's stand-in `Session`. If a local project's GitHub
+    remote matches `host` + `repo`, the full `PullRequestDetailView` opens through **this** Mac's
+    GitHub access. Otherwise a summary card links to GitHub. The panel header shows `#N · State`
+    from the facet.
+  - On iOS, the menu gains **Pull Request #N** with a summary sheet and "Open on GitHub".
+  - The PR's diff and discussion are never proxied through the owner.
 
 ## 10. Client UX
 
@@ -466,6 +756,25 @@ which sends a `viewUpdate` with the larger pixel size to lift the tier. Views cl
 pause when the app is backgrounded. Nothing is persisted: `SessionCache` does not store view data,
 so previews and file contents live only in memory.
 
+### 10.1 "Optimize remote streaming" toggle
+
+This is a single setting on the **viewing** device, because that is where the user notices
+quality and cost. It lives in Mac *Settings → Devices* and in the iPhone `SettingsView`, and it is
+**on by default**. It travels in each view's params (`optimize: true|false`, plus `codecs` for the
+VM screen). The owner honours it per view, so two viewers can choose differently.
+
+| Optimization | On (default) | Off |
+| --- | --- | --- |
+| VM codec | H.264, hardware encode and decode | JPEG per frame |
+| VM change detection and heartbeats | skip static frames | send every captured frame |
+| VM adaptive bitrate | on | fixed quality |
+| zlib on text blobs (shell rows, VT bytes, file content) | on | off |
+
+The **structural** efficiencies are always on, because turning them off would only waste resources:
+batching, credit windows, pausing hidden views, lazy shell previews, the tier ladder, server-side
+filtering, and the fixed relay caps. The toggle exists for troubleshooting (a decoder bug, a
+screen that H.264 renders badly) and for users who prefer JPEG's per-frame sharpness on a fast LAN.
+
 ## 11. Resource and bandwidth budget
 
 | Situation | Owner CPU | Bytes on the wire |
@@ -473,21 +782,29 @@ so previews and file contents live only in memory.
 | No remote viewer | unchanged from today (hooks are idle branches) | 0 |
 | Shell view, busy agent (~50 events/s) | project ~50 rows/s from the ring | ~100 ms batches of ~5 rows ≈ 10 KB/s LAN; relay 400 ms batches, same bytes, 2.5 frames/s |
 | VM view, static screen | 0.5 Hz capture + 64×40 luma diff | heartbeat only (≈100 B / 5 s) |
-| VM view, active screen, LAN, 1280 px | ≤10 captures/s, 1 encode per tier | ≤1.5 MB/s, credit-limited to the viewer's render rate |
-| VM view, relay | ≤1 capture/s, 800 px, q0.45 | ≤45 KB/s (budget 64 KB/s per connection) |
-| Terminal, `cargo build` spew | ring append only | ~33 ms batches; relay 250 ms; resync instead of backlog |
-| 3 viewers on one VM + local panel | **one** capture loop, ≤4 encodes | per-viewer, independently flow-controlled |
+| VM view, active screen, LAN, 1280 px, H.264 | ≤15 captures/s, 1 hardware encode per tier | ≤4 Mbps (~0.5 MB/s), typically far less (JPEG: ≤1.5 MB/s) |
+| VM view, relay, H.264 | ≤1 capture/s, 800 px | ~5–15 KB/s, cap 256 kbps (JPEG: ≤45 KB/s); budget 64 KB/s per connection |
+| Terminal, `cargo build` spew | ring append only | ~33 ms batches, zlib 3–6×; relay 250 ms; resync instead of backlog |
+| Terminal, interactive typing | PTY write | 16 ms echo batches (50 ms relay), a few hundred bytes each |
+| 3 viewers on one VM + local panel | **one** capture loop, ≤4 shared encoders | per-viewer, independently flow-controlled |
 
 ## 12. Security and privacy
 
 - Everything rides the existing Noise SecureChannel. The relay sees only frame sizes and timing.
   (VM frame sizes leak coarse screen activity to the relay operator; this is accepted, and change
   detection reduces it.)
-- Scope floor view, raised to control for the terminal plus the owner setting. Files are confined
-  to the worktree, `.git/` is denied, and reads have size caps. Shell previews are already redacted
-  in-guest; the lazy full-payload fetch serves the same redacted text.
-- View-only. There is no input path: `LiveViewUpdate.params` is validated per namespace and never
-  carries pointer, key or PTY input.
+- The read floor is view scope, raised to control for the terminal, which also needs the owner
+  setting. **All input is control scope**, enforced by Hydrangea before any producer sees it; this
+  is the same bar `appRequest` already sets for sending prompts and approving tools. Files are
+  confined to the worktree, `.git/` is denied for both read and save, and reads and saves have
+  size caps. Shell previews are already redacted in-guest; the lazy full-payload fetch serves the
+  same redacted text.
+- The VM screen stays view-only: there is no pointer or key input into a VM, matching the local
+  panel. `LiveViewUpdate.params` is validated per namespace and never carries input.
+- The terminal gives a control-scope device a shell as the owner's user. That is equivalent to what
+  control scope already allows (a prompt to the agent can run commands), but it is direct. Hence
+  the owner setting, which is on by default but explicit, and the per-terminal list on the owner
+  showing which device is attached.
 - The phone keeps nothing on disk. A peer Mac keeps nothing either: remote feeds are not written to
   its own `nash_event` table.
 
@@ -505,19 +822,42 @@ so previews and file contents live only in memory.
 ## 14. Implementation phases
 
 1. **Hydrangea primitive.** DTOs and twins, envelope tags, capability bits, `LiveViewMux` in both
-   `ConnectionHandler` twins, the delegate slot and server wiring, the `SyncClient.openView` API,
-   48 fixture files, and `ProtocolProjectionVectorTests`. Mux tests: credit window, replace-drops,
-   append-cap resync, batching, relay budget, the view cap, disconnect teardown, and the scope floor.
-   Run the convergence gate.
+   `ConnectionHandler` twins, the delegate slot and server wiring, the `SyncClient.openView` API
+   (with input), 56 fixture files, and `ProtocolProjectionVectorTests`. Mux tests: credit window,
+   replace-drops, event survival, append-cap resync, batching, relay budget, the view cap,
+   disconnect teardown, the read floor, and the input floor. Run the convergence gate.
+   *Status: landed in both twins.* `LiveViewSyncTests` (end-to-end tests over a paired
+   host/client), the ABI corpus, the `ProtocolProjectionVectorTests` live-view vectors (resume,
+   every frame mode with and without a blob, the hello bit, enum spellings), and the convergence
+   and purity gates all pass.
 2. **Shell Viewer.** The `NucleicLiveViews` module, the log subscription hook, `ShellViewProducer`
    and the payload one-shot, the `HydrashellFeed` refactor, the peer-Mac panel, and the iOS Shell
-   view.
-3. **VM Monitor.** `VMScreenCaptureHub` (migrate the local panel and PiP onto it first, with no
-   remote behaviour change, and verify one capture loop in Instruments), the tier ladder, change
-   detection, the remote producer, and the peer-Mac and iOS Screen views.
-4. **Workers, Plan, PR.** Projection-backed Workers fixes, the PR facet, iOS tabs.
-5. **Files and Editor.** Producer with confinement, `WorktreeFileSource`, read-only editor chrome.
-6. **Terminal mirror.** Registry and tap, owner setting, SwiftTerm on iOS.
+   view. *Status: landed.* The "Optimize remote streaming" toggle (`RemoteStreamingSettings`,
+   default on) is in Mac Settings and on iOS. `ShellLiveViewTests` and the `NucleicLiveViews`
+   tests (codec, schema, timeline) pass, and the app and the iOS target build.
+3. **VM Monitor.** `VMScreenCaptureHub`, the tier ladder, change detection, the JPEG and H.264
+   encoders, the shared decoder, adaptive bitrate, and the peer-Mac and iOS Screen views.
+   *Status: landed.* The `VMScreenSchemaTests` (params, tiers, budgets, keyframe packing, the
+   change metric, bitrate control) pass, and the app and the iOS target build. The local panel and
+   PiP still run their own capture loop; moving them onto the hub is follow-up work with no
+   remote effect.
+4. **Workers, Plan, PR.** The worker activity, lock trail and PR facets, the peer-Mac Workers and
+   PR fallbacks, and the iOS Workers, Plan and PR sheets. *Status: landed.* The facet round-trip
+   and lenient-decode tests, `SessionActivityFacetTests`, `PullRequestChatLink` and the ABI corpus
+   pass, and the app and the iOS target build.
+5. **Files and Editor.** Producer with confinement, save with conflict detection, the shared
+   `RemoteWorktreeFiles` / `RemoteFileDocument` viewer, the Mac remote tree and editor backing,
+   and the iOS Files sheet. *Status: landed.* `FilesViewSchemaTests` (params clamping, save
+   round-trip, listing order and cap, frame decoding) and `FilesLiveViewTests` (confinement
+   including symlink escapes and `.git`, reads, and base-checked saves) pass, and the app and the
+   iOS target build.
+6. **Terminal.** `TerminalHost` (move the local panel onto it first, with no remote behaviour
+   change), then the producer with input, the owner setting, and SwiftTerm on iOS.
+   *Status: landed.* The local panel runs on `TerminalHost`. The peer-Mac panel attaches to the
+   owner's shells, and the iOS Terminal sheet is in the chat's ⋯ menu. `TerminalViewSchemaTests`
+   (params, inputs including `reply`, frames, the output ring, the title scanner, the facet) and
+   `TerminalHostTests` (a shared shell, active-client sizing, numbering, pruning, exit status, the
+   cap, the unattended cursor query) pass, and the app and the iOS target build.
 
 Each phase ships behind its own facet entry (§5.1), so phases can land independently.
 
@@ -531,10 +871,12 @@ Each phase ships behind its own facet entry (§5.1), so phases can land independ
 - Manual: a peer Mac and an iPhone watching a macOS VM agent over LAN, then forced relay. Instruments
   on the owner confirms one capture loop with 0 captures when all viewers are hidden.
 
-## 16. Open questions
+## 16. Resolved questions
 
-1. **Terminal default.** "Let paired devices watch open terminals" is on by default for
-   control-scope devices. Should it default to off?
-2. **Relay VM budget.** Is the proposed 1 fps / 800 px / 64 KB/s-per-connection cap right, or should
-   the relay tier be user-adjustable per device?
-3. **Tile/H.264 codec.** Worth scheduling after v1 telemetry, or only if relay users complain?
+1. **Terminal default.** On by default. Paired control-scope devices get full interactive shells
+   (§7), and the Editor gets save (§8), so that remote feels identical to local.
+2. **Relay VM budget.** 800 px, 1 fps, 64 KB/s per connection, and H.264 at 256 kbps. These are
+   fixed and not user-adjustable.
+3. **Codec.** H.264 ships as the default, with change detection, adaptive bitrate and text
+   compression. A viewer-side toggle, on by default, falls back to plain JPEG (§10.1). Dirty-tile
+   coding stays a possible later codec; `codecs` is already negotiated as a list.

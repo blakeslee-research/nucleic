@@ -238,3 +238,22 @@ extension CBORValue {
         return sign == 1 ? -value : value
     }
 }
+
+/// Bytes that `CBOREncoder` writes as a CBOR byte string (major 2) rather than `Data`'s default
+/// `Codable` form, an array of integers that costs up to two bytes per byte. Opt-in per field,
+/// because the default form is wire contract for every existing `Data` field. Other coders see
+/// plain `Data` — base64 under `JSONEncoder`. Decoding also accepts the integer-array form.
+public struct CBORByteString: Sendable, Codable, Equatable {
+    public let data: Data
+
+    public init(_ data: Data) { self.data = data }
+
+    public init(from decoder: Decoder) throws {
+        data = try decoder.singleValueContainer().decode(Data.self)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(data)
+    }
+}

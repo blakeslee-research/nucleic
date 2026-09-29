@@ -31,6 +31,27 @@ actor HydrangeaNodeClientLease {
         await node?.closeRemoteSession(generationID: generationID)
     }
 
+    func openLiveView(
+        namespace: String,
+        sessionID: SessionID?,
+        params: JSONValue = .null,
+        resume: LiveViewResume? = nil,
+        paused: Bool = false,
+        on deviceID: String
+    ) async throws -> LiveView {
+        guard let node else {
+            throw WireError(code: .unsupported, message: "node client unavailable")
+        }
+        return try await node.openLiveView(
+            namespace: namespace,
+            sessionID: sessionID,
+            params: params,
+            resume: resume,
+            paused: paused,
+            on: deviceID,
+            generationID: generationID)
+    }
+
     func sendRemoteInput(
         _ input: AgentInput,
         to sessionID: SessionID,
@@ -176,6 +197,34 @@ extension HydrangeaNode {
             return
         }
         await client.runtime.closeRemoteSession()
+    }
+
+    /// A view opened by a generation that was replaced mid-open is closed rather than handed
+    /// back, like `openRemoteSession`'s subscription.
+    func openLiveView(
+        namespace: String,
+        sessionID: SessionID?,
+        params: JSONValue,
+        resume: LiveViewResume?,
+        paused: Bool,
+        on deviceID: String,
+        generationID: UInt64
+    ) async throws -> LiveView {
+        guard let client = currentCommittedClient(expectedGenerationID: generationID) else {
+            throw WireError(code: .unsupported, message: "node client generation retired")
+        }
+        let view = try await client.runtime.openLiveView(
+            namespace: namespace,
+            sessionID: sessionID,
+            params: params,
+            resume: resume,
+            paused: paused,
+            on: deviceID)
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else {
+            await view.close()
+            throw WireError(code: .unsupported, message: "node client generation retired")
+        }
+        return view
     }
 
     func sendRemoteInput(

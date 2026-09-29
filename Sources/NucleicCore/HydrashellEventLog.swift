@@ -430,6 +430,24 @@ public final class HydrashellEventLog {
     /// worth paying only once a meaningful amount of new payload has landed.
     private static let sweepInterval = 8 * 1024 * 1024
 
+    // MARK: Observers
+
+    /// What changed in one session's log, for a consumer that can't diff `@Observable` state —
+    /// the remote shell view (docs/REMOTE_LIVE_VIEWS.md §6.1), which streams exactly the rows
+    /// that landed instead of re-sending the ring every time it moves.
+    public enum Change: Sendable {
+        /// Rows that landed, in order: new rows, and in-flight rows rewritten in place by their
+        /// completion (same `seq`). Totals and environments may have moved with them.
+        case upserted([HydrashellEvent])
+        /// The ring changed wholesale — cleared, forgotten, or history restored ahead of it. A
+        /// consumer re-reads the session rather than patching.
+        case reset
+    }
+
+    /// Per-session change handlers. Ignored by observation: registering a remote viewer must not
+    /// invalidate the local panel.
+    @ObservationIgnored private var observers: [SessionID: [UUID: @MainActor (Change) -> Void]] = [:]
+
     public init(
         capacity: Int = 1000, pipelineCapacity: Int = 256,
         store: (any HydrashellEventPersisting)? = nil, retention: HydrashellRetention = HydrashellRetention(),
@@ -473,6 +491,27 @@ public final class HydrashellEventLog {
     /// a pipe row that names no stages yet, and let it fill in.
     public func stages(for sessionID: SessionID, pipeline: HydrashellPipelineKey) -> [Int: HydrashellPipelineStage] {
         pipelines[sessionID]?.stages[pipeline] ?? [:]
+    }
+
+    /// Call `handler` with every change to this session's log until ``removeObserver(_:for:)``.
+    /// Delivered synchronously on the main actor, after the change has landed.
+    @discardableResult
+    public func addObserver(
+        for sessionID: SessionID, _ handler: @escaping @MainActor (Change) -> Void
+    ) -> UUID {
+        let token = UUID()
+        observers[sessionID, default: [:]][token] = handler
+        return token
+    }
+
+    public func removeObserver(_ token: UUID, for sessionID: SessionID) {
+        observers[sessionID]?.removeValue(forKey: token)
+        if observers[sessionID]?.isEmpty == true { observers.removeValue(forKey: sessionID) }
+    }
+
+    private func notify(_ sessionID: SessionID, _ change: Change) {
+        guard let handlers = observers[sessionID] else { return }
+        for handler in handlers.values { handler(change) }
     }
 
     /// Record one emission, projecting the wire `Kind` onto the flat row shape.
@@ -530,6 +569,7 @@ public final class HydrashellEventLog {
             }
         }
         if let trimmedFrom { pruneRunningRows(sessionID: sessionID, below: trimmedFrom) }
+        notify(sessionID, .upserted(landed))
         return landed
     }
 
@@ -661,6 +701,7 @@ public final class HydrashellEventLog {
         // un-flushed rows here and deleting *behind* a flush is what orders the two.
         pending.removeAll { $0.sessionID == sessionID }
         delete(sessionID)
+        notify(sessionID, .reset)
     }
 
     /// Forget a session entirely (it was deleted). Its stored history goes with it — nothing can
@@ -675,6 +716,7 @@ public final class HydrashellEventLog {
         hydrated.remove(sessionID)
         pending.removeAll { $0.sessionID == sessionID }
         delete(sessionID)
+        notify(sessionID, .reset)
     }
 
     // MARK: - Durable feed (docs/HYDRASHELL.md §9.4)
@@ -698,7 +740,11 @@ public final class HydrashellEventLog {
             let records = try? await store.loadHydrashellEvents(
                 sessionID: sessionID, excludingLaunch: launchID, limit: room),
             !records.isEmpty
-        else { return }
+        else {
+            if priorTotalsBySession[sessionID]?.isEmpty == false { notify(sessionID, .reset) }
+            return
+        }
+        defer { notify(sessionID, .reset) }
         // One contiguous descending block, assigned ascending within itself, so restored rows read
         // in the order they happened and still sort below every live row.
         let base = nextHistorySeq - UInt64(records.count) + 1

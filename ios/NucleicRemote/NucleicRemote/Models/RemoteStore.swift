@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import SwiftUI
+import NucleicLiveViews
 import NucleicProtocol
 import NucleicTailnet
 #if canImport(UIKit)
@@ -1082,6 +1083,43 @@ final class RemoteStore: ObservableObject {
         return ordered.first { $0.sessions.contains { $0.sessionID == id && $0.movedTo == nil } }
             ?? ordered.first { $0.sessions.contains { $0.sessionID == id } }
     }
+    /// Whether the Mac running `id` serves `panel` as a live view this build can read — what the
+    /// ⋯ menu checks before offering the panel. False in demo mode (there is no host).
+    func servesLiveView(_ panel: KeyPath<NucleicViewsFacet, Int?>, session id: SessionID) -> Bool {
+        connection(owningSession: id)?.servesLiveView(panel) == true
+    }
+
+    /// Opens live views of `id`'s panels on the Mac running it. Resolved per open, so a reopen
+    /// after a reconnect (or after the chat moved Macs) lands on the current owner's connection.
+    func liveViewOpener(session id: SessionID) -> LiveViewOpener {
+        { [weak self] namespace, params, resume in
+            guard let conn = await self?.connection(owningSession: id) else {
+                throw WireError(code: .unknownSession, message: "no host runs this chat")
+            }
+            return try await conn.openLiveView(
+                namespace: namespace, sessionID: id, params: params, resume: resume)
+        }
+    }
+
+    /// `id`'s worktree on the Mac running it — listed, read and saved through the Files live view.
+    func worktreeFiles(session id: SessionID) -> RemoteWorktreeFiles {
+        RemoteWorktreeFiles(
+            hostID: connection(owningSession: id)?.hostID ?? "", sessionID: id,
+            opener: liveViewOpener(session: id))
+    }
+
+    /// One of `id`'s shells on the Mac running it, through the Terminal live view.
+    func remoteTerminal(session id: SessionID) -> RemoteTerminal {
+        RemoteTerminal(
+            hostID: connection(owningSession: id)?.hostID ?? "", sessionID: id,
+            opener: liveViewOpener(session: id))
+    }
+
+    /// The name of the Mac running `id`, for "on ‹Mac›" copy.
+    func hostName(owningSession id: SessionID) -> String? {
+        connection(owningSession: id)?.hostName
+    }
+
     private func connection(owningProject id: ProjectID) -> HostConnection? {
         orderedConnections.first { $0.dashboard.projects.contains { $0.id == id } }
     }
@@ -3091,7 +3129,10 @@ final class RemoteStore: ObservableObject {
              .updateSettings,
              // Hydrangea direct handshake (SYNC §3.3) goes straight to the owning
              // `HostConnection`'s `SyncClient` from the upgrade driver — never routed here.
-             .directOffer, .directSelect:
+             .directOffer, .directSelect,
+             // Live views ride the owning connection's `SyncClient` (`openView`), which
+             // multiplexes and acks them itself (docs/REMOTE_LIVE_VIEWS.md §4) — never routed here.
+             .viewOpen, .viewUpdate, .viewInput, .viewAck, .viewClose:
             break
         }
     }
@@ -3325,7 +3366,9 @@ final class RemoteStore: ObservableObject {
              // `syncedSettings` mirror is already updated optimistically by `updateSyncedSettings`.
              .updateSettings,
              // Hydrangea direct handshake (SYNC §3.3) — demo has no real relay session to upgrade.
-             .directOffer, .directSelect:
+             .directOffer, .directSelect,
+             // Live views — demo has no host to serve them; the panel menu items stay hidden.
+             .viewOpen, .viewUpdate, .viewInput, .viewAck, .viewClose:
             break  // passive / already handled by the seeded fixtures (demo has no mesh peers)
         }
     }

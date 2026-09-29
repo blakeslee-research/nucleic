@@ -266,6 +266,16 @@ public enum ClientMsg: Sendable, Equatable {
     case agentLoginCancel(String)
     /// A schema-blind application request. The namespace owns and interprets the complete body.
     case appRequest(namespace: String, body: JSONValue)
+    /// Open a live view (docs/REMOTE_LIVE_VIEWS.md §4). Sent only to a host advertising
+    /// `canServeLiveViews`; view scope is the floor, and the producer may demand more.
+    case viewOpen(LiveViewOpen)
+    /// Change an open view's parameters or pause state.
+    case viewUpdate(LiveViewUpdate)
+    /// Input into an open view — keystrokes, a resize, a save. Control scope.
+    case viewInput(LiveViewInput)
+    /// Return credit for consumed frames, possibly across several views.
+    case viewAck(LiveViewAck)
+    case viewClose(LiveViewClose)
 }
 
 /// Host → Client messages (SYNC_PROTOCOL §5.2). Forward-compatible: unknown tags decode to
@@ -469,6 +479,11 @@ public enum HostMsg: Sendable, Equatable {
     /// A schema-blind application event. Correlation, when needed, lives inside the body.
     case appEvent(namespace: String, body: JSONValue)
 
+    /// Frames for one or more open live views, sealed as one message per mux flush.
+    case viewFrames(LiveViewFrameBatch)
+    /// The host ended a live view. Sent only to a client advertising `canReceiveLiveViews`.
+    case viewClosed(LiveViewClosed)
+
     case error(WireError)
     case pong
     /// An unrecognized future message tag (forward-compat); the client ignores it.
@@ -548,6 +563,8 @@ private enum EnvelopeKey: String, CodingKey {
     case direct, reason
     // Remote agent sign-in (docs/REMOTE_AGENT_LOGIN.md).
     case agentLogin, requestID, authStatus
+    // Live views (docs/REMOTE_LIVE_VIEWS.md §4).
+    case view
 }
 
 extension ClientMsg: Codable {
@@ -745,6 +762,11 @@ extension ClientMsg: Codable {
             self = .appRequest(
                 namespace: try c.decode(String.self, forKey: .namespace),
                 body: try c.decode(JSONValue.self, forKey: .body))
+        case "viewOpen": self = .viewOpen(try c.decode(LiveViewOpen.self, forKey: .view))
+        case "viewUpdate": self = .viewUpdate(try c.decode(LiveViewUpdate.self, forKey: .view))
+        case "viewInput": self = .viewInput(try c.decode(LiveViewInput.self, forKey: .view))
+        case "viewAck": self = .viewAck(try c.decode(LiveViewAck.self, forKey: .view))
+        case "viewClose": self = .viewClose(try c.decode(LiveViewClose.self, forKey: .view))
         case let other:
             throw DecodingError.dataCorruptedError(
                 forKey: .t, in: c, debugDescription: "Unknown ClientMsg \(other)")
@@ -979,6 +1001,16 @@ extension ClientMsg: Codable {
             try c.encode("appRequest", forKey: .t)
             try c.encode(namespace, forKey: .namespace)
             try c.encode(body, forKey: .body)
+        case .viewOpen(let open):
+            try c.encode("viewOpen", forKey: .t); try c.encode(open, forKey: .view)
+        case .viewUpdate(let update):
+            try c.encode("viewUpdate", forKey: .t); try c.encode(update, forKey: .view)
+        case .viewInput(let input):
+            try c.encode("viewInput", forKey: .t); try c.encode(input, forKey: .view)
+        case .viewAck(let ack):
+            try c.encode("viewAck", forKey: .t); try c.encode(ack, forKey: .view)
+        case .viewClose(let close):
+            try c.encode("viewClose", forKey: .t); try c.encode(close, forKey: .view)
         }
     }
 }
@@ -1110,6 +1142,9 @@ extension HostMsg: Codable {
             self = .appEvent(
                 namespace: try c.decode(String.self, forKey: .namespace),
                 body: try c.decode(JSONValue.self, forKey: .body))
+        case "viewFrames":
+            self = .viewFrames(try c.decode(LiveViewFrameBatch.self, forKey: .view))
+        case "viewClosed": self = .viewClosed(try c.decode(LiveViewClosed.self, forKey: .view))
         case "error": self = .error(try WireError(from: decoder))
         case "pong": self = .pong
         default: self = .unknown(tag)  // forward-compatible
@@ -1258,6 +1293,10 @@ extension HostMsg: Codable {
             try c.encode("appEvent", forKey: .t)
             try c.encode(namespace, forKey: .namespace)
             try c.encode(body, forKey: .body)
+        case .viewFrames(let batch):
+            try c.encode("viewFrames", forKey: .t); try c.encode(batch, forKey: .view)
+        case .viewClosed(let closed):
+            try c.encode("viewClosed", forKey: .t); try c.encode(closed, forKey: .view)
         case .error(let e):
             try c.encode("error", forKey: .t); try e.encode(to: encoder)
         case .pong:

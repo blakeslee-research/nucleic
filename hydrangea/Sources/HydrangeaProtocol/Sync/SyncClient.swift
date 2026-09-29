@@ -146,6 +146,8 @@ public actor SyncClient {
     private let addresses: PeerAddresses?
     private let protocolVersion: Int
     private let wireDialect: HydrangeaWireDialect
+    /// Open live views on this connection (LiveViewClient.swift).
+    let liveViews: LiveViewClientTable
 
     private var session: SecureSession?
     private var emit: AsyncStream<Event>.Continuation?
@@ -195,6 +197,8 @@ public actor SyncClient {
         self.releaseChannel = releaseChannel
         self.deviceKind = deviceKind
         self.clientCaps = clientCaps
+        self.liveViews = LiveViewClientTable(
+            clientReceives: clientCaps?.canReceiveLiveViews == true)
         self.addresses = addresses
         self.protocolVersion = protocolVersion
         self.wireDialect = HydrangeaWireDialect(protocolVersion: protocolVersion)!
@@ -258,6 +262,7 @@ public actor SyncClient {
             emit?.yield(.failed("\(error)"))
         }
         keepaliveTask?.cancel(); keepaliveTask = nil
+        finishLiveViews()
         emit?.yield(.closed)
         emit?.finish()
         channel.close()
@@ -373,6 +378,7 @@ public actor SyncClient {
                     code: .channelMismatch,
                     message: "host is a \(theirs.rawValue) build; this remote is \(mine.rawValue)")
             }
+            liveViews.hostServes = welcome.capabilities.canServeLiveViews
             emit?.yield(.ready(welcome))
         case .error(let wire):
             // Surface the host's rejection (e.g. a channel mismatch) instead of masking it.
@@ -387,7 +393,9 @@ public actor SyncClient {
             guard let session else { break }
             guard let msg = try? session.open(HostMsg.self, from: frame) else { continue }
             switch msg {
-            case .welcome(let w): emit?.yield(.ready(w))
+            case .welcome(let w):
+                liveViews.hostServes = w.capabilities.canServeLiveViews
+                emit?.yield(.ready(w))
             case .sessionList(let l): emit?.yield(.sessionList(l))
             case .snapshot(let s): emit?.yield(.snapshot(s))
             case .events(let b): emit?.yield(.events(b))
@@ -441,6 +449,8 @@ public actor SyncClient {
             case .directAnswer(let offer): emit?.yield(.directAnswer(offer))
             case .directGo: emit?.yield(.directGo)
             case .directDecline(let reason): emit?.yield(.directDecline(reason))
+            case .viewFrames(let batch): deliverLiveViewFrames(batch)
+            case .viewClosed(let closed): liveViewClosed(closed)
             case .error(let e): emit?.yield(.wireError(e))
             case .pong, .unknown: break
             }

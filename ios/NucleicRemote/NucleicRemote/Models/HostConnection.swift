@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import NucleicLiveViews
 import NucleicProtocol
 import NucleicTailnet
 #if canImport(UIKit)
@@ -27,6 +28,9 @@ final class HostConnection {
     private(set) var sessions: [WireSessionSummary] = []
     private(set) var capabilities = WireCapabilities(canModifyToolInput: false, allowAlwaysScopes: [])
     private(set) var grantedScope: DeviceScope = .approve
+    /// The host's peer facets from its Welcome — which Nucleic live views it serves
+    /// (`NucleicViewsFacet`, docs/REMOTE_LIVE_VIEWS.md §5.1).
+    private(set) var hostFacets: [String: JSONValue]?
     private(set) var modelCatalog: WireModelCatalog = .empty
     /// This host's Intelligence ladder + currently-resolved routes (SYNC §5.2), from
     /// `Welcome.intelligence` and refreshed by `HostMsg.intelligenceCatalog` as its provider/quota
@@ -552,7 +556,9 @@ final class HostConnection {
                 // Mesh casting: receive the activity feed / messages / runner presence.
                 canCast: true,
                 // Hydrangea direct (SYNC §3.3): this phone runs the relay→direct upgrade.
-                canDirectConnect: directEnabled))
+                canDirectConnect: directEnabled,
+                // Remote panels (docs/REMOTE_LIVE_VIEWS.md): the Shell view opens live views.
+                canReceiveLiveViews: true))
         self.client = client
         consume(client, pairingPayload: pairingPayload)
     }
@@ -637,6 +643,7 @@ final class HostConnection {
             connectPlan = nil
             connectivity = .connected(activeTransport)
             hostName = welcome.host.hostName
+            hostFacets = welcome.host.appFacets
             capabilities = welcome.capabilities
             grantedScope = welcome.grantedScope
             modelCatalog = welcome.modelCatalog
@@ -1087,6 +1094,26 @@ final class HostConnection {
     func send(_ msg: ClientMsg) {
         guard let client else { return }
         Task { await client.send(msg) }
+    }
+
+    /// Whether this host serves `panel` as a live view in a schema this build reads: the Welcome
+    /// negotiated live views *and* its facet names the panel.
+    func servesLiveView(_ panel: KeyPath<NucleicViewsFacet, Int?>) -> Bool {
+        capabilities.canServeLiveViews
+            && NucleicViewsFacet(facets: hostFacets)?.serves(panel) == true
+    }
+
+    /// Open a live view on this host over the current connection. A reconnect ends the view
+    /// (its frames finish with `LiveViewTerminated(reason: nil)`); the caller reopens with its
+    /// resume point, which lands on whichever client is current then.
+    func openLiveView(
+        namespace: String, sessionID: SessionID?, params: JSONValue, resume: LiveViewResume?
+    ) async throws -> LiveView {
+        guard let client else {
+            throw WireError(code: .unsupported, message: "not connected")
+        }
+        return try await client.openView(
+            namespace: namespace, sessionID: sessionID, params: params, resume: resume)
     }
 
     /// Echo the exact request ID supplied by the host. Requests decoded from an older Mac carry

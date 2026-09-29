@@ -447,3 +447,26 @@ extension Session {
         return trimmed
     }
 }
+
+extension Session {
+    /// Every branch name that ties this chat to a pull request's head: the branch it is standing
+    /// on and, when it ships somewhere other than the project default, the branch it merges into.
+    /// Blank names are dropped — they'd match the many sessions that have no branch at all.
+    public var pullRequestLinkBranches: [String] {
+        [branch, shipBranch]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+    }
+
+    /// Every pull-request number this chat claims: the PR its own work opened, and the PR it was
+    /// opened *for*. In that order — a chat that opened a PR is primarily about that PR, even if
+    /// it also started life reviewing another one.
+    public var pullRequestLinkNumbers: [Int] {
+        var numbers: [Int] = []
+        if let pullRequestNumber { numbers.append(pullRequestNumber) }
+        if let pullRequestHandoff, !numbers.contains(pullRequestHandoff.number) {
+            numbers.append(pullRequestHandoff.number)
+        }
+        return numbers
+    }
+}

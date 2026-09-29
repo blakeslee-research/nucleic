@@ -207,7 +207,9 @@ public actor PeerClient {
                 canServeTreeApprovals: true,
                 canRouteAppMessages: true,
                 canServeUnifiedProjection: true,
-                canReadHydrangeaWriterHeads: true)
+                canReadHydrangeaWriterHeads: true,
+                // Remote panels (docs/REMOTE_LIVE_VIEWS.md): this Mac opens views on its peers.
+                canReceiveLiveViews: true)
         }
     }
 
@@ -808,6 +810,21 @@ public actor PeerClient {
         openSessionSubs[key] = continuation
         Task { await client.send(.subscribe(Subscribe(sessionID: sessionID, sinceSeq: sinceSeq, verbosity: .full))) }
         return stream
+    }
+
+    /// Open a live view (docs/REMOTE_LIVE_VIEWS.md) on a connected peer. Throws `unsupported`
+    /// when the peer is offline or either side did not negotiate live views. Any number of views
+    /// can be open at once, and none disturb the open remote-session subscription.
+    public func openLiveView(
+        namespace: String, sessionID: SessionID?, params: JSONValue = .null,
+        resume: LiveViewResume? = nil, paused: Bool = false, on deviceID: String
+    ) async throws -> LiveView {
+        guard let client = liveClients[deviceID] else {
+            throw WireError(code: .unsupported, message: "peer not connected")
+        }
+        return try await client.openView(
+            namespace: namespace, sessionID: sessionID, params: params, resume: resume,
+            paused: paused)
     }
 
     /// Fetch a session's full transcript after `afterSeq` from a peer (full-transcript mesh sync),
