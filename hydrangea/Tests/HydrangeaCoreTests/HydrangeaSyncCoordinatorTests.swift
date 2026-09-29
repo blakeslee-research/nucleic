@@ -73,6 +73,42 @@ struct HydrangeaSyncCoordinatorTests {
         }
     }
 
+    /// Records every shard request's id set and serves only while open — a link that drops
+    /// mid-sync, then comes back.
+    private final class ShardLink: @unchecked Sendable {
+        private let lock = NSLock()
+        private var servedLimit: Int?
+        private var requested: [[String]] = []
+
+        /// Serve the next `count` requests, then refuse until `reopen()`.
+        func dropAfter(_ count: Int) {
+            lock.lock()
+            servedLimit = count
+            requested = []
+            lock.unlock()
+        }
+
+        func reopen() {
+            lock.lock()
+            servedLimit = nil
+            requested = []
+            lock.unlock()
+        }
+
+        func serve(_ ids: [String]) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            requested.append(ids)
+            return servedLimit.map { requested.count <= $0 } ?? true
+        }
+
+        var requests: [[String]] {
+            lock.lock()
+            defer { lock.unlock() }
+            return requested
+        }
+    }
+
     private func makeMember(
         _ name: String, mesh: Mesh, root: URL, keyKnown: Bool = true,
         relayPayloadLimit: UInt64 = HydrangeaSyncCoordinator.defaultRelayPayloadLimit
@@ -128,7 +164,8 @@ struct HydrangeaSyncCoordinatorTests {
         holdDecision: @escaping HoldDecisionProvider = { _, _ in .pinned },
         capacityAdmission: @escaping CapacityAdmissionProvider = { _ in .admitted(nil) },
         ledgerWriter: @escaping @Sendable (UUID, HydrangeaHoldDecision, Date) async throws -> Void =
-            { _, _, _ in }
+            { _, _, _ in },
+        shardGate: @escaping @Sendable ([String]) -> Bool = { _ in true }
     ) -> (store: HydrangeaShardStore, coordinator: HydrangeaSyncCoordinator) {
         let store = HydrangeaShardStore(
             root: root.appendingPathComponent(name, isDirectory: true), keyProvider: { [key] _ in key })
@@ -147,6 +184,7 @@ struct HydrangeaSyncCoordinatorTests {
                 return result
             },
             fetchShards: { _, project, ids in
+                guard shardGate(ids) else { return [:] }
                 var result: [String: Data] = [:]
                 for id in ids { result[id] = await source.shard(id: id, projectUUID: project) }
                 return result
@@ -1126,6 +1164,59 @@ struct HydrangeaSyncCoordinatorTests {
         #expect(await receiver.store.shard(id: second.shardID, projectUUID: projectUUID) != nil)
     }
 
+    /// Canary 0.9.0: a fresh project's first sync pulled every missing shard into memory before
+    /// persisting any, so a sync cut off partway (there, by a crash in the second wire batch)
+    /// kept nothing and every relaunch started over. Each wire batch now lands before the next is
+    /// requested, and the retry asks only for what is still missing.
+    @Test func interruptedFirstSyncKeepsEachPersistedShardBatch() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = HydrangeaShardStore(
+            root: root.appendingPathComponent("source", isDirectory: true),
+            keyProvider: { [key] _ in key })
+        let batchLimit = HydrangeaBlobsFetch.maxShardIDs
+        var refs: [HydrangeaManifest.ShardRef] = []
+        for index in 0..<(batchLimit + 44) {
+            let sealed = try crypto.seal(Data("pack-shard-\(index)".utf8))
+            try await source.putShard(
+                ciphertext: sealed.ciphertext, expectedID: sealed.id, projectUUID: projectUUID)
+            refs.append(.init(id: sealed.id, byteCount: UInt64(sealed.ciphertext.count)))
+        }
+        let manifest = HydrangeaManifest(
+            project: .init(uuid: projectUUID), stream: .history, sessionID: "s1",
+            ownerDeviceID: "owner", ownerGeneration: 1, snapshotSeq: 1,
+            parentManifest: nil, payloadKind: .gitPack, shards: refs, createdAtMs: 1)
+        let sealedManifest = try manifest.sealed(with: crypto)
+        try await source.putManifest(
+            ciphertext: sealedManifest.ciphertext, expectedID: sealedManifest.id,
+            projectUUID: projectUUID)
+        let head = manifest.head(manifestID: sealedManifest.id)
+        try await source.advanceHead(head)
+
+        let link = ShardLink()
+        link.dropAfter(1)
+        let receiver = makeReceiver(
+            "receiver", root: root, source: source, shardGate: { link.serve($0) })
+
+        await receiver.coordinator.observeHeadAdvanced(head, from: "source")
+        let cut = link.requests
+        #expect(cut.first?.count == batchLimit)
+        #expect(cut.allSatisfy { $0.count <= batchLimit })
+        var held = Set<String>()
+        for ref in refs {
+            if await receiver.store.shard(id: ref.id, projectUUID: projectUUID) != nil {
+                held.insert(ref.id)
+            }
+        }
+        #expect(held == Set(cut.first ?? []))
+        #expect(await receiver.store.heads(projectUUID: projectUUID)[chainKey] == nil)
+
+        link.reopen()
+        await receiver.coordinator.observeHeadAdvanced(head, from: "source")
+        #expect(Set(link.requests.flatMap { $0 }) == Set(refs.map(\.id)).subtracting(held))
+        #expect(await receiver.store.heads(projectUUID: projectUUID)[chainKey] == head)
+    }
+
     @Test func missingKeyAndCancellationNeverAdvanceAHead() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1496,9 +1587,9 @@ struct HydrangeaSyncCoordinatorTests {
 
     /// The §10 ordering, asserted where it is observable: a head that declares retained roots is
     /// adopted only after this member holds *those* closures and *their* shards. The target
-    /// manifest and direct-path shard may be preflighted in memory first, but are persisted only
-    /// after the roots. Adopting republishes the claim, and a member that gossips a retention it
-    /// cannot serve is precisely the dishonest head §5.3 forbids.
+    /// manifest may be preflighted in memory first, but is persisted only after the roots, and the
+    /// target's shards are not even requested until then. Adopting republishes the claim, and a
+    /// member that gossips a retention it cannot serve is precisely the dishonest head §5.3 forbids.
     @Test func retainedRootsAreFetchedBeforeTheHeadAdvances() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1519,8 +1610,9 @@ struct HydrangeaSyncCoordinatorTests {
         await a.coordinator.observeHeadAdvanced(head, from: "owner")
         #expect(
             log.order() == [
-                "m:\(checkpoint.manifestID)", "s:\(checkpoint.shardID)",
+                "m:\(checkpoint.manifestID)",
                 "m:\(severed.manifestID)", "s:\(severed.shardID)",
+                "s:\(checkpoint.shardID)",
             ])
         #expect(await a.store.heads(projectUUID: projectUUID)[worktreeKey] == head)
         #expect(await a.coordinator.retainedRootBlocks().isEmpty)
@@ -1565,11 +1657,11 @@ struct HydrangeaSyncCoordinatorTests {
         #expect(
             await a.coordinator.retainedRootBlocks()[HydrangeaStoredHeadKey(streamKey: worktreeKey)]
                 == .rootUnavailable(ghost))
-        // The target was only preflighted in memory: an unavailable root prevents its blobs and
-        // head from reaching the store.
+        // The target manifest was only preflighted in memory and its shard never requested: an
+        // unavailable root prevents its blobs and head from reaching the store.
         #expect(
             Array(log.order().dropFirst(before)) == [
-                "m:\(checkpoint.manifestID)", "s:\(checkpoint.shardID)", "m:\(ghost)",
+                "m:\(checkpoint.manifestID)", "m:\(ghost)",
             ])
         #expect(await a.store.manifestBlob(
             id: checkpoint.manifestID, projectUUID: projectUUID) == nil)

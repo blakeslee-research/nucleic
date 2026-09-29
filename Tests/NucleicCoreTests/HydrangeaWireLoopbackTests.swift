@@ -507,7 +507,7 @@ struct HydrangeaWireLoopbackTests {
     }
 
     private func makeConnectedWriter(
-        bridge: WriterHeadsBridge
+        bridge: any SyncHostBridge
     ) async throws -> ConnectedAuthority {
         let authorityIdentity = DeviceIdentity()
         let authorityStore = InMemoryPairedDeviceStore()
@@ -552,6 +552,38 @@ struct HydrangeaWireLoopbackTests {
             await client.stop()
             await host.stop()
         }
+    }
+
+    /// Canary 0.9.0 build 1009: `PeerClient` splits a fetch into `maxShardIDs` wire batches, and
+    /// on the 6.4 snapshot the actor-isolated batch loop lost its executor hop after the first
+    /// batch's continuation, so the second batch touched actor state off the actor and aborted.
+    /// A fresh project's first sync hit it every time; three batches of shards and two of
+    /// manifests must all come back through one real `PeerClient`.
+    @Test func peerClientFetchesAcrossWireBatches() async throws {
+        let store = try makeStore()
+        let shardBatch = HydrangeaBlobsFetch.maxShardIDs
+        let seeded = try await seedManifest(
+            store, seq: 1, payloads: (0..<(2 * shardBatch + 7)).map { "batched-shard-\($0)" })
+        var manifestIDs = [seeded.id]
+        for seq in 2...UInt64(HydrangeaBlobsFetch.maxManifestIDs + 3) {
+            manifestIDs.append(try await seedManifest(
+                store, seq: seq, payloads: ["batched-manifest-\(seq)"]).id)
+        }
+        let mesh = try await makeConnectedWriter(bridge: FakeSyncBridge(
+            capabilities: WireCapabilities(
+                canModifyToolInput: true, allowAlwaysScopes: [], canServeHydrangea: true),
+            hydrangeaStore: store))
+
+        let shards = await mesh.client.fetchHydrangeaShards(
+            ids: seeded.shardIDs, projectUUID: projectUUID, from: mesh.authorityID)
+        #expect(Set(shards.keys) == Set(seeded.shardIDs))
+        #expect(shards.allSatisfy { HydrangeaCrypto.blobID($0.value) == $0.key })
+
+        let manifests = await mesh.client.fetchHydrangeaManifests(
+            ids: manifestIDs, projectUUID: projectUUID, from: mesh.authorityID)
+        #expect(Set(manifests.keys) == Set(manifestIDs))
+        #expect(manifests.allSatisfy { HydrangeaCrypto.blobID($0.value) == $0.key })
+        await mesh.stop()
     }
 
     /// The §8.3 discipline, observed from the wire: 10 shards requested, the server parks
