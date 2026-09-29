@@ -916,39 +916,54 @@ public actor PeerClient {
             batchLimit: HydrangeaBlobsFetch.maxShardIDs, asShards: true)
     }
 
-    private func fetchHydrangeaBlobs(
+    /// Deliberately `nonisolated`: every touch of actor state happens inside
+    /// `fetchHydrangeaBlobBatch`, which enters the actor through its own prologue hop and
+    /// returns as soon as its continuation resumes. When this loop was actor-isolated, the
+    /// 6.4-snapshot optimizer dropped the hop back onto the actor after the continuation, so a
+    /// second batch (a fresh project's >256 missing shards) re-entered the actor's state off
+    /// the actor and aborted in the dynamic isolation check (canary 0.9.0 build 1009).
+    private nonisolated func fetchHydrangeaBlobs(
         ids: [String], projectUUID: UUID, from deviceID: String, batchLimit: Int, asShards: Bool
     ) async -> [String: Data] {
-        guard !ids.isEmpty, liveClients[deviceID] != nil,
-              peerCapabilities[deviceID]?.canServeHydrangea == true else { return [:] }
         var out: [String: Data] = [:]
         var start = 0
         while start < ids.count {
             guard !Task.isCancelled else { break }
             let batch = Array(ids[start..<min(start + batchLimit, ids.count)])
             start += batch.count
-            guard let client = liveClients[deviceID] else { break }
-            let requestID = UUID().uuidString
-            let served = await withTaskCancellationHandler {
-                await withCheckedContinuation {
-                    (continuation: CheckedContinuation<[String: Data], Never>) in
-                    hydrangeaBlobSinks[requestID] = HydrangeaBlobCollector(
-                        deviceID: deviceID, acksShards: asShards, remaining: Set(batch),
-                        continuation: continuation)
-                    Task {
-                        await client.send(asShards
-                            ? .fetchHydrangeaShards(HydrangeaBlobsFetch(
-                                requestID: requestID, projectUUID: projectUUID, ids: batch))
-                            : .fetchHydrangeaManifests(HydrangeaBlobsFetch(
-                                requestID: requestID, projectUUID: projectUUID, ids: batch)))
-                    }
-                }
-            } onCancel: {
-                Task { await self.cancelHydrangeaBlobFetch(requestID) }
-            }
+            guard let served = await fetchHydrangeaBlobBatch(
+                batch, projectUUID: projectUUID, from: deviceID, asShards: asShards)
+            else { break }
             out.merge(served) { _, new in new }
         }
         return out
+    }
+
+    /// One wire batch; nil when the peer is offline or cannot serve Hydrangea. Nothing here may
+    /// read or write actor state after the continuation resumes — see `fetchHydrangeaBlobs`.
+    private func fetchHydrangeaBlobBatch(
+        _ batch: [String], projectUUID: UUID, from deviceID: String, asShards: Bool
+    ) async -> [String: Data]? {
+        guard let client = liveClients[deviceID],
+              peerCapabilities[deviceID]?.canServeHydrangea == true else { return nil }
+        let requestID = UUID().uuidString
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation {
+                (continuation: CheckedContinuation<[String: Data], Never>) in
+                hydrangeaBlobSinks[requestID] = HydrangeaBlobCollector(
+                    deviceID: deviceID, acksShards: asShards, remaining: Set(batch),
+                    continuation: continuation)
+                Task {
+                    await client.send(asShards
+                        ? .fetchHydrangeaShards(HydrangeaBlobsFetch(
+                            requestID: requestID, projectUUID: projectUUID, ids: batch))
+                        : .fetchHydrangeaManifests(HydrangeaBlobsFetch(
+                            requestID: requestID, projectUUID: projectUUID, ids: batch)))
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelHydrangeaBlobFetch(requestID) }
+        }
     }
 
     private func cancelHydrangeaHeadFetch(_ requestID: String) {

@@ -1189,11 +1189,21 @@ public actor HydrangeaSyncCoordinator {
         case deferred
     }
 
+    /// Only the missing shards of a manifest too large to relay can defer the chain, so only
+    /// those are fetched here — held in memory, because nothing may land before capacity
+    /// admission. Every other shard is left to `holdShards`, which runs after admission and
+    /// persists each wire batch as it arrives: prefetching a fresh project's whole shard set
+    /// here meant an interrupted first sync lost everything it had received and started over.
     private func relayPreflight(
         segment: [SteadyManifestEntry], missingShardIDs: Set<String>,
         projectUUID: UUID, holders: [String]
     ) async -> SteadyRelayPreflight {
-        var remaining = missingShardIDs
+        var remaining = Set<String>()
+        for entry in segment where Self.payloadBytes(entry.manifest) > relayPayloadLimit {
+            for shard in entry.manifest.shards where missingShardIDs.contains(shard.id) {
+                remaining.insert(shard.id)
+            }
+        }
         guard !remaining.isEmpty else { return .ready([:]) }
         var prefetched: [String: Data] = [:]
         var direct: [String] = []
@@ -1211,11 +1221,8 @@ public actor HydrangeaSyncCoordinator {
                 }
             }
         }
-        let deferred = segment.contains { entry in
-            entry.manifest.shards.contains { remaining.contains($0.id) }
-                && Self.payloadBytes(entry.manifest) > relayPayloadLimit
-        }
-        return deferred ? .deferred : .ready(prefetched)
+        // Every id still in `remaining` belongs to an over-limit manifest no direct holder served.
+        return remaining.isEmpty ? .ready(prefetched) : .deferred
     }
 
     private func persistManifests(
@@ -1454,8 +1461,9 @@ public actor HydrangeaSyncCoordinator {
         return nil
     }
 
-    /// Fetch `ids` with fallthrough across holders (batched per holder; ≤256-id batching is
-    /// the wire adapter's concern). Returns true iff every shard landed verified.
+    /// Fetch `ids` with fallthrough across holders. Each holder is asked one wire-sized batch at
+    /// a time and every batch is persisted before the next is requested, so an interrupted sync
+    /// keeps what it already received. Returns the ids that did not land verified.
     private func fetchShardsRemaining(
         _ ids: [String], projectUUID: UUID, holders: [String]
     ) async -> [String] {
@@ -1463,16 +1471,23 @@ public actor HydrangeaSyncCoordinator {
         for holder in holders {
             guard !Task.isCancelled else { return remaining }
             guard !remaining.isEmpty else { break }
-            let served = await transport.fetchShards(holder, projectUUID, remaining)
             var still: [String] = []
-            for id in remaining {
-                if let blob = served[id],
-                    (try? await store.putShard(
-                        ciphertext: blob, expectedID: id, projectUUID: projectUUID)) != nil
-                {
-                    continue
+            var start = 0
+            while start < remaining.count {
+                guard !Task.isCancelled else { return still + remaining[start...] }
+                let batch = Array(remaining[start..<min(
+                    start + HydrangeaBlobsFetch.maxShardIDs, remaining.count)])
+                start += batch.count
+                let served = await transport.fetchShards(holder, projectUUID, batch)
+                for id in batch {
+                    if let blob = served[id],
+                        (try? await store.putShard(
+                            ciphertext: blob, expectedID: id, projectUUID: projectUUID)) != nil
+                    {
+                        continue
+                    }
+                    still.append(id)
                 }
-                still.append(id)
             }
             remaining = still
         }
