@@ -141,8 +141,8 @@ public struct LockParticipant: Sendable, Equatable, Identifiable {
     public let sessionID: SessionID
     public let title: String
     public let task: String
-    /// Origin-qualified identity. nil means this Mac owns the session and may offer destructive
-    /// lock actions; a non-nil host is a replicated, read-only participant in this viewer.
+    /// Origin-qualified identity. nil means this Mac owns the session; a non-nil host is a
+    /// replicated participant whose lock actions route to that owner (`NucleicOwnerRouter`).
     public let hostID: String?
     public let hostLabel: String?
     public var id: String { "\(hostID ?? "local")-\(sessionID.rawValue)" }

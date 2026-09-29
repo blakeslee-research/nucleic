@@ -270,6 +270,9 @@ public actor PeerClient {
         public var canRevertSession: Bool
         public var canStopBackgroundWatches: Bool
         public var canReleaseLocks: Bool
+        /// Whether this peer answers `ClientMsg.markSessionDone` — what puts "Mark Done" on one of
+        /// *this peer's* awaiting-input chats, exactly as the owner's own sidebar offers it.
+        public var canMarkSessionDone: Bool
         public var canServeTreeApprovals: Bool
         public var canRouteAppMessages: Bool
         public var canServeUnifiedProjection: Bool
@@ -304,6 +307,7 @@ public actor PeerClient {
             canRevertSession: Bool = false,
             canStopBackgroundWatches: Bool = false,
             canReleaseLocks: Bool = false,
+            canMarkSessionDone: Bool = false,
             canServeTreeApprovals: Bool = false,
             canRouteAppMessages: Bool = false,
             canServeUnifiedProjection: Bool = false,
@@ -332,6 +336,7 @@ public actor PeerClient {
             self.canRevertSession = canRevertSession
             self.canStopBackgroundWatches = canStopBackgroundWatches
             self.canReleaseLocks = canReleaseLocks
+            self.canMarkSessionDone = canMarkSessionDone
             self.canServeTreeApprovals = canServeTreeApprovals
             self.canRouteAppMessages = canRouteAppMessages
             self.canServeUnifiedProjection = canServeUnifiedProjection
@@ -1548,6 +1553,7 @@ public actor PeerClient {
                     $0.canRevertSession = welcome.capabilities.canRevertSession
                     $0.canStopBackgroundWatches = welcome.capabilities.canStopBackgroundWatches
                     $0.canReleaseLocks = welcome.capabilities.canReleaseLocks
+                    $0.canMarkSessionDone = welcome.capabilities.canMarkSessionDone
                     $0.canServeTreeApprovals = welcome.capabilities.canServeTreeApprovals
                     $0.canRouteAppMessages = welcome.capabilities.canRouteAppMessages
                     $0.canServeUnifiedProjection = welcome.capabilities.canServeUnifiedProjection

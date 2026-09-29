@@ -1465,7 +1465,7 @@ struct RootView: View {
                     // is the only by-hand way to dismiss that one. Offered whoever owns the chat:
                     // the acknowledge is a product command routed to its owner (§10.11), so a
                     // peer's alarm is quieted where the autoship state actually lives.
-                    if alarmed {
+                    if alarmed, store.ownerRouter.ownerSupports(summary.hostID, { $0.canRouteAppMessages }) {
                         Button("Acknowledge", systemImage: "checkmark.shield") {
                             let key = NucleicProjectionSessionKey(
                                 hostID: summary.hostID ?? store.projectionLocalHostID,
@@ -1480,13 +1480,15 @@ struct RootView: View {
                     // (its disposition becomes `.completed`) so a chat stuck on the wrong state can be
                     // cleared without sending it another turn. Only offered while the row reads
                     // "Awaiting Input" — hidden once it's already Done or in any other state.
-                    // Local rows only: the wire verb (`ClientMsg.markSessionDone`) exists and phones
-                    // use it, but this sidebar doesn't yet track `canMarkSessionDone` per peer, so a
-                    // peer's row stays hidden rather than risking an unknown-tag throw on an old Mac.
-                    if summary.hostID == nil, summary.status == .awaitingInput,
-                       summary.disposition != .completed {
+                    // Offered whoever owns the chat, like Acknowledge: the owner router flips the
+                    // disposition where it lives, and the republished summary updates every row.
+                    if summary.status == .awaitingInput, summary.disposition != .completed,
+                       store.ownerRouter.ownerSupports(summary.hostID, { $0.canMarkSessionDone }) {
                         Button("Mark Done", systemImage: "checkmark.circle") {
-                            Task { await store.markSessionDone(summary.id) }
+                            Task {
+                                await store.ownerRouter.markSessionDone(
+                                    summary.id, on: summary.hostID, about: summary.title)
+                            }
                         }
                         Divider()
                     }

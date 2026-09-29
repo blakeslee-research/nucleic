@@ -662,6 +662,30 @@ struct AppStoreProjectionViewerTests {
         #expect(await store.projectionAppRequestCorrelator.count(hostID: "peer-mac") == 0)
     }
 
+    /// Contextual buttons gate on the owner's capability, not on origin: this Mac always supports
+    /// its own verbs, a peer only what it advertised, and an unknown host nothing. A verb aimed at
+    /// an owner that lacks it is refused without touching the wire.
+    @Test func ownerSupportsGatesOnTheOwnersCapabilityNotOrigin() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeViewerStore(repo: repo)
+        var capable = peer("capable-mac", label: "Studio")
+        capable.canMarkSessionDone = true
+        store.setMeshPeersForTesting([capable, peer("plain-mac", label: "Plain Mac")])
+        let router = store.ownerRouter
+
+        #expect(router.ownerSupports(nil, { $0.canMarkSessionDone }))
+        #expect(router.ownerSupports(store.projectionLocalHostID, { $0.canMarkSessionDone }))
+        #expect(router.ownerSupports("capable-mac", { $0.canMarkSessionDone }))
+        #expect(!router.ownerSupports("plain-mac", { $0.canMarkSessionDone }))
+        #expect(!router.ownerSupports("unknown-mac", { $0.canMarkSessionDone }))
+
+        let refused = await router.markSessionDone(
+            SessionID(rawValue: "peer-chat"), on: "plain-mac", about: "notes")
+        #expect(refused == .unsupported(hostID: "plain-mac"))
+        #expect(store.lastError != nil)
+    }
+
     /// Invalidation is a host-scoped convergence hint: refresh only that peer's list/dashboard.
     @Test func projectionInvalidationSchedulesATargetedRefresh() async throws {
         let repo = try await GitTestRepo()

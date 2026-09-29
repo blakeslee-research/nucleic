@@ -899,6 +899,7 @@ extension AppStore {
             canAcknowledgeDispatch: peer.canAcknowledgeDispatch,
             canResolveProcessStall: peer.canResolveProcessStall,
             canTransferOnRequest: peer.canTransferOnRequest,
+            canMarkSessionDone: peer.canMarkSessionDone,
             canRouteIntelligence: peer.canRouteIntelligence,
             canStartChatDirect: peer.canStartChatDirect,
             canSkipToolCall: peer.canSkipToolCall,
@@ -1480,6 +1481,17 @@ public struct NucleicOwnerRouter {
         isLocal(destination.hostID)
     }
 
+    /// Whether the chat's owner can serve a verb — the one question a view asks before offering a
+    /// contextual button, so a local chat and a peer's are gated identically. This Mac serves
+    /// every verb it routes; a peer serves what its welcome advertised, so an older owner simply
+    /// doesn't get the button instead of getting one that fails.
+    public func ownerSupports(
+        _ hostID: String?, _ capability: (PeerClient.PeerPresence) -> Bool
+    ) -> Bool {
+        guard let hostID, !isLocal(hostID) else { return true }
+        return store.meshPeers.first { $0.deviceID == hostID }.map(capability) ?? false
+    }
+
     // MARK: Transport
 
     /// Send one typed verb to a peer, gated on the capability it needs. `capability` reads the
@@ -1585,6 +1597,21 @@ public struct NucleicOwnerRouter {
         return await send(
             .releaseLocks(id), to: hostID,
             requiring: { $0.canReleaseLocks }, about: title, converge: false)
+    }
+
+    /// Hand-mark an awaiting-input chat Done — the same declaration either way, so an
+    /// autoship-armed chat ships on its owner whichever Mac's sidebar the user clicked.
+    @discardableResult
+    public func markSessionDone(
+        _ id: SessionID, on hostID: String?, about title: String? = nil
+    ) async -> NucleicOwnerRouteOutcome {
+        guard let hostID, !isLocal(hostID) else {
+            await store.markSessionDone(id)
+            return .local
+        }
+        return await send(
+            .markSessionDone(id), to: hostID,
+            requiring: { $0.canMarkSessionDone }, about: title)
     }
 
     @discardableResult

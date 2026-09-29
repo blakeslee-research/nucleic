@@ -20,6 +20,8 @@ struct SessionDetailView: View {
     /// Presents `OpenPullRequestSheet` for the open session — the Git menu's "Open Pull
     /// Request…" alternative to a direct merge (UX_MACOS Integration flow).
     @State private var openingPullRequest = false
+    /// The mirrored composer card whose action is on its way to the chat's owner.
+    @State private var routingMirroredCard: String?
     /// The immutable export behind the explicit transcript-report consent sheet. Kept separate
     /// from ordinary file export: this action sends content off-device to Nucleic's private R2.
     @State private var sessionReport: SessionReportAttachment?
@@ -696,17 +698,23 @@ struct SessionDetailView: View {
                             copyToClipboard(session?.worktreePath, note: "Copied worktree path")
                         }
                     }
-                    Section {
-                        Button("Release File Locks", systemImage: "lock.open") {
-                            Task {
-                                await store.releaseOpenSessionLocks()
-                                await store.noteToOpenSession(
-                                    "Released file locks — agents waiting on these files can proceed.",
-                                    icon: "lock.open")
+                    // The owner holds the chat's locks, so a peer-owned chat offers Release when
+                    // its owner takes the verb — the same button, routed to whichever Mac owns it.
+                    if store.ownerRouter.ownerSupports(store.openHostID, { $0.canReleaseLocks }) {
+                        Section {
+                            Button("Release File Locks", systemImage: "lock.open") {
+                                Task {
+                                    // The transcript note is the owner's to write; a routed
+                                    // release lands on the owner's lock table only.
+                                    guard await store.releaseOpenSessionLocks() == .local else { return }
+                                    await store.noteToOpenSession(
+                                        "Released file locks — agents waiting on these files can proceed.",
+                                        icon: "lock.open")
+                                }
                             }
+                            .help("Clear this chat's hold on its changed files so other agents waiting on them can proceed. "
+                                + "Use if a lock persists after the work stalls; the lock re-arms once this chat merges or edits again.")
                         }
-                        .help("Clear this chat's hold on its changed files so other agents waiting on them can proceed. "
-                            + "Use if a lock persists after the work stalls; the lock re-arms once this chat merges or edits again.")
                     }
                 } label: {
                     Label("Git", systemImage: "arrow.triangle.branch")
@@ -2990,7 +2998,8 @@ struct SessionDetailView: View {
             (isBusy || isArchived || isWorkerChat) ? nil : { revertSeq = $0 }
         let onLogin: (() -> Void)? = isWorkerChat ? nil : { startAgentLogin() }
         let onSkip: ((ToolCall) -> Void)? =
-            (isArchived || isWorkerChat || store.openHostID != nil)
+            (isArchived || isWorkerChat
+                || !store.ownerRouter.ownerSupports(store.openHostID, { $0.canSkipToolCall }))
             ? nil
             : { call in Task { await store.skipOpenSessionToolCall(call) } }
         return TranscriptRenderSegmentView(
@@ -3001,7 +3010,7 @@ struct SessionDetailView: View {
             onRevert: onRevert,
             onLogin: onLogin,
             onOpenVMMonitor: { panels.revealVMMonitor() },
-            // Peer-owned execs run on the owner, where there is no remote Skip command yet.
+            // Peer-owned execs run on the owner; Skip routes there when the owner takes the verb.
             onSkip: onSkip,
             // A plan can dispatch more workers than its card lists inline.
             onOpenWorkers: { panels.revealWorkers() })
@@ -3036,9 +3045,7 @@ struct SessionDetailView: View {
     /// chat; for a peer-owned one it needs an owner that advertised the verb, so an older Mac shows
     /// the alert as a read-only note rather than a Kill button that would throw.
     private var canAnswerOpenStall: Bool {
-        guard let hostID = store.openHostID else { return true }
-        return store.meshPeers.first(where: { $0.deviceID == hostID })?
-            .canResolveProcessStall == true
+        store.ownerRouter.ownerSupports(store.openHostID, { $0.canResolveProcessStall })
     }
 
     /// The Mac a peer-owned chat's commands are running on, named for the alert's copy.
@@ -3080,6 +3087,58 @@ struct SessionDetailView: View {
         return alert
     }
 
+    /// The owner's composer cards for a peer-owned chat, rebuilt from the facets its owner
+    /// publishes — the same Autoship PR, Context Switch and wrong-project asks, under the same
+    /// yielding rules as the local cards above, with every action routed to the owner. Empty for a
+    /// local chat (which renders the full cards) and for an owner that can't take app commands.
+    private var visibleMirroredCards: [MirroredComposerCard.Kind] {
+        guard !isArchived, let hostID = store.openHostID,
+              store.ownerRouter.ownerSupports(hostID, { $0.canRouteAppMessages }),
+              let projection = store.openProjection
+        else { return [] }
+        // Lock waits aren't mirrored in detail, but the owner's `waitingForAccess` bit is the
+        // same blocker the local cards yield to.
+        let blocked = store.openApprovals.first != nil || openStall != nil
+            || visibleWorkerLockWait != nil || projection.row.waitingForAccess == true
+        var cards: [MirroredComposerCard.Kind] = []
+        if !blocked, let suggestion = projection.autoshipPRSuggestion {
+            cards.append(.autoshipPRSuggestion(suggestion))
+        }
+        if !blocked, let offer = projection.contextSwitchOffer {
+            cards.append(.contextSwitch(offer))
+        }
+        if let misroute = projection.projectMisroute {
+            cards.append(.projectMisroute(misroute))
+        }
+        return cards
+    }
+
+    /// Hand one mirrored card's button to the chat's owner, which validates the card id against
+    /// its current card and reports a stale or failed action through `lastError`.
+    private func routeMirroredCard(_ kind: MirroredComposerCard.Kind, primary: Bool, mute: Bool) {
+        guard let key = store.openProjection?.key else { return }
+        let command: NucleicAppCommand
+        switch kind {
+        case .autoshipPRSuggestion(let facet):
+            command = .autoshipPRSuggestion(
+                session: key, suggestionID: facet.suggestionID,
+                action: mute ? .doNotSuggestAgain : primary ? .openPullRequest : .dismiss)
+        case .contextSwitch(let facet):
+            command = .contextSwitch(
+                session: key, offerID: facet.offerID,
+                action: mute ? .doNotSuggestAgain : primary ? .accept : .dismiss)
+        case .projectMisroute(let facet):
+            command = .projectMisroute(
+                session: key, alertID: facet.alertID,
+                action: mute ? .doNotSuggestAgain : primary ? .restartInSuggestedProject : .dismiss)
+        }
+        routingMirroredCard = kind.cardID
+        Task {
+            _ = await store.ownerRouter.route(command)
+            if routingMirroredCard == kind.cardID { routingMirroredCard = nil }
+        }
+    }
+
     /// Whether the composer's reveal slot has anything to show — a permission/question request,
     /// a hang alert, a lock-contention card, an Autoship PR suggestion, a context-switch offer,
     /// a wrong-project alert, a worker fan-out in flight, a background watch being kept, or any
@@ -3088,7 +3147,7 @@ struct SessionDetailView: View {
         store.openApprovals.first != nil || openStall != nil || openLockWait != nil
             || visibleWorkerLockWait != nil || visibleAutoshipPRSuggestion != nil
             || visibleContextSwitchOffer != nil
-            || visibleProjectMisroute != nil
+            || visibleProjectMisroute != nil || !visibleMirroredCards.isEmpty
             || visibleWorkerProgress != nil || isMonitoring
     }
 
@@ -3460,6 +3519,18 @@ struct SessionDetailView: View {
                             .id(misroute.id)
                             .transition(ComposerMotion.inputTransition(reduceMotion))
                     }
+                    // The same three cards for a chat another Mac owns, mirrored from its facets
+                    // and answered on that Mac.
+                    ForEach(visibleMirroredCards, id: \.cardID) { kind in
+                        MirroredComposerCard(
+                            kind: kind,
+                            ownerLabel: openStallOwnerLabel,
+                            routing: routingMirroredCard == kind.cardID,
+                            onPrimary: { routeMirroredCard(kind, primary: true, mute: false) },
+                            onDismiss: { routeMirroredCard(kind, primary: false, mute: false) },
+                            onMute: { routeMirroredCard(kind, primary: false, mute: true) })
+                            .transition(ComposerMotion.inputTransition(reduceMotion))
+                    }
                     // A chat parked in the file-lock queue (or caught in a lock deadlock) must
                     // explain itself where the user is about to type into what looks like a
                     // frozen chat — beside the send button, not buried at the transcript's tail.
@@ -3724,16 +3795,16 @@ struct SessionDetailView: View {
                     HStack(alignment: .center, spacing: 8) {
                         queuedMessageBar(queued[queued.index(before: queued.endIndex)])
                             .frame(maxWidth: .infinity, alignment: .leading)
-                        if store.openHostID == nil {
-                            Button("Interject") {
-                                Task { await store.interruptOpenSessionAndSendQueue() }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            // Softer than system red so the label doesn't glare in the composer.
-                            .tint(Color(hue: 0.0, saturation: 0.52, brightness: 0.72))
-                            .help("Interject: interrupt the current run and send the queued messages now")
+                        // Offered for either origin: a peer-owned chat's queue lives on its owner,
+                        // and the interrupt it routes there drains that queue the same way.
+                        Button("Interject") {
+                            Task { await store.interruptOpenSessionAndSendQueue() }
                         }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        // Softer than system red so the label doesn't glare in the composer.
+                        .tint(Color(hue: 0.0, saturation: 0.52, brightness: 0.72))
+                        .help("Interject: interrupt the current run and send the queued messages now")
                     }
                 }
             }
@@ -3971,14 +4042,16 @@ struct SessionDetailView: View {
                     }
                     .buttonStyle(.plain)
                     .help("Interrupt the running turn")
-                } else if isMonitoring && !canSend && store.openHostID == nil {
+                } else if isMonitoring && !canSend
+                            && store.ownerRouter.ownerSupports(
+                                store.openHostID, { $0.canStopBackgroundWatches }) {
                     // Nothing is running, but the chat isn't finished either — it's holding a watch
                     // open, and until that fires (or the user types) it will sit here. Stop is the
                     // deliberate way out, and it belongs in the slot the user already reaches for to
                     // make a chat stop. Only with an empty draft: the moment there's something to
                     // send, sending it is the more useful button — and it ends the wait anyway.
-                    // Owner-only: the watches are processes on the host that armed them, so a
-                    // mirrored peer chat keeps its Send button here.
+                    // The watches are processes on the host that armed them, so a peer-owned chat
+                    // routes Stop there — offered only when that owner takes the verb.
                     Button { Task { await store.stopOpenSessionMonitors() } } label: {
                         Image(systemName: "stop.circle.fill").font(.title2)
                     }

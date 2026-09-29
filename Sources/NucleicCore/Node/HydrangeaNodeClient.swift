@@ -30,6 +30,7 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
     public let canRevertSession: Bool
     public let canStopBackgroundWatches: Bool
     public let canReleaseLocks: Bool
+    public let canMarkSessionDone: Bool
     public let canServeTreeApprovals: Bool
     public let canRouteAppMessages: Bool
     public let canServeUnifiedProjection: Bool
@@ -64,6 +65,7 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         canRevertSession: Bool = false,
         canStopBackgroundWatches: Bool = false,
         canReleaseLocks: Bool = false,
+        canMarkSessionDone: Bool = false,
         canServeTreeApprovals: Bool = false,
         canRouteAppMessages: Bool = false,
         canServeUnifiedProjection: Bool = false,
@@ -92,6 +94,7 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         self.canRevertSession = canRevertSession
         self.canStopBackgroundWatches = canStopBackgroundWatches
         self.canReleaseLocks = canReleaseLocks
+        self.canMarkSessionDone = canMarkSessionDone
         self.canServeTreeApprovals = canServeTreeApprovals
         self.canRouteAppMessages = canRouteAppMessages
         self.canServeUnifiedProjection = canServeUnifiedProjection
@@ -106,6 +109,7 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         case canTransferOnRequest, canStartChatDirect, canStartChatOnRequestingDevice
         case canResolveProcessStall
         case canSkipToolCall, canRevertSession, canStopBackgroundWatches, canReleaseLocks
+        case canMarkSessionDone
         case canServeTreeApprovals, canRouteAppMessages, canServeUnifiedProjection
         case canMaterializeProjects, canRouteIntelligence, hydrangeaStorage
         case lastError
@@ -143,6 +147,8 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
             try c.decodeIfPresent(Bool.self, forKey: .canStopBackgroundWatches) ?? false
         self.canReleaseLocks =
             try c.decodeIfPresent(Bool.self, forKey: .canReleaseLocks) ?? false
+        self.canMarkSessionDone =
+            try c.decodeIfPresent(Bool.self, forKey: .canMarkSessionDone) ?? false
         self.canServeTreeApprovals =
             try c.decodeIfPresent(Bool.self, forKey: .canServeTreeApprovals) ?? false
         self.canRouteAppMessages =
@@ -182,6 +188,11 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         try c.encode(canRevertSession, forKey: .canRevertSession)
         try c.encode(canStopBackgroundWatches, forKey: .canStopBackgroundWatches)
         try c.encode(canReleaseLocks, forKey: .canReleaseLocks)
+        // Emitted only when set, like `canMaterializeProjects`: an absent key decodes as `false`,
+        // so a node that predates it is unaffected and the pinned DTO shapes stay byte-stable.
+        if canMarkSessionDone {
+            try c.encode(true, forKey: .canMarkSessionDone)
+        }
         try c.encode(canServeTreeApprovals, forKey: .canServeTreeApprovals)
         try c.encode(canRouteAppMessages, forKey: .canRouteAppMessages)
         try c.encode(canServeUnifiedProjection, forKey: .canServeUnifiedProjection)

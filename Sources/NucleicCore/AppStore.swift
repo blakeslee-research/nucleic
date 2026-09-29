@@ -11571,10 +11571,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         false  // release is immediate now (LockManager.releaseAll); no persistent override state.
     }
 
-    /// Force-release the open session's file locks (UI convenience over `forceReleaseLocks`).
-    public func releaseOpenSessionLocks() async {
-        guard let sessionID = openSessionID else { return }
-        await forceReleaseLocks(sessionID)
+    /// Force-release the open session's file locks (UI convenience over `forceReleaseLocks`),
+    /// released by whichever Mac owns the chat.
+    @discardableResult
+    public func releaseOpenSessionLocks() async -> NucleicOwnerRouteOutcome? {
+        guard let sessionID = openSessionID else { return nil }
+        return await ownerRouter.releaseLocks(sessionID, on: openHostID, about: openSession?.title)
     }
 
     /// Whether a queued lock waiter can never consume a grant — its chat is gone, terminal, or
@@ -14819,8 +14821,21 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Cancel one of the open chat's queued (not-yet-sent) follow-ups by id, returning the
     /// removed message so the composer can refill its text and restore its attachment chips.
     /// Returns `nil` if nothing matched.
+    ///
+    /// A peer-owned chat's queue lives on its owner, so the cancel travels there as
+    /// `cancelQueuedMessage` and the mirrored item refills the composer. Its attachments are files
+    /// in the owner's worktree, not this Mac's, so only the text comes back.
     @discardableResult
     public func cancelOpenQueuedMessage(id: QueuedMessage.ID) async -> QueuedMessage? {
+        if openHostID != nil {
+            guard let queued = openSession?.queuedMessages.first(where: { $0.id == id }) else {
+                return nil
+            }
+            var delivered = false
+            _ = await sendToOpenSessionOwner(
+                { .cancelQueuedMessage($0, id) }, onSent: { delivered = true })
+            return delivered ? QueuedMessage(id: queued.id, text: queued.text) : nil
+        }
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return nil }
         let removed = await controller.cancelQueuedMessage(id: id)
         let snapshot = await controller.snapshot
@@ -14903,25 +14918,31 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     }
 
     /// The queued-message action: stop the active turn, then let the controller's ordinary
-    /// turn-finalization path drain the queue. Local-only until the sync protocol grows a matching
-    /// reason-bearing interrupt command; the composer hides this action for peer-owned sessions.
+    /// turn-finalization path drain the queue. A peer-owned chat's queue lives on its owner, where
+    /// a plain interrupt drains it the same way (`finishRun` sends every queued follow-up as the
+    /// next turn); only the queue-specific interruption label is the owner's own.
     public func interruptOpenSessionAndSendQueue() async {
-        guard openHostID == nil,
-              let sessionID = openSessionID, let controller = controllers[sessionID]
-        else { return }
+        if let hostID = openHostID, let sessionID = openSessionID {
+            await ownerRouter.interrupt(sessionID, on: hostID, about: openSession?.title)
+            return
+        }
+        guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
         meshMessageWaiters.removeValue(forKey: sessionID)?
             .continuation.resume(returning: "{\"unavailable\": true, \"reason\": \"interrupted\"}")
         await controller.interruptAndSendQueuedMessages()
     }
 
     /// Abandon a single stuck tool call in the open session (the user tapped **Skip** on a running
-    /// host/VM exec card) so the agent stops blocking on it and continues the turn. Local sessions
-    /// only — the button is not surfaced for a peer-owned session (its exec runs on the owner, and
-    /// there's no mesh command for a remote Skip yet), so a remote open session never reaches here.
+    /// host/VM exec card) so the agent stops blocking on it and continues the turn. A peer-owned
+    /// chat's exec runs on its owner, so the press travels there by the card's id
+    /// (`skipToolCall`, gated on the owner's `canSkipToolCall`).
     public func skipOpenSessionToolCall(_ call: ToolCall) async {
-        guard openHostID == nil,
-              let sessionID = openSessionID, let controller = controllers[sessionID]
-        else { return }
+        if let hostID = openHostID, let sessionID = openSessionID {
+            await ownerRouter.skipToolCall(
+                sessionID, toolCallID: call.toolCallID, on: hostID, about: openSession?.title)
+            return
+        }
+        guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
         await controller.skipToolCall(call)
     }
 
@@ -14958,10 +14979,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// A note records what was stopped, so the transcript still explains why a chat that was watching
     /// something no longer is.
     ///
-    /// Owner-only: the watches are processes on the host that armed them, so a mirrored peer chat has
-    /// nothing here to stop.
+    /// The watches are processes on the host that armed them, so a peer-owned chat's Stop travels
+    /// to its owner (`stopBackgroundWatches`), which tears them down and republishes the row.
     public func stopOpenSessionMonitors() async {
-        guard openHostID == nil, let sessionID = openSessionID else { return }
+        if let hostID = openHostID, let sessionID = openSessionID {
+            await ownerRouter.stopBackgroundWatches(sessionID, on: hostID, about: openSession?.title)
+            return
+        }
+        guard let sessionID = openSessionID else { return }
         var stopped: [String] = []
         await mutateOpenSession { stopped = await $0.stopBackgroundWatches() }
         guard !stopped.isEmpty else { return }
