@@ -1725,6 +1725,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// rather than holding the pump's next event (a peer snapshot, say) behind each check.
     private var hydrangeaLockFenceRecheckTask: Task<Void, Never>?
     private var hydrangeaLockFenceRecheckRequested = false
+    private var meshLockIndicatorRefreshTask: Task<Void, Never>?
+    private var meshLockIndicatorRefreshRequested = false
     /// Live ship status per session, mirrored from the merge queue for the UI's status pill.
     /// Write through `setShipStatus` so the retire clock (`shippedAt`) stays in sync.
     public private(set) var shipStatuses: [SessionID: ShipStatus] = [:]
@@ -9275,6 +9277,30 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 await lockManager.recheckFences()
             }
             hydrangeaLockFenceRecheckTask = nil
+        }
+    }
+
+    /// Re-fold the mesh lock ledger into the waiting/deadlock indicators. The reconcile driver only
+    /// runs while THIS Mac holds locks, so a viewer with none would never learn that a peer's chat
+    /// parked in the queue; a ledger advance is the signal that arrives regardless.
+    func requestMeshLockIndicatorRefresh() {
+        meshLockIndicatorRefreshRequested = true
+        guard meshLockIndicatorRefreshTask == nil else { return }
+        meshLockIndicatorRefreshTask = Task { [weak self] in
+            guard let self else { return }
+            while meshLockIndicatorRefreshRequested {
+                meshLockIndicatorRefreshRequested = false
+                await refreshMeshLockFold()
+                let raw = await lockManager.rawState()
+                // `lockWaits` also covers sessions parked on a remote lock authority, which the
+                // local queue never sees.
+                sessionsWaitingForAccess = Set(raw.waits.map(\.session))
+                    .union(lockWaits.keys)
+                    .union(projectionMeshLockWaiters)
+                deadlockedSessions = await lockManager.deadlockedSessions()
+                    .union(projectionMeshDeadlocks)
+            }
+            meshLockIndicatorRefreshTask = nil
         }
     }
 
