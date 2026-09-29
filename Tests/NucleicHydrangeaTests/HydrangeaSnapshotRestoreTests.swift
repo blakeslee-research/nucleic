@@ -639,6 +639,33 @@ struct HydrangeaSnapshotRestoreTests {
         ])
     }
 
+    /// An untracked vendored package whose own `.gitignore` already covers its build output: the
+    /// filesystem walk finds `.build` beneath it, but naming an ignored path in `add`'s pathspec —
+    /// even as an exclude — makes git refuse the whole add. Every root-checkout capture of a repo
+    /// shaped like this failed, so dispatch fell back to a git clone.
+    @Test func buildOutputANestedGitignoreAlreadyCoversDoesNotFailTheStage() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let fm = FileManager.default
+        func put(_ path: String, _ contents: String = "x\n") throws {
+            let url = URL(fileURLWithPath: f.repoA).appendingPathComponent(path)
+            try fm.createDirectory(
+                at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(contents.utf8).write(to: url)
+        }
+        try put("third_party/Kit/.gitignore", ".build/\n")
+        try put("third_party/Kit/.build/debug/kit.o")
+        try put("third_party/Kit/Package.swift")
+        try put("third_party/Kit/node_modules/dep/index.js")  // not ignored: still skipped
+
+        let skipped = try await GeneratedOutputGuard.stageAll(in: f.repoA, git: f.git)
+        #expect(skipped == ["third_party/Kit/node_modules"])
+        let staged = try await f.sh(["diff", "--cached", "--name-only"], in: f.repoA)
+        #expect(Set(staged.split(separator: "\n").map(String.init)) == [
+            "third_party/Kit/.gitignore", "third_party/Kit/Package.swift",
+        ])
+    }
+
     // MARK: - History chain
 
     @Test func historyChainExtendsPerTipMoveAndSkipsCovered() async throws {

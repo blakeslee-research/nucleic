@@ -28003,6 +28003,9 @@ extension AppStore: SyncHostBridge {
         else {
             // No producing runtime behind the port: there is no pin and no way to get one. Treated
             // exactly like a typed ineligibility rather than silently routing as if pinned.
+            meshDiag(.dispatch, level: .warning,
+                "dispatch capture unavailable: no producing Hydrangea runtime",
+                detail: project.name)
             return .unpinned(.noDurableProjectState)
         }
         switch result {
@@ -28011,6 +28014,10 @@ extension AppStore: SyncHostBridge {
             hydrangeaDispatchProjectRefusal[project.id] = nil
             return .pinned(pin)
         case .failure(let error):
+            // The user-facing reason below collapses most failures into one bucket; the concrete
+            // error is what says *why* a project that should rebuild from shards fell back to git.
+            meshDiag(.dispatch, level: .warning,
+                "dispatch capture failed: \(String(describing: error))", detail: project.name)
             let reason = Self.dispatchCaptureReason(error)
             if reason == .unenrolledWithoutClone || reason == .projectContentPolicyExcluded
                 || reason == .captureBudgetExceeded
