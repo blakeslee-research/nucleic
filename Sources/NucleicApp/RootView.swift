@@ -1388,6 +1388,14 @@ struct RootView: View {
                 hostID: summary.hostID ?? store.projectionLocalHostID, sessionID: summary.id))
     }
 
+    /// Whether the hourglass shows. A peer's chat mirrors what its owner published on the row
+    /// (`waitingForAccess`), the same way every other mark does; a local chat — and a peer whose
+    /// owner predates the field — reads this Mac's own lock queue.
+    private func isWaitingForLock(_ summary: SessionSummary, projected: NucleicSessionRow?) -> Bool {
+        if summary.hostID != nil, let published = projected?.waitingForAccess { return published }
+        return store.sessionsWaitingForAccess.contains(summary.id)
+    }
+
     /// Whether the gold orchestra marker applies to this row. The *mode* comes from the
     /// projection's explicit `orchestra` facet — a viewer never infers it from the effort
     /// sentinel — and is still gated on the project being under Nucleic Control, the same gate
@@ -1436,7 +1444,7 @@ struct RootView: View {
         return SessionRow(summary: summary,
                    projected: projected,
                    isSelected: store.openSessionID == summary.id && store.openHostID == summary.hostID,
-                   isWaitingForLock: store.sessionsWaitingForAccess.contains(summary.id),
+                   isWaitingForLock: isWaitingForLock(summary, projected: projected),
                    projectName: projectName,
                    isOrchestraActive: isOrchestraActive(summary, projected: projected),
                    movedToName: movedToName, arrivedFromName: arrivedFromName,

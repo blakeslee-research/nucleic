@@ -66,6 +66,10 @@ public struct NucleicSessionRow: Identifiable, Sendable, Equatable {
     public let autoshipPRSuggestion: NucleicAutoshipPRSuggestionFacet?
     public let facet: NucleicSessionFacet?
 
+    /// The owner reports this chat parked in its lock queue. `nil` when the owner predates the
+    /// field, so a viewer can fall back to its own mesh fold.
+    public var waitingForAccess: Bool? { facet?.waitingForAccess }
+
     public var isWorker: Bool { workerParentSessionID != nil }
     public var isOrchestra: Bool { orchestra == true }
     public var isAutoShipEnabled: Bool { autoShip == true }

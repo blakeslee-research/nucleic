@@ -266,6 +266,9 @@ public struct NucleicSessionFacet: Sendable, Codable, Equatable {
     public let workerActivity: NucleicWorkerActivityFacet?
     public let workerLocks: [NucleicWorkerLockFacet]?
     public let pullRequest: NucleicPullRequestFacet?
+    /// The owner's lock queue holds this chat — the sidebar's hourglass. Published so a viewer
+    /// mirrors it without needing the project's lock ledger locally. Absent from an older owner.
+    public let waitingForAccess: Bool?
 
     public init(
         version: Int = 1,
@@ -283,7 +286,8 @@ public struct NucleicSessionFacet: Sendable, Codable, Equatable {
         autoshipPRSuggestion: NucleicAutoshipPRSuggestionFacet? = nil,
         workerActivity: NucleicWorkerActivityFacet? = nil,
         workerLocks: [NucleicWorkerLockFacet]? = nil,
-        pullRequest: NucleicPullRequestFacet? = nil
+        pullRequest: NucleicPullRequestFacet? = nil,
+        waitingForAccess: Bool? = nil
     ) {
         self.version = version
         self.orchestra = orchestra
@@ -301,13 +305,14 @@ public struct NucleicSessionFacet: Sendable, Codable, Equatable {
         self.workerActivity = workerActivity
         self.workerLocks = workerLocks
         self.pullRequest = pullRequest
+        self.waitingForAccess = waitingForAccess
     }
 
     private enum CodingKeys: String, CodingKey {
         case version, orchestra, orchestraBatch, orchestraSequence, autoShip
         case routedLevel, routedPurpose, autoShipFailed, autoShipConflict, lastEventWasAutoship
         case contextSwitchOffer, projectMisroute, autoshipPRSuggestion
-        case workerActivity, workerLocks, pullRequest
+        case workerActivity, workerLocks, pullRequest, waitingForAccess
     }
 
     public init(from decoder: Decoder) throws {
@@ -334,6 +339,7 @@ public struct NucleicSessionFacet: Sendable, Codable, Equatable {
             NucleicWorkerActivityFacet.self, forKey: .workerActivity)
         workerLocks = container.decodeLenient([NucleicWorkerLockFacet].self, forKey: .workerLocks)
         pullRequest = container.decodeLenient(NucleicPullRequestFacet.self, forKey: .pullRequest)
+        waitingForAccess = container.decodeLenient(Bool.self, forKey: .waitingForAccess)
     }
 }
 

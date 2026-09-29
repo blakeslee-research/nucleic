@@ -385,6 +385,59 @@ extension AppStore {
             localHostID: inputs.localHostID,
             overlays: inputs.overlays,
             workerTokenTallies: inputs.workerTokenTallies)
+        projectionTrackPeerCompletions()
+    }
+
+    /// The unread dot / unseen wash for peer-owned chats. The owner's own "unseen" flag says the
+    /// owner hasn't looked; this Mac's user has their own answer, so it is tracked here: a peer
+    /// chat that goes from working to completed while it isn't the open one becomes unseen, and
+    /// opening it (or it starting another turn) clears that — the same lifecycle the owner's
+    /// `reconcileUnseenCompletion` gives its own chats.
+    private func projectionTrackPeerCompletions() {
+        let localHostID = projectionLocalHostID
+        var observed: [NucleicProjectionSessionKey: Bool] = [:]
+        var changed = false
+        for row in projection.sessionRows where row.hostID != localHostID {
+            let key = row.id
+            let completed = row.isCompleted
+            observed[key] = completed
+            let current = projectionOverlays[key]
+            let isOpen = openSessionID == row.sessionID && openHostID == row.hostID
+            let becameCompleted = projectionPeerCompletionObserved[key] == false && completed
+            let unseen: Bool
+            if !completed || isOpen {
+                unseen = false
+            } else if becameCompleted {
+                unseen = true
+            } else {
+                unseen = current?.unseenCompletion ?? false
+            }
+            guard unseen != (current?.unseenCompletion ?? false) else { continue }
+            projectionOverlays.set(
+                NucleicViewerSessionOverlay(
+                    unseenCompletion: unseen,
+                    completionAcknowledgedAt: current?.completionAcknowledgedAt,
+                    keywords: current?.keywords ?? [],
+                    answeredApprovalIDs: current?.answeredApprovalIDs ?? []),
+                for: key)
+            changed = true
+        }
+        projectionPeerCompletionObserved = observed
+        if changed { projectionScheduleFold() }
+    }
+
+    /// The user opened a peer chat: whatever it finished while unwatched is now seen.
+    func projectionAcknowledgePeerCompletion(sessionID: SessionID, hostID: String) {
+        let key = NucleicProjectionSessionKey(hostID: hostID, sessionID: sessionID)
+        guard let current = projectionOverlays[key], current.unseenCompletion else { return }
+        projectionOverlays.set(
+            NucleicViewerSessionOverlay(
+                unseenCompletion: false,
+                completionAcknowledgedAt: current.completionAcknowledgedAt,
+                keywords: current.keywords,
+                answeredApprovalIDs: current.answeredApprovalIDs),
+            for: key)
+        projectionScheduleFold()
     }
 
     /// Viewer-only state the wire never carries. Sourced from this Mac's own records (which the

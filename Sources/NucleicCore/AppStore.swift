@@ -1727,6 +1727,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     private var hydrangeaLockFenceRecheckRequested = false
     private var meshLockIndicatorRefreshTask: Task<Void, Never>?
     private var meshLockIndicatorRefreshRequested = false
+    @ObservationIgnored private var lockWaitFacetRepublishPending: Set<SessionID> = []
+    @ObservationIgnored private var lockWaitFacetRepublishTask: Task<Void, Never>?
     /// Live ship status per session, mirrored from the merge queue for the UI's status pill.
     /// Write through `setShipStatus` so the retire clock (`shippedAt`) stays in sync.
     public private(set) var shipStatuses: [SessionID: ShipStatus] = [:]
@@ -2240,6 +2242,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     @ObservationIgnored var projectionOverlayCacheKey: ProjectionOverlayCacheKey?
     /// The bridged sidebar reads, memoised per publication (see "Bridged reads" in
     /// `AppStore+Projection.swift`). All of it is dropped wholesale when the epoch moves.
+    /// Whether each peer-owned chat read as completed at the last fold. The viewer's own memory of
+    /// what it has watched finish — the unread dot for a peer chat is decided here, not carried on
+    /// the wire, because "unseen" is a fact about this viewer. Absent until first observed, so a
+    /// chat that was already done when this Mac connected doesn't light up.
+    @ObservationIgnored var projectionPeerCompletionObserved: [NucleicProjectionSessionKey: Bool] = [:]
     @ObservationIgnored var projectionBridgeEpoch: ProjectionBridgeEpoch?
     @ObservationIgnored var projectionBridgeProjectRows:
         [ProjectionBridgeProjectKey: [NucleicSessionRow]] = [:]
@@ -2673,7 +2680,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// indicator on the blocked chat (LOCKING §4). Driven by `arbitrate` + `reconcileLocks`.
     /// Folded mesh-wide in `AppStore+Projection.swift`, so a peer's blocked chat shows its
     /// waiting indicator here too — hence `internal(set)` rather than `private(set)`.
-    public internal(set) var sessionsWaitingForAccess: Set<SessionID> = []
+    /// Also published on each local chat's `com.nucleic.session` facet, so a change republishes the
+    /// affected summaries and a peer's row shows the same hourglass this Mac does.
+    public internal(set) var sessionsWaitingForAccess: Set<SessionID> = [] {
+        didSet {
+            guard sessionsWaitingForAccess != oldValue else { return }
+            scheduleLockWaitFacetRepublish(
+                sessionsWaitingForAccess.symmetricDifference(oldValue))
+        }
+    }
     /// Sessions caught in a wait-for cycle the queue can't clear on its own — a genuine deadlock
     /// (LOCKING §8). Non-empty drives the toolbar's File Locks button to its orange alarm state.
     /// Recomputed alongside `sessionsWaitingForAccess`.
@@ -18237,6 +18252,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// restored from the Hydrangea mirror before the mesh reconnected).
     private func openRemoteSession(_ session: Session, on deviceID: String) {
         let sameSelection = openSessionID == session.id
+        projectionAcknowledgePeerCompletion(sessionID: session.id, hostID: deviceID)
         openSessionID = session.id              // didSet resets state + routes if resolvable
         // A changed selection the didSet already routed to this same host must not
         // double-subscribe; everything else re-wires to the caller's host.
@@ -24090,7 +24106,32 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             workerLocks: workerLockTrails[session.id].map { trail in
                 trail.map { NucleicWorkerLockFacet(state: $0.state.rawValue, paths: $0.paths) }
             },
-            pullRequest: pullRequestFacet(for: session))
+            pullRequest: pullRequestFacet(for: session),
+            waitingForAccess: sessionsWaitingForAccess.contains(session.id))
+    }
+
+    /// The lock queue moved for some chats: republish their summaries so the `waitingForAccess`
+    /// facet follows and a peer's hourglass tracks this Mac's. Coalesced — a burst of queue
+    /// changes runs one pass. Only chats with a live controller here are the owner's to publish.
+    private func scheduleLockWaitFacetRepublish(_ ids: Set<SessionID>) {
+        lockWaitFacetRepublishPending.formUnion(ids)
+        guard lockWaitFacetRepublishTask == nil else { return }
+        lockWaitFacetRepublishTask = Task { [weak self] in
+            await Task.yield()
+            await self?.republishLockWaitFacets()
+        }
+    }
+
+    private func republishLockWaitFacets() async {
+        lockWaitFacetRepublishTask = nil
+        let ids = lockWaitFacetRepublishPending
+        lockWaitFacetRepublishPending = []
+        for id in ids {
+            guard let controller = controllers[id] else { continue }
+            let snapshot = await controller.snapshot
+            broadcast(.sessionUpdated(wireSummary(
+                for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
+        }
     }
 
     /// The pull request `session` is on, resolved here on the owner exactly as the local Pull

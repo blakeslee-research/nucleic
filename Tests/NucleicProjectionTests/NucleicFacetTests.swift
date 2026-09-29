@@ -116,6 +116,23 @@ struct NucleicFacetTests {
         #expect(decoded == facet)
     }
 
+    @Test("waitingForAccess round-trips, and an owner that omits it reads as unknown")
+    func waitingForAccessRoundTrip() {
+        let facet = NucleicSessionFacet(waitingForAccess: true)
+        let map = NucleicFacetCodec.setting(facet, namespace: NucleicFacetNamespace.session)
+        let decoded: NucleicSessionFacet? = NucleicFacetCodec.decode(
+            from: map, namespace: NucleicFacetNamespace.session)
+            .value
+        #expect(decoded?.waitingForAccess == true)
+
+        let legacy: [String: JSONValue] = [NucleicFacetNamespace.session: ["version": 1]]
+        let older: NucleicSessionFacet? = NucleicFacetCodec.decode(
+            from: legacy, namespace: NucleicFacetNamespace.session)
+            .value
+        #expect(older != nil)
+        #expect(older?.waitingForAccess == nil)
+    }
+
     @Test("malformed side-panel fields read as absent without rejecting the facet")
     func malformedSidePanelFields() {
         let map: [String: JSONValue] = [
