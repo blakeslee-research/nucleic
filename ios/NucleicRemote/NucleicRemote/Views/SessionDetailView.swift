@@ -127,6 +127,12 @@ struct SessionDetailView: View {
             TranscriptList(events: store.openEvents,
                            scrollToBottomRequest: scrollToBottomRequest,
                            isScrolledToBottom: $isScrolledToBottom)
+                // A "VM opened" note offers a View button straight to the screen sheet, so the
+                // live screen isn't only reachable through the ⋯ menu. Nil while the chat's Mac
+                // doesn't serve the VM screen, which leaves the note a plain line.
+                .environment(\.openVMScreen,
+                             store.servesLiveView(\.vmScreen, session: sessionID)
+                                 ? { showScreen = true } : nil)
                 // The chat bar floats over the scrolling content on Liquid Glass instead of sitting
                 // in a boxed strip below it, so the transcript runs the full height of the screen.
                 .safeAreaInset(edge: .bottom) { actionArea }

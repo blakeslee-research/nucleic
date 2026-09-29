@@ -75,7 +75,7 @@ enum TranscriptDisplay {
     /// A lock note with no paths yields nothing to gather, so it stays an ordinary row; so does a
     /// process-stall alert, which is a live control surface (Kill / Keep waiting), not a log line.
     private static func structuredLock(_ item: TranscriptItem) -> NoteLock? {
-        guard case .note(_, _, let lockEvent, let lock, let processStall) = item.kind,
+        guard case .note(_, _, let lockEvent, let lock, let processStall, _) = item.kind,
               lockEvent, processStall == nil, let lock, !lock.paths.isEmpty else { return nil }
         return lock
     }

@@ -142,10 +142,11 @@ public final class TranscriptProjectionABI {
         case .error(let message):
             value["type"] = .string("error")
             value["message"] = .string(message)
-        case .note(let text, let icon, let lockEvent, let lock, let processStall):
+        case .note(let text, let icon, let lockEvent, let lock, let processStall, let vmMonitor):
             value["type"] = .string("note")
             value["text"] = .string(text)
             value["lockEvent"] = .bool(lockEvent)
+            if vmMonitor { value["vmMonitor"] = .bool(true) }
             if let icon { value["icon"] = .string(icon) }
             if let lock { value["lock"] = protocolJSON(lock) }
             if let processStall { value["processStall"] = protocolJSON(processStall) }

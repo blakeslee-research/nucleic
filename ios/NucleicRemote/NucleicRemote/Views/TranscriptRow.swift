@@ -27,6 +27,7 @@ struct TranscriptDisplayRowView: View {
 
 struct TranscriptRow: View {
     let item: TranscriptItem
+    @Environment(\.openVMScreen) private var openVMScreen
 
     var body: some View {
         switch item.kind {
@@ -87,12 +88,16 @@ struct TranscriptRow: View {
         case .error(let message):
             Label(message, systemImage: "xmark.octagon.fill")
                 .font(.caption).foregroundStyle(Palette.danger)
-        case .note(let text, let icon, _, _, let processStall):
+        case .note(let text, let icon, _, _, let processStall, let vmMonitor):
             // A live "host command looks hung" alert reads as a distinct amber row with Kill /
-            // Keep-waiting buttons (control parity with the Mac's `ProcessStallRow`); once resolved
-            // — or for any non-stall note — it falls back to the plain secondary label.
+            // Keep-waiting buttons (control parity with the Mac's `ProcessStallRow`); a "VM opened"
+            // note carries a View button onto the live screen when the Mac serves it (the Mac's
+            // `VMMonitorNoteRow`); once resolved — or for any other note — it falls back to the
+            // plain secondary label.
             if let stall = processStall, stall.resolution == nil {
                 ProcessStallRow(text: text, stall: stall)
+            } else if vmMonitor, let openVMScreen {
+                VMScreenNoteRow(text: text, icon: icon, open: openVMScreen)
             } else {
                 Label(text, systemImage: icon ?? "arrow.triangle.branch")
                     .font(.caption).foregroundStyle(.secondary)
@@ -191,6 +196,47 @@ struct ProcessStallRow: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
             }
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+private struct OpenVMScreenKey: EnvironmentKey {
+    static let defaultValue: (() -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    /// Opens the chat's live VM screen, injected by `SessionDetailView` while the chat's Mac serves
+    /// it. Nil (the default) leaves a "VM opened" note a plain line.
+    var openVMScreen: (() -> Void)? {
+        get { self[OpenVMScreenKey.self] }
+        set { self[OpenVMScreenKey.self] = newValue }
+    }
+}
+
+/// The in-chat rendering for a "VM opened" note — the one-time line the backend drops when an agent
+/// first boots a macOS or Linux guest for the chat — with a **View** button onto the guest's live
+/// screen (`ScreenLiveSheet`), so it isn't reachable only through the ⋯ menu. The mobile echo of the
+/// Mac's `VMMonitorNoteRow`.
+struct VMScreenNoteRow: View {
+    let text: String
+    let icon: String?
+    let open: () -> Void
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: icon ?? "display")
+                .font(.caption).foregroundStyle(.secondary).frame(width: 16)
+            Text(text)
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            Button(action: open) {
+                Label("View", systemImage: "display")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .tint(Palette.accent)
             Spacer(minLength: 0)
         }
     }
