@@ -718,7 +718,7 @@ struct SessionDetailView: View {
                     Label("Report a Problem", systemImage: "exclamationmark.bubble")
                 }
                 .disabled(preparingSessionReport)
-                .help("Send this chat to Nucleic to investigate a problem")
+                .help("Send this chat to Blakeslee Research to investigate a problem")
                 .channelBannerHeader()
                 Button { Task { await exportSession() } } label: {
                     Label("Export", systemImage: "square.and.arrow.up")
