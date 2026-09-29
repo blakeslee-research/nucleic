@@ -663,27 +663,60 @@ struct AppStoreProjectionViewerTests {
     }
 
     /// Contextual buttons gate on the owner's capability, not on origin: this Mac always supports
-    /// its own verbs, a peer only what it advertised, and an unknown host nothing. A verb aimed at
-    /// an owner that lacks it is refused without touching the wire.
+    /// its own verbs, a peer only what it advertised, and an unknown host nothing.
     @Test func ownerSupportsGatesOnTheOwnersCapabilityNotOrigin() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
         let store = makeViewerStore(repo: repo)
-        var capable = peer("capable-mac", label: "Studio")
-        capable.canMarkSessionDone = true
-        store.setMeshPeersForTesting([capable, peer("plain-mac", label: "Plain Mac")])
+        store.setMeshPeersForTesting([
+            peer("capable-mac", label: "Studio", canTransferOnRequest: true),
+            peer("plain-mac", label: "Plain Mac"),
+        ])
         let router = store.ownerRouter
 
-        #expect(router.ownerSupports(nil, { $0.canMarkSessionDone }))
-        #expect(router.ownerSupports(store.projectionLocalHostID, { $0.canMarkSessionDone }))
-        #expect(router.ownerSupports("capable-mac", { $0.canMarkSessionDone }))
-        #expect(!router.ownerSupports("plain-mac", { $0.canMarkSessionDone }))
-        #expect(!router.ownerSupports("unknown-mac", { $0.canMarkSessionDone }))
+        #expect(router.ownerSupports(nil, { $0.canTransferOnRequest }))
+        #expect(router.ownerSupports(store.projectionLocalHostID, { $0.canTransferOnRequest }))
+        #expect(router.ownerSupports("capable-mac", { $0.canTransferOnRequest }))
+        #expect(!router.ownerSupports("plain-mac", { $0.canTransferOnRequest }))
+        #expect(!router.ownerSupports("unknown-mac", { $0.canTransferOnRequest }))
+    }
+
+    /// Nucleic-side commands (Mark Done, the PR draft, Context Switch controls, the misroute carry
+    /// choice) gate on the owner's `com.nucleic.commands` facet, never a welcome bit: a peer needs
+    /// both app-message routing and the facet version this build sends. A command aimed at an
+    /// owner that lacks it is refused without touching the wire.
+    @Test func ownerAcceptsGatesOnTheCommandsFacet() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeViewerStore(repo: repo)
+        let commands = NucleicCommandsFacet.current.setting(in: projectionFacets())
+        var futureFacet = NucleicCommandsFacet.current
+        futureFacet.markSessionDone = 2
+        store.setMeshPeersForTesting([
+            peer("capable-mac", label: "Studio", facets: commands, canRouteAppMessages: true),
+            peer("older-mac", label: "Older", canRouteAppMessages: true),
+            peer("unrouted-mac", label: "Unrouted", facets: commands),
+            peer(
+                "future-mac", label: "Future",
+                facets: futureFacet.setting(in: projectionFacets()), canRouteAppMessages: true),
+        ])
+        let router = store.ownerRouter
+
+        #expect(router.ownerAccepts(nil, \.markSessionDone))
+        #expect(router.ownerAccepts(store.projectionLocalHostID, \.markSessionDone))
+        #expect(router.ownerAccepts("capable-mac", \.markSessionDone))
+        #expect(router.ownerAccepts("capable-mac", \.contextSwitchControls))
+        #expect(!router.ownerAccepts("older-mac", \.markSessionDone))
+        #expect(!router.ownerAccepts("unrouted-mac", \.markSessionDone))
+        #expect(!router.ownerAccepts("future-mac", \.markSessionDone))
+        #expect(router.ownerAccepts("future-mac", \.pullRequestDraft))
+        #expect(!router.ownerAccepts("unknown-mac", \.markSessionDone))
 
         let refused = await router.markSessionDone(
-            SessionID(rawValue: "peer-chat"), on: "plain-mac", about: "notes")
-        #expect(refused == .unsupported(hostID: "plain-mac"))
+            SessionID(rawValue: "peer-chat"), on: "older-mac", about: "notes")
+        #expect(refused == .unsupported(hostID: "older-mac"))
         #expect(store.lastError != nil)
+        #expect(await store.projectionAppRequestCorrelator.count(hostID: "older-mac") == 0)
     }
 
     /// Invalidation is a host-scoped convergence hint: refresh only that peer's list/dashboard.

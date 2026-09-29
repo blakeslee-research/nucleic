@@ -899,7 +899,6 @@ extension AppStore {
             canAcknowledgeDispatch: peer.canAcknowledgeDispatch,
             canResolveProcessStall: peer.canResolveProcessStall,
             canTransferOnRequest: peer.canTransferOnRequest,
-            canMarkSessionDone: peer.canMarkSessionDone,
             canRouteIntelligence: peer.canRouteIntelligence,
             canStartChatDirect: peer.canStartChatDirect,
             canSkipToolCall: peer.canSkipToolCall,
@@ -1492,6 +1491,19 @@ public struct NucleicOwnerRouter {
         return store.meshPeers.first { $0.deviceID == hostID }.map(capability) ?? false
     }
 
+    /// `ownerSupports` for a Nucleic product command: whether the chat's owner accepts `feature`
+    /// of the `com.nucleic.command` table, per the ``NucleicCommandsFacet`` it publishes. These
+    /// features live entirely on the Nucleic side, so they never need a welcome capability bit.
+    public func ownerAccepts(
+        _ hostID: String?, _ feature: KeyPath<NucleicCommandsFacet, Int?>
+    ) -> Bool {
+        guard let hostID, !isLocal(hostID) else { return true }
+        guard let peer = store.meshPeers.first(where: { $0.deviceID == hostID }),
+              peer.canRouteAppMessages
+        else { return false }
+        return NucleicCommandsFacet(facets: peer.appFacets)?.accepts(feature) == true
+    }
+
     // MARK: Transport
 
     /// Send one typed verb to a peer, gated on the capability it needs. `capability` reads the
@@ -1600,7 +1612,9 @@ public struct NucleicOwnerRouter {
     }
 
     /// Hand-mark an awaiting-input chat Done — the same declaration either way, so an
-    /// autoship-armed chat ships on its owner whichever Mac's sidebar the user clicked.
+    /// autoship-armed chat ships on its owner whichever Mac's sidebar the user clicked. A peer is
+    /// reached through the Nucleic command table (`NucleicAppCommand.markSessionDone`), not a
+    /// Hydrangea verb, so the feature needs nothing from the SDK.
     @discardableResult
     public func markSessionDone(
         _ id: SessionID, on hostID: String?, about title: String? = nil
@@ -1609,9 +1623,12 @@ public struct NucleicOwnerRouter {
             await store.markSessionDone(id)
             return .local
         }
-        return await send(
-            .markSessionDone(id), to: hostID,
-            requiring: { $0.canMarkSessionDone }, about: title)
+        guard ownerAccepts(hostID, \.markSessionDone) else {
+            store.lastError = Self.unsupportedMessage(title, store.meshHostLabel(hostID))
+            return .unsupported(hostID: hostID)
+        }
+        return await route(
+            .markSessionDone(session: NucleicProjectionSessionKey(hostID: hostID, sessionID: id)))
     }
 
     @discardableResult

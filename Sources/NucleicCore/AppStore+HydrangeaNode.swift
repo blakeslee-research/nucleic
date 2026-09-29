@@ -1119,7 +1119,6 @@ private extension PeerClient.PeerPresence {
             canRevertSession: peer.canRevertSession,
             canStopBackgroundWatches: peer.canStopBackgroundWatches,
             canReleaseLocks: peer.canReleaseLocks,
-            canMarkSessionDone: peer.canMarkSessionDone,
             canServeTreeApprovals: peer.canServeTreeApprovals,
             canRouteAppMessages: peer.canRouteAppMessages,
             canServeUnifiedProjection: peer.canServeUnifiedProjection,

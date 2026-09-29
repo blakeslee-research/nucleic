@@ -1483,7 +1483,7 @@ struct RootView: View {
                     // Offered whoever owns the chat, like Acknowledge: the owner router flips the
                     // disposition where it lives, and the republished summary updates every row.
                     if summary.status == .awaitingInput, summary.disposition != .completed,
-                       store.ownerRouter.ownerSupports(summary.hostID, { $0.canMarkSessionDone }) {
+                       store.ownerRouter.ownerAccepts(summary.hostID, \.markSessionDone) {
                         Button("Mark Done", systemImage: "checkmark.circle") {
                             Task {
                                 await store.ownerRouter.markSessionDone(

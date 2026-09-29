@@ -528,6 +528,53 @@ struct AppStoreProjectionPublicationTests {
         #expect(store.autoshipPRSuggestion(for: sessionID) == nil)
     }
 
+    /// A peer's "Create Pull Request" runs the owner's open; the card only retires once the PR
+    /// exists, as the owner's own card does, so a failed open leaves it up for the retry. The card
+    /// it publishes carries what the owner's card shows.
+    @Test func failedAutoshipOpenKeepsTheCard() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+
+        let project = try #require(
+            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let sessionID = try await store.createSession(in: project, title: "shipper", prompt: "go")
+        store.openSessionID = sessionID
+        await store.awaitOpenSessionSettled()
+
+        let suggestion = AppStore.AutoshipPRSuggestion(
+            sessionID: sessionID, projectID: project.id, branch: "nucleic/shipper",
+            remote: "origin", commit: "newcommit", proposedBase: "main", createdAt: Date())
+        store.publishAutoshipPRSuggestion(suggestion)
+        let facet = AppStore.autoshipPRSuggestionFacet(suggestion)
+        #expect(facet.branch == "nucleic/shipper")
+        #expect(facet.remote == "origin")
+        #expect(facet.commit == "newcommit")
+        #expect(facet.proposedBase == "main")
+
+        let key = NucleicProjectionSessionKey(
+            hostID: store.hostInfo.hostID, sessionID: sessionID)
+        let (peer, events) = await openEvents(store)
+
+        // The test repo has no GitHub remote, so the open fails on the owner.
+        try await send(
+            store,
+            .autoshipPRSuggestion(
+                session: key, suggestionID: facet.suggestionID, action: .openPullRequest,
+                pullRequest: NucleicPullRequestDraft(title: "Ship", body: "", draft: true)),
+            requestID: "open-1", from: peer)
+        let reply = await event(events, requestID: "open-1") {
+            if case .failed = $0 { return true }
+            if case .completed = $0 { return true }
+            return false
+        }
+        guard case .failed? = reply?.event else {
+            Issue.record("expected the open to fail without a GitHub remote, got \(String(describing: reply?.event))")
+            return
+        }
+        #expect(store.autoshipPRSuggestion(for: sessionID)?.identity == suggestion.identity)
+    }
+
     /// A command addressed to a *different* Mac is refused at the envelope, before any verb runs —
     /// a device holding several mesh connections must not be able to act on the wrong host by
     /// replaying a request it built for another one. Scope is checked in the same place.

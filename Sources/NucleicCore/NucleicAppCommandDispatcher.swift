@@ -227,20 +227,30 @@ struct NucleicAppCommandDispatcher {
             }
             return .done("Chat promoted onto the trunk.", invalidates: true)
 
-        case .openPullRequest(let session):
-            return await openPullRequest(session)
+        case .openPullRequest(let session, let pullRequest):
+            return await openPullRequest(session, pullRequest)
 
         case .buildRun(let project, let kind):
             return await buildRun(project, kind: kind)
 
-        case .autoshipPRSuggestion(let session, let suggestionID, let action):
-            return await autoship(session, suggestionID: suggestionID, action: action)
+        case .autoshipPRSuggestion(let session, let suggestionID, let action, let pullRequest):
+            return await autoship(
+                session, suggestionID: suggestionID, action: action, pullRequest: pullRequest)
 
-        case .contextSwitch(let session, let offerID, let action):
-            return await contextSwitch(session, offerID: offerID, action: action)
+        case .contextSwitch(let session, let offerID, let action, let pendingDraft):
+            return await contextSwitch(
+                session, offerID: offerID, action: action, pendingDraft: pendingDraft)
 
-        case .projectMisroute(let session, let alertID, let action):
-            return await projectMisroute(session, alertID: alertID, action: action)
+        case .projectMisroute(let session, let alertID, let action, let carryChanges):
+            return await projectMisroute(
+                session, alertID: alertID, action: action, carryChanges: carryChanges)
+
+        case .markSessionDone(let session):
+            guard let id = localSession(session) else { return .failed(Self.unknownSession) }
+            // The same declaration the Mac's own "Mark as Done" makes, so an autoship-armed chat
+            // ships here whichever device asked. `mutateSession` pushes the refreshed summary.
+            await store.markSessionDone(id)
+            return .done()
 
         case .note(let session, let text, let icon):
             guard let id = localSession(session) else { return .failed(Self.unknownSession) }
@@ -264,21 +274,28 @@ struct NucleicAppCommandDispatcher {
 
     // MARK: - Ship
 
-    private func openPullRequest(_ session: NucleicProjectionSessionKey) async -> Outcome {
+    private func openPullRequest(
+        _ session: NucleicProjectionSessionKey, _ pullRequest: NucleicPullRequestDraft?
+    ) async -> Outcome {
         guard let id = localSession(session) else { return .failed(Self.unknownSession) }
-        // Two different ship shapes behind one verb, picked the way the Mac's own menu picks it: a
-        // trunk chat has no per-session branch to push, so it is promoted onto a side branch first.
+        // Two different ship shapes behind one verb, picked the way the Mac's own sheet picks it: a
+        // trunk chat has no per-session branch to push, so it is promoted onto a side branch first
+        // (and so has no base to choose). Without a sheet's worth of fields, the owner's defaults.
         let opened: OpenedPullRequest?
         if let summary = store.summaries.first(where: { $0.id == id }),
            store.project(summary.projectID)?.nvrsionActive == true {
-            opened = await store.openPullRequestForNvrsionSession(id)
+            opened = await store.openPullRequestForNvrsionSession(
+                id, title: pullRequest?.titleOrNil, body: pullRequest?.bodyOrNil,
+                draft: pullRequest?.draft ?? false)
         } else {
-            opened = await store.openPullRequest(for: id)
+            opened = await store.openPullRequest(
+                for: id, title: pullRequest?.titleOrNil, body: pullRequest?.bodyOrNil,
+                base: pullRequest?.baseOrNil, draft: pullRequest?.draft ?? false)
         }
         guard let opened else {
             return .failed(store.lastError ?? "The pull request could not be opened.")
         }
-        return .done("Opened \(opened.url.absoluteString)")
+        return .done(NucleicPullRequestOpened.message(for: opened.url))
     }
 
     // MARK: - Cards
@@ -292,7 +309,8 @@ struct NucleicAppCommandDispatcher {
     private func autoship(
         _ session: NucleicProjectionSessionKey,
         suggestionID: String,
-        action: NucleicAutoshipPRSuggestionAction
+        action: NucleicAutoshipPRSuggestionAction,
+        pullRequest: NucleicPullRequestDraft?
     ) async -> Outcome {
         guard let id = localSession(session) else { return .failed(Self.unknownSession) }
         guard let suggestion = store.autoshipPRSuggestion(for: id),
@@ -301,15 +319,19 @@ struct NucleicAppCommandDispatcher {
 
         switch action {
         case .openPullRequest:
-            // The local card's primary action opens the PR sheet with the suggestion's own base;
-            // headless there is no sheet, so the same defaults are taken directly. The card is
-            // retired either way — it has done its job the moment the PR exists.
-            let opened = await store.openPullRequest(for: id, base: suggestion.proposedBase)
-            store.dismissAutoshipPRSuggestion(suggestion)
+            // The local card's primary action opens the PR sheet with the suggestion's own base. A
+            // peer Mac shows the same sheet and sends what it collected; a device without one
+            // takes the same defaults directly. The card retires once the PR exists — and, as on
+            // the owner, only then, so a failed open leaves it up for the retry.
+            let opened = await store.openPullRequest(
+                for: id, title: pullRequest?.titleOrNil, body: pullRequest?.bodyOrNil,
+                base: pullRequest?.baseOrNil ?? suggestion.proposedBase,
+                draft: pullRequest?.draft ?? false)
             guard let opened else {
                 return .failed(store.lastError ?? "The pull request could not be opened.")
             }
-            return .done("Opened \(opened.url.absoluteString)")
+            store.dismissAutoshipPRSuggestion(suggestion)
+            return .done(NucleicPullRequestOpened.message(for: opened.url))
         case .dismiss:
             store.dismissAutoshipPRSuggestion(suggestion)
             return .done()
@@ -323,41 +345,63 @@ struct NucleicAppCommandDispatcher {
     private func contextSwitch(
         _ session: NucleicProjectionSessionKey,
         offerID: String,
-        action: NucleicContextSwitchAction
+        action: NucleicContextSwitchAction,
+        pendingDraft: String?
     ) async -> Outcome {
         guard let id = localSession(session) else { return .failed(Self.unknownSession) }
         guard let offer = store.contextSwitchOffer(for: id),
               offer.id.uuidString.caseInsensitiveCompare(offerID) == .orderedSame
         else { return .failed(Self.staleCard) }
 
+        // `acceptContextSwitch` and `useDigestForContextSwitch` refuse while this Mac is mirroring
+        // another host, because the handover rewrites the open transcript. Reported plainly instead
+        // of silently doing nothing, which is what the bare call would look like from the phone.
+        let mirroringElsewhere = Outcome.failed(
+            "This Mac is looking at another host right now — accept the handover from the "
+                + "Mac, or ask it to return to its own chats first.")
+
+        // Cancelling a handover hands back every send it had captured. The asking device's
+        // composer is where that text goes, so it rides back as the completion message
+        // (`NucleicAppCommand.contextSwitch`).
         switch action {
         case .accept:
-            // `acceptContextSwitch` refuses while this Mac is mirroring another host, because the
-            // handover rewrites the open transcript. Reported plainly instead of silently doing
-            // nothing, which is what the bare call would look like from the phone.
-            guard store.openHostID == nil else {
-                return .failed(
-                    "This Mac is looking at another host right now — accept the handover from the "
-                        + "Mac, or ask it to return to its own chats first.")
-            }
-            await store.acceptContextSwitch(offer.id, for: id, pendingDraft: nil)
-            guard store.contextSwitchOffer(for: id) == nil else {
-                return .failed("The handover couldn't start — the card says why.")
+            guard store.openHostID == nil else { return mirroringElsewhere }
+            guard offer.phase == .offered else { return .failed(Self.staleCard) }
+            // Awaits the whole handover, as the Mac's own Switch button does; the card morphs
+            // through preparing on every viewer meanwhile.
+            await store.acceptContextSwitch(offer.id, for: id, pendingDraft: pendingDraft)
+            if case .failed(let why)? = store.contextSwitchOffer(for: id)?.phase {
+                return .failed(why)
             }
             return .done("Handover started.")
+        case .useDigest:
+            guard store.openHostID == nil else { return mirroringElsewhere }
+            guard case .failed = offer.phase else { return .failed(Self.staleCard) }
+            await store.useDigestForContextSwitch(offer.id, for: id, pendingDraft: pendingDraft)
+            if case .failed(let why)? = store.contextSwitchOffer(for: id)?.phase {
+                return .failed(why)
+            }
+            return .done("Handover started.")
+        case .cancel:
+            return .done(await store.cancelContextSwitchPreparation(offer.id, for: id))
         case .dismiss:
+            // A card past `offered` is dismissed the way the Mac's own card is — by cancelling the
+            // preparation — so its captured draft comes back instead of being dropped.
+            guard offer.phase == .offered else {
+                return .done(await store.cancelContextSwitchPreparation(offer.id, for: id))
+            }
             await store.declineContextSwitch(offer.id, for: id)
             return .done()
         case .doNotSuggestAgain:
-            _ = await store.muteContextSwitch(offer.id, for: id)
-            return .done()
+            return .done(await store.muteContextSwitch(offer.id, for: id))
         }
     }
 
     private func projectMisroute(
         _ session: NucleicProjectionSessionKey,
         alertID: String,
-        action: NucleicProjectMisrouteAction
+        action: NucleicProjectMisrouteAction,
+        carryChanges: Bool?
     ) async -> Outcome {
         guard let id = localSession(session) else { return .failed(Self.unknownSession) }
         guard let alert = store.projectMisrouteAlert(for: id),
@@ -366,9 +410,10 @@ struct NucleicAppCommandDispatcher {
 
         switch action {
         case .restartInSuggestedProject:
-            // Carrying the work across is the card's own default: `canCarryChanges` is false exactly
-            // when there is nothing to carry, so this matches what the Mac's button does.
-            await store.restartInCorrectProject(alert, carryChanges: alert.canCarryChanges)
+            // Carrying the work across is the card's own default (a viewer that predates the choice
+            // sends nil); `canCarryChanges` is false exactly when there is nothing to carry.
+            await store.restartInCorrectProject(
+                alert, carryChanges: (carryChanges ?? true) && alert.canCarryChanges)
             if case .failed(let why)? = store.projectMisrouteAlert(for: id)?.phase {
                 return .failed(why)
             }

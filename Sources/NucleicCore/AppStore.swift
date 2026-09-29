@@ -2692,7 +2692,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Sessions caught in a wait-for cycle the queue can't clear on its own — a genuine deadlock
     /// (LOCKING §8). Non-empty drives the toolbar's File Locks button to its orange alarm state.
     /// Recomputed alongside `sessionsWaitingForAccess`.
-    public internal(set) var deadlockedSessions: Set<SessionID> = []
+    /// Published beside `lockWaits` on the facet, so a change republishes the affected summaries.
+    public internal(set) var deadlockedSessions: Set<SessionID> = [] {
+        didSet {
+            guard deadlockedSessions != oldValue else { return }
+            scheduleLockWaitFacetRepublish(deadlockedSessions.symmetricDifference(oldValue))
+        }
+    }
     /// What a session parked in the lock queue is waiting for — the contended files plus who holds
     /// them — captured when `arbitrate` parks and cleared when the wait resolves. Drives the open
     /// chat's in-transcript contention banner (files, holder, a release affordance), so a blocked
@@ -2707,7 +2713,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         public let holders: [Holder]
         public let since: Date
     }
-    public private(set) var lockWaits: [SessionID: LockWaitInfo] = [:]
+    /// Published on each chat's `com.nucleic.session` facet (`lockWait`) so a peer shows the same
+    /// contention card; a change republishes the chats whose wait changed.
+    public private(set) var lockWaits: [SessionID: LockWaitInfo] = [:] {
+        didSet {
+            guard lockWaits != oldValue else { return }
+            let changed = Set(lockWaits.keys).union(oldValue.keys).filter {
+                lockWaits[$0] != oldValue[$0]
+            }
+            scheduleLockWaitFacetRepublish(changed)
+        }
+    }
     /// Signature of the last visible contention note per session, so a re-park on the same files
     /// against the same holders (the agent retrying a denied edit) doesn't spam the transcript.
     /// Cleared when the wait resolves in a grant, so a *later* identical contention notes again.
@@ -19452,7 +19468,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // The offer is a value inside an unobserved registry; re-projecting it wakes the selected
         // card so its queued pill updates even though the phase/id did not change.
         if let offer = contextSwitchOffers[sessionID] {
-            setContextSwitchOffer(offer, for: sessionID)
+            setContextSwitchOffer(offer, for: sessionID, stashChanged: true)
         }
     }
 
@@ -19567,30 +19583,32 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         ContextSwitchCanaryLog.append(event)
     }
 
+    /// `stashChanged` republishes an unchanged offer whose queued draft moved, since the draft is
+    /// part of the published card but lives beside the offer rather than in it.
     private func setContextSwitchOffer(
-        _ offer: ContextSwitchOffer?, for sessionID: SessionID
+        _ offer: ContextSwitchOffer?, for sessionID: SessionID, stashChanged: Bool = false
     ) {
-        let changed = contextSwitchOffers[sessionID]?.id != offer?.id
+        let changed = stashChanged || contextSwitchOffers[sessionID] != offer
         contextSwitchOffers[sessionID] = offer
         if openSessionID == sessionID, openHostID == nil {
             openContextSwitchOffer = offer
         }
         // The card rides the session facet, and this registry is the only place it lives — so a
-        // card offered or retired changes a published row without touching the `Session` record.
-        // Compared by identity so a phase update on the same offer doesn't refan the row.
+        // card offered, stepped through its phases or retired changes a published row without
+        // touching the `Session` record. A peer renders the same morphing card from it.
         if changed { broadcastSessionFacetChange(sessionID) }
     }
 
     // MARK: - Misrouted prompts (docs/PROJECT_MISROUTE.md)
 
     private func setProjectMisroute(_ alert: ProjectMisrouteAlert?, for sessionID: SessionID) {
-        let changed = projectMisrouteAlerts[sessionID]?.id != alert?.id
+        let changed = projectMisrouteAlerts[sessionID] != alert
         projectMisrouteAlerts[sessionID] = alert
         if openSessionID == sessionID, openHostID == nil {
             openProjectMisroute = alert
         }
-        // As with the handover card above: identity in, identity out, so the row is refanned when
-        // the card appears or goes away and not on every phase step of the same alert.
+        // As with the handover card above: the phase and the carry-changes bit are part of the
+        // published card, so each step refans the row (a handful per alert at most).
         if changed { broadcastSessionFacetChange(sessionID) }
     }
 
@@ -24109,30 +24127,97 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             autoShipFailed: session.autoShipFailed,
             autoShipConflict: session.autoShipConflict,
             lastEventWasAutoship: session.lastEventWasAutoship,
-            contextSwitchOffer: contextSwitchOffer(for: session.id).map { offer in
-                // An engine/model handover, not a project move: the suggested-project fields stay
-                // empty and the rationale is the classifier's own one-line reason.
-                NucleicContextSwitchOfferFacet(
-                    offerID: offer.id.uuidString, rationale: offer.verdict.reason)
-            },
-            projectMisroute: projectMisrouteAlert(for: session.id).map { alert in
-                NucleicProjectMisrouteFacet(
-                    alertID: alert.id.uuidString,
-                    suggestedProjectID: alert.match.targetProjectID,
-                    suggestedProjectName: alert.match.targetProjectName,
-                    rationale: Self.misrouteRationale(alert.match))
-            },
-            autoshipPRSuggestion: autoshipPRSuggestion(for: session.id).map { suggestion in
-                NucleicAutoshipPRSuggestionFacet(
-                    suggestionID: Self.autoshipSuggestionID(suggestion.id),
-                    branch: suggestion.branch)
-            },
+            contextSwitchOffer: contextSwitchOffer(for: session.id).map(contextSwitchOfferFacet),
+            projectMisroute: projectMisrouteAlert(for: session.id).map(Self.projectMisrouteFacet),
+            autoshipPRSuggestion: autoshipPRSuggestion(for: session.id)
+                .map(Self.autoshipPRSuggestionFacet),
             workerActivity: sessionActivities[session.id]?.facet,
             workerLocks: workerLockTrails[session.id].map { trail in
                 trail.map { NucleicWorkerLockFacet(state: $0.state.rawValue, paths: $0.paths) }
             },
             pullRequest: pullRequestFacet(for: session),
-            waitingForAccess: sessionsWaitingForAccess.contains(session.id))
+            waitingForAccess: sessionsWaitingForAccess.contains(session.id),
+            lockWait: lockWaitFacet(for: session.id),
+            pullRequestBase: projectsByID[session.projectID].map {
+                session.shipBaseBranch(in: $0).value
+            })
+    }
+
+    // The composer cards' published shapes. The open chat's own cards render from these same
+    // values, so a card on this Mac and the one a peer rebuilds from the facet read identically.
+
+    /// The Context Switch card as published. An engine/model handover, not a project move: the
+    /// suggested-project fields stay empty and the rationale is the classifier's own reason.
+    public func contextSwitchOfferFacet(_ offer: ContextSwitchOffer) -> NucleicContextSwitchOfferFacet {
+        let phase: String
+        let failure: String?
+        switch offer.phase {
+        case .offered: (phase, failure) = ("offered", nil)
+        case .preparing: (phase, failure) = ("preparing", nil)
+        case .failed(let message): (phase, failure) = ("failed", message)
+        }
+        let trigger = switch offer.trigger {
+        case .draft: "draft"
+        case .turnEnd: "turnEnd"
+        }
+        return NucleicContextSwitchOfferFacet(
+            offerID: offer.id.uuidString,
+            rationale: offer.verdict.reason,
+            phase: phase,
+            failureMessage: failure,
+            fromPurpose: offer.fromPurpose.displayName,
+            toPurpose: offer.toPurpose.displayName,
+            level: offer.level.displayName,
+            targetModel: offer.resolution.model,
+            targetEffort: offer.resolution.effort,
+            trigger: trigger,
+            stashedDraft: contextSwitchStashedDraft(for: offer.sessionID))
+    }
+
+    public static func projectMisrouteFacet(_ alert: ProjectMisrouteAlert) -> NucleicProjectMisrouteFacet {
+        let phase: String
+        let failure: String?
+        switch alert.phase {
+        case .offered: (phase, failure) = ("offered", nil)
+        case .restarting: (phase, failure) = ("restarting", nil)
+        case .failed(let message): (phase, failure) = ("failed", message)
+        }
+        let evidence = switch alert.match.evidence {
+        case .toolAccess: "toolAccess"
+        case .promptKnowledge: "promptKnowledge"
+        }
+        return NucleicProjectMisrouteFacet(
+            alertID: alert.id.uuidString,
+            suggestedProjectID: alert.match.targetProjectID,
+            suggestedProjectName: alert.match.targetProjectName,
+            rationale: misrouteRationale(alert.match),
+            phase: phase,
+            failureMessage: failure,
+            fromProjectName: alert.fromProjectName,
+            evidencePath: alert.match.evidencePath,
+            evidence: evidence,
+            canCarryChanges: alert.canCarryChanges)
+    }
+
+    public static func autoshipPRSuggestionFacet(
+        _ suggestion: AutoshipPRSuggestion
+    ) -> NucleicAutoshipPRSuggestionFacet {
+        NucleicAutoshipPRSuggestionFacet(
+            suggestionID: autoshipSuggestionID(suggestion.id),
+            branch: suggestion.branch,
+            remote: suggestion.remote,
+            commit: suggestion.commit,
+            proposedBase: suggestion.proposedBase)
+    }
+
+    /// The lock-contention card as published: what the chat is parked on, while it is.
+    public func lockWaitFacet(for id: SessionID) -> NucleicLockWaitFacet? {
+        guard let wait = lockWaits[id] else { return nil }
+        return NucleicLockWaitFacet(
+            files: wait.files,
+            holders: wait.holders.map(\.title),
+            sinceMs: Int64((wait.since.timeIntervalSince1970 * 1000).rounded()),
+            deadlocked: isSessionInFileLockDeadlock(id))
     }
 
     /// The lock queue moved for some chats: republish their summaries so the `waitingForAccess`
@@ -24383,13 +24468,15 @@ extension AppStore: SyncHostBridge {
         HostInfo(
             hostID: syncHostID ?? syncHostName, hostName: syncHostName,
             // The live views this host serves (docs/REMOTE_LIVE_VIEWS.md §3), beside the
-            // projection facet: a viewer offers a remote panel only when this names it.
+            // projection facet: a viewer offers a remote panel only when this names it. The
+            // commands facet does the same for the product verbs past the v1 command table.
             appFacets: NucleicViewsFacet.hosting(
                 vmScreen: servesVMScreenLiveView, terminal: servesTerminalLiveView
             ).setting(
-                in: NucleicFacetCodec.setting(
-                    NucleicPeerFacet(version: 1, sessionFacet: 1, projectFacet: 1),
-                    namespace: NucleicFacetNamespace.projection)))
+                in: NucleicCommandsFacet.current.setting(
+                    in: NucleicFacetCodec.setting(
+                        NucleicPeerFacet(version: 1, sessionFacet: 1, projectFacet: 1),
+                        namespace: NucleicFacetNamespace.projection))))
     }
 
     /// This host's mesh kind, stamped into `Welcome.hostKind` so a device pairing directly with

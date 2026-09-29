@@ -1,5 +1,6 @@
 import SwiftUI
 import NucleicCore
+import NucleicProjection
 
 /// "Open Pull Request…" sheet, reachable from a chat's Git menu — the sheet form behind the
 /// UX_MACOS Integration-flow wireframe's "Open Pull Request ▸" alternative to a direct merge.
@@ -7,21 +8,37 @@ import NucleicCore
 /// (`Session.shipBaseBranch(in:)`, the same precedence `AppStore.openPullRequest` itself
 /// falls back to — a PR needs a real branch, so a "Push" ship destination is skipped in favor of
 /// the next branch in that precedence). The body is a deterministic, editable Markdown draft;
-/// a future generated-description hook can replace `initialBody(session:project:)` without
+/// a future generated-description hook can replace `initialBody(session:base:)` without
 /// changing the sheet's submission path.
 ///
 /// Under nvrsion (shared trunk), a session has no redirectable merge destination — the same
 /// reason `SessionDetailView` hides its branch/destination picker there — so the Base field is
 /// hidden and `AppStore.openPullRequestForNvrsionSession` (which promotes the session to its own
 /// side branch and derives the PR's base itself) is called instead of the worktree intent.
+///
+/// A chat another Mac owns gets the same sheet: its defaults come from the owner's session facet,
+/// and what it collects travels to the owner as a ``NucleicPullRequestDraft``, which runs the same
+/// two intents there. The owner answers with the opened URL (``NucleicPullRequestOpened``).
 struct OpenPullRequestSheet: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @Environment(\.appPalette) private var palette
 
+    /// Whose chat the pull request is opened for.
+    enum Owner {
+        /// This Mac's chat: the store's own intents open it.
+        case local(Project)
+        /// A peer's chat: the sheet's fields are routed to its owner. `suggestionID` is set when
+        /// the sheet came from that owner's Autoship card, so the owner retires the card on success.
+        case peer(key: NucleicProjectionSessionKey, ownerLabel: String?, suggestionID: String?)
+    }
+
     let session: Session
-    let project: Project
+    let owner: Owner
+    private let nvrsionActive: Bool
+    /// The local project whose root the in-app pull request page is keyed by, when there is one.
+    private let detailRoot: String?
 
     @State private var title: String
     @State private var prBody: String
@@ -30,19 +47,17 @@ struct OpenPullRequestSheet: View {
     @State private var submitting = false
     @State private var opened: OpenedPullRequest?
 
-    private var nvrsionActive: Bool { project.nvrsionActive }
     private var sessionStillRunning: Bool {
         session.status != .idle && session.status != .awaitingInput
     }
 
-    private static func initialBody(session: Session, project: Project) -> String {
+    private static func initialBody(session: Session, base: String) -> String {
         let summary = session.title
             .split(whereSeparator: \.isNewline)
             .first
             .map(String.init)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let branch = session.branch ?? "current branch"
-        let base = session.shipBaseBranch(in: project).value
         return """
         \(summary.isEmpty ? session.id.rawValue : summary)
 
@@ -53,12 +68,39 @@ struct OpenPullRequestSheet: View {
     }
 
     init(session: Session, project: Project) {
+        self.init(
+            session: session, owner: .local(project), nvrsionActive: project.nvrsionActive,
+            base: session.shipBaseBranch(in: project).value, detailRoot: project.rootPath)
+    }
+
+    /// A peer-owned chat. `base` is the owner's published default; `detailRoot` is this Mac's copy
+    /// of the same project, when it has one, so the opened PR can open in-app.
+    init(
+        session: Session, peer key: NucleicProjectionSessionKey, ownerLabel: String?,
+        suggestionID: String?, nvrsionActive: Bool, base: String, detailRoot: String?
+    ) {
+        self.init(
+            session: session,
+            owner: .peer(key: key, ownerLabel: ownerLabel, suggestionID: suggestionID),
+            nvrsionActive: nvrsionActive, base: base, detailRoot: detailRoot)
+    }
+
+    private init(
+        session: Session, owner: Owner, nvrsionActive: Bool, base: String, detailRoot: String?
+    ) {
         self.session = session
-        self.project = project
+        self.owner = owner
+        self.nvrsionActive = nvrsionActive
+        self.detailRoot = detailRoot
         _title = State(initialValue: session.title)
-        _prBody = State(initialValue: Self.initialBody(session: session, project: project))
-        _base = State(initialValue: session.shipBaseBranch(in: project).value)
+        _prBody = State(initialValue: Self.initialBody(session: session, base: base))
+        _base = State(initialValue: base)
         _draft = State(initialValue: session.status != .idle && session.status != .awaitingInput)
+    }
+
+    private var ownerSuffix: String {
+        if case .peer(_, let label?, _) = owner { return " on \(label)" }
+        return ""
     }
 
     var body: some View {
@@ -78,7 +120,7 @@ struct OpenPullRequestSheet: View {
     private var form: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text("Open Pull Request").font(.title2).bold()
-            Text("Opens a PR on GitHub from “\(session.branch ?? session.title)”.")
+            Text("Opens a PR on GitHub from “\(session.branch ?? session.title)”\(ownerSuffix).")
                 .font(.callout).foregroundStyle(.secondary)
         }
 
@@ -151,11 +193,12 @@ struct OpenPullRequestSheet: View {
                 }
                 // The app reviews pull requests itself now, so the browser is no longer the
                 // natural next step — the in-app page takes the prominent default. Without a
-                // number there is no page to open, and the browser keeps it.
-                if let number = opened.number {
+                // number (or, for a peer's chat, without this Mac's own copy of the project) there
+                // is no page to open, and the browser keeps it.
+                if let number = opened.number, let detailRoot {
                     github.buttonStyle(.bordered)
                     Button("Open Pull Request") {
-                        store.openPullRequestDetail(root: project.rootPath, number: number)
+                        store.openPullRequestDetail(root: detailRoot, number: number)
                         dismiss()
                     }
                     .buttonStyle(.borderedProminent)
@@ -179,18 +222,40 @@ struct OpenPullRequestSheet: View {
         // caller of these two intents gets.
         let trimmedBody = prBody.trimmingCharacters(in: .whitespacesAndNewlines)
         let bodyArg = trimmedBody.isEmpty ? nil : prBody
+        let trimmedBase = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseArg = nvrsionActive || trimmedBase.isEmpty ? nil : trimmedBase
         let result: OpenedPullRequest?
-        if nvrsionActive {
-            result = await store.openPullRequestForNvrsionSession(
-                session.id, title: titleArg, body: bodyArg, draft: draft)
-        } else {
-            let trimmedBase = base.trimmingCharacters(in: .whitespacesAndNewlines)
-            result = await store.openPullRequest(
-                for: session.id,
-                title: titleArg,
-                body: bodyArg,
-                base: trimmedBase.isEmpty ? nil : trimmedBase,
-                draft: draft)
+        switch owner {
+        case .local:
+            if nvrsionActive {
+                result = await store.openPullRequestForNvrsionSession(
+                    session.id, title: titleArg, body: bodyArg, draft: draft)
+            } else {
+                result = await store.openPullRequest(
+                    for: session.id, title: titleArg, body: bodyArg, base: baseArg, draft: draft)
+            }
+        case .peer(let key, _, let suggestionID):
+            // Blank fields travel blank and mean "the owner's default" there, as nil does here.
+            let pullRequest = NucleicPullRequestDraft(
+                title: titleArg ?? "", body: bodyArg ?? "", base: baseArg, draft: draft)
+            let command: NucleicAppCommand = suggestionID.map {
+                .autoshipPRSuggestion(
+                    session: key, suggestionID: $0, action: .openPullRequest,
+                    pullRequest: pullRequest)
+            } ?? .openPullRequest(session: key, pullRequest: pullRequest)
+            let outcome = await store.ownerRouter.route(command)
+            guard case .app(_, .completed(let message, _)) = outcome else {
+                // A failure is already in `store.lastError` (the router records it).
+                result = nil
+                break
+            }
+            guard let url = NucleicPullRequestOpened.url(from: message) else {
+                // Opened, but the owner's reply names no URL to offer — nothing left to show.
+                dismiss()
+                return
+            }
+            result = OpenedPullRequest(
+                url: url, number: NucleicPullRequestOpened.number(from: url), apiModel: nil)
         }
         if let result {
             opened = result

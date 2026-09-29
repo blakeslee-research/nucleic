@@ -14,14 +14,18 @@ struct SessionDetailView: View {
     /// Whether this window is key. The composer's glass drops to a flat, bright material when it
     /// isn't, which `inactiveGlassScrim` compensates for.
     @Environment(\.controlActiveState) private var controlActiveState
+    @Environment(\.openURL) private var openURL
     /// Panel layout for the session's side panels.
     @Environment(PanelLayoutStore.self) private var panels
     @State private var integrating = false
     /// Presents `OpenPullRequestSheet` for the open session — the Git menu's "Open Pull
     /// Request…" alternative to a direct merge (UX_MACOS Integration flow).
     @State private var openingPullRequest = false
-    /// The mirrored composer card whose action is on its way to the chat's owner.
-    @State private var routingMirroredCard: String?
+    /// The peer owner's Autoship card the open sheet came from, so the owner retires it once the
+    /// pull request exists. (A local card retires itself when the chat carries the PR.)
+    @State private var pullRequestSuggestionID: String?
+    /// The composer card whose action is on its way to a peer chat's owner.
+    @State private var routingCard: String?
     /// The immutable export behind the explicit transcript-report consent sheet. Kept separate
     /// from ordinary file export: this action sends content off-device to Nucleic's private R2.
     @State private var sessionReport: SessionReportAttachment?
@@ -679,9 +683,10 @@ struct SessionDetailView: View {
                     }
                     Section {
                         Button("Open Pull Request…", systemImage: "arrow.up.right.square") {
-                            openingPullRequest = true
+                            beginPullRequest(suggestionID: nil)
                         }
-                        .disabled(session == nil || (session?.status.hasTurnInFlight ?? true))
+                        .disabled(session == nil || (session?.status.hasTurnInFlight ?? true)
+                            || !canAnswerOpenCards)
                         .help((session?.status.hasTurnInFlight ?? false)
                             ? "This chat's turn is still running — open a pull request once it finishes."
                             : "Open a pull request on GitHub for this chat's branch instead of merging directly.")
@@ -739,10 +744,8 @@ struct SessionDetailView: View {
                 .channelBannerHeader()
             }
         }
-        .sheet(isPresented: $openingPullRequest) {
-            if let session, let project = store.project(session.projectID) {
-                OpenPullRequestSheet(session: session, project: project)
-            }
+        .sheet(isPresented: $openingPullRequest, onDismiss: { pullRequestSuggestionID = nil }) {
+            pullRequestSheet
         }
         .sheet(item: $sessionReport) { attachment in
             SessionReportSheet(diagnostics: attachment.diagnostics)
@@ -3026,10 +3029,16 @@ struct SessionDetailView: View {
     }
 
     /// What the open chat is blocked on in the file-lock queue, when it is — drives the
-    /// contention card in the composer's glass. Local only: peer lock state is not mirrored.
-    private var openLockWait: AppStore.LockWaitInfo? {
-        guard let id = session?.id, store.openHostID == nil else { return nil }
-        return store.lockWaits[id]
+    /// contention card in the composer's glass. A peer chat reads the owner's published wait; an
+    /// owner that predates the detailed facet still sets `waitingForAccess`, which gets the
+    /// card's generic copy rather than no card at all.
+    private var openLockWait: NucleicLockWaitFacet? {
+        guard let id = session?.id else { return nil }
+        guard store.openHostID != nil else { return store.lockWaitFacet(for: id) }
+        guard let row = store.openProjection?.row else { return nil }
+        if let wait = row.facet?.lockWait { return wait }
+        return row.waitingForAccess == true
+            ? NucleicLockWaitFacet(files: [], holders: [], sinceMs: 0) : nil
     }
 
     /// The live platform-command hang alert the open chat should answer, when there is one. A
@@ -3054,88 +3063,219 @@ struct SessionDetailView: View {
         return store.meshPeers.first(where: { $0.deviceID == hostID })?.label
     }
 
-    /// Context Switch is the lowest-priority composer reveal. A permission, lock wait, or hung
-    /// command is an active blocker and temporarily hides the offer; the store retains it and
-    /// projects it again as soon as the blocker retires.
-    private var visibleContextSwitchOffer: ContextSwitchOffer? {
-        guard !isArchived, store.openHostID == nil,
-              store.openApprovals.first == nil, openLockWait == nil,
-              visibleWorkerLockWait == nil, openStall == nil,
-              let sessionID = session?.id,
-              let offer = store.openContextSwitchOffer, offer.sessionID == sessionID
-        else { return nil }
-        return offer
+    // The owner's composer cards. A local chat and a peer-owned one render the same cards from the
+    // same published shapes (`AppStore.contextSwitchOfferFacet(_:)` and its siblings): here they
+    // come straight from the store, for a peer from the facets its owner publishes. Only the
+    // action path differs — a peer's buttons route to its owner (`answer…` below).
+
+    /// Whether the open chat's cards can be answered from here: always for a local chat; for a
+    /// peer-owned one, an owner that takes app commands. An older owner's chat shows no cards.
+    private var canAnswerOpenCards: Bool {
+        store.ownerRouter.ownerSupports(store.openHostID, { $0.canRouteAppMessages })
     }
 
-    /// Like Context Switch, this is an informational follow-up that yields the reveal slot to
-    /// approvals and other active blockers while the store retains it for the current chat.
-    private var visibleAutoshipPRSuggestion: AppStore.AutoshipPRSuggestion? {
-        guard !isArchived, store.openHostID == nil,
-              store.openApprovals.first == nil, openLockWait == nil,
-              visibleWorkerLockWait == nil, openStall == nil
+    /// An approval, lock wait or hung command is an active blocker: the informational cards yield
+    /// the reveal slot to it, and the store keeps them for when it retires.
+    private var openCardsBlocked: Bool {
+        store.openApprovals.first != nil || openLockWait != nil
+            || visibleWorkerLockWait != nil || openStall != nil
+    }
+
+    /// Context Switch is the lowest-priority composer reveal.
+    private var visibleContextSwitchOffer: NucleicContextSwitchOfferFacet? {
+        guard !isArchived, canAnswerOpenCards, !openCardsBlocked else { return nil }
+        guard store.openHostID == nil else { return store.openProjection?.contextSwitchOffer }
+        guard let sessionID = session?.id,
+              let offer = store.openContextSwitchOffer, offer.sessionID == sessionID
         else { return nil }
-        return store.openAutoshipPRSuggestion
+        return store.contextSwitchOfferFacet(offer)
+    }
+
+    /// Like Context Switch, an informational follow-up that yields to active blockers.
+    private var visibleAutoshipPRSuggestion: NucleicAutoshipPRSuggestionFacet? {
+        guard !isArchived, canAnswerOpenCards, !openCardsBlocked else { return nil }
+        guard store.openHostID == nil else { return store.openProjection?.autoshipPRSuggestion }
+        return store.openAutoshipPRSuggestion.map(AppStore.autoshipPRSuggestionFacet)
     }
 
     /// The wrong-project card for this chat (docs/PROJECT_MISROUTE.md). Unlike the Context Switch
     /// offer this isn't yielded to a permission request: the run is already halted, so there is no
     /// competing blocker to defer to — the only thing that hides it is the host pane.
-    private var visibleProjectMisroute: ProjectMisrouteAlert? {
-        guard !isArchived, store.openHostID == nil, let sessionID = session?.id,
+    private var visibleProjectMisroute: NucleicProjectMisrouteFacet? {
+        guard !isArchived, canAnswerOpenCards else { return nil }
+        guard store.openHostID == nil else { return store.openProjection?.projectMisroute }
+        guard let sessionID = session?.id,
               let alert = store.openProjectMisroute, alert.sessionID == sessionID
         else { return nil }
-        return alert
+        return AppStore.projectMisrouteFacet(alert)
     }
 
-    /// The owner's composer cards for a peer-owned chat, rebuilt from the facets its owner
-    /// publishes — the same Autoship PR, Context Switch and wrong-project asks, under the same
-    /// yielding rules as the local cards above, with every action routed to the owner. Empty for a
-    /// local chat (which renders the full cards) and for an owner that can't take app commands.
-    private var visibleMirroredCards: [MirroredComposerCard.Kind] {
-        guard !isArchived, let hostID = store.openHostID,
-              store.ownerRouter.ownerSupports(hostID, { $0.canRouteAppMessages }),
-              let projection = store.openProjection
-        else { return [] }
-        // Lock waits aren't mirrored in detail, but the owner's `waitingForAccess` bit is the
-        // same blocker the local cards yield to.
-        let blocked = store.openApprovals.first != nil || openStall != nil
-            || visibleWorkerLockWait != nil || projection.row.waitingForAccess == true
-        var cards: [MirroredComposerCard.Kind] = []
-        if !blocked, let suggestion = projection.autoshipPRSuggestion {
-            cards.append(.autoshipPRSuggestion(suggestion))
-        }
-        if !blocked, let offer = projection.contextSwitchOffer {
-            cards.append(.contextSwitch(offer))
-        }
-        if let misroute = projection.projectMisroute {
-            cards.append(.projectMisroute(misroute))
-        }
-        return cards
-    }
-
-    /// Hand one mirrored card's button to the chat's owner, which validates the card id against
-    /// its current card and reports a stale or failed action through `lastError`.
-    private func routeMirroredCard(_ kind: MirroredComposerCard.Kind, primary: Bool, mute: Bool) {
-        guard let key = store.openProjection?.key else { return }
-        let command: NucleicAppCommand
-        switch kind {
-        case .autoshipPRSuggestion(let facet):
-            command = .autoshipPRSuggestion(
-                session: key, suggestionID: facet.suggestionID,
-                action: mute ? .doNotSuggestAgain : primary ? .openPullRequest : .dismiss)
-        case .contextSwitch(let facet):
-            command = .contextSwitch(
-                session: key, offerID: facet.offerID,
-                action: mute ? .doNotSuggestAgain : primary ? .accept : .dismiss)
-        case .projectMisroute(let facet):
-            command = .projectMisroute(
-                session: key, alertID: facet.alertID,
-                action: mute ? .doNotSuggestAgain : primary ? .restartInSuggestedProject : .dismiss)
-        }
-        routingMirroredCard = kind.cardID
+    /// Hand one card's button to a peer chat's owner, which validates the card id against its
+    /// current card and reports a stale or failed action through `lastError`. The card's buttons
+    /// go inert until the owner answers.
+    private func routeCard(
+        _ cardID: String, _ command: NucleicAppCommand,
+        then: @escaping @MainActor (NucleicOwnerRouteOutcome) -> Void = { _ in }
+    ) {
+        routingCard = cardID
         Task {
-            _ = await store.ownerRouter.route(command)
-            if routingMirroredCard == kind.cardID { routingMirroredCard = nil }
+            let outcome = await store.ownerRouter.route(command)
+            if routingCard == cardID { routingCard = nil }
+            then(outcome)
+        }
+    }
+
+    private func answerContextSwitch(
+        _ facet: NucleicContextSwitchOfferFacet, _ action: NucleicContextSwitchAction
+    ) {
+        guard let hostID = store.openHostID else {
+            guard let offer = store.openContextSwitchOffer,
+                  offer.id.uuidString == facet.offerID
+            else { return }
+            switch action {
+            case .accept: acceptContextSwitch(offer)
+            case .useDigest: useDigestForContextSwitch(offer)
+            case .cancel: cancelContextSwitch(offer)
+            case .doNotSuggestAgain: muteContextSwitch(offer)
+            case .dismiss:
+                if offer.phase == .offered {
+                    Task { await store.declineContextSwitch(offer.id, for: offer.sessionID) }
+                } else {
+                    cancelContextSwitch(offer)
+                }
+            }
+            return
+        }
+        guard let key = store.openProjection?.key else { return }
+        // A handover takes the unsent draft with it, as the local Switch does — but only to an
+        // owner that reads `pendingDraft`; an older one would drop it, so it stays here instead.
+        let takesDraft = (action == .accept || action == .useDigest)
+            && store.ownerRouter.ownerAccepts(hostID, \.contextSwitchControls)
+        let captured = takesDraft ? draft : ""
+        if takesDraft { draft = "" }
+        routeCard(
+            "switch:\(facet.offerID)",
+            .contextSwitch(
+                session: key, offerID: facet.offerID, action: action,
+                pendingDraft: takesDraft ? captured : nil)
+        ) { outcome in
+            switch outcome {
+            case .app(_, .completed(let message, _)):
+                // Cancel, dismiss-while-preparing and mute hand back the sends the owner had
+                // captured; this composer is where they go.
+                if action != .accept, action != .useDigest, let message {
+                    appendPulledPrompt(message, to: &draft)
+                }
+            case .app(_, .failed):
+                // A failed handover the owner took the draft into keeps it on its card (the
+                // stashed draft Cancel returns); any other refusal never took it.
+                let kept = store.openProjection?.contextSwitchOffer?.stashedDraft ?? ""
+                if takesDraft, !kept.contains(captured.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                    appendPulledPrompt(captured, to: &draft)
+                }
+            default:
+                if takesDraft, !outcome.delivered { appendPulledPrompt(captured, to: &draft) }
+            }
+        }
+    }
+
+    private func answerProjectMisroute(
+        _ facet: NucleicProjectMisrouteFacet, _ action: NucleicProjectMisrouteAction,
+        carryChanges: Bool = true
+    ) {
+        guard let hostID = store.openHostID else {
+            guard let alert = store.openProjectMisroute, alert.id.uuidString == facet.alertID
+            else { return }
+            switch action {
+            case .restartInSuggestedProject:
+                Task { await store.restartInCorrectProject(alert, carryChanges: carryChanges) }
+            case .dismiss: store.dismissProjectMisroute(alert.sessionID)
+            case .doNotSuggestAgain: store.muteProjectMisroute(alert.sessionID)
+            }
+            return
+        }
+        guard let key = store.openProjection?.key else { return }
+        let sendsCarry = action == .restartInSuggestedProject
+            && store.ownerRouter.ownerAccepts(hostID, \.misrouteCarryChoice)
+        routeCard(
+            "misroute:\(facet.alertID)",
+            .projectMisroute(
+                session: key, alertID: facet.alertID, action: action,
+                carryChanges: sendsCarry ? carryChanges : nil))
+    }
+
+    private func answerAutoship(
+        _ facet: NucleicAutoshipPRSuggestionFacet, _ action: NucleicAutoshipPRSuggestionAction
+    ) {
+        guard store.openHostID != nil else {
+            guard let suggestion = store.openAutoshipPRSuggestion,
+                  AppStore.autoshipPRSuggestionFacet(suggestion).suggestionID == facet.suggestionID
+            else { return }
+            switch action {
+            case .openPullRequest:
+                // Deliberately *not* accepted here: retiring the suggestion at click time loses it
+                // for this push if the sheet is cancelled. `openAutoshipPRSuggestion` already stops
+                // projecting the card once the session carries a PR url/number or GitHub reports
+                // one for the branch, so a successful open retires it by itself.
+                beginPullRequest(suggestionID: nil)
+            case .dismiss: store.dismissAutoshipPRSuggestion(suggestion)
+            case .doNotSuggestAgain:
+                Task { await store.muteAutoshipPRSuggestions(projectID: suggestion.projectID) }
+            }
+            return
+        }
+        if action == .openPullRequest {
+            beginPullRequest(suggestionID: facet.suggestionID)
+            return
+        }
+        guard let key = store.openProjection?.key else { return }
+        routeCard(
+            "pr:\(facet.suggestionID)",
+            .autoshipPRSuggestion(session: key, suggestionID: facet.suggestionID, action: action))
+    }
+
+    /// Open the pull-request sheet for the open chat. A peer owner that predates the sheet's
+    /// fields gets the one-click form instead, opening with its own defaults.
+    private func beginPullRequest(suggestionID: String?) {
+        guard let hostID = store.openHostID,
+              !store.ownerRouter.ownerAccepts(hostID, \.pullRequestDraft)
+        else {
+            pullRequestSuggestionID = suggestionID
+            openingPullRequest = true
+            return
+        }
+        guard let key = store.openProjection?.key else { return }
+        let command: NucleicAppCommand = suggestionID.map {
+            .autoshipPRSuggestion(session: key, suggestionID: $0, action: .openPullRequest)
+        } ?? .openPullRequest(session: key)
+        routeCard("pr:\(suggestionID ?? "menu")", command) { outcome in
+            guard case .app(_, .completed(let message, _)) = outcome,
+                  let url = NucleicPullRequestOpened.url(from: message)
+            else { return }
+            openURL(url)
+        }
+    }
+
+    /// The Open Pull Request sheet's content for the open chat, local or peer-owned.
+    @ViewBuilder
+    private var pullRequestSheet: some View {
+        if let session {
+            if store.openHostID == nil {
+                if let project = store.project(session.projectID) {
+                    OpenPullRequestSheet(session: session, project: project)
+                }
+            } else if let projection = store.openProjection {
+                let suggestion = projection.autoshipPRSuggestion.flatMap {
+                    $0.suggestionID == pullRequestSuggestionID ? $0 : nil
+                }
+                OpenPullRequestSheet(
+                    session: session, peer: projection.key, ownerLabel: openStallOwnerLabel,
+                    suggestionID: suggestion?.suggestionID,
+                    nvrsionActive: projection.project?.nvrsionActive == true,
+                    base: suggestion?.proposedBase ?? projection.row.facet?.pullRequestBase
+                        ?? projection.project?.shipBase ?? "",
+                    detailRoot: store.project(projection.row.projectID)?.rootPath)
+            }
         }
     }
 
@@ -3146,8 +3286,7 @@ struct SessionDetailView: View {
     private var hasComposerRevealContent: Bool {
         store.openApprovals.first != nil || openStall != nil || openLockWait != nil
             || visibleWorkerLockWait != nil || visibleAutoshipPRSuggestion != nil
-            || visibleContextSwitchOffer != nil
-            || visibleProjectMisroute != nil || !visibleMirroredCards.isEmpty
+            || visibleContextSwitchOffer != nil || visibleProjectMisroute != nil
             || visibleWorkerProgress != nil || isMonitoring
     }
 
@@ -3461,25 +3600,17 @@ struct SessionDetailView: View {
                             onView: { panels.revealWorkers() })
                             .transition(ComposerMotion.inputTransition(reduceMotion))
                     }
+                    // The same cards for a chat another Mac owns, rebuilt from its facets and
+                    // answered on that Mac; `ownerLabel` says so in their copy.
                     if let suggestion = visibleAutoshipPRSuggestion {
                         AutoshipPRSuggestionBar(
                             suggestion: suggestion,
-                            onCreate: {
-                                // Deliberately *not* accepted here: retiring the suggestion at
-                                // click time loses it for this push if the sheet is cancelled.
-                                // `openAutoshipPRSuggestion` already stops projecting the card
-                                // once the session carries a PR url/number or GitHub reports one
-                                // for the branch, so a successful open retires it by itself.
-                                openingPullRequest = true
-                            },
-                            onDismiss: { store.dismissAutoshipPRSuggestion(suggestion) },
-                            onMute: {
-                                Task {
-                                    await store.muteAutoshipPRSuggestions(
-                                        projectID: suggestion.projectID)
-                                }
-                            })
-                            .id(suggestion.identity)
+                            ownerLabel: openStallOwnerLabel,
+                            routing: routingCard == "pr:\(suggestion.suggestionID)",
+                            onCreate: { answerAutoship(suggestion, .openPullRequest) },
+                            onDismiss: { answerAutoship(suggestion, .dismiss) },
+                            onMute: { answerAutoship(suggestion, .doNotSuggestAgain) })
+                            .id(suggestion.suggestionID)
                             .transition(ComposerMotion.inputTransition(reduceMotion))
                     }
                     if let offer = visibleContextSwitchOffer {
@@ -3487,19 +3618,17 @@ struct SessionDetailView: View {
                             offer: offer,
                             currentModel: effectiveModel,
                             currentEffort: effectiveEffort,
-                            stashedDraft: store.contextSwitchStashedDraft(for: offer.sessionID),
-                            onSwitch: { acceptContextSwitch(offer) },
-                            onDecline: {
-                                Task {
-                                    await store.declineContextSwitch(
-                                        offer.id, for: offer.sessionID)
-                                }
-                            },
-                            onCancel: { cancelContextSwitch(offer) },
-                            onUseDigest: { useDigestForContextSwitch(offer) },
-                            onDismiss: { cancelContextSwitch(offer) },
-                            onMute: { muteContextSwitch(offer) })
-                            .id(offer.id)
+                            ownerLabel: openStallOwnerLabel,
+                            routing: routingCard == "switch:\(offer.offerID)",
+                            canControlPreparation: store.ownerRouter.ownerAccepts(
+                                store.openHostID, \.contextSwitchControls),
+                            onSwitch: { answerContextSwitch(offer, .accept) },
+                            onDecline: { answerContextSwitch(offer, .dismiss) },
+                            onCancel: { answerContextSwitch(offer, .cancel) },
+                            onUseDigest: { answerContextSwitch(offer, .useDigest) },
+                            onDismiss: { answerContextSwitch(offer, .dismiss) },
+                            onMute: { answerContextSwitch(offer, .doNotSuggestAgain) })
+                            .id(offer.offerID)
                             .transition(ComposerMotion.inputTransition(reduceMotion))
                     }
                     // A prompt that landed in the wrong project (docs/PROJECT_MISROUTE.md). The run
@@ -3508,27 +3637,17 @@ struct SessionDetailView: View {
                     if let misroute = visibleProjectMisroute {
                         ProjectMisrouteBar(
                             alert: misroute,
-                            onRestart: { carry in
-                                Task {
-                                    await store.restartInCorrectProject(
-                                        misroute, carryChanges: carry)
-                                }
-                            },
-                            onStay: { store.dismissProjectMisroute(misroute.sessionID) },
-                            onMute: { store.muteProjectMisroute(misroute.sessionID) })
-                            .id(misroute.id)
-                            .transition(ComposerMotion.inputTransition(reduceMotion))
-                    }
-                    // The same three cards for a chat another Mac owns, mirrored from its facets
-                    // and answered on that Mac.
-                    ForEach(visibleMirroredCards, id: \.cardID) { kind in
-                        MirroredComposerCard(
-                            kind: kind,
                             ownerLabel: openStallOwnerLabel,
-                            routing: routingMirroredCard == kind.cardID,
-                            onPrimary: { routeMirroredCard(kind, primary: true, mute: false) },
-                            onDismiss: { routeMirroredCard(kind, primary: false, mute: false) },
-                            onMute: { routeMirroredCard(kind, primary: false, mute: true) })
+                            routing: routingCard == "misroute:\(misroute.alertID)",
+                            canChooseCarry: store.ownerRouter.ownerAccepts(
+                                store.openHostID, \.misrouteCarryChoice),
+                            onRestart: { carry in
+                                answerProjectMisroute(
+                                    misroute, .restartInSuggestedProject, carryChanges: carry)
+                            },
+                            onStay: { answerProjectMisroute(misroute, .dismiss) },
+                            onMute: { answerProjectMisroute(misroute, .doNotSuggestAgain) })
+                            .id(misroute.alertID)
                             .transition(ComposerMotion.inputTransition(reduceMotion))
                     }
                     // A chat parked in the file-lock queue (or caught in a lock deadlock) must
@@ -3541,10 +3660,8 @@ struct SessionDetailView: View {
                             onView: { panels.revealWorkers() })
                             .transition(ComposerMotion.inputTransition(reduceMotion))
                     }
-                    if let wait = openLockWait, let id = session?.id {
-                        LockContentionBanner(
-                            wait: wait,
-                            deadlocked: store.isSessionInFileLockDeadlock(id))
+                    if let wait = openLockWait {
+                        LockContentionBanner(wait: wait)
                             .transition(ComposerMotion.inputTransition(reduceMotion))
                     }
                     // A host command that looks wedged is the same shape of ask as a permission
@@ -3653,23 +3770,23 @@ struct SessionDetailView: View {
         // push so the same glass expands and collapses with the normal composer spring.
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
-            value: store.openAutoshipPRSuggestion?.identity)
+            value: visibleAutoshipPRSuggestion.map { "\($0.suggestionID):\($0.commit ?? "")" })
         // Context Switch is another app-originated reveal card; its identity changes when the
         // detected situation changes, while its phase morphs in place during preparation.
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
-            value: store.openContextSwitchOffer?.id)
+            value: visibleContextSwitchOffer?.offerID)
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
-            value: store.openContextSwitchOffer?.phase)
+            value: visibleContextSwitchOffer?.phase)
         // Same shape for the wrong-project card: identity when the detection changes, phase while
         // the restart runs in place.
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
-            value: store.openProjectMisroute?.id)
+            value: visibleProjectMisroute?.alertID)
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
-            value: store.openProjectMisroute?.phase)
+            value: visibleProjectMisroute?.phase)
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
             value: composerHeight)
@@ -4952,13 +5069,22 @@ private struct JumpToBottomButton: View {
 /// The card owns presentation only: detection, cooldowns, handover preparation, and the in-place
 /// engine swap remain AppStore/Core concerns. Its identity stays stable as it morphs through
 /// offered → preparing → failed, preventing a stack of transient banners in the reveal slot.
+///
+/// It renders the offer's published shape (`AppStore.contextSwitchOfferFacet`), so a chat another
+/// Mac owns shows the same card from that Mac's session facet. An older owner publishes less; the
+/// card then falls back to the classifier's rationale and hides the controls the owner can't take.
 struct ContextSwitchBar: View {
     @Environment(\.appPalette) private var palette
 
-    let offer: ContextSwitchOffer
+    let offer: NucleicContextSwitchOfferFacet
     let currentModel: String
     let currentEffort: String
-    let stashedDraft: String?
+    /// The owning Mac's name when this is a peer chat's card, so the copy says where it runs.
+    var ownerLabel: String? = nil
+    /// True while an action is on its way to a peer owner; the buttons go inert until it settles.
+    var routing = false
+    /// Whether the owner takes Cancel and Use digest instead (every local chat does).
+    var canControlPreparation = true
     let onSwitch: () -> Void
     let onDecline: () -> Void
     let onCancel: () -> Void
@@ -4966,16 +5092,21 @@ struct ContextSwitchBar: View {
     let onDismiss: () -> Void
     let onMute: () -> Void
 
-    private var targetName: String { ModelCatalog.displayName(offer.resolution.model) }
-    private var targetEffort: String {
-        ModelCatalog.effortDisplayName(offer.resolution.effort)
-    }
-    private var sourceDescription: String {
-        switch offer.trigger {
-        case .draft: return "The draft"
-        case .turnEnd: return "The last turn"
+    private enum Phase { case offered, preparing, failed(String) }
+
+    private var phase: Phase {
+        switch offer.phase {
+        case "preparing": .preparing
+        case "failed": .failed(offer.failureMessage ?? "The handover couldn't be prepared.")
+        default: .offered
         }
     }
+
+    private var targetName: String? { offer.targetModel.map(ModelCatalog.displayName) }
+    private var sourceDescription: String {
+        offer.trigger == "turnEnd" ? "The last turn" : "The draft"
+    }
+    private var ownerSuffix: String { ownerLabel.map { " on \($0)" } ?? "" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -4983,7 +5114,7 @@ struct ContextSwitchBar: View {
                 .font(.callout.weight(.semibold))
                 .foregroundStyle(palette.accent)
 
-            switch offer.phase {
+            switch phase {
             case .offered:
                 offeredContent
             case .preparing:
@@ -4992,6 +5123,7 @@ struct ContextSwitchBar: View {
                 failedContent(message)
             }
         }
+        .disabled(routing)
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(palette.accent.opacity(0.10), in: .rect(cornerRadius: 10))
@@ -5000,19 +5132,35 @@ struct ContextSwitchBar: View {
                 .strokeBorder(palette.accent.opacity(0.38), lineWidth: 1))
     }
 
+    private var explanation: String {
+        guard let from = offer.fromPurpose, let to = offer.toPurpose else {
+            let reason = offer.rationale.map { "\($0) " } ?? ""
+            return "\(reason)Hand this chat to a better-suited model\(ownerSuffix)?"
+        }
+        return "This chat was routed for \(from) "
+            + "(\(ModelCatalog.displayName(currentModel)) · "
+            + "\(ModelCatalog.effortDisplayName(currentEffort))). "
+            + "\(sourceDescription) reads like \(to)."
+    }
+
+    private var targetLine: String? {
+        guard let targetName else { return nil }
+        let effort = offer.targetEffort.map { " · \(ModelCatalog.effortDisplayName($0)) effort" } ?? ""
+        let level = offer.level.map { "\($0) level → " } ?? ""
+        return "\(level)\(targetName)\(effort)"
+    }
+
     private var offeredContent: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(
-                "This chat was routed for \(offer.fromPurpose.displayName) "
-                    + "(\(ModelCatalog.displayName(currentModel)) · "
-                    + "\(ModelCatalog.effortDisplayName(currentEffort))). "
-                    + "\(sourceDescription) reads like \(offer.toPurpose.displayName).")
+            Text(explanation)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            Text("\(offer.level.displayName) level → \(targetName) · \(targetEffort) effort")
-                .font(.caption.weight(.medium))
+            if let targetLine {
+                Text(targetLine)
+                    .font(.caption.weight(.medium))
+            }
 
             HStack(spacing: 8) {
                 Menu {
@@ -5025,10 +5173,13 @@ struct ContextSwitchBar: View {
                 .fixedSize()
                 .accessibilityLabel("More context switch options")
                 Spacer()
+                if routing {
+                    ProgressView().controlSize(.small)
+                }
                 Button("Not now", action: onDecline)
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                Button("Switch to \(targetName)", action: onSwitch)
+                Button(targetName.map { "Switch to \($0)" } ?? "Switch", action: onSwitch)
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     .tint(palette.accent)
@@ -5043,12 +5194,12 @@ struct ContextSwitchBar: View {
                 ProgressView().controlSize(.small)
                 Text(
                     "Preparing handover — the current agent is writing a brief for "
-                        + "\(targetName)…")
+                        + "\(targetName ?? "the new model")\(ownerSuffix)…")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if let queued = stashedDraft?.trimmingCharacters(
+            if let queued = offer.stashedDraft?.trimmingCharacters(
                 in: .whitespacesAndNewlines), !queued.isEmpty
             {
                 Label {
@@ -5061,11 +5212,16 @@ struct ContextSwitchBar: View {
                 .padding(.vertical, 5)
                 .background(AppTheme.composerFill, in: .rect(cornerRadius: 8))
             }
-            HStack {
-                Spacer()
-                Button("Cancel", action: onCancel)
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+            if canControlPreparation {
+                HStack {
+                    Spacer()
+                    if routing {
+                        ProgressView().controlSize(.small)
+                    }
+                    Button("Cancel", action: onCancel)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
             }
         }
     }
@@ -5076,7 +5232,7 @@ struct ContextSwitchBar: View {
                 .font(.caption)
                 .foregroundStyle(palette.attention)
                 .fixedSize(horizontal: false, vertical: true)
-            if let queued = stashedDraft?.trimmingCharacters(
+            if let queued = offer.stashedDraft?.trimmingCharacters(
                 in: .whitespacesAndNewlines), !queued.isEmpty
             {
                 Text("Your pending draft is saved and will be restored if you dismiss.")
@@ -5085,13 +5241,18 @@ struct ContextSwitchBar: View {
             }
             HStack(spacing: 8) {
                 Spacer()
+                if routing {
+                    ProgressView().controlSize(.small)
+                }
                 Button("Dismiss", action: onDismiss)
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                Button("Use digest instead", action: onUseDigest)
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .tint(palette.accent)
+                if canControlPreparation {
+                    Button("Use digest instead", action: onUseDigest)
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .tint(palette.accent)
+                }
             }
         }
     }
@@ -5104,10 +5265,20 @@ struct ContextSwitchBar: View {
 /// The offer is one click — restart this work in the project the prompt was meant for, carrying
 /// the user's own messages verbatim — and it is always dismissible, because a deliberate
 /// cross-project read is a legitimate (if rare) thing to do.
+///
+/// Rendered from the alert's published shape (`AppStore.projectMisrouteFacet`), so a peer-owned
+/// chat shows the same card from its owner's session facet.
 struct ProjectMisrouteBar: View {
     @Environment(\.appPalette) private var palette
 
-    let alert: ProjectMisrouteAlert
+    let alert: NucleicProjectMisrouteFacet
+    /// The owning Mac's name when this is a peer chat's card.
+    var ownerLabel: String? = nil
+    /// True while an action is on its way to a peer owner.
+    var routing = false
+    /// Whether the owner takes the carry-changes choice (every local chat does). An owner that
+    /// doesn't still carries them — its own default — so the checkbox is hidden, not faked.
+    var canChooseCarry = true
     let onRestart: (Bool) -> Void
     let onStay: () -> Void
     let onMute: () -> Void
@@ -5116,7 +5287,18 @@ struct ProjectMisrouteBar: View {
     /// worse outcome, and the patch is kept on disk when it can't be applied.
     @State private var carryChanges = true
 
-    private var targetName: String { alert.match.targetProjectName }
+    private enum Phase { case offered, restarting, failed(String) }
+
+    private var phase: Phase {
+        switch alert.phase {
+        case "restarting": .restarting
+        case "failed": .failed(alert.failureMessage ?? "The chat couldn't be restarted there.")
+        default: .offered
+        }
+    }
+
+    private var targetName: String { alert.suggestedProjectName ?? "the suggested project" }
+    private var showsCarryChoice: Bool { canChooseCarry && alert.canCarryChanges == true }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -5124,7 +5306,7 @@ struct ProjectMisrouteBar: View {
                 .font(.callout.weight(.semibold))
                 .foregroundStyle(palette.accent)
 
-            switch alert.phase {
+            switch phase {
             case .offered:
                 offeredContent
             case .restarting:
@@ -5133,6 +5315,7 @@ struct ProjectMisrouteBar: View {
                 failedContent(message)
             }
         }
+        .disabled(routing)
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(palette.accent.opacity(0.10), in: .rect(cornerRadius: 10))
@@ -5148,16 +5331,18 @@ struct ProjectMisrouteBar: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            Text(alert.match.evidencePath)
-                .font(.caption.monospaced())
-                .lineLimit(1)
-                .truncationMode(.head)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(AppTheme.composerFill, in: .rect(cornerRadius: 8))
+            if let evidencePath = alert.evidencePath {
+                Text(evidencePath)
+                    .font(.caption.monospaced())
+                    .lineLimit(1)
+                    .truncationMode(.head)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(AppTheme.composerFill, in: .rect(cornerRadius: 8))
+            }
 
-            if alert.canCarryChanges {
+            if showsCarryChoice {
                 Toggle("Bring my uncommitted changes over", isOn: $carryChanges)
                     .toggleStyle(.checkbox)
                     .font(.caption)
@@ -5174,11 +5359,15 @@ struct ProjectMisrouteBar: View {
                 .fixedSize()
                 .accessibilityLabel("More wrong-project options")
                 Spacer()
+                if routing {
+                    ProgressView().controlSize(.small)
+                }
                 Button("Stay here", action: onStay)
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 Button("Restart in \(targetName)") {
-                    onRestart(alert.canCarryChanges && carryChanges)
+                    // Without the choice on screen, the owner's own default (carry) applies.
+                    onRestart(showsCarryChoice ? carryChanges : alert.canCarryChanges ?? true)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
@@ -5189,13 +5378,18 @@ struct ProjectMisrouteBar: View {
     }
 
     private var explanation: String {
-        switch alert.match.evidence {
-        case .toolAccess:
-            return "This chat is running in \(alert.fromProjectName), but the agent went looking "
-                + "in \(targetName). The run was stopped before anything was edited."
-        case .promptKnowledge:
-            return "This chat is running in \(alert.fromProjectName), but the prompt names a file "
+        guard let from = alert.fromProjectName else {
+            let reason = alert.rationale.map { "\($0) " } ?? ""
+            return "\(reason)Restart this chat in “\(targetName)”"
+                + "\(ownerLabel.map { " on \($0)" } ?? "")?"
+        }
+        switch alert.evidence {
+        case "promptKnowledge":
+            return "This chat is running in \(from), but the prompt names a file "
                 + "known only to \(targetName). The run was stopped before anything was edited."
+        default:
+            return "This chat is running in \(from), but the agent went looking "
+                + "in \(targetName). The run was stopped before anything was edited."
         }
     }
 
@@ -5358,10 +5552,15 @@ struct WorkerLockWaitBanner: View {
 /// every reconcile pass — so when the current holder releases and the next chat in the queue is
 /// granted the files, the named holder below follows it rather than freezing on whoever was
 /// holding them at the moment this chat parked.
+///
+/// It renders the wait's published shape (`AppStore.lockWaitFacet(for:)`), so a peer-owned chat
+/// shows its owner's queue the same way. An owner that only reports the `waitingForAccess` bit
+/// yields a wait with no files, which the copy words generically.
 struct LockContentionBanner: View {
     @Environment(\.appPalette) private var palette
-    let wait: AppStore.LockWaitInfo
-    let deadlocked: Bool
+    let wait: NucleicLockWaitFacet
+
+    private var deadlocked: Bool { wait.deadlocked == true }
 
     private var fileList: String {
         let shown = wait.files.prefix(3).joined(separator: ", ")
@@ -5371,7 +5570,22 @@ struct LockContentionBanner: View {
     private var holderList: String {
         wait.holders.isEmpty
             ? "another active chat"
-            : wait.holders.map { "“\($0.title)”" }.joined(separator: ", ")
+            : wait.holders.map { "“\($0)”" }.joined(separator: ", ")
+    }
+
+    private var explanation: String {
+        if wait.files.isEmpty {
+            return deadlocked
+                ? "This chat and \(holderList) each hold a file the other needs — neither can "
+                    + "proceed until one releases."
+                : "Files this chat needs are held by \(holderList). This chat resumes "
+                    + "automatically when that work lands."
+        }
+        return deadlocked
+            ? "This chat and \(holderList) each hold a file the other needs "
+                + "(\(fileList)) — neither can proceed until one releases."
+            : "\(fileList) is held by \(holderList). This chat resumes automatically "
+                + "when that work lands."
     }
 
     var body: some View {
@@ -5381,12 +5595,7 @@ struct LockContentionBanner: View {
                 systemImage: deadlocked ? "exclamationmark.triangle.fill" : "hourglass")
                 .font(.callout.weight(.semibold))
                 .foregroundStyle(deadlocked ? palette.attention : .secondary)
-            Text(
-                deadlocked
-                    ? "This chat and \(holderList) each hold a file the other needs "
-                        + "(\(fileList)) — neither can proceed until one releases."
-                    : "\(fileList) is held by \(holderList). This chat resumes automatically "
-                        + "when that work lands.")
+            Text(explanation)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

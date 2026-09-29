@@ -116,6 +116,81 @@ struct NucleicFacetTests {
         #expect(decoded == facet)
     }
 
+    @Test("composer card detail, lock wait and PR base round-trip")
+    func composerCardRoundTrip() {
+        let facet = NucleicSessionFacet(
+            contextSwitchOffer: NucleicContextSwitchOfferFacet(
+                offerID: "offer-1", rationale: "needs planning", phase: "failed",
+                failureMessage: "engine unavailable", fromPurpose: "Coding",
+                toPurpose: "Planning", level: "Deep", targetModel: "claude-opus-5-5",
+                targetEffort: "high", trigger: "draft", stashedDraft: "my unsent prompt"),
+            projectMisroute: NucleicProjectMisrouteFacet(
+                alertID: "alert-1", suggestedProjectID: ProjectID(rawValue: "project-3"),
+                suggestedProjectName: "Correct", rationale: "touched Correct/a.swift",
+                phase: "restarting", fromProjectName: "Wrong", evidencePath: "Correct/a.swift",
+                evidence: "toolAccess", canCarryChanges: true),
+            autoshipPRSuggestion: NucleicAutoshipPRSuggestionFacet(
+                suggestionID: "suggestion-1", branch: "feature", remote: "origin",
+                commit: "abc1234", proposedBase: "dev"),
+            waitingForAccess: true,
+            lockWait: NucleicLockWaitFacet(
+                files: ["a.swift"], holders: ["Other chat"], sinceMs: 1_700_000_000_000,
+                deadlocked: true),
+            pullRequestBase: "dev")
+
+        let map = NucleicFacetCodec.setting(facet, namespace: NucleicFacetNamespace.session)
+        let decoded: NucleicSessionFacet? = NucleicFacetCodec.decode(
+            from: map, namespace: NucleicFacetNamespace.session)
+            .value
+        #expect(decoded == facet)
+    }
+
+    @Test("an older owner's cards decode with only their v1 fields")
+    func legacyComposerCards() {
+        let map: [String: JSONValue] = [
+            NucleicFacetNamespace.session: [
+                "version": 1,
+                "contextSwitchOffer": ["offerID": "offer-1", "rationale": "why"],
+                "projectMisroute": ["alertID": "alert-1", "suggestedProjectName": "Correct"],
+                "autoshipPRSuggestion": ["suggestionID": "suggestion-1", "branch": "feature"],
+                "lockWait": ["files": ["a.swift"], "holders": "not-a-list"],
+            ]
+        ]
+        let decoded: NucleicSessionFacet? = NucleicFacetCodec.decode(
+            from: map, namespace: NucleicFacetNamespace.session)
+            .value
+        #expect(decoded?.contextSwitchOffer?.rationale == "why")
+        #expect(decoded?.contextSwitchOffer?.phase == nil)
+        #expect(decoded?.contextSwitchOffer?.stashedDraft == nil)
+        #expect(decoded?.projectMisroute?.canCarryChanges == nil)
+        #expect(decoded?.autoshipPRSuggestion?.commit == nil)
+        #expect(decoded?.lockWait == NucleicLockWaitFacet(files: ["a.swift"], holders: [], sinceMs: 0))
+        #expect(decoded?.pullRequestBase == nil)
+    }
+
+    @Test("commands facet: accepts only a feature both sides speak, ignores junk members")
+    func commandsFacet() {
+        let facets = NucleicCommandsFacet.current.setting(in: nil)
+        #expect(NucleicCommandsFacet(facets: facets) == .current)
+        let current = NucleicCommandsFacet.current
+        #expect(current.accepts(\.pullRequestDraft))
+        #expect(current.accepts(\.contextSwitchControls))
+        #expect(current.accepts(\.misrouteCarryChoice))
+
+        let older = NucleicCommandsFacet(markSessionDone: 1)
+        #expect(older.accepts(\.markSessionDone))
+        #expect(!older.accepts(\.pullRequestDraft))
+        #expect(!NucleicCommandsFacet(pullRequestDraft: 2).accepts(\.pullRequestDraft))
+
+        let junk: [String: JSONValue] = [
+            NucleicCommandsFacet.namespace: ["version": 1, "pullRequestDraft": "yes"]
+        ]
+        let lenient = NucleicCommandsFacet(facets: junk)
+        #expect(lenient != nil)
+        #expect(lenient?.accepts(\.pullRequestDraft) == false)
+        #expect(NucleicCommandsFacet(facets: nil) == nil)
+    }
+
     @Test("waitingForAccess round-trips, and an owner that omits it reads as unknown")
     func waitingForAccessRoundTrip() {
         let facet = NucleicSessionFacet(waitingForAccess: true)

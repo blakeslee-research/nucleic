@@ -30,6 +30,12 @@ public enum NucleicContextSwitchAction: String, Sendable, Codable, Equatable {
     case accept
     case dismiss
     case doNotSuggestAgain
+    /// Retry a failed handover with the local digest. Needs
+    /// ``NucleicCommandsFacet/contextSwitchControls``.
+    case useDigest
+    /// Stop a handover that is still preparing. Needs
+    /// ``NucleicCommandsFacet/contextSwitchControls``.
+    case cancel
 }
 
 public enum NucleicProjectMisrouteAction: String, Sendable, Codable, Equatable {
@@ -38,40 +44,102 @@ public enum NucleicProjectMisrouteAction: String, Sendable, Codable, Equatable {
     case doNotSuggestAgain
 }
 
+/// What the Open Pull Request sheet collected, carried to the owner so a PR opened from another
+/// device is the one its user wrote rather than the owner's defaults. Needs
+/// ``NucleicCommandsFacet/pullRequestDraft``.
+public struct NucleicPullRequestDraft: Sendable, Codable, Equatable {
+    public let title: String
+    public let body: String
+    /// Nil means the owner's own default base for the chat.
+    public let base: String?
+    public let draft: Bool
+
+    public init(title: String, body: String, base: String? = nil, draft: Bool = false) {
+        self.title = title
+        self.body = body
+        self.base = base
+        self.draft = draft
+    }
+
+    /// Blank fields mean "the owner's default", the same as the Mac's own sheet passing nil.
+    public var titleOrNil: String? { Self.trimmedNonBlank(title) }
+    /// The body keeps its own whitespace — only an all-blank body falls back.
+    public var bodyOrNil: String? { Self.trimmedNonBlank(body) == nil ? nil : body }
+    public var baseOrNil: String? { base.flatMap(Self.trimmedNonBlank) }
+
+    private static func trimmedNonBlank(_ value: String) -> String? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+}
+
+/// The completion message an owner answers a successful pull-request open with — human-readable
+/// on a phone, and parseable by a Mac's sheet so it can offer the opened PR.
+public enum NucleicPullRequestOpened {
+    private static let prefix = "Opened "
+
+    public static func message(for url: URL) -> String { prefix + url.absoluteString }
+
+    /// The pull request's URL, when `message` is an owner's open confirmation.
+    public static func url(from message: String?) -> URL? {
+        guard let message, message.hasPrefix(prefix) else { return nil }
+        let rest = message.dropFirst(prefix.count).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: rest), url.scheme != nil else { return nil }
+        return url
+    }
+
+    /// The PR number from a `…/pull/<number>` URL.
+    public static func number(from url: URL) -> Int? {
+        let parts = url.pathComponents
+        guard let index = parts.lastIndex(of: "pull"), index + 1 < parts.count else { return nil }
+        return Int(parts[index + 1])
+    }
+}
+
 public enum NucleicAppCommand: Sendable, Codable, Equatable {
     case acknowledgeAutoShipAlarm(session: NucleicProjectionSessionKey)
     case promoteTrunk(project: NucleicProjectionProjectKey)
     case promoteSession(session: NucleicProjectionSessionKey)
-    case openPullRequest(session: NucleicProjectionSessionKey)
+    case openPullRequest(
+        session: NucleicProjectionSessionKey, pullRequest: NucleicPullRequestDraft? = nil)
     case buildRun(project: NucleicProjectionProjectKey, kind: NucleicBuildRunKind)
     case autoshipPRSuggestion(
         session: NucleicProjectionSessionKey,
         suggestionID: String,
-        action: NucleicAutoshipPRSuggestionAction)
+        action: NucleicAutoshipPRSuggestionAction,
+        pullRequest: NucleicPullRequestDraft? = nil)
+    /// `pendingDraft` is the asking device's composer text, carried on `accept` and `useDigest`
+    /// so it becomes the new engine's first message exactly as it would on the owner.
     case contextSwitch(
         session: NucleicProjectionSessionKey,
         offerID: String,
-        action: NucleicContextSwitchAction)
+        action: NucleicContextSwitchAction,
+        pendingDraft: String? = nil)
+    /// `carryChanges` nil keeps the owner's default (carry whenever there is something to carry).
     case projectMisroute(
         session: NucleicProjectionSessionKey,
         alertID: String,
-        action: NucleicProjectMisrouteAction)
+        action: NucleicProjectMisrouteAction,
+        carryChanges: Bool? = nil)
     case note(session: NucleicProjectionSessionKey, text: String, icon: String?)
     case export(session: NucleicProjectionSessionKey)
     case diagnosticReport(session: NucleicProjectionSessionKey)
+    /// Hand-mark an awaiting-input chat Done. Needs ``NucleicCommandsFacet/markSessionDone``.
+    case markSessionDone(session: NucleicProjectionSessionKey)
 
     public var destination: NucleicCommandDestination {
         switch self {
         case .promoteTrunk(let project), .buildRun(let project, _): .project(project)
         case .acknowledgeAutoShipAlarm(let session),
              .promoteSession(let session),
-             .openPullRequest(let session),
-             .autoshipPRSuggestion(let session, _, _),
-             .contextSwitch(let session, _, _),
-             .projectMisroute(let session, _, _),
+             .openPullRequest(let session, _),
+             .autoshipPRSuggestion(let session, _, _, _),
+             .contextSwitch(let session, _, _, _),
+             .projectMisroute(let session, _, _, _),
              .note(let session, _, _),
              .export(let session),
-             .diagnosticReport(let session):
+             .diagnosticReport(let session),
+             .markSessionDone(let session):
             .session(session)
         }
     }
@@ -79,6 +147,7 @@ public enum NucleicAppCommand: Sendable, Codable, Equatable {
     private enum CodingKeys: String, CodingKey { case type, payload }
     private enum PayloadKeys: String, CodingKey {
         case session, project, kind, action, text, icon, suggestionID, offerID, alertID
+        case pullRequest, pendingDraft, carryChanges
     }
     private enum Tag: String, Codable {
         case acknowledgeAutoShipAlarm
@@ -92,6 +161,7 @@ public enum NucleicAppCommand: Sendable, Codable, Equatable {
         case note
         case export
         case diagnosticReport
+        case markSessionDone
     }
 
     public init(from decoder: Decoder) throws {
@@ -110,7 +180,9 @@ public enum NucleicAppCommand: Sendable, Codable, Equatable {
                 session: try payload.decode(NucleicProjectionSessionKey.self, forKey: .session))
         case .openPullRequest:
             self = .openPullRequest(
-                session: try payload.decode(NucleicProjectionSessionKey.self, forKey: .session))
+                session: try payload.decode(NucleicProjectionSessionKey.self, forKey: .session),
+                pullRequest: try payload.decodeIfPresent(
+                    NucleicPullRequestDraft.self, forKey: .pullRequest))
         case .buildRun:
             self = .buildRun(
                 project: try payload.decode(NucleicProjectionProjectKey.self, forKey: .project),
@@ -120,17 +192,21 @@ public enum NucleicAppCommand: Sendable, Codable, Equatable {
                 session: try payload.decode(NucleicProjectionSessionKey.self, forKey: .session),
                 suggestionID: try payload.decode(String.self, forKey: .suggestionID),
                 action: try payload.decode(
-                    NucleicAutoshipPRSuggestionAction.self, forKey: .action))
+                    NucleicAutoshipPRSuggestionAction.self, forKey: .action),
+                pullRequest: try payload.decodeIfPresent(
+                    NucleicPullRequestDraft.self, forKey: .pullRequest))
         case .contextSwitch:
             self = .contextSwitch(
                 session: try payload.decode(NucleicProjectionSessionKey.self, forKey: .session),
                 offerID: try payload.decode(String.self, forKey: .offerID),
-                action: try payload.decode(NucleicContextSwitchAction.self, forKey: .action))
+                action: try payload.decode(NucleicContextSwitchAction.self, forKey: .action),
+                pendingDraft: try payload.decodeIfPresent(String.self, forKey: .pendingDraft))
         case .projectMisroute:
             self = .projectMisroute(
                 session: try payload.decode(NucleicProjectionSessionKey.self, forKey: .session),
                 alertID: try payload.decode(String.self, forKey: .alertID),
-                action: try payload.decode(NucleicProjectMisrouteAction.self, forKey: .action))
+                action: try payload.decode(NucleicProjectMisrouteAction.self, forKey: .action),
+                carryChanges: try payload.decodeIfPresent(Bool.self, forKey: .carryChanges))
         case .note:
             self = .note(
                 session: try payload.decode(NucleicProjectionSessionKey.self, forKey: .session),
@@ -141,6 +217,9 @@ public enum NucleicAppCommand: Sendable, Codable, Equatable {
                 session: try payload.decode(NucleicProjectionSessionKey.self, forKey: .session))
         case .diagnosticReport:
             self = .diagnosticReport(
+                session: try payload.decode(NucleicProjectionSessionKey.self, forKey: .session))
+        case .markSessionDone:
+            self = .markSessionDone(
                 session: try payload.decode(NucleicProjectionSessionKey.self, forKey: .session))
         }
     }
@@ -160,33 +239,40 @@ public enum NucleicAppCommand: Sendable, Codable, Equatable {
         case .note: tag = .note
         case .export: tag = .export
         case .diagnosticReport: tag = .diagnosticReport
+        case .markSessionDone: tag = .markSessionDone
         }
         try container.encode(tag, forKey: .type)
         var payload = container.nestedContainer(keyedBy: PayloadKeys.self, forKey: .payload)
         switch self {
         case .acknowledgeAutoShipAlarm(let session),
              .promoteSession(let session),
-             .openPullRequest(let session),
              .export(let session),
-             .diagnosticReport(let session):
+             .diagnosticReport(let session),
+             .markSessionDone(let session):
             try payload.encode(session, forKey: .session)
+        case .openPullRequest(let session, let pullRequest):
+            try payload.encode(session, forKey: .session)
+            try payload.encodeIfPresent(pullRequest, forKey: .pullRequest)
         case .promoteTrunk(let project):
             try payload.encode(project, forKey: .project)
         case .buildRun(let project, let kind):
             try payload.encode(project, forKey: .project)
             try payload.encode(kind, forKey: .kind)
-        case .autoshipPRSuggestion(let session, let suggestionID, let action):
+        case .autoshipPRSuggestion(let session, let suggestionID, let action, let pullRequest):
             try payload.encode(session, forKey: .session)
             try payload.encode(suggestionID, forKey: .suggestionID)
             try payload.encode(action, forKey: .action)
-        case .contextSwitch(let session, let offerID, let action):
+            try payload.encodeIfPresent(pullRequest, forKey: .pullRequest)
+        case .contextSwitch(let session, let offerID, let action, let pendingDraft):
             try payload.encode(session, forKey: .session)
             try payload.encode(offerID, forKey: .offerID)
             try payload.encode(action, forKey: .action)
-        case .projectMisroute(let session, let alertID, let action):
+            try payload.encodeIfPresent(pendingDraft, forKey: .pendingDraft)
+        case .projectMisroute(let session, let alertID, let action, let carryChanges):
             try payload.encode(session, forKey: .session)
             try payload.encode(alertID, forKey: .alertID)
             try payload.encode(action, forKey: .action)
+            try payload.encodeIfPresent(carryChanges, forKey: .carryChanges)
         case .note(let session, let text, let icon):
             try payload.encode(session, forKey: .session)
             try payload.encode(text, forKey: .text)

@@ -46,6 +46,73 @@ struct NucleicAppMessageTests {
         }
     }
 
+    @Test("card parameters round-trip, and an older viewer's payload reads them as absent")
+    func cardParameterRoundTrips() throws {
+        let pullRequest = NucleicPullRequestDraft(
+            title: "Ship it", body: "Body", base: "dev", draft: true)
+        let commands: [NucleicAppCommand] = [
+            .openPullRequest(session: session, pullRequest: pullRequest),
+            .autoshipPRSuggestion(
+                session: session, suggestionID: "suggestion", action: .openPullRequest,
+                pullRequest: pullRequest),
+            .contextSwitch(
+                session: session, offerID: "offer", action: .accept, pendingDraft: "draft"),
+            .contextSwitch(
+                session: session, offerID: "offer", action: .useDigest, pendingDraft: "draft"),
+            .contextSwitch(session: session, offerID: "offer", action: .cancel),
+            .projectMisroute(
+                session: session, alertID: "alert", action: .restartInSuggestedProject,
+                carryChanges: false),
+        ]
+        for (index, command) in commands.enumerated() {
+            let request = NucleicAppRequest(requestID: "request-\(index)", command: command)
+            #expect(try NucleicAppRequest(jsonValue: request.jsonValue()) == request)
+        }
+
+        // The v1 shape, as a viewer that predates the parameters sends it.
+        let legacy = try NucleicAppRequest(
+            requestID: "legacy",
+            command: .projectMisroute(
+                session: session, alertID: "alert", action: .restartInSuggestedProject))
+            .jsonValue()
+        let decoded = try NucleicAppRequest(jsonValue: legacy)
+        guard case .projectMisroute(_, _, _, let carry) = decoded.command else {
+            Issue.record("expected projectMisroute, got \(decoded.command)")
+            return
+        }
+        #expect(carry == nil)
+    }
+
+    @Test("a PR draft's blank fields mean the owner's default")
+    func pullRequestDraftNormalization() {
+        let blank = NucleicPullRequestDraft(title: "  ", body: "\n", base: " ", draft: false)
+        #expect(blank.titleOrNil == nil)
+        #expect(blank.bodyOrNil == nil)
+        #expect(blank.baseOrNil == nil)
+
+        let filled = NucleicPullRequestDraft(
+            title: " Ship it ", body: "Line\n", base: " dev ", draft: true)
+        #expect(filled.titleOrNil == "Ship it")
+        // The body is the user's Markdown: kept verbatim once it has any content.
+        #expect(filled.bodyOrNil == "Line\n")
+        #expect(filled.baseOrNil == "dev")
+        #expect(NucleicPullRequestDraft(title: "t", body: "", base: nil, draft: false).baseOrNil == nil)
+    }
+
+    @Test("the opened-PR reply carries its URL and number")
+    func pullRequestOpenedMessage() throws {
+        let url = try #require(URL(string: "https://github.com/o/r/pull/42"))
+        let message = NucleicPullRequestOpened.message(for: url)
+        #expect(NucleicPullRequestOpened.url(from: message) == url)
+        #expect(NucleicPullRequestOpened.number(from: url) == 42)
+
+        #expect(NucleicPullRequestOpened.url(from: nil) == nil)
+        #expect(NucleicPullRequestOpened.url(from: "Handover started.") == nil)
+        #expect(NucleicPullRequestOpened.url(from: "Opened not-a-url") == nil)
+        let bare = try #require(URL(string: "https://example.com/o/r/merge_requests/7"))
+        #expect(NucleicPullRequestOpened.number(from: bare) == nil)
+    }
+
     @Test("command JSON uses stable adjacent tags")
     func deterministicCommandJSON() throws {
         let request = NucleicAppRequest(

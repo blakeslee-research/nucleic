@@ -794,7 +794,6 @@ extension MeshPeer {
             canRevertSession: presence.canRevertSession,
             canStopBackgroundWatches: presence.canStopBackgroundWatches,
             canReleaseLocks: presence.canReleaseLocks,
-            canMarkSessionDone: presence.canMarkSessionDone,
             canServeTreeApprovals: presence.canServeTreeApprovals,
             canRouteAppMessages: presence.canRouteAppMessages,
             canServeUnifiedProjection: presence.canServeUnifiedProjection,
