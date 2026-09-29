@@ -385,6 +385,59 @@ extension AppStore {
             localHostID: inputs.localHostID,
             overlays: inputs.overlays,
             workerTokenTallies: inputs.workerTokenTallies)
+        projectionTrackPeerCompletions()
+    }
+
+    /// The unread dot / unseen wash for peer-owned chats. The owner's own "unseen" flag says the
+    /// owner hasn't looked; this Mac's user has their own answer, so it is tracked here: a peer
+    /// chat that goes from working to completed while it isn't the open one becomes unseen, and
+    /// opening it (or it starting another turn) clears that — the same lifecycle the owner's
+    /// `reconcileUnseenCompletion` gives its own chats.
+    private func projectionTrackPeerCompletions() {
+        let localHostID = projectionLocalHostID
+        var observed: [NucleicProjectionSessionKey: Bool] = [:]
+        var changed = false
+        for row in projection.sessionRows where row.hostID != localHostID {
+            let key = row.id
+            let completed = row.isCompleted
+            observed[key] = completed
+            let current = projectionOverlays[key]
+            let isOpen = openSessionID == row.sessionID && openHostID == row.hostID
+            let becameCompleted = projectionPeerCompletionObserved[key] == false && completed
+            let unseen: Bool
+            if !completed || isOpen {
+                unseen = false
+            } else if becameCompleted {
+                unseen = true
+            } else {
+                unseen = current?.unseenCompletion ?? false
+            }
+            guard unseen != (current?.unseenCompletion ?? false) else { continue }
+            projectionOverlays.set(
+                NucleicViewerSessionOverlay(
+                    unseenCompletion: unseen,
+                    completionAcknowledgedAt: current?.completionAcknowledgedAt,
+                    keywords: current?.keywords ?? [],
+                    answeredApprovalIDs: current?.answeredApprovalIDs ?? []),
+                for: key)
+            changed = true
+        }
+        projectionPeerCompletionObserved = observed
+        if changed { projectionScheduleFold() }
+    }
+
+    /// The user opened a peer chat: whatever it finished while unwatched is now seen.
+    func projectionAcknowledgePeerCompletion(sessionID: SessionID, hostID: String) {
+        let key = NucleicProjectionSessionKey(hostID: hostID, sessionID: sessionID)
+        guard let current = projectionOverlays[key], current.unseenCompletion else { return }
+        projectionOverlays.set(
+            NucleicViewerSessionOverlay(
+                unseenCompletion: false,
+                completionAcknowledgedAt: current.completionAcknowledgedAt,
+                keywords: current.keywords,
+                answeredApprovalIDs: current.answeredApprovalIDs),
+            for: key)
+        projectionScheduleFold()
     }
 
     /// Viewer-only state the wire never carries. Sourced from this Mac's own records (which the
@@ -1427,6 +1480,30 @@ public struct NucleicOwnerRouter {
         isLocal(destination.hostID)
     }
 
+    /// Whether the chat's owner can serve a verb — the one question a view asks before offering a
+    /// contextual button, so a local chat and a peer's are gated identically. This Mac serves
+    /// every verb it routes; a peer serves what its welcome advertised, so an older owner simply
+    /// doesn't get the button instead of getting one that fails.
+    public func ownerSupports(
+        _ hostID: String?, _ capability: (PeerClient.PeerPresence) -> Bool
+    ) -> Bool {
+        guard let hostID, !isLocal(hostID) else { return true }
+        return store.meshPeers.first { $0.deviceID == hostID }.map(capability) ?? false
+    }
+
+    /// `ownerSupports` for a Nucleic product command: whether the chat's owner accepts `feature`
+    /// of the `com.nucleic.command` table, per the ``NucleicCommandsFacet`` it publishes. These
+    /// features live entirely on the Nucleic side, so they never need a welcome capability bit.
+    public func ownerAccepts(
+        _ hostID: String?, _ feature: KeyPath<NucleicCommandsFacet, Int?>
+    ) -> Bool {
+        guard let hostID, !isLocal(hostID) else { return true }
+        guard let peer = store.meshPeers.first(where: { $0.deviceID == hostID }),
+              peer.canRouteAppMessages
+        else { return false }
+        return NucleicCommandsFacet(facets: peer.appFacets)?.accepts(feature) == true
+    }
+
     // MARK: Transport
 
     /// Send one typed verb to a peer, gated on the capability it needs. `capability` reads the
@@ -1532,6 +1609,26 @@ public struct NucleicOwnerRouter {
         return await send(
             .releaseLocks(id), to: hostID,
             requiring: { $0.canReleaseLocks }, about: title, converge: false)
+    }
+
+    /// Hand-mark an awaiting-input chat Done — the same declaration either way, so an
+    /// autoship-armed chat ships on its owner whichever Mac's sidebar the user clicked. A peer is
+    /// reached through the Nucleic command table (`NucleicAppCommand.markSessionDone`), not a
+    /// Hydrangea verb, so the feature needs nothing from the SDK.
+    @discardableResult
+    public func markSessionDone(
+        _ id: SessionID, on hostID: String?, about title: String? = nil
+    ) async -> NucleicOwnerRouteOutcome {
+        guard let hostID, !isLocal(hostID) else {
+            await store.markSessionDone(id)
+            return .local
+        }
+        guard ownerAccepts(hostID, \.markSessionDone) else {
+            store.lastError = Self.unsupportedMessage(title, store.meshHostLabel(hostID))
+            return .unsupported(hostID: hostID)
+        }
+        return await route(
+            .markSessionDone(session: NucleicProjectionSessionKey(hostID: hostID, sessionID: id)))
     }
 
     @discardableResult

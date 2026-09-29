@@ -1727,6 +1727,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     private var hydrangeaLockFenceRecheckRequested = false
     private var meshLockIndicatorRefreshTask: Task<Void, Never>?
     private var meshLockIndicatorRefreshRequested = false
+    @ObservationIgnored private var lockWaitFacetRepublishPending: Set<SessionID> = []
+    @ObservationIgnored private var lockWaitFacetRepublishTask: Task<Void, Never>?
     /// Live ship status per session, mirrored from the merge queue for the UI's status pill.
     /// Write through `setShipStatus` so the retire clock (`shippedAt`) stays in sync.
     public private(set) var shipStatuses: [SessionID: ShipStatus] = [:]
@@ -2240,6 +2242,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     @ObservationIgnored var projectionOverlayCacheKey: ProjectionOverlayCacheKey?
     /// The bridged sidebar reads, memoised per publication (see "Bridged reads" in
     /// `AppStore+Projection.swift`). All of it is dropped wholesale when the epoch moves.
+    /// Whether each peer-owned chat read as completed at the last fold. The viewer's own memory of
+    /// what it has watched finish — the unread dot for a peer chat is decided here, not carried on
+    /// the wire, because "unseen" is a fact about this viewer. Absent until first observed, so a
+    /// chat that was already done when this Mac connected doesn't light up.
+    @ObservationIgnored var projectionPeerCompletionObserved: [NucleicProjectionSessionKey: Bool] = [:]
     @ObservationIgnored var projectionBridgeEpoch: ProjectionBridgeEpoch?
     @ObservationIgnored var projectionBridgeProjectRows:
         [ProjectionBridgeProjectKey: [NucleicSessionRow]] = [:]
@@ -2673,11 +2680,25 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// indicator on the blocked chat (LOCKING §4). Driven by `arbitrate` + `reconcileLocks`.
     /// Folded mesh-wide in `AppStore+Projection.swift`, so a peer's blocked chat shows its
     /// waiting indicator here too — hence `internal(set)` rather than `private(set)`.
-    public internal(set) var sessionsWaitingForAccess: Set<SessionID> = []
+    /// Also published on each local chat's `com.nucleic.session` facet, so a change republishes the
+    /// affected summaries and a peer's row shows the same hourglass this Mac does.
+    public internal(set) var sessionsWaitingForAccess: Set<SessionID> = [] {
+        didSet {
+            guard sessionsWaitingForAccess != oldValue else { return }
+            scheduleLockWaitFacetRepublish(
+                sessionsWaitingForAccess.symmetricDifference(oldValue))
+        }
+    }
     /// Sessions caught in a wait-for cycle the queue can't clear on its own — a genuine deadlock
     /// (LOCKING §8). Non-empty drives the toolbar's File Locks button to its orange alarm state.
     /// Recomputed alongside `sessionsWaitingForAccess`.
-    public internal(set) var deadlockedSessions: Set<SessionID> = []
+    /// Published beside `lockWaits` on the facet, so a change republishes the affected summaries.
+    public internal(set) var deadlockedSessions: Set<SessionID> = [] {
+        didSet {
+            guard deadlockedSessions != oldValue else { return }
+            scheduleLockWaitFacetRepublish(deadlockedSessions.symmetricDifference(oldValue))
+        }
+    }
     /// What a session parked in the lock queue is waiting for — the contended files plus who holds
     /// them — captured when `arbitrate` parks and cleared when the wait resolves. Drives the open
     /// chat's in-transcript contention banner (files, holder, a release affordance), so a blocked
@@ -2692,7 +2713,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         public let holders: [Holder]
         public let since: Date
     }
-    public private(set) var lockWaits: [SessionID: LockWaitInfo] = [:]
+    /// Published on each chat's `com.nucleic.session` facet (`lockWait`) so a peer shows the same
+    /// contention card; a change republishes the chats whose wait changed.
+    public private(set) var lockWaits: [SessionID: LockWaitInfo] = [:] {
+        didSet {
+            guard lockWaits != oldValue else { return }
+            let changed = Set(lockWaits.keys).union(oldValue.keys).filter {
+                lockWaits[$0] != oldValue[$0]
+            }
+            scheduleLockWaitFacetRepublish(changed)
+        }
+    }
     /// Signature of the last visible contention note per session, so a re-park on the same files
     /// against the same holders (the agent retrying a denied edit) doesn't spam the transcript.
     /// Cleared when the wait resolves in a grant, so a *later* identical contention notes again.
@@ -11556,10 +11587,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         false  // release is immediate now (LockManager.releaseAll); no persistent override state.
     }
 
-    /// Force-release the open session's file locks (UI convenience over `forceReleaseLocks`).
-    public func releaseOpenSessionLocks() async {
-        guard let sessionID = openSessionID else { return }
-        await forceReleaseLocks(sessionID)
+    /// Force-release the open session's file locks (UI convenience over `forceReleaseLocks`),
+    /// released by whichever Mac owns the chat.
+    @discardableResult
+    public func releaseOpenSessionLocks() async -> NucleicOwnerRouteOutcome? {
+        guard let sessionID = openSessionID else { return nil }
+        return await ownerRouter.releaseLocks(sessionID, on: openHostID, about: openSession?.title)
     }
 
     /// Whether a queued lock waiter can never consume a grant — its chat is gone, terminal, or
@@ -14804,8 +14837,21 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Cancel one of the open chat's queued (not-yet-sent) follow-ups by id, returning the
     /// removed message so the composer can refill its text and restore its attachment chips.
     /// Returns `nil` if nothing matched.
+    ///
+    /// A peer-owned chat's queue lives on its owner, so the cancel travels there as
+    /// `cancelQueuedMessage` and the mirrored item refills the composer. Its attachments are files
+    /// in the owner's worktree, not this Mac's, so only the text comes back.
     @discardableResult
     public func cancelOpenQueuedMessage(id: QueuedMessage.ID) async -> QueuedMessage? {
+        if openHostID != nil {
+            guard let queued = openSession?.queuedMessages.first(where: { $0.id == id }) else {
+                return nil
+            }
+            var delivered = false
+            _ = await sendToOpenSessionOwner(
+                { .cancelQueuedMessage($0, id) }, onSent: { delivered = true })
+            return delivered ? QueuedMessage(id: queued.id, text: queued.text) : nil
+        }
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return nil }
         let removed = await controller.cancelQueuedMessage(id: id)
         let snapshot = await controller.snapshot
@@ -14888,25 +14934,31 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     }
 
     /// The queued-message action: stop the active turn, then let the controller's ordinary
-    /// turn-finalization path drain the queue. Local-only until the sync protocol grows a matching
-    /// reason-bearing interrupt command; the composer hides this action for peer-owned sessions.
+    /// turn-finalization path drain the queue. A peer-owned chat's queue lives on its owner, where
+    /// a plain interrupt drains it the same way (`finishRun` sends every queued follow-up as the
+    /// next turn); only the queue-specific interruption label is the owner's own.
     public func interruptOpenSessionAndSendQueue() async {
-        guard openHostID == nil,
-              let sessionID = openSessionID, let controller = controllers[sessionID]
-        else { return }
+        if let hostID = openHostID, let sessionID = openSessionID {
+            await ownerRouter.interrupt(sessionID, on: hostID, about: openSession?.title)
+            return
+        }
+        guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
         meshMessageWaiters.removeValue(forKey: sessionID)?
             .continuation.resume(returning: "{\"unavailable\": true, \"reason\": \"interrupted\"}")
         await controller.interruptAndSendQueuedMessages()
     }
 
     /// Abandon a single stuck tool call in the open session (the user tapped **Skip** on a running
-    /// host/VM exec card) so the agent stops blocking on it and continues the turn. Local sessions
-    /// only — the button is not surfaced for a peer-owned session (its exec runs on the owner, and
-    /// there's no mesh command for a remote Skip yet), so a remote open session never reaches here.
+    /// host/VM exec card) so the agent stops blocking on it and continues the turn. A peer-owned
+    /// chat's exec runs on its owner, so the press travels there by the card's id
+    /// (`skipToolCall`, gated on the owner's `canSkipToolCall`).
     public func skipOpenSessionToolCall(_ call: ToolCall) async {
-        guard openHostID == nil,
-              let sessionID = openSessionID, let controller = controllers[sessionID]
-        else { return }
+        if let hostID = openHostID, let sessionID = openSessionID {
+            await ownerRouter.skipToolCall(
+                sessionID, toolCallID: call.toolCallID, on: hostID, about: openSession?.title)
+            return
+        }
+        guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
         await controller.skipToolCall(call)
     }
 
@@ -14943,10 +14995,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// A note records what was stopped, so the transcript still explains why a chat that was watching
     /// something no longer is.
     ///
-    /// Owner-only: the watches are processes on the host that armed them, so a mirrored peer chat has
-    /// nothing here to stop.
+    /// The watches are processes on the host that armed them, so a peer-owned chat's Stop travels
+    /// to its owner (`stopBackgroundWatches`), which tears them down and republishes the row.
     public func stopOpenSessionMonitors() async {
-        guard openHostID == nil, let sessionID = openSessionID else { return }
+        if let hostID = openHostID, let sessionID = openSessionID {
+            await ownerRouter.stopBackgroundWatches(sessionID, on: hostID, about: openSession?.title)
+            return
+        }
+        guard let sessionID = openSessionID else { return }
         var stopped: [String] = []
         await mutateOpenSession { stopped = await $0.stopBackgroundWatches() }
         guard !stopped.isEmpty else { return }
@@ -18237,6 +18293,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// restored from the Hydrangea mirror before the mesh reconnected).
     private func openRemoteSession(_ session: Session, on deviceID: String) {
         let sameSelection = openSessionID == session.id
+        projectionAcknowledgePeerCompletion(sessionID: session.id, hostID: deviceID)
         openSessionID = session.id              // didSet resets state + routes if resolvable
         // A changed selection the didSet already routed to this same host must not
         // double-subscribe; everything else re-wires to the caller's host.
@@ -19411,7 +19468,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // The offer is a value inside an unobserved registry; re-projecting it wakes the selected
         // card so its queued pill updates even though the phase/id did not change.
         if let offer = contextSwitchOffers[sessionID] {
-            setContextSwitchOffer(offer, for: sessionID)
+            setContextSwitchOffer(offer, for: sessionID, stashChanged: true)
         }
     }
 
@@ -19526,30 +19583,32 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         ContextSwitchCanaryLog.append(event)
     }
 
+    /// `stashChanged` republishes an unchanged offer whose queued draft moved, since the draft is
+    /// part of the published card but lives beside the offer rather than in it.
     private func setContextSwitchOffer(
-        _ offer: ContextSwitchOffer?, for sessionID: SessionID
+        _ offer: ContextSwitchOffer?, for sessionID: SessionID, stashChanged: Bool = false
     ) {
-        let changed = contextSwitchOffers[sessionID]?.id != offer?.id
+        let changed = stashChanged || contextSwitchOffers[sessionID] != offer
         contextSwitchOffers[sessionID] = offer
         if openSessionID == sessionID, openHostID == nil {
             openContextSwitchOffer = offer
         }
         // The card rides the session facet, and this registry is the only place it lives — so a
-        // card offered or retired changes a published row without touching the `Session` record.
-        // Compared by identity so a phase update on the same offer doesn't refan the row.
+        // card offered, stepped through its phases or retired changes a published row without
+        // touching the `Session` record. A peer renders the same morphing card from it.
         if changed { broadcastSessionFacetChange(sessionID) }
     }
 
     // MARK: - Misrouted prompts (docs/PROJECT_MISROUTE.md)
 
     private func setProjectMisroute(_ alert: ProjectMisrouteAlert?, for sessionID: SessionID) {
-        let changed = projectMisrouteAlerts[sessionID]?.id != alert?.id
+        let changed = projectMisrouteAlerts[sessionID] != alert
         projectMisrouteAlerts[sessionID] = alert
         if openSessionID == sessionID, openHostID == nil {
             openProjectMisroute = alert
         }
-        // As with the handover card above: identity in, identity out, so the row is refanned when
-        // the card appears or goes away and not on every phase step of the same alert.
+        // As with the handover card above: the phase and the carry-changes bit are part of the
+        // published card, so each step refans the row (a handful per alert at most).
         if changed { broadcastSessionFacetChange(sessionID) }
     }
 
@@ -24068,29 +24127,121 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             autoShipFailed: session.autoShipFailed,
             autoShipConflict: session.autoShipConflict,
             lastEventWasAutoship: session.lastEventWasAutoship,
-            contextSwitchOffer: contextSwitchOffer(for: session.id).map { offer in
-                // An engine/model handover, not a project move: the suggested-project fields stay
-                // empty and the rationale is the classifier's own one-line reason.
-                NucleicContextSwitchOfferFacet(
-                    offerID: offer.id.uuidString, rationale: offer.verdict.reason)
-            },
-            projectMisroute: projectMisrouteAlert(for: session.id).map { alert in
-                NucleicProjectMisrouteFacet(
-                    alertID: alert.id.uuidString,
-                    suggestedProjectID: alert.match.targetProjectID,
-                    suggestedProjectName: alert.match.targetProjectName,
-                    rationale: Self.misrouteRationale(alert.match))
-            },
-            autoshipPRSuggestion: autoshipPRSuggestion(for: session.id).map { suggestion in
-                NucleicAutoshipPRSuggestionFacet(
-                    suggestionID: Self.autoshipSuggestionID(suggestion.id),
-                    branch: suggestion.branch)
-            },
+            contextSwitchOffer: contextSwitchOffer(for: session.id).map(contextSwitchOfferFacet),
+            projectMisroute: projectMisrouteAlert(for: session.id).map(Self.projectMisrouteFacet),
+            autoshipPRSuggestion: autoshipPRSuggestion(for: session.id)
+                .map(Self.autoshipPRSuggestionFacet),
             workerActivity: sessionActivities[session.id]?.facet,
             workerLocks: workerLockTrails[session.id].map { trail in
                 trail.map { NucleicWorkerLockFacet(state: $0.state.rawValue, paths: $0.paths) }
             },
-            pullRequest: pullRequestFacet(for: session))
+            pullRequest: pullRequestFacet(for: session),
+            waitingForAccess: sessionsWaitingForAccess.contains(session.id),
+            lockWait: lockWaitFacet(for: session.id),
+            pullRequestBase: projectsByID[session.projectID].map {
+                session.shipBaseBranch(in: $0).value
+            })
+    }
+
+    // The composer cards' published shapes. The open chat's own cards render from these same
+    // values, so a card on this Mac and the one a peer rebuilds from the facet read identically.
+
+    /// The Context Switch card as published. An engine/model handover, not a project move: the
+    /// suggested-project fields stay empty and the rationale is the classifier's own reason.
+    public func contextSwitchOfferFacet(_ offer: ContextSwitchOffer) -> NucleicContextSwitchOfferFacet {
+        let phase: String
+        let failure: String?
+        switch offer.phase {
+        case .offered: (phase, failure) = ("offered", nil)
+        case .preparing: (phase, failure) = ("preparing", nil)
+        case .failed(let message): (phase, failure) = ("failed", message)
+        }
+        let trigger = switch offer.trigger {
+        case .draft: "draft"
+        case .turnEnd: "turnEnd"
+        }
+        return NucleicContextSwitchOfferFacet(
+            offerID: offer.id.uuidString,
+            rationale: offer.verdict.reason,
+            phase: phase,
+            failureMessage: failure,
+            fromPurpose: offer.fromPurpose.displayName,
+            toPurpose: offer.toPurpose.displayName,
+            level: offer.level.displayName,
+            targetModel: offer.resolution.model,
+            targetEffort: offer.resolution.effort,
+            trigger: trigger,
+            stashedDraft: contextSwitchStashedDraft(for: offer.sessionID))
+    }
+
+    public static func projectMisrouteFacet(_ alert: ProjectMisrouteAlert) -> NucleicProjectMisrouteFacet {
+        let phase: String
+        let failure: String?
+        switch alert.phase {
+        case .offered: (phase, failure) = ("offered", nil)
+        case .restarting: (phase, failure) = ("restarting", nil)
+        case .failed(let message): (phase, failure) = ("failed", message)
+        }
+        let evidence = switch alert.match.evidence {
+        case .toolAccess: "toolAccess"
+        case .promptKnowledge: "promptKnowledge"
+        }
+        return NucleicProjectMisrouteFacet(
+            alertID: alert.id.uuidString,
+            suggestedProjectID: alert.match.targetProjectID,
+            suggestedProjectName: alert.match.targetProjectName,
+            rationale: misrouteRationale(alert.match),
+            phase: phase,
+            failureMessage: failure,
+            fromProjectName: alert.fromProjectName,
+            evidencePath: alert.match.evidencePath,
+            evidence: evidence,
+            canCarryChanges: alert.canCarryChanges)
+    }
+
+    public static func autoshipPRSuggestionFacet(
+        _ suggestion: AutoshipPRSuggestion
+    ) -> NucleicAutoshipPRSuggestionFacet {
+        NucleicAutoshipPRSuggestionFacet(
+            suggestionID: autoshipSuggestionID(suggestion.id),
+            branch: suggestion.branch,
+            remote: suggestion.remote,
+            commit: suggestion.commit,
+            proposedBase: suggestion.proposedBase)
+    }
+
+    /// The lock-contention card as published: what the chat is parked on, while it is.
+    public func lockWaitFacet(for id: SessionID) -> NucleicLockWaitFacet? {
+        guard let wait = lockWaits[id] else { return nil }
+        return NucleicLockWaitFacet(
+            files: wait.files,
+            holders: wait.holders.map(\.title),
+            sinceMs: Int64((wait.since.timeIntervalSince1970 * 1000).rounded()),
+            deadlocked: isSessionInFileLockDeadlock(id))
+    }
+
+    /// The lock queue moved for some chats: republish their summaries so the `waitingForAccess`
+    /// facet follows and a peer's hourglass tracks this Mac's. Coalesced — a burst of queue
+    /// changes runs one pass. Only chats with a live controller here are the owner's to publish.
+    private func scheduleLockWaitFacetRepublish(_ ids: Set<SessionID>) {
+        lockWaitFacetRepublishPending.formUnion(ids)
+        guard lockWaitFacetRepublishTask == nil else { return }
+        lockWaitFacetRepublishTask = Task { [weak self] in
+            await Task.yield()
+            await self?.republishLockWaitFacets()
+        }
+    }
+
+    private func republishLockWaitFacets() async {
+        lockWaitFacetRepublishTask = nil
+        let ids = lockWaitFacetRepublishPending
+        lockWaitFacetRepublishPending = []
+        for id in ids {
+            guard let controller = controllers[id] else { continue }
+            let snapshot = await controller.snapshot
+            broadcast(.sessionUpdated(wireSummary(
+                for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
+        }
     }
 
     /// The pull request `session` is on, resolved here on the owner exactly as the local Pull
@@ -24317,13 +24468,15 @@ extension AppStore: SyncHostBridge {
         HostInfo(
             hostID: syncHostID ?? syncHostName, hostName: syncHostName,
             // The live views this host serves (docs/REMOTE_LIVE_VIEWS.md §3), beside the
-            // projection facet: a viewer offers a remote panel only when this names it.
+            // projection facet: a viewer offers a remote panel only when this names it. The
+            // commands facet does the same for the product verbs past the v1 command table.
             appFacets: NucleicViewsFacet.hosting(
                 vmScreen: servesVMScreenLiveView, terminal: servesTerminalLiveView
             ).setting(
-                in: NucleicFacetCodec.setting(
-                    NucleicPeerFacet(version: 1, sessionFacet: 1, projectFacet: 1),
-                    namespace: NucleicFacetNamespace.projection)))
+                in: NucleicCommandsFacet.current.setting(
+                    in: NucleicFacetCodec.setting(
+                        NucleicPeerFacet(version: 1, sessionFacet: 1, projectFacet: 1),
+                        namespace: NucleicFacetNamespace.projection))))
     }
 
     /// This host's mesh kind, stamped into `Welcome.hostKind` so a device pairing directly with
@@ -27962,6 +28115,9 @@ extension AppStore: SyncHostBridge {
         else {
             // No producing runtime behind the port: there is no pin and no way to get one. Treated
             // exactly like a typed ineligibility rather than silently routing as if pinned.
+            meshDiag(.dispatch, level: .warning,
+                "dispatch capture unavailable: no producing Hydrangea runtime",
+                detail: project.name)
             return .unpinned(.noDurableProjectState)
         }
         switch result {
@@ -27970,6 +28126,10 @@ extension AppStore: SyncHostBridge {
             hydrangeaDispatchProjectRefusal[project.id] = nil
             return .pinned(pin)
         case .failure(let error):
+            // The user-facing reason below collapses most failures into one bucket; the concrete
+            // error is what says *why* a project that should rebuild from shards fell back to git.
+            meshDiag(.dispatch, level: .warning,
+                "dispatch capture failed: \(String(describing: error))", detail: project.name)
             let reason = Self.dispatchCaptureReason(error)
             if reason == .unenrolledWithoutClone || reason == .projectContentPolicyExcluded
                 || reason == .captureBudgetExceeded

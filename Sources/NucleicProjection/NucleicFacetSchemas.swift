@@ -70,26 +70,65 @@ public struct NucleicOrchestraSequenceFacet: Sendable, Codable, Equatable {
     }
 }
 
+/// The owner's Context Switch card. Everything after `rationale` is what the card itself shows, so
+/// a viewer renders the same card the owner does; an older owner sends only the id and rationale,
+/// and a viewer falls back to a card built from those.
 public struct NucleicContextSwitchOfferFacet: Sendable, Codable, Equatable {
     public let offerID: String
     public let suggestedProjectID: ProjectID?
     public let suggestedProjectName: String?
     public let rationale: String?
+    /// `offered`, `preparing` or `failed`. An unknown phase reads as `offered`.
+    public let phase: String?
+    /// Why a `failed` card failed.
+    public let failureMessage: String?
+    /// Display names of the purpose the chat was routed for, the one its work now reads as, and
+    /// the Intelligence level the handover targets.
+    public let fromPurpose: String?
+    public let toPurpose: String?
+    public let level: String?
+    /// The raw model id and effort the handover lands on; a viewer names them from its own catalog.
+    public let targetModel: String?
+    public let targetEffort: String?
+    /// `draft` or `turnEnd` — what the classifier read.
+    public let trigger: String?
+    /// Text the user sent while the handover was running, held on the owner until it lands.
+    public let stashedDraft: String?
 
     public init(
         offerID: String,
         suggestedProjectID: ProjectID? = nil,
         suggestedProjectName: String? = nil,
-        rationale: String? = nil
+        rationale: String? = nil,
+        phase: String? = nil,
+        failureMessage: String? = nil,
+        fromPurpose: String? = nil,
+        toPurpose: String? = nil,
+        level: String? = nil,
+        targetModel: String? = nil,
+        targetEffort: String? = nil,
+        trigger: String? = nil,
+        stashedDraft: String? = nil
     ) {
         self.offerID = offerID
         self.suggestedProjectID = suggestedProjectID
         self.suggestedProjectName = suggestedProjectName
         self.rationale = rationale
+        self.phase = phase
+        self.failureMessage = failureMessage
+        self.fromPurpose = fromPurpose
+        self.toPurpose = toPurpose
+        self.level = level
+        self.targetModel = targetModel
+        self.targetEffort = targetEffort
+        self.trigger = trigger
+        self.stashedDraft = stashedDraft
     }
 
     private enum CodingKeys: String, CodingKey {
         case offerID, suggestedProjectID, suggestedProjectName, rationale
+        case phase, failureMessage, fromPurpose, toPurpose, level
+        case targetModel, targetEffort, trigger, stashedDraft
     }
 
     public init(from decoder: Decoder) throws {
@@ -98,29 +137,63 @@ public struct NucleicContextSwitchOfferFacet: Sendable, Codable, Equatable {
         suggestedProjectID = container.decodeLenient(ProjectID.self, forKey: .suggestedProjectID)
         suggestedProjectName = container.decodeLenient(String.self, forKey: .suggestedProjectName)
         rationale = container.decodeLenient(String.self, forKey: .rationale)
+        phase = container.decodeLenient(String.self, forKey: .phase)
+        failureMessage = container.decodeLenient(String.self, forKey: .failureMessage)
+        fromPurpose = container.decodeLenient(String.self, forKey: .fromPurpose)
+        toPurpose = container.decodeLenient(String.self, forKey: .toPurpose)
+        level = container.decodeLenient(String.self, forKey: .level)
+        targetModel = container.decodeLenient(String.self, forKey: .targetModel)
+        targetEffort = container.decodeLenient(String.self, forKey: .targetEffort)
+        trigger = container.decodeLenient(String.self, forKey: .trigger)
+        stashedDraft = container.decodeLenient(String.self, forKey: .stashedDraft)
     }
 }
 
+/// The owner's wrong-project card. As with the Context Switch facet, the fields after `rationale`
+/// are the card's own content and are absent from an older owner.
 public struct NucleicProjectMisrouteFacet: Sendable, Codable, Equatable {
     public let alertID: String
     public let suggestedProjectID: ProjectID?
     public let suggestedProjectName: String?
     public let rationale: String?
+    /// `offered`, `restarting` or `failed`. An unknown phase reads as `offered`.
+    public let phase: String?
+    public let failureMessage: String?
+    /// The project the chat is running in.
+    public let fromProjectName: String?
+    /// The path that gave the misroute away, and how: `toolAccess` or `promptKnowledge`.
+    public let evidencePath: String?
+    public let evidence: String?
+    /// Whether the chat has uncommitted changes the restart could carry over.
+    public let canCarryChanges: Bool?
 
     public init(
         alertID: String,
         suggestedProjectID: ProjectID? = nil,
         suggestedProjectName: String? = nil,
-        rationale: String? = nil
+        rationale: String? = nil,
+        phase: String? = nil,
+        failureMessage: String? = nil,
+        fromProjectName: String? = nil,
+        evidencePath: String? = nil,
+        evidence: String? = nil,
+        canCarryChanges: Bool? = nil
     ) {
         self.alertID = alertID
         self.suggestedProjectID = suggestedProjectID
         self.suggestedProjectName = suggestedProjectName
         self.rationale = rationale
+        self.phase = phase
+        self.failureMessage = failureMessage
+        self.fromProjectName = fromProjectName
+        self.evidencePath = evidencePath
+        self.evidence = evidence
+        self.canCarryChanges = canCarryChanges
     }
 
     private enum CodingKeys: String, CodingKey {
         case alertID, suggestedProjectID, suggestedProjectName, rationale
+        case phase, failureMessage, fromProjectName, evidencePath, evidence, canCarryChanges
     }
 
     public init(from decoder: Decoder) throws {
@@ -129,6 +202,12 @@ public struct NucleicProjectMisrouteFacet: Sendable, Codable, Equatable {
         suggestedProjectID = container.decodeLenient(ProjectID.self, forKey: .suggestedProjectID)
         suggestedProjectName = container.decodeLenient(String.self, forKey: .suggestedProjectName)
         rationale = container.decodeLenient(String.self, forKey: .rationale)
+        phase = container.decodeLenient(String.self, forKey: .phase)
+        failureMessage = container.decodeLenient(String.self, forKey: .failureMessage)
+        fromProjectName = container.decodeLenient(String.self, forKey: .fromProjectName)
+        evidencePath = container.decodeLenient(String.self, forKey: .evidencePath)
+        evidence = container.decodeLenient(String.self, forKey: .evidence)
+        canCarryChanges = container.decodeLenient(Bool.self, forKey: .canCarryChanges)
     }
 }
 
@@ -136,20 +215,65 @@ public struct NucleicAutoshipPRSuggestionFacet: Sendable, Codable, Equatable {
     public let suggestionID: String
     public let branch: String?
     public let title: String?
+    /// The remote the branch was pushed to, the pushed commit, and the base branch the owner would
+    /// open the pull request against. Absent from an older owner.
+    public let remote: String?
+    public let commit: String?
+    public let proposedBase: String?
 
-    public init(suggestionID: String, branch: String? = nil, title: String? = nil) {
+    public init(
+        suggestionID: String, branch: String? = nil, title: String? = nil,
+        remote: String? = nil, commit: String? = nil, proposedBase: String? = nil
+    ) {
         self.suggestionID = suggestionID
         self.branch = branch
         self.title = title
+        self.remote = remote
+        self.commit = commit
+        self.proposedBase = proposedBase
     }
 
-    private enum CodingKeys: String, CodingKey { case suggestionID, branch, title }
+    private enum CodingKeys: String, CodingKey {
+        case suggestionID, branch, title, remote, commit, proposedBase
+    }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         suggestionID = try container.decode(String.self, forKey: .suggestionID)
         branch = container.decodeLenient(String.self, forKey: .branch)
         title = container.decodeLenient(String.self, forKey: .title)
+        remote = container.decodeLenient(String.self, forKey: .remote)
+        commit = container.decodeLenient(String.self, forKey: .commit)
+        proposedBase = container.decodeLenient(String.self, forKey: .proposedBase)
+    }
+}
+
+/// What a chat parked in the owner's lock queue is waiting for — `AppStore.LockWaitInfo`, published
+/// so a viewer shows the same contention card rather than a bare hourglass.
+public struct NucleicLockWaitFacet: Sendable, Codable, Equatable {
+    public let files: [String]
+    /// Titles of the chats holding those files.
+    public let holders: [String]
+    /// When the wait started, in milliseconds since 1970.
+    public let sinceMs: Int64
+    /// The wait is part of a cycle the queue can't clear on its own.
+    public let deadlocked: Bool?
+
+    public init(files: [String], holders: [String], sinceMs: Int64, deadlocked: Bool? = nil) {
+        self.files = files
+        self.holders = holders
+        self.sinceMs = sinceMs
+        self.deadlocked = deadlocked
+    }
+
+    private enum CodingKeys: String, CodingKey { case files, holders, sinceMs, deadlocked }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        files = try container.decode([String].self, forKey: .files)
+        holders = container.decodeLenient([String].self, forKey: .holders) ?? []
+        sinceMs = container.decodeLenient(Int64.self, forKey: .sinceMs) ?? 0
+        deadlocked = container.decodeLenient(Bool.self, forKey: .deadlocked)
     }
 }
 
@@ -266,6 +390,13 @@ public struct NucleicSessionFacet: Sendable, Codable, Equatable {
     public let workerActivity: NucleicWorkerActivityFacet?
     public let workerLocks: [NucleicWorkerLockFacet]?
     public let pullRequest: NucleicPullRequestFacet?
+    /// The owner's lock queue holds this chat — the sidebar's hourglass. Published so a viewer
+    /// mirrors it without needing the project's lock ledger locally. Absent from an older owner.
+    public let waitingForAccess: Bool?
+    /// What the queued chat is waiting for, while `waitingForAccess` holds — the contention card.
+    public let lockWait: NucleicLockWaitFacet?
+    /// The branch the owner would open this chat's pull request against by default.
+    public let pullRequestBase: String?
 
     public init(
         version: Int = 1,
@@ -283,7 +414,10 @@ public struct NucleicSessionFacet: Sendable, Codable, Equatable {
         autoshipPRSuggestion: NucleicAutoshipPRSuggestionFacet? = nil,
         workerActivity: NucleicWorkerActivityFacet? = nil,
         workerLocks: [NucleicWorkerLockFacet]? = nil,
-        pullRequest: NucleicPullRequestFacet? = nil
+        pullRequest: NucleicPullRequestFacet? = nil,
+        waitingForAccess: Bool? = nil,
+        lockWait: NucleicLockWaitFacet? = nil,
+        pullRequestBase: String? = nil
     ) {
         self.version = version
         self.orchestra = orchestra
@@ -301,13 +435,16 @@ public struct NucleicSessionFacet: Sendable, Codable, Equatable {
         self.workerActivity = workerActivity
         self.workerLocks = workerLocks
         self.pullRequest = pullRequest
+        self.waitingForAccess = waitingForAccess
+        self.lockWait = lockWait
+        self.pullRequestBase = pullRequestBase
     }
 
     private enum CodingKeys: String, CodingKey {
         case version, orchestra, orchestraBatch, orchestraSequence, autoShip
         case routedLevel, routedPurpose, autoShipFailed, autoShipConflict, lastEventWasAutoship
         case contextSwitchOffer, projectMisroute, autoshipPRSuggestion
-        case workerActivity, workerLocks, pullRequest
+        case workerActivity, workerLocks, pullRequest, waitingForAccess, lockWait, pullRequestBase
     }
 
     public init(from decoder: Decoder) throws {
@@ -334,6 +471,9 @@ public struct NucleicSessionFacet: Sendable, Codable, Equatable {
             NucleicWorkerActivityFacet.self, forKey: .workerActivity)
         workerLocks = container.decodeLenient([NucleicWorkerLockFacet].self, forKey: .workerLocks)
         pullRequest = container.decodeLenient(NucleicPullRequestFacet.self, forKey: .pullRequest)
+        waitingForAccess = container.decodeLenient(Bool.self, forKey: .waitingForAccess)
+        lockWait = container.decodeLenient(NucleicLockWaitFacet.self, forKey: .lockWait)
+        pullRequestBase = container.decodeLenient(String.self, forKey: .pullRequestBase)
     }
 }
 

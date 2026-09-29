@@ -1404,6 +1404,31 @@ struct HydrangeaServiceTests {
         #expect(!traversal.isEmpty)
     }
 
+    /// Before per-writer lanes every device appended to one shared project history head, so this
+    /// writer's legacy chain can run through another writer's manifests. That is still a readable
+    /// legacy lane owed a parentless reseed — refusing it as unreadable left the project with no
+    /// pin at all, and every chat dispatched for it fell back to a git clone.
+    @MainActor
+    @Test func aLegacyLaneWithAnotherWritersAncestryIsReseededForDispatch() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let service = makeService(f)
+        service.projectMutationFence = HydrangeaProjectMutationFence()
+        let project = makeProject(f)
+        let foreign = try await plantUnmarkedHead(
+            on: service, projectUUID: projectUUID, seq: 1, owner: "host-B")
+        let own = try await plantUnmarkedHead(
+            on: service, projectUUID: projectUUID, seq: 2, parent: foreign.manifestID)
+        await service.tick(sessions: [], projects: [project])
+
+        let pin = try await service.captureProjectForDispatch(project)
+        #expect(pin.history.writerDeviceID == "host-A")
+        #expect(service.projectContentDiagnostics[projectUUID] == nil)
+        let lane = try await chain(service, from: pin.history.manifestID)
+        #expect(!lane.contains { $0.id == own.manifestID || $0.id == foreign.manifestID })
+        #expect(lane.first?.manifest.historySegment?.coverage == .full)
+    }
+
     /// A validated base plus a root head returns an exact same-writer pin: every coordinate names
     /// this device's own lane at this device's own epoch, and the head branch and tip are the
     /// ones the capture barrier settled on rather than whatever the lane drifted to afterwards.

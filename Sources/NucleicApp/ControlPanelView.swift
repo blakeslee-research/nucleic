@@ -97,12 +97,19 @@ struct SidebarControlPanel: View {
         return bits.joined(separator: " · ")
     }
 
-    /// Sessions currently holding at least one file lock.
-    private func holderIDs(_ snapshot: ControlSnapshot) -> [SessionID] {
-        var seen = Set<SessionID>()
+    /// Sessions currently holding at least one file lock that this Mac can release — its own, and
+    /// a peer's whose owner takes the release verb.
+    private func holderIDs(_ snapshot: ControlSnapshot) -> [LockParticipant] {
+        var seen = Set<String>()
         return snapshot.locks.files
-            .flatMap { $0.holders.filter { $0.hostID == nil }.map(\.sessionID) }
-            .filter { seen.insert($0).inserted }
+            .flatMap { $0.holders.filter(canRelease) }
+            .filter { seen.insert($0.id).inserted }
+    }
+
+    /// Whether a lock holder's Release is offered here: gated on its owner's capability, never on
+    /// which Mac is looking, so a chat's locks are released from any mesh member alike.
+    private func canRelease(_ holder: LockParticipant) -> Bool {
+        store.ownerRouter.ownerSupports(holder.hostID, { $0.canReleaseLocks })
     }
 
     /// Force-releases every session's locks at once. Shown only while some session is holding one.
@@ -539,7 +546,8 @@ struct SidebarControlPanel: View {
             sectionTitle("locks", "File locks")
             ForEach(queued + quiet) { lock in
                 row("lock.\(lock.id)") {
-                    FileLockCard(lock: lock, onOpen: open, onRelease: release)
+                    FileLockCard(
+                        lock: lock, onOpen: open, canRelease: canRelease, onRelease: release)
                 }
             }
         }
@@ -720,9 +728,11 @@ struct SidebarControlPanel: View {
             hostID: waiter.hostID, hostLabel: waiter.hostLabel))
     }
 
-    private func release(_ sessionID: SessionID) {
+    /// Release one holder's locks on the Mac that owns its chat.
+    private func release(_ holder: LockParticipant) {
         Task {
-            await store.forceReleaseLocks(sessionID)
+            await store.ownerRouter.releaseLocks(
+                holder.sessionID, on: holder.hostID, about: holder.title)
             // Refresh the store-owned snapshot rather than a local copy, so the released lock
             // disappears on this frame instead of on the polling loop's next tick.
             await store.refreshSystemsSnapshots()
@@ -731,9 +741,12 @@ struct SidebarControlPanel: View {
 
     private func releaseAll() {
         guard let snapshot = store.systemsControlSnapshot else { return }
-        let ids = holderIDs(snapshot)
+        let holders = holderIDs(snapshot)
         Task {
-            for id in ids { await store.forceReleaseLocks(id) }
+            for holder in holders {
+                await store.ownerRouter.releaseLocks(
+                    holder.sessionID, on: holder.hostID, about: holder.title)
+            }
             await store.refreshSystemsSnapshots()
         }
     }
@@ -1057,7 +1070,8 @@ private struct FileLockCard: View {
     @Environment(\.appPalette) private var palette
     let lock: FileLock
     let onOpen: (LockParticipant) -> Void
-    let onRelease: (SessionID) -> Void
+    let canRelease: (LockParticipant) -> Bool
+    let onRelease: (LockParticipant) -> Void
 
     private var filename: String { (lock.path as NSString).lastPathComponent }
 
@@ -1071,8 +1085,7 @@ private struct FileLockCard: View {
                     fullPath: lock.path,
                     icon: "lock.fill", tint: palette.success,
                     onOpen: { onOpen(holder) },
-                    onRelease: holder.hostID == nil
-                        ? { onRelease(holder.sessionID) } : nil)
+                    onRelease: canRelease(holder) ? { onRelease(holder) } : nil)
             }
             ForEach(lock.waiters) { waiter in
                 // The file name is already shown on the holder row above, so waiting rows

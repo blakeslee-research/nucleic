@@ -988,8 +988,13 @@ public final class HydrangeaService {
         return !result.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// Record why this project is not materialization-ready, for whoever asks later.
+    /// Record why this project is not materialization-ready, for whoever asks later — and log it
+    /// when it changes. The periodic pass swallows its errors, so without the log a lane that
+    /// fails every pass is silent until a dispatch finds no pin and falls back to a git clone.
     private func noteProjectContentDiagnostic(projectUUID: UUID, _ reason: String) {
+        if projectContentDiagnostics[projectUUID] != reason {
+            print("hydrangea: project-content-not-ready project=\(projectUUID) reason=\(reason)")
+        }
         projectContentDiagnostics[projectUUID] = reason
     }
 
@@ -1678,10 +1683,12 @@ public final class HydrangeaService {
             } catch HydrangeaRestoreError.promisedTipMissing {
                 return .needsSelfContainedReseed
             } catch {
-                return .unreadable("the project-content lane failed strict validation")
+                return .unreadable(
+                    "the project-content lane failed strict validation: \(error)")
             }
         } catch {
-            return .unreadable("the project-content lane could not be read strictly")
+            return .unreadable(
+                "the project-content lane could not be read strictly: \(error)")
         }
     }
 
@@ -1721,9 +1728,19 @@ public final class HydrangeaService {
         }
         for entry in entries {
             let manifest = entry.manifest
+            // Before per-writer lanes, every device appended to one shared project history head,
+            // so a legacy chain's ancestry legitimately interleaves other writers' manifests. The
+            // head itself was already opened on this writer's exact lane; an ancestor is only
+            // required to be *this* writer's epoch when it is this writer's manifest. A foreign
+            // ancestor must still be a segmentless legacy one — a segmented manifest is never
+            // shared-lane ancestry. The reseed this authorizes is parentless, so it inherits
+            // nothing from these ancestors either way.
+            let ownedHere = manifest.ownerDeviceID == owner
             guard manifest.project.uuid == projectUUID, manifest.stream == .history,
-                  manifest.sessionID == nil, manifest.ownerDeviceID == owner,
-                  manifest.ownerGeneration == generation,
+                  manifest.sessionID == nil,
+                  ownedHere
+                    ? manifest.ownerGeneration == generation
+                    : manifest.historySegment == nil,
                   (manifest.keyGeneration ?? 1) == (head.keyGeneration ?? 1),
                   manifest.payloadKind == .gitPack,
                   await store.missingShards(for: manifest).isEmpty

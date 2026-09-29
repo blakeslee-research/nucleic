@@ -196,7 +196,7 @@ struct SessionReportSheet: View {
                     .foregroundStyle(palette.danger)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Report a Problem").font(.title2).bold()
-                    Text("Send a comprehensive diagnostic to Nucleic for investigation.")
+                    Text("Send a comprehensive diagnostic to Blakeslee Research for investigation.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }

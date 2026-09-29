@@ -3064,9 +3064,20 @@ enum GeneratedOutputGuard {
         // everything below an entry is untracked and excluding it can't skip a tracked change.
         let untracked = try await git.checked(
             ["ls-files", "-z", "--others", "--exclude-standard", "--directory"], in: cwd, env: env)
-        let skipped = untracked.split(separator: "\0").map(String.init)
+        var skipped = untracked.split(separator: "\0").map(String.init)
             .filter { $0.hasSuffix("/") }
             .flatMap { generatedOutput(under: String($0.dropLast()), root: cwd, depth: 0) }
+        if !skipped.isEmpty {
+            // The walk above reads the filesystem, not the ignore rules, so beneath an untracked
+            // directory it can find output a nested `.gitignore` already covers. `add` refuses a
+            // pathspec naming an ignored path — even an exclude — so those are dropped here: the
+            // add leaves them out on its own.
+            let ignored = try await git.checked(
+                ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory",
+                 "--"] + skipped.map { ":(literal)\($0)" }, in: cwd, env: env)
+            let ignoredDirectories = Set(ignored.split(separator: "\0").map(String.init))
+            skipped.removeAll { ignoredDirectories.contains($0 + "/") }
+        }
         guard !skipped.isEmpty else {
             try await git.checked(["add", "-A"], in: cwd, env: env)
             return []

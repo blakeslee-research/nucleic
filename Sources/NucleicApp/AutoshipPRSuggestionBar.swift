@@ -1,25 +1,41 @@
 import SwiftUI
 import NucleicCore
+import NucleicProjection
 
 /// Composer-side follow-up after Autoship publishes a chat branch. The store owns eligibility,
 /// retention, and stale-action safety; this card only presents the retained suggestion.
+///
+/// It renders the suggestion's published shape (`AppStore.autoshipPRSuggestionFacet`), so a chat
+/// another Mac owns shows the same card from that Mac's session facet.
 struct AutoshipPRSuggestionBar: View {
     @Environment(\.appPalette) private var palette
 
-    let suggestion: AppStore.AutoshipPRSuggestion
+    let suggestion: NucleicAutoshipPRSuggestionFacet
+    /// The owning Mac's name when this is a peer chat's card.
+    var ownerLabel: String? = nil
+    /// True while an action is on its way to a peer owner.
+    var routing = false
     let onCreate: () -> Void
     let onDismiss: () -> Void
     let onMute: () -> Void
 
-    private var shortCommit: String { String(suggestion.commit.prefix(7)) }
+    private var detail: String {
+        let pushed = [suggestion.remote, suggestion.commit.map { String($0.prefix(7)) }]
+            .compactMap { $0 }
+            .joined(separator: " · ")
+        let ask = "a pull request for this chat\(ownerLabel.map { " on \($0)" } ?? "")?"
+        return pushed.isEmpty ? "Open \(ask)" : "\(pushed) — open \(ask)"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label("Pushed \(suggestion.branch)", systemImage: "arrow.up.circle.fill")
+            Label(
+                suggestion.branch.map { "Pushed \($0)" } ?? "Branch pushed",
+                systemImage: "arrow.up.circle.fill")
                 .font(.callout.weight(.semibold))
                 .foregroundStyle(palette.accent)
 
-            Text("\(suggestion.remote) · \(shortCommit) — open a pull request for this chat?")
+            Text(detail)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -37,6 +53,10 @@ struct AutoshipPRSuggestionBar: View {
 
                 Spacer()
 
+                if routing {
+                    ProgressView().controlSize(.small)
+                }
+
                 Button("Dismiss", action: onDismiss)
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -47,6 +67,7 @@ struct AutoshipPRSuggestionBar: View {
                     .tint(palette.accent)
                     .keyboardShortcut(.defaultAction)
             }
+            .disabled(routing)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
