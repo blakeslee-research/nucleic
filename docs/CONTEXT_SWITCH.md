@@ -22,7 +22,7 @@ level → (model, effort), and the purpose is deliberately frozen for the chat's
 (`SessionDetailView.lockedRoutedPurpose`, seeded at :366/:411; the comment at :408-410 is
 explicit). Real work drifts: a backend chat finishes the API and the user starts asking for
 the settings UI. Today nothing notices — the chat keeps running on the backend lane's model
-(e.g. GPT-6 Sol/xhigh) doing frontend work the matrix would have routed to the Claude
+(e.g. GPT-6.1 Sol/xhigh) doing frontend work the matrix would have routed to the Claude
 lane (e.g. Sonnet 5.5/medium at Balanced).
 
 **Context Switch** closes that gap:
@@ -317,7 +317,7 @@ blocker):
 ```
 ┌─ ⇄ Context switch? ───────────────────────────────────────────────────┐
 │ This chat was routed for Backend implementation                        │
-│ (GPT-6 Sol · Extra). The last turn reads like Frontend               │
+│ (GPT-6.1 Sol · Extra). The last turn reads like Frontend               │
 │ implementation.                                                        │
 │                                                                        │
 │ Balanced level → Claude Sonnet 5.5 · Medium effort                     │
@@ -380,7 +380,7 @@ On **Switch**:
    `backendSessionID`/`nativeTranscriptPath` cleared, model/effort set, routing note
    rewritten, divider note ingested:
    `⇄ Context switched — Backend implementation → Frontend implementation ·
-   GPT-6 Sol (Extra) → Claude Sonnet 5.5 (Medium) · your next message carries the handover
+   GPT-6.1 Sol (Extra) → Claude Sonnet 5.5 (Medium) · your next message carries the handover
    brief`.
 6. **Hold the brief:** `controller.setPendingHandover(brief)` — stored on
    `Session.pendingHandover` and persisted. **Nothing runs.** The new engine sits idle and

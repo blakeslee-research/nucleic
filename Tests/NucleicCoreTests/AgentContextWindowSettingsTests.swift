@@ -8,9 +8,9 @@ import Testing
         let defaults = isolatedDefaults()
 
         #expect(AgentContextWindowSettings.codexLaunchArguments(
-            for: "gpt-6-sol", defaults: defaults).isEmpty)
+            for: "gpt-6.1-sol", defaults: defaults).isEmpty)
         #expect(AgentContextWindowSettings.claudeLaunchArguments(
-            for: "gpt-6-sol", defaults: defaults).isEmpty)
+            for: "gpt-6.1-sol", defaults: defaults).isEmpty)
     }
 
     @Test func enabledSolGetsMatchingCodexAndClaudeCompactionBudgets() {
@@ -19,12 +19,12 @@ import Testing
             true, forKey: AgentContextWindowSettings.gpt6SolOneMillionEnabledKey)
 
         #expect(AgentContextWindowSettings.codexLaunchArguments(
-            for: "gpt-6-sol", defaults: defaults) == [
+            for: "gpt-6.1-sol", defaults: defaults) == [
                 "-c", "model_context_window=1000000",
                 "-c", "model_auto_compact_token_limit=900000",
             ])
         #expect(AgentContextWindowSettings.claudeLaunchArguments(
-            for: "gpt-6-sol", defaults: defaults) == [
+            for: "gpt-6.1-sol", defaults: defaults) == [
                 "--autocompact", "900000",
             ])
     }

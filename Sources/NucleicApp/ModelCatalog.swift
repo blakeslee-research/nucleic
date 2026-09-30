@@ -17,7 +17,7 @@ enum ModelCatalog {
         "claude-sonnet-4-6",
         "claude-haiku-4-5",
         "gpt-6-astra",
-        "gpt-6-sol",
+        "gpt-6.1-sol",
         "gpt-6-luna",
         "gpt-5.5",
         "gpt-5.4",
@@ -61,7 +61,7 @@ enum ModelCatalog {
     /// The capability rules themselves live in Core's `EffortLadder` (shared with the
     /// Intelligence router and its tests); these wrappers keep the catalog the app-side face.
     static let efforts: [String] = EffortLadder.efforts
-    /// Codex's wire value for the Pro-only GPT-6 Sol mode. The product surface calls this
+    /// Codex's wire value for the Pro-only GPT-6.1 Sol mode. The product surface calls this
     /// reasoning level “Pro”; Codex names the underlying supported effort `ultra`.
     static let proEffort = EffortLadder.proEffort
 
@@ -201,7 +201,7 @@ enum ModelCatalog {
         case "claude-sonnet-4-6": return "Sonnet 4.6"
         case "claude-haiku-4-5": return "Haiku 4.5"
         case "gpt-6-astra": return "GPT-6 Astra"
-        case "gpt-6-sol": return "GPT-6 Sol"
+        case "gpt-6.1-sol": return "GPT-6.1 Sol"
         case "gpt-6-luna": return "GPT-6 Luna"
         case "gpt-5.5": return "GPT-5.5"
         case "gpt-5.4": return "GPT-5.4"
@@ -241,7 +241,7 @@ enum ModelCatalog {
     /// so an install that had chosen Fable keeps choosing Fable rather than being dropped onto
     /// `fallbackModel` or left pointing at a SKU the picker no longer offers.
     ///
-    /// The generational renames are the same shape: Opus 5.5, Sonnet 5.5, GPT-6 Sol, GPT-6 Luna
+    /// The generational renames are the same shape: Opus 5.5, Sonnet 5.5, GPT-6.1 Sol, GPT-6 Luna
     /// and Grok 4.7 each replace their predecessor in the same lane at the same price point. Terra is the one
     /// entry that is *not* a like-for-like successor — GPT-6 folded the mid-tier into Sol, so a
     /// stored Terra lands on Sol rather than on `fallbackModel`, which changes cost tier. That is
@@ -251,9 +251,10 @@ enum ModelCatalog {
         "claude-fable-5": "claude-fable-5-1",
         "claude-opus-5": "claude-opus-5-5",
         "claude-sonnet-5": "claude-sonnet-5-5",
-        "gpt-5.6-sol": "gpt-6-sol",
+        "gpt-5.6-sol": "gpt-6.1-sol",
+        "gpt-6-sol": "gpt-6.1-sol",
         "gpt-5.6-luna": "gpt-6-luna",
-        "gpt-5.6-terra": "gpt-6-sol",
+        "gpt-5.6-terra": "gpt-6.1-sol",
         "grok-4.5": "grok-4.7",
     ]
 
@@ -289,8 +290,8 @@ enum ModelCatalog {
         SupervisorChoice(model: "claude-fable-5-1", effort: "max", levelName: "Max"),
         SupervisorChoice(model: "gpt-6-astra", effort: "xhigh", levelName: "Deep"),
         SupervisorChoice(model: "gpt-6-astra", effort: "max", levelName: "Max"),
-        SupervisorChoice(model: "gpt-6-sol", effort: "xhigh", levelName: "Deep"),
-        SupervisorChoice(model: "gpt-6-sol", effort: "max", levelName: "Max"),
+        SupervisorChoice(model: "gpt-6.1-sol", effort: "xhigh", levelName: "Deep"),
+        SupervisorChoice(model: "gpt-6.1-sol", effort: "max", levelName: "Max"),
     ]
 
     /// Fable 5.1 at `xhigh` — the Claude lane's long-horizon model at the effort Orchestra has
@@ -377,16 +378,16 @@ enum ModelCatalog {
     /// A comparable model on the *other* provider, for status-driven failover: each SKU pairs
     /// with its nearest-tier counterpart across the Claude ↔ GPT line, so when one provider
     /// reports an incident the app can offer a like-for-like default on the other (Opus ↔
-    /// GPT-6 Sol, Sonnet ↔ GPT-5.4, Haiku ↔ GPT-6 Luna). Nil for an unrecognized SKU.
+    /// GPT-6.1 Sol, Sonnet ↔ GPT-5.4, Haiku ↔ GPT-6 Luna). Nil for an unrecognized SKU.
     static func crossProviderAlternative(for sku: String) -> String? {
         switch sku {
-        case "claude-opus-5-5": return "gpt-6-sol"
+        case "claude-opus-5-5": return "gpt-6.1-sol"
         case "claude-fable-5-1": return "gpt-6-astra"
         case "claude-opus-4-8[1m]", "claude-opus-4-8": return "gpt-5.5"
         case "claude-sonnet-5-5", "claude-sonnet-4-6": return "gpt-5.4"
         case "claude-haiku-4-5": return "gpt-6-luna"
         case "gpt-6-astra": return "claude-fable-5-1"
-        case "gpt-6-sol": return "claude-opus-5-5"
+        case "gpt-6.1-sol": return "claude-opus-5-5"
         case "gpt-6-luna": return "claude-haiku-4-5"
         case "gpt-5.5": return "claude-opus-4-8[1m]"
         case "gpt-5.4": return "claude-sonnet-5-5"
@@ -396,7 +397,7 @@ enum ModelCatalog {
     }
 
     /// Approximate input context-window size (tokens) for a model SKU, used by the
-    /// composer's session context-usage indicator. The opted-in GPT-6 Sol and `[1m]` Claude
+    /// composer's session context-usage indicator. The opted-in GPT-6.1 Sol and `[1m]` Claude
     /// variants get the 1M window; standard Opus 4.8 gets 256K.
     static func contextWindow(
         for sku: String,

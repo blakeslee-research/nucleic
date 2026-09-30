@@ -4,7 +4,7 @@ import Testing
 @testable import NucleicCore
 
 @Suite struct TranslationEngineTests {
-    private func target(_ sku: String = "gpt-6-sol") throws -> TranslationTarget {
+    private func target(_ sku: String = "gpt-6.1-sol") throws -> TranslationTarget {
         try #require(TranslationTarget.forSKU(sku, environment: { _ in nil }))
     }
 
@@ -33,7 +33,7 @@ import Testing
     private var realisticRequest: Data {
         Data(#"""
         {
-          "model":"gpt-6-sol",
+          "model":"gpt-6.1-sol",
           "system":[
             {"type":"text","text":"You are Claude Code.","cache_control":{"type":"ephemeral"}},
             {"type":"text","text":"Work carefully.","future_beta":true}
@@ -73,7 +73,7 @@ import Testing
 
     @Test func translationTargetsCoverEveryCatalogSKUWithoutProcessMutation() throws {
         let openAI = [
-            "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.5", "gpt-5.4",
+            "gpt-6-astra", "gpt-6.1-sol", "gpt-6-luna", "gpt-5.5", "gpt-5.4",
             "gpt-5.4-mini",
         ]
         for sku in openAI {
@@ -100,7 +100,7 @@ import Testing
     @Test func realisticClaudeCodeRequestMapsToResponsesWithoutLosingSchemaOrImages() throws {
         let output = try json(OpenAIResponsesTranslator.translate(
             request: realisticRequest, target: target()))
-        #expect(output["model"]?.stringValue == "gpt-6-sol")
+        #expect(output["model"]?.stringValue == "gpt-6.1-sol")
         #expect(output["instructions"]?.stringValue == "You are Claude Code.\nWork carefully.")
         #expect(output["max_output_tokens"]?.intValue == 8192)
         #expect(output["stream"]?.boolValue == true)
@@ -152,7 +152,7 @@ import Testing
     }
 
     @Test func unsupportedAnthropicServerToolsFailCleanly() throws {
-        let data = Data(#"{"model":"gpt-6-sol","messages":[],"max_tokens":10,"tools":[{"type":"web_search_20250305","name":"web_search","input_schema":{"type":"object"}}]}"#.utf8)
+        let data = Data(#"{"model":"gpt-6.1-sol","messages":[],"max_tokens":10,"tools":[{"type":"web_search_20250305","name":"web_search","input_schema":{"type":"object"}}]}"#.utf8)
         do {
             _ = try OpenAIResponsesTranslator.translate(request: data, target: target())
             Issue.record("server tool should not be translated as a client function")
@@ -162,10 +162,10 @@ import Testing
     }
 
     @Test func textOnlyStreamEmitsTheCompleteAnthropicLifecycle() throws {
-        var bridge = OpenAIResponsesSSEBridge(model: "gpt-6-sol")
+        var bridge = OpenAIResponsesSSEBridge(model: "gpt-6.1-sol")
         var frames: [Data] = []
         frames += try bridge.feed(openAIFrame("response.created", [
-            "response": ["id": "resp_1", "model": "gpt-6-sol"],
+            "response": ["id": "resp_1", "model": "gpt-6.1-sol"],
         ]))
         frames += try bridge.feed(openAIFrame("response.output_text.delta", [
             "item_id": "msg_1", "output_index": 0, "delta": "Hel",
@@ -190,7 +190,7 @@ import Testing
     }
 
     @Test func parallelToolCallsKeepIDsAndIncrementalArgumentDeltas() throws {
-        var bridge = OpenAIResponsesSSEBridge(model: "gpt-6-sol")
+        var bridge = OpenAIResponsesSSEBridge(model: "gpt-6.1-sol")
         var frames = try bridge.feed(openAIFrame("response.created", ["response": ["id": "resp_tools"]]))
         frames += try bridge.feed(openAIFrame("response.output_item.added", [
             "output_index": 0, "item": ["type": "function_call", "id": "fc_1", "call_id": "call_A", "name": "Read", "arguments": ""],
@@ -231,7 +231,7 @@ import Testing
     }
 
     @Test func thinkingTextToolAndEncryptedReasoningKeepTheirOrder() throws {
-        var bridge = OpenAIResponsesSSEBridge(model: "gpt-6-sol")
+        var bridge = OpenAIResponsesSSEBridge(model: "gpt-6.1-sol")
         var frames = try bridge.feed(openAIFrame("response.created", ["response": ["id": "resp_mix"]]))
         frames += try bridge.feed(openAIFrame("response.reasoning_summary_text.delta", [
             "item_id": "r1", "output_index": 0, "delta": "Plan",
@@ -263,7 +263,7 @@ import Testing
     }
 
     @Test func emptyThinkingSignatureIsToleratedButNeverForwardedAsEncryptedReasoning() throws {
-        let input = Data(#"{"model":"gpt-6-sol","messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"summary","signature":""}]}]}"#.utf8)
+        let input = Data(#"{"model":"gpt-6.1-sol","messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"summary","signature":""}]}]}"#.utf8)
         let output = try json(OpenAIResponsesTranslator.translate(request: input, target: target()))
         let reasoning = try #require(output["input"]?.arrayValue?.first)
         #expect(reasoning["type"]?.stringValue == "reasoning")
@@ -286,7 +286,7 @@ import Testing
     }
 
     @Test func usageSeparatesUncachedReadAndWriteTokens() throws {
-        var bridge = OpenAIResponsesSSEBridge(model: "gpt-6-sol")
+        var bridge = OpenAIResponsesSSEBridge(model: "gpt-6.1-sol")
         var frames = try bridge.feed(openAIFrame("response.created", ["response": ["id": "resp_usage"]]))
         frames += try bridge.feed(openAIFrame("response.completed", [
             "response": ["output": [], "usage": [
@@ -307,7 +307,7 @@ import Testing
     }
 
     @Test func midStreamFailureClosesBlocksThenEmitsAnthropicError() throws {
-        var bridge = OpenAIResponsesSSEBridge(model: "gpt-6-sol")
+        var bridge = OpenAIResponsesSSEBridge(model: "gpt-6.1-sol")
         var frames = try bridge.feed(openAIFrame("response.created", ["response": ["id": "resp_fail"]]))
         frames += try bridge.feed(openAIFrame("response.output_text.delta", ["item_id": "m", "delta": "partial"] ))
         frames += try bridge.feed(openAIFrame("response.failed", [
@@ -324,7 +324,7 @@ import Testing
 
     @Test func fragmentedBytesUnknownEventsAndPingAreSafe() throws {
         var bridge = OpenAIResponsesSSEBridge(
-            model: "gpt-6-sol", now: { Date(timeIntervalSince1970: 42) })
+            model: "gpt-6.1-sol", now: { Date(timeIntervalSince1970: 42) })
         let stream = openAIFrame("response.created", ["response": ["id": "resp_utf8"]])
             + openAIFrame("response.future.beta", ["future": ["x": 1]])
             + openAIFrame("response.output_text.delta", ["item_id": "m", "delta": "héllo 👋"])
@@ -387,7 +387,7 @@ import Testing
     }
 
     @Test func emptySuccessfulStreamsAlwaysEndInAnAnthropicError() throws {
-        var openAI = OpenAIResponsesSSEBridge(model: "gpt-6-sol")
+        var openAI = OpenAIResponsesSSEBridge(model: "gpt-6.1-sol")
         let openAIEvents = try anthropicEvents(try openAI.finish())
         #expect(openAIEvents.map { $0["type"]?.stringValue } == ["error"])
         #expect(openAIEvents[0]["error"]?["type"]?.stringValue == "api_error")

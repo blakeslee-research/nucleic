@@ -95,7 +95,7 @@ No xAI credential is available. Add a xAI API key in Settings ▸ Control or sig
 ## 3. Architecture
 
 ```text
-Nucleic session (BackendID.claudeCode, model "gpt-6-sol")
+Nucleic session (BackendID.claudeCode, model "gpt-6.1-sol")
         │
         │  spawn env: ANTHROPIC_BASE_URL=http://127.0.0.1:<port>
         │             ANTHROPIC_API_KEY=nucleic-translated   (dummy)
@@ -197,9 +197,9 @@ Base URLs are overridable for tests with `NUCLEIC_TRANSLATION_OPENAI_UPSTREAM` a
 fake.
 
 The research recommendation behind the background choices (`research-claude-gateway.md` §6) is
-`gpt-6-sol` for main / `gpt-6-astra` for adversarial review / `gpt-6-luna` for background on OpenAI,
+`gpt-6.1-sol` for main / `gpt-6-astra` for adversarial review / `gpt-6-luna` for background on OpenAI,
 and `grok-4.6` main / `grok-4.3` background on xAI. The catalog SKUs Nucleic actually offers are
-`gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.5`, `gpt-5.4`, `gpt-5.4-mini`, `grok-4.7`
+`gpt-6-astra`, `gpt-6.1-sol`, `gpt-6-luna`, `gpt-5.5`, `gpt-5.4`, `gpt-5.4-mini`, `grok-4.7`
 and `grok-build`; each is passed upstream as-is (except `grok-build`).
 
 ---
@@ -338,7 +338,7 @@ curl -N -sS https://api.openai.com/v1/responses \
   -H "Authorization: Bearer $OPENAI_API_KEY" \
   -H "content-type: application/json" \
   -d '{
-        "model": "gpt-6-sol",
+        "model": "gpt-6.1-sol",
         "stream": true,
         "store": false,
         "include": ["reasoning.encrypted_content"],
@@ -366,7 +366,7 @@ If a specific SKU rejects `include`, note *which* — capability gating lives in
 
 1. **Settings ▸ Control** — add the provider API key (OpenAI key for GPT, xAI key for Grok).
 2. **Settings ▸ Agents ▸ Claude Code harness** — turn on the toggle for that provider.
-3. **New session**, and pick a routed SKU from the model menu (e.g. `gpt-6-sol` or `grok-4.7`).
+3. **New session**, and pick a routed SKU from the model menu (e.g. `gpt-6.1-sol` or `grok-4.7`).
    If the SKU does not appear in a Claude-Code session's menu, the `ModelCatalog` gating did not
    see the toggle — check step 2 took effect.
 4. **Send a turn that requires a tool call**, so you exercise the tool loop and not just text:

@@ -3335,9 +3335,9 @@ private struct AgentsSettingsTab: View {
             }
 
             Section("Model context") {
-                Toggle("1M Context for GPT-6 Sol", isOn: $gpt6SolOneMillionContext)
+                Toggle("1M Context for GPT-6.1 Sol", isOn: $gpt6SolOneMillionContext)
                 Text(
-                    "Gives GPT-6 Sol a one-million-token context budget and compacts around "
+                    "Gives GPT-6.1 Sol a one-million-token context budget and compacts around "
                         + "900K, leaving headroom for the response. Applies to Codex and to GPT "
                         + "sessions running in the Claude Code harness. Takes effect on the next "
                         + "agent turn; long-context requests can use substantially more quota.")

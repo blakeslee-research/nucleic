@@ -2,7 +2,7 @@
 
 > **Status:** runtime integrated; Sol-high v2 retraining has no qualified artifact,
 > 2026-08-03. The complete public, fixture, Nucleic-history, and SWE-chat population was
-> relabeled with `gpt-6-sol` at high reasoning effort and promoted. The best new lite
+> relabeled with `gpt-6.1-sol` at high reasoning effort and promoted. The best new lite
 > float model scored 93.72% frozen; the best deep model scored 77.64% validation and was
 > not opened against frozen evaluation. A validation-only representation probe is next;
 > no further continuation, QAT/export, large, or max run is authorized by these results.
@@ -226,7 +226,7 @@ locked by `PromptPurposeClassifierTests` extensions.
   and conversational agent response to **`gpt-6-luna` through `codex exec`**, using
   subscription access—not an API key or a direct Responses API call. The promoted reset
   superseded that teacher contract: `rebuild_sol_high.py` hard-locks every population to
-  `gpt-6-sol` at high reasoning effort. Run either path ephemerally with ignored user
+  `gpt-6.1-sol` at high reasoning effort. Run either path ephemerally with ignored user
   config/project rules, no
   tools, a read-only/external-isolation choice matching the existing labeler, low reasoning
   effort initially, a strict JSON Schema, bounded character/token batches, retries, and an
@@ -1109,7 +1109,7 @@ wheel.
 The full label reset completed with **15,048 teacher decisions**: 14,704 labeled and 344
 rejected. The labeled population was 12,007 canonical public prompts, 89 shipped fixtures,
 1,068 Nucleic-history prompts, and 1,540 SWE-chat prompts. The corresponding rejected
-counts were 207, 3, 68, and 66. Every decision used `gpt-6-sol` at high reasoning
+counts were 207, 3, 68, and 66. Every decision used `gpt-6.1-sol` at high reasoning
 effort. The old semantic/human review assertions are marked superseded because their labels
 belonged to the invalidated v1 population.
 
