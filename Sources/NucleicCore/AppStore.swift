@@ -1911,6 +1911,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     // Phase 3 consumes this; Layer 1 retains opaque bodies by authenticated source + namespace,
     // bounded per (device, namespace) and per device so a talkative peer can't grow this store.
     public internal(set) var hydrangeaAppMessageInbox = HydrangeaAppMessageInbox()
+    /// 0...1 progress a host has reported for reproducing a project this Mac dispatched a chat
+    /// into. Held only while a pending dispatch for that project is in `.materializing`; absent
+    /// means the host has said nothing, which the provisioning view shows as an indeterminate bar.
+    public internal(set) var hydrangeaMaterializationProgress: [ProjectID: Double] = [:]
     @ObservationIgnored var hydrangeaSettingsNodeStore: HydrangeaSettingsNodeStore?
     /// The app projection of the verified node document. SwiftUI consumers observe this value;
     /// legacy defaults are rollback media only and never update UI directly.
@@ -5884,11 +5888,24 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // hint is a hint about who else has the closure, not a grant.
         var candidates = [sourceDeviceID]
         candidates += source.sourceCandidates.filter { $0 != sourceDeviceID }
+        // Advisory percent for the asking Mac's provisioning card. It rides the app-event stream
+        // that Mac already holds open to this host; one that never opens it (or predates the
+        // event) just keeps an indeterminate bar, so nothing here can fail the acquisition.
+        let progressHub = appEventHub
+        let originProjectID = descriptor.projectID
+        let meter = HydrangeaMaterializationProgressMeter()
         let request = HydrangeaProjectMaterializationRequest(
             sourceDeviceID: sourceDeviceID, acquisitionRequestID: requestID,
             project: descriptor, pin: pin, destinationProjectID: destinationProjectID,
             repositoryPath: workingPath, repositoryAlreadyExists: adopted != nil,
-            sourceCandidates: candidates, materializationLease: lease)
+            sourceCandidates: candidates, materializationLease: lease,
+            backfillProgress: { progress in
+                guard let fraction = meter.fold(progress) else { return }
+                progressHub.send(
+                    NucleicAppEvent(event: .materializationProgress(
+                        projectID: originProjectID, fraction: fraction)),
+                    to: sourceDeviceID)
+            })
         let engineResult = await port.materializeProject(request) { [weak self] phase in
             await self?.recordMaterializationPhase(
                 sourceDeviceID: sourceDeviceID, requestID: requestID, phase: phase)
@@ -28046,6 +28063,8 @@ extension AppStore: SyncHostBridge {
                     case .acquiring(let hostID, let acquisition):
                         pending.phase = acquisition == .cloned ? .cloning : .materializing
                         pending.hostName = self.meshHostLabel(hostID)
+                        // A retry against another host starts its bar over.
+                        self.hydrangeaMaterializationProgress[project.id] = nil
                     case .starting(let hostID):
                         pending.phase = .starting
                         pending.hostName = self.meshHostLabel(hostID)
@@ -28271,6 +28290,7 @@ extension AppStore: SyncHostBridge {
     /// provisioning view takes the pane.
     func openPendingHydrangeaDispatch(_ pending: PendingHydrangeaDispatch) {
         pendingHydrangeaDispatches.removeAll { $0.id == pending.id }
+        hydrangeaMaterializationProgress[pending.projectID] = nil
         pendingHydrangeaDispatches.append(pending)
         openSessionID = nil          // didSet clears remote streaming / open session
         openPendingHydrangea = pending
@@ -28288,6 +28308,7 @@ extension AppStore: SyncHostBridge {
     func resolvePendingHydrangea(recordID: String, landed: (hostID: String, sessionID: SessionID)) {
         let wasOpen = openPendingHydrangea?.id == recordID
         pendingHydrangeaDispatches.removeAll { $0.id == recordID }
+        pruneHydrangeaMaterializationProgress()
         if wasOpen {
             openPendingHydrangea = nil
             openSessionID = landed.sessionID   // remote routing in didSet opens the runner's session
@@ -28303,6 +28324,39 @@ extension AppStore: SyncHostBridge {
     public func removePendingHydrangea(recordID: String) {
         pendingHydrangeaDispatches.removeAll { $0.id == recordID }
         if openPendingHydrangea?.id == recordID { openPendingHydrangea = nil }
+        pruneHydrangeaMaterializationProgress()
+    }
+
+    /// The host-reported 0...1 progress for this card, or nil when it isn't reproducing the
+    /// project or the host hasn't said how far along it is.
+    public func pendingHydrangeaProgress(_ pending: PendingHydrangeaDispatch) -> Double? {
+        guard pending.failure == nil, pending.phase == .materializing else { return nil }
+        return hydrangeaMaterializationProgress[pending.projectID]
+    }
+
+    /// Fold a host's report into the bar. Ignored unless a dispatch of that project is actually
+    /// waiting on a materialization, so a late or unsolicited event can't leave a value behind
+    /// that a later, unrelated dispatch would then show. Only ever advances.
+    func recordHydrangeaMaterializationProgress(projectID: ProjectID, fraction: Double) {
+        guard fraction.isFinite,
+              pendingHydrangeaDispatches.contains(where: {
+                  $0.projectID == projectID && $0.phase == .materializing && $0.failure == nil
+              })
+        else { return }
+        let clamped = min(max(fraction, 0), 1)
+        hydrangeaMaterializationProgress[projectID] = max(
+            hydrangeaMaterializationProgress[projectID] ?? 0, clamped)
+    }
+
+    private func pruneHydrangeaMaterializationProgress() {
+        guard !hydrangeaMaterializationProgress.isEmpty else { return }
+        let active = Set(
+            pendingHydrangeaDispatches.lazy
+                .filter { $0.phase == .materializing && $0.failure == nil }
+                .map(\.projectID))
+        hydrangeaMaterializationProgress = hydrangeaMaterializationProgress.filter {
+            active.contains($0.key)
+        }
     }
 
     /// User cancelled a Hydrangea chat still waiting for a runner: drop the durable parked record so
@@ -28321,6 +28375,7 @@ extension AppStore: SyncHostBridge {
             body(&open)
             openPendingHydrangea = open
         }
+        pruneHydrangeaMaterializationProgress()
     }
 
     /// Rebuild the in-memory pending-Hydrangea list from the durable dispatch queue at launch, so a

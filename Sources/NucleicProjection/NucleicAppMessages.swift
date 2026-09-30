@@ -328,10 +328,16 @@ public enum NucleicAppEventKind: Sendable, Codable, Equatable {
     case completed(message: String?, artifact: NucleicAppArtifact?)
     case failed(message: String)
     case projectionInvalidated
+    /// Advisory and uncorrelated: how far the sending host is through reproducing `projectID` (the
+    /// *asking* Mac's ID for it) so a dispatched chat can start. `fraction` is 0...1. A viewer that
+    /// predates this case fails to decode it and drops it, which leaves its bar indeterminate.
+    case materializationProgress(projectID: ProjectID, fraction: Double)
 
     private enum CodingKeys: String, CodingKey { case type, payload }
-    private enum PayloadKeys: String, CodingKey { case message, artifact }
-    private enum Tag: String, Codable { case accepted, completed, failed, projectionInvalidated }
+    private enum PayloadKeys: String, CodingKey { case message, artifact, projectID, fraction }
+    private enum Tag: String, Codable {
+        case accepted, completed, failed, projectionInvalidated, materializationProgress
+    }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -350,6 +356,12 @@ public enum NucleicAppEventKind: Sendable, Codable, Equatable {
             self = .failed(message: try payload.decode(String.self, forKey: .message))
         case .projectionInvalidated:
             self = .projectionInvalidated
+        case .materializationProgress:
+            let payload = try container.nestedContainer(
+                keyedBy: PayloadKeys.self, forKey: .payload)
+            self = .materializationProgress(
+                projectID: try payload.decode(ProjectID.self, forKey: .projectID),
+                fraction: try payload.decode(Double.self, forKey: .fraction))
         }
     }
 
@@ -371,6 +383,11 @@ public enum NucleicAppEventKind: Sendable, Codable, Equatable {
         case .projectionInvalidated:
             try container.encode(Tag.projectionInvalidated, forKey: .type)
             _ = container.nestedContainer(keyedBy: PayloadKeys.self, forKey: .payload)
+        case .materializationProgress(let projectID, let fraction):
+            try container.encode(Tag.materializationProgress, forKey: .type)
+            var payload = container.nestedContainer(keyedBy: PayloadKeys.self, forKey: .payload)
+            try payload.encode(projectID, forKey: .projectID)
+            try payload.encode(fraction, forKey: .fraction)
         }
     }
 }

@@ -447,7 +447,7 @@ private extension Array where Element == NucleicAppEvent {
             switch event.event {
             case .accepted: accepted = true
             case .completed, .failed: terminal = true
-            case .projectionInvalidated: break
+            case .projectionInvalidated, .materializationProgress: break
             }
         }
         return accepted && terminal
