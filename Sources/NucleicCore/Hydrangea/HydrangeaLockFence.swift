@@ -81,7 +81,15 @@ public struct HydrangeaLockFence: Sendable {
                 projectUUID: head.key.projectUUID)
         else { return false }
         let local: HydrangeaHead?
-        if head.ownerDeviceID == nil {
+        // Only writer-discriminated streams (project-level history/worktree snapshot) have lanes.
+        // Every other stream — every session-scoped one — is stored under `(streamKey, nil)`
+        // whatever the head's owner says, so a bare required head there is an exact lookup, not
+        // a legacy lane guess. Routing it through the single-named-lane rule below refused it
+        // unconditionally (its only lane is always unattributed), parking every session-stream
+        // release in `releasing` forever — hundreds of permanent "Syncing files" rows.
+        if head.ownerDeviceID == nil,
+            HydrangeaStoredHeadKey.isWriterDiscriminated(head.key)
+        {
             // A peer that predates writer discrimination releases with no writer named, so
             // `HydrangeaStoredHeadKey(head:)` would build `(streamKey, nil)` and miss every named
             // lane — the release could never be satisfied and the lock parks in `releasing`
