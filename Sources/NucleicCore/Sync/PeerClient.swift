@@ -947,38 +947,27 @@ public actor PeerClient {
         guard let client = liveClients[deviceID],
               peerCapabilities[deviceID]?.canServeHydrangea == true else { return nil }
         let requestID = UUID().uuidString
-        // The message and sink registration are built outside the nested closures: emitting IR
-        // for the inline ternary-in-Task form crashes the 6.4 snapshot frontend
-        // ("Cannot dereference a null Type").
-        let fetch = HydrangeaBlobsFetch(requestID: requestID, projectUUID: projectUUID, ids: batch)
-        let message: ClientMsg = asShards
-            ? ClientMsg.fetchHydrangeaShards(fetch)
-            : ClientMsg.fetchHydrangeaManifests(fetch)
-        let collectorDeviceID = deviceID
-        let remaining = Set(batch)
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { (continuation: CheckedContinuation<[String: Data], Never>) in
-                self.registerHydrangeaBlobSink(
-                    requestID: requestID, deviceID: collectorDeviceID, acksShards: asShards,
-                    remaining: remaining, continuation: continuation)
-                self.sendHydrangeaBlobFetch(message, via: client)
+        // Keep the explicit non-Optional binding: returning the handler's result straight into
+        // this Optional return type crashes 6.4-snapshot IRGen at -O ("Cannot dereference a
+        // null Type!" while emitting the operation closure).
+        let served: [String: Data] = await withTaskCancellationHandler {
+            await withCheckedContinuation {
+                (continuation: CheckedContinuation<[String: Data], Never>) in
+                hydrangeaBlobSinks[requestID] = HydrangeaBlobCollector(
+                    deviceID: deviceID, acksShards: asShards, remaining: Set(batch),
+                    continuation: continuation)
+                Task {
+                    await client.send(asShards
+                        ? .fetchHydrangeaShards(HydrangeaBlobsFetch(
+                            requestID: requestID, projectUUID: projectUUID, ids: batch))
+                        : .fetchHydrangeaManifests(HydrangeaBlobsFetch(
+                            requestID: requestID, projectUUID: projectUUID, ids: batch)))
+                }
             }
         } onCancel: {
             Task { await self.cancelHydrangeaBlobFetch(requestID) }
         }
-    }
-
-    private func registerHydrangeaBlobSink(
-        requestID: String, deviceID: String, acksShards: Bool, remaining: Set<String>,
-        continuation: CheckedContinuation<[String: Data], Never>
-    ) {
-        hydrangeaBlobSinks[requestID] = HydrangeaBlobCollector(
-            deviceID: deviceID, acksShards: acksShards, remaining: remaining,
-            continuation: continuation)
-    }
-
-    private func sendHydrangeaBlobFetch(_ message: ClientMsg, via client: SyncClient) {
-        Task { await client.send(message) }
+        return served
     }
 
     private func cancelHydrangeaHeadFetch(_ requestID: String) {

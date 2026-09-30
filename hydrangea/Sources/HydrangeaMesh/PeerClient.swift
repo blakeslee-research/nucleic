@@ -948,7 +948,10 @@ public actor PeerClient {
         guard let client = liveClients[deviceID],
               peerCapabilities[deviceID]?.canServeHydrangea == true else { return nil }
         let requestID = UUID().uuidString
-        return await withTaskCancellationHandler {
+        // Keep the explicit non-Optional binding: returning the handler's result straight into
+        // this Optional return type crashes 6.4-snapshot IRGen at -O ("Cannot dereference a
+        // null Type!" while emitting the operation closure).
+        let served: [String: Data] = await withTaskCancellationHandler {
             await withCheckedContinuation {
                 (continuation: CheckedContinuation<[String: Data], Never>) in
                 hydrangeaBlobSinks[requestID] = HydrangeaBlobCollector(
@@ -965,6 +968,7 @@ public actor PeerClient {
         } onCancel: {
             Task { await self.cancelHydrangeaBlobFetch(requestID) }
         }
+        return served
     }
 
     private func cancelHydrangeaHeadFetch(_ requestID: String) {
