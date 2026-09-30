@@ -227,6 +227,7 @@ extension AppStore {
         let decision = await askProjectKeySharing(ProjectKeySharingRequest(
             id: UUID(), deviceID: hostID, deviceName: name,
             projectUUID: pin.projectUUID, projectName: project.name))
+        noteNetworkActivity(kind: .projectKey, peerID: hostID, direction: .outbound, summary: "Project-key sharing prompt answered")
         meshDiag(.dispatch, "project-key sharing prompt answered",
                  detail: "\(hostID.prefix(8)): \(decision.map { "\($0)" } ?? "no answer")")
         if decision == .thisProject || decision == .allProjects { supply.insert(hostID) }
@@ -290,6 +291,7 @@ extension AppStore {
             sealed.append(WireHydrangeaSealedProjectKey(
                 projectUUID: pin.projectUUID, generation: key.generation, box: box))
         }
+        noteNetworkActivity(kind: .projectKey, peerID: hostID, direction: .outbound, items: sealed.count, summary: "Sealed project keys for materialization")
         meshDiag(.dispatch, "sealed project keys for materialization",
                  detail: "\(hostID.prefix(8)): generations "
                     + keys.map { String($0.generation) }.joined(separator: ","))
@@ -359,6 +361,7 @@ extension AppStore {
         }
         guard let failure else { return "This host has no durable Hydrangea runtime." }
         if failure == nil {
+            noteNetworkActivity(kind: .projectKey, peerID: sourceDeviceID, direction: .inbound, items: opened.count, summary: "Installed delivered project keys")
             meshDiag(.dispatch, "installed delivered project keys",
                      detail: "\(sourceDeviceID.prefix(8)) → generations "
                         + opened.map { String($0.generation) }.joined(separator: ","))
