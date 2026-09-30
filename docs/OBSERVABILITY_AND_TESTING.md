@@ -78,6 +78,26 @@ Surfaced in an in-app **Diagnostics panel** (and the per-session **Log tab**, UX
 Prometheus/OTel exporter ships by default; an *opt-in* local OTel endpoint is a later toggle
 for power users — never on by default.
 
+**Hydrangea network-activity viewer.** *Settings ▸ Hydrangea ▸ Diagnostics ▸ Network activity*
+shows what this Mac is exchanging with its peers, read three ways over one in-memory model
+(`HydrangeaNetworkActivity`, filled from the mesh-diagnostics stream and the peer links):
+
+- **Map** — the mesh topology (same layout as the Mesh Viewer graph) with live traffic drawn on
+  the links: a busier link is thicker and carries a chevron per direction, tinted by the kind of
+  traffic. The static map carries the whole meaning.
+- **Flows** — one row per (peer, kind, direction, transport): event count, bytes where known,
+  last detail, and an *Idle* / *Failed* marker for flows that are not plainly active. Only
+  `.active` flows inside the live window count as "live" in the status line.
+- **Timeline** — individual events, newest first, filterable by kind and level, plus a
+  collapsible tail of the node's own log.
+
+The packet animation on the map is **off by default, started only by pressing Animate, never
+persisted**, and stops when you switch views, leave the pane, or turn on Reduce Motion (which
+also disables the button). Volumes appear only where they are actually known — cast payload
+bytes, shard counts — because the Hydrangea SDK does not expose wire-level byte counters; a flow
+without a number shows its event count only. Everything shown is structural metadata (A.1):
+peer names, kinds, counts, sizes — never prompt or file content.
+
 ### A.5 Native-stream capture (the debug↔fixture bridge)
 
 Per session, an optional **raw capture** records the exact native bytes (Claude NDJSON / Codex

@@ -3812,6 +3812,10 @@ private struct HydrangeaDiagnosticsSettingsTab: View {
 
     var body: some View {
         Form {
+            // First, so the viewer reads before the buttons — and the Reset footer below stays
+            // with the section that owns Reset.
+            HydrangeaNetworkActivitySection()
+
             Section {
                 Button {
                     HydrangeaViewerWindowController.shared.open(store: store)

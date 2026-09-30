@@ -13,23 +13,16 @@ struct MeshGraphView: View {
     let graph: MeshGraph
     @Binding var selection: String?
 
-    /// Node circle diameter, and the inset the layout's unit square is mapped into so a node's
-    /// glyph *and* its caption stay inside the canvas at the rim. The layout point is the glyph's
-    /// center, so the vertical inset covers the caption that hangs below it.
-    private let nodeDiameter: CGFloat = 40
-    private let horizontalInset: CGFloat = 54
-    private let verticalInset: CGFloat = 38
-
-    /// Air between a glyph's rim and where the links touching it start, so a line reads as
-    /// arriving at a host rather than disappearing under it.
-    private let edgeGap: CGFloat = 3
+    /// Node circle diameter. The insets and edge gap the layout is mapped with live in
+    /// `MeshGraphGeometry`, shared with the Hydrangea flow map so the two views agree.
+    private let nodeDiameter = MeshGraphGeometry.nodeDiameter
 
     private var positions: [String: MeshGraphPoint] { graph.layout() }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             GeometryReader { geo in
-                let points = screenPoints(in: geo.size)
+                let points = MeshGraphGeometry.screenPoints(positions, in: geo.size)
                 ZStack {
                     Canvas { context, _ in
                         for edge in graph.edges {
@@ -58,24 +51,12 @@ struct MeshGraphView: View {
         }
     }
 
-    /// Map the layout's unit space onto the canvas, keeping the rings circular (one radius from
-    /// the tighter axis) so a wide window doesn't stretch the mesh into an ellipse.
-    private func screenPoints(in size: CGSize) -> [String: CGPoint] {
-        let center = CGPoint(x: size.width / 2, y: size.height / 2)
-        let radius = max(
-            20,
-            min(size.width / 2 - horizontalInset, size.height / 2 - verticalInset))
-        return positions.mapValues { point in
-            CGPoint(x: center.x + radius * point.x, y: center.y + radius * point.y)
-        }
-    }
-
     /// One link. A live dial is solid and tinted by its transport; a link we only have hearsay
     /// for is dashed and neutral; a dial that's currently down is faint, so an unreachable peer
     /// reads as "we know the way there, it isn't working" rather than as no link at all.
     private func draw(_ edge: MeshGraph.Edge, in context: GraphicsContext, points: [String: CGPoint]) {
         guard let from = points[edge.from], let to = points[edge.to],
-              let (start, end) = trim(from, to) else { return }
+              let (start, end) = MeshGraphGeometry.trim(from, to) else { return }
         var path = Path()
         path.move(to: start)
         path.addLine(to: end)
@@ -101,10 +82,64 @@ struct MeshGraphView: View {
         context.draw(text, at: mid, anchor: .center)
     }
 
+}
+
+// MARK: - Geometry
+
+/// The mesh canvas's screen mapping, lifted out of `MeshGraphView` so the Hydrangea flow map
+/// draws the same topology at the same places: same insets, same rim trim.
+enum MeshGraphGeometry {
+    /// Node circle diameter.
+    static let nodeDiameter: CGFloat = 40
+
+    /// The insets the layout's unit square is mapped into so a node's glyph *and* its caption
+    /// stay inside the canvas at the rim. The layout point is the glyph's center, so the vertical
+    /// inset covers the caption that hangs below it.
+    static let horizontalInset: CGFloat = 54
+    static let verticalInset: CGFloat = 38
+
+    /// Air between a glyph's rim and where the links touching it start, so a line reads as
+    /// arriving at a host rather than disappearing under it.
+    static let edgeGap: CGFloat = 3
+
+    /// The smallest radius the rings are ever given, so a tiny canvas still separates the hosts.
+    static let minimumRadius: CGFloat = 20
+
+    /// The one radius the rings are mapped with, from the tighter axis, so a wide window doesn't
+    /// stretch the mesh into an ellipse.
+    static func radius(
+        in size: CGSize,
+        horizontalInset: CGFloat = MeshGraphGeometry.horizontalInset,
+        verticalInset: CGFloat = MeshGraphGeometry.verticalInset
+    ) -> CGFloat {
+        max(
+            minimumRadius,
+            min(size.width / 2 - horizontalInset, size.height / 2 - verticalInset))
+    }
+
+    /// Map the layout's unit space onto the canvas, keeping the rings circular.
+    static func screenPoints(
+        _ positions: [String: MeshGraphPoint],
+        in size: CGSize,
+        horizontalInset: CGFloat = MeshGraphGeometry.horizontalInset,
+        verticalInset: CGFloat = MeshGraphGeometry.verticalInset
+    ) -> [String: CGPoint] {
+        let center = CGPoint(x: size.width / 2, y: size.height / 2)
+        let scale = Self.radius(
+            in: size, horizontalInset: horizontalInset, verticalInset: verticalInset)
+        return positions.mapValues { point in
+            CGPoint(x: center.x + scale * point.x, y: center.y + scale * point.y)
+        }
+    }
+
     /// Pull both ends of a link back to their glyph's rim. The layout's points are glyph *centers*,
     /// so an untrimmed line runs under both discs; nil when the two hosts are close enough that
     /// there'd be nothing left to draw.
-    private func trim(_ from: CGPoint, _ to: CGPoint) -> (CGPoint, CGPoint)? {
+    static func trim(
+        _ from: CGPoint, _ to: CGPoint,
+        nodeDiameter: CGFloat = MeshGraphGeometry.nodeDiameter,
+        edgeGap: CGFloat = MeshGraphGeometry.edgeGap
+    ) -> (CGPoint, CGPoint)? {
         let inset = nodeDiameter / 2 + edgeGap
         let (dx, dy) = (to.x - from.x, to.y - from.y)
         let length = (dx * dx + dy * dy).squareRoot()
@@ -125,7 +160,7 @@ struct MeshGraphView: View {
 /// `.position()` centers the *glyph* on the layout point. Stacking the two would center their
 /// combined box instead, sliding every glyph up by half a caption — and leaving the links, which
 /// are drawn to the layout points, ending inside the text.
-private struct MeshGraphNodeBadge: View {
+struct MeshGraphNodeBadge: View {
     let node: MeshGraph.Node
     let diameter: CGFloat
     let selected: Bool

@@ -159,6 +159,7 @@ extension AppStore {
         hydrangeaNodeEventsTask = Task { [weak self, events = node.events] in
             for await event in events {
                 guard let self, !Task.isCancelled else { return }
+                self.observeNetworkActivity(event)
                 switch event {
                 case .inboundPairingRequested, .inboundPairingClosed:
                     // These arrive through HydrangeaHostDelegate too. The delegate is the single
@@ -303,9 +304,11 @@ extension AppStore {
                 syncPairedStore = nil
             }
             if !wasRunning, snapshot.state == .running {
+                noteNetworkActivity(kind: .link, direction: .both, summary: "Mesh service started")
                 meshDiag(.peer, "mesh service started",
                     detail: syncActiveTransports.map(\.label).sorted().joined(separator: ", "))
             } else if wasRunning, snapshot.state == .off {
+                noteNetworkActivity(kind: .link, direction: .both, summary: "Mesh service stopped", state: .idle)
                 meshDiag(.peer, "mesh service stopped")
             }
         }
@@ -646,8 +649,10 @@ extension AppStore {
         hydrangeaNodeClientState = diagnostics.state
         switch diagnostics.state {
         case .running:
+            noteNetworkActivity(kind: .link, direction: .both, summary: "Mesh client started")
             meshDiag(.peer, "mesh client started", detail: "\(diagnostics.peerCount) peers")
         case .off:
+            noteNetworkActivity(kind: .link, direction: .both, summary: "Mesh client stopped", state: .idle)
             meshDiag(.peer, "mesh client stopped")
         case .starting:
             break
@@ -668,9 +673,11 @@ extension AppStore {
         if previousState != diagnostics.state {
             switch diagnostics.state {
             case .running:
+                noteNetworkActivity(kind: .durability, direction: .both, summary: "Durability started")
                 meshDiag(.peer, "Hydrangea durability started",
                     detail: diagnostics.producerGenerationID.map(String.init))
             case .off:
+                noteNetworkActivity(kind: .durability, direction: .both, summary: "Durability stopped", state: .idle)
                 meshDiag(.peer, "Hydrangea durability stopped")
             }
         }
@@ -702,6 +709,7 @@ extension AppStore {
     /// Idempotent UI projection of node-owned runner cards. The app remains the rendering mirror;
     /// scheduler side effects stay entirely in the node on this route.
     func foldHydrangeaRunnerPresence(hostID: String, presence: RunnerPresence) async {
+        noteNetworkPresence(hostID: hostID, presence: presence)
         let previous = runnerPresenceByHost[hostID]
         guard previous != presence else { return }
         runnerPresenceByHost[hostID] = presence
@@ -715,6 +723,7 @@ extension AppStore {
     }
 
     func foldHydrangeaRunnerPresenceRemoval(hostID: String) async {
+        noteNetworkPresence(hostID: hostID, presence: nil)
         guard runnerPresenceByHost.removeValue(forKey: hostID) != nil else { return }
         await refreshHydrangeaMirrors()
     }
@@ -725,9 +734,11 @@ extension AppStore {
     func foldHydrangeaDispatchOutcome(_ outcome: HydrangeaDispatchOutcome) {
         switch outcome {
         case .chatStarted(_, let peerDeviceID, let started):
+            noteNetworkActivity(kind: .dispatch, peerID: peerDeviceID, direction: .inbound, summary: "Chat start acknowledged")
             meshDiag(.dispatch, "node correlated chatStarted",
                 detail: "peer \(peerDeviceID.prefix(8)) request \(started.requestID)")
         case .projectCreated(_, let peerDeviceID, let created):
+            noteNetworkActivity(kind: .dispatch, peerID: peerDeviceID, direction: .inbound, summary: "Project creation acknowledged")
             meshDiag(.dispatch, "node correlated projectCreated",
                 detail: "peer \(peerDeviceID.prefix(8)) request \(created.requestID ?? "-")")
         }
