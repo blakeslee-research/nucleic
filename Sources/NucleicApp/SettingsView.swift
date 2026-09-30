@@ -576,6 +576,8 @@ private struct GeneralSettingsTab: View {
     @AppStorage(StreakBadge.showKey) private var showStreak = true
     @AppStorage(SleepBlocker.enabledKey) private var blockSleep = false
     @State private var sleepBlocker = SleepBlocker.shared
+    @AppStorage(BackgroundService.enabledKey) private var runInBackground = true
+    @State private var loginAgent = BackgroundLoginAgent.shared
     @AppStorage(TriageLabelStyle.encouragingKey) private var encouragingTriageLabels = true
     @AppStorage(SingularityPreparation.enabledKey) private var singularityPreparation = false
     @AppStorage(MoveDiagnostics.loggingEnabledKey) private var smartMoveLogging = false
@@ -613,6 +615,40 @@ private struct GeneralSettingsTab: View {
                         .settingsCaption()
                         .foregroundStyle(.red)
                 }
+            }
+
+            Section("Background") {
+                Toggle("Keep running in the menu bar", isOn: $runInBackground)
+                Text("When the last window closes, Nucleic stays in the menu bar so this Mac "
+                     + "stays on the Hydrangea mesh: paired devices can reach it, and its "
+                     + "projects keep syncing. Quitting takes it offline.")
+                    .settingsCaption()
+                Toggle("Start at login", isOn: Binding(
+                    get: { loginAgent.isOn },
+                    set: { isOn in Task { await loginAgent.setEnabled(isOn) } }))
+                    .disabled(loginAgent.state == .unavailable)
+                Text("Starts Nucleic in the menu bar, with no window, when you log in, and "
+                     + "restarts it if it crashes.")
+                    .settingsCaption()
+                switch loginAgent.state {
+                case .requiresApproval:
+                    Button("Allow in Login Items…") { loginAgent.openApprovalSettings() }
+                    Text("In System Settings, go to General > Login Items & Extensions, then turn "
+                         + "on Nucleic under Allow in the Background.")
+                        .settingsCaption()
+                case .unavailable:
+                    Text("Available in packaged builds only.").settingsCaption()
+                case .failed(let error):
+                    Text(error).settingsCaption().foregroundStyle(.red)
+                case .notRegistered, .enabled:
+                    EmptyView()
+                }
+            }
+            .task { await loginAgent.refresh() }
+            .onChange(of: runInBackground) { _, isOn in
+                // Without the menu-bar item an accessory process has no way back in; restore the
+                // Dock icon so the app stays reachable.
+                if !isOn { NSApp.setActivationPolicy(.regular) }
             }
 
             Section("To-dos") {
