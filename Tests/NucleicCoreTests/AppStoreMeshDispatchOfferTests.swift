@@ -403,6 +403,55 @@ struct AppStoreMeshDispatchOfferTests {
             store.meshDispatchOutlook(for: project) == .unavailable(reason: .noDecryptingHost))
     }
 
+    /// A paired Mac this one could seal the project key to, but hasn't been allowed to yet, is a
+    /// materializer in the preview: the send is what asks for consent (§5.1.1), so greying the row
+    /// out as "no host can decrypt" left the user no way to ever reach that question. The engine's
+    /// own facts stay strict, and a Mac the user declined for this project drops out of both.
+    @Test func anUnconsentedKeyShareableMacIsPreviewedAsAMaterializer() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let tick = Date(timeIntervalSince1970: 1_704_067_200)
+        let store = try makeStore(repo: repo, tick: tick)
+        defer { store.projectKeySharingGrants = [:] }
+        let project = try #require(
+            await store.addProject(
+                name: "Consent sentinel", rootPath: repo.root, defaultBranch: "main"))
+
+        store.syncHostID = "self-sentinel"
+        store.projectKeySharingGrants = [:]
+        store.pairedDevices = [pairedMac("peer-sentinel", "Peer sentinel", at: tick)]
+        store.projectDescriptorCache[project.id] = ProjectDescriptor(
+            projectID: project.id, name: project.name, rootCommitSHA: "root-sentinel",
+            normalizedRemote: nil, defaultBranch: project.defaultBranch.value)
+        let pin = Self.pin(headBranch: project.defaultBranch.value)
+        store.hydrangeaDispatchPinCache[project.id] = pin
+        store.runnerPresenceByHost["peer-sentinel"] = Self.host(
+            "Peer sentinel", at: tick, canMaterializeProjects: true, custody: [])
+        await store.applyMeshPeersForTesting([
+            Self.materializing(livePeer("peer-sentinel", "Peer sentinel"))
+        ])
+
+        // No learned sealing key: nothing this Mac could ever deliver, so still no route.
+        #expect(
+            store.meshDispatchOutlook(for: project) == .unavailable(reason: .noDecryptingHost))
+
+        await store.receiveCredentialManifest(
+            CredentialManifest(sealingPublicKey: Data(repeating: 7, count: 32)),
+            from: "peer-sentinel")
+        #expect(store.meshDispatchOutlook(for: project) == .materializer(hostName: "Peer sentinel"))
+        #expect(store.meshDispatchPlacementFacts(pin: pin).keySupplyHostIDs.isEmpty)
+
+        store.recordProjectKeySharing(
+            .decline, deviceID: "peer-sentinel", projectUUID: pin.projectUUID)
+        #expect(
+            store.meshDispatchOutlook(for: project) == .unavailable(reason: .noDecryptingHost))
+
+        store.recordProjectKeySharing(
+            .thisProject, deviceID: "peer-sentinel", projectUUID: pin.projectUUID)
+        #expect(store.meshDispatchOutlook(for: project) == .materializer(hostName: "Peer sentinel"))
+        #expect(store.meshDispatchPlacementFacts(pin: pin).keySupplyHostIDs == ["peer-sentinel"])
+    }
+
     /// Materializers outrank cloners (tier 1 before tier 2), so a mesh with one of each names the
     /// materializer even though the cloner sorts first by hostID — the same ordering `rank`
     /// applies, read back through the composer's preview.

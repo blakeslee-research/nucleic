@@ -15345,9 +15345,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             }
             // Generous: the owner cuts a git worktree before it can answer, which is seconds on a
             // large repo, and this is the deadline for a chat the user is watching a stand-in for.
+            // "Here" waits longer still: the owner first has this Mac rebuild the project (and may
+            // fall back to cloning it), and answers only after this Mac's own start, so the
+            // deadline must outlast all three.
+            let timeout: Double = runHere
+                ? HydrangeaNode.materializeBudgetSeconds + HydrangeaNode.cloneBudgetSeconds + 180
+                : 120
             outcome = try await lease.startDirectChat(
                 request(correlated: true), on: hostID,
-                options: HydrangeaRequestOptions(timeoutSeconds: 120))
+                options: HydrangeaRequestOptions(timeoutSeconds: timeout))
         } catch HydrangeaRemoteRequestError.timedOut {
             failRemoteStart("\(hostLabel) didn’t answer — the chat may not have started.")
             return nil
@@ -25988,11 +25994,21 @@ extension AppStore: SyncHostBridge {
         }
     }
 
+    /// How the requesting Mac came to hold the project for an explicit “Here” start.
+    private enum RequestedDeviceAcquisition {
+        case acquired(ProjectID)
+        /// This route isn't open; the message says why, for when no other route is either.
+        case unavailable(String)
+        /// This route was tried and failed.
+        case failed(String)
+    }
+
     /// Fulfil a remote-project composer's explicit “Here” choice. This host owns the selected
-    /// project and therefore the clone authority; the authenticated requester names the target,
-    /// so the payload cannot redirect work to an arbitrary third device. Project creation is
-    /// idempotent by normalized origin, then the ordinary direct-start verb preserves all composer
-    /// choices while bypassing the Hydrangea acceptance policy (this is an explicit destination).
+    /// project; the authenticated requester names the target, so the payload cannot redirect work
+    /// to an arbitrary third device. The requester gets the project from this Mac's Hydrangea
+    /// shards when it can — which needs no git remote at all — and by cloning `origin` otherwise.
+    /// The ordinary direct-start verb then preserves all composer choices while bypassing the
+    /// Hydrangea acceptance policy (this is an explicit destination).
     private func startChatOnRequestingDevice(
         _ request: StartChatRequest, requestID: String, deviceID: String
     ) async -> WireChatStarted {
@@ -26005,40 +26021,27 @@ extension AppStore: SyncHostBridge {
             return WireChatStarted(
                 requestID: requestID, error: "The requesting Mac isn't reachable right now.")
         }
-        guard let rawCloneURL = await projectCloneURL(project),
-              let cloneURL = Self.publishableCloneURL(rawCloneURL)
-        else {
-            return WireChatStarted(
-                requestID: requestID,
-                error: "This repository has no publishable origin, so it can't run Here yet.")
-        }
         guard let lease = hydrangeaNodeClientLease else {
             return WireChatStarted(requestID: requestID, error: "The mesh is offline.")
         }
+        let cloneURL = await projectCloneURL(project).flatMap(Self.publishableCloneURL)
 
-        let created: WireProjectCreated
-        do {
-            created = try await lease.createRemoteProject(
-                WireCreateProjectRequest(
-                    gitURL: cloneURL,
-                    branch: project.defaultBranch.value,
-                    name: project.name,
-                    requestID: UUID().uuidString),
-                on: deviceID,
-                options: HydrangeaRequestOptions(timeoutSeconds: 180))
-        } catch HydrangeaRemoteRequestError.timedOut {
-            return WireChatStarted(
-                requestID: requestID, error: "The requesting Mac didn't finish cloning in time.")
-        } catch {
-            return WireChatStarted(
-                requestID: requestID, error: "The requesting Mac couldn't clone this repository.")
-        }
-        if let error = created.error {
-            return WireChatStarted(requestID: requestID, error: error)
-        }
-        guard let targetProjectID = created.projectID else {
-            return WireChatStarted(
-                requestID: requestID, error: "The requesting Mac couldn't resolve this project.")
+        let targetProjectID: ProjectID
+        let materialized = await materializeOnRequestingDevice(
+            project, deviceID: deviceID, lease: lease)
+        switch (materialized, cloneURL) {
+        case (.acquired(let projectID), _):
+            targetProjectID = projectID
+        case (.unavailable(let reason), nil), (.failed(let reason), nil):
+            return WireChatStarted(requestID: requestID, error: reason)
+        case (_, let cloneURL?):
+            switch await cloneOnRequestingDevice(
+                project, cloneURL: cloneURL, deviceID: deviceID, lease: lease) {
+            case .acquired(let projectID):
+                targetProjectID = projectID
+            case .unavailable(let reason), .failed(let reason):
+                return WireChatStarted(requestID: requestID, error: reason)
+            }
         }
 
         let forwarded = StartChatRequest(
@@ -26071,6 +26074,128 @@ extension AppStore: SyncHostBridge {
             return WireChatStarted(
                 requestID: requestID, error: "The requesting Mac isn't reachable right now.")
         }
+    }
+
+    /// Reproduce `project` on `deviceID` from this Mac's Hydrangea shards (§5): the same capture
+    /// barrier and materialization request a mesh dispatch sends, aimed at the one Mac the user
+    /// picked. A fresh materialization leaves an ordinary checkout of the pinned head branch, so the
+    /// plain direct start that follows behaves exactly as it does after a clone.
+    private func materializeOnRequestingDevice(
+        _ project: Project, deviceID: String, lease: HydrangeaNodeClientLease
+    ) async -> RequestedDeviceAcquisition {
+        // Both halves of §4.3: the build can (Welcome) and the host is ready right now (presence).
+        guard meshPeers.contains(where: { $0.deviceID == deviceID && $0.canMaterializeProjects }),
+              runnerPresenceByHost[deviceID]?.canMaterializeProjects == true
+        else {
+            return .unavailable(
+                "The requesting Mac can't rebuild projects from Hydrangea right now, and this "
+                    + "repository has no git remote to clone.")
+        }
+        let pin: HydrangeaMaterializationPin
+        switch await captureProjectPinForDispatch(project) {
+        case .pinned(let captured):
+            pin = captured
+        case .unpinned(let reason):
+            return .unavailable(Self.requestedDeviceUnpinnedMessage(reason))
+        }
+        let acquisitionID = UUID().uuidString
+        guard let sealedKeys = await projectKeysForRequestedMaterialization(
+            pin: pin, deviceID: deviceID, acquisitionRequestID: acquisitionID)
+        else {
+            return .unavailable(
+                "The requesting Mac can't decrypt this project and this Mac couldn't share its "
+                    + "key, and the repository has no git remote to clone.")
+        }
+        let descriptor = await projectDescriptors().first { $0.projectID == project.id }
+            ?? descriptor(for: project)
+        let request = WireCreateProjectRequest(
+            gitURL: "",
+            branch: pin.headBranch,
+            name: project.name,
+            requestID: acquisitionID,
+            materialize: WireHydrangeaMaterializeSource(
+                project: descriptor,
+                pin: pin,
+                acquisitionRequestID: acquisitionID,
+                sourceCandidates: [pin.sourceDeviceID],
+                sealedProjectKeys: sealedKeys))
+        meshDiag(.dispatch, "materializing \(project.name) on the requesting Mac",
+                 detail: "\(deviceID.prefix(8)) · \(pin.headBranch)")
+        let created: WireProjectCreated
+        do {
+            created = try await lease.createRemoteProject(
+                request, on: deviceID,
+                options: HydrangeaRequestOptions(
+                    timeoutSeconds: HydrangeaNode.materializeBudgetSeconds))
+        } catch HydrangeaRemoteRequestError.timedOut {
+            return .failed("The requesting Mac didn't finish rebuilding this project in time.")
+        } catch let wire as WireError {
+            return .failed(Self.untaggedRefusal(wire.message))
+        } catch {
+            return .failed("The requesting Mac couldn't rebuild this project from Hydrangea.")
+        }
+        if let error = created.error {
+            meshDiag(.dispatch, level: .warning, "Here materialization failed", detail: error)
+            return .failed(Self.untaggedRefusal(error))
+        }
+        guard let projectID = created.projectID else {
+            return .failed("The requesting Mac couldn't resolve this project.")
+        }
+        return .acquired(projectID)
+    }
+
+    /// Clone `project` onto `deviceID` from its publishable `origin`. Idempotent by normalized
+    /// origin on the receiving side.
+    private func cloneOnRequestingDevice(
+        _ project: Project, cloneURL: String, deviceID: String, lease: HydrangeaNodeClientLease
+    ) async -> RequestedDeviceAcquisition {
+        let created: WireProjectCreated
+        do {
+            created = try await lease.createRemoteProject(
+                WireCreateProjectRequest(
+                    gitURL: cloneURL,
+                    branch: project.defaultBranch.value,
+                    name: project.name,
+                    requestID: UUID().uuidString),
+                on: deviceID,
+                options: HydrangeaRequestOptions(
+                    timeoutSeconds: HydrangeaNode.cloneBudgetSeconds))
+        } catch HydrangeaRemoteRequestError.timedOut {
+            return .failed("The requesting Mac didn't finish cloning in time.")
+        } catch {
+            return .failed("The requesting Mac couldn't clone this repository.")
+        }
+        if let error = created.error { return .failed(error) }
+        guard let projectID = created.projectID else {
+            return .failed("The requesting Mac couldn't resolve this project.")
+        }
+        return .acquired(projectID)
+    }
+
+    /// Why an explicit “Here” found nothing to rebuild the project from, when there is no clone to
+    /// fall back on either. Mirrors the composer's §8 wording for the same reasons.
+    private static func requestedDeviceUnpinnedMessage(
+        _ reason: MeshDispatchUnavailableReason
+    ) -> String {
+        switch reason {
+        case .unenrolledWithoutClone:
+            return "This project isn't enrolled in Hydrangea, and has no git remote to clone."
+        case .projectContentPolicyExcluded:
+            return "Hydrangea doesn't send this project's contents, and it has no git remote to "
+                + "clone."
+        case .captureBudgetExceeded:
+            return "This project’s Git history is too large to shard safely, and it has no git "
+                + "remote to clone."
+        case .noDurableProjectState, .noDecryptingHost, .noFreeHost:
+            return "This project has no complete Hydrangea snapshot yet, and it has no git remote "
+                + "to clone."
+        }
+    }
+
+    /// A refusal's text without the retry marker, which is for machines, not for the user.
+    private static func untaggedRefusal(_ message: String) -> String {
+        let prefix = HydrangeaDispatchRefusalClass.transientPrefix
+        return message.hasPrefix(prefix) ? String(message.dropFirst(prefix.count)) : message
     }
 
     /// The body behind both remote start verbs — mesh dispatch (`ClientMsg.startChat`) and a
@@ -27473,16 +27598,24 @@ extension AppStore: SyncHostBridge {
     ///
     /// Key supply is the synchronous half of §5.1 (consent, pairing, a learned sealing key); the
     /// dispatch path narrows it to generations this Mac actually holds in `placementFacts(pin:)`.
+    ///
+    /// `previewingConsent` is the composer's view: it also counts Macs the send would *ask* about.
+    /// Counting only consented Macs there greyed out the Hydrangea row as "no host can decrypt" —
+    /// and since the consent prompt only fires on send, the user could never reach it. The engine
+    /// keeps the strict set, because that is what decides whether to ask at all.
     func meshDispatchPlacementFacts(
-        pin: HydrangeaMaterializationPin? = nil
+        pin: HydrangeaMaterializationPin? = nil, previewingConsent: Bool = false
     ) -> HydrangeaPlacementFacts {
         HydrangeaPlacementFacts(
             readyHostIDs: Set(meshPeers.map(\.deviceID).filter(projectionHostIsReady)),
             materializeCapableHostIDs: Set(
                 meshPeers.filter(\.canMaterializeProjects).map(\.deviceID)),
             heldPinnedStateByHost: [:],
-            keySupplyHostIDs: pin.map { projectKeySharingHostIDs(for: $0, consented: true) }
-                ?? [])
+            keySupplyHostIDs: pin.map {
+                previewingConsent
+                    ? projectKeySharingPreviewHostIDs(for: $0)
+                    : projectKeySharingHostIDs(for: $0, consented: true)
+            } ?? [])
     }
 
     /// Rankable dispatch candidates from this Mac's own view of the mesh: every peer's presence
@@ -27548,7 +27681,11 @@ extension AppStore: SyncHostBridge {
         // not authoritative — the send re-captures — but it is the only way a synchronous menu can
         // tell a materializable project from one with nothing durable behind it.
         let pin = hydrangeaDispatchPinCache[project.id]
-        let candidates = meshDispatchCandidates(facts: meshDispatchPlacementFacts(pin: pin))
+        // A Mac the send would ask about only counts when nothing else could land: with a clone
+        // route the chat starts either way, and "clones first" is the answer that holds whatever
+        // the user says to the consent question.
+        let candidates = meshDispatchCandidates(
+            facts: meshDispatchPlacementFacts(pin: pin, previewingConsent: cloneURL == nil))
         guard let pick = MeshDispatchScorer.rank(
             candidates: candidates, project: descriptor, backend: nil,
             excluding: [castOriginID], cloneURL: cloneURL, pin: pin, mode: .dispatch).first

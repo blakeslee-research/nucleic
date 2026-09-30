@@ -197,8 +197,10 @@ struct HydrangeaDispatchConstructionTests {
             StartChatRequest(
                 projectID: project.id, message: "still here", startOnRequestingDevice: true),
             requestID: "here-local-refusal", from: requester)
+        // No clone route, and this requester can't rebuild the project from shards either.
         #expect(refused.error
-            == "This repository has no publishable origin, so it can't run Here yet.")
+            == "The requesting Mac can't rebuild projects from Hydrangea right now, and this "
+                + "repository has no git remote to clone.")
         #expect(client.recordedCreateProjectRequests().count == 1)
     }
 
