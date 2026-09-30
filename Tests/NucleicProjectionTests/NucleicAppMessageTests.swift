@@ -139,6 +139,8 @@ struct NucleicAppMessageTests {
                 event: .completed(message: nil, artifact: nil)),
             NucleicAppEvent(requestID: "request-4", event: .failed(message: "denied")),
             NucleicAppEvent(event: .projectionInvalidated),
+            NucleicAppEvent(event: .materializationProgress(
+                projectID: ProjectID(rawValue: "project"), fraction: 0.42)),
         ]
 
         for event in events {
@@ -155,6 +157,22 @@ struct NucleicAppMessageTests {
         let invalidated = NucleicAppEvent(event: .projectionInvalidated)
         #expect(try invalidated.jsonValue().canonicalString()
             == #"{"event":{"payload":{},"type":"projectionInvalidated"},"version":1}"#)
+
+        let progress = NucleicAppEvent(event: .materializationProgress(
+            projectID: ProjectID(rawValue: "project"), fraction: 0.5))
+        #expect(try progress.jsonValue().canonicalString()
+            == #"{"event":{"payload":{"fraction":0.5,"projectID":"project"},"type":"materializationProgress"},"version":1}"#)
+    }
+
+    @Test("an unknown event tag is rejected so an older viewer drops it")
+    func unknownEventTag() {
+        let body: JSONValue = [
+            "version": 1,
+            "event": ["type": "futureEvent", "payload": [:]],
+        ]
+        #expect(throws: (any Error).self) {
+            try NucleicAppEvent(jsonValue: body)
+        }
     }
 
     @Test("unknown adjacent tags are rejected at the product boundary")

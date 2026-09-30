@@ -590,6 +590,41 @@ struct HydrangeaProjectMaterializationTests {
         #expect(status.contains("dirty.txt"))
     }
 
+    /// The engine's back-fill stages reach the request's observer, in order, and the observer is
+    /// advisory: two requests that differ only by it are the same request.
+    @MainActor
+    @Test func backfillProgressReachesTheRequestsObserver() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let service = makeService(f)
+        let project = makeProject(f)
+        await service.tick(sessions: [], projects: [project])
+        let pin = try await service.captureProjectForDispatch(project)
+
+        let seen = BackfillProgressRecorder()
+        let destinationID = ProjectID(rawValue: projectUUID.uuidString)
+        let lease = HydrangeaProjectMaterializationLease()
+        func request(observer: (@Sendable (HydrangeaBackfillProgress) -> Void)?)
+            -> HydrangeaProjectMaterializationRequest
+        {
+            HydrangeaProjectMaterializationRequest(
+                sourceDeviceID: "host-A", acquisitionRequestID: "acq-progress",
+                project: makeDescriptor(), pin: pin, destinationProjectID: destinationID,
+                repositoryPath: f.destination, repositoryAlreadyExists: false,
+                sourceCandidates: [], materializationLease: lease, backfillProgress: observer)
+        }
+        let observed = request(observer: { seen.append($0) })
+        #expect(observed == request(observer: nil))
+
+        _ = try await service.materializeProject(observed) { _ in }
+
+        let stages = seen.values
+        #expect(stages.first == .discoveringHeads)
+        #expect(stages.contains(.materializing))
+        // The last word is the apply; nothing reports after it.
+        #expect(stages.last == .materializing)
+    }
+
     /// Re-running the same acquisition against the repository it already produced is a no-op that
     /// still verifies — §5.7's idempotence, which is what lets a crashed acquisition be retried
     /// rather than cleaned up.
@@ -867,6 +902,13 @@ struct HydrangeaProjectMaterializationTests {
 private actor PhaseRecorder {
     private(set) var phases: [HydrangeaAcquisitionJournalPhase] = []
     func append(_ phase: HydrangeaAcquisitionJournalPhase) { phases.append(phase) }
+}
+
+private final class BackfillProgressRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [HydrangeaBackfillProgress] = []
+    var values: [HydrangeaBackfillProgress] { lock.withLock { storage } }
+    func append(_ progress: HydrangeaBackfillProgress) { lock.withLock { storage.append(progress) } }
 }
 
 private final class MaterializationKeyReadDiagnosticRecorder: @unchecked Sendable {

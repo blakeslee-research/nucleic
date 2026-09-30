@@ -17,6 +17,9 @@ struct HydrangeaProvisioningView: View {
 
     private var failed: Bool { pending.failure != nil }
 
+    /// Only the project download has a measurable length; every other phase is a short wait.
+    private var showsProgressBar: Bool { !failed && pending.phase == .materializing }
+
     var body: some View {
         VStack(spacing: 0) {
             header
@@ -44,18 +47,43 @@ struct HydrangeaProvisioningView: View {
         .padding(.horizontal, 20).padding(.vertical, 14)
     }
 
+    /// Determinate once the host reports a fraction; until then (or for a host that never does) an
+    /// indeterminate bar, so the card still reads as "working" rather than stalled at 0%.
+    private var materializationBar: some View {
+        let fraction = store.pendingHydrangeaProgress(pending)
+        return VStack(spacing: 6) {
+            if let fraction {
+                ProgressView(value: fraction)
+                    .progressViewStyle(.linear)
+                Text("\(Int((fraction * 100).rounded(.down)))%")
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            } else {
+                ProgressView()
+                    .progressViewStyle(.linear)
+            }
+        }
+        .frame(maxWidth: 320)
+        .animation(.easeOut(duration: 0.25), value: fraction)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Setting up project")
+        .accessibilityValue(fraction.map { "\(Int(($0 * 100).rounded(.down))) percent" } ?? "In progress")
+    }
+
     private var statusCard: some View {
         VStack(spacing: 16) {
             if failed {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 30)).foregroundStyle(palette.attention)
-            } else {
+            } else if !showsProgressBar {
                 ProgressView().controlSize(.large)
             }
             Text(store.pendingHydrangeaStatus(pending))
                 .font(.headline)
                 .foregroundStyle(failed ? palette.attention : .primary)
                 .multilineTextAlignment(.center)
+            if showsProgressBar {
+                materializationBar
+            }
             if !failed {
                 Text("This can take a few minutes on a cold start — your chat begins automatically "
                     + "the moment a host is ready.")
