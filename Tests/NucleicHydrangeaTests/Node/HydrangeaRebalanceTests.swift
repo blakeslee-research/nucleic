@@ -164,6 +164,72 @@ struct HydrangeaRebalanceTests {
         await node.stop()
     }
 
+    @Test("Rebalance never moves a session back to the device it arrived from")
+    func noBounceBackToTheTransferSource() async {
+        let delegate = FakeDispatchDelegate(
+            card: Self.presence(hostID: "self", active: 6, projectID: Self.projectID),
+            candidates: [Self.rebalanceCandidate(
+                origin: "origin-device", arrivedFrom: "peer-b",
+                arrivedAt: Self.now.addingTimeInterval(-2 * HydrangeaNode.rebalanceArrivalHold))])
+        let (node, runtime) = await Self.runningNode(delegate: delegate, peerID: "peer-b")
+        let probe = StageGTransferProbe(.success)
+
+        await HydrangeaNode.$rebalanceTransferOperation.withValue({ _, request in
+            try await probe.run(request)
+        }) {
+            await node.sweepRebalance()
+        }
+
+        #expect(await probe.snapshot().isEmpty)
+        #expect(await delegate.recordedRebalanceCalls().isEmpty)
+        await node.stop()
+        _ = runtime
+    }
+
+    @Test("A session that just arrived by transfer stays where it landed")
+    func freshArrivalIsHeldWithoutStampingTheCooldown() async {
+        let delegate = FakeDispatchDelegate(
+            card: Self.presence(hostID: "self", active: 6, projectID: Self.projectID),
+            candidates: [Self.rebalanceCandidate(
+                origin: "origin-device", arrivedFrom: "elsewhere",
+                arrivedAt: Self.now.addingTimeInterval(-60))])
+        let (node, runtime) = await Self.runningNode(delegate: delegate, peerID: "peer-b")
+        let probe = StageGTransferProbe(.success)
+
+        await HydrangeaNode.$rebalanceTransferOperation.withValue({ _, request in
+            try await probe.run(request)
+        }) {
+            await node.sweepRebalance()
+        }
+
+        #expect(await probe.snapshot().isEmpty)
+        // Held, not attempted: no cooldown is stamped, so the hold alone decides when it may move.
+        #expect(await node.rebalanceDiagnostics().sessions[Self.sessionID] == nil)
+        await node.stop()
+        _ = runtime
+    }
+
+    @Test("Once the arrival hold lapses, the session rebalances to a third device")
+    func lapsedArrivalRebalancesAwayFromItsSource() async {
+        let delegate = FakeDispatchDelegate(
+            card: Self.presence(hostID: "self", active: 6, projectID: Self.projectID),
+            candidates: [Self.rebalanceCandidate(
+                origin: "origin-device", arrivedFrom: "elsewhere",
+                arrivedAt: Self.now.addingTimeInterval(-HydrangeaNode.rebalanceArrivalHold - 60))])
+        let (node, runtime) = await Self.runningNode(delegate: delegate, peerID: "peer-b")
+        let probe = StageGTransferProbe(.success)
+
+        await HydrangeaNode.$rebalanceTransferOperation.withValue({ _, request in
+            try await probe.run(request)
+        }) {
+            await node.sweepRebalance()
+        }
+
+        #expect(await probe.snapshot().map(\.destinationDeviceID) == ["peer-b"])
+        await node.stop()
+        _ = runtime
+    }
+
     @Test("Concurrent rebalance triggers never run two live sweeps")
     func sweepIsSingleFlight() async {
         let gate = NodeTestSuspensionGate()
@@ -184,6 +250,8 @@ struct HydrangeaRebalanceTests {
     private static let projectID = ProjectID(rawValue: "project-local")
     private static let peerProjectID = ProjectID(rawValue: "project-peer")
     private static let sessionID = SessionID(rawValue: "session-managed")
+    /// `NodeTestRuntime`'s fixed clock.
+    private static let now = Date(timeIntervalSince1970: 1_704_164_645)
 
     private static func descriptor(_ id: ProjectID = projectID) -> ProjectDescriptor {
         ProjectDescriptor(
@@ -238,13 +306,17 @@ struct HydrangeaRebalanceTests {
             sentAt: Date(timeIntervalSince1970: 1_704_164_645))
     }
 
-    private static func rebalanceCandidate(origin: String) -> HydrangeaRebalanceCandidate {
+    private static func rebalanceCandidate(
+        origin: String, arrivedFrom: String? = nil, arrivedAt: Date? = nil
+    ) -> HydrangeaRebalanceCandidate {
         HydrangeaRebalanceCandidate(
             sessionID: sessionID,
             title: "Managed",
             projectID: projectID,
             backend: nil,
-            originDeviceID: origin)
+            originDeviceID: origin,
+            arrivedFromDeviceID: arrivedFrom,
+            arrivedAt: arrivedAt)
     }
 
     private static func runningNode(

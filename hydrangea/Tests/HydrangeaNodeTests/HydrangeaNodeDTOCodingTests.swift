@@ -678,6 +678,18 @@ struct HydrangeaNodeDTOCodingTests {
                 backend: .codex,
                 originDeviceID: "origin-device"),
             pinned: #"{"backend":"codex","originDeviceID":"origin-device","projectID":"project-local","sessionID":"session-managed","title":"Managed"}"#)
+        // The arrival facts are additive: absent above, so a candidate that never moved encodes
+        // byte-identically to one from before they existed.
+        try expectCoding(
+            HydrangeaRebalanceCandidate(
+                sessionID: SessionID(rawValue: "session-managed"),
+                title: "Managed",
+                projectID: ProjectID(rawValue: "project-local"),
+                backend: .codex,
+                originDeviceID: "origin-device",
+                arrivedFromDeviceID: "peer-a",
+                arrivedAt: instant),
+            pinned: #"{"arrivedAt":"2024-01-02T03:04:05Z","arrivedFromDeviceID":"peer-a","backend":"codex","originDeviceID":"origin-device","projectID":"project-local","sessionID":"session-managed","title":"Managed"}"#)
         try expectCoding(
             HydrangeaNode.Event.runnerPresenceChanged(
                 hostID: "peer-1",

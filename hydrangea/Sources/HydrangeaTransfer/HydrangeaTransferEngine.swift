@@ -115,6 +115,12 @@ public actor HydrangeaTransferEngine {
         package let stagingRoot: URL
         package let now: @Sendable () -> Date
         package let makeTransferID: @Sendable () -> String
+        /// The longest an inbound offer waits for this device's project writer and session claim.
+        /// The offer is handled inline on the source's connection, so an unbounded wait stalls
+        /// every later message from that peer while the source's session sits detached; past this
+        /// the offer is refused and the source restores it. Kept well under the source's reply
+        /// timeout so the refusal is what the source hears.
+        package let inboundAdmissionTimeout: Duration
 
         package init(
             payloadDelegate: (any HydrangeaTransferPayloadDelegate)?,
@@ -128,7 +134,8 @@ public actor HydrangeaTransferEngine {
             resolveSessionProjectUUID: (@Sendable (SessionID) async -> UUID?)? = nil,
             stagingRoot: URL,
             now: @escaping @Sendable () -> Date = Date.init,
-            makeTransferID: @escaping @Sendable () -> String = { UUID().uuidString }
+            makeTransferID: @escaping @Sendable () -> String = { UUID().uuidString },
+            inboundAdmissionTimeout: Duration = .seconds(20)
         ) {
             self.payloadDelegate = payloadDelegate
             self.persistence = persistence
@@ -142,6 +149,7 @@ public actor HydrangeaTransferEngine {
             self.stagingRoot = stagingRoot
             self.now = now
             self.makeTransferID = makeTransferID
+            self.inboundAdmissionTimeout = inboundAdmissionTimeout
         }
     }
 
@@ -261,26 +269,41 @@ public actor HydrangeaTransferEngine {
         }
         var acquiredHere: HeldClaim?
         if inboundClaims[offer.transferID] == nil {
+            func refuse(_ error: Error) -> [HostMsg] {
+                [.transferReject(TransferReject(
+                    transferID: offer.transferID, reason: .alreadyTransferring,
+                    message: error is AdmissionExpired ? Self.busyMessage : nil))]
+            }
             // Inbound takes its project identity from the offer, which already carries it, so the
             // project writer is still taken before the session claim on this side too.
+            let fence = dependencies.projectFence
+            let projectUUID = Self.projectUUID(of: offer.project)
             let projectLease: HydrangeaProjectWriterLease?
             do {
-                projectLease = try await acquireProjectWriter(
-                    projectUUID: Self.projectUUID(of: offer.project),
-                    reason: "session-transfer-inbound")
+                projectLease = try await withinAdmissionDeadline({
+                    try await fence?.acquireWriter(
+                        projectUUID: projectUUID, reason: "session-transfer-inbound")
+                }, discard: { lease in
+                    if let lease { await fence?.releaseWriter(lease) }
+                })
             } catch {
-                return [.transferReject(TransferReject(
-                    transferID: offer.transferID, reason: .alreadyTransferring))]
+                return refuse(error)
             }
+            let authority = dependencies.claimAuthority
+            let sessionID = offer.record.sessionID
+            let transferID = offer.transferID
             do {
-                let acquired = try await dependencies.claimAuthority.acquireTransfer(
-                    sessionID: offer.record.sessionID, transferID: offer.transferID)
+                let acquired = try await withinAdmissionDeadline({
+                    try await authority.acquireTransfer(
+                        sessionID: sessionID, transferID: transferID)
+                }, discard: { acquired in
+                    _ = await authority.releaseTransfer(acquired.0)
+                })
                 acquiredHere = HeldClaim(project: projectLease, session: acquired.0)
                 await dependencies.claimProjection.publishTransferClaims(acquired.1)
             } catch {
                 await releaseProjectWriter(projectLease)
-                return [.transferReject(TransferReject(
-                    transferID: offer.transferID, reason: .alreadyTransferring))]
+                return refuse(error)
             }
         }
         let replies = await importer.receiveOffer(offer, from: deviceID)
@@ -433,6 +456,41 @@ public actor HydrangeaTransferEngine {
         }
     }
 
+    private struct AdmissionExpired: Error {}
+
+    private enum Admission<Lease: Sendable>: Sendable {
+        case granted(Lease)
+        case expired
+    }
+
+    static let busyMessage =
+        "The other Mac is busy with this project right now. Try again in a moment."
+
+    /// Runs one inbound lock acquisition under `inboundAdmissionTimeout`. On expiry the waiting
+    /// acquisition is cancelled — the project fence and the claim authority both withdraw a
+    /// cancelled waiter — and a lease granted in that same instant goes to `discard` rather than
+    /// leaking a lock nobody will release.
+    private func withinAdmissionDeadline<Lease: Sendable>(
+        _ acquire: @escaping @Sendable () async throws -> Lease,
+        discard: @escaping @Sendable (Lease) async -> Void
+    ) async throws -> Lease {
+        let timeout = dependencies.inboundAdmissionTimeout
+        return try await withThrowingTaskGroup(of: Admission<Lease>.self) { group in
+            group.addTask { .granted(try await acquire()) }
+            group.addTask {
+                try await Task.sleep(for: timeout)
+                return .expired
+            }
+            guard let first = try await group.next() else { throw AdmissionExpired() }
+            group.cancelAll()
+            if case .granted(let lease) = first { return lease }
+            while let late = try? await group.next() {
+                if case .granted(let lease) = late { await discard(lease) }
+            }
+            throw AdmissionExpired()
+        }
+    }
+
     private func releaseDurableClaim(_ lock: SessionTransferLock) async {
         let projectLease: HydrangeaProjectWriterLease?
         do {
@@ -548,13 +606,6 @@ public actor HydrangeaTransferEngine {
             throw SessionTransferError.unavailable(
                 "This session isn't attached to a project on this Mac.")
         }
-        return try await fence.acquireWriter(projectUUID: projectUUID, reason: reason)
-    }
-
-    private func acquireProjectWriter(
-        projectUUID: UUID, reason: String
-    ) async throws -> HydrangeaProjectWriterLease? {
-        guard let fence = dependencies.projectFence else { return nil }
         return try await fence.acquireWriter(projectUUID: projectUUID, reason: reason)
     }
 

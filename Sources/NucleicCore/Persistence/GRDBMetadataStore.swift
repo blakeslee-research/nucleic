@@ -1054,16 +1054,7 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
 
     public func activateTransferredSession(_ session: Session, transferID: String) async throws {
         try await writer.write { db in
-            // Idempotent: if the session already exists (a re-delivered commit), leave it and just
-            // ensure the lock is terminal.
-            if try SessionRow.fetchOne(db, key: session.id.rawValue) == nil {
-                try SessionRow(session).insert(db)
-                try Self.writeHydrangeaSessionAttribution(
-                    HydrangeaLegacySessionAttribution(
-                        sessionID: session.id.rawValue,
-                        originDeviceID: session.hydrangeaOriginDeviceID),
-                    in: db)
-            }
+            try Self.writeArrivedSession(session, in: db)
             try db.execute(
                 sql: "UPDATE session_transfer SET state = ?, updated_at = ? WHERE transfer_id = ?",
                 arguments: [SessionTransferState.activated.rawValue, session.updatedAt, transferID])
@@ -1073,14 +1064,7 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
     public func activateDestination(_ activation: TransferDestinationActivation) async throws {
         let session = Self.session(from: activation)
         try await writer.write { db in
-            if try SessionRow.fetchOne(db, key: session.id.rawValue) == nil {
-                try SessionRow(session).insert(db)
-                try Self.writeHydrangeaSessionAttribution(
-                    HydrangeaLegacySessionAttribution(
-                        sessionID: session.id.rawValue,
-                        originDeviceID: session.hydrangeaOriginDeviceID),
-                    in: db)
-            }
+            try Self.writeArrivedSession(session, in: db)
             try db.execute(
                 sql: "UPDATE session_transfer SET state = ?, updated_at = ? WHERE transfer_id = ?",
                 arguments: [
@@ -1089,6 +1073,25 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
                     activation.manifest.transferID,
                 ])
         }
+    }
+
+    /// Persist a session a transfer just activated here. A row that already exists is kept as it
+    /// is — a re-delivered commit — unless it is this Mac's own "Moved to" tombstone: then the
+    /// session is coming back to a Mac it once left, the tombstone is the stale half of that round
+    /// trip, and the arriving record replaces it. Keeping it would land the session archived and
+    /// still "moved", while the source tombstones its copy too — gone from both Macs.
+    private static func writeArrivedSession(_ session: Session, in db: Database) throws {
+        if let existing = try SessionRow.fetchOne(db, key: session.id.rawValue) {
+            guard existing.moved_to_device_id != nil else { return }
+            try SessionRow(session).update(db)
+        } else {
+            try SessionRow(session).insert(db)
+        }
+        try writeHydrangeaSessionAttribution(
+            HydrangeaLegacySessionAttribution(
+                sessionID: session.id.rawValue,
+                originDeviceID: session.hydrangeaOriginDeviceID),
+            in: db)
     }
 
     private static func session(from activation: TransferDestinationActivation) -> Session {
