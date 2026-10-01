@@ -419,8 +419,11 @@ struct ManagedGitSyncTests {
         // Nothing to offer (no inventory, or this runner is already on that revision): Git only.
         #expect(AppStore.managedCredentialKinds(for: .cloud, offeringProjectKeys: false)
             == [.gitCredentialBundle])
+        // A peer Mac gets the provider logins alongside Managed Git, but never project keys.
         #expect(AppStore.managedCredentialKinds(for: .mac, offeringProjectKeys: true)
-            == [.gitCredentialBundle])
+            == [.gitCredentialBundle] + CredentialLineageStore.macSyncedKinds)
+        #expect(!AppStore.managedCredentialKinds(for: .mac, offeringProjectKeys: true)
+            .contains(.hydrangeaProjectKeyBundle))
         #expect(AppStore.managedCredentialKinds(for: .iphone, offeringProjectKeys: true).isEmpty)
         #expect(AppStore.managedCredentialKinds(
             for: PeerKind(rawValue: "watch"), offeringProjectKeys: true).isEmpty)

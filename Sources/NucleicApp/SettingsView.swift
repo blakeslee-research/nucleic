@@ -2778,15 +2778,16 @@ private struct ControlSettingsTab: View {
                     SecureField("sk-ant-…", text: $apiKeyDraft)
                     HStack(spacing: 10) {
                         Button("Save Key") {
-                            if ControlAPIKeyStore.save(apiKeyDraft) { keySaved = ControlAPIKeyStore.hasKey }
+                            if ControlAPIKeyStore.save(apiKeyDraft) {
+                                keySaved = ControlAPIKeyStore.hasKey
+                                store.providerCredentialEstablished(.anthropicAPIKey)
+                            }
                             apiKeyDraft = ""
                         }
                         .disabled(apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        // No local-only Clear: the key syncs to every Mac, so a peer would put it
+                        // straight back. Removal is "Delete key on all devices…" below.
                         if keySaved {
-                            Button("Clear", role: .destructive) {
-                                ControlAPIKeyStore.clear()
-                                keySaved = false
-                            }
                             Label("Key saved", systemImage: "checkmark.seal.fill")
                                 .foregroundStyle(.green).font(.caption)
                         }
@@ -2813,15 +2814,14 @@ private struct ControlSettingsTab: View {
                     SecureField("sk-…", text: $codexAPIKeyDraft)
                     HStack(spacing: 10) {
                         Button("Save Key") {
-                            if CodexControlAPIKeyStore.save(codexAPIKeyDraft) { codexKeySaved = CodexControlAPIKeyStore.hasKey }
+                            if CodexControlAPIKeyStore.save(codexAPIKeyDraft) {
+                                codexKeySaved = CodexControlAPIKeyStore.hasKey
+                                store.providerCredentialEstablished(.openAIAPIKey)
+                            }
                             codexAPIKeyDraft = ""
                         }
                         .disabled(codexAPIKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         if codexKeySaved {
-                            Button("Clear", role: .destructive) {
-                                CodexControlAPIKeyStore.clear()
-                                codexKeySaved = false
-                            }
                             Label("Key saved", systemImage: "checkmark.seal.fill")
                                 .foregroundStyle(.green).font(.caption)
                         }
@@ -2857,15 +2857,14 @@ private struct ControlSettingsTab: View {
                     SecureField("xai-…", text: $grokAPIKeyDraft)
                     HStack(spacing: 10) {
                         Button("Save Key") {
-                            if XAIControlAPIKeyStore.save(grokAPIKeyDraft) { grokKeySaved = XAIControlAPIKeyStore.hasKey }
+                            if XAIControlAPIKeyStore.save(grokAPIKeyDraft) {
+                                grokKeySaved = XAIControlAPIKeyStore.hasKey
+                                store.providerCredentialEstablished(.xaiAPIKey)
+                            }
                             grokAPIKeyDraft = ""
                         }
                         .disabled(grokAPIKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         if grokKeySaved {
-                            Button("Clear", role: .destructive) {
-                                XAIControlAPIKeyStore.clear()
-                                grokKeySaved = false
-                            }
                             Label("Key saved", systemImage: "checkmark.seal.fill")
                                 .foregroundStyle(.green).font(.caption)
                         }

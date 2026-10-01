@@ -796,11 +796,21 @@ public struct SealedCredentialRecord: Sendable, Codable, Equatable {
     public let kind: CredentialKind
     public let updatedAt: Date
     public let box: SealedCredentialBox
+    /// The credential's lineage revision: when the material it descends from was deliberately
+    /// established (a sign-in, a key being set), as opposed to `updatedAt`, which a rotation
+    /// advances within one lineage. A receiver that tracks lineage lets a newer lineage replace
+    /// whatever it holds and refuses an older one, then compares `updatedAt` only within the same
+    /// lineage. `nil` ⇒ the sender doesn't track lineage; the receiver falls back to `updatedAt`.
+    /// Optional/additive: omitted from the wire when nil.
+    public let lineage: Date?
 
-    public init(kind: CredentialKind, updatedAt: Date, box: SealedCredentialBox) {
+    public init(
+        kind: CredentialKind, updatedAt: Date, box: SealedCredentialBox, lineage: Date? = nil
+    ) {
         self.kind = kind
         self.updatedAt = updatedAt
         self.box = box
+        self.lineage = lineage
     }
 
     /// The AAD both sides bind: the kind string. (The recipient key is already bound inside

@@ -38,29 +38,35 @@ public struct CredentialProvider: Sendable {
     /// reach across actors. Nil on every phone, runner, test and legacy call site — which is
     /// exactly the set that must never advertise or seal a project key.
     private let projectKeyBundle: HydrangeaProjectKeyBundle?
+    /// The sign-in clock for provider logins that converge between Macs (`CredentialLineageStore`).
+    private let lineage: CredentialLineageStore
 
     public init(
         deviceID: String,
         tombstones: [CredentialTombstone] = [],
-        projectKeyBundle: HydrangeaProjectKeyBundle? = nil
+        projectKeyBundle: HydrangeaProjectKeyBundle? = nil,
+        lineage: CredentialLineageStore = CredentialLineageStore()
     ) {
         self.deviceID = deviceID
         self.sealingKeyBytes = DeviceSealingKeyStore.loadOrCreate()
         self.tombstoneReader = { tombstones }
         self.tombstoneRecorder = { $0 }
         self.projectKeyBundle = projectKeyBundle
+        self.lineage = lineage
     }
 
     public init(
         deviceID: String,
         tombstones: CredentialTombstoneStore,
-        projectKeyBundle: HydrangeaProjectKeyBundle? = nil
+        projectKeyBundle: HydrangeaProjectKeyBundle? = nil,
+        lineage: CredentialLineageStore = CredentialLineageStore()
     ) {
         self.deviceID = deviceID
         self.sealingKeyBytes = DeviceSealingKeyStore.loadOrCreate()
         self.tombstoneReader = { tombstones.all() }
         self.tombstoneRecorder = { tombstones.record($0) }
         self.projectKeyBundle = projectKeyBundle
+        self.lineage = lineage
     }
 
     /// The public half devices advertise in their manifest so a runner can seal updates back.
@@ -113,8 +119,14 @@ public struct CredentialProvider: Sendable {
     /// the kind) and reconciles it into the local source of truth, newest-wins, never
     /// downgrading or fabricating. A box that fails to open (stale key, tampered) is skipped;
     /// returns the kinds actually written.
+    ///
+    /// `unstampedKeysAreDeliberate` says whether an API key arriving without a lineage is the user
+    /// setting it (a phone, the default) or a peer Mac offering one it holds (see
+    /// `landingDecision`).
     @discardableResult
-    public func landUpdate(_ envelope: SealedCredentialEnvelope) -> [CredentialKind] {
+    public func landUpdate(
+        _ envelope: SealedCredentialEnvelope, unstampedKeysAreDeliberate: Bool = true
+    ) -> [CredentialKind] {
         guard let key = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: sealingKeyBytes)
         else { return [] }
         let tombstones = tombstoneReader()
@@ -137,12 +149,33 @@ public struct CredentialProvider: Sendable {
                 kind: record.kind, updatedAt: Self.intrinsicStamp(of: record.kind, plaintext)
                     ?? record.updatedAt)
             else { continue }
+            let synced = CredentialLineageStore.macSyncedKinds.contains(record.kind)
+            let held = synced ? self.plaintext(for: record.kind) : nil
+            let decision = Self.landingDecision(
+                for: record.kind, incoming: record.lineage,
+                local: synced ? lineage.revision(of: record.kind) : nil,
+                holdsMaterial: held != nil, holdsIdenticalMaterial: held == plaintext,
+                unstampedIsDeliberate: unstampedKeysAreDeliberate)
+            let supersedes: Bool
+            let establishes: Bool
+            switch decision {
+            case .refuse, .unchanged:
+                continue
+            case .adoptLineage(let incoming):
+                lineage.record(incoming, for: record.kind)
+                continue
+            case .land(let newerLineage, let deliberate):
+                supersedes = newerLineage
+                establishes = deliberate
+            }
+            let landedBefore = landed.count
             switch record.kind {
             case .claudeOAuth:
                 // Newest-wins into the Keychain/credentials hub — same reconciliation the
                 // sandbox write-back uses, so a runner's refreshed token converges every copy.
                 if let json = String(data: plaintext, encoding: .utf8),
-                   ClaudeLoginKeychain.shouldWriteBack(candidate: json, current: ClaudeLoginKeychain.read()) {
+                   supersedes || ClaudeLoginKeychain.shouldWriteBack(
+                       candidate: json, current: ClaudeLoginKeychain.read()) {
                     _ = ClaudeLoginKeychain.write(json)
                     landed.append(.claudeOAuth)
                 }
@@ -152,7 +185,7 @@ public struct CredentialProvider: Sendable {
                 let hostAuth = FileManager.default.homeDirectoryForCurrentUser
                     .appendingPathComponent(".codex/auth.json").path
                 if let json = String(data: plaintext, encoding: .utf8),
-                   CodexAuthFile.shouldReplace(
+                   supersedes || CodexAuthFile.shouldReplace(
                        candidate: json, current: try? String(contentsOfFile: hostAuth, encoding: .utf8)) {
                     try? FileManager.default.createDirectory(
                         atPath: (hostAuth as NSString).deletingLastPathComponent,
@@ -173,9 +206,9 @@ public struct CredentialProvider: Sendable {
                     landed.append(.grokAuth)
                 }
             case .anthropicAPIKey:
-                // An API key sealed to this device (REMOTE_AGENT_LOGIN §8 — a phone setting the
-                // Console-key fallback on a Mac). Static keys have no lineage, so an explicit
-                // set overwrites — exactly like typing it into Settings ▸ Agents.
+                // An API key sealed to this device: a phone setting the Console-key fallback on a
+                // Mac (REMOTE_AGENT_LOGIN §8), or a peer Mac's key. `landingDecision` has already
+                // ordered it by lineage, so landing here overwrites like typing it into Settings.
                 if let key = nonBlankString(plaintext), ControlAPIKeyStore.save(key) {
                     landed.append(.anthropicAPIKey)
                 }
@@ -201,8 +234,63 @@ public struct CredentialProvider: Sendable {
                 // is the source of truth for the rest.
                 break
             }
+            guard landed.count > landedBefore else { continue }
+            if establishes {
+                // A deliberate set from a device that doesn't stamp lineage (a phone): establish
+                // it here so it reaches the other Macs as the newest key.
+                lineage.markEstablished(record.kind)
+            } else if supersedes, let incoming = record.lineage {
+                // Adopt the sender's lineage, so the two Macs agree on which sign-in this is.
+                lineage.record(incoming, for: record.kind)
+            }
         }
         return landed
+    }
+
+    /// What `landUpdate` does with one opened record, before touching any store.
+    enum LandingDecision: Equatable {
+        /// An older sign-in than the one held here, or an unstamped key offered by a peer when this
+        /// device already holds one: never land it.
+        case refuse
+        /// Exactly the bytes already held, from the same (or no) lineage: nothing to write, and
+        /// reporting a landing would bounce the next push straight back between two Macs.
+        case unchanged
+        /// Exactly the bytes already held, under a newer lineage: record the lineage only, so both
+        /// Macs agree on which sign-in this is.
+        case adoptLineage(Date)
+        /// Land it. `supersedes` lets a newer sign-in replace the local copy even when an older
+        /// account's token was refreshed more recently; otherwise the kind's own rule decides.
+        /// `establishes` mints a fresh lineage here once it lands (a deliberate set from a device
+        /// that doesn't stamp one), so the other Macs receive it as the newest.
+        case land(supersedes: Bool, establishes: Bool)
+    }
+
+    /// Lineage first (`CredentialLineageStore`): an older sign-in never lands, and a newer one
+    /// replaces the local copy whatever the token clocks say. Kinds that don't sync between Macs
+    /// keep their own rule, and so do unstamped rotating logins (a runner's mirror-back, a phone).
+    ///
+    /// An unstamped static key has no order at all. From a phone it is a deliberate set
+    /// (`unstampedIsDeliberate`, REMOTE_AGENT_LOGIN §8) and lands as the newest. From a Mac it is a
+    /// key set before lineage existed (or on an older build), so it only fills an empty slot:
+    /// otherwise a stale key on one Mac would overwrite the current key on every other.
+    static func landingDecision(
+        for kind: CredentialKind, incoming: Date?, local: Date?,
+        holdsMaterial: Bool, holdsIdenticalMaterial: Bool, unstampedIsDeliberate: Bool
+    ) -> LandingDecision {
+        guard CredentialLineageStore.macSyncedKinds.contains(kind) else {
+            return .land(supersedes: false, establishes: false)
+        }
+        let ordering = CredentialLineageStore.order(incoming: incoming, local: local)
+        if ordering == .older { return .refuse }
+        if holdsIdenticalMaterial {
+            if ordering == .newer, let incoming { return .adoptLineage(incoming) }
+            return .unchanged
+        }
+        if ordering == .unstamped, !CredentialLineageStore.rotatingKinds.contains(kind) {
+            if unstampedIsDeliberate { return .land(supersedes: true, establishes: true) }
+            return holdsMaterial ? .refuse : .land(supersedes: false, establishes: false)
+        }
+        return .land(supersedes: ordering == .newer, establishes: false)
     }
 
     /// Land mesh-wide credential deletions (`ClientMsg.credentialRevoke` /
@@ -341,7 +429,13 @@ public struct CredentialProvider: Sendable {
     ///   than one the recipient chose. That holds for the proactive push, which *builds* the need
     ///   from a pinned kind and a learned key. A need that arrived over the wire satisfies
     ///   neither — answer those through `sealedEnvelope(answering:requestedBy:)` (slice-4 §3.3).
-    public func sealedEnvelope(for need: WireCredentialNeed) -> SealedCredentialEnvelope? {
+    ///
+    /// `forMacPeer` drops API keys this device holds only in its process environment. A peer Mac
+    /// would persist such a key in its own Keychain store, where no mesh-wide deletion can reach
+    /// the environment it came from. Runners still receive them, as before.
+    public func sealedEnvelope(
+        for need: WireCredentialNeed, forMacPeer: Bool = false
+    ) -> SealedCredentialEnvelope? {
         let tombstones = tombstoneReader()
         var records: [SealedCredentialRecord] = []
         // Iterating `need.kinds` is also what keeps `.hydrangeaProjectKeyBundle` out of every
@@ -349,6 +443,7 @@ public struct CredentialProvider: Sendable {
         // `revisedAt`, which the runner merge requires the outer record to match exactly.
         for kind in need.kinds {
             guard let plaintext = plaintext(for: kind) else { continue }
+            if forMacPeer, isEnvironmentOnly(kind) { continue }
             let updatedAt = freshness(of: kind)
             // Never provision a deleted kind from a lingering local copy (see `manifest`).
             guard !tombstones.suppresses(kind: kind, updatedAt: updatedAt) else { continue }
@@ -358,9 +453,23 @@ public struct CredentialProvider: Sendable {
             guard let box = try? SealedCredentialBox.seal(
                 plaintext, to: need.sealingPublicKey, additionalData: stub.additionalData)
             else { continue }
-            records.append(SealedCredentialRecord(kind: kind, updatedAt: updatedAt, box: box))
+            let revision = CredentialLineageStore.macSyncedKinds.contains(kind)
+                ? lineage.revision(of: kind) : nil
+            records.append(SealedCredentialRecord(
+                kind: kind, updatedAt: updatedAt, box: box, lineage: revision))
         }
         return records.isEmpty ? nil : SealedCredentialEnvelope(records: records)
+    }
+
+    /// Whether this device holds `kind` only through its process environment, with nothing in the
+    /// store a mesh-wide deletion could clear. Only the API-key kinds have an environment source.
+    private func isEnvironmentOnly(_ kind: CredentialKind) -> Bool {
+        switch kind {
+        case .anthropicAPIKey: return nonBlank(ControlAPIKeyStore.load()) == nil
+        case .openAIAPIKey: return nonBlank(CodexControlAPIKeyStore.load()) == nil
+        case .xaiAPIKey: return nonBlank(XAIControlAPIKeyStore.load()) == nil
+        default: return false
+        }
     }
 
     /// One authenticated requester as the *holding* device knows it — never as its need claims.
@@ -417,10 +526,14 @@ public struct CredentialProvider: Sendable {
                 ? recipient?.authorizesProjectKeys(sealingTo: need.sealingPublicKey) ?? false
                 : true
         }
-        guard authorized.count != need.kinds.count else { return sealedEnvelope(for: need) }
+        let forMacPeer = recipient?.kind == .mac
+        guard authorized.count != need.kinds.count else {
+            return sealedEnvelope(for: need, forMacPeer: forMacPeer)
+        }
         guard !authorized.isEmpty else { return nil }
-        return sealedEnvelope(for: WireCredentialNeed(
-            kinds: authorized, sealingPublicKey: need.sealingPublicKey))
+        return sealedEnvelope(
+            for: WireCredentialNeed(kinds: authorized, sealingPublicKey: need.sealingPublicKey),
+            forMacPeer: forMacPeer)
     }
 
     // MARK: - Local sources
