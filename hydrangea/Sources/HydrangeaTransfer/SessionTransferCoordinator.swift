@@ -15,7 +15,31 @@ public enum SessionTransferError: Error, Sendable, Equatable {
 public actor SessionTransferCoordinator {
     public struct Config: Sendable {
         public var window: Int
-        public init(window: Int = 4) { self.window = max(1, window) }
+        /// The longest the source waits for any single reply — the accept, a chunk ack, the
+        /// commit confirmation. The session is detached from the source for the whole transfer,
+        /// so a destination that stops answering must end the move rather than hide the session
+        /// indefinitely. Before the tombstone a timeout restores the session; after it, the move
+        /// is committed-but-unconfirmed and recovery finishes it.
+        public var replyTimeout: Duration
+        /// The wait for the reply to the final chunk and for `ready`, which the destination sends
+        /// only after staging the whole session (a git fetch and worktree add), so it is longer.
+        public var stagingTimeout: Duration
+        public init(
+            window: Int = 4,
+            replyTimeout: Duration = .seconds(120),
+            stagingTimeout: Duration = .seconds(600)
+        ) {
+            self.window = max(1, window)
+            self.replyTimeout = replyTimeout
+            self.stagingTimeout = stagingTimeout
+        }
+    }
+
+    /// What one wait on the reply stream produced.
+    private enum ReplyWait: Sendable {
+        case reply(TransferReply)
+        case closed
+        case timedOut
     }
 
     private let request: TransferRequest
@@ -29,9 +53,11 @@ public actor SessionTransferCoordinator {
     private var lease: TransferSourceLease?
     private var tombstonedAt: Date?
     private var sourceWasFinalized = false
+    private var offerSent = false
 
     private var pending: [TransferReply] = []
-    private var waiter: CheckedContinuation<TransferReply?, Never>?
+    private var waiter: CheckedContinuation<ReplyWait, Never>?
+    private var waiterGeneration: UInt64 = 0
     private var streamClosed = false
     private var pumpStarted = false
 
@@ -110,6 +136,10 @@ public actor SessionTransferCoordinator {
                 }
                 throw SessionTransferError.committedButUnconfirmed
             }
+            // The destination may be staging this transfer, or still admitting the offer; either
+            // way it holds locks for it. Tell it the move is off so it discards and releases them
+            // instead of waiting for a relaunch to find the stale row. Harmless after a reject.
+            if offerSent { await channel.send(.transferCancel(transferID)) }
             await payloadDelegate.releaseTransferSourceLease(TransferSourceLeaseRelease(
                 leaseID: acquired.leaseID, transferID: transferID, sessionID: request.sessionID,
                 outcome: .restore(TransferSourceRestore(
@@ -122,6 +152,7 @@ public actor SessionTransferCoordinator {
 
     private func drive(now: Date) async throws -> TransferCompletion {
         guard let package else { throw SessionTransferError.unexpectedReply }
+        offerSent = true
         await channel.send(.transferOffer(package.offer))
         let accept = try await expectAccept()
 
@@ -135,18 +166,20 @@ public actor SessionTransferCoordinator {
             }
             backendResume[cursor.itemID] = cursor.nextChunkIndex
         }
-        for identity in package.streamOrder {
+        let streamed = package.streamOrder.filter { identity in
             switch identity {
-            case .legacy(let kind) where accept.alreadyHaveItems.contains(kind): continue
-            case .backendPayload(let itemID) where skipped.contains(itemID): continue
-            default: break
+            case .legacy(let kind): !accept.alreadyHaveItems.contains(kind)
+            case .backendPayload(let itemID): !skipped.contains(itemID)
             }
+        }
+        for identity in streamed {
             let resume: Int
             switch identity {
             case .legacy(let kind): resume = accept.resumeFrom[kind] ?? 0
             case .backendPayload(let itemID): resume = backendResume[itemID] ?? 0
             }
-            try await streamItem(identity, resumeFrom: resume)
+            try await streamItem(
+                identity, resumeFrom: resume, isFinalItem: identity == streamed.last)
         }
 
         try await persistence.updateTransferState(transferID: transferID, to: .awaitingReady, at: now)
@@ -229,7 +262,9 @@ public actor SessionTransferCoordinator {
                 baseSHA: lease.worktree.baseSHA))
     }
 
-    private func streamItem(_ identity: TransferItemIdentity, resumeFrom: Int) async throws {
+    private func streamItem(
+        _ identity: TransferItemIdentity, resumeFrom: Int, isFinalItem: Bool
+    ) async throws {
         guard let package, let item = package.item(identity),
               resumeFrom >= 0, resumeFrom <= item.chunkCount
         else { throw SessionTransferError.unexpectedReply }
@@ -237,6 +272,11 @@ public actor SessionTransferCoordinator {
         defer { try? handle.close() }
         if resumeFrom > 0 { try handle.seek(toOffset: UInt64(resumeFrom * TransferChunk.maxDataBytes)) }
 
+        // The destination acks the transfer's very last chunk only after staging the session.
+        func timeout(forAckOf chunkIndex: Int) -> Duration {
+            isFinalItem && chunkIndex == item.chunkCount - 1
+                ? config.stagingTimeout : config.replyTimeout
+        }
         var unacked: [Int] = []
         var index = resumeFrom
         while index < item.chunkCount {
@@ -248,12 +288,15 @@ public actor SessionTransferCoordinator {
             unacked.append(index)
             index += 1
             while unacked.count >= config.window {
-                try await expectAck(identity: identity, chunkIndex: unacked.removeFirst())
+                let acked = unacked.removeFirst()
+                try await expectAck(
+                    identity: identity, chunkIndex: acked, within: timeout(forAckOf: acked))
             }
         }
         while let first = unacked.first {
             unacked.removeFirst()
-            try await expectAck(identity: identity, chunkIndex: first)
+            try await expectAck(
+                identity: identity, chunkIndex: first, within: timeout(forAckOf: first))
         }
     }
 
@@ -267,59 +310,81 @@ public actor SessionTransferCoordinator {
         }
     }
     private func enqueue(_ reply: TransferReply) {
-        if let waiter { self.waiter = nil; waiter.resume(returning: reply) }
+        if let waiter { self.waiter = nil; waiter.resume(returning: .reply(reply)) }
         else { pending.append(reply) }
     }
     private func closeStream() {
         streamClosed = true
-        if let waiter { self.waiter = nil; waiter.resume(returning: nil) }
+        if let waiter { self.waiter = nil; waiter.resume(returning: .closed) }
     }
-    private func nextReply() async -> TransferReply? {
-        if !pending.isEmpty { return pending.removeFirst() }
-        if streamClosed { return nil }
+    /// Resumes the waiter armed as `generation` with a timeout, unless a reply or the stream's
+    /// end already resumed it (a later wait carries a later generation).
+    private func expireWaiter(_ generation: UInt64) {
+        guard generation == waiterGeneration, let waiter else { return }
+        self.waiter = nil
+        waiter.resume(returning: .timedOut)
+    }
+    private func nextReply(within timeout: Duration) async -> ReplyWait {
+        if !pending.isEmpty { return .reply(pending.removeFirst()) }
+        if streamClosed { return .closed }
+        waiterGeneration &+= 1
+        let generation = waiterGeneration
+        let timer = Task { [weak self] in
+            guard (try? await Task.sleep(for: timeout)) != nil else { return }
+            await self?.expireWaiter(generation)
+        }
+        defer { timer.cancel() }
         return await withCheckedContinuation { waiter = $0 }
     }
 
+    private static let unresponsiveMessage = "the other Mac stopped responding"
+
     private func expectAccept() async throws -> TransferAccept {
-        switch await nextReply() {
-        case .accept(let value) where value.transferID == transferID: return value
-        case .reject(let rejection): throw normalized(rejection)
-        case .disconnected(let why): throw SessionTransferError.disconnected(why)
-        case .none: throw SessionTransferError.disconnected("closed")
+        switch await nextReply(within: config.replyTimeout) {
+        case .reply(.accept(let value)) where value.transferID == transferID: return value
+        case .reply(.reject(let rejection)): throw normalized(rejection)
+        case .reply(.disconnected(let why)): throw SessionTransferError.disconnected(why)
+        case .closed: throw SessionTransferError.disconnected("closed")
+        case .timedOut: throw SessionTransferError.disconnected(Self.unresponsiveMessage)
         default: throw SessionTransferError.unexpectedReply
         }
     }
-    private func expectAck(identity: TransferItemIdentity, chunkIndex: Int) async throws {
+    private func expectAck(
+        identity: TransferItemIdentity, chunkIndex: Int, within timeout: Duration
+    ) async throws {
         while true {
-            switch await nextReply() {
-            case .chunkAck(let ack)
+            switch await nextReply(within: timeout) {
+            case .reply(.chunkAck(let ack))
                 where ack.transferID == transferID && ack.kind == identity.kind
                     && ack.itemID == identity.itemID && ack.chunkIndex == chunkIndex:
                 return
-            case .chunkAck:
+            case .reply(.chunkAck):
                 continue
-            case .reject(let rejection): throw normalized(rejection)
-            case .disconnected(let why): throw SessionTransferError.disconnected(why)
-            case .none: throw SessionTransferError.disconnected("closed")
+            case .reply(.reject(let rejection)): throw normalized(rejection)
+            case .reply(.disconnected(let why)): throw SessionTransferError.disconnected(why)
+            case .closed: throw SessionTransferError.disconnected("closed")
+            case .timedOut: throw SessionTransferError.disconnected(Self.unresponsiveMessage)
             default: throw SessionTransferError.unexpectedReply
             }
         }
     }
     private func expectReady() async throws {
-        switch await nextReply() {
-        case .ready(let id) where id == transferID: return
-        case .reject(let rejection): throw normalized(rejection)
-        case .disconnected(let why): throw SessionTransferError.disconnected(why)
-        case .none: throw SessionTransferError.disconnected("closed")
+        switch await nextReply(within: config.stagingTimeout) {
+        case .reply(.ready(let id)) where id == transferID: return
+        case .reply(.reject(let rejection)): throw normalized(rejection)
+        case .reply(.disconnected(let why)): throw SessionTransferError.disconnected(why)
+        case .closed: throw SessionTransferError.disconnected("closed")
+        case .timedOut: throw SessionTransferError.disconnected(Self.unresponsiveMessage)
         default: throw SessionTransferError.unexpectedReply
         }
     }
     private func expectCommitted() async throws {
-        switch await nextReply() {
-        case .committed(let id) where id == transferID: return
-        case .reject(let rejection): throw normalized(rejection)
-        case .disconnected(let why): throw SessionTransferError.disconnected(why)
-        case .none: throw SessionTransferError.disconnected("closed")
+        switch await nextReply(within: config.replyTimeout) {
+        case .reply(.committed(let id)) where id == transferID: return
+        case .reply(.reject(let rejection)): throw normalized(rejection)
+        case .reply(.disconnected(let why)): throw SessionTransferError.disconnected(why)
+        case .closed: throw SessionTransferError.disconnected("closed")
+        case .timedOut: throw SessionTransferError.disconnected(Self.unresponsiveMessage)
         default: throw SessionTransferError.unexpectedReply
         }
     }

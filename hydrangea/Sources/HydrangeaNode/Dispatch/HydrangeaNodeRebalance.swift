@@ -10,19 +10,30 @@ public struct HydrangeaRebalanceCandidate: Codable, Sendable, Equatable {
     public let projectID: ProjectID
     public let backend: BackendID?
     public let originDeviceID: String
+    /// The device this session last arrived from by session transfer, if any. The rebalancer
+    /// never moves a session back there: that transfer was a placement decision (usually the
+    /// user's), and undoing it on the next sweep bounces the session between the two devices.
+    public let arrivedFromDeviceID: String?
+    /// When that transfer landed. Durable, unlike the in-memory cooldown, so a relaunch cannot
+    /// reopen the window `HydrangeaNode.rebalanceArrivalHold` keeps closed.
+    public let arrivedAt: Date?
 
     public init(
         sessionID: SessionID,
         title: String,
         projectID: ProjectID,
         backend: BackendID?,
-        originDeviceID: String
+        originDeviceID: String,
+        arrivedFromDeviceID: String? = nil,
+        arrivedAt: Date? = nil
     ) {
         self.sessionID = sessionID
         self.title = title
         self.projectID = projectID
         self.backend = backend
         self.originDeviceID = originDeviceID
+        self.arrivedFromDeviceID = arrivedFromDeviceID
+        self.arrivedAt = arrivedAt
     }
 }
 
@@ -57,6 +68,9 @@ public struct HydrangeaRebalanceDiagnostics: Sendable, Equatable {
 
 public extension HydrangeaNode {
     static let rebalanceCooldown: TimeInterval = 120
+    /// How long a session that just arrived by transfer stays where it landed. A transfer is a
+    /// deliberate placement; the rebalancer must not overrule it on the next presence change.
+    static let rebalanceArrivalHold: TimeInterval = 30 * 60
 
     /// The rebalancer's live state, for the app's mesh diagnostics. Read-only, and taken on this
     /// actor from the same clock the sweep stamps with, so a remaining interval reported here is
@@ -131,6 +145,10 @@ extension HydrangeaNode {
            now.timeIntervalSince(last) < Self.rebalanceCooldown {
             return
         }
+        if let arrivedAt = candidate.arrivedAt,
+           now.timeIntervalSince(arrivedAt) < Self.rebalanceArrivalHold {
+            return
+        }
         guard let selfDeviceID = serverDependencies.ownerDeviceIDProvider.value() else { return }
         let local = await delegate.presenceCard()
         guard let project = local.projects.first(where: {
@@ -159,7 +177,8 @@ extension HydrangeaNode {
             // and compatibility delegates usable; any persisted row, including null, wins.
             originDeviceID = candidate.originDeviceID
         }
-        let excluded: Set<String> = [selfDeviceID, originDeviceID]
+        var excluded: Set<String> = [selfDeviceID, originDeviceID]
+        if let arrivedFrom = candidate.arrivedFromDeviceID { excluded.insert(arrivedFrom) }
         // A between-turn move is never an acquisition, so `rebalanceTarget` ranks in
         // `.holderOnly` and is asked for no pin. Readiness still applies — it is shared tier
         // eligibility, not a dispatch-only prefilter — so the facts join happens here too, and

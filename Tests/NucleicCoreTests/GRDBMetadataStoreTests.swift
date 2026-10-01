@@ -721,6 +721,36 @@ struct GRDBMetadataStoreTests {
         #expect(try await store.loadSessions(projectID: project.id).count == 1)
     }
 
+    @Test func sessionReturningToAMacItLeftReplacesItsMovedTombstone() async throws {
+        let store = try GRDBMetadataStore(path: nil)
+        let project = makeProject()
+        try await store.saveProject(project)
+        let session = makeSession(projectID: project.id)
+        try await store.saveSession(session)
+        // The session left this Mac for host-B: its row here is now a "Moved to" tombstone.
+        try await store.tombstoneSession(
+            id: session.id, movedToDeviceID: "host-B", at: now.addingTimeInterval(60))
+
+        // It comes back from host-B.
+        var returning = session
+        returning.status = .awaitingInput
+        returning.title = "fix bug, continued on host-B"
+        returning.arrivedFromDeviceID = "host-B"
+        returning.arrivedAt = now.addingTimeInterval(120)
+        try await store.beginTransfer(SessionTransferLock(
+            transferID: "back", sessionID: session.id, direction: .inbound, peerDeviceID: "host-B",
+            state: .ready, createdAt: now, updatedAt: now))
+        try await store.activateTransferredSession(returning, transferID: "back")
+
+        let loaded = try #require(try await store.loadSession(id: session.id))
+        #expect(loaded.archived == false)
+        #expect(loaded.movedToDeviceID == nil)
+        #expect(loaded.title == "fix bug, continued on host-B")
+        #expect(loaded.arrivedFromDeviceID == "host-B")
+        #expect(try await store.transfer(transferID: "back")?.state == .activated)
+        #expect(try await store.loadSessions(projectID: project.id).count == 1)
+    }
+
     @Test func ordinarySessionSavesCannotOverwriteHydrangeaAttribution() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(
             "grdb-hydrangea-attribution-\(UUID().uuidString)", isDirectory: true)

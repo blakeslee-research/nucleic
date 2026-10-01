@@ -25191,6 +25191,9 @@ extension AppStore: SyncHostBridge {
         let events = (try? TranscriptReader(url: URL(fileURLWithPath: session.transcriptPath)).read().events) ?? []
         guard let controller = reconstructController(for: session, in: project, events: events) else { return }
         controllers[session.id] = controller
+        // A session returning to a Mac it once left would otherwise keep its old "Moved to"
+        // record here until its first event.
+        persistedSessionRecords[session.id] = session
         namedSessions.insert(session.id)
         await observe(controller, session.id)
         let summary = SessionSummary(session, pendingApprovalCount: 0)
@@ -25424,6 +25427,11 @@ extension AppStore: SyncHostBridge {
         transferSourceLeaseContexts[leaseID] = TransferSourceLeaseContext(
             controller: controller, removedSummary: removedSummary, wasOpen: wasOpen,
             projectID: project.id, title: session.title)
+        // Logged here rather than by each caller: a rebalance move never passes `moveSession`,
+        // and from this point until the lease is released the session is off every list.
+        meshDiag(.transfer,
+            "transfer out: \"\(session.title)\" detached for \(meshHostLabel(request.destinationDeviceID))",
+            detail: "id \(request.transferID.prefix(8))")
         return TransferSourceLeaseAcquisition(eligibility: .eligible, lease: lease)
     }
 
@@ -25431,7 +25439,10 @@ extension AppStore: SyncHostBridge {
         guard let context = transferSourceLeaseContexts.removeValue(forKey: release.leaseID)
         else { return }
         switch release.outcome {
-        case .restore:
+        case .restore(let restore):
+            meshDiag(.transfer, level: .warning,
+                "transfer out: \"\(context.title)\" restored here — \(restore.message)",
+                detail: "id \(release.transferID.prefix(8)) · \(restore.failureCode)")
             controllers[release.sessionID] = context.controller
             await observe(context.controller, release.sessionID)
             if let removedSummary = context.removedSummary { upsertSummary(removedSummary) }
@@ -28716,7 +28727,9 @@ extension AppStore: SyncHostBridge {
                 title: session.title,
                 projectID: project.id,
                 backend: session.backend,
-                originDeviceID: originDeviceID))
+                originDeviceID: originDeviceID,
+                arrivedFromDeviceID: session.arrivedFromDeviceID,
+                arrivedAt: session.arrivedAt))
         }
         return candidates.sorted { $0.sessionID.rawValue < $1.sessionID.rawValue }
     }
