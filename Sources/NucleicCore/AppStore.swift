@@ -15267,13 +15267,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// `startChatDirect`: the verb answers with the created session's id, which is what lets the
     /// send reveal the new chat the way a local send does instead of leaving the user on the
     /// previous view until a broadcast happens to arrive. It also carries everything the composer
-    /// resolved — base branch, worktree choice, attachments, Intelligence stop — because the
-    /// owner's `remoteStartChat` has always honoured those; the composer simply had nowhere to put
-    /// them. An owner that predates `canStartChatDirect` still gets the silent legacy `startChat`.
+    /// resolved — base branch, worktree choice, attachments, Intelligence stop and the purpose it
+    /// was routed on — because the owner's `remoteStartChat` has always honoured those; the
+    /// composer simply had nowhere to put them. An owner that predates `canStartChatDirect` still
+    /// gets the silent legacy `startChat`.
     @discardableResult
     public func startRemoteChat(
         in project: ProjectSummary, message: String,
         model: String? = nil, effort: String? = nil, intelligence: Int? = nil,
+        purpose: PromptPurpose? = nil,
         auto: Bool = false,
         base: GitRef? = nil, useWorktree: Bool = true, worktreeMode: WorktreeMode? = nil,
         ship: Bool? = nil, runOnMesh: Bool = false, runHere: Bool = false,
@@ -15315,7 +15317,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 hydrangeaOriginDeviceID: runOnMesh ? hostID : nil,
                 intelligence: intelligence,
                 ship: ship, worktreeMode: worktreeMode?.rawValue,
-                startOnRequestingDevice: runHere)
+                startOnRequestingDevice: runHere,
+                purpose: purpose?.rawValue)
         }
         guard meshPeers.first(where: { $0.deviceID == hostID })?.canStartChatDirect == true else {
             // A peer from before the direct verb: the legacy arm starts the chat and reports
@@ -15376,7 +15379,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 clearPendingNewChat()
                 openSessionID = sessionID
             } else {
-                revealRemoteSession(sessionID, on: hostID, in: project)
+                revealRemoteSession(
+                    sessionID, on: hostID, in: project, model: model, effort: effort,
+                    intelligence: intelligence, purpose: purpose)
             }
         }
         return sessionID
@@ -15394,19 +15399,34 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// from what the start already knows, which switches the pane on this turn.
     /// `streamRemoteSession`'s snapshot replaces the placeholder with the owner's own summary the
     /// moment it arrives, so the header settles on the real title a moment later.
+    ///
+    /// The placeholder carries the route the composer sent with (pair, stop, purpose and the
+    /// pair's backend). The detail view seeds its Intelligence rail once per chat, from whatever
+    /// record it opens with. A placeholder without those facts showed the app default model and
+    /// put the rail at a stop inferred from it, and the owner's real summary didn't re-seed it.
     private func revealRemoteSession(
-        _ id: SessionID, on hostID: String, in project: ProjectSummary
+        _ id: SessionID, on hostID: String, in project: ProjectSummary,
+        model: String? = nil, effort: String? = nil,
+        intelligence: Int? = nil, purpose: PromptPurpose? = nil
     ) {
         if remoteSessionLocation(id) != nil {
             openSessionID = id          // the didSet routes it to its owner
             return
         }
         let title = openPendingNewChat?.title ?? "New chat"
+        // A stop without a purpose isn't routing provenance. The owner records a manual pick as
+        // unrouted, so the placeholder does the same and the rail infers the stop from the pair.
+        let routed = purpose != nil && intelligence != nil
         openRemoteSession(
             WireSessionSummary(
                 sessionID: id, projectID: project.id.rawValue, projectName: project.name,
-                backend: .claudeCode, status: .running, title: title, branch: "",
-                lastSeq: 0, diffStat: nil, updatedAt: now()),
+                backend: model.flatMap(BackendID.forModel) ?? .claudeCode,
+                status: .running, title: title, branch: "",
+                lastSeq: 0, diffStat: nil,
+                model: model, effort: effort,
+                routedLevel: routed ? intelligence : nil,
+                routedPurpose: routed ? purpose?.rawValue : nil,
+                updatedAt: now()),
             on: hostID)
     }
 
@@ -26069,7 +26089,8 @@ extension AppStore: SyncHostBridge {
             ship: request.ship,
             worktreeMode: request.worktreeMode,
             sshOverCloudflared: request.sshOverCloudflared
-                ?? project.effectiveSandbox?.sshOverCloudflared)
+                ?? project.effectiveSandbox?.sshOverCloudflared,
+            purpose: request.purpose)
         do {
             let outcome = try await lease.startDirectChat(
                 forwarded,
@@ -26275,6 +26296,20 @@ extension AppStore: SyncHostBridge {
            intelligenceRoutingEnabled,
            !OrchestrationMode.isOrchestra(effort)
         {
+            // The requester's classifier already named the purpose it routed on. Re-classifying
+            // here with the heuristic alone recorded a different purpose whenever the heuristic
+            // disagreed with the composer's model-backed verdict, and the chat's rail then routed
+            // every later stop on a purpose the user never saw.
+            if let raw = request.purpose, let purpose = PromptPurpose(rawValue: raw) {
+                return (
+                    model, effort,
+                    RoutingNote(
+                        purpose: purpose,
+                        level: level,
+                        reason: "Remote Intelligence preview selected \(model) · \(effort). "
+                            + "Classified by the requesting composer: "
+                            + purpose.displayName.lowercased()))
+            }
             let text = request.message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? "Work with the attached files: "
                     + request.attachments.map(\.filename).joined(separator: ", ")
