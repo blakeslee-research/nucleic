@@ -1282,10 +1282,15 @@ extension AppStore: HydrangeaCredentialDelegate {
     ) async -> HydrangeaCredentialLandingResult {
         let deviceID = credentialProviderDeviceID
         let landed = await Task.detached(priority: .userInitiated) {
+            // An update always comes from a host — a peer Mac's push or a runner's mirror-back,
+            // never a phone — so an unstamped key here is an offer, not the user setting it.
             CredentialProvider(deviceID: deviceID, tombstones: tombstones)
-                .landUpdate(envelope)
+                .landUpdate(envelope, unstampedKeysAreDeliberate: false)
         }.value
-        if !landed.isEmpty { noteCredentialUpdateLanded(landed) }
+        if !landed.isEmpty {
+            noteCredentialUpdateLanded(landed)
+            await providerCredentialsLanded(landed)
+        }
         return HydrangeaCredentialLandingResult(landedKinds: landed)
     }
 

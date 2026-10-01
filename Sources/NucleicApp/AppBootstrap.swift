@@ -68,6 +68,9 @@ enum AppBootstrap {
         StartupSignposts.end(.hydration)
         store.startQuotaPolling()
         store.startStatusPolling()
+        // Provider logins converge across the user's Macs: push on change, and elect the one Mac
+        // that rotates the shared Claude refresh token.
+        store.startProviderCredentialSync()
         // Per-project GitHub state (PRs, checks, reviews, Actions runs) on a 60s
         // cadence. Starts after `loadProjects()` above, so the first pass already has
         // the project list to fan out over.

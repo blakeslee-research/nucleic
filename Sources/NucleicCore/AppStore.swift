@@ -1493,7 +1493,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// backend factory hands to each `ClaudeCodeBackend`, so lifecycle stays consistent.
     private let containerManager: ContainerManager?
     /// Serialized owner of Claude subscription refresh and browser login.
-    private let claudeCredentialBroker: ClaudeCredentialBroker?
+    let claudeCredentialBroker: ClaudeCredentialBroker?
     private let codexCredentialBroker: CodexCredentialBroker?
     private let grokCredentialBroker: GrokCredentialBroker?
     /// Runs remote sign-in attempts a device begins over the wire (remote agent sign-in,
@@ -4188,6 +4188,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             await noteToOpenSession(
                 "Claude sign-in complete — retry your message to continue.", icon: "checkmark.seal.fill")
             await rebroadcastAgentAuthStatus()
+            providerCredentialEstablished(.claudeOAuth)
         case .failed(let message):
             lastError = message
             await noteToOpenSession(message, icon: "exclamationmark.triangle.fill")
@@ -4213,6 +4214,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             await noteToOpenSession(
                 "Codex sign-in complete \u{2014} retry your message to continue.", icon: "checkmark.seal.fill")
             await rebroadcastAgentAuthStatus()
+            providerCredentialEstablished(.codexAuth)
         case .failed(let message):
             lastError = message
             await noteToOpenSession(message, icon: "exclamationmark.triangle.fill")
@@ -4244,6 +4246,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             await noteToOpenSession(
                 "Grok sign-in complete \u{2014} retry your message to continue.", icon: "checkmark.seal.fill")
             await rebroadcastAgentAuthStatus()
+            providerCredentialEstablished(.grokAuth)
         case .failed(let message):
             lastError = message
             await noteToOpenSession(message, icon: "exclamationmark.triangle.fill")
@@ -15267,13 +15270,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// `startChatDirect`: the verb answers with the created session's id, which is what lets the
     /// send reveal the new chat the way a local send does instead of leaving the user on the
     /// previous view until a broadcast happens to arrive. It also carries everything the composer
-    /// resolved — base branch, worktree choice, attachments, Intelligence stop — because the
-    /// owner's `remoteStartChat` has always honoured those; the composer simply had nowhere to put
-    /// them. An owner that predates `canStartChatDirect` still gets the silent legacy `startChat`.
+    /// resolved — base branch, worktree choice, attachments, Intelligence stop and the purpose it
+    /// was routed on — because the owner's `remoteStartChat` has always honoured those; the
+    /// composer simply had nowhere to put them. An owner that predates `canStartChatDirect` still
+    /// gets the silent legacy `startChat`.
     @discardableResult
     public func startRemoteChat(
         in project: ProjectSummary, message: String,
         model: String? = nil, effort: String? = nil, intelligence: Int? = nil,
+        purpose: PromptPurpose? = nil,
         auto: Bool = false,
         base: GitRef? = nil, useWorktree: Bool = true, worktreeMode: WorktreeMode? = nil,
         ship: Bool? = nil, runOnMesh: Bool = false, runHere: Bool = false,
@@ -15315,7 +15320,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 hydrangeaOriginDeviceID: runOnMesh ? hostID : nil,
                 intelligence: intelligence,
                 ship: ship, worktreeMode: worktreeMode?.rawValue,
-                startOnRequestingDevice: runHere)
+                startOnRequestingDevice: runHere,
+                purpose: purpose?.rawValue)
         }
         guard meshPeers.first(where: { $0.deviceID == hostID })?.canStartChatDirect == true else {
             // A peer from before the direct verb: the legacy arm starts the chat and reports
@@ -15376,7 +15382,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 clearPendingNewChat()
                 openSessionID = sessionID
             } else {
-                revealRemoteSession(sessionID, on: hostID, in: project)
+                revealRemoteSession(
+                    sessionID, on: hostID, in: project, model: model, effort: effort,
+                    intelligence: intelligence, purpose: purpose)
             }
         }
         return sessionID
@@ -15394,19 +15402,34 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// from what the start already knows, which switches the pane on this turn.
     /// `streamRemoteSession`'s snapshot replaces the placeholder with the owner's own summary the
     /// moment it arrives, so the header settles on the real title a moment later.
+    ///
+    /// The placeholder carries the route the composer sent with (pair, stop, purpose and the
+    /// pair's backend). The detail view seeds its Intelligence rail once per chat, from whatever
+    /// record it opens with. A placeholder without those facts showed the app default model and
+    /// put the rail at a stop inferred from it, and the owner's real summary didn't re-seed it.
     private func revealRemoteSession(
-        _ id: SessionID, on hostID: String, in project: ProjectSummary
+        _ id: SessionID, on hostID: String, in project: ProjectSummary,
+        model: String? = nil, effort: String? = nil,
+        intelligence: Int? = nil, purpose: PromptPurpose? = nil
     ) {
         if remoteSessionLocation(id) != nil {
             openSessionID = id          // the didSet routes it to its owner
             return
         }
         let title = openPendingNewChat?.title ?? "New chat"
+        // A stop without a purpose isn't routing provenance. The owner records a manual pick as
+        // unrouted, so the placeholder does the same and the rail infers the stop from the pair.
+        let routed = purpose != nil && intelligence != nil
         openRemoteSession(
             WireSessionSummary(
                 sessionID: id, projectID: project.id.rawValue, projectName: project.name,
-                backend: .claudeCode, status: .running, title: title, branch: "",
-                lastSeq: 0, diffStat: nil, updatedAt: now()),
+                backend: model.flatMap(BackendID.forModel) ?? .claudeCode,
+                status: .running, title: title, branch: "",
+                lastSeq: 0, diffStat: nil,
+                model: model, effort: effort,
+                routedLevel: routed ? intelligence : nil,
+                routedPurpose: routed ? purpose?.rawValue : nil,
+                updatedAt: now()),
             on: hostID)
     }
 
@@ -20850,12 +20873,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             guard !key.isEmpty else { return nil }
             return WireCredentialNeed(kinds: vault.missingKinds(), sealingPublicKey: key)
         }
-        // A cockpit Mac asks for exactly one kind: the user's Managed Git identity, which converges
-        // across their own Macs rather than only flowing device → runner (Settings ▸ Git, carrying
-        // the Nucleic-managed key when there is one). A peer Mac answers with its bundle and
-        // `CredentialProvider.landUpdate` merges it newest-revision-wins, so asking is safe even
-        // when this Mac is already configured. A phone answers nothing — `PhoneCredentialVault`
-        // seals only kinds it actually holds, and it never holds a Git identity.
+        // A cockpit Mac asks for what converges across the user's own Macs rather than only flowing
+        // device → runner: the Managed Git identity (Settings ▸ Git, carrying the Nucleic-managed
+        // key when there is one) and the provider logins. A peer Mac answers with what it holds and
+        // `CredentialProvider.landUpdate` merges each newest-revision-wins (provider logins by
+        // sign-in lineage first), so asking is safe even when this Mac is already configured. A
+        // phone answers only with the rotating logins it mirrors, which land unstamped under the
+        // same newest-token rule a runner's mirror-back uses; it never holds a Git identity.
         //
         // The push exists regardless of the ask: it advertises this device's sealing key so a phone
         // can push an API key at it, landing through the same `landUpdate` into the Keychain stores.
@@ -20866,7 +20890,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             CredentialProvider(deviceID: deviceID).sealingPublicKey
         }.value
         guard !key.isEmpty else { return nil }
-        return WireCredentialNeed(kinds: [.gitCredentialBundle], sealingPublicKey: key)
+        return WireCredentialNeed(
+            kinds: [.gitCredentialBundle] + CredentialLineageStore.macSyncedKinds,
+            sealingPublicKey: key)
     }
 
     /// A connected device offered AFM execution (HYDRANGEA_RUNNER §5) — enroll it in the mesh
@@ -20947,13 +20973,42 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // the Settings UI reads (plus the newest-wins OAuth landings the mirror-back shares).
         // Keychain writes hop off the main actor, like every other credential touch.
         let hostDeviceID = syncHostID ?? syncHostName
+        let senderKind = pairedDevices.first { $0.deviceID == deviceID }?.kind
+        let admitted = Self.cockpitAdmissibleProvision(envelope, senderKind: senderKind)
+        // Only a phone's unstamped key is the user setting it; a Mac's is an offer (see
+        // `CredentialProvider.landingDecision`).
+        let deliberate = senderKind != .mac
         let landed = await Task.detached(priority: .userInitiated) {
             CredentialProvider(deviceID: hostDeviceID, tombstones: tombstones)
-                .landUpdate(envelope)
+                .landUpdate(admitted, unstampedKeysAreDeliberate: deliberate)
         }.value
         guard !landed.isEmpty else { return }
         print("nucleic: credential \(landed.map(\.rawValue).joined(separator: ", ")) set by device \(deviceID.prefix(8))")
         await rebroadcastAgentAuthStatus()
+        await providerCredentialsLanded(landed)
+    }
+
+    /// What a cockpit Mac lands from a client's provision. A Mac answers this Mac's
+    /// `credentialNeeded` with its provider logins, and lands in full. A phone's rotating logins are
+    /// only mirrors of what some Mac already sent it, so they are dropped; a phone's static API key
+    /// is a deliberate set (REMOTE_AGENT_LOGIN §8) and still lands. Any other sender (a runner
+    /// dialling in, an unknown device) lands no provider login at all: this Mac asking for them must
+    /// not turn a runner's environment key into a deliberate set that spreads to every Mac.
+    static func cockpitAdmissibleProvision(
+        _ envelope: SealedCredentialEnvelope, senderKind: PeerKind?
+    ) -> SealedCredentialEnvelope {
+        switch senderKind {
+        case .mac?:
+            return envelope
+        case .iphone?:
+            return SealedCredentialEnvelope(records: envelope.records.filter {
+                !CredentialLineageStore.rotatingKinds.contains($0.kind)
+            })
+        default:
+            return SealedCredentialEnvelope(records: envelope.records.filter {
+                !CredentialLineageStore.macSyncedKinds.contains($0.kind)
+            })
+        }
     }
 
     /// Land a Hydrangea project-key bundle this runner was sealed (slice-4 §3.3, §4.3).
@@ -22129,6 +22184,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         var descriptors: [CredentialKind: Date] = [:]
     }
     private var deviceCredentialManifests: [String: DeviceCredentialRecord] = [:]
+
+    /// Devices whose last credential manifest said they hold `kind`.
+    func credentialManifestAdvertisers(of kind: CredentialKind) -> Set<String> {
+        Set(deviceCredentialManifests.compactMap { $0.value.descriptors[kind] == nil ? nil : $0.key })
+    }
     /// Delivery is two-phase: handing ciphertext to a connection records `pending`; only the
     /// authenticated runner's next manifest can turn that into `acked`, using the durable revision
     /// it reports for this Mac's producer id. Pending never suppresses a resend.
@@ -22956,6 +23016,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
     }
 
+    /// Mac-to-Mac provider-login sync (`AppStore+ProviderCredentialSync.swift`).
+    @ObservationIgnored var providerCredentialPushTask: Task<Void, Never>?
+    @ObservationIgnored var providerCredentialSweepTask: Task<Void, Never>?
+    /// In-process hashes of the provider logins this Mac held at the last sweep; nil until the first
+    /// sweep records a baseline. Only compared within one run, so `Hasher`'s per-launch seed is
+    /// irrelevant.
+    @ObservationIgnored var providerCredentialDigests: [CredentialKind: Int]?
     @ObservationIgnored private var managedCredentialSyncRunning = false
     @ObservationIgnored private var managedCredentialSyncPending = false
     @ObservationIgnored private var managedCredentialSyncRetryTask: Task<Void, Never>?
@@ -23057,9 +23124,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Recipients are filtered to devices that own sessions — Macs and cloud runners — and then
     /// branched on their *exact* kind, because the two bundles have different audiences:
     ///
-    /// - `.mac`: the Managed Git identity only. Another Mac already recovers project keys from
-    ///   synchronizable iCloud Keychain, so a second copy over the mesh would create a competing
-    ///   producer and broaden exposure for no recovery it doesn't already have.
+    /// - `.mac`: the Managed Git identity and the provider logins (`CredentialLineageStore`
+    ///   `.macSyncedKinds`), so every one of the user's Macs can run every provider the user signed
+    ///   in to anywhere. Not project keys: another Mac already recovers those from synchronizable
+    ///   iCloud Keychain, so a second copy over the mesh would create a competing producer and
+    ///   broaden exposure for no recovery it doesn't already have.
     /// - `.cloud`: the Managed Git identity *and* the Hydrangea project keys — a headless runner
     ///   has no Keychain to recover from, so this push is the only way it can ever materialize.
     /// - everything else, phones included: neither. A phone holds no Git identity and must never
@@ -23079,16 +23148,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// peer's inbound link happens to be down, it converges instead on its next connect, when our
     /// `credentialNeeded` asks it for the same kind.
     /// The recipient rule of §3.3, in one place so it is testable and cannot drift between the
-    /// proactive push and any later caller: a `.mac` gets the Managed Git identity only, a
-    /// `.cloud` runner also gets the project-key bundle when this device has one to offer, and
-    /// every other kind — phones included — gets neither. Deliberately an exact-kind switch:
+    /// proactive push and any later caller: a `.mac` gets the Managed Git identity and the provider
+    /// logins, a `.cloud` runner gets the Managed Git identity plus the project-key bundle when this
+    /// device has one to offer (its provider logins arrive through its own `credentialNeeded`), and
+    /// every other kind — phones included — gets none of them. Deliberately an exact-kind switch:
     /// `PeerKind.canOwnSessions` groups `.mac` with `.cloud`, which is precisely the distinction
     /// that must not be collapsed here.
     static func managedCredentialKinds(
         for peerKind: PeerKind, offeringProjectKeys: Bool
     ) -> [CredentialKind] {
         switch peerKind {
-        case .mac: return [.gitCredentialBundle]
+        case .mac: return [.gitCredentialBundle] + CredentialLineageStore.macSyncedKinds
         case .cloud:
             return offeringProjectKeys
                 ? [.gitCredentialBundle, .hydrangeaProjectKeyBundle]
@@ -23097,7 +23167,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
     }
 
-    private func syncManagedCredentialsToPeers(only deviceID: String? = nil) async {
+    func syncManagedCredentialsToPeers(only deviceID: String? = nil) async {
         guard let host = syncHost else { return }
         let kindByDevice = Dictionary(
             pairedDevices.filter { $0.kind.canOwnSessions }.map { ($0.deviceID, $0.kind) },
@@ -23130,10 +23200,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             }
             let need = WireCredentialNeed(
                 kinds: recipient.kinds, sealingPublicKey: recipient.sealingKey)
+            let forMacPeer = kindByDevice[recipient.deviceID] == .mac
             let envelope = await Task.detached(priority: .userInitiated) {
                 CredentialProvider(
                     deviceID: hostDeviceID, tombstones: tombstones,
-                    projectKeyBundle: projectKeyBundle).sealedEnvelope(for: need)
+                    projectKeyBundle: projectKeyBundle)
+                    .sealedEnvelope(for: need, forMacPeer: forMacPeer)
             }.value
             guard let envelope else { continue }
             if offersProjectKeys, !projectKeyDistributionIsCurrent(distributionEpoch) {
@@ -24794,6 +24866,12 @@ extension AppStore: SyncHostBridge {
         await noteToOpenSession(
             "\(deviceLabel) signed in to \(providerLabel) on this host.", icon: "key.fill")
         await rebroadcastAgentAuthStatus()
+        switch provider {
+        case .claude: providerCredentialEstablished(.claudeOAuth)
+        case .codex: providerCredentialEstablished(.codexAuth)
+        case .grok: providerCredentialEstablished(.grokAuth)
+        default: break
+        }
     }
 
     /// Re-push the per-provider auth state at every connected device — after any sign-in or
@@ -26069,7 +26147,8 @@ extension AppStore: SyncHostBridge {
             ship: request.ship,
             worktreeMode: request.worktreeMode,
             sshOverCloudflared: request.sshOverCloudflared
-                ?? project.effectiveSandbox?.sshOverCloudflared)
+                ?? project.effectiveSandbox?.sshOverCloudflared,
+            purpose: request.purpose)
         do {
             let outcome = try await lease.startDirectChat(
                 forwarded,
@@ -26275,6 +26354,20 @@ extension AppStore: SyncHostBridge {
            intelligenceRoutingEnabled,
            !OrchestrationMode.isOrchestra(effort)
         {
+            // The requester's classifier already named the purpose it routed on. Re-classifying
+            // here with the heuristic alone recorded a different purpose whenever the heuristic
+            // disagreed with the composer's model-backed verdict, and the chat's rail then routed
+            // every later stop on a purpose the user never saw.
+            if let raw = request.purpose, let purpose = PromptPurpose(rawValue: raw) {
+                return (
+                    model, effort,
+                    RoutingNote(
+                        purpose: purpose,
+                        level: level,
+                        reason: "Remote Intelligence preview selected \(model) · \(effort). "
+                            + "Classified by the requesting composer: "
+                            + purpose.displayName.lowercased()))
+            }
             let text = request.message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? "Work with the attached files: "
                     + request.attachments.map(\.filename).joined(separator: ", ")
