@@ -4,6 +4,23 @@ import Testing
 /// The digest is what keeps a supervising turn's lock trail from becoming the whole card: it
 /// folds each path's lifecycle to where it ended up and writes a shared directory once.
 struct LockDigestTests {
+    /// Locks taken one after another with nothing between them are one line; a change of state
+    /// ends the run, and a path repeated within a run is listed once.
+    @Test func uninterruptedSameStateRunsMergeIntoOneLock() {
+        let merged = LockDigest.mergingRuns([
+            NoteLock(state: .acquired, paths: ["a.swift"]),
+            NoteLock(state: .acquired, paths: ["b.swift", "a.swift"]),
+            NoteLock(state: .acquired, paths: ["c.swift"]),
+            NoteLock(state: .released, paths: ["a.swift"]),
+            NoteLock(state: .acquired, paths: ["d.swift"]),
+        ])
+        #expect(merged == [
+            NoteLock(state: .acquired, paths: ["a.swift", "b.swift", "c.swift"]),
+            NoteLock(state: .released, paths: ["a.swift"]),
+            NoteLock(state: .acquired, paths: ["d.swift"]),
+        ])
+    }
+
     /// The three transitions of one edited file are one path, not three rows — and the state
     /// shown is the last one, so a released lock doesn't still read as held.
     @Test func lifecycleFoldsToTheLatestStatePerPath() {

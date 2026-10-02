@@ -705,7 +705,8 @@ struct LockLinesSection: View {
     var body: some View {
         if locks.count <= Self.inlineLimit {
             VStack(alignment: .leading, spacing: 2) {
-                ForEach(Array(locks.enumerated()), id: \.offset) { _, lock in
+                // Locks taken in series collapse onto one line (paths truncated by `pathList`).
+                ForEach(Array(LockDigest.mergingRuns(locks).enumerated()), id: \.offset) { _, lock in
                     LockLineRow(lock: lock)
                 }
             }
