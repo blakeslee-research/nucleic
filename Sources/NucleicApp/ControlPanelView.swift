@@ -503,6 +503,9 @@ struct SidebarControlPanel: View {
             let where_ = position == 0 ? "Next to ship" : "Queued #\(position + 1)"
             return ("clock", palette.attention, "\(where_) → \(e.target)")
         case .merging:
+            if let holder = e.waitingFor {
+                return ("hourglass", palette.attention, "Waiting for \(holder) → \(e.target)")
+            }
             // One status covers both modes (the queue doesn't distinguish "in flight"); the
             // entry's own destination decides how it reads.
             return e.isPush

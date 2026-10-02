@@ -159,6 +159,10 @@ import HydrangeaCore
         func discardTransferredSession(_ discard: TransferDestinationDiscard) async throws {
             discards.append(discard)
         }
+        private(set) var stranded: [TransferRecoverableInboundTransfer] = []
+        func inboundTransferStranded(_ transfer: TransferRecoverableInboundTransfer) async {
+            stranded.append(transfer)
+        }
     }
 
     final class Loopback: TransferChannel, @unchecked Sendable {
@@ -1011,8 +1015,9 @@ import HydrangeaCore
             stagingRoot: f.destinationStaging, now: { self.now },
             makeTransferID: { "fence-outbound" }))
 
-        // A materialization writer already owns the project this session lives in.
-        let blocking = try await fence.acquireWriter(projectUUID: project, reason: "materialize")
+        // Another move already holds the transfer lane of the project this session lives in.
+        let blocking = try await fence.acquireWriter(
+            projectUUID: project, reason: "session-transfer-outbound", lane: .sessionTransfer)
         let move = Task {
             try await engine.transfer(TransferRequest(
                 sessionID: value.record.sessionID, destinationDeviceID: "host-B"))
@@ -1078,7 +1083,8 @@ import HydrangeaCore
             projectFence: fence,
             stagingRoot: f.destinationStaging, now: { self.now }))
 
-        let blocking = try await fence.acquireWriter(projectUUID: project, reason: "integrate")
+        let blocking = try await fence.acquireWriter(
+            projectUUID: project, reason: "session-transfer-outbound", lane: .sessionTransfer)
         let accepting = Task { await engine.receiveOffer(copy.offer, from: "host-A") }
         #expect(await waitUntilProjectWriterQueued(fence, projectUUID: project))
         #expect((await authority.snapshot()).sessionIDs.isEmpty)
@@ -1111,8 +1117,9 @@ import HydrangeaCore
             stagingRoot: f.destinationStaging, now: { self.now },
             inboundAdmissionTimeout: .milliseconds(100)))
 
-        // Something else holds this project's writer for longer than the offer may wait.
-        let blocking = try await fence.acquireWriter(projectUUID: project, reason: "integrate")
+        // Another move holds this project's transfer lane for longer than the offer may wait.
+        let blocking = try await fence.acquireWriter(
+            projectUUID: project, reason: "session-transfer-outbound", lane: .sessionTransfer)
         let replies = await engine.receiveOffer(copy.offer, from: "host-A")
         guard case .transferReject(let reject) = replies.first else {
             Issue.record("expected reject"); return
@@ -1127,6 +1134,177 @@ import HydrangeaCore
         let reopened = await fence.tryAcquireReaders(projectUUIDs: [project])
         #expect(reopened.projectUUIDs == [project])
         await fence.releaseReader(reopened)
+    }
+
+    // MARK: - A peer that vanishes mid-transfer
+
+    private func inboundEngine(
+        _ f: Fixture, persistence: Persistence, delegate: Delegate,
+        fence: HydrangeaProjectMutationFence, authority: HydrangeaTransferClaimAuthority,
+        idle: Duration = .seconds(300), commit: Duration = .seconds(120)
+    ) -> HydrangeaTransferEngine {
+        HydrangeaTransferEngine(dependencies: .init(
+            payloadDelegate: delegate, persistence: persistence,
+            repository: Repository(), transport: FenceTransport(),
+            mirrorSource: EmptyHydrangeaTransferMirrorSource(),
+            claimAuthority: authority, claimProjection: Projection(),
+            projectFence: fence,
+            stagingRoot: f.destinationStaging, now: { self.now },
+            inboundIdleTimeout: idle, inboundCommitTimeout: commit))
+    }
+
+    private func eventually(_ check: () async -> Bool) async -> Bool {
+        for _ in 0..<500 {
+            if await check() { return true }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return await check()
+    }
+
+    /// Recovery runs on every peer change — a connect, a disconnect, an address refresh — so it
+    /// routinely runs while a transfer is mid-flight. It used to treat that transfer as interrupted:
+    /// discard the destination's staging and clear the source's row out from under the move.
+    @Test func recoveryLeavesALiveInboundTransferAlone() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let value = lease(f, "live-inbound")
+        let copy = try SessionHydrangeaCopy.prepare(lease: value, repository: Repository())
+        defer { copy.cleanup() }
+        let persistence = Persistence()
+        let authority = HydrangeaTransferClaimAuthority()
+        let engine = inboundEngine(
+            f, persistence: persistence, delegate: Delegate(project: f.project),
+            fence: HydrangeaProjectMutationFence(), authority: authority)
+        guard case .transferAccept = (await engine.receiveOffer(copy.offer, from: "host-A")).first
+        else { Issue.record("expected accept"); return }
+
+        _ = await engine.recoverInterruptedTransfers()
+        #expect(try await persistence.transfer(transferID: "live-inbound")?.state == .staging)
+        #expect((await authority.snapshot()).sessionIDs == [value.record.sessionID])
+        #expect(FileManager.default.fileExists(
+            atPath: f.destinationStaging.appendingPathComponent("live-inbound").path))
+    }
+
+    @Test func recoveryLeavesALiveOutboundTransferAlone() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let value = lease(f, "live-outbound")
+        let persistence = Persistence()
+        let delegate = Delegate(lease: value)
+        let project = UUID()
+        let engine = HydrangeaTransferEngine(dependencies: .init(
+            payloadDelegate: delegate, persistence: persistence, repository: Repository(),
+            transport: FenceTransport([SilentChannel()]),
+            mirrorSource: EmptyHydrangeaTransferMirrorSource(),
+            claimAuthority: HydrangeaTransferClaimAuthority(), claimProjection: Projection(),
+            projectFence: HydrangeaProjectMutationFence(),
+            resolveSessionProjectUUID: { _ in project },
+            stagingRoot: f.destinationStaging, now: { self.now },
+            makeTransferID: { "live-outbound" },
+            coordinatorConfig: .init(replyTimeout: .milliseconds(600))))
+        let move = Task {
+            try await engine.transfer(TransferRequest(
+                sessionID: value.record.sessionID, destinationDeviceID: "host-B"))
+        }
+        #expect(await eventually {
+            (try? await persistence.transfer(transferID: "live-outbound")) != nil
+        })
+
+        // A peer change mid-offer. The move is the one waiting on its destination; recovery must
+        // neither clear its row nor queue behind its writer.
+        _ = await engine.recoverInterruptedTransfers()
+        #expect(try await persistence.transfer(transferID: "live-outbound")?.state == .offering)
+
+        // The move then ends on its own terms: the silent destination times out and the chat is
+        // restored, exactly as it would have been with no peer change at all.
+        await #expect(throws: SessionTransferError.disconnected(
+            "the other Mac stopped responding")) {
+            _ = try await move.value
+        }
+        guard let release = await delegate.releases.first,
+              case .restore = release.outcome else { Issue.record("expected restore"); return }
+    }
+
+    /// The source died (or stopped) mid-stream. Never having heard `ready`, it cannot have
+    /// tombstoned its copy, so the destination may discard what it has and let go.
+    @Test func aSourceThatGoesQuietBeforeReadyIsDiscardedAndReleased() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let value = lease(f, "quiet-source")
+        let copy = try SessionHydrangeaCopy.prepare(lease: value, repository: Repository())
+        defer { copy.cleanup() }
+        let project = fenceProjectUUID(copy.offer.project.projectID)
+        let persistence = Persistence()
+        let fence = HydrangeaProjectMutationFence()
+        let authority = HydrangeaTransferClaimAuthority()
+        let engine = inboundEngine(
+            f, persistence: persistence, delegate: Delegate(project: f.project),
+            fence: fence, authority: authority, idle: .milliseconds(150))
+        guard case .transferAccept = (await engine.receiveOffer(copy.offer, from: "host-A")).first
+        else { Issue.record("expected accept"); return }
+        #expect((await fence.tryAcquireReaders(projectUUIDs: [project])).projectUUIDs.isEmpty)
+
+        #expect(await eventually {
+            (try? await persistence.transfer(transferID: "quiet-source")) == nil
+        })
+        #expect(await eventually { (await authority.snapshot()).sessionIDs.isEmpty })
+        let reopened = await fence.tryAcquireReaders(projectUUIDs: [project])
+        #expect(reopened.projectUUIDs == [project])
+        await fence.releaseReader(reopened)
+        #expect(!FileManager.default.fileExists(
+            atPath: f.destinationStaging.appendingPathComponent("quiet-source").path))
+    }
+
+    /// The source went away after `ready` and before its commit. Only the user can say whether to
+    /// keep the staged copy, so it is offered to them — and the project is not held meanwhile.
+    @Test func aStagedArrivalWhoseSourceNeverCommitsFreesTheProjectAndAsksTheUser() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let value = lease(f, "stranded")
+        let sessionID = value.record.sessionID
+        let copy = try SessionHydrangeaCopy.prepare(lease: value, repository: Repository())
+        defer { copy.cleanup() }
+        let project = fenceProjectUUID(copy.offer.project.projectID)
+        let persistence = Persistence()
+        let fence = HydrangeaProjectMutationFence()
+        let authority = HydrangeaTransferClaimAuthority()
+        let delegate = Delegate(project: f.project)
+        let engine = inboundEngine(
+            f, persistence: persistence, delegate: delegate, fence: fence, authority: authority,
+            commit: .milliseconds(400))
+        guard case .transferAccept(let accept) =
+            (await engine.receiveOffer(copy.offer, from: "host-A")).first
+        else { Issue.record("expected accept"); return }
+        _ = try await copy.buildBundle(haveSHAs: accept.haveSHAs)
+        var sawReady = false
+        for identity in copy.streamOrder {
+            guard let item = copy.item(identity) else { continue }
+            let data = try Data(contentsOf: item.url)
+            for index in 0..<item.chunkCount {
+                let lower = index * TransferChunk.maxDataBytes
+                let upper = min(lower + TransferChunk.maxDataBytes, data.count)
+                let replies = await engine.receiveChunk(TransferChunk(
+                    transferID: value.transferID, kind: identity.kind, chunkIndex: index,
+                    chunkCount: item.chunkCount, sha256: item.sha256,
+                    data: data.subdata(in: lower..<upper), itemID: identity.itemID))
+                if replies.contains(where: { if case .transferReady = $0 { true } else { false } }) {
+                    sawReady = true
+                }
+            }
+        }
+        #expect(sawReady)
+
+        // Staged: the project is open again although the move is unresolved; the chat stays
+        // claimed. While the source could still commit, the arrival is not offered to the user.
+        let open = await fence.tryAcquireReaders(projectUUIDs: [project])
+        #expect(open.projectUUIDs == [project])
+        await fence.releaseReader(open)
+        #expect((await authority.snapshot()).sessionIDs == [sessionID])
+        #expect(await engine.recoverableInboundTransfers().isEmpty)
+
+        #expect(await eventually { await delegate.stranded.map(\.transferID) == ["stranded"] })
+        #expect(await engine.recoverableInboundTransfers().map(\.transferID) == ["stranded"])
+
+        // The user keeps it: activation lands it and the claim goes with it.
+        try await engine.activateRecoveredTransfer("stranded")
+        #expect(await delegate.activations.count == 1)
+        #expect((await authority.snapshot()).sessionIDs.isEmpty)
     }
 
     /// Records what the source sends and never answers — a destination that has gone quiet.
@@ -1166,7 +1344,7 @@ import HydrangeaCore
         })
     }
 
-    @Test func projectFenceReleasesTheSessionClaimBeforeTheProjectWriter() async throws {
+    @Test func projectFenceHoldsTheProjectWriterOnlyUntilTheTombstone() async throws {
         let f = try fixture(); defer { f.cleanup() }
         let value = lease(f, "fence-release-order")
         let project = fenceProjectUUID(f.project.projectID)
@@ -1190,16 +1368,19 @@ import HydrangeaCore
             sessionID: value.record.sessionID, destinationDeviceID: "host-B")) else {
             Issue.record("expected committed"); return
         }
-        // Both publications — acquisition and release — happen while the project writer is still
-        // held, so no window exists in which a reader sees the project open mid-release.
+        // The claim is published while the project writer is held — project before session — but
+        // the writer goes back at the tombstone, the source's last change to the project. So the
+        // final release publishes with the project already open: from the tombstone on, the move
+        // waits only on the other Mac and must not keep the project fenced while it does.
         #expect(await projection.snapshots.count >= 2)
-        #expect(await projection.projectOpenAtPublish.allSatisfy { $0 == false })
+        #expect(await projection.projectOpenAtPublish.first == false)
+        #expect(await projection.projectOpenAtPublish.last == true)
         let reopened = await fence.tryAcquireReaders(projectUUIDs: [project])
         #expect(reopened.projectUUIDs == [project])
         await fence.releaseReader(reopened)
     }
 
-    @Test func projectFenceCommittedButUnconfirmedRetainsBothWritersUntilConfirmed() async throws {
+    @Test func projectFenceCommittedButUnconfirmedRetainsOnlyTheSessionClaim() async throws {
         let f = try fixture(); defer { f.cleanup() }
         let value = lease(f, "fence-unconfirmed")
         let sessionID = value.record.sessionID
@@ -1229,14 +1410,22 @@ import HydrangeaCore
             _ = try await engine.transfer(TransferRequest(
                 sessionID: sessionID, destinationDeviceID: "host-B"))
         }
-        // The durable tombstone keeps both halves of the pair, not just the session writer.
+        // The tombstone keeps the chat claimed until the destination confirms, but the project is
+        // open again: a destination that never answers must not fence the project indefinitely.
+        // The held claim still attributes the row, so capture elsewhere stays open too.
         #expect((await authority.snapshot()).sessionIDs == [sessionID])
-        #expect((await fence.tryAcquireReaders(projectUUIDs: [project])).projectUUIDs.isEmpty)
+        let open = await fence.tryAcquireReaders(projectUUIDs: [project])
+        #expect(open.projectUUIDs == [project])
+        await fence.releaseReader(open)
+        #expect(!(await engine.hasUnresolvedActiveTransferProjects()))
 
-        // A recovery pass that cannot clear the journal keeps both; the retry returns both.
+        // A recovery pass that cannot clear the journal keeps the claim and still leaves the
+        // project open; the retry returns the claim.
         _ = await engine.recoverInterruptedTransfers()
         #expect((await authority.snapshot()).sessionIDs == [sessionID])
-        #expect((await fence.tryAcquireReaders(projectUUIDs: [project])).projectUUIDs.isEmpty)
+        let stillOpen = await fence.tryAcquireReaders(projectUUIDs: [project])
+        #expect(stillOpen.projectUUIDs == [project])
+        await fence.releaseReader(stillOpen)
 
         _ = await engine.recoverInterruptedTransfers()
         #expect(try await persistence.transfer(transferID: value.transferID) == nil)

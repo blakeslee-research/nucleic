@@ -393,9 +393,13 @@ public actor SessionTransferImporter {
         try? await persistence.clearTransfer(transferID: transferID)
     }
 
-    public func discardStaleInboundTransfers() async {
+    /// `excluding` names transfers a live exchange in this process still owns: recovery runs on
+    /// every peer change, and a staging row it discarded mid-stream would fail the move it was
+    /// never meant to touch.
+    public func discardStaleInboundTransfers(excluding live: Set<String> = []) async {
         guard let active = try? await persistence.allActiveTransfers() else { return }
-        for lock in active where lock.direction == .inbound && lock.state == .staging {
+        for lock in active
+        where lock.direction == .inbound && lock.state == .staging && !live.contains(lock.transferID) {
             let dir = stagingRoot.appendingPathComponent(lock.transferID, isDirectory: true)
             if let manifest = loadManifest(at: dir, legacyLock: lock), let payloadDelegate {
                 try? await payloadDelegate.discardTransferredSession(TransferDestinationDiscard(

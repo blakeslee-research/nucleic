@@ -278,6 +278,109 @@ import HydrangeaCore
         await fence.releaseWriter(exclusive)
     }
 
+    @Test func aSessionTransferNeverHoldsBackAnIntegrationInTheSameProject() async throws {
+        let fence = HydrangeaProjectMutationFence()
+        let project = UUID()
+        // A move that is waiting on the other Mac — the stall this lane split exists for.
+        let move = try await fence.acquireWriter(
+            projectUUID: project, reason: "session-transfer-outbound", lane: .sessionTransfer)
+
+        // The merge is granted on the fast path, not queued behind the move.
+        let merge = try await fence.acquireWriter(projectUUID: project, reason: "integrate-autoship")
+        #expect(merge.lane == .integration)
+        #expect(!(await fence.hasPendingWriter(projectUUID: project)))
+
+        // Either lane still keeps capture out.
+        #expect((await fence.tryAcquireReaders(projectUUIDs: [project])).projectUUIDs.isEmpty)
+        await fence.releaseWriter(merge)
+        #expect((await fence.tryAcquireReaders(projectUUIDs: [project])).projectUUIDs.isEmpty)
+        await fence.releaseWriter(move)
+        let admitted = await fence.tryAcquireReaders(projectUUIDs: [project])
+        #expect(admitted.projectUUIDs == [project])
+        await fence.releaseReader(admitted)
+    }
+
+    @Test func writersInOneLaneStillSerializeAndDoNotWaitOnTheOtherLanesQueue() async throws {
+        let fence = HydrangeaProjectMutationFence()
+        let project = UUID()
+        let firstMove = try await fence.acquireWriter(
+            projectUUID: project, reason: "move-1", lane: .sessionTransfer)
+        let secondMove = Task {
+            try await fence.acquireWriter(
+                projectUUID: project, reason: "move-2", lane: .sessionTransfer)
+        }
+        #expect(await waitUntilProjectWriterQueued(fence, projectUUID: project))
+
+        // A queued move ahead of it is not the merge's business either.
+        let merge = try await fence.acquireWriter(projectUUID: project, reason: "integrate-autoship")
+        await fence.releaseWriter(merge)
+
+        await fence.releaseWriter(firstMove)
+        let second = try await secondMove.value
+        #expect(second.reason == "move-2")
+        await fence.releaseWriter(second)
+    }
+
+    @Test func readersDrainToEveryLanesQueuedWriterAtOnce() async throws {
+        let fence = HydrangeaProjectMutationFence()
+        let project = UUID()
+        let capture = await fence.tryAcquireReaders(projectUUIDs: [project])
+        let move = Task {
+            try await fence.acquireWriter(
+                projectUUID: project, reason: "move", lane: .sessionTransfer)
+        }
+        let merge = Task {
+            try await fence.acquireWriter(projectUUID: project, reason: "integrate-autoship")
+        }
+        for _ in 0..<1_000 {
+            let blockers = await fence.writerBlockers(projectUUID: project, lane: .integration)
+            let transferQueue = await fence.writerBlockers(projectUUID: project, lane: .sessionTransfer)
+            if !blockers.queuedAhead.isEmpty && !transferQueue.queuedAhead.isEmpty { break }
+            await Task.yield()
+        }
+
+        await fence.releaseReader(capture)
+        let granted = (try await move.value, try await merge.value)
+        #expect(granted.0.lane == .sessionTransfer)
+        #expect(granted.1.lane == .integration)
+        await fence.releaseWriter(granted.0)
+        await fence.releaseWriter(granted.1)
+    }
+
+    @Test func writerBlockersNameWhatAMergeWaitsBehind() async throws {
+        let fence = HydrangeaProjectMutationFence()
+        let project = UUID()
+        #expect((await fence.writerBlockers(projectUUID: project, lane: .integration)).isEmpty)
+
+        let capture = await fence.tryAcquireReaders(projectUUIDs: [project])
+        let behindCapture = await fence.writerBlockers(projectUUID: project, lane: .integration)
+        #expect(behindCapture.activeReaders == 1)
+        #expect(behindCapture.activeWriterReasons.isEmpty)
+        await fence.releaseReader(capture)
+
+        let merge = try await fence.acquireWriter(projectUUID: project, reason: "integrate-autoship")
+        let behindMerge = await fence.writerBlockers(projectUUID: project, lane: .integration)
+        #expect(behindMerge.activeWriterReasons == ["integrate-autoship"])
+        // A move's lane is not blocked by the merge at all.
+        #expect((await fence.writerBlockers(projectUUID: project, lane: .sessionTransfer)).isEmpty)
+        await fence.releaseWriter(merge)
+    }
+
+    @Test func anExclusiveSessionLeaseIsNotProjectedAsAMove() async throws {
+        let authority = HydrangeaTransferClaimAuthority()
+        let sessionID = SessionID(rawValue: "being-merged")
+        let lease = try await authority.acquireExclusiveSessionLease(
+            sessionID: sessionID, reason: "integrate-autoship")
+        // The projection's guards treat a claimed session as gone from this Mac; a chat that is
+        // merely being merged must not vanish from the sidebar for the length of the merge.
+        #expect((await authority.snapshot()).sessionIDs.isEmpty)
+        // It still excludes a move of the same chat.
+        await #expect(throws: SessionTransferError.alreadyTransferring(sessionID)) {
+            _ = try await authority.acquireTransfer(sessionID: sessionID, transferID: "move")
+        }
+        await authority.releaseExclusiveSessionLease(lease)
+    }
+
     private actor OrderRecorder {
         var entries: [String] = []
         func record(_ entry: String) { entries.append(entry) }

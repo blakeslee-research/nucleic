@@ -76,7 +76,8 @@ struct TargetKey: Hashable, Sendable {
 
 /// The lifecycle of a ship request, fanned out on `MergeQueue.updates`.
 public enum ShipStatus: Sendable, Equatable {
-    /// Waiting behind `position` other requests for the same target (0 = next up).
+    /// Waiting behind `position` other requests for the same target (0 = next up). Re-emitted
+    /// with the new position each time the request ahead finishes.
     case queued(position: Int)
     /// The merge is running now.
     case merging
@@ -195,6 +196,11 @@ public actor MergeQueue {
             if pending[key]?.isEmpty == true { pending[key] = nil }
             liveSessions.remove(request.sessionID)
             emit(request.sessionID, status)
+            // Everyone behind moved up one. The new head hears `.merging` at the top of the loop;
+            // the rest re-hear their position so "N ahead" never goes stale.
+            for (index, waiting) in (pending[key] ?? []).enumerated().dropFirst() {
+                emit(waiting.sessionID, .queued(position: index))
+            }
         }
     }
 

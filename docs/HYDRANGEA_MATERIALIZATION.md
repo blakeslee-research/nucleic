@@ -181,6 +181,29 @@ published. This is what makes a forge-cloned project a legal materialization sou
 `Sources/NucleicCore/Hydrangea/HydrangeaProjectMutationFence.swift`) serializes project-scoped
 mutation against project-scoped capture. A constructed node owns exactly one.
 
+**Writers come in two lanes.** `.integration` (autoship and manual merges, destination
+materialization) and `.sessionTransfer` (outbound moves, inbound imports, transfer recovery).
+Every writer excludes readers (periodic capture, the dispatch barrier), and writers in one lane
+exclude each other, but the lanes are independent. A transfer spends its life waiting on the other
+Mac without touching the project checkout; with one shared writer, a move that never got an answer
+parked every merge in the project behind it. What an integration and a transfer could share is one
+session, and that is arbitrated by the session claim: integration takes an exclusive session lease
+after its project lease, so a merge refuses a chat that is moving and a move cannot start while its
+chat is being merged.
+
+A transfer holds its writer only while it changes the repository: the source until it tombstones
+its copy, the destination until it has staged the session. Past those points each side only waits
+on the other Mac, which may never answer, so the writer is released and the session claim alone
+keeps the chat out of reach — a move stranded by a vanished peer blocks nothing but that chat.
+Recovery, which runs on every peer change, leaves transfers that a live exchange in this process
+still owns alone; the destination's own watchdog discards a half-received move whose source went
+quiet before `ready` (safe: the source cannot have tombstoned), and hands a staged arrival whose
+source never committed to the user as "Activate anyway / Discard".
+
+An integration's wait for its writer is watched: the UI names what it is parked behind, and after
+`AppStore.projectWriterWaitTimeout` (15 minutes, above every bounded holder) it fails with that
+holder named rather than waiting out a wedged lease.
+
 **Lock order is project before session.** Every site that needs both takes the project fence
 first. There is no reverse-order acquisition anywhere.
 

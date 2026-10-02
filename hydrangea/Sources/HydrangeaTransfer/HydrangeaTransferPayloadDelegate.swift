@@ -18,6 +18,15 @@ public protocol HydrangeaTransferPayloadDelegate: Sendable {
     func finalizeRecoveredTransfer(_ recovery: TransferSourceRecoveryFinalize) async
     func activateTransferredSession(_ activation: TransferDestinationActivation) async
     func discardTransferredSession(_ discard: TransferDestinationDiscard) async throws
+    /// A staged arrival whose source stopped answering after it was told "ready" but before it
+    /// sent the commit. Only the user can safely decide (the source may already have tombstoned
+    /// its copy, or restored it), so the app offers "Activate anyway / Discard" now rather than
+    /// after a relaunch. The arrival keeps its session claim until then; nothing else waits.
+    func inboundTransferStranded(_ transfer: TransferRecoverableInboundTransfer) async
+}
+
+public extension HydrangeaTransferPayloadDelegate {
+    func inboundTransferStranded(_ transfer: TransferRecoverableInboundTransfer) async {}
 }
 
 package protocol HydrangeaTransferMirrorSource: Sendable {

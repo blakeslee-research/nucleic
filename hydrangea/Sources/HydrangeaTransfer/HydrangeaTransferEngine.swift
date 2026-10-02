@@ -121,6 +121,17 @@ public actor HydrangeaTransferEngine {
         /// the offer is refused and the source restores it. Kept well under the source's reply
         /// timeout so the refusal is what the source hears.
         package let inboundAdmissionTimeout: Duration
+        /// How long an accepted inbound transfer may go without a message from its source while
+        /// it is still receiving. Past it the source has certainly given up — its own reply
+        /// timeout is far shorter — and, not having heard `ready`, cannot have tombstoned its
+        /// copy, so discarding the half-received move is safe.
+        package let inboundIdleTimeout: Duration
+        /// How long a fully staged arrival waits for its source's commit after `ready`. The
+        /// source commits immediately on hearing `ready`, so silence past this means it is gone;
+        /// the arrival is handed to the user (`inboundTransferStranded`) rather than guessed at.
+        package let inboundCommitTimeout: Duration
+        /// The source coordinator's reply waits (`SessionTransferCoordinator.Config`).
+        package let coordinatorConfig: SessionTransferCoordinator.Config
 
         package init(
             payloadDelegate: (any HydrangeaTransferPayloadDelegate)?,
@@ -135,7 +146,10 @@ public actor HydrangeaTransferEngine {
             stagingRoot: URL,
             now: @escaping @Sendable () -> Date = Date.init,
             makeTransferID: @escaping @Sendable () -> String = { UUID().uuidString },
-            inboundAdmissionTimeout: Duration = .seconds(20)
+            inboundAdmissionTimeout: Duration = .seconds(20),
+            inboundIdleTimeout: Duration = .seconds(300),
+            inboundCommitTimeout: Duration = .seconds(120),
+            coordinatorConfig: SessionTransferCoordinator.Config = .init()
         ) {
             self.payloadDelegate = payloadDelegate
             self.persistence = persistence
@@ -150,14 +164,45 @@ public actor HydrangeaTransferEngine {
             self.now = now
             self.makeTransferID = makeTransferID
             self.inboundAdmissionTimeout = inboundAdmissionTimeout
+            self.inboundIdleTimeout = inboundIdleTimeout
+            self.inboundCommitTimeout = inboundCommitTimeout
+            self.coordinatorConfig = coordinatorConfig
         }
     }
 
     /// One transfer's two leases, taken project-then-session and always released session-then-
     /// project. They are stored together so no recovery path can drop half the pair.
+    ///
+    /// The project lease is held only while the transfer changes the project's repository: the
+    /// source until it tombstones, the destination until it has staged. From there each side only
+    /// waits on the other Mac, which may never answer, so the lease is dropped early
+    /// (`withoutProjectWriter`) and the session claim alone keeps the chat out of reach — a move
+    /// stranded by a vanished peer then blocks nothing but the chat it is moving.
     private struct HeldClaim {
         let project: HydrangeaProjectWriterLease?
+        /// The project this transfer resolved before it locked anything. Kept after the lease is
+        /// dropped: it is what attributes the transfer's active row (`resolvedProjectUUID`), and an
+        /// unattributable row closes periodic capture on every project.
+        let projectUUID: UUID?
         let session: HydrangeaTransferClaimLease
+
+        init(project: HydrangeaProjectWriterLease?, session: HydrangeaTransferClaimLease) {
+            self.init(project: project, projectUUID: project?.projectUUID, session: session)
+        }
+
+        init(
+            project: HydrangeaProjectWriterLease?, projectUUID: UUID?,
+            session: HydrangeaTransferClaimLease
+        ) {
+            self.project = project
+            self.projectUUID = projectUUID
+            self.session = session
+        }
+
+        /// The same claim once its project lease has been released.
+        var withoutProjectWriter: HeldClaim {
+            HeldClaim(project: nil, projectUUID: projectUUID, session: session)
+        }
     }
 
     private let dependencies: Dependencies
@@ -165,6 +210,16 @@ public actor HydrangeaTransferEngine {
     private var started = false
     private var inboundClaims: [String: HeldClaim] = [:]
     private var retainedOutboundClaims: [String: HeldClaim] = [:]
+    /// Outbound transfers whose coordinator is running in this process right now. Recovery runs on
+    /// every peer change and must never clear, release or re-drive one of these out from under it.
+    private var liveOutboundTransferIDs: Set<String> = []
+    /// Inbound bookkeeping for the idle watchdog: when the source was last heard, which transfers
+    /// are mid-chunk (staging can legitimately take minutes on this side), and which arrivals have
+    /// already been handed to the user as stranded.
+    private var inboundLastActivity: [String: ContinuousClock.Instant] = [:]
+    private var inboundBusy: Set<String> = []
+    private var strandedInbound: Set<String> = []
+    private var inboundWatchdogs: [String: Task<Void, Never>] = [:]
 
     package init(dependencies: Dependencies) {
         self.dependencies = dependencies
@@ -204,6 +259,8 @@ public actor HydrangeaTransferEngine {
         }
 
         let transferID = dependencies.makeTransferID()
+        liveOutboundTransferIDs.insert(transferID)
+        defer { liveOutboundTransferIDs.remove(transferID) }
         // Global order: the project writer is taken before the session claim, and an outbound
         // transfer resolves its project from the local session before either lock. A session
         // whose project cannot be resolved fails here, before any claim is taken — an
@@ -229,21 +286,31 @@ public actor HydrangeaTransferEngine {
             throw error
         }
 
+        let fence = dependencies.projectFence
         let coordinator = SessionTransferCoordinator(
             request: request,
             transferID: transferID,
             payloadDelegate: dependencies.payloadDelegate,
             channel: channel,
             persistence: dependencies.persistence,
-            repository: dependencies.repository)
+            repository: dependencies.repository,
+            config: dependencies.coordinatorConfig,
+            onTombstoned: {
+                // The tombstone was the source's last change to the project; from here it only
+                // waits for the destination. Releasing is idempotent per lease, so the later
+                // `releaseAndPublish` of this claim is a harmless repeat.
+                if let projectLease { await fence?.releaseWriter(projectLease) }
+            })
         do {
             let result = try await coordinator.run(now: dependencies.now())
             await dependencies.transport.closeTransferChannel(to: request.destinationDeviceID)
             await releaseAndPublish(claim)
             return result
         } catch SessionTransferError.committedButUnconfirmed {
-            // The durable tombstone and writer survive both the task and a process relaunch.
-            retainedOutboundClaims[transferID] = claim
+            // The durable tombstone and writer survive both the task and a process relaunch. The
+            // project lease went back at the tombstone: a destination that never confirms holds
+            // up only this chat, never the project.
+            retainedOutboundClaims[transferID] = claim.withoutProjectWriter
             await dependencies.transport.closeTransferChannel(to: request.destinationDeviceID)
             throw SessionTransferError.committedButUnconfirmed
         } catch {
@@ -282,7 +349,8 @@ public actor HydrangeaTransferEngine {
             do {
                 projectLease = try await withinAdmissionDeadline({
                     try await fence?.acquireWriter(
-                        projectUUID: projectUUID, reason: "session-transfer-inbound")
+                        projectUUID: projectUUID, reason: "session-transfer-inbound",
+                        lane: .sessionTransfer)
                 }, discard: { lease in
                     if let lease { await fence?.releaseWriter(lease) }
                 })
@@ -309,9 +377,11 @@ public actor HydrangeaTransferEngine {
         let replies = await importer.receiveOffer(offer, from: deviceID)
         if replies.contains(where: { if case .transferAccept = $0 { true } else { false } }) {
             if let acquiredHere { inboundClaims[offer.transferID] = acquiredHere }
+            if inboundClaims[offer.transferID] != nil { watchInbound(offer.transferID) }
         } else if let acquiredHere {
             if await transferJournalIsActive(offer.transferID) {
                 inboundClaims[offer.transferID] = acquiredHere
+                watchInbound(offer.transferID)
             } else {
                 await releaseAndPublish(acquiredHere)
             }
@@ -321,16 +391,36 @@ public actor HydrangeaTransferEngine {
 
     public func receiveChunk(_ chunk: TransferChunk) async -> [HostMsg] {
         guard (try? await start()) != nil else { return [] }
-        return await importer.receiveChunk(chunk)
+        let transferID = chunk.transferID
+        // Busy while this side works: the final chunk stages the whole session (a fetch and a
+        // worktree add), and the source is the one waiting then, not the one gone quiet.
+        noteInboundActivity(transferID)
+        inboundBusy.insert(transferID)
+        let replies = await importer.receiveChunk(chunk)
+        inboundBusy.remove(transferID)
+        noteInboundActivity(transferID)
+        if replies.contains(where: { if case .transferReady = $0 { true } else { false } }) {
+            // Staged: this side's last change to the project. Only the source's commit is left,
+            // and a source that vanished here must not keep the project fenced.
+            if let claim = inboundClaims[transferID], let project = claim.project {
+                inboundClaims[transferID] = claim.withoutProjectWriter
+                await releaseProjectWriter(project)
+            }
+        } else if inboundClaims[transferID] != nil, !(await transferJournalIsActive(transferID)) {
+            // The importer failed staging and cleared the row; nothing will come back for these.
+            await endInbound(transferID, durableLock: nil)
+        }
+        return replies
     }
 
     public func receiveCommit(_ transferID: String) async -> [HostMsg] {
         guard (try? await start()) != nil else { return [] }
         let durableLock = try? await dependencies.persistence.transfer(transferID: transferID)
+        noteInboundActivity(transferID)
         let replies = await importer.receiveCommit(transferID)
         if replies.contains(where: { if case .transferCommitted = $0 { true } else { false } }) {
-            if let claim = inboundClaims.removeValue(forKey: transferID) {
-                await releaseAndPublish(claim)
+            if inboundClaims[transferID] != nil {
+                await endInbound(transferID, durableLock: nil)
             } else if let durableLock {
                 await releaseDurableClaim(durableLock)
             }
@@ -343,15 +433,94 @@ public actor HydrangeaTransferEngine {
         let durableLock = try? await dependencies.persistence.transfer(transferID: transferID)
         await importer.receiveCancel(transferID)
         if !(await transferJournalIsActive(transferID)) {
-            await releaseKnownOrDurableClaim(transferID: transferID, durableLock: durableLock)
+            await endInbound(transferID, durableLock: durableLock)
         }
+    }
+
+    // MARK: Inbound liveness
+
+    private func noteInboundActivity(_ transferID: String) {
+        guard inboundClaims[transferID] != nil else { return }
+        inboundLastActivity[transferID] = ContinuousClock.now
+    }
+
+    /// One watchdog per accepted inbound transfer, for as long as this process holds its claim.
+    /// It is the only thing that notices a source that simply stops talking: recovery handles a
+    /// relaunch, and a peer-change pass deliberately leaves live transfers alone.
+    private func watchInbound(_ transferID: String) {
+        noteInboundActivity(transferID)
+        guard inboundWatchdogs[transferID] == nil else { return }
+        let shortest = min(dependencies.inboundIdleTimeout, dependencies.inboundCommitTimeout)
+        let tick = max(.milliseconds(20), min(.seconds(15), shortest / 4))
+        inboundWatchdogs[transferID] = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: tick)
+                guard let self, await self.checkInbound(transferID) else { return }
+            }
+        }
+    }
+
+    /// One watchdog pass. Returns whether to keep watching.
+    private func checkInbound(_ transferID: String) async -> Bool {
+        guard inboundClaims[transferID] != nil else {
+            inboundWatchdogs[transferID] = nil
+            return false
+        }
+        guard !inboundBusy.contains(transferID),
+              let last = inboundLastActivity[transferID]
+        else { return true }
+        let idle = ContinuousClock.now - last
+        let lock = try? await dependencies.persistence.transfer(transferID: transferID)
+        switch lock?.state {
+        case .staging? where idle >= dependencies.inboundIdleTimeout:
+            // The source never heard `ready`, so it cannot have tombstoned its copy: it has
+            // restored the chat (or crashed before it could). Discarding here loses nothing.
+            await importer.receiveCancel(transferID)
+            await endInbound(transferID, durableLock: lock)
+            return false
+        case .ready? where idle >= dependencies.inboundCommitTimeout:
+            guard strandedInbound.insert(transferID).inserted else { return true }
+            let arrival = await importer.recoverableInboundTransfers()
+                .first { $0.transferID == transferID }
+            if let arrival { await dependencies.payloadDelegate?.inboundTransferStranded(arrival) }
+            // Keep the session claim until the user, a late commit, or a late cancel resolves it.
+            return true
+        case nil, .activated?:
+            await endInbound(transferID, durableLock: nil)
+            return false
+        default:
+            return true
+        }
+    }
+
+    /// Tear down every piece of in-process inbound state for a transfer and release its claim.
+    private func endInbound(_ transferID: String, durableLock: SessionTransferLock?) async {
+        inboundWatchdogs.removeValue(forKey: transferID)?.cancel()
+        inboundLastActivity[transferID] = nil
+        inboundBusy.remove(transferID)
+        strandedInbound.remove(transferID)
+        await releaseKnownOrDurableClaim(transferID: transferID, durableLock: durableLock)
+    }
+
+    /// Transfers a live exchange in this process owns — which recovery must leave alone. A
+    /// stranded arrival is not one of them: it is waiting on the user, exactly like one found
+    /// after a relaunch.
+    private var liveTransferIDs: Set<String> {
+        liveOutboundTransferIDs.union(Set(inboundClaims.keys).subtracting(strandedInbound))
     }
 
     public func recoverInterruptedTransfers() async -> [TransferRecoverableInboundTransfer] {
         guard (try? await start()) != nil else { return [] }
-        guard let locks = try? await dependencies.persistence.allActiveTransfers() else { return [] }
+        guard let allLocks = try? await dependencies.persistence.allActiveTransfers() else {
+            return []
+        }
+        // Recovery runs on every peer change (a connect, a disconnect, an address refresh), so a
+        // transfer may well be mid-flight when it does. Only rows nothing in this process owns are
+        // interrupted; touching a live one tore down moves that were working.
+        let live = liveTransferIDs
+        let locks = allLocks.filter { !live.contains($0.transferID) }
         let staleInbound = locks.filter { $0.direction == .inbound && $0.state == .staging }
-        if !staleInbound.isEmpty { await importer.discardStaleInboundTransfers() }
+        if !staleInbound.isEmpty { await importer.discardStaleInboundTransfers(excluding: live) }
         for lock in locks {
             switch (lock.direction, lock.state) {
             case (.outbound, .offering), (.outbound, .streaming), (.outbound, .awaitingReady):
@@ -380,31 +549,33 @@ public actor HydrangeaTransferEngine {
                 }
             }
             for transferID in Array(inboundClaims.keys) where !activeIDs.contains(transferID) {
-                if let claim = inboundClaims.removeValue(forKey: transferID) {
-                    await releaseAndPublish(claim)
-                }
+                await endInbound(transferID, durableLock: nil)
             }
         }
-        return await importer.recoverableInboundTransfers()
+        return await recoverableInboundTransfers()
     }
 
+    /// Staged arrivals waiting on the user: found after a relaunch, or stranded live by a source
+    /// that went quiet. A `.ready` arrival whose source is still talking is not one of them.
     public func recoverableInboundTransfers() async -> [TransferRecoverableInboundTransfer] {
         guard (try? await start()) != nil else { return [] }
-        return await importer.recoverableInboundTransfers()
+        let live = liveTransferIDs
+        return await importer.recoverableInboundTransfers().filter { !live.contains($0.transferID) }
     }
 
     public func activateRecoveredTransfer(_ transferID: String) async throws {
         _ = try await start()
         let lock = try await dependencies.persistence.transfer(transferID: transferID)
         _ = try await importer.activateRecoveredTransfer(transferID)
-        if let lock { await releaseDurableClaim(lock) }
+        // A stranded arrival's claim is still held in this process; a relaunched one's is durable.
+        await endInbound(transferID, durableLock: lock)
     }
 
     public func discardRecoveredTransfer(_ transferID: String) async throws {
         _ = try await start()
         let lock = try await dependencies.persistence.transfer(transferID: transferID)
         try await importer.discardRecoveredTransfer(transferID)
-        if let lock { await releaseDurableClaim(lock) }
+        await endInbound(transferID, durableLock: lock)
     }
 
     private func recoverTombstoned(_ lock: SessionTransferLock) async {
@@ -429,9 +600,15 @@ public actor HydrangeaTransferEngine {
             do {
                 let acquired = try await dependencies.claimAuthority.acquireTransfer(
                     sessionID: lock.sessionID, transferID: lock.transferID)
-                claim = HeldClaim(project: projectLease, session: acquired.0)
+                // The project lease only orders this reacquisition. The tombstone is already
+                // durable, so what follows — asking the destination to confirm, then discarding the
+                // source worktree — waits on a Mac that may never come back, under the session
+                // claim alone.
+                claim = HeldClaim(
+                    project: nil, projectUUID: projectLease?.projectUUID, session: acquired.0)
                 retainedOutboundClaims[lock.transferID] = claim
                 await dependencies.claimProjection.publishTransferClaims(acquired.1)
+                await releaseProjectWriter(projectLease)
             } catch {
                 await releaseProjectWriter(projectLease)
                 return
@@ -590,7 +767,7 @@ public actor HydrangeaTransferEngine {
 
     private func heldProjectUUID(forTransfer transferID: String) -> UUID? {
         let claim = inboundClaims[transferID] ?? retainedOutboundClaims[transferID]
-        return claim?.project?.projectUUID
+        return claim?.projectUUID
     }
 
     private static func projectUUID(of descriptor: ProjectDescriptor) -> UUID {
@@ -606,7 +783,8 @@ public actor HydrangeaTransferEngine {
             throw SessionTransferError.unavailable(
                 "This session isn't attached to a project on this Mac.")
         }
-        return try await fence.acquireWriter(projectUUID: projectUUID, reason: reason)
+        return try await fence.acquireWriter(
+            projectUUID: projectUUID, reason: reason, lane: .sessionTransfer)
     }
 
     private func acquireProjectWriter(
@@ -617,7 +795,8 @@ public actor HydrangeaTransferEngine {
             throw SessionTransferError.unavailable(
                 "This transfer isn't attached to a project on this Mac.")
         }
-        return try await fence.acquireWriter(projectUUID: projectUUID, reason: reason)
+        return try await fence.acquireWriter(
+            projectUUID: projectUUID, reason: reason, lane: .sessionTransfer)
     }
 
     private func releaseProjectWriter(_ lease: HydrangeaProjectWriterLease?) async {

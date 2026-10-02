@@ -49,6 +49,10 @@ public actor SessionTransferCoordinator {
     private let persistence: any HydrangeaTransferPersistence
     private let repository: any HydrangeaTransferRepository
     private let config: Config
+    /// Runs once, the moment the source tombstones its copy — its last change to the project. What
+    /// is left (the commit, its confirmation, discarding the source worktree) only waits on the
+    /// other Mac, so the engine stops holding the project's transfer lane here.
+    private let onTombstoned: (@Sendable () async -> Void)?
     private var package: SessionHydrangeaCopy?
     private var lease: TransferSourceLease?
     private var tombstonedAt: Date?
@@ -65,11 +69,12 @@ public actor SessionTransferCoordinator {
         request: TransferRequest, transferID: String = UUID().uuidString,
         payloadDelegate: (any HydrangeaTransferPayloadDelegate)?,
         channel: any TransferChannel, persistence: any HydrangeaTransferPersistence,
-        repository: any HydrangeaTransferRepository, config: Config = Config()
+        repository: any HydrangeaTransferRepository, config: Config = Config(),
+        onTombstoned: (@Sendable () async -> Void)? = nil
     ) {
         self.request = request; self.transferID = transferID; self.payloadDelegate = payloadDelegate
         self.channel = channel; self.persistence = persistence; self.repository = repository
-        self.config = config
+        self.config = config; self.onTombstoned = onTombstoned
     }
 
     @discardableResult
@@ -189,6 +194,7 @@ public actor SessionTransferCoordinator {
             transferID: transferID, sessionID: request.sessionID,
             destinationDeviceID: request.destinationDeviceID, tombstonedAt: now))
         tombstonedAt = now
+        await onTombstoned?()
 
         await channel.send(.transferCommit(transferID))
         try await expectCommitted()

@@ -1633,7 +1633,8 @@ struct SessionDetailView: View {
 
     /// Live autoship status for the open session (from the merge queue), as a header pill.
     @ViewBuilder private var shipStatusPill: some View {
-        if let id = session?.id, let status = store.shipStatuses[id], let (text, icon) = shipStatusLabel(status) {
+        if let id = session?.id, let status = store.shipStatuses[id],
+           let (text, icon) = shipStatusLabel(status, waitingFor: store.shipWaitReasons[id]) {
             // A conflict/failure is shown in the attention color so it reads as "needs
             // attention" — a conflict no longer turns autoship off, so the Merge toggle stays
             // on and this pill is the prominent in-header flag. Other statuses stay muted.
@@ -1750,10 +1751,13 @@ struct SessionDetailView: View {
         }
     }
 
-    private func shipStatusLabel(_ status: ShipStatus) -> (String, String)? {
+    private func shipStatusLabel(_ status: ShipStatus, waitingFor: String?) -> (String, String)? {
         switch status {
-        case .queued: return ("Queued to ship", "clock")
-        case .merging: return ("Shipping…", "shippingbox")
+        case .queued(let position):
+            return (position == 0 ? "Queued to ship" : "Queued to ship · \(position) ahead", "clock")
+        case .merging:
+            if let waitingFor { return ("Waiting for \(waitingFor)", "hourglass") }
+            return ("Shipping…", "shippingbox")
         case .merged: return ("Shipped", "checkmark.seal")
         case .pushed(let remote, _): return ("Pushed to \(remote)", "arrow.up.circle.fill")
         case .conflicted: return ("Ship conflict", "exclamationmark.triangle")
@@ -3028,6 +3032,18 @@ struct SessionDetailView: View {
         }
     }
 
+    /// The contention card's "Take over now": release an unreachable holder's locks here, where
+    /// this Mac is the lock authority for the open (local) chat.
+    private func takeOverLocks(_ holderID: String) {
+        Task { await store.takeOverLocks(from: SessionID(rawValue: holderID)) }
+    }
+
+    /// Only a local chat offers the take-over; a peer-owned one's locks live with its owner.
+    private var lockTakeOver: ((String) -> Void)? {
+        guard store.openHostID == nil else { return nil }
+        return { holderID in takeOverLocks(holderID) }
+    }
+
     /// What the open chat is blocked on in the file-lock queue, when it is — drives the
     /// contention card in the composer's glass. A peer chat reads the owner's published wait; an
     /// owner that predates the detailed facet still sets `waitingForAccess`, which gets the
@@ -3661,7 +3677,9 @@ struct SessionDetailView: View {
                             .transition(ComposerMotion.inputTransition(reduceMotion))
                     }
                     if let wait = openLockWait {
-                        LockContentionBanner(wait: wait)
+                        LockContentionBanner(
+                            wait: wait,
+                            onTakeOver: lockTakeOver)
                             .transition(ComposerMotion.inputTransition(reduceMotion))
                     }
                     // A host command that looks wedged is the same shape of ask as a permission
@@ -5559,8 +5577,27 @@ struct WorkerLockWaitBanner: View {
 struct LockContentionBanner: View {
     @Environment(\.appPalette) private var palette
     let wait: NucleicLockWaitFacet
+    /// Release an unreachable holder's locks now. Nil hides the button (a peer-owned chat: only
+    /// the lock authority's Mac can take a holder's files).
+    var onTakeOver: ((String) -> Void)? = nil
 
     private var deadlocked: Bool { wait.deadlocked == true }
+    private var unreachable: [NucleicLockWaitFacet.UnreachableHolder] {
+        wait.unreachableHolders ?? []
+    }
+
+    private static func clock(_ ms: Int64) -> String {
+        Date(timeIntervalSince1970: Double(ms) / 1000)
+            .formatted(date: .omitted, time: .shortened)
+    }
+
+    /// "“Fix login” is on atlas, which hasn't been reachable since 3:12 PM. Its locks release on
+    /// their own at 3:27 PM."
+    private func unreachableLine(_ holder: NucleicLockWaitFacet.UnreachableHolder) -> String {
+        "“\(holder.title)” is on \(holder.host), which hasn't been reachable since "
+            + "\(Self.clock(holder.sinceMs)). Its locks release on their own at "
+            + "\(Self.clock(holder.releasesAtMs))."
+    }
 
     private var fileList: String {
         let shown = wait.files.prefix(3).joined(separator: ", ")
@@ -5599,6 +5636,22 @@ struct LockContentionBanner: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            ForEach(unreachable, id: \.sessionID) { holder in
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Label(unreachableLine(holder), systemImage: "wifi.slash")
+                        .font(.caption)
+                        .foregroundStyle(palette.attention)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    if let onTakeOver {
+                        Button("Take over now") { onTakeOver(holder.sessionID) }
+                            .controlSize(.small)
+                            .help("Release this chat's locks now. If it comes back with unmerged "
+                                + "edits to the same files, its merge may conflict — its branch "
+                                + "is kept either way.")
+                    }
+                }
+            }
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)

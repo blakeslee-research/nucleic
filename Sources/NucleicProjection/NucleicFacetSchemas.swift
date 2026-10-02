@@ -258,15 +258,44 @@ public struct NucleicLockWaitFacet: Sendable, Codable, Equatable {
     public let sinceMs: Int64
     /// The wait is part of a cycle the queue can't clear on its own.
     public let deadlocked: Bool?
+    /// Holders that are chats on a Mac the lock authority can't reach. Their locks release on
+    /// their own at `releasesAtMs`; until then the card names the Mac and offers a take-over.
+    /// Absent from owners that predate it.
+    public let unreachableHolders: [UnreachableHolder]?
 
-    public init(files: [String], holders: [String], sinceMs: Int64, deadlocked: Bool? = nil) {
+    public struct UnreachableHolder: Sendable, Codable, Equatable {
+        public let sessionID: String
+        public let title: String
+        /// The unreachable Mac's display name.
+        public let host: String
+        public let sinceMs: Int64
+        public let releasesAtMs: Int64
+
+        public init(
+            sessionID: String, title: String, host: String, sinceMs: Int64, releasesAtMs: Int64
+        ) {
+            self.sessionID = sessionID
+            self.title = title
+            self.host = host
+            self.sinceMs = sinceMs
+            self.releasesAtMs = releasesAtMs
+        }
+    }
+
+    public init(
+        files: [String], holders: [String], sinceMs: Int64, deadlocked: Bool? = nil,
+        unreachableHolders: [UnreachableHolder]? = nil
+    ) {
         self.files = files
         self.holders = holders
         self.sinceMs = sinceMs
         self.deadlocked = deadlocked
+        self.unreachableHolders = unreachableHolders
     }
 
-    private enum CodingKeys: String, CodingKey { case files, holders, sinceMs, deadlocked }
+    private enum CodingKeys: String, CodingKey {
+        case files, holders, sinceMs, deadlocked, unreachableHolders
+    }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -274,6 +303,8 @@ public struct NucleicLockWaitFacet: Sendable, Codable, Equatable {
         holders = container.decodeLenient([String].self, forKey: .holders) ?? []
         sinceMs = container.decodeLenient(Int64.self, forKey: .sinceMs) ?? 0
         deadlocked = container.decodeLenient(Bool.self, forKey: .deadlocked)
+        unreachableHolders = container.decodeLenient(
+            [UnreachableHolder].self, forKey: .unreachableHolders)
     }
 }
 
