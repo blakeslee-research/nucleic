@@ -18,24 +18,31 @@ public struct HydrangeaPlacementFacts: Sendable, Equatable {
     /// is `.unknown`, which §3.2 lets become a materializer but never a pinned holder.
     public let heldPinnedStateByHost: [String: MeshDispatchScorer.HeldPinnedState]
     /// Hosts this origin may seal the pin's project keys to for this dispatch (§5.1): paired Macs
-    /// the user consented to, whose sealing key is known, and which advertise no custody of their
-    /// own. Stands in for custody in the materializer tier only.
+    /// the user consented to and paired runners, whose sealing key is known, and which advertise no
+    /// custody of their own. Stands in for custody in the materializer tier only.
     public let keySupplyHostIDs: Set<String>
+    /// How much of the pin's content each host already holds in its shard store, from the same
+    /// heads replies the applied-pin proof is folded from. An absent host is `.unknown`. Orders the
+    /// materializer tier ahead of load (``MeshDispatchScorer/ShardResidency``).
+    public let shardResidencyByHost: [String: MeshDispatchScorer.ShardResidency]
 
     public init(
         readyHostIDs: Set<String>? = nil,
         materializeCapableHostIDs: Set<String> = [],
         heldPinnedStateByHost: [String: MeshDispatchScorer.HeldPinnedState] = [:],
-        keySupplyHostIDs: Set<String> = []
+        keySupplyHostIDs: Set<String> = [],
+        shardResidencyByHost: [String: MeshDispatchScorer.ShardResidency] = [:]
     ) {
         self.readyHostIDs = readyHostIDs
         self.materializeCapableHostIDs = materializeCapableHostIDs
         self.heldPinnedStateByHost = heldPinnedStateByHost
         self.keySupplyHostIDs = keySupplyHostIDs
+        self.shardResidencyByHost = shardResidencyByHost
     }
 
     /// A host that observes none of these: readiness is unconstrained, nobody advertises the
-    /// Welcome bit, no applied proof has been folded, and no key is offered to anyone.
+    /// Welcome bit, no applied proof or shard residency has been folded, and no key is offered to
+    /// anyone.
     public static let unobserved = HydrangeaPlacementFacts()
 }
 

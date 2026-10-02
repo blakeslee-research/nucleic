@@ -137,6 +137,24 @@ public struct LockDigest: Equatable, Sendable {
         }
     }
 
+    /// Collapses each uninterrupted run of same-state lock events into one, so locks taken in
+    /// series read as a single `Locked · a, b +N more` line instead of a line per event. A change
+    /// of state ends the run (waiting → acquired → released stays three lines); paths keep
+    /// first-seen order and appear once.
+    public static func mergingRuns(_ locks: [NoteLock]) -> [NoteLock] {
+        var merged: [NoteLock] = []
+        for lock in locks {
+            guard let last = merged.last, last.state == lock.state else {
+                merged.append(lock)
+                continue
+            }
+            let seen = Set(last.paths)
+            let added = lock.paths.filter { !seen.contains($0) }
+            merged[merged.count - 1] = NoteLock(state: last.state, paths: last.paths + added)
+        }
+        return merged
+    }
+
     /// Splits a repo-relative path into its parent directory (empty at the root) and basename.
     static func split(_ path: String) -> (directory: String, file: String) {
         guard let slash = path.lastIndex(of: "/") else { return ("", path) }

@@ -279,15 +279,27 @@ this order:
 1. an **exact applied holder** whose pin passes live proof;
 2. a **projection-ready host** whose build advertises `canMaterializeProjects` in its Welcome,
    whose presence card says it is ready to materialize **now**, and which either advertises
-   custody for **every** exact pinned generation **or** is a paired Mac the origin may deliver
-   those keys to (§5.1.1, `Candidate.originCanSupplyProjectKey`);
+   custody for **every** exact pinned generation **or** is a paired Mac or runner the origin may
+   deliver those keys to (§5.1.1, `Candidate.originCanSupplyProjectKey`);
 3. a **`canCreateProjects` cloner** with a sanitized clone URL — last among them, any host whose
    materialization already failed during this dispatch (`materializeExcluding`).
+
+Within tier 2, hosts are ordered by **shard residency** (`MeshDispatchScorer.ShardResidency`)
+before load: a host whose own heads reply already names both exact pinned heads (`.complete`),
+then one holding any head on the pinned writer's history lane (`.partial` — only the gap has to be
+fetched), then everyone else. A head is advanced only after a full closure audit (SHARDING
+§5.4.8), so a reported head proves its closure is local. Residency is read from the same heads
+replies the applied-pin proof is folded from (`HydrangeaNode.pinPlacementEvidence`), and never
+promotes a host to tier 1: shards in a store are not a checked-out project. Hosts with
+`.complete` residency are also listed in the request's `sourceCandidates` after the origin, so the
+destination can fetch from a mirror rather than only from the origin's uplink.
 
 A cloned enrolled project with a complete exact-key pin is **materialized before any cloner is
 considered**. An absent or invalid pin, an unavailable key, or a budget refusal leaves the
 sanitized clone fallback as the only path. That fallback is the **origin's** choice of a cloner
-host; a materializer that fails never clones on its own (§6.7).
+host; a materializer that fails never clones on its own (§6.7). Hydrangea is the backbone and a
+clone is the last resort, so the composer's clone preview names why tier 2 was empty
+(`MeshDispatchOutlook.cloner(hostName:hydrangeaBlocker:)`, §4.6).
 
 Whenever the tier is missed, the node logs one line naming every gate each host failed —
 `dispatch: materializer tier missed (cloning on <host>|no host); <host>: noKeyCustody,presenceNotReady; …`
@@ -381,7 +393,19 @@ distinguish "never landed" from "landed and the reply was lost."
 
 When no tier can serve, dispatch reports one typed reason and does not treat clone as a shard
 source: `.projectContentPolicyExcluded`, `.unenrolledWithoutClone`, `.noDurableProjectState`,
-`.captureBudgetExceeded`, `.noDecryptingHost`, `.noFreeHost`.
+`.captureBudgetExceeded`, `.noDecryptingHost`, `.identityConflict(hostName:)`,
+`.hydrangeaNotReady(hostName:)`, `.noFreeHost`.
+
+The three mesh-side Hydrangea reasons come from `MeshDispatchScorer.materializerMisses` over the
+free hosts (`AppStore.materializerBlocker`), not from assumption: the host closest to qualifying
+speaks, and an identity conflict outranks a key gap, then a missing materialize bit. Until
+2026-10-02 every empty tier 2 with a pin and no clone URL read as `.noDecryptingHost`. The same
+reason rides a clone preview as its `hydrangeaBlocker`.
+
+The composer previews with the send's facts: it counts Macs the send would ask to share a key
+with whether or not a clone URL exists (`meshDispatchPreviewFacts`), and folds the last heads
+evidence probed for the exact pin (`AppStore.hydrangeaPlacementPreview`, 30 s TTL, refreshed off
+the render path), so it names the same holder or shard-holding materializer a send would pick.
 
 ---
 
@@ -409,12 +433,20 @@ A `.mac` peer, a phone, an unpaired or unpinned peer, and a paired runner naming
 all receive an envelope **with no project-key record**. Only an authenticated, paired `.mac` is a
 producer.
 
-### 5.1.1 Per-dispatch delivery to a paired Mac
+### 5.1.1 Per-dispatch delivery to a paired Mac or runner
 
 A Mac never receives the bundle, so a Mac that never enrolled a project cannot decrypt its shards.
 With the user's consent, the origin seals that project's keys to the destination Mac inside the
 materialization request instead (`WireHydrangeaMaterializeSource.sealedProjectKeys`, omitted from the
 wire when empty).
+
+Since 2026-10-02 a paired **runner** (`.cloud`) is also a delivery target, **without** a consent
+grant (`AppStore.projectKeySharingNeedsNoGrant`): every paired runner is already sent this Mac's
+whole bundle (§5.1), so sealing the same keys per request discloses nothing new. It covers the
+window before a runner's bundle lands — just paired, a revision in flight, a project enrolled since
+the last push — in which the runner would otherwise fall out of tier 2. A runner is never prompted
+about. Its receiver is the same `AppStore.installDeliveredProjectKeys` (nucleicd hosts an
+`AppStore`), and it opens the boxes with its device sealing key.
 
 **Consent** is per paired Mac and device-local (`AppStore.projectKeySharingGrants`, UserDefaults
 `nucleic.hydrangea.projectKeySharing`): allowed for individual projects, or for all projects via
@@ -425,7 +457,7 @@ remembered, but "all projects" overrides it. Revoking the pairing or leaving the
 grant. "All projects" means automatic delivery on each dispatch, **not** a bundle push.
 
 **Eligibility** (`projectKeySharingHostIDs`): the pin names this device as its source; the host is
-paired as a Mac and its presence card says `.mac`; its 32-byte sealing key was learned from its own
+paired as a Mac or runner and its presence card says the same kind; its 32-byte sealing key was learned from its own
 credential manifest; and its card does not already advertise every required generation. At seal
 time the origin re-checks consent and reads custody. It delivers the required generations plus
 generation 1 when held (the destination's enrollment probe reads generation 1). It delivers nothing
@@ -688,6 +720,14 @@ pieces of durable state then keep the holding ledger at `.materialized`:
 A `.match` against an existing holder is an **adoption** — the acquisition is `.held`, not a second
 copy. A `.conflict` (same identity coordinates disagreeing) never force-adopts and never overwrites:
 it surfaces.
+
+A conflict needs a reason to think the two are the same project: the same project ID, or one
+agreeing fact (root commit or normalized remote). Different IDs with **no** agreeing fact are
+`.noMatch` however many facts disagree — they are simply different repositories. Until 2026-10-02
+that case answered `.conflict`, so any host holding even one other project was barred from tier 2
+for every dispatch (the scorer rules a host out when any of its projects conflicts) and its
+receiver refused every materialization; a no-remote project then showed "no host can decrypt" and
+a cloneable one "will clone".
 
 Destination naming is collision-free by reservation (`HydrangeaMaterializationNaming`), so two
 concurrent acquisitions of distinct projects cannot race onto one path.

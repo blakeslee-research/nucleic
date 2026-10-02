@@ -299,8 +299,8 @@ struct SessionDetailView: View {
     }
 
     /// Another device is editing this chat's composer right now. While present, this composer is
-    /// locked and renders the incoming draft above the field; it unlocks when that device stops
-    /// — and the text it left settles into the field (`sharedComposerDraftChanged`).
+    /// locked, the incoming draft streams into the field itself, and a small "is typing" bar
+    /// names the typer; it unlocks when that device stops (`sharedComposerDraftChanged`).
     private var remoteTyping: ComposerTypingState? {
         sharedComposerDraft.flatMap { $0.editing ? $0 : nil }
     }
@@ -1899,7 +1899,7 @@ struct SessionDetailView: View {
         ProjectionToken(
             session: store.openSessionID,
             version: store.openTranscriptVersion,
-            worktree: store.openSession?.worktreePath,
+            worktree: store.openTranscriptWorktreeRoot,
             projectRoot: store.openSession.flatMap { store.project($0.projectID)?.rootPath },
             showDebug: showDebugLines,
             showLock: showLockEvents)
@@ -3949,8 +3949,8 @@ struct SessionDetailView: View {
                 ComposerAttachmentBar(attachments: $attachments)
                     .padding(.trailing, sendButtonWidth + 8)
             }
-            // Someone is typing in this chat on another device: their draft streams in live
-            // here while the field below is locked (one typer per session at a time).
+            // Someone is typing in this chat on another device: name them here while their
+            // draft streams into the locked field below (one typer per session at a time).
             if let typing = remoteTyping {
                 remoteTypingBar(typing)
                     .padding(.trailing, sendButtonWidth + 8)
@@ -4146,7 +4146,7 @@ struct SessionDetailView: View {
             meshDraftEcho = nil
             store.composerDraftChanged(id, text: text)
         }
-        // The other device stopped typing (or its draft was consumed): move its text down into
+        // The other device's draft changed (typed, settled, or consumed): mirror its text in
         // this field, or clear it — the composer's text is one draft shared across the mesh.
         .onChange(of: sharedComposerDraft) { old, new in
             sharedComposerDraftChanged(from: old, to: new)
@@ -4260,12 +4260,12 @@ struct SessionDetailView: View {
 
     /// This chat's shared draft changed on another device — apply it to the field.
     ///
-    /// A *settled* entry (the other device stopped typing) moves into the composer: the text
-    /// carries on where they left off, on every device, instead of vanishing with the lock. A
-    /// tombstone means the draft was consumed there (sent) or emptied, so this field empties
-    /// too — but only the part that came from the mesh; anything typed here since stands, and is
-    /// itself the newer shared draft. An `editing` entry applies nothing: it renders live in the
-    /// bar above the (locked) field until it settles.
+    /// An `editing` entry streams live into the (locked) field, so the text being typed elsewhere
+    /// appears exactly where it will be picked up. A *settled* entry (the other device stopped
+    /// typing) stays there once the lock lifts: the text carries on where they left off, on
+    /// every device. A tombstone means the draft was consumed there (sent) or emptied, so this
+    /// field empties too — but only the part that came from the mesh; anything typed here since
+    /// stands, and is itself the newer shared draft.
     private func sharedComposerDraftChanged(
         from old: ComposerTypingState?, to new: ComposerTypingState?
     ) {
@@ -4280,10 +4280,10 @@ struct SessionDetailView: View {
             applyMeshDraft("")
             return
         }
-        guard !new.editing else { return }
-        // On a chat switch, adopt only into an empty field: the text sitting there was carried
-        // in from the chat we just left, and is not this chat's draft to overwrite.
-        guard !switched || draft.isEmpty else { return }
+        // On a chat switch, adopt a settled draft only into an empty field: the text sitting
+        // there was carried in from the chat we just left, and is not this chat's draft to
+        // overwrite. A live one always lands — the field is locked to mirror its typer.
+        guard new.editing || !switched || draft.isEmpty else { return }
         meshDraft = new.text
         applyMeshDraft(new.text)
     }
@@ -4296,32 +4296,22 @@ struct SessionDetailView: View {
         draft = text
     }
 
-    /// The live view of another device's in-progress draft for this chat, shown where the
-    /// queued pills sit while the field below is locked. Head-truncated: the tail is where the
-    /// typing is happening, so it's the part that must stay visible.
+    /// Names the device editing this chat's draft, shown where the queued pills sit while the
+    /// field below is locked. The draft itself streams into that field, not into this bar.
     private func remoteTypingBar(_ typing: ComposerTypingState) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Image(systemName: "ellipsis.bubble")
-                Text("\(typerName(typing)) is typing…")
-                Spacer(minLength: 0)
-            }
-            .font(.callout)
-            .foregroundStyle(composerAccent)
-            if !typing.text.isEmpty {
-                Text(typing.text)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(4)
-                    .truncationMode(.head)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
+        HStack(spacing: 6) {
+            Image(systemName: "ellipsis.bubble")
+            Text("\(typerName(typing)) is typing…")
+                .lineLimit(1)
+            Spacer(minLength: 0)
         }
+        .font(.callout)
+        .foregroundStyle(composerAccent)
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .background(AppTheme.composerFill, in: .rect(cornerRadius: 12))
-        .help("Someone is composing a message for this chat on another device. When they stop, "
-            + "their text moves into this composer so you can carry on from it.")
+        .help("Someone is composing a message for this chat on another device. Their text "
+            + "appears in this composer as they type, and unlocks for you when they stop.")
     }
 
     /// A "message queued" pill shown above the composer while a follow-up waits for the current
@@ -6162,7 +6152,7 @@ struct ApprovalBar: View {
                     command: hostExecCommand, toolName: request.toolName,
                     reason: hostExecReason, reasonAudit: reasonAudit, tint: palette.attention,
                     projectRoot: store.openSession.flatMap { store.project($0.projectID)?.rootPath },
-                    worktreeRoot: store.openSession?.worktreePath)
+                    worktreeRoot: store.openTranscriptWorktreeRoot)
                 .task(id: request.id) {
                     // Cross-check the agent's reason against the command on-device, so a reason
                     // that doesn't match what the command does is flagged before approval. Runs

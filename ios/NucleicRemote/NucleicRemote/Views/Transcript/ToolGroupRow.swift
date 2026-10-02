@@ -657,36 +657,36 @@ enum LockLineStyle {
         }
     }
 
-    static func text(_ lock: NoteLock) -> String {
-        let paths = pathList(lock.paths)
+    /// One line per locked path, so locks taken together read as a list rather than a
+    /// comma-joined, "+N more"-truncated run of filenames.
+    static func lines(_ lock: NoteLock) -> [String] {
+        let prefix: String
         switch lock.state {
-        case .waiting: return "Waiting for lock · \(paths)"
-        case .acquired: return "Locked · \(paths)"
-        case .released: return "Lock released · \(paths)"
+        case .waiting: prefix = "Waiting for lock"
+        case .acquired: prefix = "Locked"
+        case .released: prefix = "Lock released"
         }
-    }
-
-    /// Up to two repo-relative paths, then a "+N more" tail.
-    private static func pathList(_ paths: [String]) -> String {
-        guard !paths.isEmpty else { return "no files" }
-        let shown = paths.prefix(2).joined(separator: ", ")
-        let extra = paths.count - min(paths.count, 2)
-        return extra > 0 ? "\(shown) +\(extra) more" : shown
+        guard !lock.paths.isEmpty else { return ["\(prefix) · no files"] }
+        return lock.paths.map { "\(prefix) · \($0)" }
     }
 }
 
-/// One folded lock line on a tool card: a small muted glyph + status, matching the card's
-/// secondary detail styling. The phone echo of the Mac's `LockLineRow`.
+/// The folded lock lines for one lock moment on a tool card: a small muted glyph + status per
+/// path, matching the card's secondary detail styling. The phone echo of the Mac's `LockLineRow`.
 struct LockLineRow: View {
     let lock: NoteLock
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Image(systemName: LockLineStyle.icon(lock.state))
-                .font(.caption2).foregroundStyle(.tertiary).frame(width: 15)
-            Text(LockLineStyle.text(lock))
-                .font(.caption).foregroundStyle(.secondary)
-                .lineLimit(1).truncationMode(.middle)
-            Spacer(minLength: 0)
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(Array(LockLineStyle.lines(lock).enumerated()), id: \.offset) { _, line in
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: LockLineStyle.icon(lock.state))
+                        .font(.caption2).foregroundStyle(.tertiary).frame(width: 15)
+                    Text(line)
+                        .font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 0)
+                }
+            }
         }
     }
 }
@@ -705,7 +705,8 @@ struct LockLinesSection: View {
     var body: some View {
         if locks.count <= Self.inlineLimit {
             VStack(alignment: .leading, spacing: 2) {
-                ForEach(Array(locks.enumerated()), id: \.offset) { _, lock in
+                // Locks taken in series collapse onto one line (paths truncated by `pathList`).
+                ForEach(Array(LockDigest.mergingRuns(locks).enumerated()), id: \.offset) { _, lock in
                     LockLineRow(lock: lock)
                 }
             }

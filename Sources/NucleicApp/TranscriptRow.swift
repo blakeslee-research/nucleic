@@ -78,41 +78,42 @@ enum LockLineStyle {
         }
     }
 
-    static func text(_ lock: NoteLock) -> String {
-        let paths = pathList(lock.paths)
+    /// One line per locked path, so locks taken together read as a list rather than a
+    /// comma-joined, "+N more"-truncated run of filenames.
+    static func lines(_ lock: NoteLock) -> [String] {
+        let prefix: String
         switch lock.state {
-        case .waiting: return "Waiting for lock · \(paths)"
-        case .acquired: return "Locked · \(paths)"
-        case .released: return "Lock released · \(paths)"
+        case .waiting: prefix = "Waiting for lock"
+        case .acquired: prefix = "Locked"
+        case .released: prefix = "Lock released"
         }
-    }
-
-    /// Up to two repo-relative paths (basename kept readable), then a "+N more" tail.
-    private static func pathList(_ paths: [String]) -> String {
-        guard !paths.isEmpty else { return "no files" }
-        let shown = paths.prefix(2).joined(separator: ", ")
-        let extra = paths.count - min(paths.count, 2)
-        return extra > 0 ? "\(shown) +\(extra) more" : shown
+        guard !lock.paths.isEmpty else { return ["\(prefix) · no files"] }
+        return lock.paths.map { "\(prefix) · \($0)" }
     }
 }
 
-/// One folded lock line on a tool card: a small muted glyph + status, matching the card's
-/// secondary detail styling. Hidden by the caller when the "Show lock events" setting is off.
+/// The folded lock lines for one lock moment on a tool card: a small muted glyph + status per
+/// path, matching the card's secondary detail styling. Hidden by the caller when the "Show lock
+/// events" setting is off.
 struct LockLineRow: View {
     let lock: NoteLock
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Image(systemName: LockLineStyle.icon(lock.state))
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
-                .frame(width: 15)
-            Text(LockLineStyle.text(lock))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-            Spacer(minLength: 0)
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(Array(LockLineStyle.lines(lock).enumerated()), id: \.offset) { _, line in
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: LockLineStyle.icon(lock.state))
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .frame(width: 15)
+                    Text(line)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 0)
+                }
+            }
         }
     }
 }
@@ -141,7 +142,8 @@ struct LockLinesSection: View {
     var body: some View {
         if locks.count <= inlineLimit {
             VStack(alignment: .leading, spacing: 2) {
-                ForEach(Array(locks.enumerated()), id: \.offset) { _, lock in
+                // Locks taken in series collapse onto one line (paths truncated by `pathList`).
+                ForEach(Array(LockDigest.mergingRuns(locks).enumerated()), id: \.offset) { _, lock in
                     LockLineRow(lock: lock)
                 }
             }
@@ -416,7 +418,7 @@ struct TranscriptRow: View, Equatable {
             ToolCallRow(
                 call: call, result: result, finished: finished,
                 presentation: cardPresentations.tools[call.toolCallID],
-                worktreeRoot: store.openSession?.worktreePath)
+                worktreeRoot: store.openTranscriptWorktreeRoot)
                 .modifier(NonResponsePadding())
         case .toolGroup(let id, let signature, let calls):
             ToolGroupRow(
@@ -533,7 +535,7 @@ struct TranscriptRow: View, Equatable {
         } else {
             ToolCallRow(call: call, result: result, finished: finished,
                         presentation: presentation,
-                        worktreeRoot: store.openSession?.worktreePath,
+                        worktreeRoot: store.openTranscriptWorktreeRoot,
                         onSkip: skipThisCall)
         }
     }
@@ -587,7 +589,7 @@ struct TranscriptRow: View, Equatable {
         // and other substitutions expanded — rather than the literal `$PWD`. `PWD` resolves to the
         // exact directory the command ran in, which the backend records on the call as `cwd`; older
         // transcripts without it fall back to the session's working directory.
-        let cwd = call.input["cwd"]?.stringValue ?? store.openSession?.worktreePath
+        let cwd = call.input["cwd"]?.stringValue ?? store.openTranscriptWorktreeRoot
         let resolved = HostCommandSummary.expand(
             command,
             environment: HostCommandSummary.hostDisplayEnvironment(workingDirectory: cwd))
@@ -596,7 +598,7 @@ struct TranscriptRow: View, Equatable {
             isError: result?.isError == true && canceled == nil,
             onSkip: onSkip,
             projectRoot: store.openSession.flatMap { store.project($0.projectID)?.rootPath },
-            worktreeRoot: store.openSession?.worktreePath)
+            worktreeRoot: store.openTranscriptWorktreeRoot)
     }
 
     /// The pretty card for an `ExitPlanMode` call — the plan the agent presents on its way out
@@ -869,7 +871,7 @@ struct TranscriptRow: View, Equatable {
                 call: TranscriptProjection.fileChangeCall(change, seq: event.seq),
                 result: nil,
                 finished: true,
-                worktreeRoot: store.openSession?.worktreePath)
+                worktreeRoot: store.openTranscriptWorktreeRoot)
         case .approvalRequested(let request):
             label("pause.circle", "Approval requested: \(request.title)", palette.logAttention)
         case .approvalResolved(let resolved):
@@ -2348,7 +2350,7 @@ private struct ToolGroupRow: View {
     private var allFinished: Bool {
         presentation?.allFinished ?? calls.allSatisfy(\.finished)
     }
-    private var worktreeRoot: String? { store.openSession?.worktreePath }
+    private var worktreeRoot: String? { store.openTranscriptWorktreeRoot }
 
     /// The block's headline lines. With AI off, the deterministic heuristic merge of the
     /// whole run (read-then-edit folds included). With AI on, one entry per tool family in

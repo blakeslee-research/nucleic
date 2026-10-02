@@ -834,6 +834,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 }
             }
             openHostID = nil
+            openRemoteWorktreePath = nil
             // The display throttle belongs to the chat that was open when it was armed. A
             // trailing refresh captures that session id; carrying the task across a selection
             // change can make the first event in the newly-opened chat see "a catch-up is already
@@ -885,7 +886,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // tombstone still opens as the local tombstone, not its remote twin.
             if let id = openSessionID, let remote = remoteSessionLocation(id) {
                 openHostID = remote.deviceID
-                openSession = Self.remoteSession(from: remote.summary)
+                adoptOpenRemoteSummary(remote.summary)
                 remoteSessionTask = Task { [weak self] in
                     await self?.streamRemoteSession(id, on: remote.deviceID)
                 }
@@ -925,6 +926,44 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// local session. Drives remote transcript streaming + routes input/approvals to the owner.
     public private(set) var openHostID: String?
     private var remoteSessionTask: Task<Void, Never>?
+    /// The owner-host worktree path from the open peer chat's `WireSessionSummary`. Display-only:
+    /// read through `openTranscriptWorktreeRoot`, never as a local filesystem location.
+    private var openRemoteWorktreePath: String?
+
+    /// The root the open chat's transcript shortens file paths against, so a Read/Edit card reads
+    /// `Sources/App/Store.swift` rather than a bare `Store.swift`. A local chat uses its own
+    /// worktree. A peer-owned chat keeps `Session.worktreePath` nil on purpose (Finder, copy-path,
+    /// attachments and terminal cwd must never act on a path that exists only on the owner), so its
+    /// root comes from the owner's summary instead, falling back to the transcript's
+    /// `sessionStarted` cwd (what the iPhone uses) for an owner that predates the field or a row
+    /// opened from the offline cache. Without this, the same chat rendered repo-relative paths on
+    /// its owner and bare file names on every other Mac.
+    public var openTranscriptWorktreeRoot: String? {
+        guard openHostID != nil else { return openSession?.worktreePath }
+        if let path = openRemoteWorktreePath, !path.isEmpty { return path }
+        return Self.transcriptWorktreeRoot(in: openTranscript)
+    }
+
+    /// The first `sessionStarted` cwd in `events` — where the run was launched, which is the chat's
+    /// worktree. Early-returning: that event opens the transcript.
+    static func transcriptWorktreeRoot(in events: [AgentEvent]) -> String? {
+        for event in events {
+            if case .sessionStarted(let started) = event.kind, !started.cwd.isEmpty {
+                return started.cwd
+            }
+        }
+        return nil
+    }
+
+    /// Show a peer's wire summary as the open session, keeping its owner-side worktree path for
+    /// display (see `openTranscriptWorktreeRoot`).
+    private func adoptOpenRemoteSummary(_ summary: WireSessionSummary) {
+        let refreshed = Self.remoteSession(from: summary)
+        if openSession != refreshed { openSession = refreshed }
+        if openRemoteWorktreePath != summary.worktreePath {
+            openRemoteWorktreePath = summary.worktreePath
+        }
+    }
     /// When set (and no session is open), the detail pane shows the project
     /// overview page instead of the home dashboard. Cleared by `goHome()`.
     public var openProjectID: ProjectID?
@@ -1965,6 +2004,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// writer-lane pin exists. Cleared on the next producer tick so presence publication keeps the
     /// synchronous preview cheap without turning a negative result into stale authority.
     @ObservationIgnored var hydrangeaDispatchPinReadinessChecked: Set<ProjectID> = []
+    /// The last heads evidence (applied-pin proof and shard residency) folded for a project's pin,
+    /// keyed by the pin's project UUID. Written by every send's `placementFacts(pin:)` and by the
+    /// composer's own background probe, so the synchronous preview ranks with the same facts a send
+    /// would. Observed on purpose: a probe landing re-renders the composer with the better host.
+    var hydrangeaPlacementPreview: [UUID: HydrangeaPlacementPreview] = [:]
+    /// Projects whose preview probe is running, so a re-render never starts a second one.
+    @ObservationIgnored var hydrangeaPlacementPreviewInFlight: Set<UUID> = []
     public enum HydrangeaSessionRebuildState: Sendable, Equatable {
         case rebuilding
         case restored
@@ -18610,13 +18656,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// same-session re-click after the owning Mac dropped and came back (the didSet no-ops on
     /// a same-value assignment, so the re-click is the user's re-subscribe action).
     public func openRemoteSession(_ summary: WireSessionSummary, on deviceID: String) {
-        openRemoteSession(Self.remoteSession(from: summary), on: deviceID)
+        openRemoteSession(
+            Self.remoteSession(from: summary), ownerWorktreePath: summary.worktreePath,
+            on: deviceID)
     }
 
     /// The shared wiring behind both remote-open entries: the live-roster one above, and
     /// `openSession`'s cached-row fallback, which has no wire summary to hand (its row was
     /// restored from the Hydrangea mirror before the mesh reconnected).
-    private func openRemoteSession(_ session: Session, on deviceID: String) {
+    private func openRemoteSession(
+        _ session: Session, ownerWorktreePath: String? = nil, on deviceID: String
+    ) {
         let sameSelection = openSessionID == session.id
         projectionAcknowledgePeerCompletion(sessionID: session.id, hostID: deviceID)
         openSessionID = session.id              // didSet resets state + routes if resolvable
@@ -18625,6 +18675,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         if !sameSelection, openHostID == deviceID { return }
         openHostID = deviceID
         openSession = session
+        openRemoteWorktreePath = ownerWorktreePath
         // The didSet above ran before this host was known, so it aimed the content key at this Mac;
         // re-aim it at the owner now that the origin is settled.
         projectionRetargetOpenContent()
@@ -18714,7 +18765,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 applyRemoteToolSummaries(snap.toolSummaries, for: sessionID)
                 if let s = meshPeers.first(where: { $0.deviceID == deviceID })?
                     .sessions.first(where: { $0.sessionID == sessionID }) {
-                    openSession = Self.remoteSession(from: s)
+                    adoptOpenRemoteSummary(s)
                 }
                 markOpenTranscriptReadyIfCaughtUp(sessionID)
             case .events(let batch):
@@ -18809,8 +18860,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         guard let hostID = openHostID, let sessionID = openSessionID else { return }
         guard let wire = meshPeers.first(where: { $0.connected && $0.deviceID == hostID })?
             .sessions.first(where: { $0.sessionID == sessionID }) else { return }
-        let refreshed = Self.remoteSession(from: wire)
-        if openSession != refreshed { openSession = refreshed }
+        adoptOpenRemoteSummary(wire)
     }
 
     /// A display-only `Session` reconstructed from a peer's mirrored summary (mesh session sync) — it
@@ -24799,8 +24849,16 @@ public enum MeshDispatchUnavailableReason: Sendable, Equatable {
     /// origin remote to fall back to cloning.
     case noDurableProjectState
     /// A pin exists but no eligible live host advertises the exact project key generations it is
-    /// sealed to, so none of them could decrypt what we would send.
+    /// sealed to, and this Mac can't deliver them, so none of them could decrypt what we would send.
     case noDecryptingHost
+    /// A pin exists and `hostName` is free, but a project already there contradicts this one's
+    /// identity (the same root commit under a different remote, or the reverse). Hydrangea never
+    /// adopts across a contradiction, because that would graft this project onto another repo.
+    case identityConflict(hostName: String)
+    /// A pin exists and `hostName` is free, but Hydrangea there can't receive a project right now:
+    /// its durability runtime is still starting, a key lifecycle step holds it, or its build
+    /// predates materialization.
+    case hydrangeaNotReady(hostName: String)
     /// The project isn't enrolled in Hydrangea (archived, ephemeral, or never admitted) and has no
     /// clone URL, so there is no route to it at all.
     case unenrolledWithoutClone
@@ -24832,7 +24890,11 @@ public enum MeshDispatchOutlook: Sendable, Equatable {
     case materializer(hostName: String)
     /// No host holds it and none can materialize it, but `hostName` advertised `canCreateProjects`
     /// and the project has an origin remote, so the dispatcher clones it there first.
-    case cloner(hostName: String)
+    ///
+    /// Hydrangea is the backbone and a clone is only the last resort, so the composer says why the
+    /// last resort was needed: `hydrangeaBlocker` is the reason no host could rebuild the project
+    /// from Hydrangea (nil only when the scorer gave none).
+    case cloner(hostName: String, hydrangeaBlocker: MeshDispatchUnavailableReason? = nil)
 
     /// Whether a dispatch sent this instant would start on a host rather than park in the queue.
     public var lands: Bool {
@@ -24841,6 +24903,14 @@ public enum MeshDispatchOutlook: Sendable, Equatable {
         case .unavailable, .unattributed: return false
         }
     }
+}
+
+/// The composer's copy of one ranking pass's heads evidence for a pin (see
+/// `AppStore.hydrangeaPlacementPreview`). Only valid against the exact pin it was folded for.
+struct HydrangeaPlacementPreview: Equatable {
+    let pin: HydrangeaMaterializationPin
+    let evidence: HydrangeaPinPlacementEvidence
+    let observedAt: Date
 }
 
 /// `AppStore` is the host authority the iPhone projects (SYNC_PROTOCOL §1). Conformance lives
@@ -26576,7 +26646,9 @@ extension AppStore: SyncHostBridge {
         case .captureBudgetExceeded:
             return "This project’s Git history is too large to shard safely, and it has no git "
                 + "remote to clone."
-        case .noDurableProjectState, .noDecryptingHost, .noFreeHost:
+        case .noDurableProjectState, .noDecryptingHost, .noFreeHost, .identityConflict,
+             .hydrangeaNotReady:
+            // Capture produced no pin; the mesh-side reasons never reach an unpinned capture.
             return "This project has no complete Hydrangea snapshot yet, and it has no git remote "
                 + "to clone."
         }
@@ -27997,9 +28069,10 @@ extension AppStore: SyncHostBridge {
 
     /// The cockpit's own placement facts, joined exactly as `HydrangeaNode` joins its own: the
     /// Welcome materialization bit and projection readiness both live on this Mac's connection
-    /// table. `heldPinnedState` is `.unknown` for every host this slice — the applied-pin proof is
-    /// not folded here yet, and `.unknown` is precisely "may materialize, may not hold", which is
-    /// the honest answer rather than a guess in either direction.
+    /// table. Heads evidence (`heldPinnedState`, shard residency) is left empty here — it needs a
+    /// network round trip, so the send folds it in `placementFacts(pin:)` and the composer folds its
+    /// last probe in `meshDispatchPreviewFacts(pin:)`. Empty means `.unknown`, "may materialize,
+    /// may not hold", which is the honest answer rather than a guess in either direction.
     ///
     /// Key supply is the synchronous half of §5.1 (consent, pairing, a learned sealing key); the
     /// dispatch path narrows it to generations this Mac actually holds in `placementFacts(pin:)`.
@@ -28007,7 +28080,8 @@ extension AppStore: SyncHostBridge {
     /// `previewingConsent` is the composer's view: it also counts Macs the send would *ask* about.
     /// Counting only consented Macs there greyed out the Hydrangea row as "no host can decrypt" —
     /// and since the consent prompt only fires on send, the user could never reach it. The engine
-    /// keeps the strict set, because that is what decides whether to ask at all.
+    /// keeps the strict set, because that is what decides whether to ask at all. Runners need no
+    /// consent (`projectKeySharingNeedsNoGrant`), so they count in both views.
     func meshDispatchPlacementFacts(
         pin: HydrangeaMaterializationPin? = nil, previewingConsent: Bool = false
     ) -> HydrangeaPlacementFacts {
@@ -28053,8 +28127,59 @@ extension AppStore: SyncHostBridge {
                     facts.materializeCapableHostIDs.contains(hostID),
                 projectionHostIsReady: facts.readyHostIDs?.contains(hostID) ?? true,
                 heldPinnedState: facts.heldPinnedStateByHost[hostID] ?? .unknown,
-                originCanSupplyProjectKey: facts.keySupplyHostIDs.contains(hostID))
+                originCanSupplyProjectKey: facts.keySupplyHostIDs.contains(hostID),
+                shardResidency: facts.shardResidencyByHost[hostID] ?? .unknown)
         }.sorted { $0.hostID < $1.hostID }
+    }
+
+    /// How long the composer trusts a heads probe before asking again. Matches the node's own
+    /// applied-pin cache TTL, so a re-probe inside the window is answered from that cache.
+    static let placementPreviewTTL: TimeInterval = 30
+
+    /// The composer's facts for `pin`: ``meshDispatchPlacementFacts(pin:previewingConsent:)`` in
+    /// its consent-previewing form, plus the last heads evidence folded for this exact pin. When
+    /// that evidence is missing, stale, or for an older pin, a background probe is started and the
+    /// observed `hydrangeaPlacementPreview` write re-renders the composer once it lands; until
+    /// then a same-pin stale answer is used, because it is still better than none.
+    ///
+    /// Consent is previewed whether or not the project has a clone URL. Until 2026-10-02 a cloneable
+    /// project counted only already-consented Macs, so the composer said "<host> will clone" while
+    /// the send would ask to share the key and then rebuild from Hydrangea — Hydrangea is the
+    /// backbone, and a clone is only what happens when it can't be used.
+    func meshDispatchPreviewFacts(pin: HydrangeaMaterializationPin?) -> HydrangeaPlacementFacts {
+        let observed = meshDispatchPlacementFacts(pin: pin, previewingConsent: true)
+        guard let pin else { return observed }
+        let preview = hydrangeaPlacementPreview[pin.projectUUID]
+        if preview?.pin != pin
+            || Date().timeIntervalSince(preview?.observedAt ?? .distantPast)
+                >= Self.placementPreviewTTL {
+            schedulePlacementPreviewProbe(pin)
+        }
+        guard let preview, preview.pin == pin else { return observed }
+        return HydrangeaPlacementFacts(
+            readyHostIDs: observed.readyHostIDs,
+            materializeCapableHostIDs: observed.materializeCapableHostIDs,
+            heldPinnedStateByHost: preview.evidence.held,
+            keySupplyHostIDs: observed.keySupplyHostIDs,
+            shardResidencyByHost: preview.evidence.residency)
+    }
+
+    /// Fold candidates' heads replies for `pin` off the render path. Never prompts and never seals:
+    /// it reads the same evidence a send would, and nothing else.
+    private func schedulePlacementPreviewProbe(_ pin: HydrangeaMaterializationPin) {
+        guard let hydrangeaNode,
+              hydrangeaPlacementPreviewInFlight.insert(pin.projectUUID).inserted
+        else { return }
+        let hostIDs = Set(meshDispatchCandidates().map(\.hostID)).subtracting([castOriginID])
+        Task { [weak self] in
+            let evidence = hostIDs.isEmpty
+                ? HydrangeaPinPlacementEvidence()
+                : await hydrangeaNode.pinPlacementEvidence(for: pin, hostIDs: hostIDs)
+            guard let self else { return }
+            self.hydrangeaPlacementPreviewInFlight.remove(pin.projectUUID)
+            self.hydrangeaPlacementPreview[pin.projectUUID] = HydrangeaPlacementPreview(
+                pin: pin, evidence: evidence, observedAt: Date())
+        }
     }
 
     /// What a Hydrangea dispatch for `project` would do with the hosts visible right now, decided
@@ -28086,11 +28211,7 @@ extension AppStore: SyncHostBridge {
         // not authoritative — the send re-captures — but it is the only way a synchronous menu can
         // tell a materializable project from one with nothing durable behind it.
         let pin = hydrangeaDispatchPinCache[project.id]
-        // A Mac the send would ask about only counts when nothing else could land: with a clone
-        // route the chat starts either way, and "clones first" is the answer that holds whatever
-        // the user says to the consent question.
-        let candidates = meshDispatchCandidates(
-            facts: meshDispatchPlacementFacts(pin: pin, previewingConsent: cloneURL == nil))
+        let candidates = meshDispatchCandidates(facts: meshDispatchPreviewFacts(pin: pin))
         guard let pick = MeshDispatchScorer.rank(
             candidates: candidates, project: descriptor, backend: nil,
             excluding: [castOriginID], cloneURL: cloneURL, pin: pin, mode: .dispatch).first
@@ -28103,8 +28224,44 @@ extension AppStore: SyncHostBridge {
         switch pick.acquisition {
         case .holder: return .holder(hostName: host)
         case .materialize: return .materializer(hostName: host)
-        case .clone: return .cloner(hostName: host)
+        case .clone:
+            // The last resort. Say why Hydrangea couldn't take it: nothing captured (or a refusal
+            // the barrier proved), or the free hosts' materializer misses.
+            let blocker = pin == nil
+                ? hydrangeaDispatchProjectRefusal[project.id] ?? .noDurableProjectState
+                : materializerBlocker(descriptor: descriptor, pin: pin, candidates: candidates)
+            return .cloner(hostName: host, hydrangeaBlocker: blocker)
         }
+    }
+
+    /// The honest reason no free host qualified for the materializer tier, read from the scorer's
+    /// own per-host diagnosis (``MeshDispatchScorer/materializerMisses``) rather than assumed. Until
+    /// 2026-10-02 every empty materializer tier read as "no host can decrypt", which sent the user
+    /// after keys when the real gate was an identity conflict or a host still starting Hydrangea.
+    ///
+    /// Only hosts that pass the tier-independent gates are consulted — a busy or offline host says
+    /// nothing about Hydrangea. The host closest to qualifying (fewest misses) speaks for the mesh,
+    /// and an identity conflict outranks a key gap there, since delivering keys would not fix it.
+    private func materializerBlocker(
+        descriptor: ProjectDescriptor, pin: HydrangeaMaterializationPin?,
+        candidates: [MeshDispatchScorer.Candidate]
+    ) -> MeshDispatchUnavailableReason? {
+        guard let pin else { return nil }
+        let eligible = Set(candidates.filter(meshDispatchCandidateIsEligible).map(\.hostID))
+        let closest = MeshDispatchScorer.materializerMisses(
+            candidates: candidates, project: descriptor, backend: nil,
+            excluding: [castOriginID], pin: pin, mode: .dispatch)
+            .filter { eligible.contains($0.hostID) && !$0.misses.isEmpty }
+            .min { ($0.misses.count, $0.hostID) < ($1.misses.count, $1.hostID) }
+        guard let closest else { return nil }
+        let host = meshHostLabel(closest.hostID)
+        if closest.misses.contains(.identityConflict) { return .identityConflict(hostName: host) }
+        if closest.misses.contains(.noKeyCustody) { return .noDecryptingHost }
+        if closest.misses.contains(.presenceNotReady)
+            || closest.misses.contains(.welcomeIncapable) {
+            return .hydrangeaNotReady(hostName: host)
+        }
+        return nil
     }
 
     /// Why nothing was picked, in §8's precedence: the project's own disqualifications first
@@ -28126,10 +28283,14 @@ extension AppStore: SyncHostBridge {
             if let refusal = hydrangeaDispatchProjectRefusal[project.id] { return refusal }
             if pin == nil { return .noDurableProjectState }
         }
-        // The project is routable; the mesh is what failed. Distinguish "nobody could decrypt it"
-        // from "nobody is free", because only the second is fixed by waiting or booting a Mac.
-        let eligible = candidates.filter(meshDispatchCandidateIsEligible)
-        if !eligible.isEmpty, pin != nil, cloneURL == nil { return .noDecryptingHost }
+        // The project is routable; the mesh is what failed. Distinguish "a free host can't take it
+        // from Hydrangea" (and why) from "nobody is free", because only the second is fixed by
+        // waiting or booting a Mac.
+        if cloneURL == nil,
+           let blocker = materializerBlocker(
+               descriptor: descriptor, pin: pin, candidates: candidates) {
+            return blocker
+        }
         return .noFreeHost
     }
 
@@ -28612,7 +28773,7 @@ extension AppStore: SyncHostBridge {
             case .materializer(let host):
                 pending.phase = .materializing
                 pending.hostName = host
-            case .cloner(let host):
+            case .cloner(let host, _):
                 pending.phase = .cloning
                 pending.hostName = host
             case .unattributed, .unavailable:
@@ -28767,6 +28928,8 @@ extension AppStore: SyncHostBridge {
         case .unenrolledWithoutClone: return "project not enrolled for capture"
         case .noDurableProjectState: return "no durable project state"
         case .noDecryptingHost: return "no host can decrypt it"
+        case .identityConflict: return "identity conflict on the free host"
+        case .hydrangeaNotReady: return "Hydrangea not ready on the free host"
         case .noFreeHost: return "no free host"
         }
     }

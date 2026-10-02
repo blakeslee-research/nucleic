@@ -242,6 +242,37 @@ struct AppStoreProjectMaterializationTests {
         #expect(adopted.adoptedExistingProject)
     }
 
+    @Test("a fully described but unrelated local project is not an identity conflict")
+    func anUnrelatedLocalProjectDoesNotRefuseMaterialization() async throws {
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        let project = try await seedProject(
+            fixture, id: "unrelated-local", name: "Unrelated", rootPath: fixture.repo.root)
+        // Both facts published on both sides, and both disagree: a different repository, which is
+        // the ordinary state of any Mac that holds more than one project. Until 2026-10-02 this
+        // refused every materialization with "conflicts with one already on this host".
+        fixture.store.projectDescriptorCache[project.id] = ProjectDescriptor(
+            projectID: project.id, name: project.name,
+            rootCommitSHA: String(repeating: "1", count: 40),
+            normalizedRemote: "example.com/local", defaultBranch: "main")
+        let source = makeSource(
+            pin: makePin(projectUUID: UUID()),
+            originProjectID: ProjectID(rawValue: "origin-side"),
+            rootCommitSHA: String(repeating: "2", count: 40),
+            normalizedRemote: "example.com/elsewhere", requestID: "acq-unrelated")
+
+        let error = await materializationError(fixture.store, source, from: "origin-host")
+        #expect(error?.message != "That project's identity conflicts with one already on this host.")
+        // It got as far as staging a fresh destination — past identity, into the journal — and
+        // the unrelated project was neither adopted nor touched.
+        let row = try #require(
+            try await fixture.database.hydrangeaAcquisition(
+                sourceDeviceID: "origin-host", acquisitionRequestID: "acq-unrelated"))
+        #expect(row.localProjectID == nil)
+        #expect(!row.adoptedExistingProject)
+        #expect(fixture.store.projects.map(\.id) == [project.id])
+    }
+
     @Test("an unmatched project stages under the control base and is cleaned up on failure")
     func anUnmatchedProjectStagesUnderTheControlBaseAndIsCleanedUp() async throws {
         let fixture = try await AppStoreHydrangeaFixture()

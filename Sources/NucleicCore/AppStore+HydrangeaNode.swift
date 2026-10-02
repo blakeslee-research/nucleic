@@ -519,13 +519,17 @@ extension AppStore: HydrangeaDispatchDelegate, HydrangeaSessionDiagnosticsProvid
         let observed = meshDispatchPlacementFacts(pin: pin)
         guard let pin, let hydrangeaNode else { return observed }
         let hostIDs = Set(meshDispatchCandidates(facts: observed).map(\.hostID))
-        let held = await hydrangeaNode.appliedPinPlacementStates(for: pin, hostIDs: hostIDs)
-        let keySupply = await projectKeySupplyHostIDs(for: pin, observed: observed, held: held)
+        let evidence = await hydrangeaNode.pinPlacementEvidence(for: pin, hostIDs: hostIDs)
+        hydrangeaPlacementPreview[pin.projectUUID] = HydrangeaPlacementPreview(
+            pin: pin, evidence: evidence, observedAt: Date())
+        let keySupply = await projectKeySupplyHostIDs(
+            for: pin, observed: observed, evidence: evidence)
         return HydrangeaPlacementFacts(
             readyHostIDs: observed.readyHostIDs,
             materializeCapableHostIDs: observed.materializeCapableHostIDs,
-            heldPinnedStateByHost: held,
-            keySupplyHostIDs: keySupply)
+            heldPinnedStateByHost: evidence.held,
+            keySupplyHostIDs: keySupply,
+            shardResidencyByHost: evidence.residency)
     }
 
     /// Rerun the §4.1 capture barrier before a parked row is reranked. A pin captured at park time

@@ -227,6 +227,11 @@ struct ChatInputField: NSViewRepresentable {
         // that view's own settle window intermittently let a session switch's height jump
         // ride the spring, visibly sliding the field instead of snapping to the new chat's.
         if textChanged { context.coordinator.recomputeHeight(animated: false) }
+        // A locked field is mirroring another device's live draft: keep its tail — where that
+        // typing is happening — in view once the text outgrows the field.
+        if textChanged, !isEnabled {
+            textView.scrollRangeToVisible(NSRange(location: (text as NSString).length, length: 0))
+        }
     }
 
     /// Push the current SwiftUI-side configuration onto the text view. Called from

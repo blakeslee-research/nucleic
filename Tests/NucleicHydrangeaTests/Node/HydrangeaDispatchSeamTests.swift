@@ -810,6 +810,47 @@ struct HydrangeaDispatchSeamTests {
         #expect(projectID == Self.targetProjectID)
     }
 
+    @Test("Shard residency comes from the same heads reply, with no applied proof needed")
+    func shardResidencyIsReadFromTheHeadsReply() async throws {
+        let pin = Self.pin()
+        let cache = HydrangeaAppliedPinPlacementCache()
+        func head(_ pinned: HydrangeaPinnedHead, seq: UInt64? = nil) -> HydrangeaHead {
+            HydrangeaHead(
+                key: HydrangeaStreamKey(
+                    projectUUID: pinned.projectUUID, stream: pinned.stream, sessionID: nil),
+                manifestID: seq == nil ? pinned.manifestID : "earlier-\(pinned.manifestID)",
+                ownerGeneration: pinned.ownerGeneration,
+                snapshotSeq: seq ?? pinned.snapshotSeq, ownerDeviceID: pinned.writerDeviceID,
+                keyGeneration: pinned.keyGeneration)
+        }
+        let now = Date(timeIntervalSince1970: 1_704_164_645)
+        // An All Copies mirror: the exact pinned heads in its store, nothing checked out.
+        await cache.ingest(
+            HydrangeaHeadsReply(
+                requestID: "mirror", heads: [head(pin.history), head(pin.rootCheckout)]),
+            from: "peer-mirror", projectUUID: pin.projectUUID, ingestedAt: now)
+        // A replica one capture behind on the history lane.
+        await cache.ingest(
+            HydrangeaHeadsReply(requestID: "behind", heads: [head(pin.history, seq: 1)]),
+            from: "peer-behind", projectUUID: pin.projectUUID, ingestedAt: now)
+        // A stale reply proves nothing any more.
+        await cache.ingest(
+            HydrangeaHeadsReply(
+                requestID: "stale", heads: [head(pin.history), head(pin.rootCheckout)]),
+            from: "peer-stale", projectUUID: pin.projectUUID,
+            ingestedAt: now.addingTimeInterval(-(30 + 1)))
+
+        let hosts: Set<String> = ["peer-mirror", "peer-behind", "peer-stale", "peer-silent"]
+        let residency = await cache.residencies(for: pin, hostIDs: hosts, now: now)
+        #expect(residency["peer-mirror"] == .complete)
+        #expect(residency["peer-behind"] == .partial)
+        #expect(residency["peer-stale"] == .unknown)
+        #expect(residency["peer-silent"] == .unknown)
+        // Holding shards is not holding the project: no applied proof, so no holder tier.
+        let held = await cache.states(for: pin, hostIDs: hosts, now: now)
+        #expect(held["peer-mirror"] == .unknown)
+    }
+
     @Test("Expired incomplete evidence is re-probed")
     func expiredIncompleteEvidenceReprobesToComplete() async throws {
         let pin = Self.pin()

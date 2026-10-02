@@ -370,7 +370,9 @@ struct AppStoreMeshDispatchPendingTests {
         }
         try #require(store.projectionHostIsReady("peer-sentinel"))
 
-        #expect(store.meshDispatchOutlook(for: project) == .cloner(hostName: "Peer sentinel"))
+        #expect(
+            store.meshDispatchOutlook(for: project)
+                == .cloner(hostName: "Peer sentinel", hydrangeaBlocker: .captureBudgetExceeded))
     }
 
     // MARK: - Materialization progress
