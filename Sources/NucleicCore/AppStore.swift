@@ -834,6 +834,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 }
             }
             openHostID = nil
+            openRemoteWorktreePath = nil
             // The display throttle belongs to the chat that was open when it was armed. A
             // trailing refresh captures that session id; carrying the task across a selection
             // change can make the first event in the newly-opened chat see "a catch-up is already
@@ -885,7 +886,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // tombstone still opens as the local tombstone, not its remote twin.
             if let id = openSessionID, let remote = remoteSessionLocation(id) {
                 openHostID = remote.deviceID
-                openSession = Self.remoteSession(from: remote.summary)
+                adoptOpenRemoteSummary(remote.summary)
                 remoteSessionTask = Task { [weak self] in
                     await self?.streamRemoteSession(id, on: remote.deviceID)
                 }
@@ -925,6 +926,44 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// local session. Drives remote transcript streaming + routes input/approvals to the owner.
     public private(set) var openHostID: String?
     private var remoteSessionTask: Task<Void, Never>?
+    /// The owner-host worktree path from the open peer chat's `WireSessionSummary`. Display-only:
+    /// read through `openTranscriptWorktreeRoot`, never as a local filesystem location.
+    private var openRemoteWorktreePath: String?
+
+    /// The root the open chat's transcript shortens file paths against, so a Read/Edit card reads
+    /// `Sources/App/Store.swift` rather than a bare `Store.swift`. A local chat uses its own
+    /// worktree. A peer-owned chat keeps `Session.worktreePath` nil on purpose (Finder, copy-path,
+    /// attachments and terminal cwd must never act on a path that exists only on the owner), so its
+    /// root comes from the owner's summary instead, falling back to the transcript's
+    /// `sessionStarted` cwd (what the iPhone uses) for an owner that predates the field or a row
+    /// opened from the offline cache. Without this, the same chat rendered repo-relative paths on
+    /// its owner and bare file names on every other Mac.
+    public var openTranscriptWorktreeRoot: String? {
+        guard openHostID != nil else { return openSession?.worktreePath }
+        if let path = openRemoteWorktreePath, !path.isEmpty { return path }
+        return Self.transcriptWorktreeRoot(in: openTranscript)
+    }
+
+    /// The first `sessionStarted` cwd in `events` — where the run was launched, which is the chat's
+    /// worktree. Early-returning: that event opens the transcript.
+    static func transcriptWorktreeRoot(in events: [AgentEvent]) -> String? {
+        for event in events {
+            if case .sessionStarted(let started) = event.kind, !started.cwd.isEmpty {
+                return started.cwd
+            }
+        }
+        return nil
+    }
+
+    /// Show a peer's wire summary as the open session, keeping its owner-side worktree path for
+    /// display (see `openTranscriptWorktreeRoot`).
+    private func adoptOpenRemoteSummary(_ summary: WireSessionSummary) {
+        let refreshed = Self.remoteSession(from: summary)
+        if openSession != refreshed { openSession = refreshed }
+        if openRemoteWorktreePath != summary.worktreePath {
+            openRemoteWorktreePath = summary.worktreePath
+        }
+    }
     /// When set (and no session is open), the detail pane shows the project
     /// overview page instead of the home dashboard. Cleared by `goHome()`.
     public var openProjectID: ProjectID?
@@ -18610,13 +18649,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// same-session re-click after the owning Mac dropped and came back (the didSet no-ops on
     /// a same-value assignment, so the re-click is the user's re-subscribe action).
     public func openRemoteSession(_ summary: WireSessionSummary, on deviceID: String) {
-        openRemoteSession(Self.remoteSession(from: summary), on: deviceID)
+        openRemoteSession(
+            Self.remoteSession(from: summary), ownerWorktreePath: summary.worktreePath,
+            on: deviceID)
     }
 
     /// The shared wiring behind both remote-open entries: the live-roster one above, and
     /// `openSession`'s cached-row fallback, which has no wire summary to hand (its row was
     /// restored from the Hydrangea mirror before the mesh reconnected).
-    private func openRemoteSession(_ session: Session, on deviceID: String) {
+    private func openRemoteSession(
+        _ session: Session, ownerWorktreePath: String? = nil, on deviceID: String
+    ) {
         let sameSelection = openSessionID == session.id
         projectionAcknowledgePeerCompletion(sessionID: session.id, hostID: deviceID)
         openSessionID = session.id              // didSet resets state + routes if resolvable
@@ -18625,6 +18668,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         if !sameSelection, openHostID == deviceID { return }
         openHostID = deviceID
         openSession = session
+        openRemoteWorktreePath = ownerWorktreePath
         // The didSet above ran before this host was known, so it aimed the content key at this Mac;
         // re-aim it at the owner now that the origin is settled.
         projectionRetargetOpenContent()
@@ -18714,7 +18758,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 applyRemoteToolSummaries(snap.toolSummaries, for: sessionID)
                 if let s = meshPeers.first(where: { $0.deviceID == deviceID })?
                     .sessions.first(where: { $0.sessionID == sessionID }) {
-                    openSession = Self.remoteSession(from: s)
+                    adoptOpenRemoteSummary(s)
                 }
                 markOpenTranscriptReadyIfCaughtUp(sessionID)
             case .events(let batch):
@@ -18809,8 +18853,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         guard let hostID = openHostID, let sessionID = openSessionID else { return }
         guard let wire = meshPeers.first(where: { $0.connected && $0.deviceID == hostID })?
             .sessions.first(where: { $0.sessionID == sessionID }) else { return }
-        let refreshed = Self.remoteSession(from: wire)
-        if openSession != refreshed { openSession = refreshed }
+        adoptOpenRemoteSummary(wire)
     }
 
     /// A display-only `Session` reconstructed from a peer's mirrored summary (mesh session sync) — it

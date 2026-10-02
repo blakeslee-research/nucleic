@@ -416,7 +416,7 @@ struct TranscriptRow: View, Equatable {
             ToolCallRow(
                 call: call, result: result, finished: finished,
                 presentation: cardPresentations.tools[call.toolCallID],
-                worktreeRoot: store.openSession?.worktreePath)
+                worktreeRoot: store.openTranscriptWorktreeRoot)
                 .modifier(NonResponsePadding())
         case .toolGroup(let id, let signature, let calls):
             ToolGroupRow(
@@ -533,7 +533,7 @@ struct TranscriptRow: View, Equatable {
         } else {
             ToolCallRow(call: call, result: result, finished: finished,
                         presentation: presentation,
-                        worktreeRoot: store.openSession?.worktreePath,
+                        worktreeRoot: store.openTranscriptWorktreeRoot,
                         onSkip: skipThisCall)
         }
     }
@@ -587,7 +587,7 @@ struct TranscriptRow: View, Equatable {
         // and other substitutions expanded — rather than the literal `$PWD`. `PWD` resolves to the
         // exact directory the command ran in, which the backend records on the call as `cwd`; older
         // transcripts without it fall back to the session's working directory.
-        let cwd = call.input["cwd"]?.stringValue ?? store.openSession?.worktreePath
+        let cwd = call.input["cwd"]?.stringValue ?? store.openTranscriptWorktreeRoot
         let resolved = HostCommandSummary.expand(
             command,
             environment: HostCommandSummary.hostDisplayEnvironment(workingDirectory: cwd))
@@ -596,7 +596,7 @@ struct TranscriptRow: View, Equatable {
             isError: result?.isError == true && canceled == nil,
             onSkip: onSkip,
             projectRoot: store.openSession.flatMap { store.project($0.projectID)?.rootPath },
-            worktreeRoot: store.openSession?.worktreePath)
+            worktreeRoot: store.openTranscriptWorktreeRoot)
     }
 
     /// The pretty card for an `ExitPlanMode` call — the plan the agent presents on its way out
@@ -869,7 +869,7 @@ struct TranscriptRow: View, Equatable {
                 call: TranscriptProjection.fileChangeCall(change, seq: event.seq),
                 result: nil,
                 finished: true,
-                worktreeRoot: store.openSession?.worktreePath)
+                worktreeRoot: store.openTranscriptWorktreeRoot)
         case .approvalRequested(let request):
             label("pause.circle", "Approval requested: \(request.title)", palette.logAttention)
         case .approvalResolved(let resolved):
@@ -2348,7 +2348,7 @@ private struct ToolGroupRow: View {
     private var allFinished: Bool {
         presentation?.allFinished ?? calls.allSatisfy(\.finished)
     }
-    private var worktreeRoot: String? { store.openSession?.worktreePath }
+    private var worktreeRoot: String? { store.openTranscriptWorktreeRoot }
 
     /// The block's headline lines. With AI off, the deterministic heuristic merge of the
     /// whole run (read-then-edit folds included). With AI on, one entry per tool family in

@@ -1899,7 +1899,7 @@ struct SessionDetailView: View {
         ProjectionToken(
             session: store.openSessionID,
             version: store.openTranscriptVersion,
-            worktree: store.openSession?.worktreePath,
+            worktree: store.openTranscriptWorktreeRoot,
             projectRoot: store.openSession.flatMap { store.project($0.projectID)?.rootPath },
             showDebug: showDebugLines,
             showLock: showLockEvents)
@@ -6162,7 +6162,7 @@ struct ApprovalBar: View {
                     command: hostExecCommand, toolName: request.toolName,
                     reason: hostExecReason, reasonAudit: reasonAudit, tint: palette.attention,
                     projectRoot: store.openSession.flatMap { store.project($0.projectID)?.rootPath },
-                    worktreeRoot: store.openSession?.worktreePath)
+                    worktreeRoot: store.openTranscriptWorktreeRoot)
                 .task(id: request.id) {
                     // Cross-check the agent's reason against the command on-device, so a reason
                     // that doesn't match what the command does is flagged before approval. Runs
