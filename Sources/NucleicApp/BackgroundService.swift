@@ -27,8 +27,10 @@ enum BackgroundService {
     /// The argument the login agent passes; a launch carrying it starts without a window.
     static let launchArgument = "--background"
 
-    static var isEnabled: Bool {
-        UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true
+    static var isEnabled: Bool { isEnabled(in: .standard) }
+
+    static func isEnabled(in defaults: UserDefaults) -> Bool {
+        defaults.object(forKey: enabledKey) as? Bool ?? true
     }
 
     static let isBackgroundLaunch = CommandLine.arguments.contains(launchArgument)
@@ -71,6 +73,52 @@ enum BackgroundService {
         } else {
             openWindow()
         }
+    }
+}
+
+/// Background mode's on/off as the menu-bar item sees it.
+///
+/// `NucleicApp` holds this rather than an `@AppStorage`, and the binding it hands
+/// `MenuBarExtra(isInserted:)` drops writes. On macOS 27.2, each app-scene update sets the status
+/// item's `isVisible`, SwiftUI's own KVO observer of that property writes the value it just set
+/// back through `isInserted`, and an `@AppStorage` binding writes UserDefaults even when the value
+/// is unchanged. SwiftUI invalidates every `@AppStorage` holder on any UserDefaults change,
+/// whatever the key, so the write re-ran the App's scenes, which set `isVisible` again. That cycle
+/// never returns to the run loop: Canary 0.9.1 (1012) froze at launch with the main thread pinned,
+/// ~2 GB of footprint in three minutes, and hydration (main-actor work) never ran.
+///
+/// So this mirrors the one key and publishes only when it changes. Settings stays the only writer.
+/// Removing the icon from the menu bar (⌘-drag, System Settings, a menu-bar manager) hides it
+/// without turning background mode off.
+@MainActor
+final class BackgroundModeSetting: ObservableObject {
+    @Published private(set) var isEnabled: Bool
+    private let defaults: UserDefaults
+    private var observer: NSObjectProtocol?
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        isEnabled = BackgroundService.isEnabled(in: defaults)
+        observer = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification, object: defaults, queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            // Posted on whichever thread wrote, possibly mid-update; settle on the next turn.
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { self.refresh() }
+            }
+        }
+    }
+
+    func refresh() {
+        let stored = BackgroundService.isEnabled(in: defaults)
+        if stored != isEnabled { isEnabled = stored }
+    }
+
+    /// `MenuBarExtra(isInserted:)`'s binding: follows the setting, ignores SwiftUI's write-back.
+    var menuBarItemInserted: Binding<Bool> {
+        let isEnabled = isEnabled
+        return Binding(get: { isEnabled }, set: { _ in })
     }
 }
 

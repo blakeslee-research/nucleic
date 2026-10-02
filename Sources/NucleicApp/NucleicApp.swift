@@ -15,8 +15,9 @@ struct NucleicApp: App {
 
     @NSApplicationDelegateAdaptor(NucleicAppDelegate.self) private var appDelegate
     @State private var store: AppStore
-    /// Background mode (see `BackgroundService`): its menu-bar item is shown while it's on.
-    @AppStorage(BackgroundService.enabledKey) private var runInBackground = true
+    /// Background mode (see `BackgroundService`): its menu-bar item is shown while it's on. Never
+    /// an `@AppStorage` here: see `BackgroundModeSetting` for the launch freeze that caused.
+    @StateObject private var backgroundMode = BackgroundModeSetting()
     // In-app auto-update for direct (non-App-Store) distribution. Dormant unless the build
     // embeds an appcast feed (packaged canary/beta/rc/stable); see AppUpdater.
     @StateObject private var updater = AppUpdater()
@@ -440,7 +441,7 @@ struct NucleicApp: App {
         }
         // Background mode's presence once the last window closes: node status, a way back into
         // the app, and an explicit quit (see `BackgroundService`).
-        MenuBarExtra(isInserted: $runInBackground) {
+        MenuBarExtra(isInserted: backgroundMode.menuBarItemInserted) {
             BackgroundMenuBarContent().environment(store)
         } label: {
             Image(systemName: "point.3.filled.connected.trianglepath.dotted")
