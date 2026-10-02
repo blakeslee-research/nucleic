@@ -114,6 +114,96 @@ struct HydrangeaNodeLockAuthorityTests {
         #expect(await engine.heldPaths(session).isEmpty)
     }
 
+    // MARK: - Dead holders (§17.8: a remote session's host stops or leaves the mesh)
+
+    @Test("a remote holder's locks release once its device has been unreachable long enough")
+    func unreachableRemoteHolderExpiresAfterTheThreshold() async throws {
+        let projectUUID = UUID()
+        let session = SessionID(rawValue: "remote-session")
+        let engine = HydrangeaLockManager()
+        let dataSource = NodeTestDurabilityDataSource()
+        await dataSource.stage(preparationOutcomes: ["remote-session": .clean])
+        let authority = lockAuthorityUnderTest(engine: engine, durability: dataSource)
+        await authority.installCollaborators()
+        #expect(await authority.acquire(
+            lockAuthorityTestRequest(session: "remote-session", project: projectUUID),
+            from: "device-1") == .granted)
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // Reachable: no clock runs, however long it has been.
+        #expect(await authority.expireUnreachableHolders(
+            reachable: ["device-1"], now: start, after: 900).isEmpty)
+        // Gone: the clock starts, and a blip shorter than the threshold releases nothing.
+        #expect(await authority.expireUnreachableHolders(
+            reachable: [], now: start, after: 900).isEmpty)
+        #expect(await authority.unreachableHolders()[session]?.since == start)
+        #expect(await authority.expireUnreachableHolders(
+            reachable: [], now: start.addingTimeInterval(899), after: 900).isEmpty)
+        #expect(await engine.heldPaths(session) == ["Sources"])
+        #expect(await authority.sessionIsRemote(session))
+
+        let expired = await authority.expireUnreachableHolders(
+            reachable: [], now: start.addingTimeInterval(900), after: 900)
+        #expect(expired.map(\.sessionID) == [session])
+        #expect(expired.first?.paths == ["Sources"])
+        #expect(expired.first?.unreachableSince == start)
+        #expect(await engine.heldPaths(session).isEmpty)
+        // Its reap exemption ends with it, so a waiter it left parked is not granted to nobody.
+        #expect(!(await authority.sessionIsRemote(session)))
+    }
+
+    @Test("a device that comes back resets the unreachable clock")
+    func reachableAgainResetsTheUnreachableClock() async throws {
+        let projectUUID = UUID()
+        let engine = HydrangeaLockManager()
+        let dataSource = NodeTestDurabilityDataSource()
+        await dataSource.stage(preparationOutcomes: ["remote-session": .clean])
+        let authority = lockAuthorityUnderTest(engine: engine, durability: dataSource)
+        await authority.installCollaborators()
+        #expect(await authority.acquire(
+            lockAuthorityTestRequest(session: "remote-session", project: projectUUID),
+            from: "device-1") == .granted)
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+
+        _ = await authority.expireUnreachableHolders(reachable: [], now: start, after: 900)
+        _ = await authority.expireUnreachableHolders(
+            reachable: ["device-1"], now: start.addingTimeInterval(600), after: 900)
+        // Ten minutes later it is gone again: the clock starts over rather than resuming.
+        #expect(await authority.expireUnreachableHolders(
+            reachable: [], now: start.addingTimeInterval(1_200), after: 900).isEmpty)
+        #expect(await engine.heldPaths(SessionID(rawValue: "remote-session")) == ["Sources"])
+    }
+
+    @Test("an expired holder's late release is acknowledged, and only from its own device")
+    func expiredHolderReleaseIsAcknowledgedFromItsOwnDevice() async throws {
+        let projectUUID = UUID()
+        let session = SessionID(rawValue: "remote-session")
+        let engine = HydrangeaLockManager()
+        let dataSource = NodeTestDurabilityDataSource()
+        await dataSource.stage(preparationOutcomes: ["remote-session": .clean])
+        let authority = lockAuthorityUnderTest(engine: engine, durability: dataSource)
+        await authority.installCollaborators()
+        #expect(await authority.acquire(
+            lockAuthorityTestRequest(session: "remote-session", project: projectUUID),
+            from: "device-1") == .granted)
+        #expect(await authority.takeOverRemoteHolder(session, now: Date())?.paths == ["Sources"])
+        #expect(await engine.heldPaths(session).isEmpty)
+
+        // Another device naming it is still refused...
+        #expect(await authority.release(
+            lockAuthorityTestRequest(session: "remote-session", project: projectUUID, paths: nil),
+            from: "device-2") == false)
+        // ...while the returning holder's own retry is acknowledged, so it stops retrying.
+        #expect(await authority.release(
+            lockAuthorityTestRequest(session: "remote-session", project: projectUUID, paths: nil),
+            from: "device-1"))
+        // And it can arbitrate afresh like any chat.
+        #expect(await authority.acquire(
+            lockAuthorityTestRequest(session: "remote-session", project: projectUUID),
+            from: "device-1") == .granted)
+        #expect(await engine.heldPaths(session) == ["Sources"])
+    }
+
     @Test("§17.5 refusal 5: a release naming a different project than the origin is ignored")
     func releaseRefusesAProjectThatDoesNotMatchTheOrigin() async throws {
         let projectUUID = UUID()

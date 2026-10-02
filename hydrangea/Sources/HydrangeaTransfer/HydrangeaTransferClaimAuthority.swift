@@ -131,7 +131,7 @@ package actor HydrangeaTransferClaimAuthority {
         guard !reason.isEmpty else { throw SessionTransferError.alreadyTransferring(sessionID) }
         let (lease, _) = try await acquireTransfer(
             sessionID: sessionID,
-            transferID: "exclusive:\(reason):\(UUID().uuidString)")
+            transferID: "\(Self.exclusiveTransferIDPrefix)\(reason):\(UUID().uuidString)")
         return HydrangeaExclusiveSessionLease(transferLease: lease)
     }
 
@@ -194,10 +194,18 @@ package actor HydrangeaTransferClaimAuthority {
         return snapshot()
     }
 
+    /// The sessions being *moved*. An exclusive session lease (integration, rebuild) shares the
+    /// writer lane but is not a move, so it is left out: the projection's guards treat a claimed
+    /// session as gone from this Mac, and a chat that is merely being merged is not.
     package func snapshot() -> HydrangeaTransferClaimSnapshot {
         HydrangeaTransferClaimSnapshot(
-            sessionIDs: Array(activeWriters.keys), revision: revision)
+            sessionIDs: activeWriters.filter {
+                !$0.value.transferID.hasPrefix(Self.exclusiveTransferIDPrefix)
+            }.map(\.key),
+            revision: revision)
     }
+
+    private static let exclusiveTransferIDPrefix = "exclusive:"
 
     /// Deterministic race-test/diagnostic seam: true only after writer preference has closed
     /// admission to later durability readers for this session.

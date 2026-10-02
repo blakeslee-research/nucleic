@@ -34,6 +34,13 @@ actor HydrangeaLockAuthority {
     /// Module-internal rather than `private` only because the wire trio lives in
     /// `HydrangeaLockAuthorityWire.swift`; nothing outside this actor mutates it.
     var remoteLockSessions: [SessionID: RemoteLockSession] = [:]
+    /// When each remote holder's device was first seen unreachable, for dead-holder expiry.
+    /// Cleared the moment the device is reachable again.
+    var unreachableSince: [String: Date] = [:]
+    /// Sessions whose locks expired because their device stayed unreachable. A release that
+    /// arrives from that same device once it is back is acknowledged (it has nothing left to
+    /// release) instead of refused, so the returning host stops retrying it forever.
+    var expiredRemoteSessions: [SessionID: RemoteLockSession] = [:]
 
     init(
         engine: HydrangeaLockManager,
@@ -146,6 +153,95 @@ actor HydrangeaLockAuthority {
     /// that re-entered the engine from here would close that cycle.
     func sessionIsRemote(_ sessionID: SessionID) -> Bool {
         remoteLockSessions[sessionID] != nil
+    }
+
+    // MARK: - Dead-holder expiry
+
+    /// A remote session whose locks were released because its device stayed unreachable.
+    struct ExpiredHolder: Sendable, Equatable {
+        let sessionID: SessionID
+        let deviceID: String
+        let paths: [String]
+        let unreachableSince: Date
+    }
+
+    /// Advance the unreachable clock for every remote holder's device against `reachable`, and
+    /// release the locks of each session whose device has been unreachable for `after` or more.
+    ///
+    /// A remote session runs, and lands, on its own host; only that host can release its locks.
+    /// When that host stops before its work lands — the chat was stopped there, or the Mac fell
+    /// off the mesh — nothing would ever release them, and every chat here waiting on those
+    /// files would wait forever. Releasing is unfenced: the work never landed, so there is no
+    /// content to fence on. The cost, accepted deliberately, is that if the holder later comes
+    /// back with unmerged edits to the same files, its merge may conflict — reported, never lost.
+    ///
+    /// Removing the session from `remoteLockSessions` also ends its reap exemption, so a waiter
+    /// it left parked in the queue is culled by the app's sweeps rather than granted to nobody.
+    func expireUnreachableHolders(
+        reachable: Set<String>, now: Date, after: TimeInterval
+    ) async -> [ExpiredHolder] {
+        let holdingDevices = Set(remoteLockSessions.values.map(\.deviceID))
+        for device in unreachableSince.keys where !holdingDevices.contains(device) {
+            unreachableSince[device] = nil
+        }
+        var expiredDevices: [String: Date] = [:]
+        for device in holdingDevices {
+            if reachable.contains(device) {
+                unreachableSince[device] = nil
+                continue
+            }
+            let since = unreachableSince[device] ?? now
+            unreachableSince[device] = since
+            if now.timeIntervalSince(since) >= after { expiredDevices[device] = since }
+        }
+        guard !expiredDevices.isEmpty else { return [] }
+        var expired: [ExpiredHolder] = []
+        let sessions = remoteLockSessions
+            .filter { expiredDevices[$0.value.deviceID] != nil }
+            .sorted { $0.key.rawValue < $1.key.rawValue }
+        for (sessionID, origin) in sessions {
+            let paths = await engine.heldPaths(sessionID)
+            await engine.releaseAll(sessionID, requiredHeads: [])
+            expired.append(ExpiredHolder(
+                sessionID: sessionID, deviceID: origin.deviceID, paths: paths,
+                unreachableSince: expiredDevices[origin.deviceID] ?? now))
+        }
+        // The ledger attributes each release to its device through `remoteLockSessions`, so the
+        // bindings go only once the appends have landed — the same order `release` keeps.
+        await engine.ledgerQuiesce()
+        for (sessionID, origin) in sessions {
+            remoteLockSessions[sessionID] = nil
+            expiredRemoteSessions[sessionID] = origin
+        }
+        for device in expiredDevices.keys { unreachableSince[device] = nil }
+        return expired
+    }
+
+    /// Release one remote session's locks now — the user's "Take over now" for a holder whose
+    /// device is unreachable. Same effect as its expiry, just without waiting it out. Nil when the
+    /// session isn't a remote holder here.
+    func takeOverRemoteHolder(_ sessionID: SessionID, now: Date) async -> ExpiredHolder? {
+        guard let origin = remoteLockSessions[sessionID] else { return nil }
+        let paths = await engine.heldPaths(sessionID)
+        await engine.releaseAll(sessionID, requiredHeads: [])
+        await engine.ledgerQuiesce()
+        remoteLockSessions[sessionID] = nil
+        expiredRemoteSessions[sessionID] = origin
+        return ExpiredHolder(
+            sessionID: sessionID, deviceID: origin.deviceID, paths: paths,
+            unreachableSince: unreachableSince[origin.deviceID] ?? now)
+    }
+
+    /// Remote holders whose device is currently unreachable, with when that started — what a
+    /// waiting chat's banner names.
+    func unreachableHolders() -> [SessionID: (deviceID: String, since: Date)] {
+        var out: [SessionID: (deviceID: String, since: Date)] = [:]
+        for (sessionID, origin) in remoteLockSessions {
+            if let since = unreachableSince[origin.deviceID] {
+                out[sessionID] = (origin.deviceID, since)
+            }
+        }
+        return out
     }
 
     // MARK: - Collaborator bodies (exercised directly by tests)
