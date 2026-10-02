@@ -156,7 +156,8 @@ import NucleicProtocol
     @Test func directStartRoundTripsThroughTheEnvelope() throws {
         let request = StartChatRequest(
             projectID: ProjectID(rawValue: "p1"), message: "go", requestID: "req-4",
-            startOnRequestingDevice: true)
+            intelligence: IntelligenceLevel.deep.rawValue,
+            startOnRequestingDevice: true, purpose: PromptPurpose.frontendImpl.rawValue)
         let msg = ClientMsg.startChatDirect(request)
         for dialect in HydrangeaWireDialect.allCases {
             let cbor = try CBOREncoder(wireDialect: dialect).encode(msg)

@@ -10,7 +10,13 @@ import NucleicCore
 /// `~/Library/Application Support/Nucleic`.
 @main
 struct NucleicApp: App {
+    /// `WindowGroup` id of the main window, so the menu-bar item can find or reopen it.
+    static let mainWindowID = "main"
+
+    @NSApplicationDelegateAdaptor(NucleicAppDelegate.self) private var appDelegate
     @State private var store: AppStore
+    /// Background mode (see `BackgroundService`): its menu-bar item is shown while it's on.
+    @AppStorage(BackgroundService.enabledKey) private var runInBackground = true
     // In-app auto-update for direct (non-App-Store) distribution. Dormant unless the build
     // embeds an appcast feed (packaged canary/beta/rc/stable); see AppUpdater.
     @StateObject private var updater = AppUpdater()
@@ -21,6 +27,9 @@ struct NucleicApp: App {
     @State private var panels = PanelLayoutStore()
 
     init() {
+        // A login-agent launch that finds Nucleic already running must leave before it opens the
+        // store a second time (see `BackgroundService`).
+        BackgroundService.exitIfDuplicateBackgroundLaunch()
         // Startup instrumentation (docs/MAIN_THREAD_PERFORMANCE_PLAN.md item 6/9): open the
         // launch → first-interactive-frame signpost as the first code we own (the dyld +
         // runtime slice before init is Instruments' App Launch template's territory). Closed
@@ -48,8 +57,11 @@ struct NucleicApp: App {
             }
         }
 
-        // Show a Dock icon + foreground window when launched from the terminal.
-        NSApplication.shared.setActivationPolicy(.regular)
+        // Show a Dock icon + foreground window when launched from the terminal. A login-agent
+        // launch starts as a menu-bar-only accessory instead (`NucleicAppDelegate`).
+        if !BackgroundService.isBackgroundLaunch {
+            NSApplication.shared.setActivationPolicy(.regular)
+        }
 
         let support = Self.supportDirectory()
         // Where the user's data actually lives. Roots the user moved to another drive (an external
@@ -285,29 +297,23 @@ struct NucleicApp: App {
             InactiveWorktreeArtifactSweeper(
                 database: database, worktrees: worktrees).start()
             _store = State(initialValue: store)
+            NucleicAppDelegate.launchHandler = {
+                // A windowless (login-agent) launch has no root view to start hydration, so start
+                // it now. A normal launch leaves it to the first window's `.task` so the first
+                // frame paints before hydration, with a fallback in case no window ever appears
+                // (e.g. state restoration with zero windows). `start` is idempotent.
+                if BackgroundService.isBackgroundLaunch {
+                    AppBootstrap.start(store: store)
+                } else {
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(3))
+                        AppBootstrap.start(store: store)
+                    }
+                }
+            }
         } catch {
             fatalError("Could not open the Nucleic store at \(support.path): \(error)")
         }
-    }
-
-    /// Settle the new-chat default on a model the user can actually run. `init` seeds the stored
-    /// choice (else Opus) synchronously so the picker shows instantly; once the async provider
-    /// probes resolve, if that seed's backend isn't connected (installed + authenticated) we swap
-    /// to the highest-priority *connected* provider's default — Claude → Codex → Grok — and persist
-    /// it so Settings and new chats stay in step. (Status-driven failover still layers on top later.)
-    @MainActor
-    private func reconcileDefaultModel() async {
-        // Probe through the store so the composer's Intelligence router shares the result.
-        await store.refreshConnectedProviders()
-        let connected = store.connectedProviders
-        let resolved = ModelCatalog.resolvedDefault(
-            connected: connected, codexPro: store.isCodexPro)
-        guard resolved.model != store.defaultModel || resolved.effort != store.defaultEffort
-        else { return }
-        store.defaultModel = resolved.model
-        store.defaultEffort = resolved.effort
-        UserDefaults.standard.set(resolved.model, forKey: ModelCatalog.defaultModelKey)
-        UserDefaults.standard.set(resolved.effort, forKey: ModelCatalog.defaultEffortKey)
     }
 
     /// The narrowest the main window may be, for the panels currently docked around the chat.
@@ -319,7 +325,7 @@ struct NucleicApp: App {
     }
 
     var body: some Scene {
-        WindowGroup {
+        WindowGroup(id: Self.mainWindowID) {
             RootView()
                 .environment(store)
                 .environment(panels)
@@ -329,12 +335,6 @@ struct NucleicApp: App {
                 .handlesExternalEvents(
                     preferring: ["nucleic://resolve-report"],
                     allowing: ["nucleic://resolve-report"])
-                .onChange(of: store.codexSubscriptionPlan) { _, _ in
-                    // Login or a Codex token rotation can change the plan while the app is open.
-                    // Keep the catalog served to newly connecting phones in lockstep.
-                    store.setSyncModelCatalog(
-                        ModelCatalog.wireCatalog(codexPro: store.isCodexPro))
-                }
                 // The window is never narrower than what it is actually showing: the fixed
                 // sidebar, plus the wider of (the chat's floor with one floor-width column per
                 // docked side) and (the widest detail surface's own floor). `PanelWidthPolicy`
@@ -360,114 +360,20 @@ struct NucleicApp: App {
                 // `minWidth` bounds a resize but doesn't move a window that was already narrower
                 // when the minimum rose — docking a panel into an empty column. This grows it.
                 .background { WindowMinimumWidthConfigurator(minimumWidth: windowMinimumWidth) }
+                // A login-agent launch starts windowless: close the window SwiftUI opens anyway.
+                .background { InitialWindowSuppressor() }
                 .task {
                     // This task fires when the root view first appears — the first frame at
                     // which the window's content is live — so it closes the launch span opened
-                    // in `init` and opens the hydration span
-                    // (docs/MAIN_THREAD_PERFORMANCE_PLAN.md item 6/9 instrumentation).
+                    // in `init` (docs/MAIN_THREAD_PERFORMANCE_PLAN.md item 6/9 instrumentation).
                     StartupSignposts.end(.launchToFirstFrame)
-                    StartupSignposts.begin(.hydration)
-                    // Re-arm Smart Sleep's always-on Dark Wake baseline after relaunch.
-                    SleepBlocker.shared.applyStoredSetting()
-                    // Wire the host-side computer-use surface (VZVirtualMachineView framebuffer capture
-                    // + HID) so macOS-VM computer use runs SIP-free through the guest's virtual display
-                    // (docs/MACOS_VM.md §12). Lives in the app layer because it needs AppKit.
-                    // Deliberately BEFORE the deferred maintenance kicks off below: the stale-base
-                    // re-provision it spawns needs the surface host to drive a macOS guest.
-                    #if arch(arm64)
-                    await store.setMacVMSurfaceHost(MacVMComputerSurface())
-                    #endif
-                    await store.activateConflictArbitration()
-                    // Ordered hydration (plan item 6: project/session install stays first —
-                    // everything downstream keys off the loaded projects + installed
-                    // controllers). loadProjects() also reconciles the container-service lock:
-                    // it pins the service on when a Control project exists and, on a fresh
-                    // install, adopts any leftover controlled repos under ~/.nucleic/control/.
-                    await store.loadProjects()
-                    await store.startObsidian()
-                    // Deferring mode splits the old inline maintenance tail off the launch path:
-                    // lock/nvrsion reconciliation starts on its own task (commands gate on it —
-                    // no turn can run against unreconciled lock state), and the orphan/GC
-                    // maintenance waits for runDeferredStartupMaintenanceOnce() below.
-                    await store.loadSessions(deferringStartupMaintenance: true)
-                    // Start the unified projection deterministically, right after the sessions it
-                    // folds are installed — rather than leaving it to whichever view happens to
-                    // read it first. Idempotent, so the lazy start behind every accessor stays a
-                    // safety net instead of the thing that decides when the pipeline begins.
-                    store.startUnifiedProjection()
-                    // Warm the Systems sidebar before it is opened and retain its VM, container,
-                    // and Hydrangea snapshots on AppStore across sidebar-mode switches.
-                    store.startSystemsPolling()
-                    // Noncritical hydration, CONCURRENT once sessions are installed (plan item
-                    // 6): the three are mutually independent — the activity feed reads the
-                    // durable cast table, todos their own table, and the provider probe shells
-                    // out to each agent CLI — so they no longer serially extend the
-                    // time-to-settled-UI (the probe alone could dominate it).
-                    async let activityFeedSeeded: Void =
-                        // Seed the fleet activity feed from the durable cast table (mesh casting)
-                        // — items published while the app was closed render immediately.
-                        store.seedActivityFeed()
-                    async let todosLoaded: Void = store.loadTodos()
-                    async let defaultModelReconciled: Void = reconcileDefaultModel()
-                    _ = await (activityFeedSeeded, todosLoaded, defaultModelReconciled)
-                    StartupSignposts.end(.hydration)
-                    store.startQuotaPolling()
-                    store.startStatusPolling()
-                    // Per-project GitHub state (PRs, checks, reviews, Actions runs) on a 60s
-                    // cadence. Starts after `loadProjects()` above, so the first pass already has
-                    // the project list to fan out over.
-                    store.startGitHubPolling()
-                    store.startAutoArchivePolling()
-                    // Start Hydrangea remote access. It's a mandatory, always-on feature, and the
-                    // sync server's running state is in-memory only, so it must start on every
-                    // launch (an update relaunches the process) for paired devices to reconnect. Off
-                    // the startup path — a tailnet start can block on a browser login for minutes.
-                    Task { await store.resumeRemoteAccess() }
-                    // Anonymous, opt-out, once-a-day DAI heartbeat (docs/CLOUD_INFRA.md §4).
-                    Task { await HeartbeatReporter.reportIfDue() }
-                    // Deferred startup maintenance (plan item 6), now that the first paint and
-                    // hydration are behind us: mesh-transfer crash recovery, orphaned
-                    // Orchestra-worker + scratch-dir cleanup, concurrent container/VM-disk GC,
-                    // the keyword backfill, and the stale-base re-provision check (formerly all
-                    // inline on the launch path). Runs exactly once, on a store-owned task, so
-                    // closing the window mid-launch can't strand it half-run.
-                    store.runDeferredStartupMaintenanceOnce()
-                    // Task.sleep does not itself wake a sleeping Mac. When Dark Wake gives this
-                    // process CPU time, the overdue timer resumes and pulls every durable mesh gap.
-                    Task {
-                        while !Task.isCancelled {
-                            try? await Task.sleep(for: .seconds(60))
-                            guard SleepBlocker.isEnabled else { continue }
-                            await store.reconcileMeshDuringDarkWake()
-                        }
-                    }
-                }
-                .onChange(of: store.localTurnInFlightCount, initial: true) { _, count in
-                    SleepBlocker.shared.updateLocalTurnCount(count)
+                    // Hydration and the wake/sleep/terminate hooks are app-scoped, not
+                    // window-scoped: they run once per process whether or not a window exists,
+                    // and closing a window can't cancel them (see `BackgroundService`).
+                    AppBootstrap.start(store: store)
                 }
                 .onOpenURL { url in
                     Task { await SessionReportDeepLink.open(url, in: store) }
-                }
-                .onReceive(
-                    NSWorkspace.shared.notificationCenter.publisher(
-                        for: NSWorkspace.didWakeNotification)
-                ) { _ in
-                    Task { await store.reconcileMeshAfterWake() }
-                }
-                // Re-check the Smart Sleep helper whenever the app comes forward. The reconcile loop
-                // stops retrying once the helper needs approval (rather than hammering smd), so this is
-                // what picks the lease back up after the user approves the login item and returns.
-                .onReceive(
-                    NotificationCenter.default.publisher(
-                        for: NSApplication.didBecomeActiveNotification)
-                ) { _ in
-                    SleepBlocker.shared.recheckHelperApproval()
-                }
-                .onReceive(
-                    NotificationCenter.default.publisher(
-                        for: NSApplication.willTerminateNotification)
-                ) { _ in
-                    Task { await store.mcpShutdownBridge() }
                 }
         }
         // SwiftUI otherwise derives a new window's initial size from the root view's fitting
@@ -532,6 +438,14 @@ struct NucleicApp: App {
         Settings {
             SettingsView().environment(store).environmentObject(updater)
         }
+        // Background mode's presence once the last window closes: node status, a way back into
+        // the app, and an explicit quit (see `BackgroundService`).
+        MenuBarExtra(isInserted: $runInBackground) {
+            BackgroundMenuBarContent().environment(store)
+        } label: {
+            Image(systemName: "point.3.filled.connected.trianglepath.dotted")
+        }
+        .menuBarExtraStyle(.menu)
     }
 
     private static func supportDirectory() -> URL {

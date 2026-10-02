@@ -240,7 +240,7 @@ struct AppStoreTests {
             resolveModel: {
                 await selectionGate.wait()
                 return PendingChatModelSelection(
-                    model: "gpt-6-sol", effort: "max", routing: routing)
+                    model: "gpt-6.1-sol", effort: "max", routing: routing)
             }))
 
         // Creation does not wait for the model: the new empty transcript is selected while the
@@ -256,25 +256,25 @@ struct AppStoreTests {
         await selectionGate.open()
         await waitFor {
             !store.isAwaitingModelSelection(id)
-                && backends.get().contains { $0.lastRun?.model == "gpt-6-sol" }
+                && backends.get().contains { $0.lastRun?.model == "gpt-6.1-sol" }
         }
         await store.awaitOpenSessionSettled()
 
         let activated = try #require(await store.liveSnapshot(id))
         #expect(activated.session.backend == .codex)
-        #expect(activated.session.model == "gpt-6-sol")
+        #expect(activated.session.model == "gpt-6.1-sol")
         #expect(activated.session.effort == "max")
         #expect(activated.session.routedPurpose == PromptPurpose.review.rawValue)
         #expect(provisionalBackend.shutdownCount == 1)
         let selectedBackend = try #require(backends.get().last)
         #expect(selectedBackend.lastRun?.prompt.plainText == "Review the authentication flow")
-        #expect(selectedBackend.lastRun?.model == "gpt-6-sol")
+        #expect(selectedBackend.lastRun?.model == "gpt-6.1-sol")
         #expect(selectedBackend.lastRun?.effort == "max")
 
         let (header, events) = try TranscriptReader(
             url: URL(fileURLWithPath: activated.session.transcriptPath)).read()
         #expect(header.backend == .codex)
-        #expect(header.model == "gpt-6-sol")
+        #expect(header.model == "gpt-6.1-sol")
         #expect(events.contains { event in
             if case .userText(let text) = event.kind {
                 return text.text == "Review the authentication flow"
@@ -303,6 +303,32 @@ struct AppStoreTests {
         #expect(snapshot.session.effort == "high")
         #expect(snapshot.session.routedLevel == IntelligenceLevel.deep.rawValue)
         #expect(snapshot.session.routedReason?.contains("Remote Intelligence preview") == true)
+    }
+
+    /// A peer Mac's composer sends the purpose its classifier routed on. The owner records that
+    /// purpose rather than re-running its own heuristic, which reads this prompt as a review.
+    @Test func remoteIntelligenceStartRecordsTheRequestersPurpose() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+
+        try await store.startChat(StartChatRequest(
+            projectID: project.id,
+            message: "Review the authentication flow",
+            model: "gpt-6-luna",
+            effort: "high",
+            intelligence: IntelligenceLevel.deep.rawValue,
+            purpose: PromptPurpose.frontendImpl.rawValue))
+
+        let summary = try #require(store.summaries.first { $0.projectID == project.id })
+        let snapshot = try #require(await store.liveSnapshot(summary.id))
+        #expect(snapshot.session.model == "gpt-6-luna")
+        #expect(snapshot.session.effort == "high")
+        #expect(snapshot.session.routedLevel == IntelligenceLevel.deep.rawValue)
+        #expect(snapshot.session.routedPurpose == PromptPurpose.frontendImpl.rawValue)
+        #expect(snapshot.session.routedReason?.contains("requesting composer") == true)
     }
 
     /// The remote surface's own start (`ClientMsg.startChatDirect`, SDK design §7.2(b)) answers
@@ -2201,7 +2227,7 @@ struct AppStoreTests {
         try SessionStorageArchiver.compress(sessionDir: compressedDir)
         #expect(SessionStorageArchiver.isArchived(sessionDir: compressedDir))
         let live = try await store.createSession(
-            in: project, title: "live", model: "gpt-6-sol", useWorktree: false,
+            in: project, title: "live", model: "gpt-6.1-sol", useWorktree: false,
             startRun: false)
         let liveRuntime = transcriptsDir.appendingPathComponent(
             "\(live.rawValue)/claude-home/.codex/.tmp", isDirectory: true)

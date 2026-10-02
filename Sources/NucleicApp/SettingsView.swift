@@ -318,7 +318,7 @@ private struct SettingsWindowConfigurator: NSViewRepresentable {
         /// Settings should leave enough of the desktop visible to keep its parent context clear,
         /// while its shared detail scroller exposes every control below the fold.
         private static let maximumWindowHeightRatio: CGFloat = 0.8
-        private static let preferredMinimumWindowHeight: CGFloat = 705.6
+        private static let preferredMinimumWindowHeight: CGFloat = 776.16
         private static let fixedWindowWidth: CGFloat = 840
 
         func adopt(_ window: NSWindow) {
@@ -576,6 +576,8 @@ private struct GeneralSettingsTab: View {
     @AppStorage(StreakBadge.showKey) private var showStreak = true
     @AppStorage(SleepBlocker.enabledKey) private var blockSleep = false
     @State private var sleepBlocker = SleepBlocker.shared
+    @AppStorage(BackgroundService.enabledKey) private var runInBackground = true
+    @State private var loginAgent = BackgroundLoginAgent.shared
     @AppStorage(TriageLabelStyle.encouragingKey) private var encouragingTriageLabels = true
     @AppStorage(SingularityPreparation.enabledKey) private var singularityPreparation = false
     @AppStorage(MoveDiagnostics.loggingEnabledKey) private var smartMoveLogging = false
@@ -613,6 +615,40 @@ private struct GeneralSettingsTab: View {
                         .settingsCaption()
                         .foregroundStyle(.red)
                 }
+            }
+
+            Section("Background") {
+                Toggle("Keep running in the menu bar", isOn: $runInBackground)
+                Text("When the last window closes, Nucleic stays in the menu bar so this Mac "
+                     + "stays on the Hydrangea mesh: paired devices can reach it, and its "
+                     + "projects keep syncing. Quitting takes it offline.")
+                    .settingsCaption()
+                Toggle("Start at login", isOn: Binding(
+                    get: { loginAgent.isOn },
+                    set: { isOn in Task { await loginAgent.setEnabled(isOn) } }))
+                    .disabled(loginAgent.state == .unavailable)
+                Text("Starts Nucleic in the menu bar, with no window, when you log in, and "
+                     + "restarts it if it crashes.")
+                    .settingsCaption()
+                switch loginAgent.state {
+                case .requiresApproval:
+                    Button("Allow in Login Items…") { loginAgent.openApprovalSettings() }
+                    Text("In System Settings, go to General > Login Items & Extensions, then turn "
+                         + "on Nucleic under Allow in the Background.")
+                        .settingsCaption()
+                case .unavailable:
+                    Text("Available in packaged builds only.").settingsCaption()
+                case .failed(let error):
+                    Text(error).settingsCaption().foregroundStyle(.red)
+                case .notRegistered, .enabled:
+                    EmptyView()
+                }
+            }
+            .task { await loginAgent.refresh() }
+            .onChange(of: runInBackground) { _, isOn in
+                // Without the menu-bar item an accessory process has no way back in; restore the
+                // Dock icon so the app stays reachable.
+                if !isOn { NSApp.setActivationPolicy(.regular) }
             }
 
             Section("To-dos") {
@@ -2742,15 +2778,16 @@ private struct ControlSettingsTab: View {
                     SecureField("sk-ant-…", text: $apiKeyDraft)
                     HStack(spacing: 10) {
                         Button("Save Key") {
-                            if ControlAPIKeyStore.save(apiKeyDraft) { keySaved = ControlAPIKeyStore.hasKey }
+                            if ControlAPIKeyStore.save(apiKeyDraft) {
+                                keySaved = ControlAPIKeyStore.hasKey
+                                store.providerCredentialEstablished(.anthropicAPIKey)
+                            }
                             apiKeyDraft = ""
                         }
                         .disabled(apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        // No local-only Clear: the key syncs to every Mac, so a peer would put it
+                        // straight back. Removal is "Delete key on all devices…" below.
                         if keySaved {
-                            Button("Clear", role: .destructive) {
-                                ControlAPIKeyStore.clear()
-                                keySaved = false
-                            }
                             Label("Key saved", systemImage: "checkmark.seal.fill")
                                 .foregroundStyle(.green).font(.caption)
                         }
@@ -2777,15 +2814,14 @@ private struct ControlSettingsTab: View {
                     SecureField("sk-…", text: $codexAPIKeyDraft)
                     HStack(spacing: 10) {
                         Button("Save Key") {
-                            if CodexControlAPIKeyStore.save(codexAPIKeyDraft) { codexKeySaved = CodexControlAPIKeyStore.hasKey }
+                            if CodexControlAPIKeyStore.save(codexAPIKeyDraft) {
+                                codexKeySaved = CodexControlAPIKeyStore.hasKey
+                                store.providerCredentialEstablished(.openAIAPIKey)
+                            }
                             codexAPIKeyDraft = ""
                         }
                         .disabled(codexAPIKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         if codexKeySaved {
-                            Button("Clear", role: .destructive) {
-                                CodexControlAPIKeyStore.clear()
-                                codexKeySaved = false
-                            }
                             Label("Key saved", systemImage: "checkmark.seal.fill")
                                 .foregroundStyle(.green).font(.caption)
                         }
@@ -2821,15 +2857,14 @@ private struct ControlSettingsTab: View {
                     SecureField("xai-…", text: $grokAPIKeyDraft)
                     HStack(spacing: 10) {
                         Button("Save Key") {
-                            if XAIControlAPIKeyStore.save(grokAPIKeyDraft) { grokKeySaved = XAIControlAPIKeyStore.hasKey }
+                            if XAIControlAPIKeyStore.save(grokAPIKeyDraft) {
+                                grokKeySaved = XAIControlAPIKeyStore.hasKey
+                                store.providerCredentialEstablished(.xaiAPIKey)
+                            }
                             grokAPIKeyDraft = ""
                         }
                         .disabled(grokAPIKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         if grokKeySaved {
-                            Button("Clear", role: .destructive) {
-                                XAIControlAPIKeyStore.clear()
-                                grokKeySaved = false
-                            }
                             Label("Key saved", systemImage: "checkmark.seal.fill")
                                 .foregroundStyle(.green).font(.caption)
                         }
@@ -3335,9 +3370,9 @@ private struct AgentsSettingsTab: View {
             }
 
             Section("Model context") {
-                Toggle("1M Context for GPT-6 Sol", isOn: $gpt6SolOneMillionContext)
+                Toggle("1M Context for GPT-6.1 Sol", isOn: $gpt6SolOneMillionContext)
                 Text(
-                    "Gives GPT-6 Sol a one-million-token context budget and compacts around "
+                    "Gives GPT-6.1 Sol a one-million-token context budget and compacts around "
                         + "900K, leaving headroom for the response. Applies to Codex and to GPT "
                         + "sessions running in the Claude Code harness. Takes effect on the next "
                         + "agent turn; long-context requests can use substantially more quota.")
@@ -3776,6 +3811,10 @@ private struct HydrangeaDiagnosticsSettingsTab: View {
 
     var body: some View {
         Form {
+            // First, so the viewer reads before the buttons — and the Reset footer below stays
+            // with the section that owns Reset.
+            HydrangeaNetworkActivitySection()
+
             Section {
                 Button {
                     HydrangeaViewerWindowController.shared.open(store: store)

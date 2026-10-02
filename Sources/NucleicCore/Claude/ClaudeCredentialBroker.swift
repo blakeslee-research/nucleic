@@ -57,7 +57,7 @@ public actor ClaudeCredentialBroker {
     private let now: @Sendable () -> Date
     private let refreshLeeway: TimeInterval
     private let loginTimeoutNanos: UInt64
-    private let localRefreshPermitted: RefreshPolicy?
+    private var localRefreshPermitted: RefreshPolicy?
     /// Reserved for future container-side operations; the OAuth flow no longer needs it, but the
     /// app still constructs the broker with it and tests may exercise container paths.
     private let containerManager: ContainerManager?
@@ -86,6 +86,12 @@ public actor ClaudeCredentialBroker {
         self.refreshLeeway = refreshLeeway
         self.loginTimeoutNanos = loginTimeoutNanos
         self.localRefreshPermitted = localRefreshPermitted
+    }
+
+    /// Install the mesh refresh policy after construction. The app builds the broker before the
+    /// store that elects the refresher exists, so the store installs it once it starts syncing.
+    public func setLocalRefreshPolicy(_ policy: RefreshPolicy?) {
+        localRefreshPermitted = policy
     }
 
     // MARK: - Per-turn preparation

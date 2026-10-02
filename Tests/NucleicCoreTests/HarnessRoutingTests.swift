@@ -13,7 +13,7 @@ import Testing
         "claude-sonnet-4-6",
         "claude-haiku-4-5",
         "gpt-6-astra",
-        "gpt-6-sol",
+        "gpt-6.1-sol",
         "gpt-6-luna",
         "gpt-5.5",
         "gpt-5.4",
@@ -42,7 +42,7 @@ import Testing
         defaults.set(true, forKey: ContainerServiceSettings.gptViaClaudeEnabledKey)
 
         for sku in [
-            "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.5",
+            "gpt-6-astra", "gpt-6.1-sol", "gpt-6-luna", "gpt-5.5",
             "gpt-5.4", "gpt-5.4-mini", "o3", "o4-mini", "future-codex-model",
         ] {
             #expect(routed(sku, defaults: defaults) == .claudeCode)
@@ -59,7 +59,7 @@ import Testing
         for sku in ["grok-4.7", "grok-build"] {
             #expect(routed(sku, defaults: defaults) == .claudeCode)
         }
-        for sku in ["gpt-6-sol", "gpt-5.5", "gpt-5.4-mini", "claude-opus-5-5"] {
+        for sku in ["gpt-6.1-sol", "gpt-5.5", "gpt-5.4-mini", "claude-opus-5-5"] {
             #expect(routed(sku, defaults: defaults) == BackendID.forModel(sku))
         }
     }
@@ -69,7 +69,7 @@ import Testing
         defaults.set(true, forKey: ContainerServiceSettings.gptViaClaudeEnabledKey)
         defaults.set(true, forKey: ContainerServiceSettings.grokViaClaudeEnabledKey)
 
-        for sku in ["gpt-6-sol", "gpt-5.5", "gpt-5.4-mini", "grok-4.7", "grok-build"] {
+        for sku in ["gpt-6.1-sol", "gpt-5.5", "gpt-5.4-mini", "grok-4.7", "grok-build"] {
             #expect(routed(sku, defaults: defaults) == .claudeCode)
         }
         #expect(routed("claude-sonnet-5-5", defaults: defaults) == .claudeCode)
@@ -81,7 +81,7 @@ import Testing
 
         #expect(
             HarnessRouting.resolvedBackend(
-                forModel: "gpt-6-sol",
+                forModel: "gpt-6.1-sol",
                 defaults: defaults,
                 environment: [HarnessRouting.gptViaClaudeEnvironmentKey: "off"])
                 == .codex)

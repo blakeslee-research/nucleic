@@ -194,6 +194,39 @@ struct HydrangeaLockFenceTests {
         #expect(await fence.satisfied([required]) == false)
     }
 
+    /// Session-scoped streams are never writer-discriminated, so the store keeps one unattributed
+    /// lane per stream and a release's bare required head resolves to it exactly. Before this the
+    /// single-named-lane rule refused every such head (its only lane is always unattributed), and
+    /// each session-stream release parked the path in `releasing` forever — the hundreds of stuck
+    /// "Syncing files" rows that survived restarts through the lock ledger.
+    @Test func sessionStreamReleaseResolvesAgainstItsUnattributedLane() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = HydrangeaShardStore(
+            root: root.appendingPathComponent("member", isDirectory: true),
+            keyProvider: { _ in nil })
+        let streamKey = HydrangeaStreamKey(
+            projectUUID: projectUUID, stream: .history, sessionID: "S1")
+        #expect(!HydrangeaStoredHeadKey.isWriterDiscriminated(streamKey))
+        try await store.advanceHead(HydrangeaHead(
+            key: streamKey, manifestID: "session-head", ownerGeneration: 1, snapshotSeq: 7))
+        let fence = HydrangeaLockFence(
+            store: store, keyProvider: { [key] _ in key }, repoPath: { _ in nil })
+
+        #expect(await fence.satisfied([HydrangeaHead(
+            key: streamKey, manifestID: "at-required", ownerGeneration: 1, snapshotSeq: 7)]))
+        #expect(await fence.satisfied([HydrangeaHead(
+            key: streamKey, manifestID: "behind-required", ownerGeneration: 1, snapshotSeq: 3)]))
+        // Still strict on position: a pin the local chain has not reached keeps refusing.
+        #expect(await fence.satisfied([HydrangeaHead(
+            key: streamKey, manifestID: "ahead-required", ownerGeneration: 1,
+            snapshotSeq: 8)]) == false)
+        // And on the stream: another session's chain proves nothing about this one.
+        #expect(await fence.satisfied([HydrangeaHead(
+            key: HydrangeaStreamKey(projectUUID: projectUUID, stream: .history, sessionID: "S2"),
+            manifestID: "other-session", ownerGeneration: 1, snapshotSeq: 1)]) == false)
+    }
+
     /// The legacy path loosens nothing for a head that *does* name a writer: with the same two
     /// lanes present, the named lane is still matched exactly and an unknown writer still refuses.
     @Test func namedWriterStrictnessIsUnchangedByTheLegacyPath() async throws {

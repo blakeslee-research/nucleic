@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import NucleicProjection
 import NucleicProtocol
 
 @testable import NucleicCore
@@ -370,6 +371,106 @@ struct AppStoreMeshDispatchPendingTests {
         try #require(store.projectionHostIsReady("peer-sentinel"))
 
         #expect(store.meshDispatchOutlook(for: project) == .cloner(hostName: "Peer sentinel"))
+    }
+
+    // MARK: - Materialization progress
+
+    private func progressEvent(_ projectID: ProjectID, _ fraction: Double) throws -> HydrangeaAppMessage {
+        HydrangeaAppMessage(
+            namespace: NucleicFacetNamespace.command,
+            body: try NucleicAppEvent(
+                event: .materializationProgress(projectID: projectID, fraction: fraction)).jsonValue())
+    }
+
+    /// The bar is the host's own number, and it only means something to a card that is waiting on
+    /// that host's materialization: a late report for a card that has moved on or failed must not
+    /// leave a value for the next dispatch of the same project to inherit.
+    @Test func progressIsRecordedOnlyWhileAMaterializationIsPending() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let tick = Date(timeIntervalSince1970: 1_704_067_200)
+        let store = try makeStore(repo: repo, tick: tick)
+        let projectID = ProjectID(rawValue: "p-sentinel")
+
+        // No card: ignored.
+        await store.projectionReceiveAppEvent(try progressEvent(projectID, 0.4), from: "studio")
+        #expect(store.hydrangeaMaterializationProgress.isEmpty)
+
+        // A card in another phase: ignored, and the bar isn't offered.
+        let capturing = card(projectID, at: tick, phase: .capturing)
+        store.openPendingHydrangeaDispatch(capturing)
+        await store.projectionReceiveAppEvent(try progressEvent(projectID, 0.4), from: "studio")
+        #expect(store.hydrangeaMaterializationProgress.isEmpty)
+        #expect(store.pendingHydrangeaProgress(capturing) == nil)
+
+        // Materializing: recorded.
+        let materializing = card(projectID, at: tick, phase: .materializing, hostName: "Studio")
+        store.openPendingHydrangeaDispatch(materializing)
+        #expect(store.pendingHydrangeaProgress(materializing) == nil)
+        await store.projectionReceiveAppEvent(try progressEvent(projectID, 0.4), from: "studio")
+        #expect(store.pendingHydrangeaProgress(materializing) == 0.4)
+
+        // The progress stream is not retained where request replies are correlated.
+        #expect(store.hydrangeaAppMessageInbox.bodies(
+            from: "studio", namespace: NucleicFacetNamespace.command).isEmpty)
+    }
+
+    @Test func progressOnlyAdvancesAndStaysInRange() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let tick = Date(timeIntervalSince1970: 1_704_067_200)
+        let store = try makeStore(repo: repo, tick: tick)
+        let projectID = ProjectID(rawValue: "p-sentinel")
+        let pending = card(projectID, at: tick, phase: .materializing, hostName: "Studio")
+        store.openPendingHydrangeaDispatch(pending)
+
+        store.recordHydrangeaMaterializationProgress(projectID: projectID, fraction: 0.6)
+        store.recordHydrangeaMaterializationProgress(projectID: projectID, fraction: 0.3)
+        #expect(store.pendingHydrangeaProgress(pending) == 0.6)
+
+        store.recordHydrangeaMaterializationProgress(projectID: projectID, fraction: 7)
+        #expect(store.pendingHydrangeaProgress(pending) == 1)
+
+        // A hostile or corrupt value never reaches the view.
+        let other = ProjectID(rawValue: "p-other")
+        let otherCard = card(other, at: tick, phase: .materializing)
+        store.openPendingHydrangeaDispatch(otherCard)
+        store.recordHydrangeaMaterializationProgress(projectID: other, fraction: .nan)
+        store.recordHydrangeaMaterializationProgress(projectID: other, fraction: -.infinity)
+        #expect(store.pendingHydrangeaProgress(otherCard) == nil)
+    }
+
+    /// A card that fails, leaves the phase, or is dropped takes its number with it, and reopening
+    /// starts from zero — a retry against another host must not show the last host's progress.
+    @Test func progressDoesNotOutliveTheMaterialization() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let tick = Date(timeIntervalSince1970: 1_704_067_200)
+        let store = try makeStore(repo: repo, tick: tick)
+        let projectID = ProjectID(rawValue: "p-sentinel")
+        let pending = card(projectID, at: tick, phase: .materializing, hostName: "Studio")
+
+        store.openPendingHydrangeaDispatch(pending)
+        store.recordHydrangeaMaterializationProgress(projectID: projectID, fraction: 0.5)
+        #expect(store.pendingHydrangeaProgress(pending) == 0.5)
+
+        store.failPendingHydrangea(recordID: pending.id, reason: "The host ran out of disk.")
+        #expect(store.hydrangeaMaterializationProgress.isEmpty)
+        var failed = pending
+        failed.failure = "The host ran out of disk."
+        #expect(store.pendingHydrangeaProgress(failed) == nil)
+
+        store.openPendingHydrangeaDispatch(pending)
+        #expect(store.hydrangeaMaterializationProgress[projectID] == nil)
+        store.recordHydrangeaMaterializationProgress(projectID: projectID, fraction: 0.5)
+        store.removePendingHydrangea(recordID: pending.id)
+        #expect(store.hydrangeaMaterializationProgress.isEmpty)
+
+        store.openPendingHydrangeaDispatch(pending)
+        store.recordHydrangeaMaterializationProgress(projectID: projectID, fraction: 0.5)
+        store.resolvePendingHydrangea(
+            recordID: pending.id, landed: (hostID: "studio", sessionID: SessionID(rawValue: "s")))
+        #expect(store.hydrangeaMaterializationProgress.isEmpty)
     }
 
     // MARK: - Card lifetime

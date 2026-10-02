@@ -1493,7 +1493,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// backend factory hands to each `ClaudeCodeBackend`, so lifecycle stays consistent.
     private let containerManager: ContainerManager?
     /// Serialized owner of Claude subscription refresh and browser login.
-    private let claudeCredentialBroker: ClaudeCredentialBroker?
+    let claudeCredentialBroker: ClaudeCredentialBroker?
     private let codexCredentialBroker: CodexCredentialBroker?
     private let grokCredentialBroker: GrokCredentialBroker?
     /// Runs remote sign-in attempts a device begins over the wire (remote agent sign-in,
@@ -1911,6 +1911,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     // Phase 3 consumes this; Layer 1 retains opaque bodies by authenticated source + namespace,
     // bounded per (device, namespace) and per device so a talkative peer can't grow this store.
     public internal(set) var hydrangeaAppMessageInbox = HydrangeaAppMessageInbox()
+    /// 0...1 progress a host has reported for reproducing a project this Mac dispatched a chat
+    /// into. Held only while a pending dispatch for that project is in `.materializing`; absent
+    /// means the host has said nothing, which the provisioning view shows as an indeterminate bar.
+    public internal(set) var hydrangeaMaterializationProgress: [ProjectID: Double] = [:]
     @ObservationIgnored var hydrangeaSettingsNodeStore: HydrangeaSettingsNodeStore?
     /// The app projection of the verified node document. SwiftUI consumers observe this value;
     /// legacy defaults are rollback media only and never update UI directly.
@@ -2373,6 +2377,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// transfer phases) the Hydrangea Mesh Viewer window renders live. Fed by `meshDiag` at the
     /// mesh choke points; every record also lands on the "mesh" unified-logging category.
     public let meshDiagnostics: MeshDiagnosticsLog
+    public let networkActivity: HydrangeaNetworkActivity
+    @ObservationIgnored var networkActivityPollState = HydrangeaNetworkActivityPollState()
 
     /// Everything the hydrashell agent shell emitted, per session (HydrashellEventLog.swift) — the Hydrashell Viewer
     /// panel's source. Fed at the top of `observeShellEvent`, so it holds *every* kind, including
@@ -3870,6 +3876,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         backendFactory: @escaping BackendFactory
     ) {
         self.meshDiagnostics = MeshDiagnosticsLog(debugLogRoot: NucleicPaths.logsDirectory)
+        self.networkActivity = HydrangeaNetworkActivity()
         #if DEBUG
         let requiredBundleIdentifier = Bundle.main.bundleIdentifier
             ?? "com.nucleic.tests.swiftpm"
@@ -4181,6 +4188,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             await noteToOpenSession(
                 "Claude sign-in complete — retry your message to continue.", icon: "checkmark.seal.fill")
             await rebroadcastAgentAuthStatus()
+            providerCredentialEstablished(.claudeOAuth)
         case .failed(let message):
             lastError = message
             await noteToOpenSession(message, icon: "exclamationmark.triangle.fill")
@@ -4206,6 +4214,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             await noteToOpenSession(
                 "Codex sign-in complete \u{2014} retry your message to continue.", icon: "checkmark.seal.fill")
             await rebroadcastAgentAuthStatus()
+            providerCredentialEstablished(.codexAuth)
         case .failed(let message):
             lastError = message
             await noteToOpenSession(message, icon: "exclamationmark.triangle.fill")
@@ -4237,6 +4246,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             await noteToOpenSession(
                 "Grok sign-in complete \u{2014} retry your message to continue.", icon: "checkmark.seal.fill")
             await rebroadcastAgentAuthStatus()
+            providerCredentialEstablished(.grokAuth)
         case .failed(let message):
             lastError = message
             await noteToOpenSession(message, icon: "exclamationmark.triangle.fill")
@@ -5884,11 +5894,24 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // hint is a hint about who else has the closure, not a grant.
         var candidates = [sourceDeviceID]
         candidates += source.sourceCandidates.filter { $0 != sourceDeviceID }
+        // Advisory percent for the asking Mac's provisioning card. It rides the app-event stream
+        // that Mac already holds open to this host; one that never opens it (or predates the
+        // event) just keeps an indeterminate bar, so nothing here can fail the acquisition.
+        let progressHub = appEventHub
+        let originProjectID = descriptor.projectID
+        let meter = HydrangeaMaterializationProgressMeter()
         let request = HydrangeaProjectMaterializationRequest(
             sourceDeviceID: sourceDeviceID, acquisitionRequestID: requestID,
             project: descriptor, pin: pin, destinationProjectID: destinationProjectID,
             repositoryPath: workingPath, repositoryAlreadyExists: adopted != nil,
-            sourceCandidates: candidates, materializationLease: lease)
+            sourceCandidates: candidates, materializationLease: lease,
+            backfillProgress: { progress in
+                guard let fraction = meter.fold(progress) else { return }
+                progressHub.send(
+                    NucleicAppEvent(event: .materializationProgress(
+                        projectID: originProjectID, fraction: fraction)),
+                    to: sourceDeviceID)
+            })
         let engineResult = await port.materializeProject(request) { [weak self] phase in
             await self?.recordMaterializationPhase(
                 sourceDeviceID: sourceDeviceID, requestID: requestID, phase: phase)
@@ -6048,6 +6071,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 sourceDeviceID: sourceDeviceID, requestID: requestID, staging: nil,
                 message: "The materialized project didn't survive registration.")
         }
+        noteNetworkActivity(kind: .dispatch, peerID: sourceDeviceID, direction: .inbound, summary: "Materialized project")
         meshDiag(
             .dispatch, "materialized project",
             detail: "\(registered.name) · \(acquisition.rawValue)")
@@ -6093,6 +6117,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let canonical = Self.canonicalMaterializationPath(path)
         for project in projectsByID.values
         where Self.canonicalMaterializationPath(project.rootPath) == canonical {
+            noteNetworkActivity(kind: .dispatch, direction: .inbound, summary: "Materialize cleanup refused: registered root", level: .warning)
             meshDiag(
                 .dispatch, level: .warning, "refused to clean a registered project root",
                 detail: project.name)
@@ -6319,6 +6344,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 terminalError: "Interrupted by a restart before it was registered.", at: now())
         }
         guard recovered > 0 else { return }
+        noteNetworkActivity(kind: .dispatch, direction: .inbound, items: recovered, summary: "Recovered interrupted materializations", level: .warning)
         meshDiag(
             .dispatch, level: .warning, "recovered interrupted materializations",
             detail: "\(recovered)")
@@ -15244,13 +15270,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// `startChatDirect`: the verb answers with the created session's id, which is what lets the
     /// send reveal the new chat the way a local send does instead of leaving the user on the
     /// previous view until a broadcast happens to arrive. It also carries everything the composer
-    /// resolved — base branch, worktree choice, attachments, Intelligence stop — because the
-    /// owner's `remoteStartChat` has always honoured those; the composer simply had nowhere to put
-    /// them. An owner that predates `canStartChatDirect` still gets the silent legacy `startChat`.
+    /// resolved — base branch, worktree choice, attachments, Intelligence stop and the purpose it
+    /// was routed on — because the owner's `remoteStartChat` has always honoured those; the
+    /// composer simply had nowhere to put them. An owner that predates `canStartChatDirect` still
+    /// gets the silent legacy `startChat`.
     @discardableResult
     public func startRemoteChat(
         in project: ProjectSummary, message: String,
         model: String? = nil, effort: String? = nil, intelligence: Int? = nil,
+        purpose: PromptPurpose? = nil,
         auto: Bool = false,
         base: GitRef? = nil, useWorktree: Bool = true, worktreeMode: WorktreeMode? = nil,
         ship: Bool? = nil, runOnMesh: Bool = false, runHere: Bool = false,
@@ -15292,7 +15320,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 hydrangeaOriginDeviceID: runOnMesh ? hostID : nil,
                 intelligence: intelligence,
                 ship: ship, worktreeMode: worktreeMode?.rawValue,
-                startOnRequestingDevice: runHere)
+                startOnRequestingDevice: runHere,
+                purpose: purpose?.rawValue)
         }
         guard meshPeers.first(where: { $0.deviceID == hostID })?.canStartChatDirect == true else {
             // A peer from before the direct verb: the legacy arm starts the chat and reports
@@ -15322,9 +15351,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             }
             // Generous: the owner cuts a git worktree before it can answer, which is seconds on a
             // large repo, and this is the deadline for a chat the user is watching a stand-in for.
+            // "Here" waits longer still: the owner first has this Mac rebuild the project (and may
+            // fall back to cloning it), and answers only after this Mac's own start, so the
+            // deadline must outlast all three.
+            let timeout: Double = runHere
+                ? HydrangeaNode.materializeBudgetSeconds + HydrangeaNode.cloneBudgetSeconds + 180
+                : 120
             outcome = try await lease.startDirectChat(
                 request(correlated: true), on: hostID,
-                options: HydrangeaRequestOptions(timeoutSeconds: 120))
+                options: HydrangeaRequestOptions(timeoutSeconds: timeout))
         } catch HydrangeaRemoteRequestError.timedOut {
             failRemoteStart("\(hostLabel) didn’t answer — the chat may not have started.")
             return nil
@@ -15347,7 +15382,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 clearPendingNewChat()
                 openSessionID = sessionID
             } else {
-                revealRemoteSession(sessionID, on: hostID, in: project)
+                revealRemoteSession(
+                    sessionID, on: hostID, in: project, model: model, effort: effort,
+                    intelligence: intelligence, purpose: purpose)
             }
         }
         return sessionID
@@ -15365,19 +15402,34 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// from what the start already knows, which switches the pane on this turn.
     /// `streamRemoteSession`'s snapshot replaces the placeholder with the owner's own summary the
     /// moment it arrives, so the header settles on the real title a moment later.
+    ///
+    /// The placeholder carries the route the composer sent with (pair, stop, purpose and the
+    /// pair's backend). The detail view seeds its Intelligence rail once per chat, from whatever
+    /// record it opens with. A placeholder without those facts showed the app default model and
+    /// put the rail at a stop inferred from it, and the owner's real summary didn't re-seed it.
     private func revealRemoteSession(
-        _ id: SessionID, on hostID: String, in project: ProjectSummary
+        _ id: SessionID, on hostID: String, in project: ProjectSummary,
+        model: String? = nil, effort: String? = nil,
+        intelligence: Int? = nil, purpose: PromptPurpose? = nil
     ) {
         if remoteSessionLocation(id) != nil {
             openSessionID = id          // the didSet routes it to its owner
             return
         }
         let title = openPendingNewChat?.title ?? "New chat"
+        // A stop without a purpose isn't routing provenance. The owner records a manual pick as
+        // unrouted, so the placeholder does the same and the rail infers the stop from the pair.
+        let routed = purpose != nil && intelligence != nil
         openRemoteSession(
             WireSessionSummary(
                 sessionID: id, projectID: project.id.rawValue, projectName: project.name,
-                backend: .claudeCode, status: .running, title: title, branch: "",
-                lastSeq: 0, diffStat: nil, updatedAt: now()),
+                backend: model.flatMap(BackendID.forModel) ?? .claudeCode,
+                status: .running, title: title, branch: "",
+                lastSeq: 0, diffStat: nil,
+                model: model, effort: effort,
+                routedLevel: routed ? intelligence : nil,
+                routedPurpose: routed ? purpose?.rawValue : nil,
+                updatedAt: now()),
             on: hostID)
     }
 
@@ -20504,10 +20556,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // Every failed dial lands in the diagnostics log (and unified logging): a relay
             // that "keeps retrying" used to be invisible outside the Settings row, which
             // made a stalled redial loop indistinguishable from a failing relay.
+            noteNetworkActivity(kind: .relayRoom, direction: .outbound, transport: .relay, summary: "Relay dial failed", level: .error, state: .failed)
             meshDiag(.peer, level: .warning, "relay dial failed", detail: failure)
         } else {
             syncTransportHealth[.relay] = nil
             syncActiveTransports.insert(.relay)
+            noteNetworkActivity(kind: .relayRoom, direction: .outbound, transport: .relay, summary: "Relay room socket connected")
             meshDiag(.peer, "relay room socket connected")
         }
     }
@@ -20734,6 +20788,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             cloudPeerDisconnectedSince.removeValue(forKey: device.deviceID)
             meshDiag(.peer, "revoking rotated cloud runner identity",
                 detail: meshHostLabel(device.deviceID))
+            noteNetworkActivity(kind: .link, peerID: device.deviceID, direction: .both, summary: "Revoked rotated runner", state: .idle)
             await revokeDevice(device.deviceID)
         }
     }
@@ -20818,12 +20873,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             guard !key.isEmpty else { return nil }
             return WireCredentialNeed(kinds: vault.missingKinds(), sealingPublicKey: key)
         }
-        // A cockpit Mac asks for exactly one kind: the user's Managed Git identity, which converges
-        // across their own Macs rather than only flowing device → runner (Settings ▸ Git, carrying
-        // the Nucleic-managed key when there is one). A peer Mac answers with its bundle and
-        // `CredentialProvider.landUpdate` merges it newest-revision-wins, so asking is safe even
-        // when this Mac is already configured. A phone answers nothing — `PhoneCredentialVault`
-        // seals only kinds it actually holds, and it never holds a Git identity.
+        // A cockpit Mac asks for what converges across the user's own Macs rather than only flowing
+        // device → runner: the Managed Git identity (Settings ▸ Git, carrying the Nucleic-managed
+        // key when there is one) and the provider logins. A peer Mac answers with what it holds and
+        // `CredentialProvider.landUpdate` merges each newest-revision-wins (provider logins by
+        // sign-in lineage first), so asking is safe even when this Mac is already configured. A
+        // phone answers only with the rotating logins it mirrors, which land unstamped under the
+        // same newest-token rule a runner's mirror-back uses; it never holds a Git identity.
         //
         // The push exists regardless of the ask: it advertises this device's sealing key so a phone
         // can push an API key at it, landing through the same `landUpdate` into the Keychain stores.
@@ -20834,7 +20890,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             CredentialProvider(deviceID: deviceID).sealingPublicKey
         }.value
         guard !key.isEmpty else { return nil }
-        return WireCredentialNeed(kinds: [.gitCredentialBundle], sealingPublicKey: key)
+        return WireCredentialNeed(
+            kinds: [.gitCredentialBundle] + CredentialLineageStore.macSyncedKinds,
+            sealingPublicKey: key)
     }
 
     /// A connected device offered AFM execution (HYDRANGEA_RUNNER §5) — enroll it in the mesh
@@ -20915,13 +20973,42 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // the Settings UI reads (plus the newest-wins OAuth landings the mirror-back shares).
         // Keychain writes hop off the main actor, like every other credential touch.
         let hostDeviceID = syncHostID ?? syncHostName
+        let senderKind = pairedDevices.first { $0.deviceID == deviceID }?.kind
+        let admitted = Self.cockpitAdmissibleProvision(envelope, senderKind: senderKind)
+        // Only a phone's unstamped key is the user setting it; a Mac's is an offer (see
+        // `CredentialProvider.landingDecision`).
+        let deliberate = senderKind != .mac
         let landed = await Task.detached(priority: .userInitiated) {
             CredentialProvider(deviceID: hostDeviceID, tombstones: tombstones)
-                .landUpdate(envelope)
+                .landUpdate(admitted, unstampedKeysAreDeliberate: deliberate)
         }.value
         guard !landed.isEmpty else { return }
         print("nucleic: credential \(landed.map(\.rawValue).joined(separator: ", ")) set by device \(deviceID.prefix(8))")
         await rebroadcastAgentAuthStatus()
+        await providerCredentialsLanded(landed)
+    }
+
+    /// What a cockpit Mac lands from a client's provision. A Mac answers this Mac's
+    /// `credentialNeeded` with its provider logins, and lands in full. A phone's rotating logins are
+    /// only mirrors of what some Mac already sent it, so they are dropped; a phone's static API key
+    /// is a deliberate set (REMOTE_AGENT_LOGIN §8) and still lands. Any other sender (a runner
+    /// dialling in, an unknown device) lands no provider login at all: this Mac asking for them must
+    /// not turn a runner's environment key into a deliberate set that spreads to every Mac.
+    static func cockpitAdmissibleProvision(
+        _ envelope: SealedCredentialEnvelope, senderKind: PeerKind?
+    ) -> SealedCredentialEnvelope {
+        switch senderKind {
+        case .mac?:
+            return envelope
+        case .iphone?:
+            return SealedCredentialEnvelope(records: envelope.records.filter {
+                !CredentialLineageStore.rotatingKinds.contains($0.kind)
+            })
+        default:
+            return SealedCredentialEnvelope(records: envelope.records.filter {
+                !CredentialLineageStore.macSyncedKinds.contains($0.kind)
+            })
+        }
     }
 
     /// Land a Hydrangea project-key bundle this runner was sealed (slice-4 §3.3, §4.3).
@@ -22097,6 +22184,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         var descriptors: [CredentialKind: Date] = [:]
     }
     private var deviceCredentialManifests: [String: DeviceCredentialRecord] = [:]
+
+    /// Devices whose last credential manifest said they hold `kind`.
+    func credentialManifestAdvertisers(of kind: CredentialKind) -> Set<String> {
+        Set(deviceCredentialManifests.compactMap { $0.value.descriptors[kind] == nil ? nil : $0.key })
+    }
     /// Delivery is two-phase: handing ciphertext to a connection records `pending`; only the
     /// authenticated runner's next manifest can turn that into `acked`, using the durable revision
     /// it reports for this Mac's producer id. Pending never suppresses a resend.
@@ -22924,6 +23016,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
     }
 
+    /// Mac-to-Mac provider-login sync (`AppStore+ProviderCredentialSync.swift`).
+    @ObservationIgnored var providerCredentialPushTask: Task<Void, Never>?
+    @ObservationIgnored var providerCredentialSweepTask: Task<Void, Never>?
+    /// In-process hashes of the provider logins this Mac held at the last sweep; nil until the first
+    /// sweep records a baseline. Only compared within one run, so `Hasher`'s per-launch seed is
+    /// irrelevant.
+    @ObservationIgnored var providerCredentialDigests: [CredentialKind: Int]?
     @ObservationIgnored private var managedCredentialSyncRunning = false
     @ObservationIgnored private var managedCredentialSyncPending = false
     @ObservationIgnored private var managedCredentialSyncRetryTask: Task<Void, Never>?
@@ -23025,9 +23124,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Recipients are filtered to devices that own sessions — Macs and cloud runners — and then
     /// branched on their *exact* kind, because the two bundles have different audiences:
     ///
-    /// - `.mac`: the Managed Git identity only. Another Mac already recovers project keys from
-    ///   synchronizable iCloud Keychain, so a second copy over the mesh would create a competing
-    ///   producer and broaden exposure for no recovery it doesn't already have.
+    /// - `.mac`: the Managed Git identity and the provider logins (`CredentialLineageStore`
+    ///   `.macSyncedKinds`), so every one of the user's Macs can run every provider the user signed
+    ///   in to anywhere. Not project keys: another Mac already recovers those from synchronizable
+    ///   iCloud Keychain, so a second copy over the mesh would create a competing producer and
+    ///   broaden exposure for no recovery it doesn't already have.
     /// - `.cloud`: the Managed Git identity *and* the Hydrangea project keys — a headless runner
     ///   has no Keychain to recover from, so this push is the only way it can ever materialize.
     /// - everything else, phones included: neither. A phone holds no Git identity and must never
@@ -23047,16 +23148,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// peer's inbound link happens to be down, it converges instead on its next connect, when our
     /// `credentialNeeded` asks it for the same kind.
     /// The recipient rule of §3.3, in one place so it is testable and cannot drift between the
-    /// proactive push and any later caller: a `.mac` gets the Managed Git identity only, a
-    /// `.cloud` runner also gets the project-key bundle when this device has one to offer, and
-    /// every other kind — phones included — gets neither. Deliberately an exact-kind switch:
+    /// proactive push and any later caller: a `.mac` gets the Managed Git identity and the provider
+    /// logins, a `.cloud` runner gets the Managed Git identity plus the project-key bundle when this
+    /// device has one to offer (its provider logins arrive through its own `credentialNeeded`), and
+    /// every other kind — phones included — gets none of them. Deliberately an exact-kind switch:
     /// `PeerKind.canOwnSessions` groups `.mac` with `.cloud`, which is precisely the distinction
     /// that must not be collapsed here.
     static func managedCredentialKinds(
         for peerKind: PeerKind, offeringProjectKeys: Bool
     ) -> [CredentialKind] {
         switch peerKind {
-        case .mac: return [.gitCredentialBundle]
+        case .mac: return [.gitCredentialBundle] + CredentialLineageStore.macSyncedKinds
         case .cloud:
             return offeringProjectKeys
                 ? [.gitCredentialBundle, .hydrangeaProjectKeyBundle]
@@ -23065,7 +23167,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
     }
 
-    private func syncManagedCredentialsToPeers(only deviceID: String? = nil) async {
+    func syncManagedCredentialsToPeers(only deviceID: String? = nil) async {
         guard let host = syncHost else { return }
         let kindByDevice = Dictionary(
             pairedDevices.filter { $0.kind.canOwnSessions }.map { ($0.deviceID, $0.kind) },
@@ -23098,10 +23200,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             }
             let need = WireCredentialNeed(
                 kinds: recipient.kinds, sealingPublicKey: recipient.sealingKey)
+            let forMacPeer = kindByDevice[recipient.deviceID] == .mac
             let envelope = await Task.detached(priority: .userInitiated) {
                 CredentialProvider(
                     deviceID: hostDeviceID, tombstones: tombstones,
-                    projectKeyBundle: projectKeyBundle).sealedEnvelope(for: need)
+                    projectKeyBundle: projectKeyBundle)
+                    .sealedEnvelope(for: need, forMacPeer: forMacPeer)
             }.value
             guard let envelope else { continue }
             if offersProjectKeys, !projectKeyDistributionIsCurrent(distributionEpoch) {
@@ -23284,6 +23388,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                             guard self?.hydrangeaRebuildGenerations[sessionID] == generation
                             else { return }
                             self?.hydrangeaRebuildProgress[sessionID] = progress
+                            self?.noteNetworkRebuild(progress, sessionID: SessionID(rawValue: sessionID))
                         }
                     })
                 guard self?.hydrangeaRebuildGenerations[sessionID] == generation else {
@@ -23794,6 +23899,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// connect/disconnect is already logged from the dialer's presence stream, and double-logging an
     /// inbound+outbound Mac would just be noise. Runs on the main actor alongside `meshDiag`.
     func recordInboundDeviceChanges(from old: Set<String>, to new: Set<String>) {
+        networkActivity.observeInbound(deviceIDs: new, labels: Dictionary(pairedDevices.map { ($0.deviceID, $0.label) }, uniquingKeysWith: { _, rhs in rhs }))
         guard old != new else { return }
         let byID = Dictionary(
             pairedDevices.map { ($0.deviceID, $0) }, uniquingKeysWith: { a, _ in a })
@@ -24760,6 +24866,12 @@ extension AppStore: SyncHostBridge {
         await noteToOpenSession(
             "\(deviceLabel) signed in to \(providerLabel) on this host.", icon: "key.fill")
         await rebroadcastAgentAuthStatus()
+        switch provider {
+        case .claude: providerCredentialEstablished(.claudeOAuth)
+        case .codex: providerCredentialEstablished(.codexAuth)
+        case .grok: providerCredentialEstablished(.grokAuth)
+        default: break
+        }
     }
 
     /// Re-push the per-provider auth state at every connected device — after any sign-in or
@@ -24837,6 +24949,7 @@ extension AppStore: SyncHostBridge {
         syncRelayListener?.networkPathChanged()
         await hydrangeaNodeClientLease?.refreshAfterWake()
         meshDiag(.peer, "mesh reconciliation requested after wake")
+        noteNetworkActivity(kind: .link, direction: .both, summary: "Reconciled after wake")
     }
 
     /// Lightweight counterpart used by Smart Sleep's Dark Wake poll. It requests durable
@@ -24892,6 +25005,7 @@ extension AppStore: SyncHostBridge {
             meshDiag(.peer, level: .warning,
                 "superseding a stale identity of \(meshHostLabel(deviceID))",
                 detail: "re-paired under a new key — dropping the leftover \(deviceID.prefix(8))")
+            noteNetworkActivity(kind: .link, peerID: deviceID, direction: .both, summary: "Stale peer identity", level: .warning, state: .idle)
             runnerPresenceByHost.removeValue(forKey: deviceID)
             await syncHost?.tombstone(deviceID: deviceID)
             await mirrorStore.removeSource(deviceID)
@@ -25155,11 +25269,15 @@ extension AppStore: SyncHostBridge {
         let events = (try? TranscriptReader(url: URL(fileURLWithPath: session.transcriptPath)).read().events) ?? []
         guard let controller = reconstructController(for: session, in: project, events: events) else { return }
         controllers[session.id] = controller
+        // A session returning to a Mac it once left would otherwise keep its old "Moved to"
+        // record here until its first event.
+        persistedSessionRecords[session.id] = session
         namedSessions.insert(session.id)
         await observe(controller, session.id)
         let summary = SessionSummary(session, pendingApprovalCount: 0)
         upsertSummary(summary)
         broadcast(.sessionUpdated(wireSummary(for: session)))
+        noteNetworkActivity(kind: .transfer, peerID: session.arrivedFromDeviceID, direction: .inbound, summary: "Transfer activated here")
         meshDiag(.transfer, "transfer in: \"\(session.title)\" activated here")
         // Fleet activity feed: the session arrived here from its source Mac.
         recordFeedEvent(
@@ -25169,6 +25287,7 @@ extension AppStore: SyncHostBridge {
     }
 
     public func receiveTransferOffer(_ offer: TransferOffer, from deviceID: String) async -> [HostMsg] {
+        noteNetworkActivity(kind: .transfer, peerID: deviceID, direction: .inbound, summary: "Transfer offer received")
         meshDiag(.transfer, "transfer in: offer from \(meshHostLabel(deviceID))",
             detail: "id \(offer.transferID.prefix(8))")
         let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
@@ -25179,11 +25298,13 @@ extension AppStore: SyncHostBridge {
         return await node.receiveTransferChunk(chunk)
     }
     public func receiveTransferCommit(_ transferID: String) async -> [HostMsg] {
+        noteNetworkActivity(kind: .transfer, direction: .inbound, summary: "Transfer commit received")
         meshDiag(.transfer, "transfer in: commit received", detail: "id \(transferID.prefix(8))")
         let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
         return await node.receiveTransferCommit(transferID)
     }
     public func receiveTransferCancel(_ transferID: String) async {
+        noteNetworkActivity(kind: .transfer, direction: .inbound, summary: "Transfer cancelled by source", level: .warning, state: .idle)
         meshDiag(.transfer, level: .warning, "transfer in: cancelled by source",
             detail: "id \(transferID.prefix(8))")
         let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
@@ -25267,6 +25388,7 @@ extension AppStore: SyncHostBridge {
     /// classification, quiesce and 2-phase commit still runs here; the error rides back as a
     /// `WireError` for the requester.
     public func transferSession(_ id: SessionID, to destinationDeviceID: String) async throws {
+        noteNetworkActivity(kind: .transfer, peerID: destinationDeviceID, direction: .outbound, summary: "Transfer requested by peer")
         meshDiag(.transfer, "transfer requested by peer → \(meshHostLabel(destinationDeviceID))",
             detail: "session \(id.short)")
         try await moveSession(id, to: destinationDeviceID)
@@ -25383,6 +25505,11 @@ extension AppStore: SyncHostBridge {
         transferSourceLeaseContexts[leaseID] = TransferSourceLeaseContext(
             controller: controller, removedSummary: removedSummary, wasOpen: wasOpen,
             projectID: project.id, title: session.title)
+        // Logged here rather than by each caller: a rebalance move never passes `moveSession`,
+        // and from this point until the lease is released the session is off every list.
+        meshDiag(.transfer,
+            "transfer out: \"\(session.title)\" detached for \(meshHostLabel(request.destinationDeviceID))",
+            detail: "id \(request.transferID.prefix(8))")
         return TransferSourceLeaseAcquisition(eligibility: .eligible, lease: lease)
     }
 
@@ -25390,7 +25517,10 @@ extension AppStore: SyncHostBridge {
         guard let context = transferSourceLeaseContexts.removeValue(forKey: release.leaseID)
         else { return }
         switch release.outcome {
-        case .restore:
+        case .restore(let restore):
+            meshDiag(.transfer, level: .warning,
+                "transfer out: \"\(context.title)\" restored here — \(restore.message)",
+                detail: "id \(release.transferID.prefix(8)) · \(restore.failureCode)")
             controllers[release.sessionID] = context.controller
             await observe(context.controller, release.sessionID)
             if let removedSummary = context.removedSummary { upsertSummary(removedSummary) }
@@ -25402,6 +25532,7 @@ extension AppStore: SyncHostBridge {
                 originProjectID: context.projectID)
             await finalizeMovedTeardown(release.sessionID, controller: context.controller)
         case .committedButUnconfirmed(let committed):
+            noteNetworkActivity(kind: .transfer, peerID: committed.destinationDeviceID, direction: .outbound, summary: "Transfer committed but unconfirmed", level: .error, state: .failed)
             meshDiag(.transfer, level: .warning,
                 "transfer out: \"\(context.title)\" committed but unconfirmed — recovery finishes it")
             await noteTransferLanding(
@@ -25432,18 +25563,21 @@ extension AppStore: SyncHostBridge {
             throw SessionTransferError.rejected(
                 .internalError, message: "Session not found or already moving.")
         }
+        noteNetworkActivity(kind: .transfer, peerID: peerDeviceID, direction: .outbound, summary: "Sending transfer")
         meshDiag(.transfer,
             "transfer out: session \(id.short) → \(meshHostLabel(peerDeviceID))")
         do {
             let request = TransferRequest(sessionID: id, destinationDeviceID: peerDeviceID)
             let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
             _ = try await node.transferSession(request)
+            noteNetworkActivity(kind: .transfer, peerID: peerDeviceID, direction: .outbound, summary: "Transfer committed")
             meshDiag(.transfer,
                 "transfer out: session \(id.short) committed to \(meshHostLabel(peerDeviceID))")
         } catch {
             if case SessionTransferError.committedButUnconfirmed = error {
                 throw error
             }
+            noteNetworkActivity(kind: .transfer, peerID: peerDeviceID, direction: .outbound, summary: "Transfer failed", level: .error, state: .failed)
             meshDiag(.transfer, level: .error,
                 "transfer out: session \(id.short) failed — session stays",
                 detail: "\(error)")
@@ -25949,11 +26083,21 @@ extension AppStore: SyncHostBridge {
         }
     }
 
+    /// How the requesting Mac came to hold the project for an explicit “Here” start.
+    private enum RequestedDeviceAcquisition {
+        case acquired(ProjectID)
+        /// This route isn't open; the message says why, for when no other route is either.
+        case unavailable(String)
+        /// This route was tried and failed.
+        case failed(String)
+    }
+
     /// Fulfil a remote-project composer's explicit “Here” choice. This host owns the selected
-    /// project and therefore the clone authority; the authenticated requester names the target,
-    /// so the payload cannot redirect work to an arbitrary third device. Project creation is
-    /// idempotent by normalized origin, then the ordinary direct-start verb preserves all composer
-    /// choices while bypassing the Hydrangea acceptance policy (this is an explicit destination).
+    /// project; the authenticated requester names the target, so the payload cannot redirect work
+    /// to an arbitrary third device. The requester gets the project from this Mac's Hydrangea
+    /// shards when it can — which needs no git remote at all — and by cloning `origin` otherwise.
+    /// The ordinary direct-start verb then preserves all composer choices while bypassing the
+    /// Hydrangea acceptance policy (this is an explicit destination).
     private func startChatOnRequestingDevice(
         _ request: StartChatRequest, requestID: String, deviceID: String
     ) async -> WireChatStarted {
@@ -25966,40 +26110,27 @@ extension AppStore: SyncHostBridge {
             return WireChatStarted(
                 requestID: requestID, error: "The requesting Mac isn't reachable right now.")
         }
-        guard let rawCloneURL = await projectCloneURL(project),
-              let cloneURL = Self.publishableCloneURL(rawCloneURL)
-        else {
-            return WireChatStarted(
-                requestID: requestID,
-                error: "This repository has no publishable origin, so it can't run Here yet.")
-        }
         guard let lease = hydrangeaNodeClientLease else {
             return WireChatStarted(requestID: requestID, error: "The mesh is offline.")
         }
+        let cloneURL = await projectCloneURL(project).flatMap(Self.publishableCloneURL)
 
-        let created: WireProjectCreated
-        do {
-            created = try await lease.createRemoteProject(
-                WireCreateProjectRequest(
-                    gitURL: cloneURL,
-                    branch: project.defaultBranch.value,
-                    name: project.name,
-                    requestID: UUID().uuidString),
-                on: deviceID,
-                options: HydrangeaRequestOptions(timeoutSeconds: 180))
-        } catch HydrangeaRemoteRequestError.timedOut {
-            return WireChatStarted(
-                requestID: requestID, error: "The requesting Mac didn't finish cloning in time.")
-        } catch {
-            return WireChatStarted(
-                requestID: requestID, error: "The requesting Mac couldn't clone this repository.")
-        }
-        if let error = created.error {
-            return WireChatStarted(requestID: requestID, error: error)
-        }
-        guard let targetProjectID = created.projectID else {
-            return WireChatStarted(
-                requestID: requestID, error: "The requesting Mac couldn't resolve this project.")
+        let targetProjectID: ProjectID
+        let materialized = await materializeOnRequestingDevice(
+            project, deviceID: deviceID, lease: lease)
+        switch (materialized, cloneURL) {
+        case (.acquired(let projectID), _):
+            targetProjectID = projectID
+        case (.unavailable(let reason), nil), (.failed(let reason), nil):
+            return WireChatStarted(requestID: requestID, error: reason)
+        case (_, let cloneURL?):
+            switch await cloneOnRequestingDevice(
+                project, cloneURL: cloneURL, deviceID: deviceID, lease: lease) {
+            case .acquired(let projectID):
+                targetProjectID = projectID
+            case .unavailable(let reason), .failed(let reason):
+                return WireChatStarted(requestID: requestID, error: reason)
+            }
         }
 
         let forwarded = StartChatRequest(
@@ -26016,7 +26147,8 @@ extension AppStore: SyncHostBridge {
             ship: request.ship,
             worktreeMode: request.worktreeMode,
             sshOverCloudflared: request.sshOverCloudflared
-                ?? project.effectiveSandbox?.sshOverCloudflared)
+                ?? project.effectiveSandbox?.sshOverCloudflared,
+            purpose: request.purpose)
         do {
             let outcome = try await lease.startDirectChat(
                 forwarded,
@@ -26032,6 +26164,128 @@ extension AppStore: SyncHostBridge {
             return WireChatStarted(
                 requestID: requestID, error: "The requesting Mac isn't reachable right now.")
         }
+    }
+
+    /// Reproduce `project` on `deviceID` from this Mac's Hydrangea shards (§5): the same capture
+    /// barrier and materialization request a mesh dispatch sends, aimed at the one Mac the user
+    /// picked. A fresh materialization leaves an ordinary checkout of the pinned head branch, so the
+    /// plain direct start that follows behaves exactly as it does after a clone.
+    private func materializeOnRequestingDevice(
+        _ project: Project, deviceID: String, lease: HydrangeaNodeClientLease
+    ) async -> RequestedDeviceAcquisition {
+        // Both halves of §4.3: the build can (Welcome) and the host is ready right now (presence).
+        guard meshPeers.contains(where: { $0.deviceID == deviceID && $0.canMaterializeProjects }),
+              runnerPresenceByHost[deviceID]?.canMaterializeProjects == true
+        else {
+            return .unavailable(
+                "The requesting Mac can't rebuild projects from Hydrangea right now, and this "
+                    + "repository has no git remote to clone.")
+        }
+        let pin: HydrangeaMaterializationPin
+        switch await captureProjectPinForDispatch(project) {
+        case .pinned(let captured):
+            pin = captured
+        case .unpinned(let reason):
+            return .unavailable(Self.requestedDeviceUnpinnedMessage(reason))
+        }
+        let acquisitionID = UUID().uuidString
+        guard let sealedKeys = await projectKeysForRequestedMaterialization(
+            pin: pin, deviceID: deviceID, acquisitionRequestID: acquisitionID)
+        else {
+            return .unavailable(
+                "The requesting Mac can't decrypt this project and this Mac couldn't share its "
+                    + "key, and the repository has no git remote to clone.")
+        }
+        let descriptor = await projectDescriptors().first { $0.projectID == project.id }
+            ?? descriptor(for: project)
+        let request = WireCreateProjectRequest(
+            gitURL: "",
+            branch: pin.headBranch,
+            name: project.name,
+            requestID: acquisitionID,
+            materialize: WireHydrangeaMaterializeSource(
+                project: descriptor,
+                pin: pin,
+                acquisitionRequestID: acquisitionID,
+                sourceCandidates: [pin.sourceDeviceID],
+                sealedProjectKeys: sealedKeys))
+        meshDiag(.dispatch, "materializing \(project.name) on the requesting Mac",
+                 detail: "\(deviceID.prefix(8)) · \(pin.headBranch)")
+        let created: WireProjectCreated
+        do {
+            created = try await lease.createRemoteProject(
+                request, on: deviceID,
+                options: HydrangeaRequestOptions(
+                    timeoutSeconds: HydrangeaNode.materializeBudgetSeconds))
+        } catch HydrangeaRemoteRequestError.timedOut {
+            return .failed("The requesting Mac didn't finish rebuilding this project in time.")
+        } catch let wire as WireError {
+            return .failed(Self.untaggedRefusal(wire.message))
+        } catch {
+            return .failed("The requesting Mac couldn't rebuild this project from Hydrangea.")
+        }
+        if let error = created.error {
+            meshDiag(.dispatch, level: .warning, "Here materialization failed", detail: error)
+            return .failed(Self.untaggedRefusal(error))
+        }
+        guard let projectID = created.projectID else {
+            return .failed("The requesting Mac couldn't resolve this project.")
+        }
+        return .acquired(projectID)
+    }
+
+    /// Clone `project` onto `deviceID` from its publishable `origin`. Idempotent by normalized
+    /// origin on the receiving side.
+    private func cloneOnRequestingDevice(
+        _ project: Project, cloneURL: String, deviceID: String, lease: HydrangeaNodeClientLease
+    ) async -> RequestedDeviceAcquisition {
+        let created: WireProjectCreated
+        do {
+            created = try await lease.createRemoteProject(
+                WireCreateProjectRequest(
+                    gitURL: cloneURL,
+                    branch: project.defaultBranch.value,
+                    name: project.name,
+                    requestID: UUID().uuidString),
+                on: deviceID,
+                options: HydrangeaRequestOptions(
+                    timeoutSeconds: HydrangeaNode.cloneBudgetSeconds))
+        } catch HydrangeaRemoteRequestError.timedOut {
+            return .failed("The requesting Mac didn't finish cloning in time.")
+        } catch {
+            return .failed("The requesting Mac couldn't clone this repository.")
+        }
+        if let error = created.error { return .failed(error) }
+        guard let projectID = created.projectID else {
+            return .failed("The requesting Mac couldn't resolve this project.")
+        }
+        return .acquired(projectID)
+    }
+
+    /// Why an explicit “Here” found nothing to rebuild the project from, when there is no clone to
+    /// fall back on either. Mirrors the composer's §8 wording for the same reasons.
+    private static func requestedDeviceUnpinnedMessage(
+        _ reason: MeshDispatchUnavailableReason
+    ) -> String {
+        switch reason {
+        case .unenrolledWithoutClone:
+            return "This project isn't enrolled in Hydrangea, and has no git remote to clone."
+        case .projectContentPolicyExcluded:
+            return "Hydrangea doesn't send this project's contents, and it has no git remote to "
+                + "clone."
+        case .captureBudgetExceeded:
+            return "This project’s Git history is too large to shard safely, and it has no git "
+                + "remote to clone."
+        case .noDurableProjectState, .noDecryptingHost, .noFreeHost:
+            return "This project has no complete Hydrangea snapshot yet, and it has no git remote "
+                + "to clone."
+        }
+    }
+
+    /// A refusal's text without the retry marker, which is for machines, not for the user.
+    private static func untaggedRefusal(_ message: String) -> String {
+        let prefix = HydrangeaDispatchRefusalClass.transientPrefix
+        return message.hasPrefix(prefix) ? String(message.dropFirst(prefix.count)) : message
     }
 
     /// The body behind both remote start verbs — mesh dispatch (`ClientMsg.startChat`) and a
@@ -26100,6 +26354,20 @@ extension AppStore: SyncHostBridge {
            intelligenceRoutingEnabled,
            !OrchestrationMode.isOrchestra(effort)
         {
+            // The requester's classifier already named the purpose it routed on. Re-classifying
+            // here with the heuristic alone recorded a different purpose whenever the heuristic
+            // disagreed with the composer's model-backed verdict, and the chat's rail then routed
+            // every later stop on a purpose the user never saw.
+            if let raw = request.purpose, let purpose = PromptPurpose(rawValue: raw) {
+                return (
+                    model, effort,
+                    RoutingNote(
+                        purpose: purpose,
+                        level: level,
+                        reason: "Remote Intelligence preview selected \(model) · \(effort). "
+                            + "Classified by the requesting composer: "
+                            + purpose.displayName.lowercased()))
+            }
             let text = request.message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? "Work with the attached files: "
                     + request.attachments.map(\.filename).joined(separator: ", ")
@@ -26363,6 +26631,7 @@ extension AppStore: SyncHostBridge {
                     rootCheckoutManifestID: marker.rootCheckoutManifestID)
             }
             released = true
+            noteNetworkActivity(kind: .dispatch, direction: .inbound, summary: "Released orphaned materialization")
             meshDiag(
                 .dispatch, "released an orphaned materialization",
                 detail: binding.sourceProjectUUID.uuidString)
@@ -26526,6 +26795,7 @@ extension AppStore: SyncHostBridge {
                 recordFeedEvent(.dispatched, session: session)
             }
             await pushDashboard()
+            noteNetworkActivity(kind: .dispatch, peerID: sourceDeviceID, direction: .inbound, summary: "Started materialized chat")
             meshDiag(
                 .dispatch, "started a materialized chat",
                 detail: "\(project.name) · \(pin.headBranch)")
@@ -27193,10 +27463,12 @@ extension AppStore: SyncHostBridge {
             // Diagnostics: typing casts are throttled-per-keystroke and would flood the log;
             // the viewer shows live typing through `composerTypingBySession` instead.
             if channel != MeshCastChannel.composerTyping {
+                noteNetworkCastPublished(kind: channel == MeshCastChannel.runnerPresence ? .presence : .cast, bytes: Int64(payload.count))
                 meshDiag(.cast, "cast → \(channel) #\(cast.castSeq)")
             }
         } catch {
             logCastError("cast publish failed on \(channel): \(error)")
+            noteNetworkActivity(kind: channel == MeshCastChannel.runnerPresence ? .presence : .cast, direction: .outbound, bytes: Int64(payload.count), summary: "Publish failed on \(channel)", level: .error, state: .failed)
             meshDiag(.cast, level: .error, "cast publish failed on \(channel)", detail: "\(error)")
         }
     }
@@ -27430,16 +27702,24 @@ extension AppStore: SyncHostBridge {
     ///
     /// Key supply is the synchronous half of §5.1 (consent, pairing, a learned sealing key); the
     /// dispatch path narrows it to generations this Mac actually holds in `placementFacts(pin:)`.
+    ///
+    /// `previewingConsent` is the composer's view: it also counts Macs the send would *ask* about.
+    /// Counting only consented Macs there greyed out the Hydrangea row as "no host can decrypt" —
+    /// and since the consent prompt only fires on send, the user could never reach it. The engine
+    /// keeps the strict set, because that is what decides whether to ask at all.
     func meshDispatchPlacementFacts(
-        pin: HydrangeaMaterializationPin? = nil
+        pin: HydrangeaMaterializationPin? = nil, previewingConsent: Bool = false
     ) -> HydrangeaPlacementFacts {
         HydrangeaPlacementFacts(
             readyHostIDs: Set(meshPeers.map(\.deviceID).filter(projectionHostIsReady)),
             materializeCapableHostIDs: Set(
                 meshPeers.filter(\.canMaterializeProjects).map(\.deviceID)),
             heldPinnedStateByHost: [:],
-            keySupplyHostIDs: pin.map { projectKeySharingHostIDs(for: $0, consented: true) }
-                ?? [])
+            keySupplyHostIDs: pin.map {
+                previewingConsent
+                    ? projectKeySharingPreviewHostIDs(for: $0)
+                    : projectKeySharingHostIDs(for: $0, consented: true)
+            } ?? [])
     }
 
     /// Rankable dispatch candidates from this Mac's own view of the mesh: every peer's presence
@@ -27505,7 +27785,11 @@ extension AppStore: SyncHostBridge {
         // not authoritative — the send re-captures — but it is the only way a synchronous menu can
         // tell a materializable project from one with nothing durable behind it.
         let pin = hydrangeaDispatchPinCache[project.id]
-        let candidates = meshDispatchCandidates(facts: meshDispatchPlacementFacts(pin: pin))
+        // A Mac the send would ask about only counts when nothing else could land: with a clone
+        // route the chat starts either way, and "clones first" is the answer that holds whatever
+        // the user says to the consent question.
+        let candidates = meshDispatchCandidates(
+            facts: meshDispatchPlacementFacts(pin: pin, previewingConsent: cloneURL == nil))
         guard let pick = MeshDispatchScorer.rank(
             candidates: candidates, project: descriptor, backend: nil,
             excluding: [castOriginID], cloneURL: cloneURL, pin: pin, mode: .dispatch).first
@@ -27674,6 +27958,9 @@ extension AppStore: SyncHostBridge {
             changed = true
             // Diagnostics: a re-fold of an identical card (catch-up replay) isn't a change.
             if previous != presence {
+                // Shares the node presence fold's cursor, so a card seen on both paths notes once;
+                // our own card is already the outbound publish.
+                if key != castOriginID { noteNetworkPresence(hostID: key, presence: presence) }
                 let cap = presence.maxConcurrent.map(String.init) ?? "∞"
                 meshDiag(.presence,
                     "presence: \(meshHostLabel(key)) \(presence.activeSessionCount)/\(cap) active",
@@ -27976,16 +28263,19 @@ extension AppStore: SyncHostBridge {
         let descriptors = await projectDescriptors()
         guard let descriptor = descriptors.first(where: { $0.projectID == project.id }) else {
             lastError = "Hydrangea dispatch: couldn't identify this project's repository."
+            noteNetworkActivity(kind: .dispatch, direction: .outbound, summary: "Dispatch failed: repository unidentifiable", level: .error, state: .failed)
             meshDiag(.dispatch, level: .error,
                 "dispatch failed: repository unidentifiable", detail: project.name)
             return nil
         }
         guard let hydrangeaNode else {
             lastError = "Hydrangea dispatch: node unavailable."
+            noteNetworkActivity(kind: .dispatch, direction: .outbound, summary: "Dispatch failed: node unavailable", level: .error, state: .failed)
             meshDiag(.dispatch, level: .error, "dispatch failed: node unavailable")
             return nil
         }
 
+        noteNetworkActivity(kind: .dispatch, direction: .outbound, summary: "Dispatch new chat")
         meshDiag(.dispatch, "Hydrangea dispatch: new chat in \(project.name)")
         // The card the user watches for the whole send. Its id is provisional — the durable
         // `MeshDispatchRecord.id` only exists once the node parks — so it is swapped for the durable
@@ -28006,6 +28296,7 @@ extension AppStore: SyncHostBridge {
             // absence of durable state is only fatal when there is nothing to clone from either.
             pin = nil
             let cloneURL = descriptor.cloneURL
+            noteNetworkActivity(kind: .dispatch, direction: .outbound, summary: "Dispatch capture produced no pin", level: cloneURL == nil ? .warning : .info)
             meshDiag(.dispatch, level: cloneURL == nil ? .warning : .info,
                 "dispatch capture produced no pin — \(Self.captureReasonDetail(reason))",
                 detail: project.name)
@@ -28046,6 +28337,8 @@ extension AppStore: SyncHostBridge {
                     case .acquiring(let hostID, let acquisition):
                         pending.phase = acquisition == .cloned ? .cloning : .materializing
                         pending.hostName = self.meshHostLabel(hostID)
+                        // A retry against another host starts its bar over.
+                        self.hydrangeaMaterializationProgress[project.id] = nil
                     case .starting(let hostID):
                         pending.phase = .starting
                         pending.hostName = self.meshHostLabel(hostID)
@@ -28076,12 +28369,14 @@ extension AppStore: SyncHostBridge {
         case .refused(.unidentifiableRepository):
             removePendingHydrangea(recordID: provisionalID)
             lastError = "Hydrangea dispatch: couldn't identify this project's repository."
+            noteNetworkActivity(kind: .dispatch, direction: .outbound, summary: "Dispatch failed: repository unidentifiable", level: .error, state: .failed)
             meshDiag(.dispatch, level: .error,
                 "dispatch failed: repository unidentifiable", detail: project.name)
             return nil
         case .refused(.noDurableQueue):
             removePendingHydrangea(recordID: provisionalID)
             lastError = "Couldn't park the Hydrangea dispatch."
+            noteNetworkActivity(kind: .dispatch, direction: .outbound, summary: "Dispatch queue unavailable", level: .error, state: .failed)
             meshDiag(.dispatch, level: .warning, "dispatch queue unavailable")
             return nil
         }
@@ -28115,6 +28410,7 @@ extension AppStore: SyncHostBridge {
         else {
             // No producing runtime behind the port: there is no pin and no way to get one. Treated
             // exactly like a typed ineligibility rather than silently routing as if pinned.
+            noteNetworkActivity(kind: .dispatch, direction: .outbound, summary: "Dispatch capture unavailable", level: .warning)
             meshDiag(.dispatch, level: .warning,
                 "dispatch capture unavailable: no producing Hydrangea runtime",
                 detail: project.name)
@@ -28128,6 +28424,7 @@ extension AppStore: SyncHostBridge {
         case .failure(let error):
             // The user-facing reason below collapses most failures into one bucket; the concrete
             // error is what says *why* a project that should rebuild from shards fell back to git.
+            noteNetworkActivity(kind: .dispatch, direction: .outbound, summary: "Dispatch capture failed", level: .error, state: .failed)
             meshDiag(.dispatch, level: .warning,
                 "dispatch capture failed: \(String(describing: error))", detail: project.name)
             let reason = Self.dispatchCaptureReason(error)
@@ -28222,6 +28519,7 @@ extension AppStore: SyncHostBridge {
                 hostID: landing.hostID,
                 originProjectID: landing.projectID)
         }
+        noteNetworkActivity(kind: .dispatch, peerID: landing.hostID, direction: .inbound, summary: "Chat started")
         meshDiag(.dispatch, "chat started on \(meshHostLabel(landing.hostID))",
             detail: "session \(landing.sessionID.short)")
         if reveal { openSessionID = landing.sessionID }
@@ -28241,6 +28539,7 @@ extension AppStore: SyncHostBridge {
             createdAt: now(),
             waitingForRunner: !willProvision))
         if willProvision {
+            noteNetworkActivity(kind: .dispatch, direction: .outbound, summary: "Auto-provisioning cloud runner")
             meshDiag(.dispatch,
                 "Hydrangea fleet below cap — auto-provisioning another cloud runner",
                 detail: project.name)
@@ -28249,6 +28548,7 @@ extension AppStore: SyncHostBridge {
                 guard await self.provisionAndJoinRunner() else {
                     if case .failed(let reason) = self.runnerProvisionPhase {
                         self.failPendingHydrangea(recordID: recordID, reason: reason)
+                        self.noteNetworkActivity(kind: .dispatch, direction: .outbound, summary: "Cloud runner auto-provision failed", level: .error, state: .failed)
                         self.meshDiag(.dispatch, level: .error,
                             "cloud runner auto-provision failed", detail: reason)
                     }
@@ -28258,6 +28558,7 @@ extension AppStore: SyncHostBridge {
                 await self.retryQueuedMeshDispatches()
             }
         } else {
+            noteNetworkActivity(kind: .dispatch, direction: .outbound, summary: "Dispatch parked", level: .warning, state: .idle)
             meshDiag(.dispatch, level: .warning,
                 "no Hydrangea host free — chat parked durably", detail: project.name)
         }
@@ -28271,6 +28572,7 @@ extension AppStore: SyncHostBridge {
     /// provisioning view takes the pane.
     func openPendingHydrangeaDispatch(_ pending: PendingHydrangeaDispatch) {
         pendingHydrangeaDispatches.removeAll { $0.id == pending.id }
+        hydrangeaMaterializationProgress[pending.projectID] = nil
         pendingHydrangeaDispatches.append(pending)
         openSessionID = nil          // didSet clears remote streaming / open session
         openPendingHydrangea = pending
@@ -28288,6 +28590,7 @@ extension AppStore: SyncHostBridge {
     func resolvePendingHydrangea(recordID: String, landed: (hostID: String, sessionID: SessionID)) {
         let wasOpen = openPendingHydrangea?.id == recordID
         pendingHydrangeaDispatches.removeAll { $0.id == recordID }
+        pruneHydrangeaMaterializationProgress()
         if wasOpen {
             openPendingHydrangea = nil
             openSessionID = landed.sessionID   // remote routing in didSet opens the runner's session
@@ -28303,6 +28606,39 @@ extension AppStore: SyncHostBridge {
     public func removePendingHydrangea(recordID: String) {
         pendingHydrangeaDispatches.removeAll { $0.id == recordID }
         if openPendingHydrangea?.id == recordID { openPendingHydrangea = nil }
+        pruneHydrangeaMaterializationProgress()
+    }
+
+    /// The host-reported 0...1 progress for this card, or nil when it isn't reproducing the
+    /// project or the host hasn't said how far along it is.
+    public func pendingHydrangeaProgress(_ pending: PendingHydrangeaDispatch) -> Double? {
+        guard pending.failure == nil, pending.phase == .materializing else { return nil }
+        return hydrangeaMaterializationProgress[pending.projectID]
+    }
+
+    /// Fold a host's report into the bar. Ignored unless a dispatch of that project is actually
+    /// waiting on a materialization, so a late or unsolicited event can't leave a value behind
+    /// that a later, unrelated dispatch would then show. Only ever advances.
+    func recordHydrangeaMaterializationProgress(projectID: ProjectID, fraction: Double) {
+        guard fraction.isFinite,
+              pendingHydrangeaDispatches.contains(where: {
+                  $0.projectID == projectID && $0.phase == .materializing && $0.failure == nil
+              })
+        else { return }
+        let clamped = min(max(fraction, 0), 1)
+        hydrangeaMaterializationProgress[projectID] = max(
+            hydrangeaMaterializationProgress[projectID] ?? 0, clamped)
+    }
+
+    private func pruneHydrangeaMaterializationProgress() {
+        guard !hydrangeaMaterializationProgress.isEmpty else { return }
+        let active = Set(
+            pendingHydrangeaDispatches.lazy
+                .filter { $0.phase == .materializing && $0.failure == nil }
+                .map(\.projectID))
+        hydrangeaMaterializationProgress = hydrangeaMaterializationProgress.filter {
+            active.contains($0.key)
+        }
     }
 
     /// User cancelled a Hydrangea chat still waiting for a runner: drop the durable parked record so
@@ -28321,6 +28657,7 @@ extension AppStore: SyncHostBridge {
             body(&open)
             openPendingHydrangea = open
         }
+        pruneHydrangeaMaterializationProgress()
     }
 
     /// Rebuild the in-memory pending-Hydrangea list from the durable dispatch queue at launch, so a
@@ -28392,6 +28729,7 @@ extension AppStore: SyncHostBridge {
     func nodeQueuedDispatchContexts() async -> [HydrangeaQueuedDispatchContext] {
         let queued = (try? await hydrangeaDispatchStore.queuedMeshDispatches()) ?? []
         if !queued.isEmpty {
+            noteNetworkActivity(kind: .dispatch, direction: .outbound, items: queued.count, summary: "Retrying parked dispatches")
             meshDiag(.dispatch, "retrying \(queued.count) parked dispatch(es)")
         }
         let descriptors = await projectDescriptors()
@@ -28400,6 +28738,7 @@ extension AppStore: SyncHostBridge {
             guard let project = projectsByID[record.projectID], !project.isArchived else {
                 try? await hydrangeaDispatchStore.removeMeshDispatch(id: record.id)
                 removePendingHydrangea(recordID: record.id)
+                noteNetworkActivity(kind: .dispatch, peerID: record.assignedHostID, direction: .outbound, summary: "Parked dispatch dropped: project gone", level: .warning, state: .idle)
                 meshDiag(.dispatch, level: .warning, "parked dispatch dropped — project gone")
                 continue
             }
@@ -28430,6 +28769,7 @@ extension AppStore: SyncHostBridge {
                 recordID: resolution.recordID,
                 landed: (resolution.landing.hostID, resolution.landing.sessionID))
             let projectName = projectsByID[resolution.landing.projectID]?.name ?? ""
+            noteNetworkActivity(kind: .dispatch, peerID: resolution.landing.hostID, direction: .outbound, summary: "Parked dispatch placed")
             meshDiag(.dispatch, "parked dispatch placed", detail: projectName)
         }
         await refreshQueuedDispatchCount()
@@ -28480,13 +28820,16 @@ extension AppStore: SyncHostBridge {
                 title: session.title,
                 projectID: project.id,
                 backend: session.backend,
-                originDeviceID: originDeviceID))
+                originDeviceID: originDeviceID,
+                arrivedFromDeviceID: session.arrivedFromDeviceID,
+                arrivedAt: session.arrivedAt))
         }
         return candidates.sorted { $0.sessionID.rawValue < $1.sessionID.rawValue }
     }
 
     func recordNodeRebalance(_ id: SessionID, to hostID: String, ackPending: Bool) async {
         let title = (await controllers[id]?.snapshot.session.title) ?? id.short
+        noteNetworkActivity(kind: .dispatch, peerID: hostID, direction: .outbound, summary: ackPending ? "Rebalanced session: acknowledgement pending" : "Rebalanced session")
         meshDiag(.rebalance,
             "\"\(title)\" moved to \(meshHostLabel(hostID))"
                 + (ackPending ? " (ack pending)" : ""))
@@ -28562,6 +28905,9 @@ extension AppStore: SyncHostBridge {
 
         if detailed {
             out.append(contentsOf: await hydrangeaDetailSections())
+        }
+        if detailed {
+            out.append(contentsOf: networkActivityReportSection())
         }
 
         out.append("== Diagnostics events (this launch, newest last) ==")
@@ -28790,6 +29136,7 @@ extension AppStore: SyncHostBridge {
     public func removeQueuedMeshDispatch(id: String) async {
         let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
         await node.diagnostics.removeQueuedDispatch(id: id)
+        noteNetworkActivity(kind: .dispatch, direction: .outbound, summary: "Parked dispatch removed by user", state: .idle)
         meshDiag(.dispatch, "parked dispatch removed by user")
         await refreshQueuedDispatchCount()
     }
@@ -29093,6 +29440,7 @@ extension AppStore: SyncHostBridge {
         let feedDetail = title.map { "\(verb.capitalized): \($0)" } ?? verb.capitalized
         recordFeedEvent(.responded, session: session, detail: feedDetail, approvalID: res.id)
         let responder = ResponderLabel.split(res.decidedBy).name
+        noteNetworkActivity(kind: .appMessage, direction: .inbound, summary: "\(subject.capitalized) \(verb)")
         meshDiag(.approval, "\(subject) \(verb) by \(responder)", detail: title)
     }
 
@@ -29153,6 +29501,7 @@ extension AppStore: SyncHostBridge {
             }
         } catch {
             logCastError("peer cast ingest failed: \(error)")
+            noteNetworkActivity(kind: .cast, peerID: deviceID, direction: .inbound, summary: "Cast ingest failed", level: .error, state: .failed)
             meshDiag(.cast, level: .error,
                 "peer cast ingest failed from \(meshHostLabel(deviceID))", detail: "\(error)")
         }
@@ -29164,6 +29513,7 @@ extension AppStore: SyncHostBridge {
     func recordMeshPeerChanges(
         from old: [PeerClient.PeerPresence], to new: [PeerClient.PeerPresence]
     ) {
+        networkActivity.observePeers(old: old.map { .init(deviceID: $0.deviceID, label: $0.label, connected: $0.connected, transport: $0.transport) }, new: new.map { .init(deviceID: $0.deviceID, label: $0.label, connected: $0.connected, transport: $0.transport) })
         let oldByID = Dictionary(old.map { ($0.deviceID, $0) }, uniquingKeysWith: { a, _ in a })
         for peer in new {
             let label = peer.label.isEmpty ? String(peer.deviceID.prefix(8)) : peer.label
@@ -29191,6 +29541,7 @@ extension AppStore: SyncHostBridge {
         let byChannel = Dictionary(grouping: visible, by: \.channel)
             .map { "\($0.key)×\($0.value.count)" }
             .sorted().joined(separator: ", ")
+        noteNetworkActivity(kind: .cast, peerID: deviceID, direction: .inbound, items: visible.count, summary: "Ingested \(visible.count) cast(s)")
         meshDiag(.cast,
             "casts ⇐ \(meshHostLabel(deviceID))\(catchUp ? " (catch-up)" : "")",
             detail: byChannel)

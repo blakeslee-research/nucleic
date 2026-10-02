@@ -74,7 +74,7 @@ actor NucleicAppRequestCorrelator {
             pending.removeValue(forKey: key)
             request.timeoutTask.cancel()
             request.continuation.finish()
-        case .accepted, .projectionInvalidated:
+        case .accepted, .projectionInvalidated, .materializationProgress:
             break
         }
     }
@@ -1847,7 +1847,7 @@ public struct NucleicOwnerRouter {
                 }
                 if case .failed(let message) = event { store.lastError = message }
                 return .app(hostID: hostID, terminal: event)
-            case .projectionInvalidated:
+            case .projectionInvalidated, .materializationProgress:
                 continue
             }
         }
@@ -1875,6 +1875,15 @@ extension AppStore {
     func projectionReceiveAppEvent(
         _ message: HydrangeaAppMessage, from hostID: String
     ) async {
+        // Not retained: it is a stream, and the inbox's bounded window is for the replies a caller
+        // correlates by request ID — up to a hundred of these would push them out.
+        if message.namespace == NucleicFacetNamespace.command,
+           let event = try? NucleicAppEvent(jsonValue: message.body),
+           case .materializationProgress(let projectID, let fraction) = event.event
+        {
+            recordHydrangeaMaterializationProgress(projectID: projectID, fraction: fraction)
+            return
+        }
         hydrangeaAppMessageInbox.append(
             message.body, from: hostID, namespace: message.namespace)
         guard message.namespace == NucleicFacetNamespace.command,

@@ -105,16 +105,62 @@ extension AppStore {
                   pairedDevices.contains(where: { $0.deviceID == hostID && $0.kind == .mac }),
                   learnedCredentialSealingKey(for: hostID)?.count == 32
             else { continue }
-            let advertised = Set(presence.decryptableProjectKeyGenerations.map {
-                HydrangeaDecryptableProjectKey(
-                    projectUUID: $0.projectUUID, generation: max($0.generation, 1))
-            })
-            guard !required.isSubset(of: advertised) else { continue }
+            guard !required.isSubset(of: Self.advertisedProjectKeys(presence)) else { continue }
             if consented,
                projectKeySharingGrants[hostID]?.allows(pin.projectUUID) != true { continue }
             hostIDs.insert(hostID)
         }
         return hostIDs
+    }
+
+    /// The composer's key supply: consented Macs plus the ones a send would ask about. A Mac the
+    /// user declined for this project is left out, so the preview never promises a materializer
+    /// the send will refuse; the quiet period after an unanswered prompt is not, because the
+    /// preview cannot tell it from a first ask and the send simply parks until it lapses.
+    func projectKeySharingPreviewHostIDs(for pin: HydrangeaMaterializationPin) -> Set<String> {
+        projectKeySharingHostIDs(for: pin, consented: false).filter { hostID in
+            guard let grant = projectKeySharingGrants[hostID] else { return true }
+            return grant.allows(pin.projectUUID)
+                || !grant.declinedProjects.contains(pin.projectUUID)
+        }
+    }
+
+    /// The key generations a presence card claims custody of, normalized the way
+    /// `requiredKeyGenerations` is (generation 0 is the legacy spelling of 1).
+    static func advertisedProjectKeys(
+        _ presence: RunnerPresence
+    ) -> Set<HydrangeaDecryptableProjectKey> {
+        Set(presence.decryptableProjectKeyGenerations.map {
+            HydrangeaDecryptableProjectKey(
+                projectUUID: $0.projectUUID, generation: max($0.generation, 1))
+        })
+    }
+
+    /// The keys to send with an explicit "Here" materialization for `deviceID` (§5.1.1).
+    ///
+    /// That request is the user choosing, on a paired Mac with control of this one, to run this
+    /// project over there — so it stands as consent for this one project and is recorded as such,
+    /// the same grant the prompt's "This project" answer writes. Returns `[]` when the Mac already
+    /// holds every generation the pin needs, and nil when it doesn't and this Mac can't supply
+    /// them (not a paired Mac with a learned sealing key, or keys this Mac doesn't own).
+    func projectKeysForRequestedMaterialization(
+        pin: HydrangeaMaterializationPin, deviceID: String, acquisitionRequestID: String
+    ) async -> [WireHydrangeaSealedProjectKey]? {
+        guard let presence = runnerPresenceByHost[deviceID] else { return nil }
+        if pin.requiredKeyGenerations.isSubset(of: Self.advertisedProjectKeys(presence)) {
+            return []
+        }
+        guard projectKeySharingHostIDs(for: pin, consented: false).contains(deviceID),
+              await deliverableProjectKeys(for: pin) != nil
+        else { return nil }
+        if projectKeySharingGrants[deviceID]?.allows(pin.projectUUID) != true {
+            recordProjectKeySharing(.thisProject, deviceID: deviceID, projectUUID: pin.projectUUID)
+            meshDiag(.dispatch, "project-key sharing granted by an explicit Here request",
+                     detail: "\(deviceID.prefix(8))")
+        }
+        let sealed = await sealProjectKeys(
+            for: pin, to: deviceID, acquisitionRequestID: acquisitionRequestID)
+        return sealed.isEmpty ? nil : sealed
     }
 
     /// Record the user's answer to the open prompt (or to a Settings change) and release the
@@ -227,6 +273,7 @@ extension AppStore {
         let decision = await askProjectKeySharing(ProjectKeySharingRequest(
             id: UUID(), deviceID: hostID, deviceName: name,
             projectUUID: pin.projectUUID, projectName: project.name))
+        noteNetworkActivity(kind: .projectKey, peerID: hostID, direction: .outbound, summary: "Project-key sharing prompt answered")
         meshDiag(.dispatch, "project-key sharing prompt answered",
                  detail: "\(hostID.prefix(8)): \(decision.map { "\($0)" } ?? "no answer")")
         if decision == .thisProject || decision == .allProjects { supply.insert(hostID) }
@@ -290,6 +337,7 @@ extension AppStore {
             sealed.append(WireHydrangeaSealedProjectKey(
                 projectUUID: pin.projectUUID, generation: key.generation, box: box))
         }
+        noteNetworkActivity(kind: .projectKey, peerID: hostID, direction: .outbound, items: sealed.count, summary: "Sealed project keys for materialization")
         meshDiag(.dispatch, "sealed project keys for materialization",
                  detail: "\(hostID.prefix(8)): generations "
                     + keys.map { String($0.generation) }.joined(separator: ","))
@@ -359,6 +407,7 @@ extension AppStore {
         }
         guard let failure else { return "This host has no durable Hydrangea runtime." }
         if failure == nil {
+            noteNetworkActivity(kind: .projectKey, peerID: sourceDeviceID, direction: .inbound, items: opened.count, summary: "Installed delivered project keys")
             meshDiag(.dispatch, "installed delivered project keys",
                      detail: "\(sourceDeviceID.prefix(8)) → generations "
                         + opened.map { String($0.generation) }.joined(separator: ","))

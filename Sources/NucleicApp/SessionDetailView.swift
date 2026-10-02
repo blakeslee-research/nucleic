@@ -4109,7 +4109,7 @@ struct SessionDetailView: View {
         }
         // Card padding — the chrome inside the glass, in place of the bare top/bottom insets the
         // divider-ruled strip used to carry. The bottom is trimmed below the top: the controls
-        // row ends in a caption line ("GPT-6 Sol · Extra") whose descender space already reads
+        // row ends in a caption line ("GPT-6.1 Sol · Extra") whose descender space already reads
         // as padding, so matching the top's inset there left the card bottom-heavy.
         .padding(.horizontal, 14)
         // An attached request already contributes the card's top inset; close the space between

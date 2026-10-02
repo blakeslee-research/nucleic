@@ -205,6 +205,44 @@ cat > "$POWER_DAEMONS/$POWER_SERVICE.plist" <<PLIST
 PLIST
 echo "  • embedded Smart Sleep helper ($POWER_SERVICE)"
 
+# Background mode's login agent (Settings ▸ General ▸ Start at login). SMAppService registers it;
+# it starts the app itself with --background (windowless, menu bar only) so this Mac's Hydrangea
+# node comes online at login, and relaunches it after a crash — a normal quit exits 0 and stays
+# quit. The label must match BackgroundService.agentPlistName (channel = last bundle-ID component).
+BACKGROUND_SERVICE="xyz.blakeslee.nucleic.background.${BUNDLE_ID##*.}"
+BACKGROUND_AGENTS="$CONTENTS/Library/LaunchAgents"
+mkdir -p "$BACKGROUND_AGENTS"
+cat > "$BACKGROUND_AGENTS/$BACKGROUND_SERVICE.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>$BACKGROUND_SERVICE</string>
+    <key>BundleProgram</key>
+    <string>Contents/MacOS/$PRODUCT</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>Contents/MacOS/$PRODUCT</string>
+        <string>--background</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict><key>SuccessfulExit</key><false/></dict>
+    <key>ThrottleInterval</key>
+    <integer>60</integer>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>AssociatedBundleIdentifiers</key>
+    <array><string>$BUNDLE_ID</string></array>
+</dict>
+</plist>
+PLIST
+echo "  • embedded background login agent ($BACKGROUND_SERVICE)"
+
 # SwiftPM resource bundles must ship inside the app — `Bundle.module` resolves them
 # via Bundle.main.resourceURL (= Contents/Resources).
 shopt -s nullglob

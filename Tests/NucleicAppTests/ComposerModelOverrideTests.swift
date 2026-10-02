@@ -7,10 +7,10 @@ import Testing
 
 struct ComposerModelOverrideTests {
     @Test func parsesHyphenatedModelAndEffortFromSuffix() {
-        let text = "/override:gpt-6-sol-high Fix the flaky test"
+        let text = "/override:gpt-6.1-sol-high Fix the flaky test"
         let parsed = ComposerModelOverride.parse(in: text)
 
-        #expect(parsed?.selection.model == "gpt-6-sol")
+        #expect(parsed?.selection.model == "gpt-6.1-sol")
         #expect(parsed?.selection.effort == "high")
         #expect(parsed?.promptText(in: text) == "Fix the flaky test")
     }
@@ -31,7 +31,7 @@ struct ComposerModelOverrideTests {
     }
 
     @Test func proAliasRequiresProCatalogAccess() {
-        let text = "/override:gpt-6-sol-pro hello"
+        let text = "/override:gpt-6.1-sol-pro hello"
         #expect(ComposerModelOverride.parse(in: text, codexPro: false) == nil)
         #expect(ComposerModelOverride.parse(in: text, codexPro: true)?.selection.effort == "ultra")
     }
@@ -97,10 +97,10 @@ struct ComposerModelOverrideTests {
 
     @Test @MainActor func cacheInvalidatesForTextCatalogAndEntitlementChanges() {
         let cache = ComposerModelOverrideCache()
-        let ordinary = "/override:gpt-6-sol-high hello"
-        let pro = "/override:gpt-6-sol-pro hello"
+        let ordinary = "/override:gpt-6.1-sol-high hello"
+        let pro = "/override:gpt-6.1-sol-pro hello"
 
-        #expect(cache.value(in: ordinary)?.selection.model == "gpt-6-sol")
+        #expect(cache.value(in: ordinary)?.selection.model == "gpt-6.1-sol")
         #expect(cache.value(in: ordinary, allowedModels: ["claude-sonnet-4-6"]) == nil)
         #expect(cache.value(in: pro, codexPro: false) == nil)
         #expect(cache.value(in: pro, codexPro: true)?.selection.effort == "ultra")

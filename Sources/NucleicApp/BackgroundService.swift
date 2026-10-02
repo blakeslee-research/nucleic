@@ -1,0 +1,265 @@
+import AppKit
+import NucleicCore
+import Observation
+import ServiceManagement
+import SwiftUI
+
+/// Keeps this Mac's Hydrangea node online without a Nucleic window.
+///
+/// The node lives inside the app process (it shares the store, key custody and lock engine with
+/// the UI), so "background service" means keeping *that process* resident rather than running a
+/// second daemon against the same store. Three pieces:
+///
+/// - **Stay resident.** With ``enabledKey`` on (the default), closing the last window drops the app
+///   to an accessory process — no Dock icon, a menu-bar item instead — and the node keeps serving.
+///   ⌘Q still quits for real.
+/// - **Start at login.** An opt-in `SMAppService` launch agent (bundled by `package-app.sh` under
+///   `Contents/Library/LaunchAgents`) starts the app with ``launchArgument`` at login, windowless.
+///   Its `KeepAlive { SuccessfulExit = false }` relaunches it after a crash; a normal quit exits 0
+///   and is left alone.
+/// - **One process.** Registering the agent loads it immediately, which would start a second copy
+///   of an already-running app. ``exitIfDuplicateBackgroundLaunch()`` makes that copy exit before it
+///   opens the store.
+enum BackgroundService {
+    /// Keep running (as a menu-bar item) after the last window closes. On by default: Hydrangea is
+    /// always-on, and a Mac that drops off the mesh whenever its window closes isn't.
+    static let enabledKey = "nucleic.background.enabled"
+    /// The argument the login agent passes; a launch carrying it starts without a window.
+    static let launchArgument = "--background"
+
+    static var isEnabled: Bool {
+        UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true
+    }
+
+    static let isBackgroundLaunch = CommandLine.arguments.contains(launchArgument)
+
+    /// `xyz.blakeslee.nucleic.background.<channel>`, matching the plist `package-app.sh` writes —
+    /// the channel is the last component of the bundle ID, so dev/canary/release agents coexist.
+    static var agentPlistName: String? {
+        guard let bundleID = Bundle.main.bundleIdentifier,
+            let channel = bundleID.split(separator: ".").last
+        else { return nil }
+        return "xyz.blakeslee.nucleic.background.\(channel).plist"
+    }
+
+    /// Exit a login-agent launch that found this app already running, before it touches the store.
+    /// Exits 0 so the agent's `KeepAlive { SuccessfulExit = false }` doesn't respawn it.
+    static func exitIfDuplicateBackgroundLaunch() {
+        guard isBackgroundLaunch, let bundleID = Bundle.main.bundleIdentifier else { return }
+        let me = ProcessInfo.processInfo.processIdentifier
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            .filter { $0.processIdentifier != me && !$0.isTerminated }
+        if !others.isEmpty { exit(0) }
+    }
+
+    /// Whether `window` is one the user works in — as opposed to the menu-bar item's own window,
+    /// panels, and popovers, none of which should keep a Dock icon around.
+    @MainActor
+    static func isUserWindow(_ window: NSWindow) -> Bool {
+        window.isVisible && window.canBecomeMain && !(window is NSPanel)
+    }
+
+    /// Bring the app forward, showing a main window (opening one through `openWindow` if none).
+    @MainActor
+    static func showMainWindow(openWindow: () -> Void) {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate()
+        if let window = NSApp.windows.first(where: {
+            $0.canBecomeMain && $0.identifier?.rawValue.hasPrefix(NucleicApp.mainWindowID) == true
+        }) {
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            openWindow()
+        }
+    }
+}
+
+/// Login-agent registration state, mirrored for Settings. `SMAppService` calls are synchronous
+/// `smd` XPC, so every status read and (un)registration runs off the main actor (see
+/// `PowerHelperClient` for the same pattern and the `.notFound`-before-first-register caveat).
+@MainActor
+@Observable
+final class BackgroundLoginAgent {
+    enum State: Equatable {
+        case notRegistered
+        case requiresApproval
+        case enabled
+        /// No bundled agent plist — an unpackaged (`swift run`) build.
+        case unavailable
+        case failed(String)
+    }
+
+    static let shared = BackgroundLoginAgent()
+
+    private(set) var state: State = .notRegistered
+
+    private init() {}
+
+    var isOn: Bool { state == .enabled || state == .requiresApproval }
+
+    func refresh() async {
+        state = await Self.run { service in Self.map(service.status) }
+    }
+
+    func setEnabled(_ enabled: Bool) async {
+        state = await Self.run { service in
+            do {
+                if enabled {
+                    try service.register()
+                } else if service.status != .notRegistered {
+                    try await service.unregister()
+                }
+                return Self.map(service.status)
+            } catch {
+                return .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    func openApprovalSettings() {
+        SMAppService.openSystemSettingsLoginItems()
+    }
+
+    private nonisolated static func run(
+        _ body: @escaping @Sendable (SMAppService) async -> State
+    ) async -> State {
+        guard let plist = BackgroundService.agentPlistName,
+            Bundle.main.bundleURL.pathExtension == "app"
+        else { return .unavailable }
+        return await Task.detached(priority: .utility) {
+            await body(SMAppService.agent(plistName: plist))
+        }.value
+    }
+
+    private nonisolated static func map(_ status: SMAppService.Status) -> State {
+        switch status {
+        case .enabled: .enabled
+        case .requiresApproval: .requiresApproval
+        // Before the first register() a bundled agent often reads `.notFound`; both mean "off".
+        case .notRegistered, .notFound: .notRegistered
+        @unknown default: .notRegistered
+        }
+    }
+}
+
+/// Switches the activation policy with the user's windows: `.regular` (Dock icon, main menu) while
+/// any is open, `.accessory` (menu-bar item only) once the last one closes — if background mode is on.
+@MainActor
+final class BackgroundPresence {
+    static let shared = BackgroundPresence()
+
+    private var observers: [NSObjectProtocol] = []
+
+    private init() {}
+
+    func start() {
+        guard observers.isEmpty else { return }
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(
+            forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main
+        ) { note in
+            guard let window = note.object as? NSWindow else { return }
+            MainActor.assumeIsolated {
+                if BackgroundService.isUserWindow(window) {
+                    NSApp.setActivationPolicy(.regular)
+                }
+            }
+        })
+        observers.append(center.addObserver(
+            forName: NSWindow.willCloseNotification, object: nil, queue: .main
+        ) { _ in
+            // The closing window is still listed (and visible) during willClose; decide a turn later.
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { BackgroundPresence.shared.settle() }
+            }
+        })
+    }
+
+    /// Drop to an accessory process when background mode is on and no user window remains.
+    func settle() {
+        guard BackgroundService.isEnabled,
+            !NSApp.windows.contains(where: BackgroundService.isUserWindow)
+        else { return }
+        NSApp.setActivationPolicy(.accessory)
+    }
+}
+
+/// App-level delegate: keeps the process alive with no windows, and starts a login-agent launch
+/// windowless. Launch hydration itself runs from `AppBootstrap`, not from a window's `.task`, so it
+/// happens whether or not a window ever appears.
+@MainActor
+final class NucleicAppDelegate: NSObject, NSApplicationDelegate {
+    /// Set by `NucleicApp.init` once the store exists; the delegate starts hydration from it.
+    static var launchHandler: (@MainActor () -> Void)?
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        if BackgroundService.isBackgroundLaunch {
+            NSApp.setActivationPolicy(.accessory)
+        }
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        BackgroundPresence.shared.start()
+        Self.launchHandler?()
+        Self.launchHandler = nil
+        Task { await BackgroundLoginAgent.shared.refresh() }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        // Returning true lets SwiftUI open a fresh main window when none is visible.
+        NSApp.setActivationPolicy(.regular)
+        return true
+    }
+}
+
+/// The background-mode menu-bar item: node status, a way back into the app, and a real quit.
+struct BackgroundMenuBarContent: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Text(statusLine)
+        Divider()
+        Button("Open Nucleic") {
+            BackgroundService.showMainWindow { openWindow(id: NucleicApp.mainWindowID) }
+        }
+        SettingsLink { Text("Settings…") }
+            .keyboardShortcut(",", modifiers: .command)
+        Divider()
+        Button("Quit Nucleic") { NSApp.terminate(nil) }
+            .keyboardShortcut("q", modifiers: .command)
+    }
+
+    private var statusLine: String {
+        if store.syncRunning {
+            let connected = store.meshPeers.filter(\.connected).count
+            return connected == 1
+                ? "Hydrangea online · 1 device connected"
+                : "Hydrangea online · \(connected) devices connected"
+        }
+        return store.syncStartInFlight ? "Hydrangea starting…" : "Hydrangea offline"
+    }
+}
+
+/// Closes the window SwiftUI opens at launch when the launch came from the login agent. SwiftUI
+/// always materializes a `WindowGroup` window on launch; this catches exactly that one, once.
+struct InitialWindowSuppressor: NSViewRepresentable {
+    @MainActor private static var pending = BackgroundService.isBackgroundLaunch
+
+    func makeNSView(context: Context) -> NSView { Probe() }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    private final class Probe: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let window, InitialWindowSuppressor.pending else { return }
+            InitialWindowSuppressor.pending = false
+            window.orderOut(nil)
+            DispatchQueue.main.async { window.close() }
+        }
+    }
+}

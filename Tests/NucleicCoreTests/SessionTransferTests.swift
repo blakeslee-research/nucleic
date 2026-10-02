@@ -1092,6 +1092,79 @@ import NucleicProtocol
         #expect((await fence.tryAcquireReaders(projectUUIDs: [project])).projectUUIDs.isEmpty)
     }
 
+    @Test func inboundOfferThatCannotTakeItsLocksInTimeIsRefusedWithoutLeavingAWaiter() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let value = lease(f, "admission-deadline")
+        let copy = try SessionHydrangeaCopy.prepare(lease: value, repository: Repository())
+        defer { copy.cleanup() }
+        let project = fenceProjectUUID(copy.offer.project.projectID)
+        let fence = HydrangeaProjectMutationFence()
+        let authority = HydrangeaTransferClaimAuthority()
+        let persistence = Persistence()
+        let engine = HydrangeaTransferEngine(dependencies: .init(
+            payloadDelegate: Delegate(project: f.project), persistence: persistence,
+            repository: Repository(), transport: FenceTransport(),
+            mirrorSource: EmptyHydrangeaTransferMirrorSource(),
+            claimAuthority: authority, claimProjection: Projection(),
+            projectFence: fence,
+            stagingRoot: f.destinationStaging, now: { self.now },
+            inboundAdmissionTimeout: .milliseconds(100)))
+
+        // Something else holds this project's writer for longer than the offer may wait.
+        let blocking = try await fence.acquireWriter(projectUUID: project, reason: "integrate")
+        let replies = await engine.receiveOffer(copy.offer, from: "host-A")
+        guard case .transferReject(let reject) = replies.first else {
+            Issue.record("expected reject"); return
+        }
+        #expect(reject.message == HydrangeaTransferEngine.busyMessage)
+        // The expired waiter was withdrawn rather than left queued behind the holder...
+        #expect(await fence.hasPendingWriter(projectUUID: project) == false)
+        #expect((await authority.snapshot()).sessionIDs.isEmpty)
+        #expect(try await persistence.allActiveTransfers().isEmpty)
+        // ...so the project reopens the moment the holder lets go.
+        await fence.releaseWriter(blocking)
+        let reopened = await fence.tryAcquireReaders(projectUUIDs: [project])
+        #expect(reopened.projectUUIDs == [project])
+        await fence.releaseReader(reopened)
+    }
+
+    /// Records what the source sends and never answers — a destination that has gone quiet.
+    final class SilentChannel: TransferChannel, @unchecked Sendable {
+        let stream: AsyncStream<TransferReply>
+        let continuation: AsyncStream<TransferReply>.Continuation
+        private(set) var sent: [ClientMsg] = []
+        init() { (stream, continuation) = AsyncStream.makeStream() }
+        func send(_ message: ClientMsg) async { sent.append(message) }
+        func replies() -> AsyncStream<TransferReply> { stream }
+    }
+
+    @Test func unresponsiveDestinationRestoresTheSourceAndCancelsTheOffer() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let persistence = Persistence()
+        let value = lease(f, "silent")
+        let delegate = Delegate(lease: value)
+        let channel = SilentChannel()
+        let coordinator = SessionTransferCoordinator(
+            request: TransferRequest(
+                sessionID: value.record.sessionID, destinationDeviceID: "host-B"),
+            transferID: value.transferID, payloadDelegate: delegate, channel: channel,
+            persistence: persistence, repository: Repository(),
+            config: .init(replyTimeout: .milliseconds(100)))
+
+        await #expect(throws: SessionTransferError.disconnected(
+            "the other Mac stopped responding")) {
+            _ = try await coordinator.run(now: now)
+        }
+        // The session comes back instead of staying detached, the journal is clear, and the
+        // destination is told to drop whatever it admitted.
+        guard let release = await delegate.releases.first,
+              case .restore = release.outcome else { Issue.record("expected restore"); return }
+        #expect(try await persistence.transfer(transferID: "silent") == nil)
+        #expect(channel.sent.contains {
+            if case .transferCancel("silent") = $0 { true } else { false }
+        })
+    }
+
     @Test func projectFenceReleasesTheSessionClaimBeforeTheProjectWriter() async throws {
         let f = try fixture(); defer { f.cleanup() }
         let value = lease(f, "fence-release-order")

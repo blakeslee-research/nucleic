@@ -119,13 +119,18 @@ public struct HydrangeaProjectMaterializationRequest: Sendable, Equatable {
     /// Process-local only. Equality deliberately ignores this cancellation capability: it is not
     /// request identity and never crosses the wire or durable journal.
     public let materializationLease: HydrangeaProjectMaterializationLease
+    /// Process-local, advisory: receives the acquisition's back-fill progress (`fetching` counts
+    /// included) as it happens. Equality ignores it for the same reason it ignores the lease, and
+    /// a caller that does not care simply omits it.
+    public let backfillProgress: (@Sendable (HydrangeaBackfillProgress) -> Void)?
 
     public init(
         sourceDeviceID: String, acquisitionRequestID: String,
         project: ProjectDescriptor, pin: HydrangeaMaterializationPin,
         destinationProjectID: ProjectID, repositoryPath: String,
         repositoryAlreadyExists: Bool, sourceCandidates: [String],
-        materializationLease: HydrangeaProjectMaterializationLease
+        materializationLease: HydrangeaProjectMaterializationLease,
+        backfillProgress: (@Sendable (HydrangeaBackfillProgress) -> Void)? = nil
     ) {
         self.sourceDeviceID = sourceDeviceID
         self.acquisitionRequestID = acquisitionRequestID
@@ -136,6 +141,7 @@ public struct HydrangeaProjectMaterializationRequest: Sendable, Equatable {
         self.repositoryAlreadyExists = repositoryAlreadyExists
         self.sourceCandidates = sourceCandidates
         self.materializationLease = materializationLease
+        self.backfillProgress = backfillProgress
     }
 
     /// Test-only construction without an AppStore-owned admission lease. The deliberately unsafe
@@ -578,7 +584,8 @@ struct HydrangeaProjectMaterializer: Sendable {
         do {
             let preparation = try await coordinator.prepareProjectMaterialization(
                 pin: pin, candidates: request.sourceCandidates, staging: staging,
-                keysByGeneration: keysByGeneration, progress: { _ in })
+                keysByGeneration: keysByGeneration,
+                progress: request.backfillProgress ?? { _ in })
             try request.materializationLease.checkpoint()
             switch preparation {
             case .ready:

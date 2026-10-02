@@ -109,7 +109,7 @@ struct ContextSwitchTests {
 
     private func session(
         id: SessionID = .generate(), status: SessionStatus = .awaitingInput,
-        backend: BackendID = .codex, model: String? = "gpt-6-sol",
+        backend: BackendID = .codex, model: String? = "gpt-6.1-sol",
         effort: String? = "xhigh", purpose: PromptPurpose? = .backendImpl,
         level: IntelligenceLevel? = .deep
     ) -> Session {
@@ -239,7 +239,7 @@ struct ContextSwitchTests {
     @Test func sameModelAndQuotaBlockedRoutesAreSuppressed() {
         let chat = session(model: "gpt-6-astra")
         let codexOnly = routing(
-            connected: [.codex], fallbackModel: "gpt-6-sol", fallbackEffort: "xhigh")
+            connected: [.codex], fallbackModel: "gpt-6.1-sol", fallbackEffort: "xhigh")
         #expect(evaluate(chat, routing: codexOnly) == .ineligible(.target(.sameModel)))
 
         let claudeBlocked = routing(
@@ -281,7 +281,7 @@ struct ContextSwitchTests {
         let movedQuota = ContextSwitchTargetResolver.resolve(
             session: chat, detectedPurpose: .frontendImpl,
             routing: routing(
-                connected: [.codex], fallbackModel: "gpt-6-sol",
+                connected: [.codex], fallbackModel: "gpt-6.1-sol",
                 fallbackEffort: "xhigh"))
         guard case .failure(.sameModel) = movedQuota else {
             Issue.record("accept-time resolution should reject the now-redundant switch")
@@ -640,7 +640,7 @@ struct ContextSwitchAppStoreTests {
         ) { _ in
             ScriptedBackend { emitter, _ in
                 emitter.emit(.sessionStarted(SessionStarted(
-                    backendSessionID: "context-switch-source", model: "gpt-6-sol",
+                    backendSessionID: "context-switch-source", model: "gpt-6.1-sol",
                     cwd: root, toolNames: [])))
                 emitter.emit(.assistantText(TextChunk(
                     messageID: "reply",
@@ -665,7 +665,7 @@ struct ContextSwitchAppStoreTests {
         let sessionID = try await store.createSession(
             in: project, title: "backend work",
             prompt: "Finish the API endpoint and database schema",
-            model: "gpt-6-sol", effort: "xhigh",
+            model: "gpt-6.1-sol", effort: "xhigh",
             routing: RoutingNote(
                 purpose: .backendImpl, level: .deep, reason: "Backend · Deep"),
             useWorktree: false)
@@ -732,7 +732,7 @@ struct ContextSwitchAppStoreTests {
         ) { _ in
             ScriptedBackend { emitter, _ in
                 emitter.emit(.sessionStarted(SessionStarted(
-                    backendSessionID: "canary-source", model: "gpt-6-sol",
+                    backendSessionID: "canary-source", model: "gpt-6.1-sol",
                     cwd: root, toolNames: [])))
                 emitter.emit(.assistantText(TextChunk(
                     messageID: "reply",
@@ -755,7 +755,7 @@ struct ContextSwitchAppStoreTests {
         let sessionID = try await store.createSession(
             in: project, title: "backend work",
             prompt: "Finish the API endpoint and database schema",
-            model: "gpt-6-sol", effort: "xhigh",
+            model: "gpt-6.1-sol", effort: "xhigh",
             routing: RoutingNote(
                 purpose: .backendImpl, level: .deep, reason: "Backend · Deep"),
             useWorktree: false)
@@ -800,7 +800,7 @@ struct ContextSwitchAppStoreTests {
             let turn = oldTurns.get() + 1
             oldTurns.set(turn)
             emitter.emit(.sessionStarted(SessionStarted(
-                backendSessionID: "old-native", model: "gpt-6-sol", cwd: root,
+                backendSessionID: "old-native", model: "gpt-6.1-sol", cwd: root,
                 toolNames: [])))
             let reply = turn == 1
                 ? "The API endpoint is complete."
@@ -834,7 +834,7 @@ struct ContextSwitchAppStoreTests {
             name: "context-switch-accept", rootPath: root, defaultBranch: "main"))
         let sessionID = try await store.createSession(
             in: project, title: "backend work", prompt: "Implement the API endpoint",
-            model: "gpt-6-sol", effort: "xhigh",
+            model: "gpt-6.1-sol", effort: "xhigh",
             routing: RoutingNote(
                 purpose: .backendImpl, level: .deep, reason: "Backend · Deep"),
             useWorktree: false)
@@ -901,7 +901,7 @@ struct ContextSwitchAppStoreTests {
             let turn = oldTurns.get() + 1
             oldTurns.set(turn)
             emitter.emit(.sessionStarted(SessionStarted(
-                backendSessionID: "old-native", model: "gpt-6-sol", cwd: root,
+                backendSessionID: "old-native", model: "gpt-6.1-sol", cwd: root,
                 toolNames: [])))
             let reply = turn == 1
                 ? "The API endpoint is complete. Next I will build the SwiftUI settings "
@@ -940,7 +940,7 @@ struct ContextSwitchAppStoreTests {
         let sessionID = try await store.createSession(
             in: project, title: "backend work",
             prompt: "Finish the API endpoint and database schema",
-            model: "gpt-6-sol", effort: "xhigh",
+            model: "gpt-6.1-sol", effort: "xhigh",
             routing: RoutingNote(
                 purpose: .backendImpl, level: .deep, reason: "Backend · Deep"),
             useWorktree: false)
@@ -994,7 +994,7 @@ struct ContextSwitchAppStoreTests {
             let turn = oldTurns.get() + 1
             oldTurns.set(turn)
             emitter.emit(.sessionStarted(SessionStarted(
-                backendSessionID: "old-native", model: "gpt-6-sol", cwd: root,
+                backendSessionID: "old-native", model: "gpt-6.1-sol", cwd: root,
                 toolNames: [])))
             if turn == 1 {
                 emitter.emit(.assistantText(TextChunk(
@@ -1023,7 +1023,7 @@ struct ContextSwitchAppStoreTests {
             name: "context-switch-cancel", rootPath: root, defaultBranch: "main"))
         let sessionID = try await store.createSession(
             in: project, title: "backend work", prompt: "Implement the API endpoint",
-            model: "gpt-6-sol", effort: "xhigh",
+            model: "gpt-6.1-sol", effort: "xhigh",
             routing: RoutingNote(
                 purpose: .backendImpl, level: .deep, reason: "Backend · Deep"),
             useWorktree: false)

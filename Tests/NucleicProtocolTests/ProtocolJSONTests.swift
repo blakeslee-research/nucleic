@@ -30,7 +30,7 @@ import Testing
 
     @Test func promptRoutingDecisionRoundTripsAndRemainsBackwardCompatible() throws {
         let decision = PromptRoutingDecision(
-            purpose: "debugging", level: 2, model: "gpt-6-sol", effort: "high",
+            purpose: "debugging", level: 2, model: "gpt-6.1-sol", effort: "high",
             reason: "Debugging · Deep — selected for diagnosis")
         let chunk = TextChunk(
             messageID: "user-1", text: "Why does this crash?", isPartial: false,

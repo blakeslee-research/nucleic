@@ -712,7 +712,7 @@ public actor CodexAppServerBackend: AgentBackend {
     ) -> String? {
         guard let effort = effort?.lowercased() else { return nil }
         if effort == "ultra" {
-            return model == "gpt-6-sol" && codexPro ? effort : nil
+            return model == "gpt-6.1-sol" && codexPro ? effort : nil
         }
         if effort == "max" {
             return EffortLadder.supportsMaxEffort(model) ? effort : nil

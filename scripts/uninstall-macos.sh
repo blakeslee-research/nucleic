@@ -306,6 +306,15 @@ for ch in $CHANNELS; do
     info "  sudo launchctl bootout system/$label"
   fi
 done
+# Background mode's login agent ("Start at login") is a per-user SMAppService agent.
+for ch in $CHANNELS; do
+  label="xyz.blakeslee.nucleic.background.$ch"
+  if launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1; then
+    found_daemon=1
+    warn "registered login agent: $label"
+    info "  launchctl bootout gui/$(id -u)/$label"
+  fi
+done
 if [ "$found_daemon" -eq 1 ]; then
   info "  Then check System Settings > General > Login Items and remove any leftover entry."
 else

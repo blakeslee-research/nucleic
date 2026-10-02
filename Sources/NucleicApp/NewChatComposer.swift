@@ -1785,11 +1785,15 @@ struct NewChatComposer: View {
                 else { resolved = await pendingSelection!.value }
                 // Read each attachment's bytes off the main thread — media can be large.
                 let pending = await Task.detached { staged.compactMap { try? $0.pending() } }.value
-                // The wire start carries the concrete strings plus the rail's stop; the routing
-                // note stays local (the owner records its own provenance from the stop).
+                // The wire start carries the concrete strings plus the routing note's stop and
+                // purpose, so the owner records the provenance this composer displayed instead of
+                // re-classifying the prompt. A manual pick has no note and goes out unrouted, as
+                // it starts locally; Orchestra keeps its stop alongside the effort sentinel.
+                let routing = resolved.routing
                 await store.startRemoteChat(
                     in: summary, message: text, model: resolved.model, effort: resolved.effort,
-                    intelligence: level?.rawValue, auto: auto,
+                    intelligence: routing?.level.rawValue ?? (orchestra ? level?.rawValue : nil),
+                    purpose: routing?.purpose, auto: auto,
                     base: base, useWorktree: mode == .always, worktreeMode: mode,
                     ship: ship, runOnMesh: mesh, runHere: here,
                     attachments: pending, reveal: reveal)

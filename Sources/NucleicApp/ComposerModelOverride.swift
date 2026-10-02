@@ -3,7 +3,7 @@ import Foundation
 /// A concrete model/effort selection embedded in composer text.
 ///
 /// The syntax deliberately uses the catalog's wire names so it is unambiguous and pasteable:
-/// `/override:gpt-6-sol-high`. Model names contain hyphens, so parsing works backwards from
+/// `/override:gpt-6.1-sol-high`. Model names contain hyphens, so parsing works backwards from
 /// the small, known effort vocabulary rather than splitting on the first or last `-`.
 struct ComposerModelOverride: Equatable {
     struct Selection: Equatable, Hashable {

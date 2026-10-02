@@ -430,12 +430,12 @@ import Testing
         let pro = IntelligenceRouter.route(
             purpose: .review, level: .max, connected: [.codex],
             codexPro: true, fallback: fallback)
-        #expect(pro.model == "gpt-6-sol" && pro.effort == "ultra")
+        #expect(pro.model == "gpt-6.1-sol" && pro.effort == "ultra")
         // No Pro → stays max; below Max → stays on its own rung even for Pro.
         let free = IntelligenceRouter.route(
             purpose: .review, level: .max, connected: [.codex],
             codexPro: false, fallback: fallback)
-        #expect(free.model == "gpt-6-sol" && free.effort == "max")
+        #expect(free.model == "gpt-6.1-sol" && free.effort == "max")
         let deep = IntelligenceRouter.route(
             purpose: .review, level: .deep, connected: [.codex],
             codexPro: true, fallback: fallback)
@@ -551,12 +551,12 @@ import Testing
     }
 
     @Test func gpt6ExposesMaxIndependentOfProPlan() {
-        for sku in ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna"] {
+        for sku in ["gpt-6-astra", "gpt-6.1-sol", "gpt-6-luna"] {
             #expect(EffortLadder.efforts(for: sku, codexPro: false).last == "max")
         }
         #expect(!EffortLadder.efforts(for: "gpt-5.5", codexPro: true).contains("max"))
         #expect(
-            EffortLadder.efforts(for: "gpt-6-sol", codexPro: true)
+            EffortLadder.efforts(for: "gpt-6.1-sol", codexPro: true)
                 == ["low", "medium", "high", "xhigh", "max", "ultra"])
     }
 
@@ -636,7 +636,7 @@ import Testing
         let healthy = IntelligenceRouter.route(
             purpose: .review, level: .deep, connected: [.claudeCode, .codex],
             fallback: fallback)
-        #expect(healthy.model == "gpt-6-sol")
+        #expect(healthy.model == "gpt-6.1-sol")
         let demoted = IntelligenceRouter.route(
             purpose: .review, level: .deep, connected: [.claudeCode, .codex],
             degraded: [.codex], fallback: fallback)
@@ -664,7 +664,7 @@ import Testing
         for level in allLevels {
             expected[.claudeCode]?[level] = "claude-opus-5-5"
             expected[.grok]?[level] = "grok-4.7"
-            expected[.codex]?[level] = level == .quick ? "gpt-6-sol" : "gpt-6-astra"
+            expected[.codex]?[level] = level == .quick ? "gpt-6.1-sol" : "gpt-6-astra"
         }
         for lane in routedLanes {
             var previousEffort = -1
@@ -840,8 +840,8 @@ import Testing
             connected: [.claudeCode, .codex], limits: limits,
             fallback: fallback)
 
-        #expect(limits.pacingScore(forModel: "gpt-6-sol") == 1)
-        #expect(resolution.model == "gpt-6-sol")
+        #expect(limits.pacingScore(forModel: "gpt-6.1-sol") == 1)
+        #expect(resolution.model == "gpt-6.1-sol")
     }
 
     @Test func planSizeMetadataDoesNotCreateQuotaPressure() {
@@ -854,7 +854,7 @@ import Testing
             fallback: fallback)
 
         #expect(limits.planWeights[.claudeCode] == 6)
-        #expect(resolution.model == "gpt-6-sol")
+        #expect(resolution.model == "gpt-6.1-sol")
     }
 
     /// The sustainable rate is one percentage point of quota per percentage point of elapsed
@@ -877,7 +877,7 @@ import Testing
             connected: [.claudeCode, .codex], limits: limits,
             fallback: fallback)
 
-        #expect(abs(limits.pacingScore(forModel: "gpt-6-sol") - 0.8) < 0.000_001)
+        #expect(abs(limits.pacingScore(forModel: "gpt-6.1-sol") - 0.8) < 0.000_001)
         #expect(limits.pacingScore(forModel: "claude-opus-5-5") == 1)
         #expect(resolution.model == "claude-opus-5-5")
         #expect(resolution.reason.contains("using quota faster than its period is passing"))
@@ -929,8 +929,8 @@ import Testing
             fallback: fallback)
 
         #expect(abs(limits.pacingScore(forModel: "claude-opus-5-5") - 1) < 0.000_001)
-        #expect(abs(limits.pacingScore(forModel: "gpt-6-sol") - 1) < 0.000_001)
-        #expect(resolution.model == "gpt-6-sol")
+        #expect(abs(limits.pacingScore(forModel: "gpt-6.1-sol") - 1) < 0.000_001)
+        #expect(resolution.model == "gpt-6.1-sol")
     }
 
     /// When both providers are under pressure, compare their normalized pace multipliers. A
@@ -954,7 +954,7 @@ import Testing
             fallback: fallback)
 
         #expect(abs(limits.pacingScore(forModel: "claude-opus-5-5") - 0.875) < 0.000_001)
-        #expect(abs(limits.pacingScore(forModel: "gpt-6-sol") - (2.0 / 3.0)) < 0.000_001)
+        #expect(abs(limits.pacingScore(forModel: "gpt-6.1-sol") - (2.0 / 3.0)) < 0.000_001)
         #expect(resolution.model == "claude-opus-5-5")
         #expect(resolution.reason.contains("more sustainable quota pace"))
     }
@@ -992,7 +992,7 @@ import Testing
             claudeUsage: claude, codexUsage: codex, claudeRateLimit: nil, now: now)
 
         #expect(limits.providers == [.claudeCode, .codex])
-        #expect(limits.contains(model: "gpt-6-sol"))
+        #expect(limits.contains(model: "gpt-6.1-sol"))
         let resolution = IntelligenceRouter.route(
             purpose: .backendImpl, level: .balanced,
             connected: [.claudeCode, .codex], limits: limits, fallback: fallback)
@@ -1089,7 +1089,7 @@ import Testing
             abs((limits.availableCapacity(forModel: "claude-sonnet-5-5") ?? -1) - 0.9)
                 < 0.000_001)
         #expect(
-            abs((limits.availableCapacity(forModel: "gpt-6-sol") ?? -1) - 0.8)
+            abs((limits.availableCapacity(forModel: "gpt-6.1-sol") ?? -1) - 0.8)
                 < 0.000_001)
     }
 

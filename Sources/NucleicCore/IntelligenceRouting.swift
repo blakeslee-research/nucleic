@@ -10,7 +10,7 @@ public enum EffortLadder {
     /// Ordinary effort levels, ordered lowest → highest. A given model supports a *prefix*
     /// of these (see `efforts(for:codexPro:)`).
     public static let efforts: [String] = ["low", "medium", "high", "xhigh", "max"]
-    /// Codex's wire value for the Pro-only GPT-6 Sol mode (displayed "Pro").
+    /// Codex's wire value for the Pro-only GPT-6.1 Sol mode (displayed "Pro").
     public static let proEffort = "ultra"
     /// The single "Auto" reasoning mode used by the ACP wrapper agents: the agent picks its
     /// own thinking depth, so the only API-level choice is `auto` (cosmetic — never sent).
@@ -40,7 +40,7 @@ public enum EffortLadder {
         {
             return autoEfforts
         }
-        if sku == "gpt-6-sol", codexPro {
+        if sku == "gpt-6.1-sol", codexPro {
             return efforts + [proEffort]
         }
         guard let cap = effortCap(for: sku), let idx = efforts.firstIndex(of: cap) else {
@@ -113,7 +113,7 @@ public struct RoutingNote: Sendable, Equatable {
 ///   cell, whatever Astra's effort.
 /// - **GPT-6 Astra** is the analytical specialist: it leads Light adversarial review, and is
 ///   the Codex lane's answer on the heavy analytical cells Opus leads.
-/// - **GPT-6 Sol** is the mid-weight GPT workhorse and the only SKU with an `ultra` rung on a
+/// - **GPT-6.1 Sol** is the mid-weight GPT workhorse and the only SKU with an `ultra` rung on a
 ///   ChatGPT Pro account (`ultraEligible`, applied at Max — see `route`).
 /// - **GPT-6 Luna at `max`** carries the Quick stop outside the frontend row, and the whole
 ///   `quickFix` row at every level.
@@ -570,8 +570,8 @@ public enum IntelligenceRouter {
             // (GDPval-AA 1844 vs 1846) and clear of Luna by more than the band. From Balanced up
             // the row is hard reasoning, where Opus still leads it (HLE 67.7 vs 64.5).
             .light:    [.init("claude-sonnet-5-5", "medium", competence: 78), .init("gpt-6-luna", "max", competence: 72),         .init("grok-4.7", "medium", competence: 70)],
-            .balanced: [.init("claude-opus-5-5", "medium", competence: 88),  .init("gpt-6-astra", "medium", competence: 87),      .init("gpt-6-sol", "high", competence: 83),         .init("grok-4.7", "high", competence: 78)],
-            .deep:     [.init("claude-opus-5-5", "high", competence: 95),    .init("gpt-6-astra", "high", competence: 94),        .init("gpt-6-sol", "xhigh", competence: 88),        .init("grok-4.7", "high", competence: 82)],
+            .balanced: [.init("claude-opus-5-5", "medium", competence: 88),  .init("gpt-6-astra", "medium", competence: 87),      .init("gpt-6.1-sol", "high", competence: 83),         .init("grok-4.7", "high", competence: 78)],
+            .deep:     [.init("claude-opus-5-5", "high", competence: 95),    .init("gpt-6-astra", "high", competence: 94),        .init("gpt-6.1-sol", "xhigh", competence: 88),        .init("grok-4.7", "high", competence: 82)],
             // The one surviving Fable cell: long-horizon synthesis at the top of the planning row
             // is the single thing it still leads the Claude lane on, and it outranks Astra here. The
             // two sit inside the band, though, and Fable's T3 price hands Astra the swap on a fresh
@@ -585,10 +585,10 @@ public enum IntelligenceRouter {
         // (SWE-Bench Pro 89.9 vs 81.3, FrontierCode 54.4 vs 52.1).
         .backendImpl: [
             .quick:    [.init("gpt-6-luna", "max", competence: 75),          .init("claude-sonnet-5-5", "low", competence: 77),   .init("grok-4.7", "low", competence: 70)],
-            .light:    [.init("claude-sonnet-5-5", "medium", competence: 87), .init("gpt-6-luna", "max", competence: 82),         .init("gpt-6-sol", "low", competence: 80),          .init("grok-4.7", "medium", competence: 78)],
-            .balanced: [.init("claude-sonnet-5-5", "high", competence: 91),  .init("gpt-6-sol", "medium", competence: 87),        .init("grok-4.7", "high", competence: 84)],
-            .deep:     [.init("claude-opus-5-5", "high", competence: 95),    .init("gpt-6-astra", "high", competence: 93),        .init("gpt-6-sol", "xhigh", competence: 90),        .init("grok-4.7", "high", competence: 85)],
-            .max:      [.init("claude-opus-5-5", "max", competence: 98),     .init("gpt-6-astra", "max", competence: 96),         .init("gpt-6-sol", "max", competence: 92, ultraEligible: true), .init("grok-4.7", "high", competence: 86)],
+            .light:    [.init("claude-sonnet-5-5", "medium", competence: 87), .init("gpt-6-luna", "max", competence: 82),         .init("gpt-6.1-sol", "low", competence: 80),          .init("grok-4.7", "medium", competence: 78)],
+            .balanced: [.init("claude-sonnet-5-5", "high", competence: 91),  .init("gpt-6.1-sol", "medium", competence: 87),        .init("grok-4.7", "high", competence: 84)],
+            .deep:     [.init("claude-opus-5-5", "high", competence: 95),    .init("gpt-6-astra", "high", competence: 93),        .init("gpt-6.1-sol", "xhigh", competence: 90),        .init("grok-4.7", "high", competence: 85)],
+            .max:      [.init("claude-opus-5-5", "max", competence: 98),     .init("gpt-6-astra", "max", competence: 96),         .init("gpt-6.1-sol", "max", competence: 92, ultraEligible: true), .init("grok-4.7", "high", competence: 86)],
         ],
         // The one row where the Claude lane leads at every level, and by more than the swap band
         // at each of them. UI work is what Claude measures furthest ahead on, and a near-tie on a
@@ -599,9 +599,9 @@ public enum IntelligenceRouter {
         .frontendImpl: [
             .quick:    [.init("claude-sonnet-5-5", "medium", competence: 80), .init("gpt-6-luna", "max", competence: 70),         .init("grok-4.7", "low", competence: 65)],
             .light:    [.init("claude-sonnet-5-5", "high", competence: 88),  .init("gpt-6-luna", "max", competence: 76),          .init("grok-4.7", "medium", competence: 74)],
-            .balanced: [.init("claude-sonnet-5-5", "high", competence: 93),  .init("gpt-6-sol", "medium", competence: 84),        .init("grok-4.7", "high", competence: 81)],
-            .deep:     [.init("claude-sonnet-5-5", "xhigh", competence: 95), .init("gpt-6-astra", "high", competence: 90),        .init("gpt-6-sol", "xhigh", competence: 89),        .init("grok-4.7", "high", competence: 84)],
-            .max:      [.init("claude-opus-5-5", "max", competence: 99),     .init("gpt-6-astra", "max", competence: 94),         .init("gpt-6-sol", "max", competence: 91, ultraEligible: true), .init("grok-4.7", "high", competence: 86)],
+            .balanced: [.init("claude-sonnet-5-5", "high", competence: 93),  .init("gpt-6.1-sol", "medium", competence: 84),        .init("grok-4.7", "high", competence: 81)],
+            .deep:     [.init("claude-sonnet-5-5", "xhigh", competence: 95), .init("gpt-6-astra", "high", competence: 90),        .init("gpt-6.1-sol", "xhigh", competence: 89),        .init("grok-4.7", "high", competence: 84)],
+            .max:      [.init("claude-opus-5-5", "max", competence: 99),     .init("gpt-6-astra", "max", competence: 94),         .init("gpt-6.1-sol", "max", competence: 91, ultraEligible: true), .init("grok-4.7", "high", competence: 86)],
         ],
         // Luna stays first on every stop: a contained fix is the one ask where its price buys an
         // equivalent answer. Sonnet 5.5 — the strongest Claude model on well-scoped fixes — now
@@ -612,18 +612,18 @@ public enum IntelligenceRouter {
             // Balanced, Deep and Max are the same cell. Past Balanced a quick fix wants care, not
             // scope: more model would only invite the out-of-scope refactor that is the measured
             // past-peak failure mode on this row.
-            .balanced: [.init("gpt-6-luna", "max", competence: 88),          .init("gpt-6-sol", "low", competence: 85),           .init("claude-sonnet-5-5", "medium", competence: 90), .init("grok-4.7", "high", competence: 83)],
-            .deep:     [.init("gpt-6-luna", "max", competence: 88),          .init("gpt-6-sol", "low", competence: 85),           .init("claude-sonnet-5-5", "medium", competence: 90), .init("grok-4.7", "high", competence: 83)],
-            .max:      [.init("gpt-6-luna", "max", competence: 88),          .init("gpt-6-sol", "low", competence: 85),           .init("claude-sonnet-5-5", "medium", competence: 90), .init("grok-4.7", "high", competence: 83)],
+            .balanced: [.init("gpt-6-luna", "max", competence: 88),          .init("gpt-6.1-sol", "low", competence: 85),           .init("claude-sonnet-5-5", "medium", competence: 90), .init("grok-4.7", "high", competence: 83)],
+            .deep:     [.init("gpt-6-luna", "max", competence: 88),          .init("gpt-6.1-sol", "low", competence: 85),           .init("claude-sonnet-5-5", "medium", competence: 90), .init("grok-4.7", "high", competence: 83)],
+            .max:      [.init("gpt-6-luna", "max", competence: 88),          .init("gpt-6.1-sol", "low", competence: 85),           .init("claude-sonnet-5-5", "medium", competence: 90), .init("grok-4.7", "high", competence: 83)],
         ],
         .refactor: [
             .quick:    [.init("gpt-6-luna", "max", competence: 78),          .init("claude-sonnet-5-5", "low", competence: 79),   .init("grok-4.7", "medium", competence: 75)],
             // A scoped Light refactor is execution work Sonnet 5.5 leads. From Balanced up the row
             // turns on sustained judgement across a large codebase — Sonnet's weakest area
             // (ProgramBench long-context reconstruction 79.7 vs Opus's 91.2) — so Opus takes over.
-            .light:    [.init("claude-sonnet-5-5", "medium", competence: 87), .init("gpt-6-sol", "low", competence: 84),          .init("gpt-6-luna", "max", competence: 82),         .init("grok-4.7", "high", competence: 80)],
-            .balanced: [.init("claude-opus-5-5", "medium", competence: 92),  .init("gpt-6-sol", "medium", competence: 88),        .init("grok-4.7", "high", competence: 85)],
-            .deep:     [.init("claude-opus-5-5", "high", competence: 96),    .init("gpt-6-astra", "high", competence: 94),        .init("gpt-6-sol", "xhigh", competence: 90),        .init("grok-4.7", "high", competence: 86)],
+            .light:    [.init("claude-sonnet-5-5", "medium", competence: 87), .init("gpt-6.1-sol", "low", competence: 84),          .init("gpt-6-luna", "max", competence: 82),         .init("grok-4.7", "high", competence: 80)],
+            .balanced: [.init("claude-opus-5-5", "medium", competence: 92),  .init("gpt-6.1-sol", "medium", competence: 88),        .init("grok-4.7", "high", competence: 85)],
+            .deep:     [.init("claude-opus-5-5", "high", competence: 96),    .init("gpt-6-astra", "high", competence: 94),        .init("gpt-6.1-sol", "xhigh", competence: 90),        .init("grok-4.7", "high", competence: 86)],
             // Repository-scale refactoring is the archetypal long-context ask, and the one where
             // Opus's flat pricing across its 1M window is worth the most: Astra is two points back
             // *and* billing long-context rates on every token past 272K.
@@ -633,21 +633,21 @@ public enum IntelligenceRouter {
         // carries Light and Balanced. Deep and Max are the hypothesis-heavy end, which Opus keeps.
         .debugging: [
             .quick:    [.init("gpt-6-luna", "max", competence: 79),          .init("claude-sonnet-5-5", "low", competence: 80),   .init("grok-4.7", "medium", competence: 77)],
-            .light:    [.init("claude-sonnet-5-5", "medium", competence: 87), .init("gpt-6-sol", "medium", competence: 85),       .init("grok-4.7", "high", competence: 82)],
-            .balanced: [.init("claude-sonnet-5-5", "high", competence: 92),  .init("gpt-6-astra", "medium", competence: 90),      .init("gpt-6-sol", "high", competence: 87),         .init("grok-4.7", "high", competence: 85)],
-            .deep:     [.init("claude-opus-5-5", "high", competence: 95),    .init("gpt-6-astra", "high", competence: 94),        .init("gpt-6-sol", "xhigh", competence: 90),        .init("grok-4.7", "high", competence: 87)],
-            .max:      [.init("claude-opus-5-5", "max", competence: 99),     .init("gpt-6-astra", "max", competence: 97),         .init("gpt-6-sol", "max", competence: 93, ultraEligible: true), .init("grok-4.7", "high", competence: 89)],
+            .light:    [.init("claude-sonnet-5-5", "medium", competence: 87), .init("gpt-6.1-sol", "medium", competence: 85),       .init("grok-4.7", "high", competence: 82)],
+            .balanced: [.init("claude-sonnet-5-5", "high", competence: 92),  .init("gpt-6-astra", "medium", competence: 90),      .init("gpt-6.1-sol", "high", competence: 87),         .init("grok-4.7", "high", competence: 85)],
+            .deep:     [.init("claude-opus-5-5", "high", competence: 95),    .init("gpt-6-astra", "high", competence: 94),        .init("gpt-6.1-sol", "xhigh", competence: 90),        .init("grok-4.7", "high", competence: 87)],
+            .max:      [.init("claude-opus-5-5", "max", competence: 99),     .init("gpt-6-astra", "max", competence: 97),         .init("gpt-6.1-sol", "max", competence: 93, ultraEligible: true), .init("grok-4.7", "high", competence: 89)],
         ],
         // No independent code-review numbers for Sonnet 5.5 yet, so it only replaces Sonnet 5 as
         // the light-stop Claude lane here; Opus keeps Balanced and up.
         .review: [
             .quick:    [.init("gpt-6-luna", "max", competence: 76),          .init("claude-sonnet-5-5", "low", competence: 75),   .init("grok-4.7", "low", competence: 72)],
-            .light:    [.init("gpt-6-sol", "low", competence: 82),           .init("gpt-6-luna", "max", competence: 80),          .init("claude-sonnet-5-5", "medium", competence: 81), .init("grok-4.7", "medium", competence: 78)],
-            .balanced: [.init("gpt-6-sol", "medium", competence: 88),        .init("claude-opus-5-5", "medium", competence: 85),  .init("grok-4.7", "high", competence: 86)],
-            .deep:     [.init("gpt-6-sol", "xhigh", competence: 92),         .init("claude-opus-5-5", "high", competence: 91),    .init("grok-4.7", "xhigh", competence: 89)],
+            .light:    [.init("gpt-6.1-sol", "low", competence: 82),           .init("gpt-6-luna", "max", competence: 80),          .init("claude-sonnet-5-5", "medium", competence: 81), .init("grok-4.7", "medium", competence: 78)],
+            .balanced: [.init("gpt-6.1-sol", "medium", competence: 88),        .init("claude-opus-5-5", "medium", competence: 85),  .init("grok-4.7", "high", competence: 86)],
+            .deep:     [.init("gpt-6.1-sol", "xhigh", competence: 92),         .init("claude-opus-5-5", "high", competence: 91),    .init("grok-4.7", "xhigh", competence: 89)],
             // Reviewing a whole repository is the other place Opus's flat long-context pricing
             // pays for itself outright.
-            .max:      [.init("claude-opus-5-5", "max", competence: 96),     .init("gpt-6-sol", "max", competence: 94, ultraEligible: true), .init("grok-4.7", "max", competence: 91)],
+            .max:      [.init("claude-opus-5-5", "max", competence: 96),     .init("gpt-6.1-sol", "max", competence: 94, ultraEligible: true), .init("grok-4.7", "max", competence: 91)],
         ],
         // The one row that does not cheapen at the low stops. Everywhere else the slider buys a
         // smaller model for a smaller ask; here the ask is "find what's wrong with this", and a
@@ -657,11 +657,11 @@ public enum IntelligenceRouter {
         // Light, where Opus is still below `high`; from Balanced up Opus reaches `high` and leads,
         // with Astra as the Codex lane's answer. Grok stays the tertiary lane.
         .adversarialReview: [
-            .quick:    [.init("gpt-6-sol", "medium", competence: 80),        .init("claude-opus-5-5", "low", competence: 78),     .init("grok-4.7", "medium", competence: 75)],
-            .light:    [.init("gpt-6-astra", "low", competence: 88),         .init("claude-opus-5-5", "medium", competence: 85),  .init("gpt-6-sol", "high", competence: 82),         .init("grok-4.7", "high", competence: 80)],
-            .balanced: [.init("claude-opus-5-5", "high", competence: 94),    .init("gpt-6-astra", "medium", competence: 93),      .init("gpt-6-sol", "xhigh", competence: 87),        .init("grok-4.7", "high", competence: 83)],
-            .deep:     [.init("claude-opus-5-5", "xhigh", competence: 98),   .init("gpt-6-astra", "high", competence: 97),        .init("gpt-6-sol", "max", competence: 91),          .init("grok-4.7", "xhigh", competence: 86)],
-            .max:      [.init("claude-opus-5-5", "max", competence: 99),     .init("gpt-6-astra", "max", competence: 97),         .init("gpt-6-sol", "max", competence: 92, ultraEligible: true), .init("grok-4.7", "max", competence: 89)],
+            .quick:    [.init("gpt-6.1-sol", "medium", competence: 80),        .init("claude-opus-5-5", "low", competence: 78),     .init("grok-4.7", "medium", competence: 75)],
+            .light:    [.init("gpt-6-astra", "low", competence: 88),         .init("claude-opus-5-5", "medium", competence: 85),  .init("gpt-6.1-sol", "high", competence: 82),         .init("grok-4.7", "high", competence: 80)],
+            .balanced: [.init("claude-opus-5-5", "high", competence: 94),    .init("gpt-6-astra", "medium", competence: 93),      .init("gpt-6.1-sol", "xhigh", competence: 87),        .init("grok-4.7", "high", competence: 83)],
+            .deep:     [.init("claude-opus-5-5", "xhigh", competence: 98),   .init("gpt-6-astra", "high", competence: 97),        .init("gpt-6.1-sol", "max", competence: 91),          .init("grok-4.7", "xhigh", competence: 86)],
+            .max:      [.init("claude-opus-5-5", "max", competence: 99),     .init("gpt-6-astra", "max", competence: 97),         .init("gpt-6.1-sol", "max", competence: 92, ultraEligible: true), .init("grok-4.7", "max", competence: 89)],
         ],
         // Sonnet 5.5 matches Opus on professional-writing Elo (GDPval-AA 1844 vs 1846,
         // AA-Briefcase 1811 vs 1822), so it carries Light and Balanced. Opus keeps Deep and Max,
@@ -669,8 +669,8 @@ public enum IntelligenceRouter {
         .writing: [
             .quick:    [.init("gpt-6-luna", "max", competence: 70),          .init("claude-sonnet-5-5", "low", competence: 72),   .init("grok-4.7", "low", competence: 68)],
             .light:    [.init("claude-sonnet-5-5", "medium", competence: 82), .init("gpt-6-luna", "max", competence: 77),         .init("grok-4.7", "medium", competence: 75)],
-            .balanced: [.init("claude-sonnet-5-5", "high", competence: 91),  .init("gpt-6-sol", "medium", competence: 84),        .init("grok-4.7", "high", competence: 86)],
-            .deep:     [.init("claude-opus-5-5", "high", competence: 95),    .init("gpt-6-sol", "high", competence: 88),          .init("grok-4.7", "xhigh", competence: 91)],
+            .balanced: [.init("claude-sonnet-5-5", "high", competence: 91),  .init("gpt-6.1-sol", "medium", competence: 84),        .init("grok-4.7", "high", competence: 86)],
+            .deep:     [.init("claude-opus-5-5", "high", competence: 95),    .init("gpt-6.1-sol", "high", competence: 88),          .init("grok-4.7", "xhigh", competence: 91)],
             .max:      [.init("claude-opus-5-5", "max", competence: 98),     .init("gpt-6-astra", "max", competence: 92),         .init("grok-4.7", "max", competence: 94)],
         ],
         // The conservative row every failed classification lands on, so "we couldn't tell" can
@@ -679,9 +679,9 @@ public enum IntelligenceRouter {
         // Opus 5.5 and eight over Sol).
         .general: [
             .quick:    [.init("gpt-6-luna", "max", competence: 75),          .init("claude-sonnet-5-5", "low", competence: 76),   .init("grok-4.7", "low", competence: 70)],
-            .light:    [.init("claude-sonnet-5-5", "medium", competence: 87), .init("gpt-6-luna", "max", competence: 82),         .init("gpt-6-sol", "low", competence: 76),          .init("grok-4.7", "medium", competence: 78)],
-            .balanced: [.init("claude-sonnet-5-5", "high", competence: 90),  .init("gpt-6-sol", "medium", competence: 87),        .init("grok-4.7", "high", competence: 84)],
-            .deep:     [.init("claude-opus-5-5", "high", competence: 93),    .init("gpt-6-astra", "high", competence: 92),        .init("gpt-6-sol", "high", competence: 89),         .init("grok-4.7", "high", competence: 87)],
+            .light:    [.init("claude-sonnet-5-5", "medium", competence: 87), .init("gpt-6-luna", "max", competence: 82),         .init("gpt-6.1-sol", "low", competence: 76),          .init("grok-4.7", "medium", competence: 78)],
+            .balanced: [.init("claude-sonnet-5-5", "high", competence: 90),  .init("gpt-6.1-sol", "medium", competence: 87),        .init("grok-4.7", "high", competence: 84)],
+            .deep:     [.init("claude-opus-5-5", "high", competence: 93),    .init("gpt-6-astra", "high", competence: 92),        .init("gpt-6.1-sol", "high", competence: 89),         .init("grok-4.7", "high", competence: 87)],
             .max:      [.init("claude-opus-5-5", "max", competence: 97),     .init("gpt-6-astra", "max", competence: 96),         .init("grok-4.7", "high", competence: 89)],
         ],
     ]
@@ -745,7 +745,7 @@ public enum IntelligenceRouter {
         if sku == "gpt-6-astra" {
             return "the analytical specialist — hardest to fool on adversarial work"
         }
-        if sku == "gpt-6-sol" { return "the GPT lane's implementation workhorse" }
+        if sku == "gpt-6.1-sol" { return "the GPT lane's implementation workhorse" }
         if sku == "gpt-6-luna" {
             return "outreasons the mid tier at its top rung, for a fraction of the cost"
         }

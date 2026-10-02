@@ -574,7 +574,8 @@ public protocol SessionMetadataStore:
 
     /// Activate a staged transferred session (destination side) atomically: insert the session
     /// row AND advance the transfer lock to `.activated`, in one transaction. Idempotent — a
-    /// re-commit of an already-activated transfer is a no-op that still reports success.
+    /// re-commit of an already-activated transfer is a no-op that still reports success. A row
+    /// that is this Mac's own "Moved to" tombstone (the session returning) is replaced.
     func activateTransferredSession(_ session: Session, transferID: String) async throws
 
     /// DTO-only destination edge: map and insert the staged session and advance its transfer row

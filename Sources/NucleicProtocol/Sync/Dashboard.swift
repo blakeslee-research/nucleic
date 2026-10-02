@@ -270,6 +270,12 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
     /// Max), so it needs no field of its own. Optional/additive: a host that predates the field
     /// ignores it and starts the chat on its defaults.
     public let intelligence: Int?
+    /// The purpose (`PromptPurpose.rawValue`) the requester's classifier assigned to the prompt
+    /// when it resolved `model`/`effort` at `intelligence`. The host records it as the session's
+    /// routed purpose instead of re-classifying, so the chat's rail routes every later stop on the
+    /// same purpose the sending composer displayed. `nil` ⇒ the host classifies the prompt itself,
+    /// which is what an older client (or a manual pick with no routing) gets.
+    public let purpose: String?
     /// Whether the new chat should ship its branch on completion (the composer's Merge toggle).
     /// `nil` ⇒ the host's own default for the project, which is what an older client got.
     public let ship: Bool?
@@ -299,7 +305,8 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         hydrangeaOriginDeviceID: String? = nil, intelligence: Int? = nil,
         ship: Bool? = nil, worktreeMode: String? = nil, sshOverCloudflared: Bool? = nil,
         startOnRequestingDevice: Bool = false,
-        materializedCheckout: HydrangeaMaterializationPin? = nil
+        materializedCheckout: HydrangeaMaterializationPin? = nil,
+        purpose: String? = nil
     ) {
         self.projectID = projectID
         self.message = message
@@ -313,6 +320,7 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         self.hydrangeaOriginDeviceID = hydrangeaOriginDeviceID
         self.startOnRequestingDevice = startOnRequestingDevice
         self.intelligence = intelligence
+        self.purpose = purpose
         self.ship = ship
         self.worktreeMode = worktreeMode
         self.sshOverCloudflared = sshOverCloudflared
@@ -321,7 +329,7 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case projectID, message, model, effort, baseBranch, useWorktree, auto, attachments
-        case requestID, intelligence, ship, worktreeMode, sshOverCloudflared
+        case requestID, intelligence, purpose, ship, worktreeMode, sshOverCloudflared
         case startOnRequestingDevice, materializedCheckout
         // Pinned to its pre-Hydrangea spelling — the wire key predates the rename.
         case hydrangeaOriginDeviceID = "covalenceOriginDeviceID"
@@ -347,6 +355,7 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         startOnRequestingDevice =
             try c.decodeIfPresent(Bool.self, forKey: .startOnRequestingDevice) ?? false
         intelligence = try c.decodeIfPresent(Int.self, forKey: .intelligence)
+        purpose = try c.decodeIfPresent(String.self, forKey: .purpose)
         ship = try c.decodeIfPresent(Bool.self, forKey: .ship)
         worktreeMode = try c.decodeIfPresent(String.self, forKey: .worktreeMode)
         // Absent stays `nil` — distinct from `false`, which is the origin device telling this host
@@ -374,6 +383,7 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
             try c.encode(true, forKey: .startOnRequestingDevice)
         }
         try c.encodeIfPresent(intelligence, forKey: .intelligence)
+        try c.encodeIfPresent(purpose, forKey: .purpose)
         try c.encodeIfPresent(ship, forKey: .ship)
         try c.encodeIfPresent(worktreeMode, forKey: .worktreeMode)
         try c.encodeIfPresent(sshOverCloudflared, forKey: .sshOverCloudflared)

@@ -37,7 +37,7 @@ struct ChatInputFieldTests {
 
     @Test func recognizedOverrideIsStyledAsDistinctChunkAndCanBeCleared() {
         let textView = ComposerTextView()
-        textView.string = "/override:gpt-6-sol-high fix this"
+        textView.string = "/override:gpt-6.1-sol-high fix this"
         let range = NSRange(location: 0, length: 26)
 
         textView.applyModelOverrideStyle(range: range)
