@@ -404,9 +404,10 @@ struct NewChatComposer: View {
     /// before it could start, or the honest reason it can't. `nil` for the ordinary case — a host
     /// already holds the project, so there is nothing to warn about.
     ///
-    /// The five unavailable spellings are frozen by §8 and each says something different: the first
-    /// three are facts about the *project* that another Mac would not fix, so collapsing them into
-    /// the "no host is free" line would be actively misleading.
+    /// The unavailable spellings are frozen by §8 and each says something different: several are
+    /// facts about the *project* that another Mac would not fix, and the Hydrangea ones (decrypt,
+    /// identity, not ready) each name a different thing to fix, so collapsing any of them into the
+    /// "no host is free" line would be actively misleading (MATERIALIZATION §4.6).
     private var destinationNote: String? {
         Self.destinationNoteText(for: destinationOutlook)
     }
@@ -419,12 +420,20 @@ struct NewChatComposer: View {
             return nil
         case .materializer(let host):
             return "The first run will materialize this project on \(host)."
-        case .cloner(let host):
-            return "\(host) will clone this repository first."
+        case .cloner(let host, let blocker):
+            // A clone is the last resort, so say what kept Hydrangea from rebuilding it.
+            guard let because = blocker.flatMap(hydrangeaBlockerClause) else {
+                return "\(host) will clone this repository first."
+            }
+            return "\(host) will clone this repository first — \(because)."
         case .unavailable(.noDurableProjectState):
             return "This project has no complete Hydrangea snapshot yet."
         case .unavailable(.noDecryptingHost):
             return "No free mesh host can decrypt this project yet."
+        case .unavailable(.identityConflict(let host)):
+            return "A project on \(host) conflicts with this one's identity, so Hydrangea can't set it up there."
+        case .unavailable(.hydrangeaNotReady(let host)):
+            return "Hydrangea isn't ready to set up projects on \(host) yet."
         case .unavailable(.unenrolledWithoutClone):
             return "This project isn't enrolled in Hydrangea, and has no remote to clone from."
         case .unavailable(.projectContentPolicyExcluded):
@@ -433,6 +442,22 @@ struct NewChatComposer: View {
             return "This project’s Git history is too large to shard safely, and it has no publishable origin to clone."
         case .unavailable(.noFreeHost):
             return "No host on your mesh is free right now."
+        }
+    }
+
+    /// Why Hydrangea couldn't rebuild a project the dispatch will clone instead, as the clause after
+    /// "<host> will clone this repository first —". `nil` for a reason that never blocks a clone.
+    static func hydrangeaBlockerClause(_ reason: MeshDispatchUnavailableReason) -> String? {
+        switch reason {
+        case .noDurableProjectState: return "there's no complete Hydrangea snapshot of it yet"
+        case .noDecryptingHost: return "no free host can decrypt its Hydrangea copy yet"
+        case .identityConflict(let host):
+            return "a project on \(host) conflicts with this one's identity"
+        case .hydrangeaNotReady(let host): return "Hydrangea isn't ready on \(host) yet"
+        case .unenrolledWithoutClone: return "it isn't enrolled in Hydrangea"
+        case .projectContentPolicyExcluded: return "Hydrangea doesn't send its contents"
+        case .captureBudgetExceeded: return "its Git history is too large to shard safely"
+        case .noFreeHost: return nil
         }
     }
 
@@ -459,8 +484,9 @@ struct NewChatComposer: View {
         if case .materializer(let host) = destinationOutlook {
             return "Where the new chat runs: \(home), or Hydrangea — no host holds this project yet, so \(host) materializes it from Hydrangea before the chat starts."
         }
-        if case .cloner(let host) = destinationOutlook {
-            return "Where the new chat runs: \(home), or Hydrangea — no host holds this repository yet, so \(host) clones it before the chat starts."
+        if case .cloner(let host, let blocker) = destinationOutlook {
+            let because = blocker.flatMap(Self.hydrangeaBlockerClause).map { " (\($0))" } ?? ""
+            return "Where the new chat runs: \(home), or Hydrangea — Hydrangea can't rebuild this project on any free host\(because), so \(host) clones it before the chat starts."
         }
         let alternatives = isRemoteProject ? "Here, or Hydrangea" : "Hydrangea"
         return "Where the new chat runs: \(home), \(alternatives) — Hydrangea auto-routes to the best other host and moves between hosts as availability changes."

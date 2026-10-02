@@ -272,8 +272,8 @@ struct HydrangeaMaterializationMacVerticalSliceTests {
         try await requireMaterializationEventually("shallow project never became clone-routable") {
             _ = await fixture.a.store.projectDescriptors()
             return await MainActor.run {
-                fixture.a.store.meshDispatchOutlook(for: project)
-                    == .cloner(hostName: fixture.b.store.syncHostName)
+                fixture.a.store.meshDispatchOutlook(for: project).clonerHostName
+                    == fixture.b.store.syncHostName
             }
         }
     }
@@ -331,11 +331,20 @@ struct HydrangeaMaterializationMacVerticalSliceTests {
         }
         #expect(!destinationKeys.contains(
             HydrangeaDecryptableProjectKey(projectUUID: prepared.projectUUID, generation: 1)))
+        // Hydrangea is the backbone: a paired Mac this one could seal the key to is previewed —
+        // and asked about on send — as a materializer even though a clone URL exists. Declining to
+        // share the key is what leaves the clone as the only route.
+        defer { fixture.a.store.projectKeySharingGrants = [:] }
+        fixture.a.store.recordProjectKeySharing(
+            .decline, deviceID: fixture.bEndpoint.identity.hostID,
+            projectUUID: prepared.projectUUID)
         try await requireMaterializationEventually("nondecrypting destination never became clone-routable") {
             _ = await fixture.a.store.projectDescriptors()
             return await MainActor.run {
                 fixture.a.store.meshDispatchOutlook(for: prepared.project)
-                    == .cloner(hostName: fixture.b.store.syncHostName)
+                    == .cloner(
+                        hostName: fixture.b.store.syncHostName,
+                        hydrangeaBlocker: .noDecryptingHost)
             }
         }
         await fixture.aEndpoint.createGate.release()
@@ -380,8 +389,8 @@ struct HydrangeaMaterializationMacVerticalSliceTests {
         try await requireMaterializationEventually("over-budget project never became clone-routable") {
             _ = await fixture.a.store.projectDescriptors()
             return await MainActor.run {
-                fixture.a.store.meshDispatchOutlook(for: prepared.project)
-                    == .cloner(hostName: fixture.b.store.syncHostName)
+                fixture.a.store.meshDispatchOutlook(for: prepared.project).clonerHostName
+                    == fixture.b.store.syncHostName
             }
         }
     }
@@ -428,8 +437,8 @@ struct HydrangeaMaterializationMacVerticalSliceTests {
         try await requireMaterializationEventually("\(shape) project never became clone-routable") {
             _ = await fixture.a.store.projectDescriptors()
             return await MainActor.run {
-                fixture.a.store.meshDispatchOutlook(for: project)
-                    == .cloner(hostName: fixture.b.store.syncHostName)
+                fixture.a.store.meshDispatchOutlook(for: project).clonerHostName
+                    == fixture.b.store.syncHostName
             }
         }
     }
@@ -1297,5 +1306,14 @@ private func applyRestartMaterializationPeer(
 private func materializationPOSIXMode(_ url: URL) throws -> Int {
     let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
     return (attributes[.posixPermissions] as? NSNumber)?.intValue ?? -1
+}
+
+private extension MeshDispatchOutlook {
+    /// The cloning host, whatever reason the outlook gives for not using Hydrangea. These tests pin
+    /// the route; the reason is pinned by the composer-outlook unit tests.
+    var clonerHostName: String? {
+        if case .cloner(let host, _) = self { return host }
+        return nil
+    }
 }
 #endif

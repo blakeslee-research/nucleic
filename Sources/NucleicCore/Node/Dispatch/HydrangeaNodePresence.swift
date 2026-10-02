@@ -103,7 +103,8 @@ extension HydrangeaNode {
                 projectionHostIsReady: facts.readyHostIDs?.contains(hostID) ?? true,
                 // Absent ⇒ `.unknown`: never optimistic holder eligibility.
                 heldPinnedState: facts.heldPinnedStateByHost[hostID] ?? .unknown,
-                originCanSupplyProjectKey: facts.keySupplyHostIDs.contains(hostID))
+                originCanSupplyProjectKey: facts.keySupplyHostIDs.contains(hostID),
+                shardResidency: facts.shardResidencyByHost[hostID] ?? .unknown)
         }.sorted { $0.hostID < $1.hostID }
     }
 

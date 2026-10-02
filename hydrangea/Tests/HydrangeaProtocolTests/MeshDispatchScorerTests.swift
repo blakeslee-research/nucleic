@@ -43,7 +43,8 @@ import Testing
         name: String, kind: PeerKind = .mac, accepts: Bool = true, active: Int = 0,
         cap: Int? = nil, backends: [BackendID] = [], holdsRepo: Bool = true,
         canCreate: Bool = false, projectID: String = UUID().uuidString,
-        rootCommitSHA: String? = "root-sha", canMaterialize: Bool = false,
+        rootCommitSHA: String? = "root-sha", normalizedRemote: String? = "github.com/x/demo",
+        canMaterialize: Bool = false,
         keys: [HydrangeaDecryptableProjectKey] = []
     ) -> RunnerPresence {
         RunnerPresence(
@@ -51,7 +52,7 @@ import Testing
             activeSessionCount: active, maxConcurrent: cap, backends: backends,
             projects: holdsRepo ? [ProjectDescriptor(
                 projectID: ProjectID(rawValue: projectID), name: "demo",
-                rootCommitSHA: rootCommitSHA, normalizedRemote: "github.com/x/demo",
+                rootCommitSHA: rootCommitSHA, normalizedRemote: normalizedRemote,
                 defaultBranch: "main")] : [],
             canCreateProjects: canCreate,
             updatedAt: Date(timeIntervalSince1970: 1),
@@ -572,5 +573,154 @@ import Testing
         let idle = candidate("origin", presence(name: "o", active: 0), canTransfer: true)
         #expect(MeshDispatchScorer.rebalanceTarget(
             current: current, candidates: [idle], project: repo, excluding: ["origin"]) == nil)
+    }
+
+    // MARK: - Identity: unrelated projects are not conflicts (2026-10-02)
+
+    @Test func identityMatchSeparatesUnrelatedFromContradicted() {
+        func local(
+            id: String = "p-other", root: String?, remote: String?
+        ) -> ProjectDescriptor {
+            ProjectDescriptor(
+                projectID: ProjectID(rawValue: id), name: "x", rootCommitSHA: root,
+                normalizedRemote: remote, defaultBranch: "main")
+        }
+        // A wholly different repository disagrees on every fact both sides state. That is two
+        // different projects, not one project misdescribing itself.
+        #expect(local(root: "other-root", remote: "github.com/x/other")
+            .materializationIdentityMatch(repo) == .noMatch)
+        #expect(local(root: "other-root", remote: nil)
+            .materializationIdentityMatch(repo) == .noMatch)
+        #expect(local(root: nil, remote: "github.com/x/other")
+            .materializationIdentityMatch(repo) == .noMatch)
+        // One fact agreeing while the other contradicts it is still a conflict, both ways.
+        #expect(local(root: "other-root", remote: "github.com/x/demo")
+            .materializationIdentityMatch(repo) == .conflict)
+        #expect(local(root: "root-sha", remote: "github.com/x/other")
+            .materializationIdentityMatch(repo) == .conflict)
+        // Agreement with nothing contradicting adopts.
+        #expect(local(root: "root-sha", remote: nil).materializationIdentityMatch(repo) == .match)
+        // The same project ID is a claim of sameness, so any disagreement under it conflicts.
+        #expect(local(id: "p-local", root: "other-root", remote: "github.com/x/other")
+            .materializationIdentityMatch(repo) == .conflict)
+        #expect(local(id: "p-local", root: nil, remote: nil)
+            .materializationIdentityMatch(repo) == .match)
+    }
+
+    @Test func aHostHoldingUnrelatedProjectsStillMaterializes() {
+        // Every real Mac holds other repositories. Until 2026-10-02 any one of them read as an
+        // identity conflict, which barred the host from the materializer tier for every project:
+        // a cloneable project fell to "will clone", and one with no remote to "no host can decrypt".
+        let busyMac = candidate(
+            "mac",
+            presence(
+                name: "m", canCreate: true, projectID: "unrelated",
+                rootCommitSHA: "other-root", normalizedRemote: "github.com/x/other",
+                canMaterialize: true, keys: [key(1)]),
+            welcomeMaterialize: true)
+        #expect(MeshDispatchScorer.rank(
+            candidates: [busyMac], project: repo, backend: nil, cloneURL: cloneURL,
+            pin: pin()).map(\.acquisition) == [.materialize(existingProjectID: nil)])
+        #expect(MeshDispatchScorer.rank(
+            candidates: [busyMac], project: repo, backend: nil, pin: pin())
+            .map(\.acquisition) == [.materialize(existingProjectID: nil)])
+        #expect(MeshDispatchScorer.materializerMisses(
+            candidates: [busyMac], project: repo, backend: nil, pin: pin())
+            .first?.misses == [])
+    }
+
+    // MARK: - Shard residency (2026-10-02)
+
+    private func materializer(
+        _ hostID: String, active: Int = 0, kind: PeerKind = .mac,
+        residency: MeshDispatchScorer.ShardResidency
+    ) -> MeshDispatchScorer.Candidate {
+        MeshDispatchScorer.Candidate(
+            hostID: hostID,
+            presence: presence(
+                name: hostID, kind: kind, active: active, holdsRepo: false, canCreate: true,
+                canMaterialize: true, keys: [key(1)]),
+            live: true, canAcknowledgeDispatch: true, welcomeCanMaterializeProjects: true,
+            shardResidency: residency)
+    }
+
+    @Test func shardResidencyOrdersMaterializersAheadOfLoad() {
+        let picks = MeshDispatchScorer.rank(
+            candidates: [
+                materializer("empty-idle", active: 0, residency: .unknown),
+                materializer("partial-busy", active: 4, residency: .partial),
+                materializer("complete-busiest", active: 6, residency: .complete),
+            ],
+            project: repo, backend: nil, cloneURL: cloneURL, pin: pin())
+        // Transfer time, not load, is what the user waits on.
+        #expect(picks.map(\.hostID) == ["complete-busiest", "partial-busy", "empty-idle"])
+        #expect(picks.allSatisfy { $0.acquisition == .materialize(existingProjectID: nil) })
+        // Equal residency falls back to the unchanged load comparator.
+        #expect(MeshDispatchScorer.rank(
+            candidates: [
+                materializer("busy", active: 5, residency: .complete),
+                materializer("idle", active: 0, residency: .complete),
+            ],
+            project: repo, backend: nil, pin: pin()).map(\.hostID) == ["idle", "busy"])
+    }
+
+    @Test func shardResidencyNeverPromotesAcrossTiers() {
+        // A host with the whole closure in its store is still a materializer: shards are not a
+        // checked-out project, so a real holder ranks first however much it would have to fetch.
+        let holder = candidate(
+            "holder", presence(name: "h", active: 7, projectID: "p-remote", keys: [key(1)]),
+            held: .complete)
+        let mirrored = materializer("mirrored", residency: .complete)
+        #expect(MeshDispatchScorer.rank(
+            candidates: [mirrored, holder], project: repo, backend: nil, pin: pin())
+            .map(\.hostID) == ["holder", "mirrored"])
+        // And residency without key custody or delivery is not a materializer at all.
+        let keyless = MeshDispatchScorer.Candidate(
+            hostID: "keyless",
+            presence: presence(
+                name: "k", holdsRepo: false, canCreate: true, canMaterialize: true, keys: []),
+            live: true, canAcknowledgeDispatch: true, welcomeCanMaterializeProjects: true,
+            shardResidency: .complete)
+        #expect(MeshDispatchScorer.rank(
+            candidates: [keyless], project: repo, backend: nil, cloneURL: cloneURL,
+            pin: pin()).map(\.acquisition) == [.clone])
+    }
+
+    @Test func shardResidencyReadsOnlyThePinnedWritersProjectLanes() {
+        let pinned = pin()
+        func head(
+            _ stream: HydrangeaStreamKind, manifest: String, seq: UInt64 = 7,
+            writer: String? = "device-A", session: String? = nil,
+            project: UUID = MeshDispatchScorerTests.projectUUID
+        ) -> HydrangeaHead {
+            HydrangeaHead(
+                key: HydrangeaStreamKey(projectUUID: project, stream: stream, sessionID: session),
+                manifestID: manifest, ownerGeneration: 1, snapshotSeq: seq,
+                ownerDeviceID: writer)
+        }
+        let history = head(.history, manifest: String(repeating: "a", count: 64))
+        let root = head(.worktreeSnapshot, manifest: String(repeating: "b", count: 64))
+        let olderHistory = head(.history, manifest: String(repeating: "c", count: 64), seq: 3)
+
+        #expect(pinned.shardResidency(in: []) == .unknown)
+        #expect(pinned.shardResidency(in: [history, root]) == .complete)
+        // An earlier position of the history lane: only the gap has to cross the mesh.
+        #expect(pinned.shardResidency(in: [olderHistory, root]) == .partial)
+        #expect(pinned.shardResidency(in: [olderHistory]) == .partial)
+        // The exact history head without the root-checkout lane is most, not all, of the content.
+        #expect(pinned.shardResidency(in: [history]) == .partial)
+        // The root-checkout lane alone holds none of the history.
+        #expect(pinned.shardResidency(in: [root]) == .unknown)
+        // Another writer's lane, a session lane, or another project hold none of this closure.
+        #expect(pinned.shardResidency(in: [
+            head(.history, manifest: history.manifestID, writer: "device-B"),
+            head(.history, manifest: history.manifestID, session: "s1"),
+            head(.history, manifest: history.manifestID, project: Self.otherUUID),
+        ]) == .unknown)
+        // A different key generation is a different closure, so it is not an exact match.
+        let rotated = HydrangeaHead(
+            key: history.key, manifestID: history.manifestID, ownerGeneration: 1,
+            snapshotSeq: 7, ownerDeviceID: "device-A", keyGeneration: 2)
+        #expect(pinned.shardResidency(in: [rotated, root]) == .partial)
     }
 }

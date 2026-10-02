@@ -90,10 +90,17 @@ extension AppStore {
 
     // MARK: Consent
 
-    /// Paired Macs this Mac could seal `pin`'s keys to: paired as a Mac, a sealing key learned
-    /// from their own credential manifest, and not already advertising custody of every
-    /// generation the pin needs. `consented` further requires a grant covering the project.
-    /// Whether this Mac holds the keys is checked separately, asynchronously.
+    /// Paired hosts this Mac could seal `pin`'s keys to: paired as a Mac or a runner, a sealing
+    /// key learned from their own credential manifest, and not already advertising custody of
+    /// every generation the pin needs. `consented` further requires, for a Mac, a grant covering
+    /// the project. Whether this Mac holds the keys is checked separately, asynchronously.
+    ///
+    /// A runner needs no grant: every paired runner is already sent this Mac's whole project-key
+    /// bundle (slice-4 §4.3, `managedCredentialKinds(for: .cloud)`), so sealing the same keys to it
+    /// for one request discloses nothing the user hasn't already handed it. What per-request
+    /// delivery adds is timing — a runner whose bundle hasn't landed yet (just paired, a bundle
+    /// revision in flight, a project enrolled since the last push) can still rebuild the project
+    /// from Hydrangea instead of falling back to cloning or parking.
     func projectKeySharingHostIDs(
         for pin: HydrangeaMaterializationPin, consented: Bool
     ) -> Set<String> {
@@ -101,16 +108,24 @@ extension AppStore {
         let required = pin.requiredKeyGenerations
         var hostIDs: Set<String> = []
         for (hostID, presence) in runnerPresenceByHost where hostID != castOriginID {
-            guard presence.kind == .mac,
-                  pairedDevices.contains(where: { $0.deviceID == hostID && $0.kind == .mac }),
+            guard presence.kind.canOwnSessions,
+                  pairedDevices.contains(where: {
+                      $0.deviceID == hostID && $0.kind == presence.kind
+                  }),
                   learnedCredentialSealingKey(for: hostID)?.count == 32
             else { continue }
             guard !required.isSubset(of: Self.advertisedProjectKeys(presence)) else { continue }
-            if consented,
+            if consented, !Self.projectKeySharingNeedsNoGrant(presence.kind),
                projectKeySharingGrants[hostID]?.allows(pin.projectUUID) != true { continue }
             hostIDs.insert(hostID)
         }
         return hostIDs
+    }
+
+    /// Runners already hold every key this Mac would seal to them (see above); only a Mac's
+    /// delivery is a new disclosure the user has to allow.
+    static func projectKeySharingNeedsNoGrant(_ kind: PeerKind) -> Bool {
+        kind == .cloud
     }
 
     /// The composer's key supply: consented Macs plus the ones a send would ask about. A Mac the
@@ -230,7 +245,7 @@ extension AppStore {
     func projectKeySupplyHostIDs(
         for pin: HydrangeaMaterializationPin,
         observed: HydrangeaPlacementFacts,
-        held: [String: MeshDispatchScorer.HeldPinnedState]
+        evidence: HydrangeaPinPlacementEvidence
     ) async -> Set<String> {
         let askable = projectKeySharingHostIDs(for: pin, consented: false)
         guard !askable.isEmpty, await deliverableProjectKeys(for: pin) != nil else { return [] }
@@ -238,12 +253,14 @@ extension AppStore {
         guard let project = projects.first(where: { Self.hydrangeaUUID(of: $0) == pin.projectUUID })
         else { return supply }
         let descriptor = descriptor(for: project)
+        let held = evidence.held
 
         func facts(_ keySupply: Set<String>) -> HydrangeaPlacementFacts {
             HydrangeaPlacementFacts(
                 readyHostIDs: observed.readyHostIDs,
                 materializeCapableHostIDs: observed.materializeCapableHostIDs,
-                heldPinnedStateByHost: held, keySupplyHostIDs: keySupply)
+                heldPinnedStateByHost: held, keySupplyHostIDs: keySupply,
+                shardResidencyByHost: evidence.residency)
         }
         func qualified(_ keySupply: Set<String>) -> [String] {
             MeshDispatchScorer.materializerMisses(
@@ -383,7 +400,7 @@ extension AppStore {
             return keys
         }.value
         guard let opened else {
-            return "This Mac couldn't open the project key the origin sent."
+            return "This host couldn't open the project key the origin sent."
         }
         let uuid = pin.projectUUID
         let failure: String?? = await hydrangeaNode.durabilityRuntimeBox.withRuntime { runtime in
@@ -396,11 +413,11 @@ extension AppStore {
                         HydrangeaCrypto.ProjectKey(bytes: key.bytes),
                         projectUUID: uuid, generation: key.generation)
                 } catch HydrangeaKeyCustodyError.deliveredKeyConflict {
-                    return "This Mac already holds a different key for that project."
+                    return "This host already holds a different key for that project."
                 } catch HydrangeaKeyCustodyError.keyUnavailable {
-                    return "That project's key was deleted on this Mac."
+                    return "That project's key was deleted on this host."
                 } catch {
-                    return "This Mac couldn't store the project key the origin sent."
+                    return "This host couldn't store the project key the origin sent."
                 }
             }
             return nil

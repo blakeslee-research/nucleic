@@ -85,17 +85,29 @@ actor HydrangeaAppliedPinPlacementCache {
         for pin: HydrangeaMaterializationPin, hostIDs: Set<String>, now: Date = Date()
     ) -> [String: MeshDispatchScorer.HeldPinnedState] {
         Dictionary(uniqueKeysWithValues: hostIDs.map { hostID in
-            let entry = replies[Key(hostID: hostID, projectUUID: pin.projectUUID)]
-            let reply: HydrangeaHeadsReply?
-            if let entry,
-               now >= entry.ingestedAt,
-               now.timeIntervalSince(entry.ingestedAt) < Self.cacheTTL {
-                reply = entry.reply
-            } else {
-                reply = nil
-            }
-            return (hostID, Self.state(for: pin, in: reply))
+            (hostID, Self.state(for: pin, in: freshReply(hostID, pin.projectUUID, now: now)))
         })
+    }
+
+    /// Shard residency from the same fresh replies `states` reads: the heads a host reported are
+    /// heads it advanced only after a full closure audit, so they say what is already local there.
+    func residencies(
+        for pin: HydrangeaMaterializationPin, hostIDs: Set<String>, now: Date = Date()
+    ) -> [String: MeshDispatchScorer.ShardResidency] {
+        Dictionary(uniqueKeysWithValues: hostIDs.map { hostID in
+            let reply = freshReply(hostID, pin.projectUUID, now: now)
+            return (hostID, reply.map { pin.shardResidency(in: $0.heads) } ?? .unknown)
+        })
+    }
+
+    private func freshReply(
+        _ hostID: String, _ projectUUID: UUID, now: Date
+    ) -> HydrangeaHeadsReply? {
+        guard let entry = replies[Key(hostID: hostID, projectUUID: projectUUID)],
+              now >= entry.ingestedAt,
+              now.timeIntervalSince(entry.ingestedAt) < Self.cacheTTL
+        else { return nil }
+        return entry.reply
     }
 
     static func state(
@@ -499,18 +511,31 @@ private struct HydrangeaLivePeerClientRuntime: HydrangeaPeerClientRuntime {
     }
 }
 
+/// What one ranking pass learned from candidates' own heads replies for a pin: the applied-pin
+/// proof (who has it checked out) and shard residency (who already holds its content).
+struct HydrangeaPinPlacementEvidence: Sendable, Equatable {
+    var held: [String: MeshDispatchScorer.HeldPinnedState] = [:]
+    var residency: [String: MeshDispatchScorer.ShardResidency] = [:]
+}
+
 extension HydrangeaNode {
-    /// Fold receiver-authored applied-pin proofs into the placement facts. Only unknown hosts are
-    /// probed, and one three-second deadline covers the whole pass so ranking cannot fan latency
-    /// out with the number of candidates.
-    func appliedPinPlacementStates(
+    /// Fold receiver-authored heads replies into the placement facts: applied-pin proofs and shard
+    /// residency both come from the one reply. Only hosts with no fresh reply are probed, and one
+    /// three-second deadline covers the whole pass so ranking cannot fan latency out with the
+    /// number of candidates.
+    func pinPlacementEvidence(
         for pin: HydrangeaMaterializationPin, hostIDs: Set<String>
-    ) async -> [String: MeshDispatchScorer.HeldPinnedState] {
-        guard let committed = currentCommittedClient() else { return [:] }
-        var states = await committed.appliedPinPlacementCache.states(
-            for: pin, hostIDs: hostIDs)
+    ) async -> HydrangeaPinPlacementEvidence {
+        guard let committed = currentCommittedClient() else { return .init() }
+        let cache = committed.appliedPinPlacementCache
+        func evidence() async -> HydrangeaPinPlacementEvidence {
+            HydrangeaPinPlacementEvidence(
+                held: await cache.states(for: pin, hostIDs: hostIDs),
+                residency: await cache.residencies(for: pin, hostIDs: hostIDs))
+        }
+        let states = await cache.states(for: pin, hostIDs: hostIDs)
         let unknownHosts = hostIDs.filter { states[$0] == .unknown }
-        guard !unknownHosts.isEmpty else { return states }
+        guard !unknownHosts.isEmpty else { return await evidence() }
 
         await withTaskGroup(of: HydrangeaAppliedPinProbe.self) { group in
             for hostID in unknownHosts {
@@ -547,9 +572,8 @@ extension HydrangeaNode {
             }
         }
         guard currentCommittedClient(expectedGenerationID: committed.generationID) != nil
-        else { return [:] }
-        states = await committed.appliedPinPlacementCache.states(for: pin, hostIDs: hostIDs)
-        return states
+        else { return .init() }
+        return await evidence()
     }
 }
 

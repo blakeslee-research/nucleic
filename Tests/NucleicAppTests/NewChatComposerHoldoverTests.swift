@@ -118,5 +118,33 @@ struct NewChatComposerHoldoverTests {
         #expect(
             NewChatComposer.destinationNoteText(for: .unavailable(reason: .noFreeHost))
                 == "No host on your mesh is free right now.")
+        #expect(
+            NewChatComposer.destinationNoteText(
+                for: .unavailable(reason: .identityConflict(hostName: "Mac mini")))
+                == "A project on Mac mini conflicts with this one's identity, so Hydrangea can't set it up there.")
+        #expect(
+            NewChatComposer.destinationNoteText(
+                for: .unavailable(reason: .hydrangeaNotReady(hostName: "Mac mini")))
+                == "Hydrangea isn't ready to set up projects on Mac mini yet.")
+    }
+
+    /// A clone is Hydrangea's last resort, so the note says what kept Hydrangea from rebuilding
+    /// the project. `noFreeHost` never explains a clone (a cloner *is* a free host).
+    @Test func cloneNoteNamesWhyHydrangeaWasNotUsed() {
+        func note(_ blocker: MeshDispatchUnavailableReason) -> String? {
+            NewChatComposer.destinationNoteText(
+                for: .cloner(hostName: "Mac mini", hydrangeaBlocker: blocker))
+        }
+        #expect(note(.noDecryptingHost)
+            == "Mac mini will clone this repository first — no free host can decrypt its Hydrangea copy yet.")
+        #expect(note(.identityConflict(hostName: "Studio"))
+            == "Mac mini will clone this repository first — a project on Studio conflicts with this one's identity.")
+        #expect(note(.hydrangeaNotReady(hostName: "Mac mini"))
+            == "Mac mini will clone this repository first — Hydrangea isn't ready on Mac mini yet.")
+        #expect(note(.noDurableProjectState)
+            == "Mac mini will clone this repository first — there's no complete Hydrangea snapshot of it yet.")
+        #expect(note(.captureBudgetExceeded)
+            == "Mac mini will clone this repository first — its Git history is too large to shard safely.")
+        #expect(note(.noFreeHost) == "Mac mini will clone this repository first.")
     }
 }

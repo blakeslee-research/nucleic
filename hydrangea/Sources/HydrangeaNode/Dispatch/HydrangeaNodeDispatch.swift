@@ -522,7 +522,9 @@ extension HydrangeaNode {
         return "\(intentID)-\(mode)-\(String(hash, radix: 16))"
     }
 
-    /// Origin first, then every candidate whose folded proof says it holds this exact pin.
+    /// Origin first, then every candidate whose folded evidence says it holds this exact pin —
+    /// checked out (applied proof) or only mirrored in its shard store (complete residency). Both
+    /// can serve the whole closure, so either spares the origin's uplink.
     private static func sourceCandidates(
         originDeviceID: String,
         destinationHostID: String,
@@ -531,7 +533,7 @@ extension HydrangeaNode {
         var seen: Set<String> = [destinationHostID]
         var ordered: [String] = []
         let holders = candidates
-            .filter { $0.heldPinnedState == .complete }
+            .filter { $0.heldPinnedState == .complete || $0.shardResidency == .complete }
             .map(\.hostID)
             .sorted()
         for hostID in [originDeviceID] + holders where seen.insert(hostID).inserted {
@@ -613,7 +615,8 @@ extension HydrangeaNode {
                     facts.materializeCapableHostIDs.contains($0.hostID),
                 projectionHostIsReady: facts.readyHostIDs?.contains($0.hostID) ?? true,
                 heldPinnedState: facts.heldPinnedStateByHost[$0.hostID] ?? .unknown,
-                originCanSupplyProjectKey: facts.keySupplyHostIDs.contains($0.hostID))
+                originCanSupplyProjectKey: facts.keySupplyHostIDs.contains($0.hostID),
+                shardResidency: facts.shardResidencyByHost[$0.hostID] ?? .unknown)
         } ?? []
         let candidates = nodeCandidates.isEmpty ? requestCandidates : nodeCandidates
 

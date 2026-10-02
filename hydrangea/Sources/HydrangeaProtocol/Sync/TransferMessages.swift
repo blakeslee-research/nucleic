@@ -451,7 +451,12 @@ public extension ProjectDescriptor {
     /// sides state them. Same project ID plus any present/present disagreement is `.conflict`;
     /// same ID with nothing disagreeing is `.match`. For different IDs at least one present fact
     /// must agree and none may disagree; one agreeing fact paired with a disagreeing other is
-    /// `.conflict`, and no shared facts at all is `.noMatch`.
+    /// `.conflict`, and no agreeing fact at all is `.noMatch` — however many facts disagree.
+    ///
+    /// That last rule is what keeps an unrelated repository out of the answer. Two different repos
+    /// disagree on *every* fact they both state, and until 2026-10-02 that read as `.conflict`: any
+    /// host holding even one other project was barred from the materializer tier for every
+    /// dispatch, and its receiver refused every materialization.
     func materializationIdentityMatch(
         _ other: ProjectDescriptor
     ) -> HydrangeaMaterializationIdentityMatch {
@@ -471,9 +476,11 @@ public extension ProjectDescriptor {
             if a == b { agreed = true } else { disagreed = true }
         }
 
-        if disagreed { return .conflict }
-        if projectID == other.projectID { return .match }
-        return agreed ? .match : .noMatch
+        if projectID == other.projectID { return disagreed ? .conflict : .match }
+        // Different IDs: a contradiction only means something next to a fact that says these are
+        // the same repository. Without one, the two are simply different projects.
+        guard agreed else { return .noMatch }
+        return disagreed ? .conflict : .match
     }
 }
 

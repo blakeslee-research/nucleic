@@ -21,6 +21,26 @@ public enum MeshDispatchScorer {
         case incomplete
     }
 
+    /// How much of a pin's Hydrangea content a candidate already holds in its own shard store, read
+    /// from the candidate's own heads report. A host advances a head only after a full closure
+    /// audit (HYDRANGEA_SHARDING §5.4.8), so a reported head is proof its whole closure is local.
+    ///
+    /// It orders hosts *within* the materializer tier, ahead of load: acquiring a project a host
+    /// already mirrors is a local restore, while one holding nothing must pull the whole history
+    /// over the mesh first. It never makes a host a pinned holder — shards in a store are not a
+    /// checked-out project.
+    public enum ShardResidency: Int, Sendable, Codable, Equatable, Comparable {
+        /// No evidence the host holds any of it: unprobed, timed out, or nothing on either lane.
+        case unknown = 0
+        /// The host holds an earlier head on both pinned lanes from the pin's writer, so only the
+        /// gap since then has to cross the mesh.
+        case partial = 1
+        /// The host holds exactly the pinned heads on both lanes: nothing has to be fetched.
+        case complete = 2
+
+        public static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
+    }
+
     /// Which tiers a ranking pass may use. Between-turn rebalancing is a move among already
     /// prepared holders, so it never acquires a project.
     public enum Mode: Sendable, Equatable {
@@ -66,6 +86,9 @@ public enum MeshDispatchScorer {
         /// advertised custody in the materializer tier only: a host that merely *will* receive a
         /// key has proved nothing about content it holds, so it never becomes a pinned holder.
         public let originCanSupplyProjectKey: Bool
+        /// How much of the pin's content this host already holds. Orders the materializer tier
+        /// only; `.unknown` for every host when the pass has no pin or no heads evidence.
+        public let shardResidency: ShardResidency
 
         public init(
             hostID: String, presence: RunnerPresence, live: Bool,
@@ -73,7 +96,8 @@ public enum MeshDispatchScorer {
             welcomeCanMaterializeProjects: Bool = false,
             projectionHostIsReady: Bool = true,
             heldPinnedState: HeldPinnedState = .unknown,
-            originCanSupplyProjectKey: Bool = false
+            originCanSupplyProjectKey: Bool = false,
+            shardResidency: ShardResidency = .unknown
         ) {
             self.hostID = hostID
             self.presence = presence
@@ -84,6 +108,7 @@ public enum MeshDispatchScorer {
             self.projectionHostIsReady = projectionHostIsReady
             self.heldPinnedState = heldPinnedState
             self.originCanSupplyProjectKey = originCanSupplyProjectKey
+            self.shardResidency = shardResidency
         }
     }
 
@@ -196,8 +221,11 @@ public enum MeshDispatchScorer {
     /// host's clone tier, so one bad host never turns a shard-reproducible project back into a git
     /// clone on itself while another host could still take the dispatch.
     ///
-    /// Within a tier the comparator is unchanged: load ratio (active / maxConcurrent, unbounded ⇒
-    /// assume 8), a Mac-over-cloud bias on near ties (within 0.1), then lower load, then hostID.
+    /// Within the materializer tier, hosts that already hold more of the pin's shards come first
+    /// (``ShardResidency``: complete, then partial, then unknown), because Hydrangea transfer time
+    /// dwarfs any load difference. Otherwise the comparator is unchanged: load ratio (active /
+    /// maxConcurrent, unbounded ⇒ assume 8), a Mac-over-cloud bias on near ties (within 0.1), then
+    /// lower load, then hostID.
     public static func rank(
         candidates: [Candidate], project: ProjectDescriptor, backend: BackendID?,
         excluding: Set<String> = [], materializeExcluding: Set<String> = [],
@@ -208,6 +236,8 @@ public enum MeshDispatchScorer {
         struct Scored {
             let pick: Pick
             let tier: Int
+            /// ``ShardResidency`` raw value in the materializer tier, 0 everywhere else.
+            let residency: Int
             let loadRatio: Double
             let kind: PeerKind
             let hostID: String
@@ -268,6 +298,7 @@ public enum MeshDispatchScorer {
                     hostID: candidate.hostID, acquisition: acquisition,
                     activeSessionCount: candidate.presence.activeSessionCount),
                 tier: tier,
+                residency: tier == 1 ? candidate.shardResidency.rawValue : 0,
                 loadRatio: Double(candidate.presence.activeSessionCount) / max(denominator, 1),
                 kind: candidate.presence.kind,
                 hostID: candidate.hostID)
@@ -275,6 +306,9 @@ public enum MeshDispatchScorer {
         return scored.sorted { a, b in
             // Holders, then materializers, then cloners, then failed materializers as cloners.
             if a.tier != b.tier { return a.tier < b.tier }
+            // A materializer that already holds the content beats a less loaded one that must
+            // fetch it: transfer time, not load, is what the user waits on.
+            if a.residency != b.residency { return a.residency > b.residency }
             // Near-tied load (within 0.1): prefer a Mac over a cloud runner.
             if abs(a.loadRatio - b.loadRatio) <= 0.1, a.kind != b.kind {
                 if a.kind == .mac { return true }
@@ -410,5 +444,35 @@ extension HydrangeaMaterializationPin {
                 projectUUID: projectUUID,
                 generation: MeshDispatchScorer.normalized($0.keyGeneration))
         })
+    }
+
+    /// How much of this pin a host holds, judged from that host's own heads report for the pin's
+    /// project (its `HydrangeaHeadsReply.heads`). Only the pinned writer's project-scoped lanes
+    /// count; a session lane or another writer's lane holds none of this closure.
+    ///
+    /// `.complete` needs both pinned heads exactly. `.partial` needs some head on the history lane
+    /// — the pinned one, or an earlier or later position of the same writer's lane — because
+    /// history is where nearly all of a project's bytes live; the root-checkout lane is a small
+    /// working-state snapshot either way. Anything less is `.unknown`.
+    public func shardResidency(in heads: [HydrangeaHead]) -> MeshDispatchScorer.ShardResidency {
+        func lane(_ pinned: HydrangeaPinnedHead) -> [HydrangeaHead] {
+            heads.filter {
+                $0.key.projectUUID == pinned.projectUUID
+                    && $0.key.stream == pinned.stream
+                    && $0.key.sessionID == nil
+                    && $0.ownerDeviceID == pinned.writerDeviceID
+            }
+        }
+        func exact(_ pinned: HydrangeaPinnedHead) -> Bool {
+            lane(pinned).contains {
+                $0.manifestID == pinned.manifestID
+                    && $0.ownerGeneration == pinned.ownerGeneration
+                    && $0.snapshotSeq == pinned.snapshotSeq
+                    && MeshDispatchScorer.normalized($0.keyGeneration)
+                        == MeshDispatchScorer.normalized(pinned.keyGeneration)
+            }
+        }
+        if exact(history), exact(rootCheckout) { return .complete }
+        return lane(history).isEmpty ? .unknown : .partial
     }
 }
