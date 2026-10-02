@@ -1720,6 +1720,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Internal so tests can shorten it.
     var lockFenceRecheckInterval: TimeInterval = 30
     private var lastLockFenceRecheck: Date?
+    /// How long a chat on another Mac may hold locks here while that Mac is unreachable before
+    /// its locks are released (the user chose 15 minutes on 2026-10-01: a stopped chat or a Mac
+    /// that fell off the mesh must not stall every waiter forever, while a brief sleep or network
+    /// blip must not hand files away mid-edit). Internal so tests can shorten it.
+    var remoteLockHolderExpiry: TimeInterval = 15 * 60
+    /// How often the reconcile pass runs the dead-holder check, and when it last did.
+    var remoteLockHolderCheckInterval: TimeInterval = 15
+    private var lastRemoteLockHolderCheck: Date?
+    /// Remote lock holders whose Mac is unreachable right now, as of the last check — what a
+    /// waiting chat's banner names ("on atlas, unreachable since 3:12").
+    @ObservationIgnored private var unreachableLockHolders: [SessionID: HydrangeaUnreachableLockHolder] = [:]
     /// The fence recheck the node event pump requested, and whether another head landed while it
     /// ran. A parked fence costs git spawns per check, so a burst of heads folds into one rerun
     /// rather than holding the pump's next event (a peer snapshot, say) behind each check.
@@ -1732,6 +1743,18 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Live ship status per session, mirrored from the merge queue for the UI's status pill.
     /// Write through `setShipStatus` so the retire clock (`shippedAt`) stays in sync.
     public private(set) var shipStatuses: [SessionID: ShipStatus] = [:]
+    /// What an in-flight ship is waiting behind, in words ("another chat's merge"), while its
+    /// integrate is parked on the project mutation fence. Only set while `.merging` and actually
+    /// waiting, so the header and Control panel can say why instead of an unexplained "Shipping…".
+    public private(set) var shipWaitReasons: [SessionID: String] = [:]
+    /// The longest an integration waits for its project's writer before failing with the holder
+    /// named. Above the longest bounded holder (a capture's 900 s budget), so only a wedge trips
+    /// it. Internal so tests can shorten it.
+    var projectWriterWaitTimeout: Duration = .seconds(15 * 60)
+    /// Per-session chain of landing-driven lock releases. Autoship's fenced release runs off the
+    /// merge-queue observer, so one slow release-head production cannot hold back every later
+    /// session's status; chaining keeps one session's releases in the order its landings happened.
+    @ObservationIgnored private var landedReleaseTasks: [SessionID: (token: UUID, task: Task<Void, Never>)] = [:]
     /// When a session's status last became a benign terminal (`.merged`/`.skipped`), so the
     /// Control panel can retire the row after `autoshipShippedTTL` and the list doesn't grow
     /// without bound. Cleared when the status leaves that state (new work) or the session is torn
@@ -2713,7 +2736,21 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         public struct Holder: Sendable, Equatable, Identifiable {
             public let sessionID: SessionID
             public let title: String
+            /// Set when the holder is a chat on another Mac this host can't currently reach: that
+            /// Mac's name, since when, and when its locks release on their own.
+            public var unreachable: Unreachable?
             public var id: String { sessionID.rawValue }
+
+            public init(sessionID: SessionID, title: String, unreachable: Unreachable? = nil) {
+                self.sessionID = sessionID
+                self.title = title
+                self.unreachable = unreachable
+            }
+        }
+        public struct Unreachable: Sendable, Equatable {
+            public let host: String
+            public let since: Date
+            public let releasesAt: Date
         }
         public let files: [String]
         public let holders: [Holder]
@@ -8680,30 +8717,144 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     ///
     /// A merge rewrites the project's *own* checkout: `WorktreeManager.integrate` commits the
     /// session worktree, may stash a dirty target tree, and moves the default branch. So the
-    /// writer wraps the whole controller call rather than the merge step inside it — and it
-    /// stays held across the fenced release-head calculation that follows, which reads the head
-    /// this merge just moved. Periodic capture, dispatch and session transfer are all shut out
-    /// for that window; another project is unaffected, because the writer is per project.
+    /// writer wraps the whole controller call rather than the merge step inside it — and on the
+    /// manual paths it stays held across the fenced release-head calculation that follows, which
+    /// reads the head this merge just moved. Periodic capture, dispatch and other integrations are
+    /// shut out for that window; another project is unaffected, because the writer is per project.
+    ///
+    /// It is the `.integration` lane, so a session transfer in the same project — which spends
+    /// its life waiting on the other Mac — never holds a merge back. What a transfer and this merge
+    /// could share is the integrating session itself, so `sessionID`'s exclusive session lease is
+    /// taken next, in the global project-then-session order: a chat that is moving is refused
+    /// (`IntegrationSessionMoving`) rather than merged out from under the move, and a move cannot
+    /// start while its chat is being merged.
+    ///
+    /// The wait for the writer is watched: `onWait` hears what the merge is parked behind (nil once
+    /// granted), and after `projectWriterWaitTimeout` it gives up with the holder named
+    /// (`ProjectWriterWaitTimedOut`) instead of waiting out a wedged lease forever.
     ///
     /// Without a node there is nothing to arbitrate and the body simply runs — the pre-fence
     /// behaviour every non-Hydrangea build and test already depends on.
     private func withProjectWriterLease<T>(
         forProject projectID: ProjectID,
+        session sessionID: SessionID,
         reason: String,
+        onWait: (@MainActor @Sendable (String?) -> Void)? = nil,
         _ body: () async throws -> T
     ) async throws -> T {
-        guard let fence = hydrangeaNode?.projectMutationFence else { return try await body() }
+        guard let node = hydrangeaNode else { return try await body() }
+        let fence = node.projectMutationFence
         let projectUUID = UUID(uuidString: projectID.rawValue)
             ?? HydrangeaService.derivedUUID(fromLegacyID: projectID.rawValue)
-        let lease = try await fence.acquireWriter(projectUUID: projectUUID, reason: reason)
+        let lease = try await acquireWatchedProjectWriter(
+            fence: fence, projectUUID: projectUUID, reason: reason, onWait: onWait)
+        let sessionLease: HydrangeaExclusiveSessionLease
         do {
-            let value = try await body()
+            sessionLease = try await node.transferClaimAuthority.acquireExclusiveSessionLease(
+                sessionID: sessionID, reason: reason)
+        } catch SessionTransferError.alreadyTransferring {
             await fence.releaseWriter(lease)
-            return value
+            throw IntegrationSessionMoving()
         } catch {
             await fence.releaseWriter(lease)
             throw error
         }
+        do {
+            let value = try await body()
+            await node.transferClaimAuthority.releaseExclusiveSessionLease(sessionLease)
+            await fence.releaseWriter(lease)
+            return value
+        } catch {
+            await node.transferClaimAuthority.releaseExclusiveSessionLease(sessionLease)
+            await fence.releaseWriter(lease)
+            throw error
+        }
+    }
+
+    /// The integrating chat is mid-move to another Mac; merging it now would race the move.
+    struct IntegrationSessionMoving: Error, CustomStringConvertible {
+        var description: String { "this chat is moving to another Mac" }
+    }
+
+    /// An integration gave up on its project's writer. `holder` says what still held it.
+    struct ProjectWriterWaitTimedOut: Error, CustomStringConvertible {
+        let holder: String
+        let timeout: Duration
+        var description: String {
+            "waited \(Int(timeout.components.seconds / 60)) minutes for \(holder) to finish with "
+                + "this project"
+        }
+    }
+
+    private enum ProjectWriterWait: Sendable {
+        case granted(HydrangeaProjectWriterLease)
+        case expired(String)
+    }
+
+    /// `fence.acquireWriter` on the integration lane, watched: reports what it is parked behind
+    /// while it waits, and fails with that holder after `projectWriterWaitTimeout`. A lease granted
+    /// in the same instant the deadline fires is released rather than leaked.
+    private func acquireWatchedProjectWriter(
+        fence: HydrangeaProjectMutationFence, projectUUID: UUID, reason: String,
+        onWait: (@MainActor @Sendable (String?) -> Void)?
+    ) async throws -> HydrangeaProjectWriterLease {
+        let timeout = projectWriterWaitTimeout
+        let outcome = try await withThrowingTaskGroup(of: ProjectWriterWait.self) { group in
+            group.addTask {
+                .granted(try await fence.acquireWriter(
+                    projectUUID: projectUUID, reason: reason, lane: .integration))
+            }
+            group.addTask {
+                let clock = ContinuousClock()
+                let deadline = clock.now.advanced(by: timeout)
+                var holder = Self.describeProjectWriterHolder(
+                    await fence.writerBlockers(projectUUID: projectUUID, lane: .integration))
+                // A grant within the first moment is the common case; saying nothing then keeps
+                // an uncontended ship from flashing a "waiting" line.
+                try await Task.sleep(for: min(.seconds(1), timeout))
+                while clock.now < deadline {
+                    holder = Self.describeProjectWriterHolder(
+                        await fence.writerBlockers(projectUUID: projectUUID, lane: .integration))
+                    await onWait?(holder)
+                    try await Task.sleep(for: min(.seconds(2), deadline - clock.now))
+                }
+                return .expired(holder ?? "another project operation")
+            }
+            guard let first = try await group.next() else {
+                throw CancellationError()
+            }
+            group.cancelAll()
+            if case .granted = first { return first }
+            while let late = try? await group.next() {
+                if case .granted(let lease) = late { await fence.releaseWriter(lease) }
+            }
+            return first
+        }
+        onWait?(nil)
+        switch outcome {
+        case .granted(let lease):
+            return lease
+        case .expired(let holder):
+            lockLog.notice("LOCKTRACE project-fence writer timed out project=\(projectUUID.uuidString, privacy: .public) reason=\(reason, privacy: .public) holder=\(holder, privacy: .public)")
+            throw ProjectWriterWaitTimedOut(holder: holder, timeout: timeout)
+        }
+    }
+
+    /// Human words for what an integration is parked behind, or nil when nothing holds the
+    /// project (the grant is imminent).
+    nonisolated static func describeProjectWriterHolder(
+        _ blockers: HydrangeaProjectWriterBlockers
+    ) -> String? {
+        if let reason = blockers.activeWriterReasons.first {
+            switch reason {
+            case "integrate-autoship": return "another chat's merge"
+            case "integrate-open-session": return "a merge started from this Mac"
+            case "integrate-remote": return "a merge started from another device"
+            default: return "a project operation (\(reason))"
+            }
+        }
+        if blockers.activeReaders > 0 { return "a Hydrangea backup of this project" }
+        return nil
     }
 
     /// The merge-queue integrator: perform one session's squash-merge, off the main loop.
@@ -8759,8 +8910,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // note when the session branch was pulled forward, and a `signed` note when the
             // host's signing config recorded a signature on the commit this merge created.
             let target = await shipTargetLabel(request.sessionID)
+            let shippingID = request.sessionID
             let result = try await withProjectWriterLease(
-                forProject: session.projectID, reason: "integrate-autoship"
+                forProject: session.projectID, session: shippingID, reason: "integrate-autoship",
+                onWait: { [weak self] holder in self?.setShipWaitReason(shippingID, holder) }
             ) {
                 try await controller.integrate(
                     strategy: request.strategy,
@@ -8790,9 +8943,23 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             case .conflicted(let paths):
                 return .conflicted(paths.map(\.path))
             }
+        } catch let moving as IntegrationSessionMoving {
+            // Not a failure of the work: the chat is leaving this Mac, and its next settled turn
+            // wherever it lands ships it as usual.
+            return .skipped("\(moving)")
         } catch {
             return .failed("\(error)")
         }
+    }
+
+    /// The single write path for `shipWaitReasons`. Only an in-flight ship can be waiting, so a
+    /// reason for a session the queue has already moved past is dropped.
+    private func setShipWaitReason(_ id: SessionID, _ holder: String?) {
+        guard let holder, case .merging = shipStatuses[id] else {
+            if shipWaitReasons[id] != nil { shipWaitReasons[id] = nil }
+            return
+        }
+        if shipWaitReasons[id] != holder { shipWaitReasons[id] = holder }
     }
 
     /// Whether a session has file changes worth shipping: files this chat contributed that
@@ -8961,6 +9128,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// so these dictionaries don't accumulate entries for sessions that no longer exist.
     private func forgetShipState(_ id: SessionID) {
         shipStatuses[id] = nil
+        shipWaitReasons[id] = nil
         shippedAt[id] = nil
         agentMergeShippedSessions.remove(id)
         editToolUseByPath[id] = nil
@@ -9141,7 +9309,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// so the chat shows what autoship did, and on a terminal outcome update the session
     /// (disable ship + surface error on conflict/failure).
     private func handleShipUpdate(_ update: ShipUpdate) async {
+        // The queue re-announces positions as it drains. A chat whose work the agent already
+        // merged itself still has its stale request in line (it will skip when reached); don't
+        // let that repaint a landed "Shipped" as "Queued to ship".
+        if case .queued = update.status, case .merged = shipStatuses[update.sessionID],
+           agentMergeShippedSessions.contains(update.sessionID) {
+            return
+        }
         setShipStatus(update.sessionID, update.status)
+        if case .merging = update.status {} else { setShipWaitReason(update.sessionID, nil) }
         lockLog.notice("LOCKTRACE ship session=\(update.sessionID.rawValue, privacy: .public) status=\(String(describing: update.status), privacy: .public)")
         let controller = controllers[update.sessionID]
         switch update.status {
@@ -9165,11 +9341,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 "\(NoteEvent.autoshipPrefix) merged into \(target) · \(commit.prefix(7))",
                 icon: "checkmark.seal", autoshipShipped: true)
             // Fenced release (§17.4): the base-history head covering the landed parent tip is
-            // produced synchronously here, before the release publishes — to the local
-            // manager, or over the wire when another host is the authority (§17.5).
-            await publishLockRelease(
-                update.sessionID, paths: nil,
-                requiredHeads: await landedRequiredHeads(for: update.sessionID))
+            // produced before the release publishes — to the local manager, or over the wire
+            // when another host is the authority (§17.5). Off this observer: producing that head
+            // is a project capture with a 900 s budget, and every later session's status (and
+            // its own release) would otherwise queue behind it.
+            scheduleLandedLockRelease(update.sessionID)
             // This work is now shipped (by the queue). Mark it so a follow-up agent sync-merge
             // observed in-container doesn't re-post a duplicate "merged by the agent" note;
             // cleared when the session edits again (`arbitrate`).
@@ -9464,6 +9640,31 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             await lockManager.release(sessionID, paths: paths, requiredHeads: requiredHeads)
         } else {
             await lockManager.releaseAll(sessionID, requiredHeads: requiredHeads)
+        }
+    }
+
+    /// Autoship's landing-driven release, run off the merge-queue observer and chained per session
+    /// so one session's releases still publish in the order its landings happened.
+    private func scheduleLandedLockRelease(_ sessionID: SessionID) {
+        let previous = landedReleaseTasks[sessionID]?.task
+        let token = UUID()
+        let task = Task { [weak self] in
+            await previous?.value
+            guard let self else { return }
+            await self.publishLockRelease(
+                sessionID, paths: nil,
+                requiredHeads: await self.landedRequiredHeads(for: sessionID))
+            if self.landedReleaseTasks[sessionID]?.token == token {
+                self.landedReleaseTasks[sessionID] = nil
+            }
+        }
+        landedReleaseTasks[sessionID] = (token, task)
+    }
+
+    /// Test seam: wait until every scheduled landing release has published.
+    func awaitLandedLockReleases() async {
+        while let pending = landedReleaseTasks.values.first?.task {
+            await pending.value
         }
     }
 
@@ -10077,9 +10278,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                     files.contains { ConflictDetector.pathsOverlap(held, $0) }
                 })
             else { return nil }
-            let title = summaries.first { $0.id == holder.session }?.title ?? ""
-            return LockWaitInfo.Holder(
-                sessionID: holder.session, title: title.isEmpty ? "another chat" : title)
+            return lockWaitHolder(holder.session)
         }
     }
 
@@ -10840,6 +11039,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             lastLockFenceRecheck = now()
             await lockManager.recheckFences()
         }
+        await expireUnreachableRemoteLockHoldersIfDue()
         for sid in await lockManager.sessionsHoldingLocks() {
             // Wire-arbitrated sessions (§17.5) hold locks HERE (this host is their authority)
             // but run — and land — on their own host, which detects the landing and proxies
@@ -10997,6 +11197,51 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         refreshLockWaits(raw)
     }
 
+    /// The dead-holder check (HYDRANGEA_SHARDING §17.5): a chat on another Mac that holds locks
+    /// here, on a Mac this host has not reached for `remoteLockHolderExpiry`, has its locks
+    /// released so the chats waiting on them can proceed. Throttled — the clock it advances is
+    /// minutes long, and the check reads the server's connection table.
+    private func expireUnreachableRemoteLockHoldersIfDue() async {
+        guard let node = hydrangeaNode else { return }
+        if let last = lastRemoteLockHolderCheck,
+           now().timeIntervalSince(last) < remoteLockHolderCheckInterval {
+            return
+        }
+        lastRemoteLockHolderCheck = now()
+        let expired = await node.expireUnreachableRemoteLockHolders(
+            now: now(), after: remoteLockHolderExpiry)
+        for holder in expired { recordRemoteLockHolderRelease(holder, takenOver: false) }
+        unreachableLockHolders = await node.unreachableRemoteLockHolders()
+    }
+
+    private func recordRemoteLockHolderRelease(
+        _ holder: HydrangeaExpiredRemoteLockHolder, takenOver: Bool
+    ) {
+        let host = meshHostLabel(holder.deviceID)
+        let minutes = max(0, Int(now().timeIntervalSince(holder.unreachableSince) / 60))
+        let why = takenOver
+            ? "taken over by the user"
+            : "\(host) unreachable for \(minutes) min"
+        lockLog.notice("LOCKTRACE remote-holder released session=\(holder.sessionID.rawValue, privacy: .public) device=\(holder.deviceID, privacy: .public) paths=\(holder.paths.joined(separator: ","), privacy: .public) reason=\(why, privacy: .public)")
+        meshDiag(.peer, level: .warning,
+            "released file locks held by a chat on \(host) (\(why))",
+            detail: holder.paths.prefix(5).joined(separator: ", "))
+        unreachableLockHolders[holder.sessionID] = nil
+    }
+
+    /// "Take over now": release a chat's locks that are blocking `waiter`, without waiting out the
+    /// dead-holder expiry. A holder on an unreachable Mac is released at the authority; anything
+    /// else falls back to the ordinary manual release.
+    public func takeOverLocks(from holderID: SessionID) async {
+        if let node = hydrangeaNode,
+           let released = await node.takeOverRemoteLockHolder(holderID, now: now()) {
+            recordRemoteLockHolderRelease(released, takenOver: true)
+        } else {
+            await forceReleaseLocks(holderID)
+        }
+        await reconcileLocks()
+    }
+
     /// Re-derive every parked chat's `LockWaitInfo` from the live lock table, dropping the ones
     /// no longer queued.
     ///
@@ -11032,6 +11277,20 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// The sessions in `holds` (a `rawState` snapshot) whose held paths overlap `files` in
     /// `domain` — the same contention test as `contendedHolders`, but off an already-taken
     /// snapshot so a reconcile pass needn't hop back into the lock actor per waiter.
+    /// One named blocker for a contention banner, with its Mac's reachability when it is a chat on
+    /// a Mac this host can't reach.
+    private func lockWaitHolder(_ session: SessionID) -> LockWaitInfo.Holder {
+        let title = summaries.first { $0.id == session }?.title ?? ""
+        let unreachable = unreachableLockHolders[session].map {
+            LockWaitInfo.Unreachable(
+                host: meshHostLabel($0.deviceID), since: $0.unreachableSince,
+                releasesAt: $0.unreachableSince.addingTimeInterval(remoteLockHolderExpiry))
+        }
+        return LockWaitInfo.Holder(
+            sessionID: session, title: title.isEmpty ? "another chat" : title,
+            unreachable: unreachable)
+    }
+
     private func holders(
         in holds: [HydrangeaLockManager.RawHold], domain: LockDomain, overlapping files: [String],
         excluding: SessionID
@@ -11044,11 +11303,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             .filter { _, held in
                 held.contains { path in files.contains { ConflictDetector.pathsOverlap(path, $0) } }
             }
-            .map { session, _ in
-                let title = summaries.first { $0.id == session }?.title ?? ""
-                return LockWaitInfo.Holder(
-                    sessionID: session, title: title.isEmpty ? "another chat" : title)
-            }
+            .map { session, _ in lockWaitHolder(session) }
             // Stable order, matching `contendedHolders` — a dictionary walk alone would let the
             // banner reshuffle its holder names between otherwise identical passes.
             .sorted { $0.sessionID.rawValue < $1.sessionID.rawValue }
@@ -11740,7 +11995,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             }
             autoship.append(AutoshipEntry(
                 id: id, title: session.title, target: await shipTargetLabel(id), status: status,
-                isPush: await isPushDestination(id)))
+                isPush: await isPushDestination(id), waitingFor: shipWaitReasons[id]))
         }
         autoship.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
 
@@ -12163,6 +12418,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             guard let input = hydrangeaProjectInput(for: project) else { continue }
             roots[input.uuid] = project.rootPath
         }
+        // The fold keeps a path's newest fenced release until that path is next acquired, so it
+        // accumulates every release this Mac's own chats ever published. Those are answered by
+        // this Mac's own lock table (folded in below from `allReleasingLocations`), which clears
+        // a fence the moment it is satisfied; re-proving each historical one here cost a fence
+        // check — git spawns and a "fence refused" log line — per row per snapshot, forever.
+        // Only releases authored elsewhere need the fold's answer, and each distinct head set is
+        // evaluated once per snapshot.
+        let localDeviceID = hydrangeaOwnerDeviceIDProvider.value()
+        var fenceVerdicts: [[String]: Bool] = [:]
         for project in sidebarProjects where project.isNucleicControlled {
             let projectUUID = UUID(uuidString: project.id.rawValue)
                 ?? HydrangeaService.derivedUUID(fromLegacyID: project.id.rawValue)
@@ -12202,8 +12466,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                     }
                 }
                 for (path, fence) in domain.releasing {
-                    let satisfied = await hydrangeaNode?.diagnostics.lockFenceSatisfied(
-                        fence.requiredHeads, projectRoots: roots) ?? false
+                    if let localDeviceID, fence.deviceID == localDeviceID { continue }
+                    let key = fence.requiredHeads.map(\.manifestID).sorted()
+                    let satisfied: Bool
+                    if let known = fenceVerdicts[key] {
+                        satisfied = known
+                    } else {
+                        satisfied = await hydrangeaNode?.diagnostics.lockFenceSatisfied(
+                            fence.requiredHeads, projectRoots: roots) ?? false
+                        fenceVerdicts[key] = satisfied
+                    }
                     if !satisfied {
                         releasing.insert(LockLocation(
                             projectID: project.id, projectName: project.name,
@@ -15920,6 +16192,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // against a head no longer current.
             let result = try await withProjectWriterLease(
                 forProject: await controller.snapshot.session.projectID,
+                session: sessionID,
                 reason: "integrate-open-session"
             ) { () -> IntegrationResult in
                 let result = try await controller.integrate(strategy: strategy)
@@ -24319,11 +24592,20 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// The lock-contention card as published: what the chat is parked on, while it is.
     public func lockWaitFacet(for id: SessionID) -> NucleicLockWaitFacet? {
         guard let wait = lockWaits[id] else { return nil }
+        func ms(_ date: Date) -> Int64 { Int64((date.timeIntervalSince1970 * 1000).rounded()) }
+        let unreachable = wait.holders.compactMap { holder in
+            holder.unreachable.map {
+                NucleicLockWaitFacet.UnreachableHolder(
+                    sessionID: holder.sessionID.rawValue, title: holder.title, host: $0.host,
+                    sinceMs: ms($0.since), releasesAtMs: ms($0.releasesAt))
+            }
+        }
         return NucleicLockWaitFacet(
             files: wait.files,
             holders: wait.holders.map(\.title),
-            sinceMs: Int64((wait.since.timeIntervalSince1970 * 1000).rounded()),
-            deadlocked: isSessionInFileLockDeadlock(id))
+            sinceMs: ms(wait.since),
+            deadlocked: isSessionInFileLockDeadlock(id),
+            unreachableHolders: unreachable.isEmpty ? nil : unreachable)
     }
 
     /// The lock queue moved for some chats: republish their summaries so the `waitingForAccess`
@@ -24422,8 +24704,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     }
 }
 
-/// A session that arrived from a peer Mac but was stranded at `.ready` when this Mac relaunched
-/// mid-transfer (mesh P5) — what the "Interrupted arrivals" recovery UI renders per stranded chat.
+/// A session that arrived from a peer Mac but was stranded at `.ready` — this Mac relaunched
+/// mid-transfer, or the source stopped answering before it committed (mesh P5) — what the
+/// "Interrupted arrivals" recovery UI renders per stranded chat.
 public struct ArrivedTransferPrompt: Sendable, Equatable, Identifiable {
     public var id: String { transferID }
     public let transferID: String
@@ -25233,12 +25516,29 @@ extension AppStore: SyncHostBridge {
     }
 
     public func activateTransferredSession(_ activation: TransferDestinationActivation) async {
+        // A late commit resolves a stranded arrival the user hadn't answered yet.
+        pendingArrivedTransfers.removeAll { $0.transferID == activation.manifest.transferID }
         guard let session = try? await database.loadSession(id: activation.manifest.record.sessionID)
         else { return }
         await activateTransferredSession(session)
     }
 
+    /// A staged arrival whose source went quiet before committing: offer "Activate anyway /
+    /// Discard" now, the same prompt a relaunch would raise, instead of leaving the chat in limbo.
+    public func inboundTransferStranded(_ transfer: TransferRecoverableInboundTransfer) async {
+        guard !pendingArrivedTransfers.contains(where: { $0.transferID == transfer.transferID })
+        else { return }
+        pendingArrivedTransfers.append(ArrivedTransferPrompt(
+            transferID: transfer.transferID, title: transfer.title,
+            sourceDeviceID: transfer.sourceDeviceID))
+        meshDiag(.transfer, level: .warning,
+            "transfer in: \"\(transfer.title)\" is staged but \(meshHostLabel(transfer.sourceDeviceID)) "
+                + "stopped answering before committing it — waiting for you to activate or discard")
+    }
+
     public func discardTransferredSession(_ discard: TransferDestinationDiscard) async throws {
+        // A late cancel (or the user's discard) resolves a stranded arrival's prompt too.
+        pendingArrivedTransfers.removeAll { $0.transferID == discard.manifest.transferID }
         let manifest = discard.manifest
         let projectRoot = projectsByID[manifest.project.projectID]
             .map { URL(fileURLWithPath: $0.rootPath, isDirectory: true) }
@@ -26942,6 +27242,7 @@ extension AppStore: SyncHostBridge {
             // checkout exactly as the sidebar's does, release-head read included.
             try await withProjectWriterLease(
                 forProject: await controller.snapshot.session.projectID,
+                session: id,
                 reason: "integrate-remote"
             ) {
                 let result = try await controller.integrate(strategy: strategy)

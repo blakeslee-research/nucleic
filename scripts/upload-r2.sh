@@ -138,6 +138,12 @@ else
     echo "upload-r2: could not read the existing R2 appcast (public host returned HTTP $status)" >&2
     echo "  The feed IS published, so the bucket read itself failed. wrangler said:" >&2
     while IFS= read -r line; do echo "  | $line" >&2; done <"$READ_LOG"
+    if grep -q 'Authentication error\|code":10000' "$READ_LOG"; then
+      echo "  A 403 'Authentication error' means wrangler is signed in to a Cloudflare account that does" >&2
+      echo "  not own bucket '$BUCKET' (see the 'logged in ... email' line above). Switch accounts:" >&2
+      echo "    wrangler logout && wrangler login      # sign in as the account that owns the bucket" >&2
+      echo "  (if that login has several accounts, also set CLOUDFLARE_ACCOUNT_ID to the right one)" >&2
+    fi
     echo "  Most often this is auth: run 'wrangler login', or set CLOUDFLARE_API_TOKEN to a token" >&2
     echo "  with R2 read+write on bucket '$BUCKET'. Then re-run: scripts/upload-r2.sh $CHANNEL" >&2
     exit 1

@@ -135,7 +135,10 @@ struct NucleicFacetTests {
             waitingForAccess: true,
             lockWait: NucleicLockWaitFacet(
                 files: ["a.swift"], holders: ["Other chat"], sinceMs: 1_700_000_000_000,
-                deadlocked: true),
+                deadlocked: true,
+                unreachableHolders: [NucleicLockWaitFacet.UnreachableHolder(
+                    sessionID: "s-remote", title: "Other chat", host: "atlas",
+                    sinceMs: 1_700_000_000_000, releasesAtMs: 1_700_000_900_000)]),
             pullRequestBase: "dev")
 
         let map = NucleicFacetCodec.setting(facet, namespace: NucleicFacetNamespace.session)

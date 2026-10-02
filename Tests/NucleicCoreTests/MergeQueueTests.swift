@@ -127,6 +127,31 @@ struct MergeQueueTests {
         #expect(seen.last == .conflicted(["a.txt"]))
     }
 
+    @Test func waitingRequestsHearTheirNewPositionAsTheQueueDrains() async throws {
+        let queue = MergeQueue()
+        let gate = Gate()
+        await queue.setIntegrator { req in
+            if req.sessionID.rawValue == "s1" { await gate.wait() }
+            return .merged(commit: req.sessionID.rawValue)
+        }
+        let stream = await queue.updates()
+        #expect(await queue.enqueue(request("s1")))
+        #expect(await queue.enqueue(request("s2")))
+        #expect(await queue.enqueue(request("s3")))
+        await gate.open()
+
+        var s3: [ShipStatus] = []
+        for await update in stream where update.sessionID.rawValue == "s3" {
+            s3.append(update.status)
+            if update.status.isTerminal { break }
+        }
+        // Two ahead at enqueue, one ahead once s1 lands, then its own merge — never a stale
+        // "2 ahead" while it is next in line.
+        #expect(s3.prefix(2) == [.queued(position: 2), .queued(position: 1)])
+        #expect(s3.contains(.merging))
+        #expect(s3.last == .merged(commit: "s3"))
+    }
+
     @Test func missingIntegratorReportsFailure() async throws {
         let queue = MergeQueue()  // no integrator attached
         let stream = await queue.updates()

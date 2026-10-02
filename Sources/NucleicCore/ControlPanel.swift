@@ -130,13 +130,20 @@ public struct AutoshipEntry: Identifiable, Sendable, Equatable {
     /// Whether this session's ship destination publishes its own branch rather than merging
     /// (`ShipDestination.push`) — the row's verb and glyph follow it.
     public let isPush: Bool
+    /// While `.merging`: what the merge is parked behind (`AppStore.shipWaitReasons`), or nil
+    /// when it is actually running.
+    public let waitingFor: String?
 
-    public init(id: SessionID, title: String, target: String, status: ShipStatus?, isPush: Bool = false) {
+    public init(
+        id: SessionID, title: String, target: String, status: ShipStatus?, isPush: Bool = false,
+        waitingFor: String? = nil
+    ) {
         self.id = id
         self.title = title
         self.target = target
         self.status = status
         self.isPush = isPush
+        self.waitingFor = waitingFor
     }
 }
 

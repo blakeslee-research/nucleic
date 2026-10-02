@@ -61,6 +61,8 @@ extension HydrangeaLockAuthority {
         // (device + project) for its events, AND the authorization record a later release checks.
         remoteLockSessions[sid] = RemoteLockSession(
             deviceID: deviceID, projectUUID: request.projectUUID)
+        // A holder that comes back after its locks expired arbitrates afresh, like any chat.
+        expiredRemoteSessions[sid] = nil
         switch await engine.acquire(sid, domain: LockDomain(request.domainRef), files: paths) {
         case .granted, .grantedNeedsReground, .updateConflict:
             // Update-on-grant/re-ground run on the session's own host against its worktree;
@@ -87,6 +89,17 @@ extension HydrangeaLockAuthority {
         // The in-memory binding is the fast path. After an authority process restart the lock
         // engine and replicated fold are restored but this map is not; recover the authenticated
         // origin from the ledger rather than making every legitimate release permanently fail.
+        // Its locks already expired while its device was unreachable (`expireUnreachableHolders`):
+        // there is nothing left to release, and refusing would leave the returning host retrying
+        // this release forever. Acknowledged only from the device that held them.
+        if remoteLockSessions[sid] == nil, let expired = expiredRemoteSessions[sid],
+           expired.deviceID == deviceID, expired.projectUUID == request.projectUUID,
+           await engine.heldPaths(sid).isEmpty
+        {
+            expiredRemoteSessions[sid] = nil
+            lockAuthorityLog.notice("LOCKTRACE wire-release ACK(expired) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public)")
+            return true
+        }
         let origin: RemoteLockSession?
         if let live = remoteLockSessions[sid] {
             origin = live
@@ -237,4 +250,64 @@ extension HydrangeaNode {
         guard let lockAuthority else { return false }
         return await lockAuthority.sessionIsRemote(sessionID)
     }
+
+    /// The devices this host can reach right now: those connected to its server plus those its
+    /// client is connected to. Nil — no committed server — is "not knowable", which never starts a
+    /// dead-holder clock.
+    func reachableMeshDeviceIDs() async -> Set<String>? {
+        guard let committed = currentCommittedServer() else { return nil }
+        let inbound = await committed.host.connectedDeviceIDs()
+        let outbound = Set(peerSnapshot?.peers.filter(\.connected).map(\.deviceID) ?? [])
+        return inbound.union(outbound)
+    }
+
+    /// One dead-holder pass (see `HydrangeaLockAuthority.expireUnreachableHolders`): release the
+    /// locks of every remote session whose device has been unreachable for `after`.
+    public func expireUnreachableRemoteLockHolders(
+        now: Date, after: TimeInterval
+    ) async -> [HydrangeaExpiredRemoteLockHolder] {
+        guard let lockAuthority, let reachable = await reachableMeshDeviceIDs() else { return [] }
+        return await lockAuthority.expireUnreachableHolders(
+            reachable: reachable, now: now, after: after
+        ).map(HydrangeaExpiredRemoteLockHolder.init)
+    }
+
+    /// Release a remote holder's locks now ("Take over now"). Nil when it isn't one here.
+    public func takeOverRemoteLockHolder(
+        _ sessionID: SessionID, now: Date
+    ) async -> HydrangeaExpiredRemoteLockHolder? {
+        guard let lockAuthority else { return nil }
+        return await lockAuthority.takeOverRemoteHolder(sessionID, now: now)
+            .map(HydrangeaExpiredRemoteLockHolder.init)
+    }
+
+    /// Remote holders whose device is unreachable right now, keyed by session.
+    public func unreachableRemoteLockHolders() async -> [SessionID: HydrangeaUnreachableLockHolder] {
+        guard let lockAuthority else { return [:] }
+        return await lockAuthority.unreachableHolders().mapValues {
+            HydrangeaUnreachableLockHolder(deviceID: $0.deviceID, unreachableSince: $0.since)
+        }
+    }
+}
+
+/// A remote chat's locks that were released because its device stayed unreachable (or the user
+/// took them over).
+public struct HydrangeaExpiredRemoteLockHolder: Sendable, Equatable {
+    public let sessionID: SessionID
+    public let deviceID: String
+    public let paths: [String]
+    public let unreachableSince: Date
+
+    init(_ holder: HydrangeaLockAuthority.ExpiredHolder) {
+        sessionID = holder.sessionID
+        deviceID = holder.deviceID
+        paths = holder.paths
+        unreachableSince = holder.unreachableSince
+    }
+}
+
+/// A remote lock holder whose device can't be reached, and since when.
+public struct HydrangeaUnreachableLockHolder: Sendable, Equatable {
+    public let deviceID: String
+    public let unreachableSince: Date
 }

@@ -351,6 +351,98 @@ struct AppStoreHydrangeaPersistenceTests {
         await fence.releaseReader(readmitted)
     }
 
+    /// One fenced-integrate fixture: a project with one idle session that has a change to land.
+    private func fencedIntegrateFixture(
+        _ fixture: AppStoreHydrangeaFixture, name: String
+    ) async throws -> (
+        store: AppStore, fence: HydrangeaProjectMutationFence,
+        authority: HydrangeaTransferClaimAuthority, projectUUID: UUID, sessionID: SessionID
+    ) {
+        let store = fixture.store
+        _ = store.hydrangeaNodeForStart(additionalListeners: [])
+        let node = try #require(await store.hydrangeaNode)
+        let project = try #require(await store.addProject(
+            name: name, rootPath: fixture.repo.root, defaultBranch: "main"))
+        let projectUUID = try #require(UUID(uuidString: project.id.rawValue))
+        let sessionID = try await store.createSession(in: project, title: "ship it", prompt: "go")
+        store.openSessionID = sessionID
+        #expect(await hydrangeaEventually {
+            await MainActor.run {
+                store.summaries.first { $0.id == sessionID }?.status == .awaitingInput
+            }
+        })
+        let worktree = try #require(await store.liveSnapshot(sessionID)?.session.worktreePath)
+        try "\(name)\n".write(
+            toFile: (worktree as NSString).appendingPathComponent("\(name).txt"),
+            atomically: true, encoding: .utf8)
+        return (
+            store, await node.projectMutationFence, await node.transferClaimAuthority,
+            projectUUID, sessionID)
+    }
+
+    /// The incident behind the lane split: a session move that never got an answer held the
+    /// project writer, and every merge in the project parked behind it indefinitely.
+    @Test("a session move holding its project never holds back a merge")
+    func integrateIsNotBlockedByASessionTransferWriter() async throws {
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        let f = try await fencedIntegrateFixture(fixture, name: "lane-split")
+        let move = try await f.fence.acquireWriter(
+            projectUUID: f.projectUUID, reason: "session-transfer-outbound",
+            lane: .sessionTransfer)
+
+        guard case .clean = await f.store.integrateOpenSession(strategy: .squash) else {
+            Issue.record("expected the merge to land while the move holds its lane")
+            await f.fence.releaseWriter(move)
+            return
+        }
+        await f.fence.releaseWriter(move)
+    }
+
+    @Test("a chat that is mid-move is refused rather than merged out from under the move")
+    func integrateRefusesASessionThatIsBeingTransferred() async throws {
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        let f = try await fencedIntegrateFixture(fixture, name: "moving")
+        let (claim, _) = try await f.authority.acquireTransfer(
+            sessionID: f.sessionID, transferID: "move-in-flight")
+
+        #expect(await f.store.integrateOpenSession(strategy: .squash) == nil)
+        #expect(f.store.lastError?.contains("moving to another Mac") == true)
+        // The refusal released the project writer it took first.
+        let readmitted = await f.fence.tryAcquireReaders(projectUUIDs: [f.projectUUID])
+        #expect(readmitted.projectUUIDs == [f.projectUUID])
+        await f.fence.releaseReader(readmitted)
+        _ = await f.authority.releaseTransfer(claim)
+    }
+
+    @Test("a merge parked on a wedged project fence gives up and names the holder")
+    func integrateTimesOutNamingWhatHoldsTheProject() async throws {
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        let f = try await fencedIntegrateFixture(fixture, name: "wedged")
+        f.store.projectWriterWaitTimeout = .milliseconds(300)
+        let capture = await f.fence.tryAcquireReaders(projectUUIDs: [f.projectUUID])
+
+        #expect(await f.store.integrateOpenSession(strategy: .squash) == nil)
+        let error = f.store.lastError ?? ""
+        #expect(error.contains("a Hydrangea backup of this project"))
+        // The abandoned waiter is gone: once the holder lets go, nothing is left queued.
+        #expect(!(await f.fence.hasPendingWriter(projectUUID: f.projectUUID)))
+        await f.fence.releaseReader(capture)
+    }
+
+    @Test func describeProjectWriterHolderNamesEachHolder() {
+        #expect(AppStore.describeProjectWriterHolder(.init(
+            activeReaders: 0, activeWriterReasons: ["integrate-autoship"], queuedAhead: []))
+            == "another chat's merge")
+        #expect(AppStore.describeProjectWriterHolder(.init(
+            activeReaders: 2, activeWriterReasons: [], queuedAhead: ["integrate-remote"]))
+            == "a Hydrangea backup of this project")
+        #expect(AppStore.describeProjectWriterHolder(.init(
+            activeReaders: 0, activeWriterReasons: [], queuedAhead: [])) == nil)
+    }
+
     private func canonical<T: Encodable>(_ value: T) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
