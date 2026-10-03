@@ -191,10 +191,14 @@ private struct RemoteFileTree: View {
                             isDirectory: child.isDir, depth: depth + 1,
                             selection: $selection, onOpenInPane: onOpenInPane)
                     }
+                    if children.isEmpty { note("Empty folder") }
                     if truncated { note("Showing the first \(children.count) entries.") }
                 } else if let failure {
                     note(failure, warning: true)
-                } else if loading {
+                } else {
+                    // Shown before the first listing starts, not only while it runs: the root
+                    // has no row of its own, and an empty view in a LazyVStack is never realized,
+                    // so the `.task` below that starts the listing would never fire.
                     note("Listing…", progress: true)
                 }
             }
