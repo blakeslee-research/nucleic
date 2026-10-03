@@ -141,6 +141,7 @@ public actor CodexExecBackend: AgentBackend {
             allowLinuxVMExec: resume.allowLinuxVMExec,
             allowLinuxVMComputer: resume.allowLinuxVMComputer,
             allowAgentContainers: resume.allowAgentContainers,
+            vmShareRoots: resume.vmShareRoots,
             orchestraActive: resume.orchestraActive,
             orchestraWorkerSpawner: resume.orchestraWorkerSpawner,
             blockingWorkerSpawner: resume.blockingWorkerSpawner,

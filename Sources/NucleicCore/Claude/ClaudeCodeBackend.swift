@@ -881,6 +881,8 @@ public actor ClaudeCodeBackend: AgentBackend {
     private var linuxVMComputerAllowed = false
     /// Name of the Linux VM the current session booted (for the `finished` callback).
     private var activeLinuxVMName: String?
+    /// The run's project directories (`run.vmShareRoots`) the session VMs share beside the worktree.
+    private var vmShareRoots: [String] = []
     /// Background poller that keeps the Hydrashell Viewer current while a VM is running (docs/HYDRASHELL.md
     /// §6.2). Started the first time this session activates a VM; cancelled on ``shutdown()``.
     private var vmShellDrainTask: Task<Void, Never>?
@@ -1109,6 +1111,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         // Its handler is the sole gate (every call surfaces an approval, never auto-approved) and,
         // once granted, boots/reuses this session's isolated macOS VM and runs the command through
         // its vsock agent — the Mac-native, per-agent alternative to shared-host `host_exec`.
+        vmShareRoots = run.vmShareRoots
         if run.allowMacVMExec, macVMManager != nil {
             let hostWorktree = run.worktree
             await server.registerMacVMExec(token: token) { [weak self] call in
@@ -1459,6 +1462,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             allowLinuxVMExec: resume.allowLinuxVMExec,
             allowLinuxVMComputer: resume.allowLinuxVMComputer,
             allowAgentContainers: resume.allowAgentContainers,
+            vmShareRoots: resume.vmShareRoots,
             orchestraActive: resume.orchestraActive,
             orchestraWorkerSpawner: resume.orchestraWorkerSpawner,
             blockingWorkerSpawner: resume.blockingWorkerSpawner,
@@ -4180,6 +4184,15 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// `host_exec`. For the same reason the VM is disposable and can't escape onto the shared host,
     /// **Auto mode approves every call without prompting**; interactive sessions surface an explicit
     /// approval unless the user already chose "Allow for this session".
+    /// The shares every session VM spec carries: the project root and worktree base at their host
+    /// paths (so git works in the guest), or the worktree alone without a project. Every spec builder
+    /// must use this one list — the shares are fixed at boot, and a saved state only restores into an
+    /// identical configuration.
+    private func vmMounts(worktree: String) -> [MacVMSpec.Mount] {
+        MacVMSpec.sessionMounts(
+            MacVMSpec.sessionShareDirectories(worktree: worktree, projectDirectories: vmShareRoots))
+    }
+
     private func handleMacVMExecCall(
         _ call: MCPApprovalServer.MacVMExecCall, hostWorktree: String
     ) async -> MCPApprovalServer.MacVMExecReply {
@@ -4229,7 +4242,6 @@ public actor ClaudeCodeBackend: AgentBackend {
             return .denied(message: "No active session for the macOS VM.")
         }
         let vmName = MacVMManager.vmName(for: sid)
-        let shareName = "workspace"
         // Boot mounts the custom-tagged share directly here and fails readiness if attachment fails.
         let guestWorkdir = hostWorktree
         // Honor the user's configured per-session VM resources + SSH account (Settings ▸ Virtual
@@ -4238,7 +4250,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             name: vmName,
             cpus: MacVMSettings.vmCPUs,
             memoryGiB: MacVMSettings.vmMemoryGiB,
-            mounts: [MacVMSpec.Mount(host: hostWorktree, name: shareName, readOnly: false)],
+            mounts: vmMounts(worktree: hostWorktree),
             workdir: guestWorkdir,
             sshUser: MacVMSettings.sshUser,
             computerUse: macVMComputerAllowed)
@@ -4307,12 +4319,11 @@ public actor ClaudeCodeBackend: AgentBackend {
             return .denied(message: "No active session for the macOS VM.")
         }
         let vmName = MacVMManager.vmName(for: sid)
-        let shareName = "workspace"
         let spec = MacVMSpec(
             name: vmName,
             cpus: MacVMSettings.vmCPUs,
             memoryGiB: MacVMSettings.vmMemoryGiB,
-            mounts: [MacVMSpec.Mount(host: hostWorktree, name: shareName, readOnly: false)],
+            mounts: vmMounts(worktree: hostWorktree),
             workdir: hostWorktree,  // the re-created identical host path (see MacVMEngine+HostPaths)
             sshUser: MacVMSettings.sshUser,
             computerUse: macVMComputerAllowed)
@@ -4354,7 +4365,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             name: vmName,
             cpus: MacVMSettings.vmCPUs,
             memoryGiB: MacVMSettings.vmMemoryGiB,
-            mounts: [MacVMSpec.Mount(host: hostWorktree, name: "workspace", readOnly: false)],
+            mounts: vmMounts(worktree: hostWorktree),
             workdir: hostWorktree,  // the re-created identical host path (see MacVMEngine+HostPaths)
             sshUser: MacVMSettings.sshUser,
             computerUse: macVMComputerAllowed)
@@ -4438,12 +4449,11 @@ public actor ClaudeCodeBackend: AgentBackend {
             return .denied(message: "No active session for the macOS VM.")
         }
         let vmName = MacVMManager.vmName(for: sid)
-        let shareName = "workspace"
         let spec = MacVMSpec(
             name: vmName,
             cpus: MacVMSettings.vmCPUs,
             memoryGiB: MacVMSettings.vmMemoryGiB,
-            mounts: [MacVMSpec.Mount(host: hostWorktree, name: shareName, readOnly: false)],
+            mounts: vmMounts(worktree: hostWorktree),
             workdir: hostWorktree,  // the re-created identical host path (see MacVMEngine+HostPaths)
             sshUser: MacVMSettings.sshUser,
             computerUse: macVMComputerAllowed)
@@ -4507,12 +4517,11 @@ public actor ClaudeCodeBackend: AgentBackend {
         // the matching `finished` runs only when this handler returns — i.e. after the user is done — so
         // the VM stays alive for the whole hand-off.
         let vmName = MacVMManager.vmName(for: sid)
-        let shareName = "workspace"
         let spec = MacVMSpec(
             name: vmName,
             cpus: MacVMSettings.vmCPUs,
             memoryGiB: MacVMSettings.vmMemoryGiB,
-            mounts: [MacVMSpec.Mount(host: hostWorktree, name: shareName, readOnly: false)],
+            mounts: vmMounts(worktree: hostWorktree),
             workdir: hostWorktree,  // the re-created identical host path (see MacVMEngine+HostPaths)
             sshUser: MacVMSettings.sshUser,
             computerUse: macVMComputerAllowed)
@@ -4621,12 +4630,14 @@ public actor ClaudeCodeBackend: AgentBackend {
             return .denied(message: "No active session for the Linux VM.")
         }
         let vmName = MacVMManager.linuxVMName(for: sid)
-        let shareName = "workspace"
         // The Linux base does NOT automount virtiofs (its fstab carries only root — see
         // guest/linux-base/bootstrap/init), so mount the session share on demand and run from it.
         // `nucleicshare` is the fixed virtiofs tag both sides agree on (MacVMEngine+LinuxConfig).
         let guestMountRoot = "/mnt/nucleic"
-        let sharePath = "\(guestMountRoot)/\(shareName)"
+        let mounts = vmMounts(worktree: hostWorktree)
+        // Where the worktree sits inside the share root (under the project-root share, not its own).
+        let sharePath = MacVMSpec.linuxSharePath(
+            for: hostWorktree, mounts: mounts, shareRoot: guestMountRoot) ?? guestMountRoot
         // Run from the re-created **identical host path** — host-path re-creation bind-mounts the share
         // there at boot (see MacVMEngine+HostPaths), so artifacts that hardcode it resolve — falling
         // back to the share path then the mount root, since that re-creation is best-effort.
@@ -4636,7 +4647,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             os: .linux,
             cpus: MacVMSettings.vmCPUs,
             memoryGiB: MacVMSettings.vmMemoryGiB,
-            mounts: [MacVMSpec.Mount(host: hostWorktree, name: shareName, readOnly: false)],
+            mounts: mounts,
             workdir: guestWorkdir,
             sshUser: MacVMSettings.sshUser,
             computerUse: linuxVMComputerAllowed)
@@ -4766,13 +4777,12 @@ public actor ClaudeCodeBackend: AgentBackend {
             return .denied(message: "No active session for the Linux VM.")
         }
         let vmName = MacVMManager.linuxVMName(for: sid)
-        let shareName = "workspace"
         let spec = MacVMSpec(
             name: vmName,
             os: .linux,
             cpus: MacVMSettings.vmCPUs,
             memoryGiB: MacVMSettings.vmMemoryGiB,
-            mounts: [MacVMSpec.Mount(host: hostWorktree, name: shareName, readOnly: false)],
+            mounts: vmMounts(worktree: hostWorktree),
             workdir: hostWorktree,  // the re-created identical host path (see MacVMEngine+HostPaths)
             sshUser: MacVMSettings.sshUser,
             computerUse: linuxVMComputerAllowed)
@@ -4815,7 +4825,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             os: .linux,
             cpus: MacVMSettings.vmCPUs,
             memoryGiB: MacVMSettings.vmMemoryGiB,
-            mounts: [MacVMSpec.Mount(host: hostWorktree, name: "workspace", readOnly: false)],
+            mounts: vmMounts(worktree: hostWorktree),
             workdir: hostWorktree,  // the re-created identical host path (see MacVMEngine+HostPaths)
             sshUser: MacVMSettings.sshUser,
             computerUse: linuxVMComputerAllowed)

@@ -18,6 +18,13 @@ private let hostPathLog = Logger(subsystem: "com.nucleic", category: "macvm.host
 //
 // The script is idempotent (safe on every boot / restore). A macOS failure is boot-fatal because there
 // is deliberately no second `/Volumes` copy to fall back to; Linux retains its best-effort fallback.
+//
+// A guest restored from saved state needs more than idempotence. Its virtiofs client still holds the
+// node IDs the pre-suspend device handed out, and the restored device does not honor them: every path
+// the guest had looked up before the save answers ENOENT (reproduced on macOS — files the agent just
+// edited, whole source directories, while never-visited paths still resolve). The mount is still
+// listed, so the idempotent script would skip it. `forceRemount` unmounts and remounts each share so
+// the guest starts from a fresh node table against the live host tree.
 
 #if arch(arm64)
 extension MacVMEngine {
@@ -57,7 +64,12 @@ extension MacVMEngine {
 
     /// Build the idempotent shell snippet that re-creates each opted-in mount's original host path.
     /// Pure, so the safety and quoting rules are unit-testable.
-    static func hostPathRecreationScript(os: GuestOS, mounts: [MacVMSpec.Mount]) -> String? {
+    ///
+    /// `forceRemount` (set after a restore from saved state) first unmounts each share that is still
+    /// mounted, so the ordinary path below mounts it afresh instead of keeping the stale one.
+    static func hostPathRecreationScript(
+        os: GuestOS, mounts: [MacVMSpec.Mount], forceRemount: Bool = false
+    ) -> String? {
         // Keep each mount's original index: it is part of the matching custom device tag on macOS.
         let targets = mounts.enumerated().filter { _, m in
             switch os {
@@ -72,8 +84,13 @@ extension MacVMEngine {
 
         switch os {
         case .macOS:
-            // Migrate only our legacy symlink. Never hide unrelated guest state beneath a mount.
+            // Migrate only our legacy symlink. Never hide unrelated guest state beneath a mount. A
+            // directory holding nothing but empty directories may be hidden: those are mountpoints an
+            // earlier boot left for shares nested inside this one (a clone that shared the worktree
+            // alone, now sharing the whole project root over it).
             var blocks: [String] = []
+            // The exec's cwd must not pin a share we are about to unmount.
+            if forceRemount { blocks.append("cd /") }
             for (index, m) in targets {
                 let target = macOSMountPoint(m)
                 let host = shQuote(target)
@@ -82,6 +99,15 @@ extension MacVMEngine {
                 let mountMarker = shQuote(" on \(target) (")
                 let unrelated = shQuote("refusing to replace unrelated symlink at \(target)")
                 let occupied = shQuote("refusing to hide existing path at \(target)")
+                if forceRemount {
+                    // A guest process can still hold the stale mount busy; force it, since whatever
+                    // it holds already resolves nothing.
+                    let stuck = shQuote("could not unmount the stale share at \(target)")
+                    blocks.append(
+                        "if /sbin/mount | /usr/bin/grep -Fq \(mountMarker); then "
+                            + "sudo /sbin/umount \(host) 2>/dev/null || sudo /sbin/umount -f \(host) || "
+                            + "{ echo \(stuck) >&2; exit 1; }; fi")
+                }
                 blocks.append(
                     "if /sbin/mount | /usr/bin/grep -Fq \(mountMarker); then :; else "
                         + "if [ -L \(host) ]; then "
@@ -89,7 +115,8 @@ extension MacVMEngine {
                         + "{ echo \(unrelated) >&2; exit 1; }; "
                         + "sudo /bin/rm \(host); "
                         + "elif [ -e \(host) ]; then "
-                        + "[ -d \(host) ] && [ -z \"$(/bin/ls -A \(host) 2>/dev/null)\" ] || "
+                        + "[ -d \(host) ] && [ -z \"$(sudo /usr/bin/find \(host) -mindepth 1 ! -type d "
+                        + "-print 2>/dev/null | /usr/bin/head -n 1)\" ] || "
                         + "{ echo \(occupied) >&2; exit 1; }; fi; "
                         + "sudo /bin/mkdir -p \(host) && sudo /sbin/mount_virtiofs \(tag) \(host); fi")
             }
@@ -97,7 +124,17 @@ extension MacVMEngine {
 
         case .linux:
             let root = shQuote(linuxShareRoot)
-            var lines: [String] = [
+            var lines: [String] = []
+            if forceRemount {
+                // Bind mounts first (they pin the share root), lazily so a busy one still detaches.
+                lines.append("cd /")
+                for (_, m) in targets {
+                    let host = shQuote(m.host)
+                    lines.append("mountpoint -q \(host) 2>/dev/null && umount -l \(host) 2>/dev/null")
+                }
+                lines.append("mountpoint -q \(root) 2>/dev/null && umount -l \(root) 2>/dev/null")
+            }
+            lines += [
                 "mkdir -p \(root)",
                 "mountpoint -q \(root) 2>/dev/null || "
                     + "mount -t virtiofs \(shQuote(nucleicShareTag)) \(root) 2>/dev/null || true",
@@ -124,8 +161,12 @@ extension MacVMEngine {
 
     /// Re-create host paths after the guest agent answers. A required macOS mount is part of readiness
     /// and fails the boot; Linux keeps its historical best-effort behavior and share-path fallback.
-    func recreateHostPaths(_ spec: MacVMSpec) async throws {
-        guard let script = Self.hostPathRecreationScript(os: spec.os, mounts: spec.mounts) else { return }
+    /// `forceRemount` is for a guest restored from saved state (see the file header).
+    func recreateHostPaths(_ spec: MacVMSpec, forceRemount: Bool = false) async throws {
+        guard
+            let script = Self.hostPathRecreationScript(
+                os: spec.os, mounts: spec.mounts, forceRemount: forceRemount)
+        else { return }
         do {
             let result = try await run(
                 name: spec.name, command: script, workdir: nil,

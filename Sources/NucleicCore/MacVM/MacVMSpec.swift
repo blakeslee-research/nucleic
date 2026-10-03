@@ -129,6 +129,55 @@ public struct MacVMSpec: Sendable, Equatable {
         return (cds + ["true"]).joined(separator: " || ") + "; "
     }
 
+    /// The host directories a session VM shares, each at its own original path. Sharing the project
+    /// root and worktree base rather than the worktree alone is what makes git work in the guest: a
+    /// linked worktree's `.git` file points into `<root>/.git/worktrees/`. It matches what a per-session
+    /// container mounts. A directory nested inside another share is dropped, because the outer share
+    /// already shows it (and a nested mountpoint would be a non-empty directory the guest refuses to
+    /// hide); the worktree gets a share of its own only when nothing covers it.
+    public static func sessionShareDirectories(
+        worktree: String, projectDirectories: [String]
+    ) -> [String] {
+        func normalized(_ path: String) -> String {
+            path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path
+        }
+        func covers(_ outer: String, _ inner: String) -> Bool {
+            inner == outer || inner.hasPrefix(outer == "/" ? "/" : outer + "/")
+        }
+        var candidates: [String] = []
+        for path in (projectDirectories + [worktree]).map(normalized)
+        where !path.isEmpty && !candidates.contains(path) {
+            candidates.append(path)
+        }
+        return candidates.filter { path in
+            !candidates.contains { $0 != path && covers($0, path) }
+        }
+    }
+
+    /// One read-write mount per shared directory. The first keeps the historical `workspace` name;
+    /// the rest are numbered, since the Linux guest's multi-directory share is keyed by name.
+    public static func sessionMounts(_ directories: [String]) -> [Mount] {
+        directories.enumerated().map { index, directory in
+            Mount(
+                host: directory, name: index == 0 ? "workspace" : "workspace-\(index)",
+                readOnly: false)
+        }
+    }
+
+    /// Where `path` sits under a Linux guest's share root (`<shareRoot>/<name>/<rest>`), for the
+    /// best-effort fallback when the host-path bind mount is missing. `nil` when no mount covers it.
+    public static func linuxSharePath(
+        for path: String, mounts: [Mount], shareRoot: String
+    ) -> String? {
+        for mount in mounts {
+            if path == mount.host { return "\(shareRoot)/\(mount.name)" }
+            if path.hasPrefix(mount.host + "/") {
+                return "\(shareRoot)/\(mount.name)" + path.dropFirst(mount.host.count)
+            }
+        }
+        return nil
+    }
+
     /// POSIX single-quote a string for safe interpolation into a guest shell command. (A local copy of
     /// ``MacVMEngine/shQuote(_:)``, which lives in the Apple-silicon-only engine and so can't be called
     /// from the arch-neutral policy layer.)

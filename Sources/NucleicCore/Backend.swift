@@ -1245,6 +1245,10 @@ public struct RunSpec: Sendable {
     /// for lightweight work (create/exec/stop/remove) — the lightest rung below a VM. See
     /// ``ContainerServiceSettings/agentContainersEnabled``.
     public let allowAgentContainers: Bool
+    /// Project directories (root and worktree base) the session's macOS/Linux VM shares at their
+    /// host paths alongside the worktree, so its git metadata resolves in the guest. Empty shares the
+    /// worktree alone. See ``MacVMSpec/sessionShareDirectories(worktree:projectDirectories:)``.
+    public let vmShareRoots: [String]
     /// Orchestra (orchestration mode) is in effect for this run — the user selected it AND the
     /// project is under Nucleic Control (`SessionController.orchestraActive`). The Claude backend
     /// uses it to expose Nucleic's managed worker tool; other backends ignore it. The fan-out
@@ -1321,6 +1325,7 @@ public struct RunSpec: Sendable {
         allowLinuxVMExec: Bool = false,
         allowLinuxVMComputer: Bool = false,
         allowAgentContainers: Bool = false,
+        vmShareRoots: [String] = [],
         orchestraActive: Bool = false,
         orchestraWorkerSpawner: OrchestraWorkerSpawner? = nil,
         blockingWorkerSpawner: OrchestraWorkerSpawner? = nil,
@@ -1356,6 +1361,7 @@ public struct RunSpec: Sendable {
         self.allowLinuxVMExec = allowLinuxVMExec
         self.allowLinuxVMComputer = allowLinuxVMComputer
         self.allowAgentContainers = allowAgentContainers
+        self.vmShareRoots = vmShareRoots
         self.orchestraActive = orchestraActive
         self.orchestraWorkerSpawner = orchestraWorkerSpawner
         self.blockingWorkerSpawner = blockingWorkerSpawner
@@ -1414,6 +1420,8 @@ public struct ResumeSpec: Sendable {
     public let allowLinuxVMComputer: Bool
     /// Expose the `linux_container` tool on this resumed turn (re-applied each turn). See `RunSpec`.
     public let allowAgentContainers: Bool
+    /// Project directories the session VM shares alongside the worktree. See `RunSpec`.
+    public let vmShareRoots: [String]
     /// Orchestra is in effect for this resumed turn — fan-out reaches Nucleic's managed
     /// worker-session spawner. Re-applied each turn (the CLI doesn't persist `--allowedTools`
     /// across `--resume`), since every follow-up Claude turn is a fresh single-shot `--resume` run.
@@ -1462,6 +1470,7 @@ public struct ResumeSpec: Sendable {
         allowHostExec: Bool = false, allowMacVMExec: Bool = false,
         allowMacVMComputer: Bool = false, allowLinuxVMExec: Bool = false,
         allowLinuxVMComputer: Bool = false, allowAgentContainers: Bool = false,
+        vmShareRoots: [String] = [],
         orchestraActive: Bool = false,
         orchestraWorkerSpawner: OrchestraWorkerSpawner? = nil,
         blockingWorkerSpawner: OrchestraWorkerSpawner? = nil,
@@ -1495,6 +1504,7 @@ public struct ResumeSpec: Sendable {
         self.allowLinuxVMExec = allowLinuxVMExec
         self.allowLinuxVMComputer = allowLinuxVMComputer
         self.allowAgentContainers = allowAgentContainers
+        self.vmShareRoots = vmShareRoots
         self.orchestraActive = orchestraActive
         self.orchestraWorkerSpawner = orchestraWorkerSpawner
         self.blockingWorkerSpawner = blockingWorkerSpawner

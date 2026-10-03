@@ -611,6 +611,15 @@ public actor SessionController {
         ContainerServiceSettings.agentContainersEnabled && isSandboxed
     }
 
+    /// The project directories a session VM shares at their host paths, beside the worktree: the
+    /// root (whose `.git` the worktree's git metadata lives in) and the worktree base, as a
+    /// per-session container mounts them. Empty without a project, which shares the worktree alone.
+    private var vmShareRoots: [String] {
+        guard let project else { return [] }
+        let canon = GitWorktreeManager.canonical
+        return [canon(project.rootPath), canon(project.resolvedWorktreeBase)]
+    }
+
     /// Whether this session's `claude` runs inside a container (the same gate `containerSpec()`
     /// uses, minus the side effects of building the spec). When false the agent runs on the host
     /// and already has the full toolchain, so no build-environment guidance is needed.
@@ -2193,6 +2202,7 @@ public actor SessionController {
             allowLinuxVMExec: allowsLinuxVMExec,
             allowLinuxVMComputer: allowsLinuxVMComputer,
             allowAgentContainers: allowsAgentContainers,
+            vmShareRoots: vmShareRoots,
             orchestraActive: orchestraActive,
             orchestraWorkerSpawner: activeOrchestraWorkerSpawner,
             blockingWorkerSpawner: activeBlockingWorkerSpawner,
@@ -2243,6 +2253,7 @@ public actor SessionController {
             allowLinuxVMExec: allowsLinuxVMExec,
             allowLinuxVMComputer: allowsLinuxVMComputer,
             allowAgentContainers: allowsAgentContainers,
+            vmShareRoots: vmShareRoots,
             orchestraActive: orchestraActive,
             orchestraWorkerSpawner: activeOrchestraWorkerSpawner,
             blockingWorkerSpawner: activeBlockingWorkerSpawner,
@@ -2440,6 +2451,7 @@ public actor SessionController {
                 allowLinuxVMExec: allowsLinuxVMExec,
                 allowLinuxVMComputer: allowsLinuxVMComputer,
                 allowAgentContainers: allowsAgentContainers,
+                vmShareRoots: vmShareRoots,
                 orchestraActive: orchestraActive,
                 orchestraWorkerSpawner: activeOrchestraWorkerSpawner,
                 blockingWorkerSpawner: activeBlockingWorkerSpawner,
@@ -2470,6 +2482,7 @@ public actor SessionController {
                 allowLinuxVMExec: allowsLinuxVMExec,
                 allowLinuxVMComputer: allowsLinuxVMComputer,
                 allowAgentContainers: allowsAgentContainers,
+                vmShareRoots: vmShareRoots,
                 orchestraActive: orchestraActive,
                 orchestraWorkerSpawner: activeOrchestraWorkerSpawner,
                 blockingWorkerSpawner: activeBlockingWorkerSpawner,

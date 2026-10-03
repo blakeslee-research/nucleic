@@ -514,6 +514,9 @@ public actor MacVMEngine {
         // The spec the running instance's configuration is built from: the caller's, unless a restore
         // below rebuilds the hardware the saved state was taken under.
         var bootSpec = spec
+        // Set when the guest came back from saved state: its virtiofs node cache is stale and every
+        // share must be remounted (see MacVMEngine+HostPaths).
+        var restoredFromSave = false
         let instance: MacVMInstance
         let canSaveState: Bool
         do {
@@ -535,6 +538,7 @@ public actor MacVMEngine {
                     try await candidate.0.restore(from: bundle.savedStateURL)
                     (instance, canSaveState) = candidate
                     bootSpec = restoreSpec
+                    restoredFromSave = true
                     Self.discardSavedState(in: bundle)
                     // Restore leaves the guest paused; run it. A rare resume failure leaves it paused, so
                     // the `awaitAgentReady` gate below times out and tears it down — no special-casing.
@@ -603,8 +607,9 @@ public actor MacVMEngine {
             // Re-create the repo's original host path inside the guest (a direct virtiofs mount on
             // macOS, bind-mount on Linux) so absolute build paths resolve. A macOS mount is required
             // readiness: without it there is intentionally no `/Volumes` fallback.
-            // The shares actually attached: a restored guest carries the ones it was saved with.
-            try await recreateHostPaths(bootSpec)
+            // The shares actually attached: a restored guest carries the ones it was saved with, but
+            // its view of them is dead until remounted.
+            try await recreateHostPaths(bootSpec, forceRemount: restoredFromSave)
             // Best-effort NAT IP for the settings-panel display only; never gates readiness.
             let ip = Self.leaseIP(forMAC: mac) ?? ""
             live[spec.name]?.ipAddress = ip.isEmpty ? nil : ip
