@@ -366,8 +366,9 @@ root, not because the queue needs a database.)*
 *(Amended 2026-10-03: the owner re-phased this work **capacity first**. Before any lease ships,
 the §3 sweep and dispatch become resource-aware — an additive `environmentProfile` on the
 presence card lets the scorer prefer, and rebalance move quiescent sessions toward, members with a
-free VM/container slot of the class a session needs, under every §3 gate. Leases then follow as
-exec-only with a git-synced worktree, with the live mount and computer-use after that, and serving
+free VM/container slot of the class a session needs, under every §3 gate (landed 2026-10-03).
+Leases then follow as exec-only, their worktree visibility waiting on LiveProjectConvergence's
+per-chat streaming rather than a bespoke sync, with computer-use after that, and serving
 defaults to on for the same account's paired devices. It builds on the session-VM restore and
 git-share fixes from `nucleic/keen-coral-quail-87nk` (merged 2026-10-03). See HYDRANGEA_RUNNER
 §4.1's amendment.)*

@@ -305,9 +305,9 @@
 8. **Hardening tail:** NucleicCoreTests on Linux (only the protocol suite runs there today —
    the fakes need `FileHandle.bytes` alternatives); checkpoint/restore to R2 (CLOUD_RUNTIME
    §3.5); golden-transcript conformance; weekly image-rebuild CI.
-9. **Mesh remote environments (§4.1)** — *re-phased 2026-10-03: resource-aware placement first,
-   then exec-only leases, then the live mount and computer-use; its prerequisite
-   `nucleic/keen-coral-quail-87nk` merged 2026-10-03; see the §4.1 amendment.* The
+9. **Mesh remote environments (§4.1)** — *re-phased 2026-10-03: resource-aware placement first
+   (landed 2026-10-03), then exec-only leases whose worktree visibility waits on
+   LiveProjectConvergence's per-chat streaming, then computer-use; see the §4.1 amendment.* The
    environment-provider seam grows a *mesh leg*: an
    agent leases containers/VMs on other mesh members when its own host can't serve the class
    or arch — a Windows host's agent gets a macOS VM from a Mac; an Apple-silicon host gets a
@@ -478,13 +478,19 @@ suspend, and `performBoot` restores from the recorded configuration rather than 
    can change the device set (`MacVMSavedStateManifest.likelyRestoreFailureCause`). Phase 1 first
    re-runs the 300-file suspend/restore probe on an installed build, because the remount fix
    has only been unit-tested so far.*
-2. ***Leases v1 — exec-only, git-synced worktree.*** *`MeshEnvironmentBroker` is consulted when
+2. ***Leases v1 — exec-only.*** *`MeshEnvironmentBroker` is consulted when
    local admission would otherwise queue with nothing evictable, or when the class/arch is
    unsupported locally. Verbs are `envOpen`/`envExec`/`envRelease` (no `envAction`/`envFrame` yet).
-   The serving member acquires the project the way dispatch does, checks out the session's HEAD
-   and applies the owner's uncommitted delta at open and before each exec; guest writes are **not**
-   synced back in v1, and the tool result says so. Computer-use on a leased environment is
-   deferred to phase 3 — a deliberate change from "computer-use ships in v1" below.*
+   Computer-use on a leased environment is deferred to phase 3 — a deliberate change from
+   "computer-use ships in v1" below.*
+   - *Worktree visibility (owner decision 2026-10-03): the serving member does **not** get a
+     bespoke delta push. Phase 2's file sync **waits for LiveProjectConvergence's per-chat
+     streaming** (its phase 5: chat worktree lanes on the sealed delta op stream), and the lease
+     checkout is the serving member's live copy of the session's chat worktree from that lane.
+     This avoids a second sync path that the live mount would later replace. The pieces that do
+     not depend on it (the `env*` verbs and capability, the lease, the broker hook in the VM
+     tool handlers, Linux `guestPath` support) may be built before it lands. Whether guest writes
+     flow back is then a property of that lane, not of the lease.*
    - *Layout: the server cannot reproduce the owner's `vmShareRoots` (the owner's `<root>/.git`
      does not exist there), and sharing its own project root would expose its own sessions'
      worktrees to a borrower. So the lease checkout is a **standalone** clone (its own `.git`, not
@@ -502,7 +508,8 @@ suspend, and `performBoot` restores from the recorded configuration rather than 
      forced remount for free, provided the lease-private checkout still exists at its recorded host
      path. So the checkout lives exactly as long as the lease's VM clone. Releasing a lease deletes
      the clone and its saved state before the checkout, never the other way round.*
-3. ***Full design.*** *The mesh file service (live mount) replaces git sync, then computer-use
+3. ***Full design.*** *The mesh file service (live mount), if the convergence lane does not
+   already serve, then computer-use
    frames, the peer-RTT co-location term, and the cross-arch / Windows / android classes. The
    service exports only the session's worktree plus the git metadata that worktree needs
    (`.git/worktrees/<slug>`, objects, refs, config); never the whole project root that local
