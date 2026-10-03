@@ -3908,6 +3908,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// (its clone URL, its content-policy standing) is re-derived on the next probe instead of
     /// surviving past the remote mutation that just invalidated it. A no-op when the root isn't a
     /// known project or the node isn't running.
+    /// Live project convergence: poke the producer for the project a session belongs to, so its
+    /// next pass captures now and other holders' followers see the change promptly.
+    func noteConvergenceBoundary(sessionID: SessionID) async {
+        guard let session = persistedSessionRecords[sessionID],
+            let project = projects.first(where: { $0.id == session.projectID })
+        else { return }
+        await noteHydrangeaProjectActivity(root: project.rootPath)
+    }
+
     private func noteHydrangeaProjectActivity(root: String) async {
         guard let project = projects.first(where: { $0.rootPath == root }) else { return }
         projectDescriptorCache[project.id] = nil
@@ -8788,6 +8797,208 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         onWait: (@MainActor @Sendable (String?) -> Void)? = nil,
         _ body: () async throws -> T
     ) async throws -> T {
+        guard hydrangeaNode != nil else { return try await body() }
+        // Mesh first, then this Mac: the ref lease is taken before the local writer so this Mac
+        // never holds its project fence — stalling its own captures — while it waits on a merge
+        // happening on another Mac.
+        let refLease = try await acquireMeshRefLease(sessionID: sessionID, onWait: onWait)
+        do {
+            if let refLease { try await convergeBeforeIntegration(refLease) }
+            let value = try await withLocalProjectWriterLease(
+                forProject: projectID, session: sessionID, reason: reason, onWait: onWait, body)
+            if let refLease { await releaseMeshRefLease(refLease) }
+            return value
+        } catch {
+            if let refLease { await releaseMeshRefLease(refLease) }
+            throw error
+        }
+    }
+
+    // MARK: Mesh ref lease (live project convergence)
+
+    /// The reserved lock path that serializes merges into one branch across the whole mesh. Under
+    /// `.git/`, so no chat's file lock can ever overlap it.
+    static let meshRefLeasePathPrefix = ".git/nucleic/ref-lease/"
+
+    static func meshRefLeasePath(branch: String) -> String {
+        meshRefLeasePathPrefix + "refs/heads/" + branch
+    }
+
+    static func isMeshRefLeasePath(_ path: String) -> Bool {
+        ConflictDetector.normalize(path).hasPrefix(meshRefLeasePathPrefix)
+    }
+
+    /// One held mesh ref lease: a lock on ``meshRefLeasePath(branch:)`` in the domain named after
+    /// the target branch, held by the merging chat at the project's lock authority.
+    struct MeshRefLease: Sendable {
+        let sessionID: SessionID
+        let project: Project
+        let projectUUID: UUID
+        let branch: String
+        let path: String
+        /// The target branch's tip when the lease was granted, so the release fences only when
+        /// the merge actually moved it.
+        let startTip: String?
+    }
+
+    /// The ref lease could not be taken; the merge does not run.
+    struct MeshRefLeaseUnavailable: Error, CustomStringConvertible {
+        let description: String
+    }
+
+    /// Take the mesh-wide merge lock for the branch this chat merges into.
+    ///
+    /// Live project convergence makes every holder's checkout follow every other's, and branches
+    /// only fast-forward there. Two Macs merging into the same branch at once would therefore
+    /// diverge, and the follower could only park the loser. This lease makes that impossible by
+    /// construction: it is an ordinary path lock, so it inherits the project's single lock
+    /// authority (local or over the wire), FIFO queueing, the release fence that keeps the next
+    /// merger from starting until it holds the landed commit, dead-holder expiry, "Take over now"
+    /// and the File Locks panel.
+    ///
+    /// The domain is the target branch itself rather than the chat's lock domain: chats with
+    /// different parents can ship to the same branch, and they must contend on one queue.
+    /// Nil — no lease, merge as before — outside Nucleic Control (which has no locking at all),
+    /// for push-mode ships (a chat's own branch is not shared), and with no running node.
+    private func acquireMeshRefLease(
+        sessionID: SessionID, onWait: (@MainActor @Sendable (String?) -> Void)?
+    ) async throws -> MeshRefLease? {
+        guard let controller = controllers[sessionID] else { return nil }
+        let session = await controller.snapshot.session
+        guard let project = projectsByID[session.projectID], project.isNucleicControlled,
+            case .merge(let target) = session.shipDestination(in: project),
+            let input = hydrangeaProjectInput(for: project)
+        else { return nil }
+        let branch = target.value
+        let domain = LockDomain(branch)
+        let path = Self.meshRefLeasePath(branch: branch)
+        await awaitObservedRefLeaseFence(
+            project: project, projectUUID: input.uuid, branch: branch, path: path, onWait: onWait)
+
+        var unreachableSince: Date?
+        while true {
+            if let authority = await remoteLockAuthority(projectUUID: input.uuid) {
+                if await lockWaiterIsDead(sessionID) {
+                    throw MeshRefLeaseUnavailable(description: "this chat stopped while waiting")
+                }
+                let outcome = await hydrangeaNodeClientLease?.hydrangeaLockAcquire(
+                    projectUUID: input.uuid, domainRef: domain.ref,
+                    sessionID: sessionID.rawValue, paths: [path], from: authority,
+                    onQueued: {
+                        Task { @MainActor in onWait?("a merge into \(branch) on another Mac") }
+                    })
+                switch outcome {
+                case .granted:
+                    onWait?(nil)
+                    recordProxiedLockGrant(
+                        sessionID: sessionID, projectUUID: input.uuid, domain: domain,
+                        authorityID: authority, paths: [path])
+                    return await meshRefLease(
+                        sessionID: sessionID, project: project, projectUUID: input.uuid,
+                        branch: branch, path: path)
+                case .cancelled, .released, .refused:
+                    throw MeshRefLeaseUnavailable(
+                        description: "the lock authority refused the \(branch) merge lock")
+                case .queued, nil:
+                    // Unreachable authority: never fall back to merging unserialized (fail
+                    // closed, §17.3), but don't park a ship forever behind a vanished Mac either.
+                    let since = unreachableSince ?? now()
+                    unreachableSince = since
+                    onWait?("the lock authority \(authority), which is unreachable")
+                    let limit = TimeInterval(projectWriterWaitTimeout.components.seconds)
+                    if now().timeIntervalSince(since) >= limit {
+                        throw MeshRefLeaseUnavailable(
+                            description: "the lock authority \(authority) stayed unreachable")
+                    }
+                    try? await Task.sleep(for: .seconds(3))
+                }
+            } else {
+                if await lockManager.wouldBlock(sessionID, domain: domain, files: [path]) {
+                    let holders = await contendedHolders(
+                        domain: domain, files: [path], excluding: sessionID)
+                    onWait?(holders.isEmpty
+                        ? "the last merge into \(branch) to sync to this Mac"
+                        : "\(Self.holderList(holders))'s merge into \(branch)")
+                }
+                // Unbounded like every lock wait: each holder releases when its merge ends, and a
+                // vanished remote holder expires (`remoteLockHolderExpiry`).
+                let outcome = await lockManager.acquire(sessionID, domain: domain, files: [path])
+                onWait?(nil)
+                if case .cancelled = outcome {
+                    throw MeshRefLeaseUnavailable(
+                        description: "the \(branch) merge lock wait was cancelled")
+                }
+                return await meshRefLease(
+                    sessionID: sessionID, project: project, projectUUID: input.uuid,
+                    branch: branch, path: path)
+            }
+        }
+    }
+
+    private func meshRefLease(
+        sessionID: SessionID, project: Project, projectUUID: UUID, branch: String, path: String
+    ) async -> MeshRefLease {
+        MeshRefLease(
+            sessionID: sessionID, project: project, projectUUID: projectUUID, branch: branch,
+            path: path, startTip: await localBranchTip(branch, in: project.rootPath))
+    }
+
+    /// Before asking: if this Mac's copy of the lock ledger still shows the previous merger's
+    /// fenced release of this lease, wait (bounded) until this Mac holds the landed content too.
+    /// The authority already checks the acquirer against the fence; this keeps a requester from
+    /// queueing for a branch it is about to find itself behind on.
+    private func awaitObservedRefLeaseFence(
+        project: Project, projectUUID: UUID, branch: String, path: String,
+        onWait: (@MainActor @Sendable (String?) -> Void)?
+    ) async {
+        let localDeviceID = hydrangeaOwnerDeviceIDProvider.value()
+        let deadline = now().addingTimeInterval(120)
+        while now() < deadline {
+            guard let fold = await hydrangeaLockFold(projectID: project.id),
+                let fence = fold.domains[branch]?.releasing[path],
+                fence.deviceID != localDeviceID, !fence.requiredHeads.isEmpty
+            else { return }
+            let satisfied = await hydrangeaNode?.diagnostics.lockFenceSatisfied(
+                fence.requiredHeads, projectRoots: [projectUUID: project.rootPath]) ?? true
+            if satisfied { return }
+            onWait?("the last merge into \(branch) to sync to this Mac")
+            try? await Task.sleep(for: .seconds(2))
+        }
+    }
+
+    /// Release the lease. Fenced on the target branch's newly produced history head when the
+    /// merge moved it, so the next merger anywhere waits until it holds this landing; unfenced
+    /// when nothing landed (a conflict, a failure, nothing to ship).
+    private func releaseMeshRefLease(_ lease: MeshRefLease) async {
+        let endTip = await localBranchTip(lease.branch, in: lease.project.rootPath)
+        var heads: [HydrangeaHead] = []
+        if let endTip, endTip != lease.startTip,
+            let input = hydrangeaProjectInput(for: lease.project),
+            let head = await produceHydrangeaBaseHistoryNow(input, branch: lease.branch)
+        {
+            heads = [head]
+        }
+        await publishLockRelease(lease.sessionID, paths: [lease.path], requiredHeads: heads)
+    }
+
+    private func localBranchTip(_ branch: String, in repoPath: String) async -> String? {
+        guard let result = try? await GitRunner().run(
+            ["rev-parse", "--verify", "-q", "refs/heads/\(branch)"], in: repoPath),
+            result.ok
+        else { return nil }
+        let sha = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        return sha.isEmpty ? nil : sha
+    }
+
+    /// The pre-existing local half: the project mutation fence's integration writer plus the
+    /// chat's exclusive session lease.
+    private func withLocalProjectWriterLease<T>(
+        forProject projectID: ProjectID,
+        session sessionID: SessionID,
+        reason: String,
+        onWait: (@MainActor @Sendable (String?) -> Void)?,
+        _ body: () async throws -> T
+    ) async throws -> T {
         guard let node = hydrangeaNode else { return try await body() }
         let fence = node.projectMutationFence
         let projectUUID = UUID(uuidString: projectID.rawValue)
@@ -9392,6 +9603,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // is a project capture with a 900 s budget, and every later session's status (and
             // its own release) would otherwise queue behind it.
             scheduleLandedLockRelease(update.sessionID)
+            // The parent branch moved: recapture the project's root lane promptly too, so
+            // followers can replay the checkout as well as fast-forward the branch.
+            await noteConvergenceBoundary(sessionID: update.sessionID)
             // This work is now shipped (by the queue). Mark it so a follow-up agent sync-merge
             // observed in-container doesn't re-post a duplicate "merged by the agent" note;
             // cleared when the session edits again (`arbitrate`).
@@ -9856,6 +10070,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// worktree up to the parent, scoped to the `files` it's acquiring, so it sees the latest before
     /// proceeding. `.clean` if gone; `.changed` when the parent moved one of those files.
     private func runUpdateOnGrant(_ id: SessionID, files: [String]) async -> LockUpdateResult {
+        // A mesh ref lease names no worktree file; granting it must not merge the parent into the
+        // chat's worktree. The merge it guards does its own sync.
+        let files = files.filter { !Self.isMeshRefLeasePath($0) }
+        guard !files.isEmpty else { return .clean }
         guard let controller = controllers[id] else { return .clean }
         let session = await controller.snapshot.session
         // nvrsion (NVRSION §3.2): there's no per-session worktree to merge a parent into — the
@@ -15774,6 +15992,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         await releaseCompletedSessionLocks(id)
         await suspendVMIfCompleted(id)
         await shipIfCompleted(id)
+        // Done is a convergence boundary: capture the project now rather than on the backed-off
+        // cadence, so other holders' followers see this chat's end state promptly.
+        await noteConvergenceBoundary(sessionID: id)
     }
 
     /// Dismiss the sidebar's "autoship needs attention" alarm (the breathing pulse + warning
@@ -16723,6 +16944,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     /// The running auto-archive sweep loop; nil until `startAutoArchivePolling()`.
     private var autoArchiveTask: Task<Void, Never>?
+    /// Live project convergence (follow-the-lane): the running follower loop, and the last pin
+    /// identity fully applied per (project, namespace, writer) so an unchanged lane costs one heads
+    /// read per pass. See `AppStore+ProjectConvergence.swift`.
+    @ObservationIgnored var projectConvergenceTask: Task<Void, Never>?
+    @ObservationIgnored var projectConvergenceApplied: [String: String] = [:]
+    @ObservationIgnored var projectConvergenceLastNote: [String: String] = [:]
 
     /// How often the auto-archive sweep runs. The idle threshold is far coarser than
     /// this (30 minutes at the shortest), so a minute's granularity keeps archiving
@@ -16735,6 +16962,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// without a relaunch; when `autoArchiveIdleInterval` is nil ("Never") each pass is
     /// a no-op.
     public func startAutoArchivePolling() {
+        // Rides the same once-at-launch call so both the app and the headless daemon get it.
+        startProjectConvergencePolling()
         guard autoArchiveTask == nil else { return }
         autoArchiveTask = Task { [weak self] in
             while !Task.isCancelled {

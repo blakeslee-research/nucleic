@@ -1077,4 +1077,38 @@ extension HydrangeaService {
             projectUUID: pin.projectUUID, manifestID: pin.rootCheckout.manifestID,
             at: worktreePath)
     }
+
+    /// Live project convergence: index a followed writer's pinned history and root-checkout
+    /// objects into an existing repository, moving no ref and touching no working tree, and return
+    /// the root checkout's three promised objects.
+    ///
+    /// Idempotent for the same reason the materialization apply is: `index-pack` of objects the
+    /// repository already holds is a no-op. Ref movement and the working-tree replay are the
+    /// caller's, because only the caller knows which local branches are checked out where.
+    public func applyFollowedPinObjects(
+        _ pin: HydrangeaMaterializationPin, repositoryPath: String
+    ) async throws -> HydrangeaPinnedCheckoutObjects {
+        let custody = self.custody
+        let generation = HydrangeaMaterializationNaming.normalizedKeyGeneration(
+            pin.rootCheckout.keyGeneration)
+        guard custody.key(
+            for: pin.projectUUID, generation: generation,
+            onFailure: reportMaterializationKeyReadDiagnostic) != nil
+        else {
+            throw HydrangeaMaterializationError.keyGenerationUnavailable(
+                projectUUID: pin.projectUUID, generation: generation)
+        }
+        let restore = HydrangeaRestore(
+            git: GitRunner(), store: store,
+            keyProvider: {
+                custody.key(
+                    for: $0, generation: generation,
+                    onFailure: reportMaterializationKeyReadDiagnostic)
+            })
+        return try await store.withProjectActivity(project: pin.projectUUID) {
+            try await restore.applyProjectHistoryWithActivity(pin, repoPath: repositoryPath)
+            return try await restore.applyRootCheckoutObjectsWithActivity(
+                pin, repoPath: repositoryPath)
+        }
+    }
 }

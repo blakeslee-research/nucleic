@@ -1890,6 +1890,126 @@ public final class HydrangeaService {
             headTipSHA: root.tipSHA)
     }
 
+    // MARK: - Live project convergence: following other writers' lanes
+
+    /// The current project-content pin of every *other* writer whose lanes this device holds for
+    /// `projectUUID`, each validated the way a materializing receiver validates one.
+    ///
+    /// This is the read half of follow-the-lane convergence: a device holding a project's checkout
+    /// applies these to its live checkout so the root checkout and branch tips track the rest of
+    /// the mesh instead of freezing at the dispatch pin. A writer whose lanes are incomplete — one
+    /// head without the other, a closure with a missing shard, an epoch mismatch — is skipped
+    /// rather than thrown: the coordinator is still fetching it, and the next pass retries.
+    public func followablePins(projectUUID: UUID) async throws -> [HydrangeaMaterializationPin] {
+        guard let owner = ownerDeviceID(), !owner.isEmpty else { return [] }
+        let heads = try await store.strictWriterHeads(projectUUID: projectUUID)
+        var writers = Set<String>()
+        for key in heads.keys
+        where key.streamKey.sessionID == nil && key.streamKey.stream == .history {
+            if let writer = key.writerDeviceID, !writer.isEmpty, writer != owner {
+                writers.insert(writer)
+            }
+        }
+        var pins: [HydrangeaMaterializationPin] = []
+        for writer in writers.sorted() {
+            guard let pin = try? await foreignProjectPin(projectUUID: projectUUID, writer: writer)
+            else { continue }
+            pins.append(pin)
+        }
+        return pins
+    }
+
+    /// One foreign writer's pin, proved exactly as ``validatedProjectPin(_:owner:generation:root:)``
+    /// proves this device's own — both lanes on one epoch and key generation, a valid marked
+    /// history base, every promised ref proven by that closure, every shard on disk — except that
+    /// the promised refs are every branch the writer's history proves, not a dispatch's two.
+    private func foreignProjectPin(
+        projectUUID: UUID, writer: String
+    ) async throws -> HydrangeaMaterializationPin {
+        let lanes = try await projectLaneHeads(projectUUID: projectUUID, owner: writer)
+        guard let historyHead = lanes.history, let rootHead = lanes.root,
+            historyHead.ownerGeneration == rootHead.ownerGeneration
+        else { throw HydrangeaRestoreError.incompleteHistoryBase }
+        let generation = historyHead.ownerGeneration
+        guard let historyManifest = try await store.manifest(
+            id: historyHead.manifestID, projectUUID: projectUUID)
+        else { throw HydrangeaRestoreError.missingManifest(historyHead.manifestID) }
+        guard let rootManifest = try await store.manifest(
+            id: rootHead.manifestID, projectUUID: projectUUID)
+        else { throw HydrangeaRestoreError.missingManifest(rootHead.manifestID) }
+
+        let keyGeneration = historyManifest.keyGeneration ?? 1
+        guard historyManifest.project.uuid == projectUUID,
+            historyManifest.stream == .history, historyManifest.sessionID == nil,
+            historyManifest.ownerDeviceID == writer,
+            historyManifest.ownerGeneration == generation,
+            historyHead.snapshotSeq == historyManifest.snapshotSeq,
+            rootManifest.project.uuid == projectUUID,
+            rootManifest.stream == .worktreeSnapshot, rootManifest.sessionID == nil,
+            rootManifest.ownerDeviceID == writer,
+            rootManifest.ownerGeneration == generation,
+            rootHead.snapshotSeq == rootManifest.snapshotSeq,
+            (rootManifest.keyGeneration ?? 1) == keyGeneration,
+            let headBranch = rootManifest.branch, let headTip = rootManifest.branchTipSHA
+        else {
+            throw HydrangeaRestoreError.invalidHistorySegments(
+                "writer \(writer)'s lane heads do not open as one generation-\(generation) lane")
+        }
+
+        let pinnedHistory = HydrangeaPinnedHead(
+            projectUUID: projectUUID, stream: .history, writerDeviceID: writer,
+            manifestID: historyHead.manifestID, ownerGeneration: generation,
+            snapshotSeq: historyManifest.snapshotSeq,
+            keyGeneration: historyManifest.keyGeneration)
+        let pinnedRoot = HydrangeaPinnedHead(
+            projectUUID: projectUUID, stream: .worktreeSnapshot, writerDeviceID: writer,
+            manifestID: rootHead.manifestID, ownerGeneration: generation,
+            snapshotSeq: rootManifest.snapshotSeq, keyGeneration: rootManifest.keyGeneration)
+        let groups = try await validatedHistoryClosure(
+            pin: HydrangeaMaterializationPin(
+                sourceDeviceID: writer, projectUUID: projectUUID, history: pinnedHistory,
+                rootCheckout: pinnedRoot, branches: [], headBranch: headBranch,
+                headTipSHA: headTip))
+
+        var proven: [String: String] = [:]
+        for group in groups {
+            guard let ref = group[0].manifest.branch,
+                let tip = group[0].manifest.branchTipSHA
+            else { continue }
+            proven[ref] = tip
+        }
+        // Unlike a dispatch pin, the history lane may be *ahead* of the root lane here: a landed
+        // merge produces base history at once (the fenced lock release) while the root checkout is
+        // recaptured on its own cadence. Refs follow the newest proven tips; the root replay is
+        // the follower's to defer until the checked-out branch sits at `headTipSHA` again.
+        let headRef = "refs/heads/\(headBranch)"
+        guard let provenHeadTip = proven[headRef] else {
+            throw HydrangeaRestoreError.promisedTipMissing(headTip)
+        }
+        // The checked-out branch first, as a dispatch pin orders it; the rest in a stable order.
+        let branches = [HydrangeaPinnedBranch(ref: headRef, tipSHA: provenHeadTip)]
+            + proven.filter { $0.key != headRef }.sorted { $0.key < $1.key }
+                .map { HydrangeaPinnedBranch(ref: $0.key, tipSHA: $0.value) }
+
+        for group in groups {
+            for entry in group {
+                guard (await store.missingShards(for: entry.manifest)).isEmpty else {
+                    throw HydrangeaRestoreError.invalidHistorySegments(
+                        "manifest \(entry.id) has shards still in flight")
+                }
+            }
+        }
+        guard (await store.missingShards(for: rootManifest)).isEmpty else {
+            throw HydrangeaRestoreError.invalidHistorySegments(
+                "the root manifest has shards still in flight")
+        }
+
+        return HydrangeaMaterializationPin(
+            sourceDeviceID: writer, projectUUID: projectUUID, history: pinnedHistory,
+            rootCheckout: pinnedRoot, branches: branches, headBranch: headBranch,
+            headTipSHA: headTip)
+    }
+
     /// Capture this project's content *now*, exactly, and return the pin a mesh dispatch hands to
     /// the device that will materialize it (§ dispatch barrier).
     ///
@@ -2770,8 +2890,10 @@ public final class HydrangeaService {
             materializedTenancy.durableIsComplete = false
             return
         }
+        let gained = !projectUUIDs.subtracting(materializedTenancy.durable).isEmpty
         materializedTenancy.durable = projectUUIDs
         materializedTenancy.durableIsComplete = true
+        if gained { scheduleCheckoutHolderReoffer() }
         // A durable read that names the project has superseded its provisional claim; leaving the
         // claim behind would make the tenancy un-releasable by any later inventory.
         materializedTenancy.provisional.subtract(projectUUIDs)
@@ -2787,7 +2909,34 @@ public final class HydrangeaService {
     /// inventory read is the one that fails.
     public func commitMaterializedTenancy(projectUUID: UUID) {
         materializedTenancy.provisional.remove(projectUUID)
-        materializedTenancy.durable.insert(projectUUID)
+        let added = materializedTenancy.durable.insert(projectUUID).inserted
+        if added { scheduleCheckoutHolderReoffer() }
+    }
+
+    /// Live project convergence: a device holding a project's checkout keeps every writer's lanes
+    /// for that project — root checkout, history and every chat's worktree stream — whatever
+    /// rendezvous placement says. Placement decides where *extra* copies go; it was never meant to
+    /// decide whether a device that is actively working in a project sees the rest of the mesh's
+    /// work in it. Without this a materialized holder outside the R=2 replica set declined its
+    /// origin's newer heads as not-assigned, so its copy froze at the dispatch pin.
+    ///
+    /// `.owner` and `.unknown` pass through: the first already holds everything, and the second is
+    /// the fail-closed early-lifetime answer that the next reconcile re-asks.
+    func checkoutHolderDecision(
+        _ decision: HydrangeaHoldDecision, projectUUID: UUID
+    ) -> HydrangeaHoldDecision {
+        switch decision {
+        case .notAssigned, .replica:
+            return materializedTenancy.contains(projectUUID) ? .pinned : decision
+        case .owner, .pinned, .unknown:
+            return decision
+        }
+    }
+
+    /// Heads declined before this device took a checkout are retained, not refetched; re-offer them
+    /// so the newly tenanted project catches up now rather than at the next roster change.
+    private func scheduleCheckoutHolderReoffer() {
+        Task { @MainActor [weak self] in await self?.refreshReplication(reoffer: true) }
     }
 
     /// The apply failed before anything durable existed. Only a provisional claim is given back —
@@ -3232,8 +3381,9 @@ public final class HydrangeaService {
                 let storagePolicy = await self.storagePolicy()
                 await storagePolicy.noteVerifiedOwner(
                     projectUUID: projectUUID, ownerDeviceID: ownerDeviceID)
-                return await storagePolicy.holdDecision(
+                let decision = await storagePolicy.holdDecision(
                     projectUUID: projectUUID, ownerDeviceID: ownerDeviceID)
+                return await self.checkoutHolderDecision(decision, projectUUID: projectUUID)
             },
             capacityAdmission: { [weak self, store] plan in
                 guard let self else {
