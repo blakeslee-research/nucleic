@@ -1527,10 +1527,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// storage is a child of the data root. It no longer is once the user moves chats to another
     /// drive, so the assumption had to become an explicit value.
     public nonisolated let storageLocations: ResolvedStorageLocations
-    private let now: @Sendable () -> Date
+    let now: @Sendable () -> Date
     /// Shared sandbox orchestrator (nil in tests / non-sandbox builds). Same instance the
     /// backend factory hands to each `ClaudeCodeBackend`, so lifecycle stays consistent.
-    private let containerManager: ContainerManager?
+    let containerManager: ContainerManager?
     /// Serialized owner of Claude subscription refresh and browser login.
     let claudeCredentialBroker: ClaudeCredentialBroker?
     private let codexCredentialBroker: CodexCredentialBroker?
@@ -1544,6 +1544,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// The macOS-guest VM orchestrator (Apple `Virtualization`), for the `mac_vm_exec` tool and the
     /// Virtual Machines settings panel. `nil` in tests / host-only setups. See docs/MACOS_VM.md.
     let macVMManager: MacVMManager?
+    /// Republishes the presence card when VM admission or memory pressure changes, so the mesh's
+    /// view of this host's environment profile stays current. Started once by
+    /// ``startEnvironmentProfileObservation()``.
+    @ObservationIgnored var environmentProfileObservation: [Task<Void, Never>] = []
+    /// The VM classes each rebalance candidate was waiting for when the sweep last read the
+    /// candidates, so a move can say it was for a VM slot rather than for load.
+    @ObservationIgnored var rebalanceEnvironmentDemand: [SessionID: Set<EnvironmentClass>] = [:]
     /// Shared conflict coordinator (nil in tests). The same instance the backend factory hands
     /// to each `ClaudeCodeBackend`; `activateConflictArbitration()` registers self as its arbiter.
     private let conflictCoordinator: ConflictCoordinator?
@@ -4545,6 +4552,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         await macVMManager?.setEvictionPolicy { [weak self] occupying in
             await self?.evictableVMsRanked(among: occupying) ?? []
         }
+        // Keep this host's environment profile current on its presence card as VM slots fill
+        // and free and memory pressure moves (HYDRANGEA_RUNNER §4.1).
+        startEnvironmentProfileObservation()
 
         if deferringStartupMaintenance {
             // App launch path (plan item 6): the lock/nvrsion reconciliation starts NOW on its
@@ -28267,7 +28277,8 @@ extension AppStore: SyncHostBridge {
             canMaterializeProjects: canMaterializeProjectsHere,
             // A custody read is the only authority. Merely seeing a head or being paired never
             // advertises a generation, and `key(for:generation:)` never mints one.
-            decryptableProjectKeyGenerations: decryptableProjectKeyGenerations)
+            decryptableProjectKeyGenerations: decryptableProjectKeyGenerations,
+            environmentProfile: await localEnvironmentProfile())
     }
 
     /// Identity descriptors for every active project (cached — root commit and normalized
@@ -28443,7 +28454,8 @@ extension AppStore: SyncHostBridge {
         let candidates = meshDispatchCandidates(facts: meshDispatchPreviewFacts(pin: pin))
         guard let pick = MeshDispatchScorer.rank(
             candidates: candidates, project: descriptor, backend: nil,
-            excluding: [castOriginID], cloneURL: cloneURL, pin: pin, mode: .dispatch).first
+            excluding: [castOriginID], cloneURL: cloneURL, pin: pin, mode: .dispatch,
+            demand: projectEnvironmentDemand(project.id)).first
         else {
             return .unavailable(reason: meshDispatchUnavailableReason(
                 project: project, descriptor: descriptor, cloneURL: cloneURL, pin: pin,
@@ -29199,7 +29211,10 @@ extension AppStore: SyncHostBridge {
             projectUUID: pin?.projectUUID,
             headBranch: pin?.headBranch,
             materializationPin: pin,
-            hasDurableHeads: pin != nil)
+            hasDurableHeads: pin != nil,
+            // The VM classes this project's chats have used lately here, so placement prefers a
+            // host with room for them (a tie-break inside the acquisition tier).
+            environmentDemand: projectEnvironmentDemand(project.id))
     }
 
     private func foldNodeDispatchLanding(
@@ -29517,15 +29532,38 @@ extension AppStore: SyncHostBridge {
                 arrivedFromDeviceID: session.arrivedFromDeviceID,
                 arrivedAt: session.arrivedAt))
         }
+        // VM demand and held state (HYDRANGEA_RUNNER §4.1): a session that waited for a full VM
+        // pool here may move toward a free slot; one holding VM state moves only for that.
+        let environment = await sessionEnvironmentFacts(for: candidates.map(\.sessionID))
+        rebalanceEnvironmentDemand = environment.compactMapValues {
+            $0.demand.isEmpty ? nil : $0.demand
+        }
+        candidates = candidates.map { candidate in
+            guard let facts = environment[candidate.sessionID],
+                  !facts.demand.isEmpty || facts.holdsState
+            else { return candidate }
+            return HydrangeaRebalanceCandidate(
+                sessionID: candidate.sessionID, title: candidate.title,
+                projectID: candidate.projectID, backend: candidate.backend,
+                originDeviceID: candidate.originDeviceID,
+                arrivedFromDeviceID: candidate.arrivedFromDeviceID,
+                arrivedAt: candidate.arrivedAt,
+                environmentDemand: facts.demand, holdsEnvironmentState: facts.holdsState)
+        }
         return candidates.sorted { $0.sessionID.rawValue < $1.sessionID.rawValue }
     }
 
     func recordNodeRebalance(_ id: SessionID, to hostID: String, ackPending: Bool) async {
         let title = (await controllers[id]?.snapshot.session.title) ?? id.short
         noteNetworkActivity(kind: .dispatch, peerID: hostID, direction: .outbound, summary: ackPending ? "Rebalanced session: acknowledgement pending" : "Rebalanced session")
+        // Say when the move was for a VM slot (HYDRANGEA_RUNNER §4.1) rather than for load.
+        let vmReason = rebalanceEnvironmentDemand.removeValue(forKey: id).map {
+            "waiting for a free \(Self.classList($0, noun: "VM")) slot"
+        }
         meshDiag(.rebalance,
             "\"\(title)\" moved to \(meshHostLabel(hostID))"
-                + (ackPending ? " (ack pending)" : ""))
+                + (ackPending ? " (ack pending)" : ""),
+            detail: vmReason)
     }
 
     // MARK: Hydrangea mesh diagnostics (MeshDiagnostics.swift)

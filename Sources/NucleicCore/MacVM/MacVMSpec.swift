@@ -357,7 +357,8 @@ public struct MacVMResourceSample: Sendable, Equatable {
 }
 
 /// The engine's two concurrent-guest ceilings and how full they are. It is the one place admission
-/// is decided: ``MacVMEngine/ensureRunning(_:)`` admits a boot only when ``hasSlot(for:)`` holds.
+/// is decided: ``MacVMEngine/ensureRunning(_:)`` admits a boot only when ``hasSlot(for:)`` holds,
+/// and the host's mesh environment profile (HYDRANGEA_RUNNER §4.1) publishes ``freeSlots(for:)``.
 ///
 /// - Every live or booting guest counts against ``totalLimit``
 ///   (``MacVMSettings/maxConcurrentTotalVMs``), which protects the host's memory.

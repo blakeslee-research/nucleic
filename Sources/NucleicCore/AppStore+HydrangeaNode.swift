@@ -563,7 +563,7 @@ extension AppStore: HydrangeaDispatchDelegate, HydrangeaSessionDiagnosticsProvid
     /// `chat` with its materialization claim replaced wholesale. All four claim fields move
     /// together so a recaptured request can never carry a pin from one capture and a head branch
     /// from another.
-    private static func chatDispatch(
+    static func chatDispatch(
         _ chat: HydrangeaChatDispatch,
         pin: HydrangeaMaterializationPin?
     ) -> HydrangeaChatDispatch {
@@ -583,7 +583,9 @@ extension AppStore: HydrangeaDispatchDelegate, HydrangeaSessionDiagnosticsProvid
             projectUUID: pin?.projectUUID,
             headBranch: pin?.headBranch,
             materializationPin: pin,
-            hasDurableHeads: pin != nil)
+            hasDurableHeads: pin != nil,
+            // Not part of the claim: the placement hint rides along unchanged.
+            environmentDemand: chat.environmentDemand)
     }
 
     /// This host's advertised capability card, including the §9 materialization bit. Built by
@@ -722,7 +724,8 @@ extension AppStore {
             "presence: \(meshHostLabel(hostID)) \(presence.activeSessionCount)/\(cap) active",
             detail: "dispatch \(presence.acceptsMeshDispatch ? "on" : "off")"
                 + " · \(presence.projects.count) project(s)"
-                + (presence.canCreateProjects ? " · can clone" : ""))
+                + (presence.canCreateProjects ? " · can clone" : "")
+                + Self.environmentDiagnostic(presence.environmentProfile))
         await refreshHydrangeaMirrors()
     }
 

@@ -223,15 +223,18 @@ public enum MeshDispatchScorer {
     ///
     /// Within the materializer tier, hosts that already hold more of the pin's shards come first
     /// (``ShardResidency``: complete, then partial, then unknown), because Hydrangea transfer time
-    /// dwarfs any load difference. Otherwise the comparator is unchanged: load ratio (active /
-    /// maxConcurrent, unbounded ⇒ assume 8), a Mac-over-cloud bias on near ties (within 0.1), then
-    /// lower load, then hostID.
+    /// dwarfs any load difference. Otherwise the comparator is unchanged: load (``effectiveLoad``,
+    /// which is the session ratio active / maxConcurrent, unbounded ⇒ assume 8, unless `demand`
+    /// names environment classes), a Mac-over-cloud bias on near ties (within 0.1), then lower
+    /// load, then hostID. `demand` only reorders hosts inside a tier; it never moves a host to
+    /// another tier or makes it ineligible.
     public static func rank(
         candidates: [Candidate], project: ProjectDescriptor, backend: BackendID?,
         excluding: Set<String> = [], materializeExcluding: Set<String> = [],
         cloneURL: String? = nil,
         pin: HydrangeaMaterializationPin? = nil,
-        mode: Mode = .dispatch
+        mode: Mode = .dispatch,
+        demand: Set<EnvironmentClass> = []
     ) -> [Pick] {
         struct Scored {
             let pick: Pick
@@ -292,14 +295,13 @@ public enum MeshDispatchScorer {
                 return nil
             }
 
-            let denominator = Double(candidate.presence.maxConcurrent ?? 8)
             return Scored(
                 pick: Pick(
                     hostID: candidate.hostID, acquisition: acquisition,
                     activeSessionCount: candidate.presence.activeSessionCount),
                 tier: tier,
                 residency: tier == 1 ? candidate.shardResidency.rawValue : 0,
-                loadRatio: Double(candidate.presence.activeSessionCount) / max(denominator, 1),
+                loadRatio: effectiveLoad(candidate.presence, demand: demand),
                 kind: candidate.presence.kind,
                 hostID: candidate.hostID)
         }
@@ -412,25 +414,95 @@ public enum MeshDispatchScorer {
         Double(presence.activeSessionCount) / max(Double(presence.maxConcurrent ?? 8), 1)
     }
 
+    /// The load a host would be ranked on for a chat that needs the `demand` classes. Exactly
+    /// ``loadRatio(_:)`` when `demand` is empty or the host publishes no environment profile, so
+    /// a chat that needs no VM, or a host that predates profiles, ranks as it always has.
+    ///
+    /// Otherwise it is the highest of: the session ratio; each demanded class's ratio, counting
+    /// waiting callers as occupying a slot (``EnvironmentClassCapacity/loadRatio``); and the
+    /// memory pressure level. A class with no fixed count adds nothing of its own, which leaves
+    /// memory pressure as its limit. A class the profile does not list at all is one the host
+    /// cannot run, scored ``unservableLoad``: worse than any full host, but still eligible,
+    /// because a chat that might use a VM can run on a host without one.
+    public static func effectiveLoad(
+        _ presence: RunnerPresence, demand: Set<EnvironmentClass> = []
+    ) -> Double {
+        let sessions = loadRatio(presence)
+        guard !demand.isEmpty, let profile = presence.environmentProfile else { return sessions }
+        var load = sessions
+        for environmentClass in demand {
+            guard let entry = profile.capacity(for: environmentClass) else {
+                load = max(load, unservableLoad)
+                continue
+            }
+            if let ratio = entry.loadRatio { load = max(load, ratio) }
+        }
+        if let memory = profile.hostPressure?.memory {
+            load = max(load, memory.loadEquivalent)
+        }
+        return load
+    }
+
+    /// ``effectiveLoad(_:demand:)`` for a class the host cannot run at all. Finite, so load
+    /// arithmetic never meets infinity or NaN.
+    public static let unservableLoad = 10.0
+
+    /// The demanded classes `presence` has no free slot for right now: full, waited on, or not
+    /// served at all. Empty when the host publishes no profile, since that proves nothing is
+    /// short. A class with no fixed count is never short here; memory pressure covers it.
+    public static func classesShort(
+        on presence: RunnerPresence, demand: Set<EnvironmentClass>
+    ) -> Set<EnvironmentClass> {
+        guard let profile = presence.environmentProfile else { return [] }
+        return demand.filter { environmentClass in
+            guard let entry = profile.capacity(for: environmentClass) else { return true }
+            return entry.freeSlots == 0
+        }
+    }
+
     /// Where an idle Hydrangea-managed session should move between turns, if anywhere: the best
     /// eligible peer that beats the current owner's load by more than `rebalanceMargin`, or nil
     /// to stay put. Holders only (`.holderOnly` — a rebalance never clones or materializes a repo
     /// just to move a chat, regardless of advertised capability) and transfer-capable only (the
     /// move rides the session-transfer engine). The caller pre-excludes itself and the session's
     /// Hydrangea origin device via `excluding` (or by omitting them from `candidates`).
+    ///
+    /// `demand` is the environment classes the session is waiting for (its last turn queued on
+    /// or was refused VM admission); load is then compared with ``effectiveLoad(_:demand:)``, so
+    /// a session stuck behind a full class moves toward a host with a free slot. While any
+    /// demanded class is short here, only a destination with a free slot of every short class
+    /// qualifies: moving to a host just as full would only queue the session there instead. A
+    /// destination with no profile proves no free slot.
+    ///
+    /// `holdsEnvironmentState` is true when the session has a VM on this host that is running, or
+    /// suspended with a save that would restore. The transfer does not carry it, so moving throws
+    /// that state away. Such a session moves only to get a slot it is waiting for, so some
+    /// demanded class must be short here; evening out load is never reason enough. The caller
+    /// passes false when a save is already known to be lost (the app's
+    /// `MacVMSavedStateManifest.likelyRestoreFailureCause` names a cause).
     public static func rebalanceTarget(
         current: RunnerPresence, candidates: [Candidate], project: ProjectDescriptor,
-        backend: BackendID? = nil, excluding: Set<String> = []
+        backend: BackendID? = nil, excluding: Set<String> = [],
+        demand: Set<EnvironmentClass> = [], holdsEnvironmentState: Bool = false
     ) -> Pick? {
-        let movable = candidates.filter(\.canReceiveSessionTransfer)
+        var movable = candidates.filter(\.canReceiveSessionTransfer)
+        let short = classesShort(on: current, demand: demand)
+        if holdsEnvironmentState, short.isEmpty { return nil }
+        if !short.isEmpty {
+            movable = movable.filter {
+                $0.presence.environmentProfile != nil
+                    && classesShort(on: $0.presence, demand: short).isEmpty
+            }
+        }
         guard let best = rank(
             candidates: movable, project: project, backend: backend,
-            excluding: excluding, cloneURL: nil, pin: nil, mode: .holderOnly).first,
+            excluding: excluding, cloneURL: nil, pin: nil, mode: .holderOnly,
+            demand: demand).first,
             let candidate = movable.first(where: { $0.hostID == best.hostID })
         else { return nil }
-        guard loadRatio(current) - loadRatio(candidate.presence) > rebalanceMargin else {
-            return nil
-        }
+        guard effectiveLoad(current, demand: demand)
+            - effectiveLoad(candidate.presence, demand: demand) > rebalanceMargin
+        else { return nil }
         return best
     }
 }

@@ -593,6 +593,27 @@ public actor MacVMManager {
         await engine.changes()
     }
 
+    /// How full the concurrent-guest ceiling is, for the mesh environment profile. See
+    /// ``MacVMEngine/admission()``.
+    public func admission() async -> MacVMAdmission {
+        await engine.admission()
+    }
+
+    /// Change stream of ``admission()``. See ``MacVMEngine/admissionChanges()``.
+    public func admissionChanges() async -> AsyncStream<MacVMAdmission> {
+        await engine.admissionChanges()
+    }
+
+    /// Guests whose last admission waited or was refused. See ``MacVMEngine/contendedVMs()``.
+    public func contendedVMs() async -> [String: GuestOS] {
+        await engine.contendedVMs()
+    }
+
+    /// See ``MacVMEngine/holdsRestorableState(name:)``.
+    public func holdsRestorableState(name: String) async -> Bool {
+        await engine.holdsRestorableState(name: name)
+    }
+
     /// The system-managed base-image VM booted for maintenance right now (app injection), for the
     /// Control panel's Virtual Machines section, or `nil` when none is running. Kept separate from
     /// ``runningVMs()`` (see the engine method).

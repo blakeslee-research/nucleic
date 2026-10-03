@@ -200,6 +200,13 @@ public actor MacVMEngine {
     /// value-identical never wakes subscribers for nothing (plan item 7: don't publish an
     /// unchanged derived value).
     private var lastEmittedRegistry: [MacVMEntry]?
+    /// Guests whose most recent admission met a full pool with nothing reclaimable (it waited, or
+    /// was refused), keyed by name, with the OS asked for. Cleared by a later admission that did
+    /// not wait. Read through ``contendedVMs()`` to find sessions waiting for a slot here.
+    private var contended: [String: GuestOS] = [:]
+    /// Subscribers to ``admissionChanges()`` and the last value they were sent.
+    private var admissionSubscribers: [UUID: AsyncStream<MacVMAdmission>.Continuation] = [:]
+    private var lastEmittedAdmission: MacVMAdmission?
 
     #if arch(arm64)
     /// Probe state of a live VM's native in-guest agent (the vsock channel). `unavailable` is
@@ -433,8 +440,10 @@ public actor MacVMEngine {
         // the ceiling throws immediately rather than evicting or queueing — there is no chat state to rank
         // by, and nothing to reclaim.
         if evictionRanker == nil, !admission().hasSlot(for: spec.os) {
+            contended[spec.name] = spec.os
             throw MacVMError.concurrencyLimit(admission().bindingLimit(for: spec.os))
         }
+        var waited = false
         let deadline = Date().addingTimeInterval(TimeInterval(MacVMSettings.vmQueueTimeoutSeconds))
         while !admission().hasSlot(for: spec.os) {
             // Another call may have booted or joined this exact VM while we were parked — re-honor the
@@ -459,17 +468,26 @@ public actor MacVMEngine {
             }
             // Nothing reclaimable — every occupied slot is an actively-working chat. Queue until one
             // frees, giving up with the ceiling error once the bounded wait is exhausted so a tool call
-            // can't hang forever behind busy peers.
+            // can't hang forever behind busy peers. Either way this caller met a full pool, which
+            // the mesh environment profile reads as demand this host could not meet.
+            contended[spec.name] = spec.os
+            waited = true
             if Date() >= deadline {
                 throw MacVMError.concurrencyLimit(admission().bindingLimit(for: spec.os))
             }
             _ = await awaitSlotOrTimeout(deadline.timeIntervalSinceNow, os: spec.os)
         }
+        // Admitted without waiting: this guest's last admission met no contention.
+        if !waited { contended[spec.name] = nil }
         // Reserve the slot by publishing the boot task synchronously, then await it. The task inherits
         // this actor's isolation, so `performBoot` runs serialized on the actor.
         let task = Task { try await self.performBoot(spec) }
         boots[spec.name] = task
-        defer { boots[spec.name] = nil }
+        emitAdmissionChanged()
+        defer {
+            boots[spec.name] = nil
+            emitAdmissionChanged()
+        }
         return try await task.value
     }
 
@@ -688,6 +706,7 @@ public actor MacVMEngine {
         guard !slotWaiters.isEmpty else { return }
         let waiters = slotWaiters
         slotWaiters.removeAll()
+        emitAdmissionChanged()
         for waiter in waiters.values { waiter.continuation.resume(returning: true) }
     }
 
@@ -700,6 +719,7 @@ public actor MacVMEngine {
         let id = UUID()
         return await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
             slotWaiters[id] = SlotWaiter(os: os, continuation: cont)
+            emitAdmissionChanged()
             Task { [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(max(0, timeout) * 1_000_000_000))
                 await self?.expireSlotWaiter(id)
@@ -711,6 +731,7 @@ public actor MacVMEngine {
     /// A no-op if it was already woken (and removed) by a freed slot.
     private func expireSlotWaiter(_ id: UUID) {
         slotWaiters.removeValue(forKey: id)?.continuation.resume(returning: false)
+        emitAdmissionChanged()
     }
 
     /// Pick the stalest *done* chat's VM to reclaim for an `os` boot that would otherwise exceed a
@@ -1205,6 +1226,8 @@ public actor MacVMEngine {
     /// (agent-state flips, background-log churn) is deliberately not routed here at all, and this
     /// guard catches any that slip through, so subscribers wake only for real transitions.
     private func emitRegistryChanged() {
+        // Every registry mutation can change occupancy, so admission rides along.
+        emitAdmissionChanged()
         let snapshot = registrySnapshot()
         guard snapshot != lastEmittedRegistry else { return }
         lastEmittedRegistry = snapshot
@@ -1225,6 +1248,51 @@ public actor MacVMEngine {
         return MacVMAdmission(
             totalLimit: MacVMSettings.maxConcurrentTotalVMs,
             macOSLimit: MacVMSettings.maxConcurrentVMs, occupied: occupied, waiting: waiting)
+    }
+
+    /// Guests whose most recent admission had to wait for a slot or was refused one, with the OS
+    /// each asked for. A guest that waited and then booted stays listed until a later admission
+    /// gets a slot straight away; a caller that cares whether it is running now asks
+    /// ``holdsRestorableState(name:)``.
+    public func contendedVMs() -> [String: GuestOS] { contended }
+
+    /// Whether `name` has guest state a session transfer would leave behind: the guest is live, or
+    /// it is suspended to disk with a save that should restore. A save is not counted when its
+    /// manifest names a reason it will not restore (the host's macOS or Nucleic changed since).
+    public func holdsRestorableState(name: String) -> Bool {
+        if live[name] != nil { return true }
+        let bundle = instanceBundle(for: name)
+        guard FileManager.default.fileExists(atPath: bundle.savedStateURL.path) else { return false }
+        guard let manifest = MacVMSavedStateManifest.load(from: bundle.savedStateManifestURL)
+        else { return true }
+        return manifest.likelyRestoreFailureCause() == nil
+    }
+
+    /// Change stream of ``admission()``, primed with the current value and deduplicated, for the
+    /// host's mesh presence card. Unlike ``changes()`` it also moves when a boot starts or a caller
+    /// starts or stops waiting for a slot, which the registry snapshot does not show.
+    public func admissionChanges() -> AsyncStream<MacVMAdmission> {
+        let id = UUID()
+        let current = admission()
+        return AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            continuation.yield(current)
+            admissionSubscribers[id] = continuation
+            continuation.onTermination = { [weak self] _ in
+                Task { await self?.removeAdmissionSubscriber(id) }
+            }
+        }
+    }
+
+    private func removeAdmissionSubscriber(_ id: UUID) {
+        admissionSubscribers[id] = nil
+    }
+
+    private func emitAdmissionChanged() {
+        guard !admissionSubscribers.isEmpty else { return }
+        let current = admission()
+        guard current != lastEmittedAdmission else { return }
+        lastEmittedAdmission = current
+        for continuation in admissionSubscribers.values { continuation.yield(current) }
     }
 
     /// Number of macOS guests currently occupying a concurrency slot — the manager consults this against
