@@ -210,12 +210,13 @@ extension MacVMEngine {
         let apps = Self.existingAppBundles(appPaths)
         guard !apps.isEmpty else { return [] }
 
-        // The OS caps concurrent macOS guests; a base boot is one more. Surface a friendly message
-        // instead of an opaque VZ start failure when sessions already fill the ceiling.
-        guard live.count < MacVMSettings.maxConcurrentVMs else {
+        // The OS caps concurrent macOS guests, and the total ceiling caps every guest; a base boot is
+        // one more macOS guest. Surface a friendly message instead of an opaque VZ start failure when
+        // sessions already fill either ceiling.
+        guard admission().hasSlot(for: .macOS) else {
             throw MacVMError.appInstallFailed(
-                "\(live.count) macOS VM\(live.count == 1 ? " is" : "s are") already running (the OS "
-                    + "limits concurrent guests). Stop one, or add the apps to the running VMs instead.")
+                admission().fullDescription
+                    + " Stop one, or add the apps to the running VMs instead.")
         }
 
         baseAppInstalling = true

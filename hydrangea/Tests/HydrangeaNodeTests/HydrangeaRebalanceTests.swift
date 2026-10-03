@@ -234,6 +234,58 @@ struct HydrangeaRebalanceTests {
         _ = runtime
     }
 
+    @Test("A session waiting on a full VM pool moves to a peer with a free slot")
+    func environmentDemandMovesTowardAFreeSlot() async {
+        // Equal session load, so only the VM pool separates the two hosts.
+        let delegate = FakeDispatchDelegate(
+            card: Self.presence(
+                hostID: "self", active: 1, projectID: Self.projectID,
+                profile: Self.vmProfile(inUse: 2, queued: 1)),
+            candidates: [Self.rebalanceCandidate(
+                origin: "origin-device", demand: [.macVM])])
+        let (node, runtime) = await Self.runningNode(
+            delegate: delegate, peerID: "peer-b",
+            peerPresence: Self.presence(
+                hostID: "peer-b", active: 1, profile: Self.vmProfile(inUse: 0)))
+        let probe = StageGTransferProbe(.success)
+
+        await HydrangeaNode.$rebalanceTransferOperation.withValue({ _, request in
+            try await probe.run(request)
+        }) {
+            await node.sweepRebalance()
+        }
+
+        #expect(await probe.snapshot().map(\.destinationDeviceID) == ["peer-b"])
+        await node.stop()
+        _ = runtime
+    }
+
+    @Test("A session holding VM state never moves just to even out load")
+    func heldEnvironmentStateStaysPut() async {
+        // Six sessions here against an idle peer would move an ordinary session.
+        let delegate = FakeDispatchDelegate(
+            card: Self.presence(
+                hostID: "self", active: 6, projectID: Self.projectID,
+                profile: Self.vmProfile(inUse: 1)),
+            candidates: [Self.rebalanceCandidate(
+                origin: "origin-device", holdsEnvironmentState: true)])
+        let (node, runtime) = await Self.runningNode(
+            delegate: delegate, peerID: "peer-b",
+            peerPresence: Self.presence(
+                hostID: "peer-b", active: 0, profile: Self.vmProfile(inUse: 0)))
+        let probe = StageGTransferProbe(.success)
+
+        await HydrangeaNode.$rebalanceTransferOperation.withValue({ _, request in
+            try await probe.run(request)
+        }) {
+            await node.sweepRebalance()
+        }
+
+        #expect(await probe.snapshot().isEmpty)
+        await node.stop()
+        _ = runtime
+    }
+
     @Test("Concurrent rebalance triggers never run two live sweeps")
     func sweepIsSingleFlight() async {
         let gate = NodeTestSuspensionGate()
@@ -270,7 +322,8 @@ struct HydrangeaRebalanceTests {
         hostID: String,
         active: Int,
         max: Int? = 8,
-        projectID: ProjectID = peerProjectID
+        projectID: ProjectID = peerProjectID,
+        profile: EnvironmentProfile? = nil
     ) -> RunnerPresence {
         RunnerPresence(
             hostName: hostID,
@@ -282,7 +335,15 @@ struct HydrangeaRebalanceTests {
             backends: [],
             projects: [descriptor(projectID)],
             canCreateProjects: true,
-            updatedAt: Date(timeIntervalSince1970: 1_704_164_645))
+            updatedAt: Date(timeIntervalSince1970: 1_704_164_645),
+            environmentProfile: profile)
+    }
+
+    /// A two-slot macOS VM pool.
+    private static func vmProfile(inUse: Int, queued: Int = 0) -> EnvironmentProfile {
+        EnvironmentProfile(classes: [EnvironmentClassCapacity(
+            environmentClass: .macVM, nativeArches: ["arm64"], capacity: 2, inUse: inUse,
+            queued: queued)])
     }
 
     private static func peer(_ id: String) -> PeerClient.PeerPresence {
@@ -311,7 +372,8 @@ struct HydrangeaRebalanceTests {
     }
 
     private static func rebalanceCandidate(
-        origin: String, arrivedFrom: String? = nil, arrivedAt: Date? = nil
+        origin: String, arrivedFrom: String? = nil, arrivedAt: Date? = nil,
+        demand: Set<EnvironmentClass> = [], holdsEnvironmentState: Bool = false
     ) -> HydrangeaRebalanceCandidate {
         HydrangeaRebalanceCandidate(
             sessionID: sessionID,
@@ -320,12 +382,15 @@ struct HydrangeaRebalanceTests {
             backend: nil,
             originDeviceID: origin,
             arrivedFromDeviceID: arrivedFrom,
-            arrivedAt: arrivedAt)
+            arrivedAt: arrivedAt,
+            environmentDemand: demand,
+            holdsEnvironmentState: holdsEnvironmentState)
     }
 
     private static func runningNode(
         delegate: FakeDispatchDelegate,
-        peerID: String
+        peerID: String,
+        peerPresence: RunnerPresence? = nil
     ) async -> (HydrangeaNode, NodeTestRuntime) {
         let runtime = NodeTestRuntime(
             dispatchDelegate: delegate)
@@ -334,7 +399,9 @@ struct HydrangeaRebalanceTests {
         await runtime.clientCommitSignal.waitUntilCount()
         runtime.client(generation: 1).emitPresence([peer(peerID)])
         while await node.diagnostics.clientSnapshot().peerCount != 1 { await Task.yield() }
-        await node.seedRunnerPresence([peerID: presence(hostID: peerID, active: 0)])
+        await node.seedRunnerPresence([
+            peerID: peerPresence ?? presence(hostID: peerID, active: 0),
+        ])
         return (node, runtime)
     }
 }

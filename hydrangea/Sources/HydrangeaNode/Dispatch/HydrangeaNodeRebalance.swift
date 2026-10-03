@@ -17,6 +17,13 @@ public struct HydrangeaRebalanceCandidate: Codable, Sendable, Equatable {
     /// When that transfer landed. Durable, unlike the in-memory cooldown, so a relaunch cannot
     /// reopen the window `HydrangeaNode.rebalanceArrivalHold` keeps closed.
     public let arrivedAt: Date?
+    /// Environment classes this session is waiting for here: its last attempt to get one met a
+    /// full pool. Lets the sweep move it toward a host with a free slot (HYDRANGEA_RUNNER §4.1).
+    public let environmentDemand: Set<EnvironmentClass>
+    /// The session has environment state here that a transfer would leave behind (a running VM,
+    /// or a suspended one whose save should restore). Such a session moves only for a slot it is
+    /// waiting for, never just to even out load.
+    public let holdsEnvironmentState: Bool
 
     public init(
         sessionID: SessionID,
@@ -25,7 +32,9 @@ public struct HydrangeaRebalanceCandidate: Codable, Sendable, Equatable {
         backend: BackendID?,
         originDeviceID: String,
         arrivedFromDeviceID: String? = nil,
-        arrivedAt: Date? = nil
+        arrivedAt: Date? = nil,
+        environmentDemand: Set<EnvironmentClass> = [],
+        holdsEnvironmentState: Bool = false
     ) {
         self.sessionID = sessionID
         self.title = title
@@ -34,6 +43,44 @@ public struct HydrangeaRebalanceCandidate: Codable, Sendable, Equatable {
         self.originDeviceID = originDeviceID
         self.arrivedFromDeviceID = arrivedFromDeviceID
         self.arrivedAt = arrivedAt
+        self.environmentDemand = environmentDemand
+        self.holdsEnvironmentState = holdsEnvironmentState
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sessionID, title, projectID, backend, originDeviceID, arrivedFromDeviceID, arrivedAt
+        case environmentDemand, holdsEnvironmentState
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sessionID = try c.decode(SessionID.self, forKey: .sessionID)
+        title = try c.decode(String.self, forKey: .title)
+        projectID = try c.decode(ProjectID.self, forKey: .projectID)
+        backend = try c.decodeIfPresent(BackendID.self, forKey: .backend)
+        originDeviceID = try c.decode(String.self, forKey: .originDeviceID)
+        arrivedFromDeviceID = try c.decodeIfPresent(String.self, forKey: .arrivedFromDeviceID)
+        arrivedAt = try c.decodeIfPresent(Date.self, forKey: .arrivedAt)
+        environmentDemand = Set(
+            (try c.decodeIfPresent([String].self, forKey: .environmentDemand) ?? [])
+                .compactMap(EnvironmentClass.init(rawValue:)))
+        holdsEnvironmentState =
+            try c.decodeIfPresent(Bool.self, forKey: .holdsEnvironmentState) ?? false
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(sessionID, forKey: .sessionID)
+        try c.encode(title, forKey: .title)
+        try c.encode(projectID, forKey: .projectID)
+        try c.encodeIfPresent(backend, forKey: .backend)
+        try c.encode(originDeviceID, forKey: .originDeviceID)
+        try c.encodeIfPresent(arrivedFromDeviceID, forKey: .arrivedFromDeviceID)
+        try c.encodeIfPresent(arrivedAt, forKey: .arrivedAt)
+        if !environmentDemand.isEmpty {
+            try c.encode(environmentDemand.sorted(), forKey: .environmentDemand)
+        }
+        if holdsEnvironmentState { try c.encode(true, forKey: .holdsEnvironmentState) }
     }
 }
 
@@ -188,7 +235,9 @@ extension HydrangeaNode {
             candidates: dispatchCandidates(facts: await placementFacts(pin: nil)),
             project: project,
             backend: candidate.backend,
-            excluding: excluded)
+            excluding: excluded,
+            demand: candidate.environmentDemand,
+            holdsEnvironmentState: candidate.holdsEnvironmentState)
         else { return }
 
         // Load-bearing order: stamp before the transfer edge. A rejection and a missing final ack

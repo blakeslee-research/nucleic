@@ -186,5 +186,7 @@ extension HydrangeaNode {
             // republish; omitting them here would strand the mesh on a stale materializer set.
             && lhs.canMaterializeProjects == rhs.canMaterializeProjects
             && lhs.decryptableProjectKeyGenerations == rhs.decryptableProjectKeyGenerations
+            // A scoring input too: a slot filling or freeing has to reach the mesh.
+            && lhs.environmentProfile == rhs.environmentProfile
     }
 }

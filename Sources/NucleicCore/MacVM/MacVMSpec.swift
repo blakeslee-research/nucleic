@@ -356,6 +356,78 @@ public struct MacVMResourceSample: Sendable, Equatable {
     }
 }
 
+/// The engine's two concurrent-guest ceilings and how full they are. It is the one place admission
+/// is decided: ``MacVMEngine/ensureRunning(_:)`` admits a boot only when ``hasSlot(for:)`` holds,
+/// and the host's mesh environment profile (HYDRANGEA_RUNNER §4.1) publishes ``freeSlots(for:)``.
+///
+/// - Every live or booting guest counts against ``totalLimit``
+///   (``MacVMSettings/maxConcurrentTotalVMs``), which protects the host's memory.
+/// - macOS guests also count against ``macOSLimit`` (``MacVMSettings/maxConcurrentVMs``), macOS's
+///   own cap on simultaneous macOS guests. Linux guests never do.
+///
+/// Disk-suspended guests hold no slot and are not counted.
+public struct MacVMAdmission: Sendable, Equatable {
+    public let totalLimit: Int
+    public let macOSLimit: Int
+    /// Live or booting guests, by OS.
+    public let occupied: [GuestOS: Int]
+    /// Boots parked on the admission queue, by the OS each asked for.
+    public let waiting: [GuestOS: Int]
+
+    public init(
+        totalLimit: Int, macOSLimit: Int, occupied: [GuestOS: Int], waiting: [GuestOS: Int] = [:]
+    ) {
+        self.totalLimit = totalLimit
+        self.macOSLimit = macOSLimit
+        self.occupied = occupied
+        self.waiting = waiting
+    }
+
+    /// No VM service: both ceilings zero.
+    public static let unavailable = MacVMAdmission(totalLimit: 0, macOSLimit: 0, occupied: [:])
+
+    /// Every guest holding a slot, whatever its OS.
+    public var occupiedTotal: Int { occupied.values.reduce(0, +) }
+
+    /// How many more guests of `os` could boot right now: the room left under the total ceiling,
+    /// and for macOS also under the macOS ceiling.
+    public func freeSlots(for os: GuestOS) -> Int {
+        let total = totalLimit - occupiedTotal
+        switch os {
+        case .linux: return max(total, 0)
+        case .macOS: return max(min(total, macOSLimit - occupied[.macOS, default: 0]), 0)
+        }
+    }
+
+    public func hasSlot(for os: GuestOS) -> Bool { freeSlots(for: os) > 0 }
+
+    /// The ceiling a refused `os` boot hit, for the error that names it: the macOS one when that
+    /// is what is full, otherwise the total.
+    public func bindingLimit(for os: GuestOS) -> Int {
+        if os == .macOS, occupied[.macOS, default: 0] >= macOSLimit { return macOSLimit }
+        return totalLimit
+    }
+
+    /// Why a macOS boot has no slot, as a sentence for an error message: which ceiling is full.
+    public var fullDescription: String {
+        let macOS = occupied[.macOS, default: 0]
+        if macOS >= macOSLimit {
+            return "\(macOS) macOS VM\(macOS == 1 ? " is" : "s are") already running, and macOS "
+                + "limits how many macOS guests run at once (\(macOSLimit))."
+        }
+        return "\(occupiedTotal) VM\(occupiedTotal == 1 ? " is" : "s are") already running, the "
+            + "most allowed at once (\(totalLimit))."
+    }
+
+    /// Whether freeing a guest of `victim`'s OS would give a refused `os` boot its slot. A macOS
+    /// boot blocked by the macOS ceiling needs a macOS guest gone, which frees a total slot too;
+    /// any other refusal is the total ceiling, and any guest frees that.
+    public func evicting(_ victim: GuestOS, frees os: GuestOS) -> Bool {
+        if os == .macOS, occupied[.macOS, default: 0] >= macOSLimit { return victim == .macOS }
+        return true
+    }
+}
+
 /// Progress of the one-time base-image acquisition (restore-image download, macOS install, toolchain
 /// provisioning), surfaced to the VM settings panel. `nil` once the golden base exists — the steady
 /// state. Mirrors ``ContainerDownloadProgress`` in spirit but tracks the much longer install phases.

@@ -1747,17 +1747,19 @@ public actor MCPApprovalServer {
     /// share one schema builder. `sibling` is the exec tool that boots the VM, named so the agent
     /// knows what it's controlling. `capped` is true only for macOS: macOS itself limits concurrent
     /// guests (``MacVMSettings/maxConcurrentVMs``), so an idle macOS VM starves other agents and MUST
-    /// be freed. Linux VMs have no such ceiling, so their entry asks only for ordinary RAM courtesy —
-    /// claiming a cap there would be false and would push needless suspend/resume churn.
+    /// be freed. Linux VMs are outside that ceiling; only the host's total limit
+    /// (``MacVMSettings/maxConcurrentTotalVMs``, shared with macOS guests) applies, so their entry asks
+    /// for ordinary courtesy rather than the macOS free-when-idle duty, which would push needless
+    /// suspend/resume churn.
     private static func vmControlToolSchema(
         name: String, osLabel: String, sibling: String, capped: Bool
     ) -> JSONValue {
         let lifecycleDuty = capped
             ? macVMFreeWhenIdleNotice + " It's also torn down for you at session end."
-            : "\(osLabel) VMs are NOT capped the way macOS VMs are, so there is no slot to race for "
-                + "— you may leave this one running across a task. Still, `suspend` or `stop` one "
-                + "you're done with to give the host its RAM back. It's also torn down for you at "
-                + "session end."
+            : "\(osLabel) VMs are NOT capped the way macOS VMs are; only the host's total VM limit, "
+                + "shared with macOS VMs, applies — so you may leave this one running across a task. "
+                + "Still, `suspend` or `stop` one you're done with to give the host its RAM back and "
+                + "free a slot. It's also torn down for you at session end."
         return .object([
             "name": .string(name),
             "description": .string(

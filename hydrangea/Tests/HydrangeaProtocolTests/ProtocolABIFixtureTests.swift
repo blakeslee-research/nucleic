@@ -821,6 +821,62 @@ import Testing
                 + "4944782430313233343536372d383941422d434445462d303132332d343536373839414243"
                 + "444546")
     }
+
+    // MARK: - Environment profile (2026-10-03)
+
+    private static let environmentProfile = EnvironmentProfile(
+        classes: [
+            EnvironmentClassCapacity(
+                environmentClass: .macVM, nativeArches: ["arm64"], capacity: 2, inUse: 2,
+                queued: 1),
+            EnvironmentClassCapacity(
+                environmentClass: .linuxContainer, nativeArches: ["arm64"],
+                emulatedArches: ["x86_64"], capacity: nil, inUse: 3),
+        ],
+        hostPressure: HostPressure(cpuCores: 10, memory: .moderate, cpu: .low))
+
+    @Test func runnerPresenceEnvironmentProfileRoundTripsInBothEncodings() throws {
+        let presence = RunnerPresence(
+            hostName: "Desk Mac", kind: .mac, canRunAgents: true, acceptsMeshDispatch: true,
+            activeSessionCount: 1, backends: [], projects: [], updatedAt: Self.date,
+            environmentProfile: Self.environmentProfile)
+        for wireDialect in HydrangeaWireDialect.allCases {
+            #expect(try ProtocolJSON.decode(
+                RunnerPresence.self,
+                from: ProtocolJSON.encode(presence, wireDialect: wireDialect)) == presence)
+            #expect(try CBORDecoder().decode(
+                RunnerPresence.self,
+                from: CBOREncoder(wireDialect: wireDialect).encode(presence)) == presence)
+        }
+        // Classes are kept sorted, so two hosts with the same profile encode it identically.
+        #expect(Self.environmentProfile.classes.map(\.environmentClass)
+            == [.linuxContainer, .macVM])
+        // Defaults stay off the wire: no emulated arches, no queue.
+        let json = String(decoding: try ProtocolJSON.encode(EnvironmentClassCapacity(
+            environmentClass: .linuxVM, nativeArches: ["arm64"], capacity: nil, inUse: 0)),
+            as: UTF8.self)
+        #expect(json == #"{"class":"linuxVM","inUse":0,"nativeArches":["arm64"]}"#)
+    }
+
+    @Test func environmentProfileSkipsWhatThisBuildCannotRead() throws {
+        // A class and a pressure level from a later build cost only that entry and that level.
+        let profile = try ProtocolJSON.decode(EnvironmentProfile.self, from: Data(#"""
+            {"classes":[{"class":"quantumVM","inUse":1,"nativeArches":["qpu"]},
+            {"class":"macVM","capacity":2,"inUse":1,"nativeArches":["arm64"]}],
+            "hostPressure":{"cpuCores":8,"memory":"melting","cpu":"high"}}
+            """#.utf8))
+        #expect(profile.classes.map(\.environmentClass) == [.macVM])
+        #expect(profile.capacity(for: .macVM)?.freeSlots == 1)
+        #expect(profile.hostPressure == HostPressure(cpuCores: 8, memory: nil, cpu: .high))
+        // An unreadable profile costs only the profile; the card still decodes.
+        let presence = try ProtocolJSON.decode(RunnerPresence.self, from: Data(#"""
+            {"hostName":"Desk Mac","kind":"mac","canRunAgents":true,"acceptsMeshDispatch":true,
+            "activeSessionCount":1,"backends":[],"projects":[],"canCreateProjects":false,
+            "updatedAt":1234.5,"environmentProfile":{"classes":"not-a-list"}}
+            """#.utf8))
+        #expect(presence.hostName == "Desk Mac")
+        #expect(presence.environmentProfile == nil)
+    }
 }
 
 private extension Data {

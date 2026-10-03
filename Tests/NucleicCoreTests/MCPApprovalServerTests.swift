@@ -1266,6 +1266,8 @@ import Testing
         }
         // The Linux lifecycle tool says the opposite out loud, so the agent doesn't infer the cap.
         #expect(descriptions["linux_vm_control"]?.contains("NOT capped the way macOS VMs are") == true)
+        // …while still naming the host-wide total it does share with macOS guests.
+        #expect(descriptions["linux_vm_control"]?.contains("only the host's total VM limit") == true)
     }
 
     @Test func advertisesAndServesHostExecOnlyWhenRegistered() async throws {

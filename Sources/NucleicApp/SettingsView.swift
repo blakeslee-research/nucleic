@@ -907,6 +907,8 @@ private struct MacVMSettingsTab: View {
     @AppStorage(MacVMSettings.vmMemoryGiBKey) private var vmMemoryGiB = MacVMSettings.defaultVMMemoryGiB
     @AppStorage(MacVMSettings.maxConcurrentVMsKey)
     private var maxConcurrent = MacVMSettings.defaultMaxConcurrentVMs
+    @AppStorage(MacVMSettings.maxConcurrentTotalVMsKey)
+    private var maxConcurrentTotal = MacVMSettings.defaultMaxConcurrentTotalVMs
 
     // Linux VM service (a separate, independently-gated guest OS on the same Virtualization stack).
     @AppStorage(MacVMSettings.linuxServiceEnabledKey) private var linuxServiceEnabled = false
@@ -1597,9 +1599,14 @@ private struct MacVMSettingsTab: View {
             Section("Per-session VM resources") {
                 Stepper("CPUs: \(vmCPUs)", value: $vmCPUs, in: 1...32)
                 Stepper("Memory: \(vmMemoryGiB) GB", value: $vmMemoryGiB, in: 2...128)
-                Stepper("Max concurrent VMs: \(maxConcurrent)", value: $maxConcurrent, in: 1...8)
-                Text("Applies to macOS and Linux guests alike. macOS caps how many macOS guests run at "
-                    + "once (2 on recent releases); extra agents queue for a VM rather than failing.")
+                Stepper(
+                    "Max concurrent VMs: \(maxConcurrentTotal)", value: $maxConcurrentTotal, in: 1...16)
+                Stepper(
+                    "Max concurrent macOS VMs: \(maxConcurrent)", value: $maxConcurrent, in: 1...8)
+                Text("The first limit counts macOS and Linux guests together; each guest holds its full "
+                    + "memory while it runs. The second counts macOS guests only, because macOS caps how "
+                    + "many run at once (2 on recent releases). A macOS guest needs room under both. "
+                    + "Extra agents queue for a VM rather than failing.")
                     .settingsCaption()
             }
             .disabled((!serviceEnabled && !linuxServiceEnabled) || !supported)

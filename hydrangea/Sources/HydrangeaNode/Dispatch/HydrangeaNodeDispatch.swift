@@ -123,6 +123,10 @@ public struct HydrangeaChatDispatch: Codable, Sendable, Equatable {
     public let materializationPin: HydrangeaMaterializationPin?
     /// `true` exactly when `materializationPin != nil` on a new capture.
     public let hasDurableHeads: Bool
+    /// Environment classes the chat is expected to need, from the project's recent use. Placement
+    /// prefers a host with free capacity of them, inside the acquisition tier `rank` already
+    /// picked (HYDRANGEA_RUNNER §4.1). A tie-break only: empty ranks exactly as before.
+    public let environmentDemand: Set<EnvironmentClass>
 
     public init(
         projectID: ProjectID,
@@ -140,7 +144,8 @@ public struct HydrangeaChatDispatch: Codable, Sendable, Equatable {
         projectUUID: UUID? = nil,
         headBranch: String? = nil,
         materializationPin: HydrangeaMaterializationPin? = nil,
-        hasDurableHeads: Bool = false
+        hasDurableHeads: Bool = false,
+        environmentDemand: Set<EnvironmentClass> = []
     ) {
         self.projectID = projectID
         self.projectName = projectName
@@ -158,12 +163,14 @@ public struct HydrangeaChatDispatch: Codable, Sendable, Equatable {
         self.headBranch = headBranch
         self.materializationPin = materializationPin
         self.hasDurableHeads = hasDurableHeads
+        self.environmentDemand = environmentDemand
     }
 
     private enum CodingKeys: String, CodingKey {
         case projectID, projectName, project, cloneURL, cloneBranch, message
         case model, effort, auto, reveal, sshOverCloudflared, context
         case projectUUID, headBranch, materializationPin, hasDurableHeads
+        case environmentDemand
     }
 
     public init(from decoder: any Decoder) throws {
@@ -185,6 +192,10 @@ public struct HydrangeaChatDispatch: Codable, Sendable, Equatable {
         materializationPin = try c.decodeIfPresent(
             HydrangeaMaterializationPin.self, forKey: .materializationPin)
         hasDurableHeads = try c.decodeIfPresent(Bool.self, forKey: .hasDurableHeads) ?? false
+        // A class a later build added is skipped rather than failing a parked dispatch.
+        environmentDemand = Set(
+            (try c.decodeIfPresent([String].self, forKey: .environmentDemand) ?? [])
+                .compactMap(EnvironmentClass.init(rawValue:)))
     }
 
     /// Reproduces the old synthesized form for every old field — required keys encoded, optionals
@@ -209,6 +220,9 @@ public struct HydrangeaChatDispatch: Codable, Sendable, Equatable {
         try c.encodeIfPresent(materializationPin, forKey: .materializationPin)
         if hasDurableHeads {
             try c.encode(true, forKey: .hasDurableHeads)
+        }
+        if !environmentDemand.isEmpty {
+            try c.encode(environmentDemand.sorted(), forKey: .environmentDemand)
         }
     }
 }
@@ -635,7 +649,8 @@ extension HydrangeaNode {
             materializeExcluding: materializeExcluded,
             cloneURL: chat.cloneURL,
             pin: pin,
-            mode: .dispatch
+            mode: .dispatch,
+            demand: chat.environmentDemand
         ).first {
             let hostID = pick.hostID
             if pin != nil, case .clone = pick.acquisition {
