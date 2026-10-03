@@ -49,6 +49,16 @@ struct PanelHost: View {
     }
 }
 
+/// The height of a pane's title bar and the divider under it — what a pane spends on chrome before
+/// its content starts. Every pane in a paneling root wears the same header, so the tallest answers
+/// for all; the root reads it to size a pane to its content (see `PaneledChatView`).
+struct PanelHeaderHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
 /// How a pane draws its title bar.
 enum PanelHeaderStyle {
     /// A slim flat strip in the sidebar tone (editor, terminal).
@@ -91,11 +101,18 @@ struct PanelContainer: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            switch headerStyle {
-            case .compact: compactHeader
-            case .prominent: prominentHeader
+            VStack(spacing: 0) {
+                switch headerStyle {
+                case .compact: compactHeader
+                case .prominent: prominentHeader
+                }
+                Divider()
             }
-            Divider()
+            .background {
+                GeometryReader {
+                    Color.clear.preference(key: PanelHeaderHeightKey.self, value: $0.size.height)
+                }
+            }
             content
         }
         .onGeometryChange(for: CGSize.self) { $0.size } action: { paneSize = $0 }

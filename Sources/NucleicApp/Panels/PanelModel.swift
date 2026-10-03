@@ -212,6 +212,46 @@ struct PanelLayout: Codable, Identifiable, Equatable, Sendable {
         return lengths
     }
 
+    /// The floor for the panes in `slot` across the stack, or nil when the slot is empty — see
+    /// ``PanelWidthPolicy/columnFloor(for:)``.
+    func columnFloor(_ slot: PanelSlot) -> CGFloat? {
+        let items = instances(in: slot)
+        return items.isEmpty ? nil : PanelWidthPolicy.columnFloor(for: items.map(\.kind))
+    }
+
+    /// Whether the pane at `index` in a column is a VM Monitor with a Shell Viewer directly
+    /// beneath it — the pair whose heights ``tiedMonitorLengths(kinds:lengths:monitorLength:viewerMinimum:paneMinimum:)``
+    /// links, and whose divider therefore isn't draggable.
+    static func isTiedMonitor(_ kinds: [PanelKind], at index: Int) -> Bool {
+        kinds.indices.contains(index + 1)
+            && kinds[index] == .vmMonitor && kinds[index + 1] == .hydrashellViewer
+    }
+
+    /// Re-split each VM Monitor / Shell Viewer pair in a column the way the monitor splits its own
+    /// screen and under-screen shell log: the monitor takes `monitorLength` — its chrome plus the
+    /// guest screen at its real aspect, no black stage — and the viewer below takes the rest of
+    /// what the pair was given, never less than `viewerMinimum`. Only the pair's combined length
+    /// moves between the two, so every other pane in the column keeps exactly what it had.
+    static func tiedMonitorLengths(
+        kinds: [PanelKind], lengths: [CGFloat],
+        monitorLength: CGFloat, viewerMinimum: CGFloat, paneMinimum: CGFloat
+    ) -> [CGFloat] {
+        guard kinds.count == lengths.count else { return lengths }
+        var lengths = lengths
+        for index in kinds.indices where isTiedMonitor(kinds, at: index) {
+            let pair = lengths[index] + lengths[index + 1]
+            // As in `VMMonitorPanel`: the viewer's floor wins over the screen's aspect. Neither
+            // pane goes under the shared pane floor, and a pair too short for two floors splits
+            // evenly, the same fallback `paneLengths` uses.
+            let lower = min(paneMinimum, pair / 2)
+            let monitor = min(monitorLength, pair - viewerMinimum)
+                .clamped(to: lower ... max(lower, pair - paneMinimum))
+            lengths[index] = monitor
+            lengths[index + 1] = pair - monitor
+        }
+        return lengths
+    }
+
     /// The identity and order of every placed pane, slot by slot — the value the panel
     /// animations key on. Region sizes are deliberately *not* part of it: a divider drag
     /// fires many changes a second and has to track the cursor exactly, while an

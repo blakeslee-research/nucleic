@@ -29,7 +29,7 @@ struct PanelWidthPolicyTests {
         let sidebar: CGFloat = 306
         let width = { (left: Bool, right: Bool) in
             PanelWidthPolicy.windowMinimumWidth(
-                sidebarWidth: sidebar, hasLeftColumn: left, hasRightColumn: right)
+                sidebarWidth: sidebar, leftFloor: left ? floor : nil, rightFloor: right ? floor : nil)
         }
 
         for (left, right) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -51,7 +51,7 @@ struct PanelWidthPolicyTests {
         let sidebar: CGFloat = 306
         let width = { (left: Bool, right: Bool) in
             PanelWidthPolicy.windowMinimumWidth(
-                sidebarWidth: sidebar, hasLeftColumn: left, hasRightColumn: right)
+                sidebarWidth: sidebar, leftFloor: left ? floor : nil, rightFloor: right ? floor : nil)
         }
         // A docked column costs its floor and divider, less the rail it replaces.
         let cost = floor + handle - rail
@@ -78,7 +78,7 @@ struct PanelWidthPolicyTests {
         let sidebar: CGFloat = 306
         for (left, right) in [(false, false), (true, false), (false, true), (true, true)] {
             let window = PanelWidthPolicy.windowMinimumWidth(
-                sidebarWidth: sidebar, hasLeftColumn: left, hasRightColumn: right)
+                sidebarWidth: sidebar, leftFloor: left ? floor : nil, rightFloor: right ? floor : nil)
             // Not just the pane: what is left of it once the columns and rails beside the page
             // have been paid for. That remainder is the slot the page is actually drawn in.
             #expect(window - sidebar - sides(left, right) >= surface)
@@ -155,7 +155,7 @@ struct PanelWidthPolicyTests {
         let sidebar = CGFloat(306)
         for (left, right) in [(true, false), (false, true), (true, true)] {
             let window = PanelWidthPolicy.windowMinimumWidth(
-                sidebarWidth: sidebar, hasLeftColumn: left, hasRightColumn: right)
+                sidebarWidth: sidebar, leftFloor: left ? floor : nil, rightFloor: right ? floor : nil)
             let container = window - sidebar
             let widths = PanelWidthPolicy.columnWidths(
                 container: container, left: left ? 280 : nil, right: right ? 280 : nil)
@@ -250,8 +250,8 @@ struct PanelWidthPolicyTests {
                 for right in [nil, stored[0], stored[1], stored[2]] as [CGFloat?] {
                     let container = PanelWidthPolicy.windowMinimumWidth(
                         sidebarWidth: sidebar,
-                        hasLeftColumn: left != nil,
-                        hasRightColumn: right != nil) - sidebar + extra
+                        leftFloor: left == nil ? nil : floor,
+                        rightFloor: right == nil ? nil : floor) - sidebar + extra
                     let widths = PanelWidthPolicy.columnWidths(
                         container: container, left: left, right: right)
                     let gutters = (left == nil ? rail : handle) + (right == nil ? rail : handle)
@@ -261,5 +261,94 @@ struct PanelWidthPolicyTests {
                 }
             }
         }
+    }
+
+    // MARK: - Per-pane floors
+
+    @Test("A column is as wide as its widest-floored pane needs, never under the shared floor")
+    func columnFloorIsTheWidestPanesFloor() {
+        let viewer = PanelWidthPolicy.minimumWidth(for: .hydrashellViewer)
+        // The Shell Viewer's control row doesn't truncate, so it needs more than the shared floor —
+        // and the VM Monitor carries the same viewer under its screen.
+        #expect(viewer > floor)
+        #expect(PanelWidthPolicy.minimumWidth(for: .vmMonitor) == viewer)
+        #expect(PanelWidthPolicy.columnFloor(for: [.fileExplorer, .terminal]) == floor)
+        #expect(PanelWidthPolicy.columnFloor(for: [.fileExplorer, .hydrashellViewer]) == viewer)
+        #expect(PanelWidthPolicy.columnFloor(for: []) == floor)
+        for kind in PanelKind.allCases {
+            #expect(PanelWidthPolicy.minimumWidth(for: kind) >= floor)
+        }
+    }
+
+    @Test("A wider column floor holds through the layout, the divider, and the window minimum")
+    func widerFloorIsHonouredEverywhere() throws {
+        let wide = PanelWidthPolicy.minimumWidth(for: .vmMonitor)
+        // A stored width under the column's own floor is raised to it.
+        let raised = PanelWidthPolicy.columnWidths(
+            container: 1600, left: 200, right: nil, leftFloor: wide)
+        #expect(raised.left == wide)
+        // Squeezed, the wide column keeps its floor while the other keeps its own.
+        let squeezed = PanelWidthPolicy.columnWidths(
+            container: 400, left: 600, right: 600, leftFloor: wide, rightFloor: floor)
+        #expect(squeezed.left == wide)
+        #expect(squeezed.right == floor)
+        // The divider can't drag it under its floor.
+        let range = PanelWidthPolicy.widthRange(container: 1600, floor: wide, oppositeWidth: nil)
+        #expect(range.lowerBound == wide)
+        // And the window grows by exactly the extra floor, so the chat still fits beside it.
+        let sidebar: CGFloat = 306
+        let narrow = PanelWidthPolicy.windowMinimumWidth(
+            sidebarWidth: sidebar, leftFloor: floor, rightFloor: nil)
+        let widened = PanelWidthPolicy.windowMinimumWidth(
+            sidebarWidth: sidebar, leftFloor: wide, rightFloor: nil)
+        #expect(widened - narrow == wide - floor)
+        let container = widened - sidebar
+        let widths = PanelWidthPolicy.columnWidths(
+            container: container, left: 900, right: nil, leftFloor: wide)
+        let left = try #require(widths.left)
+        #expect(left >= wide)
+        #expect(container - handle - rail - left >= chat - 0.001)
+    }
+
+    // MARK: - VM Monitor over a Shell Viewer
+
+    @Test("A Shell Viewer straight under the VM Monitor sizes the monitor to its screen")
+    func monitorOverViewerTakesItsScreenHeight() {
+        let kinds: [PanelKind] = [.fileExplorer, .vmMonitor, .hydrashellViewer]
+        let lengths: [CGFloat] = [200, 400, 400]
+        let tied = PanelLayout.tiedMonitorLengths(
+            kinds: kinds, lengths: lengths, monitorLength: 250, viewerMinimum: 230, paneMinimum: 92)
+        #expect(tied == [200, 250, 550])
+        // The rest of the column is untouched, and the pair keeps its combined length.
+        #expect(tied.reduce(0, +) == lengths.reduce(0, +))
+    }
+
+    @Test("The viewer's floor wins over the monitor's screen, as in the embedded log")
+    func viewerFloorWinsOverMonitorAspect() {
+        let tied = PanelLayout.tiedMonitorLengths(
+            kinds: [.vmMonitor, .hydrashellViewer], lengths: [200, 200],
+            monitorLength: 300, viewerMinimum: 230, paneMinimum: 92)
+        #expect(tied == [170, 230])
+        // Too short for both floors: an even split, never a negative pane.
+        let cramped = PanelLayout.tiedMonitorLengths(
+            kinds: [.vmMonitor, .hydrashellViewer], lengths: [80, 80],
+            monitorLength: 300, viewerMinimum: 230, paneMinimum: 92)
+        #expect(cramped == [80, 80])
+    }
+
+    @Test("Only a viewer directly beneath the monitor is tied to it")
+    func onlyAnAdjacentViewerBelowIsTied() {
+        let lengths: [CGFloat] = [300, 300, 300]
+        for kinds in [
+            [PanelKind.hydrashellViewer, .vmMonitor, .terminal],
+            [.vmMonitor, .terminal, .hydrashellViewer],
+        ] {
+            let tied = PanelLayout.tiedMonitorLengths(
+                kinds: kinds, lengths: lengths, monitorLength: 150, viewerMinimum: 230,
+                paneMinimum: 92)
+            #expect(tied == lengths)
+        }
+        #expect(PanelLayout.isTiedMonitor([.vmMonitor, .hydrashellViewer], at: 0))
+        #expect(!PanelLayout.isTiedMonitor([.vmMonitor, .hydrashellViewer], at: 1))
     }
 }

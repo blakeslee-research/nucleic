@@ -40,6 +40,11 @@ struct PaneledChatView: View {
     /// The whole paneling area, for the edge bands that let a pane be dropped into a
     /// region that is currently empty (and therefore only a hairline wide).
     @State private var rootSize: CGSize = .zero
+    /// The docked VM Monitor's guest aspect and the height of a pane's header, reported up from
+    /// the panes. Together with a column's width they give the height a monitor pane needs to show
+    /// its guest with no black stage, which is what a Shell Viewer docked beneath it is split by.
+    @State private var vmAspectRatio: CGFloat = 16.0 / 10.0
+    @State private var paneHeaderHeight: CGFloat = 0
 
     /// Thickness of an empty region's drop rail. Shared with `PanelWidthPolicy` for the same
     /// reason the handle is: an empty side costs the chat these 12pt just as a column costs it
@@ -190,6 +195,10 @@ struct PaneledChatView: View {
             // region frames it is tested against, and the floating preview all use it.
             .coordinateSpace(.named(PanelDragState.rootSpace))
             .onGeometryChange(for: CGSize.self) { $0.size } action: { rootSize = $0 }
+            .onPreferenceChange(VMMonitorAspectRatioKey.self) { ratio in
+                if let ratio, ratio.isFinite, ratio > 0 { vmAspectRatio = ratio }
+            }
+            .onPreferenceChange(PanelHeaderHeightKey.self) { paneHeaderHeight = $0 }
         }
         .environment(drag)
         .toolbar { ToolbarItem { panelsMenu.channelBannerHeader() } }
@@ -216,15 +225,17 @@ struct PaneledChatView: View {
                 .transition(.opacity)
         } else {
             let widths = resolvedWidths(container)
+            let floor = layout.columnFloor(.left) ?? PanelWidthPolicy.panelMinimumWidth
             panelStack(.left, axis: .vertical)
-                .frame(width: widths.left ?? PanelWidthPolicy.panelMinimumWidth)
+                .frame(width: widths.left ?? floor)
                 // See `centerStack`: each region is sealed inside its own slot, so neither can
                 // be drawn over the other however the arithmetic turns out.
                 .clipped()
                 .transition(PanelMotion.region(.left, reduceMotion))
             ResizeHandle(axis: .horizontal, sign: 1, value: layout.leftWidth,
                          range: PanelWidthPolicy.widthRange(
-                            container: container.width, oppositeWidth: widths.right),
+                            container: container.width, floor: floor,
+                            oppositeWidth: widths.right),
                          onChange: { panels.setWidth($0, for: .left) },
                          onCommit: { panels.commitSizes() })
                 .frame(width: handleThickness)
@@ -239,15 +250,17 @@ struct PaneledChatView: View {
                 .transition(.opacity)
         } else {
             let widths = resolvedWidths(container)
+            let floor = layout.columnFloor(.right) ?? PanelWidthPolicy.panelMinimumWidth
             ResizeHandle(axis: .horizontal, sign: -1, value: layout.rightWidth,
                          range: PanelWidthPolicy.widthRange(
-                            container: container.width, oppositeWidth: widths.left),
+                            container: container.width, floor: floor,
+                            oppositeWidth: widths.left),
                          onChange: { panels.setWidth($0, for: .right) },
                          onCommit: { panels.commitSizes() })
                 .frame(width: handleThickness)
                 .transition(.opacity)
             panelStack(.right, axis: .vertical)
-                .frame(width: widths.right ?? PanelWidthPolicy.panelMinimumWidth)
+                .frame(width: widths.right ?? floor)
                 // See `centerStack`.
                 .clipped()
                 .transition(PanelMotion.region(.right, reduceMotion))
@@ -308,10 +321,8 @@ struct PaneledChatView: View {
             // the rest is shared out — otherwise the stack overflows its region by that much.
             let span = axis == .vertical ? geo.size.height : geo.size.width
             let gutters = handleThickness * CGFloat(max(items.count - 1, 0))
-            let lengths = PanelLayout.paneLengths(
-                shares: layout.shares(in: slot),
-                available: max(0, span - gutters),
-                minimum: minimumPaneLength(axis))
+            let lengths = paneLengths(
+                slot, axis: axis, available: max(0, span - gutters), across: geo.size.width)
             Group {
                 if axis == .vertical {
                     VStack(spacing: 0) { panelViews(items, axis: axis, lengths: lengths) }
@@ -331,11 +342,11 @@ struct PaneledChatView: View {
 
     @ViewBuilder
     private func panelViews(
-        _ items: [PanelInstance], axis: Axis, lengths: [CGFloat]
+        _ items: [PanelInstance], axis: Axis, lengths: PaneLengths
     ) -> some View {
         ForEach(Array(items.enumerated()), id: \.element.id) { index, instance in
             if index > 0 {
-                paneDivider(items: items, axis: axis, lengths: lengths, after: index - 1)
+                paneDivider(items: items, axis: axis, lengths: lengths.shared, after: index - 1)
             }
             PanelContainer(
                 instance: instance, session: session,
@@ -348,8 +359,8 @@ struct PaneledChatView: View {
             }
             // Fixed along the stack's axis (that's the pane's share of the region), free
             // across it (that's the region's own width or height).
-            .frame(width: axis == .horizontal ? lengths[safe: index] : nil,
-                   height: axis == .vertical ? lengths[safe: index] : nil)
+            .frame(width: axis == .horizontal ? lengths.shown[safe: index] : nil,
+                   height: axis == .vertical ? lengths.shown[safe: index] : nil)
             .frame(maxWidth: axis == .vertical ? .infinity : nil,
                    maxHeight: axis == .horizontal ? .infinity : nil)
             .transition(PanelMotion.pane(reduceMotion))
@@ -362,11 +373,31 @@ struct PaneledChatView: View {
     /// column alone — the pair keeps its combined weight, so nothing below the divider shifts
     /// while you're dragging above it. Same control as the region dividers, so it grows the
     /// same accent hairline and puts up the same cursor.
+    ///
+    /// `lengths` are the weighted shares, before a VM Monitor pair is re-split (see
+    /// `PaneLengths`): the weights are what a drag writes, so they're what it has to be measured
+    /// against, or the pane would jump the moment the drag started.
     @ViewBuilder
     private func paneDivider(
         items: [PanelInstance], axis: Axis, lengths: [CGFloat], after index: Int
     ) -> some View {
-        let minimum = minimumPaneLength(axis)
+        if axis == .vertical, PanelLayout.isTiedMonitor(items.map(\.kind), at: index) {
+            // The split under a VM Monitor follows its guest's aspect, so there's nothing for a
+            // drag to set: a plain hairline, at the handle's thickness so the stack doesn't shift.
+            Rectangle().fill(AppTheme.hairline)
+                .frame(height: 1)
+                .frame(maxWidth: .infinity)
+                .frame(height: handleThickness)
+        } else {
+            resizableDivider(items: items, axis: axis, lengths: lengths, after: index)
+        }
+    }
+
+    @ViewBuilder
+    private func resizableDivider(
+        items: [PanelInstance], axis: Axis, lengths: [CGFloat], after index: Int
+    ) -> some View {
+        let minimum = minimumPaneLength(axis, items: items)
         let first = lengths[safe: index] ?? minimum
         let pair = first + (lengths[safe: index + 1] ?? minimum)
         ResizeHandle(
@@ -482,9 +513,36 @@ struct PaneledChatView: View {
     /// The floor a pane can be squeezed to by its neighbour's divider. Down a column that's
     /// enough to keep its two-line header intact; across the bottom row it's the width below
     /// which the title and status line start truncating, which is what makes a pane
-    /// unidentifiable rather than merely small.
-    private func minimumPaneLength(_ axis: Axis) -> CGFloat {
-        axis == .vertical ? 92 : 180
+    /// unidentifiable rather than merely small — raised to the widest pane's own floor (see
+    /// `PanelWidthPolicy.minimumWidth(for:)`), so a pane whose content can't truncate isn't cut off.
+    private func minimumPaneLength(_ axis: Axis, items: [PanelInstance]) -> CGFloat {
+        axis == .vertical ? 92 : max(180, PanelWidthPolicy.columnFloor(for: items.map(\.kind)))
+    }
+
+    /// Each pane's length along a stack, two ways.
+    private struct PaneLengths {
+        /// The weighted share each pane earns, floored — what the dividers measure and write.
+        var shared: [CGFloat]
+        /// What each pane is drawn at: `shared`, except that down a column a VM Monitor with a
+        /// Shell Viewer directly beneath it is sized to its guest screen the way the monitor sizes
+        /// its own under-screen log (see `VMMonitorPanel`), the viewer taking the rest of the pair.
+        var shown: [CGFloat]
+    }
+
+    private func paneLengths(
+        _ slot: PanelSlot, axis: Axis, available: CGFloat, across width: CGFloat
+    ) -> PaneLengths {
+        let items = layout.instances(in: slot)
+        let minimum = minimumPaneLength(axis, items: items)
+        let shared = PanelLayout.paneLengths(
+            shares: layout.shares(in: slot), available: available, minimum: minimum)
+        guard axis == .vertical else { return PaneLengths(shared: shared, shown: shared) }
+        let shown = PanelLayout.tiedMonitorLengths(
+            kinds: items.map(\.kind), lengths: shared,
+            monitorLength: paneHeaderHeight + width / vmAspectRatio,
+            viewerMinimum: paneHeaderHeight + VMMonitorPanel.shellLogMinimumHeight,
+            paneMinimum: minimum)
+        return PaneLengths(shared: shared, shown: shown)
     }
 
     /// Both side columns' widths, resolved together against the space this container actually
@@ -498,7 +556,9 @@ struct PaneledChatView: View {
         PanelWidthPolicy.columnWidths(
             container: container.width,
             left: layout.left.isEmpty ? nil : layout.leftWidth,
-            right: layout.right.isEmpty ? nil : layout.rightWidth)
+            right: layout.right.isEmpty ? nil : layout.rightWidth,
+            leftFloor: layout.columnFloor(.left) ?? PanelWidthPolicy.panelMinimumWidth,
+            rightFloor: layout.columnFloor(.right) ?? PanelWidthPolicy.panelMinimumWidth)
     }
 
     private func heightRange(_ container: CGSize) -> ClosedRange<CGFloat> {

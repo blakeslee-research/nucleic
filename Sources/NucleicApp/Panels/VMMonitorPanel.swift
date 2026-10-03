@@ -87,8 +87,9 @@ struct VMMonitorPanel: View {
     private static let dormantPollInterval: Duration = .milliseconds(500)
     /// Preserve the log's previous useful minimum in short/wide panels, plus the height of the Hydrashell
     /// Viewer's filter row so its first rows are still visible at the minimum; in taller panels it
-    /// expands to consume all space left below the aspect-correct monitor.
-    private static let shellLogMinimumHeight: CGFloat = 180
+    /// expands to consume all space left below the aspect-correct monitor. A dedicated Shell Viewer
+    /// docked straight under the monitor is held to the same floor (see `PaneledChatView`).
+    static let shellLogMinimumHeight: CGFloat = 180
 
     /// What the monitor is currently showing / waiting on. Drives the placeholder when there's no frame.
     private enum Status: Equatable {
@@ -196,6 +197,11 @@ struct VMMonitorPanel: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: showShellLog)
+        // Tell the paneling root the guest's aspect, so a Shell Viewer docked directly beneath
+        // this pane can be split from it the way `shellLog` is split from `monitorStage` above.
+        .preference(
+            key: VMMonitorAspectRatioKey.self,
+            value: isPictureInPicture ? nil : monitorAspectRatio)
         // Track whether the hosting window is on screen, so `poll()` can stand down when it isn't.
         .background(WindowVisibilityReader(isVisible: $windowVisible))
         // Restart polling when the open chat changes (a different chat means a different VM).
@@ -515,6 +521,16 @@ struct VMMonitorPanel: View {
         case .handedToPiP:
             "This VM is showing in the floating Picture in Picture window."
         }
+    }
+}
+
+/// The docked monitor's guest aspect (width / height), read by the paneling root to size the monitor
+/// pane against a Shell Viewer docked beneath it. Every docked monitor shows the open chat's one VM,
+/// so any of them answers for all.
+struct VMMonitorAspectRatioKey: PreferenceKey {
+    static let defaultValue: CGFloat? = nil
+    static func reduce(value: inout CGFloat?, nextValue: () -> CGFloat?) {
+        value = value ?? nextValue()
     }
 }
 
