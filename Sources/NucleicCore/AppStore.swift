@@ -30848,6 +30848,20 @@ extension AppStore {
         await obsidianManager.start()
     }
 
+    /// Re-probes the capability tier without the stop/start teardown — for when *Obsidian* changed
+    /// rather than Nucleic's settings: it launched or quit, or the Settings pane came into view.
+    ///
+    /// Distinct from ``refreshObsidianConnection()`` because the teardown there is only warranted
+    /// when the probe's own inputs changed: it parks the pane at `.unconfigured` (which a
+    /// concurrent tool call reads as "no capability" and refuses on) and resets the event-sequence
+    /// tracker, costing watchers the resync signal for the gap. Paying that for an app-launch
+    /// notification would make a background refresh more disruptive than the stale tier it fixes.
+    public func refreshObsidianTier() async {
+        guard let obsidianManager, ObsidianSettings().enabled else { return }
+        observeObsidianConnection()
+        await obsidianManager.refresh()
+    }
+
     /// Vaults from Obsidian's local registry. Empty when the integration is off, the registry is
     /// missing, or it can't be parsed — the pane says as much rather than surfacing the error.
     public func discoverObsidianVaults() async -> [ObsidianVaultDescriptor] {

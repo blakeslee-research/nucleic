@@ -52,6 +52,29 @@ still required for all operations except vault discovery/status. The six read/wa
 pre-allowed for Claude; mutation and extension operations go through the approval path described
 in §4.
 
+### Keeping the tier current
+
+The tier is not a launch-time snapshot. Nucleic re-probes when Obsidian itself launches or quits
+(`AppBootstrap.observeObsidianRunState`, filtered to the `md.obsidian` bundle ID), when the
+Obsidian Settings pane appears, when **Refresh Status** is pressed there, and on every
+`obsidian_status` call — so starting Obsidian after Nucleic promotes `fileAccess` to `bridge`, and
+quitting it demotes `bridge` back down, without the user touching anything.
+
+Two refresh paths exist and are not interchangeable:
+
+- `AppStore.refreshObsidianTier()` re-runs the ladder in place. The last resolved state stays
+  published until the new one lands, so nothing observes an intermediate `connecting`/`unconfigured`
+  tier — which a concurrent tool call would read as "no capability" and refuse a live bridge verb
+  on. Use this whenever only *Obsidian's* availability may have changed.
+- `AppStore.refreshObsidianConnection()` is a full `stop()`/`start()`, for when the probe's own
+  inputs changed (vault selection, CLI path override, bridge install). It re-resolves the executable
+  but parks the state at `unconfigured` and resets the event-sequence tracker, costing `obsidian_watch`
+  subscribers the resync signal for the gap.
+
+Because `didLaunchApplication` fires before Obsidian has opened the vault and loaded the plugin, the
+launch path probes on a short ladder (2s, 3s, 5s, 10s) and stops as soon as the bridge answers. A
+vault with no bridge installed, or one in restricted mode, simply settles on its real tier.
+
 ## 2. Requirements
 
 - Use the **Obsidian desktop installer, version 1.12.7 or newer**. The Settings pane calls this
@@ -287,39 +310,47 @@ such as `Smoke.md` and keep the vault ID from `obsidian_status`.
 3. **Check the running tier.** With Obsidian and the selected vault open, call `obsidian_status`.
    **Expected:** `connection.state` is `connected`, `tier` is `bridge`, the selected vault ID
    matches, and bridge/Obsidian versions are present.
-4. **Check the closed-app tier.** Quit Obsidian and refresh status. If the installed CLI still
-   answers while closed, temporarily set the CLI override to a nonexistent executable and refresh,
-   then restore it afterward. **Expected:** with the CLI unavailable but the vault registry present,
-   status is `connected` at `fileAccess`; `obsidian_read` and `obsidian_write` still operate on
-   disk, while bridge events, workspace, graph, commands, and plugin operations are unavailable.
-   This is the only closed-app guarantee.
-5. **Round-trip note mutations.** Reopen Obsidian and restore the bridge tier. Use `obsidian_read`
+4. **Check the closed-app tier.** Quit Obsidian and call `obsidian_status` again — no manual
+   refresh step: quitting re-probes on its own, and `obsidian_status` re-probes as well. If the
+   installed CLI still answers while closed, temporarily set the CLI override to a nonexistent
+   executable (which re-probes through the full reconnect path), then restore it afterward.
+   **Expected:** with the CLI unavailable but the vault registry present, status is `connected` at
+   `fileAccess`; `obsidian_read` and `obsidian_write` still operate on disk, while bridge events,
+   workspace, graph, commands, and plugin operations are unavailable. This is the only closed-app
+   guarantee.
+5. **Check that the tier recovers on its own.** Reopen Obsidian and wait a few seconds without
+   touching Nucleic. **Expected:** the Settings pane's status row and `obsidian_status` both return
+   to `bridge` unprompted — no vault re-selection, no **Install/Update Bridge**, no **Refresh
+   Status**. (Pressing **Refresh Status**, or reopening the pane, must reach the same result
+   immediately.) This is the regression check for the launch-time-snapshot bug: the tier used to
+   stay at `fileAccess` for the rest of the process.
+6. **Round-trip note mutations.** With the bridge tier restored, use `obsidian_read`
    on `Smoke.md` and retain its etag; `obsidian_write` a disposable note, read it back, apply an
    `obsidian_patch` to a heading or block, read it again, then `obsidian_move` it to a temporary
    path and back. Approve each mutation. **Expected:** every mutation prompts at the documented
    tier, etags change after content changes, the final content matches, and a bridge move preserves
    inbound Obsidian links.
-6. **Search.** Call `obsidian_search` for a distinctive word in `Smoke.md`, first at the vault
+7. **Search.** Call `obsidian_search` for a distinctive word in `Smoke.md`, first at the vault
    root and then with a path scope. **Expected:** the note and matching line/snippet are returned;
    the scoped call does not return a note outside the prefix.
-7. **Watch a human edit.** Subscribe with `obsidian_watch` to `path_prefix: "Smoke.md"` and an
+8. **Watch a human edit.** Subscribe with `obsidian_watch` to `path_prefix: "Smoke.md"` and an
    event type such as `vault:modify`; edit and save the note by hand in Obsidian. **Expected:**
    after the bridge's short coalescing interval, the session receives a fresh watch turn containing
    the path and a `user`-origin event. Unsubscribe afterward.
-8. **Exercise plugin inventory and lifecycle.** Call `obsidian_plugins` with `list`, then disable
+9. **Exercise plugin inventory and lifecycle.** Call `obsidian_plugins` with `list`, then disable
    and re-enable a disposable installed plugin (or Nucleic Bridge only when you are ready to
    reload it), approving each one-off request. **Expected:** list shows IDs/versions/enabled state;
    disable and enable change that state and each call prompts, including the list call.
-9. **First knowledge export.** Add a small test entity/fact to the project's knowledge graph, turn
-   on graph sync, choose `Nucleic`, and click **Sync Now**. **Expected:** `Nucleic/<entity>.md` and
-   `Nucleic/_Index.md` appear, the note has a UUID and stable observation ID comments, and the sync
-   summary reports no errors.
-10. **Sync an Obsidian-side edit back.** In the exported entity note, edit one observation while
+10. **First knowledge export.** Add a small test entity/fact to the project's knowledge graph, turn
+    on graph sync, choose `Nucleic`, and click **Sync Now**. **Expected:** `Nucleic/<entity>.md` and
+    `Nucleic/_Index.md` appear, the note has a UUID and stable observation ID comments, and the sync
+    summary reports no errors.
+11. **Sync an Obsidian-side edit back.** In the exported entity note, edit one observation while
     retaining its ID comment and add one new single-line unmarked observation; wait for the event
     debounce or click **Sync Now**. **Expected:** the graph contains the edited and new facts, the
     sync report counts the import, and the next export assigns an ID to the new bullet without
     duplicating the existing fact.
-11. **Force a conflict.** Stop/disable automatic sync long enough to change an exported note by
+12. **Force a conflict.** Stop/disable automatic sync long enough to change an exported note by
     hand and make a different graph observation edit before the next sync, then click **Sync Now**.
     **Expected:** both sides are recognized as changed since the base snapshot; one side wins by
     note mtime versus graph update time, the losing content lands in `Nucleic/Conflicts/`, the
@@ -335,3 +366,4 @@ such as `Smoke.md` and keep the vault ID from `obsidian_status`.
 | `incompatibleBridge` | Reinstall/update Nucleic Bridge from the selected vault's Settings pane, confirm its `manifest.json` belongs to `nucleic-bridge`, and reload Obsidian. Check the bridge/Obsidian versions returned by `obsidian_status`. |
 | Watch is silent | Confirm status is bridge tier, the bridge is loaded in the same vault, the session has an event sink, the subscription path prefix and event type are exact, and no more than five subscriptions are active. Save a real vault edit, allow the 250 ms coalescing window, and refresh/reconnect after a plugin reload. |
 | Sync loop suspicion | Check that only the intended sync service/folder is enabled, do not edit `_Index.md` or `Conflicts/`, keep generated observation IDs, and inspect the sync report. Bridge-origin events and recent service-owned writes should be ignored; a user-origin event that keeps retriggering usually indicates malformed/reflowed note grammar or two services sharing a folder. |
+| Tier looks stale (e.g. still `fileAccess` with Obsidian open, or still `bridge` after quitting it) | Press **Refresh Status** in the Obsidian Settings pane; the tier should correct immediately. If it does not, the *probe* is genuinely resolving that way rather than the state being stale — check the `cliUnavailable`/`restricted` rows above. If **Refresh Status** fixes it but the automatic re-probe did not, the `md.obsidian` launch/quit observation in `AppBootstrap.observeObsidianRunState` is not firing (see §1 *Keeping the tier current*); a vault that takes longer than the ~20 s launch ladder to load the plugin is the expected benign case. |

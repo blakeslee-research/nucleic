@@ -15,6 +15,7 @@ struct ObsidianSettingsTab: View {
     @State private var installedVersion: String?
     @State private var actionMessage: String?
     @State private var actionInFlight = false
+    @State private var refreshInFlight = false
 
     var body: some View {
         Form {
@@ -23,7 +24,13 @@ struct ObsidianSettingsTab: View {
                     .onChange(of: enabled) { _, isEnabled in
                         Task { await store.setObsidianEnabled(isEnabled) }
                     }
-                connectionRow
+                HStack(alignment: .firstTextBaseline) {
+                    connectionRow
+                    Spacer()
+                    if refreshInFlight { ProgressView().controlSize(.small) }
+                    Button("Refresh Status") { Task { await refreshConnection() } }
+                        .disabled(!enabled || refreshInFlight)
+                }
                 Text("Nucleic uses Obsidian's local CLI and optional bridge plugin; no event token or secret is shown or stored here.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -101,7 +108,14 @@ struct ObsidianSettingsTab: View {
             }
         }
         .formStyle(.grouped)
-        .task { await reloadVaults() }
+        .task {
+            // Re-probe on appear, not just discover vaults: the tier is otherwise whatever the
+            // launch-time probe resolved, so opening this pane after starting Obsidian showed a
+            // stale "Connected via vault file access" that only the Install/Update Bridge button
+            // (which re-probes as a side effect of installing) appeared to fix.
+            await refreshConnection()
+            await reloadVaults()
+        }
     }
 
     @ViewBuilder private var connectionRow: some View {
@@ -152,6 +166,17 @@ struct ObsidianSettingsTab: View {
             Label(title, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
             Text(hint).font(.caption).foregroundStyle(.secondary)
         }
+    }
+
+    /// Re-probes the capability tier. Deliberately `refreshObsidianTier` rather than
+    /// `refreshObsidianConnection`: nothing the probe depends on has changed, so there is no reason
+    /// to tear the connection down, flicker this row through "Connecting…", and cost any live
+    /// `obsidian_watch` subscriber the resync signal for the gap.
+    private func refreshConnection() async {
+        guard enabled, !refreshInFlight else { return }
+        refreshInFlight = true
+        defer { refreshInFlight = false }
+        await store.refreshObsidianTier()
     }
 
     private func reloadVaults() async {
