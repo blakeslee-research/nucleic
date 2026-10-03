@@ -35,6 +35,14 @@ public struct AgentEvent: Sendable, Codable, Equatable {
             sessionID: sessionID, seq: seq, at: at, backend: backend,
             nativeType: nativeType, kind: kind)
     }
+
+    /// Copy with a different kind at the same seq — used by the transcript projections to show an
+    /// activity note's settled form in the started note's row.
+    public func replacingKind(_ kind: Kind) -> AgentEvent {
+        AgentEvent(
+            sessionID: sessionID, seq: seq, at: at, backend: backend,
+            nativeType: nativeType, kind: kind)
+    }
 }
 
 extension AgentEvent {
@@ -433,6 +441,45 @@ public struct ProcessStallNote: Sendable, Codable, Equatable {
     }
 }
 
+/// Ties an in-progress *activity line* ("Suspending the macOS VM…") to its outcome, so the
+/// transcript can switch it to past tense once the activity is over instead of leaving a present-
+/// progressive line in the record forever.
+///
+/// An activity is two notes sharing `id`: a `.started` note — the live line, which also declares
+/// `settledText`, its past-tense form — and, when the work ends, a `.finished` note carrying the
+/// actual outcome ("Suspended the macOS VM.", or "Couldn't suspend the macOS VM."). The display
+/// projections rewrite the started row in place with the finished note and drop the finished row.
+/// If no `.finished` note ever arrives (the process died, a code path forgot it), the next turn
+/// boundary (`turnCompleted`, `runFinished`, or the user's next message) settles the row to its
+/// `settledText` — so a started line can never stay present-tense past the turn that began it.
+///
+/// A client predating this field shows both notes as plain lines (the live one, then the outcome),
+/// which still ends the activity in past tense.
+public struct NoteActivity: Sendable, Codable, Equatable {
+    public enum Phase: String, Sendable, Codable {
+        case started
+        case finished
+    }
+
+    /// Shared by an activity's `.started` and `.finished` notes.
+    public let id: String
+    public let phase: Phase
+    /// The past-tense line a `.started` note settles to when no `.finished` note supersedes it.
+    /// `nil` on `.finished` notes, whose own text is the outcome.
+    public let settledText: String?
+
+    public init(id: String, phase: Phase, settledText: String? = nil) {
+        self.id = id
+        self.phase = phase
+        self.settledText = settledText
+    }
+
+    /// The coalescing key the incremental projectors chain an activity's notes by, namespaced so
+    /// it can never collide with a message or tool-call id.
+    public var ref: String { Self.refPrefix + id }
+    public static let refPrefix = "activity-"
+}
+
 public struct NoteEvent: Sendable, Codable, Equatable {
     /// The log line to show in the transcript.
     public let text: String
@@ -476,11 +523,16 @@ public struct NoteEvent: Sendable, Codable, Equatable {
     /// renders it as a distinct alert row with a Kill button while `resolution == nil`, instead of a
     /// plain log line. `nil` for every other note.
     public let processStall: ProcessStallNote?
+    /// Set when this note is one end of an in-progress activity line (see ``NoteActivity``):
+    /// the transcript rewrites a `.started` line to past tense once it finishes or its turn ends.
+    /// `nil` for a plain log line.
+    public let activity: NoteActivity?
 
     public init(
         text: String, icon: String? = nil, autoshipShipped: Bool = false,
         lockEvent: Bool = false, lock: NoteLock? = nil, toolCallID: String? = nil,
-        vmMonitor: Bool = false, narratesTool: Bool = false, processStall: ProcessStallNote? = nil
+        vmMonitor: Bool = false, narratesTool: Bool = false, processStall: ProcessStallNote? = nil,
+        activity: NoteActivity? = nil
     ) {
         self.text = text
         self.icon = icon
@@ -491,11 +543,12 @@ public struct NoteEvent: Sendable, Codable, Equatable {
         self.vmMonitor = vmMonitor
         self.narratesTool = narratesTool
         self.processStall = processStall
+        self.activity = activity
     }
 
     private enum CodingKeys: String, CodingKey {
         case text, icon, autoshipShipped, lockEvent, lock, toolCallID, vmMonitor, narratesTool
-        case processStall
+        case processStall, activity
     }
 
     public init(from decoder: Decoder) throws {
@@ -517,6 +570,8 @@ public struct NoteEvent: Sendable, Codable, Equatable {
         self.narratesTool = try c.decodeIfPresent(Bool.self, forKey: .narratesTool) ?? false
         // Notes predating the stall-alert payload default to "not a stall alert".
         self.processStall = try c.decodeIfPresent(ProcessStallNote.self, forKey: .processStall)
+        // Notes predating activity lines are plain log lines.
+        self.activity = try c.decodeIfPresent(NoteActivity.self, forKey: .activity)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -531,6 +586,51 @@ public struct NoteEvent: Sendable, Codable, Equatable {
         if vmMonitor { try c.encode(vmMonitor, forKey: .vmMonitor) }
         if narratesTool { try c.encode(narratesTool, forKey: .narratesTool) }
         try c.encodeIfPresent(processStall, forKey: .processStall)
+        try c.encodeIfPresent(activity, forKey: .activity)
+    }
+
+    /// The `.started` end of an activity line: `text` is the live, present-progressive line and
+    /// `settledText` the past-tense line it becomes when no `.finished` note supersedes it.
+    public static func activityStarted(
+        id: String, text: String, settledText: String, icon: String? = nil,
+        lockEvent: Bool = false, lock: NoteLock? = nil, toolCallID: String? = nil,
+        narratesTool: Bool = false
+    ) -> NoteEvent {
+        NoteEvent(
+            text: text, icon: icon, lockEvent: lockEvent, lock: lock, toolCallID: toolCallID,
+            narratesTool: narratesTool,
+            activity: NoteActivity(id: id, phase: .started, settledText: settledText))
+    }
+
+    /// The `.finished` end of activity `id`: `text` is the outcome the started row is rewritten to.
+    public static func activityFinished(
+        id: String, text: String, icon: String? = nil, autoshipShipped: Bool = false
+    ) -> NoteEvent {
+        NoteEvent(
+            text: text, icon: icon, autoshipShipped: autoshipShipped,
+            activity: NoteActivity(id: id, phase: .finished))
+    }
+
+    /// How a `.started` activity row reads once it's over: the `finished` note's outcome when one
+    /// arrived, otherwise this note's declared `settledText`. Keeps the row's own placement-bearing
+    /// fields (`narratesTool`, lock detail, tool tag) so the projections' later passes — dropping a
+    /// narrated card, folding a lock line — treat the settled row exactly as they did the live one;
+    /// takes the outcome's own presentation (icon, ship marker, VM Monitor button).
+    /// Identity on a note that isn't a started activity.
+    public func settled(by finished: NoteEvent? = nil) -> NoteEvent {
+        guard let activity, activity.phase == .started else { return self }
+        let settledActivity = NoteActivity(id: activity.id, phase: .finished)
+        if let finished {
+            return NoteEvent(
+                text: finished.text, icon: finished.icon ?? icon,
+                autoshipShipped: finished.autoshipShipped, lockEvent: lockEvent, lock: lock,
+                toolCallID: toolCallID, vmMonitor: vmMonitor || finished.vmMonitor,
+                narratesTool: narratesTool, processStall: processStall, activity: settledActivity)
+        }
+        return NoteEvent(
+            text: activity.settledText ?? text, icon: icon, autoshipShipped: autoshipShipped,
+            lockEvent: lockEvent, lock: lock, toolCallID: toolCallID, vmMonitor: vmMonitor,
+            narratesTool: narratesTool, processStall: processStall, activity: settledActivity)
     }
 
     /// Prefix shared by every autoship transcript note (merging/merged/conflict/failed).

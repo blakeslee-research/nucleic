@@ -180,7 +180,10 @@ final class IncrementalTranscriptProjection {
             // separate them. If the edit was already sealed (a rare late note after its scope
             // closed), the tail reference to a sealed id trips the self-healing reset — a whole
             // re-fold that necessarily matches `build`. Untagged notes chain to nothing, as before.
-            return note.toolCallID.map { [$0] } ?? []
+            // An activity note (`NoteActivity`) also chains to its activity, so the started row is
+            // never sealed away from the finished note — or turn boundary — that settles it.
+            let tag = note.toolCallID.map { [$0] } ?? []
+            return note.activity.map { tag + [$0.ref] } ?? tag
         default: return []
         }
     }
@@ -233,6 +236,16 @@ final class IncrementalTranscriptProjection {
         var seenToolItem = Set<String>()
         var lastChunkInScope: [String: String] = [:]
         var lastBoundary = -1  // region index of the latest turnCompleted/runFinished
+        // Started activity lines not yet finished: the next turn boundary settles them, so it
+        // joins (and closes) their span — mirroring `flatItems`' `settleLiveActivities`.
+        var liveActivityRefs: [String] = []
+        func settleLiveActivities(at r: Int) {
+            for ref in liveActivityRefs {
+                spans[ref]?.lastRef = r
+                spans[ref]?.resultSeen = true
+            }
+            liveActivityRefs.removeAll()
+        }
 
         for r in 0..<n {
             let event = events[start + r]
@@ -244,6 +257,22 @@ final class IncrementalTranscriptProjection {
                 } else {
                     spans[id] = IDSpan(firstRef: r, lastRef: r)
                 }
+            }
+            switch event.kind {
+            case .userText, .turnCompleted, .runFinished:
+                settleLiveActivities(at: r)
+            case .note(let note):
+                if let activity = note.activity {
+                    switch activity.phase {
+                    case .started:
+                        liveActivityRefs.append(activity.ref)
+                    case .finished:
+                        spans[activity.ref]?.resultSeen = true
+                        liveActivityRefs.removeAll { $0 == activity.ref }
+                    }
+                }
+            default:
+                break
             }
             switch event.kind {
             case .userText(let c), .assistantText(let c):

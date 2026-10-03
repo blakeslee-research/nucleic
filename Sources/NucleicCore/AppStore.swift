@@ -2930,6 +2930,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// `arbitrate` grant), since new work can land and ship anew. Lives on the `@MainActor` so
     /// the check-and-set in `markShippedIfLanded` is atomic against concurrent git reports.
     private var agentMergeShippedSessions: Set<SessionID> = []
+    /// The open "Autoship: merging…" activity line per session (`NoteActivity` id), finished by the
+    /// merge's terminal status note.
+    private var autoshipActivityIDs: [SessionID: String] = [:]
 
     private struct LockEditAttribution: Hashable {
         let requesterID: SessionID
@@ -9578,16 +9581,32 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         lockLog.notice("LOCKTRACE ship session=\(update.sessionID.rawValue, privacy: .public) status=\(String(describing: update.status), privacy: .public)")
         let controller = controllers[update.sessionID]
         switch update.status {
-        case .queued, .skipped:
+        case .queued:
             break
+        case .skipped:
+            // A skip after the merge started ends its line without a result to show.
+            if let id = autoshipActivityIDs.removeValue(forKey: update.sessionID) {
+                await controller?.note(
+                    "\(NoteEvent.autoshipPrefix) nothing to ship.", icon: "minus.circle",
+                    activity: NoteActivity(id: id, phase: .finished))
+            }
         case .merging:
+            // An activity line: the terminal status below rewrites it in place with the outcome.
             let target = await shipTargetLabel(update.sessionID)
+            let id = UUID().uuidString
+            autoshipActivityIDs[update.sessionID] = id
             if await isPushDestination(update.sessionID) {
                 await controller?.note(
-                    "\(NoteEvent.autoshipPrefix) pushing to \(target)…", icon: "arrow.up.circle")
+                    "\(NoteEvent.autoshipPrefix) pushing to \(target)…", icon: "arrow.up.circle",
+                    activity: NoteActivity(
+                        id: id, phase: .started,
+                        settledText: "\(NoteEvent.autoshipPrefix) push to \(target) ended."))
             } else {
                 await controller?.note(
-                    "\(NoteEvent.autoshipPrefix) merging into \(target)…", icon: "arrow.triangle.merge")
+                    "\(NoteEvent.autoshipPrefix) merging into \(target)…", icon: "arrow.triangle.merge",
+                    activity: NoteActivity(
+                        id: id, phase: .started,
+                        settledText: "\(NoteEvent.autoshipPrefix) merge into \(target) ended."))
             }
         case .merged(let commit):
             // Landed — the session's branch merged into its parent. Release its locks now
@@ -9596,7 +9615,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             let target = await shipTargetLabel(update.sessionID)
             await controller?.note(
                 "\(NoteEvent.autoshipPrefix) merged into \(target) · \(commit.prefix(7))",
-                icon: "checkmark.seal", autoshipShipped: true)
+                icon: "checkmark.seal", autoshipShipped: true,
+                activity: finishedAutoshipActivity(update.sessionID))
             // Fenced release (§17.4): the base-history head covering the landed parent tip is
             // produced before the release publishes — to the local manager, or over the wire
             // when another host is the authority (§17.5). Off this observer: producing that head
@@ -9621,7 +9641,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // or when the chat archives (the reconcile sweep's terminal path).
             await controller?.note(
                 "\(NoteEvent.autoshipPrefix) pushed to \(remote) · \(commit.prefix(7))",
-                icon: "arrow.up.circle.fill", autoshipShipped: true)
+                icon: "arrow.up.circle.fill", autoshipShipped: true,
+                activity: finishedAutoshipActivity(update.sessionID))
             await mutateSession(update.sessionID) { await $0.clearAutoShipConflict() }
             guard let controller else { break }
             let session = await controller.snapshot.session
@@ -9658,7 +9679,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 "\(NoteEvent.autoshipPrefix) merge conflict in \(list)\(more) — branch left "
                     + "intact. Autoship stays armed; resolve the conflict and it ships on the "
                     + "next merge.",
-                icon: "exclamationmark.triangle")
+                icon: "exclamationmark.triangle",
+                activity: finishedAutoshipActivity(update.sessionID))
             lastError = "Autoship for \(who) hit a merge conflict (\(list)\(more)). Branch left "
                 + "intact; autoship is still armed and needs attention."
             lastErrorSessionID = update.sessionID
@@ -9667,11 +9689,18 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             let who = await shipErrorLabel(update.sessionID)
             await controller?.note(
                 "\(NoteEvent.autoshipPrefix) failed — \(reason). Autoship turned off.",
-                icon: "exclamationmark.triangle")
+                icon: "exclamationmark.triangle",
+                activity: finishedAutoshipActivity(update.sessionID))
             lastError = "Autoship for \(who) failed: \(reason). Autoship turned off for this chat."
             lastErrorSessionID = update.sessionID
             await clearAutoShipFailedSeen(update.sessionID)
         }
+    }
+
+    /// The `.finished` link for a session's in-flight "Autoship: merging…" line, consuming it, so the
+    /// outcome note rewrites that line in place. `nil` (a plain note) when no merge line is open.
+    private func finishedAutoshipActivity(_ sessionID: SessionID) -> NoteActivity? {
+        autoshipActivityIDs.removeValue(forKey: sessionID).map { NoteActivity(id: $0, phase: .finished) }
     }
 
     /// Where autoship sends a session, for transcript notes and the Control panel — a branch name
@@ -10331,6 +10360,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
 
         let willWait = await lockManager.wouldBlock(holderID, domain: domain, files: candidateFiles)
+        // The "Waiting for access…" activity line this wait opened, if it opened one.
+        var contentionActivityID: String?
         if willWait {
             // The waiting *indicator* belongs to the chat that is actually stalled — the worker —
             // even though the lock it's waiting for will be recorded under its supervisor.
@@ -10347,6 +10378,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             let signature = (candidateFiles.sorted() + holders.map(\.sessionID.rawValue))
                 .joined(separator: "|")
             if contentionNoteSignatures[sessionID] != signature {
+                let id = UUID().uuidString
+                contentionActivityID = id
                 contentionNoteSignatures[sessionID] = signature
                 // No holder at all means nothing is *holding* the file — it's a §17.4 release
                 // fence: the release is published, but this device hasn't confirmed it has the
@@ -10361,7 +10394,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                     "Waiting for access to \(Self.lockPathList(candidateFiles)) — \(blocker). "
                         + "Resumes automatically when that work lands; "
                         + "the Control panel's File Locks section can release it manually.",
-                    icon: "hourglass")
+                    icon: "hourglass",
+                    activity: NoteActivity(
+                        id: id, phase: .started,
+                        settledText:
+                            "Waited for access to \(Self.lockPathList(candidateFiles)) — \(blocker)."))
             }
             // The holder-level callback writes the supervisor's card. Persist the worker's own
             // structured copy here, while requester + tool id are still exact, for its panel row.
@@ -10380,6 +10417,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let outcome = await lockManager.acquire(holderID, domain: domain, files: candidateFiles)
         sessionsWaitingForAccess.remove(sessionID)
         lockWaits[sessionID] = nil
+        if let contentionActivityID {
+            let files = Self.lockPathList(candidateFiles)
+            let cancelled: Bool = { if case .cancelled = outcome { return true }; return false }()
+            await requester.note(
+                cancelled ? "Stopped waiting for access to \(files)." : "Got access to \(files).",
+                icon: cancelled ? "xmark.circle" : "checkmark.circle",
+                activity: NoteActivity(id: contentionActivityID, phase: .finished))
+        }
         deadlockedSessions = await lockManager.deadlockedSessions()
             .union(projectionMeshDeadlocks)
         // Seed the materialized-work set (LOCKING §4.4) for any just-acquired path that ALREADY
@@ -10414,7 +10459,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // hand the agent the diff so it re-grounds; the lock is held, so its retry proceeds.
             // Noted in the REQUESTER's chat: it's the agent being asked to re-issue.
             await requester.note(
-                "Re-grounding on \(Self.lockPathList(files)): the parent advanced while acquiring the "
+                "Re-grounded on \(Self.lockPathList(files)): the parent advanced while acquiring the "
                     + "lock; the worktree is updated — re-issue your edit.",
                 icon: "arrow.triangle.2.circlepath", lockEvent: true)
             return ArbitrationOutcome(.proceed, refreshNotice: Self.regroundNotice(files: files, diff: diff))
@@ -10450,7 +10495,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         domain: LockDomain, files: [String], authority: String,
         requesterID: SessionID, requester: SessionController, toolUseID: String?
     ) async -> ArbitrationOutcome? {
-        var notedUnreachable = false
+        // The "Waiting for the lock authority…" activity line, while one is open.
+        var unreachableActivityID: String?
         defer {
             sessionsWaitingForAccess.remove(sessionID)
             lockWaits[sessionID] = nil
@@ -10471,6 +10517,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                     }
                 })
             switch outcome {
+            case .queued, nil:
+                break
+            default:
+                if let id = unreachableActivityID {
+                    unreachableActivityID = nil
+                    await controller.note(
+                        "The lock authority (\(authority)) is reachable again.",
+                        icon: "checkmark.circle", activity: NoteActivity(id: id, phase: .finished))
+                }
+            }
+            switch outcome {
             case .granted:
                 recordProxiedLockGrant(
                     sessionID: sessionID, projectUUID: projectUUID, domain: domain,
@@ -10486,7 +10543,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                     return ArbitrationOutcome(.proceed)
                 case .changed(let changed, let diff):
                     await controller.note(
-                        "Re-grounding on \(Self.lockPathList(changed)): the parent advanced while "
+                        "Re-grounded on \(Self.lockPathList(changed)): the parent advanced while "
                             + "acquiring the lock; the worktree is updated — re-issue your edit.",
                         icon: "arrow.triangle.2.circlepath", lockEvent: true)
                     return ArbitrationOutcome(
@@ -10513,12 +10570,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 // unreachable / predates the verb / the wire dropped mid-wait. Never fail
                 // open: surface once, then keep retrying until connectivity returns or the
                 // session dies (§17.8 row 1's acquire-side analogue).
-                if !notedUnreachable {
-                    notedUnreachable = true
+                if unreachableActivityID == nil {
+                    let id = UUID().uuidString
+                    unreachableActivityID = id
                     await controller.note(
                         "Waiting for the lock authority (\(authority)) — it is currently "
                             + "unreachable. Edits to locked files resume when it reconnects.",
-                        icon: "hourglass")
+                        icon: "hourglass",
+                        activity: NoteActivity(
+                            id: id, phase: .started,
+                            settledText: "Waited for the lock authority (\(authority)) to reconnect."))
                 }
                 try? await Task.sleep(for: .seconds(3))
                 // Re-check *who* we are waiting for, not just whether it answered. A device that
