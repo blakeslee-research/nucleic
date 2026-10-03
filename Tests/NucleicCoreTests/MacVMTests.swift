@@ -1263,10 +1263,13 @@ import UniformTypeIdentifiers
     @Test func linuxVMLifecycleGuidanceClaimsNoConcurrencyCap() {
         // `maxConcurrentVMs` is a macOS-guest ceiling; Linux guests don't share it. The Linux block
         // must not borrow the macOS scarcity prose — that would be false and would buy nothing but
-        // suspend/resume churn — while still asking for ordinary RAM courtesy.
+        // suspend/resume churn — while still asking for ordinary RAM courtesy and naming the
+        // host-wide total limit it does share.
         let linux = SessionController.sandboxBuildGuidance(
-            allowHostExec: true, allowLinuxVMExec: true, maxConcurrentVMs: 2)
-        #expect(linux.contains("Unlike macOS VMs, Linux VMs are NOT capped across agents"))
+            allowHostExec: true, allowLinuxVMExec: true, maxConcurrentVMs: 2,
+            maxConcurrentTotalVMs: 6)
+        #expect(linux.contains("Unlike macOS VMs, Linux VMs are NOT under macOS's cap"))
+        #expect(linux.contains("only the host's total VM limit (6, shared with macOS VMs)"))
         #expect(!linux.contains("at most 2 VMs run concurrently"))
         #expect(!linux.contains("NEVER leave one running"))
         #expect(linux.contains("give the host its RAM back"))

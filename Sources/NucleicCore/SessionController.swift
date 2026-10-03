@@ -643,7 +643,8 @@ public actor SessionController {
             allowAgentContainers: allowsAgentContainers,
             hostExecAutoApproved: autoApprovesHostExec,
             defaultComputerUseVMType: MacVMSettings.defaultComputerUseVMType,
-            maxConcurrentVMs: MacVMSettings.maxConcurrentVMs)
+            maxConcurrentVMs: MacVMSettings.maxConcurrentVMs,
+            maxConcurrentTotalVMs: MacVMSettings.maxConcurrentTotalVMs)
     }
 
     /// The effort actually sent to the backend. `orchestra` is a Nucleic-only orchestration
@@ -948,7 +949,8 @@ public actor SessionController {
         allowLinuxVMExec: Bool = false, allowLinuxVMComputer: Bool = false,
         allowAgentContainers: Bool = false, hostExecAutoApproved: Bool = false,
         defaultComputerUseVMType: ComputerUseVMType = .linux,
-        maxConcurrentVMs: Int = MacVMSettings.defaultMaxConcurrentVMs
+        maxConcurrentVMs: Int = MacVMSettings.defaultMaxConcurrentVMs,
+        maxConcurrentTotalVMs: Int = MacVMSettings.defaultMaxConcurrentTotalVMs
     ) -> String {
         // What to do with the in-container toolchain. When the agent can create its own containers,
         // the heavy work belongs in one of those rather than here — a big build in the session's own
@@ -1164,16 +1166,18 @@ public actor SessionController {
         // usable (exec or computer-use). Deliberately NOT under the macOS scarcity rule —
         // `maxConcurrentVMs` is a macOS-guest ceiling (`MacVMSettings`, see docs/MACOS_VM.md §10.1)
         // that Linux guests don't share, so telling the agent to race for a slot here would be false
-        // and would buy nothing but suspend/resume churn.
+        // and would buy nothing but suspend/resume churn. Only the host-wide total
+        // (`maxConcurrentTotalVMs`) applies, which is why freeing a slot is mentioned as courtesy.
         let linuxVMControl = (allowLinuxVMExec || allowLinuxVMComputer) ? "\n\n" + """
             You can manage that Linux VM's lifecycle with `linux_vm_control` — the sibling of \
             `mac_vm_control`, same ops (`status`, `stop`, `suspend`, `resume`, `restart`, `kill`) \
             acting on your own disposable Linux VM, no approval needed. Unlike macOS VMs, Linux VMs \
-            are NOT capped across agents, so there is no slot to free and you can leave this one \
-            running across a task without starving anyone. Still, when you're done with it for a \
-            while, `suspend` it (saves its full state to disk; `resume`, or any VM command, brings it \
-            back exactly where it left off) or `stop` it to give the host its RAM back. It's torn \
-            down for you at session end; `restart`/`kill` reset it mid-session.
+            are NOT under macOS's cap on concurrent guests; only the host's total VM limit \
+            (\(maxConcurrentTotalVMs), shared with macOS VMs) applies, so you can leave this one \
+            running across a task. Still, when you're done with it for a while, `suspend` it (saves \
+            its full state to disk; `resume`, or any VM command, brings it back exactly where it \
+            left off) or `stop` it to give the host its RAM back and free a slot. It's torn down for \
+            you at session end; `restart`/`kill` reset it mid-session.
             """ : ""
         // The escalation ladder — a short policy that ties the rungs together, naming only the tools
         // actually exposed this run so it never points the agent at an unavailable tool.

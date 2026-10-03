@@ -146,9 +146,11 @@ public actor MacVMManager {
     /// Ensure the session's macOS VM is up and return its name plus SSH-reachable IP. Marks a turn as
     /// in-flight; pair with ``finished(name:)``. The concurrent-guest ceiling is enforced *inside* the
     /// engine (atomically, on the actor that owns the live registry), which throws
-    /// ``MacVMError/concurrencyLimit(_:)`` when a new boot would exceed ``MacVMSettings/maxConcurrentVMs``
-    /// — so a fan-out of agents surfaces "the Macs are busy, retry" rather than the OS rejecting a start
-    /// opaquely. (Enforcing it here would be a TOCTOU: the check and the boot aren't atomic across actors.)
+    /// ``MacVMError/concurrencyLimit(_:)`` when a new boot would exceed a ceiling (``MacVMAdmission``:
+    /// macOS guests under ``MacVMSettings/maxConcurrentVMs``, every guest under
+    /// ``MacVMSettings/maxConcurrentTotalVMs``) — so a fan-out of agents surfaces "the Macs are busy,
+    /// retry" rather than the OS rejecting a start opaquely. (Enforcing it here would be a TOCTOU: the
+    /// check and the boot aren't atomic across actors.)
     public func ensureRunning(_ spec: MacVMSpec) async throws -> (name: String, ipAddress: String) {
         cancelIdleTimer(spec.name)
         cancelDoneReap(spec.name)  // real work arrived: the chat is no longer Done

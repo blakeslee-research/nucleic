@@ -182,8 +182,13 @@ public actor MacVMEngine {
     /// Boots parked on the admission queue because the ceiling is full and no done chat's VM could be
     /// reclaimed. Each is resumed `true` the moment a slot frees (a guest stopped, was reclaimed, or a
     /// boot failed), or `false` when its own wait deadline elapses. Keyed so a timeout resumes exactly
-    /// its own waiter and a normal wake can drain them all. See ``awaitSlotOrTimeout(_:)``.
-    private var slotWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+    /// its own waiter and a normal wake can drain them all. See ``awaitSlotOrTimeout(_:os:)``.
+    private var slotWaiters: [UUID: SlotWaiter] = [:]
+    /// One parked boot: the OS it is waiting to boot, and how to wake it.
+    private struct SlotWaiter {
+        let os: GuestOS
+        let continuation: CheckedContinuation<Bool, Never>
+    }
 
     /// Live fan-out of VM-registry snapshots — the change stream that replaced the UI's 2-second
     /// registry polls (plan item 7, docs/MAIN_THREAD_PERFORMANCE_PLAN.md). Subscribers attach via
@@ -414,8 +419,10 @@ public actor MacVMEngine {
         guard Self.isSupported else {
             throw MacVMError.unavailable(Self.unsupportedReason ?? "unsupported")
         }
-        // Admit the boot past the concurrent-guest ceiling. macOS caps simultaneous guests; overshooting
-        // would fail an opaque `VZVirtualMachine.start`, so a boot at the ceiling must free a slot first.
+        // Admit the boot past the concurrent-guest ceilings (``MacVMAdmission``): every guest needs a slot
+        // under the total ceiling, and a macOS guest also needs one under macOS's own cap on simultaneous
+        // macOS guests — overshooting that would fail an opaque `VZVirtualMachine.start`. Linux guests
+        // never count against the macOS cap. A boot without a slot must free one first.
         // Policy (injected via `evictionRanker`): reclaim the stalest *done* chat's VM — it's in its
         // post-completion idle-hold window anyway — and only if none can be reclaimed park in the
         // admission queue until a slot frees or the wait deadline elapses. The ceiling test below and the
@@ -425,12 +432,11 @@ public actor MacVMEngine {
         // With no admission policy wired (headless/spike embedders), keep the original behavior: a boot at
         // the ceiling throws immediately rather than evicting or queueing — there is no chat state to rank
         // by, and nothing to reclaim.
-        let limit = MacVMSettings.maxConcurrentVMs
-        if evictionRanker == nil, live.count + boots.count >= limit {
-            throw MacVMError.concurrencyLimit(limit)
+        if evictionRanker == nil, !admission().hasSlot(for: spec.os) {
+            throw MacVMError.concurrencyLimit(admission().bindingLimit(for: spec.os))
         }
         let deadline = Date().addingTimeInterval(TimeInterval(MacVMSettings.vmQueueTimeoutSeconds))
-        while live.count + boots.count >= limit {
+        while !admission().hasSlot(for: spec.os) {
             // Another call may have booted or joined this exact VM while we were parked — re-honor the
             // dedup/reuse fast paths before consuming a slot for a duplicate of a VM that now exists.
             // Same rule as the fast path above: reuse keys on `ready`, never on the NAT IP.
@@ -446,7 +452,7 @@ public actor MacVMEngine {
             // power to guarantee the slot we're queued for actually frees — an evicted done chat's runtime
             // state isn't retained past this point, so there's nothing worth a grace period. Either way
             // the clone survives on disk, and a wedged victim can't stall the boot we're queued behind.
-            if let victim = await pickEvictable(excluding: spec.name) {
+            if let victim = await pickEvictable(excluding: spec.name, for: spec.os) {
                 if live[victim]?.canSaveState == true { _ = await suspend(name: victim) }
                 if live[victim] != nil { await stop(name: victim) }
                 continue
@@ -454,8 +460,10 @@ public actor MacVMEngine {
             // Nothing reclaimable — every occupied slot is an actively-working chat. Queue until one
             // frees, giving up with the ceiling error once the bounded wait is exhausted so a tool call
             // can't hang forever behind busy peers.
-            if Date() >= deadline { throw MacVMError.concurrencyLimit(limit) }
-            _ = await awaitSlotOrTimeout(deadline.timeIntervalSinceNow)
+            if Date() >= deadline {
+                throw MacVMError.concurrencyLimit(admission().bindingLimit(for: spec.os))
+            }
+            _ = await awaitSlotOrTimeout(deadline.timeIntervalSinceNow, os: spec.os)
         }
         // Reserve the slot by publishing the boot task synchronously, then await it. The task inherits
         // this actor's isolation, so `performBoot` runs serialized on the actor.
@@ -680,17 +688,18 @@ public actor MacVMEngine {
         guard !slotWaiters.isEmpty else { return }
         let waiters = slotWaiters
         slotWaiters.removeAll()
-        for cont in waiters.values { cont.resume(returning: true) }
+        for waiter in waiters.values { waiter.continuation.resume(returning: true) }
     }
 
     /// Park the caller on the admission queue until a slot frees (resumed `true` by ``signalSlotFreed()``)
     /// or `timeout` seconds elapse (resumed `false`). Actor-isolated: the continuation is stored and
     /// later resumed on this actor. A detached timer resumes the still-parked waiter at the deadline; a
-    /// waiter already woken by a freed slot is a no-op for that timer (it was removed on wake).
-    private func awaitSlotOrTimeout(_ timeout: TimeInterval) async -> Bool {
+    /// waiter already woken by a freed slot is a no-op for that timer (it was removed on wake). `os` is
+    /// what the caller is waiting to boot, so ``admission()`` can report waiters per ceiling.
+    private func awaitSlotOrTimeout(_ timeout: TimeInterval, os: GuestOS) async -> Bool {
         let id = UUID()
         return await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
-            slotWaiters[id] = cont
+            slotWaiters[id] = SlotWaiter(os: os, continuation: cont)
             Task { [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(max(0, timeout) * 1_000_000_000))
                 await self?.expireSlotWaiter(id)
@@ -698,21 +707,27 @@ public actor MacVMEngine {
         }
     }
 
-    /// Deadline hook for ``awaitSlotOrTimeout(_:)``: resume the still-parked waiter `id` with `false`.
+    /// Deadline hook for ``awaitSlotOrTimeout(_:os:)``: resume the still-parked waiter `id` with `false`.
     /// A no-op if it was already woken (and removed) by a freed slot.
     private func expireSlotWaiter(_ id: UUID) {
-        slotWaiters.removeValue(forKey: id)?.resume(returning: false)
+        slotWaiters.removeValue(forKey: id)?.continuation.resume(returning: false)
     }
 
-    /// Pick the stalest *done* chat's VM to reclaim for a boot that would otherwise exceed the ceiling,
-    /// excluding the requesting session's own VM. Delegates the chat-state ranking to the injected
-    /// ``evictionRanker`` (only the app layer knows which chats are done and how recently each was used);
-    /// returns `nil` when no policy is wired or nothing is safe to evict (so the caller queues instead).
-    private func pickEvictable(excluding requester: String) async -> String? {
+    /// Pick the stalest *done* chat's VM to reclaim for an `os` boot that would otherwise exceed a
+    /// ceiling, excluding the requesting session's own VM. Only a guest whose removal actually frees
+    /// the slot qualifies (``MacVMAdmission/evicting(_:frees:)``): a macOS boot blocked by the macOS
+    /// ceiling is not helped by stopping a Linux guest. Delegates the chat-state ranking to the
+    /// injected ``evictionRanker`` (only the app layer knows which chats are done and how recently each
+    /// was used); returns `nil` when no policy is wired or nothing is safe to evict (so the caller
+    /// queues instead).
+    private func pickEvictable(excluding requester: String, for os: GuestOS) async -> String? {
         guard let evictionRanker else { return nil }
-        let occupying = live.keys.filter { $0 != requester }
+        let current = admission()
+        let occupying = live.filter { name, vm in
+            name != requester && current.evicting(vm.os, frees: os)
+        }.map(\.key)
         guard !occupying.isEmpty else { return nil }
-        return await evictionRanker(Array(occupying)).first
+        return await evictionRanker(occupying).first
     }
 
     /// Run `argv` inside the named guest **over vsock** (the in-guest agent's streaming `exec` op),
@@ -1194,6 +1209,22 @@ public actor MacVMEngine {
         guard snapshot != lastEmittedRegistry else { return }
         lastEmittedRegistry = snapshot
         for continuation in registrySubscribers.values { continuation.yield(snapshot) }
+    }
+
+    /// How full the concurrent-guest ceiling is right now: live and booting guests by OS, and the
+    /// boots parked waiting for a slot. The same counts ``ensureRunning(_:)`` admits against.
+    public func admission() -> MacVMAdmission {
+        var occupied: [GuestOS: Int] = [:]
+        for name in Set(live.keys).union(boots.keys) {
+            // A booting guest is not in `live` yet; its spec says which OS it will be.
+            guard let os = live[name]?.os ?? lastSpec[name]?.os else { continue }
+            occupied[os, default: 0] += 1
+        }
+        var waiting: [GuestOS: Int] = [:]
+        for waiter in slotWaiters.values { waiting[waiter.os, default: 0] += 1 }
+        return MacVMAdmission(
+            totalLimit: MacVMSettings.maxConcurrentTotalVMs,
+            macOSLimit: MacVMSettings.maxConcurrentVMs, occupied: occupied, waiting: waiting)
     }
 
     /// Number of macOS guests currently occupying a concurrency slot — the manager consults this against

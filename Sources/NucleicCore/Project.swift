@@ -930,7 +930,12 @@ public enum MacVMSettings {
     /// Ceiling on concurrently *running* macOS guests. macOS has historically capped simultaneous
     /// macOS-guest VMs (2 on recent releases); the manager enforces this so a fan-out of agents
     /// queues rather than failing an over-limit `VZVirtualMachine.start`. Adjust if a future OS lifts it.
+    /// Linux guests do not count toward it; ``maxConcurrentTotalVMsKey`` bounds every guest together.
     public static let maxConcurrentVMsKey = "nucleic.macvm.maxConcurrent"
+    /// Ceiling on concurrently *running* guests of every OS together (macOS plus Linux). It exists
+    /// for the host's sake, since each guest holds its full memory allowance, where
+    /// ``maxConcurrentVMsKey`` exists for macOS's. A macOS guest needs a slot under both.
+    public static let maxConcurrentTotalVMsKey = "nucleic.vm.maxConcurrentTotal"
     /// How long (seconds) a session's VM boot waits in the admission queue for a slot to free when the
     /// concurrent-VM ceiling is hit and no *done* chat's VM can be reclaimed, before giving up with the
     /// concurrency-limit error. Bounds the wait so a tool call can't hang indefinitely behind actively
@@ -950,6 +955,8 @@ public enum MacVMSettings {
     public static let defaultBaseDiskGiB = 96
     public static let defaultIdleTimeoutSeconds = 900
     public static let defaultMaxConcurrentVMs = 2
+    /// Two macOS guests plus two Linux guests at the default 8 GiB each.
+    public static let defaultMaxConcurrentTotalVMs = 4
     /// Default admission-queue wait (see ``vmQueueTimeoutSecondsKey``): three minutes — long enough to
     /// ride out a peer's turn wrapping up, short enough that a full house surfaces the ceiling error
     /// rather than stalling the tool call indefinitely.
@@ -1173,8 +1180,13 @@ public enum MacVMSettings {
     public static var vmCPUs: Int { resource(vmCPUsKey, default: defaultVMCPUs) }
     public static var vmMemoryGiB: Int { resource(vmMemoryGiBKey, default: defaultVMMemoryGiB) }
     public static var baseDiskGiB: Int { resource(baseDiskGiBKey, default: defaultBaseDiskGiB) }
+    /// The macOS-guest ceiling. Linux guests are not counted against it.
     public static var maxConcurrentVMs: Int {
         resource(maxConcurrentVMsKey, default: defaultMaxConcurrentVMs)
+    }
+    /// The ceiling on guests of every OS together.
+    public static var maxConcurrentTotalVMs: Int {
+        resource(maxConcurrentTotalVMsKey, default: defaultMaxConcurrentTotalVMs)
     }
     public static var vmQueueTimeoutSeconds: Int {
         resource(vmQueueTimeoutSecondsKey, default: defaultVMQueueTimeoutSeconds)
