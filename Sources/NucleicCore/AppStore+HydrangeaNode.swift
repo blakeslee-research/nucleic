@@ -264,6 +264,9 @@ extension AppStore {
                 verifiedHydrangeaIdentityMemo.hostID = hostID
                 verifiedHydrangeaIdentityMemo.checked = true
                 verifiedHydrangeaIdentityMemo.fingerprintChecked = false
+                // The memo is `@ObservationIgnored`, so no didSet sees this change of local id.
+                rememberLocalHostID()
+                projectionRebindLocalIfIdentityMoved()
             }
         }
 

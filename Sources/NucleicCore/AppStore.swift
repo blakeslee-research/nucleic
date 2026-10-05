@@ -2058,7 +2058,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     var hydrangeaNodePairingWindowID: UUID?
     /// Display name advertised to paired devices (the Mac's name).
     public var syncHostName: String = "Mac" {
-        didSet { meshNamingGeneration &+= 1 }
+        didSet {
+            meshNamingGeneration &+= 1
+            // Until the Hydrangea identity resolves, this name *is* the projection's local id.
+            projectionRebindLocalIfIdentityMoved()
+        }
     }
 
     /// This host's mesh kind (docs/HYDRANGEA_RUNNER.md §3): `.mac` for the cockpit app, `.cloud`
@@ -2099,7 +2103,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// The canonical host identifier (full SHA-256 of the host static key) advertised in
     /// `Welcome.host.hostID` — rename-proof, unlike `syncHostName`. Set when the sync
     /// server loads the host identity.
-    public internal(set) var syncHostID: String?
+    public internal(set) var syncHostID: String? {
+        didSet {
+            if syncHostID != nil { rememberLocalHostID() }
+            projectionRebindLocalIfIdentityMoved()
+        }
+    }
     /// This device's keychain-backed identity, memoised for the process — host id and key
     /// fingerprint only, never the key. `castOriginID` sits on the projection's render path (every
     /// `projectionLocalHostID` read goes through it), and until the sync server commits a lease
@@ -2254,7 +2263,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             ?? "unavailable"
     }
     /// Whether the iPhone remote server is currently listening.
-    public internal(set) var syncRunning = false
+    public internal(set) var syncRunning = false {
+        didSet {
+            guard syncRunning != oldValue else { return }
+            if syncRunning, meshStartedAt == nil { meshStartedAt = Date() }
+            // Not `rememberPairedMacs()`: the snapshot fold sets this before `pairedDevices`, so
+            // the pins here may still be the pre-start empty list. Their own didSet remembers them.
+            refreshSidebarMeshStatus()
+        }
+    }
     /// The embedded Tailscale node's state, for Settings ▸ Remote (nil = not running).
     public internal(set) var tailnetStatus: String?
     /// The Tailscale interactive-login URL while the node waits for a browser login (a
@@ -2270,7 +2287,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// The active pairing QR string to render (nil unless an "Add iPhone" window is open).
     public internal(set) var pairingQR: String?
     /// Labels of currently paired devices (for the Settings list).
-    public internal(set) var pairedDevices: [PairedDevice] = []
+    public internal(set) var pairedDevices: [PairedDevice] = [] {
+        didSet {
+            rememberPairedMacs()
+            refreshSidebarMeshStatus()
+        }
+    }
     /// Which paired Macs this Mac may seal project keys to for a dispatch (HYDRANGEA_MATERIALIZATION
     /// §5.1), keyed by device ID. Persisted on every change; see `ProjectKeySharingSettings`.
     public internal(set) var projectKeySharingGrants: [String: ProjectKeySharingGrant] =
@@ -2300,8 +2322,26 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             meshNamingGeneration &+= 1
             refreshOpenRemoteSessionStatus()
             refreshSidebarProjectOrder()
+            noteMeshPeerConnectivity(from: oldValue)
         }
     }
+    /// Whether launch hydration has published this Mac's persisted chats. Until it has, an empty
+    /// Sessions tab means "not loaded yet", not "no chats" — the sidebar shows a loading state
+    /// instead, so a relaunch never reads as every chat having been wiped.
+    public internal(set) var localSessionsLoaded = false
+    /// Paired Macs whose chats are missing from the tree because they aren't connected
+    /// (``SidebarMeshStatusRow``). Recomputed on presence, pin and server-state changes, and once
+    /// more when the earliest reconnect grace window lapses.
+    public internal(set) var sidebarMeshStatus: [SidebarMeshStatusRow] = []
+    /// When each paired Mac last dropped, so its reconnect grace starts at the disconnect.
+    @ObservationIgnored var meshPeerMissingSince: [String: Date] = [:]
+    /// When the sync server first reported running this process — the grace start for Macs that
+    /// haven't connected since launch.
+    @ObservationIgnored var meshStartedAt: Date?
+    @ObservationIgnored let sidebarLaunchedAt = Date()
+    @ObservationIgnored var sidebarMeshStatusTimer: Task<Void, Never>?
+    /// This Mac's last host id and paired Macs, remembered across launches (``SidebarIdentityCache``).
+    @ObservationIgnored var sidebarIdentityCache: SidebarIdentityCache
     // MARK: - Unified projection (SDK design §10) — viewer-side stores
     //
     // Every host the app renders — this Mac included — is *connected* to one schema-blind row
@@ -3996,6 +4036,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 dataRoot: transcriptsDir.deletingLastPathComponent())
         self.storageLocations = resolvedLocations
         let applicationSupportRoot = resolvedLocations.dataRoot
+        self.sidebarIdentityCache = SidebarIdentityCache(
+            url: applicationSupportRoot.appendingPathComponent("sidebar-identity.json"))
         // Resolved once at launch and reused for every path below it: the store root must be the
         // same answer for the dispatch store, the import markers and the persistence paths, and a
         // second probe could disagree if the disk changed underneath us mid-launch.
@@ -4514,6 +4556,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // A worker that was blocked when the app last quit is restored blocked; its supervisor's
         // row has to say so from the first paint, since the worker itself has no row.
         refreshAllWorkerAttention()
+        localSessionsLoaded = true
+        // The first moment the tree renders: name the remembered Macs whose chats are still
+        // missing, before the node has started and anything else would trigger a refresh.
+        refreshSidebarMeshStatus()
 
         // Recovery normalization is metadata-only. Persist it now: an on-demand session may not
         // decode during this process lifetime, so tying this write to controller installation would
@@ -24588,6 +24634,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // The node deletes the identity before anything else it does, and can still fail after
         // that; the memo is stale from this point whatever the outcome.
         verifiedHydrangeaIdentityMemo = VerifiedHydrangeaIdentityMemo()
+        // So is the id remembered for the next launch: a fresh identity gets a fresh one.
+        forgetRememberedLocalHostID()
         do {
             try await node.resetIdentityAndPairings()
         } catch {
