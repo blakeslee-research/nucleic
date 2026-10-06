@@ -1,6 +1,12 @@
 # hydrangeaOS kernel gate — kernel-level observation and gating of agent file I/O
 
-**Status: EXPLORATION — nothing here is locked.** This doc maps the design space for
+**Status: IN PROGRESS.** G0 (own kernel build) and G1 (the `hydrangeaos_gate` LSM +
+QEMU behavior suite) have landed under `os/kernel/` and are inert until the pins
+flip — the securityfs control-plane ABI is frozen in
+`os/kernel/hydrangeaos_gate/README.md`. G2 (vminitd RPCs) and G3 (host wiring)
+are next. The rest of this doc maps the design space that produced that plan.
+The approved plan merged the old K0/K1/K2 milestones; where this doc says "K0/K1/K2"
+read "G0/G1/G2". This doc originally mapped the design space for
 enforcing harness file locks (LOCKING.md) *below* user space, proposes a concrete
 mechanism (owning the sandbox guest kernel + a small in-kernel `hydrangeaos_gate` LSM), and
 sequences it. It deliberately amends one HYDRANGEAOS.md non-goal: "building our own kernel"
