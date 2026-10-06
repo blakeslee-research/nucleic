@@ -43,7 +43,7 @@ const curve = (y: number, i: number): [Point, Point, Point, Point] => {
 };
 
 /** Session records crystallising into the permanent, sealed lattice. */
-export const Whole: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
+export const Whole: React.FC<{cards: CaptionCard[]; fillSpeed?: number}> = ({cards, fillSpeed = 1}) => {
   const frame = useCurrentFrame();
   const p = useProgress();
   // Records only stream once the lattice they land in has started to form.
@@ -90,7 +90,9 @@ export const Whole: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
           }),
         )}
         {LATTICE.map((cell, i) => {
-          const t = p(0.24 + i * 0.05, 0.4 + i * 0.05);
+          // `fillSpeed` compresses both each cell's fill and the stagger between cells.
+          const start = 0.24 + (i * 0.05) / fillSpeed;
+          const t = p(start, start + 0.16 / fillSpeed);
           return <Hex key={i} at={cell.at} r={R} fill={cell.fill * t + 0.04 * t} opacity={Math.min(1, t * 1.6)} strokeOpacity={0.5} />;
         })}
       </Stage>

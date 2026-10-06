@@ -18,7 +18,7 @@ import {cuts, sceneFrames, sceneStarts, type Beat, type CutId} from './timeline'
 /** Each scene runs this many frames past its slot, cross-dissolving into the next. */
 const OVERLAP = 8;
 
-const SceneFor: React.FC<{beat: Beat}> = ({beat}) => {
+const SceneFor: React.FC<{beat: Beat; cut: CutId}> = ({beat, cut}) => {
   switch (beat.id) {
     case 'hook':
       return <Hook cards={beat.cards} />;
@@ -27,7 +27,8 @@ const SceneFor: React.FC<{beat: Beat}> = ({beat}) => {
     case 'mesh':
       return <Mesh cards={beat.cards} />;
     case 'whole':
-      return <Whole cards={beat.cards} />;
+      // The full cut's lattice fills twice as fast so it settles before the next line of VO.
+      return <Whole cards={beat.cards} fillSpeed={cut === 'full' ? 2 : 1} />;
     case 'heal':
       return <Heal cards={beat.cards} />;
     case 'send':
@@ -69,7 +70,7 @@ export const Cut: React.FC<CutProps> = ({cut}) => {
         return (
           <Sequence key={`${beat.id}-${i}`} from={starts[i]} durationInFrames={frames + (last ? 0 : OVERLAP)} name={beat.id}>
             <SceneLength.Provider value={frames}>
-              <SceneFor beat={beat} />
+              <SceneFor beat={beat} cut={cut} />
             </SceneLength.Provider>
           </Sequence>
         );
