@@ -27,13 +27,38 @@ export const midpoint = (a: Point, b: Point): Point => [(a[0] + b[0]) / 2, (a[1]
 
 const ink = {fill: 'none', stroke: color.ink, strokeWidth: 1.8, strokeLinecap: 'round' as const};
 
-/** The laptop lid hinges here: the screen's bottom edge, just above the base. */
-const HINGE_Y = 49;
+// Laptop geometry: the base line spans x 15–77 at y 54; the open screen spans x 24–68, y 17–47.
+const LAPTOP_CX = 46;
+const BASE_W = 62;
+
+/**
+ * The lid as a quad seen from the front. As it folds toward the viewer its top edge drops
+ * and, being nearer, widens; the hinge edge widens to the base's footprint; shut, it is a
+ * thin slab exactly as wide as the base.
+ */
+const laptopLid = (lid: number) => {
+  const t = Math.min(1, Math.max(0, lid));
+  const lerp = (a: number, b: number) => a + (b - a) * t;
+  const bottomY = lerp(47, 52);
+  const topY = lerp(17, 49.5);
+  const bottomW = lerp(44, BASE_W - 2);
+  // Mid-fold the top edge is closest to the viewer, so it reads widest just before it lands.
+  const topW = lerp(44, BASE_W) + Math.sin(t * Math.PI) * 4;
+  const d = [
+    `M${LAPTOP_CX - topW / 2} ${topY}`,
+    `L${LAPTOP_CX + topW / 2} ${topY}`,
+    `L${LAPTOP_CX + bottomW / 2} ${bottomY}`,
+    `L${LAPTOP_CX - bottomW / 2} ${bottomY}`,
+    'Z',
+  ].join(' ');
+  const w = Math.min(topW, bottomW);
+  return {d, box: {x: LAPTOP_CX - w / 2, y: topY, w, h: Math.max(2, bottomY - topY)}};
+};
 
 const Glyph: React.FC<{kind: DeviceKind}> = ({kind}) => {
   switch (kind) {
     case 'laptop':
-      // The screen is drawn by Device so it can fold shut with its contents.
+      // The screen (lid) is drawn by Device via laptopLid so it can fold shut with its contents.
       return (
         <g {...ink}>
           <path d="M15 54h62" />
@@ -96,12 +121,9 @@ export const Device: React.FC<{
   lid?: number;
   labelOpacity?: number;
 }> = ({kind, at, label, scale = 1, opacity = 1, highlight = 0, ok = 0, activity = 0, frame = 0, frozenFrame, lid = 0, labelOpacity = 1}) => {
-  // The laptop lid folds toward the viewer about the hinge, so its screen shortens to a bar.
   const fold = 1 - lid;
-  const s =
-    kind === 'laptop'
-      ? {...SCREEN.laptop, y: HINGE_Y - (HINGE_Y - SCREEN.laptop.y) * fold, h: Math.max(2, SCREEN.laptop.h * fold)}
-      : SCREEN[kind];
+  const lidQuad = kind === 'laptop' ? laptopLid(lid) : null;
+  const s = lidQuad ? lidQuad.box : SCREEN[kind];
   const stroke = highlight > 0 ? `color-mix(in srgb, ${color.accent} ${Math.round(highlight * 100)}%, ${color.line})` : color.line;
   const frozen = frozenFrame !== undefined && frame >= frozenFrame;
   const activityFrame = frozen ? frozenFrame : frame;
@@ -128,9 +150,8 @@ export const Device: React.FC<{
         style={{filter: 'drop-shadow(0 10px 18px rgba(40,30,50,.10))'}}
       />
       <Glyph kind={kind} />
-      {kind === 'laptop' ? (
-        <rect x={s.x} y={s.y} width={s.w} height={s.h} rx={Math.min(4, s.h / 2)} {...ink} fill={lid > 0.9 ? color.ink : 'none'} />
-      ) : null}
+      {/* Shut, the lid's back reads as a solid slab; until then it stays an outline. */}
+      {lidQuad ? <path d={lidQuad.d} {...ink} strokeLinejoin="round" fill={lid > 0.96 ? color.inkSoft : 'none'} /> : null}
       {activityLayer}
       {ok > 0 ? (
         <g transform={`translate(${CARD.w - 6} ${CARD.h - 6}) scale(${ok})`}>
@@ -303,37 +324,83 @@ export const Cloud: React.FC<{at: Point; scale?: number; opacity?: number}> = ({
   </g>
 );
 
-// Hydrangea's mark: a tight head of seven four-petal florets packed in a hexagon, shading
-// from blue to pink across the head the way the flower does. Authored in a 100×100 box;
-// neighbours sit 24 apart and reach ~16, so the petals overlap into one cluster.
-const FLORETS: {at: Point; r: number; fill: string; turn: number}[] = [
-  {at: [38, 28], r: 16, fill: color.blue, turn: 10},
-  {at: [62, 28], r: 16, fill: color.accent, turn: 40},
-  {at: [26, 50], r: 16, fill: '#6f96dc', turn: 30},
-  {at: [74, 50], r: 16, fill: color.magenta, turn: 15},
-  {at: [38, 72], r: 16, fill: '#a07ccc', turn: 45},
-  {at: [62, 72], r: 16, fill: color.pink, turn: 25},
-  {at: [50, 50], r: 17, fill: '#9a88d8', turn: 0},
-];
+// Hydrangea's mark: a round mophead of quatrefoil florets over two leaves, so it reads as the
+// flower even at watermark size. Florets shade from blue (top-left) to pink (bottom-right) the
+// way a hydrangea head does. Authored in a 100×100 box.
+const HEAD_STOPS = ['#6f9be0', color.accent, '#a07ccc', color.magenta, color.pink];
 
-const Floret: React.FC<{at: Point; r: number; fill: string; turn: number; scale: number}> = ({at, r, fill, turn, scale}) => (
-  <g transform={`translate(${at[0]} ${at[1]}) rotate(${turn}) scale(${scale})`}>
-    {[0, 90, 180, 270].map((a) => (
-      // The paper-coloured edge keeps overlapping florets distinct.
-      <ellipse key={a} cx={0} cy={-r * 0.48} rx={r * 0.36} ry={r * 0.5} transform={`rotate(${a})`} fill={fill} stroke={color.paper} strokeWidth={1.4} />
+const mixHex = (a: string, b: string, t: number) => {
+  const ch = (h: string, i: number) => parseInt(h.slice(1 + i * 2, 3 + i * 2), 16);
+  const c = [0, 1, 2].map((i) => Math.round(ch(a, i) + (ch(b, i) - ch(a, i)) * t));
+  return `#${c.map((v) => v.toString(16).padStart(2, '0')).join('')}`;
+};
+
+const headColor = ([x, y]: Point) => {
+  // Diagonal position across the head, 0 at top-left, 1 at bottom-right.
+  const t = Math.min(1, Math.max(0, (x - 24 + (y - 12)) / 108));
+  const span = t * (HEAD_STOPS.length - 1);
+  const i = Math.min(HEAD_STOPS.length - 2, Math.floor(span));
+  return mixHex(HEAD_STOPS[i], HEAD_STOPS[i + 1], span - i);
+};
+
+// Rows of a ball centred on (50, 40), back rows first so the front florets overlap them.
+const FLORET_AT: Point[] = [
+  [42, 17], [58, 17],
+  [30, 30], [50, 29], [70, 30],
+  [24, 44], [41, 43], [59, 43], [76, 44],
+  [34, 57], [50, 58], [66, 57],
+];
+const FLORET_R = 10.5;
+
+const Floret: React.FC<{at: Point; turn: number; scale: number}> = ({at, turn, scale}) => {
+  const fill = headColor(at);
+  return (
+    <g transform={`translate(${at[0]} ${at[1]}) rotate(${turn}) scale(${scale})`}>
+      {[0, 90, 180, 270].map((a) => (
+        <ellipse
+          key={a}
+          cx={0}
+          cy={-FLORET_R * 0.5}
+          rx={FLORET_R * 0.42}
+          ry={FLORET_R * 0.52}
+          transform={`rotate(${a})`}
+          fill={fill}
+          stroke={color.paper}
+          strokeWidth={1.1}
+        />
+      ))}
+      <circle r={FLORET_R * 0.11} fill="#000" opacity={0.18} />
+    </g>
+  );
+};
+
+const Leaves: React.FC<{grow: number}> = ({grow}) => (
+  <g opacity={Math.min(1, grow * 2)}>
+    {[1, -1].map((side) => (
+      <g key={side} transform={`translate(50 66) scale(${side * grow} ${grow})`}>
+        <path d="M-4 -2C-14 -10 -36 -4 -44 20C-28 22 -10 14 -4 -2Z" fill={color.green} stroke={color.paper} strokeWidth={1.1} />
+        <path d="M-6 0C-16 4 -28 10 -39 18" fill="none" stroke="#3f8a58" strokeWidth={1.2} strokeLinecap="round" />
+      </g>
     ))}
-    <circle r={r * 0.17} fill={color.paper} />
   </g>
 );
 
-/** `bloom` 0→1 opens the florets one after another (for the end card); 1 = static mark. */
-export const HydrangeaMark: React.FC<{size: number; bloom?: number}> = ({size, bloom = 1}) => (
-  <svg viewBox="0 0 100 100" width={size} height={size} style={{overflow: 'visible', display: 'block'}}>
-    {FLORETS.map((f, i) => {
-      const t = Math.max(0, Math.min(1, bloom * (FLORETS.length + 1) - i));
-      // Ease-out-back: each floret opens with a slight overshoot and settles at 1.
-      const s = 1 + 2.2 * (t - 1) ** 3 + 1.2 * (t - 1) ** 2;
-      return <Floret key={i} {...f} scale={s} />;
-    })}
-  </svg>
-);
+/** `bloom` 0→1 grows the leaves, then opens the florets from the centre out; 1 = static mark. */
+export const HydrangeaMark: React.FC<{size: number; bloom?: number}> = ({size, bloom = 1}) => {
+  const order = FLORET_AT.map((at, i) => ({at, i, d: Math.hypot(at[0] - 50, at[1] - 40)})).sort((a, b) => a.d - b.d);
+  const rank = new Map(order.map((o, k) => [o.i, k]));
+  const leaves = Math.min(1, bloom * 4);
+  return (
+    <svg viewBox="0 0 100 100" width={size} height={size} style={{overflow: 'visible', display: 'block'}}>
+      <Leaves grow={leaves} />
+      {FLORET_AT.map((at, i) => {
+        // Florets open in centre-out order, each over a 0.2-long window starting after the leaves.
+        const start = 0.25 + (0.55 * rank.get(i)!) / FLORET_AT.length;
+        const t = Math.max(0, Math.min(1, (bloom - start) / 0.2));
+        // Ease-out-back: each floret opens with a slight overshoot and settles at 1.
+        const s = 1 + 2.2 * (t - 1) ** 3 + 1.2 * (t - 1) ** 2;
+        return <Floret key={i} at={at} turn={(i * 37) % 90} scale={s} />;
+      })}
+    </svg>
+  );
+};

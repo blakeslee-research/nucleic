@@ -1,5 +1,6 @@
-import {AbsoluteFill} from 'remotion';
+import {AbsoluteFill, Img} from 'remotion';
 import {useProgress} from '../anim';
+import {BLAKESLEE_WORDMARK, asset} from '../assets';
 import {HydrangeaMark, NucleicMark} from '../components/Diagram';
 import {SceneShell} from '../components/SceneShell';
 import {useLayout} from '../layout';
@@ -58,6 +59,10 @@ export const End: React.FC = () => {
           </span>
         </div>
         <div style={{...rise(0.58), marginTop: 22 * u, fontFamily: font.mono, fontSize: 24 * u, color: color.inkSoft}}>{SITE_URL}</div>
+      </AbsoluteFill>
+      {/* The maker's mark, as in the website footer. */}
+      <AbsoluteFill style={{justifyContent: 'flex-end', alignItems: 'center', paddingBottom: height * (orientation === 'portrait' ? 0.12 : 0.07)}}>
+        <Img src={asset(BLAKESLEE_WORDMARK.file)} style={{...rise(0.66), height: 64 * u, width: 64 * u * BLAKESLEE_WORDMARK.aspect}} />
       </AbsoluteFill>
     </SceneShell>
   );
