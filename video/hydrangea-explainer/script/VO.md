@@ -6,36 +6,36 @@ Delivery: warm, unhurried, plain-spoken; the on-screen captions carry the key ph
 
 To retime the video to a recorded read, set each beat's `seconds` (and caption `at` offsets) in `src/timeline.ts` to the recorded section lengths and re-render.
 
-## Full cut — 84s, 170 words
+## Full cut — 62s, 126 words
 
 | Time | Scene | Narration | Read time @150 wpm |
 |---|---|---|---|
-| 0:00.0–0:06.0 | hook | Today, your work lives on one machine. Until it doesn’t. | 4.0s of 6s |
-| 0:06.0–0:14.0 | mesh | Hydrangea makes every machine you own act as one — your desktops, your phone, even a server you run. | 7.2s of 8s |
-| 0:14.0–0:27.0 | whole | It keeps the whole story of your work as it happens. Not a summary — the whole thing. Every word, every change, even edits you haven’t committed yet. | 10.8s of 13s |
-| 0:27.0–0:40.0 | mirror | As you work, it’s quietly mirrored across your devices, with nothing to set up. And it’s encrypted the whole way — even a machine holding a copy can’t read it. | 11.6s of 13s |
-| 0:40.0–0:54.0 | heal | So if you close a laptop mid-task — or lose it entirely — nothing is stranded. Another machine rebuilds the work and picks up right where it left off. Same files. Same conversation. | 12.4s of 14s |
-| 0:54.0–1:07.0 | send | And you can send the job, not the machine. Choose Hydrangea, and a new chat runs on the best machine you own — so it keeps going while your laptop sleeps. | 12.0s of 13s |
-| 1:07.0–1:17.0 | payoff | Runs while you’re away. Resumes instead of restarting. Keeps even the messy parts. And stays yours, on your own disks. | 8.0s of 10s |
-| 1:17.0–1:24.0 | end | Hydrangea. The technology underneath Nucleic. | 2.0s of 7s |
+| 0:00.0–0:05.0 | hook | When a laptop closes, the coding agent running on it stops. | 4.4s of 5s |
+| 0:05.0–0:11.0 | mesh | Hydrangea connects laptops, desktops, phones and self-hosted servers into one system. | 4.4s of 6s |
+| 0:11.0–0:20.0 | whole | It records each agent session as it runs: the conversation, the git history, and edits that haven’t been committed. | 7.6s of 9s |
+| 0:20.0–0:30.0 | mirror | That record is copied across the connected machines, encrypted with keys that never leave the owner’s devices. A server holding a copy can’t read it. | 10.0s of 10s |
+| 0:30.0–0:40.0 | heal | If a machine shuts down or drops off the network, another one picks up the session from the latest copy. | 8.0s of 10s |
+| 0:40.0–0:51.0 | send | Agents can also start directly on a self-hosted server, at home or in a data center, and keep running after a laptop closes. | 9.2s of 11s |
+| 0:51.0–0:57.0 | boundary | Everything runs on hardware the owner controls. No third-party cloud is involved. | 4.8s of 6s |
+| 0:57.0–1:02.0 | end | Hydrangea. Try it in Nucleic. | 2.0s of 5s |
 
 <details><summary>Read-through copy</summary>
 
-Today, your work lives on one machine. Until it doesn’t.
+When a laptop closes, the coding agent running on it stops.
 
-Hydrangea makes every machine you own act as one — your desktops, your phone, even a server you run.
+Hydrangea connects laptops, desktops, phones and self-hosted servers into one system.
 
-It keeps the whole story of your work as it happens. Not a summary — the whole thing. Every word, every change, even edits you haven’t committed yet.
+It records each agent session as it runs: the conversation, the git history, and edits that haven’t been committed.
 
-As you work, it’s quietly mirrored across your devices, with nothing to set up. And it’s encrypted the whole way — even a machine holding a copy can’t read it.
+That record is copied across the connected machines, encrypted with keys that never leave the owner’s devices. A server holding a copy can’t read it.
 
-So if you close a laptop mid-task — or lose it entirely — nothing is stranded. Another machine rebuilds the work and picks up right where it left off. Same files. Same conversation.
+If a machine shuts down or drops off the network, another one picks up the session from the latest copy.
 
-And you can send the job, not the machine. Choose Hydrangea, and a new chat runs on the best machine you own — so it keeps going while your laptop sleeps.
+Agents can also start directly on a self-hosted server, at home or in a data center, and keep running after a laptop closes.
 
-Runs while you’re away. Resumes instead of restarting. Keeps even the messy parts. And stays yours, on your own disks.
+Everything runs on hardware the owner controls. No third-party cloud is involved.
 
-Hydrangea. The technology underneath Nucleic.
+Hydrangea. Try it in Nucleic.
 
 </details>
 
@@ -43,22 +43,22 @@ Hydrangea. The technology underneath Nucleic.
 
 | Time | Scene | Narration | Read time @150 wpm |
 |---|---|---|---|
-| 0:00.0–0:04.5 | hook | Your work lives on one machine. Until it doesn’t. | 3.6s of 4.5s |
-| 0:04.5–0:10.5 | mesh | Hydrangea makes every machine you own act as one. | 3.6s of 6s |
-| 0:10.5–0:17.0 | mirror | Everything is kept whole, mirrored across your devices, and readable only by you. | 5.2s of 6.5s |
-| 0:17.0–0:24.5 | heal | Lose a laptop mid-task? Another machine picks it up. Same files, same conversation. | 5.2s of 7.5s |
-| 0:24.5–0:30.0 | end | Hydrangea, inside Nucleic. | 1.2s of 5.5s |
+| 0:00.0–0:04.5 | hook | When a laptop closes, the agent running on it stops. | 4.0s of 4.5s |
+| 0:04.5–0:10.0 | mesh | Hydrangea connects every machine into one system. | 2.8s of 5.5s |
+| 0:10.0–0:17.0 | mirror | Each session is copied across them, encrypted end to end. | 4.0s of 7s |
+| 0:17.0–0:25.0 | heal | If one machine goes down, another picks up the work — with no third-party cloud involved. | 6.0s of 8s |
+| 0:25.0–0:30.0 | end | Hydrangea. Try it in Nucleic. | 2.0s of 5s |
 
 <details><summary>Read-through copy</summary>
 
-Your work lives on one machine. Until it doesn’t.
+When a laptop closes, the agent running on it stops.
 
-Hydrangea makes every machine you own act as one.
+Hydrangea connects every machine into one system.
 
-Everything is kept whole, mirrored across your devices, and readable only by you.
+Each session is copied across them, encrypted end to end.
 
-Lose a laptop mid-task? Another machine picks it up. Same files, same conversation.
+If one machine goes down, another picks up the work — with no third-party cloud involved.
 
-Hydrangea, inside Nucleic.
+Hydrangea. Try it in Nucleic.
 
 </details>

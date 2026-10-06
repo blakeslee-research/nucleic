@@ -12,7 +12,7 @@ export const CARD = {w: 92, h: 76} as const;
 export const MESH: Record<DeviceKind, {at: Point; label: string}> = {
   laptop: {at: [320, 80], label: 'Laptop'},
   desktop: {at: [116, 205], label: 'Desktop'},
-  server: {at: [524, 205], label: 'Your server'},
+  server: {at: [524, 205], label: 'Server'},
   phone: {at: [320, 326], label: 'iPhone'},
 };
 
@@ -27,12 +27,15 @@ export const midpoint = (a: Point, b: Point): Point => [(a[0] + b[0]) / 2, (a[1]
 
 const ink = {fill: 'none', stroke: color.ink, strokeWidth: 1.8, strokeLinecap: 'round' as const};
 
+/** The laptop lid hinges here: the screen's bottom edge, just above the base. */
+const HINGE_Y = 49;
+
 const Glyph: React.FC<{kind: DeviceKind}> = ({kind}) => {
   switch (kind) {
     case 'laptop':
+      // The screen is drawn by Device so it can fold shut with its contents.
       return (
         <g {...ink}>
-          <rect x={24} y={17} width={44} height={30} rx={4} />
           <path d="M15 54h62" />
         </g>
       );
@@ -74,8 +77,6 @@ const SCREEN: Record<DeviceKind, {x: number; y: number; w: number; h: number}> =
   server: {x: 26, y: 16, w: 40, h: 34},
 };
 
-export type DeviceStatus = 'none' | 'lost' | 'ok' | 'sleep';
-
 export const Device: React.FC<{
   kind: DeviceKind;
   at: Point;
@@ -83,18 +84,35 @@ export const Device: React.FC<{
   scale?: number;
   opacity?: number;
   highlight?: number;
-  status?: DeviceStatus;
-  statusProgress?: number;
-  /** 0..1 activity pulse drawn on the screen: a working session. */
+  /** 0..1 draws a green tick badge on the card's corner: "this one took over". */
+  ok?: number;
+  /** 0..1 activity drawn on the screen: a working session. */
   activity?: number;
   /** Frame, for the activity animation. */
   frame?: number;
+  /** From this frame on, activity stops moving and greys out. */
+  frozenFrame?: number;
+  /** Laptop only: 0 open → 1 lid folded shut onto the base. */
+  lid?: number;
   labelOpacity?: number;
-}> = ({kind, at, label, scale = 1, opacity = 1, highlight = 0, status = 'none', statusProgress = 1, activity = 0, frame = 0, labelOpacity = 1}) => {
-  const s = SCREEN[kind];
-  const cx = s.x + s.w / 2;
-  const cy = s.y + s.h / 2;
+}> = ({kind, at, label, scale = 1, opacity = 1, highlight = 0, ok = 0, activity = 0, frame = 0, frozenFrame, lid = 0, labelOpacity = 1}) => {
+  // The laptop lid folds toward the viewer about the hinge, so its screen shortens to a bar.
+  const fold = 1 - lid;
+  const s =
+    kind === 'laptop'
+      ? {...SCREEN.laptop, y: HINGE_Y - (HINGE_Y - SCREEN.laptop.y) * fold, h: Math.max(2, SCREEN.laptop.h * fold)}
+      : SCREEN[kind];
   const stroke = highlight > 0 ? `color-mix(in srgb, ${color.accent} ${Math.round(highlight * 100)}%, ${color.line})` : color.line;
+  const frozen = frozenFrame !== undefined && frame >= frozenFrame;
+  const activityFrame = frozen ? frozenFrame : frame;
+  const activityLayer =
+    activity > 0 && fold > 0.45 ? (
+      kind === 'server' ? (
+        <RackActivity level={activity} frame={activityFrame} frozen={frozen} />
+      ) : (
+        <Activity box={s} level={activity * Math.min(1, (fold - 0.45) * 4)} frame={activityFrame} frozen={frozen} />
+      )
+    ) : null;
   return (
     <g transform={`translate(${at[0]} ${at[1]}) scale(${scale}) translate(${-CARD.w / 2} ${-CARD.h / 2})`}>
       {/* Opaque underlay: a dimmed card must still hide the links that end at its centre. */}
@@ -110,34 +128,14 @@ export const Device: React.FC<{
         style={{filter: 'drop-shadow(0 10px 18px rgba(40,30,50,.10))'}}
       />
       <Glyph kind={kind} />
-      {activity > 0 ? (
-        kind === 'server' ? <RackActivity level={activity} frame={frame} /> : <Activity box={s} level={activity} frame={frame} />
+      {kind === 'laptop' ? (
+        <rect x={s.x} y={s.y} width={s.w} height={s.h} rx={Math.min(4, s.h / 2)} {...ink} fill={lid > 0.9 ? color.ink : 'none'} />
       ) : null}
-      {status === 'lost' ? (
-        <g stroke={color.pink} strokeWidth={2.2} strokeLinecap="round" opacity={statusProgress}>
-          <path d={`M${cx - 8} ${cy - 8}l${16 * statusProgress} ${16 * statusProgress}`} />
-          <path d={`M${cx + 8} ${cy - 8}l${-16 * statusProgress} ${16 * statusProgress}`} />
-        </g>
-      ) : null}
-      {status === 'ok' ? (
-        <path
-          d={`M${cx - 9} ${cy}l6 6l12 -12`}
-          fill="none"
-          stroke={color.green}
-          strokeWidth={2.4}
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          pathLength={1}
-          strokeDasharray={1}
-          strokeDashoffset={1 - statusProgress}
-        />
-      ) : null}
-      {status === 'sleep' ? (
-        <g opacity={statusProgress} transform={`translate(${cx - 8} ${cy - 9})`}>
-          <path d="M14 11.5A7 7 0 0 1 6.4 3.6 7 7 0 1 0 14 11.5z" fill={color.accent} fillOpacity={0.18} stroke={color.accentDeep} strokeWidth={1.4} strokeLinejoin="round" />
-          <text x={15} y={2} fontFamily={font.mono} fontSize={7} fill={color.accentDeep}>
-            z
-          </text>
+      {activityLayer}
+      {ok > 0 ? (
+        <g transform={`translate(${CARD.w - 6} ${CARD.h - 6}) scale(${ok})`}>
+          <circle r={10} fill={color.green} />
+          <path d="M-4.5 0.2l3 3l6 -6" fill="none" stroke="#fff" strokeWidth={2.2} strokeLinecap="round" strokeLinejoin="round" />
         </g>
       ) : null}
       {label ? (
@@ -150,11 +148,16 @@ export const Device: React.FC<{
   );
 };
 
-/** Three typing lines inside a screen: an agent session in progress. */
-const Activity: React.FC<{box: {x: number; y: number; w: number; h: number}; level: number; frame: number}> = ({box, level, frame}) => {
+/** Three typing lines inside a screen: an agent session in progress (grey once frozen). */
+const Activity: React.FC<{box: {x: number; y: number; w: number; h: number}; level: number; frame: number; frozen: boolean}> = ({
+  box,
+  level,
+  frame,
+  frozen,
+}) => {
   const rows = 3;
   return (
-    <g opacity={level}>
+    <g opacity={level} style={frozen ? {filter: 'grayscale(1)', opacity: level * 0.6} : undefined}>
       {Array.from({length: rows}, (_, i) => {
         const phase = ((frame / 18 + i * 0.37) % 1 + 1) % 1;
         const w = (box.w - 12) * (0.35 + 0.65 * (i === rows - 1 ? phase : 0.55 + 0.45 * ((i * 0.61) % 1)));
@@ -176,8 +179,8 @@ const Activity: React.FC<{box: {x: number; y: number; w: number; h: number}; lev
 };
 
 /** A server at work: a load bar pulsing inside each rack unit, beside its status dot. */
-const RackActivity: React.FC<{level: number; frame: number}> = ({level, frame}) => (
-  <g opacity={level}>
+const RackActivity: React.FC<{level: number; frame: number; frozen: boolean}> = ({level, frame, frozen}) => (
+  <g opacity={level} style={frozen ? {filter: 'grayscale(1)', opacity: level * 0.6} : undefined}>
     {[23, 43].map((y, i) => {
       const load = 0.45 + 0.55 * Math.abs(Math.sin(frame / (11 + i * 4) + i));
       return (
@@ -190,7 +193,7 @@ const RackActivity: React.FC<{level: number; frame: number}> = ({level, frame}) 
   </g>
 );
 
-/** A mesh link that draws on from `a` to `b`. Dashed and pink once broken. */
+/** A mesh link that draws on from `a` to `b`. Fades to a grey dash once its device drops off. */
 export const Link: React.FC<{a: Point; b: Point; progress?: number; opacity?: number; broken?: number}> = ({
   a,
   b,
@@ -210,7 +213,7 @@ export const Link: React.FC<{a: Point; b: Point; progress?: number; opacity?: nu
       opacity={1 - broken}
     />
     {broken > 0 ? (
-      <line x1={a[0]} y1={a[1]} x2={b[0]} y2={b[1]} stroke={color.pink} strokeWidth={1.6} strokeDasharray="5 6" opacity={broken * 0.6} />
+      <line x1={a[0]} y1={a[1]} x2={b[0]} y2={b[1]} stroke={color.inkFaint} strokeWidth={1.6} strokeDasharray="4 7" strokeLinecap="round" opacity={broken * 0.55} />
     ) : null}
   </g>
 );
@@ -286,3 +289,51 @@ export const NucleicMark: React.FC<{size: number; draw?: number; spin?: number}>
     </svg>
   );
 };
+
+/** A third-party cloud, drawn in the same line weight as the device glyphs. */
+export const Cloud: React.FC<{at: Point; scale?: number; opacity?: number}> = ({at, scale = 1, opacity = 1}) => (
+  <g transform={`translate(${at[0]} ${at[1]}) scale(${scale}) translate(-32 -22)`} opacity={opacity}>
+    <path
+      d="M18 40h30a11 11 0 0 0 1.5-21.9A15 15 0 0 0 21 14.5 12.5 12.5 0 0 0 18 40z"
+      fill={color.panel}
+      stroke={color.inkFaint}
+      strokeWidth={1.8}
+      strokeLinejoin="round"
+    />
+  </g>
+);
+
+// Hydrangea's mark: a tight head of seven four-petal florets packed in a hexagon, shading
+// from blue to pink across the head the way the flower does. Authored in a 100×100 box;
+// neighbours sit 24 apart and reach ~16, so the petals overlap into one cluster.
+const FLORETS: {at: Point; r: number; fill: string; turn: number}[] = [
+  {at: [38, 28], r: 16, fill: color.blue, turn: 10},
+  {at: [62, 28], r: 16, fill: color.accent, turn: 40},
+  {at: [26, 50], r: 16, fill: '#6f96dc', turn: 30},
+  {at: [74, 50], r: 16, fill: color.magenta, turn: 15},
+  {at: [38, 72], r: 16, fill: '#a07ccc', turn: 45},
+  {at: [62, 72], r: 16, fill: color.pink, turn: 25},
+  {at: [50, 50], r: 17, fill: '#9a88d8', turn: 0},
+];
+
+const Floret: React.FC<{at: Point; r: number; fill: string; turn: number; scale: number}> = ({at, r, fill, turn, scale}) => (
+  <g transform={`translate(${at[0]} ${at[1]}) rotate(${turn}) scale(${scale})`}>
+    {[0, 90, 180, 270].map((a) => (
+      // The paper-coloured edge keeps overlapping florets distinct.
+      <ellipse key={a} cx={0} cy={-r * 0.48} rx={r * 0.36} ry={r * 0.5} transform={`rotate(${a})`} fill={fill} stroke={color.paper} strokeWidth={1.4} />
+    ))}
+    <circle r={r * 0.17} fill={color.paper} />
+  </g>
+);
+
+/** `bloom` 0→1 opens the florets one after another (for the end card); 1 = static mark. */
+export const HydrangeaMark: React.FC<{size: number; bloom?: number}> = ({size, bloom = 1}) => (
+  <svg viewBox="0 0 100 100" width={size} height={size} style={{overflow: 'visible', display: 'block'}}>
+    {FLORETS.map((f, i) => {
+      const t = Math.max(0, Math.min(1, bloom * (FLORETS.length + 1) - i));
+      // Ease-out-back: each floret opens with a slight overshoot and settles at 1.
+      const s = 1 + 2.2 * (t - 1) ** 3 + 1.2 * (t - 1) ** 2;
+      return <Floret key={i} {...f} scale={s} />;
+    })}
+  </svg>
+);

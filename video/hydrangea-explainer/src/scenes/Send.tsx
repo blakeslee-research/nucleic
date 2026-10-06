@@ -1,91 +1,90 @@
-import {useCurrentFrame} from 'remotion';
-import {bezierPoint, useProgress} from '../anim';
+import {Easing, useCurrentFrame} from 'remotion';
+import {useProgress, useSceneLength} from '../anim';
 import {Caption} from '../components/Caption';
 import {Device, Link, MESH, MESH_LINKS, Padlock, midpoint, type DeviceKind, type Point} from '../components/Diagram';
 import {SceneShell} from '../components/SceneShell';
 import {Stage} from '../components/Stage';
-import {color, font} from '../theme';
+import {color} from '../theme';
 import type {CaptionCard} from '../timeline';
-import {Chip} from './common';
+import {lerpPoint} from './common';
 
-const JOB_PATH: [Point, Point, Point, Point] = [MESH.laptop.at, [430, 60], [530, 120], MESH.server.at];
+const lidEase = Easing.bezier(0.55, 0, 0.35, 1);
+const travel = Easing.bezier(0.45, 0, 0.25, 1);
 
-/** "Here or Hydrangea?" — the chat flies to the server and keeps going while the laptop sleeps. */
+// New chats leave the laptop along its links: two to the server, one to the desktop.
+const JOBS: {to: DeviceKind; start: number}[] = [
+  {to: 'server', start: 0.06},
+  {to: 'desktop', start: 0.14},
+  {to: 'server', start: 0.22},
+];
+const TRIP = 0.17;
+
+const arrivedAt = (kind: DeviceKind) => Math.min(...JOBS.filter((j) => j.to === kind).map((j) => j.start + TRIP));
+
+/** A chat, as a small speech bubble. */
+const ChatToken: React.FC<{at: Point; opacity: number}> = ({at, opacity}) => (
+  <g transform={`translate(${at[0] - 15} ${at[1] - 12})`} opacity={opacity}>
+    <path d="M6 0h18a6 6 0 0 1 6 6v8a6 6 0 0 1-6 6H12l-5 4.5V20H6a6 6 0 0 1-6-6V6a6 6 0 0 1 6-6z" fill={color.accent} />
+    <path d="M8 7.5h14M8 12.5h9" stroke="#fff" strokeWidth={1.8} strokeLinecap="round" />
+  </g>
+);
+
+/** Chats go out to the always-on machines; the laptop closes and the server keeps going. */
 export const Send: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
   const frame = useCurrentFrame();
+  const length = useSceneLength();
   const p = useProgress();
-  const pick = p(0.14, 0.2);
-  const fly = p(0.24, 0.42);
-  const working = p(0.4, 0.46);
-  const sleep = p(0.5, 0.58);
-  const night = p(0.55, 0.98, (t) => t);
-
-  // 11:58 pm → 2:40 am while the server works.
-  const minutes = Math.round(23 * 60 + 58 + night * 162) % (24 * 60);
-  const hh = Math.floor(minutes / 60) % 12 || 12;
-  const clock = `${hh}:${String(minutes % 60).padStart(2, '0')} ${minutes >= 12 * 60 ? 'pm' : 'am'}`;
-
-  // The chooser sits in the middle of the mesh, like the composer's Here / Hydrangea toggle.
-  const seg = {x: 320 - 100, y: 186, w: 200, h: 36};
-  const knobX = seg.x + 3 + pick * (seg.w / 2);
+  const freezeAt = Math.round(length * 0.56);
+  const lid = p(0.58, 0.74, lidEase);
 
   return (
     <SceneShell>
       <Caption cards={cards} />
       <Stage>
         {MESH_LINKS.map(([a, b]) => (
-          <Link key={`${a}-${b}`} a={MESH[a].at} b={MESH[b].at} opacity={0.55} />
+          <Link key={`${a}-${b}`} a={MESH[a].at} b={MESH[b].at} opacity={0.6} />
         ))}
         {MESH_LINKS.map(([a, b], i) => (
-          <Padlock key={`lock-${i}`} at={midpoint(MESH[a].at, MESH[b].at)} opacity={0.7} />
+          <Padlock key={`lock-${i}`} at={midpoint(MESH[a].at, MESH[b].at)} opacity={0.75} />
         ))}
         {(Object.keys(MESH) as DeviceKind[]).map((kind) => {
-          const isLaptop = kind === 'laptop';
-          const isServer = kind === 'server';
+          if (kind === 'laptop') {
+            return (
+              <Device
+                key={kind}
+                kind={kind}
+                at={MESH.laptop.at}
+                label={MESH.laptop.label}
+                opacity={1 - p(0.74, 0.86) * 0.4}
+                highlight={1 - p(0.56, 0.64)}
+                activity={1}
+                frame={frame}
+                frozenFrame={freezeAt}
+                lid={lid}
+              />
+            );
+          }
+          const busy = kind === 'phone' ? 0 : p(arrivedAt(kind) - 0.02, arrivedAt(kind) + 0.04);
           return (
             <Device
               key={kind}
               kind={kind}
               at={MESH[kind].at}
               label={MESH[kind].label}
-              opacity={isLaptop ? 1 - sleep * 0.45 : isServer ? 1 : 0.55}
-              highlight={isServer ? working : isLaptop ? 1 - sleep : 0}
-              activity={isServer ? working : isLaptop ? 1 - p(0.3, 0.4) : 0}
+              opacity={kind === 'phone' ? 0.6 : 1}
+              highlight={busy}
+              activity={busy}
               frame={frame}
-              status={isLaptop && sleep > 0 ? 'sleep' : 'none'}
-              statusProgress={sleep}
             />
           );
         })}
-        {/* The job in flight. */}
-        {fly > 0 && fly < 1
-          ? (() => {
-              const [x, y] = bezierPoint(...JOB_PATH, fly);
-              return (
-                <g transform={`translate(${x - 28} ${y - 13})`} opacity={Math.min(1, Math.sin(fly * Math.PI) * 2)}>
-                  <rect width={56} height={26} rx={8} fill={color.accent} />
-                  <text x={28} y={17} textAnchor="middle" fontFamily={font.mono} fontSize={11} fill="#fff">
-                    chat
-                  </text>
-                </g>
-              );
-            })()
-          : null}
-        {/* Here | Hydrangea chooser. */}
-        <g opacity={p(0.02, 0.1) * (1 - p(0.46, 0.54))}>
-          <text x={320} y={seg.y - 12} textAnchor="middle" fontFamily={font.mono} fontSize={11} fill={color.inkFaint}>
-            new chat runs on
-          </text>
-          <rect x={seg.x} y={seg.y} width={seg.w} height={seg.h} rx={10} fill={color.panel2} stroke={color.line} />
-          <rect x={knobX} y={seg.y + 3} width={seg.w / 2 - 6} height={seg.h - 6} rx={8} fill={color.panel} stroke={pick > 0.5 ? color.accent : color.line} style={{filter: 'drop-shadow(0 3px 6px rgba(40,30,50,.10))'}} />
-          <text x={seg.x + seg.w / 4} y={seg.y + 23} textAnchor="middle" fontFamily={font.sans} fontWeight={600} fontSize={13} fill={pick < 0.5 ? color.ink : color.inkFaint}>
-            Here
-          </text>
-          <text x={seg.x + (seg.w * 3) / 4} y={seg.y + 23} textAnchor="middle" fontFamily={font.sans} fontWeight={600} fontSize={13} fill={pick >= 0.5 ? color.accentDeep : color.inkFaint}>
-            Hydrangea
-          </text>
-        </g>
-        <Chip at={[MESH.server.at[0], MESH.server.at[1] + 82]} text={`working · ${clock}`} tone="accent" opacity={working * p(0.55, 0.62)} />
+        {JOBS.map((job, i) => {
+          const t = p(job.start, job.start + TRIP, travel);
+          if (t <= 0 || t >= 1) return null;
+          return (
+            <ChatToken key={i} at={lerpPoint(MESH.laptop.at, MESH[job.to].at, t)} opacity={Math.min(1, Math.sin(t * Math.PI) * 2.5)} />
+          );
+        })}
       </Stage>
     </SceneShell>
   );

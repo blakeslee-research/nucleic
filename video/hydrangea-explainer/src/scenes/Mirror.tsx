@@ -69,8 +69,8 @@ export const Mirror: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
         {/* What a machine holding a copy can see. */}
         <g opacity={sealed} transform={`translate(${320 - 92} ${205 - 40 + (1 - sealed) * 10})`}>
           <rect width={184} height={80} rx={12} fill={color.panel} stroke={color.line} />
-          <text x={14} y={22} fontFamily={font.mono} fontSize={10} fill={color.inkFaint} letterSpacing="0.08em">
-            WHAT YOUR SERVER SEES
+          <text x={14} y={22} fontFamily={font.mono} fontSize={11} fill={color.inkFaint}>
+            server’s copy
           </text>
           {[0, 1].map((row) => (
             <text key={row} x={14} y={44 + row * 18} fontFamily={font.mono} fontSize={13} fill={color.accentDeep} opacity={0.75}>

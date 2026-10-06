@@ -1,47 +1,57 @@
-import {useCurrentFrame} from 'remotion';
-import {bezierPoint, useProgress} from '../anim';
+import {Easing, useCurrentFrame} from 'remotion';
+import {useProgress, useSceneLength} from '../anim';
 import {Caption} from '../components/Caption';
-import {Device, Link, MESH, MESH_LINKS, Padlock, Shard, midpoint, type DeviceKind, type Point} from '../components/Diagram';
+import {Device, Link, MESH, MESH_LINKS, Padlock, midpoint, type DeviceKind} from '../components/Diagram';
 import {SceneShell} from '../components/SceneShell';
 import {Stage} from '../components/Stage';
+import {color} from '../theme';
 import type {CaptionCard} from '../timeline';
-import {Chip, CopyBadge} from './common';
+import {CopyBadge} from './common';
 
-// Rebuild flows converge on the desktop: along the phone link, and an arc from the server.
-const desk = MESH.desktop.at;
-const ROUTES: [Point, Point, Point, Point][] = [
-  [MESH.phone.at, [260, 300], [170, 250], desk],
-  [MESH.server.at, [420, 250], [220, 250], desk],
-];
+const lidEase = Easing.bezier(0.55, 0, 0.35, 1);
 
-/** The laptop drops out mid-task; the desktop rebuilds the session from copies and resumes. */
+/**
+ * The laptop drops out mid-task (same lid-close as the hook). The server already holds a
+ * sealed copy, so it pulses, picks the session up, and carries on.
+ */
 export const Heal: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
   const frame = useCurrentFrame();
+  const length = useSceneLength();
   const p = useProgress();
-  const lose = p(0.16, 0.24);
-  const gone = p(0.24, 0.36);
-  const rebuild = p(0.44, 0.7);
-  const resumed = p(0.68, 0.76);
+  const freezeAt = Math.round(length * 0.16);
+  const lid = p(0.18, 0.32, lidEase);
+  const gone = p(0.3, 0.42);
+  const pulse = p(0.44, 0.66, (t) => t);
+  const takeOver = p(0.5, 0.58);
+  const tick = p(0.6, 0.68, Easing.out(Easing.back(2)));
 
-  const laptopLinked = (a: DeviceKind, b: DeviceKind) => a === 'laptop' || b === 'laptop';
+  const touchesLaptop = (a: DeviceKind, b: DeviceKind) => a === 'laptop' || b === 'laptop';
+  const server = MESH.server.at;
 
   return (
     <SceneShell>
       <Caption cards={cards} />
       <Stage>
         {MESH_LINKS.map(([a, b]) => (
-          <Link key={`${a}-${b}`} a={MESH[a].at} b={MESH[b].at} broken={laptopLinked(a, b) ? gone : 0} />
+          <Link key={`${a}-${b}`} a={MESH[a].at} b={MESH[b].at} broken={touchesLaptop(a, b) ? gone : 0} />
         ))}
         {MESH_LINKS.map(([a, b], i) => (
-          <Padlock key={`lock-${i}`} at={midpoint(MESH[a].at, MESH[b].at)} opacity={laptopLinked(a, b) ? 1 - gone : 1} />
+          <Padlock key={`lock-${i}`} at={midpoint(MESH[a].at, MESH[b].at)} opacity={touchesLaptop(a, b) ? 1 - gone : 1} />
         ))}
-        {ROUTES.flatMap((route, i) =>
-          [0, 1, 2, 3].map((k) => {
-            const t = p(0.44 + k * 0.05 + i * 0.02, 0.58 + k * 0.05 + i * 0.02);
-            if (t <= 0 || t >= 1) return null;
-            return <Shard key={`r-${i}-${k}`} at={bezierPoint(...route, t)} opacity={Math.sin(t * Math.PI) * 1.4} />;
-          }),
-        )}
+        {/* One soft ring off the server as it takes the session over. */}
+        {pulse > 0 && pulse < 1 ? (
+          <rect
+            x={server[0] - 46 - pulse * 26}
+            y={server[1] - 38 - pulse * 26}
+            width={92 + pulse * 52}
+            height={76 + pulse * 52}
+            rx={16 + pulse * 10}
+            fill="none"
+            stroke={color.accent}
+            strokeWidth={2}
+            opacity={(1 - pulse) * 0.7}
+          />
+        ) : null}
         {(Object.keys(MESH) as DeviceKind[]).map((kind) => {
           if (kind === 'laptop') {
             return (
@@ -50,36 +60,32 @@ export const Heal: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
                 kind={kind}
                 at={MESH.laptop.at}
                 label={MESH.laptop.label}
-                labelOpacity={1 - gone}
-                opacity={1 - gone * 0.6}
-                activity={1 - lose}
+                opacity={1 - gone * 0.5}
+                highlight={1 - p(0.14, 0.24)}
+                activity={1}
                 frame={frame}
-                status={lose > 0 ? 'lost' : 'none'}
-                statusProgress={lose}
+                frozenFrame={freezeAt}
+                lid={lid}
               />
             );
           }
-          const isDesk = kind === 'desktop';
+          const isServer = kind === 'server';
           return (
             <Device
               key={kind}
               kind={kind}
               at={MESH[kind].at}
               label={MESH[kind].label}
-              highlight={isDesk ? Math.max(rebuild, resumed) : 0}
-              activity={isDesk ? p(0.8, 0.86) : 0}
+              highlight={isServer ? takeOver : 0}
+              activity={isServer ? takeOver : 0}
               frame={frame}
-              status={isDesk && resumed > 0 && resumed < 1 ? 'ok' : 'none'}
-              statusProgress={resumed}
-              labelOpacity={isDesk ? 1 - resumed : 1}
+              ok={isServer ? tick : 0}
             />
           );
         })}
         {(Object.keys(MESH) as DeviceKind[]).map((kind) => (
           <CopyBadge key={`badge-${kind}`} at={MESH[kind].at} fill={1} opacity={kind === 'laptop' ? 1 - gone : 1} />
         ))}
-        <Chip at={[desk[0], desk[1] + 55]} text="session resumed" tone="green" opacity={resumed} />
-        <Chip at={[MESH.laptop.at[0], MESH.laptop.at[1] + 53]} text="lid closed" tone="pink" opacity={gone} />
       </Stage>
     </SceneShell>
   );

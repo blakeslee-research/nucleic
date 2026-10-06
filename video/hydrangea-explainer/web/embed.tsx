@@ -56,7 +56,7 @@ const Explainer: React.FC<{host: HTMLElement; cut: CutId; format: FormatId | 'au
       style={{width: '100%', aspectRatio: `${w} / ${h}`, borderRadius: 20, overflow: 'hidden'}}
       controls
       // The video carries no audio; muting up front lets browsers honour autoPlay.
-      muted
+      initiallyMuted
       loop
       autoPlay={!reduceMotion}
       initialFrame={reduceMotion ? posterFrame(cut) : 0}

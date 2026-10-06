@@ -2,12 +2,21 @@
 
 Infographic explainer videos for Hydrangea, built with [Remotion](https://www.remotion.dev) (React + TypeScript), in the visual language of `website/technologies/hydrangea.html`.
 
-The audience is prospective users and non-technical viewers, so the copy is benefit-led and avoids internal terms like shards, manifests or lanes. It follows the brand rule for Hydrangea: present it as one thing, never as "three layers" or a merger.
+It is pitched at both individuals and organisations: data stays on hardware the owner controls, keys never leave the owner's devices, work survives a machine failing, and agents run on self-hosted servers.
+
+Copy rules:
+- one short line per scene
+- a neutral voice, with no "you/your"
+- nothing that assumes a single laptop or a company
+- no internal terms such as shards, manifests or lanes
+- Hydrangea is one thing, never "three layers" or a merger
 
 | Cut | Length | Story |
 |---|---|---|
-| `full` | 84 s | hook → one mesh → the whole thing is kept → mirrored and sealed → no home machine → send the job → why it matters → end card |
-| `short` | 30 s | hook → one mesh → kept whole, sealed everywhere → no home machine → end card |
+| `full` | 62 s | hook → mesh → record → copies → continuity → self-hosted compute → no third-party cloud → end card |
+| `short` | 30 s | hook → mesh → copies → continuity → end card |
+
+Branding is Hydrangea's throughout: its floret mark (`HydrangeaMark` in `src/components/Diagram.tsx`) and wordmark appear as the watermark and on the end card. Nucleic appears only once, in the end card's "Try it in Nucleic" call to action.
 
 Each cut renders at 16:9 (1920×1080), 1:1 (1080×1080) and 9:16 (1080×1920). Captions are burned in, so the videos work muted.
 

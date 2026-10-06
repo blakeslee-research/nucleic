@@ -8,7 +8,7 @@ import {Heal} from './scenes/Heal';
 import {Hook} from './scenes/Hook';
 import {Mesh} from './scenes/Mesh';
 import {Mirror} from './scenes/Mirror';
-import {Payoff} from './scenes/Payoff';
+import {Boundary} from './scenes/Boundary';
 import {Send} from './scenes/Send';
 import {Whole} from './scenes/Whole';
 import {cuts, sceneFrames, sceneStarts, type Beat, type CutId} from './timeline';
@@ -30,8 +30,8 @@ const SceneFor: React.FC<{beat: Beat}> = ({beat}) => {
       return <Heal cards={beat.cards} />;
     case 'send':
       return <Send cards={beat.cards} />;
-    case 'payoff':
-      return <Payoff cards={beat.cards} />;
+    case 'boundary':
+      return <Boundary cards={beat.cards} />;
     case 'end':
       return <End />;
   }
@@ -44,8 +44,8 @@ export const Cut: React.FC<CutProps> = ({cut}) => {
   const frame = useCurrentFrame();
   const beats = cuts[cut];
   const starts = sceneStarts(cut);
-  // The watermark joins after the hook and steps aside for the end card's full lockup.
-  const brandIn = starts[1] ?? 0;
+  // Hydrangea's watermark is on from the first beat and steps aside for the end card's full lockup.
+  const brandIn = 4;
   const brandOut = starts[beats.length - 1];
   const brandOpacity = interpolate(frame, [brandIn, brandIn + 15, brandOut - 4, brandOut + 6], [0, 1, 1, 0], {
     extrapolateLeft: 'clamp',

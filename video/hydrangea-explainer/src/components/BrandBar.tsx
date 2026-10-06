@@ -1,8 +1,8 @@
 import {useLayout} from '../layout';
 import {color, font} from '../theme';
-import {NucleicMark} from './Diagram';
+import {HydrangeaMark} from './Diagram';
 
-/** The site header's lockup — mark, "Nucleic", divider, "Hydrangea" — as a quiet watermark. */
+/** Hydrangea's lockup — floret mark and wordmark — as a quiet watermark. */
 export const BrandBar: React.FC<{opacity: number}> = ({opacity}) => {
   const {brand} = useLayout();
   if (!brand) return null;
@@ -17,19 +17,18 @@ export const BrandBar: React.FC<{opacity: number}> = ({opacity}) => {
         display: 'flex',
         justifyContent: brand.align === 'center' ? 'center' : 'flex-start',
         alignItems: 'center',
-        gap: s * 0.45,
+        gap: s * 0.4,
         height: s,
         opacity,
         fontFamily: font.sans,
-        fontSize: s * 0.72,
+        fontSize: s * 0.78,
         fontWeight: 600,
         letterSpacing: '-0.01em',
+        color: color.ink,
       }}
     >
-      <NucleicMark size={s} />
-      <span style={{color: color.ink}}>Nucleic</span>
-      <span style={{width: 1.5, height: s * 0.7, background: color.line}} />
-      <span style={{color: color.inkFaint, fontWeight: 500}}>Hydrangea</span>
+      <HydrangeaMark size={s * 1.15} />
+      <span>Hydrangea</span>
     </div>
   );
 };

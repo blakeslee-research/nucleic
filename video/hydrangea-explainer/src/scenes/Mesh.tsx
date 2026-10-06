@@ -4,7 +4,7 @@ import {Caption} from '../components/Caption';
 import {Device, Link, MESH, MESH_LINKS, Padlock, midpoint, type DeviceKind} from '../components/Diagram';
 import {SceneShell} from '../components/SceneShell';
 import {Stage} from '../components/Stage';
-import {color, font} from '../theme';
+import {color} from '../theme';
 import type {CaptionCard} from '../timeline';
 import {lerpPoint} from './common';
 
@@ -50,9 +50,6 @@ export const Mesh: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
             />
           );
         })}
-        <text x={320} y={210} textAnchor="middle" fontFamily={font.mono} fontSize={12} fill={color.inkFaint} opacity={p(0.6, 0.72)}>
-          end-to-end encrypted
-        </text>
       </Stage>
     </SceneShell>
   );

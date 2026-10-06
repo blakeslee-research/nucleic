@@ -6,7 +6,7 @@ import type {CaptionCard} from '../timeline';
 
 const FADE = 9;
 
-/** Burned-in caption cards, cross-fading on each card's `at`. */
+/** One burned-in line per card, with the card's `em` tail in the site's gradient. */
 export const Caption: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
   const frame = useCurrentFrame();
   const {fps} = useVideoConfig();
@@ -20,13 +20,11 @@ export const Caption: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
         const end = i + 1 < cards.length ? Math.round(cards[i + 1].at * fps) : sceneLength + FADE;
         if (frame < start - 1 || frame > end + FADE) return null;
         // The first card arrives with the scene, so it rises in; later cards swap in place.
-        const enter = interpolate(frame, [start, start + FADE + (i === 0 ? 8 : 0)], [0, 1], {
+        const enter = interpolate(frame, [start + 2, start + FADE + (i === 0 ? 10 : 0)], [0, 1], {
           extrapolateLeft: 'clamp',
           extrapolateRight: 'clamp',
         });
         const exit = interpolate(frame, [end - FADE, end], [1, 0], {extrapolateLeft: 'clamp', extrapolateRight: 'clamp'});
-        const opacity = Math.min(enter, exit);
-        const rise = (1 - enter) * 26 - (1 - exit) * 14;
         return (
           <div
             key={i}
@@ -34,73 +32,40 @@ export const Caption: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
               position: 'absolute',
               inset: 0,
               display: 'flex',
-              flexDirection: 'column',
-              justifyContent: 'center',
-              alignItems: box.align === 'center' ? 'center' : 'flex-start',
-              textAlign: box.align,
-              opacity,
-              transform: `translateY(${rise}px)`,
+              alignItems: 'center',
+              justifyContent: box.align === 'center' ? 'center' : 'flex-start',
+              opacity: Math.min(enter, exit),
+              transform: `translateY(${(1 - enter) * 22}px)`,
             }}
           >
-            {card.eyebrow ? (
-              <div
-                style={{
-                  fontFamily: font.mono,
-                  fontSize: type.eyebrow,
-                  letterSpacing: '0.16em',
-                  textTransform: 'uppercase',
-                  color: color.accentDeep,
-                  marginBottom: type.eyebrow * 0.9,
-                }}
-              >
-                {card.eyebrow}
-              </div>
-            ) : null}
             <div
               style={{
                 fontFamily: font.sans,
                 fontWeight: 600,
                 fontSize: type.title,
-                lineHeight: 1.06,
+                lineHeight: 1.08,
                 letterSpacing: '-0.03em',
                 color: color.ink,
+                textAlign: box.align,
                 textWrap: 'balance',
               }}
             >
-              {card.title}
+              {card.title ? `${card.title} ` : null}
               {card.em ? (
-                <>
-                  <br />
-                  <span
-                    style={{
-                      backgroundImage: gradientText,
-                      WebkitBackgroundClip: 'text',
-                      backgroundClip: 'text',
-                      color: 'transparent',
-                      // Keep descenders inside the clipped background.
-                      paddingBottom: '0.08em',
-                    }}
-                  >
-                    {card.em}
-                  </span>
-                </>
+                <span
+                  style={{
+                    backgroundImage: gradientText,
+                    WebkitBackgroundClip: 'text',
+                    backgroundClip: 'text',
+                    color: 'transparent',
+                    // Keep descenders inside the clipped background.
+                    paddingBottom: '0.08em',
+                  }}
+                >
+                  {card.em}
+                </span>
               ) : null}
             </div>
-            {card.sub ? (
-              <div
-                style={{
-                  fontFamily: font.sans,
-                  fontSize: type.sub,
-                  lineHeight: 1.45,
-                  color: color.inkSoft,
-                  marginTop: type.sub * 0.85,
-                  maxWidth: '30ch',
-                  textWrap: 'balance',
-                }}
-              >
-                {card.sub}
-              </div>
-            ) : null}
           </div>
         );
       })}

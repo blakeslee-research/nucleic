@@ -8,23 +8,23 @@ import {color, font} from '../theme';
 import type {CaptionCard} from '../timeline';
 
 const ROWS = [
-  {name: 'transcript', note: 'every word', y: 150},
-  {name: 'history', note: 'every change', y: 200},
-  {name: 'workspace', note: 'every edit', y: 250},
+  {name: 'conversation', y: 150},
+  {name: 'git history', y: 200},
+  {name: 'uncommitted edits', y: 250},
 ];
 
 // The page's lattice (website hydrangea.html, second figure), re-centred on y = 200.
 const R = 36;
-const LATTICE: {at: Point; fill: number; label?: string}[] = [
+const LATTICE: {at: Point; fill: number}[] = [
   {at: [366, 184], fill: 0},
   {at: [420, 153], fill: 0},
   {at: [420, 215], fill: 0},
   {at: [474, 184], fill: 0.12},
-  {at: [474, 246], fill: 0.08, label: 'kept'},
+  {at: [474, 246], fill: 0.08},
   {at: [528, 153], fill: 0.18},
   {at: [528, 215], fill: 0.34},
-  {at: [582, 184], fill: 0.6, label: 'sealed'},
-  {at: [582, 246], fill: 0.24, label: 'yours'},
+  {at: [582, 184], fill: 0.6},
+  {at: [582, 246], fill: 0.24},
 ];
 
 const ROW_END = 240;
@@ -38,7 +38,8 @@ const curve = (y: number, i: number): [Point, Point, Point, Point] => {
 export const Whole: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
   const frame = useCurrentFrame();
   const p = useProgress();
-  const flowing = p(0.18, 0.28) * (1 - p(0.9, 1));
+  // Records only stream once the lattice they land in has started to form.
+  const flowing = p(0.3, 0.4) * (1 - p(0.9, 1));
 
   return (
     <SceneShell>
@@ -49,9 +50,8 @@ export const Whole: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
           return (
             <g key={row.name} opacity={t} transform={`translate(${(1 - t) * -24} 0)`}>
               <rect x={14} y={row.y - 19} width={ROW_END - 14} height={38} rx={10} fill={color.panel} stroke={color.line} />
-              <text x={32} y={row.y + 4.5} fontFamily={font.mono} fontSize={13} fill={color.inkSoft}>
+              <text x={32} y={row.y + 5} fontFamily={font.mono} fontSize={14} fill={color.inkSoft}>
                 {row.name}
-                <tspan fill={color.inkFaint}> · {row.note}</tspan>
               </text>
             </g>
           );
@@ -85,24 +85,6 @@ export const Whole: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
           const t = p(0.24 + i * 0.05, 0.4 + i * 0.05);
           return <Hex key={i} at={cell.at} r={R} fill={cell.fill * t + 0.04 * t} opacity={Math.min(1, t * 1.6)} strokeOpacity={0.5} />;
         })}
-        {LATTICE.filter((c) => c.label).map((cell, i) => (
-          <text
-            key={cell.label}
-            x={cell.at[0]}
-            y={cell.at[1] + 4}
-            textAnchor="middle"
-            fontFamily={font.mono}
-            fontSize={11.5}
-            fill={cell.fill > 0.5 ? '#fff' : color.accentDeep}
-            opacity={p(0.7 + i * 0.05, 0.8 + i * 0.05)}
-          >
-            {cell.label}
-          </text>
-        ))}
-        <g fontFamily={font.mono} fontSize={12} fill={color.inkFaint} textAnchor="middle" opacity={p(0.55, 0.7)}>
-          <text x={122} y={310}>live session</text>
-          <text x={474} y={310}>the permanent record</text>
-        </g>
       </Stage>
     </SceneShell>
   );
