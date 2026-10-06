@@ -13,25 +13,33 @@ const ROWS = [
   {name: 'uncommitted edits', y: 250},
 ];
 
-// The page's lattice (website hydrangea.html, second figure), re-centred on y = 200.
+// A diamond of hex cells, symmetric about y = 200 like the three rows feeding it, filling
+// in more densely toward the right.
 const R = 36;
 const LATTICE: {at: Point; fill: number}[] = [
-  {at: [366, 184], fill: 0},
-  {at: [420, 153], fill: 0},
-  {at: [420, 215], fill: 0},
-  {at: [474, 184], fill: 0.12},
-  {at: [474, 246], fill: 0.08},
-  {at: [528, 153], fill: 0.18},
-  {at: [528, 215], fill: 0.34},
-  {at: [582, 184], fill: 0.6},
-  {at: [582, 246], fill: 0.24},
+  {at: [366, 200], fill: 0},
+  {at: [420, 169], fill: 0.04},
+  {at: [420, 231], fill: 0.04},
+  {at: [474, 138], fill: 0.1},
+  {at: [474, 200], fill: 0.18},
+  {at: [474, 262], fill: 0.1},
+  {at: [528, 169], fill: 0.3},
+  {at: [528, 231], fill: 0.3},
+  {at: [582, 200], fill: 0.6},
+];
+
+// Each row lands on the first cell's matching edge: upper-left vertex, left vertex, lower-left vertex.
+const H = (R * Math.sqrt(3)) / 2;
+const ENDS: Point[] = [
+  [366 - R / 2, 200 - H],
+  [366 - R, 200],
+  [366 - R / 2, 200 + H],
 ];
 
 const ROW_END = 240;
 const curve = (y: number, i: number): [Point, Point, Point, Point] => {
-  const to = LATTICE[i === 0 ? 1 : i === 1 ? 0 : 2].at;
-  const end: Point = [to[0] - R + 4, to[1]];
-  return [[ROW_END, y], [ROW_END + 48, y], [end[0] - 50, end[1]], end];
+  const end = ENDS[i];
+  return [[ROW_END, y], [ROW_END + 40, y], [end[0] - 36, end[1]], end];
 };
 
 /** Session records crystallising into the permanent, sealed lattice. */

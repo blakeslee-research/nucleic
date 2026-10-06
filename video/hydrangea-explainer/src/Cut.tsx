@@ -8,6 +8,7 @@ import {Heal} from './scenes/Heal';
 import {Hook} from './scenes/Hook';
 import {Mesh} from './scenes/Mesh';
 import {Mirror} from './scenes/Mirror';
+import {Sandbox} from './scenes/Sandbox';
 import {Boundary} from './scenes/Boundary';
 import {Send} from './scenes/Send';
 import {Whole} from './scenes/Whole';
@@ -30,6 +31,8 @@ const SceneFor: React.FC<{beat: Beat}> = ({beat}) => {
       return <Heal cards={beat.cards} />;
     case 'send':
       return <Send cards={beat.cards} />;
+    case 'sandbox':
+      return <Sandbox cards={beat.cards} />;
     case 'boundary':
       return <Boundary cards={beat.cards} />;
     case 'end':

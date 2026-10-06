@@ -2,7 +2,7 @@ import {useLayout} from '../layout';
 import {color, font} from '../theme';
 import {HydrangeaMark} from './Diagram';
 
-/** Hydrangea's lockup — floret mark and wordmark — as a quiet watermark. */
+/** Hydrangea's lockup — mark, wordmark, and the Blakeslee Research byline — as a quiet watermark. */
 export const BrandBar: React.FC<{opacity: number}> = ({opacity}) => {
   const {brand} = useLayout();
   if (!brand) return null;
@@ -27,8 +27,11 @@ export const BrandBar: React.FC<{opacity: number}> = ({opacity}) => {
         color: color.ink,
       }}
     >
-      <HydrangeaMark size={s * 1.15} />
+      <HydrangeaMark size={s * 1.25} />
       <span>Hydrangea</span>
+      {/* Divider and byline, styled like the site header's .fname. */}
+      <span style={{width: 1.5, height: s * 0.7, background: color.line}} />
+      <span style={{color: color.inkFaint, fontWeight: 500}}>Blakeslee Research</span>
     </div>
   );
 };

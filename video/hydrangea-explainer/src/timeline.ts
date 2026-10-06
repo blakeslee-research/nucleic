@@ -7,7 +7,7 @@ import {FPS} from './theme';
 // Copy rules: one short line per scene, neutral voice (no "you/your"), nothing that
 // assumes a single laptop or a company — Hydrangea is for individuals and organisations.
 
-export type SceneId = 'hook' | 'mesh' | 'whole' | 'mirror' | 'heal' | 'send' | 'boundary' | 'end';
+export type SceneId = 'hook' | 'mesh' | 'whole' | 'mirror' | 'heal' | 'send' | 'sandbox' | 'boundary' | 'end';
 
 export type CaptionCard = {
   /** Seconds from the start of the scene. */
@@ -34,7 +34,8 @@ const LINES = {
   mirror: {at: 0, title: 'Copies are', em: 'encrypted end to end.'},
   heal: {at: 0, title: 'If a machine fails,', em: 'work continues.'},
   // U+2011 non-breaking hyphens keep these words whole when the line wraps.
-  send: {at: 0, title: 'Agents run on', em: 'self‑hosted servers.'},
+  send: {at: 0, title: 'Agents run on', em: 'self‑hosted infrastructure.'},
+  sandbox: {at: 0, title: 'Every agent gets', em: 'its own sandbox.'},
   boundary: {at: 0, title: '', em: 'No third‑party cloud.'},
 } satisfies Record<string, CaptionCard>;
 
@@ -64,17 +65,24 @@ export const cuts: Record<CutId, Beat[]> = {
       id: 'send',
       seconds: 11,
       cards: [LINES.send],
-      vo: 'Agents can also start directly on a self-hosted server, at home or in a data center, and keep running after a laptop closes.',
+      vo: 'Agents run on self-hosted machines, at home or in a data center. Close a laptop and its session moves to another one.',
+    },
+    {
+      id: 'sandbox',
+      seconds: 10,
+      cards: [LINES.sandbox],
+      vo: 'Each agent works in its own sandbox, a container, a Linux VM or a macOS VM, placed on whichever machine has room.',
     },
     {id: 'boundary', seconds: 6, cards: [LINES.boundary], vo: 'Everything runs on hardware the owner controls. No third-party cloud is involved.'},
     {id: 'end', seconds: 5, cards: [], vo: 'Hydrangea. Try it in Nucleic.'},
   ],
   short: [
-    {id: 'hook', seconds: 4.5, cards: [LINES.hook], vo: 'When a laptop closes, the agent running on it stops.'},
-    {id: 'mesh', seconds: 5.5, cards: [LINES.mesh], vo: 'Hydrangea connects every machine into one system.'},
-    {id: 'mirror', seconds: 7, cards: [LINES.mirror], vo: 'Each session is copied across them, encrypted end to end.'},
-    {id: 'heal', seconds: 8, cards: [LINES.heal], vo: 'If one machine goes down, another picks up the work — with no third-party cloud involved.'},
-    {id: 'end', seconds: 5, cards: [], vo: 'Hydrangea. Try it in Nucleic.'},
+    {id: 'hook', seconds: 4.5, cards: [LINES.hook], vo: 'When a laptop closes, its agent stops.'},
+    {id: 'mesh', seconds: 4.5, cards: [LINES.mesh], vo: 'Hydrangea connects every machine.'},
+    {id: 'mirror', seconds: 5.5, cards: [LINES.mirror], vo: 'Sessions are copied across them, encrypted.'},
+    {id: 'sandbox', seconds: 6.5, cards: [LINES.sandbox], vo: 'Each agent runs in its own sandbox, placed where there is room.'},
+    {id: 'heal', seconds: 5.5, cards: [LINES.heal], vo: 'If a machine goes down, another picks up the work.'},
+    {id: 'end', seconds: 3.5, cards: [], vo: 'Try it in Nucleic.'},
   ],
 };
 

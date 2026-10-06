@@ -6,7 +6,7 @@ Delivery: warm, unhurried, plain-spoken; the on-screen captions carry the key ph
 
 To retime the video to a recorded read, set each beat's `seconds` (and caption `at` offsets) in `src/timeline.ts` to the recorded section lengths and re-render.
 
-## Full cut — 62s, 126 words
+## Full cut — 72s, 147 words
 
 | Time | Scene | Narration | Read time @150 wpm |
 |---|---|---|---|
@@ -15,9 +15,10 @@ To retime the video to a recorded read, set each beat's `seconds` (and caption `
 | 0:11.0–0:20.0 | whole | It records each agent session as it runs: the conversation, the git history, and edits that haven’t been committed. | 7.6s of 9s |
 | 0:20.0–0:30.0 | mirror | That record is copied across the connected machines, encrypted with keys that never leave the owner’s devices. A server holding a copy can’t read it. | 10.0s of 10s |
 | 0:30.0–0:40.0 | heal | If a machine shuts down or drops off the network, another one picks up the session from the latest copy. | 8.0s of 10s |
-| 0:40.0–0:51.0 | send | Agents can also start directly on a self-hosted server, at home or in a data center, and keep running after a laptop closes. | 9.2s of 11s |
-| 0:51.0–0:57.0 | boundary | Everything runs on hardware the owner controls. No third-party cloud is involved. | 4.8s of 6s |
-| 0:57.0–1:02.0 | end | Hydrangea. Try it in Nucleic. | 2.0s of 5s |
+| 0:40.0–0:51.0 | send | Agents run on self-hosted machines, at home or in a data center. Close a laptop and its session moves to another one. | 8.8s of 11s |
+| 0:51.0–1:01.0 | sandbox | Each agent works in its own sandbox, a container, a Linux VM or a macOS VM, placed on whichever machine has room. | 8.8s of 10s |
+| 1:01.0–1:07.0 | boundary | Everything runs on hardware the owner controls. No third-party cloud is involved. | 4.8s of 6s |
+| 1:07.0–1:12.0 | end | Hydrangea. Try it in Nucleic. | 2.0s of 5s |
 
 <details><summary>Read-through copy</summary>
 
@@ -31,7 +32,9 @@ That record is copied across the connected machines, encrypted with keys that ne
 
 If a machine shuts down or drops off the network, another one picks up the session from the latest copy.
 
-Agents can also start directly on a self-hosted server, at home or in a data center, and keep running after a laptop closes.
+Agents run on self-hosted machines, at home or in a data center. Close a laptop and its session moves to another one.
+
+Each agent works in its own sandbox, a container, a Linux VM or a macOS VM, placed on whichever machine has room.
 
 Everything runs on hardware the owner controls. No third-party cloud is involved.
 
@@ -39,26 +42,29 @@ Hydrangea. Try it in Nucleic.
 
 </details>
 
-## 30-second cut — 30s, 47 words
+## 30-second cut — 30s, 43 words
 
 | Time | Scene | Narration | Read time @150 wpm |
 |---|---|---|---|
-| 0:00.0–0:04.5 | hook | When a laptop closes, the agent running on it stops. | 4.0s of 4.5s |
-| 0:04.5–0:10.0 | mesh | Hydrangea connects every machine into one system. | 2.8s of 5.5s |
-| 0:10.0–0:17.0 | mirror | Each session is copied across them, encrypted end to end. | 4.0s of 7s |
-| 0:17.0–0:25.0 | heal | If one machine goes down, another picks up the work — with no third-party cloud involved. | 6.0s of 8s |
-| 0:25.0–0:30.0 | end | Hydrangea. Try it in Nucleic. | 2.0s of 5s |
+| 0:00.0–0:04.5 | hook | When a laptop closes, its agent stops. | 2.8s of 4.5s |
+| 0:04.5–0:09.0 | mesh | Hydrangea connects every machine. | 1.6s of 4.5s |
+| 0:09.0–0:14.5 | mirror | Sessions are copied across them, encrypted. | 2.4s of 5.5s |
+| 0:14.5–0:21.0 | sandbox | Each agent runs in its own sandbox, placed where there is room. | 4.8s of 6.5s |
+| 0:21.0–0:26.5 | heal | If a machine goes down, another picks up the work. | 4.0s of 5.5s |
+| 0:26.5–0:30.0 | end | Try it in Nucleic. | 1.6s of 3.5s |
 
 <details><summary>Read-through copy</summary>
 
-When a laptop closes, the agent running on it stops.
+When a laptop closes, its agent stops.
 
-Hydrangea connects every machine into one system.
+Hydrangea connects every machine.
 
-Each session is copied across them, encrypted end to end.
+Sessions are copied across them, encrypted.
 
-If one machine goes down, another picks up the work — with no third-party cloud involved.
+Each agent runs in its own sandbox, placed where there is room.
 
-Hydrangea. Try it in Nucleic.
+If a machine goes down, another picks up the work.
+
+Try it in Nucleic.
 
 </details>

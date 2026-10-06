@@ -13,10 +13,10 @@ Copy rules:
 
 | Cut | Length | Story |
 |---|---|---|
-| `full` | 62 s | hook → mesh → record → copies → continuity → self-hosted compute → no third-party cloud → end card |
-| `short` | 30 s | hook → mesh → copies → continuity → end card |
+| `full` | 72 s | hook → mesh → record → copies → continuity → self-hosted infrastructure (session handoff) → sandboxes → no third-party cloud → end card |
+| `short` | 30 s | hook → mesh → copies → sandboxes → continuity → end card |
 
-Branding is Hydrangea's throughout: its floret mark (`HydrangeaMark` in `src/components/Diagram.tsx`) and wordmark appear as the watermark and on the end card. Nucleic appears only once, in the end card's "Try it in Nucleic" call to action.
+Branding is Hydrangea's throughout: its mark (`HydrangeaMark` in `src/components/Diagram.tsx`, a mophead of florets over two leaves) and wordmark appear with a "Blakeslee Research" byline as the watermark, and on the end card above the Blakeslee Research wordmark (`public/blakeslee-research.svg`, copied from `website/`). Nucleic appears only once, in the end card's "Try it in Nucleic" call to action.
 
 Each cut renders at 16:9 (1920×1080), 1:1 (1080×1080) and 9:16 (1080×1920). Captions are burned in, so the videos work muted.
 

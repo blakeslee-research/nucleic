@@ -12,6 +12,8 @@ import {useEffect, useMemo, useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import hanken from '../public/fonts/hanken-grotesk.woff2?url';
 import spline from '../public/fonts/spline-sans-mono.woff2?url';
+import blakeslee from '../public/blakeslee-research.svg?url';
+import {setAssetResolver} from '../src/assets';
 import {Cut} from '../src/Cut';
 import {setFontResolver} from '../src/fonts';
 import {FORMATS, type FormatId} from '../src/Root';
@@ -19,6 +21,7 @@ import {FPS} from '../src/theme';
 import {cutFrames, cuts, sceneFrames, sceneStarts, type CutId} from '../src/timeline';
 
 setFontResolver((file) => (file.startsWith('hanken') ? hanken : spline));
+setAssetResolver(() => blakeslee);
 
 const pickFormat = (width: number): FormatId => {
   if (width >= 720) return '16x9';
