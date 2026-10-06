@@ -88,7 +88,8 @@ public final class SessionHydrangeaCopy: @unchecked Sendable {
             title: sourceRecord.title, branch: sourceRecord.branch, baseSHA: sourceRecord.baseSHA,
             model: sourceRecord.model, effort: sourceRecord.effort, lastSeq: sourceRecord.lastSeq,
             createdAt: sourceRecord.createdAt,
-            hydrangeaOriginDeviceID: sourceRecord.hydrangeaOriginDeviceID)
+            hydrangeaOriginDeviceID: sourceRecord.hydrangeaOriginDeviceID,
+            ownerGeneration: sourceRecord.ownerGeneration)
         let offer = TransferOffer(
             transferID: lease.transferID, record: record, project: lease.project,
             transcriptHeaderVersion: lease.payloads.transcript.headerVersion,

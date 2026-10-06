@@ -1,20 +1,22 @@
 import Foundation
 import HydrangeaProtocol
 
-private struct TransferTranscriptHeader: Codable, Sendable, Equatable {
+/// A transcript file's header (line 0), as an arrival rewrites it for its new worktree. Package
+/// access so session resuscitation places a mirrored transcript exactly as a transfer does.
+package struct TransferTranscriptHeader: Codable, Sendable, Equatable {
     static let maxSupported = 1
 
     let version: Int
     let sessionID: SessionID
     let backend: BackendID
-    var backendSessionID: String?
+    package var backendSessionID: String?
     let worktree: WorktreePath
     let model: String?
     let nativeTranscriptPath: String?
     let createdAt: Date
-    var revertEpoch: UInt64?
+    package var revertEpoch: UInt64?
 
-    static func read(from url: URL) throws -> Self {
+    package static func read(from url: URL) throws -> Self {
         let data = try Data(contentsOf: url)
         let line = data.firstIndex(of: 0x0A).map { data[..<$0] } ?? data[...]
         let decoder = JSONDecoder()
@@ -22,7 +24,7 @@ private struct TransferTranscriptHeader: Codable, Sendable, Equatable {
         return try decoder.decode(Self.self, from: Data(line))
     }
 
-    func replacingDestination(
+    package func replacingDestination(
         worktree: WorktreePath, nativeTranscriptPath: String?, backendSessionID: String?
     ) -> Self {
         Self(
@@ -32,7 +34,7 @@ private struct TransferTranscriptHeader: Codable, Sendable, Equatable {
             revertEpoch: revertEpoch)
     }
 
-    func rewriteFile(at url: URL) throws {
+    package func rewriteFile(at url: URL) throws {
         let existing = try Data(contentsOf: url)
         let body = existing.firstIndex(of: 0x0A)
             .map { existing.subdata(in: existing.index(after: $0)..<existing.endIndex) } ?? Data()
@@ -696,7 +698,7 @@ public actor SessionTransferImporter {
         return isSafePathComponent(value)
     }
 
-    static func isSafePathComponent(_ value: String) -> Bool {
+    package static func isSafePathComponent(_ value: String) -> Bool {
         guard !value.isEmpty, value.count <= 255, value != ".", value != ".." else { return false }
         if value.hasPrefix(".") || value.hasPrefix("-") { return false }
         if value.contains("/") || value.contains("\\") || value.contains("\0") || value.contains("..") {

@@ -1029,6 +1029,69 @@ struct HydrangeaSnapshotRestoreTests {
         #expect(try await f.fingerprint(of: f.restoredWT, branch: ctx.branch) == before)
     }
 
+    // MARK: - Session fence generation (AGENT_RESUSCITATION §4.3)
+
+    @Test func aResuscitatorsNewerGenerationChainTakesTheHeadFromALongerOldOne() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+        let (baseSHA, original) = try await populateSession(f)
+        let snapshotKey = HydrangeaStreamKey(
+            projectUUID: projectUUID, stream: .worktreeSnapshot, sessionID: original.sessionID)
+
+        // The original owner snapshots twice at generation 1.
+        _ = try await snapshotter.snapshotWorktree(original)
+        try f.write("README.md", "second edit on the original owner\n", in: f.sessionWT)
+        _ = try await snapshotter.snapshotWorktree(original)
+        let old = try #require(await store.heads(projectUUID: projectUUID)[snapshotKey])
+        #expect(old.ownerGeneration == 1 && old.snapshotSeq >= 2)
+
+        // It dies; host-B resuscitates at generation 2 and snapshots once. A fresh chain starts at
+        // a lower seq, so only the generation lets it win.
+        let resuscitated = HydrangeaSnapshotter.SessionContext(
+            sessionID: original.sessionID, worktreePath: f.sessionWT, branch: original.branch,
+            baseSHA: baseSHA, project: projectRef(), ownerDeviceID: "host-B", ownerGeneration: 2)
+        try f.write("README.md", "first edit after resuscitation\n", in: f.sessionWT)
+        guard case .snapshotted = try await snapshotter.snapshotWorktree(resuscitated) else {
+            Issue.record("the resuscitator's first snapshot should land")
+            return
+        }
+        let new = try #require(await store.heads(projectUUID: projectUUID)[snapshotKey])
+        #expect(new.ownerGeneration == 2)
+        #expect(new.snapshotSeq < old.snapshotSeq)
+        #expect(try await store.manifest(id: new.manifestID, projectUUID: projectUUID)?
+            .ownerDeviceID == "host-B")
+
+        // Whose chat it is follows the head at any generation.
+        #expect(await snapshotter.ownedSessionIDs(
+            projectUUID: projectUUID, ownerDeviceID: "host-B", ownerGeneration: nil)
+            == [original.sessionID])
+        #expect(await snapshotter.ownedSessionIDs(
+            projectUUID: projectUUID, ownerDeviceID: "host-A", ownerGeneration: nil).isEmpty)
+    }
+
+    @Test func sessionInputCarriesItsGenerationAndPreFenceInputsAreBaseline() throws {
+        let project = HydrangeaService.ProjectInput(
+            uuid: projectUUID, displayName: "P", rootPath: "/repo", defaultBranch: "main")
+        let input = HydrangeaService.SessionInput(
+            sessionID: "s", worktreePath: "/wt", branch: "b", baseSHA: nil, project: project,
+            ownerGeneration: 3)
+        let data = try JSONEncoder().encode(input)
+        #expect(try JSONDecoder().decode(HydrangeaService.SessionInput.self, from: data) == input)
+
+        var legacy = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        legacy["ownerGeneration"] = nil
+        let legacyData = try JSONSerialization.data(withJSONObject: legacy)
+        #expect(try JSONDecoder().decode(HydrangeaService.SessionInput.self, from: legacyData)
+            .ownerGeneration == 1)
+
+        let moved = HydrangeaService.ProjectInput(
+            uuid: projectUUID, displayName: "P", rootPath: "/elsewhere", defaultBranch: "main")
+        #expect(input.with(project: moved).ownerGeneration == 3)
+        #expect(input.with(project: moved).project == moved)
+    }
+
     // MARK: - Session stream retirement
 
     @Test func deletingASessionRetiresItsStreamsAndLetsOrphanGCReclaimThem() async throws {

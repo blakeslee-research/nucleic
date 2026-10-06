@@ -2770,6 +2770,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let title: String
     }
     private var transferSourceLeaseContexts: [UUID: TransferSourceLeaseContext] = [:]
+    /// The session fence generation of each local row, mirrored from the store so a summary can
+    /// carry the stamp without a read. A row missing here is at the baseline (AGENT_RESUSCITATION
+    /// §4.3: new rows start at 1).
+    private var sessionOwnerGenerations: [SessionID: UInt64] = [:]
+    /// The last stamp a peer published for each session, so a fold that repeats it costs nothing.
+    private var observedSessionOwnership: [SessionID: SessionOwnership] = [:]
+    /// Peer sessions this Mac could rebuild if their owner died, by session: the in-memory copy of
+    /// the persisted ledger (AGENT_RESUSCITATION §10 item 2). `nil` until first loaded.
+    public private(set) var resuscitationCandidates: [SessionID: HydrangeaResuscitationCandidate]?
+    /// Asks the relay whether a peer still holds its own room. Replaceable for tests.
+    var relayPresenceProbe = HydrangeaRelayPresenceProbe()
     /// Synchronous main-actor projection of the selected claim authority. This is the safety read
     /// for app guards; node events are only a redundant observable mirror.
     private var transferClaimSnapshot = HydrangeaTransferClaimSnapshot(
@@ -4469,7 +4480,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // Match the original scope: only sessions of *active* (non-archived) projects feed
         // the sidebar and remain locally addressable.
         let activeProjectIDs = Set(projects.map(\.id))
-        let allSessions = (try? await database.loadAllSessions()) ?? []
+        let allSessions = await restoringSupersededTombstones(
+            (try? await database.loadAllSessions()) ?? [])
+        await refreshSessionOwnerGenerations()
         let ownedSessions = allSessions.filter {
             activeProjectIDs.contains($0.projectID) && $0.movedToDeviceID == nil
         }
@@ -4660,6 +4673,33 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         guard session.spawnedBySessionID != nil else { return false }
         guard !session.status.isTerminal else { return false }
         return session.lastTurnDisposition != .completed
+    }
+
+    /// The session fence's launch guard (AGENT_RESUSCITATION §4.3). A session another device
+    /// claimed was tombstoned in the claim's own write, but a controller still running at that
+    /// moment may have saved its row over the tombstone. The stamp survives such a save, so every
+    /// row owned elsewhere that lost its "Moved to" columns is tombstoned again before launch
+    /// rebuilds anything. The `movedToDeviceID` guards in `loadSessions` then keep it inert.
+    private func restoringSupersededTombstones(_ sessions: [Session]) async -> [Session] {
+        guard let ownedElsewhere = try? await database.sessionsOwnedElsewhere(),
+              !ownedElsewhere.isEmpty
+        else { return sessions }
+        var restored = sessions
+        for index in restored.indices where restored[index].movedToDeviceID == nil {
+            guard let owner = ownedElsewhere[restored[index].id] else { continue }
+            let at = Date()
+            do {
+                try await database.tombstoneSession(
+                    id: restored[index].id, movedToDeviceID: owner, at: at)
+            } catch {
+                // Not rewritten on disk, but still never rebuilt in this process.
+            }
+            restored[index].archived = true
+            restored[index].archivedAt = at
+            restored[index].movedToDeviceID = owner
+            restored[index].movedAt = at
+        }
+        return restored
     }
 
     /// Orchestra orphan sweep: a worker whose supervisor no longer exists — deleted before
@@ -10138,7 +10178,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             else { continue }
             return HydrangeaService.SessionInput(
                 sessionID: id.rawValue, worktreePath: worktreePath, branch: branch,
-                baseSHA: s.baseSHA, project: project)
+                baseSHA: s.baseSHA, project: project,
+                ownerGeneration: sessionOwnerGenerations[id]
+                    ?? SessionOwnership.baselineGeneration)
         }
         return nil
     }
@@ -24178,7 +24220,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 baseSHA: finalSession.baseSHA,
                 project: finalProject,
                 nativeTranscriptURL: nativeTranscriptURL,
-                backendSessionID: finalSession.backendSessionID))
+                backendSessionID: finalSession.backendSessionID,
+                // The session fence's generation, so a resuscitated chain outranks the dead
+                // owner's (AGENT_RESUSCITATION §4.3).
+                ownerGeneration: sessionOwnerGenerations[id]
+                    ?? SessionOwnership.baselineGeneration))
         }
         return inputs
     }
@@ -24871,7 +24917,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             createdAt: session.createdAt,
             parentRef: session.parentRef,
             appFacets: NucleicFacetCodec.setting(
-                nucleicSessionFacet(for: session), namespace: NucleicFacetNamespace.session))
+                nucleicSessionFacet(for: session), namespace: NucleicFacetNamespace.session),
+            ownership: publishedOwnership(for: session))
     }
 
     /// The status a *published* summary carries. A worker parked on Orchestra's concurrency slot
@@ -25991,6 +26038,13 @@ extension AppStore: SyncHostBridge {
         // record here until its first event.
         persistedSessionRecords[session.id] = session
         namedSessions.insert(session.id)
+        // The arrival activated one fence generation above the source's; publish that one.
+        if let generation = try? await database.sessionOwnership(
+            id: session.id, localDeviceID: hydrangeaOwnerDeviceIDProvider.value() ?? "")?.generation
+        {
+            sessionOwnerGenerations[session.id] = generation
+        }
+        observedSessionOwnership[session.id] = nil
         await observe(controller, session.id)
         let summary = SessionSummary(session, pendingApprovalCount: 0)
         upsertSummary(summary)
@@ -26199,12 +26253,15 @@ extension AppStore: SyncHostBridge {
         {
             persistedOriginDeviceID = attribution.originDeviceID
         }
+        // Only the generation travels; it does not depend on which device the owner resolves to.
+        let ownerGeneration = try? await database.sessionOwnership(
+            id: session.id, localDeviceID: hydrangeaOwnerDeviceIDProvider.value() ?? "")?.generation
         let record = SessionTransferRecord(
             sessionID: session.id, backend: session.backend,
             backendSessionID: session.backendSessionID, title: session.title,
             branch: branch, baseSHA: baseSHA, model: session.model, effort: session.effort,
             lastSeq: session.lastSeq, createdAt: session.createdAt,
-            hydrangeaOriginDeviceID: persistedOriginDeviceID)
+            hydrangeaOriginDeviceID: persistedOriginDeviceID, ownerGeneration: ownerGeneration)
         let quiesce = TransferSourceQuiesceProof(
             leaseID: leaseID, sessionID: session.id, reservedAt: request.requestedAt,
             detachedAt: detachedAt, committedAt: committedAt, committedHeadSHA: tip,
@@ -26341,6 +26398,224 @@ extension AppStore: SyncHostBridge {
         }
         await clearMCPContainerStatus(id)
         if openSessionID == id { openSessionID = nil }
+    }
+
+    // MARK: - Session owner fence (AGENT_RESUSCITATION §4)
+
+    /// The fence over this Mac's session rows, or nil until the device identity is installed: a
+    /// stamp can't be judged without knowing which device "this host" is.
+    private func sessionFence() -> HydrangeaSessionFence? {
+        guard let localDeviceID = hydrangeaOwnerDeviceIDProvider.value() else { return nil }
+        return HydrangeaSessionFence(
+            localDeviceID: localDeviceID,
+            persistence: SessionMetadataOwnershipPersistence(database, localDeviceID: localDeviceID),
+            now: now)
+    }
+
+    /// The stamp this Mac publishes for one of its sessions: only for a live row it owns, and only
+    /// once it knows its own device ID. Publishing it is a promise to step down when outranked
+    /// (`observeSessionOwnership(in:)`), so the two ship together (decision 2).
+    private func publishedOwnership(for session: Session) -> SessionOwnership? {
+        guard session.movedToDeviceID == nil,
+              let localDeviceID = hydrangeaOwnerDeviceIDProvider.value()
+        else { return nil }
+        return SessionOwnership(
+            ownerDeviceID: localDeviceID,
+            generation: sessionOwnerGenerations[session.id] ?? SessionOwnership.baselineGeneration)
+    }
+
+    /// Re-reads the fence generations from the store: at launch, and after anything that changes
+    /// one (an arrival, a claim).
+    func refreshSessionOwnerGenerations() async {
+        if let generations = try? await database.sessionOwnerGenerations() {
+            sessionOwnerGenerations = generations
+        }
+    }
+
+    /// Folds the stamps peers publish into this Mac's rows. A peer can only assert its own
+    /// ownership: a stamp naming a third device is ignored, because that device publishes its own.
+    /// Only sessions this Mac has a row for can be affected, so the rest are skipped unread.
+    func observeSessionOwnership(in peers: [PeerClient.PeerPresence]) async {
+        guard let fence = sessionFence() else { return }
+        for peer in peers {
+            for summary in peer.sessions {
+                guard let stamp = summary.ownership, stamp.ownerDeviceID == peer.deviceID,
+                      observedSessionOwnership[summary.sessionID] != stamp,
+                      controllers[summary.sessionID] != nil
+                        || persistedSessionRecords[summary.sessionID] != nil
+                else { continue }
+                observedSessionOwnership[summary.sessionID] = stamp
+                guard let verdict = try? await fence.observe(
+                    sessionID: summary.sessionID, stamp)
+                else { continue }
+                switch verdict {
+                case .superseded(let winner):
+                    sessionOwnerGenerations[summary.sessionID] = winner.generation
+                    await stepDownSupersededSession(summary.sessionID, winner: winner)
+                case .recorded(let newer):
+                    sessionOwnerGenerations[summary.sessionID] = newer.generation
+                case .current, .untracked:
+                    break
+                }
+            }
+        }
+    }
+
+    /// Keeps the resuscitation candidate ledger in step with peer presence. The ledger outlives a
+    /// peer's disconnect, which is when its live session list is cleared.
+    func reconcileResuscitationCandidates(in peers: [PeerClient.PeerPresence]) async {
+        if resuscitationCandidates == nil {
+            guard let stored = try? await database.resuscitationCandidates() else { return }
+            resuscitationCandidates = Dictionary(
+                stored.map { ($0.sessionID, $0) }, uniquingKeysWith: { _, new in new })
+        }
+        let changes = HydrangeaResuscitationLedger.reconcile(
+            peers: peers.map {
+                HydrangeaResuscitationPeerView(
+                    deviceID: $0.deviceID, connected: $0.connected, sessions: $0.sessions)
+            },
+            known: resuscitationCandidates ?? [:], now: now())
+        guard !changes.isEmpty else { return }
+        do {
+            try await database.applyResuscitationCandidateChanges(changes)
+        } catch {
+            return  // Retried on the next fold: nothing here changed.
+        }
+        var updated = resuscitationCandidates ?? [:]
+        for id in changes.removals { updated[id] = nil }
+        for candidate in changes.upserts { updated[candidate.sessionID] = candidate }
+        resuscitationCandidates = updated
+    }
+
+    /// Whether `candidate` could be rebuilt here, apart from the owner being confirmed gone: a
+    /// complete transcript mirror, and the project present on this Mac (its shards and remote
+    /// live with it; the restore itself reports which one it could use).
+    public func resuscitationEligibility(
+        _ candidate: HydrangeaResuscitationCandidate
+    ) async -> HydrangeaResuscitationEligibility {
+        let hasProject = projectsByID[ProjectID(rawValue: candidate.summary.projectID)] != nil
+        return HydrangeaResuscitationLedger.eligibility(
+            of: candidate, heldSeq: await mirrorStore.heldSeq(candidate.sessionID),
+            mirrorRevertEpoch: await mirrorStore.heldEpoch(candidate.sessionID),
+            hasShards: hasProject, hasCloneURL: false, optedOut: false)
+    }
+
+    /// Manual Resuscitate (AGENT_RESUSCITATION §10 item 2): rebuild a confirmed-dead peer's
+    /// session on this Mac from its transcript mirror and Hydrangea shards. Throws
+    /// `HydrangeaResuscitationError` when it cannot, without changing anything durable.
+    public func resuscitateSession(_ id: SessionID) async throws {
+        guard let candidate = resuscitationCandidates?[id] else {
+            throw HydrangeaResuscitationError.noMirroredTranscript
+        }
+        guard let localDeviceID = hydrangeaOwnerDeviceIDProvider.value(),
+              let node = hydrangeaNode
+        else { throw HydrangeaResuscitationError.noCodeSource }
+        let mirror = mirrorStore
+        let defaultBranches = Dictionary(
+            projects.map { ($0.rootPath, $0.defaultBranch.value) },
+            uniquingKeysWith: { first, _ in first })
+        let resuscitator = HydrangeaSessionResuscitator(
+            localDeviceID: localDeviceID,
+            persistence: SessionMetadataTransferPersistence(database),
+            ownership: SessionMetadataOwnershipPersistence(database, localDeviceID: localDeviceID),
+            delegate: self,
+            environment: HydrangeaResuscitationEnvironment(
+                confirmOwnerGone: { [weak self] deviceID in
+                    await self?.confirmOwnerGone(deviceID)
+                        ?? .unreachable("this Mac's store is gone")
+                },
+                mirroredTranscript: { id in
+                    guard let url = await mirror.url(id) else { return nil }
+                    return (url, await mirror.heldSeq(id))
+                },
+                projectUUID: { projectID in
+                    UUID(uuidString: projectID.rawValue)
+                        ?? HydrangeaService.derivedUUID(fromLegacyID: projectID.rawValue)
+                },
+                restoreWorktree: { root, projectUUID, sessionID, worktree in
+                    try await node.rebuildDurabilitySession(
+                        sessionID: sessionID.rawValue, projectUUID: projectUUID,
+                        repoPath: root.path, worktreePath: worktree.path, progress: { _ in })
+                },
+                restoreFromRemote: { root, branch, worktree in
+                    // Decision 3's fallback: committed and pushed work only. `-b` refuses rather
+                    // than resets a local branch of the same name.
+                    let git = GitRunner()
+                    let remote = "refs/remotes/origin/\(branch)"
+                    guard (try? await git.checked(
+                        ["fetch", "origin", "+refs/heads/\(branch):\(remote)"], in: root.path)) != nil
+                    else { return nil }
+                    _ = try await git.checked(
+                        ["worktree", "add", "-b", branch, worktree.path, remote], in: root.path)
+                    let defaultBranch = defaultBranches[root.path] ?? "main"
+                    let base = try? await git.checked(
+                        ["merge-base", remote, defaultBranch], in: root.path)
+                    let tip = try await git.checked(["rev-parse", remote], in: root.path)
+                    return TransferStagedWorktree(path: worktree, branch: branch, baseSHA: base ?? tip)
+                },
+                restoreNativeTranscript: { projectUUID, sessionID, file in
+                    try await node.restoreDurabilityNativeTranscript(
+                        sessionID: sessionID.rawValue, projectUUID: projectUUID, to: file)
+                },
+                now: now))
+        meshDiag(.transfer,
+            "resuscitate: \"\(candidate.summary.title)\" from \(meshHostLabel(candidate.ownerDeviceID))")
+        _ = try await resuscitator.resuscitate(candidate)
+        // It runs here now, so it is no longer a peer session this Mac could rebuild.
+        var removal = HydrangeaResuscitationLedger.Changes()
+        removal.removals = [id]
+        if (try? await database.applyResuscitationCandidateChanges(removal)) != nil {
+            resuscitationCandidates?[id] = nil
+        }
+        meshDiag(.transfer,
+            "resuscitate: \"\(candidate.summary.title)\" is running here, generation \(candidate.ownership.generation + 1)")
+    }
+
+    /// Whether `deviceID` is gone (AGENT_RESUSCITATION §6.1): this Mac has no live connection to
+    /// it **and** the relay reports no host socket in its room. Anything short of both, including
+    /// a relay this Mac cannot reach, is not confirmation, and there is no override (decision 4).
+    public func confirmOwnerGone(_ deviceID: String) async -> HydrangeaRelayPresenceProbeResult {
+        if meshPeers.contains(where: { $0.deviceID == deviceID && $0.connected }) {
+            return .hostPresent
+        }
+        guard let device = pairedDevices.first(where: { $0.deviceID == deviceID }),
+              let membershipToken = device.relayMembershipToken
+        else { return .unreachable("this Mac holds no relay membership for that device") }
+        return await relayPresenceProbe.probe(
+            base: RelayAPI.baseURL(device.relayURL), membershipToken: membershipToken)
+    }
+
+    /// Another Mac outranked this one for `id` (decision 7). The claim already tombstoned the row
+    /// in the same write. Here the live session stops: the controller is detached so nothing
+    /// routes to it, shut down mid-turn if need be, and anything it produced after the claim is
+    /// dropped rather than merged. The tombstone is written again after shutdown, because a save
+    /// from the controller in between may have overwritten it, and then the moved session is
+    /// surfaced exactly as after a completed transfer.
+    private func stepDownSupersededSession(_ id: SessionID, winner: SessionOwnership) async {
+        meshDiag(.transfer, level: .warning,
+            "fence: session \(id.short) superseded by \(meshHostLabel(winner.ownerDeviceID)) — stepping down",
+            detail: "generation \(winner.generation)")
+        guard let controller = controllers[id] else {
+            try? await database.tombstoneSession(
+                id: id, movedToDeviceID: winner.ownerDeviceID, at: now())
+            if let moved = try? await database.loadSession(id: id) {
+                persistedSessionRecords[id] = nil
+                summaries.removeAll { $0.id == id }
+                upsertSummary(SessionSummary(
+                    moved, pendingApprovalCount: 0, movedTo: movedDestination(for: moved)))
+                broadcast(.sessionUpdated(wireSummary(for: moved)))
+            }
+            return
+        }
+        observers[id]?.cancel(); observers[id] = nil
+        projectors[id] = nil
+        controllers[id] = nil
+        persistedSessionRecords[id] = nil
+        summaries.removeAll { $0.id == id }
+        await controller.shutdown()
+        try? await database.tombstoneSession(
+            id: id, movedToDeviceID: winner.ownerDeviceID, at: now())
+        await finalizeMovedTeardown(id, controller: controller)
     }
 
     /// UI-friendly `moveSession`: reports failures via `lastError` instead of throwing, so the

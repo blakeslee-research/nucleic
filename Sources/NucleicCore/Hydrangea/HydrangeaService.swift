@@ -163,11 +163,15 @@ public final class HydrangeaService {
         /// the `nativeTranscript` stream's source (§6.5).
         public let nativeTranscriptURL: URL?
         public let backendSessionID: String?
+        /// The session fence's generation (AGENT_RESUSCITATION §4): the generation this device's
+        /// manifests for the session carry, so a resuscitated chain outranks the dead owner's.
+        public let ownerGeneration: UInt64
 
         public init(
             sessionID: String, worktreePath: String, branch: String, baseSHA: String?,
             project: ProjectInput, nativeTranscriptURL: URL? = nil,
-            backendSessionID: String? = nil
+            backendSessionID: String? = nil,
+            ownerGeneration: UInt64 = SessionOwnership.baselineGeneration
         ) {
             self.sessionID = sessionID
             self.worktreePath = worktreePath
@@ -176,11 +180,51 @@ public final class HydrangeaService {
             self.project = project
             self.nativeTranscriptURL = nativeTranscriptURL
             self.backendSessionID = backendSessionID
+            self.ownerGeneration = ownerGeneration
         }
 
         private enum CodingKeys: String, CodingKey {
             case sessionID, worktreePath, branch, baseSHA, project
-            case nativeTranscriptURL, backendSessionID
+            case nativeTranscriptURL, backendSessionID, ownerGeneration
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            sessionID = try c.decode(String.self, forKey: .sessionID)
+            worktreePath = try c.decode(String.self, forKey: .worktreePath)
+            branch = try c.decode(String.self, forKey: .branch)
+            baseSHA = try c.decodeIfPresent(String.self, forKey: .baseSHA)
+            project = try c.decode(ProjectInput.self, forKey: .project)
+            nativeTranscriptURL = try c.decodeIfPresent(URL.self, forKey: .nativeTranscriptURL)
+            backendSessionID = try c.decodeIfPresent(String.self, forKey: .backendSessionID)
+            // An input written before the fence carries no generation: it is the baseline.
+            ownerGeneration = try c.decodeIfPresent(UInt64.self, forKey: .ownerGeneration)
+                ?? SessionOwnership.baselineGeneration
+        }
+
+        public func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(sessionID, forKey: .sessionID)
+            try c.encode(worktreePath, forKey: .worktreePath)
+            try c.encode(branch, forKey: .branch)
+            try c.encodeIfPresent(baseSHA, forKey: .baseSHA)
+            try c.encode(project, forKey: .project)
+            try c.encodeIfPresent(nativeTranscriptURL, forKey: .nativeTranscriptURL)
+            try c.encodeIfPresent(backendSessionID, forKey: .backendSessionID)
+            // Omitted at the baseline, so every session that was never resuscitated or moved
+            // encodes exactly as it did before the fence.
+            if ownerGeneration != SessionOwnership.baselineGeneration {
+                try c.encode(ownerGeneration, forKey: .ownerGeneration)
+            }
+        }
+
+        /// This input over `project`, every other field carried, so canonicalizing a project
+        /// can never drop a later-added field such as the generation.
+        public func with(project: ProjectInput) -> SessionInput {
+            SessionInput(
+                sessionID: sessionID, worktreePath: worktreePath, branch: branch,
+                baseSHA: baseSHA, project: project, nativeTranscriptURL: nativeTranscriptURL,
+                backendSessionID: backendSessionID, ownerGeneration: ownerGeneration)
         }
     }
 
@@ -244,10 +288,6 @@ public final class HydrangeaService {
     private var replicationRefreshTask: Task<Void, Never>?
     private var replicationRefreshRequested = false
     private var reofferRequested = false
-    /// The resuscitation-fence stamp (spec §10). Constant 1 until the fence ships (phase 4),
-    /// which will thread the real per-session generation through here. Project-content writers
-    /// use their durable per-device epochs instead.
-    private let ownerGeneration: UInt64 = 1
     /// An increment is durable before its parentless checkpoint is. Reuse that allocated epoch
     /// only during this process lifetime while publication is retried; after a restart the absence
     /// of an exact local/peer lane is treated as loss and increments again.
@@ -729,14 +769,7 @@ public final class HydrangeaService {
         }
         for session in sessions {
             guard let project = canonicalProjects[session.project.uuid] else { continue }
-            let session = SessionInput(
-                sessionID: session.sessionID,
-                worktreePath: session.worktreePath,
-                branch: session.branch,
-                baseSHA: session.baseSHA,
-                project: project,
-                nativeTranscriptURL: session.nativeTranscriptURL,
-                backendSessionID: session.backendSessionID)
+            let session = session.with(project: project)
             guard await enrollmentState(for: session.project) == .enrolled else { continue }
             guard admission[session.project.uuid] == .admitted else { continue }
             guard custodyKeyEnsured(for: session.project) else { continue }
@@ -837,7 +870,7 @@ public final class HydrangeaService {
         let context = HydrangeaSnapshotter.SessionContext(
             sessionID: session.sessionID, worktreePath: session.worktreePath,
             branch: session.branch, baseSHA: session.baseSHA, project: ref,
-            ownerDeviceID: owner, ownerGeneration: ownerGeneration)
+            ownerDeviceID: owner, ownerGeneration: session.ownerGeneration)
 
         // Session-branch history first (the D1 coupling: snapshot packs assume the tip's
         // objects are independently sharded).
@@ -848,7 +881,7 @@ public final class HydrangeaService {
             project: ref, sessionID: session.sessionID,
             repoPath: session.worktreePath, ref: "refs/heads/\(session.branch)",
             baseSHA: session.baseSHA, originSafeSHA: originSafe,
-            ownerDeviceID: owner, ownerGeneration: ownerGeneration), id != nil
+            ownerDeviceID: owner, ownerGeneration: session.ownerGeneration), id != nil
         {
             await announceHead(
                 stream: .history, sessionID: session.sessionID, project: session.project.uuid, owner: owner)
@@ -1548,7 +1581,7 @@ public final class HydrangeaService {
             project: ref, sessionID: session.sessionID, repoPath: session.worktreePath,
             ref: "refs/heads/\(session.branch)", baseSHA: session.baseSHA,
             originSafeSHA: originSafe, ownerDeviceID: owner,
-            ownerGeneration: ownerGeneration)
+            ownerGeneration: session.ownerGeneration)
         if produced != nil {
             await announceHead(
                 stream: .history, sessionID: session.sessionID, project: session.project.uuid, owner: owner)
@@ -2154,15 +2187,36 @@ public final class HydrangeaService {
         await snapshotter.dropAnchorRefs(sessionID: sessionID, repoPath: repoPath)
     }
 
-    /// Session IDs whose Hydrangea streams in `projectUUID` this device heads, at the generation
-    /// it writes at, and has not deleted — every chat
-    /// ``compactSessionHistory(_:project:repoPath:)`` may re-cut and
+    /// Session IDs whose Hydrangea streams in `projectUUID` this device heads and has not
+    /// deleted — every chat ``compactSessionHistory(_:project:repoPath:)`` may re-cut and
     /// ``deleteSessionStreams(_:project:)`` may retire, including chats deleted before deletion
-    /// retired their streams, whose heads outlived the chat row.
+    /// retired their streams, whose heads outlived the chat row. Any generation: each chat has
+    /// its own since the session fence, and a head this device wrote is at the one it writes at.
     public func ownedSessionIDs(projectUUID: UUID) async -> [String] {
         guard let owner = ownerDeviceID() else { return [] }
         return await snapshotter.ownedSessionIDs(
-            projectUUID: projectUUID, ownerDeviceID: owner, ownerGeneration: ownerGeneration)
+            projectUUID: projectUUID, ownerDeviceID: owner, ownerGeneration: nil)
+    }
+
+    /// The fence generation this device writes `sessionID`'s streams at, for work that has no
+    /// `SessionInput` (compaction, deletion): the generation of the session's head when this
+    /// device wrote it, else the baseline. A head another device wrote outranks this device's
+    /// chain, which is then not this device's to compact or retire at a newer generation.
+    private func ownedSessionGeneration(
+        _ sessionID: String, projectUUID: UUID, owner: String
+    ) async -> UInt64 {
+        for (key, head) in await store.heads(projectUUID: projectUUID)
+        where key.sessionID == sessionID
+            && HydrangeaSnapshotter.retirableSessionStreams.contains(key.stream)
+        {
+            if let manifest = try? await store.manifest(
+                id: head.manifestID, projectUUID: projectUUID),
+                manifest.ownerDeviceID == owner
+            {
+                return head.ownerGeneration
+            }
+        }
+        return SessionOwnership.baselineGeneration
     }
 
     /// Re-cut an idle session's history chain as one pack thin against the project lane
@@ -2202,7 +2256,8 @@ public final class HydrangeaService {
             outcome = try await snapshotter.compactSessionHistory(
                 project: ref, sessionID: sessionID, repoPath: repoPath,
                 originSafeSHA: originSafe, ownerDeviceID: owner,
-                ownerGeneration: ownerGeneration)
+                ownerGeneration: await ownedSessionGeneration(
+                    sessionID, projectUUID: project.uuid, owner: owner))
         } catch {
             // Silent before: a chain that could never compact looked exactly like one not yet
             // offered, which is how ~90 GB of compactable history sat unnoticed.
@@ -2273,7 +2328,8 @@ public final class HydrangeaService {
         do {
             retired = try await snapshotter.retireSessionStreams(
                 project: ref, sessionID: sessionID, ownerDeviceID: owner,
-                ownerGeneration: ownerGeneration)
+                ownerGeneration: await ownedSessionGeneration(
+                    sessionID, projectUUID: project.uuid, owner: owner))
         } catch {
             compactionLog.notice(
                 "HYDRANGEA session delete failed session=\(sessionID, privacy: .public) error=\(String(describing: error), privacy: .public)"
@@ -3546,6 +3602,27 @@ public final class HydrangeaService {
                 return .nothingToRestore
             }
         }
+    }
+
+    /// Reassemble a session's native agent transcript from its `nativeTranscript` chain into
+    /// `fileURL` (HYDRANGEA_SHARDING §9.1 step 7), returning the backend session ID to resume
+    /// with, or nil when no chain is held (the caller falls back to fresh context). The chain is
+    /// back-filled by ``restoreWorktree(projectRepoPath:projectUUID:sessionID:at:manifestID:candidates:progress:)``,
+    /// which session resuscitation runs first.
+    public func restoreNativeTranscript(
+        projectUUID: UUID, sessionID: String, to fileURL: URL
+    ) async throws -> String? {
+        guard custody.key(
+            for: projectUUID, onFailure: reportHydrangeaKeyReadDiagnostic) != nil
+        else {
+            throw HydrangeaBackfillError.keyMissing(projectUUID)
+        }
+        let restore = HydrangeaRestore(
+            git: git, store: store, keyProvider: { [custody] in
+                custody.key(for: $0, onFailure: reportHydrangeaKeyReadDiagnostic)
+            })
+        return try await restore.restoreNativeTranscript(
+            projectUUID: projectUUID, sessionID: sessionID, to: fileURL)
     }
 
     /// A peer pushed a head (via `PeerClient`'s observer) — chain-sync it, falling through to

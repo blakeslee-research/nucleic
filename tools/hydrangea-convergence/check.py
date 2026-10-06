@@ -76,6 +76,7 @@ PROTOCOL_FILES = (
     "Sync/ReleaseChannel.swift",
     "Sync/RunnerMessages.swift",
     "Sync/SealedCredential.swift",
+    "Sync/SessionOwnership.swift",
     "Sync/StatusProjections.swift",
     "Sync/SyncClient.swift",
     "Sync/SyncTransportHint.swift",
@@ -129,6 +130,7 @@ PROTOCOL_TEST_FILES = (
     "RelayEnvelopeTests.swift",
     "RelayTransportTests.swift",
     "RunnerMessagesTests.swift",
+    "SessionOwnershipTests.swift",
     "StreakStateTests.swift",
     "StunTests.swift",
     "TranscriptSyncWireTests.swift",
@@ -292,6 +294,11 @@ NODE_FILES = (
     "Persistence/HydrangeaPersistenceModels.swift",
     "Persistence/HydrangeaStartupGates.swift",
     "Persistence/HydrangeaStoreLocation.swift",
+    "Resuscitation/HydrangeaRelayPresenceProbe.swift",
+    "Resuscitation/HydrangeaResuscitationLedger.swift",
+    "Resuscitation/HydrangeaSessionFence.swift",
+    "Resuscitation/HydrangeaSessionResuscitator.swift",
+    "Resuscitation/HydrangeaSessionOwnershipPersistence.swift",
     "Server/HydrangeaMirrorServing.swift",
     "Server/HydrangeaNodeTransferMirrorSource.swift",
     "Server/HydrangeaServerBridgeAdapter.swift",
@@ -310,6 +317,10 @@ NODE_TEST_FILES = (
     "HydrangeaPersistenceUpgradeRoundTripTests.swift",
     "HydrangeaPersistenceStartupGateTests.swift",
     "HydrangeaSessionAttributionTests.swift",
+    "HydrangeaSessionFenceTests.swift",
+    "HydrangeaResuscitationLedgerTests.swift",
+    "HydrangeaRelayPresenceProbeTests.swift",
+    "HydrangeaSessionResuscitatorTests.swift",
     "HydrangeaSettingsDTOCodingTests.swift",
     "HydrangeaStoreLocationTests.swift",
     "HydrangeaNodeClientRaceTests.swift",
@@ -1314,6 +1325,63 @@ PINNED_FILE_DIFFERENCES = {
             "package protocol, mesh, core, and node test imports collapse inside NucleicCore",
         ),
     ),
+    **{
+        (
+            f"hydrangea/Tests/HydrangeaNodeTests/{filename}",
+            f"Tests/NucleicHydrangeaTests/Node/{filename}",
+        ): (
+            (
+                "import HydrangeaProtocol\n\n@testable import HydrangeaNode\n",
+                "import NucleicProtocol\n\n@testable import NucleicCore\n",
+                "package node test import collapses inside NucleicCore",
+            ),
+        )
+        for filename in (
+            "HydrangeaSessionFenceTests.swift",
+            "HydrangeaRelayPresenceProbeTests.swift",
+        )
+    },
+    (
+        "hydrangea/Tests/HydrangeaNodeTests/HydrangeaResuscitationLedgerTests.swift",
+        "Tests/NucleicHydrangeaTests/Node/HydrangeaResuscitationLedgerTests.swift",
+    ): (
+        (
+            "import HydrangeaProtocol\nimport HydrangeaContinuity\n\n@testable import HydrangeaNode\n",
+            "import NucleicProtocol\n\n@testable import NucleicCore\n",
+            "package protocol, continuity, and node test imports collapse inside NucleicCore",
+        ),
+    ),
+    (
+        "hydrangea/Sources/HydrangeaNode/Resuscitation/HydrangeaSessionResuscitator.swift",
+        "Sources/NucleicCore/Node/Resuscitation/HydrangeaSessionResuscitator.swift",
+    ): (
+        (
+            "import HydrangeaProtocol\nimport HydrangeaCore\nimport HydrangeaTransfer\n",
+            "import NucleicProtocol\n",
+            "package core (restore outcome) and transfer (destination ports) imports collapse inside NucleicCore",
+        ),
+    ),
+    (
+        "hydrangea/Tests/HydrangeaNodeTests/HydrangeaSessionResuscitatorTests.swift",
+        "Tests/NucleicHydrangeaTests/Node/HydrangeaSessionResuscitatorTests.swift",
+    ): (
+        (
+            "import HydrangeaProtocol\nimport HydrangeaContinuity\nimport HydrangeaTransfer\n"
+            "@testable import HydrangeaCore\n\n@testable import HydrangeaNode\n",
+            "import NucleicProtocol\n\n@testable import NucleicCore\n",
+            "package protocol, continuity, transfer, core and node test imports collapse inside NucleicCore",
+        ),
+    ),
+    (
+        "hydrangea/Sources/HydrangeaNode/Resuscitation/HydrangeaResuscitationLedger.swift",
+        "Sources/NucleicCore/Node/Resuscitation/HydrangeaResuscitationLedger.swift",
+    ): (
+        (
+            "import HydrangeaProtocol\nimport HydrangeaContinuity\n",
+            "import NucleicProtocol\n",
+            "package continuity import (WireSessionSummary) collapses inside NucleicCore",
+        ),
+    ),
     (
         "hydrangea/Tests/HydrangeaNodeTests/HydrangeaNodeLockAuthorityTests.swift",
         "Tests/NucleicHydrangeaTests/Node/HydrangeaNodeLockAuthorityTests.swift",
@@ -1548,9 +1616,9 @@ PINNED_FILE_DIFFERENCES = {
 }
 
 EXPECTED_GROUP_COUNTS = {
-    "protocol sources": 73,
+    "protocol sources": 74,
     "tailnet sources": 4,
-    "protocol tests": 35,
+    "protocol tests": 36,
     "core sources": 20,
     "core tests": 24,
     "continuity sources": 10,
@@ -1559,8 +1627,8 @@ EXPECTED_GROUP_COUNTS = {
     "mesh tests": 19,
     "mirror sources": 2,
     "mirror tests": 1,
-    "node sources": 38,
-    "node tests": 33,
+    "node sources": 43,
+    "node tests": 37,
     "transfer sources": 12,
     "transfer tests": 4,
     "projection sources": 5,

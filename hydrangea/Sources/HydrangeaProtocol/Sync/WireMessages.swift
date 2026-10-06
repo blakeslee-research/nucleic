@@ -896,6 +896,11 @@ public struct SessionSummary: Sendable, Codable, Equatable {
     public let parentRef: String?
     /// Schema-blind, reverse-DNS-namespaced application projection data.
     public let appFacets: [String: JSONValue]?
+    /// The session fence's stamp (AGENT_RESUSCITATION §5 item 2), published only by the owner for
+    /// its own live sessions. Its presence is the fence-support signal: a host that sends it also
+    /// steps down when it sees a stamp that outranks its own, so only such a session may ever be
+    /// resuscitated. `nil` from a pre-fence host, and on tombstones.
+    public let ownership: SessionOwnership?
 
     public init(
         sessionID: SessionID, projectID: String, projectName: String, backend: BackendID,
@@ -915,7 +920,7 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         workerParentSessionID: SessionID? = nil, workerRootSessionID: SessionID? = nil,
         dependencyParentSessionID: SessionID? = nil, worktreePath: String? = nil,
         createdAt: Date? = nil, parentRef: String? = nil,
-        appFacets: [String: JSONValue]? = nil
+        appFacets: [String: JSONValue]? = nil, ownership: SessionOwnership? = nil
     ) {
         self.sessionID = sessionID
         self.projectID = projectID
@@ -955,6 +960,7 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         self.createdAt = createdAt
         self.parentRef = parentRef
         self.appFacets = appFacets
+        self.ownership = ownership
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -968,6 +974,7 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         case movedTo, arrivedFrom
         case workerParentSessionID, workerRootSessionID, dependencyParentSessionID
         case worktreePath, createdAt, parentRef, appFacets
+        case ownership
     }
 
     public init(from decoder: Decoder) throws {
@@ -1014,6 +1021,7 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         self.createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt)
         self.parentRef = try c.decodeIfPresent(String.self, forKey: .parentRef)
         self.appFacets = try c.decodeIfPresent([String: JSONValue].self, forKey: .appFacets)
+        self.ownership = try c.decodeIfPresent(SessionOwnership.self, forKey: .ownership)
     }
 }
 
@@ -1044,7 +1052,7 @@ extension SessionSummary {
             workerRootSessionID: workerRootSessionID,
             dependencyParentSessionID: dependencyParentSessionID,
             worktreePath: worktreePath, createdAt: createdAt, parentRef: parentRef,
-            appFacets: appFacets)
+            appFacets: appFacets, ownership: ownership)
     }
 
     /// Whether this session's turn *ended* — a completed/finished chat with nothing required from

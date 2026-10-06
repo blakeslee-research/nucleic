@@ -142,6 +142,7 @@ struct HydrangeaViewerView: View {
                 if let blocked = snapshot?.blocked, !blocked.isEmpty {
                     blockedSection(blocked)
                 }
+                ResuscitationSection()
                 thisDeviceSection
                 evictionPreviewSection
                 lastEvictedSection

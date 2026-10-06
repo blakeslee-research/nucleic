@@ -262,6 +262,10 @@ protocol HydrangeaDurabilityRuntime: AnyObject, Sendable {
         at worktreePath: String, manifestID: String?, candidates: [String],
         progress: @escaping @Sendable (HydrangeaBackfillProgress) -> Void
     ) async throws -> HydrangeaRestoreOutcome
+    /// Reassemble a session's native transcript from its local chain (session resuscitation).
+    func restoreNativeTranscript(
+        projectUUID: UUID, sessionID: String, to fileURL: URL
+    ) async throws -> String?
     func activateReplication(transport: HydrangeaSyncCoordinator.PeerTransport)
     func deactivateReplication()
     func reconcile(peers: [String]) async
@@ -370,6 +374,9 @@ extension HydrangeaDurabilityRuntime {
     func deleteSessionStreams(_ sessionID: String, project: HydrangeaService.ProjectInput) async
         -> Int? { nil }
     func ownedSessionIDs(projectUUID: UUID) async -> [String] { [] }
+    func restoreNativeTranscript(
+        projectUUID: UUID, sessionID: String, to fileURL: URL
+    ) async throws -> String? { nil }
     func runStorageEvictionPass(
         inventory: HydrangeaStorageInventorySnapshot?, connectedPeers: Set<String>,
         now: Date, inspectAll: Bool

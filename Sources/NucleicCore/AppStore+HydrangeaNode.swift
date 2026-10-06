@@ -708,6 +708,10 @@ extension AppStore {
         // `meshPeers` stays populated for its remaining readers, but no surface derives a
         // session row from it any more.
         await projectionFoldPeers(peers, transportGeneration: snapshot.generationID)
+        // The session fence: a peer that now outranks this Mac for one of its sessions makes it
+        // step down here, before the session can write again (AGENT_RESUSCITATION §4.2).
+        await observeSessionOwnership(in: peers)
+        await reconcileResuscitationCandidates(in: peers)
         await refreshHydrangeaMirrors()
         trackCloudRunnerDisconnects(peers)
         // No transcript-sync reconcile here: the node's mirror policy is reconciled from this very
