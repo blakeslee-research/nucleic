@@ -136,9 +136,11 @@ from a fresh checkout.)
 - `ContainerEngine.vminitReference` = the **currently deployed, validated** tag.
 - On a new guest patch: bump `NUCLEIC_VMINIT_REF`, `make vminit-image` + `make vminit-image-push`,
   **validate**, then set `vminitReference` to match. So `NUCLEIC_VMINIT_REF` may be one revision ahead
-  while a build is validated. Currently both are on `-nucleic5` (`Makefile:247`,
-  `ContainerEngine.swift:313`) — `-nucleic3`'s #9 + #10/#12 control-plane hardening, plus
-  `-nucleic4`'s #14 guest I/O backpressure and `-nucleic5`'s #15–#17. Rollback target is the
+  while a build is validated. Currently `NUCLEIC_VMINIT_REF` is `-nucleic6` (adds #21, the
+  hydrangeaos_gate control plane — built, not yet published or validated) while
+  `vminitReference` stays on `-nucleic5` — `-nucleic3`'s #9 + #10/#12 control-plane hardening, plus
+  `-nucleic4`'s #14 guest I/O backpressure and `-nucleic5`'s #15–#17. `-nucleic6` is inert on the
+  stock kernel (`SetGatePolicy` answers `supported=false`), so it can ship ahead of the kernel pin. Rollback target is the
   previous tag, `-nucleic4`; if the symptom is the dead "accepts but never answers" control plane
   (the wedge `-nucleic5` fixes and `-nucleic4` is prone to), skip past it to `-nucleic3`.
 

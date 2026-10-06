@@ -110,6 +110,9 @@ public final class Initd: Sendable {
             log.debug("starting process supervisor")
 
             ProcessSupervisor.default.setLog(self.log)
+            // [Nucleic vendored patch #21] hydrangeaos_gate diagnostics → vminitd log.
+            let gateLog = self.log
+            HydrangeaGate.shared.setLog { gateLog.warning("\($0)") }
             ProcessSupervisor.default.ready()
 
             log.info(
