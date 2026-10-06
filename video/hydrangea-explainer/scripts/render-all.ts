@@ -43,6 +43,28 @@ const WPM = 150;
 const words = (s: string) => s.split(/\s+/).filter((w) => /\w/.test(w)).length;
 const clock = (s: number) => `${Math.floor(s / 60)}:${(s % 60).toFixed(1).padStart(4, '0')}`;
 
+// Eleven v4 takes no SSML break tags; pacing comes from audio tags, punctuation and paragraph
+// structure. A direction tag opens the read, and pause tags fill the slack left in each scene.
+const V4_DIRECTION = '[Warm, unhurried narration]';
+
+/** The pause tag after a beat's line, from the slack left in its slot at the planning pace. */
+const pauseAfter = (seconds: number, vo: string) => {
+  const slack = seconds - (words(vo) / WPM) * 60;
+  if (slack >= 1.5) return '[long pause]';
+  if (slack >= 0.8) return '[short pause]';
+  return '';
+};
+
+/** One paste-ready Eleven v4 script for a cut. The narration's own words are never changed. */
+const elevenV4Script = (cut: CutId) =>
+  cuts[cut]
+    .map((beat, i) => {
+      const lead = i === 0 ? `${V4_DIRECTION} ` : '';
+      const pause = i === cuts[cut].length - 1 ? '' : pauseAfter(beat.seconds, beat.vo);
+      return `${lead}${beat.vo}${pause ? ` ${pause}` : ''}`;
+    })
+    .join('\n\n');
+
 /** script/VO.md: the narration, timecoded against the same scene slots the video uses. */
 const writeVoScript = async () => {
   const sections = (Object.keys(cuts) as CutId[]).map((cut) => {
@@ -62,11 +84,11 @@ const writeVoScript = async () => {
       '|---|---|---|---|',
       ...rows,
       '',
-      '<details><summary>Read-through copy</summary>',
+      '### Eleven v4',
       '',
-      cuts[cut].map((b) => b.vo).join('\n\n'),
-      '',
-      '</details>',
+      '```text',
+      elevenV4Script(cut),
+      '```',
     ].join('\n');
   });
   const doc = [
@@ -77,6 +99,15 @@ const writeVoScript = async () => {
     'Delivery: warm, unhurried, plain-spoken; the on-screen captions carry the key phrases, so the read can be conversational rather than emphatic. Leave each scene\'s last half-second clear for the cross-dissolve.',
     '',
     'To retime the video to a recorded read, set each beat\'s `seconds` (and caption `at` offsets) in `src/timeline.ts` to the recorded section lengths and re-render.',
+    '',
+    '## Generating with Eleven v4',
+    '',
+    '- Paste each cut\'s block as one generation so the voice stays consistent from line to line.',
+    '- Eleven v4 ignores SSML `<break>` tags. Pauses come from the `[short pause]` / `[long pause]` tags (placed where a scene has slack to fill), paragraph breaks and punctuation, so expect to nudge timing in the edit.',
+    '- The opening `[Warm, unhurried narration]` tag sets the delivery. Pick a calm narrator voice; tags work best when they match how the voice was trained.',
+    '- Leave Speed at 1.0 (range 0.7–1.2); the timings above assume about 150 wpm.',
+    '- If a name comes out wrong, replace just that word with IPA in quotes, e.g. `"/ˈbleɪksli/"` for Blakeslee or `"/haɪˈdreɪndʒə/"` for Hydrangea, and regenerate.',
+    '- Tags are still unreliable at times. If a tag is spoken aloud or played as a sound, regenerate or drop that tag.',
     '',
     ...sections.flatMap((s) => [s, '']),
   ].join('\n');

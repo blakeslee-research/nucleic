@@ -6,6 +6,15 @@ Delivery: warm, unhurried, plain-spoken; the on-screen captions carry the key ph
 
 To retime the video to a recorded read, set each beat's `seconds` (and caption `at` offsets) in `src/timeline.ts` to the recorded section lengths and re-render.
 
+## Generating with Eleven v4
+
+- Paste each cut's block as one generation so the voice stays consistent from line to line.
+- Eleven v4 ignores SSML `<break>` tags. Pauses come from the `[short pause]` / `[long pause]` tags (placed where a scene has slack to fill), paragraph breaks and punctuation, so expect to nudge timing in the edit.
+- The opening `[Warm, unhurried narration]` tag sets the delivery. Pick a calm narrator voice; tags work best when they match how the voice was trained.
+- Leave Speed at 1.0 (range 0.7–1.2); the timings above assume about 150 wpm.
+- If a name comes out wrong, replace just that word with IPA in quotes, e.g. `"/ˈbleɪksli/"` for Blakeslee or `"/haɪˈdreɪndʒə/"` for Hydrangea, and regenerate.
+- Tags are still unreliable at times. If a tag is spoken aloud or played as a sound, regenerate or drop that tag.
+
 ## Full cut — 67.5s, 130 words
 
 | Time | Scene | Narration | Read time @150 wpm |
@@ -21,29 +30,29 @@ To retime the video to a recorded read, set each beat's `seconds` (and caption `
 | 0:55.5–1:02.5 | sandbox | Each agent gets its own sandbox. Risky steps wait for approval, and every action is logged. | 6.4s of 7s |
 | 1:02.5–1:07.5 | end | Hydrangea, so thought never stops. | 2.0s of 5s |
 
-<details><summary>Read-through copy</summary>
+### Eleven v4
 
-Meet Hydrangea, from Blakeslee Research.
+```text
+[Warm, unhurried narration] Meet Hydrangea, from Blakeslee Research. [long pause]
 
 When a laptop closes, the coding agents running on it stop.
 
-Hydrangea connects laptops, desktops, phones and self-hosted servers into one system.
+Hydrangea connects laptops, desktops, phones and self-hosted servers into one system. [long pause]
 
-If a host shuts down or drops off the network, another picks up the agent from its latest copy, in milliseconds.
+If a host shuts down or drops off the network, another picks up the agent from its latest copy, in milliseconds. [long pause]
 
-Agents run on self-hosted machines, at home or in a data center, and a running agent can move between them without stopping.
+Agents run on self-hosted machines, at home or in a data center, and a running agent can move between them without stopping. [long pause]
 
-It runs anywhere, even in the cloud.
+It runs anywhere, even in the cloud. [long pause]
 
 Cloud machines join as the work grows, and Hydrangea spans all of them.
 
-It records each agent as it runs: what it said, what it did, and everything it was working on.
+It records each agent as it runs: what it said, what it did, and everything it was working on. [short pause]
 
 Each agent gets its own sandbox. Risky steps wait for approval, and every action is logged.
 
 Hydrangea, so thought never stops.
-
-</details>
+```
 
 ## 30-second cut — 30s, 40 words
 
@@ -57,20 +66,20 @@ Hydrangea, so thought never stops.
 | 0:21.5–0:27.0 | heal | If a host goes down, another picks up in milliseconds. | 4.0s of 5.5s |
 | 0:27.0–0:30.0 | end | So thought never stops. | 1.6s of 3s |
 
-<details><summary>Read-through copy</summary>
+### Eleven v4
 
-Meet Hydrangea.
+```text
+[Warm, unhurried narration] Meet Hydrangea. [long pause]
 
-When a laptop closes, its agents stop.
+When a laptop closes, its agents stop. [long pause]
 
-It connects every machine.
+It connects every machine. [long pause]
 
-Every agent is recorded in full.
+Every agent is recorded in full. [long pause]
 
-Every agent is sandboxed, gated and logged.
+Every agent is sandboxed, gated and logged. [long pause]
 
-If a host goes down, another picks up in milliseconds.
+If a host goes down, another picks up in milliseconds. [long pause]
 
 So thought never stops.
-
-</details>
+```
