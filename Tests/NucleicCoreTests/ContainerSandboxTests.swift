@@ -714,6 +714,22 @@ struct ContainerSandboxTests {
         #expect(script.contains("base64 -d"))
     }
 
+    /// The agent container's lockdown (docs/CONTAINER_ISOLATION.md §Agent privilege): no sudoers
+    /// grant, no preserved real shell beside hydrashell, and a spool the agent's uid can write — and a
+    /// reused clone must re-seed to pick it up, or it keeps every hole the lockdown closes.
+    @Test func agentLockdownRemovesSudoAndRealShells() {
+        let script = CommandInterceptor.agentLockdownScript()
+        #expect(script.contains("rm -f /etc/sudoers.d/hydrangeaos-agent"))
+        #expect(CommandInterceptor.realShellPaths.contains(CommandInterceptor.realBashPath))
+        #expect(CommandInterceptor.realShellPaths.contains("/usr/bin/dash.real"))
+        for shell in CommandInterceptor.realShellPaths {
+            #expect(script.contains(shell), "the lockdown must delete \(shell)")
+        }
+        #expect(script.contains("chmod 1777 /var/spool/nucleic-hydrashell"))
+        #expect(script.contains("/var/spool/nucleic-hydrashell/journal"))
+        #expect(ContainerEngine.seedRecipe >= 6)
+    }
+
     /// Flipping `legacyShell` has to reach containers that already exist. The lever used to be an
     /// env var computed per exec; now it is seeded content, so the recipe stamp carries it and a
     /// reused clone re-seeds on the next start instead of keeping a stale policy file.

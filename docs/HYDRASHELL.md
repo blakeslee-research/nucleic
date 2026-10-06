@@ -456,12 +456,18 @@ so the attempt is legible), `action: "honored"` for one the trusted file set —
 break-glass itself, flushed before hydrashell execs away, so "this shell went dark deliberately at
 10:04" is a row and not an absence of rows.
 
-**What this is and isn't.** It is a bar, not a wall, and §1's non-goal stands: the agent has
-`sudo`, so it can still edit this file, `exec /usr/bin/bash.real` directly, or run its work
-under `python3 -c`. What it can no longer do is go dark by accident, or by typing one
-variable, without leaving a record. Closing the rest means moving the boundary outside the
-sandbox — dropping the sudoers drop-in, root-only `.real` binaries, or exec auditing in the
-container runtime — which is a separate decision with its own cost to agent workflows.
+**What this is and isn't.** It is a bar, not a wall. What it guarantees is that the agent
+cannot go dark by accident, or by typing one variable, without leaving a record.
+
+*Agent containers (2026-10-05):* in the container an agent lives in, the agent can no longer
+edit this file or reach an unobserved shell. Its exec runs with no capabilities and
+`no_new_privs`, the sudoers grant is removed, and `bash.real`/`dash.real` are deleted at seed
+(docs/CONTAINER_ISOLATION.md §Agent privilege). Before this the framework granted the agent's uid
+*every* capability, CAP_DAC_OVERRIDE included, so the root ownership this section relies on was
+not actually a boundary against it. Scratch containers the agent creates keep root by design.
+What remains open is §1's non-goal at the interpreter level: `python3 -c`, `node -e` or a binary
+the agent builds runs as one observed exec with nothing inside it observed. Closing that needs
+exec/file/network auditing below the shell (`docs/HYDRANGEAOS_KERNEL_GATE.md`).
 
 ---
 
@@ -665,6 +671,49 @@ unconditionally, there is still no synchronous host round-trip on the command pa
 `POST /shell-gate` remains reserved and unbuilt (§4.2). The gating happens where it already
 happened — in the approval layer, before the tool call — using hydrashell's model of what a shell
 command does and hydrashell's report of what it did.
+
+### 5.7 Killed shells still report
+
+*Incident (2026-10-05):* an agent's `pkill -f <pattern>` matched its own shell — the Bash tool runs
+`/bin/bash -c '<whole command>'`, which is hydrashell under the divert, and the pattern was in that
+argv. pkill excludes only itself, not its parent. Ordinary Unix, not a bypass; but observation lives
+in the shell process, an exec event is built only when its command returns and then batched for up
+to 500 ms, and the batch was flushed only by the exit hook. So a shell killed by a signal took
+every recent command with it — including the pkill — and `fast_cmd; pkill -f <own text>` was a way
+to run `fast_cmd` without a feed row. Two mechanisms close that, one per kind of death:
+
+- **Catchable signals (`SIGTERM`, `SIGHUP`)** — `hydrashell-observe/src/signals.rs`. A handler writes
+  one byte to a self-pipe (the only async-signal-safe thing worth doing); a watcher thread drains
+  every in-flight command as `exec-unfinished` (exit `128 + signal`, same `token` as any
+  `exec-start`), emits `terminated {signal}`, flushes, then restores the default disposition and
+  re-raises, so the parent still sees death by that signal. `SIGINT` is left to brush (job
+  control); a signal ignored at startup stays ignored; a forked child that has not yet `exec`'d
+  dies the default way instead of waking the parent's watcher.
+- **`SIGKILL`** — `hydrashell-observe/src/journal.rs`. Each command's start is appended to
+  `<spool>/journal/<shellId>.journal` *before it runs* (one `write(2)`, no fsync — a killed
+  process's writes are already in the page cache), and its exit when it returns. Lines are retired
+  once the flusher has delivered the command's event, so a live journal holds only what is in
+  flight or unreported. The next hydrashell of the **same session** claims (by rename) any journal
+  whose shell pid is gone, and reports it under the dead shell's id and lineage: `exec` for
+  commands that recorded an exit, `exec-unfinished` with exit `-1` (unknown — not invented) for
+  those that did not, then `terminated {recovered: true}` with no signal (it is not knowable after
+  the fact). A dead shell that owed nothing — usually one whose image `exec` replaced — is deleted
+  without a row. A clean exit (`finish`, the exit hook) removes the shell's own journal.
+
+The journal's directory comes from the trusted policy's spool when `require_observation` is set —
+never from the environment, which could point it somewhere no later shell looks — and from
+`NUCLEIC_SHELL_SPOOL` otherwise (dev, tests). The spool and `journal/` are `1777` (image postinst
+and the agent-container seed), because the shell writes as the agent uid; before this the spool was
+`root 0755` and the `require_observation` fallback silently wrote nothing for the agent.
+
+The host maps both new kinds onto existing rows (`MCPApprovalServer.parseShellBatch`):
+`exec-unfinished` → a finished `exec` with that exit code, retiring the in-flight row by token;
+`terminated` → a `policy` row (`terminated signal=SIGTERM`), because to an operator it is exactly
+that — the observed shell stopped, and any gap after it is the kill's, not the agent's quiet.
+
+Same-uid limits still apply: the agent can delete its own journal, or kill a recovering shell. Both
+are commands, and the first is observed by the shell that runs it. The boundary that closes
+same-uid tampering is below the shell (§1, and docs/CONTAINER_ISOLATION.md §Agent privilege).
 
 ## 6. Event schema and transport
 

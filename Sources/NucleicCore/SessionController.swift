@@ -1116,8 +1116,9 @@ public actor SessionController {
             down, and `op: "list"` shows the ones you created. Prefer a container over a Linux VM for \
             anything that doesn't need a real kernel, systemd, or a GUI — it covers almost all ordinary \
             build/test/scripting work, and you should reach for it before escalating to a VM. This is \
-            also how you get root on your own: a `sudo` in your main sandbox is classified as \
-            destructive and stops for user approval, so you cannot elevate unattended there. A \
+            also how you get root on your own: your main sandbox gives you no root — `sudo` there \
+            is unavailable or stops for user approval, and only the hydrashell shell is installed — \
+            so you cannot elevate there. A \
             container you created is different — every `linux_container` op is scoped to this session \
             and needs NO approval, and `exec` already runs as root, so you can install packages and \
             change system files freely (you rarely even need to type `sudo`). When a step needs root, \

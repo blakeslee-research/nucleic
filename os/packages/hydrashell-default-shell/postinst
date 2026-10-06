@@ -7,4 +7,8 @@ if [ "$1" = "configure" ]; then
     ln -sf /usr/local/bin/hydrashell /bin/bash
     ln -sf /usr/local/bin/hydrashell /bin/dash
     ln -sf /usr/local/bin/hydrashell /bin/sh
+    # The fallback spool and the exec journal beneath it (HYDRASHELL.md §5.7) are written by
+    # whichever uid the shell runs as, so they are sticky world-writable like /tmp.
+    mkdir -p /var/spool/nucleic-hydrashell/journal
+    chmod 1777 /var/spool/nucleic-hydrashell /var/spool/nucleic-hydrashell/journal
 fi

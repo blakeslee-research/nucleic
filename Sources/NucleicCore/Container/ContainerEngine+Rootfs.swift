@@ -82,7 +82,9 @@ extension ContainerEngine {
     /// clone keeping the old shim would keep posting to GitHub ungated, which is the whole point.
     /// `5` does the same for the `git` shim's `commit`/`push` (``GitPublishGate``); a reused clone
     /// keeping the old run-then-report shim would keep committing under the user's name unasked.
-    static let seedRecipe = 5
+    /// `6` locks down agent containers (``CommandInterceptor/agentLockdownScript()``): a reused clone
+    /// keeping its sudoers grant and real shells would keep both holes open.
+    static let seedRecipe = 6
 
     /// The recipe *as recorded*, which is the version plus any seeded content that follows a live
     /// setting rather than the app build. Today that is the ``ContainerServiceSettings/legacyShell``
@@ -263,6 +265,12 @@ extension ContainerEngine {
         // doesn't. hydrangeaOS also bakes a copy, so a container started outside this seed path is still
         // covered; this write refreshes it with the current lever state.
         script += "; " + CommandInterceptor.hydrashellPolicyInstallScript() + " || true"
+        if spec.runAsUID != nil {
+            // The agent lives in this container (it runs non-root here, unlike in the scratch
+            // containers it creates): no sudo, no unobserved real shell (docs/CONTAINER_ISOLATION.md
+            // §Agent privilege). The exec side drops its capabilities (``exec``).
+            script += "; { " + CommandInterceptor.agentLockdownScript() + "; } || true"
+        }
         if let uid = spec.runAsUID {
             // hydrangeaOS images bake the `agent` user (uid `ContainerSpec.hydrangeaosAgentUID` — the default
             // single-user-Mac host uid), so on the default path getent hits and nothing is

@@ -851,6 +851,18 @@ public actor ContainerEngine {
                 p.environmentVariables = childEnvironment.map { "\($0)=\($1)" }
                 p.workingDirectory = workdir
                 p.user = ContainerizationOCI.User(uid: UInt32(uid ?? 0), gid: UInt32(gid ?? 0))
+                // A non-root exec is the agent in its own container, and it must not hold or regain
+                // root there (docs/CONTAINER_ISOLATION.md §Agent privilege). The framework's default
+                // grants every capability — effective AND ambient, so they survive the uid drop and
+                // every exec below it — which made uid 501 root in all but name (CAP_SETUID,
+                // CAP_DAC_OVERRIDE over the root-owned hydrashell policy, CAP_KILL, CAP_SYS_ADMIN).
+                // Drop them all, and set no_new_privs so the kernel ignores setuid bits for the
+                // whole tree: sudo/su stay inert even if a sudoers grant reappears. Root execs
+                // (seeding, scratch containers) keep the framework default.
+                if (uid ?? 0) != 0 {
+                    p.capabilities = Containerization.LinuxCapabilities()
+                    p.noNewPrivileges = true
+                }
                 p.terminal = false  // pipe mode: keep stdout and stderr separable
                 p.stdin = stdin
                 p.stdout = outWriter

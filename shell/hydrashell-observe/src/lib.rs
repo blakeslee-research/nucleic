@@ -9,6 +9,13 @@
 //! command's outcome. Hook bodies are panic-caught, the event channel drops
 //! (with a `dropped` counter) rather than blocks, and transport is
 //! fire-and-forget with short timeouts and spool fallback.
+//!
+//! A shell that is killed still reports (docs/HYDRASHELL.md §5.7): catchable fatal signals flush
+//! before dying (`signals`), and every command is journaled before it runs so a `SIGKILL`ed
+//! shell's unreported commands are recovered by the next shell (`journal`).
+
+mod journal;
+mod signals;
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -19,7 +26,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::ser::SerializeMap;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 const FLUSH_MAX_EVENTS: usize = 200;
 const FLUSH_MAX_AGE: Duration = Duration::from_millis(500);
@@ -272,6 +279,35 @@ enum Event {
     },
     #[serde(rename = "dropped", rename_all = "camelCase")]
     Dropped { seq: u64, ts: u64, count: u64 },
+    /// A command that never returned because its shell was killed (docs/HYDRASHELL.md §5.7). It
+    /// ends the command's story the way [`Event::Exec`] would — same `token`, so a host retires
+    /// the in-flight row — with the shell's death as its exit: `128 + signal` when the signal
+    /// handler reported it, `-1` (unknown) when the next shell recovered it from the journal.
+    #[serde(rename = "exec-unfinished", rename_all = "camelCase")]
+    ExecUnfinished {
+        seq: u64,
+        ts: u64,
+        token: u64,
+        argv: Vec<String>,
+        cwd: String,
+        exit_code: i32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pipeline: Option<PipelineRef>,
+    },
+    /// The shell itself was killed (§5.7). `signal` is absent when the death was only discovered
+    /// afterwards (`recovered`: a later shell found the journal) and so is not known — `SIGKILL`,
+    /// most likely, or a process image replaced by `exec` with commands still owed.
+    #[serde(rename = "terminated", rename_all = "camelCase")]
+    Terminated {
+        seq: u64,
+        ts: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        signal: Option<String>,
+        unfinished: u64,
+        recovered: bool,
+    },
     /// An operator lever hash was asked to act on (docs/HYDRASHELL.md §4.3). `action` is
     /// `ignored` for a lever that arrived through the environment — the channel the
     /// observed process controls, which hash refuses — and `honored` for one the
@@ -291,9 +327,9 @@ enum Event {
 /// The pipeline stage an exec event belongs to (docs/HYDRASHELL.md §5.1). `id` is the same
 /// counter the `pipe` events carry, so the host can name the commands either side of
 /// a link instead of showing bare stage indices.
-#[derive(Serialize, Clone, Copy)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
-struct PipelineRef {
+pub(crate) struct PipelineRef {
     id: u64,
     index: u64,
     len: u64,
@@ -432,6 +468,8 @@ struct Observer {
     next_seq: AtomicU64,
     dropped: AtomicU64,
     pending: Mutex<HashMap<u64, PendingExec>>,
+    /// This shell's exec journal (§5.7), when the journal directory is usable.
+    journal: Option<journal::Journal>,
 }
 
 static OBSERVER: OnceLock<Observer> = OnceLock::new();
@@ -657,6 +695,17 @@ impl brush_core::gate::Gate for RecordingGate {
         let token = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let obs = OBSERVER.get()?;
             let token = obs.next_token.fetch_add(1, Ordering::Relaxed);
+            // Journaled before the command runs (§5.7): if this command kills the shell, the
+            // record of it already exists.
+            if let Some(journal) = &obs.journal {
+                journal.record(&journal::Line::Start {
+                    token,
+                    ts: now_millis(),
+                    argv: ev.argv.clone(),
+                    cwd: ev.cwd.to_string_lossy().into_owned(),
+                    pipeline: ev.pipeline.map(PipelineRef::from),
+                });
+            }
             if let Ok(mut pending) = obs.pending.lock() {
                 pending.insert(
                     token,
@@ -691,6 +740,14 @@ impl brush_core::gate::Gate for RecordingGate {
             };
             let ts = now_millis();
             let cwd_str = pending.cwd.to_string_lossy().into_owned();
+            let duration_ms = u64::try_from(pending.started.elapsed().as_millis()).unwrap_or(0);
+            if let Some(journal) = &obs.journal {
+                journal.record(&journal::Line::Exit {
+                    token,
+                    exit_code: ev.exit_code,
+                    duration_ms,
+                });
+            }
 
             // Derived, names-only state-change events (docs/HYDRASHELL.md §5.3–5.4).
             match pending.argv.first().map(String::as_str) {
@@ -736,7 +793,7 @@ impl brush_core::gate::Gate for RecordingGate {
                 argv: pending.argv,
                 cwd: cwd_str,
                 exit_code: ev.exit_code,
-                duration_ms: u64::try_from(pending.started.elapsed().as_millis()).unwrap_or(0),
+                duration_ms,
                 pipeline: pending.pipeline.map(PipelineRef::from),
             });
 
@@ -1009,21 +1066,27 @@ fn find_headers_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-fn spool(dir: &Path, shell_id: &str, body: &[u8]) {
+fn spool(dir: &Path, shell_id: &str, body: &[u8]) -> bool {
     let _ = std::fs::create_dir_all(dir);
     let path = dir.join(format!("{shell_id}.jsonl"));
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = f.write_all(body);
-        let _ = f.write_all(b"\n");
-    }
+    let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) else {
+        return false;
+    };
+    let mut line = Vec::with_capacity(body.len() + 1);
+    line.extend_from_slice(body);
+    line.push(b'\n');
+    f.write_all(&line).is_ok()
 }
 
-fn deliver(cfg: &Config, shell_id: &str, conn: &mut Connection, body: &[u8]) {
+/// Post `body`, else spool it. Returns whether it went anywhere — what the journal waits on
+/// before it forgets a command (§5.7).
+fn deliver(cfg: &Config, shell_id: &str, conn: &mut Connection, body: &[u8]) -> bool {
     if !UNAUTHORIZED.load(Ordering::Relaxed) && conn.post(cfg, body).is_ok() {
-        return;
+        return true;
     }
-    if let Some(dir) = &cfg.spool {
-        spool(dir, shell_id, body);
+    match &cfg.spool {
+        Some(dir) => spool(dir, shell_id, body),
+        None => false,
     }
 }
 
@@ -1111,7 +1174,119 @@ fn settle(events: &mut [Event]) {
     }
 }
 
-fn flusher(cfg: Config, shell_id: String, parent_shell: Option<String>, rx: mpsc::Receiver<Msg>) {
+/// The command tokens a batch reports an outcome for — what the journal may forget once the batch
+/// is delivered (§5.7).
+fn settled_tokens(events: &[Event]) -> Vec<u64> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Exec { token, .. } | Event::ExecUnfinished { token, .. } => Some(*token),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The events a dead shell's journal owes the host: a finished `exec` for every command that got
+/// as far as recording its exit, an `exec-unfinished` for every one that did not, then the
+/// `terminated` row. Empty when the shell died owing nothing — no row for a death that lost no
+/// record (a shell whose process image `exec` replaced, most often).
+fn orphan_events(orphan: &journal::Orphan) -> Vec<Event> {
+    let mut events = Vec::new();
+    let mut seq = 0u64;
+    let mut unfinished = 0u64;
+    let now = now_millis();
+    for (start, exit) in &orphan.commands {
+        let journal::Line::Start { token, ts, argv, cwd, pipeline } = start else { continue };
+        seq += 1;
+        events.push(match exit {
+            Some(journal::Line::Exit { exit_code, duration_ms, .. }) => Event::Exec {
+                seq,
+                ts: ts.saturating_add(*duration_ms),
+                token: *token,
+                argv: argv.clone(),
+                cwd: cwd.clone(),
+                exit_code: *exit_code,
+                duration_ms: *duration_ms,
+                pipeline: *pipeline,
+            },
+            _ => {
+                unfinished += 1;
+                Event::ExecUnfinished {
+                    seq,
+                    ts: now,
+                    token: *token,
+                    argv: argv.clone(),
+                    cwd: cwd.clone(),
+                    exit_code: -1,
+                    duration_ms: None,
+                    pipeline: *pipeline,
+                }
+            }
+        });
+    }
+    if events.is_empty() {
+        return events;
+    }
+    events.push(Event::Terminated {
+        seq: seq + 1,
+        ts: now,
+        signal: None,
+        unfinished,
+        recovered: true,
+    });
+    events
+}
+
+/// Report the journals of this session's dead shells (§5.7), each under the dead shell's own id
+/// and lineage. Runs first thing on the flusher, so an exit flush queued behind it waits for it.
+/// Stops at the first delivery failure: the host is unreachable, and the journals keep.
+fn recover_orphans(cfg: &Config, journal_dir: &Path, own_shell_id: &str, conn: &mut Connection) {
+    let claims = journal::claim_orphans(
+        journal_dir,
+        cfg.session_id.as_deref(),
+        own_shell_id,
+        journal::pid_alive,
+    );
+    let mut claims = claims.into_iter();
+    for claim in claims.by_ref() {
+        let header = &claim.orphan.header;
+        let mut events = orphan_events(&claim.orphan);
+        if events.is_empty() {
+            claim.done();
+            continue;
+        }
+        settle(&mut events);
+        let batch = Batch {
+            batch_type: "shell-batch",
+            source: "hydrashell",
+            session_id: header.session_id.as_deref(),
+            environment_kind: header.environment_kind.as_deref(),
+            environment_id: header.environment_id.as_deref(),
+            environment_label: header.environment_label.as_deref(),
+            shell_id: &header.shell_id,
+            parent_shell: header.parent_shell.as_deref(),
+            events: &events,
+        };
+        let delivered = serde_json::to_vec(&batch)
+            .map(|body| deliver(cfg, &header.shell_id, conn, &body))
+            .unwrap_or(false);
+        if delivered {
+            claim.done();
+        } else {
+            claim.release();
+            break;
+        }
+    }
+    // Anything not attempted is released by drop, back for the next shell.
+}
+
+fn flusher(
+    cfg: Config,
+    shell_id: String,
+    parent_shell: Option<String>,
+    journal_dir: Option<PathBuf>,
+    rx: mpsc::Receiver<Msg>,
+) {
     let mut buf: Vec<Event> = Vec::new();
     let mut first_at: Option<Instant> = None;
     let mut conn = Connection::default();
@@ -1133,10 +1308,20 @@ fn flusher(cfg: Config, shell_id: String, parent_shell: Option<String>, rx: mpsc
             events: buf,
         };
         if let Ok(body) = serde_json::to_vec(&batch) {
-            deliver(&cfg, &shell_id, conn, &body);
+            if deliver(&cfg, &shell_id, conn, &body) {
+                if let Some(journal) = OBSERVER.get().and_then(|o| o.journal.as_ref()) {
+                    journal.retire(&settled_tokens(buf));
+                }
+            }
         }
         buf.clear();
     };
+
+    if let Some(dir) = &journal_dir {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            recover_orphans(&cfg, dir, &shell_id, &mut conn);
+        }));
+    }
 
     loop {
         // Commands that have outlived `ANNOUNCE_AFTER` go out with (or ahead of) whatever else
@@ -1221,6 +1406,31 @@ pub fn install_from_env(require_observation: bool, fallback_spool: &Path) -> boo
     // SAFETY: called from `main` before any other threads exist.
     unsafe { std::env::set_var("NUCLEIC_SHELL_PARENT", &shell_id) };
 
+    // The exec journal (§5.7). Under a `require_observation` policy its home is the trusted
+    // policy's spool, never the environment's — a journal the observed process could point at a
+    // directory no later shell looks in would be no journal. Without the policy (dev, tests) it
+    // follows `NUCLEIC_SHELL_SPOOL`, and without either there is no journal.
+    let journal_dir = if require_observation {
+        Some(fallback_spool.join("journal"))
+    } else {
+        cfg.spool.as_ref().map(|spool| spool.join("journal"))
+    };
+    let journal = journal_dir.as_deref().and_then(|dir| {
+        let _ = std::fs::create_dir_all(dir);
+        journal::Journal::create(
+            dir,
+            &journal::Header {
+                pid: std::process::id(),
+                shell_id: shell_id.clone(),
+                parent_shell: parent_shell.clone(),
+                session_id: cfg.session_id.clone(),
+                environment_kind: cfg.environment_kind.clone(),
+                environment_id: cfg.environment_id.clone(),
+                environment_label: cfg.environment_label.clone(),
+            },
+        )
+    });
+
     let (tx, rx) = mpsc::sync_channel(CHANNEL_BOUND);
     let observer = Observer {
         tx,
@@ -1228,6 +1438,7 @@ pub fn install_from_env(require_observation: bool, fallback_spool: &Path) -> boo
         next_seq: AtomicU64::new(1),
         dropped: AtomicU64::new(0),
         pending: Mutex::new(HashMap::new()),
+        journal,
     };
     if OBSERVER.set(observer).is_err() {
         return false;
@@ -1235,11 +1446,57 @@ pub fn install_from_env(require_observation: bool, fallback_spool: &Path) -> boo
 
     std::thread::Builder::new()
         .name("hydrashell-observe-flush".into())
-        .spawn(move || flusher(cfg, shell_id, parent_shell, rx))
+        .spawn(move || flusher(cfg, shell_id, parent_shell, journal_dir, rx))
         .ok();
 
+    signals::install(report_fatal_signal);
     brush_core::gate::set_gate(Box::new(RecordingGate));
     true
+}
+
+/// The exit-time flush (§5.7): deliver what is buffered, then remove this shell's journal if it
+/// owes nothing. Register this — not [`flush_sync`] — as the shell's exit hook; `flush_sync` is
+/// also used mid-life (before an `exec`), where the journal must stay.
+pub fn finish() {
+    flush_sync();
+    if let Some(journal) = OBSERVER.get().and_then(|o| o.journal.as_ref()) {
+        journal.remove_if_settled();
+    }
+}
+
+/// Runs on the signal watcher when a catchable fatal signal arrives (§5.7), just before the shell
+/// dies of it: every command still in flight is reported as unfinished — the command that sent
+/// the signal is usually one of them — then the kill itself, then everything is flushed.
+fn report_fatal_signal(sig: libc::c_int) {
+    let Some(obs) = OBSERVER.get() else { return };
+    let mut in_flight: Vec<(u64, PendingExec)> = obs
+        .pending
+        .lock()
+        .map(|mut pending| pending.drain().collect())
+        .unwrap_or_default();
+    in_flight.sort_unstable_by_key(|(token, _)| *token);
+    let unfinished = in_flight.len() as u64;
+    let ts = now_millis();
+    for (token, exec) in in_flight {
+        obs.send(Event::ExecUnfinished {
+            seq: obs.seq(),
+            ts,
+            token,
+            argv: exec.argv,
+            cwd: exec.cwd.to_string_lossy().into_owned(),
+            exit_code: 128 + sig,
+            duration_ms: Some(u64::try_from(exec.started.elapsed().as_millis()).unwrap_or(0)),
+            pipeline: exec.pipeline.map(PipelineRef::from),
+        });
+    }
+    obs.send(Event::Terminated {
+        seq: obs.seq(),
+        ts,
+        signal: Some(signals::name(sig)),
+        unfinished,
+        recovered: false,
+    });
+    finish();
 }
 
 /// Flushes any buffered events, waiting up to a short deadline. Intended for

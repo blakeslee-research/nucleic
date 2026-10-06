@@ -3056,8 +3056,8 @@ public actor MCPApprovalServer {
                                 + "`remove` tear it down; `list` returns the containers you created. "
                                 + "Every operation is limited to containers created by this session, so "
                                 + "no separate approval is required — and `exec` runs as root, so this "
-                                + "is also how you get unattended root: a `sudo` in your main sandbox "
-                                + "is classified as destructive and stops for user approval, while "
+                                + "is also how you get unattended root: your main sandbox gives you no "
+                                + "root (`sudo` there is unavailable or stops for user approval), while "
                                 + "installing packages or editing system files in a container you "
                                 + "created does not. Returns {ok, name, names, message} "
                                 + "or, for `exec`, "
@@ -5450,6 +5450,32 @@ public actor MCPApprovalServer {
                     note: event["note"]?.stringValue ?? "")
             case "dropped":
                 kind = .dropped(count: event["count"]?.intValue ?? 0)
+            case "exec-unfinished":
+                // A command still running when its shell was killed (docs/HYDRASHELL.md §5.7) —
+                // reported by the shell's signal handler, or recovered from a SIGKILLed shell's
+                // journal by the next shell. It never returned, so it becomes a finished `exec` with
+                // the shell's death as its exit (128 + signal), which also retires any in-flight row
+                // its `exec-start` opened under the same token.
+                let argv = (event["argv"]?.arrayValue ?? []).compactMap { $0.stringValue }
+                guard !argv.isEmpty else { return nil }
+                kind = .exec(
+                    argv: argv, cwd: event["cwd"]?.stringValue ?? "",
+                    exitCode: event["exitCode"]?.intValue ?? 137,
+                    durationMs: event["durationMs"]?.intValue,
+                    pipeline: pipelineSlot(event["pipeline"]))
+            case "terminated":
+                // The shell itself was killed by a signal (§5.7). Rendered as a policy row because
+                // that is what it is to an operator: the observed shell stopped, and any gap after
+                // this row is the kill's, not the agent's quiet.
+                let signal = event["signal"]?.stringValue ?? "SIGKILL"
+                let unfinished = event["unfinished"]?.intValue ?? 0
+                let recovered = event["recovered"]?.boolValue ?? false
+                kind = .policy(
+                    lever: "signal", value: signal, action: "terminated",
+                    note: (recovered
+                        ? "shell was killed without a chance to report; recovered from its journal"
+                        : "shell was killed by a signal")
+                        + (unfinished > 0 ? "; \(unfinished) command(s) never returned" : ""))
             default:
                 return nil
             }

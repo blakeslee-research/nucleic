@@ -148,6 +148,30 @@ session, and (c) — with `controlPerSessionMemoryGiB` set — a memory hog is c
 session and siblings survive. If good, bump `vminitReference`; if not, the graceful fallback means it's
 still running (just flat) and you stay on the previous tag.
 
+## Agent privilege
+
+The rule: **the agent has no root in the container it lives in**, and may do anything in the
+scratch containers it creates (`linux_container`, whose execs run as root by design). "Lives in"
+means a `ContainerSpec` with `runAsUID` set — the shared control containers and per-session
+sandboxes alike.
+
+| Layer | What | Where |
+| --- | --- | --- |
+| Capabilities | A non-root exec gets an **empty** capability set. The framework default is `allCapabilities` in every set, ambient included, so before 2026-10-05 the agent's uid held CAP_SETUID, CAP_DAC_OVERRIDE, CAP_KILL, CAP_SYS_ADMIN… across every exec below it — root in all but name, sudo or not. | `ContainerEngine.exec` |
+| `no_new_privs` | Set on every non-root exec, so the kernel ignores setuid/setgid bits for the whole tree: `sudo`/`su` cannot elevate even if a grant reappears. | `ContainerEngine.exec` |
+| sudoers | `/etc/sudoers.d/hydrangeaos-agent` (`NOPASSWD:ALL`) is removed. Root and agent passwords are locked in the image. | `CommandInterceptor.agentLockdownScript`, run by `ContainerEngine.seed` |
+| Real shells | `/usr/bin/bash.real` and `/usr/bin/dash.real` (the hydrangeaOS divert targets) are deleted, so hydrashell is the only shell. Input brush cannot parse now fails with brush's diagnostic instead of running unobserved; the `legacyShell` lever can no longer revert an agent container (roll back via the image pin). | same |
+| Spool | `/var/spool/nucleic-hydrashell` (+ `journal/`) made `1777`, so the agent-uid shell's fallback spool and exec journal work (HYDRASHELL.md §5.7). | same, and the `hydrashell-default-shell` postinst |
+
+The seed recipe is `6`, so reused clones re-seed. The capability/`no_new_privs` half needs no
+re-seed: it applies to every exec from the next agent turn. The image keeps sudo and the real
+shells, because scratch containers and image builds use them.
+
+Not covered: the Windows (`wslc`) engine and nucleic-runner host runs, which do not go through
+`ContainerEngine.exec`; and anything the agent can do as its own uid — interpreters, binaries it
+builds, killing its own processes. Same-uid behavior is observed rather than prevented; preventing
+it needs auditing below userspace (`docs/HYDRANGEAOS_KERNEL_GATE.md`).
+
 ## 6. Re-vendoring note
 
 The Apple `containerization` framework is vendored at a pinned commit with Nucleic patches #1–#12. When
