@@ -301,6 +301,40 @@ public enum CommandInterceptor {
     /// Parent of ``hydrashellPolicyPath``.
     static let hydrashellPolicyDir = "/etc/nucleic"
 
+    /// The real shells hydrangeaOS preserves behind its `/bin/bash` and `/bin/dash` diverts
+    /// (`hydrashell-default-shell`). Each is a complete, unobserved shell one path away.
+    public static let realShellPaths = [realBashPath, "/usr/bin/dash.real"]
+
+    /// The image's passwordless-sudo grant for its `agent` user (os/images/agent/Dockerfile).
+    static let agentSudoersPath = "/etc/sudoers.d/hydrangeaos-agent"
+
+    /// hydrashell's fallback spool (and, beneath it, the per-shell exec journal — docs/HYDRASHELL.md
+    /// §5.7). The image ships it `root 0755`, which the agent's uid cannot write, so the fallback
+    /// that `require_observation` promises silently wrote nothing.
+    static let hydrashellSpoolDir = "/var/spool/nucleic-hydrashell"
+
+    /// The root half of an **agent container**'s lockdown (docs/CONTAINER_ISOLATION.md §Agent
+    /// privilege): the container whose agent runs non-root, i.e. the one it lives in, as opposed to
+    /// the scratch containers it creates, where it runs as root by design and may do anything.
+    ///
+    /// - Removes the sudoers grant. (The exec's empty capability set and `no_new_privs` already make
+    ///   setuid inert; this keeps `sudo` from even looking like an option.)
+    /// - Deletes the preserved real shells, so hydrashell is the only shell in the box. The cost is
+    ///   hydrashell's compat fallback: input brush cannot parse now fails with brush's diagnostic
+    ///   instead of quietly running unobserved under bash — and the ``ContainerServiceSettings/legacyShell``
+    ///   lever can no longer revert an agent container's shell (the image pin is the rollback).
+    /// - Makes the spool writable (sticky, like `/tmp`) so the fallback spool and exec journal work.
+    ///
+    /// Idempotent; the image keeps all three, so scratch containers and image builds are unaffected.
+    public static func agentLockdownScript() -> String {
+        """
+        rm -f \(agentSudoersPath) \(realShellPaths.joined(separator: " ")) \
+        ; mkdir -p \(hydrashellSpoolDir)/journal \
+        && chown 0:0 \(hydrashellSpoolDir) \(hydrashellSpoolDir)/journal \
+        && chmod 1777 \(hydrashellSpoolDir) \(hydrashellSpoolDir)/journal
+        """
+    }
+
     /// The argv for running a shell `command` inside a container under the agent shell
     /// (docs/HYDRASHELL.md §7.2): prefer hydrashell when present (baked into the image or seeded), and
     /// degrade transparently to `/bin/sh` when it isn't (custom images, pre-hydrashell images —

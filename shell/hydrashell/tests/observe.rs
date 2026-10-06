@@ -288,6 +288,91 @@ fn long_running_command_announced_before_it_returns() {
     assert_eq!(announcements.count(), 1);
 }
 
+/// The incident that motivated §5.7: `pkill -f` matched the shell's own `-c` command line and
+/// killed it. The shell must still report what it ran — including the pkill, which never returned
+/// — and say that it was killed, and it must still die of the signal.
+#[test]
+fn shell_killed_by_its_own_pkill_still_reports() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let sink = Sink::start();
+    let marker = format!("hydrashell-selfkill-{}", std::process::id());
+    let status = run_hydrashell(&sink, &format!("echo before; pkill -f {marker}; echo after"));
+    assert_eq!(status.signal(), Some(15), "the shell must still die of SIGTERM: {status:?}");
+
+    let events = sink.events_until(|evs| find(evs, "terminated", |_| true).is_some());
+    let echo = find(&events, "exec", |e| e["argv"][0] == "echo" && e["argv"][1] == "before")
+        .expect("a command that finished before the kill is still reported");
+    assert_eq!(echo["exitCode"], 0);
+    let pkill = find(&events, "exec-unfinished", |e| e["argv"][0] == "pkill")
+        .expect("the command that killed the shell is reported, unfinished");
+    assert_eq!(pkill["exitCode"], 128 + 15);
+    assert!(pkill["token"].is_u64());
+    let terminated = find(&events, "terminated", |_| true).unwrap();
+    assert_eq!(terminated["signal"], "SIGTERM");
+    assert_eq!(terminated["recovered"], false);
+    assert!(terminated["unfinished"].as_u64().unwrap() >= 1);
+    assert!(find(&events, "exec", |e| e["argv"][1] == "after").is_none());
+}
+
+/// SIGKILL cannot be caught, so the shell dies owing everything it had batched. Its journal
+/// (§5.7) holds those commands, and the next shell of the same session reports them under the
+/// dead shell's id — then leaves no journal behind once everything is delivered.
+#[test]
+fn sigkilled_shell_is_recovered_by_the_next_shell() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let sink = Sink::start();
+    let spool = sink.dir.join("spool");
+    let status = hydrashell_command(&sink, "echo doomed; kill -s KILL $$; echo unreachable")
+        .env("NUCLEIC_SHELL_SPOOL", &spool)
+        .status()
+        .unwrap();
+    assert_eq!(status.signal(), Some(9), "{status:?}");
+    let journal_dir = spool.join("journal");
+    assert_eq!(
+        std::fs::read_dir(&journal_dir).unwrap().count(),
+        1,
+        "the killed shell leaves its journal"
+    );
+
+    let status = hydrashell_command(&sink, "true")
+        .env("NUCLEIC_SHELL_SPOOL", &spool)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+
+    let mut dead_shell = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while dead_shell.is_none() && std::time::Instant::now() < deadline {
+        let batch = sink.next_batch();
+        let events = batch["events"].as_array().cloned().unwrap_or_default();
+        if find(&events, "terminated", |_| true).is_none() {
+            continue;
+        }
+        dead_shell = Some(batch["shellId"].as_str().unwrap().to_string());
+        assert_eq!(batch["sessionId"], "sess-1");
+        assert_eq!(batch["environmentKind"], "agent");
+        let echo = find(&events, "exec", |e| e["argv"][0] == "echo").expect("journaled exec");
+        assert_eq!(echo["argv"][1], "doomed");
+        assert_eq!(echo["exitCode"], 0);
+        let kill = find(&events, "exec-unfinished", |e| e["argv"][0] == "kill")
+            .expect("the kill never returned");
+        assert_eq!(kill["exitCode"], -1, "a recovered exit is unknown, not invented");
+        let terminated = find(&events, "terminated", |_| true).unwrap();
+        assert_eq!(terminated["recovered"], true);
+        assert!(terminated.get("signal").is_none());
+        assert_eq!(terminated["unfinished"], 1);
+        assert!(find(&events, "exec", |e| e["argv"][1] == "unreachable").is_none());
+    }
+    dead_shell.expect("a recovery batch for the killed shell");
+    assert_eq!(
+        std::fs::read_dir(&journal_dir).unwrap().count(),
+        0,
+        "recovered and exited cleanly: no journal left behind"
+    );
+}
+
 #[test]
 fn emitter_environment_flows_on_batch_envelope() {
     let sink = Sink::start();
@@ -845,7 +930,13 @@ fn spool_fallback_when_socket_absent() {
 
     let mut found = false;
     for entry in std::fs::read_dir(&dir).expect("spool dir created") {
-        let content = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+        // Batches are the `*.jsonl` files, exactly what the drains read; the spool also holds the
+        // exec journal's directory (docs/HYDRASHELL.md §5.7).
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let content = std::fs::read_to_string(path).unwrap();
         for line in content.lines() {
             let batch: serde_json::Value = serde_json::from_str(line).unwrap();
             if batch["events"]
