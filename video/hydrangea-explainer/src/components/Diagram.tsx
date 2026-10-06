@@ -1,4 +1,6 @@
-import {color, font, orbit} from '../theme';
+import {color, font} from '../theme';
+import {Img} from 'remotion';
+import {HYDRANGEA_MARK, asset} from '../assets';
 
 // SVG primitives in the page's figure vocabulary: soft device cards, accent links,
 // green padlocks, and the hex-shard lattice. All coordinates are 640×400 diagram space.
@@ -8,22 +10,43 @@ export type Point = [number, number];
 
 export const CARD = {w: 92, h: 76} as const;
 
-/** The mesh used across scenes: a diamond, so every device has two direct links. */
+/** The mesh used across scenes: four devices on a diamond. */
 export const MESH: Record<DeviceKind, {at: Point; label: string}> = {
   laptop: {at: [320, 80], label: 'Laptop'},
   desktop: {at: [116, 205], label: 'Desktop'},
   server: {at: [524, 205], label: 'Server'},
-  phone: {at: [320, 326], label: 'iPhone'},
+  phone: {at: [320, 326], label: 'Phone'},
 };
 
+/** A full mesh: every device links directly to every other (the four sides and both diagonals). */
 export const MESH_LINKS: [DeviceKind, DeviceKind][] = [
   ['laptop', 'desktop'],
   ['laptop', 'server'],
   ['desktop', 'phone'],
   ['server', 'phone'],
+  ['laptop', 'phone'],
+  ['desktop', 'server'],
 ];
 
 export const midpoint = (a: Point, b: Point): Point => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+
+const isDiagonal = (a: DeviceKind, b: DeviceKind) => {
+  const pair = [a, b].sort().join('-');
+  return pair === 'laptop-phone' || pair === 'desktop-server';
+};
+
+
+/**
+ * Where a link's padlock sits. The two diagonals cross at the diamond's centre, so their
+ * padlocks sit off-centre (a third of the way from the top/left device) to stay apart.
+ */
+export const lockPoint = (a: DeviceKind, b: DeviceKind): Point => {
+  if (!isDiagonal(a, b)) return midpoint(MESH[a].at, MESH[b].at);
+  const [from, to] = MESH[a].at[0] + MESH[a].at[1] <= MESH[b].at[0] + MESH[b].at[1] ? [a, b] : [b, a];
+  const A = MESH[from].at;
+  const B = MESH[to].at;
+  return [A[0] + (B[0] - A[0]) * 0.33, A[1] + (B[1] - A[1]) * 0.33];
+};
 
 const ink = {fill: 'none', stroke: color.ink, strokeWidth: 1.8, strokeLinecap: 'round' as const};
 
@@ -119,8 +142,30 @@ export const Device: React.FC<{
   frozenFrame?: number;
   /** Laptop only: 0 open → 1 lid folded shut onto the base. */
   lid?: number;
+  /** 0..1 dims the screen and shows a blinking empty battery: the machine has died. */
+  deadBattery?: number;
+  /** Once true, the dead battery stops blinking and holds steady (the machine is fully off). */
+  batterySettled?: boolean;
+  /** 0..1 shows a transfer badge on the card's corner: this session is about to move. */
+  transfer?: number;
   labelOpacity?: number;
-}> = ({kind, at, label, scale = 1, opacity = 1, highlight = 0, ok = 0, activity = 0, frame = 0, frozenFrame, lid = 0, labelOpacity = 1}) => {
+}> = ({
+  kind,
+  at,
+  label,
+  scale = 1,
+  opacity = 1,
+  highlight = 0,
+  ok = 0,
+  activity = 0,
+  frame = 0,
+  frozenFrame,
+  lid = 0,
+  deadBattery = 0,
+  batterySettled = false,
+  transfer = 0,
+  labelOpacity = 1,
+}) => {
   const fold = 1 - lid;
   const lidQuad = kind === 'laptop' ? laptopLid(lid) : null;
   const s = lidQuad ? lidQuad.box : SCREEN[kind];
@@ -153,6 +198,15 @@ export const Device: React.FC<{
       {/* Shut, the lid's back reads as a solid slab; until then it stays an outline. */}
       {lidQuad ? <path d={lidQuad.d} {...ink} strokeLinejoin="round" fill={lid > 0.96 ? color.inkSoft : 'none'} /> : null}
       {activityLayer}
+      {deadBattery > 0 ? <DeadBattery box={s} level={deadBattery} frame={frame} settled={batterySettled} /> : null}
+      {transfer > 0 ? (
+        <g transform={`translate(${CARD.w - 6} ${CARD.h - 6}) scale(${transfer})`}>
+          {/* A slow ring off the badge while the move is pending. */}
+          <circle r={10 + ((frame / 20) % 1) * 9} fill="none" stroke={color.accent} strokeWidth={1.4} opacity={0.6 * (1 - ((frame / 20) % 1))} />
+          <circle r={10} fill={color.accent} />
+          <path d="M-5 -2.5h9l-2.6 -2.6M5 2.5h-9l2.6 2.6" fill="none" stroke="#fff" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" />
+        </g>
+      ) : null}
       {ok > 0 ? (
         <g transform={`translate(${CARD.w - 6} ${CARD.h - 6}) scale(${ok})`}>
           <circle r={10} fill={color.green} />
@@ -160,10 +214,45 @@ export const Device: React.FC<{
         </g>
       ) : null}
       {label ? (
-        <text x={CARD.w / 2} y={CARD.h + 17} textAnchor="middle" fontFamily={font.mono} fontSize={12} fill={color.inkSoft} opacity={labelOpacity}>
+        // A paper halo lets mesh links (like the vertical diagonal) pass behind the label.
+        <text
+          x={CARD.w / 2}
+          y={CARD.h + 17}
+          textAnchor="middle"
+          fontFamily={font.mono}
+          fontSize={12}
+          fill={color.inkSoft}
+          opacity={labelOpacity}
+          stroke={color.paper}
+          strokeWidth={5}
+          strokeLinejoin="round"
+          paintOrder="stroke"
+        >
           {label}
         </text>
       ) : null}
+      </g>
+    </g>
+  );
+};
+
+/** A dimmed screen with an empty battery whose last sliver blinks red, then holds once the machine is off. */
+const DeadBattery: React.FC<{box: {x: number; y: number; w: number; h: number}; level: number; frame: number; settled: boolean}> = ({
+  box,
+  level,
+  frame,
+  settled,
+}) => {
+  const cx = box.x + box.w / 2;
+  const cy = box.y + box.h / 2;
+  const blink = settled || Math.floor(frame / 12) % 2 === 0 ? 1 : 0.5;
+  return (
+    <g opacity={level}>
+      <rect x={box.x + 1} y={box.y + 1} width={box.w - 2} height={box.h - 2} rx={3} fill={color.ink} opacity={0.08} />
+      <g transform={`translate(${cx - 1} ${cy}) scale(${1.05 + 0.25 * level})`}>
+        <rect x={-10} y={-5.5} width={18} height={11} rx={2.2} fill="none" stroke={color.inkSoft} strokeWidth={1.5} />
+        <rect x={8.6} y={-2.2} width={2.4} height={4.4} rx={1} fill={color.inkSoft} />
+        <rect x={-8} y={-3.5} width={3} height={7} rx={1} fill={color.pink} opacity={blink} />
       </g>
     </g>
   );
@@ -215,12 +304,13 @@ const RackActivity: React.FC<{level: number; frame: number; frozen: boolean}> = 
 );
 
 /** A mesh link that draws on from `a` to `b`. Fades to a grey dash once its device drops off. */
-export const Link: React.FC<{a: Point; b: Point; progress?: number; opacity?: number; broken?: number}> = ({
+export const Link: React.FC<{a: Point; b: Point; progress?: number; opacity?: number; broken?: number; width?: number}> = ({
   a,
   b,
   progress = 1,
   opacity = 1,
   broken = 0,
+  width = 2,
 }) => (
   <g opacity={opacity}>
     <line
@@ -229,7 +319,7 @@ export const Link: React.FC<{a: Point; b: Point; progress?: number; opacity?: nu
       x2={a[0] + (b[0] - a[0]) * progress}
       y2={a[1] + (b[1] - a[1]) * progress}
       stroke={color.accent}
-      strokeWidth={2}
+      strokeWidth={width}
       strokeLinecap="round"
       opacity={1 - broken}
     />
@@ -279,128 +369,42 @@ export const Shard: React.FC<{at: Point; r?: number; opacity?: number}> = ({at, 
   </g>
 );
 
-/** The Nucleic orbit mark; `draw` 0→1 strokes each orbit on in turn. */
-export const NucleicMark: React.FC<{size: number; draw?: number; spin?: number}> = ({size, draw = 1, spin = 0}) => {
-  const orbits: [number, string][] = [
-    [80, orbit.blue],
-    [20, orbit.pink],
-    [140, orbit.rust],
-  ];
+
+
+
+/**
+ * Hydrangea's mark: the flower head of the hydrangea.blakeslee.xyz favicon, without its stem and
+ * with an extra ring (public/hydrangea-mark.svg, from scripts/make-hydrangea-mark.mjs).
+ * `bloom` 0→1 opens it out from the centre; 1 = static.
+ */
+export const HydrangeaMark: React.FC<{size: number; bloom?: number}> = ({size, bloom = 1}) => {
+  const t = Math.max(0, Math.min(1, bloom));
+  // Ease-out-back: a slight overshoot as it settles.
+  const s = 1 + 2.2 * (t - 1) ** 3 + 1.2 * (t - 1) ** 2;
   return (
-    <svg viewBox="0 0 100 100" width={size} height={size} style={{overflow: 'visible'}}>
-      <g fill="none" strokeWidth={7} strokeLinecap="round" transform={`rotate(${spin} 50 50)`}>
-        {orbits.map(([angle, stroke], i) => {
-          const t = Math.min(1, Math.max(0, draw * 3 - i));
-          return (
-            <ellipse
-              key={angle}
-              cx={50}
-              cy={50}
-              rx={17}
-              ry={40}
-              transform={`rotate(${angle} 50 50)`}
-              stroke={stroke}
-              pathLength={1}
-              strokeDasharray={1}
-              strokeDashoffset={1 - t}
-            />
-          );
-        })}
-      </g>
-    </svg>
+    <Img
+      src={asset(HYDRANGEA_MARK.file)}
+      style={{
+        display: 'block',
+        width: size,
+        height: size,
+        opacity: Math.min(1, t * 2.5),
+        transform: `scale(${s})`,
+        transformOrigin: '50% 50%',
+      }}
+    />
   );
 };
 
-/** A third-party cloud, drawn in the same line weight as the device glyphs. */
+/** A cloud machine, drawn in the same line weight and ink as the device glyphs. */
 export const Cloud: React.FC<{at: Point; scale?: number; opacity?: number}> = ({at, scale = 1, opacity = 1}) => (
   <g transform={`translate(${at[0]} ${at[1]}) scale(${scale}) translate(-32 -22)`} opacity={opacity}>
     <path
       d="M18 40h30a11 11 0 0 0 1.5-21.9A15 15 0 0 0 21 14.5 12.5 12.5 0 0 0 18 40z"
       fill={color.panel}
-      stroke={color.inkFaint}
+      stroke={color.ink}
       strokeWidth={1.8}
       strokeLinejoin="round"
     />
   </g>
 );
-
-// Hydrangea's mark: a round mophead of quatrefoil florets over two leaves, so it reads as the
-// flower even at watermark size. Florets shade from blue (top-left) to pink (bottom-right) the
-// way a hydrangea head does. Authored in a 100×100 box.
-const HEAD_STOPS = ['#6f9be0', color.accent, '#a07ccc', color.magenta, color.pink];
-
-const mixHex = (a: string, b: string, t: number) => {
-  const ch = (h: string, i: number) => parseInt(h.slice(1 + i * 2, 3 + i * 2), 16);
-  const c = [0, 1, 2].map((i) => Math.round(ch(a, i) + (ch(b, i) - ch(a, i)) * t));
-  return `#${c.map((v) => v.toString(16).padStart(2, '0')).join('')}`;
-};
-
-const headColor = ([x, y]: Point) => {
-  // Diagonal position across the head, 0 at top-left, 1 at bottom-right.
-  const t = Math.min(1, Math.max(0, (x - 24 + (y - 12)) / 108));
-  const span = t * (HEAD_STOPS.length - 1);
-  const i = Math.min(HEAD_STOPS.length - 2, Math.floor(span));
-  return mixHex(HEAD_STOPS[i], HEAD_STOPS[i + 1], span - i);
-};
-
-// Rows of a ball centred on (50, 40), back rows first so the front florets overlap them.
-const FLORET_AT: Point[] = [
-  [42, 17], [58, 17],
-  [30, 30], [50, 29], [70, 30],
-  [24, 44], [41, 43], [59, 43], [76, 44],
-  [34, 57], [50, 58], [66, 57],
-];
-const FLORET_R = 10.5;
-
-const Floret: React.FC<{at: Point; turn: number; scale: number}> = ({at, turn, scale}) => {
-  const fill = headColor(at);
-  return (
-    <g transform={`translate(${at[0]} ${at[1]}) rotate(${turn}) scale(${scale})`}>
-      {[0, 90, 180, 270].map((a) => (
-        <ellipse
-          key={a}
-          cx={0}
-          cy={-FLORET_R * 0.5}
-          rx={FLORET_R * 0.42}
-          ry={FLORET_R * 0.52}
-          transform={`rotate(${a})`}
-          fill={fill}
-          stroke={color.paper}
-          strokeWidth={1.1}
-        />
-      ))}
-      <circle r={FLORET_R * 0.11} fill="#000" opacity={0.18} />
-    </g>
-  );
-};
-
-const Leaves: React.FC<{grow: number}> = ({grow}) => (
-  <g opacity={Math.min(1, grow * 2)}>
-    {[1, -1].map((side) => (
-      <g key={side} transform={`translate(50 66) scale(${side * grow} ${grow})`}>
-        <path d="M-4 -2C-14 -10 -36 -4 -44 20C-28 22 -10 14 -4 -2Z" fill={color.green} stroke={color.paper} strokeWidth={1.1} />
-        <path d="M-6 0C-16 4 -28 10 -39 18" fill="none" stroke="#3f8a58" strokeWidth={1.2} strokeLinecap="round" />
-      </g>
-    ))}
-  </g>
-);
-
-/** `bloom` 0→1 grows the leaves, then opens the florets from the centre out; 1 = static mark. */
-export const HydrangeaMark: React.FC<{size: number; bloom?: number}> = ({size, bloom = 1}) => {
-  const order = FLORET_AT.map((at, i) => ({at, i, d: Math.hypot(at[0] - 50, at[1] - 40)})).sort((a, b) => a.d - b.d);
-  const rank = new Map(order.map((o, k) => [o.i, k]));
-  const leaves = Math.min(1, bloom * 4);
-  return (
-    <svg viewBox="0 0 100 100" width={size} height={size} style={{overflow: 'visible', display: 'block'}}>
-      <Leaves grow={leaves} />
-      {FLORET_AT.map((at, i) => {
-        // Florets open in centre-out order, each over a 0.2-long window starting after the leaves.
-        const start = 0.25 + (0.55 * rank.get(i)!) / FLORET_AT.length;
-        const t = Math.max(0, Math.min(1, (bloom - start) / 0.2));
-        // Ease-out-back: each floret opens with a slight overshoot and settles at 1.
-        const s = 1 + 2.2 * (t - 1) ** 3 + 1.2 * (t - 1) ** 2;
-        return <Floret key={i} at={at} turn={(i * 37) % 90} scale={s} />;
-      })}
-    </svg>
-  );
-};

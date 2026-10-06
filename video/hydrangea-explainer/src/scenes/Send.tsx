@@ -1,14 +1,13 @@
 import {Easing, useCurrentFrame} from 'remotion';
 import {useProgress} from '../anim';
 import {Caption} from '../components/Caption';
-import {Device, Link, MESH, MESH_LINKS, Padlock, midpoint, type DeviceKind, type Point} from '../components/Diagram';
+import {Device, Link, MESH, MESH_LINKS, Padlock, lockPoint, type DeviceKind, type Point} from '../components/Diagram';
 import {SceneShell} from '../components/SceneShell';
 import {Stage} from '../components/Stage';
 import {color} from '../theme';
 import type {CaptionCard} from '../timeline';
 import {lerpPoint} from './common';
 
-const lidEase = Easing.bezier(0.55, 0, 0.35, 1);
 const travel = Easing.bezier(0.45, 0, 0.25, 1);
 
 // New chats leave the laptop along its links: two to the server, one to the desktop.
@@ -30,17 +29,21 @@ const ChatToken: React.FC<{at: Point; opacity: number; scale?: number; halo?: nu
   </g>
 );
 
-// The laptop's own session hands off to the desktop as its lid comes down.
+// The laptop's own session is marked for transfer, its route previewed, then it moves.
+const INTENT = 0.32;
 const HANDOFF = {start: 0.46, end: 0.68};
 
 /**
- * New chats start on the always-on machines; then the laptop closes, and its running
- * session moves across to the desktop instead of stopping.
+ * New chats start on the always-on machines; then the laptop's running session is marked
+ * for transfer and moves across to the desktop, which picks it up.
  */
 export const Send: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
   const frame = useCurrentFrame();
   const p = useProgress();
-  const lid = p(0.48, 0.66, lidEase);
+  // The badge pops when the move is requested and clears once the session is on its way.
+  const intent = p(INTENT, INTENT + 0.05, Easing.out(Easing.back(2))) * (1 - p(HANDOFF.start + 0.02, HANDOFF.start + 0.08));
+  const route = p(INTENT + 0.04, HANDOFF.start - 0.01);
+  const routeFade = 1 - p(HANDOFF.end - 0.04, HANDOFF.end + 0.04);
   const handoff = p(HANDOFF.start, HANDOFF.end, travel);
   const landed = p(HANDOFF.end - 0.02, HANDOFF.end + 0.06, Easing.out(Easing.back(2)));
 
@@ -52,8 +55,22 @@ export const Send: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
           <Link key={`${a}-${b}`} a={MESH[a].at} b={MESH[b].at} opacity={0.6} />
         ))}
         {MESH_LINKS.map(([a, b], i) => (
-          <Padlock key={`lock-${i}`} at={midpoint(MESH[a].at, MESH[b].at)} opacity={0.75} />
+          <Padlock key={`lock-${i}`} at={lockPoint(a, b)} opacity={0.75} />
         ))}
+        {/* The planned route, previewed before the session moves along it. */}
+        {route > 0 ? (
+          <line
+            x1={MESH.laptop.at[0]}
+            y1={MESH.laptop.at[1]}
+            x2={lerpPoint(MESH.laptop.at, MESH.desktop.at, route)[0]}
+            y2={lerpPoint(MESH.laptop.at, MESH.desktop.at, route)[1]}
+            stroke={color.accent}
+            strokeWidth={3}
+            strokeDasharray="2 7"
+            strokeLinecap="round"
+            opacity={routeFade}
+          />
+        ) : null}
         {(Object.keys(MESH) as DeviceKind[]).map((kind) => {
           if (kind === 'laptop') {
             return (
@@ -62,12 +79,11 @@ export const Send: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
                 kind={kind}
                 at={MESH.laptop.at}
                 label={MESH.laptop.label}
-                opacity={1 - p(0.68, 0.8) * 0.4}
-                highlight={1 - p(0.46, 0.54)}
+                highlight={1 - p(HANDOFF.start, HANDOFF.start + 0.08)}
                 // The session leaves rather than freezing: activity drains as the token departs.
                 activity={1 - p(HANDOFF.start - 0.02, HANDOFF.start + 0.06)}
                 frame={frame}
-                lid={lid}
+                transfer={intent}
               />
             );
           }

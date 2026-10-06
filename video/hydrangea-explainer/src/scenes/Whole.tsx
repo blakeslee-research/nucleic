@@ -9,8 +9,8 @@ import type {CaptionCard} from '../timeline';
 
 const ROWS = [
   {name: 'conversation', y: 150},
-  {name: 'git history', y: 200},
-  {name: 'uncommitted edits', y: 250},
+  {name: 'actions', y: 200},
+  {name: 'workspace', y: 250},
 ];
 
 // A diamond of hex cells, symmetric about y = 200 like the three rows feeding it, filling

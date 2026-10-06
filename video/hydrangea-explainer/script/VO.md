@@ -6,65 +6,71 @@ Delivery: warm, unhurried, plain-spoken; the on-screen captions carry the key ph
 
 To retime the video to a recorded read, set each beat's `seconds` (and caption `at` offsets) in `src/timeline.ts` to the recorded section lengths and re-render.
 
-## Full cut — 72s, 147 words
+## Full cut — 67.5s, 130 words
 
 | Time | Scene | Narration | Read time @150 wpm |
 |---|---|---|---|
-| 0:00.0–0:05.0 | hook | When a laptop closes, the coding agent running on it stops. | 4.4s of 5s |
-| 0:05.0–0:11.0 | mesh | Hydrangea connects laptops, desktops, phones and self-hosted servers into one system. | 4.4s of 6s |
-| 0:11.0–0:20.0 | whole | It records each agent session as it runs: the conversation, the git history, and edits that haven’t been committed. | 7.6s of 9s |
-| 0:20.0–0:30.0 | mirror | That record is copied across the connected machines, encrypted with keys that never leave the owner’s devices. A server holding a copy can’t read it. | 10.0s of 10s |
-| 0:30.0–0:40.0 | heal | If a machine shuts down or drops off the network, another one picks up the session from the latest copy. | 8.0s of 10s |
-| 0:40.0–0:51.0 | send | Agents run on self-hosted machines, at home or in a data center. Close a laptop and its session moves to another one. | 8.8s of 11s |
-| 0:51.0–1:01.0 | sandbox | Each agent works in its own sandbox, a container, a Linux VM or a macOS VM, placed on whichever machine has room. | 8.8s of 10s |
-| 1:01.0–1:07.0 | boundary | Everything runs on hardware the owner controls. No third-party cloud is involved. | 4.8s of 6s |
-| 1:07.0–1:12.0 | end | Hydrangea. Try it in Nucleic. | 2.0s of 5s |
+| 0:00.0–0:04.0 | intro | Meet Hydrangea, from Blakeslee Research. | 2.0s of 4s |
+| 0:04.0–0:09.0 | hook | When a laptop closes, the coding agents running on it stop. | 4.4s of 5s |
+| 0:09.0–0:15.0 | mesh | Hydrangea connects laptops, desktops, phones and self-hosted servers into one system. | 4.4s of 6s |
+| 0:15.0–0:25.0 | heal | If a host shuts down or drops off the network, another picks up the agent from its latest copy, in milliseconds. | 8.4s of 10s |
+| 0:25.0–0:36.0 | send | Agents run on self-hosted machines, at home or in a data center, and a running agent can move between them without stopping. | 8.8s of 11s |
+| 0:36.0–0:40.5 | boundary | It runs anywhere, even in the cloud. | 2.8s of 4.5s |
+| 0:40.5–0:46.5 | scale | Cloud machines join as the work grows, and Hydrangea spans all of them. | 5.2s of 6s |
+| 0:46.5–0:55.5 | whole | It records each agent as it runs: what it said, what it did, and everything it was working on. | 7.6s of 9s |
+| 0:55.5–1:02.5 | sandbox | Each agent gets its own sandbox. Risky steps wait for approval, and every action is logged. | 6.4s of 7s |
+| 1:02.5–1:07.5 | end | Hydrangea, so thought never stops. | 2.0s of 5s |
 
 <details><summary>Read-through copy</summary>
 
-When a laptop closes, the coding agent running on it stops.
+Meet Hydrangea, from Blakeslee Research.
+
+When a laptop closes, the coding agents running on it stop.
 
 Hydrangea connects laptops, desktops, phones and self-hosted servers into one system.
 
-It records each agent session as it runs: the conversation, the git history, and edits that haven’t been committed.
+If a host shuts down or drops off the network, another picks up the agent from its latest copy, in milliseconds.
 
-That record is copied across the connected machines, encrypted with keys that never leave the owner’s devices. A server holding a copy can’t read it.
+Agents run on self-hosted machines, at home or in a data center, and a running agent can move between them without stopping.
 
-If a machine shuts down or drops off the network, another one picks up the session from the latest copy.
+It runs anywhere, even in the cloud.
 
-Agents run on self-hosted machines, at home or in a data center. Close a laptop and its session moves to another one.
+Cloud machines join as the work grows, and Hydrangea spans all of them.
 
-Each agent works in its own sandbox, a container, a Linux VM or a macOS VM, placed on whichever machine has room.
+It records each agent as it runs: what it said, what it did, and everything it was working on.
 
-Everything runs on hardware the owner controls. No third-party cloud is involved.
+Each agent gets its own sandbox. Risky steps wait for approval, and every action is logged.
 
-Hydrangea. Try it in Nucleic.
+Hydrangea, so thought never stops.
 
 </details>
 
-## 30-second cut — 30s, 43 words
+## 30-second cut — 30s, 40 words
 
 | Time | Scene | Narration | Read time @150 wpm |
 |---|---|---|---|
-| 0:00.0–0:04.5 | hook | When a laptop closes, its agent stops. | 2.8s of 4.5s |
-| 0:04.5–0:09.0 | mesh | Hydrangea connects every machine. | 1.6s of 4.5s |
-| 0:09.0–0:14.5 | mirror | Sessions are copied across them, encrypted. | 2.4s of 5.5s |
-| 0:14.5–0:21.0 | sandbox | Each agent runs in its own sandbox, placed where there is room. | 4.8s of 6.5s |
-| 0:21.0–0:26.5 | heal | If a machine goes down, another picks up the work. | 4.0s of 5.5s |
-| 0:26.5–0:30.0 | end | Try it in Nucleic. | 1.6s of 3.5s |
+| 0:00.0–0:03.0 | intro | Meet Hydrangea. | 0.8s of 3s |
+| 0:03.0–0:07.5 | hook | When a laptop closes, its agents stop. | 2.8s of 4.5s |
+| 0:07.5–0:11.5 | mesh | It connects every machine. | 1.6s of 4s |
+| 0:11.5–0:17.0 | whole | Every agent is recorded in full. | 2.4s of 5.5s |
+| 0:17.0–0:21.5 | sandbox | Every agent is sandboxed, gated and logged. | 2.8s of 4.5s |
+| 0:21.5–0:27.0 | heal | If a host goes down, another picks up in milliseconds. | 4.0s of 5.5s |
+| 0:27.0–0:30.0 | end | So thought never stops. | 1.6s of 3s |
 
 <details><summary>Read-through copy</summary>
 
-When a laptop closes, its agent stops.
+Meet Hydrangea.
 
-Hydrangea connects every machine.
+When a laptop closes, its agents stop.
 
-Sessions are copied across them, encrypted.
+It connects every machine.
 
-Each agent runs in its own sandbox, placed where there is room.
+Every agent is recorded in full.
 
-If a machine goes down, another picks up the work.
+Every agent is sandboxed, gated and logged.
 
-Try it in Nucleic.
+If a host goes down, another picks up in milliseconds.
+
+So thought never stops.
 
 </details>

@@ -1,16 +1,12 @@
-import {AbsoluteFill, Img} from 'remotion';
+import {AbsoluteFill} from 'remotion';
 import {useProgress} from '../anim';
-import {BLAKESLEE_WORDMARK, asset} from '../assets';
-import {HydrangeaMark, NucleicMark} from '../components/Diagram';
+import {BlakesleeLogo} from '../components/BlakesleeLogo';
+import {HydrangeaMark} from '../components/Diagram';
 import {SceneShell} from '../components/SceneShell';
 import {useLayout} from '../layout';
-import {color, font} from '../theme';
+import {color, font, gradientText} from '../theme';
 
-export const SITE_URL = 'nucleic.blakeslee.xyz';
-
-/**
- * Hydrangea's lockup blooms in; the one mention of Nucleic follows as the call to action.
- */
+/** Hydrangea's lockup blooms in, then the tagline, then the maker's mark. */
 export const End: React.FC = () => {
   const p = useProgress();
   const {width, height, orientation} = useLayout();
@@ -38,31 +34,16 @@ export const End: React.FC = () => {
         >
           Hydrangea
         </div>
-        {/* The call to action: the only place Nucleic appears. */}
-        <div
-          style={{
-            ...rise(0.48),
-            marginTop: 56 * u,
-            display: 'flex',
-            alignItems: 'center',
-            gap: 16 * u,
-            padding: `${16 * u}px ${30 * u}px ${16 * u}px ${22 * u}px`,
-            borderRadius: 999,
-            border: `1px solid ${color.line}`,
-            background: color.panel,
-            boxShadow: '0 20px 50px -34px rgba(40,30,50,.45)',
-          }}
-        >
-          <NucleicMark size={40 * u} />
-          <span style={{fontFamily: font.sans, fontSize: 34 * u, fontWeight: 600, letterSpacing: '-0.01em', color: color.ink}}>
-            Try it in Nucleic
+        <div style={{...rise(0.4), marginTop: 14 * u, fontFamily: font.sans, fontWeight: 500, fontSize: 50 * u, letterSpacing: '-0.02em', color: color.inkSoft}}>
+          So thought{' '}
+          <span style={{backgroundImage: gradientText, WebkitBackgroundClip: 'text', backgroundClip: 'text', color: 'transparent', fontWeight: 600}}>
+            never stops.
           </span>
         </div>
-        <div style={{...rise(0.58), marginTop: 22 * u, fontFamily: font.mono, fontSize: 24 * u, color: color.inkSoft}}>{SITE_URL}</div>
       </AbsoluteFill>
       {/* The maker's mark, as in the website footer. */}
       <AbsoluteFill style={{justifyContent: 'flex-end', alignItems: 'center', paddingBottom: height * (orientation === 'portrait' ? 0.12 : 0.07)}}>
-        <Img src={asset(BLAKESLEE_WORDMARK.file)} style={{...rise(0.66), height: 64 * u, width: 64 * u * BLAKESLEE_WORDMARK.aspect}} />
+        <BlakesleeLogo height={78 * u} style={rise(0.6)} />
       </AbsoluteFill>
     </SceneShell>
   );

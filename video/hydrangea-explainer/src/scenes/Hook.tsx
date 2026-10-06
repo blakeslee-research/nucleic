@@ -18,7 +18,7 @@ export const Hook: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
   const lid = p(0.46, 0.66, lidEase);
 
   return (
-    <SceneShell fadeIn={0}>
+    <SceneShell>
       <Caption cards={cards} />
       <Stage>
         <Device

@@ -6,10 +6,11 @@ import {useBrandFonts} from './fonts';
 import {End} from './scenes/End';
 import {Heal} from './scenes/Heal';
 import {Hook} from './scenes/Hook';
+import {Intro} from './scenes/Intro';
 import {Mesh} from './scenes/Mesh';
-import {Mirror} from './scenes/Mirror';
-import {Sandbox} from './scenes/Sandbox';
 import {Boundary} from './scenes/Boundary';
+import {Sandbox} from './scenes/Sandbox';
+import {Scale} from './scenes/Scale';
 import {Send} from './scenes/Send';
 import {Whole} from './scenes/Whole';
 import {cuts, sceneFrames, sceneStarts, type Beat, type CutId} from './timeline';
@@ -21,20 +22,22 @@ const SceneFor: React.FC<{beat: Beat}> = ({beat}) => {
   switch (beat.id) {
     case 'hook':
       return <Hook cards={beat.cards} />;
+    case 'intro':
+      return <Intro />;
     case 'mesh':
       return <Mesh cards={beat.cards} />;
     case 'whole':
       return <Whole cards={beat.cards} />;
-    case 'mirror':
-      return <Mirror cards={beat.cards} />;
     case 'heal':
       return <Heal cards={beat.cards} />;
     case 'send':
       return <Send cards={beat.cards} />;
-    case 'sandbox':
-      return <Sandbox cards={beat.cards} />;
     case 'boundary':
       return <Boundary cards={beat.cards} />;
+    case 'scale':
+      return <Scale cards={beat.cards} />;
+    case 'sandbox':
+      return <Sandbox cards={beat.cards} />;
     case 'end':
       return <End />;
   }
@@ -47,8 +50,10 @@ export const Cut: React.FC<CutProps> = ({cut}) => {
   const frame = useCurrentFrame();
   const beats = cuts[cut];
   const starts = sceneStarts(cut);
-  // Hydrangea's watermark is on from the first beat and steps aside for the end card's full lockup.
-  const brandIn = 4;
+  // The video opens on the full title card; the corner watermark joins after it and steps
+  // aside for the end card's lockup.
+  const introIndex = beats.findIndex((b) => b.id === 'intro');
+  const brandIn = introIndex >= 0 ? starts[introIndex + 1] : 4;
   const brandOut = starts[beats.length - 1];
   const brandOpacity = interpolate(frame, [brandIn, brandIn + 15, brandOut - 4, brandOut + 6], [0, 1, 1, 0], {
     extrapolateLeft: 'clamp',

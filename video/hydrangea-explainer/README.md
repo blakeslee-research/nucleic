@@ -13,10 +13,10 @@ Copy rules:
 
 | Cut | Length | Story |
 |---|---|---|
-| `full` | 72 s | hook → mesh → record → copies → continuity → self-hosted infrastructure (session handoff) → sandboxes → no third-party cloud → end card |
-| `short` | 30 s | hook → mesh → copies → sandboxes → continuity → end card |
+| `full` | 67.5 s | "Meet Hydrangea" title → hook → mesh → continuity → your infrastructure (agent handoff) → runs anywhere, even in the cloud → the cloud grows to a fleet → record → sandboxed, placed, never unseen (isolation, placement, approvals, audit log) → end card |
+| `short` | 30 s | title → hook → mesh → record → never unseen → continuity → end card |
 
-Branding is Hydrangea's throughout: its mark (`HydrangeaMark` in `src/components/Diagram.tsx`, a mophead of florets over two leaves) and wordmark appear with a "Blakeslee Research" byline as the watermark, and on the end card above the Blakeslee Research wordmark (`public/blakeslee-research.svg`, copied from `website/`). Nucleic appears only once, in the end card's "Try it in Nucleic" call to action.
+Branding is Hydrangea's throughout: its mark (`public/hydrangea-mark.svg`: the flower head of the hydrangea.blakeslee.xyz favicon in its light-scheme colours, without the stem and with an extra ring; regenerate with `node scripts/make-hydrangea-mark.mjs`) and wordmark appear on the "Meet Hydrangea" title card, as a corner watermark with a "Blakeslee Research" byline from the second beat on, and on the end card above the Blakeslee Research wordmark (`public/blakeslee-research.svg`, copied from `website/` and recoloured to the corner byline's gray, `color.inkFaint` `#8b8590`). Nucleic is not mentioned anywhere in the video.
 
 Each cut renders at 16:9 (1920×1080), 1:1 (1080×1080) and 9:16 (1080×1920). Captions are burned in, so the videos work muted.
 

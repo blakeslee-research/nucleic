@@ -1,7 +1,7 @@
 import {useCurrentFrame} from 'remotion';
 import {usePop, useProgress} from '../anim';
 import {Caption} from '../components/Caption';
-import {Device, Link, MESH, MESH_LINKS, Padlock, midpoint, type DeviceKind} from '../components/Diagram';
+import {Device, Link, MESH, MESH_LINKS, Padlock, lockPoint, type DeviceKind} from '../components/Diagram';
 import {SceneShell} from '../components/SceneShell';
 import {Stage} from '../components/Stage';
 import {color} from '../theme';
@@ -32,7 +32,7 @@ export const Mesh: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
         })}
         {MESH_LINKS.map(([a, b], i) => {
           const s = pop(0.5 + i * 0.04);
-          return <Padlock key={`lock-${i}`} at={midpoint(MESH[a].at, MESH[b].at)} scale={s} opacity={Math.min(1, s)} />;
+          return <Padlock key={`lock-${i}`} at={lockPoint(a, b)} scale={s} opacity={Math.min(1, s)} />;
         })}
         {ORDER.map((kind, i) => {
           const s = pop(0.02 + i * 0.07);

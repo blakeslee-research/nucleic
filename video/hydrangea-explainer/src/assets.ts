@@ -10,5 +10,6 @@ export const setAssetResolver = (fn: (file: string) => string) => {
 
 export const asset = (file: string) => resolve(file);
 
-/** The Blakeslee Research icon + wordmark, as used in the website footer. */
-export const BLAKESLEE_WORDMARK = {file: 'blakeslee-research.svg', aspect: 982 / 392} as const;
+/** Hydrangea's mark: the hydrangea.blakeslee.xyz favicon, light-scheme colours baked in. */
+export const HYDRANGEA_MARK = {file: 'hydrangea-mark.svg'} as const;
+

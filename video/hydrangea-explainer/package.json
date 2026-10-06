@@ -7,8 +7,8 @@
   "scripts": {
     "studio": "remotion studio src/index.ts",
     "typecheck": "tsc --noEmit",
-    "render": "tsx scripts/render-all.ts",
-    "srt": "tsx scripts/render-all.ts --srt-only",
+    "render": "node --import tsx scripts/render-all.ts",
+    "srt": "node --import tsx scripts/render-all.ts --srt-only",
     "web:build": "vite build --config web/vite.config.ts"
   },
   "dependencies": {

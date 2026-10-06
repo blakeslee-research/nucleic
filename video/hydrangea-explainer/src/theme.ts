@@ -18,9 +18,6 @@ export const color = {
   accentDeep: '#5a6fc4',
 } as const;
 
-// The Nucleic mark's three orbit strokes.
-export const orbit = {blue: '#7AA7DD', pink: '#DF619B', rust: '#C5826F'} as const;
-
 export const gradientText = `linear-gradient(100deg, ${color.rust}, ${color.pink} 45%, ${color.magenta} 70%, ${color.blue})`;
 
 export const font = {
