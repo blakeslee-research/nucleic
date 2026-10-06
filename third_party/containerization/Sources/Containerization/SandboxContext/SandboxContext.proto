@@ -74,6 +74,82 @@ service SandboxContext {
   rpc Sync(SyncRequest) returns (SyncResponse);
   // Send a signal to a process via the PID.
   rpc Kill(KillRequest) returns (KillResponse);
+
+  // [Nucleic vendored patch #21] hydrangeaos_gate. Replace the guest kernel
+  // gate's policy (mode, watched roots, rules, session bindings). Answers
+  // supported=false on a kernel without the gate rather than failing.
+  rpc SetGatePolicy(SetGatePolicyRequest) returns (SetGatePolicyResponse);
+  // [Nucleic vendored patch #21] Stream the gate's activity events. Ends
+  // immediately on a kernel without the gate.
+  rpc GateEvents(GateEventsRequest) returns (stream GateEventsResponse);
+}
+
+// [Nucleic vendored patch #21] hydrangeaos_gate messages. Wire contract with the
+// kernel: os/kernel/hydrangeaos_gate/README.md.
+message GateBinding {
+  string container_id = 1;
+  // Empty binds the whole container cgroup (scratch containers).
+  string exec_id = 2;
+  uint64 subject_id = 3;
+}
+
+message GateRule {
+  // 0 = any subject (report rules only). For an enforce rule: the lock holder.
+  uint64 subject_id = 1;
+  bool read = 2;
+  bool write = 3;
+  bool enforce = 4;
+  string path = 5;
+}
+
+message SetGatePolicyRequest {
+  // "off" | "observe" | "enforce"; unset leaves the current mode.
+  optional string mode = 1;
+  repeated string roots = 2;
+  repeated GateRule rules = 3;
+  repeated GateBinding bindings = 4;
+}
+
+message SetGatePolicyResponse {
+  bool supported = 1;
+  uint32 registered_subjects = 2;
+  string mode = 3;
+}
+
+message GateEventsRequest {}
+
+message GateEvent {
+  enum Type {
+    TYPE_UNSPECIFIED = 0;
+    EXEC = 1;
+    WRITE = 2;
+    READ = 3;
+    CONNECT = 4;
+    MOUNT = 5;
+  }
+  enum Action {
+    OBSERVED = 0;
+    WOULD_DENY = 1;
+    DENIED = 2;
+    REPORTED = 3;
+  }
+  uint64 seq = 1;
+  uint64 subject_id = 2;
+  uint64 cgroup_id = 3;
+  // Total ring drops so far; a jump means events were lost.
+  uint64 dropped = 4;
+  uint32 pid = 5;
+  Type type = 6;
+  Action action = 7;
+  // WRITE: operation (1 open-w, 2 truncate, 3 create, 4 unlink, 5 rmdir,
+  // 6 symlink, 7 link, 8 rename). CONNECT: port.
+  uint32 aux = 8;
+  string comm = 9;
+  string path = 10;
+}
+
+message GateEventsResponse {
+  repeated GateEvent events = 1;
 }
 
 message Stdio {

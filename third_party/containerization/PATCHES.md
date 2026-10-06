@@ -349,6 +349,34 @@ rebuild whenever a guest patch changes. Built locally, not in CI: the host frame
    concurrency/escape primitives only; replacement quorum, admission, notification, and rate-limit
    policy remain in NucleicCore.
 
+21. **hydrangeaos_gate control plane (guest + host; ships in `-nucleic6`).** Nucleic's own guest
+   kernel carries a built-in LSM, `hydrangeaos_gate` (`os/kernel/`, docs/HYDRANGEAOS_KERNEL_GATE.md),
+   that reports a session's activity and enforces file locks. The module accepts control writes and
+   event reads only from init-ns PID 1 — vminitd — so this patch makes vminitd its client:
+   - **Proto** (`SandboxContext.proto`): `SetGatePolicy` (mode, watched roots, rules, session
+     bindings; answers `supported=false` on a stock kernel) and server-streaming `GateEvents`. The
+     generated stubs were regenerated from the `Package.resolved` pins with protoc 26.1 (that
+     swift-protobuf emits `nonisolated` declarations; the license header is re-prepended as
+     `update-licenses` would).
+   - **Guest** (`vminitd/…/HydrangeaGate.swift`, Foundation + libc only): encodes the kernel's
+     subjects/rules/roots tables (wire contract `os/kernel/hydrangeaos_gate/README.md`), keeps
+     host bindings `(containerID, execID?) → subjectID`, and registers a bound cgroup the moment it
+     exists. `ManagedProcess.start` calls it between the per-exec cgroup's `create()` and
+     `addProcess(pid)` — while the exec is still parked on the ack pipe — so nothing a session runs
+     goes unattributed; `ManagedContainer.init` does the same for whole-container bindings (scratch
+     containers). `deleteProcess` drops the exec's/container's subjects. One reader thread drains
+     the (destructively read) event ring and fans out to every `GateEvents` subscriber. In flat
+     cgroup mode (#9 fallback) execs share the container cgroup, so per-exec bindings register
+     nothing. `Server+GRPC` adds the two handlers; `Server.serve` routes gate diagnostics to the log.
+   - **Host** (`HydrangeaGate.swift`, `Vminitd.swift`, `VirtualMachineAgent.swift`,
+     `LinuxContainer.swift`): public `GatePolicy`/`GateRule`/`GateBinding`/`GateEvent` types (proto
+     types stay internal), `VirtualMachineAgent.setGatePolicy`/`gateEvents` (default: unsupported),
+     and `LinuxContainer.setGatePolicy(_:)` / `gateEvents(onBatch:)`. `gateEvents` streams on its own
+     agent connection with no deadline (it is a subscription); `setGatePolicy` is bounded like
+     process control. Host-side code is inert until NucleicCore calls it.
+   - **Tests:** `os/kernel/test/vminitd-gate/` compiles the guest file with the production toolchain
+     (Swift 6.3 + static-linux SDK) and runs it as PID 1 under QEMU on the locally built kernel.
+
 ## Re-vendoring a newer upstream commit
 
 1. `git clone` upstream (or copy `.build/checkouts/containerization` after bumping the URL pin
@@ -380,7 +408,10 @@ rebuild whenever a guest patch changes. Built locally, not in CI: the host frame
    the generation-checked, non-clobbering `ProcessSupervisor` handler table + `DupIOCloser`
    and the `TerminalIO` dup destination — spans `Sources/` AND `vminitd/`), and patch #18
    (the `startStdinRelay` GCD write offload in `Sources/Containerization/LinuxProcess.swift`
-   — host side). After
+   — host side), and patch #21 (hydrangeaos_gate: the two `SandboxContext.proto` RPCs +
+   regenerated stubs, both `HydrangeaGate.swift` files, the `ManagedProcess`/`ManagedContainer`/
+   `Server+GRPC`/`Server` hooks, and the `Vminitd`/`VirtualMachineAgent`/`LinuxContainer`
+   client — spans `Sources/` AND `vminitd/`). After
    re-applying any `vminitd/` patch, rebuild + publish the custom init image
    with `make vminit-image` + `make vminit-image-push`, and bump `ContainerEngine.vminitReference`.
 5. Update the commit hash above and in the root `Package.swift` comment.

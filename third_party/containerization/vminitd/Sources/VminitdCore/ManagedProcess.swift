@@ -64,6 +64,9 @@ final class ManagedProcess: ContainerProcess, Sendable {
     private let execCgroupParent: String?
     // [Nucleic vendored patch] Hard per-exec memory.max (bytes) for this exec's cgroup; nil = none.
     private let execMemoryLimitBytes: UInt64?
+    // [Nucleic vendored patch #21] Owning container, for hydrangeaos_gate subject registration of
+    // this exec's own cgroup. nil for the container init (registered by ManagedContainer).
+    private let gateContainerID: String?
     private let ackPipe: Pipe
     private let syncPipe: Pipe
     private let errorPipe: Pipe
@@ -83,6 +86,7 @@ final class ManagedProcess: ContainerProcess, Sendable {
         owningPid: Int32? = nil,
         execCgroupParent: String? = nil,  // [Nucleic vendored patch]
         execMemoryLimitBytes: UInt64? = nil,  // [Nucleic vendored patch]
+        gateContainerID: String? = nil,  // [Nucleic vendored patch #21]
         log: Logger
     ) throws {
         self.id = id
@@ -92,6 +96,7 @@ final class ManagedProcess: ContainerProcess, Sendable {
         self.owningPid = owningPid
         self.execCgroupParent = execCgroupParent
         self.execMemoryLimitBytes = execMemoryLimitBytes
+        self.gateContainerID = gateContainerID
 
         let syncPipe = Pipe()
         try syncPipe.setCloexec()
@@ -241,6 +246,12 @@ extension ManagedProcess {
                         try? execCg.setPidsMax(4096)
                         if let limit = execMemoryLimitBytes, limit > 0 {
                             try? execCg.setMemoryMax(bytes: limit)  // host-configured hard per-exec ceiling
+                        }
+                        // [Nucleic vendored patch #21] Register the session's subject BEFORE its
+                        // first process joins the cgroup, so nothing it runs goes unattributed.
+                        if let gateContainerID {
+                            HydrangeaGate.shared.execCgroupCreated(
+                                containerID: gateContainerID, execID: id, group: parent + "/" + id)
                         }
                         try execCg.addProcess(pid: pid)
                     } catch {

@@ -254,7 +254,7 @@ runner-deploy: runner-build
 # once SwiftPM also passes `-suppress-warnings` to dependencies.
 
 CTZN_DIR := third_party/containerization
-NUCLEIC_VMINIT_REF ?= ghcr.io/blakeslee-research/vminit:0.34.0-nucleic5
+NUCLEIC_VMINIT_REF ?= ghcr.io/blakeslee-research/vminit:0.34.0-nucleic6
 
 .PHONY: vminit-image-prep vminit-image vminit-image-login vminit-image-push
 

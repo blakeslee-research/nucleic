@@ -142,6 +142,10 @@ public actor ManagedContainer {
             self.id = id
             self.bundle = bundle
             self.log = log
+            // [Nucleic vendored patch #21] the container cgroup now exists and nothing runs in it
+            // yet — register it with hydrangeaos_gate if the host bound the whole container to a
+            // session (scratch containers). Execs and the init are its descendants.
+            HydrangeaGate.shared.containerCgroupCreated(containerID: id, group: containerCgroup)
         } catch {
             try? cgManager.delete()
             throw error
@@ -219,6 +223,7 @@ extension ManagedContainer {
             owningPid: self.initProcess.pid,
             execCgroupParent: self.execCgroupParent,  // [Nucleic vendored patch] per-exec cgroup
             execMemoryLimitBytes: memoryLimitBytes,   // [Nucleic vendored patch]
+            gateContainerID: self.id,                 // [Nucleic vendored patch #21]
             log: self.log
         )
         self.execs[id] = process
