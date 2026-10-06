@@ -1071,14 +1071,20 @@ public actor ContainerManager {
     /// engine's two-second-per-read statistics budget plus its CPU sampling interval.
     private static let controlUsagePerContainerDeadlineSeconds: TimeInterval = 4.5
 
-    /// Live CPU/memory of **every** shared control container that's up, keyed by *logical* name, for
-    /// the Control panel's per-container resource monitors. With Agent Lifecycle Protection on, each
-    /// agent family runs in its own box with its own load, so one reading can't stand in for the
-    /// rest — sample them all concurrently. Best-effort: a container that isn't running, fails, or
-    /// exceeds its independent deadline is absent; AppStore preserves that distinction in UI state.
-    public func controlContainerUsages() async -> [String: ContainerResourceSample] {
+    /// Live CPU/memory of the named containers, keyed by *logical* name, for the Control panel's
+    /// per-container resource monitors. `logicalNames` defaults to the shared control containers;
+    /// the panel passes every running row it lists — shared boxes, per-session sandboxes and
+    /// `linux_container` scratch boxes — so they are all metered the same way. With Agent Lifecycle
+    /// Protection on, each agent family runs in its own box with its own load, so one reading can't
+    /// stand in for the rest — sample them all concurrently. Best-effort: a container that isn't
+    /// running, fails, or exceeds its independent deadline is absent; AppStore preserves that
+    /// distinction in UI state.
+    public func controlContainerUsages(
+        of logicalNames: Set<String>? = nil
+    ) async -> [String: ContainerResourceSample] {
         let engine = self.engine
-        let targets = Self.allSharedControlContainerNames.map { ($0, physical($0)) }
+        let names = logicalNames.map { Array($0).sorted() } ?? Self.allSharedControlContainerNames
+        let targets = names.map { ($0, physical($0)) }
         return await withTaskGroup(of: (String, ContainerResourceSample?).self) { group in
             for (logicalName, physicalName) in targets {
                 group.addTask {

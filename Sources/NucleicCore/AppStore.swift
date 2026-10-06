@@ -12334,26 +12334,6 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             exists = status.exists
             running = status.running
             containerEntries = await containerManager.controlContainers()
-            // The live CPU/RAM meters are best-effort and must NOT block the panel: the probe is a
-            // vsock `statistics()` round-trip that can stall on a busy/pressured guest, and awaiting
-            // it inline here froze the whole Control panel on its spinner. Refresh in the background
-            // and serve timestamped readings (attached per entry below); clear and invalidate an old
-            // request when nothing's running so a late result cannot repopulate the cache.
-            let runningUsageNames = Set(containerEntries.filter(\.running).map(\.logicalName))
-            controlContainerUsageReadings = controlContainerUsageReadings.filter {
-                runningUsageNames.contains($0.key)
-            }
-            if !runningUsageNames.isEmpty {
-                let observedAt = now()
-                for name in runningUsageNames where controlContainerUsageReadings[name] == nil {
-                    controlContainerUsageReadings[name] = ControlContainerUsageReading(
-                        state: .unavailable, sample: nil, sampledAt: nil,
-                        observedAt: observedAt, requestID: controlUsageProbeRequestID)
-                }
-                refreshControlUsageInBackground(runningNames: runningUsageNames)
-            } else {
-                invalidateControlUsageProbe()
-            }
         } else {
             invalidateControlUsageProbe()
         }
@@ -12429,22 +12409,6 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             let logical = containerEntries[i].logicalName
             containerEntries[i].sessions = sessionsPerContainer[logical] ?? 0
             containerEntries[i].activeSessions = busyPerContainer[logical] ?? 0
-            if containerEntries[i].running,
-               var reading = controlContainerUsageReadings[logical] {
-                if reading.state == .live,
-                   let sampledAt = reading.sampledAt,
-                   nowDate.timeIntervalSince(sampledAt) >= Self.controlUsageStaleAfterSeconds {
-                    reading = ControlContainerUsageReading(
-                        state: .stale, sample: reading.sample, sampledAt: sampledAt,
-                        observedAt: nowDate, requestID: reading.requestID)
-                    controlContainerUsageReadings[logical] = reading
-                }
-                // Compatibility until the row model consumes the published state: only genuinely
-                // live values reach the old optional field, so stale can never masquerade as live.
-                containerEntries[i].usage = reading.state == .live ? reading.sample : nil
-            } else {
-                containerEntries[i].usage = nil
-            }
         }
 
         // The Control pane intentionally inventories only its shared boxes. Systems is broader: add
@@ -12474,6 +12438,49 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                     running: runtime.running, sessions: 1,
                     activeSessions: owner.agentRunning ? 1 : 0)
             })
+        }
+
+        // The live CPU/RAM meters are best-effort and must NOT block the panel: the probe is a
+        // vsock `statistics()` round-trip that can stall on a busy/pressured guest, and awaiting
+        // it inline here froze the whole Control panel on its spinner. Refresh in the background
+        // and serve timestamped readings (attached per entry below); clear and invalidate an old
+        // request when nothing's running so a late result cannot repopulate the cache. This runs
+        // over the FULL inventory — shared boxes and the per-session / scratch containers alike —
+        // so every running row is probed the same way as the primary control container.
+        if serviceEnabled, containerManager != nil {
+            let runningUsageNames = Set(containerEntries.filter(\.running).map(\.logicalName))
+            controlContainerUsageReadings = controlContainerUsageReadings.filter {
+                runningUsageNames.contains($0.key)
+            }
+            if !runningUsageNames.isEmpty {
+                let observedAt = now()
+                for name in runningUsageNames where controlContainerUsageReadings[name] == nil {
+                    controlContainerUsageReadings[name] = ControlContainerUsageReading(
+                        state: .unavailable, sample: nil, sampledAt: nil,
+                        observedAt: observedAt, requestID: controlUsageProbeRequestID)
+                }
+                refreshControlUsageInBackground(runningNames: runningUsageNames)
+            } else {
+                invalidateControlUsageProbe()
+            }
+        }
+        for i in containerEntries.indices {
+            if containerEntries[i].running,
+               var reading = controlContainerUsageReadings[containerEntries[i].logicalName] {
+                if reading.state == .live,
+                   let sampledAt = reading.sampledAt,
+                   nowDate.timeIntervalSince(sampledAt) >= Self.controlUsageStaleAfterSeconds {
+                    reading = ControlContainerUsageReading(
+                        state: .stale, sample: reading.sample, sampledAt: sampledAt,
+                        observedAt: nowDate, requestID: reading.requestID)
+                    controlContainerUsageReadings[containerEntries[i].logicalName] = reading
+                }
+                // Compatibility until the row model consumes the published state: only genuinely
+                // live values reach the old optional field, so stale can never masquerade as live.
+                containerEntries[i].usage = reading.state == .live ? reading.sample : nil
+            } else {
+                containerEntries[i].usage = nil
+            }
         }
 
         let container = ControlContainerInfo(
@@ -12644,7 +12651,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             let samples = await Self.withCancellingControlUsageTimeout(
                 Self.controlUsageProbeTimeoutSeconds
             ) {
-                await containerManager.controlContainerUsages()
+                await containerManager.controlContainerUsages(of: runningNames)
             }
             guard let self, self.controlUsageProbeRequestID == requestID else { return }
             let observedAt = self.now()

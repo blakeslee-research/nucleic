@@ -212,7 +212,9 @@ public actor ContainerManager {
         _ = session
         return []
     }
-    public func controlContainerUsages() async -> [String: ContainerResourceSample] { [:] }
+    public func controlContainerUsages(
+        of logicalNames: Set<String>? = nil
+    ) async -> [String: ContainerResourceSample] { [:] }
     public func controlDownloadProgress() async -> ContainerDownloadProgress? { nil }
     public func diagnoseContainerKill(name: String) async -> ContainerKillDiagnosis {
         ContainerKillDiagnosis(containerRunning: false, oomKills: nil, sample: nil)
