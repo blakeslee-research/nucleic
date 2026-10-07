@@ -1,7 +1,7 @@
 import {FPS} from './theme';
 
 // The single source of truth for both cuts: scene order, durations, on-screen lines,
-// and the VO. Retiming to recorded narration means editing `seconds` here; the
+// and the VO. The full cut's slots are sized to the recorded ElevenLabs chunks (see `fit`); the
 // compositions, the .srt files and script/VO.md all derive from it.
 //
 // Copy rules: one short line per scene, neutral voice (no "you/your"), nothing that
@@ -42,34 +42,44 @@ const LINES = {
 } satisfies Record<string, CaptionCard>;
 
 
+/** A recorded VO chunk's length as the editor shows it: seconds:frames at the video's FPS. */
+const tc = (code: string) => {
+  const [s, f] = code.split(':').map(Number);
+  return s + f / FPS;
+};
+/** The breath after each recorded chunk, so lines don't run together or leave dead air. */
+const BREATH = 0.3;
+/** A slot sized to a recorded chunk plus its breath. */
+const fit = (code: string) => Math.round((tc(code) + BREATH) * FPS) / FPS;
+
 export const cuts: Record<CutId, Beat[]> = {
   full: [
     {id: 'intro', seconds: 4, cards: [], vo: 'Meet Hydrangea, from Blakeslee Research.'},
-    {id: 'hook', seconds: 5, cards: [LINES.hook], vo: 'When a laptop closes, the agents running on it stop.'},
-    {id: 'mesh', seconds: 6, cards: [LINES.mesh], vo: 'Hydrangea connects laptops, desktops, phones and self-hosted servers into one system.'},
+    {id: 'hook', seconds: fit('3:22'), cards: [LINES.hook], vo: 'When a laptop closes, the agents running on it stop.'},
+    {id: 'mesh', seconds: fit('6:05'), cards: [LINES.mesh], vo: 'Hydrangea connects laptops, desktops, phones and self-hosted servers into one system.'},
     {
       id: 'heal',
-      seconds: 10,
-      cards: [LINES.heal, {...LINES.healFast, at: 5.2}],
+      seconds: fit('4:17') + fit('1:06'),
+      cards: [LINES.heal, {...LINES.healFast, at: fit('4:17')}],
       vo: 'If a host shuts down or drops off the network, another picks up the agent, in milliseconds.',
     },
     {
       id: 'send',
-      seconds: 9.2,
+      seconds: fit('8:06'),
       cards: [LINES.send],
       vo: 'Agents run on self-hosted machines, at home or in a data center, and a running agent can move between them without stopping.',
     },
-    {id: 'boundary', seconds: 4.5, cards: [LINES.boundary], vo: 'It runs anywhere, even in the cloud.'},
-    {id: 'scale', seconds: 6, cards: [LINES.scale], vo: 'Cloud machines join as the work grows, and Hydrangea spans all of them.'},
+    {id: 'boundary', seconds: fit('2:17'), cards: [LINES.boundary], vo: 'It runs anywhere, even in the cloud.'},
+    {id: 'scale', seconds: fit('4:24'), cards: [LINES.scale], vo: 'Cloud machines join as the work grows, and Hydrangea spans all of them.'},
     {
       id: 'whole',
-      seconds: 5.7,
+      seconds: fit('6:20'),
       cards: [LINES.whole],
       vo: 'Hydrangea records each agent as it runs: what it said, what it did, and everything it was working on.',
     },
     {
       id: 'sandbox',
-      seconds: 7,
+      seconds: fit('10:15'),
       cards: [LINES.sandbox],
       vo: 'Agents are balanced across every machine, and each workspace they ask for runs on the right host for the job. Risky steps need approval, and everything is logged.',
     },

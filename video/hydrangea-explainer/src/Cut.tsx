@@ -31,7 +31,8 @@ const SceneFor: React.FC<{beat: Beat; cut: CutId}> = ({beat, cut}) => {
       // slot itself ends about a second after the last cell settles.
       return cut === 'full' ? <Whole cards={beat.cards} fillSpeed={2} actionSeconds={9} /> : <Whole cards={beat.cards} />;
     case 'heal':
-      return <Heal cards={beat.cards} />;
+      // The takeover lands as the second line ("Back up in milliseconds") comes in.
+      return <Heal cards={beat.cards} takeoverSeconds={beat.cards[1]?.at} />;
     case 'send':
       return <Send cards={beat.cards} />;
     case 'boundary':

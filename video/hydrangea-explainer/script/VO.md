@@ -15,35 +15,35 @@ To retime the video to a recorded read, set each beat's `seconds` (and caption `
 - If a name comes out wrong, replace just that word with IPA in quotes, e.g. `"/ˈbleɪksli/"` for Blakeslee or `"/haɪˈdreɪndʒə/"` for Hydrangea, and regenerate.
 - Tags are still unreliable at times. If a tag is spoken aloud or played as a sound, regenerate or drop that tag.
 
-## Full cut — 62.4s, 137 words
+## Full cut — 60.1s, 137 words
 
 | Time | Scene | Narration | Read time @150 wpm |
 |---|---|---|---|
 | 0:00.0–0:04.0 | intro | Meet Hydrangea, from Blakeslee Research. | 2.0s of 4s |
-| 0:04.0–0:09.0 | hook | When a laptop closes, the agents running on it stop. | 4.0s of 5s |
-| 0:09.0–0:15.0 | mesh | Hydrangea connects laptops, desktops, phones and self-hosted servers into one system. | 4.4s of 6s |
-| 0:15.0–0:25.0 | heal | If a host shuts down or drops off the network, another picks up the agent, in milliseconds. | 6.8s of 10s |
-| 0:25.0–0:34.2 | send | Agents run on self-hosted machines, at home or in a data center, and a running agent can move between them without stopping. | 8.8s of 9.2s |
-| 0:34.2–0:38.7 | boundary | It runs anywhere, even in the cloud. | 2.8s of 4.5s |
-| 0:38.7–0:44.7 | scale | Cloud machines join as the work grows, and Hydrangea spans all of them. | 5.2s of 6s |
-| 0:44.7–0:50.4 | whole | Hydrangea records each agent as it runs: what it said, what it did, and everything it was working on. | **7.6s — over the 5.7s slot** |
-| 0:50.4–0:57.4 | sandbox | Agents are balanced across every machine, and each workspace they ask for runs on the right host for the job. Risky steps need approval, and everything is logged. | **11.2s — over the 7s slot** |
-| 0:57.4–1:02.4 | end | Hydrangea, so thought never stops. | 2.0s of 5s |
+| 0:04.0–0:08.0 | hook | When a laptop closes, the agents running on it stop. | 4.0s of 4.03s |
+| 0:08.0–0:14.5 | mesh | Hydrangea connects laptops, desktops, phones and self-hosted servers into one system. | 4.4s of 6.47s |
+| 0:14.5–0:20.9 | heal | If a host shuts down or drops off the network, another picks up the agent, in milliseconds. | **6.8s — over the 6.37s slot** |
+| 0:20.9–0:29.4 | send | Agents run on self-hosted machines, at home or in a data center, and a running agent can move between them without stopping. | **8.8s — over the 8.5s slot** |
+| 0:29.4–0:32.2 | boundary | It runs anywhere, even in the cloud. | 2.8s of 2.87s |
+| 0:32.2–0:37.3 | scale | Cloud machines join as the work grows, and Hydrangea spans all of them. | **5.2s — over the 5.1s slot** |
+| 0:37.3–0:44.3 | whole | Hydrangea records each agent as it runs: what it said, what it did, and everything it was working on. | **7.6s — over the 6.97s slot** |
+| 0:44.3–0:55.1 | sandbox | Agents are balanced across every machine, and each workspace they ask for runs on the right host for the job. Risky steps need approval, and everything is logged. | **11.2s — over the 10.8s slot** |
+| 0:55.1–1:00.1 | end | Hydrangea, so thought never stops. | 2.0s of 5s |
 
 ### Eleven v4
 
 ```text
 [Warm, unhurried narration] Meet Hydrangea, from Blakeslee Research. [long pause]
 
-When a laptop closes, the agents running on it stop. [short pause]
+When a laptop closes, the agents running on it stop.
 
 Hydrangea connects laptops, desktops, phones and self-hosted servers into one system. [long pause]
 
-If a host shuts down or drops off the network, another picks up the agent, in milliseconds. [long pause]
+If a host shuts down or drops off the network, another picks up the agent, in milliseconds.
 
 Agents run on self-hosted machines, at home or in a data center, and a running agent can move between them without stopping.
 
-It runs anywhere, even in the cloud. [long pause]
+It runs anywhere, even in the cloud.
 
 Cloud machines join as the work grows, and Hydrangea spans all of them.
 

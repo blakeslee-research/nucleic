@@ -1,10 +1,10 @@
 import {Easing, useCurrentFrame} from 'remotion';
-import {useProgress} from '../anim';
+import {useProgress, useSceneLength} from '../anim';
 import {Caption} from '../components/Caption';
 import {Device, Link, MESH, MESH_LINKS, Padlock, Shard, lockPoint, midpoint, type DeviceKind} from '../components/Diagram';
 import {SceneShell} from '../components/SceneShell';
 import {Stage} from '../components/Stage';
-import {color} from '../theme';
+import {FPS, color} from '../theme';
 import type {CaptionCard} from '../timeline';
 import {CopyBadge, lerpPoint} from './common';
 
@@ -26,9 +26,19 @@ const ease = Easing.bezier(0.45, 0, 0.25, 1);
  * unanswered, and its links turn dotted and blink. Sealed copies stream into the server from
  * the other machines, and the server picks the session up.
  */
-export const Heal: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
+/** Where, as a fraction of the animation, the server takes the session over. */
+const TAKEOVER = 0.52;
+
+/**
+ * `takeoverSeconds` pins the animation so the server's takeover lands at that moment in the
+ * scene (where the "back up" line comes in); without it the animation fills the scene.
+ */
+export const Heal: React.FC<{cards: CaptionCard[]; takeoverSeconds?: number}> = ({cards, takeoverSeconds}) => {
   const frame = useCurrentFrame();
-  const p = useProgress();
+  const length = useSceneLength();
+  const progress = useProgress();
+  const k = takeoverSeconds ? (takeoverSeconds * FPS) / (TAKEOVER * length) : 1;
+  const p: typeof progress = (from, to, easing) => progress(from * k, to * k, easing);
   const dead = p(0.16, 0.24);
   // The link stays live while the server probes; it greys once the laptop is marked offline.
   const gone = p(DETECTED, DETECTED + 0.08);

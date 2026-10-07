@@ -74,7 +74,7 @@ const writeVoScript = async () => {
     const rows = cuts[cut].map((beat, i) => {
       const start = starts[i] / FPS;
       const need = (words(beat.vo) / WPM) * 60;
-      const fit = need <= beat.seconds ? `${need.toFixed(1)}s of ${beat.seconds}s` : `**${need.toFixed(1)}s — over the ${beat.seconds}s slot**`;
+      const fit = need <= beat.seconds ? `${need.toFixed(1)}s of ${+beat.seconds.toFixed(2)}s` : `**${need.toFixed(1)}s — over the ${+beat.seconds.toFixed(2)}s slot**`;
       return `| ${clock(start)}–${clock(start + beat.seconds)} | ${beat.id} | ${beat.vo} | ${fit} |`;
     });
     return [
