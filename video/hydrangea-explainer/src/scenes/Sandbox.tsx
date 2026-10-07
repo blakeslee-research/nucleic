@@ -1,6 +1,6 @@
 import {useId} from 'react';
 import {Easing, useCurrentFrame} from 'remotion';
-import {bezierPoint, usePop, useProgress} from '../anim';
+import {bezierPoint, usePop, useProgress, useSceneLength} from '../anim';
 import {Caption} from '../components/Caption';
 import type {Point} from '../components/Diagram';
 import {SceneShell} from '../components/SceneShell';
@@ -10,9 +10,9 @@ import {DIAGRAM} from '../layout';
 import type {CaptionCard} from '../timeline';
 import {AgentBadge} from './common';
 
-// Hydrangea's control system in one beat: agents are spread evenly across every machine, and the
+// Two beats share this picture. 'place': agents are spread evenly across every machine, and the
 // scratch workspaces they ask for (containers, VMs) are placed on whichever host suits the job.
-// In the full cut the view then dives into one workspace to show it observed at every layer,
+// 'layers': the view dives into one workspace to show one agent action observed at every layer,
 // from the shell down to the kernel.
 
 type SandboxKind = 'container' | 'linux' | 'mac';
@@ -90,8 +90,12 @@ const LEDGER = WORKSPACES.map((_, i) => ({at: placed(i)}));
 const LEDGER_BOX = {x: 20, y: 262, w: 600, h: 86};
 
 // The dive: into the Linux VM, which opens into the layers it runs on, each one observed.
+// Fractions of the 'layers' beat.
 const DIVE_INTO = 1;
-const DIVE = {start: 0.58, end: 0.68};
+const DIVE = {start: 0.02, end: 0.2};
+// Without the hosts to dive out of (the 30 s cut), the stack is simply there and the trace
+// starts this much earlier.
+const NO_DIVE_SHIFT = 0.12;
 const ease = Easing.bezier(0.45, 0, 0.25, 1);
 const LAYERS = ['Agent', 'Shell', 'Applications', 'Kernel'] as const;
 // Rows sit inside the workspace's box with the same padding on every side.
@@ -109,13 +113,13 @@ const EYE_X = STACK.x + STACK.w - PAD - 30;
 // with the layer that saw it.
 type TraceKind = 'agent' | 'command' | 'process' | 'file' | 'network';
 const TRACE: {layer: number; kind: TraceKind; text: string; at: number; dy?: number}[] = [
-  {layer: 0, kind: 'agent', text: 'push changes', at: 0.71},
-  {layer: 1, kind: 'command', text: 'git push', at: 0.75},
-  {layer: 2, kind: 'process', text: 'git', at: 0.79},
-  {layer: 3, kind: 'file', text: '.git/config', at: 0.83, dy: -12},
-  {layer: 3, kind: 'network', text: 'github.com', at: 0.87, dy: 12},
+  {layer: 0, kind: 'agent', text: 'push changes', at: 0.32},
+  {layer: 1, kind: 'command', text: 'git push', at: 0.42},
+  {layer: 2, kind: 'process', text: 'git', at: 0.52},
+  {layer: 3, kind: 'file', text: '.git/config', at: 0.62, dy: -12},
+  {layer: 3, kind: 'network', text: 'github.com', at: 0.7, dy: 12},
 ];
-const TRACE_FLIGHT = 0.03;
+const TRACE_FLIGHT = 0.05;
 const TRACE_BOX = {x: 348, y: STACK.y, w: 252, h: STACK.h};
 const SPINE_X = TRACE_BOX.x + 24;
 const traceY = (e: (typeof TRACE)[number]) => rowMid(e.layer) + (e.dy ?? 0);
@@ -219,26 +223,44 @@ const TraceEntry: React.FC<{y: number; kind: TraceKind; text: string; appear: nu
   );
 };
 
-/** `observe` adds the dive into one workspace's layers (the full cut has room for it). */
-export const Sandbox: React.FC<{cards: CaptionCard[]; observe?: boolean}> = ({cards, observe = false}) => {
+/**
+ * `mode` picks the beat. In 'layers', `fromHosts` opens on the finished 'place' picture and dives
+ * out of it (when that beat came just before); otherwise the stack is there from the start.
+ * `handOff` blanks the diagram once 'place' ends, so the 'layers' beat that opens on the same
+ * picture takes over with a cut instead of two blended copies flashing.
+ */
+export const Sandbox: React.FC<{cards: CaptionCard[]; mode?: 'place' | 'layers'; fromHosts?: boolean; handOff?: boolean}> = ({
+  cards,
+  mode = 'place',
+  fromHosts = false,
+  handOff = false,
+}) => {
   const frame = useCurrentFrame();
+  const length = useSceneLength();
   const p = useProgress();
   const pop = usePop();
-  const dive = observe ? p(DIVE.start, DIVE.end, ease) : 0;
+  const layers = mode === 'layers';
+  // In 'layers' the hosts are drawn as 'place' left them: everything arrived and settled.
+  const hp: typeof p = (...args) => (layers ? 1 : p(...args));
+  const hpop: typeof pop = (...args) => (layers ? 1 : pop(...args));
+  const diving = layers && fromHosts;
+  const shift = layers && !fromHosts ? NO_DIVE_SHIFT : 0;
+  const t = (x: number) => x - shift;
+  const dive = !layers ? 0 : fromHosts ? p(DIVE.start, DIVE.end, ease) : 1;
   const target = WORKSPACES[DIVE_INTO];
   const [tx, ty] = slotAt(target.host, target.slot);
   const focus: Point = [tx + TILE.w / 2, ty + TILE.h / 2];
   const zoom = 1 + 2.2 * dive;
-  const hostView = observe ? 1 - p(DIVE.start + 0.04, DIVE.end) : 1;
-  const stack = observe ? p(DIVE.start + 0.05, DIVE.end + 0.03, ease) : 0;
+  const hostView = !layers ? 1 : diving ? 1 - p(DIVE.start + 0.04, DIVE.end) : 0;
+  const stack = !layers ? 0 : diving ? p(DIVE.start + 0.05, DIVE.end + 0.03, ease) : p(0, 0.12, ease);
   // Unique per player: the web embed can put several on one page.
   const clipId = `sandbox-dive-${useId().replace(/[^a-zA-Z0-9]/g, '')}`;
   const inset = -60 + 76 * dive;
 
   return (
-    <SceneShell>
+    <SceneShell fadeIn={diving ? 0 : undefined}>
       <Caption cards={cards} />
-      <Stage>
+      <Stage opacity={handOff && frame >= length ? 0 : 1}>
         {/* The zoom stays inside the diagram's box rather than spilling over the caption, with
             feathered edges so the box itself never shows. */}
         <filter id={`${clipId}-soft`} x="-10%" y="-10%" width="120%" height="120%">
@@ -255,9 +277,9 @@ export const Sandbox: React.FC<{cards: CaptionCard[]; observe?: boolean}> = ({ca
         >
         {HOST_ORDER.map((host, h) => {
           const {x, label, chip} = HOSTS[host];
-          const enter = pop(h * 0.03, 16);
+          const enter = hpop(h * 0.03, 16);
           // Each workspace placed here eases the capacity meter up by one slot.
-          const filled = WORKSPACES.reduce((n, w, i) => (w.host === host ? n + p(placed(i), placed(i) + 0.05) : n), 0);
+          const filled = WORKSPACES.reduce((n, w, i) => (w.host === host ? n + hp(placed(i), placed(i) + 0.05) : n), 0);
           const chipW = chip ? chip.length * 6.6 + 14 : 0;
           return (
             <g key={host} opacity={Math.min(1, enter * 1.4)} transform={`translate(0 ${(1 - Math.min(1, enter)) * 12})`}>
@@ -285,7 +307,7 @@ export const Sandbox: React.FC<{cards: CaptionCard[]; observe?: boolean}> = ({ca
         {/* Each request's route, left faintly in place: an agent keeps using a workspace that may
             live on another machine. */}
         {WORKSPACES.map((_, i) => {
-          const drawn = p(requestAt(i), placed(i), travel);
+          const drawn = hp(requestAt(i), placed(i), travel);
           return drawn > 0 ? (
             <path
               key={`route-${i}`}
@@ -304,7 +326,7 @@ export const Sandbox: React.FC<{cards: CaptionCard[]; observe?: boolean}> = ({ca
             key={i}
             at={slotAt(w.host, w.slot)}
             kind={w.kind}
-            appear={p(placed(i) - 0.01, placed(i) + 0.06)}
+            appear={hp(placed(i) - 0.01, placed(i) + 0.06)}
             frame={frame}
             seed={i}
             paused={0}
@@ -313,7 +335,7 @@ export const Sandbox: React.FC<{cards: CaptionCard[]; observe?: boolean}> = ({ca
         {/* Agents settling onto the hosts, and those flying in. */}
         {Array.from({length: AGENT_COUNT}, (_, i) => {
           const start = AGENT_START + i * AGENT_STEP;
-          const t = p(start, agentLanded(i), travel);
+          const t = hp(start, agentLanded(i), travel);
           if (t <= 0) return null;
           const to = agentAt(i);
           const at: Point = [ORIGIN[0] + (to[0] - ORIGIN[0]) * t, ORIGIN[1] + (to[1] - ORIGIN[1]) * t];
@@ -321,7 +343,7 @@ export const Sandbox: React.FC<{cards: CaptionCard[]; observe?: boolean}> = ({ca
         })}
         {/* A request in flight: a small pulse riding the route to where its workspace will run. */}
         {WORKSPACES.map((_, i) => {
-          const t = p(requestAt(i), placed(i), travel);
+          const t = hp(requestAt(i), placed(i), travel);
           if (t <= 0 || t >= 1) return null;
           const [x, y] = bezierPoint(...requestCurve(i), t);
           return (
@@ -332,7 +354,7 @@ export const Sandbox: React.FC<{cards: CaptionCard[]; observe?: boolean}> = ({ca
           );
         })}
         {/* The ledger: every start, ask and approval is recorded as it happens. */}
-        <g opacity={pop(0.08, 16)}>
+        <g opacity={hpop(0.08, 16)}>
           <rect {...{x: LEDGER_BOX.x, y: LEDGER_BOX.y, width: LEDGER_BOX.w, height: LEDGER_BOX.h}} rx={14} fill={color.panel} stroke={color.line} />
           <g transform={`translate(${LEDGER_BOX.x + 18} ${LEDGER_BOX.y + 26})`} fill="none" stroke={color.inkSoft} strokeWidth={1.5} strokeLinecap="round">
             <path d="M0 -8h12M0 -2h12M0 4h8" />
@@ -345,7 +367,7 @@ export const Sandbox: React.FC<{cards: CaptionCard[]; observe?: boolean}> = ({ca
                 key={i}
                 x={LEDGER_BOX.x + 52 + col * 182}
                 y={LEDGER_BOX.y + 28 + line * 30}
-                appear={p(row.at, row.at + 0.05)}
+                appear={hp(row.at, row.at + 0.05)}
               />
             );
           })}
@@ -358,10 +380,10 @@ export const Sandbox: React.FC<{cards: CaptionCard[]; observe?: boolean}> = ({ca
             <g transform={`translate(${STACK.x + STACK.w / 2} ${STACK.y + STACK.h / 2}) scale(${0.9 + 0.1 * stack}) translate(${-STACK.x - STACK.w / 2} ${-STACK.y - STACK.h / 2})`}>
               <rect x={STACK.x} y={STACK.y} width={STACK.w} height={STACK.h} rx={18} fill={color.panel} stroke={color.accent} strokeWidth={1.5} strokeDasharray="6 5" />
               {LAYERS.map((name, i) => {
-                const appear = p(DIVE.end - 0.01 + i * 0.015, DIVE.end + 0.05 + i * 0.015);
+                const appear = p(t(DIVE.end) - 0.01 + i * 0.03, t(DIVE.end) + 0.07 + i * 0.03);
                 // A layer's eye opens when it sees its first event of the action.
                 const first = TRACE.find((e) => e.layer === i);
-                const lit = i === 0 || !first ? 0 : p(first.at - 0.01, first.at + 0.02);
+                const lit = i === 0 || !first ? 0 : p(t(first.at) - 0.01, t(first.at) + 0.02);
                 return (
                   <g key={name} opacity={appear}>
                     <rect x={STACK.x + PAD} y={rowTop(i)} width={STACK.w - PAD * 2} height={ROW_H} rx={12} fill={color.accent} fillOpacity={0.03 + i * 0.035} />
@@ -383,20 +405,20 @@ export const Sandbox: React.FC<{cards: CaptionCard[]; observe?: boolean}> = ({ca
             {(() => {
               const first = traceY(TRACE[0]);
               const last = traceY(TRACE[TRACE.length - 1]);
-              const reach = p(TRACE[0].at, TRACE[TRACE.length - 1].at);
+              const reach = p(t(TRACE[0].at), t(TRACE[TRACE.length - 1].at));
               return <line x1={SPINE_X} y1={first} x2={SPINE_X} y2={first + (last - first) * reach} stroke={color.accent} strokeWidth={1.5} strokeDasharray="2 5" strokeLinecap="round" opacity={0.6} />;
             })()}
             {TRACE.map((e, i) => {
               const y = traceY(e);
               const from: Point = e.layer === 0 ? [STACK.x + STACK.w - PAD, rowMid(0)] : [EYE_X + 14, rowMid(e.layer)];
-              const t = p(e.at - TRACE_FLIGHT, e.at, ease);
-              const inFlight = t > 0 && t < 1;
+              const k = p(t(e.at) - TRACE_FLIGHT, t(e.at), ease);
+              const inFlight = k > 0 && k < 1;
               return (
                 <g key={`trace-${i}`}>
                   {inFlight ? (
-                    <circle cx={from[0] + (SPINE_X - from[0]) * t} cy={from[1] + (y - from[1]) * t} r={4} fill={color.accent} opacity={Math.min(1, Math.sin(t * Math.PI) * 2.5)} />
+                    <circle cx={from[0] + (SPINE_X - from[0]) * k} cy={from[1] + (y - from[1]) * k} r={4} fill={color.accent} opacity={Math.min(1, Math.sin(k * Math.PI) * 2.5)} />
                   ) : null}
-                  <TraceEntry y={y} kind={e.kind} text={e.text} appear={p(e.at, e.at + 0.03)} />
+                  <TraceEntry y={y} kind={e.kind} text={e.text} appear={p(t(e.at), t(e.at) + 0.04)} />
                 </g>
               );
             })}

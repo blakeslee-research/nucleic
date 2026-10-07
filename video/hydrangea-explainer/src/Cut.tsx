@@ -18,7 +18,7 @@ import {cuts, sceneFrames, sceneStarts, type Beat, type CutId} from './timeline'
 /** Each scene runs this many frames past its slot, cross-dissolving into the next. */
 const OVERLAP = 8;
 
-const SceneFor: React.FC<{beat: Beat; cut: CutId}> = ({beat, cut}) => {
+const SceneFor: React.FC<{beat: Beat; cut: CutId; prev?: Beat; next?: Beat}> = ({beat, cut, prev, next}) => {
   switch (beat.id) {
     case 'hook':
       return <Hook cards={beat.cards} />;
@@ -40,8 +40,10 @@ const SceneFor: React.FC<{beat: Beat; cut: CutId}> = ({beat, cut}) => {
     case 'scale':
       return <Scale cards={beat.cards} />;
     case 'sandbox':
-      // Only the full cut has room for the dive into a workspace's observed layers.
-      return <Sandbox cards={beat.cards} observe={cut === 'full'} />;
+      return <Sandbox cards={beat.cards} handOff={next?.id === 'layers'} />;
+    case 'layers':
+      // Dives out of the sandbox picture when it comes straight after it.
+      return <Sandbox cards={beat.cards} mode="layers" fromHosts={prev?.id === 'sandbox'} />;
     case 'end':
       return <End />;
   }
@@ -73,7 +75,7 @@ export const Cut: React.FC<CutProps> = ({cut}) => {
         return (
           <Sequence key={`${beat.id}-${i}`} from={starts[i]} durationInFrames={frames + (last ? 0 : OVERLAP)} name={beat.id}>
             <SceneLength.Provider value={frames}>
-              <SceneFor beat={beat} cut={cut} />
+              <SceneFor beat={beat} cut={cut} prev={beats[i - 1]} next={beats[i + 1]} />
             </SceneLength.Provider>
           </Sequence>
         );

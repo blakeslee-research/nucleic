@@ -15,7 +15,7 @@ To retime the video to a recorded read, set each beat's `seconds` (and caption `
 - If a name comes out wrong, replace just that word with IPA in quotes, e.g. `"/ˈbleɪksli/"` for Blakeslee or `"/haɪˈdreɪndʒə/"` for Hydrangea, and regenerate.
 - Tags are still unreliable at times. If a tag is spoken aloud or played as a sound, regenerate or drop that tag.
 
-## Full cut — 60.1s, 140 words
+## Full cut — 62.1s, 148 words
 
 | Time | Scene | Narration | Read time @150 wpm |
 |---|---|---|---|
@@ -27,8 +27,9 @@ To retime the video to a recorded read, set each beat's `seconds` (and caption `
 | 0:29.4–0:32.2 | boundary | It runs anywhere, even in the cloud. | 2.8s of 2.87s |
 | 0:32.2–0:37.3 | scale | Cloud machines join as the work grows, and Hydrangea spans all of them. | **5.2s — over the 5.1s slot** |
 | 0:37.3–0:44.3 | whole | Hydrangea records each agent as it runs: what it said, what it did, and everything it was working on. | **7.6s — over the 6.97s slot** |
-| 0:44.3–0:55.1 | sandbox | Agents are balanced across every machine, and each workspace they ask for runs on the right host for the job. Every action is observed, from the shell down to the kernel. | **12.4s — over the 10.8s slot** |
-| 0:55.1–1:00.1 | end | Hydrangea, so thought never stops. | 2.0s of 5s |
+| 0:44.3–0:50.6 | sandbox | Agents are balanced across every machine, and each workspace they ask for runs on the right host for the job. | **8.0s — over the 6.3s slot** |
+| 0:50.6–0:57.1 | layers | Every action is observed, from the shell down to the kernel, so agents can be trusted with real work. | **7.6s — over the 6.5s slot** |
+| 0:57.1–1:02.1 | end | Hydrangea, so thought never stops. | 2.0s of 5s |
 
 ### Eleven v4
 
@@ -49,12 +50,14 @@ Cloud machines join as the work grows, and Hydrangea spans all of them.
 
 Hydrangea records each agent as it runs: what it said, what it did, and everything it was working on.
 
-Agents are balanced across every machine, and each workspace they ask for runs on the right host for the job. Every action is observed, from the shell down to the kernel.
+Agents are balanced across every machine, and each workspace they ask for runs on the right host for the job.
+
+Every action is observed, from the shell down to the kernel, so agents can be trusted with real work.
 
 Hydrangea, so thought never stops.
 ```
 
-## 30-second cut — 30s, 40 words
+## 30-second cut — 30s, 42 words
 
 | Time | Scene | Narration | Read time @150 wpm |
 |---|---|---|---|
@@ -62,7 +65,7 @@ Hydrangea, so thought never stops.
 | 0:03.0–0:07.5 | hook | When a laptop closes, its agents stop. | 2.8s of 4.5s |
 | 0:07.5–0:11.5 | mesh | It connects every machine. | 1.6s of 4s |
 | 0:11.5–0:17.0 | whole | Every agent is recorded in full. | 2.4s of 5.5s |
-| 0:17.0–0:21.5 | sandbox | Every agent is sandboxed, placed and observed. | 2.8s of 4.5s |
+| 0:17.0–0:21.5 | layers | Every layer is observed, so agents can be trusted. | 3.6s of 4.5s |
 | 0:21.5–0:27.0 | heal | If a host goes down, another picks up in milliseconds. | 4.0s of 5.5s |
 | 0:27.0–0:30.0 | end | So thought never stops. | 1.6s of 3s |
 
@@ -77,7 +80,7 @@ It connects every machine. [long pause]
 
 Every agent is recorded in full. [long pause]
 
-Every agent is sandboxed, placed and observed. [long pause]
+Every layer is observed, so agents can be trusted. [short pause]
 
 If a host goes down, another picks up in milliseconds. [long pause]
 

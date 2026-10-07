@@ -23,7 +23,7 @@ export const End: React.FC = () => {
         <HydrangeaMark size={mark} bloom={p(0.02, 0.4)} />
         <div
           style={{
-            ...rise(0.28),
+            ...rise(0.14),
             marginTop: 34 * u,
             fontFamily: font.sans,
             fontWeight: 600,
@@ -34,7 +34,7 @@ export const End: React.FC = () => {
         >
           Hydrangea
         </div>
-        <div style={{...rise(0.4), marginTop: 14 * u, fontFamily: font.sans, fontWeight: 500, fontSize: 50 * u, letterSpacing: '-0.02em', color: color.inkSoft}}>
+        <div style={{...rise(0.26), marginTop: 14 * u, fontFamily: font.sans, fontWeight: 500, fontSize: 50 * u, letterSpacing: '-0.02em', color: color.inkSoft}}>
           So thought{' '}
           <span style={{backgroundImage: gradientText, WebkitBackgroundClip: 'text', backgroundClip: 'text', color: 'transparent', fontWeight: 600}}>
             never stops.
@@ -43,7 +43,7 @@ export const End: React.FC = () => {
       </AbsoluteFill>
       {/* The maker's mark, as in the website footer. */}
       <AbsoluteFill style={{justifyContent: 'flex-end', alignItems: 'center', paddingBottom: height * (orientation === 'portrait' ? 0.12 : 0.07)}}>
-        <BlakesleeLogo height={78 * u} style={rise(0.6)} />
+        <BlakesleeLogo height={78 * u} style={rise(0.46)} />
       </AbsoluteFill>
     </SceneShell>
   );

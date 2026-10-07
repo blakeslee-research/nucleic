@@ -7,7 +7,7 @@ import {FPS} from './theme';
 // Copy rules: one short line per scene, neutral voice (no "you/your"), nothing that
 // assumes a single laptop or a company — Hydrangea is for individuals and organisations.
 
-export type SceneId = 'hook' | 'intro' | 'mesh' | 'whole' | 'heal' | 'send' | 'boundary' | 'scale' | 'sandbox' | 'end';
+export type SceneId = 'hook' | 'intro' | 'mesh' | 'whole' | 'heal' | 'send' | 'boundary' | 'scale' | 'sandbox' | 'layers' | 'end';
 
 export type CaptionCard = {
   /** Seconds from the start of the scene. */
@@ -38,7 +38,8 @@ const LINES = {
   send: {at: 0, title: 'Agents run on', em: 'your infrastructure.'},
   boundary: {at: 0, title: 'Runs anywhere,', em: 'even in the cloud.'},
   scale: {at: 0, title: 'From a few machines', em: 'to a whole fleet.'},
-  sandbox: {at: 0, title: 'Sandboxed, placed,', em: 'and never unseen.'},
+  sandbox: {at: 0, title: 'Sandboxed, balanced,', em: 'and placed where it fits.'},
+  layers: {at: 0, title: 'Seen at every layer,', em: 'so agents can be trusted.'},
 } satisfies Record<string, CaptionCard>;
 
 
@@ -79,9 +80,17 @@ export const cuts: Record<CutId, Beat[]> = {
     },
     {
       id: 'sandbox',
-      seconds: fit('10:15'),
+      // Placeholder until re-recorded: the old 10:15 chunk covered this line and the next.
+      seconds: 6.3,
       cards: [LINES.sandbox],
-      vo: 'Agents are balanced across every machine, and each workspace they ask for runs on the right host for the job. Every action is observed, from the shell down to the kernel.',
+      vo: 'Agents are balanced across every machine, and each workspace they ask for runs on the right host for the job.',
+    },
+    {
+      id: 'layers',
+      // Placeholder until recorded.
+      seconds: 6.5,
+      cards: [LINES.layers],
+      vo: 'Every action is observed, from the shell down to the kernel, so agents can be trusted with real work.',
     },
     {id: 'end', seconds: 5, cards: [], vo: 'Hydrangea, so thought never stops.'},
   ],
@@ -90,7 +99,7 @@ export const cuts: Record<CutId, Beat[]> = {
     {id: 'hook', seconds: 4.5, cards: [LINES.hook], vo: 'When a laptop closes, its agents stop.'},
     {id: 'mesh', seconds: 4, cards: [LINES.mesh], vo: 'It connects every machine.'},
     {id: 'whole', seconds: 5.5, cards: [LINES.whole], vo: 'Every agent is recorded in full.'},
-    {id: 'sandbox', seconds: 4.5, cards: [LINES.sandbox], vo: 'Every agent is sandboxed, placed and observed.'},
+    {id: 'layers', seconds: 4.5, cards: [LINES.layers], vo: 'Every layer is observed, so agents can be trusted.'},
     {id: 'heal', seconds: 5.5, cards: [LINES.heal, {...LINES.healFast, at: 2.9}], vo: 'If a host goes down, another picks up in milliseconds.'},
     {id: 'end', seconds: 3, cards: [], vo: 'So thought never stops.'},
   ],
