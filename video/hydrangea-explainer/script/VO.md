@@ -15,7 +15,7 @@ To retime the video to a recorded read, set each beat's `seconds` (and caption `
 - If a name comes out wrong, replace just that word with IPA in quotes, e.g. `"/ˈbleɪksli/"` for Blakeslee or `"/haɪˈdreɪndʒə/"` for Hydrangea, and regenerate.
 - Tags are still unreliable at times. If a tag is spoken aloud or played as a sound, regenerate or drop that tag.
 
-## Full cut — 62.4s, 131 words
+## Full cut — 62.4s, 137 words
 
 | Time | Scene | Narration | Read time @150 wpm |
 |---|---|---|---|
@@ -27,7 +27,7 @@ To retime the video to a recorded read, set each beat's `seconds` (and caption `
 | 0:34.2–0:38.7 | boundary | It runs anywhere, even in the cloud. | 2.8s of 4.5s |
 | 0:38.7–0:44.7 | scale | Cloud machines join as the work grows, and Hydrangea spans all of them. | 5.2s of 6s |
 | 0:44.7–0:50.4 | whole | Hydrangea records each agent as it runs: what it said, what it did, and everything it was working on. | **7.6s — over the 5.7s slot** |
-| 0:50.4–0:57.4 | sandbox | Each agent is sandboxed on the right machine for the job, balancing the load. Risky steps need approval, and everything is logged. | **8.8s — over the 7s slot** |
+| 0:50.4–0:57.4 | sandbox | Agents are balanced across every machine, and each workspace they ask for runs on the right host for the job. Risky steps need approval, and everything is logged. | **11.2s — over the 7s slot** |
 | 0:57.4–1:02.4 | end | Hydrangea, so thought never stops. | 2.0s of 5s |
 
 ### Eleven v4
@@ -49,7 +49,7 @@ Cloud machines join as the work grows, and Hydrangea spans all of them.
 
 Hydrangea records each agent as it runs: what it said, what it did, and everything it was working on.
 
-Each agent is sandboxed on the right machine for the job, balancing the load. Risky steps need approval, and everything is logged.
+Agents are balanced across every machine, and each workspace they ask for runs on the right host for the job. Risky steps need approval, and everything is logged.
 
 Hydrangea, so thought never stops.
 ```

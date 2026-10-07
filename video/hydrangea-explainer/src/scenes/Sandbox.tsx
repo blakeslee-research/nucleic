@@ -1,56 +1,100 @@
 import {Easing, useCurrentFrame} from 'remotion';
-import {usePop, useProgress} from '../anim';
+import {bezierPoint, usePop, useProgress} from '../anim';
 import {Caption} from '../components/Caption';
 import type {Point} from '../components/Diagram';
 import {SceneShell} from '../components/SceneShell';
 import {Stage} from '../components/Stage';
 import {color, font} from '../theme';
 import type {CaptionCard} from '../timeline';
-import {lerpPoint} from './common';
+import {AgentBadge} from './common';
 
-// Hydrangea's control system in one beat: each agent is isolated in its own environment,
-// placed on the machine with room, risky actions wait for approval, and everything is logged.
+// Hydrangea's control system in one beat: agents are spread evenly across every machine; the
+// scratch workspaces they ask for (containers, VMs) are placed on whichever host suits the job;
+// a risky step waits for approval; and everything is logged.
 
 type SandboxKind = 'container' | 'linux' | 'mac';
-type HostId = 'desktop' | 'server';
+type HostId = 'laptop' | 'desktop' | 'server';
 
 const LABEL: Record<SandboxKind, string> = {container: 'container', linux: 'Linux VM', mac: 'macOS VM'};
 
-const HOSTS: Record<HostId, {x: number; label: string}> = {
-  desktop: {x: 40, label: 'Desktop'},
-  server: {x: 340, label: 'Server'},
+// What each host is good for, shown as a chip beside its name: macOS VMs need a Mac, and the
+// Linux box is where Linux VMs belong.
+const HOSTS: Record<HostId, {x: number; label: string; chip?: string}> = {
+  laptop: {x: 20, label: 'Laptop'},
+  desktop: {x: 230, label: 'Desktop', chip: 'macOS'},
+  server: {x: 440, label: 'Server', chip: 'Linux'},
 };
-const HOST = {y: 60, w: 260, h: 176};
-const TILE = {w: 104, h: 76};
+const HOST_ORDER: HostId[] = ['laptop', 'desktop', 'server'];
+const HOST = {y: 52, w: 180, h: 192};
+const TILE = {w: 72, h: 62};
 const SLOTS = 2;
-const slotAt = (host: HostId, slot: number): Point => [HOSTS[host].x + 20 + slot * (TILE.w + 12), HOST.y + 64];
+const slotAt = (host: HostId, slot: number): Point => [HOSTS[host].x + 13 + slot * (TILE.w + 10), HOST.y + 90];
 
-const JOBS: {host: HostId; slot: number; kind: SandboxKind}[] = [
-  {host: 'server', slot: 0, kind: 'container'},
-  {host: 'desktop', slot: 0, kind: 'linux'},
-  {host: 'server', slot: 1, kind: 'container'},
-  {host: 'desktop', slot: 1, kind: 'mac'},
+// Agents arrive round-robin, so every host ends up running the same number.
+const AGENTS_PER_HOST = 2;
+const AGENT_R = 11;
+const agentAt = (i: number): Point => {
+  const host = HOST_ORDER[i % HOST_ORDER.length];
+  const slot = Math.floor(i / HOST_ORDER.length);
+  return [HOSTS[host].x + 26 + slot * 30, HOST.y + 60];
+};
+const AGENT_COUNT = HOST_ORDER.length * AGENTS_PER_HOST;
+const ORIGIN: Point = [320, 4];
+const AGENT_START = 0.03;
+const AGENT_STEP = 0.03;
+const AGENT_FLIGHT = 0.08;
+const agentLanded = (i: number) => AGENT_START + i * AGENT_STEP + AGENT_FLIGHT;
+
+// Workspaces requested by agents, each placed on the host that suits it, which is often not
+// the agent's own: the laptop's agent gets its macOS VM on the Mac desktop, the desktop's agent
+// its Linux VM on the server; light containers stay close to home.
+const WORKSPACES: {agent: number; host: HostId; slot: number; kind: SandboxKind}[] = [
+  {agent: 0, host: 'desktop', slot: 0, kind: 'mac'},
+  {agent: 1, host: 'server', slot: 0, kind: 'linux'},
+  {agent: 2, host: 'server', slot: 1, kind: 'container'},
+  {agent: 3, host: 'laptop', slot: 0, kind: 'container'},
 ];
-const START = 0.03;
-const STEP = 0.07;
-const FLIGHT = 0.07;
-const ORIGIN: Point = [320, 22];
-const arrival = (i: number) => START + i * STEP + FLIGHT;
+const REQUEST_START = 0.3;
+const REQUEST_STEP = 0.06;
+const REQUEST_FLIGHT = 0.09;
+const requestAt = (i: number) => REQUEST_START + i * REQUEST_STEP;
+const placed = (i: number) => requestAt(i) + REQUEST_FLIGHT;
 const travel = Easing.bezier(0.45, 0, 0.25, 1);
 
-// One sandbox asks before a risky step, then gets the go-ahead.
-const GATED = 2;
-const ASK = 0.42;
-const APPROVED = 0.62;
+/** The route a request takes from its agent to its workspace, through the gap between the
+ *  agents and the workspace slots so it never crosses a host's name. */
+const requestCurve = (i: number): [Point, Point, Point, Point] => {
+  const w = WORKSPACES[i];
+  const a = agentAt(w.agent);
+  const [sx, sy] = slotAt(w.host, w.slot);
+  const lane = (a[1] + AGENT_R + sy) / 2;
+  return [[a[0], a[1] + AGENT_R], [a[0], lane + 4], [sx + TILE.w / 2, lane - 4], [sx + TILE.w / 2, sy]];
+};
+const curvePath = (c: [Point, Point, Point, Point]) => `M${c[0][0]},${c[0][1]} C${c[1][0]},${c[1][1]} ${c[2][0]},${c[2][1]} ${c[3][0]},${c[3][1]}`;
+const mix = (a: Point, b: Point, t: number): Point => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+/** The first `t` of a cubic curve (de Casteljau), so a dotted route can draw on behind its pulse. */
+const curveUpTo = ([p0, p1, p2, p3]: [Point, Point, Point, Point], t: number): [Point, Point, Point, Point] => {
+  const a = mix(p0, p1, t);
+  const b = mix(p1, p2, t);
+  const c = mix(p2, p3, t);
+  const d = mix(a, b, t);
+  const e = mix(b, c, t);
+  return [p0, a, d, mix(d, e, t)];
+};
+
+// One workspace asks before a risky step, then gets the go-ahead.
+const GATED = 1;
+const ASK = 0.52;
+const APPROVED = 0.68;
 
 // The activity ledger: one row per event, in the order they happen.
 type LedgerKind = 'start' | 'ask' | 'ok';
 const LEDGER: {at: number; kind: LedgerKind}[] = [
-  ...JOBS.map((_, i) => ({at: arrival(i), kind: 'start' as const})),
+  ...WORKSPACES.map((_, i) => ({at: placed(i), kind: 'start' as const})),
   {at: ASK, kind: 'ask'},
   {at: APPROVED, kind: 'ok'},
 ];
-const LEDGER_BOX = {x: 40, y: 256, w: 560, h: 92};
+const LEDGER_BOX = {x: 20, y: 262, w: 600, h: 86};
 
 const SandboxIcon: React.FC<{kind: SandboxKind}> = ({kind}) => {
   const common = {fill: 'none', stroke: color.ink, strokeWidth: 1.6, strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const};
@@ -118,14 +162,14 @@ const SandboxTile: React.FC<{at: Point; kind: SandboxKind; appear: number; frame
       transform={`translate(${at[0] + TILE.w / 2} ${at[1] + TILE.h / 2}) scale(${0.85 + 0.15 * appear}) translate(${-TILE.w / 2} ${-TILE.h / 2})`}
       opacity={Math.min(1, appear * 1.5)}
     >
-      <rect width={TILE.w} height={TILE.h} rx={12} fill={color.panel} stroke={color.accent} strokeWidth={1.5} strokeDasharray="5 4" />
-      <g transform={`translate(${TILE.w / 2 - 12} 10)`}>
+      <rect width={TILE.w} height={TILE.h} rx={11} fill={color.panel} stroke={color.accent} strokeWidth={1.5} strokeDasharray="5 4" />
+      <g transform={`translate(${TILE.w / 2 - 12} 7)`}>
         <SandboxIcon kind={kind} />
       </g>
-      <text x={TILE.w / 2} y={50} textAnchor="middle" fontFamily={font.mono} fontSize={11} fill={color.inkSoft}>
+      <text x={TILE.w / 2} y={44} textAnchor="middle" fontFamily={font.mono} fontSize={10.5} fill={color.inkSoft}>
         {LABEL[kind]}
       </text>
-      <rect x={18} y={60} width={(TILE.w - 36) * load} height={3.4} rx={1.7} fill={color.accent} opacity={working * 0.85} />
+      <rect x={14} y={51} width={(TILE.w - 28) * load} height={3.2} rx={1.6} fill={color.accent} opacity={working * 0.85} />
     </g>
   );
 };
@@ -147,53 +191,89 @@ export const Sandbox: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
   const pop = usePop();
   const ask = p(ASK, ASK + 0.04, Easing.out(Easing.back(2)));
   const ok = p(APPROVED, APPROVED + 0.04, Easing.out(Easing.back(2)));
-  const gatedAt = slotAt(JOBS[GATED].host, JOBS[GATED].slot);
+  const gated = WORKSPACES[GATED];
+  const gatedAt = slotAt(gated.host, gated.slot);
 
   return (
     <SceneShell>
       <Caption cards={cards} />
       <Stage>
-        {(Object.keys(HOSTS) as HostId[]).map((host, h) => {
-          const x = HOSTS[host].x;
+        {HOST_ORDER.map((host, h) => {
+          const {x, label, chip} = HOSTS[host];
           const enter = pop(h * 0.03, 16);
-          // Each sandbox that lands here eases the capacity meter up by one slot.
-          const filled = JOBS.reduce((n, j, i) => (j.host === host ? n + p(arrival(i), arrival(i) + 0.05) : n), 0);
+          // Each workspace placed here eases the capacity meter up by one slot.
+          const filled = WORKSPACES.reduce((n, w, i) => (w.host === host ? n + p(placed(i), placed(i) + 0.05) : n), 0);
+          const chipW = chip ? chip.length * 6.6 + 14 : 0;
           return (
             <g key={host} opacity={Math.min(1, enter * 1.4)} transform={`translate(0 ${(1 - Math.min(1, enter)) * 12})`}>
               <rect x={x} y={HOST.y} width={HOST.w} height={HOST.h} rx={18} fill={color.panel} stroke={color.line} style={{filter: 'drop-shadow(0 10px 18px rgba(40,30,50,.08))'}} />
-              <text x={x + 20} y={HOST.y + 30} fontFamily={font.mono} fontSize={13} fill={color.inkSoft}>
-                {HOSTS[host].label}
+              <text x={x + 16} y={HOST.y + 28} fontFamily={font.mono} fontSize={13} fill={color.inkSoft}>
+                {label}
               </text>
-              <rect x={x + 150} y={HOST.y + 22} width={90} height={7} rx={3.5} fill={color.panel2} />
-              <rect x={x + 150} y={HOST.y + 22} width={(90 * filled) / SLOTS} height={7} rx={3.5} fill={color.accent} />
+              {chip ? (
+                <g transform={`translate(${x + HOST.w - 16 - chipW} ${HOST.y + 15})`}>
+                  <rect width={chipW} height={18} rx={9} fill={color.panel2} />
+                  <text x={chipW / 2} y={12.5} textAnchor="middle" fontFamily={font.mono} fontSize={10.5} fill={color.inkSoft}>
+                    {chip}
+                  </text>
+                </g>
+              ) : null}
               {Array.from({length: SLOTS}, (_, slot) => {
                 const [sx, sy] = slotAt(host, slot);
-                return <rect key={slot} x={sx} y={sy} width={TILE.w} height={TILE.h} rx={12} fill="none" stroke={color.line2} strokeWidth={1.2} />;
+                return <rect key={slot} x={sx} y={sy} width={TILE.w} height={TILE.h} rx={11} fill="none" stroke={color.line2} strokeWidth={1.2} />;
               })}
+              <rect x={x + 16} y={HOST.y + HOST.h - 22} width={HOST.w - 32} height={6} rx={3} fill={color.panel2} />
+              <rect x={x + 16} y={HOST.y + HOST.h - 22} width={((HOST.w - 32) * filled) / SLOTS} height={6} rx={3} fill={color.accent} />
             </g>
           );
         })}
-        {JOBS.map((job, i) => (
+        {/* Each request's route, left faintly in place: an agent keeps using a workspace that may
+            live on another machine. */}
+        {WORKSPACES.map((_, i) => {
+          const drawn = p(requestAt(i), placed(i), travel);
+          return drawn > 0 ? (
+            <path
+              key={`route-${i}`}
+              d={curvePath(curveUpTo(requestCurve(i), drawn))}
+              fill="none"
+              stroke={color.accent}
+              strokeWidth={1.5}
+              strokeDasharray="2 5"
+              strokeLinecap="round"
+              opacity={0.55}
+            />
+          ) : null;
+        })}
+        {WORKSPACES.map((w, i) => (
           <SandboxTile
             key={i}
-            at={slotAt(job.host, job.slot)}
-            kind={job.kind}
-            appear={p(arrival(i) - 0.01, arrival(i) + 0.06)}
+            at={slotAt(w.host, w.slot)}
+            kind={w.kind}
+            appear={p(placed(i) - 0.01, placed(i) + 0.06)}
             frame={frame}
             seed={i}
             paused={i === GATED ? ask * (1 - ok) : 0}
           />
         ))}
         <GateBadge at={[gatedAt[0] + TILE.w - 4, gatedAt[1] + 4]} ask={ask} ok={ok} frame={frame} />
-        {JOBS.map((job, i) => {
-          const t = p(START + i * STEP, arrival(i), travel);
+        {/* Agents settling onto the hosts, and those flying in. */}
+        {Array.from({length: AGENT_COUNT}, (_, i) => {
+          const start = AGENT_START + i * AGENT_STEP;
+          const t = p(start, agentLanded(i), travel);
+          if (t <= 0) return null;
+          const to = agentAt(i);
+          const at: Point = [ORIGIN[0] + (to[0] - ORIGIN[0]) * t, ORIGIN[1] + (to[1] - ORIGIN[1]) * t];
+          return <AgentBadge key={`agent-${i}`} at={at} r={AGENT_R} opacity={Math.min(1, t * 3)} />;
+        })}
+        {/* A request in flight: a small pulse riding the route to where its workspace will run. */}
+        {WORKSPACES.map((_, i) => {
+          const t = p(requestAt(i), placed(i), travel);
           if (t <= 0 || t >= 1) return null;
-          const [sx, sy] = slotAt(job.host, job.slot);
-          const [x, y] = lerpPoint(ORIGIN, [sx + TILE.w / 2, sy + TILE.h / 2], t);
+          const [x, y] = bezierPoint(...requestCurve(i), t);
           return (
-            <g key={`t-${i}`} transform={`translate(${x - 15} ${y - 12})`} opacity={Math.min(1, Math.sin(t * Math.PI) * 2.5)}>
-              <path d="M6 0h18a6 6 0 0 1 6 6v8a6 6 0 0 1-6 6H12l-5 4.5V20H6a6 6 0 0 1-6-6V6a6 6 0 0 1 6-6z" fill={color.accent} />
-              <path d="M8 7.5h14M8 12.5h9" stroke="#fff" strokeWidth={1.8} strokeLinecap="round" />
+            <g key={`req-${i}`} opacity={Math.min(1, Math.sin(t * Math.PI) * 2.5)}>
+              <circle cx={x} cy={y} r={9} fill={color.accent} opacity={0.18} />
+              <circle cx={x} cy={y} r={4.5} fill={color.accent} />
             </g>
           );
         })}
@@ -209,8 +289,8 @@ export const Sandbox: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
             return (
               <LedgerRow
                 key={i}
-                x={LEDGER_BOX.x + 52 + col * 172}
-                y={LEDGER_BOX.y + 30 + line * 32}
+                x={LEDGER_BOX.x + 52 + col * 182}
+                y={LEDGER_BOX.y + 28 + line * 30}
                 kind={row.kind}
                 appear={p(row.at, row.at + 0.05)}
               />

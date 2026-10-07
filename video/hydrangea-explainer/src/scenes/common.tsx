@@ -1,3 +1,4 @@
+import {useId} from 'react';
 import {color, font} from '../theme';
 import {Hex, type Point} from '../components/Diagram';
 
@@ -46,4 +47,32 @@ export const lerpPoint = (a: Point, b: Point, t: number): Point => [a[0] + (b[0]
 export const rand = (seed: number) => {
   const x = Math.sin(seed * 127.1 + 311.7) * 43758.5453;
   return x - Math.floor(x);
+};
+
+/**
+ * An agent, drawn as a person: head and shoulders in a disc, cropped by its edge the way Apple's
+ * person.crop.circle is. `halo` adds a soft ring, used while an agent is live and on the move.
+ */
+export const AgentBadge: React.FC<{at: Point; r?: number; opacity?: number; scale?: number; halo?: number}> = ({
+  at,
+  r = 17,
+  opacity = 1,
+  scale = 1,
+  halo = 0,
+}) => {
+  const clipId = `agent-${useId().replace(/[^a-zA-Z0-9]/g, '')}`;
+  const k = r / 17;
+  return (
+    <g transform={`translate(${at[0]} ${at[1]}) scale(${scale})`} opacity={opacity}>
+      {halo > 0 ? <circle r={r * 1.65} fill={color.accent} opacity={0.16 * halo} /> : null}
+      <clipPath id={clipId}>
+        <circle r={r} />
+      </clipPath>
+      <circle r={r} fill={color.accent} />
+      <g clipPath={`url(#${clipId})`} fill="#fff">
+        <circle cy={-4.5 * k} r={6 * k} />
+        <ellipse cy={15 * k} rx={12 * k} ry={10 * k} />
+      </g>
+    </g>
+  );
 };

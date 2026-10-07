@@ -71,7 +71,7 @@ export const cuts: Record<CutId, Beat[]> = {
       id: 'sandbox',
       seconds: 7,
       cards: [LINES.sandbox],
-      vo: 'Each agent is sandboxed on the right machine for the job, balancing the load. Risky steps need approval, and everything is logged.',
+      vo: 'Agents are balanced across every machine, and each workspace they ask for runs on the right host for the job. Risky steps need approval, and everything is logged.',
     },
     {id: 'end', seconds: 5, cards: [], vo: 'Hydrangea, so thought never stops.'},
   ],

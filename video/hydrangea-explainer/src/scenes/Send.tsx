@@ -1,4 +1,3 @@
-import {useId} from 'react';
 import {Easing, useCurrentFrame} from 'remotion';
 import {useProgress, useSceneLength} from '../anim';
 import {Caption} from '../components/Caption';
@@ -7,7 +6,7 @@ import {SceneShell} from '../components/SceneShell';
 import {Stage} from '../components/Stage';
 import {FPS, color} from '../theme';
 import type {CaptionCard} from '../timeline';
-import {lerpPoint} from './common';
+import {AgentBadge, lerpPoint} from './common';
 
 const travel = Easing.bezier(0.45, 0, 0.25, 1);
 
@@ -28,28 +27,6 @@ const ChatToken: React.FC<{at: Point; opacity: number}> = ({at, opacity}) => (
     <path d="M8 7.5h14M8 12.5h9" stroke="#fff" strokeWidth={1.8} strokeLinecap="round" />
   </g>
 );
-
-/**
- * The running agent itself, as a person: head and shoulders in a disc, cropped by its edge the
- * way Apple's person.crop.circle is. A soft halo marks it as live while it moves.
- */
-const AgentToken: React.FC<{at: Point; opacity: number}> = ({at, opacity}) => {
-  const clipId = `agent-${useId().replace(/[^a-zA-Z0-9]/g, '')}`;
-  const r = 17;
-  return (
-    <g transform={`translate(${at[0]} ${at[1]})`} opacity={opacity}>
-      <circle r={28} fill={color.accent} opacity={0.16} />
-      <clipPath id={clipId}>
-        <circle r={r} />
-      </clipPath>
-      <circle r={r} fill={color.accent} />
-      <g clipPath={`url(#${clipId})`} fill="#fff">
-        <circle cy={-4.5} r={6} />
-        <ellipse cy={15} rx={12} ry={10} />
-      </g>
-    </g>
-  );
-};
 
 // The laptop's own session is marked for transfer, its route previewed, then it moves.
 // Timings below are fractions of an 11 s span of action, independent of the scene's slot, so
@@ -131,7 +108,7 @@ export const Send: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
           );
         })}
         {handoff > 0 && handoff < 1 ? (
-          <AgentToken at={lerpPoint(MESH.laptop.at, MESH.desktop.at, handoff)} opacity={Math.min(1, Math.sin(handoff * Math.PI) * 2.5)} />
+          <AgentBadge at={lerpPoint(MESH.laptop.at, MESH.desktop.at, handoff)} opacity={Math.min(1, Math.sin(handoff * Math.PI) * 2.5)} halo={1} />
         ) : null}
         {JOBS.map((job, i) => {
           const t = p(job.start, job.start + TRIP, travel);
