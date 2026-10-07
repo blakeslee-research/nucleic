@@ -40,7 +40,8 @@ const SceneFor: React.FC<{beat: Beat; cut: CutId}> = ({beat, cut}) => {
     case 'scale':
       return <Scale cards={beat.cards} />;
     case 'sandbox':
-      return <Sandbox cards={beat.cards} />;
+      // Only the full cut has room for the dive into a workspace's observed layers.
+      return <Sandbox cards={beat.cards} observe={cut === 'full'} />;
     case 'end':
       return <End />;
   }

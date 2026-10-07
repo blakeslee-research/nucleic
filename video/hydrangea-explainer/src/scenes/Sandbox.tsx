@@ -1,3 +1,4 @@
+import {useId} from 'react';
 import {Easing, useCurrentFrame} from 'remotion';
 import {bezierPoint, usePop, useProgress} from '../anim';
 import {Caption} from '../components/Caption';
@@ -5,12 +6,14 @@ import type {Point} from '../components/Diagram';
 import {SceneShell} from '../components/SceneShell';
 import {Stage} from '../components/Stage';
 import {color, font} from '../theme';
+import {DIAGRAM} from '../layout';
 import type {CaptionCard} from '../timeline';
 import {AgentBadge} from './common';
 
-// Hydrangea's control system in one beat: agents are spread evenly across every machine; the
-// scratch workspaces they ask for (containers, VMs) are placed on whichever host suits the job;
-// a risky step waits for approval; and everything is logged.
+// Hydrangea's control system in one beat: agents are spread evenly across every machine, and the
+// scratch workspaces they ask for (containers, VMs) are placed on whichever host suits the job.
+// In the full cut the view then dives into one workspace to show it observed at every layer,
+// from the shell down to the kernel.
 
 type SandboxKind = 'container' | 'linux' | 'mac';
 type HostId = 'laptop' | 'desktop' | 'server';
@@ -82,19 +85,30 @@ const curveUpTo = ([p0, p1, p2, p3]: [Point, Point, Point, Point], t: number): [
   return [p0, a, d, mix(d, e, t)];
 };
 
-// One workspace asks before a risky step, then gets the go-ahead.
-const GATED = 1;
-const ASK = 0.52;
-const APPROVED = 0.68;
-
-// The activity ledger: one row per event, in the order they happen.
-type LedgerKind = 'start' | 'ask' | 'ok';
-const LEDGER: {at: number; kind: LedgerKind}[] = [
-  ...WORKSPACES.map((_, i) => ({at: placed(i), kind: 'start' as const})),
-  {at: ASK, kind: 'ask'},
-  {at: APPROVED, kind: 'ok'},
-];
+// The activity ledger: a row as each workspace starts.
+const LEDGER = WORKSPACES.map((_, i) => ({at: placed(i)}));
 const LEDGER_BOX = {x: 20, y: 262, w: 600, h: 86};
+
+// The dive: into the Linux VM, which opens into the layers it runs on, each one observed.
+const DIVE_INTO = 1;
+const DIVE = {start: 0.58, end: 0.68};
+const ease = Easing.bezier(0.45, 0, 0.25, 1);
+const LAYERS = ['Agent', 'Shell', 'System', 'Kernel'] as const;
+const STACK = {x: 56, y: 22, w: 268, h: 340};
+const LAYER_H = 74;
+const layerY = (i: number) => STACK.y + 26 + i * (LAYER_H + 8);
+// Taps light from the shell down to the kernel, as the narration says it.
+const TAP_AT = [0, 0.71, 0.76, 0.81];
+type EventKind = 'command' | 'process' | 'file' | 'network';
+const EVENTS: {layer: number; kind: EventKind; at: number}[] = [
+  {layer: 1, kind: 'command', at: 0.73},
+  {layer: 2, kind: 'process', at: 0.78},
+  {layer: 3, kind: 'file', at: 0.83},
+  {layer: 3, kind: 'network', at: 0.87},
+  {layer: 1, kind: 'command', at: 0.91},
+];
+const EVENT_FLIGHT = 0.04;
+const LOG = {x: 372, y: 62, w: 220, h: 260};
 
 const SandboxIcon: React.FC<{kind: SandboxKind}> = ({kind}) => {
   const common = {fill: 'none', stroke: color.ink, strokeWidth: 1.6, strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const};
@@ -128,25 +142,6 @@ const SandboxIcon: React.FC<{kind: SandboxKind}> = ({kind}) => {
   }
 };
 
-/** A shield badge: amber "?" while waiting for approval, green tick once given. */
-const GateBadge: React.FC<{at: Point; ask: number; ok: number; frame: number}> = ({at, ask, ok, frame}) => {
-  const waiting = ask > 0 && ok < 1;
-  const ring = (frame / 18) % 1;
-  return (
-    <g transform={`translate(${at[0]} ${at[1]}) scale(${Math.max(ask, ok)})`}>
-      {waiting ? <circle r={11 + ring * 9} fill="none" stroke={color.amber} strokeWidth={1.4} opacity={(1 - ring) * 0.7 * (1 - ok)} /> : null}
-      <path d="M0 -12l9 3.5v5.5c0 6-4 9.5-9 11.5c-5-2-9-5.5-9-11.5v-5.5z" fill={ok > 0.5 ? color.green : color.amber} />
-      {ok > 0.5 ? (
-        <path d="M-4 0.5l2.8 2.8l5.4 -5.4" fill="none" stroke="#fff" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" />
-      ) : (
-        <text y={4.5} textAnchor="middle" fontFamily={font.sans} fontWeight={700} fontSize={12} fill="#fff">
-          ?
-        </text>
-      )}
-    </g>
-  );
-};
-
 const SandboxTile: React.FC<{at: Point; kind: SandboxKind; appear: number; frame: number; seed: number; paused: number}> = ({
   at,
   kind,
@@ -174,30 +169,75 @@ const SandboxTile: React.FC<{at: Point; kind: SandboxKind; appear: number; frame
   );
 };
 
-/** One ledger row: an icon for the kind of event, and a grey bar standing in for its detail. */
-const LedgerRow: React.FC<{x: number; y: number; kind: LedgerKind; appear: number}> = ({x, y, kind, appear}) => {
-  const tint = kind === 'ask' ? color.amber : kind === 'ok' ? color.green : color.accent;
+/** One ledger row: a dot, and a grey bar standing in for its detail. */
+const LedgerRow: React.FC<{x: number; y: number; appear: number}> = ({x, y, appear}) => (
+  <g opacity={appear} transform={`translate(${x + (1 - appear) * 12} ${y})`}>
+    <circle cx={6} cy={0} r={5} fill={color.accent} opacity={0.9} />
+    <rect x={18} y={-2.5} width={74} height={5} rx={2.5} fill={color.line} />
+  </g>
+);
+
+/** An eye: the mark of a layer being observed. `lit` opens it and sends a ring off it. */
+const EyeTap: React.FC<{at: Point; lit: number; frame: number}> = ({at, lit, frame}) => {
+  const ring = (frame / 24) % 1;
   return (
-    <g opacity={appear} transform={`translate(${x + (1 - appear) * 12} ${y})`}>
-      <circle cx={6} cy={0} r={5} fill={tint} opacity={0.9} />
-      <rect x={18} y={-2.5} width={kind === 'start' ? 74 : 54} height={5} rx={2.5} fill={color.line} />
+    <g transform={`translate(${at[0]} ${at[1]})`}>
+      {lit > 0.5 ? <circle r={12 + ring * 8} fill="none" stroke={color.accent} strokeWidth={1.2} opacity={(1 - ring) * 0.5 * lit} /> : null}
+      <circle r={13} fill={color.panel} stroke={lit > 0 ? color.accent : color.line} strokeWidth={1.3} />
+      <path d="M-8 0c2.6-4.2 5.3-5.6 8-5.6s5.4 1.4 8 5.6c-2.6 4.2-5.3 5.6-8 5.6s-5.4-1.4-8-5.6z" fill="none" stroke={lit > 0 ? color.accent : color.inkFaint} strokeWidth={1.4} strokeLinejoin="round" />
+      <circle r={2.6 * (0.4 + 0.6 * lit)} fill={lit > 0 ? color.accent : color.inkFaint} />
     </g>
   );
 };
 
-export const Sandbox: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
+/** A log entry from the observed workspace: a type chip and a grey bar for the detail. */
+const EventRow: React.FC<{y: number; kind: EventKind; appear: number}> = ({y, kind, appear}) => {
+  const w = kind.length * 6.6 + 16;
+  return (
+    <g opacity={appear} transform={`translate(${LOG.x + 16 + (1 - appear) * 14} ${y})`}>
+      <rect y={-9} width={w} height={18} rx={9} fill={color.panel2} stroke={color.accent} strokeOpacity={0.35} />
+      <text x={w / 2} y={3.8} textAnchor="middle" fontFamily={font.mono} fontSize={10.5} fill={color.accentDeep}>
+        {kind}
+      </text>
+      <rect x={w + 10} y={-2.5} width={LOG.w - 32 - w - 10} height={5} rx={2.5} fill={color.line} />
+    </g>
+  );
+};
+
+/** `observe` adds the dive into one workspace's layers (the full cut has room for it). */
+export const Sandbox: React.FC<{cards: CaptionCard[]; observe?: boolean}> = ({cards, observe = false}) => {
   const frame = useCurrentFrame();
   const p = useProgress();
   const pop = usePop();
-  const ask = p(ASK, ASK + 0.04, Easing.out(Easing.back(2)));
-  const ok = p(APPROVED, APPROVED + 0.04, Easing.out(Easing.back(2)));
-  const gated = WORKSPACES[GATED];
-  const gatedAt = slotAt(gated.host, gated.slot);
+  const dive = observe ? p(DIVE.start, DIVE.end, ease) : 0;
+  const target = WORKSPACES[DIVE_INTO];
+  const [tx, ty] = slotAt(target.host, target.slot);
+  const focus: Point = [tx + TILE.w / 2, ty + TILE.h / 2];
+  const zoom = 1 + 2.2 * dive;
+  const hostView = observe ? 1 - p(DIVE.start + 0.04, DIVE.end) : 1;
+  const stack = observe ? p(DIVE.start + 0.05, DIVE.end + 0.03, ease) : 0;
+  // Unique per player: the web embed can put several on one page.
+  const clipId = `sandbox-dive-${useId().replace(/[^a-zA-Z0-9]/g, '')}`;
+  const inset = -60 + 76 * dive;
 
   return (
     <SceneShell>
       <Caption cards={cards} />
       <Stage>
+        {/* The zoom stays inside the diagram's box rather than spilling over the caption, with
+            feathered edges so the box itself never shows. */}
+        <filter id={`${clipId}-soft`} x="-10%" y="-10%" width="120%" height="120%">
+          <feGaussianBlur stdDeviation={14} />
+        </filter>
+        <mask id={clipId} maskUnits="userSpaceOnUse" x={-120} y={-120} width={DIAGRAM.w + 240} height={DIAGRAM.h + 240}>
+          {/* Starts wide enough to cut nothing, closing in as the zoom grows. */}
+          <rect x={inset} y={inset} width={DIAGRAM.w - 2 * inset} height={DIAGRAM.h - 2 * inset} fill="#fff" filter={`url(#${clipId}-soft)`} />
+        </mask>
+        <g mask={dive > 0 ? `url(#${clipId})` : undefined}>
+        <g
+          opacity={hostView}
+          transform={`translate(${focus[0] + (320 - focus[0]) * dive} ${focus[1] + (200 - focus[1]) * dive}) scale(${zoom}) translate(${-focus[0]} ${-focus[1]})`}
+        >
         {HOST_ORDER.map((host, h) => {
           const {x, label, chip} = HOSTS[host];
           const enter = pop(h * 0.03, 16);
@@ -252,10 +292,9 @@ export const Sandbox: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
             appear={p(placed(i) - 0.01, placed(i) + 0.06)}
             frame={frame}
             seed={i}
-            paused={i === GATED ? ask * (1 - ok) : 0}
+            paused={0}
           />
         ))}
-        <GateBadge at={[gatedAt[0] + TILE.w - 4, gatedAt[1] + 4]} ask={ask} ok={ok} frame={frame} />
         {/* Agents settling onto the hosts, and those flying in. */}
         {Array.from({length: AGENT_COUNT}, (_, i) => {
           const start = AGENT_START + i * AGENT_STEP;
@@ -291,12 +330,56 @@ export const Sandbox: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
                 key={i}
                 x={LEDGER_BOX.x + 52 + col * 182}
                 y={LEDGER_BOX.y + 28 + line * 30}
-                kind={row.kind}
                 appear={p(row.at, row.at + 0.05)}
               />
             );
           })}
         </g>
+        </g>
+        </g>
+        {stack > 0 ? (
+          <g opacity={stack}>
+            {/* The workspace, opened up: the layers it runs on, top to bottom, each a shade deeper. */}
+            <g transform={`translate(${STACK.x + STACK.w / 2} ${STACK.y + STACK.h / 2}) scale(${0.9 + 0.1 * stack}) translate(${-STACK.x - STACK.w / 2} ${-STACK.y - STACK.h / 2})`}>
+              <rect x={STACK.x} y={STACK.y} width={STACK.w} height={STACK.h} rx={18} fill={color.panel} stroke={color.accent} strokeWidth={1.5} strokeDasharray="6 5" />
+              {LAYERS.map((name, i) => {
+                const y = layerY(i);
+                const appear = p(DIVE.end - 0.01 + i * 0.015, DIVE.end + 0.05 + i * 0.015);
+                const lit = i === 0 ? 0 : p(TAP_AT[i], TAP_AT[i] + 0.03);
+                return (
+                  <g key={name} opacity={appear}>
+                    <rect x={STACK.x + 14} y={y - 2} width={STACK.w - 28} height={LAYER_H - 6} rx={12} fill={color.accent} fillOpacity={0.03 + i * 0.035} />
+                    {i === 0 ? <AgentBadge at={[STACK.x + 46, y + LAYER_H / 2 - 5]} r={15} /> : null}
+                    <text x={STACK.x + (i === 0 ? 72 : 34)} y={y + LAYER_H / 2 + 1} fontFamily={font.sans} fontWeight={600} fontSize={17} fill={color.ink}>
+                      {name}
+                    </text>
+                    {i > 0 ? <EyeTap at={[STACK.x + STACK.w - 44, y + LAYER_H / 2 - 5]} lit={lit} frame={frame} /> : null}
+                  </g>
+                );
+              })}
+            </g>
+            {/* One log, fed from every layer. */}
+            <rect x={LOG.x} y={LOG.y} width={LOG.w} height={LOG.h} rx={14} fill={color.panel} stroke={color.line} />
+            <g transform={`translate(${LOG.x + 18} ${LOG.y + 24})`} fill="none" stroke={color.inkSoft} strokeWidth={1.5} strokeLinecap="round">
+              <path d="M0 -8h12M0 -2h12M0 4h8" />
+            </g>
+            {EVENTS.map((ev, i) => {
+              const from: Point = [STACK.x + STACK.w - 30, layerY(ev.layer) + LAYER_H / 2 - 5];
+              const rowY = LOG.y + 58 + i * 42;
+              const to: Point = [LOG.x, rowY];
+              const t = p(ev.at - EVENT_FLIGHT, ev.at, ease);
+              const inFlight = t > 0 && t < 1;
+              return (
+                <g key={`ev-${i}`}>
+                  {inFlight ? (
+                    <circle cx={from[0] + (to[0] - from[0]) * t} cy={from[1] + (to[1] - from[1]) * t} r={4} fill={color.accent} opacity={Math.min(1, Math.sin(t * Math.PI) * 2.5)} />
+                  ) : null}
+                  <EventRow y={rowY} kind={ev.kind} appear={p(ev.at, ev.at + 0.04)} />
+                </g>
+              );
+            })}
+          </g>
+        ) : null}
       </Stage>
     </SceneShell>
   );

@@ -13,7 +13,7 @@ Copy rules:
 
 | Cut | Length | Story |
 |---|---|---|
-| `full` | 60.1 s | "Meet Hydrangea" title → hook → mesh → continuity → your infrastructure (agent handoff) → runs anywhere, even in the cloud → the cloud grows to a fleet → record → sandboxed, placed, never unseen (isolation, placement, approvals, audit log) → end card |
+| `full` | 60.1 s | "Meet Hydrangea" title → hook → mesh → continuity → your infrastructure (agent handoff) → runs anywhere, even in the cloud → the cloud grows to a fleet → record → sandboxed, placed, never unseen (agents balanced across hosts, workspaces placed by fit, then a dive into one workspace observed from shell to kernel) → end card |
 | `short` | 30 s | title → hook → mesh → record → never unseen → continuity → end card |
 
 Branding is Hydrangea's throughout: its mark (`public/hydrangea-mark.svg`: the flower head of the hydrangea.blakeslee.xyz favicon in its light-scheme colours, without the stem and with an extra ring; regenerate with `node scripts/make-hydrangea-mark.mjs`) and wordmark appear on the "Meet Hydrangea" title card, as a corner watermark with a "Blakeslee Research" byline from the second beat on, and on the end card above the Blakeslee Research wordmark (`public/blakeslee-research.svg`, copied from `website/` and recoloured to the corner byline's gray, `color.inkFaint` `#8b8590`). Nucleic is not mentioned anywhere in the video.
