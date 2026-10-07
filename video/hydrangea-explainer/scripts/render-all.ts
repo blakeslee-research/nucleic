@@ -78,7 +78,7 @@ const writeVoScript = async () => {
       return `| ${clock(start)}–${clock(start + beat.seconds)} | ${beat.id} | ${beat.vo} | ${fit} |`;
     });
     return [
-      `## ${cut === 'full' ? 'Full cut' : '30-second cut'} — ${total}s, ${allWords} words`,
+      `## ${cut === 'full' ? 'Full cut' : '30-second cut'} — ${Math.round(total * 10) / 10}s, ${allWords} words`,
       '',
       '| Time | Scene | Narration | Read time @150 wpm |',
       '|---|---|---|---|',

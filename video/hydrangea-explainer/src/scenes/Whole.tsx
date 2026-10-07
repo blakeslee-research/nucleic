@@ -1,10 +1,10 @@
 import {useCurrentFrame} from 'remotion';
-import {bezierPoint, useProgress} from '../anim';
+import {bezierPoint, useProgress, useSceneLength} from '../anim';
 import {Caption} from '../components/Caption';
 import {Hex, type Point} from '../components/Diagram';
 import {SceneShell} from '../components/SceneShell';
 import {Stage} from '../components/Stage';
-import {color, font} from '../theme';
+import {FPS, color, font} from '../theme';
 import type {CaptionCard} from '../timeline';
 
 const ROWS = [
@@ -43,9 +43,16 @@ const curve = (y: number, i: number): [Point, Point, Point, Point] => {
 };
 
 /** Session records crystallising into the permanent, sealed lattice. */
-export const Whole: React.FC<{cards: CaptionCard[]; fillSpeed?: number}> = ({cards, fillSpeed = 1}) => {
+/**
+ * `actionSeconds` pins the animation to a fixed span instead of the scene's slot, so a shorter
+ * slot trims the hold at the end without speeding up the rows.
+ */
+export const Whole: React.FC<{cards: CaptionCard[]; fillSpeed?: number; actionSeconds?: number}> = ({cards, fillSpeed = 1, actionSeconds}) => {
   const frame = useCurrentFrame();
-  const p = useProgress();
+  const length = useSceneLength();
+  const progress = useProgress();
+  const k = actionSeconds ? (actionSeconds * FPS) / length : 1;
+  const p: typeof progress = (from, to, easing) => progress(from * k, to * k, easing);
   // Records only stream once the lattice they land in has started to form.
   const flowing = p(0.3, 0.4) * (1 - p(0.9, 1));
 

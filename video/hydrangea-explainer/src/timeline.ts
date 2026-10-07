@@ -45,17 +45,17 @@ const LINES = {
 export const cuts: Record<CutId, Beat[]> = {
   full: [
     {id: 'intro', seconds: 4, cards: [], vo: 'Meet Hydrangea, from Blakeslee Research.'},
-    {id: 'hook', seconds: 5, cards: [LINES.hook], vo: 'When a laptop closes, the coding agents running on it stop.'},
+    {id: 'hook', seconds: 5, cards: [LINES.hook], vo: 'When a laptop closes, the agents running on it stop.'},
     {id: 'mesh', seconds: 6, cards: [LINES.mesh], vo: 'Hydrangea connects laptops, desktops, phones and self-hosted servers into one system.'},
     {
       id: 'heal',
       seconds: 10,
       cards: [LINES.heal, {...LINES.healFast, at: 5.2}],
-      vo: 'If a host shuts down or drops off the network, another picks up the agent from its latest copy, in milliseconds.',
+      vo: 'If a host shuts down or drops off the network, another picks up the agent, in milliseconds.',
     },
     {
       id: 'send',
-      seconds: 11,
+      seconds: 9.2,
       cards: [LINES.send],
       vo: 'Agents run on self-hosted machines, at home or in a data center, and a running agent can move between them without stopping.',
     },
@@ -63,15 +63,15 @@ export const cuts: Record<CutId, Beat[]> = {
     {id: 'scale', seconds: 6, cards: [LINES.scale], vo: 'Cloud machines join as the work grows, and Hydrangea spans all of them.'},
     {
       id: 'whole',
-      seconds: 9,
+      seconds: 5.7,
       cards: [LINES.whole],
-      vo: 'It records each agent as it runs: what it said, what it did, and everything it was working on.',
+      vo: 'Hydrangea records each agent as it runs: what it said, what it did, and everything it was working on.',
     },
     {
       id: 'sandbox',
       seconds: 7,
       cards: [LINES.sandbox],
-      vo: 'Each agent gets its own sandbox. Risky steps wait for approval, and every action is logged.',
+      vo: 'Each agent is sandboxed on the right machine for the job, balancing the load. Risky steps need approval, and everything is logged.',
     },
     {id: 'end', seconds: 5, cards: [], vo: 'Hydrangea, so thought never stops.'},
   ],

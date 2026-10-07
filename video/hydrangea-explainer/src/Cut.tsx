@@ -27,8 +27,9 @@ const SceneFor: React.FC<{beat: Beat; cut: CutId}> = ({beat, cut}) => {
     case 'mesh':
       return <Mesh cards={beat.cards} />;
     case 'whole':
-      // The full cut's lattice fills twice as fast so it settles before the next line of VO.
-      return <Whole cards={beat.cards} fillSpeed={cut === 'full' ? 2 : 1} />;
+      // In the full cut the lattice fills twice as fast, on the pacing of a 9 s slot, and the
+      // slot itself ends about a second after the last cell settles.
+      return cut === 'full' ? <Whole cards={beat.cards} fillSpeed={2} actionSeconds={9} /> : <Whole cards={beat.cards} />;
     case 'heal':
       return <Heal cards={beat.cards} />;
     case 'send':

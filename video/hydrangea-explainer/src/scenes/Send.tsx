@@ -1,10 +1,11 @@
+import {useId} from 'react';
 import {Easing, useCurrentFrame} from 'remotion';
-import {useProgress} from '../anim';
+import {useProgress, useSceneLength} from '../anim';
 import {Caption} from '../components/Caption';
 import {Device, Link, MESH, MESH_LINKS, Padlock, lockPoint, type DeviceKind, type Point} from '../components/Diagram';
 import {SceneShell} from '../components/SceneShell';
 import {Stage} from '../components/Stage';
-import {color} from '../theme';
+import {FPS, color} from '../theme';
 import type {CaptionCard} from '../timeline';
 import {lerpPoint} from './common';
 
@@ -20,16 +21,40 @@ const TRIP = 0.17;
 
 const arrivedAt = (kind: DeviceKind) => Math.min(...JOBS.filter((j) => j.to === kind).map((j) => j.start + TRIP));
 
-/** A chat, as a small speech bubble; `halo` rings the one carrying a live session. */
-const ChatToken: React.FC<{at: Point; opacity: number; scale?: number; halo?: number}> = ({at, opacity, scale = 1, halo = 0}) => (
-  <g transform={`translate(${at[0]} ${at[1]}) scale(${scale}) translate(-15 -12)`} opacity={opacity}>
-    {halo > 0 ? <circle cx={15} cy={11} r={22} fill={color.accent} opacity={0.16 * halo} /> : null}
+/** A chat, as a small speech bubble. */
+const ChatToken: React.FC<{at: Point; opacity: number}> = ({at, opacity}) => (
+  <g transform={`translate(${at[0]} ${at[1]}) translate(-15 -12)`} opacity={opacity}>
     <path d="M6 0h18a6 6 0 0 1 6 6v8a6 6 0 0 1-6 6H12l-5 4.5V20H6a6 6 0 0 1-6-6V6a6 6 0 0 1 6-6z" fill={color.accent} />
     <path d="M8 7.5h14M8 12.5h9" stroke="#fff" strokeWidth={1.8} strokeLinecap="round" />
   </g>
 );
 
+/**
+ * The running agent itself, as a person: head and shoulders in a disc, cropped by its edge the
+ * way Apple's person.crop.circle is. A soft halo marks it as live while it moves.
+ */
+const AgentToken: React.FC<{at: Point; opacity: number}> = ({at, opacity}) => {
+  const clipId = `agent-${useId().replace(/[^a-zA-Z0-9]/g, '')}`;
+  const r = 17;
+  return (
+    <g transform={`translate(${at[0]} ${at[1]})`} opacity={opacity}>
+      <circle r={28} fill={color.accent} opacity={0.16} />
+      <clipPath id={clipId}>
+        <circle r={r} />
+      </clipPath>
+      <circle r={r} fill={color.accent} />
+      <g clipPath={`url(#${clipId})`} fill="#fff">
+        <circle cy={-4.5} r={6} />
+        <ellipse cy={15} rx={12} ry={10} />
+      </g>
+    </g>
+  );
+};
+
 // The laptop's own session is marked for transfer, its route previewed, then it moves.
+// Timings below are fractions of an 11 s span of action, independent of the scene's slot, so
+// the slot sets only how long the picture holds after the handoff lands (about 0.74 of the span).
+const ACTION_FRAMES = 11 * FPS;
 const INTENT = 0.32;
 const HANDOFF = {start: 0.46, end: 0.68};
 
@@ -39,7 +64,10 @@ const HANDOFF = {start: 0.46, end: 0.68};
  */
 export const Send: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
   const frame = useCurrentFrame();
-  const p = useProgress();
+  const length = useSceneLength();
+  const progress = useProgress();
+  const k = ACTION_FRAMES / length;
+  const p: typeof progress = (from, to, easing) => progress(from * k, to * k, easing);
   // The badge pops when the move is requested and clears once the session is on its way.
   const intent = p(INTENT, INTENT + 0.05, Easing.out(Easing.back(2))) * (1 - p(HANDOFF.start + 0.02, HANDOFF.start + 0.08));
   const route = p(INTENT + 0.04, HANDOFF.start - 0.01);
@@ -103,12 +131,7 @@ export const Send: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
           );
         })}
         {handoff > 0 && handoff < 1 ? (
-          <ChatToken
-            at={lerpPoint(MESH.laptop.at, MESH.desktop.at, handoff)}
-            opacity={Math.min(1, Math.sin(handoff * Math.PI) * 2.5)}
-            scale={1.25}
-            halo={1}
-          />
+          <AgentToken at={lerpPoint(MESH.laptop.at, MESH.desktop.at, handoff)} opacity={Math.min(1, Math.sin(handoff * Math.PI) * 2.5)} />
         ) : null}
         {JOBS.map((job, i) => {
           const t = p(job.start, job.start + TRIP, travel);

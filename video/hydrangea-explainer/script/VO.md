@@ -15,41 +15,41 @@ To retime the video to a recorded read, set each beat's `seconds` (and caption `
 - If a name comes out wrong, replace just that word with IPA in quotes, e.g. `"/ˈbleɪksli/"` for Blakeslee or `"/haɪˈdreɪndʒə/"` for Hydrangea, and regenerate.
 - Tags are still unreliable at times. If a tag is spoken aloud or played as a sound, regenerate or drop that tag.
 
-## Full cut — 67.5s, 130 words
+## Full cut — 62.4s, 131 words
 
 | Time | Scene | Narration | Read time @150 wpm |
 |---|---|---|---|
 | 0:00.0–0:04.0 | intro | Meet Hydrangea, from Blakeslee Research. | 2.0s of 4s |
-| 0:04.0–0:09.0 | hook | When a laptop closes, the coding agents running on it stop. | 4.4s of 5s |
+| 0:04.0–0:09.0 | hook | When a laptop closes, the agents running on it stop. | 4.0s of 5s |
 | 0:09.0–0:15.0 | mesh | Hydrangea connects laptops, desktops, phones and self-hosted servers into one system. | 4.4s of 6s |
-| 0:15.0–0:25.0 | heal | If a host shuts down or drops off the network, another picks up the agent from its latest copy, in milliseconds. | 8.4s of 10s |
-| 0:25.0–0:36.0 | send | Agents run on self-hosted machines, at home or in a data center, and a running agent can move between them without stopping. | 8.8s of 11s |
-| 0:36.0–0:40.5 | boundary | It runs anywhere, even in the cloud. | 2.8s of 4.5s |
-| 0:40.5–0:46.5 | scale | Cloud machines join as the work grows, and Hydrangea spans all of them. | 5.2s of 6s |
-| 0:46.5–0:55.5 | whole | It records each agent as it runs: what it said, what it did, and everything it was working on. | 7.6s of 9s |
-| 0:55.5–1:02.5 | sandbox | Each agent gets its own sandbox. Risky steps wait for approval, and every action is logged. | 6.4s of 7s |
-| 1:02.5–1:07.5 | end | Hydrangea, so thought never stops. | 2.0s of 5s |
+| 0:15.0–0:25.0 | heal | If a host shuts down or drops off the network, another picks up the agent, in milliseconds. | 6.8s of 10s |
+| 0:25.0–0:34.2 | send | Agents run on self-hosted machines, at home or in a data center, and a running agent can move between them without stopping. | 8.8s of 9.2s |
+| 0:34.2–0:38.7 | boundary | It runs anywhere, even in the cloud. | 2.8s of 4.5s |
+| 0:38.7–0:44.7 | scale | Cloud machines join as the work grows, and Hydrangea spans all of them. | 5.2s of 6s |
+| 0:44.7–0:50.4 | whole | Hydrangea records each agent as it runs: what it said, what it did, and everything it was working on. | **7.6s — over the 5.7s slot** |
+| 0:50.4–0:57.4 | sandbox | Each agent is sandboxed on the right machine for the job, balancing the load. Risky steps need approval, and everything is logged. | **8.8s — over the 7s slot** |
+| 0:57.4–1:02.4 | end | Hydrangea, so thought never stops. | 2.0s of 5s |
 
 ### Eleven v4
 
 ```text
 [Warm, unhurried narration] Meet Hydrangea, from Blakeslee Research. [long pause]
 
-When a laptop closes, the coding agents running on it stop.
+When a laptop closes, the agents running on it stop. [short pause]
 
 Hydrangea connects laptops, desktops, phones and self-hosted servers into one system. [long pause]
 
-If a host shuts down or drops off the network, another picks up the agent from its latest copy, in milliseconds. [long pause]
+If a host shuts down or drops off the network, another picks up the agent, in milliseconds. [long pause]
 
-Agents run on self-hosted machines, at home or in a data center, and a running agent can move between them without stopping. [long pause]
+Agents run on self-hosted machines, at home or in a data center, and a running agent can move between them without stopping.
 
 It runs anywhere, even in the cloud. [long pause]
 
 Cloud machines join as the work grows, and Hydrangea spans all of them.
 
-It records each agent as it runs: what it said, what it did, and everything it was working on. [short pause]
+Hydrangea records each agent as it runs: what it said, what it did, and everything it was working on.
 
-Each agent gets its own sandbox. Risky steps wait for approval, and every action is logged.
+Each agent is sandboxed on the right machine for the job, balancing the load. Risky steps need approval, and everything is logged.
 
 Hydrangea, so thought never stops.
 ```
