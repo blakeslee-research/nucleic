@@ -31,7 +31,7 @@ const TAKEOVER = 0.52;
 
 /**
  * `takeoverSeconds` pins the animation so the server's takeover lands at that moment in the
- * scene (where the "back up" line comes in); without it the animation fills the scene.
+ * scene (where the "restore" line comes in); without it the animation fills the scene.
  */
 export const Heal: React.FC<{cards: CaptionCard[]; takeoverSeconds?: number}> = ({cards, takeoverSeconds}) => {
   const frame = useCurrentFrame();
