@@ -93,22 +93,32 @@ const LEDGER_BOX = {x: 20, y: 262, w: 600, h: 86};
 const DIVE_INTO = 1;
 const DIVE = {start: 0.58, end: 0.68};
 const ease = Easing.bezier(0.45, 0, 0.25, 1);
-const LAYERS = ['Agent', 'Shell', 'System', 'Kernel'] as const;
-const STACK = {x: 56, y: 22, w: 268, h: 340};
-const LAYER_H = 74;
-const layerY = (i: number) => STACK.y + 26 + i * (LAYER_H + 8);
-// Taps light from the shell down to the kernel, as the narration says it.
-const TAP_AT = [0, 0.71, 0.76, 0.81];
-type EventKind = 'command' | 'process' | 'file' | 'network';
-const EVENTS: {layer: number; kind: EventKind; at: number}[] = [
-  {layer: 1, kind: 'command', at: 0.73},
-  {layer: 2, kind: 'process', at: 0.78},
-  {layer: 3, kind: 'file', at: 0.83},
-  {layer: 3, kind: 'network', at: 0.87},
-  {layer: 1, kind: 'command', at: 0.91},
+const LAYERS = ['Agent', 'Shell', 'Applications', 'Kernel'] as const;
+// Rows sit inside the workspace's box with the same padding on every side.
+const PAD = 14;
+const ROW_H = 64;
+const ROW_GAP = 10;
+const STACK_H = PAD * 2 + LAYERS.length * ROW_H + (LAYERS.length - 1) * ROW_GAP;
+const STACK = {x: 44, y: 200 - STACK_H / 2, w: 276, h: STACK_H};
+const rowTop = (i: number) => STACK.y + PAD + i * (ROW_H + ROW_GAP);
+const rowMid = (i: number) => rowTop(i) + ROW_H / 2;
+const EYE_X = STACK.x + STACK.w - PAD - 30;
+
+// One agent action, traced down the stack: what the agent asked for, the command the shell
+// ran, the program it started, and what that program did at the kernel. Each entry sits level
+// with the layer that saw it.
+type TraceKind = 'agent' | 'command' | 'process' | 'file' | 'network';
+const TRACE: {layer: number; kind: TraceKind; text: string; at: number; dy?: number}[] = [
+  {layer: 0, kind: 'agent', text: 'push changes', at: 0.71},
+  {layer: 1, kind: 'command', text: 'git push', at: 0.75},
+  {layer: 2, kind: 'process', text: 'git', at: 0.79},
+  {layer: 3, kind: 'file', text: '.git/config', at: 0.83, dy: -12},
+  {layer: 3, kind: 'network', text: 'github.com', at: 0.87, dy: 12},
 ];
-const EVENT_FLIGHT = 0.04;
-const LOG = {x: 372, y: 62, w: 220, h: 260};
+const TRACE_FLIGHT = 0.03;
+const TRACE_BOX = {x: 348, y: STACK.y, w: 252, h: STACK.h};
+const SPINE_X = TRACE_BOX.x + 24;
+const traceY = (e: (typeof TRACE)[number]) => rowMid(e.layer) + (e.dy ?? 0);
 
 const SandboxIcon: React.FC<{kind: SandboxKind}> = ({kind}) => {
   const common = {fill: 'none', stroke: color.ink, strokeWidth: 1.6, strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const};
@@ -190,16 +200,21 @@ const EyeTap: React.FC<{at: Point; lit: number; frame: number}> = ({at, lit, fra
   );
 };
 
-/** A log entry from the observed workspace: a type chip and a grey bar for the detail. */
-const EventRow: React.FC<{y: number; kind: EventKind; appear: number}> = ({y, kind, appear}) => {
-  const w = kind.length * 6.6 + 16;
+/** One trace entry: what kind of event it was, and what it touched. */
+const TraceEntry: React.FC<{y: number; kind: TraceKind; text: string; appear: number}> = ({y, kind, text, appear}) => {
+  const w = kind.length * 6.4 + 16;
   return (
-    <g opacity={appear} transform={`translate(${LOG.x + 16 + (1 - appear) * 14} ${y})`}>
-      <rect y={-9} width={w} height={18} rx={9} fill={color.panel2} stroke={color.accent} strokeOpacity={0.35} />
-      <text x={w / 2} y={3.8} textAnchor="middle" fontFamily={font.mono} fontSize={10.5} fill={color.accentDeep}>
-        {kind}
-      </text>
-      <rect x={w + 10} y={-2.5} width={LOG.w - 32 - w - 10} height={5} rx={2.5} fill={color.line} />
+    <g opacity={appear} transform={`translate(${(1 - appear) * 10} 0)`}>
+      <circle cx={SPINE_X} cy={y} r={4.5} fill={color.accent} />
+      <g transform={`translate(${SPINE_X + 14} ${y})`}>
+        <rect y={-9} width={w} height={18} rx={9} fill={color.panel2} stroke={color.accent} strokeOpacity={0.35} />
+        <text x={w / 2} y={3.6} textAnchor="middle" fontFamily={font.mono} fontSize={10} fill={color.accentDeep}>
+          {kind}
+        </text>
+        <text x={w + 8} y={4.2} fontFamily={font.mono} fontSize={12} fill={color.ink}>
+          {text}
+        </text>
+      </g>
     </g>
   );
 };
@@ -343,38 +358,45 @@ export const Sandbox: React.FC<{cards: CaptionCard[]; observe?: boolean}> = ({ca
             <g transform={`translate(${STACK.x + STACK.w / 2} ${STACK.y + STACK.h / 2}) scale(${0.9 + 0.1 * stack}) translate(${-STACK.x - STACK.w / 2} ${-STACK.y - STACK.h / 2})`}>
               <rect x={STACK.x} y={STACK.y} width={STACK.w} height={STACK.h} rx={18} fill={color.panel} stroke={color.accent} strokeWidth={1.5} strokeDasharray="6 5" />
               {LAYERS.map((name, i) => {
-                const y = layerY(i);
                 const appear = p(DIVE.end - 0.01 + i * 0.015, DIVE.end + 0.05 + i * 0.015);
-                const lit = i === 0 ? 0 : p(TAP_AT[i], TAP_AT[i] + 0.03);
+                // A layer's eye opens when it sees its first event of the action.
+                const first = TRACE.find((e) => e.layer === i);
+                const lit = i === 0 || !first ? 0 : p(first.at - 0.01, first.at + 0.02);
                 return (
                   <g key={name} opacity={appear}>
-                    <rect x={STACK.x + 14} y={y - 2} width={STACK.w - 28} height={LAYER_H - 6} rx={12} fill={color.accent} fillOpacity={0.03 + i * 0.035} />
-                    {i === 0 ? <AgentBadge at={[STACK.x + 46, y + LAYER_H / 2 - 5]} r={15} /> : null}
-                    <text x={STACK.x + (i === 0 ? 72 : 34)} y={y + LAYER_H / 2 + 1} fontFamily={font.sans} fontWeight={600} fontSize={17} fill={color.ink}>
+                    <rect x={STACK.x + PAD} y={rowTop(i)} width={STACK.w - PAD * 2} height={ROW_H} rx={12} fill={color.accent} fillOpacity={0.03 + i * 0.035} />
+                    {i === 0 ? <AgentBadge at={[STACK.x + PAD + 30, rowMid(i)]} r={15} /> : null}
+                    <text x={STACK.x + PAD + (i === 0 ? 56 : 20)} y={rowMid(i) + 6} fontFamily={font.sans} fontWeight={600} fontSize={17} fill={color.ink}>
                       {name}
                     </text>
-                    {i > 0 ? <EyeTap at={[STACK.x + STACK.w - 44, y + LAYER_H / 2 - 5]} lit={lit} frame={frame} /> : null}
+                    {i > 0 ? <EyeTap at={[EYE_X, rowMid(i)]} lit={lit} frame={frame} /> : null}
                   </g>
                 );
               })}
             </g>
-            {/* One log, fed from every layer. */}
-            <rect x={LOG.x} y={LOG.y} width={LOG.w} height={LOG.h} rx={14} fill={color.panel} stroke={color.line} />
-            <g transform={`translate(${LOG.x + 18} ${LOG.y + 24})`} fill="none" stroke={color.inkSoft} strokeWidth={1.5} strokeLinecap="round">
-              <path d="M0 -8h12M0 -2h12M0 4h8" />
-            </g>
-            {EVENTS.map((ev, i) => {
-              const from: Point = [STACK.x + STACK.w - 30, layerY(ev.layer) + LAYER_H / 2 - 5];
-              const rowY = LOG.y + 58 + i * 42;
-              const to: Point = [LOG.x, rowY];
-              const t = p(ev.at - EVENT_FLIGHT, ev.at, ease);
+            {/* The trace: one action, followed from the agent down to the kernel. */}
+            <rect x={TRACE_BOX.x} y={TRACE_BOX.y} width={TRACE_BOX.w} height={TRACE_BOX.h} rx={18} fill={color.panel} stroke={color.line} />
+            {/* Bands level with the layers, so each entry reads as belonging to the row beside it. */}
+            {LAYERS.map((name, i) => (
+              <rect key={`band-${name}`} x={TRACE_BOX.x + PAD} y={rowTop(i)} width={TRACE_BOX.w - PAD * 2} height={ROW_H} rx={12} fill={color.accent} fillOpacity={0.015 + i * 0.02} />
+            ))}
+            {(() => {
+              const first = traceY(TRACE[0]);
+              const last = traceY(TRACE[TRACE.length - 1]);
+              const reach = p(TRACE[0].at, TRACE[TRACE.length - 1].at);
+              return <line x1={SPINE_X} y1={first} x2={SPINE_X} y2={first + (last - first) * reach} stroke={color.accent} strokeWidth={1.5} strokeDasharray="2 5" strokeLinecap="round" opacity={0.6} />;
+            })()}
+            {TRACE.map((e, i) => {
+              const y = traceY(e);
+              const from: Point = e.layer === 0 ? [STACK.x + STACK.w - PAD, rowMid(0)] : [EYE_X + 14, rowMid(e.layer)];
+              const t = p(e.at - TRACE_FLIGHT, e.at, ease);
               const inFlight = t > 0 && t < 1;
               return (
-                <g key={`ev-${i}`}>
+                <g key={`trace-${i}`}>
                   {inFlight ? (
-                    <circle cx={from[0] + (to[0] - from[0]) * t} cy={from[1] + (to[1] - from[1]) * t} r={4} fill={color.accent} opacity={Math.min(1, Math.sin(t * Math.PI) * 2.5)} />
+                    <circle cx={from[0] + (SPINE_X - from[0]) * t} cy={from[1] + (y - from[1]) * t} r={4} fill={color.accent} opacity={Math.min(1, Math.sin(t * Math.PI) * 2.5)} />
                   ) : null}
-                  <EventRow y={rowY} kind={ev.kind} appear={p(ev.at, ev.at + 0.04)} />
+                  <TraceEntry y={y} kind={e.kind} text={e.text} appear={p(e.at, e.at + 0.03)} />
                 </g>
               );
             })}
