@@ -71,7 +71,7 @@ export const cuts: Record<CutId, Beat[]> = {
       vo: 'Agents run on self-hosted machines, at home or in a data center, and a running agent can move between them without stopping.',
     },
     {id: 'boundary', seconds: fit('2:17'), cards: [LINES.boundary], vo: 'It runs anywhere, even in the cloud.'},
-    {id: 'scale', seconds: fit('4:24'), cards: [LINES.scale], vo: 'And it grows with the work, from a few machines to a whole fleet.'},
+    {id: 'scale', seconds: fit('4:24'), cards: [LINES.scale], vo: 'And it scales without limit, from a few machines to entire data centers.'},
     {
       id: 'whole',
       seconds: fit('6:20'),
