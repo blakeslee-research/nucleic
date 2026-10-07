@@ -15,7 +15,7 @@ To retime the video to a recorded read, set each beat's `seconds` (and caption `
 - If a name comes out wrong, replace just that word with IPA in quotes, e.g. `"/ˈbleɪksli/"` for Blakeslee or `"/haɪˈdreɪndʒə/"` for Hydrangea, and regenerate.
 - Tags are still unreliable at times. If a tag is spoken aloud or played as a sound, regenerate or drop that tag.
 
-## Full cut — 62.1s, 148 words
+## Full cut — 62.1s, 149 words
 
 | Time | Scene | Narration | Read time @150 wpm |
 |---|---|---|---|
@@ -25,7 +25,7 @@ To retime the video to a recorded read, set each beat's `seconds` (and caption `
 | 0:14.5–0:20.9 | heal | If a host shuts down or drops off the network, another picks up the agent, in milliseconds. | **6.8s — over the 6.37s slot** |
 | 0:20.9–0:29.4 | send | Agents run on self-hosted machines, at home or in a data center, and a running agent can move between them without stopping. | **8.8s — over the 8.5s slot** |
 | 0:29.4–0:32.2 | boundary | It runs anywhere, even in the cloud. | 2.8s of 2.87s |
-| 0:32.2–0:37.3 | scale | Cloud machines join as the work grows, and Hydrangea spans all of them. | **5.2s — over the 5.1s slot** |
+| 0:32.2–0:37.3 | scale | And it grows with the work, from a few machines to a whole fleet. | **5.6s — over the 5.1s slot** |
 | 0:37.3–0:44.3 | whole | Hydrangea records each agent as it runs: what it said, what it did, and everything it was working on. | **7.6s — over the 6.97s slot** |
 | 0:44.3–0:50.6 | sandbox | Agents are balanced across every machine, and each workspace they ask for runs on the right host for the job. | **8.0s — over the 6.3s slot** |
 | 0:50.6–0:57.1 | layers | Every action is observed, from the shell down to the kernel, so agents can be trusted with real work. | **7.6s — over the 6.5s slot** |
@@ -46,7 +46,7 @@ Agents run on self-hosted machines, at home or in a data center, and a running a
 
 It runs anywhere, even in the cloud.
 
-Cloud machines join as the work grows, and Hydrangea spans all of them.
+And it grows with the work, from a few machines to a whole fleet.
 
 Hydrangea records each agent as it runs: what it said, what it did, and everything it was working on.
 
