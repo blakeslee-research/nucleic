@@ -2,7 +2,7 @@ import {useId} from 'react';
 import {Easing, useCurrentFrame} from 'remotion';
 import {lerp, usePop, useProgress, useSceneLength} from '../anim';
 import {Caption} from '../components/Caption';
-import {CARD, Device, Link, MESH, MESH_LINKS, Padlock, lockPoint, midpoint, type DeviceKind, type Point} from '../components/Diagram';
+import {CARD, Device, Link, MESH, MESH_LINKS, midpoint, type DeviceKind, type Point} from '../components/Diagram';
 import {SceneShell} from '../components/SceneShell';
 import {Stage} from '../components/Stage';
 import {color} from '../theme';
@@ -111,7 +111,7 @@ export const Scale: React.FC<{cards: CaptionCard[]; mode?: 'grow' | 'outage'; ha
   const cam = {x: lerp(START.x, END.x, pan), y: lerp(START.y, END.y, pan), s: lerp(START.s, END.s, pan)};
   // Keep strokes at the Boundary scene's on-screen weight as the view pulls back.
   const weight = SCALE / cam.s;
-  // Fine detail (padlocks, badges, labels) bows out as the view pulls back; the owner's
+  // Fine detail (badges, labels) bows out as the view pulls back; the owner's
   // machines dim as they slide to the edge.
   const detail = 1 - p(0.04, 0.3);
   const owner = 1 - 0.45 * pan;
@@ -154,15 +154,9 @@ export const Scale: React.FC<{cards: CaptionCard[]; mode?: 'grow' | 'outage'; ha
             {MESH_LINKS.map(([a, b]) => (
               <Link key={`${a}-${b}`} a={MESH[a].at} b={MESH[b].at} width={2 * weight} />
             ))}
-            {MESH_LINKS.map(([a, b], i) => (
-              <Padlock key={`lock-${i}`} at={lockPoint(a, b)} opacity={detail} />
-            ))}
           </g>
           {CLOUDS.map((c, i) => (
             <Link key={`sc-${i}`} a={MESH.server.at} b={c} width={2 * weight} />
-          ))}
-          {CLOUDS.map((c, i) => (
-            <Padlock key={`scl-${i}`} at={midpoint(MESH.server.at, c)} opacity={detail} />
           ))}
           {FLEET_LINKS.map(([i, j]) => {
             const original = isOriginal(FLEET[i]) && isOriginal(FLEET[j]);
@@ -173,9 +167,6 @@ export const Scale: React.FC<{cards: CaptionCard[]; mode?: 'grow' | 'outage'; ha
               <Link key={`fl-${i}-${j}`} a={FLEET[i]} b={FLEET[j]} progress={drawn} width={2 * weight} broken={down([i, j])} />
             ) : null;
           })}
-          {FLEET_LINKS.filter(([i, j]) => isOriginal(FLEET[i]) && isOriginal(FLEET[j])).map(([i, j]) => (
-            <Padlock key={`fll-${i}-${j}`} at={midpoint(FLEET[i], FLEET[j])} opacity={detail} />
-          ))}
           {/* Traffic across the fleet and back to the owner's Server once it's all joined. */}
           {[
             ...FLEET_LINKS.map(([i, j]): [Point, Point, number] => [FLEET[i], FLEET[j], down([i, j])]),

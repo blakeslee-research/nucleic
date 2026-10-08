@@ -1,7 +1,7 @@
 import {Easing, useCurrentFrame} from 'remotion';
 import {useProgress, useSceneLength} from '../anim';
 import {Caption} from '../components/Caption';
-import {Device, Link, MESH, MESH_LINKS, Padlock, lockPoint, type DeviceKind, type Point} from '../components/Diagram';
+import {Device, Link, MESH, MESH_LINKS, type DeviceKind, type Point} from '../components/Diagram';
 import {SceneShell} from '../components/SceneShell';
 import {Stage} from '../components/Stage';
 import {FPS, color} from '../theme';
@@ -72,9 +72,6 @@ export const Send: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
       <Stage>
         {MESH_LINKS.map(([a, b]) => (
           <Link key={`${a}-${b}`} a={MESH[a].at} b={MESH[b].at} opacity={0.6} />
-        ))}
-        {MESH_LINKS.map(([a, b], i) => (
-          <Padlock key={`lock-${i}`} at={lockPoint(a, b)} opacity={0.75} />
         ))}
         {/* The planned route, previewed before the session moves along it. */}
         {route > 0 ? (

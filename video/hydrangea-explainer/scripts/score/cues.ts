@@ -166,8 +166,7 @@ const hook = (bus: Bus, s: Scene) => {
   thud(bus, {at: at(0.66) - 0.02, vel: 0.3, pan: 0, midi: 33});
 };
 
-/** Mesh.tsx: devices pop (0.02 + i·0.07), links draw (0.28 + i·0.06 → +0.18), padlocks seal
- *  (0.5 + i·0.04), the mesh goes live (0.62–0.72) and traffic loops every 40 frames. */
+/** Mesh.tsx: devices pop (0.02 + i·0.07), links draw (0.28 + i·0.06 → +0.18), the mesh goes live (0.62–0.72) and traffic loops every 40 frames. */
 const mesh = (bus: Bus, s: Scene) => {
   const {p, at, loop, end} = timing(s);
   const live = p(0.62, 0.72);
@@ -177,8 +176,6 @@ const mesh = (bus: Bus, s: Scene) => {
   MESH_LINKS.forEach(([a, b], i) =>
     linkGlide(bus, MESH[a].at, MESH[b].at, NOTE[a] - 12, NOTE[b] - 12, at(0.28 + i * 0.06), 0.18 * s.len, 0.13),
   );
-  const SEAL = [83, 86, 88, 90, 86, 88];
-  MESH_LINKS.forEach(([a, b], i) => tick(bus, {at: at(0.5 + i * 0.04) + LAND, midi: SEAL[i], vel: 0.18, pan: panX(lockPoint(a, b)[0])}));
   // Traffic: each link is voiced on one pass in three, staggered so no two coincide, low and
   // dark — about one soft pluck a second.
   MESH_LINKS.forEach(([a, b], i) => {

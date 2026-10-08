@@ -1,7 +1,7 @@
 import {useCurrentFrame} from 'remotion';
 import {usePop, useProgress} from '../anim';
 import {Caption} from '../components/Caption';
-import {Device, Link, MESH, MESH_LINKS, Padlock, lockPoint, type DeviceKind} from '../components/Diagram';
+import {Device, Link, MESH, MESH_LINKS, type DeviceKind} from '../components/Diagram';
 import {SceneShell} from '../components/SceneShell';
 import {Stage} from '../components/Stage';
 import {color} from '../theme';
@@ -10,7 +10,7 @@ import {lerpPoint} from './common';
 
 export const ORDER: DeviceKind[] = ['laptop', 'desktop', 'server', 'phone'];
 
-/** Devices arrive, links draw on, padlocks seal them: one machine made of several. */
+/** Devices arrive and links draw on between them: one machine made of several. */
 export const Mesh: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
   const frame = useCurrentFrame();
   const p = useProgress();
@@ -29,10 +29,6 @@ export const Mesh: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
           const t = ((frame / 40 + i * 0.29) % 1 + 1) % 1;
           const [x, y] = lerpPoint(MESH[a].at, MESH[b].at, i % 2 ? 1 - t : t);
           return <circle key={`pulse-${i}`} cx={x} cy={y} r={3.2} fill={color.accent} opacity={live * 0.8 * Math.sin(t * Math.PI)} />;
-        })}
-        {MESH_LINKS.map(([a, b], i) => {
-          const s = pop(0.5 + i * 0.04);
-          return <Padlock key={`lock-${i}`} at={lockPoint(a, b)} scale={s} opacity={Math.min(1, s)} />;
         })}
         {ORDER.map((kind, i) => {
           const s = pop(0.02 + i * 0.07);

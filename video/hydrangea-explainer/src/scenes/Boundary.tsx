@@ -2,7 +2,7 @@ import {useId} from 'react';
 import {useCurrentFrame} from 'remotion';
 import {usePop, useProgress, useSceneLength} from '../anim';
 import {Caption} from '../components/Caption';
-import {CARD, Cloud, Device, Link, MESH, MESH_LINKS, Padlock, lockPoint, midpoint, type DeviceKind, type Point} from '../components/Diagram';
+import {CARD, Cloud, Device, Link, MESH, MESH_LINKS, type DeviceKind, type Point} from '../components/Diagram';
 import {SceneShell} from '../components/SceneShell';
 import {Stage} from '../components/Stage';
 import {color, font} from '../theme';
@@ -121,9 +121,6 @@ export const Boundary: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
           {MESH_LINKS.map(([a, b]) => (
             <Link key={`${a}-${b}`} a={MESH[a].at} b={MESH[b].at} />
           ))}
-          {MESH_LINKS.map(([a, b], i) => (
-            <Padlock key={`lock-${i}`} at={lockPoint(a, b)} />
-          ))}
           {/* Cloud links: between the VMs, then from each VM to the Server. Drawn before the
               cards so they tuck under them. */}
           {CLOUD_LINKS.map(([i, j]) => (
@@ -131,12 +128,6 @@ export const Boundary: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
           ))}
           {CLOUDS.map((c, i) => (
             <Link key={`sc-${i}`} a={MESH.server.at} b={c} progress={serverLinks} />
-          ))}
-          {CLOUD_LINKS.map(([i, j]) => (
-            <Padlock key={`ccl-${i}-${j}`} at={midpoint(CLOUDS[i], CLOUDS[j])} scale={peerLinks} opacity={peerLinks} />
-          ))}
-          {CLOUDS.map((c, i) => (
-            <Padlock key={`scl-${i}`} at={midpoint(MESH.server.at, c)} scale={serverLinks} opacity={serverLinks} />
           ))}
           {(Object.keys(MESH) as DeviceKind[]).map((kind) => (
             <Device key={kind} kind={kind} at={MESH[kind].at} label={MESH[kind].label} activity={kind === 'server' ? 1 : 0} frame={frame} />
