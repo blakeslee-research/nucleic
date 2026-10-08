@@ -11,12 +11,12 @@ import {AgentBadge, lerpPoint} from './common';
 const travel = Easing.bezier(0.45, 0, 0.25, 1);
 
 // New chats leave the laptop along its links: two to the server, one to the desktop.
-const JOBS: {to: DeviceKind; start: number}[] = [
+export const JOBS: {to: DeviceKind; start: number}[] = [
   {to: 'server', start: 0.05},
   {to: 'desktop', start: 0.12},
   {to: 'server', start: 0.19},
 ];
-const TRIP = 0.17;
+export const TRIP = 0.17;
 
 const arrivedAt = (kind: DeviceKind) => Math.min(...JOBS.filter((j) => j.to === kind).map((j) => j.start + TRIP));
 
@@ -31,9 +31,9 @@ const ChatToken: React.FC<{at: Point; opacity: number}> = ({at, opacity}) => (
 // The laptop's own session is marked for transfer, its route previewed, then it moves.
 // Timings below are fractions of an 11 s span of action, independent of the scene's slot, so
 // the slot sets only how long the picture holds after the handoff lands (about 0.74 of the span).
-const ACTION_FRAMES = 11 * FPS;
-const INTENT = 0.32;
-const HANDOFF = {start: 0.46, end: 0.68};
+export const ACTION_FRAMES = 11 * FPS;
+export const INTENT = 0.32;
+export const HANDOFF = {start: 0.46, end: 0.68};
 
 /**
  * New chats start on the always-on machines; then the laptop's running session is marked

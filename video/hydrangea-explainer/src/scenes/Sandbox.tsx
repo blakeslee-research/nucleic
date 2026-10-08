@@ -15,43 +15,43 @@ import {AgentBadge} from './common';
 // 'layers': the view dives into one workspace to show one agent action observed at every layer,
 // from the shell down to the kernel.
 
-type SandboxKind = 'container' | 'linux' | 'mac';
-type HostId = 'laptop' | 'desktop' | 'server';
+export type SandboxKind = 'container' | 'linux' | 'mac';
+export type HostId = 'laptop' | 'desktop' | 'server';
 
 const LABEL: Record<SandboxKind, string> = {container: 'container', linux: 'Linux VM', mac: 'macOS VM'};
 
 // What each host is good for, shown as a chip beside its name: macOS VMs need a Mac, and the
 // Linux box is where Linux VMs belong.
-const HOSTS: Record<HostId, {x: number; label: string; chip?: string}> = {
+export const HOSTS: Record<HostId, {x: number; label: string; chip?: string}> = {
   laptop: {x: 20, label: 'Laptop'},
   desktop: {x: 230, label: 'Desktop', chip: 'macOS'},
   server: {x: 440, label: 'Server', chip: 'Linux'},
 };
-const HOST_ORDER: HostId[] = ['laptop', 'desktop', 'server'];
-const HOST = {y: 52, w: 180, h: 192};
+export const HOST_ORDER: HostId[] = ['laptop', 'desktop', 'server'];
+export const HOST = {y: 52, w: 180, h: 192};
 const TILE = {w: 72, h: 62};
 const SLOTS = 2;
-const slotAt = (host: HostId, slot: number): Point => [HOSTS[host].x + 13 + slot * (TILE.w + 10), HOST.y + 90];
+export const slotAt = (host: HostId, slot: number): Point => [HOSTS[host].x + 13 + slot * (TILE.w + 10), HOST.y + 90];
 
 // Agents arrive round-robin, so every host ends up running the same number.
 const AGENTS_PER_HOST = 2;
 const AGENT_R = 11;
-const agentAt = (i: number): Point => {
+export const agentAt = (i: number): Point => {
   const host = HOST_ORDER[i % HOST_ORDER.length];
   const slot = Math.floor(i / HOST_ORDER.length);
   return [HOSTS[host].x + 26 + slot * 30, HOST.y + 60];
 };
-const AGENT_COUNT = HOST_ORDER.length * AGENTS_PER_HOST;
+export const AGENT_COUNT = HOST_ORDER.length * AGENTS_PER_HOST;
 const ORIGIN: Point = [320, 4];
-const AGENT_START = 0.03;
-const AGENT_STEP = 0.03;
+export const AGENT_START = 0.03;
+export const AGENT_STEP = 0.03;
 const AGENT_FLIGHT = 0.08;
-const agentLanded = (i: number) => AGENT_START + i * AGENT_STEP + AGENT_FLIGHT;
+export const agentLanded = (i: number) => AGENT_START + i * AGENT_STEP + AGENT_FLIGHT;
 
 // Workspaces requested by agents, each placed on the host that suits it, which is often not
 // the agent's own: the laptop's agent gets its macOS VM on the Mac desktop, the desktop's agent
 // its Linux VM on the server; light containers stay close to home.
-const WORKSPACES: {agent: number; host: HostId; slot: number; kind: SandboxKind}[] = [
+export const WORKSPACES: {agent: number; host: HostId; slot: number; kind: SandboxKind}[] = [
   {agent: 0, host: 'desktop', slot: 0, kind: 'mac'},
   {agent: 1, host: 'server', slot: 0, kind: 'linux'},
   {agent: 2, host: 'server', slot: 1, kind: 'container'},
@@ -60,8 +60,8 @@ const WORKSPACES: {agent: number; host: HostId; slot: number; kind: SandboxKind}
 const REQUEST_START = 0.3;
 const REQUEST_STEP = 0.06;
 const REQUEST_FLIGHT = 0.09;
-const requestAt = (i: number) => REQUEST_START + i * REQUEST_STEP;
-const placed = (i: number) => requestAt(i) + REQUEST_FLIGHT;
+export const requestAt = (i: number) => REQUEST_START + i * REQUEST_STEP;
+export const placed = (i: number) => requestAt(i) + REQUEST_FLIGHT;
 const travel = Easing.bezier(0.45, 0, 0.25, 1);
 
 /** The route a request takes from its agent to its workspace, through the gap between the
@@ -92,12 +92,12 @@ const LEDGER_BOX = {x: 20, y: 262, w: 600, h: 86};
 // The dive: into the Linux VM, which opens into the layers it runs on, each one observed.
 // Fractions of the 'layers' beat.
 const DIVE_INTO = 1;
-const DIVE = {start: 0.02, end: 0.2};
+export const DIVE = {start: 0.02, end: 0.2};
 // Without the hosts to dive out of (the 30 s cut), the stack is simply there and the trace
 // starts this much earlier.
-const NO_DIVE_SHIFT = 0.12;
+export const NO_DIVE_SHIFT = 0.12;
 const ease = Easing.bezier(0.45, 0, 0.25, 1);
-const LAYERS = ['Agent', 'Shell', 'Applications', 'Kernel'] as const;
+export const LAYERS = ['Agent', 'Shell', 'Applications', 'Kernel'] as const;
 // Rows sit inside the workspace's box with the same padding on every side.
 const PAD = 14;
 const ROW_H = 64;
@@ -112,14 +112,14 @@ const EYE_X = STACK.x + STACK.w - PAD - 30;
 // ran, the program it started, and what that program did at the kernel. Each entry sits level
 // with the layer that saw it.
 type TraceKind = 'agent' | 'command' | 'process' | 'file' | 'network';
-const TRACE: {layer: number; kind: TraceKind; text: string; at: number; dy?: number}[] = [
+export const TRACE: {layer: number; kind: TraceKind; text: string; at: number; dy?: number}[] = [
   {layer: 0, kind: 'agent', text: 'push changes', at: 0.32},
   {layer: 1, kind: 'command', text: 'git push', at: 0.42},
   {layer: 2, kind: 'process', text: 'git', at: 0.52},
   {layer: 3, kind: 'file', text: '.git/config', at: 0.62, dy: -12},
   {layer: 3, kind: 'network', text: 'github.com', at: 0.7, dy: 12},
 ];
-const TRACE_FLIGHT = 0.05;
+export const TRACE_FLIGHT = 0.05;
 const TRACE_BOX = {x: 348, y: STACK.y, w: 252, h: STACK.h};
 const SPINE_X = TRACE_BOX.x + 24;
 const traceY = (e: (typeof TRACE)[number]) => rowMid(e.layer) + (e.dy ?? 0);

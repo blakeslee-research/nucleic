@@ -5,9 +5,10 @@
   "description": "Hydrangea infographic explainer videos (Remotion) and a web embed",
   "type": "module",
   "scripts": {
-    "studio": "remotion studio src/index.ts",
+    "studio": "npm run score && remotion studio src/index.ts",
     "typecheck": "tsc --noEmit",
-    "render": "node --import tsx scripts/render-all.ts",
+    "score": "node --import tsx scripts/score/index.ts",
+    "render": "npm run score && node --import tsx scripts/render-all.ts",
     "srt": "node --import tsx scripts/render-all.ts --srt-only",
     "web:build": "vite build --config web/vite.config.ts"
   },

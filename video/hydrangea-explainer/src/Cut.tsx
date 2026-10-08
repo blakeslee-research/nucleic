@@ -1,4 +1,4 @@
-import {AbsoluteFill, Sequence, interpolate, useCurrentFrame} from 'remotion';
+import {AbsoluteFill, Html5Audio, Sequence, interpolate, staticFile, useCurrentFrame} from 'remotion';
 import {SceneLength} from './anim';
 import {Backdrop} from './components/Backdrop';
 import {BrandBar} from './components/BrandBar';
@@ -52,9 +52,10 @@ const SceneFor: React.FC<{beat: Beat; cut: CutId; prev?: Beat; next?: Beat}> = (
   }
 };
 
-export type CutProps = {cut: CutId};
+/** `score` plays the generated soundtrack (public/score/, from `npm run score`); the web embed leaves it off. */
+export type CutProps = {cut: CutId; score?: boolean};
 
-export const Cut: React.FC<CutProps> = ({cut}) => {
+export const Cut: React.FC<CutProps> = ({cut, score = false}) => {
   useBrandFonts();
   const frame = useCurrentFrame();
   const beats = cuts[cut];
@@ -71,6 +72,7 @@ export const Cut: React.FC<CutProps> = ({cut}) => {
   return (
     <AbsoluteFill>
       <Backdrop />
+      {score ? <Html5Audio src={staticFile(`score/hydrangea-${cut}.wav`)} /> : null}
       <BrandBar opacity={brandOpacity} />
       {beats.map((beat, i) => {
         const frames = sceneFrames(beat);

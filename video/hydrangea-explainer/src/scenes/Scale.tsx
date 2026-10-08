@@ -16,16 +16,16 @@ import {AgentBadge, CopyBadge} from './common';
 // one of them down while its agents move to the others.
 
 // Camera as (point at the stage centre, scale). The start matches Boundary's resting transform.
-const START = {x: 320 + (320 - CENTER[0]) / SCALE, y: 203 + (203 - CENTER[1]) / SCALE, s: SCALE};
+export const START = {x: 320 + (320 - CENTER[0]) / SCALE, y: 203 + (203 - CENTER[1]) / SCALE, s: SCALE};
 // The fleet is centred and fills the stage; the owner's machines slide off to the left, still linked.
-const END = {x: 1328, y: 203, s: 0.4};
+export const END = {x: 1328, y: 203, s: 0.4};
 
 // A triangular lattice of VMs, seven columns wide. The Boundary scene's three VMs are part of it
 // (column 0's middle and column 1), so they stay put while the rest arrive around them.
-const FLEET: Point[] = Array.from({length: 7}, (_, c) =>
+export const FLEET: Point[] = Array.from({length: 7}, (_, c) =>
   (c % 2 ? [79, 327] : [-45, 203, 451]).map((y): Point => [726 + 200 * c, y]),
 ).flat();
-const isOriginal = (p: Point) => CLOUDS.some((c) => c[0] === p[0] && c[1] === p[1]);
+export const isOriginal = (p: Point) => CLOUDS.some((c) => c[0] === p[0] && c[1] === p[1]);
 // Nearest neighbours only, so traffic between any two VMs takes the fewest hops.
 const FLEET_LINKS: [number, number][] = FLEET.flatMap((a, i) =>
   FLEET.flatMap((b, j): [number, number][] => {
@@ -38,16 +38,18 @@ const FLEET_LINKS: [number, number][] = FLEET.flatMap((a, i) =>
 const FLEET_BOX: Box = {x: CLOUD_BOX.x, y: -140, w: 1358, h: 686, r: CLOUD_BOX.r};
 
 const ORIGIN = midpoint(CLOUDS[0], midpoint(CLOUDS[1], CLOUDS[2]));
-const distance = (p: Point) => Math.hypot(p[0] - ORIGIN[0], p[1] - ORIGIN[1]);
-const FARTHEST = Math.max(...FLEET.map(distance));
+export const distance = (p: Point) => Math.hypot(p[0] - ORIGIN[0], p[1] - ORIGIN[1]);
+export const FARTHEST = Math.max(...FLEET.map(distance));
+// New VMs arrive outward from the original three.
+export const arriveAt = (pt: Point) => (isOriginal(pt) ? -1 : 0.26 + (distance(pt) / FARTHEST) * 0.3);
 
-const panEase = Easing.bezier(0.45, 0, 0.25, 1);
+export const panEase = Easing.bezier(0.45, 0, 0.25, 1);
 
 // The fleet as three data centers, by column: two, three and two columns wide.
 const COLUMN = (p: Point) => Math.round((p[0] - 726) / 200);
-const siteOf = (p: Point) => (COLUMN(p) <= 1 ? 0 : COLUMN(p) <= 4 ? 1 : 2);
+export const siteOf = (p: Point) => (COLUMN(p) <= 1 ? 0 : COLUMN(p) <= 4 ? 1 : 2);
 const SITES = [0, 1, 2];
-const LOST = 2;
+export const LOST = 2;
 const siteBox = (site: number): Box => {
   const xs = FLEET.filter((pt) => siteOf(pt) === site).map((pt) => pt[0]);
   const pad = CARD.w / 2 + 34;
@@ -57,9 +59,9 @@ const siteBox = (site: number): Box => {
 const touchesLost = ([i, j]: [number, number]) => siteOf(FLEET[i]) === LOST || siteOf(FLEET[j]) === LOST;
 
 // Agents running across the fleet; the two on the lost site move to the middle one.
-const AGENTS: {vm: number; to?: number}[] = [{vm: 1}, {vm: 6}, {vm: 9}, {vm: 14, to: 11}, {vm: 16, to: 8}];
+export const AGENTS: {vm: number; to?: number}[] = [{vm: 1}, {vm: 6}, {vm: 9}, {vm: 14, to: 11}, {vm: 16, to: 8}];
 const agentSpot = (vm: number): Point => [FLEET[vm][0] + 34, FLEET[vm][1] - 30];
-const OUTAGE = {split: [0.02, 0.18], agents: 0.06, dark: [0.3, 0.38], move: [0.46, 0.64], landed: 0.62};
+export const OUTAGE = {split: [0.02, 0.18], agents: 0.06, dark: [0.3, 0.38], move: [0.46, 0.64], landed: 0.62};
 
 /**
  * The cloud side of the picture grows from three VMs to a fleet, all of it one mesh ('grow'), or
@@ -101,8 +103,6 @@ export const Scale: React.FC<{cards: CaptionCard[]; mode?: 'grow' | 'outage'; ha
     h: lerp(CLOUD_BOX.h, FLEET_BOX.h, grow),
     r: FLEET_BOX.r,
   };
-  // New VMs arrive outward from the original three.
-  const arriveAt = (pt: Point) => (isOriginal(pt) ? -1 : 0.26 + (distance(pt) / FARTHEST) * 0.3);
   const appear = FLEET.map((pt) => (isOriginal(pt) ? 1 : pop(arriveAt(pt))));
   const live = p(0.66, 0.76);
   const id = useId().replace(/[^a-zA-Z0-9]/g, '');

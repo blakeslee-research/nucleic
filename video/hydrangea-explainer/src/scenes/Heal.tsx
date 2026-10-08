@@ -10,16 +10,25 @@ import {CopyBadge, lerpPoint} from './common';
 
 // Heartbeats on the server↔laptop link: answered while the laptop is alive, then unanswered.
 type Beat = {at: number; from: 'server' | 'laptop'; answered: boolean};
-const BEATS: Beat[] = [
+export const BEATS: Beat[] = [
   {at: 0.02, from: 'server', answered: true},
   {at: 0.08, from: 'laptop', answered: true},
   {at: 0.24, from: 'server', answered: false},
   {at: 0.3, from: 'server', answered: false},
 ];
-const TRIP = 0.06;
-const DETECTED = 0.37;
+export const TRIP = 0.06;
+export const DETECTED = 0.37;
 
 const ease = Easing.bezier(0.45, 0, 0.25, 1);
+
+// Sealed copies held on the other machines, streaming into the server to rebuild the session.
+export const STREAMS: {from: DeviceKind; start: number}[] = [
+  {from: 'desktop', start: 0.44},
+  {from: 'phone', start: 0.46},
+  {from: 'desktop', start: 0.49},
+  {from: 'phone', start: 0.51},
+];
+export const STREAM_TRIP = 0.1;
 
 /**
  * The laptop's battery dies mid-task: the screen flickers, the battery dies, heartbeats go
@@ -27,7 +36,7 @@ const ease = Easing.bezier(0.45, 0, 0.25, 1);
  * the other machines, and the server picks the session up.
  */
 /** Where, as a fraction of the animation, the server takes the session over. */
-const TAKEOVER = 0.52;
+export const TAKEOVER = 0.52;
 
 /**
  * `takeoverSeconds` pins the animation so the server's takeover lands at that moment in the
@@ -61,13 +70,7 @@ export const Heal: React.FC<{cards: CaptionCard[]; takeoverSeconds?: number}> = 
   const blinkOn = Math.floor(frame / 5) % 2 === 0;
   const linkFlash = blinking > 0 ? (blinkOn ? 1 : 0.15) : 1;
   // Copies held on the other machines stream into the server to rebuild the session.
-  const rebuild = (start: number) => p(start, start + 0.1, ease);
-  const STREAMS: {from: DeviceKind; start: number}[] = [
-    {from: 'desktop', start: 0.44},
-    {from: 'phone', start: 0.46},
-    {from: 'desktop', start: 0.49},
-    {from: 'phone', start: 0.51},
-  ];
+  const rebuild = (start: number) => p(start, start + STREAM_TRIP, ease);
   const burst = p(0.6, 0.74, (t) => t);
 
   return (

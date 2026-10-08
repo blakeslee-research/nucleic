@@ -21,7 +21,7 @@ export const CLOUDS: Point[] = [
   [926, 79],
   [926, 327],
 ];
-const CLOUD_LINKS: [number, number][] = [
+export const CLOUD_LINKS: [number, number][] = [
   [0, 1],
   [0, 2],
   [1, 2],

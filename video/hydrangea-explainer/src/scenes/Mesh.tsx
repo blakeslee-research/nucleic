@@ -8,7 +8,7 @@ import {color} from '../theme';
 import type {CaptionCard} from '../timeline';
 import {lerpPoint} from './common';
 
-const ORDER: DeviceKind[] = ['laptop', 'desktop', 'server', 'phone'];
+export const ORDER: DeviceKind[] = ['laptop', 'desktop', 'server', 'phone'];
 
 /** Devices arrive, links draw on, padlocks seal them: one machine made of several. */
 export const Mesh: React.FC<{cards: CaptionCard[]}> = ({cards}) => {

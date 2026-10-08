@@ -7,7 +7,7 @@ import {Stage} from '../components/Stage';
 import {FPS, color, font} from '../theme';
 import type {CaptionCard} from '../timeline';
 
-const ROWS = [
+export const ROWS = [
   {name: 'conversation', y: 150},
   {name: 'actions', y: 200},
   {name: 'workspace', y: 250},
@@ -16,7 +16,7 @@ const ROWS = [
 // A diamond of hex cells, symmetric about y = 200 like the three rows feeding it, filling
 // in more densely toward the right.
 const R = 36;
-const LATTICE: {at: Point; fill: number}[] = [
+export const LATTICE: {at: Point; fill: number}[] = [
   {at: [366, 200], fill: 0},
   {at: [420, 169], fill: 0.04},
   {at: [420, 231], fill: 0.04},

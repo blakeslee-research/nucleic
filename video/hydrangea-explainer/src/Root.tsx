@@ -28,7 +28,7 @@ export const RemotionRoot: React.FC = () => (
         fps={FPS}
         width={FORMATS[format].width}
         height={FORMATS[format].height}
-        defaultProps={{cut}}
+        defaultProps={{cut, score: true}}
       />
     ))}
   </>
