@@ -113,7 +113,9 @@ const EYE_X = STACK.x + STACK.w - PAD - 30;
 // ran, the program it started, and what that program did at the kernel. Each entry sits level
 // with the layer that saw it.
 type TraceKind = 'agent' | 'command' | 'process' | 'file' | 'network' | 'write';
-export const TRACE: {layer: number; kind: TraceKind; text: string; at: number; dy?: number}[] = [
+/** `passed` adds a green tick: nothing at that layer looked wrong. */
+type TraceStep = {layer: number; kind: TraceKind; text: string; at: number; dy?: number; passed?: boolean};
+export const TRACE: TraceStep[] = [
   {layer: 0, kind: 'agent', text: 'push changes', at: 0.32},
   {layer: 1, kind: 'command', text: 'git push', at: 0.42},
   {layer: 2, kind: 'process', text: 'git', at: 0.52},
@@ -123,22 +125,25 @@ export const TRACE: {layer: number; kind: TraceKind; text: string; at: number; d
 export const TRACE_FLIGHT = 0.05;
 const TRACE_BOX = {x: 348, y: STACK.y, w: 252, h: STACK.h};
 const SPINE_X = TRACE_BOX.x + 24;
-const traceY = (e: (typeof TRACE)[number]) => rowMid(e.layer) + (e.dy ?? 0);
+const traceY = (e: TraceStep) => rowMid(e.layer) + (e.dy ?? 0);
 
-// 'guard': the last trace clears (CLEAR), and the next action comes down the stack. Its write
-// drops from the program toward the kernel (ATTEMPT) and is stopped there (BLOCK): the kernel's
-// eye turns to a shield, the entry is marked blocked, and the reason follows (HELD).
+// 'guard': the last trace clears (CLEAR), and the next action comes down the stack. It looks
+// harmless where a command filter would look (the shell sees `npm test` and passes it), but the
+// program it starts quietly rewrites the deploy pipeline. That write drops toward the kernel
+// (ATTEMPT) and is stopped there (BLOCK): the kernel's eye turns to a shield, the entry turns
+// pink, and the refusal follows beneath it (HELD).
 // Fractions of the 'guard' beat.
 export const CLEAR = {start: 0.02, end: 0.12};
-export const GUARD_TRACE: typeof TRACE = [
-  {layer: 0, kind: 'agent', text: 'edit api.ts', at: 0.18},
-  {layer: 1, kind: 'command', text: 'sed -i', at: 0.28},
-  {layer: 2, kind: 'process', text: 'sed', at: 0.38},
-  {layer: 3, kind: 'write', text: 'api.ts', at: 0.52, dy: -12},
+export const GUARD_TRACE: TraceStep[] = [
+  {layer: 0, kind: 'agent', text: 'run tests', at: 0.18},
+  {layer: 1, kind: 'command', text: 'npm test', at: 0.28, passed: true},
+  {layer: 2, kind: 'process', text: 'node', at: 0.38},
+  {layer: 3, kind: 'write', text: 'ci/deploy.yml', at: 0.52, dy: -12},
 ];
 export const ATTEMPT = {start: 0.43, end: 0.5};
 export const BLOCK = 0.5;
-export const HELD = 0.62;
+const STRIKE = 0.55;
+export const HELD = 0.6;
 const ATTEMPT_X = STACK.x + STACK.w / 2 + 10;
 
 const SandboxIcon: React.FC<{kind: SandboxKind}> = ({kind}) => {
@@ -222,12 +227,18 @@ const EyeTap: React.FC<{at: Point; lit: number; frame: number}> = ({at, lit, fra
 };
 
 /** One trace entry: what kind of event it was, and what it touched. */
-const TraceEntry: React.FC<{y: number; kind: TraceKind; text: string; appear: number; blocked?: number}> = ({y, kind, text, appear, blocked = 0}) => {
+const TraceEntry: React.FC<{y: number; kind: TraceKind; text: string; appear: number; blocked?: number; passed?: number}> = ({
+  y,
+  kind,
+  text,
+  appear,
+  blocked = 0,
+  passed = 0,
+}) => {
   const w = kind.length * 6.4 + 16;
-  // A refused entry turns pink and gains a 'blocked' pill after its text.
+  const textW = text.length * 7.3;
+  // A refused entry turns pink and its target is struck through: the change never landed.
   const tone = blocked > 0.5 ? color.pink : color.accent;
-  const pillX = w + 8 + text.length * 7.3 + 10;
-  const pillW = 'blocked'.length * 6.4 + 16;
   return (
     <g opacity={appear} transform={`translate(${(1 - appear) * 10} 0)`}>
       <circle cx={SPINE_X} cy={y} r={4.5} fill={tone} />
@@ -236,15 +247,14 @@ const TraceEntry: React.FC<{y: number; kind: TraceKind; text: string; appear: nu
         <text x={w / 2} y={3.6} textAnchor="middle" fontFamily={font.mono} fontSize={10} fill={blocked > 0.5 ? color.pink : color.accentDeep}>
           {kind}
         </text>
-        <text x={w + 8} y={4.2} fontFamily={font.mono} fontSize={12} fill={color.ink}>
+        <text x={w + 8} y={4.2} fontFamily={font.mono} fontSize={12} fill={blocked > 0.5 ? color.inkSoft : color.ink}>
           {text}
         </text>
-        {blocked > 0 ? (
-          <g opacity={blocked} transform={`translate(${pillX + (1 - blocked) * 6} 0)`}>
-            <rect y={-9} width={pillW} height={18} rx={9} fill={color.pink} />
-            <text x={pillW / 2} y={3.6} textAnchor="middle" fontFamily={font.mono} fontSize={10} fill="#fff">
-              blocked
-            </text>
+        {blocked > 0 ? <line x1={w + 6} y1={0} x2={w + 6 + (textW + 4) * blocked} y2={0} stroke={color.pink} strokeWidth={1.6} strokeLinecap="round" /> : null}
+        {passed > 0 ? (
+          <g transform={`translate(${w + 8 + textW + 14} 0) scale(${0.7 + 0.3 * passed})`} opacity={passed}>
+            <circle r={7.5} fill={color.green} opacity={0.16} />
+            <path d="M-3.4 0.2l2.2 2.3 4.6-4.8" fill="none" stroke="#3f8a58" strokeWidth={1.6} strokeLinecap="round" strokeLinejoin="round" />
           </g>
         ) : null}
       </g>
@@ -273,7 +283,7 @@ const Padlock: React.FC<{at: Point}> = ({at}) => (
 /** One action's trace: a dotted spine reaching down its entries, each flown in from the eye of
  *  the layer that saw it. `blocked` marks the last entry as refused. */
 const Trace: React.FC<{
-  entries: typeof TRACE;
+  entries: TraceStep[];
   p: (from: number, to: number, easing?: (t: number) => number) => number;
   t: (x: number) => number;
   blocked?: number;
@@ -294,7 +304,14 @@ const Trace: React.FC<{
             {inFlight ? (
               <circle cx={from[0] + (SPINE_X - from[0]) * k} cy={from[1] + (y - from[1]) * k} r={4} fill={color.accent} opacity={Math.min(1, Math.sin(k * Math.PI) * 2.5)} />
             ) : null}
-            <TraceEntry y={y} kind={e.kind} text={e.text} appear={p(t(e.at), t(e.at) + 0.04)} blocked={i === entries.length - 1 ? blocked : 0} />
+            <TraceEntry
+              y={y}
+              kind={e.kind}
+              text={e.text}
+              appear={p(t(e.at), t(e.at) + 0.04)}
+              blocked={i === entries.length - 1 ? blocked : 0}
+              passed={e.passed ? p(t(e.at) + 0.03, t(e.at) + 0.07) : 0}
+            />
           </g>
         );
       })}
@@ -525,14 +542,26 @@ export const Sandbox: React.FC<{
             ) : null}
             {guard ? (
               <>
-                <Trace entries={GUARD_TRACE} p={p} t={(x) => x} blocked={blocked} />
-                {/* Why it was refused: the file is held by another agent. */}
-                <g opacity={p(HELD, HELD + 0.05)} transform={`translate(${(1 - p(HELD, HELD + 0.05)) * 8} 0)`}>
-                  <Padlock at={[SPINE_X + 22, rowMid(3) + 12]} />
-                  <text x={SPINE_X + 34} y={rowMid(3) + 16} fontFamily={font.mono} fontSize={11} fill={color.inkSoft}>
-                    held by another agent
-                  </text>
-                </g>
+                {/* Struck through once the write's entry has landed in the trace. */}
+                <Trace entries={GUARD_TRACE} p={p} t={(x) => x} blocked={p(STRIKE, STRIKE + 0.05)} />
+                {/* The refusal, beneath the write: blocked, because the file is locked. */}
+                {(() => {
+                  const k = p(HELD, HELD + 0.05);
+                  const pillW = 'blocked'.length * 6.4 + 16;
+                  const y = rowMid(3) + 12;
+                  return (
+                    <g opacity={k} transform={`translate(${SPINE_X + 14 + (1 - k) * 8} ${y})`}>
+                      <rect y={-9} width={pillW} height={18} rx={9} fill={color.pink} />
+                      <text x={pillW / 2} y={3.6} textAnchor="middle" fontFamily={font.mono} fontSize={10} fill="#fff">
+                        blocked
+                      </text>
+                      <Padlock at={[pillW + 14, -1]} />
+                      <text x={pillW + 26} y={3.8} fontFamily={font.mono} fontSize={11} fill={color.inkSoft}>
+                        locked file
+                      </text>
+                    </g>
+                  );
+                })()}
               </>
             ) : null}
           </g>

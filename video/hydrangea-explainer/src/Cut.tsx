@@ -3,6 +3,7 @@ import {SceneLength} from './anim';
 import {Backdrop} from './components/Backdrop';
 import {BrandBar} from './components/BrandBar';
 import {useBrandFonts} from './fonts';
+import {Closing} from './scenes/Closing';
 import {End} from './scenes/End';
 import {Heal} from './scenes/Heal';
 import {Hook} from './scenes/Hook';
@@ -50,6 +51,8 @@ const SceneFor: React.FC<{beat: Beat; cut: CutId; prev?: Beat; next?: Beat}> = (
     case 'guard':
       // Carries on from the layers stack, clearing its trace for the next action.
       return <Sandbox cards={beat.cards} mode="guard" fromLayers={prev?.id === 'layers'} />;
+    case 'closing':
+      return <Closing cards={beat.cards} />;
     case 'end':
       return <End />;
   }
