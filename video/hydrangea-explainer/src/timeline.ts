@@ -31,7 +31,7 @@ const LINES = {
   hook: {at: 0, title: 'When a laptop closes,', em: 'its agents stop.'},
   mesh: {at: 0, title: 'Hydrangea', em: 'connects every machine.'},
   whole: {at: 0, title: 'Every agent is', em: 'recorded in full.'},
-  heal: {at: 0, title: 'If a host fails,', em: 'thought carries on.'},
+  heal: {at: 0, title: 'If a machine fails,', em: 'thought carries on.'},
   // Lands as the server takes the agent over (half way through the heal beat).
   healFast: {at: 0, title: 'Restored', em: 'in milliseconds.'},
   // U+2011 non-breaking hyphens keep these words whole when the line wraps.
@@ -40,7 +40,7 @@ const LINES = {
   scale: {at: 0, title: 'From a few machines', em: 'to a whole fleet.'},
   outage: {at: 0, title: 'If a region goes dark,', em: 'agents keep running.'},
   sandbox: {at: 0, title: 'Sandboxed, balanced,', em: 'and placed where it fits.'},
-  layers: {at: 0, title: 'Seen at every layer,', em: 'so agents can be trusted.'},
+  layers: {at: 0, title: 'Every action, traced', em: 'down to the kernel.'},
 } satisfies Record<string, CaptionCard>;
 
 
@@ -58,51 +58,51 @@ export const cuts: Record<CutId, Beat[]> = {
   full: [
     {id: 'intro', seconds: 4, cards: [], vo: 'Meet Hydrangea, from Blakeslee Research.'},
     {id: 'hook', seconds: fit('3:22'), cards: [LINES.hook], vo: 'When a laptop closes, the agents running on it stop.'},
-    {id: 'mesh', seconds: fit('6:05'), cards: [LINES.mesh], vo: 'Hydrangea connects laptops, desktops, phones and self-hosted servers into one system.'},
+    {id: 'mesh', seconds: fit('6:05'), cards: [LINES.mesh], vo: 'Hydrangea changes that. It connects laptops, desktops, phones and servers into one system.'},
     {
       id: 'heal',
       seconds: fit('4:17') + fit('1:06'),
       cards: [LINES.heal, {...LINES.healFast, at: fit('4:17')}],
-      vo: 'If a host shuts down or drops off the network, another picks up the agent, in milliseconds.',
+      vo: 'So if a machine shuts down or drops off the network, another picks up its agents in milliseconds.',
     },
     {
       id: 'send',
       seconds: fit('8:06'),
       cards: [LINES.send],
-      vo: 'Agents run on self-hosted machines, at home or in a data center, and a running agent can move between them without stopping.',
+      vo: 'Agents can move on purpose, too: from a laptop to a desktop, at home or in a data center, without stopping.',
     },
-    {id: 'boundary', seconds: fit('2:17'), cards: [LINES.boundary], vo: 'It runs anywhere, even in the cloud.'},
+    {id: 'boundary', seconds: fit('2:17'), cards: [LINES.boundary], vo: 'Hydrangea runs anywhere, even in the cloud.'},
     {id: 'scale', seconds: fit('4:24'), cards: [LINES.scale], vo: 'And it scales without limit, from a few machines to data centers around the world.'},
     // Placeholder length until recorded.
-    {id: 'outage', seconds: 5.5, cards: [LINES.outage], vo: 'From a single failed VM to an entire region going dark, agents keep running.'},
+    {id: 'outage', seconds: 5.5, cards: [LINES.outage], vo: 'Whether a single VM fails or an entire region goes dark, agents keep running.'},
     {
       id: 'whole',
       seconds: fit('6:20'),
       cards: [LINES.whole],
-      vo: 'Hydrangea records each agent as it runs: what it said, what it did, and everything it was working on.',
+      vo: "That's because Hydrangea records each agent as it runs: what it said, what it did, and everything it was working on.",
     },
     {
       id: 'sandbox',
       // Placeholder until re-recorded: the old 10:15 chunk covered this line and the next.
       seconds: 6.3,
       cards: [LINES.sandbox],
-      vo: 'Agents are balanced across every machine, and each workspace they ask for runs on the right host for the job.',
+      vo: 'As they work, agents are spread evenly across every machine, and each workspace they ask for runs on the right host for the job.',
     },
     {
       id: 'layers',
       // Placeholder until recorded.
       seconds: 6.5,
       cards: [LINES.layers],
-      vo: 'Every action is observed, from the shell down to the kernel, so agents can be trusted with real work.',
+      vo: 'Inside each workspace, every action is observed, from the shell down to the kernel, so any change can be traced back to the agent that made it.',
     },
     {id: 'end', seconds: 5, cards: [], vo: 'Hydrangea, so thought never stops.'},
   ],
   short: [
     {id: 'intro', seconds: 3, cards: [], vo: 'Meet Hydrangea.'},
     {id: 'hook', seconds: 4.5, cards: [LINES.hook], vo: 'When a laptop closes, its agents stop.'},
-    {id: 'mesh', seconds: 4, cards: [LINES.mesh], vo: 'It connects every machine.'},
+    {id: 'mesh', seconds: 4, cards: [LINES.mesh], vo: 'Hydrangea connects every machine.'},
     {id: 'whole', seconds: 5.5, cards: [LINES.whole], vo: 'Every agent is recorded in full.'},
-    {id: 'layers', seconds: 4.5, cards: [LINES.layers], vo: 'Every layer is observed, so agents can be trusted.'},
+    {id: 'layers', seconds: 4.5, cards: [LINES.layers], vo: 'Every action is traced, down to the kernel.'},
     {id: 'heal', seconds: 5.5, cards: [LINES.heal, {...LINES.healFast, at: 2.9}], vo: 'If a host goes down, another picks up in milliseconds.'},
     {id: 'end', seconds: 3, cards: [], vo: 'So thought never stops.'},
   ],

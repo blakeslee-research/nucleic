@@ -13,8 +13,8 @@ Copy rules:
 
 | Cut | Length | Story |
 |---|---|---|
-| `full` | 67.6 s | "Meet Hydrangea" title → hook → mesh → continuity → your infrastructure (agent handoff) → runs anywhere, even in the cloud → the cloud grows to a fleet → one VM fails, then a whole region goes dark, and their agents move → record → sandboxed, balanced, placed where it fits (agents balanced across hosts, workspaces placed by fit) → seen at every layer (a dive into one workspace: one agent action traced through shell, applications and kernel) → end card |
-| `short` | 30 s | title → hook → mesh → record → seen at every layer → continuity → end card |
+| `full` | 67.6 s | "Meet Hydrangea" title → hook → mesh → continuity → your infrastructure (agent handoff) → runs anywhere, even in the cloud → the cloud grows to a fleet → one VM fails, then a whole region goes dark, and their agents move → record → sandboxed, balanced, placed where it fits (agents balanced across hosts, workspaces placed by fit) → every action traced down to the kernel (a dive into one workspace: one agent action traced through shell, applications and kernel) → end card |
+| `short` | 30 s | title → hook → mesh → record → every action traced → continuity → end card |
 
 Branding is Hydrangea's throughout: its mark (`public/hydrangea-mark.svg`: the flower head of the hydrangea.blakeslee.xyz favicon in its light-scheme colours, without the stem and with an extra ring; regenerate with `node scripts/make-hydrangea-mark.mjs`) and wordmark appear on the "Meet Hydrangea" title card, as a corner watermark with a "Blakeslee Research" byline from the second beat on, and on the end card above the Blakeslee Research wordmark (`public/blakeslee-research.svg`, copied from `website/` and recoloured to the corner byline's gray, `color.inkFaint` `#8b8590`). Nucleic is not mentioned anywhere in the video.
 
