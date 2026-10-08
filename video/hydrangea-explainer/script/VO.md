@@ -15,7 +15,7 @@ To retime the video to a recorded read, set each beat's `seconds` (and caption `
 - If a name comes out wrong, replace just that word with IPA in quotes, e.g. `"/ˈbleɪksli/"` for Blakeslee or `"/haɪˈdreɪndʒə/"` for Hydrangea, and regenerate.
 - Tags are still unreliable at times. If a tag is spoken aloud or played as a sound, regenerate or drop that tag.
 
-## Full cut — 74.4s, 191 words
+## Full cut — 74.2s, 191 words
 
 | Time | Scene | Narration | Read time @150 wpm |
 |---|---|---|---|
@@ -30,8 +30,8 @@ To retime the video to a recorded read, set each beat's `seconds` (and caption `
 | 0:41.6–0:48.7 | whole | That's because Hydrangea records each agent as it runs: what it said, what it did, and everything it was working on. | **8.4s — over the 7.13s slot** |
 | 0:48.7–0:56.7 | sandbox | As they work, agents are spread evenly across every machine, and each workspace they ask for runs on the right host for the job. | **9.6s — over the 7.93s slot** |
 | 0:56.7–1:05.0 | layers | Inside each workspace, every action is observed, from the shell down to the kernel, so any change can be traced back to the agent that made it. | **10.8s — over the 8.37s slot** |
-| 1:05.0–1:10.0 | closing | Every agent, on every machine: always running, and always in check. | 4.4s of 4.97s |
-| 1:10.0–1:14.4 | end | Hydrangea, so thought never stops. | 2.0s of 4.4s |
+| 1:05.0–1:09.8 | closing | Every agent, on every machine: always running, and always in check. | 4.4s of 4.77s |
+| 1:09.8–1:14.2 | end | Hydrangea, so thought never stops. | 2.0s of 4.4s |
 
 ### Eleven v4
 
