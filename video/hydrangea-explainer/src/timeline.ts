@@ -7,7 +7,7 @@ import {FPS} from './theme';
 // Copy rules: one short line per scene, neutral voice (no "you/your"), nothing that
 // assumes a single laptop or a company — Hydrangea is for individuals and organisations.
 
-export type SceneId = 'hook' | 'intro' | 'mesh' | 'whole' | 'heal' | 'send' | 'boundary' | 'scale' | 'outage' | 'sandbox' | 'layers' | 'guard' | 'closing' | 'end';
+export type SceneId = 'hook' | 'intro' | 'mesh' | 'whole' | 'heal' | 'send' | 'boundary' | 'scale' | 'outage' | 'sandbox' | 'layers' | 'closing' | 'end';
 
 export type CaptionCard = {
   /** Seconds from the start of the scene. */
@@ -40,7 +40,6 @@ const LINES = {
   outage: {at: 0, title: 'Even if a region goes dark,', em: 'agents keep running.'},
   sandbox: {at: 0, title: 'Agents spread evenly,', em: 'each on the right host.'},
   layers: {at: 0, title: 'Every action, traced', em: 'down to the kernel.'},
-  guard: {at: 0, title: 'Free to work,', em: 'safe by design.'},
   closing: {at: 0, title: 'Always running,', em: 'always in check.'},
 } satisfies Record<string, CaptionCard>;
 
@@ -95,14 +94,8 @@ export const cuts: Record<CutId, Beat[]> = {
       cards: [LINES.layers],
       vo: 'Inside each workspace, every action is observed, from the shell down to the kernel, so any change can be traced back to the agent that made it.',
     },
-    // 'guard' and 'closing' are not recorded yet: their slots are sized to the recorded lines'
-    // pace (~220 wpm). Replace each with fit('<recorded length>') once its chunk is in.
-    {
-      id: 'guard',
-      seconds: fit('6:15'),
-      cards: [LINES.guard],
-      vo: "Agents are free to work, with safety built in: Hydrangea stops a change they shouldn't make, and lets the rest carry on.",
-    },
+    // 'closing' is not recorded yet: its slot is sized to the recorded lines' pace (~220 wpm).
+    // Replace it with fit('<recorded length>') once its chunk is in.
     {
       id: 'closing',
       seconds: fit('4:20'),

@@ -107,8 +107,6 @@ const STACK = {x: 44, y: 200 - STACK_H / 2, w: 276, h: STACK_H};
 const rowTop = (i: number) => STACK.y + PAD + i * (ROW_H + ROW_GAP);
 const rowMid = (i: number) => rowTop(i) + ROW_H / 2;
 const EYE_X = STACK.x + STACK.w - PAD - 30;
-/** The kernel's row as 'layers' leaves it, so the next beat can open out of it. */
-export const KERNEL_ROW = {x: STACK.x + PAD, y: rowTop(LAYERS.length - 1), w: STACK.w - PAD * 2, h: ROW_H, eyeX: EYE_X, fill: 0.03 + (LAYERS.length - 1) * 0.035};
 
 // One agent action, traced down the stack: what the agent asked for, the command the shell
 // ran, the program it started, and what that program did at the kernel. Each entry sits level
@@ -194,7 +192,7 @@ const LedgerRow: React.FC<{x: number; y: number; appear: number}> = ({x, y, appe
 );
 
 /** An eye: the mark of a layer being observed. `lit` opens it and sends a ring off it. */
-export const EyeTap: React.FC<{at: Point; lit: number; frame: number}> = ({at, lit, frame}) => {
+const EyeTap: React.FC<{at: Point; lit: number; frame: number}> = ({at, lit, frame}) => {
   const ring = (frame / 24) % 1;
   return (
     <g transform={`translate(${at[0]} ${at[1]})`}>

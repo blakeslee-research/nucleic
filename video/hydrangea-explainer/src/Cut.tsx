@@ -5,7 +5,6 @@ import {BrandBar} from './components/BrandBar';
 import {useBrandFonts} from './fonts';
 import {Closing} from './scenes/Closing';
 import {End} from './scenes/End';
-import {Gate} from './scenes/Gate';
 import {Heal} from './scenes/Heal';
 import {Hook} from './scenes/Hook';
 import {Intro} from './scenes/Intro';
@@ -49,9 +48,6 @@ const SceneFor: React.FC<{beat: Beat; cut: CutId; prev?: Beat; next?: Beat}> = (
     case 'layers':
       // Dives out of the sandbox picture when it comes straight after it.
       return <Sandbox cards={beat.cards} mode="layers" fromHosts={prev?.id === 'sandbox'} />;
-    case 'guard':
-      // Opens out of the layers stack's kernel row, which sits in the same place.
-      return <Gate cards={beat.cards} />;
     case 'closing':
       return <Closing cards={beat.cards} />;
     case 'end':

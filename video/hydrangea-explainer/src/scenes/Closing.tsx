@@ -11,7 +11,7 @@ import type {CaptionCard} from '../timeline';
 import {AgentBadge, lerpPoint} from './common';
 import {ORDER} from './Mesh';
 
-// The closing: the camera pulls back out of the guarded workspace to the whole mesh. The
+// The closing: the camera pulls back out of the 'layers' workspace to the whole mesh. The
 // workspace shrinks onto the server and becomes its shield badge; the same shield then appears
 // on every machine that runs agents (SHIELDS) while they keep working and one moves across
 // (MOVE): everything still running, everything in check. The phone runs no agents, so it is
@@ -34,8 +34,8 @@ const corner = (kind: DeviceKind, side: 'left' | 'right'): Point => {
 };
 /** The server's shield sits where the workspace lands. */
 const LANDING = corner('server', 'right');
-/** Where the workspace starts (the centre of the 'guard' picture's kernel frame), and how much bigger. */
-const STACK_AT: Point = [320, 200];
+/** Where the workspace starts (the centre of the 'layers' stack), and how much bigger. */
+const STACK_AT: Point = [182, 200];
 const STACK_ZOOM = 9.6;
 const pullEase = Easing.bezier(0.5, 0, 0.2, 1);
 
