@@ -25,7 +25,7 @@ fn main() {
     let observing =
         hydrashell_observe::install_from_env(policy.require_observation, &policy.fallback_spool());
     if observing {
-        brush_shell::entry::set_exit_hook(Box::new(hydrashell_observe::flush_sync));
+        brush_shell::entry::set_exit_hook(Box::new(hydrashell_observe::finish));
         for rejected in &policy.rejected {
             hydrashell_observe::report_policy(
                 &rejected.lever, &rejected.value, "ignored", &rejected.note);

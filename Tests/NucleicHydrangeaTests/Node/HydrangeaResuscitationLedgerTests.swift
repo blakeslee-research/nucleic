@@ -1,0 +1,103 @@
+import Foundation
+import Testing
+import NucleicProtocol
+
+@testable import NucleicCore
+
+@Suite struct HydrangeaResuscitationLedgerTests {
+    private let now = Date(timeIntervalSince1970: 1_700_000_000)
+
+    private func summary(
+        _ id: String, owner: String?, generation: UInt64 = 1, lastSeq: UInt64 = 10,
+        revertEpoch: UInt64? = nil, archived: Bool = false, movedTo: String? = nil
+    ) -> WireSessionSummary {
+        WireSessionSummary(
+            sessionID: SessionID(rawValue: id), projectID: "p1", projectName: "Project",
+            backend: .claudeCode, status: .awaitingInput, title: id, branch: "nucleic/\(id)",
+            lastSeq: lastSeq, revertEpoch: revertEpoch, diffStat: nil, archived: archived,
+            updatedAt: now,
+            movedTo: movedTo.map { MovedDestination(deviceID: $0, deviceName: $0) },
+            ownership: owner.map { SessionOwnership(ownerDeviceID: $0, generation: generation) })
+    }
+
+    private func candidate(_ summary: WireSessionSummary) -> HydrangeaResuscitationCandidate {
+        HydrangeaResuscitationCandidate(summary: summary, observedAt: now)!
+    }
+
+    @Test func connectedPeersStampedLiveSessionsBecomeCandidates() {
+        let changes = HydrangeaResuscitationLedger.reconcile(
+            peers: [HydrangeaResuscitationPeerView(
+                deviceID: "mac-b", connected: true,
+                sessions: [summary("s1", owner: "mac-b"), summary("s2", owner: nil)])],
+            known: [:], now: now)
+        #expect(changes.upserts.map(\.sessionID) == [SessionID(rawValue: "s1")])
+        #expect(changes.removals.isEmpty)
+    }
+
+    @Test func aPeerCannotNominateAnotherDevicesSession() {
+        let changes = HydrangeaResuscitationLedger.reconcile(
+            peers: [HydrangeaResuscitationPeerView(
+                deviceID: "mac-b", connected: true, sessions: [summary("s1", owner: "mac-c")])],
+            known: [:], now: now)
+        #expect(changes.isEmpty)
+    }
+
+    @Test func aDisconnectedPeerKeepsItsCandidates() {
+        let held = candidate(summary("s1", owner: "mac-b"))
+        let changes = HydrangeaResuscitationLedger.reconcile(
+            peers: [HydrangeaResuscitationPeerView(deviceID: "mac-b", connected: false, sessions: [])],
+            known: [held.sessionID: held], now: now)
+        #expect(changes.isEmpty)
+    }
+
+    @Test func unchangedSummariesAreNotRewritten() {
+        let s = summary("s1", owner: "mac-b")
+        let held = candidate(s)
+        let changes = HydrangeaResuscitationLedger.reconcile(
+            peers: [HydrangeaResuscitationPeerView(deviceID: "mac-b", connected: true, sessions: [s])],
+            known: [held.sessionID: held], now: now.addingTimeInterval(60))
+        #expect(changes.isEmpty)
+    }
+
+    @Test func goneTombstonedArchivedOrUnstampedSessionsAreRemoved() {
+        let known = Dictionary(uniqueKeysWithValues: ["gone", "moved", "archived", "unstamped"].map {
+            (SessionID(rawValue: $0), candidate(summary($0, owner: "mac-b")))
+        })
+        let other = candidate(summary("theirs", owner: "mac-c"))
+        let changes = HydrangeaResuscitationLedger.reconcile(
+            peers: [HydrangeaResuscitationPeerView(
+                deviceID: "mac-b", connected: true,
+                sessions: [
+                    summary("moved", owner: nil, movedTo: "mac-c"),
+                    summary("archived", owner: "mac-b", archived: true),
+                    summary("unstamped", owner: nil),
+                ])],
+            known: known.merging([other.sessionID: other]) { a, _ in a }, now: now)
+        #expect(changes.upserts.isEmpty)
+        #expect(changes.removals == Set(["gone", "moved", "archived", "unstamped"].map(SessionID.init(rawValue:))))
+    }
+
+    @Test func eligibilityNeedsACompleteMirrorAndACodeSource() {
+        let c = candidate(summary("s1", owner: "mac-b", lastSeq: 10))
+        func check(
+            held: UInt64 = 10, epoch: UInt64? = nil, shards: Bool = true, clone: Bool = false,
+            optedOut: Bool = false, of target: HydrangeaResuscitationCandidate? = nil
+        ) -> HydrangeaResuscitationEligibility {
+            HydrangeaResuscitationLedger.eligibility(
+                of: target ?? c, heldSeq: held, mirrorRevertEpoch: epoch,
+                hasShards: shards, hasCloneURL: clone, optedOut: optedOut)
+        }
+        #expect(check() == .eligible)
+        #expect(check(shards: false, clone: true) == .eligible)
+        #expect(check(held: 9) == .mirrorIncomplete(held: 9, needed: 10))
+        #expect(check(shards: false) == .noCodeSource)
+        #expect(check(optedOut: true) == .optedOut)
+
+        // Revert epochs: an unrecorded mirror epoch matches only an owner that never reverted.
+        let reverted = candidate(summary("s2", owner: "mac-b", lastSeq: 10, revertEpoch: 2))
+        #expect(check(epoch: 2, of: reverted) == .eligible)
+        #expect(check(epoch: 1, of: reverted) == .mirrorIncomplete(held: 0, needed: 10))
+        let never = candidate(summary("s3", owner: "mac-b", lastSeq: 10, revertEpoch: 0))
+        #expect(check(epoch: nil, of: never) == .eligible)
+    }
+}

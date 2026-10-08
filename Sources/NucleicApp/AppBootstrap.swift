@@ -140,7 +140,63 @@ enum AppBootstrap {
         ) { _ in
             Task { await store.mcpShutdownBridge() }
         })
+        observeObsidianRunState(store: store)
     }
+
+    /// Re-probe Obsidian's capability tier when Obsidian itself launches or quits.
+    ///
+    /// The tier used to be resolved once, during `startObsidian()` above, and never revisited: a
+    /// user who opened Obsidian after Nucleic stayed pinned to the `.fileAccess` tier — Settings
+    /// kept reporting "Connected via vault file access" and the bridge-only tools
+    /// (`obsidian_patch`, `obsidian_move`, `obsidian_watch`) stayed denied — until some unrelated
+    /// settings change happened to force a full reconnect. Quitting Obsidian had the mirror
+    /// problem: the manager kept claiming the bridge and its event loop kept reconnecting to a
+    /// plugin that was gone.
+    ///
+    /// Notification-driven rather than polled: the two transitions that can change the tier are
+    /// exactly the two the workspace already reports, so there is nothing to poll for.
+    private static func observeObsidianRunState(store: AppStore) {
+        observers.append(NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main
+        ) { notification in
+            guard isObsidian(notification) else { return }
+            Task { await settleObsidianTierAfterLaunch(store: store) }
+        })
+        observers.append(NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main
+        ) { notification in
+            guard isObsidian(notification) else { return }
+            Task { await store.refreshObsidianTier() }
+        })
+    }
+
+    /// `didLaunch` fires when Obsidian's process comes up, which is well before it has opened the
+    /// vault and loaded the bridge plugin — so a single probe at that moment resolves to the file
+    /// or built-in tier and latches the same stale answer this hook exists to prevent. Probe on a
+    /// ladder instead, stopping as soon as the bridge answers.
+    ///
+    /// Giving up after the last delay is correct rather than a timeout to lengthen: a vault with no
+    /// bridge installed, or one in restricted mode, will never reach `.bridge`, and the tier the
+    /// ladder settled on is the right one to report. The user-driven refresh in Settings remains
+    /// the escape hatch for a launch slower than this window.
+    private static func settleObsidianTierAfterLaunch(store: AppStore) async {
+        for delay in [2, 3, 5, 10] {
+            try? await Task.sleep(for: .seconds(delay))
+            await store.refreshObsidianTier()
+            let tier = store.obsidianConnectionState.capabilityTier
+            // Settled, or the integration is off and there is nothing to settle.
+            if tier == .bridge || !ObsidianSettings().enabled { return }
+        }
+    }
+
+    /// `nonisolated` so the workspace's notification callback can run it without sending the
+    /// non-`Sendable` `Notification` across an actor boundary.
+    private nonisolated static func isObsidian(_ notification: Notification) -> Bool {
+        let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+        return app?.bundleIdentifier == obsidianBundleID
+    }
+
+    private nonisolated static let obsidianBundleID = "md.obsidian"
 
     /// Feed Smart Sleep the live local-turn count, now and on every change — windows or not.
     private static func trackLocalTurns(store: AppStore) {

@@ -187,7 +187,7 @@ public struct PurposeVerdict: Sendable, Equatable {
         case afm
         /// One-shot agent CLI escalation (`claude -p` on a small SKU).
         case agent
-        /// The opt-in cloud lane — a small cloud SKU (`gpt-6-luna`/`claude-haiku-4-5`) asked
+        /// The opt-in cloud lane — a small cloud SKU (`gpt-6-luna`/`claude-haiku-5-5`) asked
         /// directly, standing in for the local layers the user chose to route around.
         case cloud
         /// Every layer failed or declined — the conservative `general` bucket.

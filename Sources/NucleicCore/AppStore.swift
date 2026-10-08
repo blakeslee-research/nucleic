@@ -1527,10 +1527,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// storage is a child of the data root. It no longer is once the user moves chats to another
     /// drive, so the assumption had to become an explicit value.
     public nonisolated let storageLocations: ResolvedStorageLocations
-    private let now: @Sendable () -> Date
+    let now: @Sendable () -> Date
     /// Shared sandbox orchestrator (nil in tests / non-sandbox builds). Same instance the
     /// backend factory hands to each `ClaudeCodeBackend`, so lifecycle stays consistent.
-    private let containerManager: ContainerManager?
+    let containerManager: ContainerManager?
     /// Serialized owner of Claude subscription refresh and browser login.
     let claudeCredentialBroker: ClaudeCredentialBroker?
     private let codexCredentialBroker: CodexCredentialBroker?
@@ -1544,6 +1544,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// The macOS-guest VM orchestrator (Apple `Virtualization`), for the `mac_vm_exec` tool and the
     /// Virtual Machines settings panel. `nil` in tests / host-only setups. See docs/MACOS_VM.md.
     let macVMManager: MacVMManager?
+    /// Republishes the presence card when VM admission or memory pressure changes, so the mesh's
+    /// view of this host's environment profile stays current. Started once by
+    /// ``startEnvironmentProfileObservation()``.
+    @ObservationIgnored var environmentProfileObservation: [Task<Void, Never>] = []
+    /// The VM classes each rebalance candidate was waiting for when the sweep last read the
+    /// candidates, so a move can say it was for a VM slot rather than for load.
+    @ObservationIgnored var rebalanceEnvironmentDemand: [SessionID: Set<EnvironmentClass>] = [:]
     /// Shared conflict coordinator (nil in tests). The same instance the backend factory hands
     /// to each `ClaudeCodeBackend`; `activateConflictArbitration()` registers self as its arbiter.
     private let conflictCoordinator: ConflictCoordinator?
@@ -2051,7 +2058,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     var hydrangeaNodePairingWindowID: UUID?
     /// Display name advertised to paired devices (the Mac's name).
     public var syncHostName: String = "Mac" {
-        didSet { meshNamingGeneration &+= 1 }
+        didSet {
+            meshNamingGeneration &+= 1
+            // Until the Hydrangea identity resolves, this name *is* the projection's local id.
+            projectionRebindLocalIfIdentityMoved()
+        }
     }
 
     /// This host's mesh kind (docs/HYDRANGEA_RUNNER.md §3): `.mac` for the cockpit app, `.cloud`
@@ -2092,7 +2103,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// The canonical host identifier (full SHA-256 of the host static key) advertised in
     /// `Welcome.host.hostID` — rename-proof, unlike `syncHostName`. Set when the sync
     /// server loads the host identity.
-    public internal(set) var syncHostID: String?
+    public internal(set) var syncHostID: String? {
+        didSet {
+            if syncHostID != nil { rememberLocalHostID() }
+            projectionRebindLocalIfIdentityMoved()
+        }
+    }
     /// This device's keychain-backed identity, memoised for the process — host id and key
     /// fingerprint only, never the key. `castOriginID` sits on the projection's render path (every
     /// `projectionLocalHostID` read goes through it), and until the sync server commits a lease
@@ -2247,7 +2263,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             ?? "unavailable"
     }
     /// Whether the iPhone remote server is currently listening.
-    public internal(set) var syncRunning = false
+    public internal(set) var syncRunning = false {
+        didSet {
+            guard syncRunning != oldValue else { return }
+            if syncRunning, meshStartedAt == nil { meshStartedAt = Date() }
+            // Not `rememberPairedMacs()`: the snapshot fold sets this before `pairedDevices`, so
+            // the pins here may still be the pre-start empty list. Their own didSet remembers them.
+            refreshSidebarMeshStatus()
+        }
+    }
     /// The embedded Tailscale node's state, for Settings ▸ Remote (nil = not running).
     public internal(set) var tailnetStatus: String?
     /// The Tailscale interactive-login URL while the node waits for a browser login (a
@@ -2263,7 +2287,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// The active pairing QR string to render (nil unless an "Add iPhone" window is open).
     public internal(set) var pairingQR: String?
     /// Labels of currently paired devices (for the Settings list).
-    public internal(set) var pairedDevices: [PairedDevice] = []
+    public internal(set) var pairedDevices: [PairedDevice] = [] {
+        didSet {
+            rememberPairedMacs()
+            refreshSidebarMeshStatus()
+        }
+    }
     /// Which paired Macs this Mac may seal project keys to for a dispatch (HYDRANGEA_MATERIALIZATION
     /// §5.1), keyed by device ID. Persisted on every change; see `ProjectKeySharingSettings`.
     public internal(set) var projectKeySharingGrants: [String: ProjectKeySharingGrant] =
@@ -2293,8 +2322,26 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             meshNamingGeneration &+= 1
             refreshOpenRemoteSessionStatus()
             refreshSidebarProjectOrder()
+            noteMeshPeerConnectivity(from: oldValue)
         }
     }
+    /// Whether launch hydration has published this Mac's persisted chats. Until it has, an empty
+    /// Sessions tab means "not loaded yet", not "no chats" — the sidebar shows a loading state
+    /// instead, so a relaunch never reads as every chat having been wiped.
+    public internal(set) var localSessionsLoaded = false
+    /// Paired Macs whose chats are missing from the tree because they aren't connected
+    /// (``SidebarMeshStatusRow``). Recomputed on presence, pin and server-state changes, and once
+    /// more when the earliest reconnect grace window lapses.
+    public internal(set) var sidebarMeshStatus: [SidebarMeshStatusRow] = []
+    /// When each paired Mac last dropped, so its reconnect grace starts at the disconnect.
+    @ObservationIgnored var meshPeerMissingSince: [String: Date] = [:]
+    /// When the sync server first reported running this process — the grace start for Macs that
+    /// haven't connected since launch.
+    @ObservationIgnored var meshStartedAt: Date?
+    @ObservationIgnored let sidebarLaunchedAt = Date()
+    @ObservationIgnored var sidebarMeshStatusTimer: Task<Void, Never>?
+    /// This Mac's last host id and paired Macs, remembered across launches (``SidebarIdentityCache``).
+    @ObservationIgnored var sidebarIdentityCache: SidebarIdentityCache
     // MARK: - Unified projection (SDK design §10) — viewer-side stores
     //
     // Every host the app renders — this Mac included — is *connected* to one schema-blind row
@@ -2723,6 +2770,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let title: String
     }
     private var transferSourceLeaseContexts: [UUID: TransferSourceLeaseContext] = [:]
+    /// The session fence generation of each local row, mirrored from the store so a summary can
+    /// carry the stamp without a read. A row missing here is at the baseline (AGENT_RESUSCITATION
+    /// §4.3: new rows start at 1).
+    private var sessionOwnerGenerations: [SessionID: UInt64] = [:]
+    /// The last stamp a peer published for each session, so a fold that repeats it costs nothing.
+    private var observedSessionOwnership: [SessionID: SessionOwnership] = [:]
+    /// Peer sessions this Mac could rebuild if their owner died, by session: the in-memory copy of
+    /// the persisted ledger (AGENT_RESUSCITATION §10 item 2). `nil` until first loaded.
+    public private(set) var resuscitationCandidates: [SessionID: HydrangeaResuscitationCandidate]?
+    /// Asks the relay whether a peer still holds its own room. Replaceable for tests.
+    var relayPresenceProbe = HydrangeaRelayPresenceProbe()
     /// Synchronous main-actor projection of the selected claim authority. This is the safety read
     /// for app guards; node events are only a redundant observable mirror.
     private var transferClaimSnapshot = HydrangeaTransferClaimSnapshot(
@@ -2930,6 +2988,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// `arbitrate` grant), since new work can land and ship anew. Lives on the `@MainActor` so
     /// the check-and-set in `markShippedIfLanded` is atomic against concurrent git reports.
     private var agentMergeShippedSessions: Set<SessionID> = []
+    /// The open "Autoship: merging…" activity line per session (`NoteActivity` id), finished by the
+    /// merge's terminal status note.
+    private var autoshipActivityIDs: [SessionID: String] = [:]
 
     private struct LockEditAttribution: Hashable {
         let requesterID: SessionID
@@ -3908,6 +3969,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// (its clone URL, its content-policy standing) is re-derived on the next probe instead of
     /// surviving past the remote mutation that just invalidated it. A no-op when the root isn't a
     /// known project or the node isn't running.
+    /// Live project convergence: poke the producer for the project a session belongs to, so its
+    /// next pass captures now and other holders' followers see the change promptly.
+    func noteConvergenceBoundary(sessionID: SessionID) async {
+        guard let session = persistedSessionRecords[sessionID],
+            let project = projects.first(where: { $0.id == session.projectID })
+        else { return }
+        await noteHydrangeaProjectActivity(root: project.rootPath)
+    }
+
     private func noteHydrangeaProjectActivity(root: String) async {
         guard let project = projects.first(where: { $0.rootPath == root }) else { return }
         projectDescriptorCache[project.id] = nil
@@ -3977,6 +4047,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 dataRoot: transcriptsDir.deletingLastPathComponent())
         self.storageLocations = resolvedLocations
         let applicationSupportRoot = resolvedLocations.dataRoot
+        self.sidebarIdentityCache = SidebarIdentityCache(
+            url: applicationSupportRoot.appendingPathComponent("sidebar-identity.json"))
         // Resolved once at launch and reused for every path below it: the store root must be the
         // same answer for the dispatch store, the import markers and the persistence paths, and a
         // second probe could disagree if the disk changed underneath us mid-launch.
@@ -4408,7 +4480,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // Match the original scope: only sessions of *active* (non-archived) projects feed
         // the sidebar and remain locally addressable.
         let activeProjectIDs = Set(projects.map(\.id))
-        let allSessions = (try? await database.loadAllSessions()) ?? []
+        let allSessions = await restoringSupersededTombstones(
+            (try? await database.loadAllSessions()) ?? [])
+        await refreshSessionOwnerGenerations()
         let ownedSessions = allSessions.filter {
             activeProjectIDs.contains($0.projectID) && $0.movedToDeviceID == nil
         }
@@ -4495,6 +4569,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // A worker that was blocked when the app last quit is restored blocked; its supervisor's
         // row has to say so from the first paint, since the worker itself has no row.
         refreshAllWorkerAttention()
+        localSessionsLoaded = true
+        // The first moment the tree renders: name the remembered Macs whose chats are still
+        // missing, before the node has started and anything else would trigger a refresh.
+        refreshSidebarMeshStatus()
 
         // Recovery normalization is metadata-only. Persist it now: an on-demand session may not
         // decode during this process lifetime, so tying this write to controller installation would
@@ -4536,6 +4614,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         await macVMManager?.setEvictionPolicy { [weak self] occupying in
             await self?.evictableVMsRanked(among: occupying) ?? []
         }
+        // Keep this host's environment profile current on its presence card as VM slots fill
+        // and free and memory pressure moves (HYDRANGEA_RUNNER §4.1).
+        startEnvironmentProfileObservation()
 
         if deferringStartupMaintenance {
             // App launch path (plan item 6): the lock/nvrsion reconciliation starts NOW on its
@@ -4592,6 +4673,33 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         guard session.spawnedBySessionID != nil else { return false }
         guard !session.status.isTerminal else { return false }
         return session.lastTurnDisposition != .completed
+    }
+
+    /// The session fence's launch guard (AGENT_RESUSCITATION §4.3). A session another device
+    /// claimed was tombstoned in the claim's own write, but a controller still running at that
+    /// moment may have saved its row over the tombstone. The stamp survives such a save, so every
+    /// row owned elsewhere that lost its "Moved to" columns is tombstoned again before launch
+    /// rebuilds anything. The `movedToDeviceID` guards in `loadSessions` then keep it inert.
+    private func restoringSupersededTombstones(_ sessions: [Session]) async -> [Session] {
+        guard let ownedElsewhere = try? await database.sessionsOwnedElsewhere(),
+              !ownedElsewhere.isEmpty
+        else { return sessions }
+        var restored = sessions
+        for index in restored.indices where restored[index].movedToDeviceID == nil {
+            guard let owner = ownedElsewhere[restored[index].id] else { continue }
+            let at = Date()
+            do {
+                try await database.tombstoneSession(
+                    id: restored[index].id, movedToDeviceID: owner, at: at)
+            } catch {
+                // Not rewritten on disk, but still never rebuilt in this process.
+            }
+            restored[index].archived = true
+            restored[index].archivedAt = at
+            restored[index].movedToDeviceID = owner
+            restored[index].movedAt = at
+        }
+        return restored
     }
 
     /// Orchestra orphan sweep: a worker whose supervisor no longer exists — deleted before
@@ -8788,6 +8896,208 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         onWait: (@MainActor @Sendable (String?) -> Void)? = nil,
         _ body: () async throws -> T
     ) async throws -> T {
+        guard hydrangeaNode != nil else { return try await body() }
+        // Mesh first, then this Mac: the ref lease is taken before the local writer so this Mac
+        // never holds its project fence — stalling its own captures — while it waits on a merge
+        // happening on another Mac.
+        let refLease = try await acquireMeshRefLease(sessionID: sessionID, onWait: onWait)
+        do {
+            if let refLease { try await convergeBeforeIntegration(refLease) }
+            let value = try await withLocalProjectWriterLease(
+                forProject: projectID, session: sessionID, reason: reason, onWait: onWait, body)
+            if let refLease { await releaseMeshRefLease(refLease) }
+            return value
+        } catch {
+            if let refLease { await releaseMeshRefLease(refLease) }
+            throw error
+        }
+    }
+
+    // MARK: Mesh ref lease (live project convergence)
+
+    /// The reserved lock path that serializes merges into one branch across the whole mesh. Under
+    /// `.git/`, so no chat's file lock can ever overlap it.
+    static let meshRefLeasePathPrefix = ".git/nucleic/ref-lease/"
+
+    static func meshRefLeasePath(branch: String) -> String {
+        meshRefLeasePathPrefix + "refs/heads/" + branch
+    }
+
+    static func isMeshRefLeasePath(_ path: String) -> Bool {
+        ConflictDetector.normalize(path).hasPrefix(meshRefLeasePathPrefix)
+    }
+
+    /// One held mesh ref lease: a lock on ``meshRefLeasePath(branch:)`` in the domain named after
+    /// the target branch, held by the merging chat at the project's lock authority.
+    struct MeshRefLease: Sendable {
+        let sessionID: SessionID
+        let project: Project
+        let projectUUID: UUID
+        let branch: String
+        let path: String
+        /// The target branch's tip when the lease was granted, so the release fences only when
+        /// the merge actually moved it.
+        let startTip: String?
+    }
+
+    /// The ref lease could not be taken; the merge does not run.
+    struct MeshRefLeaseUnavailable: Error, CustomStringConvertible {
+        let description: String
+    }
+
+    /// Take the mesh-wide merge lock for the branch this chat merges into.
+    ///
+    /// Live project convergence makes every holder's checkout follow every other's, and branches
+    /// only fast-forward there. Two Macs merging into the same branch at once would therefore
+    /// diverge, and the follower could only park the loser. This lease makes that impossible by
+    /// construction: it is an ordinary path lock, so it inherits the project's single lock
+    /// authority (local or over the wire), FIFO queueing, the release fence that keeps the next
+    /// merger from starting until it holds the landed commit, dead-holder expiry, "Take over now"
+    /// and the File Locks panel.
+    ///
+    /// The domain is the target branch itself rather than the chat's lock domain: chats with
+    /// different parents can ship to the same branch, and they must contend on one queue.
+    /// Nil — no lease, merge as before — outside Nucleic Control (which has no locking at all),
+    /// for push-mode ships (a chat's own branch is not shared), and with no running node.
+    private func acquireMeshRefLease(
+        sessionID: SessionID, onWait: (@MainActor @Sendable (String?) -> Void)?
+    ) async throws -> MeshRefLease? {
+        guard let controller = controllers[sessionID] else { return nil }
+        let session = await controller.snapshot.session
+        guard let project = projectsByID[session.projectID], project.isNucleicControlled,
+            case .merge(let target) = session.shipDestination(in: project),
+            let input = hydrangeaProjectInput(for: project)
+        else { return nil }
+        let branch = target.value
+        let domain = LockDomain(branch)
+        let path = Self.meshRefLeasePath(branch: branch)
+        await awaitObservedRefLeaseFence(
+            project: project, projectUUID: input.uuid, branch: branch, path: path, onWait: onWait)
+
+        var unreachableSince: Date?
+        while true {
+            if let authority = await remoteLockAuthority(projectUUID: input.uuid) {
+                if await lockWaiterIsDead(sessionID) {
+                    throw MeshRefLeaseUnavailable(description: "this chat stopped while waiting")
+                }
+                let outcome = await hydrangeaNodeClientLease?.hydrangeaLockAcquire(
+                    projectUUID: input.uuid, domainRef: domain.ref,
+                    sessionID: sessionID.rawValue, paths: [path], from: authority,
+                    onQueued: {
+                        Task { @MainActor in onWait?("a merge into \(branch) on another Mac") }
+                    })
+                switch outcome {
+                case .granted:
+                    onWait?(nil)
+                    recordProxiedLockGrant(
+                        sessionID: sessionID, projectUUID: input.uuid, domain: domain,
+                        authorityID: authority, paths: [path])
+                    return await meshRefLease(
+                        sessionID: sessionID, project: project, projectUUID: input.uuid,
+                        branch: branch, path: path)
+                case .cancelled, .released, .refused:
+                    throw MeshRefLeaseUnavailable(
+                        description: "the lock authority refused the \(branch) merge lock")
+                case .queued, nil:
+                    // Unreachable authority: never fall back to merging unserialized (fail
+                    // closed, §17.3), but don't park a ship forever behind a vanished Mac either.
+                    let since = unreachableSince ?? now()
+                    unreachableSince = since
+                    onWait?("the lock authority \(authority), which is unreachable")
+                    let limit = TimeInterval(projectWriterWaitTimeout.components.seconds)
+                    if now().timeIntervalSince(since) >= limit {
+                        throw MeshRefLeaseUnavailable(
+                            description: "the lock authority \(authority) stayed unreachable")
+                    }
+                    try? await Task.sleep(for: .seconds(3))
+                }
+            } else {
+                if await lockManager.wouldBlock(sessionID, domain: domain, files: [path]) {
+                    let holders = await contendedHolders(
+                        domain: domain, files: [path], excluding: sessionID)
+                    onWait?(holders.isEmpty
+                        ? "the last merge into \(branch) to sync to this Mac"
+                        : "\(Self.holderList(holders))'s merge into \(branch)")
+                }
+                // Unbounded like every lock wait: each holder releases when its merge ends, and a
+                // vanished remote holder expires (`remoteLockHolderExpiry`).
+                let outcome = await lockManager.acquire(sessionID, domain: domain, files: [path])
+                onWait?(nil)
+                if case .cancelled = outcome {
+                    throw MeshRefLeaseUnavailable(
+                        description: "the \(branch) merge lock wait was cancelled")
+                }
+                return await meshRefLease(
+                    sessionID: sessionID, project: project, projectUUID: input.uuid,
+                    branch: branch, path: path)
+            }
+        }
+    }
+
+    private func meshRefLease(
+        sessionID: SessionID, project: Project, projectUUID: UUID, branch: String, path: String
+    ) async -> MeshRefLease {
+        MeshRefLease(
+            sessionID: sessionID, project: project, projectUUID: projectUUID, branch: branch,
+            path: path, startTip: await localBranchTip(branch, in: project.rootPath))
+    }
+
+    /// Before asking: if this Mac's copy of the lock ledger still shows the previous merger's
+    /// fenced release of this lease, wait (bounded) until this Mac holds the landed content too.
+    /// The authority already checks the acquirer against the fence; this keeps a requester from
+    /// queueing for a branch it is about to find itself behind on.
+    private func awaitObservedRefLeaseFence(
+        project: Project, projectUUID: UUID, branch: String, path: String,
+        onWait: (@MainActor @Sendable (String?) -> Void)?
+    ) async {
+        let localDeviceID = hydrangeaOwnerDeviceIDProvider.value()
+        let deadline = now().addingTimeInterval(120)
+        while now() < deadline {
+            guard let fold = await hydrangeaLockFold(projectID: project.id),
+                let fence = fold.domains[branch]?.releasing[path],
+                fence.deviceID != localDeviceID, !fence.requiredHeads.isEmpty
+            else { return }
+            let satisfied = await hydrangeaNode?.diagnostics.lockFenceSatisfied(
+                fence.requiredHeads, projectRoots: [projectUUID: project.rootPath]) ?? true
+            if satisfied { return }
+            onWait?("the last merge into \(branch) to sync to this Mac")
+            try? await Task.sleep(for: .seconds(2))
+        }
+    }
+
+    /// Release the lease. Fenced on the target branch's newly produced history head when the
+    /// merge moved it, so the next merger anywhere waits until it holds this landing; unfenced
+    /// when nothing landed (a conflict, a failure, nothing to ship).
+    private func releaseMeshRefLease(_ lease: MeshRefLease) async {
+        let endTip = await localBranchTip(lease.branch, in: lease.project.rootPath)
+        var heads: [HydrangeaHead] = []
+        if let endTip, endTip != lease.startTip,
+            let input = hydrangeaProjectInput(for: lease.project),
+            let head = await produceHydrangeaBaseHistoryNow(input, branch: lease.branch)
+        {
+            heads = [head]
+        }
+        await publishLockRelease(lease.sessionID, paths: [lease.path], requiredHeads: heads)
+    }
+
+    private func localBranchTip(_ branch: String, in repoPath: String) async -> String? {
+        guard let result = try? await GitRunner().run(
+            ["rev-parse", "--verify", "-q", "refs/heads/\(branch)"], in: repoPath),
+            result.ok
+        else { return nil }
+        let sha = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        return sha.isEmpty ? nil : sha
+    }
+
+    /// The pre-existing local half: the project mutation fence's integration writer plus the
+    /// chat's exclusive session lease.
+    private func withLocalProjectWriterLease<T>(
+        forProject projectID: ProjectID,
+        session sessionID: SessionID,
+        reason: String,
+        onWait: (@MainActor @Sendable (String?) -> Void)?,
+        _ body: () async throws -> T
+    ) async throws -> T {
         guard let node = hydrangeaNode else { return try await body() }
         let fence = node.projectMutationFence
         let projectUUID = UUID(uuidString: projectID.rawValue)
@@ -9367,16 +9677,32 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         lockLog.notice("LOCKTRACE ship session=\(update.sessionID.rawValue, privacy: .public) status=\(String(describing: update.status), privacy: .public)")
         let controller = controllers[update.sessionID]
         switch update.status {
-        case .queued, .skipped:
+        case .queued:
             break
+        case .skipped:
+            // A skip after the merge started ends its line without a result to show.
+            if let id = autoshipActivityIDs.removeValue(forKey: update.sessionID) {
+                await controller?.note(
+                    "\(NoteEvent.autoshipPrefix) nothing to ship.", icon: "minus.circle",
+                    activity: NoteActivity(id: id, phase: .finished))
+            }
         case .merging:
+            // An activity line: the terminal status below rewrites it in place with the outcome.
             let target = await shipTargetLabel(update.sessionID)
+            let id = UUID().uuidString
+            autoshipActivityIDs[update.sessionID] = id
             if await isPushDestination(update.sessionID) {
                 await controller?.note(
-                    "\(NoteEvent.autoshipPrefix) pushing to \(target)…", icon: "arrow.up.circle")
+                    "\(NoteEvent.autoshipPrefix) pushing to \(target)…", icon: "arrow.up.circle",
+                    activity: NoteActivity(
+                        id: id, phase: .started,
+                        settledText: "\(NoteEvent.autoshipPrefix) push to \(target) ended."))
             } else {
                 await controller?.note(
-                    "\(NoteEvent.autoshipPrefix) merging into \(target)…", icon: "arrow.triangle.merge")
+                    "\(NoteEvent.autoshipPrefix) merging into \(target)…", icon: "arrow.triangle.merge",
+                    activity: NoteActivity(
+                        id: id, phase: .started,
+                        settledText: "\(NoteEvent.autoshipPrefix) merge into \(target) ended."))
             }
         case .merged(let commit):
             // Landed — the session's branch merged into its parent. Release its locks now
@@ -9385,13 +9711,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             let target = await shipTargetLabel(update.sessionID)
             await controller?.note(
                 "\(NoteEvent.autoshipPrefix) merged into \(target) · \(commit.prefix(7))",
-                icon: "checkmark.seal", autoshipShipped: true)
+                icon: "checkmark.seal", autoshipShipped: true,
+                activity: finishedAutoshipActivity(update.sessionID))
             // Fenced release (§17.4): the base-history head covering the landed parent tip is
             // produced before the release publishes — to the local manager, or over the wire
             // when another host is the authority (§17.5). Off this observer: producing that head
             // is a project capture with a 900 s budget, and every later session's status (and
             // its own release) would otherwise queue behind it.
             scheduleLandedLockRelease(update.sessionID)
+            // The parent branch moved: recapture the project's root lane promptly too, so
+            // followers can replay the checkout as well as fast-forward the branch.
+            await noteConvergenceBoundary(sessionID: update.sessionID)
             // This work is now shipped (by the queue). Mark it so a follow-up agent sync-merge
             // observed in-container doesn't re-post a duplicate "merged by the agent" note;
             // cleared when the session edits again (`arbitrate`).
@@ -9407,7 +9737,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // or when the chat archives (the reconcile sweep's terminal path).
             await controller?.note(
                 "\(NoteEvent.autoshipPrefix) pushed to \(remote) · \(commit.prefix(7))",
-                icon: "arrow.up.circle.fill", autoshipShipped: true)
+                icon: "arrow.up.circle.fill", autoshipShipped: true,
+                activity: finishedAutoshipActivity(update.sessionID))
             await mutateSession(update.sessionID) { await $0.clearAutoShipConflict() }
             guard let controller else { break }
             let session = await controller.snapshot.session
@@ -9444,7 +9775,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 "\(NoteEvent.autoshipPrefix) merge conflict in \(list)\(more) — branch left "
                     + "intact. Autoship stays armed; resolve the conflict and it ships on the "
                     + "next merge.",
-                icon: "exclamationmark.triangle")
+                icon: "exclamationmark.triangle",
+                activity: finishedAutoshipActivity(update.sessionID))
             lastError = "Autoship for \(who) hit a merge conflict (\(list)\(more)). Branch left "
                 + "intact; autoship is still armed and needs attention."
             lastErrorSessionID = update.sessionID
@@ -9453,11 +9785,18 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             let who = await shipErrorLabel(update.sessionID)
             await controller?.note(
                 "\(NoteEvent.autoshipPrefix) failed — \(reason). Autoship turned off.",
-                icon: "exclamationmark.triangle")
+                icon: "exclamationmark.triangle",
+                activity: finishedAutoshipActivity(update.sessionID))
             lastError = "Autoship for \(who) failed: \(reason). Autoship turned off for this chat."
             lastErrorSessionID = update.sessionID
             await clearAutoShipFailedSeen(update.sessionID)
         }
+    }
+
+    /// The `.finished` link for a session's in-flight "Autoship: merging…" line, consuming it, so the
+    /// outcome note rewrites that line in place. `nil` (a plain note) when no merge line is open.
+    private func finishedAutoshipActivity(_ sessionID: SessionID) -> NoteActivity? {
+        autoshipActivityIDs.removeValue(forKey: sessionID).map { NoteActivity(id: $0, phase: .finished) }
     }
 
     /// Where autoship sends a session, for transcript notes and the Control panel — a branch name
@@ -9839,7 +10178,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             else { continue }
             return HydrangeaService.SessionInput(
                 sessionID: id.rawValue, worktreePath: worktreePath, branch: branch,
-                baseSHA: s.baseSHA, project: project)
+                baseSHA: s.baseSHA, project: project,
+                ownerGeneration: sessionOwnerGenerations[id]
+                    ?? SessionOwnership.baselineGeneration)
         }
         return nil
     }
@@ -9856,6 +10197,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// worktree up to the parent, scoped to the `files` it's acquiring, so it sees the latest before
     /// proceeding. `.clean` if gone; `.changed` when the parent moved one of those files.
     private func runUpdateOnGrant(_ id: SessionID, files: [String]) async -> LockUpdateResult {
+        // A mesh ref lease names no worktree file; granting it must not merge the parent into the
+        // chat's worktree. The merge it guards does its own sync.
+        let files = files.filter { !Self.isMeshRefLeasePath($0) }
+        guard !files.isEmpty else { return .clean }
         guard let controller = controllers[id] else { return .clean }
         let session = await controller.snapshot.session
         // nvrsion (NVRSION §3.2): there's no per-session worktree to merge a parent into — the
@@ -10113,6 +10458,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
 
         let willWait = await lockManager.wouldBlock(holderID, domain: domain, files: candidateFiles)
+        // The "Waiting for access…" activity line this wait opened, if it opened one.
+        var contentionActivityID: String?
         if willWait {
             // The waiting *indicator* belongs to the chat that is actually stalled — the worker —
             // even though the lock it's waiting for will be recorded under its supervisor.
@@ -10129,6 +10476,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             let signature = (candidateFiles.sorted() + holders.map(\.sessionID.rawValue))
                 .joined(separator: "|")
             if contentionNoteSignatures[sessionID] != signature {
+                let id = UUID().uuidString
+                contentionActivityID = id
                 contentionNoteSignatures[sessionID] = signature
                 // No holder at all means nothing is *holding* the file — it's a §17.4 release
                 // fence: the release is published, but this device hasn't confirmed it has the
@@ -10143,7 +10492,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                     "Waiting for access to \(Self.lockPathList(candidateFiles)) — \(blocker). "
                         + "Resumes automatically when that work lands; "
                         + "the Control panel's File Locks section can release it manually.",
-                    icon: "hourglass")
+                    icon: "hourglass",
+                    activity: NoteActivity(
+                        id: id, phase: .started,
+                        settledText:
+                            "Waited for access to \(Self.lockPathList(candidateFiles)) — \(blocker)."))
             }
             // The holder-level callback writes the supervisor's card. Persist the worker's own
             // structured copy here, while requester + tool id are still exact, for its panel row.
@@ -10162,6 +10515,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let outcome = await lockManager.acquire(holderID, domain: domain, files: candidateFiles)
         sessionsWaitingForAccess.remove(sessionID)
         lockWaits[sessionID] = nil
+        if let contentionActivityID {
+            let files = Self.lockPathList(candidateFiles)
+            let cancelled: Bool = { if case .cancelled = outcome { return true }; return false }()
+            await requester.note(
+                cancelled ? "Stopped waiting for access to \(files)." : "Got access to \(files).",
+                icon: cancelled ? "xmark.circle" : "checkmark.circle",
+                activity: NoteActivity(id: contentionActivityID, phase: .finished))
+        }
         deadlockedSessions = await lockManager.deadlockedSessions()
             .union(projectionMeshDeadlocks)
         // Seed the materialized-work set (LOCKING §4.4) for any just-acquired path that ALREADY
@@ -10196,7 +10557,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // hand the agent the diff so it re-grounds; the lock is held, so its retry proceeds.
             // Noted in the REQUESTER's chat: it's the agent being asked to re-issue.
             await requester.note(
-                "Re-grounding on \(Self.lockPathList(files)): the parent advanced while acquiring the "
+                "Re-grounded on \(Self.lockPathList(files)): the parent advanced while acquiring the "
                     + "lock; the worktree is updated — re-issue your edit.",
                 icon: "arrow.triangle.2.circlepath", lockEvent: true)
             return ArbitrationOutcome(.proceed, refreshNotice: Self.regroundNotice(files: files, diff: diff))
@@ -10232,7 +10593,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         domain: LockDomain, files: [String], authority: String,
         requesterID: SessionID, requester: SessionController, toolUseID: String?
     ) async -> ArbitrationOutcome? {
-        var notedUnreachable = false
+        // The "Waiting for the lock authority…" activity line, while one is open.
+        var unreachableActivityID: String?
         defer {
             sessionsWaitingForAccess.remove(sessionID)
             lockWaits[sessionID] = nil
@@ -10253,6 +10615,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                     }
                 })
             switch outcome {
+            case .queued, nil:
+                break
+            default:
+                if let id = unreachableActivityID {
+                    unreachableActivityID = nil
+                    await controller.note(
+                        "The lock authority (\(authority)) is reachable again.",
+                        icon: "checkmark.circle", activity: NoteActivity(id: id, phase: .finished))
+                }
+            }
+            switch outcome {
             case .granted:
                 recordProxiedLockGrant(
                     sessionID: sessionID, projectUUID: projectUUID, domain: domain,
@@ -10268,7 +10641,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                     return ArbitrationOutcome(.proceed)
                 case .changed(let changed, let diff):
                     await controller.note(
-                        "Re-grounding on \(Self.lockPathList(changed)): the parent advanced while "
+                        "Re-grounded on \(Self.lockPathList(changed)): the parent advanced while "
                             + "acquiring the lock; the worktree is updated — re-issue your edit.",
                         icon: "arrow.triangle.2.circlepath", lockEvent: true)
                     return ArbitrationOutcome(
@@ -10295,12 +10668,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 // unreachable / predates the verb / the wire dropped mid-wait. Never fail
                 // open: surface once, then keep retrying until connectivity returns or the
                 // session dies (§17.8 row 1's acquire-side analogue).
-                if !notedUnreachable {
-                    notedUnreachable = true
+                if unreachableActivityID == nil {
+                    let id = UUID().uuidString
+                    unreachableActivityID = id
                     await controller.note(
                         "Waiting for the lock authority (\(authority)) — it is currently "
                             + "unreachable. Edits to locked files resume when it reconnects.",
-                        icon: "hourglass")
+                        icon: "hourglass",
+                        activity: NoteActivity(
+                            id: id, phase: .started,
+                            settledText: "Waited for the lock authority (\(authority)) to reconnect."))
                 }
                 try? await Task.sleep(for: .seconds(3))
                 // Re-check *who* we are waiting for, not just whether it answered. A device that
@@ -11957,26 +12334,6 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             exists = status.exists
             running = status.running
             containerEntries = await containerManager.controlContainers()
-            // The live CPU/RAM meters are best-effort and must NOT block the panel: the probe is a
-            // vsock `statistics()` round-trip that can stall on a busy/pressured guest, and awaiting
-            // it inline here froze the whole Control panel on its spinner. Refresh in the background
-            // and serve timestamped readings (attached per entry below); clear and invalidate an old
-            // request when nothing's running so a late result cannot repopulate the cache.
-            let runningUsageNames = Set(containerEntries.filter(\.running).map(\.logicalName))
-            controlContainerUsageReadings = controlContainerUsageReadings.filter {
-                runningUsageNames.contains($0.key)
-            }
-            if !runningUsageNames.isEmpty {
-                let observedAt = now()
-                for name in runningUsageNames where controlContainerUsageReadings[name] == nil {
-                    controlContainerUsageReadings[name] = ControlContainerUsageReading(
-                        state: .unavailable, sample: nil, sampledAt: nil,
-                        observedAt: observedAt, requestID: controlUsageProbeRequestID)
-                }
-                refreshControlUsageInBackground(runningNames: runningUsageNames)
-            } else {
-                invalidateControlUsageProbe()
-            }
         } else {
             invalidateControlUsageProbe()
         }
@@ -12052,22 +12409,6 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             let logical = containerEntries[i].logicalName
             containerEntries[i].sessions = sessionsPerContainer[logical] ?? 0
             containerEntries[i].activeSessions = busyPerContainer[logical] ?? 0
-            if containerEntries[i].running,
-               var reading = controlContainerUsageReadings[logical] {
-                if reading.state == .live,
-                   let sampledAt = reading.sampledAt,
-                   nowDate.timeIntervalSince(sampledAt) >= Self.controlUsageStaleAfterSeconds {
-                    reading = ControlContainerUsageReading(
-                        state: .stale, sample: reading.sample, sampledAt: sampledAt,
-                        observedAt: nowDate, requestID: reading.requestID)
-                    controlContainerUsageReadings[logical] = reading
-                }
-                // Compatibility until the row model consumes the published state: only genuinely
-                // live values reach the old optional field, so stale can never masquerade as live.
-                containerEntries[i].usage = reading.state == .live ? reading.sample : nil
-            } else {
-                containerEntries[i].usage = nil
-            }
         }
 
         // The Control pane intentionally inventories only its shared boxes. Systems is broader: add
@@ -12097,6 +12438,49 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                     running: runtime.running, sessions: 1,
                     activeSessions: owner.agentRunning ? 1 : 0)
             })
+        }
+
+        // The live CPU/RAM meters are best-effort and must NOT block the panel: the probe is a
+        // vsock `statistics()` round-trip that can stall on a busy/pressured guest, and awaiting
+        // it inline here froze the whole Control panel on its spinner. Refresh in the background
+        // and serve timestamped readings (attached per entry below); clear and invalidate an old
+        // request when nothing's running so a late result cannot repopulate the cache. This runs
+        // over the FULL inventory — shared boxes and the per-session / scratch containers alike —
+        // so every running row is probed the same way as the primary control container.
+        if serviceEnabled, containerManager != nil {
+            let runningUsageNames = Set(containerEntries.filter(\.running).map(\.logicalName))
+            controlContainerUsageReadings = controlContainerUsageReadings.filter {
+                runningUsageNames.contains($0.key)
+            }
+            if !runningUsageNames.isEmpty {
+                let observedAt = now()
+                for name in runningUsageNames where controlContainerUsageReadings[name] == nil {
+                    controlContainerUsageReadings[name] = ControlContainerUsageReading(
+                        state: .unavailable, sample: nil, sampledAt: nil,
+                        observedAt: observedAt, requestID: controlUsageProbeRequestID)
+                }
+                refreshControlUsageInBackground(runningNames: runningUsageNames)
+            } else {
+                invalidateControlUsageProbe()
+            }
+        }
+        for i in containerEntries.indices {
+            if containerEntries[i].running,
+               var reading = controlContainerUsageReadings[containerEntries[i].logicalName] {
+                if reading.state == .live,
+                   let sampledAt = reading.sampledAt,
+                   nowDate.timeIntervalSince(sampledAt) >= Self.controlUsageStaleAfterSeconds {
+                    reading = ControlContainerUsageReading(
+                        state: .stale, sample: reading.sample, sampledAt: sampledAt,
+                        observedAt: nowDate, requestID: reading.requestID)
+                    controlContainerUsageReadings[containerEntries[i].logicalName] = reading
+                }
+                // Compatibility until the row model consumes the published state: only genuinely
+                // live values reach the old optional field, so stale can never masquerade as live.
+                containerEntries[i].usage = reading.state == .live ? reading.sample : nil
+            } else {
+                containerEntries[i].usage = nil
+            }
         }
 
         let container = ControlContainerInfo(
@@ -12267,7 +12651,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             let samples = await Self.withCancellingControlUsageTimeout(
                 Self.controlUsageProbeTimeoutSeconds
             ) {
-                await containerManager.controlContainerUsages()
+                await containerManager.controlContainerUsages(of: runningNames)
             }
             guard let self, self.controlUsageProbeRequestID == requestID else { return }
             let observedAt = self.now()
@@ -15774,6 +16158,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         await releaseCompletedSessionLocks(id)
         await suspendVMIfCompleted(id)
         await shipIfCompleted(id)
+        // Done is a convergence boundary: capture the project now rather than on the backed-off
+        // cadence, so other holders' followers see this chat's end state promptly.
+        await noteConvergenceBoundary(sessionID: id)
     }
 
     /// Dismiss the sidebar's "autoship needs attention" alarm (the breathing pulse + warning
@@ -16723,6 +17110,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     /// The running auto-archive sweep loop; nil until `startAutoArchivePolling()`.
     private var autoArchiveTask: Task<Void, Never>?
+    /// Live project convergence (follow-the-lane): the running follower loop, and the last pin
+    /// identity fully applied per (project, namespace, writer) so an unchanged lane costs one heads
+    /// read per pass. See `AppStore+ProjectConvergence.swift`.
+    @ObservationIgnored var projectConvergenceTask: Task<Void, Never>?
+    @ObservationIgnored var projectConvergenceApplied: [String: String] = [:]
+    @ObservationIgnored var projectConvergenceLastNote: [String: String] = [:]
 
     /// How often the auto-archive sweep runs. The idle threshold is far coarser than
     /// this (30 minutes at the shortest), so a minute's granularity keeps archiving
@@ -16735,6 +17128,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// without a relaunch; when `autoArchiveIdleInterval` is nil ("Never") each pass is
     /// a no-op.
     public func startAutoArchivePolling() {
+        // Rides the same once-at-launch call so both the app and the headless daemon get it.
+        startProjectConvergencePolling()
         guard autoArchiveTask == nil else { return }
         autoArchiveTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -23832,7 +24227,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 baseSHA: finalSession.baseSHA,
                 project: finalProject,
                 nativeTranscriptURL: nativeTranscriptURL,
-                backendSessionID: finalSession.backendSessionID))
+                backendSessionID: finalSession.backendSessionID,
+                // The session fence's generation, so a resuscitated chain outranks the dead
+                // owner's (AGENT_RESUSCITATION §4.3).
+                ownerGeneration: sessionOwnerGenerations[id]
+                    ?? SessionOwnership.baselineGeneration))
         }
         return inputs
     }
@@ -24288,6 +24687,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // The node deletes the identity before anything else it does, and can still fail after
         // that; the memo is stale from this point whatever the outcome.
         verifiedHydrangeaIdentityMemo = VerifiedHydrangeaIdentityMemo()
+        // So is the id remembered for the next launch: a fresh identity gets a fresh one.
+        forgetRememberedLocalHostID()
         do {
             try await node.resetIdentityAndPairings()
         } catch {
@@ -24523,7 +24924,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             createdAt: session.createdAt,
             parentRef: session.parentRef,
             appFacets: NucleicFacetCodec.setting(
-                nucleicSessionFacet(for: session), namespace: NucleicFacetNamespace.session))
+                nucleicSessionFacet(for: session), namespace: NucleicFacetNamespace.session),
+            ownership: publishedOwnership(for: session))
     }
 
     /// The status a *published* summary carries. A worker parked on Orchestra's concurrency slot
@@ -25643,6 +26045,13 @@ extension AppStore: SyncHostBridge {
         // record here until its first event.
         persistedSessionRecords[session.id] = session
         namedSessions.insert(session.id)
+        // The arrival activated one fence generation above the source's; publish that one.
+        if let generation = try? await database.sessionOwnership(
+            id: session.id, localDeviceID: hydrangeaOwnerDeviceIDProvider.value() ?? "")?.generation
+        {
+            sessionOwnerGenerations[session.id] = generation
+        }
+        observedSessionOwnership[session.id] = nil
         await observe(controller, session.id)
         let summary = SessionSummary(session, pendingApprovalCount: 0)
         upsertSummary(summary)
@@ -25851,12 +26260,15 @@ extension AppStore: SyncHostBridge {
         {
             persistedOriginDeviceID = attribution.originDeviceID
         }
+        // Only the generation travels; it does not depend on which device the owner resolves to.
+        let ownerGeneration = try? await database.sessionOwnership(
+            id: session.id, localDeviceID: hydrangeaOwnerDeviceIDProvider.value() ?? "")?.generation
         let record = SessionTransferRecord(
             sessionID: session.id, backend: session.backend,
             backendSessionID: session.backendSessionID, title: session.title,
             branch: branch, baseSHA: baseSHA, model: session.model, effort: session.effort,
             lastSeq: session.lastSeq, createdAt: session.createdAt,
-            hydrangeaOriginDeviceID: persistedOriginDeviceID)
+            hydrangeaOriginDeviceID: persistedOriginDeviceID, ownerGeneration: ownerGeneration)
         let quiesce = TransferSourceQuiesceProof(
             leaseID: leaseID, sessionID: session.id, reservedAt: request.requestedAt,
             detachedAt: detachedAt, committedAt: committedAt, committedHeadSHA: tip,
@@ -25993,6 +26405,224 @@ extension AppStore: SyncHostBridge {
         }
         await clearMCPContainerStatus(id)
         if openSessionID == id { openSessionID = nil }
+    }
+
+    // MARK: - Session owner fence (AGENT_RESUSCITATION §4)
+
+    /// The fence over this Mac's session rows, or nil until the device identity is installed: a
+    /// stamp can't be judged without knowing which device "this host" is.
+    private func sessionFence() -> HydrangeaSessionFence? {
+        guard let localDeviceID = hydrangeaOwnerDeviceIDProvider.value() else { return nil }
+        return HydrangeaSessionFence(
+            localDeviceID: localDeviceID,
+            persistence: SessionMetadataOwnershipPersistence(database, localDeviceID: localDeviceID),
+            now: now)
+    }
+
+    /// The stamp this Mac publishes for one of its sessions: only for a live row it owns, and only
+    /// once it knows its own device ID. Publishing it is a promise to step down when outranked
+    /// (`observeSessionOwnership(in:)`), so the two ship together (decision 2).
+    private func publishedOwnership(for session: Session) -> SessionOwnership? {
+        guard session.movedToDeviceID == nil,
+              let localDeviceID = hydrangeaOwnerDeviceIDProvider.value()
+        else { return nil }
+        return SessionOwnership(
+            ownerDeviceID: localDeviceID,
+            generation: sessionOwnerGenerations[session.id] ?? SessionOwnership.baselineGeneration)
+    }
+
+    /// Re-reads the fence generations from the store: at launch, and after anything that changes
+    /// one (an arrival, a claim).
+    func refreshSessionOwnerGenerations() async {
+        if let generations = try? await database.sessionOwnerGenerations() {
+            sessionOwnerGenerations = generations
+        }
+    }
+
+    /// Folds the stamps peers publish into this Mac's rows. A peer can only assert its own
+    /// ownership: a stamp naming a third device is ignored, because that device publishes its own.
+    /// Only sessions this Mac has a row for can be affected, so the rest are skipped unread.
+    func observeSessionOwnership(in peers: [PeerClient.PeerPresence]) async {
+        guard let fence = sessionFence() else { return }
+        for peer in peers {
+            for summary in peer.sessions {
+                guard let stamp = summary.ownership, stamp.ownerDeviceID == peer.deviceID,
+                      observedSessionOwnership[summary.sessionID] != stamp,
+                      controllers[summary.sessionID] != nil
+                        || persistedSessionRecords[summary.sessionID] != nil
+                else { continue }
+                observedSessionOwnership[summary.sessionID] = stamp
+                guard let verdict = try? await fence.observe(
+                    sessionID: summary.sessionID, stamp)
+                else { continue }
+                switch verdict {
+                case .superseded(let winner):
+                    sessionOwnerGenerations[summary.sessionID] = winner.generation
+                    await stepDownSupersededSession(summary.sessionID, winner: winner)
+                case .recorded(let newer):
+                    sessionOwnerGenerations[summary.sessionID] = newer.generation
+                case .current, .untracked:
+                    break
+                }
+            }
+        }
+    }
+
+    /// Keeps the resuscitation candidate ledger in step with peer presence. The ledger outlives a
+    /// peer's disconnect, which is when its live session list is cleared.
+    func reconcileResuscitationCandidates(in peers: [PeerClient.PeerPresence]) async {
+        if resuscitationCandidates == nil {
+            guard let stored = try? await database.resuscitationCandidates() else { return }
+            resuscitationCandidates = Dictionary(
+                stored.map { ($0.sessionID, $0) }, uniquingKeysWith: { _, new in new })
+        }
+        let changes = HydrangeaResuscitationLedger.reconcile(
+            peers: peers.map {
+                HydrangeaResuscitationPeerView(
+                    deviceID: $0.deviceID, connected: $0.connected, sessions: $0.sessions)
+            },
+            known: resuscitationCandidates ?? [:], now: now())
+        guard !changes.isEmpty else { return }
+        do {
+            try await database.applyResuscitationCandidateChanges(changes)
+        } catch {
+            return  // Retried on the next fold: nothing here changed.
+        }
+        var updated = resuscitationCandidates ?? [:]
+        for id in changes.removals { updated[id] = nil }
+        for candidate in changes.upserts { updated[candidate.sessionID] = candidate }
+        resuscitationCandidates = updated
+    }
+
+    /// Whether `candidate` could be rebuilt here, apart from the owner being confirmed gone: a
+    /// complete transcript mirror, and the project present on this Mac (its shards and remote
+    /// live with it; the restore itself reports which one it could use).
+    public func resuscitationEligibility(
+        _ candidate: HydrangeaResuscitationCandidate
+    ) async -> HydrangeaResuscitationEligibility {
+        let hasProject = projectsByID[ProjectID(rawValue: candidate.summary.projectID)] != nil
+        return HydrangeaResuscitationLedger.eligibility(
+            of: candidate, heldSeq: await mirrorStore.heldSeq(candidate.sessionID),
+            mirrorRevertEpoch: await mirrorStore.heldEpoch(candidate.sessionID),
+            hasShards: hasProject, hasCloneURL: false, optedOut: false)
+    }
+
+    /// Manual Resuscitate (AGENT_RESUSCITATION §10 item 2): rebuild a confirmed-dead peer's
+    /// session on this Mac from its transcript mirror and Hydrangea shards. Throws
+    /// `HydrangeaResuscitationError` when it cannot, without changing anything durable.
+    public func resuscitateSession(_ id: SessionID) async throws {
+        guard let candidate = resuscitationCandidates?[id] else {
+            throw HydrangeaResuscitationError.noMirroredTranscript
+        }
+        guard let localDeviceID = hydrangeaOwnerDeviceIDProvider.value(),
+              let node = hydrangeaNode
+        else { throw HydrangeaResuscitationError.noCodeSource }
+        let mirror = mirrorStore
+        let defaultBranches = Dictionary(
+            projects.map { ($0.rootPath, $0.defaultBranch.value) },
+            uniquingKeysWith: { first, _ in first })
+        let resuscitator = HydrangeaSessionResuscitator(
+            localDeviceID: localDeviceID,
+            persistence: SessionMetadataTransferPersistence(database),
+            ownership: SessionMetadataOwnershipPersistence(database, localDeviceID: localDeviceID),
+            delegate: self,
+            environment: HydrangeaResuscitationEnvironment(
+                confirmOwnerGone: { [weak self] deviceID in
+                    await self?.confirmOwnerGone(deviceID)
+                        ?? .unreachable("this Mac's store is gone")
+                },
+                mirroredTranscript: { id in
+                    guard let url = await mirror.url(id) else { return nil }
+                    return (url, await mirror.heldSeq(id))
+                },
+                projectUUID: { projectID in
+                    UUID(uuidString: projectID.rawValue)
+                        ?? HydrangeaService.derivedUUID(fromLegacyID: projectID.rawValue)
+                },
+                restoreWorktree: { root, projectUUID, sessionID, worktree in
+                    try await node.rebuildDurabilitySession(
+                        sessionID: sessionID.rawValue, projectUUID: projectUUID,
+                        repoPath: root.path, worktreePath: worktree.path, progress: { _ in })
+                },
+                restoreFromRemote: { root, branch, worktree in
+                    // Decision 3's fallback: committed and pushed work only. `-b` refuses rather
+                    // than resets a local branch of the same name.
+                    let git = GitRunner()
+                    let remote = "refs/remotes/origin/\(branch)"
+                    guard (try? await git.checked(
+                        ["fetch", "origin", "+refs/heads/\(branch):\(remote)"], in: root.path)) != nil
+                    else { return nil }
+                    _ = try await git.checked(
+                        ["worktree", "add", "-b", branch, worktree.path, remote], in: root.path)
+                    let defaultBranch = defaultBranches[root.path] ?? "main"
+                    let base = try? await git.checked(
+                        ["merge-base", remote, defaultBranch], in: root.path)
+                    let tip = try await git.checked(["rev-parse", remote], in: root.path)
+                    return TransferStagedWorktree(path: worktree, branch: branch, baseSHA: base ?? tip)
+                },
+                restoreNativeTranscript: { projectUUID, sessionID, file in
+                    try await node.restoreDurabilityNativeTranscript(
+                        sessionID: sessionID.rawValue, projectUUID: projectUUID, to: file)
+                },
+                now: now))
+        meshDiag(.transfer,
+            "resuscitate: \"\(candidate.summary.title)\" from \(meshHostLabel(candidate.ownerDeviceID))")
+        _ = try await resuscitator.resuscitate(candidate)
+        // It runs here now, so it is no longer a peer session this Mac could rebuild.
+        var removal = HydrangeaResuscitationLedger.Changes()
+        removal.removals = [id]
+        if (try? await database.applyResuscitationCandidateChanges(removal)) != nil {
+            resuscitationCandidates?[id] = nil
+        }
+        meshDiag(.transfer,
+            "resuscitate: \"\(candidate.summary.title)\" is running here, generation \(candidate.ownership.generation + 1)")
+    }
+
+    /// Whether `deviceID` is gone (AGENT_RESUSCITATION §6.1): this Mac has no live connection to
+    /// it **and** the relay reports no host socket in its room. Anything short of both, including
+    /// a relay this Mac cannot reach, is not confirmation, and there is no override (decision 4).
+    public func confirmOwnerGone(_ deviceID: String) async -> HydrangeaRelayPresenceProbeResult {
+        if meshPeers.contains(where: { $0.deviceID == deviceID && $0.connected }) {
+            return .hostPresent
+        }
+        guard let device = pairedDevices.first(where: { $0.deviceID == deviceID }),
+              let membershipToken = device.relayMembershipToken
+        else { return .unreachable("this Mac holds no relay membership for that device") }
+        return await relayPresenceProbe.probe(
+            base: RelayAPI.baseURL(device.relayURL), membershipToken: membershipToken)
+    }
+
+    /// Another Mac outranked this one for `id` (decision 7). The claim already tombstoned the row
+    /// in the same write. Here the live session stops: the controller is detached so nothing
+    /// routes to it, shut down mid-turn if need be, and anything it produced after the claim is
+    /// dropped rather than merged. The tombstone is written again after shutdown, because a save
+    /// from the controller in between may have overwritten it, and then the moved session is
+    /// surfaced exactly as after a completed transfer.
+    private func stepDownSupersededSession(_ id: SessionID, winner: SessionOwnership) async {
+        meshDiag(.transfer, level: .warning,
+            "fence: session \(id.short) superseded by \(meshHostLabel(winner.ownerDeviceID)) — stepping down",
+            detail: "generation \(winner.generation)")
+        guard let controller = controllers[id] else {
+            try? await database.tombstoneSession(
+                id: id, movedToDeviceID: winner.ownerDeviceID, at: now())
+            if let moved = try? await database.loadSession(id: id) {
+                persistedSessionRecords[id] = nil
+                summaries.removeAll { $0.id == id }
+                upsertSummary(SessionSummary(
+                    moved, pendingApprovalCount: 0, movedTo: movedDestination(for: moved)))
+                broadcast(.sessionUpdated(wireSummary(for: moved)))
+            }
+            return
+        }
+        observers[id]?.cancel(); observers[id] = nil
+        projectors[id] = nil
+        controllers[id] = nil
+        persistedSessionRecords[id] = nil
+        summaries.removeAll { $0.id == id }
+        await controller.shutdown()
+        try? await database.tombstoneSession(
+            id: id, movedToDeviceID: winner.ownerDeviceID, at: now())
+        await finalizeMovedTeardown(id, controller: controller)
     }
 
     /// UI-friendly `moveSession`: reports failures via `lastError` instead of throwing, so the
@@ -28038,7 +28668,8 @@ extension AppStore: SyncHostBridge {
             canMaterializeProjects: canMaterializeProjectsHere,
             // A custody read is the only authority. Merely seeing a head or being paired never
             // advertises a generation, and `key(for:generation:)` never mints one.
-            decryptableProjectKeyGenerations: decryptableProjectKeyGenerations)
+            decryptableProjectKeyGenerations: decryptableProjectKeyGenerations,
+            environmentProfile: await localEnvironmentProfile())
     }
 
     /// Identity descriptors for every active project (cached — root commit and normalized
@@ -28214,7 +28845,8 @@ extension AppStore: SyncHostBridge {
         let candidates = meshDispatchCandidates(facts: meshDispatchPreviewFacts(pin: pin))
         guard let pick = MeshDispatchScorer.rank(
             candidates: candidates, project: descriptor, backend: nil,
-            excluding: [castOriginID], cloneURL: cloneURL, pin: pin, mode: .dispatch).first
+            excluding: [castOriginID], cloneURL: cloneURL, pin: pin, mode: .dispatch,
+            demand: projectEnvironmentDemand(project.id)).first
         else {
             return .unavailable(reason: meshDispatchUnavailableReason(
                 project: project, descriptor: descriptor, cloneURL: cloneURL, pin: pin,
@@ -28970,7 +29602,10 @@ extension AppStore: SyncHostBridge {
             projectUUID: pin?.projectUUID,
             headBranch: pin?.headBranch,
             materializationPin: pin,
-            hasDurableHeads: pin != nil)
+            hasDurableHeads: pin != nil,
+            // The VM classes this project's chats have used lately here, so placement prefers a
+            // host with room for them (a tie-break inside the acquisition tier).
+            environmentDemand: projectEnvironmentDemand(project.id))
     }
 
     private func foldNodeDispatchLanding(
@@ -29288,15 +29923,38 @@ extension AppStore: SyncHostBridge {
                 arrivedFromDeviceID: session.arrivedFromDeviceID,
                 arrivedAt: session.arrivedAt))
         }
+        // VM demand and held state (HYDRANGEA_RUNNER §4.1): a session that waited for a full VM
+        // pool here may move toward a free slot; one holding VM state moves only for that.
+        let environment = await sessionEnvironmentFacts(for: candidates.map(\.sessionID))
+        rebalanceEnvironmentDemand = environment.compactMapValues {
+            $0.demand.isEmpty ? nil : $0.demand
+        }
+        candidates = candidates.map { candidate in
+            guard let facts = environment[candidate.sessionID],
+                  !facts.demand.isEmpty || facts.holdsState
+            else { return candidate }
+            return HydrangeaRebalanceCandidate(
+                sessionID: candidate.sessionID, title: candidate.title,
+                projectID: candidate.projectID, backend: candidate.backend,
+                originDeviceID: candidate.originDeviceID,
+                arrivedFromDeviceID: candidate.arrivedFromDeviceID,
+                arrivedAt: candidate.arrivedAt,
+                environmentDemand: facts.demand, holdsEnvironmentState: facts.holdsState)
+        }
         return candidates.sorted { $0.sessionID.rawValue < $1.sessionID.rawValue }
     }
 
     func recordNodeRebalance(_ id: SessionID, to hostID: String, ackPending: Bool) async {
         let title = (await controllers[id]?.snapshot.session.title) ?? id.short
         noteNetworkActivity(kind: .dispatch, peerID: hostID, direction: .outbound, summary: ackPending ? "Rebalanced session: acknowledgement pending" : "Rebalanced session")
+        // Say when the move was for a VM slot (HYDRANGEA_RUNNER §4.1) rather than for load.
+        let vmReason = rebalanceEnvironmentDemand.removeValue(forKey: id).map {
+            "waiting for a free \(Self.classList($0, noun: "VM")) slot"
+        }
         meshDiag(.rebalance,
             "\"\(title)\" moved to \(meshHostLabel(hostID))"
-                + (ackPending ? " (ack pending)" : ""))
+                + (ackPending ? " (ack pending)" : ""),
+            detail: vmReason)
     }
 
     // MARK: Hydrangea mesh diagnostics (MeshDiagnostics.swift)
@@ -30518,6 +31176,20 @@ extension AppStore {
         await obsidianManager.stop()
         observeObsidianConnection()
         await obsidianManager.start()
+    }
+
+    /// Re-probes the capability tier without the stop/start teardown — for when *Obsidian* changed
+    /// rather than Nucleic's settings: it launched or quit, or the Settings pane came into view.
+    ///
+    /// Distinct from ``refreshObsidianConnection()`` because the teardown there is only warranted
+    /// when the probe's own inputs changed: it parks the pane at `.unconfigured` (which a
+    /// concurrent tool call reads as "no capability" and refuses on) and resets the event-sequence
+    /// tracker, costing watchers the resync signal for the gap. Paying that for an app-launch
+    /// notification would make a background refresh more disruptive than the stale tier it fixes.
+    public func refreshObsidianTier() async {
+        guard let obsidianManager, ObsidianSettings().enabled else { return }
+        observeObsidianConnection()
+        await obsidianManager.refresh()
     }
 
     /// Vaults from Obsidian's local registry. Empty when the integration is off, the registry is

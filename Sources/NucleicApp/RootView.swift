@@ -523,6 +523,32 @@ struct RootView: View {
     /// so they keep their swipe actions and the flush-edge `.sidebar` layout.
     @ViewBuilder
     private var sessionsTab: some View {
+        if store.localSessionsLoaded {
+            loadedSessionsTab
+        } else {
+            // Until launch hydration publishes this Mac's chats, an empty tree would read as every
+            // chat having been wiped. Say what's happening instead.
+            hydrangeaConnectingRow
+        }
+    }
+
+    private var hydrangeaConnectingRow: some View {
+        VStack(spacing: 10) {
+            ProgressView().controlSize(.small)
+            Text("Connecting to Hydrangea…")
+                .font(.callout)
+                .foregroundStyle(AppTheme.softText)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 48)
+        .sidebarPlainRow()
+        .id("recents.connecting")
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Connecting to Hydrangea")
+    }
+
+    @ViewBuilder
+    private var loadedSessionsTab: some View {
         let query = SearchQuery(searchText)
         let allRecents = store.recentSummaries()
         let recents = query.isEmpty ? allRecents
@@ -709,6 +735,14 @@ struct RootView: View {
         // silently missing from the tree — one row per blocked peer says why, and what to do
         // about it. Hidden under a search, where the tree is a result list rather than the mesh.
         if !searching {
+            // A paired Mac that isn't connected contributes no rows. Name it, so its chats read as
+            // on their way (or offline) rather than gone.
+            ForEach(store.sidebarMeshStatus) { status in
+                meshStatusRow(status)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+            }
             ForEach(store.projectionUpdateRequired) { entry in
                 updateRequiredRow(entry)
                     .listRowInsets(EdgeInsets())
@@ -1585,6 +1619,34 @@ struct RootView: View {
                 Label("Cancel", systemImage: "xmark.circle")
             }
         }
+    }
+
+    /// A paired Mac that isn't connected: "Reconnecting…" with a spinner through the grace window,
+    /// then a quiet offline note. Inert, like the update row below.
+    @ViewBuilder
+    private func meshStatusRow(_ status: SidebarMeshStatusRow) -> some View {
+        let text = switch status.state {
+        case .reconnecting: "Reconnecting to \(status.label)…"
+        case .offline: "\(status.label) is offline — its chats will appear when it reconnects"
+        }
+        HStack(spacing: 6) {
+            switch status.state {
+            case .reconnecting:
+                ProgressView().controlSize(.mini).frame(width: 8, height: 8)
+            case .offline:
+                Image(systemName: "wifi.slash")
+                    .font(.system(size: 8)).foregroundStyle(AppTheme.softText)
+                    .frame(width: 8, height: 8)
+            }
+            Text(text)
+                .font(.caption2).foregroundStyle(AppTheme.softText).lineLimit(2)
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 4).padding(.horizontal, 6)
+        .contentShape(Rectangle())
+        .id("recents.mesh-status.\(status.id)")
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(text)
     }
 
     /// A paired Mac whose Nucleic is too old to serve the unified projection (§10.7). Its chats

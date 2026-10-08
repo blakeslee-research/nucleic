@@ -1523,18 +1523,21 @@ public actor HydrangeaSnapshotter {
         }
     }
 
-    /// Session IDs in `projectUUID` whose streams this owner heads at `ownerGeneration`, not yet
-    /// retired — every chat whose Hydrangea data this device may compact or delete.
+    /// Session IDs in `projectUUID` whose streams this owner heads at `ownerGeneration` (any
+    /// generation when nil), not yet retired — every chat whose Hydrangea data this device may
+    /// compact or delete.
     ///
     /// The owner is read from each head's manifest rather than the head: session heads are not
     /// writer-discriminated, and a chain another Mac writes must never be re-stamped as ours.
+    /// Since the session fence, each chat has its own generation, so the service asks for any:
+    /// a head whose manifest is this owner's is at the generation this owner writes.
     public func ownedSessionIDs(
-        projectUUID: UUID, ownerDeviceID: String, ownerGeneration: UInt64
+        projectUUID: UUID, ownerDeviceID: String, ownerGeneration: UInt64?
     ) async -> [String] {
         var ids: Set<String> = []
         for (key, head) in await store.heads(projectUUID: projectUUID)
         where Self.retirableSessionStreams.contains(key.stream)
-            && head.ownerGeneration == ownerGeneration
+            && (ownerGeneration.map { head.ownerGeneration == $0 } ?? true)
         {
             guard let sessionID = key.sessionID, !ids.contains(sessionID),
                 let manifest = try? await store.manifest(

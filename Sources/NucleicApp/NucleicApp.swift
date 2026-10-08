@@ -321,8 +321,8 @@ struct NucleicApp: App {
     private var windowMinimumWidth: CGFloat {
         PanelWidthPolicy.windowMinimumWidth(
             sidebarWidth: SidebarColumnController.defaultFixedWidth,
-            hasLeftColumn: !panels.working.left.isEmpty,
-            hasRightColumn: !panels.working.right.isEmpty)
+            leftFloor: panels.working.columnFloor(.left),
+            rightFloor: panels.working.columnFloor(.right))
     }
 
     var body: some Scene {

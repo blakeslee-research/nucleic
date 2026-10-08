@@ -1,0 +1,306 @@
+import Foundation
+import NucleicProtocol
+
+/// Why a resuscitation did not happen.
+public enum HydrangeaResuscitationError: Error, Sendable, Equatable {
+    /// Another resuscitation of this session is already running here.
+    case alreadyRunning
+    /// This Mac already runs the session; there is nothing to resuscitate.
+    case alreadyHere
+    /// The relay did not confirm the owner gone, before starting or just before activation.
+    case ownerNotConfirmedGone(HydrangeaRelayPresenceProbeResult)
+    /// This Mac holds no mirror of the session's transcript.
+    case noMirroredTranscript
+    /// No local project has the session's project ID.
+    case projectNotHere
+    /// Neither the shards nor the remote branch could rebuild the worktree.
+    case noCodeSource
+    /// The shards exist on peers this Mac can only reach over a direct link.
+    case needsDirectLink
+}
+
+/// What a resuscitation reads and writes outside the node's ports: each a thin seam over an
+/// existing primitive, so the sequence can be tested without a mesh.
+public struct HydrangeaResuscitationEnvironment: Sendable {
+    /// `AppStore.confirmOwnerGone`: only `.hostAbsent` lets a resuscitation proceed.
+    public var confirmOwnerGone: @Sendable (String) async -> HydrangeaRelayPresenceProbeResult
+    /// The local transcript mirror for a session, with its contiguous held prefix.
+    public var mirroredTranscript: @Sendable (SessionID) async -> (url: URL, heldSeq: UInt64)?
+    /// The Hydrangea project UUID for a project ID.
+    public var projectUUID: @Sendable (ProjectID) -> UUID
+    /// Back-fill and materialize the worktree from shards (`rebuildDurabilitySession`).
+    public var restoreWorktree: @Sendable (
+        _ projectRoot: URL, _ projectUUID: UUID, _ sessionID: SessionID, _ worktree: URL
+    ) async throws -> HydrangeaRestoreOutcome
+    /// The git fallback: fetch the pushed branch and add a worktree on it. Nil when the remote
+    /// has no such branch.
+    public var restoreFromRemote: @Sendable (
+        _ projectRoot: URL, _ branch: String, _ worktree: URL
+    ) async throws -> TransferStagedWorktree?
+    /// Reassemble the native transcript from shards at the given file; returns the backend
+    /// session ID to resume with, or nil (fresh context).
+    public var restoreNativeTranscript: @Sendable (
+        _ projectUUID: UUID, _ sessionID: SessionID, _ file: URL
+    ) async throws -> String?
+    public var now: @Sendable () -> Date
+
+    public init(
+        confirmOwnerGone: @escaping @Sendable (String) async -> HydrangeaRelayPresenceProbeResult,
+        mirroredTranscript: @escaping @Sendable (SessionID) async -> (url: URL, heldSeq: UInt64)?,
+        projectUUID: @escaping @Sendable (ProjectID) -> UUID,
+        restoreWorktree: @escaping @Sendable (URL, UUID, SessionID, URL) async throws
+            -> HydrangeaRestoreOutcome,
+        restoreFromRemote: @escaping @Sendable (URL, String, URL) async throws
+            -> TransferStagedWorktree?,
+        restoreNativeTranscript: @escaping @Sendable (UUID, SessionID, URL) async throws -> String?,
+        now: @escaping @Sendable () -> Date = Date.init
+    ) {
+        self.confirmOwnerGone = confirmOwnerGone
+        self.mirroredTranscript = mirroredTranscript
+        self.projectUUID = projectUUID
+        self.restoreWorktree = restoreWorktree
+        self.restoreFromRemote = restoreFromRemote
+        self.restoreNativeTranscript = restoreNativeTranscript
+        self.now = now
+    }
+}
+
+/// Rebuilds a dead peer's session on this Mac (AGENT_RESUSCITATION §6.3, item 2). It is the
+/// transfer destination half with local producers instead of a live source:
+///
+/// 1. the relay confirms the owner gone;
+/// 2. the project is resolved through the transfer delegate, by project ID;
+/// 3. the worktree is restored from shards, or else from the pushed branch;
+/// 4. the mirrored transcript is placed and its header rewritten for the new worktree;
+/// 5. the native transcript is restored from shards where it exists (else fresh context);
+/// 6. the relay is asked again, and only then the session is activated through the transfer
+///    persistence port, carrying the dead owner's generation, so the row lands one higher. That
+///    write is the claim (§4), and the only commit point: everything before it is files at paths
+///    derived from the session, which a retry clears first through the transfer discard.
+public actor HydrangeaSessionResuscitator {
+    private let localDeviceID: String
+    private let persistence: any HydrangeaTransferPersistence
+    private let ownership: any HydrangeaSessionOwnershipPersistence
+    private let delegate: any HydrangeaTransferPayloadDelegate
+    private let environment: HydrangeaResuscitationEnvironment
+    private var running: Set<SessionID> = []
+
+    public init(
+        localDeviceID: String,
+        persistence: any HydrangeaTransferPersistence,
+        ownership: any HydrangeaSessionOwnershipPersistence,
+        delegate: any HydrangeaTransferPayloadDelegate,
+        environment: HydrangeaResuscitationEnvironment
+    ) {
+        self.localDeviceID = localDeviceID
+        self.persistence = persistence
+        self.ownership = ownership
+        self.delegate = delegate
+        self.environment = environment
+    }
+
+    /// Resuscitates `candidate` here and returns the activation that committed it.
+    public func resuscitate(
+        _ candidate: HydrangeaResuscitationCandidate
+    ) async throws -> TransferDestinationActivation {
+        let id = candidate.sessionID
+        guard !running.contains(id) else { throw HydrangeaResuscitationError.alreadyRunning }
+        running.insert(id)
+        defer { running.remove(id) }
+        return try await run(candidate)
+    }
+
+    private func run(
+        _ candidate: HydrangeaResuscitationCandidate
+    ) async throws -> TransferDestinationActivation {
+        let summary = candidate.summary
+        let id = candidate.sessionID
+        let owner = candidate.ownerDeviceID
+
+        // The ownership port resolves a "Moved to" or superseded row to the other device, so a
+        // stamp naming this one is a live session this Mac already runs.
+        if try await ownership.sessionOwnership(id: id)?.ownerDeviceID == localDeviceID {
+            throw HydrangeaResuscitationError.alreadyHere
+        }
+        try await requireOwnerGone(owner)
+        guard let mirror = await environment.mirroredTranscript(id) else {
+            throw HydrangeaResuscitationError.noMirroredTranscript
+        }
+        let projectID = ProjectID(rawValue: summary.projectID)
+        let resuscitationID = "resuscitate-\(id.rawValue)"
+        let descriptor = ProjectDescriptor(
+            projectID: projectID, name: summary.projectName, rootCommitSHA: nil,
+            normalizedRemote: nil, defaultBranch: "main")
+        guard case .resolved(let project) = await delegate.resolveTransferDestinationProject(
+            TransferDestinationProjectRequest(
+                transferID: resuscitationID, sourceDeviceID: owner, descriptor: descriptor))
+        else { throw HydrangeaResuscitationError.projectNotHere }
+        let projectUUID = environment.projectUUID(project.projectID)
+
+        let slug = summary.branch.hasPrefix("nucleic/")
+            ? String(summary.branch.dropFirst("nucleic/".count)) : id.rawValue
+        let worktreeURL = project.worktreeBase.appendingPathComponent(slug, isDirectory: true)
+        let transcriptDir = project.transcriptsRoot
+            .appendingPathComponent(id.rawValue, isDirectory: true)
+        let transcriptURL = transcriptDir.appendingPathComponent("transcript.jsonl")
+        let mirroredHeader = try TransferTranscriptHeader.read(from: mirror.url)
+
+        func staged(
+            _ worktree: TransferStagedWorktree, _ native: NativeRestore = NativeRestore()
+        ) -> TransferStagedSessionManifest {
+            TransferStagedSessionManifest(
+                transferID: resuscitationID, sourceDeviceID: owner,
+                record: record(candidate, mirror, worktree, backendSessionID: native.backendSessionID),
+                project: project, worktree: worktree, transcriptURL: transcriptURL,
+                payloads: native.payloads, effectiveBackendSessionID: native.backendSessionID,
+                nativeTranscriptPath: native.path, revertEpoch: mirroredHeader.revertEpoch ?? 0,
+                stagedAt: environment.now())
+        }
+        func discard(_ manifest: TransferStagedSessionManifest) async throws {
+            try await delegate.discardTransferredSession(TransferDestinationDiscard(
+                manifest: manifest, reason: .staleStaging, discardedAt: environment.now()))
+        }
+
+        // A crashed earlier attempt left files and no row; clear them the way a transfer does.
+        let provisional = TransferStagedWorktree(
+            path: worktreeURL, branch: summary.branch, baseSHA: "")
+        if FileManager.default.fileExists(atPath: worktreeURL.path)
+            || FileManager.default.fileExists(atPath: transcriptDir.path)
+        {
+            try await discard(staged(provisional))
+        }
+
+        let worktree = try await restoreWorktree(
+            project: project, projectUUID: projectUUID, sessionID: id,
+            branch: summary.branch, at: worktreeURL)
+        var native = NativeRestore()
+        do {
+            try FileManager.default.createDirectory(
+                at: transcriptDir, withIntermediateDirectories: true)
+            try? FileManager.default.removeItem(at: transcriptURL)
+            try FileManager.default.copyItem(at: mirror.url, to: transcriptURL)
+
+            native = try await restoreNative(
+                candidate, mirror: mirror, mirroredHeader: mirroredHeader, project: project,
+                projectUUID: projectUUID, worktree: worktree, resuscitationID: resuscitationID)
+            try mirroredHeader.replacingDestination(
+                worktree: worktree.path.path, nativeTranscriptPath: native.path,
+                backendSessionID: native.backendSessionID
+            ).rewriteFile(at: transcriptURL)
+
+            // The restore can take minutes: the owner may have come back meanwhile.
+            try await requireOwnerGone(owner)
+        } catch {
+            // Nothing is committed yet: leave no half-built session behind.
+            try? await discard(staged(worktree, native))
+            throw error
+        }
+
+        let activation = TransferDestinationActivation(
+            manifest: staged(worktree, native),
+            // Whatever turn the owner was in died with it; the session waits for the user.
+            status: .awaitingInput, activatedAt: environment.now())
+        try await persistence.activateDestination(activation)
+        await delegate.activateTransferredSession(activation)
+        return activation
+    }
+
+    private func requireOwnerGone(_ owner: String) async throws {
+        let probe = await environment.confirmOwnerGone(owner)
+        guard probe == .hostAbsent else {
+            throw HydrangeaResuscitationError.ownerNotConfirmedGone(probe)
+        }
+    }
+
+    private func restoreWorktree(
+        project: TransferDestinationProject, projectUUID: UUID, sessionID: SessionID,
+        branch: String, at worktreeURL: URL
+    ) async throws -> TransferStagedWorktree {
+        switch try await environment.restoreWorktree(
+            project.root, projectUUID, sessionID, worktreeURL)
+        {
+        case .restored(let restored):
+            return TransferStagedWorktree(
+                path: URL(fileURLWithPath: restored.worktreePath, isDirectory: true),
+                branch: restored.branch,
+                baseSHA: restored.baseSHA ?? restored.branchTipSHA)
+        case .needsDirectLink:
+            throw HydrangeaResuscitationError.needsDirectLink
+        case .nothingToRestore:
+            // Decision 3: shards first; the pushed branch only when there are none.
+            guard let fromRemote = try await environment.restoreFromRemote(
+                project.root, branch, worktreeURL)
+            else { throw HydrangeaResuscitationError.noCodeSource }
+            return fromRemote
+        }
+    }
+
+    private struct NativeRestore {
+        var backendSessionID: String?
+        var path: String?
+        var payloads: [TransferStagedPayload] = []
+    }
+
+    private func restoreNative(
+        _ candidate: HydrangeaResuscitationCandidate,
+        mirror: (url: URL, heldSeq: UInt64),
+        mirroredHeader: TransferTranscriptHeader,
+        project: TransferDestinationProject, projectUUID: UUID,
+        worktree: TransferStagedWorktree, resuscitationID: String
+    ) async throws -> NativeRestore {
+        guard candidate.summary.backend == .claudeCode,
+              let backendSessionID = mirroredHeader.backendSessionID
+        else { return NativeRestore() }
+        let descriptor = TransferBackendPayloadDescriptor(
+            itemID: TransferBackendPayloadSource.claudeNativeTranscriptItemID,
+            backendID: .claudeCode, payloadVersion: 1, metadata: Data(),
+            restoresBackendSession: true, byteCount: 0, sha256: "", chunkCount: 0)
+        let decisions = await delegate.resolveTransferPayloadDestinations(
+            TransferPayloadDestinationBatchRequest(
+                transferID: resuscitationID, sourceDeviceID: candidate.ownerDeviceID,
+                record: record(candidate, mirror, worktree, backendSessionID: backendSessionID),
+                project: project, worktree: worktree.path, items: [descriptor]))
+        guard let destination = decisions.decisions.first(where: {
+                  $0.itemID == descriptor.itemID && $0.disposition == .receive
+              })?.destinationURL
+        else { return NativeRestore() }
+        try FileManager.default.createDirectory(
+            at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard let restoredID = try await environment.restoreNativeTranscript(
+            projectUUID, candidate.sessionID, destination)
+        else { return NativeRestore() }
+        // `claude --resume <id>` opens `<id>.jsonl`, so the file is named for the id the chain
+        // actually restored, in case it differs from the one the mirrored header names.
+        var placed = destination
+        if restoredID != backendSessionID {
+            guard SessionTransferImporter.isSafePathComponent(restoredID) else {
+                try? FileManager.default.removeItem(at: destination)
+                return NativeRestore()
+            }
+            placed = destination.deletingLastPathComponent()
+                .appendingPathComponent("\(restoredID).jsonl")
+            try? FileManager.default.removeItem(at: placed)
+            try FileManager.default.moveItem(at: destination, to: placed)
+        }
+        return NativeRestore(
+            backendSessionID: restoredID, path: placed.path,
+            payloads: [TransferStagedPayload(
+                descriptor: descriptor, destinationURL: placed, disposition: .receive,
+                verified: true)])
+    }
+
+    private func record(
+        _ candidate: HydrangeaResuscitationCandidate, _ mirror: (url: URL, heldSeq: UInt64),
+        _ worktree: TransferStagedWorktree, backendSessionID: String?
+    ) -> SessionTransferRecord {
+        let summary = candidate.summary
+        return SessionTransferRecord(
+            sessionID: candidate.sessionID, backend: summary.backend,
+            backendSessionID: backendSessionID, title: summary.title,
+            branch: worktree.branch, baseSHA: worktree.baseSHA,
+            model: summary.model, effort: summary.effort, lastSeq: mirror.heldSeq,
+            createdAt: summary.createdAt ?? candidate.observedAt,
+            // The claim: activation lands one generation above the dead owner's (§4.3).
+            ownerGeneration: candidate.ownership.generation)
+    }
+}

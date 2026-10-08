@@ -627,6 +627,36 @@ struct HydrangeaNodeDTOCodingTests {
         // cases that give it its meaning.
     }
 
+    /// Environment demand (HYDRANGEA_RUNNER §4.1) is written only when present, so the forms
+    /// pinned above are unchanged, and a class a later build adds is skipped when a parked
+    /// dispatch or a candidate is read back rather than failing it.
+    @Test func environmentDemandIsPinnedAndReadLeniently() throws {
+        try expectCoding(
+            HydrangeaChatDispatch(
+                projectID: ProjectID(rawValue: "project-local"), projectName: "Demo",
+                project: Self.pinlessChatDispatch.project, cloneURL: nil, cloneBranch: nil,
+                message: "run the suite", environmentDemand: [.macVM, .linuxVM]),
+            pinned: #"{"environmentDemand":["linuxVM","macVM"],"message":"run the suite","project":{"defaultBranch":"main","name":"Demo","normalizedRemote":"example.test/repo","projectID":"project-local","rootCommitSHA":"root-sha"},"projectID":"project-local","projectName":"Demo","reveal":true}"#)
+        try expectCoding(
+            HydrangeaRebalanceCandidate(
+                sessionID: SessionID(rawValue: "session-1"), title: "Managed",
+                projectID: ProjectID(rawValue: "project-local"), backend: nil,
+                originDeviceID: "origin-device", environmentDemand: [.macVM],
+                holdsEnvironmentState: true),
+            pinned: #"{"environmentDemand":["macVM"],"holdsEnvironmentState":true,"originDeviceID":"origin-device","projectID":"project-local","sessionID":"session-1","title":"Managed"}"#)
+
+        let decoder = JSONDecoder()
+        let parked = try decoder.decode(HydrangeaChatDispatch.self, from: Data(#"""
+            {"environmentDemand":["quantumVM","macVM"],"message":"m","project":{"defaultBranch":"main","name":"Demo","projectID":"project-local"},"projectID":"project-local","projectName":"Demo","reveal":true}
+            """#.utf8))
+        #expect(parked.environmentDemand == [.macVM])
+        let candidate = try decoder.decode(HydrangeaRebalanceCandidate.self, from: Data(#"""
+            {"environmentDemand":["quantumVM"],"originDeviceID":"o","projectID":"p","sessionID":"s","title":"t"}
+            """#.utf8))
+        #expect(candidate.environmentDemand.isEmpty)
+        #expect(candidate.holdsEnvironmentState == false)
+    }
+
     private static let pinlessChatDispatch = HydrangeaChatDispatch(
         projectID: ProjectID(rawValue: "project-local"),
         projectName: "Demo",

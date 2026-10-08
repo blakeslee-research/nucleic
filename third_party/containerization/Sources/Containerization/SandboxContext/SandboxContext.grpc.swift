@@ -426,6 +426,32 @@ public enum Com_Apple_Containerization_Sandbox_V3_SandboxContext: Sendable {
                 type: .unary
             )
         }
+        /// Namespace for "SetGatePolicy" metadata.
+        public enum SetGatePolicy: Sendable {
+            /// Request type for "SetGatePolicy".
+            public typealias Input = Com_Apple_Containerization_Sandbox_V3_SetGatePolicyRequest
+            /// Response type for "SetGatePolicy".
+            public typealias Output = Com_Apple_Containerization_Sandbox_V3_SetGatePolicyResponse
+            /// Descriptor for "SetGatePolicy".
+            public static let descriptor = GRPCCore.MethodDescriptor(
+                service: GRPCCore.ServiceDescriptor(fullyQualifiedService: "com.apple.containerization.sandbox.v3.SandboxContext"),
+                method: "SetGatePolicy",
+                type: .unary
+            )
+        }
+        /// Namespace for "GateEvents" metadata.
+        public enum GateEvents: Sendable {
+            /// Request type for "GateEvents".
+            public typealias Input = Com_Apple_Containerization_Sandbox_V3_GateEventsRequest
+            /// Response type for "GateEvents".
+            public typealias Output = Com_Apple_Containerization_Sandbox_V3_GateEventsResponse
+            /// Descriptor for "GateEvents".
+            public static let descriptor = GRPCCore.MethodDescriptor(
+                service: GRPCCore.ServiceDescriptor(fullyQualifiedService: "com.apple.containerization.sandbox.v3.SandboxContext"),
+                method: "GateEvents",
+                type: .serverStreaming
+            )
+        }
         /// Descriptors for all methods in the "com.apple.containerization.sandbox.v3.SandboxContext" service.
         public static let descriptors: [GRPCCore.MethodDescriptor] = [
             Mount.descriptor,
@@ -457,7 +483,9 @@ public enum Com_Apple_Containerization_Sandbox_V3_SandboxContext: Sendable {
             ConfigureDns.descriptor,
             ConfigureHosts.descriptor,
             Sync.descriptor,
-            Kill.descriptor
+            Kill.descriptor,
+            SetGatePolicy.descriptor,
+            GateEvents.descriptor
         ]
     }
 }
@@ -1029,6 +1057,45 @@ extension Com_Apple_Containerization_Sandbox_V3_SandboxContext {
             request: GRPCCore.StreamingServerRequest<Com_Apple_Containerization_Sandbox_V3_KillRequest>,
             context: GRPCCore.ServerContext
         ) async throws -> GRPCCore.StreamingServerResponse<Com_Apple_Containerization_Sandbox_V3_KillResponse>
+
+        /// Handle the "SetGatePolicy" method.
+        ///
+        /// > Source IDL Documentation:
+        /// >
+        /// > [Nucleic vendored patch #21] hydrangeaos_gate. Replace the guest kernel
+        /// > gate's policy (mode, watched roots, rules, session bindings). Answers
+        /// > supported=false on a kernel without the gate rather than failing.
+        ///
+        /// - Parameters:
+        ///   - request: A streaming request of `Com_Apple_Containerization_Sandbox_V3_SetGatePolicyRequest` messages.
+        ///   - context: Context providing information about the RPC.
+        /// - Throws: Any error which occurred during the processing of the request. Thrown errors
+        ///     of type `RPCError` are mapped to appropriate statuses. All other errors are converted
+        ///     to an internal error.
+        /// - Returns: A streaming response of `Com_Apple_Containerization_Sandbox_V3_SetGatePolicyResponse` messages.
+        func setGatePolicy(
+            request: GRPCCore.StreamingServerRequest<Com_Apple_Containerization_Sandbox_V3_SetGatePolicyRequest>,
+            context: GRPCCore.ServerContext
+        ) async throws -> GRPCCore.StreamingServerResponse<Com_Apple_Containerization_Sandbox_V3_SetGatePolicyResponse>
+
+        /// Handle the "GateEvents" method.
+        ///
+        /// > Source IDL Documentation:
+        /// >
+        /// > [Nucleic vendored patch #21] Stream the gate's activity events. Ends
+        /// > immediately on a kernel without the gate.
+        ///
+        /// - Parameters:
+        ///   - request: A streaming request of `Com_Apple_Containerization_Sandbox_V3_GateEventsRequest` messages.
+        ///   - context: Context providing information about the RPC.
+        /// - Throws: Any error which occurred during the processing of the request. Thrown errors
+        ///     of type `RPCError` are mapped to appropriate statuses. All other errors are converted
+        ///     to an internal error.
+        /// - Returns: A streaming response of `Com_Apple_Containerization_Sandbox_V3_GateEventsResponse` messages.
+        func gateEvents(
+            request: GRPCCore.StreamingServerRequest<Com_Apple_Containerization_Sandbox_V3_GateEventsRequest>,
+            context: GRPCCore.ServerContext
+        ) async throws -> GRPCCore.StreamingServerResponse<Com_Apple_Containerization_Sandbox_V3_GateEventsResponse>
     }
 
     /// Service protocol for the "com.apple.containerization.sandbox.v3.SandboxContext" service.
@@ -1585,6 +1652,45 @@ extension Com_Apple_Containerization_Sandbox_V3_SandboxContext {
             request: GRPCCore.ServerRequest<Com_Apple_Containerization_Sandbox_V3_KillRequest>,
             context: GRPCCore.ServerContext
         ) async throws -> GRPCCore.ServerResponse<Com_Apple_Containerization_Sandbox_V3_KillResponse>
+
+        /// Handle the "SetGatePolicy" method.
+        ///
+        /// > Source IDL Documentation:
+        /// >
+        /// > [Nucleic vendored patch #21] hydrangeaos_gate. Replace the guest kernel
+        /// > gate's policy (mode, watched roots, rules, session bindings). Answers
+        /// > supported=false on a kernel without the gate rather than failing.
+        ///
+        /// - Parameters:
+        ///   - request: A request containing a single `Com_Apple_Containerization_Sandbox_V3_SetGatePolicyRequest` message.
+        ///   - context: Context providing information about the RPC.
+        /// - Throws: Any error which occurred during the processing of the request. Thrown errors
+        ///     of type `RPCError` are mapped to appropriate statuses. All other errors are converted
+        ///     to an internal error.
+        /// - Returns: A response containing a single `Com_Apple_Containerization_Sandbox_V3_SetGatePolicyResponse` message.
+        func setGatePolicy(
+            request: GRPCCore.ServerRequest<Com_Apple_Containerization_Sandbox_V3_SetGatePolicyRequest>,
+            context: GRPCCore.ServerContext
+        ) async throws -> GRPCCore.ServerResponse<Com_Apple_Containerization_Sandbox_V3_SetGatePolicyResponse>
+
+        /// Handle the "GateEvents" method.
+        ///
+        /// > Source IDL Documentation:
+        /// >
+        /// > [Nucleic vendored patch #21] Stream the gate's activity events. Ends
+        /// > immediately on a kernel without the gate.
+        ///
+        /// - Parameters:
+        ///   - request: A request containing a single `Com_Apple_Containerization_Sandbox_V3_GateEventsRequest` message.
+        ///   - context: Context providing information about the RPC.
+        /// - Throws: Any error which occurred during the processing of the request. Thrown errors
+        ///     of type `RPCError` are mapped to appropriate statuses. All other errors are converted
+        ///     to an internal error.
+        /// - Returns: A streaming response of `Com_Apple_Containerization_Sandbox_V3_GateEventsResponse` messages.
+        func gateEvents(
+            request: GRPCCore.ServerRequest<Com_Apple_Containerization_Sandbox_V3_GateEventsRequest>,
+            context: GRPCCore.ServerContext
+        ) async throws -> GRPCCore.StreamingServerResponse<Com_Apple_Containerization_Sandbox_V3_GateEventsResponse>
     }
 
     /// Simple service protocol for the "com.apple.containerization.sandbox.v3.SandboxContext" service.
@@ -2140,6 +2246,46 @@ extension Com_Apple_Containerization_Sandbox_V3_SandboxContext {
             request: Com_Apple_Containerization_Sandbox_V3_KillRequest,
             context: GRPCCore.ServerContext
         ) async throws -> Com_Apple_Containerization_Sandbox_V3_KillResponse
+
+        /// Handle the "SetGatePolicy" method.
+        ///
+        /// > Source IDL Documentation:
+        /// >
+        /// > [Nucleic vendored patch #21] hydrangeaos_gate. Replace the guest kernel
+        /// > gate's policy (mode, watched roots, rules, session bindings). Answers
+        /// > supported=false on a kernel without the gate rather than failing.
+        ///
+        /// - Parameters:
+        ///   - request: A `Com_Apple_Containerization_Sandbox_V3_SetGatePolicyRequest` message.
+        ///   - context: Context providing information about the RPC.
+        /// - Throws: Any error which occurred during the processing of the request. Thrown errors
+        ///     of type `RPCError` are mapped to appropriate statuses. All other errors are converted
+        ///     to an internal error.
+        /// - Returns: A `Com_Apple_Containerization_Sandbox_V3_SetGatePolicyResponse` to respond with.
+        func setGatePolicy(
+            request: Com_Apple_Containerization_Sandbox_V3_SetGatePolicyRequest,
+            context: GRPCCore.ServerContext
+        ) async throws -> Com_Apple_Containerization_Sandbox_V3_SetGatePolicyResponse
+
+        /// Handle the "GateEvents" method.
+        ///
+        /// > Source IDL Documentation:
+        /// >
+        /// > [Nucleic vendored patch #21] Stream the gate's activity events. Ends
+        /// > immediately on a kernel without the gate.
+        ///
+        /// - Parameters:
+        ///   - request: A `Com_Apple_Containerization_Sandbox_V3_GateEventsRequest` message.
+        ///   - response: A response stream of `Com_Apple_Containerization_Sandbox_V3_GateEventsResponse` messages.
+        ///   - context: Context providing information about the RPC.
+        /// - Throws: Any error which occurred during the processing of the request. Thrown errors
+        ///     of type `RPCError` are mapped to appropriate statuses. All other errors are converted
+        ///     to an internal error.
+        func gateEvents(
+            request: Com_Apple_Containerization_Sandbox_V3_GateEventsRequest,
+            response: GRPCCore.RPCWriter<Com_Apple_Containerization_Sandbox_V3_GateEventsResponse>,
+            context: GRPCCore.ServerContext
+        ) async throws
     }
 }
 
@@ -2472,6 +2618,28 @@ extension Com_Apple_Containerization_Sandbox_V3_SandboxContext.StreamingServiceP
             serializer: GRPCProtobuf.ProtobufSerializer<Com_Apple_Containerization_Sandbox_V3_KillResponse>(),
             handler: { request, context in
                 try await self.kill(
+                    request: request,
+                    context: context
+                )
+            }
+        )
+        router.registerHandler(
+            forMethod: Com_Apple_Containerization_Sandbox_V3_SandboxContext.Method.SetGatePolicy.descriptor,
+            deserializer: GRPCProtobuf.ProtobufDeserializer<Com_Apple_Containerization_Sandbox_V3_SetGatePolicyRequest>(),
+            serializer: GRPCProtobuf.ProtobufSerializer<Com_Apple_Containerization_Sandbox_V3_SetGatePolicyResponse>(),
+            handler: { request, context in
+                try await self.setGatePolicy(
+                    request: request,
+                    context: context
+                )
+            }
+        )
+        router.registerHandler(
+            forMethod: Com_Apple_Containerization_Sandbox_V3_SandboxContext.Method.GateEvents.descriptor,
+            deserializer: GRPCProtobuf.ProtobufDeserializer<Com_Apple_Containerization_Sandbox_V3_GateEventsRequest>(),
+            serializer: GRPCProtobuf.ProtobufSerializer<Com_Apple_Containerization_Sandbox_V3_GateEventsResponse>(),
+            handler: { request, context in
+                try await self.gateEvents(
                     request: request,
                     context: context
                 )
@@ -2811,6 +2979,28 @@ extension Com_Apple_Containerization_Sandbox_V3_SandboxContext.ServiceProtocol {
             context: context
         )
         return GRPCCore.StreamingServerResponse(single: response)
+    }
+
+    public func setGatePolicy(
+        request: GRPCCore.StreamingServerRequest<Com_Apple_Containerization_Sandbox_V3_SetGatePolicyRequest>,
+        context: GRPCCore.ServerContext
+    ) async throws -> GRPCCore.StreamingServerResponse<Com_Apple_Containerization_Sandbox_V3_SetGatePolicyResponse> {
+        let response = try await self.setGatePolicy(
+            request: GRPCCore.ServerRequest(stream: request),
+            context: context
+        )
+        return GRPCCore.StreamingServerResponse(single: response)
+    }
+
+    public func gateEvents(
+        request: GRPCCore.StreamingServerRequest<Com_Apple_Containerization_Sandbox_V3_GateEventsRequest>,
+        context: GRPCCore.ServerContext
+    ) async throws -> GRPCCore.StreamingServerResponse<Com_Apple_Containerization_Sandbox_V3_GateEventsResponse> {
+        let response = try await self.gateEvents(
+            request: GRPCCore.ServerRequest(stream: request),
+            context: context
+        )
+        return response
     }
 }
 
@@ -3208,6 +3398,36 @@ extension Com_Apple_Containerization_Sandbox_V3_SandboxContext.SimpleServiceProt
                 context: context
             ),
             metadata: [:]
+        )
+    }
+
+    public func setGatePolicy(
+        request: GRPCCore.ServerRequest<Com_Apple_Containerization_Sandbox_V3_SetGatePolicyRequest>,
+        context: GRPCCore.ServerContext
+    ) async throws -> GRPCCore.ServerResponse<Com_Apple_Containerization_Sandbox_V3_SetGatePolicyResponse> {
+        return GRPCCore.ServerResponse<Com_Apple_Containerization_Sandbox_V3_SetGatePolicyResponse>(
+            message: try await self.setGatePolicy(
+                request: request.message,
+                context: context
+            ),
+            metadata: [:]
+        )
+    }
+
+    public func gateEvents(
+        request: GRPCCore.ServerRequest<Com_Apple_Containerization_Sandbox_V3_GateEventsRequest>,
+        context: GRPCCore.ServerContext
+    ) async throws -> GRPCCore.StreamingServerResponse<Com_Apple_Containerization_Sandbox_V3_GateEventsResponse> {
+        return GRPCCore.StreamingServerResponse<Com_Apple_Containerization_Sandbox_V3_GateEventsResponse>(
+            metadata: [:],
+            producer: { writer in
+                try await self.gateEvents(
+                    request: request.message,
+                    response: writer,
+                    context: context
+                )
+                return [:]
+            }
         )
     }
 }
@@ -3916,6 +4136,55 @@ extension Com_Apple_Containerization_Sandbox_V3_SandboxContext {
             deserializer: some GRPCCore.MessageDeserializer<Com_Apple_Containerization_Sandbox_V3_KillResponse>,
             options: GRPCCore.CallOptions,
             onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<Com_Apple_Containerization_Sandbox_V3_KillResponse>) async throws -> Result
+        ) async throws -> Result where Result: Sendable
+
+        /// Call the "SetGatePolicy" method.
+        ///
+        /// > Source IDL Documentation:
+        /// >
+        /// > [Nucleic vendored patch #21] hydrangeaos_gate. Replace the guest kernel
+        /// > gate's policy (mode, watched roots, rules, session bindings). Answers
+        /// > supported=false on a kernel without the gate rather than failing.
+        ///
+        /// - Parameters:
+        ///   - request: A request containing a single `Com_Apple_Containerization_Sandbox_V3_SetGatePolicyRequest` message.
+        ///   - serializer: A serializer for `Com_Apple_Containerization_Sandbox_V3_SetGatePolicyRequest` messages.
+        ///   - deserializer: A deserializer for `Com_Apple_Containerization_Sandbox_V3_SetGatePolicyResponse` messages.
+        ///   - options: Options to apply to this RPC.
+        ///   - handleResponse: A closure which handles the response, the result of which is
+        ///       returned to the caller. Returning from the closure will cancel the RPC if it
+        ///       hasn't already finished.
+        /// - Returns: The result of `handleResponse`.
+        func setGatePolicy<Result>(
+            request: GRPCCore.ClientRequest<Com_Apple_Containerization_Sandbox_V3_SetGatePolicyRequest>,
+            serializer: some GRPCCore.MessageSerializer<Com_Apple_Containerization_Sandbox_V3_SetGatePolicyRequest>,
+            deserializer: some GRPCCore.MessageDeserializer<Com_Apple_Containerization_Sandbox_V3_SetGatePolicyResponse>,
+            options: GRPCCore.CallOptions,
+            onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<Com_Apple_Containerization_Sandbox_V3_SetGatePolicyResponse>) async throws -> Result
+        ) async throws -> Result where Result: Sendable
+
+        /// Call the "GateEvents" method.
+        ///
+        /// > Source IDL Documentation:
+        /// >
+        /// > [Nucleic vendored patch #21] Stream the gate's activity events. Ends
+        /// > immediately on a kernel without the gate.
+        ///
+        /// - Parameters:
+        ///   - request: A request containing a single `Com_Apple_Containerization_Sandbox_V3_GateEventsRequest` message.
+        ///   - serializer: A serializer for `Com_Apple_Containerization_Sandbox_V3_GateEventsRequest` messages.
+        ///   - deserializer: A deserializer for `Com_Apple_Containerization_Sandbox_V3_GateEventsResponse` messages.
+        ///   - options: Options to apply to this RPC.
+        ///   - handleResponse: A closure which handles the response, the result of which is
+        ///       returned to the caller. Returning from the closure will cancel the RPC if it
+        ///       hasn't already finished.
+        /// - Returns: The result of `handleResponse`.
+        func gateEvents<Result>(
+            request: GRPCCore.ClientRequest<Com_Apple_Containerization_Sandbox_V3_GateEventsRequest>,
+            serializer: some GRPCCore.MessageSerializer<Com_Apple_Containerization_Sandbox_V3_GateEventsRequest>,
+            deserializer: some GRPCCore.MessageDeserializer<Com_Apple_Containerization_Sandbox_V3_GateEventsResponse>,
+            options: GRPCCore.CallOptions,
+            onResponse handleResponse: @Sendable @escaping (GRPCCore.StreamingClientResponse<Com_Apple_Containerization_Sandbox_V3_GateEventsResponse>) async throws -> Result
         ) async throws -> Result where Result: Sendable
     }
 
@@ -4959,6 +5228,75 @@ extension Com_Apple_Containerization_Sandbox_V3_SandboxContext {
                 onResponse: handleResponse
             )
         }
+
+        /// Call the "SetGatePolicy" method.
+        ///
+        /// > Source IDL Documentation:
+        /// >
+        /// > [Nucleic vendored patch #21] hydrangeaos_gate. Replace the guest kernel
+        /// > gate's policy (mode, watched roots, rules, session bindings). Answers
+        /// > supported=false on a kernel without the gate rather than failing.
+        ///
+        /// - Parameters:
+        ///   - request: A request containing a single `Com_Apple_Containerization_Sandbox_V3_SetGatePolicyRequest` message.
+        ///   - serializer: A serializer for `Com_Apple_Containerization_Sandbox_V3_SetGatePolicyRequest` messages.
+        ///   - deserializer: A deserializer for `Com_Apple_Containerization_Sandbox_V3_SetGatePolicyResponse` messages.
+        ///   - options: Options to apply to this RPC.
+        ///   - handleResponse: A closure which handles the response, the result of which is
+        ///       returned to the caller. Returning from the closure will cancel the RPC if it
+        ///       hasn't already finished.
+        /// - Returns: The result of `handleResponse`.
+        public func setGatePolicy<Result>(
+            request: GRPCCore.ClientRequest<Com_Apple_Containerization_Sandbox_V3_SetGatePolicyRequest>,
+            serializer: some GRPCCore.MessageSerializer<Com_Apple_Containerization_Sandbox_V3_SetGatePolicyRequest>,
+            deserializer: some GRPCCore.MessageDeserializer<Com_Apple_Containerization_Sandbox_V3_SetGatePolicyResponse>,
+            options: GRPCCore.CallOptions = .defaults,
+            onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<Com_Apple_Containerization_Sandbox_V3_SetGatePolicyResponse>) async throws -> Result = { response in
+                try response.message
+            }
+        ) async throws -> Result where Result: Sendable {
+            try await self.client.unary(
+                request: request,
+                descriptor: Com_Apple_Containerization_Sandbox_V3_SandboxContext.Method.SetGatePolicy.descriptor,
+                serializer: serializer,
+                deserializer: deserializer,
+                options: options,
+                onResponse: handleResponse
+            )
+        }
+
+        /// Call the "GateEvents" method.
+        ///
+        /// > Source IDL Documentation:
+        /// >
+        /// > [Nucleic vendored patch #21] Stream the gate's activity events. Ends
+        /// > immediately on a kernel without the gate.
+        ///
+        /// - Parameters:
+        ///   - request: A request containing a single `Com_Apple_Containerization_Sandbox_V3_GateEventsRequest` message.
+        ///   - serializer: A serializer for `Com_Apple_Containerization_Sandbox_V3_GateEventsRequest` messages.
+        ///   - deserializer: A deserializer for `Com_Apple_Containerization_Sandbox_V3_GateEventsResponse` messages.
+        ///   - options: Options to apply to this RPC.
+        ///   - handleResponse: A closure which handles the response, the result of which is
+        ///       returned to the caller. Returning from the closure will cancel the RPC if it
+        ///       hasn't already finished.
+        /// - Returns: The result of `handleResponse`.
+        public func gateEvents<Result>(
+            request: GRPCCore.ClientRequest<Com_Apple_Containerization_Sandbox_V3_GateEventsRequest>,
+            serializer: some GRPCCore.MessageSerializer<Com_Apple_Containerization_Sandbox_V3_GateEventsRequest>,
+            deserializer: some GRPCCore.MessageDeserializer<Com_Apple_Containerization_Sandbox_V3_GateEventsResponse>,
+            options: GRPCCore.CallOptions = .defaults,
+            onResponse handleResponse: @Sendable @escaping (GRPCCore.StreamingClientResponse<Com_Apple_Containerization_Sandbox_V3_GateEventsResponse>) async throws -> Result
+        ) async throws -> Result where Result: Sendable {
+            try await self.client.serverStreaming(
+                request: request,
+                descriptor: Com_Apple_Containerization_Sandbox_V3_SandboxContext.Method.GateEvents.descriptor,
+                serializer: serializer,
+                deserializer: deserializer,
+                options: options,
+                onResponse: handleResponse
+            )
+        }
     }
 }
 
@@ -5831,6 +6169,65 @@ extension Com_Apple_Containerization_Sandbox_V3_SandboxContext.ClientProtocol {
             request: request,
             serializer: GRPCProtobuf.ProtobufSerializer<Com_Apple_Containerization_Sandbox_V3_KillRequest>(),
             deserializer: GRPCProtobuf.ProtobufDeserializer<Com_Apple_Containerization_Sandbox_V3_KillResponse>(),
+            options: options,
+            onResponse: handleResponse
+        )
+    }
+
+    /// Call the "SetGatePolicy" method.
+    ///
+    /// > Source IDL Documentation:
+    /// >
+    /// > [Nucleic vendored patch #21] hydrangeaos_gate. Replace the guest kernel
+    /// > gate's policy (mode, watched roots, rules, session bindings). Answers
+    /// > supported=false on a kernel without the gate rather than failing.
+    ///
+    /// - Parameters:
+    ///   - request: A request containing a single `Com_Apple_Containerization_Sandbox_V3_SetGatePolicyRequest` message.
+    ///   - options: Options to apply to this RPC.
+    ///   - handleResponse: A closure which handles the response, the result of which is
+    ///       returned to the caller. Returning from the closure will cancel the RPC if it
+    ///       hasn't already finished.
+    /// - Returns: The result of `handleResponse`.
+    public func setGatePolicy<Result>(
+        request: GRPCCore.ClientRequest<Com_Apple_Containerization_Sandbox_V3_SetGatePolicyRequest>,
+        options: GRPCCore.CallOptions = .defaults,
+        onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<Com_Apple_Containerization_Sandbox_V3_SetGatePolicyResponse>) async throws -> Result = { response in
+            try response.message
+        }
+    ) async throws -> Result where Result: Sendable {
+        try await self.setGatePolicy(
+            request: request,
+            serializer: GRPCProtobuf.ProtobufSerializer<Com_Apple_Containerization_Sandbox_V3_SetGatePolicyRequest>(),
+            deserializer: GRPCProtobuf.ProtobufDeserializer<Com_Apple_Containerization_Sandbox_V3_SetGatePolicyResponse>(),
+            options: options,
+            onResponse: handleResponse
+        )
+    }
+
+    /// Call the "GateEvents" method.
+    ///
+    /// > Source IDL Documentation:
+    /// >
+    /// > [Nucleic vendored patch #21] Stream the gate's activity events. Ends
+    /// > immediately on a kernel without the gate.
+    ///
+    /// - Parameters:
+    ///   - request: A request containing a single `Com_Apple_Containerization_Sandbox_V3_GateEventsRequest` message.
+    ///   - options: Options to apply to this RPC.
+    ///   - handleResponse: A closure which handles the response, the result of which is
+    ///       returned to the caller. Returning from the closure will cancel the RPC if it
+    ///       hasn't already finished.
+    /// - Returns: The result of `handleResponse`.
+    public func gateEvents<Result>(
+        request: GRPCCore.ClientRequest<Com_Apple_Containerization_Sandbox_V3_GateEventsRequest>,
+        options: GRPCCore.CallOptions = .defaults,
+        onResponse handleResponse: @Sendable @escaping (GRPCCore.StreamingClientResponse<Com_Apple_Containerization_Sandbox_V3_GateEventsResponse>) async throws -> Result
+    ) async throws -> Result where Result: Sendable {
+        try await self.gateEvents(
+            request: request,
+            serializer: GRPCProtobuf.ProtobufSerializer<Com_Apple_Containerization_Sandbox_V3_GateEventsRequest>(),
+            deserializer: GRPCProtobuf.ProtobufDeserializer<Com_Apple_Containerization_Sandbox_V3_GateEventsResponse>(),
             options: options,
             onResponse: handleResponse
         )
@@ -6825,6 +7222,73 @@ extension Com_Apple_Containerization_Sandbox_V3_SandboxContext.ClientProtocol {
             metadata: metadata
         )
         return try await self.kill(
+            request: request,
+            options: options,
+            onResponse: handleResponse
+        )
+    }
+
+    /// Call the "SetGatePolicy" method.
+    ///
+    /// > Source IDL Documentation:
+    /// >
+    /// > [Nucleic vendored patch #21] hydrangeaos_gate. Replace the guest kernel
+    /// > gate's policy (mode, watched roots, rules, session bindings). Answers
+    /// > supported=false on a kernel without the gate rather than failing.
+    ///
+    /// - Parameters:
+    ///   - message: request message to send.
+    ///   - metadata: Additional metadata to send, defaults to empty.
+    ///   - options: Options to apply to this RPC, defaults to `.defaults`.
+    ///   - handleResponse: A closure which handles the response, the result of which is
+    ///       returned to the caller. Returning from the closure will cancel the RPC if it
+    ///       hasn't already finished.
+    /// - Returns: The result of `handleResponse`.
+    public func setGatePolicy<Result>(
+        _ message: Com_Apple_Containerization_Sandbox_V3_SetGatePolicyRequest,
+        metadata: GRPCCore.Metadata = [:],
+        options: GRPCCore.CallOptions = .defaults,
+        onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<Com_Apple_Containerization_Sandbox_V3_SetGatePolicyResponse>) async throws -> Result = { response in
+            try response.message
+        }
+    ) async throws -> Result where Result: Sendable {
+        let request = GRPCCore.ClientRequest<Com_Apple_Containerization_Sandbox_V3_SetGatePolicyRequest>(
+            message: message,
+            metadata: metadata
+        )
+        return try await self.setGatePolicy(
+            request: request,
+            options: options,
+            onResponse: handleResponse
+        )
+    }
+
+    /// Call the "GateEvents" method.
+    ///
+    /// > Source IDL Documentation:
+    /// >
+    /// > [Nucleic vendored patch #21] Stream the gate's activity events. Ends
+    /// > immediately on a kernel without the gate.
+    ///
+    /// - Parameters:
+    ///   - message: request message to send.
+    ///   - metadata: Additional metadata to send, defaults to empty.
+    ///   - options: Options to apply to this RPC, defaults to `.defaults`.
+    ///   - handleResponse: A closure which handles the response, the result of which is
+    ///       returned to the caller. Returning from the closure will cancel the RPC if it
+    ///       hasn't already finished.
+    /// - Returns: The result of `handleResponse`.
+    public func gateEvents<Result>(
+        _ message: Com_Apple_Containerization_Sandbox_V3_GateEventsRequest,
+        metadata: GRPCCore.Metadata = [:],
+        options: GRPCCore.CallOptions = .defaults,
+        onResponse handleResponse: @Sendable @escaping (GRPCCore.StreamingClientResponse<Com_Apple_Containerization_Sandbox_V3_GateEventsResponse>) async throws -> Result
+    ) async throws -> Result where Result: Sendable {
+        let request = GRPCCore.ClientRequest<Com_Apple_Containerization_Sandbox_V3_GateEventsRequest>(
+            message: message,
+            metadata: metadata
+        )
+        return try await self.gateEvents(
             request: request,
             options: options,
             onResponse: handleResponse

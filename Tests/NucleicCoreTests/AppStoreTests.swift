@@ -4620,6 +4620,219 @@ struct AppStoreTests {
         #expect(wire.first { $0.sessionID == keepID }?.movedTo == nil)
     }
 
+    /// The session fence's launch guard (AGENT_RESUSCITATION §4.3): another Mac claimed a session,
+    /// and this Mac's still-running controller then saved its row over the tombstone the claim
+    /// wrote. A relaunch must still treat it as moved, never rebuild it.
+    @Test func supersededSessionStaysInertAfterALateSaveOverItsTombstone() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let dbPath = (repo.container as NSString).appendingPathComponent("nucleic.sqlite")
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let makeBackend: @Sendable (Session) -> any AgentBackend = { session in
+            let wtPath = session.worktreePath ?? ""
+            return ScriptedBackend { e, _ in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be", model: "m", cwd: wtPath, toolNames: [])))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+
+        let db = try GRDBMetadataStore(path: dbPath)
+        let supersededID: SessionID
+        do {
+            let store = AppStore(
+                database: db, worktrees: worktrees, transcriptsDir: transcriptsDir,
+                now: { Date(timeIntervalSince1970: 1_700_000_000) }, backendFactory: makeBackend)
+            let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+            supersededID = try await store.createSession(in: project, title: "superseded-chat")
+            let row = try #require(try await db.loadSession(id: supersededID))
+            _ = try await db.claimSession(
+                id: supersededID, SessionOwnership(ownerDeviceID: "dev-B", generation: 2),
+                localDeviceID: "dev-A", at: Date(timeIntervalSince1970: 1_700_000_100))
+            // The late save from the controller that had not stopped yet.
+            try await db.saveSession(row)
+            #expect(try await db.loadSession(id: supersededID)?.movedToDeviceID == nil)
+        }
+
+        let db2 = try GRDBMetadataStore(path: dbPath)
+        let store2 = AppStore(
+            database: db2, worktrees: worktrees, transcriptsDir: transcriptsDir,
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }, backendFactory: makeBackend)
+        await store2.loadProjects()
+        await store2.loadSessions()
+        let project = try #require(store2.projects.first)
+
+        #expect(store2.summaries(for: project.id).isEmpty)
+        #expect(store2.archivedSummaries(for: project.id).first?.movedTo?.deviceID == "dev-B")
+        #expect(await store2.snapshot(supersededID, sinceSeq: nil) == nil)
+        // The tombstone is back on disk, and the stamp still names dev-B.
+        #expect(try await db2.loadSession(id: supersededID)?.movedToDeviceID == "dev-B")
+        #expect(
+            try await db2.sessionOwnership(id: supersededID, localDeviceID: "dev-A")
+                == SessionOwnership(ownerDeviceID: "dev-B", generation: 2))
+    }
+
+    /// The session fence end to end on one Mac (AGENT_RESUSCITATION §4.2): it publishes its stamp
+    /// for a live session, ignores stamps it must not act on, and steps down when the peer that
+    /// claimed the session publishes a stamp outranking its own.
+    @Test func sessionStepsDownWhenAPeerPublishesAnOutrankingStamp() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let makeBackend: @Sendable (Session) -> any AgentBackend = { session in
+            let wtPath = session.worktreePath ?? ""
+            return ScriptedBackend { e, _ in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be", model: "m", cwd: wtPath, toolNames: [])))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+        let db = try GRDBMetadataStore(path: nil)
+        let store = AppStore(
+            database: db, worktrees: worktrees, transcriptsDir: transcriptsDir,
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }, backendFactory: makeBackend)
+        store.hydrangeaOwnerDeviceIDProvider.install("dev-A")
+        let project = try #require(
+            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let id = try await store.createSession(in: project, title: "fenced-chat")
+
+        // This Mac publishes its stamp for the live session.
+        let published = await store.sessionSummaries().first { $0.sessionID == id }
+        #expect(published?.ownership == .baseline(ownerDeviceID: "dev-A"))
+
+        func peer(_ deviceID: String, publishing stamp: SessionOwnership) -> PeerClient.PeerPresence {
+            var presence = PeerClient.PeerPresence(
+                deviceID: deviceID, label: deviceID, kind: .mac, connected: true,
+                canAcknowledgeDispatch: true)
+            presence.sessions = [WireSessionSummary(
+                sessionID: id, projectID: project.id.rawValue, projectName: "demo",
+                backend: .claudeCode, status: .awaitingInput, title: "fenced-chat", branch: "",
+                lastSeq: 0, diffStat: nil, updatedAt: Date(timeIntervalSince1970: 1_700_000_050),
+                ownership: stamp)]
+            return presence
+        }
+
+        // A peer cannot assert another device's ownership, and a stale stamp changes nothing.
+        await store.observeSessionOwnership(in: [
+            peer("dev-C", publishing: SessionOwnership(ownerDeviceID: "dev-B", generation: 9)),
+        ])
+        await store.observeSessionOwnership(in: [
+            peer("dev-B", publishing: SessionOwnership(ownerDeviceID: "dev-B", generation: 1)),
+        ])
+        #expect(store.summaries(for: project.id).map(\.id) == [id])
+
+        // dev-B resuscitated it at generation 2: this Mac steps down.
+        let winner = SessionOwnership(ownerDeviceID: "dev-B", generation: 2)
+        await store.observeSessionOwnership(in: [peer("dev-B", publishing: winner)])
+        // The sidebar reads the unified projection, which applies the step-down's broadcast
+        // asynchronously; pump it until it settles rather than racing it.
+        let deadline = Date().addingTimeInterval(8)
+        while Date() < deadline,
+              store.archivedSummaries(for: project.id).first?.movedTo?.deviceID != "dev-B" {
+            await store.projectionPublish()
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(store.summaries(for: project.id).isEmpty)
+        #expect(store.archivedSummaries(for: project.id).first?.movedTo?.deviceID == "dev-B")
+        #expect(await store.snapshot(id, sinceSeq: nil) == nil)
+        #expect(try await db.loadSession(id: id)?.movedToDeviceID == "dev-B")
+        #expect(try await db.sessionOwnership(id: id, localDeviceID: "dev-A") == winner)
+        // A tombstone publishes no stamp.
+        #expect(await store.sessionSummaries().first { $0.sessionID == id }?.ownership == nil)
+    }
+
+    /// The resuscitation candidate ledger keeps a peer's stamped sessions after the peer
+    /// disconnects (its live list is cleared then), and across a relaunch.
+    @Test func resuscitationCandidatesOutliveThePeersDisconnect() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let dbPath = (repo.container as NSString).appendingPathComponent("nucleic.sqlite")
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let makeStore = { (db: GRDBMetadataStore) in
+            AppStore(
+                database: db, worktrees: worktrees, transcriptsDir: transcriptsDir,
+                now: { Date(timeIntervalSince1970: 1_700_000_000) },
+                backendFactory: { _ in ScriptedBackend { _, _ in } })
+        }
+        let id = SessionID(rawValue: "peer-session")
+        var peer = PeerClient.PeerPresence(
+            deviceID: "dev-B", label: "dev-B", kind: .mac, connected: true,
+            canAcknowledgeDispatch: true)
+        peer.sessions = [WireSessionSummary(
+            sessionID: id, projectID: "p1", projectName: "demo", backend: .claudeCode,
+            status: .awaitingInput, title: "theirs", branch: "nucleic/theirs", lastSeq: 4,
+            diffStat: nil, updatedAt: Date(timeIntervalSince1970: 1_700_000_050),
+            ownership: SessionOwnership(ownerDeviceID: "dev-B", generation: 1))]
+
+        let store = makeStore(try GRDBMetadataStore(path: dbPath))
+        await store.reconcileResuscitationCandidates(in: [peer])
+        #expect(store.resuscitationCandidates?[id]?.ownerDeviceID == "dev-B")
+
+        // dev-B drops off: presence clears its list, the ledger keeps the candidate.
+        peer.connected = false
+        peer.sessions = []
+        await store.reconcileResuscitationCandidates(in: [peer])
+        #expect(store.resuscitationCandidates?[id] != nil)
+
+        // A relaunch loads it back.
+        let relaunched = makeStore(try GRDBMetadataStore(path: dbPath))
+        await relaunched.reconcileResuscitationCandidates(in: [])
+        #expect(relaunched.resuscitationCandidates?[id]?.summary.lastSeq == 4)
+    }
+
+    /// The owner-gone gate (AGENT_RESUSCITATION §6.1): a peer connected here is alive whatever
+    /// the relay says; otherwise the relay must report an empty room, and a device this Mac
+    /// holds no relay membership for can never be confirmed gone.
+    @Test func ownerIsConfirmedGoneOnlyByTheRelayAndOnlyWhileDisconnected() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = AppStore(
+            database: try GRDBMetadataStore(path: nil),
+            worktrees: GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) }),
+            transcriptsDir: URL(fileURLWithPath: (repo.container as NSString)
+                .appendingPathComponent("transcripts")),
+            now: { Date(timeIntervalSince1970: 1_700_000_000) },
+            backendFactory: { _ in ScriptedBackend { _, _ in } })
+        let emptyRoom: RelayWebSocket.Message = .text(#"{"t":"presence","peers":[]}"#)
+        final class Room: RelayRoomSocket, @unchecked Sendable {
+            let message: RelayWebSocket.Message
+            init(_ message: RelayWebSocket.Message) { self.message = message }
+            func messages() -> AsyncStream<RelayWebSocket.Message> {
+                AsyncStream { $0.yield(message) }
+            }
+            func send(_ data: Data) {}
+            func close() {}
+        }
+        store.relayPresenceProbe = HydrangeaRelayPresenceProbe(
+            sleep: { _ in try await Task.sleep(for: .seconds(3600)) },
+            connect: { _, _ in Room(emptyRoom) })
+
+        // No relay membership for the device: never confirmed.
+        guard case .unreachable = await store.confirmOwnerGone("dev-B") else {
+            Issue.record("a device without relay membership must not be confirmed gone")
+            return
+        }
+
+        var device = PairedDevice(
+            deviceID: "dev-B", label: "dev-B", staticPublicKey: Data("dev-B".utf8),
+            pairedAt: Date(timeIntervalSince1970: 1_700_000_000), kind: .mac)
+        device.relayMembershipToken = "membership"
+        store.pairedDevices = [device]
+        #expect(await store.confirmOwnerGone("dev-B") == .hostAbsent)
+
+        // Connected here: alive, without asking the relay.
+        store.setMeshPeersForTesting([PeerClient.PeerPresence(
+            deviceID: "dev-B", label: "dev-B", kind: .mac, connected: true,
+            canAcknowledgeDispatch: true)])
+        #expect(await store.confirmOwnerGone("dev-B") == .hostPresent)
+    }
+
     /// A session that arrived from another Mac (mesh P5) carries its provenance: the Mac sidebar's
     /// Core summary keeps the raw source id (name resolved live), and the wire summary bakes the
     /// resolved name so a phone can render "Arrived from <Mac>".

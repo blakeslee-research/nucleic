@@ -134,9 +134,15 @@ extension AppStore {
 
     /// This Mac's host id in the projection store — the same id it publishes to peers, so a
     /// session's origin key is stable whichever side folded it.
+    ///
+    /// The live identity can't be read for the first seconds after launch (the node gates the
+    /// secret store until its startup import finishes), so the id remembered from the last launch
+    /// stands in for it. Only a first launch, or one after a Hydrangea reset, falls through to the
+    /// display name — and then rebinds once the real id lands.
     public var projectionLocalHostID: String {
         let cast = castOriginID
         if !cast.isEmpty { return cast }
+        if let remembered = sidebarIdentityCache.localHostID { return remembered }
         return syncHostName.isEmpty ? "local" : syncHostName
     }
 
@@ -181,6 +187,27 @@ extension AppStore {
     /// `sessionSummaries()`/`dashboardSnapshot()` DTOs a peer's first list pull would receive.
     func projectionConnectLocal() async {
         await projectionRebindLocalIfNeeded()
+    }
+
+    /// Rebind the loopback the moment this Mac's id moves, rather than on the next local broadcast.
+    ///
+    /// At launch the projection starts before the node, while the identity secret store is still
+    /// closed, so the loopback is seeded under the display-name fallback. The real id lands moments
+    /// later (`syncHostName`, then the lease or `.identityResolved`). A lazy rebind left the rows
+    /// stranded under the old id until some chat happened to change — and the next peer roster
+    /// fold, which reads the new id as "self", forgot that old host outright, emptying the sidebar
+    /// indefinitely on an idle Mac. Called from every site that can change `projectionLocalHostID`.
+    func projectionRebindLocalIfIdentityMoved() {
+        // Not started yet: the initial connect reads whatever the id is by then.
+        guard projectionObserverTask != nil else { return }
+        // A rebind in flight may have captured the id this change just replaced, so queue a
+        // re-check behind it; `projectionRebindLocalIfNeeded` waits for it and then compares.
+        guard projectionLocalRebindTask != nil
+            || projectionConnectedLocalHostID != projectionLocalHostID
+        else { return }
+        Task { @MainActor [weak self] in
+            await self?.projectionRebindLocalIfNeeded()
+        }
     }
 
     /// The loopback's current (id, generation) pair, rebinding first if this Mac's id has changed
@@ -800,11 +827,16 @@ extension AppStore {
     ) async {
         projectionEnsureStarted()
         let selfHostID = projectionLocalHostID
-        var seen: Set<String> = [selfHostID]
+        // This Mac's rows live under the id the loopback is *connected* under, which trails
+        // `projectionLocalHostID` until the rebind commits. Both are self: forgetting the connected
+        // one because the roster doesn't list it would wipe every local row until the next rebind.
+        let selfHostIDs = Set([selfHostID, projectionConnectedLocalHostID].compactMap { $0 })
+        var seen = selfHostIDs
+        projectionRebindLocalIfIdentityMoved()
 
         for peer in peers {
             let hostID = peer.deviceID
-            guard !hostID.isEmpty, hostID != selfHostID else { continue }
+            guard !hostID.isEmpty, !selfHostIDs.contains(hostID) else { continue }
             seen.insert(hostID)
 
             let label = peer.label.isEmpty ? hostID : peer.label

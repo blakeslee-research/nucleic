@@ -136,9 +136,11 @@ from a fresh checkout.)
 - `ContainerEngine.vminitReference` = the **currently deployed, validated** tag.
 - On a new guest patch: bump `NUCLEIC_VMINIT_REF`, `make vminit-image` + `make vminit-image-push`,
   **validate**, then set `vminitReference` to match. So `NUCLEIC_VMINIT_REF` may be one revision ahead
-  while a build is validated. Currently both are on `-nucleic5` (`Makefile:247`,
-  `ContainerEngine.swift:313`) — `-nucleic3`'s #9 + #10/#12 control-plane hardening, plus
-  `-nucleic4`'s #14 guest I/O backpressure and `-nucleic5`'s #15–#17. Rollback target is the
+  while a build is validated. Currently `NUCLEIC_VMINIT_REF` is `-nucleic6` (adds #21, the
+  hydrangeaos_gate control plane — built, not yet published or validated) while
+  `vminitReference` stays on `-nucleic5` — `-nucleic3`'s #9 + #10/#12 control-plane hardening, plus
+  `-nucleic4`'s #14 guest I/O backpressure and `-nucleic5`'s #15–#17. `-nucleic6` is inert on the
+  stock kernel (`SetGatePolicy` answers `supported=false`), so it can ship ahead of the kernel pin. Rollback target is the
   previous tag, `-nucleic4`; if the symptom is the dead "accepts but never answers" control plane
   (the wedge `-nucleic5` fixes and `-nucleic4` is prone to), skip past it to `-nucleic3`.
 
@@ -147,6 +149,30 @@ session and confirm (a) sessions start normally, (b) `/sys/fs/cgroup/container/<
 session, and (c) — with `controlPerSessionMemoryGiB` set — a memory hog is capped/killed within its own
 session and siblings survive. If good, bump `vminitReference`; if not, the graceful fallback means it's
 still running (just flat) and you stay on the previous tag.
+
+## Agent privilege
+
+The rule: **the agent has no root in the container it lives in**, and may do anything in the
+scratch containers it creates (`linux_container`, whose execs run as root by design). "Lives in"
+means a `ContainerSpec` with `runAsUID` set — the shared control containers and per-session
+sandboxes alike.
+
+| Layer | What | Where |
+| --- | --- | --- |
+| Capabilities | A non-root exec gets an **empty** capability set. The framework default is `allCapabilities` in every set, ambient included, so before 2026-10-05 the agent's uid held CAP_SETUID, CAP_DAC_OVERRIDE, CAP_KILL, CAP_SYS_ADMIN… across every exec below it — root in all but name, sudo or not. | `ContainerEngine.exec` |
+| `no_new_privs` | Set on every non-root exec, so the kernel ignores setuid/setgid bits for the whole tree: `sudo`/`su` cannot elevate even if a grant reappears. | `ContainerEngine.exec` |
+| sudoers | `/etc/sudoers.d/hydrangeaos-agent` (`NOPASSWD:ALL`) is removed. Root and agent passwords are locked in the image. | `CommandInterceptor.agentLockdownScript`, run by `ContainerEngine.seed` |
+| Real shells | `/usr/bin/bash.real` and `/usr/bin/dash.real` (the hydrangeaOS divert targets) are deleted, so hydrashell is the only shell. Input brush cannot parse now fails with brush's diagnostic instead of running unobserved; the `legacyShell` lever can no longer revert an agent container (roll back via the image pin). | same |
+| Spool | `/var/spool/nucleic-hydrashell` (+ `journal/`) made `1777`, so the agent-uid shell's fallback spool and exec journal work (HYDRASHELL.md §5.7). | same, and the `hydrashell-default-shell` postinst |
+
+The seed recipe is `6`, so reused clones re-seed. The capability/`no_new_privs` half needs no
+re-seed: it applies to every exec from the next agent turn. The image keeps sudo and the real
+shells, because scratch containers and image builds use them.
+
+Not covered: the Windows (`wslc`) engine and nucleic-runner host runs, which do not go through
+`ContainerEngine.exec`; and anything the agent can do as its own uid — interpreters, binaries it
+builds, killing its own processes. Same-uid behavior is observed rather than prevented; preventing
+it needs auditing below userspace (`docs/HYDRANGEAOS_KERNEL_GATE.md`).
 
 ## 6. Re-vendoring note
 

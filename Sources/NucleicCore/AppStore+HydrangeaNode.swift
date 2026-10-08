@@ -264,6 +264,9 @@ extension AppStore {
                 verifiedHydrangeaIdentityMemo.hostID = hostID
                 verifiedHydrangeaIdentityMemo.checked = true
                 verifiedHydrangeaIdentityMemo.fingerprintChecked = false
+                // The memo is `@ObservationIgnored`, so no didSet sees this change of local id.
+                rememberLocalHostID()
+                projectionRebindLocalIfIdentityMoved()
             }
         }
 
@@ -563,7 +566,7 @@ extension AppStore: HydrangeaDispatchDelegate, HydrangeaSessionDiagnosticsProvid
     /// `chat` with its materialization claim replaced wholesale. All four claim fields move
     /// together so a recaptured request can never carry a pin from one capture and a head branch
     /// from another.
-    private static func chatDispatch(
+    static func chatDispatch(
         _ chat: HydrangeaChatDispatch,
         pin: HydrangeaMaterializationPin?
     ) -> HydrangeaChatDispatch {
@@ -583,7 +586,9 @@ extension AppStore: HydrangeaDispatchDelegate, HydrangeaSessionDiagnosticsProvid
             projectUUID: pin?.projectUUID,
             headBranch: pin?.headBranch,
             materializationPin: pin,
-            hasDurableHeads: pin != nil)
+            hasDurableHeads: pin != nil,
+            // Not part of the claim: the placement hint rides along unchanged.
+            environmentDemand: chat.environmentDemand)
     }
 
     /// This host's advertised capability card, including the §9 materialization bit. Built by
@@ -703,6 +708,10 @@ extension AppStore {
         // `meshPeers` stays populated for its remaining readers, but no surface derives a
         // session row from it any more.
         await projectionFoldPeers(peers, transportGeneration: snapshot.generationID)
+        // The session fence: a peer that now outranks this Mac for one of its sessions makes it
+        // step down here, before the session can write again (AGENT_RESUSCITATION §4.2).
+        await observeSessionOwnership(in: peers)
+        await reconcileResuscitationCandidates(in: peers)
         await refreshHydrangeaMirrors()
         trackCloudRunnerDisconnects(peers)
         // No transcript-sync reconcile here: the node's mirror policy is reconciled from this very
@@ -722,7 +731,8 @@ extension AppStore {
             "presence: \(meshHostLabel(hostID)) \(presence.activeSessionCount)/\(cap) active",
             detail: "dispatch \(presence.acceptsMeshDispatch ? "on" : "off")"
                 + " · \(presence.projects.count) project(s)"
-                + (presence.canCreateProjects ? " · can clone" : ""))
+                + (presence.canCreateProjects ? " · can clone" : "")
+                + Self.environmentDiagnostic(presence.environmentProfile))
         await refreshHydrangeaMirrors()
     }
 

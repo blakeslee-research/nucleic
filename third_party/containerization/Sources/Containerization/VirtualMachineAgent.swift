@@ -84,6 +84,10 @@ public protocol VirtualMachineAgent: Sendable {
     // Container statistics
     func containerStatistics(containerIDs: [String], categories: StatCategory) async throws -> [ContainerStatistics]
 
+    // [Nucleic vendored patch #21] hydrangeaos_gate (guest kernel LSM)
+    func setGatePolicy(_ policy: GatePolicy) async throws -> GatePolicyResult
+    func gateEvents(onBatch: @Sendable @escaping ([GateEvent]) async -> Void) async throws
+
 }
 
 extension VirtualMachineAgent {
@@ -105,6 +109,14 @@ extension VirtualMachineAgent {
 
     public func sync() async throws {
         throw ContainerizationError(.unsupported, message: "sync")
+    }
+
+    public func setGatePolicy(_ policy: GatePolicy) async throws -> GatePolicyResult {
+        throw ContainerizationError(.unsupported, message: "setGatePolicy")
+    }
+
+    public func gateEvents(onBatch: @Sendable @escaping ([GateEvent]) async -> Void) async throws {
+        throw ContainerizationError(.unsupported, message: "gateEvents")
     }
 
 }

@@ -156,8 +156,12 @@ extension TranscriptItem {
     public func hasSameViewIdentityAndText(as other: TranscriptItem) -> Bool {
         switch (self, other) {
         case (.event(let a), .event(let b)):
-            // Canonical sequence identifies an immutable event within a revert epoch.
-            return a.seq == b.seq
+            // Canonical sequence identifies an immutable event within a revert epoch — except an
+            // activity note, whose row the projection rewrites to past tense in place, so a note's
+            // content is part of its identity too.
+            guard a.seq == b.seq else { return false }
+            if case .note(let noteA) = a.kind, case .note(let noteB) = b.kind { return noteA == noteB }
+            return true
         case (.assistant(let idA, let textA, let partialA),
               .assistant(let idB, let textB, let partialB)),
              (.thinking(let idA, let textA, let partialA),
@@ -793,6 +797,23 @@ public enum TranscriptProjection {
         // first ping, so each later ping updates that one row and reports elapsed time.
         var openTokensIndex: Int?
         var tokensRunStart = Date.distantPast
+        // Started activity lines (`NoteActivity`) by id → their row and original started event, so
+        // the finished note (or the turn boundary) can rewrite the row in place to past tense — a
+        // late finished note even after a boundary already settled it. `liveActivities` is the
+        // subset still reading present-tense.
+        var activityRows: [String: (index: Int, started: AgentEvent)] = [:]
+        var liveActivities: [String] = []
+
+        /// Rewrite activity `id`'s started row to its settled form.
+        func settleActivity(_ id: String, by finished: NoteEvent?) {
+            guard let row = activityRows[id], case .note(let note) = row.started.kind else { return }
+            items[row.index] = .event(row.started.replacingKind(.note(note.settled(by: finished))))
+        }
+        /// A turn boundary ends every activity its turn started: settle any still live.
+        func settleLiveActivities() {
+            for id in liveActivities { settleActivity(id, by: nil) }
+            liveActivities.removeAll()
+        }
 
         func upsert(_ key: String, make: () -> TranscriptItem, update: (inout TranscriptItem) -> Void) {
             if let i = indexByKey[key] {
@@ -905,6 +926,26 @@ public enum TranscriptProjection {
                     .tool(id: call.toolCallID, call: call, result: nil, finished: true, children: []))
             case .toolCallInputDelta:
                 break  // tool name shows on start; full input fills in on completion
+            case .note(let note) where note.activity != nil:
+                let activity = note.activity!
+                switch activity.phase {
+                case .started:
+                    activityRows[activity.id] = (items.count, event)
+                    liveActivities.append(activity.id)
+                    items.append(.event(event))
+                case .finished:
+                    // The outcome replaces the started line where it stands; with no started line
+                    // in view (a replayed slice missing it) the outcome shows as its own row.
+                    if activityRows[activity.id] != nil {
+                        settleActivity(activity.id, by: note)
+                        liveActivities.removeAll { $0 == activity.id }
+                    } else {
+                        items.append(.event(event))
+                    }
+                }
+            case .userText, .turnCompleted, .runFinished:
+                settleLiveActivities()
+                items.append(.event(event))
             default:
                 items.append(.event(event))
             }

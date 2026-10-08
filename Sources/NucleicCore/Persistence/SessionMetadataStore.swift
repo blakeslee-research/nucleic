@@ -478,7 +478,8 @@ public protocol ProjectKeyStoreAuthorityPersistence: Sendable {
 }
 
 public protocol SessionMetadataStore:
-    HydrangeaTransferPersistence, ProjectKeyStoreAuthorityPersistence, Sendable
+    HydrangeaTransferPersistence, ProjectKeyStoreAuthorityPersistence,
+    HydrangeaResuscitationCandidatePersistence, Sendable
 {
     func saveProject(_ project: Project) async throws
     func loadProjects() async throws -> [Project]
@@ -567,6 +568,24 @@ public protocol SessionMetadataStore:
     /// Tombstone a moved session (source side) in one write: `archived = true` + `archived_at`
     /// + the moved-to columns. Reuses the existing archived read/sweep path.
     func tombstoneSession(id: SessionID, movedToDeviceID: String, at: Date) async throws
+
+    /// The session owner fence's stamp (AGENT_RESUSCITATION §4.3), `nil` without a row. The store
+    /// keeps a NULL owner for "this host", so the caller supplies the device ID it resolves to.
+    func sessionOwnership(id: SessionID, localDeviceID: String) async throws -> SessionOwnership?
+
+    /// Compare-and-set: stores `claim` only if it outranks the stored stamp, and returns the stamp
+    /// stored afterwards (`nil` without a row). A claim that takes the session from this host
+    /// tombstones it as moved to the claim's owner in the same write.
+    func claimSession(
+        id: SessionID, _ claim: SessionOwnership, localDeviceID: String, at: Date
+    ) async throws -> SessionOwnership?
+
+    /// Every session row's fence generation, so summaries can carry the stamp without a read each.
+    func sessionOwnerGenerations() async throws -> [SessionID: UInt64]
+
+    /// Every session another device owns (a fence claim or a "Moved to" tombstone), mapped to
+    /// that device. Needs no local device ID: this host's own ownership is always stored as NULL.
+    func sessionsOwnedElsewhere() async throws -> [SessionID: String]
 
     /// DTO-only source edge: tombstone the session and advance its transfer row to `.tombstoned`
     /// in the same database writer transaction.

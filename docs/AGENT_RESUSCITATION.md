@@ -1,5 +1,29 @@
 # Nucleic — Agent Resuscitation (Hydrangea)
 
+> **Decisions (2026-10-05).** The owner settled the questions that blocked implementation. Where
+> older text below disagrees, these win:
+> 1. **Order.** The fence (§10 item 1) is built now, alongside AGENT_EVACUATION E1–E4. It does
+>    not wait for evacuation to ship.
+> 2. **Pre-fence owners are never resuscitated.** A session is eligible only if its owner's last
+>    `SessionSummary` carried the ownership stamp (§5 item 2). A build that sends the stamp also
+>    runs the demotion path, so a returning host of that build steps down. A pre-fence build
+>    would not, so its sessions stay unrescued until it upgrades.
+> 3. **Shards from day one.** Manual Resuscitate (§10 item 2) restores code from Hydrangea shards,
+>    so HYDRANGEA_SHARDING phase 4 is part of item 2. Committed and pushed git is only the
+>    fallback when no shards are held (§6.3 step 4).
+> 4. **No offline override.** Manual Resuscitate is offered only after the relay confirms the
+>    owner is gone (§6.1). A user cannot assert "it's dead" past an unreachable relay.
+> 5. **Macs are rescuable by default.** `canBeResuscitated` defaults on for Macs as well as
+>    runners, with a per-project opt-out. Automatic failover stays separately opt-in (§9).
+> 6. **Resume spike before item 2.** The native-transcript memory-carry spike (`claude --resume`
+>    from the shard `nativeTranscript`, including a mid-turn snapshot) runs alongside the fence.
+> 7. **A returning original discards.** A superseded host that returns mid-turn interrupts,
+>    tombstones as "Moved to <host>", and drops what it produced after the claim (§4.2). This is
+>    a documented, bounded loss.
+> 8. **Generation baseline is 1, not 0.** Every shard head already written carries the
+>    placeholder generation 1, and a lower generation never advances a head (SHARDING §10). So a
+>    session's first generation is 1, and existing rows back-fill to 1 (§4.1, §4.3).
+
 > **Status (2026-07-13): design draft; nothing built.** This doc specifies automatic failover
 > of live agent sessions across the Hydrangea mesh: when the host/runner that owns a running
 > session goes offline, another eligible host reconstructs and resumes that session from the
@@ -272,7 +296,8 @@ dead peer's session is safe and a returning original demotes itself before writi
 
 Every session gains a durable **ownership stamp** `(ownerDeviceID, ownerGeneration)`:
 
-- `ownerGeneration: UInt64` — monotonic, starts at 0 at `createSession`. A **claim** (the only
+- `ownerGeneration: UInt64` — monotonic, starts at 1 at `createSession` (decision 8: shard heads
+  already carry 1, so 0 would rank below them). A **claim** (the only
   writer of this field other than create) sets `ownerDeviceID = self`, `ownerGeneration = max(seen
   generations) + 1`.
 - The current writer must hold the **highest generation it has ever observed** for S. Any host
@@ -309,7 +334,8 @@ observation of a higher value.
 - **GRDB v25:** `ALTER TABLE session ADD owner_device_id TEXT`, `ADD owner_generation INTEGER NOT
   NULL DEFAULT 0` (mirrors the v23/v24 additive column pattern,
   [`GRDBMetadataStore.swift:203-238`](../Sources/NucleicCore/Persistence/GRDBMetadataStore.swift)).
-  Back-fill: existing rows are generation 0 owned by this device (they *are* the owner today).
+  Back-fill: existing rows are owned by this device (they *are* the owner today) at generation 1,
+  not 0 (decision 8; see the 2026-10-05 update below).
 - **Store methods:** `claimSession(id:owner:generation:)` (atomic CAS: write only if
   `generation > current`), `sessionOwnership(id:)`. Sits beside `tombstoneSession` /
   `activateTransferredSession` (`:486-510`).
@@ -332,6 +358,39 @@ observation of a higher value.
 - **Current anchors.** `tombstoneSession` is now `GRDBMetadataStore.swift:1016`, and
   `activateTransferredSession` is `:1055`. The `loadSessions` guard is described in §2.2.
 
+*Update 2026-10-05 (the build).*
+- **Migration.** `v54-session-owner-fence` adds `owner_device_id TEXT` and
+  `owner_generation INTEGER NOT NULL DEFAULT 1`. Existing rows are generation 1 owned by this
+  device, which matches the generation their shard heads already carry.
+- **Resolving the owner.** The database does not know its own device ID (it is installed after
+  launch loads sessions), so `owner_device_id` never stores it. NULL is an unclaimed row; the
+  empty string is "this host, by a fence claim", which overrides a stale "Moved to" column when
+  this host takes back a session it once moved away. Any other value is another device. The
+  stamp resolves as: explicit owner, then `moved_to_device_id`, then this host.
+  `SessionMetadataOwnershipPersistence` binds the local device ID. Tombstoning clears the
+  explicit owner so the moved-to device takes over, and a session arriving back clears it; both
+  keep the generation. `SessionRow` never names the owner columns, so an ordinary session save
+  cannot undo a claim.
+- **A claim that supersedes this host tombstones in the same write.** The port requires it, so a
+  crash between the claim and the step-down still relaunches with "Moved to <winner>". The
+  explicit owner survives a late save from a controller that had not stopped yet; at launch,
+  `restoringSupersededTombstones` re-tombstones any row owned elsewhere that lost its moved
+  columns, before anything is rebuilt.
+- **Transfers advance the generation.** `SessionTransferRecord.ownerGeneration` carries the
+  source's generation, and the destination activates at `max(held, carried + 1)`. A pre-fence
+  source sends none, and the arrival keeps its row's generation.
+- **Ordering.** A stamp is `(generation, ownerDeviceID)`. A higher generation wins; at equal
+  generations the lexicographically lower device ID wins (§4.2). The value type and its ordering
+  live in `HydrangeaProtocol` (`SessionOwnership`), because both the wire and the node use them.
+- **The port.** `HydrangeaSessionOwnershipPersistence` lives in `HydrangeaNode` beside the
+  transfer port's pattern. It has `sessionOwnership(id:)` and `claimSession(_:)`. A claim
+  writes only if the new stamp outranks the stored one, and returns the stamp that is stored
+  afterwards, so a losing claimant learns the winner in the same call.
+- **The fence.** `HydrangeaSessionFence` in the node is the decision layer. It turns an observed
+  stamp into one of: ignore, record (a newer stamp for a session this host does not run), or
+  demote (this host runs the session and has been outranked). The app performs a demotion
+  through the existing tombstone, so "Moved to <host>" needs no new UI.
+
 ---
 
 ## 5. Wire additions (additive, capability-gated — the HYDRANGEA_RUNNER §11.4 recipe)
@@ -345,11 +404,28 @@ All changes are additive, decode-defaulted, and gated so old peers bounce cleanl
    - `WireClientCapabilities.canResuscitate` — a member that faithfully mirrors and can host
      (Mac/runner; **never** a phone). Advertised in `Hello`/`Welcome`.
    - `WireCapabilities.canBeResuscitated` — a host permits its sessions to be reconstructed
-     elsewhere on death (default on for runners; a per-project/per-host opt-out in Settings, §9).
+     elsewhere on death (default on for runners **and Macs**, decision 5; a per-project opt-out
+     in Settings, §9).
 2. **Ownership on the gossip** (`SessionSummary`, additive trailing fields, `:506-510` pattern):
    `ownerDeviceID: String?`, `ownerGeneration: UInt64?` (decode-default `nil`/`0`). This is the
    whole fence's transport — no new verb needed for the *observation* path; it rides the existing
    `sessionUpdated`/`sessionList` broadcasts.
+
+   *Update 2026-10-05.* The two fields travel together or not at all. Their presence is the
+   fence-support signal of decision 2: a summary without them came from a pre-fence build, and
+   that session is never resuscitable. So a build must not send the stamp unless it also runs
+   the demotion path in §4.1; the two ship in the same change. Absent fields encode as omitted,
+   so the protocol ABI fixtures do not change.
+
+   *As built (2026-10-06).* One optional field, `SessionSummary.ownership: SessionOwnership?`,
+   so owner and generation cannot be sent apart. The owner publishes it only for its own live
+   sessions, never on a tombstone, and only once its device ID is known. A receiver accepts a
+   stamp only from the device it names: a peer may assert its own ownership, never a third
+   device's. Observation runs on every peer-presence fold (`observeSessionOwnership`), skips
+   sessions this Mac has no row for and stamps it has already seen, and a `.superseded` verdict
+   stops the controller, re-writes the tombstone after shutdown, and surfaces "Moved to" exactly
+   as a completed transfer does. A paired device can therefore stop one of this Mac's sessions by
+   publishing a higher stamp; that is the same trust pairing already grants transfers.
 3. **Clonable origin URL on the descriptor.** `ProjectDescriptor.normalizedRemote`
    ([`TransferMessages.swift:161-189`](../Sources/NucleicProtocol/Sync/TransferMessages.swift)) is a
    *fingerprint* (scheme + creds stripped, `TransferGit.swift:90-106`) — **not clonable**. Add
@@ -417,6 +493,9 @@ Gating on the relay signal is what distinguishes "the host died" from "my link t
 If the relay itself is unreachable to the observer, it **does not resuscitate** (fail-safe: a
 network partition on the observer's side must never trigger a seizure) — it waits.
 
+*Update 2026-10-05.* This gate applies to the manual action too (decision 4). "Resuscitate on
+this Mac" is offered only once both conditions hold. There is no override.
+
 ### 6.2 Election (single-flight, deterministic, no coordinator)
 
 Among mesh members that (a) advertise `canResuscitate`, (b) hold a **complete** mirror of S
@@ -477,9 +556,16 @@ stay app-side, behind the delegate the transfer destination already calls:
    This project bootstrap does not replace or modify session transfer. Once the Project exists,
    reconstruction resumes here, and an already-running session still uses the existing two-phase
    transfer destination path unchanged.
+   *(2026-10-05, decision 3: the shard restore is the primary path from the first manual release,
+   not a later replacement. Use `HydrangeaRestore.materializeWorktree` when this host holds the
+   session's `history` and `worktreeSnapshot` heads; fall back to the git fetch above only when it
+   holds neither.)*
 5. **Native memory** — if a peer can serve `<backendSessionID>.jsonl` (§5.5) place it and keep the
    id; else drop the id → fresh-context fallback (`SessionTransferImporter.swift:368-390`), agent
    re-primes from the Nucleic transcript.
+   *(2026-10-05: the source is the shard `nativeTranscript` stream through
+   `HydrangeaRestore.restoreNativeTranscript`, not a peer pull. The resume spike (decision 6)
+   proves this path, including a snapshot taken mid-turn, before item 2 ships.)*
 6. **Reconstruct + broadcast** — `reconstructController(for:in:events:)` (`AppStore.swift:1568-1588`)
    → register → observe → broadcast `sessionUpdated` with the new `ownerDeviceID`/`ownerGeneration`.
    Stamp `arrivedFrom` (provenance, reusing the v24 columns) so the UI shows "Resuscitated from
@@ -572,7 +658,8 @@ to committed+pushed state.
   runner from the mesh roster; blank ⇒ lowest-hostID election, §6.2).
 - **Dead-debounce** `nucleic.resuscitation.deadSeconds` (default 45, clamp 15…300).
 - **Per-host / per-project opt-out** feeding `canBeResuscitated` (§5.1) — some projects (org policy,
-  side effects) must never auto-restart elsewhere.
+  side effects) must never auto-restart elsewhere. Default: rescuable, on Macs and runners alike
+  (decision 5).
 - Read-only status: which of this host's sessions are eligible (mirror-complete on ≥1 peer), and a
   "Resuscitated from <host>" provenance badge on arrived sessions (reusing the `arrivedFrom` chevron,
   MESH_TRANSFER Phase 5).
@@ -603,6 +690,69 @@ to committed+pushed state.
 > - item 4: all three, run unattended, plus `battery-lies` (an evacuation cut short).
 >
 > `T_dead` may be shortened only on a drill mesh or for drill sessions, never for a real one.
+>
+> **Progress (2026-10-06).** Item 1 is built: the `SessionOwnership` stamp, the node's
+> `HydrangeaSessionOwnershipPersistence` port and `HydrangeaSessionFence`, the v54 migration and
+> GRDB implementation, the launch guard, transfers advancing the generation (§4.3), and the stamp
+> on `SessionSummary` with the step-down path (§5 item 2).
+>
+> The shard-head generation was deferred to item 2 and is now done there (step 3 below).
+>
+> **Item 2 plan (approved 2026-10-06), in order:** (1) the candidate ledger; (2) a relay
+> presence probe; (3) the shard generation threaded through `HydrangeaService` (SHARDING
+> phase 4); (4) `SessionResuscitator`; (5) the Mac UI; (6) a loopback reconstruction test and an
+> in-process sudden-death test (the real drill mesh is separate work).
+> - *Step 1 done.* `HydrangeaResuscitationLedger` (node) keeps every connected peer's stamped,
+>   live sessions as candidates; a disconnected peer's candidates are kept, because its live
+>   list is cleared exactly when it is needed. A peer may only nominate sessions it owns.
+>   Eligibility requires a complete mirror prefix at the owner's revert epoch and a code source
+>   (shards or a clone URL), and honours the opt-out. GRDB v55 `resuscitation_candidate` stores
+>   it; `AppStore.reconcileResuscitationCandidates` runs on every peer fold.
+> - *Step 2 done.* `HydrangeaRelayPresenceProbe` (node) joins the owner's room as a client with
+>   the membership token the owner issued this Mac, reads the presence broadcast the relay sends
+>   on admission, and leaves: `hostAbsent`, `hostPresent`, or `unreachable` (a failed join, a
+>   room that closes early, or no presence within the timeout). Only `hostAbsent` confirms.
+>   `AppStore.confirmOwnerGone` also requires that this Mac has no live connection to the owner;
+>   a device it holds no relay membership for can never be confirmed gone.
+> - *Step 3 done.* `HydrangeaService` no longer stamps the constant 1. `SessionInput` carries
+>   the session's fence generation (omitted from its JSON at the baseline, so unchanged sessions
+>   encode as before), the app fills it from the store, and capture writes at it. Compaction and
+>   stream deletion, which have no `SessionInput`, use the generation of the session's head when
+>   this device wrote it. "Sessions this device owns" follows the head's manifest owner at any
+>   generation. A resuscitator's fresh chain at generation 2 now takes the head from the dead
+>   owner's longer generation-1 chain.
+> - *Step 4 done.* `HydrangeaSessionResuscitator` (node) runs §6.3 over existing ports: the
+>   transfer persistence and payload delegate, the ownership port, and an environment of thin
+>   seams (relay confirmation, the mirror store, `rebuildDurabilitySession`, a pushed-branch git
+>   fallback, and `restoreDurabilityNativeTranscript`). It asks the relay twice, before starting
+>   and again just before the commit. The project resolves by project ID (a shard-restorable
+>   project keeps its UUID across Macs). A native-chain ID that differs from the header's
+>   renames the file, so `--resume` opens the right one. `AppStore.resuscitateSession` wires it.
+>   **Departure from the plan:** there is no `.resuscitating` lock row. Activation is the single
+>   commit point and everything before it is files at paths derived from the session, so a
+>   failure discards them at once and a retry after a crash discards leftovers first, both
+>   through the transfer discard. A lock state would have changed pinned transfer DTOs, the
+>   GRDB column and every exhaustive recovery switch for no added safety.
+> - *Step 5 done.* The Hydrangea store viewer has a "Sessions on Macs that went offline"
+>   section (`ResuscitationSection`). It groups the candidate ledger by Mac, shows only Macs not
+>   connected right now, asks the relay about each Mac when it appears (with "Check Again"), and
+>   enables "Resuscitate on This Mac…" only on `hostAbsent` with a complete mirror and the
+>   project present. The confirmation says what continues and what is lost. Not yet done: the
+>   per-project opt-out (decision 5; eligibility passes `optedOut: false` until the owner
+>   publishes it) and "Resuscitated from" wording on the arrived row, which still reads
+>   "Arrived from".
+> - *Step 6 done (in-process).* `ResuscitationLoopbackTests` runs two Macs in one process over
+>   real parts: Mac A's chat (committed, staged, unstaged and untracked work) is captured into a
+>   real shard store; Mac B, a clone holding only `main`, rebuilds it through the resuscitator,
+>   the real AppStore destination half and a real transcript mirror. The checkout matches byte
+>   for byte, B owns it at generation 2 and publishes that stamp, and A, coming back, steps down
+>   to "Moved to" B. The real drill mesh (`sudden-death` with killed processes, AGENT_EVACUATION
+>   R19) is still separate work, as is the resume test (decision 6), which gates shipping.
+>
+> **Update 2026-10-05.** Item 1 is in progress, in parallel with AGENT_EVACUATION E1–E4
+> (decision 1). Item 2 now includes SHARDING phase 4 (decision 3), and the resume spike
+> (decision 6) must finish before item 2 ships. Item 5 is dropped: the shard `nativeTranscript`
+> stream replaces the peer pull.
 
 1. **The session fence (§4).** GRDB v25 columns + `claimSession`/`sessionOwnership` + the
    `reconstructController`/`loadSessions` supersession guard + `SessionSummary` ownership fields
@@ -712,7 +862,9 @@ Everything the four-lane reconnaissance surfaced, so the next agent starts from 
 - **Fence unit tests:** `claimSession` CAS monotonicity; two-host simultaneous claim resolves to the
   lowest hostID; a returning-original observation of a higher generation quiesces + tombstones +
   refuses relaunch; `loadSessions` never rebuilds a superseded session. This is the correctness
-  proof for §4.2 and must exist before step 2 lands.
+  proof for §4.2 and must exist before step 2 lands. Also: a session whose owner never sent the
+  stamp is not resuscitable (decision 2), and a host that does not run a session records a newer
+  stamp without demoting anything.
 - **Reconstruction path** over a real GRDB + real temp git repos + real `TranscriptMirrorStore` (the
   loopback style of `SessionTransferTests`): mirror-complete session → reconstruct → runnable
   controller, byte-faithful transcript, fresh-context fallback when no native transcript, and

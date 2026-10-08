@@ -748,6 +748,68 @@ import NucleicProtocol
         #expect(text == "hello")
         assertEquivalent(s.events, expectSealing: false)
     }
+
+    // MARK: - Activity lines
+
+    /// An activity line (`NoteActivity`) reads present-tense only while live: its finished note
+    /// rewrites it in place, and a turn boundary settles one that never got a finished note.
+    @Test func activityLinesSettleToPastTense() {
+        let s = Stream()
+        s.started()
+        s.user("u0", "go")
+        s.activityStarted("a1", "Suspending the macOS VM…", settled: "Suspended the macOS VM.")
+        #expect(Self.noteTexts(TranscriptProjection.build(s.events, showRaw: false, showLockEvents: true))
+                == ["Suspending the macOS VM…"])
+        s.textFinal("m0", "working")
+        s.activityFinished("a1", "Couldn't suspend the macOS VM.")
+        s.activityStarted("a2", "Booting the Linux VM…", settled: "Booted the Linux VM.")
+        s.turn()
+        let items = TranscriptProjection.build(s.events, showRaw: false, showLockEvents: true)
+        #expect(Self.noteTexts(items) == ["Couldn't suspend the macOS VM.", "Booted the Linux VM."])
+        // The finished outcome replaced the started row where it stood, before the reply.
+        let first = items.firstIndex { if case .note = $0.kind { return true }; return false }
+        let reply = items.firstIndex { if case .message(.assistant, _) = $0.kind { return true }; return false }
+        #expect(first != nil && reply != nil && first! < reply!)
+    }
+
+    @Test func activityLinesAreSeamEquivalent() {
+        let s = Stream()
+        s.started()
+        for i in 0..<6 {
+            s.user("u\(i)", "turn \(i)")
+            s.activityStarted("boot\(i)", "Booting the macOS VM…", settled: "Booted the macOS VM.")
+            s.textFinal("pre\(i)", "on it")
+            if i % 3 != 2 { s.activityFinished("boot\(i)", "Opened the macOS VM.") }
+            s.activityStarted("run\(i)", "Running in the macOS VM: make", settled: "Ran in the macOS VM: make")
+            for j in 0..<3 {
+                s.toolStart("b\(i)-\(j)", "Bash", .object(["command": .string("echo \(j)")]))
+                s.toolComplete("b\(i)-\(j)", "Bash", .object(["command": .string("echo \(j)")]))
+                s.result("b\(i)-\(j)")
+                s.textFinal("m\(i)-\(j)", "step \(j)")
+            }
+            if i % 2 == 0 { s.activityFinished("run\(i)", "Ran (exit 2) in the macOS VM: make") }
+            if i % 2 == 0 { s.turn() } else { s.finished() }
+        }
+        s.activityStarted("ship", "Autoship: merging into dev…", settled: "Autoship: merge into dev ended.")
+        s.user("late", "anything else?")
+        s.textFinal("bye", "no")
+        s.turn()
+        // A finished note long after its line was sealed (settled by its boundary) still lands.
+        s.activityFinished("boot2", "Couldn't boot the macOS VM.")
+        assertEquivalent(s.events)
+        #expect(Self.noteTexts(TranscriptProjection.build(s.events, showRaw: false, showLockEvents: true))
+                .contains("Couldn't boot the macOS VM."))
+    }
+}
+
+extension IncrementalProjectionEquivalenceTests.Stream {
+    func activityStarted(_ id: String, _ text: String, settled: String) {
+        add(.note(.activityStarted(id: id, text: text, settledText: settled, icon: "hourglass")))
+    }
+
+    func activityFinished(_ id: String, _ text: String) {
+        add(.note(.activityFinished(id: id, text: text)))
+    }
 }
 
 /// Small deterministic RNG so fuzz failures reproduce exactly.

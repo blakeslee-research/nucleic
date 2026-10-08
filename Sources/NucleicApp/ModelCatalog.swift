@@ -15,6 +15,7 @@ enum ModelCatalog {
         "claude-opus-4-8",
         "claude-sonnet-5-5",
         "claude-sonnet-4-6",
+        "claude-haiku-5-5",
         "claude-haiku-4-5",
         "gpt-6-astra",
         "gpt-6.1-sol",
@@ -199,6 +200,7 @@ enum ModelCatalog {
         case "claude-opus-4-8": return "Opus 4.8"
         case "claude-sonnet-5-5": return "Sonnet 5.5"
         case "claude-sonnet-4-6": return "Sonnet 4.6"
+        case "claude-haiku-5-5": return "Haiku 5.5"
         case "claude-haiku-4-5": return "Haiku 4.5"
         case "gpt-6-astra": return "GPT-6 Astra"
         case "gpt-6.1-sol": return "GPT-6.1 Sol"
@@ -385,10 +387,10 @@ enum ModelCatalog {
         case "claude-fable-5-1": return "gpt-6-astra"
         case "claude-opus-4-8[1m]", "claude-opus-4-8": return "gpt-5.5"
         case "claude-sonnet-5-5", "claude-sonnet-4-6": return "gpt-5.4"
-        case "claude-haiku-4-5": return "gpt-6-luna"
+        case "claude-haiku-5-5", "claude-haiku-4-5": return "gpt-6-luna"
         case "gpt-6-astra": return "claude-fable-5-1"
         case "gpt-6.1-sol": return "claude-opus-5-5"
-        case "gpt-6-luna": return "claude-haiku-4-5"
+        case "gpt-6-luna": return "claude-haiku-5-5"
         case "gpt-5.5": return "claude-opus-4-8[1m]"
         case "gpt-5.4": return "claude-sonnet-5-5"
         case "gpt-5.4-mini": return "claude-haiku-4-5"
@@ -410,6 +412,7 @@ enum ModelCatalog {
         if sku.hasPrefix("claude-fable") { return 1_000_000 }  // Fable 5.1: 1M (max and default)
         if sku.hasPrefix("claude-sonnet-5-5") { return 1_000_000 }  // Sonnet 5.5: 1M
         if sku.hasPrefix("claude-opus-5-5") { return 1_000_000 }  // Opus 5.5: 1M
+        if sku.hasPrefix("claude-haiku-5-5") { return 1_000_000 }  // Haiku 5.5: 1M
         if sku.hasPrefix("claude-opus-4-8") { return 256_000 }
         if sku.hasPrefix("gpt-5") { return 350_000 }  // codex gpt-5.x window (~353K observed)
         // The GPT-6 lineup hasn't been measured beyond Sol's opt-in 1M; inherit the gpt-5.x window

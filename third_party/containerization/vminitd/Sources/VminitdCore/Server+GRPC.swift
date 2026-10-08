@@ -1032,9 +1032,13 @@ extension Initd: Com_Apple_Containerization_Sandbox_V3_SandboxContext.SimpleServ
             if request.id == request.containerID {
                 try await ctr.delete()
                 try await state.remove(container: request.id)
+                // [Nucleic vendored patch #21] drop the container's gate subjects.
+                HydrangeaGate.shared.containerDeleted(containerID: request.id)
             } else {
                 // Or just a single exec.
                 try await ctr.deleteExec(id: request.id)
+                // [Nucleic vendored patch #21] drop the exec's gate subject.
+                HydrangeaGate.shared.execDeleted(containerID: request.containerID, execID: request.id)
             }
 
             return .init()
@@ -1744,6 +1748,75 @@ extension Initd: Com_Apple_Containerization_Sandbox_V3_SandboxContext.SimpleServ
         let r = _kill(request.pid, request.signal)
         return .with {
             $0.result = r
+        }
+    }
+
+    // [Nucleic vendored patch #21] hydrangeaos_gate control plane. vminitd is
+    // PID 1, the only process the kernel module accepts control writes from.
+    public func setGatePolicy(
+        request: Com_Apple_Containerization_Sandbox_V3_SetGatePolicyRequest,
+        context: GRPCCore.ServerContext
+    ) async throws -> Com_Apple_Containerization_Sandbox_V3_SetGatePolicyResponse {
+        log.debug(
+            "setGatePolicy",
+            metadata: [
+                "mode": "\(request.hasMode ? request.mode : "<unchanged>")",
+                "roots": "\(request.roots.count)",
+                "rules": "\(request.rules.count)",
+                "bindings": "\(request.bindings.count)",
+            ])
+        do {
+            let result = try HydrangeaGate.shared.apply(
+                mode: request.hasMode ? request.mode : nil,
+                roots: request.roots,
+                rules: request.rules.map {
+                    .init(subjectID: $0.subjectID, read: $0.read, write: $0.write, enforce: $0.enforce, path: $0.path)
+                },
+                bindings: request.bindings.map {
+                    .init(containerID: $0.containerID, execID: $0.execID, subjectID: $0.subjectID)
+                })
+            return .with {
+                $0.supported = result.supported
+                $0.registeredSubjects = UInt32(result.registeredSubjects)
+                $0.mode = result.mode
+            }
+        } catch let err as HydrangeaGateWire.EncodeError {
+            throw RPCError(code: .invalidArgument, message: "setGatePolicy: \(err)")
+        } catch {
+            log.error("setGatePolicy failed", metadata: ["error": "\(error)"])
+            throw RPCError(code: .internalError, message: "setGatePolicy: \(error)")
+        }
+    }
+
+    public func gateEvents(
+        request: Com_Apple_Containerization_Sandbox_V3_GateEventsRequest,
+        response: GRPCCore.RPCWriter<Com_Apple_Containerization_Sandbox_V3_GateEventsResponse>,
+        context: GRPCCore.ServerContext
+    ) async throws {
+        log.debug("gateEvents")
+        guard HydrangeaGate.shared.isSupported else { return }
+        for await batch in HydrangeaGate.shared.events() {
+            try await response.write(
+                .with {
+                    $0.events = batch.map { e in
+                        .with {
+                            $0.seq = e.seq
+                            $0.subjectID = e.subjectID
+                            $0.cgroupID = e.cgroupID
+                            $0.dropped = e.dropped
+                            $0.pid = e.pid
+                            $0.type =
+                                Com_Apple_Containerization_Sandbox_V3_GateEvent.TypeEnum(rawValue: Int(e.type))
+                                ?? .unspecified
+                            $0.action =
+                                Com_Apple_Containerization_Sandbox_V3_GateEvent.Action(rawValue: Int(e.action))
+                                ?? .observed
+                            $0.aux = e.aux
+                            $0.comm = e.comm
+                            $0.path = e.path
+                        }
+                    }
+                })
         }
     }
 }

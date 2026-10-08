@@ -75,27 +75,54 @@ enum PanelWidthPolicy {
     /// The narrowest a side column may be dragged, or squeezed, to. Below this a pane's title
     /// and status line truncate to the point where the pane can't be told apart from its
     /// neighbours.
+    ///
+    /// This is the floor for a pane whose content reflows or truncates. A pane with a row that
+    /// can't — see ``minimumWidth(for:)`` — raises its column's floor to that row's width.
     static let panelMinimumWidth: CGFloat = 160
+
+    /// The narrowest a pane of `kind` can be drawn without its content being cut off.
+    ///
+    /// The regions are clipped to their slots (see `PaneledChatView`), so a pane laid out
+    /// narrower than its widest `.fixedSize()` run doesn't shrink that run — it loses the end of
+    /// it at the divider. Most panes reflow or truncate and are fine at ``panelMinimumWidth``;
+    /// the ones listed here are not.
+    static func minimumWidth(for kind: PanelKind) -> CGFloat {
+        switch kind {
+        // The Shell Viewer's control row, every piece of it fixed-size except the search field:
+        // insets, the emitter label ("macOS VM"), the kind menu at its longest title ("Directory
+        // changes"), the search pill at a usable width, and the follow and overflow buttons.
+        // The VM Monitor carries the same viewer under its screen, so it needs the same width.
+        case .hydrashellViewer, .vmMonitor:
+            8 + 64 + 6 + 125 + 6 + 60 + 6 + 14 + 6 + 16 + 8
+        case .fileExplorer, .editor, .terminal, .workers, .plan, .pullRequest:
+            panelMinimumWidth
+        }
+    }
+
+    /// The floor for a column holding `kinds`: the widest any pane in it needs, never under
+    /// ``panelMinimumWidth``. Every pane spans the column's full width, so the column is only as
+    /// narrow as its widest-floored pane allows.
+    static func columnFloor(for kinds: some Sequence<PanelKind>) -> CGFloat {
+        kinds.reduce(panelMinimumWidth) { max($0, minimumWidth(for: $1)) }
+    }
 
     /// The resize divider between two regions, and between two panes within one.
     static let handleThickness: CGFloat = 7
 
-    /// The width one docked side column costs: its floor plus the divider beside it.
-    static var columnCost: CGFloat { panelMinimumWidth + handleThickness }
-
     /// What the two side regions take out of the pane before the chat gets any: a floor-width
-    /// column and its divider on a side that holds panels, the empty-region rail on a side that
-    /// doesn't. Every side always costs something, which is why this is not a count of columns.
-    static func sideCost(hasLeftColumn: Bool, hasRightColumn: Bool) -> CGFloat {
-        (hasLeftColumn ? columnCost : edgeRailThickness)
-            + (hasRightColumn ? columnCost : edgeRailThickness)
+    /// column and its divider on a side that holds panels (`leftFloor` / `rightFloor`, from
+    /// ``columnFloor(for:)``), the empty-region rail on a side that doesn't (`nil`). Every side
+    /// always costs something, which is why this is not a count of columns.
+    static func sideCost(leftFloor: CGFloat?, rightFloor: CGFloat?) -> CGFloat {
+        (leftFloor.map { $0 + handleThickness } ?? edgeRailThickness)
+            + (rightFloor.map { $0 + handleThickness } ?? edgeRailThickness)
     }
 
     /// What the paneling area needs in order to show the widest page it can draw plus the columns
     /// docked around it.
-    static func detailMinimumWidth(hasLeftColumn: Bool, hasRightColumn: Bool) -> CGFloat {
+    static func detailMinimumWidth(leftFloor: CGFloat?, rightFloor: CGFloat?) -> CGFloat {
         max(chatMinimumWidth, detailSurfaceMinimumWidth)
-            + sideCost(hasLeftColumn: hasLeftColumn, hasRightColumn: hasRightColumn)
+            + sideCost(leftFloor: leftFloor, rightFloor: rightFloor)
     }
 
     /// The window's minimum content width: the fixed sidebar, the widest floor any page drawn in
@@ -130,10 +157,9 @@ enum PanelWidthPolicy {
     /// predictable amount, and a stored width wider than the room available simply clamps down
     /// until the window is widened again.
     static func windowMinimumWidth(
-        sidebarWidth: CGFloat, hasLeftColumn: Bool, hasRightColumn: Bool
+        sidebarWidth: CGFloat, leftFloor: CGFloat?, rightFloor: CGFloat?
     ) -> CGFloat {
-        sidebarWidth
-            + detailMinimumWidth(hasLeftColumn: hasLeftColumn, hasRightColumn: hasRightColumn)
+        sidebarWidth + detailMinimumWidth(leftFloor: leftFloor, rightFloor: rightFloor)
     }
 
     /// The room left for the side columns once the chat, the dividers and any empty-side rails
@@ -154,48 +180,52 @@ enum PanelWidthPolicy {
     /// first and neither is pushed under the floor to save the other.
     ///
     /// The one case that can't be honoured is a container too narrow for the chat and both floors
-    /// at once. ``windowMinimumWidth(sidebarWidth:hasLeftColumn:hasRightColumn:)`` is what keeps a
+    /// at once. ``windowMinimumWidth(sidebarWidth:leftFloor:rightFloor:)`` is what keeps a
     /// window out of that state; if something else puts it there anyway (a display smaller than the
     /// minimum, a frame restored from a larger one), the columns hold their floors and the chat
     /// takes the squeeze — a cramped chat being the better failure than panels ground away to
     /// slivers.
     static func columnWidths(
-        container: CGFloat, left: CGFloat?, right: CGFloat?
+        container: CGFloat, left: CGFloat?, right: CGFloat?,
+        leftFloor: CGFloat = panelMinimumWidth, rightFloor: CGFloat = panelMinimumWidth
     ) -> (left: CGFloat?, right: CGFloat?) {
         guard left != nil || right != nil else { return (nil, nil) }
-        let floored = { (width: CGFloat?) in width.map { max(panelMinimumWidth, $0.isFinite ? $0 : panelMinimumWidth) } }
-        let wanted = (left: floored(left), right: floored(right))
+        let floored = { (width: CGFloat?, floor: CGFloat) in
+            width.map { max(floor, $0.isFinite ? $0 : floor) }
+        }
+        let wanted = (left: floored(left, leftFloor), right: floored(right, rightFloor))
         let budget = columnBudget(
             container: container, hasLeftColumn: left != nil, hasRightColumn: right != nil)
 
         let total = (wanted.left ?? 0) + (wanted.right ?? 0)
         guard total > budget else { return wanted }
 
-        let floors = (left != nil ? panelMinimumWidth : 0) + (right != nil ? panelMinimumWidth : 0)
+        let floors = (left != nil ? leftFloor : 0) + (right != nil ? rightFloor : 0)
         guard budget > floors else {
-            return (left.map { _ in panelMinimumWidth }, right.map { _ in panelMinimumWidth })
+            return (left.map { _ in leftFloor }, right.map { _ in rightFloor })
         }
         // Share out what's left above the floors in proportion to what each column asked for
         // above its own — so the two together come to exactly the budget.
         let scale = (budget - floors) / (total - floors)
-        let fit = { (width: CGFloat?) in
-            width.map { panelMinimumWidth + ($0 - panelMinimumWidth) * scale }
+        let fit = { (width: CGFloat?, floor: CGFloat) in
+            width.map { floor + ($0 - floor) * scale }
         }
-        return (fit(wanted.left), fit(wanted.right))
+        return (fit(wanted.left, leftFloor), fit(wanted.right, rightFloor))
     }
 
-    /// The range one side column's divider may be dragged through, given the width the column
-    /// across from it is currently resolved to (`nil` when that side has no panels).
+    /// The range one side column's divider may be dragged through, given the column's own floor
+    /// and the width the column across from it is currently resolved to (`nil` when that side has
+    /// no panels).
     ///
     /// The upper bound is everything the budget has left once the opposite column is paid for, so a
     /// drag can take the chat down to its floor and no further. In a window at its own minimum that
     /// bound equals the floor, and the divider has nowhere to go at all — which is the intended
     /// dead end, not a bug: the way to widen a panel there is to widen the window.
     static func widthRange(
-        container: CGFloat, oppositeWidth: CGFloat?
+        container: CGFloat, floor: CGFloat = panelMinimumWidth, oppositeWidth: CGFloat?
     ) -> ClosedRange<CGFloat> {
         let budget = columnBudget(
             container: container, hasLeftColumn: true, hasRightColumn: oppositeWidth != nil)
-        return panelMinimumWidth ... max(panelMinimumWidth, budget - (oppositeWidth ?? 0))
+        return floor ... max(floor, budget - (oppositeWidth ?? 0))
     }
 }

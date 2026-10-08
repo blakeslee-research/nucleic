@@ -178,17 +178,40 @@ import Testing
         }
     }
 
-    /// Haiku is currently unused by the matrix; this stays as a forward guard so a future
-    /// edit can't put it anywhere it couldn't carry the work.
-    @Test func haikuOnlyOnLightReviewAndWritingCells() {
+    /// Haiku 5.5 is routed only at the Quick stop and only at `high`. Past Quick the gap to
+    /// Sonnet on agentic work is what the slider buys (Terminal-Bench 32.8 vs 61.8); at `max` its
+    /// first token takes minutes and a task costs ~13× Luna's; and the two rows that refuse a
+    /// cheap Quick stop — frontend's UI judgement and adversarial review — must never carry it.
+    @Test func haikuOnlyOnTheQuickStopAtHighEffort() {
         for (purpose, row) in IntelligenceRouter.matrix {
             for (level, cell) in row {
                 for candidate in cell where candidate.sku.hasPrefix("claude-haiku") {
+                    #expect(candidate.sku == "claude-haiku-5-5", "\(purpose)/\(level): \(candidate.sku)")
+                    #expect(level == .quick, "\(purpose)/\(level): Haiku past the Quick stop")
+                    #expect(candidate.effort == "high", "\(purpose)/\(level): Haiku at \(candidate.effort)")
                     #expect(
-                        [PromptPurpose.review, .writing].contains(purpose) && level <= .light,
-                        "\(purpose)/\(level): Haiku can't carry implementation/planning work")
+                        ![PromptPurpose.frontendImpl, .adversarialReview].contains(purpose),
+                        "\(purpose)/\(level): this row doesn't take a light Quick stop")
                 }
             }
+        }
+    }
+
+    /// On a fresh, fully connected account Haiku 5.5 takes every Quick stop it sits in, and an
+    /// OpenAI-only account still resolves to Luna there — Haiku leading must not cost the Codex
+    /// lane its coverage.
+    @Test func haikuLeadsTheQuickStopOnAFreshAccount() {
+        for purpose in allPurposes {
+            let cell = IntelligenceRouter.matrix[purpose]?[.quick] ?? []
+            guard cell.contains(where: { $0.sku == "claude-haiku-5-5" }) else { continue }
+            let full = IntelligenceRouter.route(
+                purpose: purpose, level: .quick,
+                connected: [.claudeCode, .codex, .grok], fallback: fallback)
+            #expect(full.model == "claude-haiku-5-5", "\(purpose)/quick routes to \(full.model)")
+            #expect(full.effort == "high")
+            let codexOnly = IntelligenceRouter.route(
+                purpose: purpose, level: .quick, connected: [.codex], fallback: fallback)
+            #expect(codexOnly.model == "gpt-6-luna", "\(purpose)/quick on Codex: \(codexOnly.model)")
         }
     }
 
@@ -368,7 +391,8 @@ import Testing
     /// Where Sonnet 5.5 is the route on a fresh, fully connected account: the middle of the
     /// slider on the execution rows it measures at or above Opus on, and the frontend row up to
     /// Deep. Everywhere else it stays in the cell as the Claude lane — inside the band behind
-    /// Luna on the Quick stops and `quickFix`, and behind Opus on the reasoning-heavy stops.
+    /// Luna on `quickFix` from Light up, and behind Opus on the reasoning-heavy stops. It is gone
+    /// from the other Quick stops, where Haiku 5.5 is the Claude lane.
     @Test func sonnetCarriesTheMiddleStopsOfTheExecutionRows() {
         let expected: [PromptPurpose: Set<IntelligenceLevel>] = [
             .planning: [.light],

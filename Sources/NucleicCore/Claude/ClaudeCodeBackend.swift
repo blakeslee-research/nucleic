@@ -881,6 +881,8 @@ public actor ClaudeCodeBackend: AgentBackend {
     private var linuxVMComputerAllowed = false
     /// Name of the Linux VM the current session booted (for the `finished` callback).
     private var activeLinuxVMName: String?
+    /// The run's project directories (`run.vmShareRoots`) the session VMs share beside the worktree.
+    private var vmShareRoots: [String] = []
     /// Background poller that keeps the Hydrashell Viewer current while a VM is running (docs/HYDRASHELL.md
     /// §6.2). Started the first time this session activates a VM; cancelled on ``shutdown()``.
     private var vmShellDrainTask: Task<Void, Never>?
@@ -1109,6 +1111,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         // Its handler is the sole gate (every call surfaces an approval, never auto-approved) and,
         // once granted, boots/reuses this session's isolated macOS VM and runs the command through
         // its vsock agent — the Mac-native, per-agent alternative to shared-host `host_exec`.
+        vmShareRoots = run.vmShareRoots
         if run.allowMacVMExec, macVMManager != nil {
             let hostWorktree = run.worktree
             await server.registerMacVMExec(token: token) { [weak self] call in
@@ -1459,6 +1462,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             allowLinuxVMExec: resume.allowLinuxVMExec,
             allowLinuxVMComputer: resume.allowLinuxVMComputer,
             allowAgentContainers: resume.allowAgentContainers,
+            vmShareRoots: resume.vmShareRoots,
             orchestraActive: resume.orchestraActive,
             orchestraWorkerSpawner: resume.orchestraWorkerSpawner,
             blockingWorkerSpawner: resume.blockingWorkerSpawner,
@@ -4120,10 +4124,12 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// Returns the "state could not be restored" notice when this boot was a failed-restore cold start,
     /// so a caller building a tool reply can repeat it there (the transcript note this emits is for the
     /// human; the agent needs it in the reply it actually reads). `nil` on a healthy boot/resume.
+    /// `finishing` is the "Booting…" / "Resuming…" activity line this open completes: the opened note
+    /// becomes that line's outcome (rewriting it in place) rather than a second row.
     @discardableResult
     private func announceVMOpened(
         wasRunning: Bool, wasPaused: Bool, label: String,
-        manager: MacVMManager? = nil, name: String? = nil
+        manager: MacVMManager? = nil, name: String? = nil, finishing line: ActivityLine? = nil
     ) async -> String? {
         // A resume whose saved state VZ refused cold-boots the guest instead (see
         // `MacVMEngine.performBoot`). Every boot/reuse path funnels through here, so this is the one
@@ -4137,28 +4143,93 @@ public actor ClaudeCodeBackend: AgentBackend {
                     text: "The \(label) VM cold-booted. \(lost)", icon: "exclamationmark.triangle")),
                 nativeType: nil)
         }
-        guard !wasRunning || wasPaused else { return lost }
         // "Resumed" would be a lie when the restore failed — the guest came back empty.
         let verb = lost != nil ? "Rebooted" : (wasPaused ? "Resumed" : "Opened")
+        guard !wasRunning || wasPaused else {
+            finishActivity(line, "\(verb) the \(label) VM.")
+            return lost
+        }
         emit(
             .note(NoteEvent(
                 text: "\(verb) the \(label) VM. Open the VM Monitor to watch its screen.",
                 icon: "display",
-                vmMonitor: true)),
+                vmMonitor: true,
+                activity: line.map { NoteActivity(id: $0.id, phase: .finished) })),
             nativeType: nil)
         return lost
     }
 
+    /// A transcript activity line in flight — the handle `beginActivity` returns so the work's outcome
+    /// can rewrite the line to past tense (`NoteActivity`).
+    struct ActivityLine: Sendable {
+        let id: String
+    }
+
+    /// Start a present-progressive activity line ("Suspending the macOS VM…"). **Every** in-progress
+    /// transcript line goes through here rather than a plain note: `settled` is the past-tense line the
+    /// row becomes, so it can't outlive its activity in present tense. `finishActivity` rewrites it with
+    /// the real outcome as soon as the work ends; if that never happens (a throw nobody caught, a
+    /// crash), the display projections settle it to `settled` at the next turn boundary anyway.
+    private func beginActivity(
+        _ text: String, settled: String, icon: String, narratesTool: Bool = false
+    ) -> ActivityLine {
+        let line = ActivityLine(id: UUID().uuidString)
+        emit(
+            .note(.activityStarted(
+                id: line.id, text: text, settledText: settled, icon: icon,
+                narratesTool: narratesTool)),
+            nativeType: nil)
+        return line
+    }
+
+    /// End an activity line with its outcome (`text`, past tense), which replaces the live line in
+    /// place. A `nil` line (the activity was never narrated) is a no-op, so callers that only narrate
+    /// some transitions can finish unconditionally.
+    private func finishActivity(_ line: ActivityLine?, _ text: String, icon: String? = nil) {
+        guard let line else { return }
+        emit(.note(.activityFinished(id: line.id, text: text, icon: icon)), nativeType: nil)
+    }
+
     /// Narrate a `mac_vm_control` / `linux_vm_control` / `linux_container` lifecycle transition into the
     /// transcript, so a suspend / shutdown / restart / kill (VMs) or a create / stop / remove
-    /// (containers) shows up in chat the way the "Booting the … VM …" note does for a cold start.
-    /// Progress-style (trailing "…") and emitted just before the (possibly slow) engine op runs; the
-    /// tool reply still carries the settled-state message the agent reads. Callers gate this on the
-    /// resource actually being in a state the op will change, so a no-op isn't narrated.
-    private func announceLifecycleTransition(_ text: String, icon: String) {
+    /// (containers) shows up in chat the way the "Booting the … VM …" line does for a cold start.
+    /// Emitted just before the (possibly slow) engine op runs; the caller finishes it with the outcome,
+    /// and the tool reply still carries the settled-state message the agent reads. Callers gate this
+    /// on the resource actually being in a state the op will change, so a no-op isn't narrated.
+    private func beginLifecycleTransition(
+        _ text: String, settled: String, icon: String
+    ) -> ActivityLine {
         // `narratesTool` marks this as the pretty stand-in for the lifecycle tool's card, so the
         // transcript drops that redundant card and shows only this line (TranscriptProjection).
-        emit(.note(NoteEvent(text: text, icon: icon, narratesTool: true)), nativeType: nil)
+        beginActivity(text, settled: settled, icon: icon, narratesTool: true)
+    }
+
+    /// Start the "Running in the <label> VM: <command>" line for a VM exec.
+    private func beginVMRun(label: String, command: String, longRunning: Bool) -> ActivityLine {
+        let (present, past) =
+            longRunning
+            ? ("Starting a long-running process", "Started a long-running process")
+            : ("Running", "Ran")
+        let suffix = "in the \(label) VM: \(Self.oneLine(command))"
+        return beginActivity("\(present) \(suffix)", settled: "\(past) \(suffix)", icon: "play.fill")
+    }
+
+    /// Finish a VM exec's run line: past tense, with a non-zero exit status called out, or a failure
+    /// when the command never ran to an exit (`exitCode == nil`).
+    private func finishVMRun(
+        _ line: ActivityLine?, label: String, command: String, longRunning: Bool, exitCode: Int32?
+    ) {
+        let suffix = "in the \(label) VM: \(Self.oneLine(command))"
+        guard let exitCode else {
+            finishActivity(line, "Couldn't run \(suffix)", icon: "exclamationmark.triangle")
+            return
+        }
+        let verb = longRunning ? "Started a long-running process" : "Ran"
+        if exitCode == 0 {
+            finishActivity(line, "\(verb) \(suffix)")
+        } else {
+            finishActivity(line, "\(verb) (exit \(exitCode)) \(suffix)")
+        }
     }
 
     /// Format an error thrown while booting/reusing a session VM into an agent-facing message. When the
@@ -4180,6 +4251,15 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// `host_exec`. For the same reason the VM is disposable and can't escape onto the shared host,
     /// **Auto mode approves every call without prompting**; interactive sessions surface an explicit
     /// approval unless the user already chose "Allow for this session".
+    /// The shares every session VM spec carries: the project root and worktree base at their host
+    /// paths (so git works in the guest), or the worktree alone without a project. Every spec builder
+    /// must use this one list — the shares are fixed at boot, and a saved state only restores into an
+    /// identical configuration.
+    private func vmMounts(worktree: String) -> [MacVMSpec.Mount] {
+        MacVMSpec.sessionMounts(
+            MacVMSpec.sessionShareDirectories(worktree: worktree, projectDirectories: vmShareRoots))
+    }
+
     private func handleMacVMExecCall(
         _ call: MCPApprovalServer.MacVMExecCall, hostWorktree: String
     ) async -> MCPApprovalServer.MacVMExecReply {
@@ -4229,7 +4309,6 @@ public actor ClaudeCodeBackend: AgentBackend {
             return .denied(message: "No active session for the macOS VM.")
         }
         let vmName = MacVMManager.vmName(for: sid)
-        let shareName = "workspace"
         // Boot mounts the custom-tagged share directly here and fails readiness if attachment fails.
         let guestWorkdir = hostWorktree
         // Honor the user's configured per-session VM resources + SSH account (Settings ▸ Virtual
@@ -4238,10 +4317,13 @@ public actor ClaudeCodeBackend: AgentBackend {
             name: vmName,
             cpus: MacVMSettings.vmCPUs,
             memoryGiB: MacVMSettings.vmMemoryGiB,
-            mounts: [MacVMSpec.Mount(host: hostWorktree, name: shareName, readOnly: false)],
+            mounts: vmMounts(worktree: hostWorktree),
             workdir: guestWorkdir,
             sshUser: MacVMSettings.sshUser,
             computerUse: macVMComputerAllowed)
+        // The in-flight activity lines, so the catch below can end whichever one the failure cut off.
+        var bootLine: ActivityLine?
+        var runLine: ActivityLine?
         do {
             // Narrate the wait so a cold start doesn't read as a hang (mirrors the host-command wait
             // notes): a fresh clone's first boot can take a couple of minutes — see
@@ -4252,11 +4334,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             // VM already reads as running, so capture it now to tell a resume from a plain reuse.
             let wasPaused = await manager.isPaused(name: vmName)
             if !alreadyRunning {
-                emit(
-                    .note(NoteEvent(
-                        text: "Booting the macOS VM (a first boot can take a couple of minutes)…",
-                        icon: "hourglass")),
-                    nativeType: nil)
+                bootLine = beginActivity(
+                    "Booting the macOS VM (a first boot can take a couple of minutes)…",
+                    settled: "Booted the macOS VM.", icon: "hourglass")
             }
             // First call boots the VM (a fresh clone can take a couple of minutes); later calls reuse it.
             let (name, _) = try await manager.ensureRunning(spec)
@@ -4264,12 +4344,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             defer { Task { await manager.finished(name: name) } }  // re-arm the idle timer after the turn
             await announceVMOpened(
                 wasRunning: alreadyRunning, wasPaused: wasPaused, label: "macOS",
-                manager: manager, name: name)
-            emit(
-                .note(NoteEvent(
-                    text: "\(call.longRunning ? "Starting a long-running process" : "Running") in the macOS VM: \(Self.oneLine(call.command))",
-                    icon: "play.fill")),
-                nativeType: nil)
+                manager: manager, name: name, finishing: bootLine)
+            bootLine = nil
+            runLine = beginVMRun(label: "macOS", command: call.command, longRunning: call.longRunning)
             // Bound the wait with the same timeout host_exec uses: a guest command that never exits (a
             // foregrounded server, a stdin-blocked process, a long build piped through `| tail`) must not
             // wedge the tool call forever — the exec vsock channel has no timeout of its own. On timeout
@@ -4279,6 +4356,9 @@ public actor ClaudeCodeBackend: AgentBackend {
                 name: name, command: call.command, workdir: guestWorkdir,
                 timeoutNanos: configuration.hostCommandTimeoutNanos,
                 longRunning: call.longRunning, logPath: logPath)
+            finishVMRun(
+                runLine, label: "macOS", command: call.command, longRunning: call.longRunning,
+                exitCode: result.exitCode)
             // Pull hydrashell's spooled shell-event batches out of the guest and into the feed (HYDRASHELL.md M5).
             await drainVMShellEvents(vmName: name, environment: .macVM(name: name))
             if call.longRunning, result.exitCode == 0, let logPath,
@@ -4288,6 +4368,10 @@ public actor ClaudeCodeBackend: AgentBackend {
             }
             return .ran(exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr)
         } catch {
+            finishActivity(bootLine, "Couldn't boot the macOS VM.", icon: "exclamationmark.triangle")
+            finishVMRun(
+                runLine, label: "macOS", command: call.command, longRunning: call.longRunning,
+                exitCode: nil)
             return .denied(message: Self.vmBootErrorMessage(error, kind: "macOS"))
         }
     }
@@ -4307,12 +4391,11 @@ public actor ClaudeCodeBackend: AgentBackend {
             return .denied(message: "No active session for the macOS VM.")
         }
         let vmName = MacVMManager.vmName(for: sid)
-        let shareName = "workspace"
         let spec = MacVMSpec(
             name: vmName,
             cpus: MacVMSettings.vmCPUs,
             memoryGiB: MacVMSettings.vmMemoryGiB,
-            mounts: [MacVMSpec.Mount(host: hostWorktree, name: shareName, readOnly: false)],
+            mounts: vmMounts(worktree: hostWorktree),
             workdir: hostWorktree,  // the re-created identical host path (see MacVMEngine+HostPaths)
             sshUser: MacVMSettings.sshUser,
             computerUse: macVMComputerAllowed)
@@ -4354,7 +4437,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             name: vmName,
             cpus: MacVMSettings.vmCPUs,
             memoryGiB: MacVMSettings.vmMemoryGiB,
-            mounts: [MacVMSpec.Mount(host: hostWorktree, name: "workspace", readOnly: false)],
+            mounts: vmMounts(worktree: hostWorktree),
             workdir: hostWorktree,  // the re-created identical host path (see MacVMEngine+HostPaths)
             sshUser: MacVMSettings.sshUser,
             computerUse: macVMComputerAllowed)
@@ -4438,12 +4521,11 @@ public actor ClaudeCodeBackend: AgentBackend {
             return .denied(message: "No active session for the macOS VM.")
         }
         let vmName = MacVMManager.vmName(for: sid)
-        let shareName = "workspace"
         let spec = MacVMSpec(
             name: vmName,
             cpus: MacVMSettings.vmCPUs,
             memoryGiB: MacVMSettings.vmMemoryGiB,
-            mounts: [MacVMSpec.Mount(host: hostWorktree, name: shareName, readOnly: false)],
+            mounts: vmMounts(worktree: hostWorktree),
             workdir: hostWorktree,  // the re-created identical host path (see MacVMEngine+HostPaths)
             sshUser: MacVMSettings.sshUser,
             computerUse: macVMComputerAllowed)
@@ -4458,17 +4540,25 @@ public actor ClaudeCodeBackend: AgentBackend {
             await announceVMOpened(
                 wasRunning: alreadyRunning, wasPaused: wasPaused, label: "macOS",
                 manager: manager, name: name)
-            emit(
-                .note(NoteEvent(
-                    text: "Clearing notifications in the macOS VM…", icon: "bell.slash")),
-                nativeType: nil)
+            let line = beginActivity(
+                "Clearing notifications in the macOS VM…",
+                settled: "Cleared notifications in the macOS VM.", icon: "bell.slash")
             // `killall` exits non-zero when NotificationCenter isn't running (nothing to clear) — that's
             // a success for our purposes, so swallow it and report exit 0 with an empty banner list.
             // Not background work: this rides the computer-use flow (its effect is on the watched
             // screen), so it must not flip the monitor's "Working in the background…" overlay on.
-            let result = try await manager.run(
-                name: name, command: "killall NotificationCenter", workdir: nil,
-                asBackgroundWork: false)
+            let result: (exitCode: Int32, stdout: String, stderr: String)
+            do {
+                result = try await manager.run(
+                    name: name, command: "killall NotificationCenter", workdir: nil,
+                    asBackgroundWork: false)
+            } catch {
+                finishActivity(
+                    line, "Couldn't clear notifications in the macOS VM.",
+                    icon: "exclamationmark.triangle")
+                throw error
+            }
+            finishActivity(line, "Cleared notifications in the macOS VM.")
             return .ran(exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr)
         } catch {
             return .denied(message: Self.vmBootErrorMessage(error, kind: "macOS"))
@@ -4507,12 +4597,11 @@ public actor ClaudeCodeBackend: AgentBackend {
         // the matching `finished` runs only when this handler returns — i.e. after the user is done — so
         // the VM stays alive for the whole hand-off.
         let vmName = MacVMManager.vmName(for: sid)
-        let shareName = "workspace"
         let spec = MacVMSpec(
             name: vmName,
             cpus: MacVMSettings.vmCPUs,
             memoryGiB: MacVMSettings.vmMemoryGiB,
-            mounts: [MacVMSpec.Mount(host: hostWorktree, name: shareName, readOnly: false)],
+            mounts: vmMounts(worktree: hostWorktree),
             workdir: hostWorktree,  // the re-created identical host path (see MacVMEngine+HostPaths)
             sshUser: MacVMSettings.sshUser,
             computerUse: macVMComputerAllowed)
@@ -4621,12 +4710,14 @@ public actor ClaudeCodeBackend: AgentBackend {
             return .denied(message: "No active session for the Linux VM.")
         }
         let vmName = MacVMManager.linuxVMName(for: sid)
-        let shareName = "workspace"
         // The Linux base does NOT automount virtiofs (its fstab carries only root — see
         // guest/linux-base/bootstrap/init), so mount the session share on demand and run from it.
         // `nucleicshare` is the fixed virtiofs tag both sides agree on (MacVMEngine+LinuxConfig).
         let guestMountRoot = "/mnt/nucleic"
-        let sharePath = "\(guestMountRoot)/\(shareName)"
+        let mounts = vmMounts(worktree: hostWorktree)
+        // Where the worktree sits inside the share root (under the project-root share, not its own).
+        let sharePath = MacVMSpec.linuxSharePath(
+            for: hostWorktree, mounts: mounts, shareRoot: guestMountRoot) ?? guestMountRoot
         // Run from the re-created **identical host path** — host-path re-creation bind-mounts the share
         // there at boot (see MacVMEngine+HostPaths), so artifacts that hardcode it resolve — falling
         // back to the share path then the mount root, since that re-creation is best-effort.
@@ -4636,33 +4727,31 @@ public actor ClaudeCodeBackend: AgentBackend {
             os: .linux,
             cpus: MacVMSettings.vmCPUs,
             memoryGiB: MacVMSettings.vmMemoryGiB,
-            mounts: [MacVMSpec.Mount(host: hostWorktree, name: shareName, readOnly: false)],
+            mounts: mounts,
             workdir: guestWorkdir,
             sshUser: MacVMSettings.sshUser,
             computerUse: linuxVMComputerAllowed)
+        // The in-flight activity lines, so the catch below can end whichever one the failure cut off.
+        var bootLine: ActivityLine?
+        var runLine: ActivityLine?
         do {
             let alreadyRunning = await manager.isRunning(name: vmName)
             // Read paused state before the boot: `ensureRunning` thaws a suspended VM, and a suspended
             // VM already reads as running, so capture it now to tell a resume from a plain reuse.
             let wasPaused = await manager.isPaused(name: vmName)
             if !alreadyRunning {
-                emit(
-                    .note(NoteEvent(
-                        text: "Booting the Linux VM (a first boot can take a couple of minutes)…",
-                        icon: "hourglass")),
-                    nativeType: nil)
+                bootLine = beginActivity(
+                    "Booting the Linux VM (a first boot can take a couple of minutes)…",
+                    settled: "Booted the Linux VM.", icon: "hourglass")
             }
             let (name, _) = try await manager.ensureRunning(spec)
             markActiveVM(name: name, isLinux: true)
             defer { Task { await manager.finished(name: name) } }
             await announceVMOpened(
                 wasRunning: alreadyRunning, wasPaused: wasPaused, label: "Linux",
-                manager: manager, name: name)
-            emit(
-                .note(NoteEvent(
-                    text: "\(call.longRunning ? "Starting a long-running process" : "Running") in the Linux VM: \(Self.oneLine(call.command))",
-                    icon: "play.fill")),
-                nativeType: nil)
+                manager: manager, name: name, finishing: bootLine)
+            bootLine = nil
+            runLine = beginVMRun(label: "Linux", command: call.command, longRunning: call.longRunning)
             let mountPrep =
                 "mkdir -p \(guestMountRoot); mountpoint -q \(guestMountRoot) 2>/dev/null || "
                 + "mount -t virtiofs nucleicshare \(guestMountRoot) 2>/dev/null || true; "
@@ -4673,6 +4762,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             let result = try await manager.run(
                 name: name, command: wrapped, workdir: nil,
                 longRunning: call.longRunning, logPath: logPath)
+            finishVMRun(
+                runLine, label: "Linux", command: call.command, longRunning: call.longRunning,
+                exitCode: result.exitCode)
             // Pull hydrashell's spooled shell-event batches out of the guest and into the feed (HYDRASHELL.md M4).
             await drainVMShellEvents(vmName: name, environment: .linuxVM(name: name))
             if call.longRunning, result.exitCode == 0, let logPath,
@@ -4682,6 +4774,10 @@ public actor ClaudeCodeBackend: AgentBackend {
             }
             return .ran(exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr)
         } catch {
+            finishActivity(bootLine, "Couldn't boot the Linux VM.", icon: "exclamationmark.triangle")
+            finishVMRun(
+                runLine, label: "Linux", command: call.command, longRunning: call.longRunning,
+                exitCode: nil)
             return .denied(message: Self.vmBootErrorMessage(error, kind: "Linux"))
         }
     }
@@ -4766,13 +4862,12 @@ public actor ClaudeCodeBackend: AgentBackend {
             return .denied(message: "No active session for the Linux VM.")
         }
         let vmName = MacVMManager.linuxVMName(for: sid)
-        let shareName = "workspace"
         let spec = MacVMSpec(
             name: vmName,
             os: .linux,
             cpus: MacVMSettings.vmCPUs,
             memoryGiB: MacVMSettings.vmMemoryGiB,
-            mounts: [MacVMSpec.Mount(host: hostWorktree, name: shareName, readOnly: false)],
+            mounts: vmMounts(worktree: hostWorktree),
             workdir: hostWorktree,  // the re-created identical host path (see MacVMEngine+HostPaths)
             sshUser: MacVMSettings.sshUser,
             computerUse: linuxVMComputerAllowed)
@@ -4815,7 +4910,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             os: .linux,
             cpus: MacVMSettings.vmCPUs,
             memoryGiB: MacVMSettings.vmMemoryGiB,
-            mounts: [MacVMSpec.Mount(host: hostWorktree, name: "workspace", readOnly: false)],
+            mounts: vmMounts(worktree: hostWorktree),
             workdir: hostWorktree,  // the re-created identical host path (see MacVMEngine+HostPaths)
             sshUser: MacVMSettings.sshUser,
             computerUse: linuxVMComputerAllowed)
@@ -4882,10 +4977,14 @@ public actor ClaudeCodeBackend: AgentBackend {
 
         case "stop":
             // Narrate an actual shutdown; stopping an already-down VM changes nothing.
+            var line: ActivityLine?
             if await manager.isRunning(name: vmName) {
-                announceLifecycleTransition("Shutting down the \(label) VM…", icon: "power")
+                line = beginLifecycleTransition(
+                    "Shutting down the \(label) VM…", settled: "Shut down the \(label) VM.",
+                    icon: "power")
             }
             await manager.stop(name: vmName)
+            finishActivity(line, "Shut down the \(label) VM.")
             return .ok(
                 state: "stopped",
                 message: "Stopped the \(label) VM (freed its RAM; the next command reboots it).")
@@ -4893,10 +4992,15 @@ public actor ClaudeCodeBackend: AgentBackend {
         case "suspend":
             // Narrate only when there's a live, un-paused VM to freeze (a suspended VM still reads as
             // running, so exclude the already-paused case).
+            var line: ActivityLine?
             if await manager.isRunning(name: vmName), await !manager.isPaused(name: vmName) {
-                announceLifecycleTransition("Suspending the \(label) VM…", icon: "pause.circle")
+                line = beginLifecycleTransition(
+                    "Suspending the \(label) VM…", settled: "Suspended the \(label) VM.",
+                    icon: "pause.circle")
             }
             let paused = await manager.suspend(name: vmName)
+            finishActivity(
+                line, paused ? "Suspended the \(label) VM." : "Couldn't suspend the \(label) VM.")
             return paused
                 ? .ok(
                     state: "suspended",
@@ -4907,18 +5011,25 @@ public actor ClaudeCodeBackend: AgentBackend {
 
         case "resume":
             // Narrate only when there's a suspended VM to thaw.
+            var line: ActivityLine?
             if await manager.isPaused(name: vmName) {
-                announceLifecycleTransition("Resuming the \(label) VM…", icon: "play.circle")
+                line = beginLifecycleTransition(
+                    "Resuming the \(label) VM…", settled: "Resumed the \(label) VM.",
+                    icon: "play.circle")
             }
             let resumed = await manager.resume(name: vmName)
-            guard resumed else { return .denied(message: "The \(label) VM isn't suspended.") }
+            guard resumed else {
+                finishActivity(line, "Couldn't resume the \(label) VM.")
+                return .denied(message: "The \(label) VM isn't suspended.")
+            }
             // An explicit thaw re-opens the guest's live screen — surface the monitor link, same as the
             // transparent resume a reusing exec/computer call triggers. This also consumes (once) any
             // failed-restore notice, which we repeat in the reply: a disk-restore VZ refused silently
             // cold-boots the guest, and saying only "Resumed" would confirm a state promise we just
             // failed to keep. Still `.ok` — the VM *is* running, just empty.
             let lost = await announceVMOpened(
-                wasRunning: true, wasPaused: true, label: label, manager: manager, name: vmName)
+                wasRunning: true, wasPaused: true, label: label, manager: manager, name: vmName,
+                finishing: line)
             if let lost {
                 return .ok(state: "running", message: "Rebooted the \(label) VM. \(lost)")
             }
@@ -4929,20 +5040,28 @@ public actor ClaudeCodeBackend: AgentBackend {
                 return .denied(
                     message: "No \(label) VM exists yet to restart — run a command to boot one first.")
             }
-            announceLifecycleTransition("Restarting the \(label) VM…", icon: "arrow.clockwise")
+            let line = beginLifecycleTransition(
+                "Restarting the \(label) VM…", settled: "Restarted the \(label) VM.",
+                icon: "arrow.clockwise")
             do {
                 try await manager.restart(name: vmName)
+                finishActivity(line, "Restarted the \(label) VM.")
                 return .ok(state: "running", message: "Restarted the \(label) VM.")
             } catch {
+                finishActivity(
+                    line, "Couldn't restart the \(label) VM.", icon: "exclamationmark.triangle")
                 return .denied(message: Self.vmBootErrorMessage(error, kind: label))
             }
 
         case "kill", "remove":
             // Narrate only when there's a clone to delete.
+            var line: ActivityLine?
             if await manager.exists(name: vmName) {
-                announceLifecycleTransition("Killing the \(label) VM…", icon: "trash")
+                line = beginLifecycleTransition(
+                    "Killing the \(label) VM…", settled: "Killed the \(label) VM.", icon: "trash")
             }
             let removed = await manager.remove(name: vmName)
+            finishActivity(line, "Killed the \(label) VM.")
             return .ok(
                 state: "removed",
                 message: removed
@@ -5006,8 +5125,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             // Narrate the (possibly slow — an image pull can take a while) create so it reads in chat
             // the way "Booting the … VM…" does for a cold VM start; the settled reply the agent reads
             // still carries the container's name.
-            announceLifecycleTransition(
-                "Creating the Linux container from \(image)…", icon: "shippingbox")
+            let line = beginLifecycleTransition(
+                "Creating the Linux container from \(image)…",
+                settled: "Created the Linux container from \(image).", icon: "shippingbox")
             // The session runs in a linked git worktree, whose `.git` is a file pointing at the
             // repo's common git dir (`<repo>/.git`) — a SIBLING of the worktree, not underneath it.
             // Mounting only the worktree subtree leaves git unable to follow that pointer, so every
@@ -5051,10 +5171,14 @@ public actor ClaudeCodeBackend: AgentBackend {
                 _ = try await manager.ensureRunning(spec)
                 await manager.finished(name: logical)  // arm the idle timer; the agent execs later
                 agentContainerSpecs[logical] = spec
+                finishActivity(line, "Created the Linux container \(logical) from \(image).")
                 return .ok(
                     name: logical, names: agentContainerSpecs.keys.sorted(),
                     message: "Created container \(logical) from \(image).")
             } catch {
+                finishActivity(
+                    line, "Couldn't create the Linux container from \(image).",
+                    icon: "exclamationmark.triangle")
                 return .denied(message: "Container error: \(String(describing: error))")
             }
 
@@ -5082,19 +5206,21 @@ public actor ClaudeCodeBackend: AgentBackend {
             } else {
                 timeoutNanos = configuration.containerCommandTimeoutNanos
             }
+            var startLine: ActivityLine?
             do {
                 // Narrate a cold restart — an idle-stopped container has to be started again before
                 // the command runs — the way "Booting the … VM…" does for a VM exec. A warm reuse is
-                // instant and needs no note. Plain note (not `narratesTool`): unlike the lifecycle
-                // ops, an `exec` keeps its tool card (it shows the command + output), so this line
-                // sits alongside it rather than replacing it.
+                // instant and needs no note. Not `narratesTool`: unlike the lifecycle ops, an `exec`
+                // keeps its tool card (it shows the command + output), so this line sits alongside
+                // it rather than replacing it.
                 if await !manager.isRunning(name: logical) {
-                    emit(
-                        .note(NoteEvent(
-                            text: "Starting the Linux container \(logical)…", icon: "hourglass")),
-                        nativeType: nil)
+                    startLine = beginActivity(
+                        "Starting the Linux container \(logical)…",
+                        settled: "Started the Linux container \(logical).", icon: "hourglass")
                 }
                 _ = try await manager.ensureRunning(spec)  // restart it if it idle-stopped
+                finishActivity(startLine, "Started the Linux container \(logical).")
+                startLine = nil
                 defer { Task { await manager.finished(name: logical) } }
                 var env: [String: String] = [:]
                 if spec.controlSocketHostPath != nil, let server = runServer,
@@ -5115,6 +5241,9 @@ public actor ClaudeCodeBackend: AgentBackend {
                     handle, command: command, containerName: logical, manager: manager,
                     timeoutNanos: timeoutNanos)
             } catch {
+                finishActivity(
+                    startLine, "Couldn't start the Linux container \(logical).",
+                    icon: "exclamationmark.triangle")
                 return .denied(message: "Container error: \(String(describing: error))")
             }
 
@@ -5124,8 +5253,11 @@ public actor ClaudeCodeBackend: AgentBackend {
             else {
                 return .denied(message: "Unknown container. Check `list` for the name.")
             }
-            announceLifecycleTransition("Stopping the Linux container \(logical)…", icon: "stop.circle")
+            let line = beginLifecycleTransition(
+                "Stopping the Linux container \(logical)…",
+                settled: "Stopped the Linux container \(logical).", icon: "stop.circle")
             await manager.stopAgentContainer(name: logical)
+            finishActivity(line, "Stopped the Linux container \(logical).")
             return .ok(
                 name: logical, names: agentContainerSpecs.keys.sorted(),
                 message: "Stopped \(logical) (its disk is kept; exec restarts it).")
@@ -5136,8 +5268,11 @@ public actor ClaudeCodeBackend: AgentBackend {
             else {
                 return .denied(message: "Unknown container. Check `list` for the name.")
             }
-            announceLifecycleTransition("Removing the Linux container \(logical)…", icon: "trash")
+            let line = beginLifecycleTransition(
+                "Removing the Linux container \(logical)…",
+                settled: "Removed the Linux container \(logical).", icon: "trash")
             let removed = await manager.removeAgentContainer(name: logical)
+            finishActivity(line, "Removed the Linux container \(logical).")
             agentContainerSpecs[logical] = nil
             return .ok(
                 name: logical, names: agentContainerSpecs.keys.sorted(),
@@ -5265,25 +5400,23 @@ public actor ClaudeCodeBackend: AgentBackend {
         conflicts: [HostCommandConflict], coordinator: ConflictCoordinator
     ) async -> MCPApprovalServer.HostExecReply? {
         await coordinator.enqueueHostCommandWait(sessionID: sid, command: command)
-        emit(
-            .note(NoteEvent(
-                text: "Waiting for \(Self.conflictSessionNames(conflicts)) to finish a similar "
-                    + "host command, then running: \(Self.oneLine(command))",
-                icon: "hourglass")),
-            nativeType: nil)
+        let names = Self.conflictSessionNames(conflicts)
+        let waited = "Waited for \(names) to finish a similar host command"
+        let line = beginActivity(
+            "Waiting for \(names) to finish a similar host command, then running: "
+                + Self.oneLine(command),
+            settled: "\(waited).", icon: "hourglass")
         while true {
             // Bail the moment the user stops the run — don't leave a phantom in the queue.
             if interruptRequested {
                 await coordinator.dequeueHostCommandWait(sessionID: sid)
+                finishActivity(line, "Stopped waiting for \(names) to finish a similar host command.")
                 return nil
             }
             switch await coordinator.claimQueuedHostCommand(sessionID: sid, command: command) {
             case .clear:
-                emit(
-                    .note(NoteEvent(
-                        text: "The host is free — now running: \(Self.oneLine(command))",
-                        icon: "play.fill")),
-                    nativeType: nil)
+                finishActivity(
+                    line, "\(waited), then started: \(Self.oneLine(command))", icon: "play.fill")
                 let reply = await runOnHost(command: command, workdir: workdir, shell: shell)
                 await coordinator.endHostCommand(sessionID: sid)
                 return reply

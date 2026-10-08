@@ -622,6 +622,30 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
                 );
                 """)
         }
+        migrator.registerMigration("v54-session-owner-fence") { db in
+            // The session owner-generation fence (AGENT_RESUSCITATION §4.3). A NULL owner means
+            // this host: the database does not know its own device ID, and every existing row is
+            // a session this host created or received. Generation 1 matches the placeholder the
+            // shard heads already carry. `SessionRow` never names these columns, so an ordinary
+            // session save cannot overwrite a claim.
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN owner_device_id TEXT;")
+            try db.execute(sql: """
+                ALTER TABLE session
+                ADD COLUMN owner_generation INTEGER NOT NULL DEFAULT 1;
+                """)
+        }
+        migrator.registerMigration("v55-resuscitation-candidates") { db in
+            // Peer sessions this Mac could rebuild if their owner died (AGENT_RESUSCITATION §10
+            // item 2): the owner's last stamped summary, kept after the peer disconnects. No
+            // foreign key: these name another Mac's sessions, which have no row here.
+            try db.execute(sql: """
+                CREATE TABLE resuscitation_candidate (
+                  session_id TEXT PRIMARY KEY NOT NULL,
+                  owner_device_id TEXT NOT NULL,
+                  candidate_json BLOB NOT NULL
+                );
+                """)
+        }
         return migrator
     }
 
@@ -1019,11 +1043,142 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
                 sql: """
                     UPDATE session
                     SET archived = 1, archived_at = ?, moved_to_device_id = ?, moved_at = ?,
-                        updated_at = ?
+                        updated_at = ?, owner_device_id = NULL
                     WHERE id = ?
                     """,
                 arguments: [at, movedToDeviceID, at, at, id.rawValue])
         }
+    }
+
+    // MARK: - Session owner fence (AGENT_RESUSCITATION §4.3)
+
+    public func sessionOwnership(
+        id: SessionID, localDeviceID: String
+    ) async throws -> SessionOwnership? {
+        try await writer.read { db in
+            try Self.storedOwnership(id: id, localDeviceID: localDeviceID, in: db)
+        }
+    }
+
+    public func claimSession(
+        id: SessionID, _ claim: SessionOwnership, localDeviceID: String, at: Date
+    ) async throws -> SessionOwnership? {
+        try await writer.write { db in
+            guard let current = try Self.storedOwnership(
+                id: id, localDeviceID: localDeviceID, in: db)
+            else { return nil }
+            guard claim.outranks(current) else { return current }
+            // This host's own claim stores the local marker, never its device ID, so any other
+            // non-NULL owner means another device and launch can check without knowing its ID.
+            let storedOwner =
+                claim.ownerDeviceID == localDeviceID ? Self.localOwnerMarker : claim.ownerDeviceID
+            try db.execute(
+                sql: "UPDATE session SET owner_device_id = ?, owner_generation = ? WHERE id = ?",
+                arguments: [storedOwner, Int64(claim.generation), id.rawValue])
+            if current.ownerDeviceID == localDeviceID, claim.ownerDeviceID != localDeviceID {
+                // Superseded: tombstone in the same write, so a relaunch after a crash here
+                // already sees "Moved to <winner>". The explicit owner stays set, which keeps the
+                // stamp right even if a still-running controller's save rewrites the moved columns.
+                try db.execute(
+                    sql: """
+                        UPDATE session
+                        SET archived = 1, archived_at = ?, moved_to_device_id = ?, moved_at = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                    arguments: [at, claim.ownerDeviceID, at, at, id.rawValue])
+            }
+            return claim
+        }
+    }
+
+    // MARK: - Resuscitation candidates (AGENT_RESUSCITATION §10 item 2)
+
+    public func resuscitationCandidates() async throws -> [HydrangeaResuscitationCandidate] {
+        try await writer.read { db in
+            try Data.fetchAll(db, sql: "SELECT candidate_json FROM resuscitation_candidate")
+                // A row an older build wrote in another shape is skipped, not fatal.
+                .compactMap { try? JSONDecoder().decode(HydrangeaResuscitationCandidate.self, from: $0) }
+        }
+    }
+
+    public func applyResuscitationCandidateChanges(
+        _ changes: HydrangeaResuscitationLedger.Changes
+    ) async throws {
+        guard !changes.isEmpty else { return }
+        let encoded = try changes.upserts.map { ($0, try JSONEncoder().encode($0)) }
+        try await writer.write { db in
+            for id in changes.removals {
+                try db.execute(
+                    sql: "DELETE FROM resuscitation_candidate WHERE session_id = ?",
+                    arguments: [id.rawValue])
+            }
+            for (candidate, json) in encoded {
+                try db.execute(
+                    sql: """
+                        INSERT INTO resuscitation_candidate (session_id, owner_device_id, candidate_json)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(session_id) DO UPDATE SET
+                          owner_device_id = excluded.owner_device_id,
+                          candidate_json = excluded.candidate_json
+                        """,
+                    arguments: [candidate.sessionID.rawValue, candidate.ownerDeviceID, json])
+            }
+        }
+    }
+
+    public func sessionOwnerGenerations() async throws -> [SessionID: UInt64] {
+        try await writer.read { db in
+            let rows = try Row.fetchAll(db, sql: "SELECT id, owner_generation FROM session")
+            return Dictionary(uniqueKeysWithValues: rows.map {
+                (SessionID(rawValue: $0["id"]), UInt64(max($0["owner_generation"] as Int64, 0)))
+            })
+        }
+    }
+
+    /// Every session another device owns, mapped to that device. A relaunch must not rebuild
+    /// them, even when a controller's late save rewrote the "Moved to" columns of a superseded row.
+    public func sessionsOwnedElsewhere() async throws -> [SessionID: String] {
+        try await writer.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT id, COALESCE(owner_device_id, moved_to_device_id) AS owner
+                    FROM session
+                    WHERE COALESCE(owner_device_id, moved_to_device_id, ?) != ?
+                    """,
+                arguments: [Self.localOwnerMarker, Self.localOwnerMarker])
+            return Dictionary(uniqueKeysWithValues: rows.map {
+                (SessionID(rawValue: $0["id"]), $0["owner"] as String)
+            })
+        }
+    }
+
+    /// `owner_device_id` for "this host, by a fence claim". It overrides a stale "Moved to" column
+    /// when this host takes back a session it once moved away.
+    private static let localOwnerMarker = ""
+
+    /// A row's stamp. An explicit owner is a fence claim (the local marker is this host). Without
+    /// one, a "Moved to" tombstone belongs to the Mac it moved to (tombstoning clears the explicit
+    /// owner), and any other row is this host's.
+    private static func storedOwnership(
+        id: SessionID, localDeviceID: String, in db: Database
+    ) throws -> SessionOwnership? {
+        guard let row = try Row.fetchOne(
+            db,
+            sql: """
+                SELECT owner_device_id, owner_generation, moved_to_device_id
+                FROM session WHERE id = ?
+                """,
+            arguments: [id.rawValue])
+        else { return nil }
+        let owner: String? = row["owner_device_id"]
+        let movedTo: String? = row["moved_to_device_id"]
+        let generation: Int64 = row["owner_generation"]
+        let resolved = owner ?? movedTo ?? localOwnerMarker
+        return SessionOwnership(
+            ownerDeviceID: resolved == localOwnerMarker ? localDeviceID : resolved,
+            generation: UInt64(max(generation, 0)))
     }
 
     public func tombstoneSource(_ request: TransferSourceTombstoneRequest) async throws {
@@ -1032,7 +1187,7 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
                 sql: """
                     UPDATE session
                     SET archived = 1, archived_at = ?, moved_to_device_id = ?, moved_at = ?,
-                        updated_at = ?
+                        updated_at = ?, owner_device_id = NULL
                     WHERE id = ?
                     """,
                 arguments: [
@@ -1064,7 +1219,8 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
     public func activateDestination(_ activation: TransferDestinationActivation) async throws {
         let session = Self.session(from: activation)
         try await writer.write { db in
-            try Self.writeArrivedSession(session, in: db)
+            try Self.writeArrivedSession(
+                session, carriedGeneration: activation.manifest.record.ownerGeneration, in: db)
             try db.execute(
                 sql: "UPDATE session_transfer SET state = ?, updated_at = ? WHERE transfer_id = ?",
                 arguments: [
@@ -1080,12 +1236,28 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
     /// session is coming back to a Mac it once left, the tombstone is the stale half of that round
     /// trip, and the arriving record replaces it. Keeping it would land the session archived and
     /// still "moved", while the source tombstones its copy too — gone from both Macs.
-    private static func writeArrivedSession(_ session: Session, in db: Database) throws {
+    ///
+    /// `carriedGeneration` is the source's fence generation. The arrival takes one above it (and
+    /// never below what this row already held), so every stamp the source published is outranked.
+    /// A re-delivered commit was already raised by its first delivery.
+    private static func writeArrivedSession(
+        _ session: Session, carriedGeneration: UInt64? = nil, in db: Database
+    ) throws {
         if let existing = try SessionRow.fetchOne(db, key: session.id.rawValue) {
             guard existing.moved_to_device_id != nil else { return }
             try SessionRow(session).update(db)
+            // Back on this Mac: drop any owner a fence claim recorded while it was away, so the
+            // row is this host's again. The generation is kept, so it never moves backwards.
+            try db.execute(
+                sql: "UPDATE session SET owner_device_id = NULL WHERE id = ?",
+                arguments: [session.id.rawValue])
         } else {
             try SessionRow(session).insert(db)
+        }
+        if let carriedGeneration {
+            try db.execute(
+                sql: "UPDATE session SET owner_generation = MAX(owner_generation, ?) WHERE id = ?",
+                arguments: [Int64(carriedGeneration) + 1, session.id.rawValue])
         }
         try writeHydrangeaSessionAttribution(
             HydrangeaLegacySessionAttribution(

@@ -262,6 +262,10 @@ protocol HydrangeaDurabilityRuntime: AnyObject, Sendable {
         at worktreePath: String, manifestID: String?, candidates: [String],
         progress: @escaping @Sendable (HydrangeaBackfillProgress) -> Void
     ) async throws -> HydrangeaRestoreOutcome
+    /// Reassemble a session's native transcript from its local chain (session resuscitation).
+    func restoreNativeTranscript(
+        projectUUID: UUID, sessionID: String, to fileURL: URL
+    ) async throws -> String?
     func activateReplication(transport: HydrangeaSyncCoordinator.PeerTransport)
     func deactivateReplication()
     func reconcile(peers: [String]) async
@@ -370,6 +374,9 @@ extension HydrangeaDurabilityRuntime {
     func deleteSessionStreams(_ sessionID: String, project: HydrangeaService.ProjectInput) async
         -> Int? { nil }
     func ownedSessionIDs(projectUUID: UUID) async -> [String] { [] }
+    func restoreNativeTranscript(
+        projectUUID: UUID, sessionID: String, to fileURL: URL
+    ) async throws -> String? { nil }
     func runStorageEvictionPass(
         inventory: HydrangeaStorageInventorySnapshot?, connectedPeers: Set<String>,
         now: Date, inspectAll: Bool
@@ -778,6 +785,42 @@ actor HydrangeaNodeDurabilityPort {
             do {
                 try await service.redirtyMaterializedWorktree(pin, at: worktreePath)
                 return .success(())
+            } catch {
+                return .failure(error)
+            }
+        } ?? nil
+    }
+
+    /// Live project convergence: every other writer's validated pin this device holds lanes for.
+    /// `nil` means no producing runtime, exactly as for ``existingDurablePin(for:)``.
+    func followablePins(
+        projectUUID: UUID
+    ) async -> Result<[HydrangeaMaterializationPin], any Error>? {
+        await runtimeBox.withProducingRuntime { runtime in
+            guard let service = await runtime.hydrangeaService else {
+                return Result<[HydrangeaMaterializationPin], any Error>?.none
+            }
+            do {
+                return .success(try await service.followablePins(projectUUID: projectUUID))
+            } catch {
+                return .failure(error)
+            }
+        } ?? nil
+    }
+
+    /// Live project convergence: index a followed pin's objects into `repositoryPath` without
+    /// moving a ref or touching a working tree.
+    func applyFollowedPinObjects(
+        _ pin: HydrangeaMaterializationPin, repositoryPath: String
+    ) async -> Result<HydrangeaPinnedCheckoutObjects, any Error>? {
+        await runtimeBox.withProducingRuntime { runtime in
+            guard let service = await runtime.hydrangeaService else {
+                return Result<HydrangeaPinnedCheckoutObjects, any Error>?.none
+            }
+            do {
+                return .success(
+                    try await service.applyFollowedPinObjects(
+                        pin, repositoryPath: repositoryPath))
             } catch {
                 return .failure(error)
             }

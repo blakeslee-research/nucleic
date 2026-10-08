@@ -564,8 +564,27 @@ enum TranscriptProjection {
         var messageIndex: [String: Int] = [:]   // messageID → items index (text coalescing)
         var thinkingIndex: [String: Int] = [:]
         var toolIndex: [String: Int] = [:]       // toolCallID → items index
+        // Started activity lines (`NoteActivity`) by id → their row and note, so the finished note
+        // (or the turn boundary) rewrites the row in place to past tense. Mirrors the Mac's
+        // `flatItems`; `liveActivities` is the subset still reading present-tense.
+        var activityRows: [String: (index: Int, note: NoteEvent)] = [:]
+        var liveActivities: [String] = []
+        func settleActivity(_ id: String, by finished: NoteEvent?) {
+            guard let row = activityRows[id] else { return }
+            items[row.index].kind = noteKind(row.note.settled(by: finished))
+        }
+        func settleLiveActivities() {
+            for id in liveActivities { settleActivity(id, by: nil) }
+            liveActivities.removeAll()
+        }
 
         for event in events {
+            switch event.kind {
+            case .userText, .turnCompleted, .runFinished:
+                settleLiveActivities()
+            default:
+                break
+            }
             switch event.kind {
             case .userText(let chunk):
                 coalesceText(.user, chunk, seq: event.seq, into: &items, index: &messageIndex)
@@ -606,11 +625,21 @@ enum TranscriptProjection {
                 items.append(.init(id: "err-\(event.seq)", seq: event.seq, kind: .error(message: err.message)))
             case .note(let note):
                 if note.lockEvent && !showLockEvents { break }
-                items.append(.init(id: "note-\(event.seq)", seq: event.seq,
-                                   kind: .note(text: note.text, icon: note.icon,
-                                               lockEvent: note.lockEvent, lock: note.lock,
-                                               processStall: note.processStall,
-                                               vmMonitor: note.vmMonitor)))
+                if let activity = note.activity {
+                    switch activity.phase {
+                    case .started:
+                        activityRows[activity.id] = (items.count, note)
+                        liveActivities.append(activity.id)
+                    case .finished where activityRows[activity.id] != nil:
+                        // The outcome replaces the started line where it stands.
+                        settleActivity(activity.id, by: note)
+                        liveActivities.removeAll { $0 == activity.id }
+                        continue
+                    case .finished:
+                        break  // no started line in view: the outcome is its own row
+                    }
+                }
+                items.append(.init(id: "note-\(event.seq)", seq: event.seq, kind: noteKind(note)))
             case .raw(let raw):
                 guard showRaw else { break }
                 items.append(.init(id: "raw-\(event.seq)", seq: event.seq,
@@ -623,6 +652,12 @@ enum TranscriptProjection {
         // rather than on the empty first delta. A thinking message never straddles a segment
         // seam (`buildSegment`'s precondition), so this stays fold-equivalent per segment.
         return items.filter { !$0.isEmptyThinking }
+    }
+
+    /// A note's row kind.
+    private static func noteKind(_ note: NoteEvent) -> TranscriptItem.Kind {
+        .note(text: note.text, icon: note.icon, lockEvent: note.lockEvent, lock: note.lock,
+              processStall: note.processStall, vmMonitor: note.vmMonitor)
     }
 
     // MARK: - Coalescing helpers

@@ -146,9 +146,11 @@ public actor MacVMManager {
     /// Ensure the session's macOS VM is up and return its name plus SSH-reachable IP. Marks a turn as
     /// in-flight; pair with ``finished(name:)``. The concurrent-guest ceiling is enforced *inside* the
     /// engine (atomically, on the actor that owns the live registry), which throws
-    /// ``MacVMError/concurrencyLimit(_:)`` when a new boot would exceed ``MacVMSettings/maxConcurrentVMs``
-    /// — so a fan-out of agents surfaces "the Macs are busy, retry" rather than the OS rejecting a start
-    /// opaquely. (Enforcing it here would be a TOCTOU: the check and the boot aren't atomic across actors.)
+    /// ``MacVMError/concurrencyLimit(_:)`` when a new boot would exceed a ceiling (``MacVMAdmission``:
+    /// macOS guests under ``MacVMSettings/maxConcurrentVMs``, every guest under
+    /// ``MacVMSettings/maxConcurrentTotalVMs``) — so a fan-out of agents surfaces "the Macs are busy,
+    /// retry" rather than the OS rejecting a start opaquely. (Enforcing it here would be a TOCTOU: the
+    /// check and the boot aren't atomic across actors.)
     public func ensureRunning(_ spec: MacVMSpec) async throws -> (name: String, ipAddress: String) {
         cancelIdleTimer(spec.name)
         cancelDoneReap(spec.name)  // real work arrived: the chat is no longer Done
@@ -589,6 +591,27 @@ public actor MacVMManager {
     /// this is a plain re-export for consumers holding the manager.
     public func vmChanges() async -> AsyncStream<[MacVMEntry]> {
         await engine.changes()
+    }
+
+    /// How full the concurrent-guest ceiling is, for the mesh environment profile. See
+    /// ``MacVMEngine/admission()``.
+    public func admission() async -> MacVMAdmission {
+        await engine.admission()
+    }
+
+    /// Change stream of ``admission()``. See ``MacVMEngine/admissionChanges()``.
+    public func admissionChanges() async -> AsyncStream<MacVMAdmission> {
+        await engine.admissionChanges()
+    }
+
+    /// Guests whose last admission waited or was refused. See ``MacVMEngine/contendedVMs()``.
+    public func contendedVMs() async -> [String: GuestOS] {
+        await engine.contendedVMs()
+    }
+
+    /// See ``MacVMEngine/holdsRestorableState(name:)``.
+    public func holdsRestorableState(name: String) async -> Bool {
+        await engine.holdsRestorableState(name: name)
     }
 
     /// The system-managed base-image VM booted for maintenance right now (app injection), for the

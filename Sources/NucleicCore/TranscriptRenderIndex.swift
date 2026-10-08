@@ -145,6 +145,9 @@ public enum TranscriptRenderIndex {
     /// revert epoch; a revert replaces the whole index and therefore creates a new namespace.
     public let presentationRevision: UInt64
     public let checkpoint: Checkpoint?
+    /// A note's activity-line link (``NoteActivity``), so a preview or settled-history skeleton
+    /// still settles a started line to past tense. Optional and absent in older sidecars.
+    public let noteActivity: NoteActivity?
 
     public init(
       sequence: UInt64,
@@ -162,7 +165,8 @@ public enum TranscriptRenderIndex {
       plainTextExcerpt: String? = nil,
       payloadShape: PayloadShape,
       presentationRevision: UInt64,
-      checkpoint: Checkpoint? = nil
+      checkpoint: Checkpoint? = nil,
+      noteActivity: NoteActivity? = nil
     ) {
       self.sequence = sequence
       self.timestamp = timestamp
@@ -180,6 +184,7 @@ public enum TranscriptRenderIndex {
       self.payloadShape = payloadShape
       self.presentationRevision = presentationRevision
       self.checkpoint = checkpoint
+      self.noteActivity = noteActivity
     }
   }
 
@@ -1049,6 +1054,7 @@ extension TranscriptRenderIndex.Record {
     var excerpt: String?
     var payload: JSONValue?
     var checkpoint: TranscriptRenderIndex.Checkpoint?
+    var noteActivity: NoteActivity?
 
     switch event.kind {
     case .sessionStarted:
@@ -1136,6 +1142,7 @@ extension TranscriptRenderIndex.Record {
       lifecycle = .init(isFinished: true)
       excerpt = bounded(note.text, bytes: TranscriptRenderIndex.maximumPlainTextExcerptBytes)
       payload = .string(note.text)
+      noteActivity = note.activity
     case .raw(let raw):
       lifecycle = .init(isFinished: true, hiddenByDefault: true)
       payload = raw.native
@@ -1157,7 +1164,8 @@ extension TranscriptRenderIndex.Record {
       plainTextExcerpt: excerpt,
       payloadShape: shape(of: payload, encodedEventBytes: canonicalByteLength),
       presentationRevision: event.seq,
-      checkpoint: checkpoint)
+      checkpoint: checkpoint,
+      noteActivity: noteActivity)
   }
 
   fileprivate func skeletonEvent(header: SessionHeader) -> AgentEvent {
@@ -1207,7 +1215,7 @@ extension TranscriptRenderIndex.Record {
     case "note":
       skeletonKind = .note(
         NoteEvent(
-          text: plainTextExcerpt ?? "Activity", toolCallID: toolCallID))
+          text: plainTextExcerpt ?? "Activity", toolCallID: toolCallID, activity: noteActivity))
     default:
       // These are normally hidden debug/telemetry events. A raw null preserves ordering and
       // row identity without inventing user-visible semantic fields.

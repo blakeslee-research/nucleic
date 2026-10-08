@@ -1266,6 +1266,8 @@ import Testing
         }
         // The Linux lifecycle tool says the opposite out loud, so the agent doesn't infer the cap.
         #expect(descriptions["linux_vm_control"]?.contains("NOT capped the way macOS VMs are") == true)
+        // …while still naming the host-wide total it does share with macOS guests.
+        #expect(descriptions["linux_vm_control"]?.contains("only the host's total VM limit") == true)
     }
 
     @Test func advertisesAndServesHostExecOnlyWhenRegistered() async throws {
@@ -2433,6 +2435,50 @@ import Testing
         #expect(calls[0].execToken == 9)
         #expect(calls[1].execToken == 9)
         #expect(calls[0].shellID == calls[1].shellID)
+    }
+
+    /// A shell killed mid-command (docs/HYDRASHELL.md §5.7): the commands that never returned become
+    /// finished execs exiting with the signal (and keep their token, so an in-flight row retires),
+    /// and the kill itself is a `terminated` row rather than a silence.
+    @Test func decodesKilledShellEvents() throws {
+        let calls = MCPApprovalServer.parseShellBatch(
+            batch([
+                .object([
+                    "kind": .string("exec-unfinished"), "token": .number(4),
+                    "argv": .array([.string("pkill"), .string("-f"), .string("marker")]),
+                    "cwd": .string("/w"), "exitCode": .number(143), "durationMs": .number(7),
+                ]),
+                .object([
+                    "kind": .string("terminated"), "signal": .string("SIGTERM"),
+                    "unfinished": .number(1),
+                ]),
+                .object([
+                    "kind": .string("terminated"), "recovered": .bool(true), "unfinished": .number(0),
+                ]),
+                // No argv: nothing to name, so nothing to render.
+                .object(["kind": .string("exec-unfinished"), "token": .number(5)]),
+            ]))
+        #expect(calls.count == 3)
+        #expect(
+            calls[0].kind
+                == .exec(
+                    argv: ["pkill", "-f", "marker"], cwd: "/w", exitCode: 143, durationMs: 7,
+                    pipeline: nil))
+        #expect(calls[0].execToken == 4)
+        guard case .policy(let lever, let value, let action, let note) = calls[1].kind else {
+            Issue.record("terminated should decode as a policy row")
+            return
+        }
+        #expect(lever == "signal")
+        #expect(value == "SIGTERM")
+        #expect(action == "terminated")
+        #expect(note.contains("1 command(s) never returned"))
+        guard case .policy(_, let recoveredValue, _, let recoveredNote) = calls[2].kind else {
+            Issue.record("a recovered kill should decode as a policy row")
+            return
+        }
+        #expect(recoveredValue == "SIGKILL")
+        #expect(recoveredNote.contains("journal"))
     }
 
     /// A stage of `a | b | c` carries the slot that joins its exec event to the pipeline's `pipe`

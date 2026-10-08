@@ -96,6 +96,29 @@ public actor ObsidianManager {
     public func start() async {
         if started { return }
         if let startTask { await startTask.value; return }
+        await probe()
+    }
+
+    /// Re-runs the capability ladder on an already-started manager, so a change in Obsidian's
+    /// availability is picked up while the app runs.
+    ///
+    /// ``start()`` deliberately latches on `started` — a tool call must not re-probe on every
+    /// invocation — which left the tier a snapshot of launch time: opening Obsidian after Nucleic
+    /// left the manager pinned at `.fileAccess` (and `obsidian_patch`/`_move`/`_watch` denied) until
+    /// a settings change happened to force a full `stop()`/`start()`.
+    ///
+    /// This is that re-probe without the teardown. ``stop()`` parks the state at `.unconfigured`,
+    /// which any concurrent tool call reads as the `.none` tier and refuses on, and it resets
+    /// ``eventTracker`` — so the reconnect that follows can no longer tell watchers their stream
+    /// skipped a boot, and the gap passes silently instead of as a resync. Neither is warranted
+    /// when all that changed is whether Obsidian happens to be running.
+    public func refresh() async {
+        // Fold into an in-flight probe rather than racing a second ladder against it.
+        if let startTask { await startTask.value; return }
+        await probe()
+    }
+
+    private func probe() async {
         let task = Task<Void, Never> { [weak self] in
             guard let self else { return }
             await self.establishConnection()
@@ -145,12 +168,38 @@ public actor ObsidianManager {
     }
 
     private func establishConnection() async {
+        await runCapabilityLadder()
+        // Reconcile the event stream with the tier the ladder just resolved, in one place rather
+        // than in each of the ladder's exits. Arming is idempotent (``startEventLoopIfPossible``
+        // guards on `eventTask`), so a re-probe that stays on the bridge leaves a live stream
+        // running untouched — and a loop that happened to end while the probe was in flight gets
+        // re-armed here instead of staying dead for the rest of the process.
+        //
+        // Dropping off the bridge must tear the stream down explicitly: ``runEventLoop`` re-checks
+        // the tier only between reconnect attempts, so a connection that is still open would keep
+        // delivering events from a bridge the manager no longer claims. The sequence tracker is
+        // deliberately left intact so a later reconnect still reports the boot-ID change to
+        // watchers as a resync, which a reset would swallow.
+        if state.capabilityTier == .bridge {
+            startEventLoopIfPossible()
+        } else {
+            eventTask?.cancel(); eventTask = nil
+            eventConnection?.close(); eventConnection = nil
+        }
+    }
+
+    private func runCapabilityLadder() async {
         started = true
         // Re-resolve the executable each probe so a path typed into Settings takes effect on the
         // next refresh rather than the next launch. An injected transport is left alone.
         if injectedCLI == nil { cli = ObsidianCLI(executableOverride: settings.cliPathOverride) }
         guard settings.enabled else { setState(.unconfigured); return }
-        setState(.connecting)
+        // Publish `.connecting` only when there is nothing better to show. On a re-probe the last
+        // resolved state stays up until the new one lands: `.connecting` reports `.none` for its
+        // `capabilityTier`, so dipping through it would make a tool call that happens to land
+        // inside the probe window refuse a bridge-only verb that is in fact available — and would
+        // flicker the Settings pane to a spinner every time Obsidian launched or quit.
+        if case .unconfigured = state { setState(.connecting) }
         do { discoveredVaults = try discoverVaults() }
         catch {
             discoveredVaults = []
@@ -173,7 +222,6 @@ public actor ObsidianManager {
                 }
                 setState(.connected(
                     tier: .bridge, bridgeVersion: bridgeVersion, obsidianVersion: version))
-                startEventLoopIfPossible()
             } catch let error as ObsidianError {
                 // RESTRICTED is not "no bridge here"; it is an installed bridge that Obsidian is
                 // refusing to run. Quietly dropping to the built-in tier hid a state only the user
@@ -226,7 +274,13 @@ public actor ObsidianManager {
     // MARK: - Tool operations
 
     public func status(_ request: ObsidianStatusRequest) async -> ObsidianStatusReply {
-        await ensureStarted()
+        // Re-probe rather than `ensureStarted()`. This is the one tool whose entire job is to
+        // report the live connection, and the latching `start()` made it echo whatever the tier was
+        // at launch — so an agent that quit Obsidian and asked again (docs/OBSIDIAN.md §9 step 4
+        // does exactly that) was told the bridge was still up. Every other verb keeps the cheap
+        // `ensureStarted()`: they would be paying two CLI round-trips per call to re-derive a tier
+        // the launch/quit observer already keeps current.
+        await refresh()
         let selected = selectedVaultID(request.vaultID)
         if let requested = request.vaultID, !discoveredVaults.contains(where: { $0.id == requested }) {
             return .failed(message: ObsidianError.vaultNotFound(requested).localizedDescription)

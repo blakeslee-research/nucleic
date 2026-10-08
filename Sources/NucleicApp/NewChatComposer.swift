@@ -383,6 +383,13 @@ struct NewChatComposer: View {
                     Divider()
                     Text(note)
                 }
+                // Whether the host Hydrangea would pick has room for the VMs this project has
+                // been using, so a chat that is about to queue for a VM slot is not a surprise.
+                if meshDispatchLandsNow, let summary = selectedSummary,
+                   let vmNote = store.meshDispatchEnvironmentNote(for: summary) {
+                    if destinationNote == nil { Divider() }
+                    Text(vmNote)
+                }
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: runOnMesh

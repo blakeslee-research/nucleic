@@ -721,6 +721,241 @@ struct GRDBMetadataStoreTests {
         #expect(try await store.loadSessions(projectID: project.id).count == 1)
     }
 
+    // MARK: - Session owner fence (v54)
+
+    @Test func existingSessionIsThisHostsAtTheBaselineGeneration() async throws {
+        let store = try GRDBMetadataStore(path: nil)
+        let project = makeProject()
+        try await store.saveProject(project)
+        let session = makeSession(projectID: project.id)
+        try await store.saveSession(session)
+        #expect(
+            try await store.sessionOwnership(id: session.id, localDeviceID: "host-A")
+                == .baseline(ownerDeviceID: "host-A"))
+        #expect(
+            try await store.sessionOwnership(
+                id: SessionID(rawValue: "missing"), localDeviceID: "host-A") == nil)
+    }
+
+    @Test func claimIsACompareAndSetThatOrdinarySavesCannotUndo() async throws {
+        let store = try GRDBMetadataStore(path: nil)
+        let project = makeProject()
+        try await store.saveProject(project)
+        var session = makeSession(projectID: project.id)
+        try await store.saveSession(session)
+
+        let claim = SessionOwnership(ownerDeviceID: "host-B", generation: 2)
+        let claimedAt = now.addingTimeInterval(30)
+        #expect(
+            try await store.claimSession(
+                id: session.id, claim, localDeviceID: "host-A", at: claimedAt) == claim)
+        // Superseded: tombstoned in the same write.
+        let demoted = try #require(try await store.loadSession(id: session.id))
+        #expect(demoted.archived)
+        #expect(demoted.movedToDeviceID == "host-B")
+        #expect(demoted.movedAt == claimedAt)
+        // A stale claim is refused and the stored stamp returned.
+        let stale = SessionOwnership(ownerDeviceID: "host-C", generation: 2)
+        #expect(
+            try await store.claimSession(
+                id: session.id, stale, localDeviceID: "host-A", at: now) == claim)
+
+        // A still-running controller saves its pre-demotion row over the tombstone. The stamp
+        // survives, so the session still counts as owned elsewhere.
+        session.title = "still saving"
+        try await store.saveSession(session)
+        #expect(try await store.loadSession(id: session.id)?.movedToDeviceID == nil)
+        #expect(try await store.sessionOwnership(id: session.id, localDeviceID: "host-A") == claim)
+        #expect(try await store.sessionsOwnedElsewhere() == [session.id: "host-B"])
+        #expect(
+            try await store.claimSession(
+                id: SessionID(rawValue: "missing"), claim, localDeviceID: "host-A", at: now) == nil)
+    }
+
+    @Test func recordingAnotherHostsNewerStampDoesNotTombstone() async throws {
+        let store = try GRDBMetadataStore(path: nil)
+        let project = makeProject()
+        try await store.saveProject(project)
+        let session = makeSession(projectID: project.id)
+        try await store.saveSession(session)
+        try await store.tombstoneSession(
+            id: session.id, movedToDeviceID: "host-B", at: now.addingTimeInterval(60))
+        let claim = SessionOwnership(ownerDeviceID: "host-C", generation: 2)
+        _ = try await store.claimSession(
+            id: session.id, claim, localDeviceID: "host-A", at: now.addingTimeInterval(90))
+        // The row was already host-B's tombstone; the claim moves the stamp, not the tombstone.
+        #expect(try await store.loadSession(id: session.id)?.movedToDeviceID == "host-B")
+        #expect(try await store.loadSession(id: session.id)?.movedAt == now.addingTimeInterval(60))
+        #expect(try await store.sessionOwnership(id: session.id, localDeviceID: "host-A") == claim)
+    }
+
+    @Test func reclaimingASessionThisHostMovedAwayResolvesHere() async throws {
+        let store = try GRDBMetadataStore(path: nil)
+        let project = makeProject()
+        try await store.saveProject(project)
+        let session = makeSession(projectID: project.id)
+        try await store.saveSession(session)
+        // It moved to host-B, which then died; this host resuscitates it.
+        try await store.tombstoneSession(id: session.id, movedToDeviceID: "host-B", at: now)
+        let claim = SessionOwnership(ownerDeviceID: "host-A", generation: 2)
+        #expect(
+            try await store.claimSession(
+                id: session.id, claim, localDeviceID: "host-A", at: now) == claim)
+        #expect(try await store.sessionOwnership(id: session.id, localDeviceID: "host-A") == claim)
+        #expect(try await store.sessionsOwnedElsewhere().isEmpty)
+        // The tombstone stays until reconstruction re-activates the row.
+        #expect(try await store.loadSession(id: session.id)?.movedToDeviceID == "host-B")
+    }
+
+    @Test func onlyRowsStampedForAnotherDeviceAreOwnedElsewhere() async throws {
+        let store = try GRDBMetadataStore(path: nil)
+        let project = makeProject()
+        try await store.saveProject(project)
+        let mine = makeSession(projectID: project.id)
+        let moved = makeSession(projectID: project.id)
+        try await store.saveSession(mine)
+        try await store.saveSession(moved)
+        try await store.tombstoneSession(id: moved.id, movedToDeviceID: "host-B", at: now)
+        #expect(try await store.sessionsOwnedElsewhere() == [moved.id: "host-B"])
+    }
+
+    @Test func tombstoneHandsOwnershipToTheDestination() async throws {
+        let store = try GRDBMetadataStore(path: nil)
+        let project = makeProject()
+        try await store.saveProject(project)
+        let session = makeSession(projectID: project.id)
+        try await store.saveSession(session)
+        // This host claimed the session (a resuscitation), then moved it on cooperatively.
+        let claim = SessionOwnership(ownerDeviceID: "host-A", generation: 3)
+        _ = try await store.claimSession(id: session.id, claim, localDeviceID: "host-A", at: now)
+        try await store.tombstoneSession(
+            id: session.id, movedToDeviceID: "host-B", at: now.addingTimeInterval(60))
+        #expect(
+            try await store.sessionOwnership(id: session.id, localDeviceID: "host-A")
+                == SessionOwnership(ownerDeviceID: "host-B", generation: 3))
+    }
+
+    @Test func sessionReturningToAMacItLeftIsThisHostsAgain() async throws {
+        let store = try GRDBMetadataStore(path: nil)
+        let project = makeProject()
+        try await store.saveProject(project)
+        let session = makeSession(projectID: project.id)
+        try await store.saveSession(session)
+        // host-B took the session over while this Mac was away, then it was demoted here.
+        let claim = SessionOwnership(ownerDeviceID: "host-B", generation: 2)
+        _ = try await store.claimSession(id: session.id, claim, localDeviceID: "host-A", at: now)
+        try await store.tombstoneSession(
+            id: session.id, movedToDeviceID: "host-B", at: now.addingTimeInterval(60))
+
+        try await store.beginTransfer(SessionTransferLock(
+            transferID: "back", sessionID: session.id, direction: .inbound, peerDeviceID: "host-B",
+            state: .ready, createdAt: now, updatedAt: now))
+        try await store.activateTransferredSession(session, transferID: "back")
+        #expect(
+            try await store.sessionOwnership(id: session.id, localDeviceID: "host-A")
+                == SessionOwnership(ownerDeviceID: "host-A", generation: 2))
+    }
+
+    private func arrival(
+        _ sessionID: SessionID, in projectID: ProjectID, ownerGeneration: UInt64?
+    ) -> TransferDestinationActivation {
+        let root = URL(fileURLWithPath: "/repos/demo")
+        return TransferDestinationActivation(
+            manifest: TransferStagedSessionManifest(
+                transferID: "transfer-\(UUID().uuidString)", sourceDeviceID: "host-B",
+                record: SessionTransferRecord(
+                    sessionID: sessionID, backend: .claudeCode, backendSessionID: nil,
+                    title: "Transferred", branch: "nucleic/transferred", baseSHA: "base",
+                    model: nil, effort: nil, lastSeq: 0, createdAt: now,
+                    ownerGeneration: ownerGeneration),
+                project: TransferDestinationProject(
+                    projectID: projectID, root: root, defaultBranch: "main",
+                    worktreeBase: root.appendingPathComponent("worktrees"),
+                    transcriptsRoot: root.appendingPathComponent("transcripts")),
+                worktree: TransferStagedWorktree(
+                    path: root.appendingPathComponent("transferred"),
+                    branch: "nucleic/transferred", baseSHA: "base"),
+                transcriptURL: root.appendingPathComponent("transferred.jsonl"),
+                payloads: [], effectiveBackendSessionID: nil, nativeTranscriptPath: nil,
+                revertEpoch: 0, stagedAt: now),
+            status: .idle, activatedAt: now)
+    }
+
+    @Test func arrivalActivatesOneGenerationAboveTheSource() async throws {
+        let store = try GRDBMetadataStore(path: nil)
+        let project = makeProject()
+        try await store.saveProject(project)
+        let carried = SessionID(rawValue: "carried")
+        try await store.activateDestination(arrival(carried, in: project.id, ownerGeneration: 3))
+        #expect(
+            try await store.sessionOwnership(id: carried, localDeviceID: "host-A")
+                == SessionOwnership(ownerDeviceID: "host-A", generation: 4))
+        // A re-delivered commit does not raise it again.
+        try await store.activateDestination(arrival(carried, in: project.id, ownerGeneration: 3))
+        #expect(try await store.sessionOwnership(id: carried, localDeviceID: "host-A")?.generation == 4)
+
+        // A pre-fence peer sends no generation: the arrival keeps the baseline.
+        let legacy = SessionID(rawValue: "legacy")
+        try await store.activateDestination(arrival(legacy, in: project.id, ownerGeneration: nil))
+        #expect(try await store.sessionOwnership(id: legacy, localDeviceID: "host-A")?.generation == 1)
+    }
+
+    @Test func returningSessionNeverDropsBelowWhatItHeld() async throws {
+        let store = try GRDBMetadataStore(path: nil)
+        let project = makeProject()
+        try await store.saveProject(project)
+        let session = makeSession(projectID: project.id)
+        try await store.saveSession(session)
+        _ = try await store.claimSession(
+            id: session.id, SessionOwnership(ownerDeviceID: "host-B", generation: 5),
+            localDeviceID: "host-A", at: now)
+        // host-B sends it back carrying an older generation (a stale record): the row keeps 5+.
+        try await store.activateDestination(arrival(session.id, in: project.id, ownerGeneration: 2))
+        #expect(
+            try await store.sessionOwnership(id: session.id, localDeviceID: "host-A")
+                == SessionOwnership(ownerDeviceID: "host-A", generation: 5))
+    }
+
+    @Test func resuscitationCandidatesUpsertAndRemove() async throws {
+        let store = try GRDBMetadataStore(path: nil)
+        func candidate(_ id: String, lastSeq: UInt64) -> HydrangeaResuscitationCandidate {
+            HydrangeaResuscitationCandidate(
+                summary: WireSessionSummary(
+                    sessionID: SessionID(rawValue: id), projectID: "p1", projectName: "P",
+                    backend: .claudeCode, status: .awaitingInput, title: id, branch: "b",
+                    lastSeq: lastSeq, diffStat: nil, updatedAt: now,
+                    ownership: SessionOwnership(ownerDeviceID: "host-B", generation: 1)),
+                observedAt: now)!
+        }
+        var changes = HydrangeaResuscitationLedger.Changes()
+        changes.upserts = [candidate("s1", lastSeq: 1), candidate("s2", lastSeq: 1)]
+        try await store.applyResuscitationCandidateChanges(changes)
+        #expect(Set(try await store.resuscitationCandidates().map(\.sessionID.rawValue)) == ["s1", "s2"])
+
+        changes = HydrangeaResuscitationLedger.Changes()
+        changes.upserts = [candidate("s1", lastSeq: 5)]
+        changes.removals = [SessionID(rawValue: "s2")]
+        try await store.applyResuscitationCandidateChanges(changes)
+        let stored = try await store.resuscitationCandidates()
+        #expect(stored == [candidate("s1", lastSeq: 5)])
+    }
+
+    @Test func fenceRunsOverTheStore() async throws {
+        let store = try GRDBMetadataStore(path: nil)
+        let project = makeProject()
+        try await store.saveProject(project)
+        let session = makeSession(projectID: project.id)
+        try await store.saveSession(session)
+        let fence = HydrangeaSessionFence(
+            localDeviceID: "host-A",
+            persistence: SessionMetadataOwnershipPersistence(store, localDeviceID: "host-A"))
+
+        #expect(try await fence.mayRun(sessionID: session.id))
+        let claim = SessionOwnership(ownerDeviceID: "host-B", generation: 2)
+        #expect(try await fence.observe(sessionID: session.id, claim) == .superseded(claim))
+        #expect(try await !fence.mayRun(sessionID: session.id))
+    }
+
     @Test func sessionReturningToAMacItLeftReplacesItsMovedTombstone() async throws {
         let store = try GRDBMetadataStore(path: nil)
         let project = makeProject()

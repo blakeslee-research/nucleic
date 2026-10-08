@@ -1,0 +1,16 @@
+# hydrangeaOS kernel config fragment, merged over config-base-arm64 by build.sh.
+# See docs/HYDRANGEAOS_KERNEL_GATE.md. Keep this small: anything not listed here is the
+# shipping kernel's own setting.
+
+CONFIG_LOCALVERSION="-hydrangeaos26.07"
+# CONFIG_LOCALVERSION_AUTO is not set
+
+# hydrangeaos_gate exposes its policy and event ring under /sys/kernel/security.
+CONFIG_SECURITYFS=y
+# path_* hooks (rename, unlink, link, truncate, mkdir, ...).
+CONFIG_SECURITY_PATH=y
+CONFIG_SECURITY_HYDRANGEAOS_GATE=y
+
+# Same order as the shipping cmdline's lsm= list, with the gate first so its denials are
+# reported before any later LSM runs.
+CONFIG_LSM="hydrangeaos_gate,landlock,lockdown,yama,loadpin,safesetid,selinux,smack,tomoyo,apparmor,ipe,bpf"

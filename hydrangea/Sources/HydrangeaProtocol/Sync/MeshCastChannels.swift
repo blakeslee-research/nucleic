@@ -326,6 +326,9 @@ public struct RunnerPresence: CastPayload, Equatable {
     /// Project key generations this host has actually read out of custody — normalized,
     /// de-duplicated, and sorted by uppercase UUID string then generation before encoding.
     public let decryptableProjectKeyGenerations: [HydrangeaDecryptableProjectKey]
+    /// The containers/VMs this host can run and how full they are (HYDRANGEA_RUNNER §4.1). Nil
+    /// from a host that predates it, which scorers treat as "unknown", never as "empty".
+    public let environmentProfile: EnvironmentProfile?
 
     public init(
         hostName: String, kind: PeerKind, canRunAgents: Bool, acceptsMeshDispatch: Bool,
@@ -333,7 +336,8 @@ public struct RunnerPresence: CastPayload, Equatable {
         projects: [ProjectDescriptor], canCreateProjects: Bool = false,
         updatedAt: Date,
         canMaterializeProjects: Bool = false,
-        decryptableProjectKeyGenerations: [HydrangeaDecryptableProjectKey] = []
+        decryptableProjectKeyGenerations: [HydrangeaDecryptableProjectKey] = [],
+        environmentProfile: EnvironmentProfile? = nil
     ) {
         self.hostName = hostName
         self.kind = kind
@@ -347,12 +351,14 @@ public struct RunnerPresence: CastPayload, Equatable {
         self.updatedAt = updatedAt
         self.canMaterializeProjects = canMaterializeProjects
         self.decryptableProjectKeyGenerations = decryptableProjectKeyGenerations
+        self.environmentProfile = environmentProfile
     }
 
     private enum CodingKeys: String, CodingKey {
         case hostName, kind, canRunAgents, acceptsMeshDispatch, activeSessionCount
         case maxConcurrent, backends, projects, canCreateProjects, updatedAt
         case canMaterializeProjects, decryptableProjectKeyGenerations
+        case environmentProfile
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -377,11 +383,15 @@ public struct RunnerPresence: CastPayload, Equatable {
         self.decryptableProjectKeyGenerations = try c.decodeIfPresent(
             [HydrangeaDecryptableProjectKey].self,
             forKey: .decryptableProjectKeyGenerations) ?? []
+        // Lenient: a profile this build cannot read costs only the profile, never the card.
+        self.environmentProfile =
+            (try? c.decodeIfPresent(EnvironmentProfile.self, forKey: .environmentProfile)) ?? nil
     }
 
     /// Writes every legacy field in the order and with the optionality the synthesized encoder
-    /// used, then the two slice-3 additions only when they are non-default — so a presence card
-    /// from a host that cannot materialize is byte-identical to its pre-slice-3 encoding.
+    /// used, then each later addition only when it is non-default — so a presence card from a host
+    /// that cannot materialize and publishes no environment profile is byte-identical to its
+    /// pre-slice-3 encoding.
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(hostName, forKey: .hostName)
@@ -401,6 +411,190 @@ public struct RunnerPresence: CastPayload, Equatable {
             try c.encode(
                 decryptableProjectKeyGenerations, forKey: .decryptableProjectKeyGenerations)
         }
+        try c.encodeIfPresent(environmentProfile, forKey: .environmentProfile)
+    }
+}
+
+// MARK: - Environment profile (HYDRANGEA_RUNNER §4.1)
+
+/// What kind of guest an environment is. It names the guest, never the engine that serves it
+/// (Apple containerization or Virtualization.framework on a Mac, KVM on a hydrangeaOS box, Hyper-V
+/// or WSL on Windows): a borrower asks for a class and does not care how a member provides it.
+public enum EnvironmentClass: String, Sendable, Codable, CaseIterable, Comparable {
+    case linuxContainer
+    case linuxVM
+    case macVM
+    case windowsVM
+    case android
+
+    public static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
+}
+
+/// One environment class a host can run, and how full it is right now.
+public struct EnvironmentClassCapacity: Sendable, Codable, Equatable {
+    public let environmentClass: EnvironmentClass
+    /// Architectures this host runs the class at native speed, e.g. `arm64`.
+    public let nativeArches: [String]
+    /// Architectures it can only emulate. Empty when it cannot emulate any.
+    public let emulatedArches: [String]
+    /// How many can run at once. Nil means there is no fixed count (containers on a Mac): the
+    /// host's ``HostPressure`` is the limit then.
+    public let capacity: Int?
+    /// Running or booting now.
+    public let inUse: Int
+    /// Callers waiting for a slot. Waiting is demand the host could not meet, so it counts toward
+    /// the class's load as much as a running guest does.
+    public let queued: Int
+
+    public init(
+        environmentClass: EnvironmentClass, nativeArches: [String], emulatedArches: [String] = [],
+        capacity: Int?, inUse: Int, queued: Int = 0
+    ) {
+        self.environmentClass = environmentClass
+        self.nativeArches = nativeArches
+        self.emulatedArches = emulatedArches
+        self.capacity = capacity
+        self.inUse = inUse
+        self.queued = queued
+    }
+
+    /// Slots free now, or nil when the class has no fixed count.
+    public var freeSlots: Int? {
+        capacity.map { max($0 - inUse - queued, 0) }
+    }
+
+    /// Occupied share of the class, with waiting callers counted as occupying it: 1 or more means
+    /// a new caller would wait. Nil when the class has no fixed count.
+    public var loadRatio: Double? {
+        guard let capacity else { return nil }
+        guard capacity > 0 else { return 1 }
+        return Double(inUse + queued) / Double(capacity)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case environmentClass = "class"
+        case nativeArches, emulatedArches, capacity, inUse, queued
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.environmentClass = try c.decode(EnvironmentClass.self, forKey: .environmentClass)
+        self.nativeArches = try c.decodeIfPresent([String].self, forKey: .nativeArches) ?? []
+        self.emulatedArches = try c.decodeIfPresent([String].self, forKey: .emulatedArches) ?? []
+        self.capacity = try c.decodeIfPresent(Int.self, forKey: .capacity)
+        self.inUse = try c.decodeIfPresent(Int.self, forKey: .inUse) ?? 0
+        self.queued = try c.decodeIfPresent(Int.self, forKey: .queued) ?? 0
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(environmentClass, forKey: .environmentClass)
+        try c.encode(nativeArches, forKey: .nativeArches)
+        if !emulatedArches.isEmpty { try c.encode(emulatedArches, forKey: .emulatedArches) }
+        try c.encodeIfPresent(capacity, forKey: .capacity)
+        try c.encode(inUse, forKey: .inUse)
+        if queued != 0 { try c.encode(queued, forKey: .queued) }
+    }
+}
+
+/// How hard a host is working, in coarse buckets. Presence goes to every paired device, so it
+/// carries buckets rather than exact figures, the same rule AGENT_EVACUATION R17 applies to
+/// battery level.
+public struct HostPressure: Sendable, Codable, Equatable {
+    public enum Level: String, Sendable, Codable, Comparable, CaseIterable {
+        case low
+        case moderate
+        case high
+        case critical
+
+        private var rank: Int {
+            switch self {
+            case .low: 0
+            case .moderate: 1
+            case .high: 2
+            case .critical: 3
+            }
+        }
+
+        public static func < (lhs: Self, rhs: Self) -> Bool { lhs.rank < rhs.rank }
+
+        /// The load figure a scorer reads for this level, on the same 0...1 scale as a session or
+        /// class ratio. `high` sits under 1 so a high-pressure host still beats a full one.
+        public var loadEquivalent: Double {
+            switch self {
+            case .low: 0
+            case .moderate: 0.5
+            case .high: 0.85
+            case .critical: 1
+            }
+        }
+    }
+
+    public let cpuCores: Int?
+    public let memory: Level?
+    public let cpu: Level?
+
+    public init(cpuCores: Int? = nil, memory: Level? = nil, cpu: Level? = nil) {
+        self.cpuCores = cpuCores
+        self.memory = memory
+        self.cpu = cpu
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.cpuCores = try c.decodeIfPresent(Int.self, forKey: .cpuCores)
+        // A level this build does not know reads as unknown rather than failing the profile.
+        self.memory = (try? c.decodeIfPresent(Level.self, forKey: .memory)) ?? nil
+        self.cpu = (try? c.decodeIfPresent(Level.self, forKey: .cpu)) ?? nil
+    }
+
+    private enum CodingKeys: String, CodingKey { case cpuCores, memory, cpu }
+}
+
+/// The containers/VMs a host can run and how busy it is, carried on its ``RunnerPresence``.
+public struct EnvironmentProfile: Sendable, Codable, Equatable {
+    /// One entry per class the host serves, sorted by class. A class that is absent is one the
+    /// host cannot run at all.
+    public let classes: [EnvironmentClassCapacity]
+    public let hostPressure: HostPressure?
+
+    public init(classes: [EnvironmentClassCapacity], hostPressure: HostPressure? = nil) {
+        self.classes = classes.sorted { $0.environmentClass < $1.environmentClass }
+        self.hostPressure = hostPressure
+    }
+
+    public func capacity(for environmentClass: EnvironmentClass) -> EnvironmentClassCapacity? {
+        classes.first { $0.environmentClass == environmentClass }
+    }
+
+    private enum CodingKeys: String, CodingKey { case classes, hostPressure }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        // Skip entries this build cannot read (a class added later) instead of losing the rest.
+        var entries = try c.nestedUnkeyedContainer(forKey: .classes)
+        var classes: [EnvironmentClassCapacity] = []
+        while !entries.isAtEnd {
+            if let entry = try? entries.decode(EnvironmentClassCapacity.self) {
+                classes.append(entry)
+            } else {
+                _ = try entries.decode(SkippedEntry.self)
+            }
+        }
+        self.init(
+            classes: classes,
+            hostPressure: (try? c.decodeIfPresent(HostPressure.self, forKey: .hostPressure)) ?? nil)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(classes, forKey: .classes)
+        try c.encodeIfPresent(hostPressure, forKey: .hostPressure)
+    }
+
+    /// Consumes one array element of any shape, so decoding can move past an unreadable entry.
+    private struct SkippedEntry: Decodable {
+        init(from decoder: Decoder) throws {}
     }
 }
 

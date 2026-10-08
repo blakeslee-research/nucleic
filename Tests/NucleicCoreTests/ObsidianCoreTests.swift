@@ -23,6 +23,12 @@ struct ObsidianCoreTests {
             return try response.get()
         }
 
+        /// Swap what the CLI answers mid-test, so one manager can see Obsidian open and then quit
+        /// underneath it — which is the whole subject of the re-probe tests.
+        func replace(_ responses: [String: Result<ObsidianCLIOutput, ObsidianError>]) {
+            self.responses = responses
+        }
+
         /// Every call of one verb, in order. Answering purely on the verb — which is all this fake
         /// used to do — is why a whole generation of call sites could send flag names the bridge
         /// had never heard of and still pass their tests, so the flags are what the assertions read.
@@ -239,6 +245,117 @@ struct ObsidianCoreTests {
         let manager = makeManager(fixture: fixture, cli: cli)
         await manager.start()
         #expect(await manager.connectionState().capabilityTier == .fileAccess)
+        await manager.stop()
+    }
+
+    // MARK: Re-probing a running manager
+
+    /// The reported bug: Nucleic launched with Obsidian closed, so the ladder settled on
+    /// `.fileAccess`, and `start()`'s `started` latch meant opening Obsidian changed nothing until
+    /// an unrelated settings write forced a full reconnect.
+    @Test func refreshUpgradesToBridgeWhenObsidianOpensAfterLaunch() async throws {
+        let fixture = try managerFixture()
+        let cli = FakeCLI(["version": .failure(.binaryMissing("obsidian"))])
+        let manager = makeManager(fixture: fixture, cli: cli)
+        await manager.start()
+        #expect(await manager.connectionState().capabilityTier == .fileAccess)
+
+        // A second `start()` must stay latched — tool calls route through it on every verb.
+        await cli.replace([
+            "version": .success(ObsidianCLIOutput(stdout: "1.12.7")),
+            "nucleic:health": .success(bridgeOK(["bridgeVersion": "0.1.0"])),
+        ])
+        await manager.start()
+        #expect(await manager.connectionState().capabilityTier == .fileAccess)
+
+        await manager.refresh()
+        #expect(await manager.connectionState().capabilityTier == .bridge)
+        await manager.stop()
+    }
+
+    /// The mirror case: the tier never dropped when Obsidian quit, so the manager kept claiming a
+    /// bridge that was gone and bridge-only verbs failed on transport instead of being refused.
+    @Test func refreshDowngradesToFileAccessWhenObsidianQuits() async throws {
+        let fixture = try managerFixture()
+        let cli = FakeCLI([
+            "version": .success(ObsidianCLIOutput(stdout: "1.12.7")),
+            "nucleic:health": .success(bridgeOK(["bridgeVersion": "0.1.0"])),
+        ])
+        let manager = makeManager(fixture: fixture, cli: cli)
+        await manager.start()
+        #expect(await manager.connectionState().capabilityTier == .bridge)
+
+        await cli.replace(["version": .failure(.binaryMissing("obsidian"))])
+        await manager.refresh()
+        #expect(await manager.connectionState().capabilityTier == .fileAccess)
+        // Bridge-only verbs must now refuse rather than attempt a dead bridge.
+        guard case .denied = await manager.move(ObsidianMoveRequest(from: "A.md", to: "B.md"))
+        else { Issue.record("move still routed to a bridge that went away"); return }
+        await manager.stop()
+    }
+
+    /// A re-probe of an already-resolved connection must not publish an intermediate state at all.
+    /// `.unconfigured` and `.connecting` both report the `.none` tier, so either one would make a
+    /// tool call landing inside the probe window refuse a bridge-only verb that is available — and
+    /// would flicker the Settings pane. The last resolved state stays up until the new one lands.
+    @Test func refreshPublishesNoIntermediateStateOverAResolvedConnection() async throws {
+        let fixture = try managerFixture()
+        let cli = FakeCLI([
+            "version": .success(ObsidianCLIOutput(stdout: "1.12.7")),
+            "nucleic:health": .success(bridgeOK(["bridgeVersion": "0.1.0"])),
+        ])
+        let manager = makeManager(fixture: fixture, cli: cli)
+        await manager.start()
+
+        // Subscribing replays the current state, so element 0 is the resolved bridge connection.
+        // A refresh that changes nothing must add no element; the next one is the explicit stop.
+        let states = await manager.connectionStates()
+        await manager.refresh()
+        #expect(await manager.connectionState().capabilityTier == .bridge)
+        await manager.stop()
+
+        var seen: [ObsidianConnectionState] = []
+        for await state in states.prefix(2) { seen.append(state) }
+        #expect(seen.first?.capabilityTier == .bridge)
+        #expect(seen.last == .unconfigured)
+    }
+
+    /// The initial probe still gets its spinner: there is no prior state worth holding on screen.
+    @Test func firstProbeStillAnnouncesConnecting() async throws {
+        let fixture = try managerFixture()
+        let cli = FakeCLI([
+            "version": .success(ObsidianCLIOutput(stdout: "1.12.7")),
+            "nucleic:health": .success(bridgeOK(["bridgeVersion": "0.1.0"])),
+        ])
+        let manager = makeManager(fixture: fixture, cli: cli)
+        let states = await manager.connectionStates()
+        await manager.start()
+
+        var seen: [ObsidianConnectionState] = []
+        for await state in states.prefix(3) { seen.append(state) }
+        #expect(seen == [
+            .unconfigured, .connecting,
+            .connected(tier: .bridge, bridgeVersion: "0.1.0", obsidianVersion: "1.12.7"),
+        ])
+        await manager.stop()
+    }
+
+    /// `obsidian_status` is the one verb whose job is to report the live connection, so it re-probes
+    /// instead of echoing the tier the launch-time ladder happened to settle on.
+    @Test func statusReprobesInsteadOfEchoingTheLaunchTimeTier() async throws {
+        let fixture = try managerFixture()
+        let cli = FakeCLI(["version": .failure(.binaryMissing("obsidian"))])
+        let manager = makeManager(fixture: fixture, cli: cli)
+        await manager.start()
+        #expect(await manager.connectionState().capabilityTier == .fileAccess)
+
+        await cli.replace([
+            "version": .success(ObsidianCLIOutput(stdout: "1.12.7")),
+            "nucleic:health": .success(bridgeOK(["bridgeVersion": "0.1.0"])),
+        ])
+        guard case .result(let result) = await manager.status(ObsidianStatusRequest())
+        else { Issue.record("status did not report a result"); return }
+        #expect(result.state.capabilityTier == .bridge)
         await manager.stop()
     }
 

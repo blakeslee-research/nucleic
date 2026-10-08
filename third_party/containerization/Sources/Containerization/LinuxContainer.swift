@@ -1115,6 +1115,29 @@ extension LinuxContainer {
         }
     }
 
+    // [Nucleic vendored patch #21] hydrangeaos_gate. Push the guest kernel gate's
+    // policy for this container's VM. `supported == false` on a stock kernel.
+    public func setGatePolicy(_ policy: GatePolicy) async throws -> GatePolicyResult {
+        let vm = try await self.state.withLock { state in
+            try state.startedState("setGatePolicy").vm
+        }
+        return try await vm.withAgent { agent in
+            try await agent.setGatePolicy(policy)
+        }
+    }
+
+    // [Nucleic vendored patch #21] Stream this container VM's gate events on a
+    // dedicated agent connection until the guest ends the stream or the calling
+    // task is cancelled.
+    public func gateEvents(onBatch: @Sendable @escaping ([GateEvent]) async -> Void) async throws {
+        let vm = try await self.state.withLock { state in
+            try state.startedState("gateEvents").vm
+        }
+        try await vm.withAgent { agent in
+            try await agent.gateEvents(onBatch: onBatch)
+        }
+    }
+
     // Perform filesystem operations in the container.
     public func filesystemOperation(operation: FilesystemOperation, path: String) async throws {
         try await self.state.withLock {

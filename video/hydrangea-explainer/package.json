@@ -1,0 +1,33 @@
+{
+  "name": "hydrangea-explainer",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Hydrangea infographic explainer videos (Remotion) and a web embed",
+  "type": "module",
+  "scripts": {
+    "studio": "npm run score && remotion studio src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "score": "node --import tsx scripts/score/index.ts",
+    "render": "npm run score && node --import tsx scripts/render-all.ts",
+    "srt": "node --import tsx scripts/render-all.ts --srt-only",
+    "web:build": "vite build --config web/vite.config.ts"
+  },
+  "dependencies": {
+    "@remotion/player": "4.0.533",
+    "react": "19.1.1",
+    "react-dom": "19.1.1",
+    "remotion": "4.0.533"
+  },
+  "devDependencies": {
+    "@remotion/bundler": "4.0.533",
+    "@remotion/cli": "4.0.533",
+    "@remotion/renderer": "4.0.533",
+    "@types/node": "^22.10.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^5.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.9.0",
+    "vite": "^7.1.0"
+  }
+}

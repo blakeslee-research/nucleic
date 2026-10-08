@@ -787,14 +787,7 @@ public extension HydrangeaNode {
             await projectMutationFence.releaseReader(projectLease)
             return
         }
-        let canonical = HydrangeaService.SessionInput(
-            sessionID: session.sessionID,
-            worktreePath: session.worktreePath,
-            branch: session.branch,
-            baseSHA: session.baseSHA,
-            project: project,
-            nativeTranscriptURL: session.nativeTranscriptURL,
-            backendSessionID: session.backendSessionID)
+        let canonical = session.with(project: project)
         // Same admission gate as the cadence pass (§7.3.1). Without it a project this device
         // evicted under cap pressure would start a fresh generation-1 chain on the next turn.
         let projectUUID = canonical.project.uuid
@@ -863,6 +856,28 @@ public extension HydrangeaNode {
         await projectMutationFence.releaseReader(projectLease)
         guard let admitted else { throw HydrangeaNodeOperationError.serverUnavailable }
         return try admitted.get()
+    }
+
+    /// Reassemble a resuscitated session's native transcript from its local chain into `fileURL`
+    /// (AGENT_RESUSCITATION §6.3 step 5), under the same exclusive session lease a rebuild holds.
+    /// Run after ``rebuildDurabilitySession(sessionID:projectUUID:repoPath:worktreePath:manifestID:progress:)``,
+    /// whose back-fill fetched the chain. Nil means no chain: resume with fresh context.
+    func restoreDurabilityNativeTranscript(
+        sessionID: String, projectUUID: UUID, to fileURL: URL
+    ) async throws -> String? {
+        let lease = try await transferClaimAuthority.acquireExclusiveSessionLease(
+            sessionID: SessionID(rawValue: sessionID), reason: "resuscitate")
+        let restored = await durabilityRuntimeBox.withProducingRuntime { runtime in
+            do {
+                return Result<String?, any Error>.success(try await runtime.restoreNativeTranscript(
+                    projectUUID: projectUUID, sessionID: sessionID, to: fileURL))
+            } catch {
+                return Result<String?, any Error>.failure(error)
+            }
+        }
+        await transferClaimAuthority.releaseExclusiveSessionLease(lease)
+        guard let restored else { throw HydrangeaNodeOperationError.serverUnavailable }
+        return try restored.get()
     }
 
     /// Session archive/delete (§7.3 rule 6): drop the session's hidden anchor refs so the repo's

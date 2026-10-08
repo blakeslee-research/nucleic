@@ -289,6 +289,122 @@ import UniformTypeIdentifiers
             "mount_virtiofs 'nucleic-mount-1' '/opt/data'"))
     }
 
+    @Test func hostPathScriptMacMayHideOnlyLeftoverEmptyMountpoints() {
+        let s = try! #require(MacVMEngine.hostPathRecreationScript(
+            os: .macOS,
+            mounts: [MacVMSpec.Mount(host: "/Users/me/proj", name: "workspace", readOnly: false)]))
+        // An existing directory is accepted only when nothing but directories sit beneath it (empty
+        // mountpoints a worktree-only share left), checked with root's view of the tree.
+        #expect(s.contains(
+            "[ -z \"$(sudo /usr/bin/find '/Users/me/proj' -mindepth 1 ! -type d -print 2>/dev/null"))
+        #expect(!s.contains("/bin/ls -A"))
+    }
+
+    @Test func hostPathScriptMacForceRemountUnmountsBeforeMounting() throws {
+        let mount = MacVMSpec.Mount(host: "/Users/me/proj", name: "workspace", readOnly: false)
+        let plain = try #require(MacVMEngine.hostPathRecreationScript(os: .macOS, mounts: [mount]))
+        #expect(!plain.contains("umount"))
+
+        let forced = try #require(
+            MacVMEngine.hostPathRecreationScript(os: .macOS, mounts: [mount], forceRemount: true))
+        let lines = forced.components(separatedBy: "\n")
+        // Leave the share first, so the exec's own cwd cannot hold it busy.
+        #expect(lines.first == "cd /")
+        // A still-listed (stale) mount is unmounted, forcibly if a guest process holds it, and a
+        // failure to unmount fails the script rather than leaving the dead view in place.
+        #expect(forced.contains(
+            "if /sbin/mount | /usr/bin/grep -Fq ' on /Users/me/proj ('; then "
+                + "sudo /sbin/umount '/Users/me/proj' 2>/dev/null || "
+                + "sudo /sbin/umount -f '/Users/me/proj' || "
+                + "{ echo 'could not unmount the stale share at /Users/me/proj' >&2; exit 1; }; fi"))
+        // Then the ordinary block mounts it afresh, keeping its guards.
+        let unmount = try #require(forced.range(of: "sudo /sbin/umount '/Users/me/proj'"))
+        let remount = try #require(
+            forced.range(of: "sudo /sbin/mount_virtiofs 'nucleic-mount-0' '/Users/me/proj'"))
+        #expect(unmount.lowerBound < remount.lowerBound)
+        #expect(forced.contains("refusing to replace unrelated symlink"))
+        #expect(forced.contains("refusing to hide existing path"))
+    }
+
+    @Test func hostPathScriptMacForceRemountKeepsEachMountsOwnTag() throws {
+        let forced = try #require(MacVMEngine.hostPathRecreationScript(
+            os: .macOS,
+            mounts: [
+                MacVMSpec.Mount(host: "/Users/me/proj", name: "workspace", readOnly: false),
+                MacVMSpec.Mount(host: "/Users/me/wt", name: "workspace-1", readOnly: false),
+            ],
+            forceRemount: true))
+        #expect(forced.contains("sudo /sbin/umount '/Users/me/proj'"))
+        #expect(forced.contains("sudo /sbin/umount '/Users/me/wt'"))
+        #expect(forced.contains("mount_virtiofs 'nucleic-mount-0' '/Users/me/proj'"))
+        #expect(forced.contains("mount_virtiofs 'nucleic-mount-1' '/Users/me/wt'"))
+    }
+
+    @Test func hostPathScriptLinuxForceRemountDetachesBindsThenShareRoot() throws {
+        let mount = MacVMSpec.Mount(host: "/Users/me/proj", name: "workspace", readOnly: false)
+        let plain = try #require(MacVMEngine.hostPathRecreationScript(os: .linux, mounts: [mount]))
+        #expect(!plain.contains("umount"))
+
+        let forced = try #require(
+            MacVMEngine.hostPathRecreationScript(os: .linux, mounts: [mount], forceRemount: true))
+        let lines = forced.components(separatedBy: "\n")
+        #expect(lines.first == "cd /")
+        let bind = try #require(lines.firstIndex(of:
+            "mountpoint -q '/Users/me/proj' 2>/dev/null && umount -l '/Users/me/proj' 2>/dev/null"))
+        let root = try #require(lines.firstIndex(of:
+            "mountpoint -q '/mnt/nucleic' 2>/dev/null && umount -l '/mnt/nucleic' 2>/dev/null"))
+        let remount = try #require(lines.firstIndex { $0.contains("mount -t virtiofs 'nucleicshare'") })
+        // The bind pins the share root, so it detaches first; both go before the fresh mount.
+        #expect(bind < root)
+        #expect(root < remount)
+        #expect(forced.contains("mount --bind '/mnt/nucleic/workspace' '/Users/me/proj'"))
+        #expect(!forced.contains("sudo "))
+    }
+
+    // MARK: - Session VM shares
+
+    @Test func sessionSharesCollapseAWorktreeBaseInsideTheProjectRoot() {
+        // Nucleic Control's layout: worktrees live under `<root>/.nucleic/worktrees`.
+        let shares = MacVMSpec.sessionShareDirectories(
+            worktree: "/Users/me/proj/.nucleic/worktrees/wt-1",
+            projectDirectories: ["/Users/me/proj", "/Users/me/proj/.nucleic/worktrees"])
+        #expect(shares == ["/Users/me/proj"])
+    }
+
+    @Test func sessionSharesKeepAWorktreeBaseOutsideTheProjectRoot() {
+        let shares = MacVMSpec.sessionShareDirectories(
+            worktree: "/Users/me/worktrees/proj/wt-1",
+            projectDirectories: ["/Users/me/proj/", "/Users/me/worktrees/proj"])
+        #expect(shares == ["/Users/me/proj", "/Users/me/worktrees/proj"])
+    }
+
+    @Test func sessionSharesFallBackToTheWorktreeAlone() {
+        #expect(MacVMSpec.sessionShareDirectories(
+            worktree: "/Users/me/proj", projectDirectories: []) == ["/Users/me/proj"])
+        // A worktree no project directory covers still gets its own share.
+        #expect(MacVMSpec.sessionShareDirectories(
+            worktree: "/tmp/elsewhere", projectDirectories: ["/Users/me/proj"])
+            == ["/Users/me/proj", "/tmp/elsewhere"])
+        // A sibling whose name merely starts with the root's is not covered by it.
+        #expect(MacVMSpec.sessionShareDirectories(
+            worktree: "/Users/me/proj-wt", projectDirectories: ["/Users/me/proj"])
+            == ["/Users/me/proj", "/Users/me/proj-wt"])
+    }
+
+    @Test func sessionMountsNameSharesUniquelyAndResolveTheLinuxFallback() {
+        let mounts = MacVMSpec.sessionMounts(["/Users/me/proj", "/Users/me/worktrees/proj"])
+        #expect(mounts.map(\.name) == ["workspace", "workspace-1"])
+        #expect(mounts.allSatisfy { !$0.readOnly && $0.recreateHostPath && $0.guestPath == nil })
+        #expect(MacVMSpec.linuxSharePath(
+            for: "/Users/me/proj/.nucleic/worktrees/wt-1", mounts: mounts, shareRoot: "/mnt/nucleic")
+            == "/mnt/nucleic/workspace/.nucleic/worktrees/wt-1")
+        #expect(MacVMSpec.linuxSharePath(
+            for: "/Users/me/worktrees/proj", mounts: mounts, shareRoot: "/mnt/nucleic")
+            == "/mnt/nucleic/workspace-1")
+        #expect(MacVMSpec.linuxSharePath(
+            for: "/Users/me/proj-wt", mounts: mounts, shareRoot: "/mnt/nucleic") == nil)
+    }
+
     @Test func workdirPrefixPrefersIdenticalPathThenFallsBack() {
         let prefix = MacVMSpec.workdirPrefix(["/Users/me/proj", "/Volumes/My Shared Files/workspace"])
         // Tries the identical host path first, then the (space-containing, so quoted) share path, and
@@ -1147,10 +1263,13 @@ import UniformTypeIdentifiers
     @Test func linuxVMLifecycleGuidanceClaimsNoConcurrencyCap() {
         // `maxConcurrentVMs` is a macOS-guest ceiling; Linux guests don't share it. The Linux block
         // must not borrow the macOS scarcity prose — that would be false and would buy nothing but
-        // suspend/resume churn — while still asking for ordinary RAM courtesy.
+        // suspend/resume churn — while still asking for ordinary RAM courtesy and naming the
+        // host-wide total limit it does share.
         let linux = SessionController.sandboxBuildGuidance(
-            allowHostExec: true, allowLinuxVMExec: true, maxConcurrentVMs: 2)
-        #expect(linux.contains("Unlike macOS VMs, Linux VMs are NOT capped across agents"))
+            allowHostExec: true, allowLinuxVMExec: true, maxConcurrentVMs: 2,
+            maxConcurrentTotalVMs: 6)
+        #expect(linux.contains("Unlike macOS VMs, Linux VMs are NOT under macOS's cap"))
+        #expect(linux.contains("only the host's total VM limit (6, shared with macOS VMs)"))
         #expect(!linux.contains("at most 2 VMs run concurrently"))
         #expect(!linux.contains("NEVER leave one running"))
         #expect(linux.contains("give the host its RAM back"))

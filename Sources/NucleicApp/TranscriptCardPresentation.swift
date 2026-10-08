@@ -471,8 +471,15 @@ struct TranscriptCardPresentationBuilder {
                     nodeRevisions[item.id] = nodeRevision
                     itemRevisions.append(nodeRevision)
                 case .event(let event):
-                    nodeRevisions[item.id] = event.seq
-                    itemRevisions.append(event.seq)
+                    // An activity note's row keeps its seq while the projection rewrites it to
+                    // past tense, so its text has to reach the revision or the row never redraws.
+                    var nodeRevision = event.seq
+                    if case .note(let note) = event.kind, note.activity != nil {
+                        nodeRevision = fallbackRevision(
+                            [String(event.seq), note.text, note.icon ?? ""])
+                    }
+                    nodeRevisions[item.id] = nodeRevision
+                    itemRevisions.append(nodeRevision)
                 case .assistant(let id, let text, let partial),
                      .thinking(let id, let text, let partial):
                     let nodeRevision = fallbackRevision([id, text, partial.description])

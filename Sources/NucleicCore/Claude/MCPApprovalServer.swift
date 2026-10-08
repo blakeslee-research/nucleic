@@ -1747,17 +1747,19 @@ public actor MCPApprovalServer {
     /// share one schema builder. `sibling` is the exec tool that boots the VM, named so the agent
     /// knows what it's controlling. `capped` is true only for macOS: macOS itself limits concurrent
     /// guests (``MacVMSettings/maxConcurrentVMs``), so an idle macOS VM starves other agents and MUST
-    /// be freed. Linux VMs have no such ceiling, so their entry asks only for ordinary RAM courtesy —
-    /// claiming a cap there would be false and would push needless suspend/resume churn.
+    /// be freed. Linux VMs are outside that ceiling; only the host's total limit
+    /// (``MacVMSettings/maxConcurrentTotalVMs``, shared with macOS guests) applies, so their entry asks
+    /// for ordinary courtesy rather than the macOS free-when-idle duty, which would push needless
+    /// suspend/resume churn.
     private static func vmControlToolSchema(
         name: String, osLabel: String, sibling: String, capped: Bool
     ) -> JSONValue {
         let lifecycleDuty = capped
             ? macVMFreeWhenIdleNotice + " It's also torn down for you at session end."
-            : "\(osLabel) VMs are NOT capped the way macOS VMs are, so there is no slot to race for "
-                + "— you may leave this one running across a task. Still, `suspend` or `stop` one "
-                + "you're done with to give the host its RAM back. It's also torn down for you at "
-                + "session end."
+            : "\(osLabel) VMs are NOT capped the way macOS VMs are; only the host's total VM limit, "
+                + "shared with macOS VMs, applies — so you may leave this one running across a task. "
+                + "Still, `suspend` or `stop` one you're done with to give the host its RAM back and "
+                + "free a slot. It's also torn down for you at session end."
         return .object([
             "name": .string(name),
             "description": .string(
@@ -3054,8 +3056,8 @@ public actor MCPApprovalServer {
                                 + "`remove` tear it down; `list` returns the containers you created. "
                                 + "Every operation is limited to containers created by this session, so "
                                 + "no separate approval is required — and `exec` runs as root, so this "
-                                + "is also how you get unattended root: a `sudo` in your main sandbox "
-                                + "is classified as destructive and stops for user approval, while "
+                                + "is also how you get unattended root: your main sandbox gives you no "
+                                + "root (`sudo` there is unavailable or stops for user approval), while "
                                 + "installing packages or editing system files in a container you "
                                 + "created does not. Returns {ok, name, names, message} "
                                 + "or, for `exec`, "
@@ -5448,6 +5450,32 @@ public actor MCPApprovalServer {
                     note: event["note"]?.stringValue ?? "")
             case "dropped":
                 kind = .dropped(count: event["count"]?.intValue ?? 0)
+            case "exec-unfinished":
+                // A command still running when its shell was killed (docs/HYDRASHELL.md §5.7) —
+                // reported by the shell's signal handler, or recovered from a SIGKILLed shell's
+                // journal by the next shell. It never returned, so it becomes a finished `exec` with
+                // the shell's death as its exit (128 + signal), which also retires any in-flight row
+                // its `exec-start` opened under the same token.
+                let argv = (event["argv"]?.arrayValue ?? []).compactMap { $0.stringValue }
+                guard !argv.isEmpty else { return nil }
+                kind = .exec(
+                    argv: argv, cwd: event["cwd"]?.stringValue ?? "",
+                    exitCode: event["exitCode"]?.intValue ?? 137,
+                    durationMs: event["durationMs"]?.intValue,
+                    pipeline: pipelineSlot(event["pipeline"]))
+            case "terminated":
+                // The shell itself was killed by a signal (§5.7). Rendered as a policy row because
+                // that is what it is to an operator: the observed shell stopped, and any gap after
+                // this row is the kill's, not the agent's quiet.
+                let signal = event["signal"]?.stringValue ?? "SIGKILL"
+                let unfinished = event["unfinished"]?.intValue ?? 0
+                let recovered = event["recovered"]?.boolValue ?? false
+                kind = .policy(
+                    lever: "signal", value: signal, action: "terminated",
+                    note: (recovered
+                        ? "shell was killed without a chance to report; recovered from its journal"
+                        : "shell was killed by a signal")
+                        + (unfinished > 0 ? "; \(unfinished) command(s) never returned" : ""))
             default:
                 return nil
             }

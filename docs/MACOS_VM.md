@@ -71,7 +71,7 @@ framework, and a policy actor above it that owns per-session lifecycle. All unde
         │  • per-session naming  nucleic-mac-<short><channel>   │   injected by NucleicApp
         │  • busy ref-counts + idle timers (stop, keep clone)   │   (like ContainerManager)
         │  • teardown / launch reconcile (on-disk GC)           │
-        │  • concurrent-guest ceiling (maxConcurrentVMs, dflt 2)│
+        │  • guest ceilings (macOS 2, all guests 4)             │
         └───────────────────────────┬───────────────────────────┘
                                      │ drives
                                      ▼
@@ -474,7 +474,8 @@ Linux tools deliberately carry the *opposite* wording, since Linux guests are un
 | `vmCPUs` | 4 | Per-guest vCPU ceiling (clamped at boot). |
 | `vmMemoryGiB` | 8 | Per-guest memory ceiling — macOS wants more than a container to keep Xcode/simulator responsive. |
 | `baseDiskGiB` | 96 | System-disk size the base is installed into; clones inherit it CoW. |
-| `maxConcurrentVMs` | 2 | Concurrent running-guest ceiling — macOS caps simultaneous macOS guests (§10.1). |
+| `maxConcurrentVMs` | 2 | Concurrent running **macOS**-guest ceiling — macOS caps simultaneous macOS guests (§10.1). Linux guests don't count against it. |
+| `maxConcurrentTotalVMs` | 4 | Concurrent running-guest ceiling across macOS and Linux guests together, for the host's memory (§10.1). Key `nucleic.vm.maxConcurrentTotal`. |
 | `sshUser` | `agent` | The in-guest account Nucleic SSHes in as (baked into the base by provisioning). |
 | `bundledAppPaths` | unset | Host paths of user-provided `.app` bundles to bake into the base's `/Applications` (§9.1). |
 | `selectedPackages` | unset | Ids of the **common packages** (`MacVMPackage`) to install into the base (§9.1). |
@@ -656,6 +657,14 @@ An already-live VM is idempotent and always allowed through (the check gates onl
 turns a fan-out of agents into a **queue** — the caller can surface "another agent is using the Macs,
 retry" — instead of a mystifying boot failure. The single injected `MacVMManager`
 (`NucleicApp`) is what makes this ceiling app-wide rather than per-session.
+
+*(Amended 2026-10-03.)* There are two ceilings, decided in one place (`MacVMAdmission`):
+`maxConcurrentVMs` counts **macOS guests only**, and `maxConcurrentTotalVMs` (default 4) counts every
+live or booting guest of either OS, because each holds its full memory allowance. A macOS boot needs
+room under both; a Linux boot only under the total. Before this, the single ceiling counted Linux
+guests too, so a Linux VM silently took one of the two macOS slots, contrary to the agent guidance and
+[LINUX_VM.md](LINUX_VM.md). Eviction honours the split: a macOS boot blocked by the macOS ceiling
+reclaims only a macOS guest, since stopping a Linux one would not give it a slot.
 
 ---
 

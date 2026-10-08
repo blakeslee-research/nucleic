@@ -177,7 +177,9 @@ it. So the macOS tools carry `MCPApprovalServer.macVMFreeWhenIdleNotice` — a M
 the moment you stop actively using it" duty, since one agent parking an idle macOS VM blocks every
 other agent's boot — while `linux_vm_control` says the opposite out loud ("NOT capped the way macOS
 VMs are"). Borrowing the macOS scarcity prose here would be false and would buy nothing but
-suspend/resume churn.
+suspend/resume churn. Linux guests do share the host-wide `maxConcurrentTotalVMs` ceiling (default 4,
+macOS and Linux together; [MACOS_VM.md §10.1](MACOS_VM.md)), so the Linux prose names that total and
+asks the agent to free a slot as ordinary courtesy.
 
 ## Settings
 

@@ -87,13 +87,13 @@ composer's `PromptPurposeService` and the host-side remote send path run; mirror
 | L0 | `HeuristicPurposeClassifier` (keyword buckets + structure) — HIGH-confidence verdicts are final | Everywhere (pure Swift, NucleicCore — compiles on macOS/Linux/Windows) |
 | L1 | Bundled `purpose-lite-v1-w8a8` (`PurposeMLClassifier`, calibrated Core ML) | macOS, CPU + Neural Engine |
 | L2 | AFM guided generation (`PurposeVerdictGen`, fixed label set) | macOS fallback (`AppleIntelligence.swift`) |
-| L3 | One-shot `claude -p --model haiku` escalation (`AgentCLIIntelligenceBackend`) | Anywhere with a logged-in agent CLI |
+| L3 | One-shot `claude -p --model claude-haiku-5-5` escalation (`AgentCLIIntelligenceBackend`) | Anywhere with a logged-in agent CLI |
 | L4 | `PurposeVerdict.general` → the deliberately mid-tier routing row | Everywhere |
 
 **The opt-in cloud lane.** Settings → Agents → Intelligence → "Classify with a cloud model"
 (`CloudPurposeClassifierMode`, off by default) replaces L2 and L3, and L0's *uncertain*
-verdicts, with a single small cloud SKU — `gpt-6-luna` preferred, `claude-haiku-4-5` where
-only Claude is connected, either one pinnable. **L0 keeps its short-circuit in both modes:** a
+verdicts, with a single small cloud SKU — `claude-haiku-5-5` preferred, `gpt-6-luna` where
+only OpenAI is connected, either one pinnable. **L0 keeps its short-circuit in both modes:** a
 HIGH keyword verdict is final and no model runs, because the lane costs a CLI spawn per settled
 draft and on a prompt that unambiguous the round trip buys the same label, slower — the one
 part of classification a user can feel. (It is also what keeps `adversarialReview`, which no

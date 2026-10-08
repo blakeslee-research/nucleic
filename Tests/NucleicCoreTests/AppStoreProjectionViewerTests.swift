@@ -325,6 +325,156 @@ struct AppStoreProjectionViewerTests {
         })
     }
 
+    /// Launch shape: the loopback is seeded under the fallback id, then the real id resolves while
+    /// the Mac sits idle. The rows must follow the id without waiting for some chat to change —
+    /// a lazy rebind left an idle Mac's sidebar keyed to an id nothing addressed again.
+    @Test func localRowsFollowAnIdentityChangeWithoutALocalBroadcast() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeViewerStore(repo: repo)
+        store.startUnifiedProjection()
+
+        let project = try #require(
+            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let sessionID = try await store.createSession(in: project, title: "here", prompt: "go")
+        await store.awaitOpenSessionSettled()
+        await settle { store.projectionRows.contains { $0.sessionID == sessionID } }
+        // Let the run's trailing broadcasts drain: any one of them rebinds lazily, which would
+        // mask whether the identity change rebinds on its own.
+        await settleUntilProjectionStoreIsQuiet(store)
+        let seededUnder = try #require(store.projectionConnectedLocalHostID)
+        #expect(seededUnder != "resolved-local-host")
+
+        store.syncHostID = "resolved-local-host"
+        await settle {
+            store.projectionRows.contains {
+                $0.hostID == "resolved-local-host" && $0.sessionID == sessionID
+            }
+        }
+
+        #expect(store.projectionConnectedLocalHostID == "resolved-local-host")
+        #expect(store.projectionRows.contains {
+            $0.hostID == "resolved-local-host" && $0.sessionID == sessionID
+        })
+        #expect(!store.projectionRows.contains { $0.hostID == seededUnder })
+        #expect(store.summaries(for: project.id).contains { $0.id == sessionID })
+    }
+
+    /// The peer roster fold reads the live id as "self". When it lands between an identity change
+    /// and the rebind's commit, the loopback is still connected under the previous id — which the
+    /// roster doesn't list. Forgetting that host wiped every local row, emptying the sidebar.
+    @Test func peerRosterFoldNeverForgetsTheLoopbackDuringAnIdentityChange() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeViewerStore(repo: repo)
+        store.startUnifiedProjection()
+
+        let project = try #require(
+            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let sessionID = try await store.createSession(in: project, title: "here", prompt: "go")
+        await store.awaitOpenSessionSettled()
+        await settle { store.projectionRows.contains { $0.sessionID == sessionID } }
+
+        await settleUntilProjectionStoreIsQuiet(store)
+
+        let roster = [peer("peer-mac", label: "Studio", sessions: [wireSession("peer-chat")])]
+        store.syncHostID = "resolved-local-host"
+        store.setMeshPeersForTesting(roster)
+        let completion = CompletionFlag()
+        let folding = Task { @MainActor in
+            await store.projectionFoldPeers(roster)
+            await completion.finish()
+        }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !(await completion.isFinished()), ContinuousClock.now < deadline {
+            #expect(store.projectionRows.contains { $0.sessionID == sessionID })
+            await Task.yield()
+        }
+        await folding.value
+
+        await settle {
+            store.projectionRows.contains {
+                $0.hostID == "resolved-local-host" && $0.sessionID == sessionID
+            } && store.projectionRows.contains { $0.sessionID.rawValue == "peer-chat" }
+        }
+        #expect(store.projectionRows.contains {
+            $0.hostID == "resolved-local-host" && $0.sessionID == sessionID
+        })
+        #expect(store.projectionRows.contains {
+            $0.hostID == "peer-mac" && $0.sessionID.rawValue == "peer-chat"
+        })
+        #expect(store.summaries(for: project.id).contains { $0.id == sessionID })
+    }
+
+    /// A relaunch reads this Mac's id from the last launch instead of seeding under the display
+    /// name, so when the node confirms the same id there is nothing to re-key.
+    @Test func aRelaunchSeedsUnderTheRememberedIDAndNeverRebinds() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let previousLaunch = makeViewerStore(repo: repo)
+        previousLaunch.syncHostID = "remembered-host"
+
+        let store = makeViewerStore(repo: repo)
+        #expect(store.syncHostID == nil)
+        #expect(store.projectionLocalHostID == "remembered-host")
+        store.startUnifiedProjection()
+        let project = try #require(
+            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let sessionID = try await store.createSession(in: project, title: "here", prompt: "go")
+        await store.awaitOpenSessionSettled()
+        await settleUntilProjectionStoreIsQuiet(store)
+        #expect(store.projectionConnectedLocalHostID == "remembered-host")
+        let connection = await store.projectionConnection(for: "remembered-host")
+        #expect(connection != nil)
+
+        store.syncHostID = "remembered-host"
+        await settleUntilProjectionStoreIsQuiet(store)
+        #expect(await store.projectionConnection(for: "remembered-host") == connection)
+        #expect(store.projectionRows.contains {
+            $0.hostID == "remembered-host" && $0.sessionID == sessionID
+        })
+    }
+
+    /// A Hydrangea reset mints a new identity, so the remembered id must not outlive it.
+    @Test func forgettingTheRememberedIDFallsBackToTheDisplayName() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let previousLaunch = makeViewerStore(repo: repo)
+        previousLaunch.syncHostID = "old-identity"
+        previousLaunch.forgetRememberedLocalHostID()
+
+        let store = makeViewerStore(repo: repo)
+        #expect(store.projectionLocalHostID == "Viewer Mac")
+    }
+
+    // MARK: - Launch loading state
+
+    /// Until launch hydration publishes this Mac's chats the sidebar shows a loading state; the
+    /// remembered paired Macs are named as reconnecting from that first render, and a Mac's row
+    /// leaves the moment it connects.
+    @Test func launchLoadingStateAndRememberedMacsReconnecting() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        var cache = SidebarIdentityCache(
+            url: URL(fileURLWithPath: repo.container).appendingPathComponent("sidebar-identity.json"))
+        cache.setPairedMacs([.init(id: "studio-id", label: "Studio")])
+
+        let store = makeViewerStore(repo: repo)
+        #expect(!store.localSessionsLoaded)
+        #expect(store.sidebarMeshStatus.isEmpty)
+
+        await store.loadSessions()
+        #expect(store.localSessionsLoaded)
+        #expect(store.sidebarMeshStatus
+            == [SidebarMeshStatusRow(id: "studio-id", label: "Studio", state: .reconnecting)])
+
+        store.setMeshPeersForTesting([peer("studio-id", label: "Studio")])
+        #expect(store.sidebarMeshStatus.isEmpty)
+
+        store.setMeshPeersForTesting([peer("studio-id", label: "Studio", connected: false)])
+        #expect(store.sidebarMeshStatus.map(\.state) == [.reconnecting])
+    }
+
     // MARK: - Peers
 
     /// A peer's rows arrive through the node event path and land in the same fold, with the same

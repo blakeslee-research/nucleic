@@ -641,6 +641,37 @@ extension Vminitd {
         return response.result
     }
 
+    // [Nucleic vendored patch #21] hydrangeaos_gate control plane (guest kernel LSM).
+
+    /// Replace the guest kernel gate's policy. Returns `supported == false` (not an
+    /// error) when the VM's kernel has no hydrangeaos_gate, so callers can fall back.
+    public func setGatePolicy(_ policy: GatePolicy) async throws -> GatePolicyResult {
+        let request = policy.toProto()
+        let operation = DeadlinePolicy.Operation.processControl
+        let response = try await rpc(operation: operation, deadline: deadlinePolicy.deadline(for: operation)) { options in
+            try await client.setGatePolicy(request, options: options)
+        }
+        return GatePolicyResult(
+            supported: response.supported,
+            registeredSubjects: Int(response.registeredSubjects),
+            mode: response.mode)
+    }
+
+    /// Stream the gate's activity events until the guest ends the stream (a kernel
+    /// without the gate ends it immediately) or the calling task is cancelled.
+    /// Deliberately unbounded: this is a subscription, not a request, so it does not
+    /// go through the deadline policy.
+    public func gateEvents(onBatch: @Sendable @escaping ([GateEvent]) async -> Void) async throws {
+        try await client.gateEvents(
+            .init(),
+            options: .defaults,
+            onResponse: { stream in
+                for try await response in stream.messages {
+                    await onBatch(response.events.map(GateEvent.init(proto:)))
+                }
+            })
+    }
+
     /// Metadata received from the guest during a copy operation.
     public struct CopyMetadata: Sendable {
         /// Whether the data on the vsock channel is a tar+gzip archive.

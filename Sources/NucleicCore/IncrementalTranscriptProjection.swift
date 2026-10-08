@@ -371,8 +371,17 @@ public final class IncrementalTranscriptProjection {
     /// the seam; the parent link chains a subagent's whole scope (and, transitively, deeper
     /// descendants) to its spawn. A note tagged with the edit it brackets chains to that edit's
     /// id, so a seal seam can't separate them — and a *late* tagged note referencing a sealed
-    /// edit trips the self-healing reset instead of folding wrong.
+    /// edit trips the self-healing reset instead of folding wrong. An activity note
+    /// (`NoteActivity`) chains to its activity, so the started row is never sealed away from the
+    /// finished note — or the turn boundary — that rewrites it to past tense.
+    fileprivate static func isActivityRef(_ ref: String) -> Bool {
+        ref.hasPrefix(NoteActivity.refPrefix)
+    }
+
     fileprivate static func refs(of event: AgentEvent) -> [String] {
+        if case .note(let note) = event.kind, let activity = note.activity {
+            return (note.toolCallID.map { [$0] } ?? []) + [activity.ref]
+        }
         switch event.kind {
         case .userText(let c), .assistantText(let c), .thinking(let c):
             if let parent = c.parentToolCallID { return [c.messageID, parent] }
@@ -474,6 +483,12 @@ public final class IncrementalTranscriptProjection {
                     || hint.resultTriggers.contains(result.toolCallID) { return .rescan }
             case .userText(let c), .assistantText(let c), .thinking(let c):
                 if hint.pinnedMessageScopes.contains(c.parentToolCallID ?? "") { return .rescan }
+                // The user's next message settles every live activity line (a turn boundary).
+                if case .userText = event.kind, hint.pinTools.contains(where: Self.isActivityRef) {
+                    return .rescan
+                }
+            case .note(let note):
+                if let ref = note.activity?.ref, hint.pinTools.contains(ref) { return .rescan }
             default:
                 break
             }
@@ -561,6 +576,16 @@ public final class IncrementalTranscriptProjection {
         var pingIntervals: [(first: Int, last: Int)] = []
         var openPingFirst: Int?
         var openPingLast = -1
+        // Started activity lines not yet finished: the next turn boundary settles them, so it
+        // joins (and closes) their span — mirroring `flatItems`' `settleLiveActivities`.
+        var liveActivityRefs: [String] = []
+        func settleLiveActivities(at r: Int) {
+            for ref in liveActivityRefs {
+                spans[ref]?.lastRef = r
+                spans[ref]?.resultSeen = true
+            }
+            liveActivityRefs.removeAll()
+        }
 
         for r in 0..<n {
             let event = events[start + r]
@@ -609,6 +634,7 @@ public final class IncrementalTranscriptProjection {
             switch event.kind {
             case .userText(let c):
                 trackChunk(c, in: &spans, lastChunkInScope: &lastChunkInScope)
+                settleLiveActivities(at: r)
                 creations[r] = .separator  // one passthrough `.event` row per event, always top level
             case .assistantText(let c):
                 trackChunk(c, in: &spans, lastChunkInScope: &lastChunkInScope)
@@ -637,12 +663,14 @@ public final class IncrementalTranscriptProjection {
             case .toolCallInputDelta:
                 break  // creates nothing — the completion carries the assembled input
             case .runFinished:
+                settleLiveActivities(at: r)
                 creations[r] = .separator
                 lastBoundary = r
             case .turnCompleted:
                 // A debug row (held aside from tool runs by `rendersNothing`, filtered by the
                 // view when detail is off) — transparent to the seam, but it still closes the
                 // ids of its turn, so keep it as a boundary.
+                settleLiveActivities(at: r)
                 creations[r] = .transparent
                 lastBoundary = r
             case .sessionStarted, .approvalRequested, .approvalResolved, .error:
@@ -650,6 +678,16 @@ public final class IncrementalTranscriptProjection {
             case .usage, .rateLimit, .codexUsage:
                 creations[r] = .transparent  // passthrough debug rows, held aside from runs
             case .note(let note):
+                // An activity stays open until its finished note (or a boundary) settles it.
+                if let activity = note.activity {
+                    switch activity.phase {
+                    case .started:
+                        liveActivityRefs.append(activity.ref)
+                    case .finished:
+                        spans[activity.ref]?.resultSeen = true
+                        liveActivityRefs.removeAll { $0 == activity.ref }
+                    }
+                }
                 if owner == nil {
                     // A lock note with paths may fold onto an edit card — dropping it fuses the
                     // runs around it, and it can fold *forward* onto a card that anchors after its
@@ -1117,6 +1155,12 @@ final class ScopeChildProjection {
                 break  // creates nothing (and never appears in a scope list anyway)
             case .usage, .rateLimit, .codexUsage, .turnCompleted, .raw:
                 creations[r] = .transparent  // debug rows; unreachable in a scope list
+            case .note(let note):
+                // A scope sees no turn boundary, so only its finished note closes an activity.
+                if let activity = note.activity, activity.phase == .finished {
+                    spans[activity.ref]?.resultSeen = true
+                }
+                creations[r] = .separator  // a hard row inside a card — no lock folding
             default:
                 // Notes (hard rows inside a card — no lock folding), plus the top-level-only
                 // kinds that can't appear here: all safe separators.

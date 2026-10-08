@@ -15,7 +15,8 @@ public enum CloudPurposeClassifierMode: String, CaseIterable, Sendable, Identifi
     case automatic
     /// Pin the GPT lane (`gpt-6-luna`).
     case luna
-    /// Pin the Claude lane (`claude-haiku-4-5`).
+    /// Pin the Claude lane (`claude-haiku-5-5`). The raw value names the family rather than a
+    /// version, so a stored choice survives the next Haiku bump.
     case haiku
 
     public static let storageKey = "nucleic.intelligenceCloudClassifier"
@@ -25,9 +26,9 @@ public enum CloudPurposeClassifierMode: String, CaseIterable, Sendable, Identifi
     public var label: String {
         switch self {
         case .off: return "Off"
-        case .automatic: return "Automatic (prefers GPT-6 Luna)"
+        case .automatic: return "Automatic (prefers Haiku 5.5)"
         case .luna: return "GPT-6 Luna"
-        case .haiku: return "Haiku 4.5"
+        case .haiku: return "Haiku 5.5"
         }
     }
 
@@ -39,10 +40,10 @@ public enum CloudPurposeClassifierMode: String, CaseIterable, Sendable, Identifi
 
     /// The SKU this mode classifies on right now, or nil when the lane shouldn't run at all.
     ///
-    /// Luna is the default preference: it is the cheapest routed SKU, and the one already used as
-    /// the matrix's fast lane. A *pinned* choice still yields to the other lane when its provider
-    /// isn't connected — the alternative is silently classifying nothing, which reads to the user
-    /// as the setting having no effect.
+    /// Haiku 5.5 is the default preference: it costs the same as Luna per token and answers a
+    /// one-shot label without Luna's need to run at its top reasoning rung. A *pinned* choice still
+    /// yields to the other lane when its provider isn't connected — the alternative is silently
+    /// classifying nothing, which reads to the user as the setting having no effect.
     public func resolvedModel(connected: Set<BackendID>) -> CloudPurposeModel? {
         func reachable(_ model: CloudPurposeModel) -> Bool {
             connected.contains(where: { model.backend.matchesLane(of: $0) })
@@ -50,12 +51,12 @@ public enum CloudPurposeClassifierMode: String, CaseIterable, Sendable, Identifi
         switch self {
         case .off:
             return nil
-        case .automatic, .luna:
-            if reachable(.luna) { return .luna }
-            return reachable(.haiku) ? .haiku : nil
-        case .haiku:
+        case .automatic, .haiku:
             if reachable(.haiku) { return .haiku }
             return reachable(.luna) ? .luna : nil
+        case .luna:
+            if reachable(.luna) { return .luna }
+            return reachable(.haiku) ? .haiku : nil
         }
     }
 }
@@ -76,13 +77,16 @@ public struct CloudPurposeModel: Sendable, Equatable {
     public let sku: String
     public let backend: BackendID
     public let executable: String
-    /// The model argument the CLI itself takes — an alias for Claude Code, the SKU for Codex.
+    /// The model argument the CLI itself takes. Both lanes pass the full SKU: Claude Code's
+    /// `haiku` alias resolves to whichever Haiku the installed CLI knows, and the agent images
+    /// install it `@latest` at build time, so an older image would quietly answer on Haiku 4.5.
     public let cliModel: String
 
     public static let luna = CloudPurposeModel(
         sku: "gpt-6-luna", backend: .codex, executable: "codex", cliModel: "gpt-6-luna")
     public static let haiku = CloudPurposeModel(
-        sku: "claude-haiku-4-5", backend: .claudeCode, executable: "claude", cliModel: "haiku")
+        sku: "claude-haiku-5-5", backend: .claudeCode, executable: "claude",
+        cliModel: "claude-haiku-5-5")
 }
 
 /// The seam the layered classifier consumes, so tests can stand in for the cloud lane without

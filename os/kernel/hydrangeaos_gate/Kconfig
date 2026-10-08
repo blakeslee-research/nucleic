@@ -1,0 +1,17 @@
+config SECURITY_HYDRANGEAOS_GATE
+	bool "hydrangeaOS gate: session activity reporting + file-lock enforcement"
+	depends on SECURITY && SECURITYFS && SECURITY_PATH && CGROUPS
+	default n
+	help
+	  A small built-in LSM for Nucleic's sandbox guest kernel. vminitd (the
+	  VM's PID 1) registers each session's per-exec cgroup as a subject and
+	  pushes a rule table projected from the host's file-lock manager. The
+	  module reports a subject's exec/write/connect activity and credential
+	  reads into a bounded ring at
+	  /sys/kernel/security/hydrangeaos_gate/events, and denies (EPERM) a write
+	  to a path another session holds. It never blocks or waits. With no
+	  subjects and no rules loaded it is a fast no-op and allows everything.
+
+	  Controlled at boot by "hydrangeaos_gate.mode=off|observe|enforce".
+
+	  If unsure, say N.

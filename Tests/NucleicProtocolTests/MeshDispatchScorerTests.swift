@@ -45,7 +45,8 @@ import Testing
         canCreate: Bool = false, projectID: String = UUID().uuidString,
         rootCommitSHA: String? = "root-sha", normalizedRemote: String? = "github.com/x/demo",
         canMaterialize: Bool = false,
-        keys: [HydrangeaDecryptableProjectKey] = []
+        keys: [HydrangeaDecryptableProjectKey] = [],
+        profile: EnvironmentProfile? = nil
     ) -> RunnerPresence {
         RunnerPresence(
             hostName: name, kind: kind, canRunAgents: true, acceptsMeshDispatch: accepts,
@@ -57,7 +58,26 @@ import Testing
             canCreateProjects: canCreate,
             updatedAt: Date(timeIntervalSince1970: 1),
             canMaterializeProjects: canMaterialize,
-            decryptableProjectKeyGenerations: keys)
+            decryptableProjectKeyGenerations: keys,
+            environmentProfile: profile)
+    }
+
+    /// A Mac-shaped profile: two macOS VM slots, Linux VMs and containers without a fixed count.
+    private func macProfile(
+        macVMsInUse: Int = 0, macVMsQueued: Int = 0, memory: HostPressure.Level? = nil
+    ) -> EnvironmentProfile {
+        EnvironmentProfile(
+            classes: [
+                EnvironmentClassCapacity(
+                    environmentClass: .macVM, nativeArches: ["arm64"], capacity: 2,
+                    inUse: macVMsInUse, queued: macVMsQueued),
+                EnvironmentClassCapacity(
+                    environmentClass: .linuxVM, nativeArches: ["arm64"], capacity: nil, inUse: 0),
+                EnvironmentClassCapacity(
+                    environmentClass: .linuxContainer, nativeArches: ["arm64"],
+                    emulatedArches: ["x86_64"], capacity: nil, inUse: 3),
+            ],
+            hostPressure: memory.map { HostPressure(cpuCores: 10, memory: $0) })
     }
 
     private func candidate(
@@ -573,6 +593,130 @@ import Testing
         let idle = candidate("origin", presence(name: "o", active: 0), canTransfer: true)
         #expect(MeshDispatchScorer.rebalanceTarget(
             current: current, candidates: [idle], project: repo, excluding: ["origin"]) == nil)
+    }
+
+    // MARK: - Environment demand (2026-10-03)
+
+    @Test func effectiveLoadIsTheSessionRatioWithoutDemandOrAProfile() {
+        let full = presence(name: "full", active: 2, profile: macProfile(macVMsInUse: 2))
+        let legacy = presence(name: "legacy", active: 2)
+        // No demand: a full VM class changes nothing, so a chat that needs no VM ranks as before.
+        #expect(MeshDispatchScorer.effectiveLoad(full) == MeshDispatchScorer.loadRatio(full))
+        // No profile: an older host is unknown, never assumed full or empty.
+        #expect(MeshDispatchScorer.effectiveLoad(legacy, demand: [.macVM])
+            == MeshDispatchScorer.loadRatio(legacy))
+    }
+
+    @Test func effectiveLoadTakesTheWorstOfSessionsDemandedClassesAndMemory() {
+        func load(_ profile: EnvironmentProfile, active: Int = 0,
+                  _ demand: Set<EnvironmentClass>) -> Double {
+            MeshDispatchScorer.effectiveLoad(
+                presence(name: "h", active: active, profile: profile), demand: demand)
+        }
+        // One of two macOS slots used.
+        #expect(load(macProfile(macVMsInUse: 1), [.macVM]) == 0.5)
+        // A waiting caller occupies a slot as much as a running guest does.
+        #expect(load(macProfile(macVMsInUse: 2, macVMsQueued: 1), [.macVM]) == 1.5)
+        // Sessions dominate when they are the busier figure (6 of 8).
+        #expect(load(macProfile(macVMsInUse: 1), active: 6, [.macVM]) == 0.75)
+        // A class with no fixed count adds nothing; memory pressure is its limit.
+        #expect(load(macProfile(), [.linuxContainer]) == 0)
+        #expect(load(macProfile(memory: .high), [.linuxContainer]) == 0.85)
+        // A class the host does not serve scores worse than any full host.
+        #expect(load(macProfile(macVMsInUse: 2, macVMsQueued: 4), [.windowsVM])
+            == MeshDispatchScorer.unservableLoad)
+        #expect(load(macProfile(macVMsInUse: 2, macVMsQueued: 4), [.macVM])
+            < MeshDispatchScorer.unservableLoad)
+    }
+
+    @Test func demandReordersHostsInsideATierButNeverAcrossTiers() {
+        let vmFull = candidate("vm-full", presence(
+            name: "a", active: 0, projectID: "p-a", profile: macProfile(macVMsInUse: 2)))
+        let vmFree = candidate("vm-free", presence(
+            name: "b", active: 1, projectID: "p-b", profile: macProfile()))
+        // Without demand the idler host wins on sessions.
+        #expect(MeshDispatchScorer.rank(
+            candidates: [vmFull, vmFree], project: repo, backend: nil).map(\.hostID)
+            == ["vm-full", "vm-free"])
+        // A chat expected to boot a macOS VM prefers the host with a free slot.
+        #expect(MeshDispatchScorer.rank(
+            candidates: [vmFull, vmFree], project: repo, backend: nil, demand: [.macVM])
+            .map(\.hostID) == ["vm-free", "vm-full"])
+        // A free slot never lifts a cloner above a holder, and never makes a host ineligible.
+        let freeCloner = candidate("free-cloner", presence(
+            name: "c", holdsRepo: false, canCreate: true, profile: macProfile()))
+        #expect(MeshDispatchScorer.rank(
+            candidates: [freeCloner, vmFull], project: repo, backend: nil, cloneURL: cloneURL,
+            demand: [.macVM]).map(\.hostID) == ["vm-full", "free-cloner"])
+    }
+
+    @Test func classesShortNamesOnlyClassesWithNoFreeSlot() {
+        let busy = presence(name: "h", profile: macProfile(macVMsInUse: 1, macVMsQueued: 1))
+        #expect(MeshDispatchScorer.classesShort(on: busy, demand: [.macVM]) == [.macVM])
+        #expect(MeshDispatchScorer.classesShort(
+            on: presence(name: "h", profile: macProfile(macVMsInUse: 1)), demand: [.macVM])
+            .isEmpty)
+        // No fixed count is never short; an unserved class always is.
+        #expect(MeshDispatchScorer.classesShort(
+            on: busy, demand: [.linuxContainer, .windowsVM]) == [.windowsVM])
+        // No profile proves nothing either way.
+        #expect(MeshDispatchScorer.classesShort(
+            on: presence(name: "legacy"), demand: [.macVM]).isEmpty)
+    }
+
+    @Test func rebalanceMovesASessionWaitingOnAFullClassToAFreeSlot() {
+        // Equal session load, so only the VM class separates the hosts.
+        let current = presence(
+            name: "owner", active: 1, profile: macProfile(macVMsInUse: 2, macVMsQueued: 1))
+        let free = candidate(
+            "free", presence(name: "f", active: 1, profile: macProfile()), canTransfer: true)
+        #expect(MeshDispatchScorer.rebalanceTarget(
+            current: current, candidates: [free], project: repo, demand: [.macVM])?.hostID
+            == "free")
+        // The same session with no pending demand stays put.
+        #expect(MeshDispatchScorer.rebalanceTarget(
+            current: current, candidates: [free], project: repo) == nil)
+        // A destination just as full is no improvement.
+        let alsoFull = candidate(
+            "also-full", presence(name: "a", active: 1, profile: macProfile(macVMsInUse: 2)),
+            canTransfer: true)
+        #expect(MeshDispatchScorer.rebalanceTarget(
+            current: current, candidates: [alsoFull], project: repo,
+            demand: [.macVM])?.hostID == nil)
+    }
+
+    @Test func heldEnvironmentStateMovesOnlyForASlotItIsWaitingFor() {
+        // Far busier on sessions (6 of 8 against 0): an ordinary session would move.
+        let busyButVMFree = presence(name: "owner", active: 6, profile: macProfile(macVMsInUse: 1))
+        let idle = candidate(
+            "idle", presence(name: "i", active: 0, profile: macProfile()), canTransfer: true)
+        #expect(MeshDispatchScorer.rebalanceTarget(
+            current: busyButVMFree, candidates: [idle], project: repo)?.hostID == "idle")
+        // Holding VM state it would lose, it stays: evening out load is not reason enough.
+        #expect(MeshDispatchScorer.rebalanceTarget(
+            current: busyButVMFree, candidates: [idle], project: repo,
+            holdsEnvironmentState: true) == nil)
+        #expect(MeshDispatchScorer.rebalanceTarget(
+            current: busyButVMFree, candidates: [idle], project: repo, demand: [.macVM],
+            holdsEnvironmentState: true) == nil)
+
+        // Waiting on a full class here, it moves, but only to a host with a slot free.
+        let waiting = presence(
+            name: "owner", active: 1, profile: macProfile(macVMsInUse: 2, macVMsQueued: 1))
+        let lessLoadedButFull = candidate(
+            "full", presence(name: "f", active: 0, profile: macProfile(macVMsInUse: 2)),
+            canTransfer: true)
+        let legacy = candidate("legacy", presence(name: "l", active: 0), canTransfer: true)
+        let free = candidate(
+            "free", presence(name: "r", active: 1, profile: macProfile(macVMsInUse: 1)),
+            canTransfer: true)
+        #expect(MeshDispatchScorer.rebalanceTarget(
+            current: waiting, candidates: [lessLoadedButFull, legacy, free], project: repo,
+            demand: [.macVM], holdsEnvironmentState: true)?.hostID == "free")
+        // A host with no profile proves no free slot, so it is never the destination.
+        #expect(MeshDispatchScorer.rebalanceTarget(
+            current: waiting, candidates: [legacy], project: repo, demand: [.macVM],
+            holdsEnvironmentState: true) == nil)
     }
 
     // MARK: - Identity: unrelated projects are not conflicts (2026-10-02)

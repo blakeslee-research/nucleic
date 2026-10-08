@@ -305,7 +305,10 @@
 8. **Hardening tail:** NucleicCoreTests on Linux (only the protocol suite runs there today —
    the fakes need `FileHandle.bytes` alternatives); checkpoint/restore to R2 (CLOUD_RUNTIME
    §3.5); golden-transcript conformance; weekly image-rebuild CI.
-9. **Mesh remote environments (§4.1).** The environment-provider seam grows a *mesh leg*: an
+9. **Mesh remote environments (§4.1)** — *re-phased 2026-10-03: resource-aware placement first
+   (landed 2026-10-03), then exec-only leases whose worktree visibility waits on
+   LiveProjectConvergence's per-chat streaming, then computer-use; see the §4.1 amendment.* The
+   environment-provider seam grows a *mesh leg*: an
    agent leases containers/VMs on other mesh members when its own host can't serve the class
    or arch — a Windows host's agent gets a macOS VM from a Mac; an Apple-silicon host gets a
    native x86_64 machine from an amd64 member (and vice versa); any member gets a Windows VM
@@ -445,6 +448,77 @@ stay identical (`linux_container` now; `linux_vm_*` when tier 2 exists), so sess
 between a Mac host and a runner.
 
 ### 4.1 Mesh remote environments — planned (added 2026-07-29)
+
+*(Amended 2026-10-03 — owner decisions on phasing. The design below is still the target; it now
+ships in three phases, **capacity first, then capability**:*
+
+*Prerequisite (met 2026-10-03, dev `85ce0083d7`): branch `nucleic/keen-coral-quail-87nk` fixed two
+session-VM defects this design builds on. A guest restored from saved state has every share
+force-remounted (`recreateHostPaths(_:forceRemount:)`, because the restored virtiofs device does
+not honour the guest's cached node IDs). Session VMs, macOS and Linux alike, share the project
+root and worktree base at their host paths beside the worktree (`RunSpec.vmShareRoots`,
+`MacVMSpec.sessionShareDirectories` / `sessionMounts`, built by `ClaudeCodeBackend.vmMounts`), so a
+linked worktree's git metadata resolves in the guest. VZ restore is configuration-exact, but the
+engine already handles that: `MacVMSavedStateManifest` records the CPUs, memory and shares at
+suspend, and `performBoot` restores from the recorded configuration rather than the caller's.*
+
+1. ***Resource-aware placement (no new protocol).*** *An additive `environmentProfile` on
+   `RunnerPresence` (classes with native/emulated arches, capacity, in-use and queued counts, plus
+   coarse host-pressure buckets) feeds `MeshDispatchScorer`: `rank` takes the chat's likely
+   environment demand as a tie-break inside each acquisition tier, and `rebalanceTarget` scores an
+   effective load (the max of the session, requested-class and memory-pressure ratios) instead of
+   sessions alone. A session whose turn queued on or failed VM admission carries pending demand,
+   and the ordinary between-turn sweep may move it to a peer with a free slot of that class —
+   every HYDRANGEA_QUEUE §3 gate applies, Here is never auto-moved, and a session with a suspended
+   VM clone pays a stickiness penalty because the transfer does not carry VM state. With the
+   remount fix that clone is real, resumable state bound to this host's paths and share layout,
+   so the penalty is weighted to outlast an ordinary load margin: a move must free a slot the
+   session is actually waiting for, not merely even out load. The penalty is waived when the save
+   is already known to be lost: VZ refuses a save after a host macOS update, and a Nucleic update
+   can change the device set (`MacVMSavedStateManifest.likelyRestoreFailureCause`). Phase 1 first
+   re-runs the 300-file suspend/restore probe on an installed build, because the remount fix
+   has only been unit-tested so far.*
+2. ***Leases v1 — exec-only.*** *`MeshEnvironmentBroker` is consulted when
+   local admission would otherwise queue with nothing evictable, or when the class/arch is
+   unsupported locally. Verbs are `envOpen`/`envExec`/`envRelease` (no `envAction`/`envFrame` yet).
+   Computer-use on a leased environment is deferred to phase 3 — a deliberate change from
+   "computer-use ships in v1" below.*
+   - *Worktree visibility (owner decision 2026-10-03): the serving member does **not** get a
+     bespoke delta push. Phase 2's file sync **waits for LiveProjectConvergence's per-chat
+     streaming** (its phase 5: chat worktree lanes on the sealed delta op stream), and the lease
+     checkout is the serving member's live copy of the session's chat worktree from that lane.
+     This avoids a second sync path that the live mount would later replace. The pieces that do
+     not depend on it (the `env*` verbs and capability, the lease, the broker hook in the VM
+     tool handlers, Linux `guestPath` support) may be built before it lands. Whether guest writes
+     flow back is then a property of that lane, not of the lease.*
+   - *Layout: the server cannot reproduce the owner's `vmShareRoots` (the owner's `<root>/.git`
+     does not exist there), and sharing its own project root would expose its own sessions'
+     worktrees to a borrower. So the lease checkout is a **standalone** clone (its own `.git`, not
+     a linked worktree) in a lease-private directory, shared into the guest **alone** and mounted at
+     the owner's absolute worktree path. Git and absolute build paths then resolve without a root
+     share. The checkout never lives at the owner's path on the server's disk: the same user's
+     other Mac may really have that path.*
+   - *Mount builder: the session helpers cannot express this, because `sessionMounts` always
+     mounts a share at its own host path. Add a sibling `MacVMSpec.leaseMounts(checkout:guestPath:)`
+     that sets `Mount.guestPath` to the owner's worktree path and keeps the session naming
+     (`workspace`). macOS already honours `guestPath` (`macOSMountPoint`). The Linux host-path
+     script binds only at `m.host` today, so honouring `guestPath` there is new Phase 2 work, along
+     with `MacVMSpec.linuxSharePath`, which matches on `host` alone.*
+   - *Suspend: a leased VM restores from its recorded manifest like any session VM and gets the
+     forced remount for free, provided the lease-private checkout still exists at its recorded host
+     path. So the checkout lives exactly as long as the lease's VM clone. Releasing a lease deletes
+     the clone and its saved state before the checkout, never the other way round.*
+3. ***Full design.*** *The mesh file service (live mount), if the convergence lane does not
+   already serve, then computer-use
+   frames, the peer-RTT co-location term, and the cross-arch / Windows / android classes. The
+   service exports only the session's worktree plus the git metadata that worktree needs
+   (`.git/worktrees/<slug>`, objects, refs, config); never the whole project root that local
+   session VMs share, because the root holds every sibling session's worktree.*
+
+*Defaults also changed: a member serves environments to **the same account's paired devices by
+default**, within its own caps, with per-class toggles to opt out; spill-over is automatic and
+the transcript names the serving member. Remote leases never raise a member's own caps (macOS
+guests stay at `maxConcurrentVMs`, Apple's two-guest limit).)*
 
 The tiering above is *local*: what one host can virtualize on its own silicon. The mesh adds
 the missing axis — **an agent on any mesh member can lease an environment on any other member**,

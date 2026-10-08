@@ -212,7 +212,9 @@ public actor ContainerManager {
         _ = session
         return []
     }
-    public func controlContainerUsages() async -> [String: ContainerResourceSample] { [:] }
+    public func controlContainerUsages(
+        of logicalNames: Set<String>? = nil
+    ) async -> [String: ContainerResourceSample] { [:] }
     public func controlDownloadProgress() async -> ContainerDownloadProgress? { nil }
     public func diagnoseContainerKill(name: String) async -> ContainerKillDiagnosis {
         ContainerKillDiagnosis(containerRunning: false, oomKills: nil, sample: nil)
@@ -387,6 +389,18 @@ public actor MacVMManager {
             continuation.finish()
         }
     }
+    /// No VM service here: a zero ceiling, so the profile advertises no VM classes.
+    public func admission() async -> MacVMAdmission {
+        MacVMAdmission.unavailable
+    }
+    public func admissionChanges() async -> AsyncStream<MacVMAdmission> {
+        AsyncStream { continuation in
+            continuation.yield(MacVMAdmission.unavailable)
+            continuation.finish()
+        }
+    }
+    public func contendedVMs() async -> [String: GuestOS] { [:] }
+    public func holdsRestorableState(name: String) async -> Bool { false }
     public func baseMaintenanceVM() async -> MacVMMaintenanceInfo? { nil }
     public func captureScreen(name: String) async -> String? { nil }
     public func captureScreenData(name: String) async -> Data? { nil }
