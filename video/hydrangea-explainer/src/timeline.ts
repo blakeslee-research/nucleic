@@ -34,8 +34,7 @@ const LINES = {
   heal: {at: 0, title: 'If a machine fails,', em: 'thought carries on.'},
   // Lands as the server takes the agent over (half way through the heal beat).
   healFast: {at: 0, title: 'Restored', em: 'in milliseconds.'},
-  // U+2011 non-breaking hyphens keep these words whole when the line wraps.
-  send: {at: 0, title: 'Agents run on', em: 'your infrastructure.'},
+  send: {at: 0, title: 'Agents move', em: 'without stopping.'},
   boundary: {at: 0, title: 'Runs anywhere,', em: 'even in the cloud.'},
   scale: {at: 0, title: 'From a few machines', em: 'to a whole fleet.'},
   outage: {at: 0, title: 'If a region goes dark,', em: 'agents keep running.'},
