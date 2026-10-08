@@ -29,9 +29,12 @@ const ChatToken: React.FC<{at: Point; opacity: number}> = ({at, opacity}) => (
 );
 
 // The laptop's own session is marked for transfer, its route previewed, then it moves.
-// Timings below are fractions of an 11 s span of action, independent of the scene's slot, so
-// the slot sets only how long the picture holds after the handoff lands (about 0.74 of the span).
-export const ACTION_FRAMES = 11 * FPS;
+// Timings below are fractions of a span of action, not of the scene's slot: 11 s when the slot
+// is long enough, otherwise compressed so the handoff (settled at LANDED of the span) still
+// leaves HOLD seconds on screen before the scene ends.
+const LANDED = 0.74;
+const HOLD = 1;
+export const actionFrames = (length: number) => Math.min(11 * FPS, (length - HOLD * FPS) / LANDED);
 export const INTENT = 0.32;
 export const HANDOFF = {start: 0.46, end: 0.68};
 
@@ -43,7 +46,7 @@ export const Send: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
   const frame = useCurrentFrame();
   const length = useSceneLength();
   const progress = useProgress();
-  const k = ACTION_FRAMES / length;
+  const k = actionFrames(length) / length;
   const p: typeof progress = (from, to, easing) => progress(from * k, to * k, easing);
   // The badge pops when the move is requested and clears once the session is on its way.
   const intent = p(INTENT, INTENT + 0.05, Easing.out(Easing.back(2))) * (1 - p(HANDOFF.start + 0.02, HANDOFF.start + 0.08));

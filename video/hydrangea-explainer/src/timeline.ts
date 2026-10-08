@@ -56,46 +56,46 @@ const fit = (code: string) => Math.round((tc(code) + BREATH) * FPS) / FPS;
 
 export const cuts: Record<CutId, Beat[]> = {
   full: [
-    {id: 'intro', seconds: 4, cards: [], vo: 'Meet Hydrangea, from Blakeslee Research.'},
-    {id: 'hook', seconds: fit('3:22'), cards: [LINES.hook], vo: 'When a laptop closes, the agents running on it stop.'},
-    {id: 'mesh', seconds: fit('6:05'), cards: [LINES.mesh], vo: 'Hydrangea changes that. It connects laptops, desktops, phones and servers into one system.'},
+    {id: 'intro', seconds: fit('2:24'), cards: [], vo: 'Meet Hydrangea, from Blakeslee Research.'},
+    {id: 'hook', seconds: fit('3:15'), cards: [LINES.hook], vo: 'When a laptop closes, the agents running on it stop.'},
+    {id: 'mesh', seconds: fit('1:17') + fit('4:24'), cards: [LINES.mesh], vo: 'Hydrangea changes that. It connects laptops, desktops, phones and servers into one system.'},
     {
       id: 'heal',
-      seconds: fit('4:17') + fit('1:06'),
-      cards: [LINES.heal, {...LINES.healFast, at: fit('4:17')}],
+      seconds: fit('6:02'),
+      // One take now: the second card lands on "another picks up", about 3.8 s in. Nudge `at`
+      // if the read puts it elsewhere; the server's takeover follows it.
+      cards: [LINES.heal, {...LINES.healFast, at: 3.8}],
       vo: 'So if a machine shuts down or drops off the network, another picks up its agents in milliseconds.',
     },
     {
       id: 'send',
-      seconds: fit('8:06'),
+      seconds: fit('7:00'),
       cards: [LINES.send],
       vo: 'Agents can move on purpose, too: from a laptop to a desktop, at home or in a data center, without stopping.',
     },
-    {id: 'boundary', seconds: fit('2:17'), cards: [LINES.boundary], vo: 'Hydrangea runs anywhere, even in the cloud.'},
-    {id: 'scale', seconds: fit('4:24'), cards: [LINES.scale], vo: 'And it scales without limit, from a few machines to data centers around the world.'},
-    // Placeholder length until recorded.
-    {id: 'outage', seconds: 5.5, cards: [LINES.outage], vo: 'Whether a single VM fails or an entire region goes dark, agents keep running.'},
+    {id: 'boundary', seconds: fit('2:25'), cards: [LINES.boundary], vo: 'Hydrangea runs anywhere, even in the cloud.'},
+    {id: 'scale', seconds: fit('5:01'), cards: [LINES.scale], vo: 'And it scales without limit, from a few machines to data centers around the world.'},
+    {id: 'outage', seconds: fit('5:09'), cards: [LINES.outage], vo: 'Whether a single VM fails or an entire region goes dark, agents keep running.'},
     {
       id: 'whole',
-      seconds: fit('6:20'),
+      seconds: fit('6:25'),
       cards: [LINES.whole],
       vo: "That's because Hydrangea records each agent as it runs: what it said, what it did, and everything it was working on.",
     },
     {
       id: 'sandbox',
-      // Placeholder until re-recorded: the old 10:15 chunk covered this line and the next.
-      seconds: 6.3,
+      seconds: fit('7:19'),
       cards: [LINES.sandbox],
       vo: 'As they work, agents are spread evenly across every machine, and each workspace they ask for runs on the right host for the job.',
     },
     {
       id: 'layers',
-      // Placeholder until recorded.
-      seconds: 6.5,
+      seconds: fit('8:02'),
       cards: [LINES.layers],
       vo: 'Inside each workspace, every action is observed, from the shell down to the kernel, so any change can be traced back to the agent that made it.',
     },
-    {id: 'end', seconds: 5, cards: [], vo: 'Hydrangea, so thought never stops.'},
+    // A second's rest after the last line, so the video ends on the lockup rather than the voice.
+    {id: 'end', seconds: fit('3:03') + 1, cards: [], vo: 'Hydrangea, so thought never stops.'},
   ],
   short: [
     {id: 'intro', seconds: 3, cards: [], vo: 'Meet Hydrangea.'},

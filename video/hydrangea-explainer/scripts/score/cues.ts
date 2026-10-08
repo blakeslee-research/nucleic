@@ -236,7 +236,7 @@ const healScene = (bus: Bus, s: Scene) => {
 /** Send.tsx (an 11 s span of action): chats leave the laptop (JOBS), the session is marked
  *  (INTENT), its route previewed, it moves to the desktop (HANDOFF) and lands. */
 const sendScene = (bus: Bus, s: Scene) => {
-  const span = send.ACTION_FRAMES / FPS;
+  const span = send.actionFrames(s.len * FPS) / FPS;
   const {p, at, end} = timing(s, span);
   const handoff = p(send.HANDOFF.start, send.HANDOFF.end, inOut);
   bed(bus, [42, 50, 57, 61, 64], s.start, end, (t) => 800 + 700 * handoff(t));

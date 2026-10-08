@@ -15,31 +15,31 @@ To retime the video to a recorded read, set each beat's `seconds` (and caption `
 - If a name comes out wrong, replace just that word with IPA in quotes, e.g. `"/ˈbleɪksli/"` for Blakeslee or `"/haɪˈdreɪndʒə/"` for Hydrangea, and regenerate.
 - Tags are still unreliable at times. If a tag is spoken aloud or played as a sound, regenerate or drop that tag.
 
-## Full cut — 67.6s, 180 words
+## Full cut — 69.4s, 180 words
 
 | Time | Scene | Narration | Read time @150 wpm |
 |---|---|---|---|
-| 0:00.0–0:04.0 | intro | Meet Hydrangea, from Blakeslee Research. | 2.0s of 4s |
-| 0:04.0–0:08.0 | hook | When a laptop closes, the agents running on it stop. | 4.0s of 4.03s |
-| 0:08.0–0:14.5 | mesh | Hydrangea changes that. It connects laptops, desktops, phones and servers into one system. | 5.2s of 6.47s |
-| 0:14.5–0:20.9 | heal | So if a machine shuts down or drops off the network, another picks up its agents in milliseconds. | **7.2s — over the 6.37s slot** |
-| 0:20.9–0:29.4 | send | Agents can move on purpose, too: from a laptop to a desktop, at home or in a data center, without stopping. | 8.4s of 8.5s |
-| 0:29.4–0:32.2 | boundary | Hydrangea runs anywhere, even in the cloud. | 2.8s of 2.87s |
-| 0:32.2–0:37.3 | scale | And it scales without limit, from a few machines to data centers around the world. | **6.0s — over the 5.1s slot** |
-| 0:37.3–0:42.8 | outage | Whether a single VM fails or an entire region goes dark, agents keep running. | **5.6s — over the 5.5s slot** |
-| 0:42.8–0:49.8 | whole | That's because Hydrangea records each agent as it runs: what it said, what it did, and everything it was working on. | **8.4s — over the 6.97s slot** |
-| 0:49.8–0:56.1 | sandbox | As they work, agents are spread evenly across every machine, and each workspace they ask for runs on the right host for the job. | **9.6s — over the 6.3s slot** |
-| 0:56.1–1:02.6 | layers | Inside each workspace, every action is observed, from the shell down to the kernel, so any change can be traced back to the agent that made it. | **10.8s — over the 6.5s slot** |
-| 1:02.6–1:07.6 | end | Hydrangea, so thought never stops. | 2.0s of 5s |
+| 0:00.0–0:03.1 | intro | Meet Hydrangea, from Blakeslee Research. | 2.0s of 3.1s |
+| 0:03.1–0:06.9 | hook | When a laptop closes, the agents running on it stop. | **4.0s — over the 3.8s slot** |
+| 0:06.9–0:13.9 | mesh | Hydrangea changes that. It connects laptops, desktops, phones and servers into one system. | 5.2s of 6.97s |
+| 0:13.9–0:20.2 | heal | So if a machine shuts down or drops off the network, another picks up its agents in milliseconds. | **7.2s — over the 6.37s slot** |
+| 0:20.2–0:27.5 | send | Agents can move on purpose, too: from a laptop to a desktop, at home or in a data center, without stopping. | **8.4s — over the 7.3s slot** |
+| 0:27.5–0:30.7 | boundary | Hydrangea runs anywhere, even in the cloud. | 2.8s of 3.13s |
+| 0:30.7–0:36.0 | scale | And it scales without limit, from a few machines to data centers around the world. | **6.0s — over the 5.33s slot** |
+| 0:36.0–0:41.6 | outage | Whether a single VM fails or an entire region goes dark, agents keep running. | **5.6s — over the 5.6s slot** |
+| 0:41.6–0:48.7 | whole | That's because Hydrangea records each agent as it runs: what it said, what it did, and everything it was working on. | **8.4s — over the 7.13s slot** |
+| 0:48.7–0:56.7 | sandbox | As they work, agents are spread evenly across every machine, and each workspace they ask for runs on the right host for the job. | **9.6s — over the 7.93s slot** |
+| 0:56.7–1:05.0 | layers | Inside each workspace, every action is observed, from the shell down to the kernel, so any change can be traced back to the agent that made it. | **10.8s — over the 8.37s slot** |
+| 1:05.0–1:09.4 | end | Hydrangea, so thought never stops. | 2.0s of 4.4s |
 
 ### Eleven v4
 
 ```text
-[Warm, unhurried narration] Meet Hydrangea, from Blakeslee Research. [long pause]
+[Warm, unhurried narration] Meet Hydrangea, from Blakeslee Research. [short pause]
 
 When a laptop closes, the agents running on it stop.
 
-Hydrangea changes that. It connects laptops, desktops, phones and servers into one system. [short pause]
+Hydrangea changes that. It connects laptops, desktops, phones and servers into one system. [long pause]
 
 So if a machine shuts down or drops off the network, another picks up its agents in milliseconds.
 
