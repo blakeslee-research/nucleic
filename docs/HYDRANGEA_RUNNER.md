@@ -449,6 +449,12 @@ between a Mac host and a runner.
 
 ### 4.1 Mesh remote environments — planned (added 2026-07-29)
 
+*(Platform decision 2026-10-08: the container and VM engines and these leases move into the
+Hydrangea SDK, with Linux hosts serving workspaces as KVM microVMs on the hydrangeaOS kernel and
+Windows hosts through a Hyper-V utility VM. Leases carry the owning session's kernel-gate policy,
+and their trace events flow back to that session. The phasing below is unchanged; see
+[HYDRANGEA_PLATFORM_PLAN.md](../hydrangea/docs/HYDRANGEA_PLATFORM_PLAN.md) C1, C4 and C5.)*
+
 *(Amended 2026-10-03 — owner decisions on phasing. The design below is still the target; it now
 ships in three phases, **capacity first, then capability**:*
 

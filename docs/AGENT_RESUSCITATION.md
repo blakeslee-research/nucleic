@@ -24,6 +24,20 @@
 >    placeholder generation 1, and a lower generation never advances a head (SHARDING §10). So a
 >    session's first generation is 1, and existing rows back-fill to 1 (§4.1, §4.3).
 
+> **Platform decisions (2026-10-08).** These extend the decisions above; see
+> [HYDRANGEA_PLATFORM_PLAN.md](../hydrangea/docs/HYDRANGEA_PLATFORM_PLAN.md) B4–B7.
+> - **Warm standby for every live session** whenever an always-on or AC peer can hold the
+>   project (per-project opt-out). The standby keeps the worktree lane, transcript and latest
+>   step checkpoint live, and promotes by claiming generation+1 under the fence.
+> - **Two detection tiers** replace `T_dead` (45 s) as the only mode: about 2–5 s in general, and
+>   sub-second on qualifying low-latency direct paths (same LAN or wired, measured RTT/jitter,
+>   both ends on AC). Promotion after detection is millisecond-scale. `T_dead` remains the
+>   fallback for sessions with no standby.
+> - **Redo policy:** the standby re-runs the interrupted step automatically unless the trace shows
+>   it reached the network or wrote outside the worktree; then it asks the owner.
+> - **Open:** decision 5 keeps automatic failover opt-in. The platform plan proposes turning it
+>   on for standby-covered sessions; that is not yet decided.
+
 > **Status (2026-07-13): design draft; nothing built.** This doc specifies automatic failover
 > of live agent sessions across the Hydrangea mesh: when the host/runner that owns a running
 > session goes offline, another eligible host reconstructs and resumes that session from the

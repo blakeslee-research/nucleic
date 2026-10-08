@@ -137,6 +137,14 @@ Substrate facts an implementor must know before writing code:
 
 ## 2. Vocabulary (used precisely throughout)
 
+> **Platform amendment (2026-10-08).** The owner decided that phones may keep an opt-in, capped
+> (~2 GiB, most recent sessions) cache of sealed shards under a new `canCacheHydrangea`
+> capability. A phone still never becomes a **member**: it is not counted toward R, is not an
+> eligible member for placement, and the restore planner reads from it only as a last resort.
+> Until that ships (it needs the iOS app to consume the SDK, SDK_DESIGN Phase 12), everything
+> below holds as written. See
+> [HYDRANGEA_PLATFORM_PLAN.md](../hydrangea/docs/HYDRANGEA_PLATFORM_PLAN.md) B8.
+
 - **Member** — a paired Mac or runner on the mesh. Phones are never members for Hydrangea.
 - **Eligible member** — a member advertising `canMirrorHydrangea` that holds (or can receive) the
   project key.
