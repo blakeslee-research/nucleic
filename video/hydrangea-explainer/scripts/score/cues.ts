@@ -7,7 +7,7 @@ import {ORDER} from '../../src/scenes/Mesh';
 import * as sandbox from '../../src/scenes/Sandbox';
 import * as scale from '../../src/scenes/Scale';
 import * as send from '../../src/scenes/Send';
-import {LATTICE, ROWS} from '../../src/scenes/Whole';
+import {LATTICE, ROWS, latticeStart} from '../../src/scenes/Whole';
 import {FPS} from '../../src/theme';
 import type {Beat, CutId, SceneId} from '../../src/timeline';
 import {bell, glide, pad, pluck, swell, thud, tick, type Bus} from './synth';
@@ -424,7 +424,7 @@ const outage = (bus: Bus, s: Scene) => {
 };
 
 /** Whole.tsx: three record rows slide in (0.03 + i·0.07), their curves draw (0.14 + i·0.05) and
- *  the lattice fills cell by cell (0.24 + i·0.05/fillSpeed). */
+ *  the brain-shaped lattice fills in a sweep from front to back (latticeStart). */
 const whole = (bus: Bus, s: Scene) => {
   // Cut.tsx plays the full cut's lattice on a 9 s span at double fill speed.
   const full = s.cut === 'full';
@@ -437,11 +437,16 @@ const whole = (bus: Bus, s: Scene) => {
     bell(bus, {at: at(0.03 + i * 0.07) + 0.08, midi: ROW_NOTE[i], vel: 0.16, pan: panX(127), decay: 1.6, bright: 0.4});
     linkGlide(bus, [240, row.y], [330, 200], ROW_NOTE[i] - 12, 62, at(0.14 + i * 0.05), 0.16 * (full ? 9 : s.len), 0.1);
   });
-  // The lattice crystallises upward; the denser cells (toward the right) ring a little more.
+  // The lattice crystallises upward as the sweep crosses it, one bell per ninth of the way; the
+  // denser cells toward the back ring a little more. Too many cells to voice one by one.
   const CRYSTAL = [69, 71, 74, 76, 78, 81, 83, 86, 88];
-  LATTICE.forEach((cell, i) =>
-    bell(bus, {at: at(0.24 + (i * 0.05) / fillSpeed) + 0.04, midi: CRYSTAL[i], vel: 0.12 + 0.18 * cell.fill, pan: panX(cell.at[0]), decay: 2.6}),
-  );
+  CRYSTAL.forEach((midi, k) => {
+    const wave = k / (CRYSTAL.length - 1);
+    const near = LATTICE.filter((c) => Math.abs(c.wave - wave) <= 0.5 / (CRYSTAL.length - 1));
+    const fill = near.reduce((n, c) => n + c.fill, 0) / Math.max(1, near.length);
+    const x = near.reduce((n, c) => n + c.at[0], 0) / Math.max(1, near.length);
+    bell(bus, {at: at(latticeStart(wave, fillSpeed)) + 0.04, midi, vel: 0.12 + 0.18 * fill, pan: panX(x), decay: 2.6});
+  });
 };
 
 /** Sandbox.tsx 'place': hosts pop in, agents land round-robin (agentLanded), and each workspace
