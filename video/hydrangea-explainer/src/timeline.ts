@@ -7,7 +7,7 @@ import {FPS} from './theme';
 // Copy rules: one short line per scene, neutral voice (no "you/your"), nothing that
 // assumes a single laptop or a company — Hydrangea is for individuals and organisations.
 
-export type SceneId = 'hook' | 'intro' | 'mesh' | 'whole' | 'heal' | 'send' | 'boundary' | 'scale' | 'sandbox' | 'layers' | 'end';
+export type SceneId = 'hook' | 'intro' | 'mesh' | 'whole' | 'heal' | 'send' | 'boundary' | 'scale' | 'outage' | 'sandbox' | 'layers' | 'end';
 
 export type CaptionCard = {
   /** Seconds from the start of the scene. */
@@ -38,6 +38,7 @@ const LINES = {
   send: {at: 0, title: 'Agents run on', em: 'your infrastructure.'},
   boundary: {at: 0, title: 'Runs anywhere,', em: 'even in the cloud.'},
   scale: {at: 0, title: 'From a few machines', em: 'to a whole fleet.'},
+  outage: {at: 0, title: 'From a dead battery', em: 'to a lost data center.'},
   sandbox: {at: 0, title: 'Sandboxed, balanced,', em: 'and placed where it fits.'},
   layers: {at: 0, title: 'Seen at every layer,', em: 'so agents can be trusted.'},
 } satisfies Record<string, CaptionCard>;
@@ -72,6 +73,8 @@ export const cuts: Record<CutId, Beat[]> = {
     },
     {id: 'boundary', seconds: fit('2:17'), cards: [LINES.boundary], vo: 'It runs anywhere, even in the cloud.'},
     {id: 'scale', seconds: fit('4:24'), cards: [LINES.scale], vo: 'And it scales without limit, from a few machines to data centers around the world.'},
+    // Placeholder length until recorded.
+    {id: 'outage', seconds: 4.5, cards: [LINES.outage], vo: 'From a dead battery to a lost data center, agents keep running.'},
     {
       id: 'whole',
       seconds: fit('6:20'),

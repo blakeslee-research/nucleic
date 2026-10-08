@@ -38,7 +38,10 @@ const SceneFor: React.FC<{beat: Beat; cut: CutId; prev?: Beat; next?: Beat}> = (
     case 'boundary':
       return <Boundary cards={beat.cards} />;
     case 'scale':
-      return <Scale cards={beat.cards} />;
+      return <Scale cards={beat.cards} handOff={next?.id === 'outage'} />;
+    case 'outage':
+      // Opens on the finished fleet; the offset keeps its traffic moving through the cut.
+      return <Scale cards={beat.cards} mode="outage" frameOffset={prev?.id === 'scale' ? sceneFrames(prev) : 0} />;
     case 'sandbox':
       return <Sandbox cards={beat.cards} handOff={next?.id === 'layers'} />;
     case 'layers':

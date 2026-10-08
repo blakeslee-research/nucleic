@@ -15,7 +15,7 @@ To retime the video to a recorded read, set each beat's `seconds` (and caption `
 - If a name comes out wrong, replace just that word with IPA in quotes, e.g. `"/ˈbleɪksli/"` for Blakeslee or `"/haɪˈdreɪndʒə/"` for Hydrangea, and regenerate.
 - Tags are still unreliable at times. If a tag is spoken aloud or played as a sound, regenerate or drop that tag.
 
-## Full cut — 62.1s, 150 words
+## Full cut — 66.6s, 162 words
 
 | Time | Scene | Narration | Read time @150 wpm |
 |---|---|---|---|
@@ -26,10 +26,11 @@ To retime the video to a recorded read, set each beat's `seconds` (and caption `
 | 0:20.9–0:29.4 | send | Agents run on self-hosted machines, at home or in a data center, and a running agent can move between them without stopping. | **8.8s — over the 8.5s slot** |
 | 0:29.4–0:32.2 | boundary | It runs anywhere, even in the cloud. | 2.8s of 2.87s |
 | 0:32.2–0:37.3 | scale | And it scales without limit, from a few machines to data centers around the world. | **6.0s — over the 5.1s slot** |
-| 0:37.3–0:44.3 | whole | Hydrangea records each agent as it runs: what it said, what it did, and everything it was working on. | **7.6s — over the 6.97s slot** |
-| 0:44.3–0:50.6 | sandbox | Agents are balanced across every machine, and each workspace they ask for runs on the right host for the job. | **8.0s — over the 6.3s slot** |
-| 0:50.6–0:57.1 | layers | Every action is observed, from the shell down to the kernel, so agents can be trusted with real work. | **7.6s — over the 6.5s slot** |
-| 0:57.1–1:02.1 | end | Hydrangea, so thought never stops. | 2.0s of 5s |
+| 0:37.3–0:41.8 | outage | From a dead battery to a lost data center, agents keep running. | **4.8s — over the 4.5s slot** |
+| 0:41.8–0:48.8 | whole | Hydrangea records each agent as it runs: what it said, what it did, and everything it was working on. | **7.6s — over the 6.97s slot** |
+| 0:48.8–0:55.1 | sandbox | Agents are balanced across every machine, and each workspace they ask for runs on the right host for the job. | **8.0s — over the 6.3s slot** |
+| 0:55.1–1:01.6 | layers | Every action is observed, from the shell down to the kernel, so agents can be trusted with real work. | **7.6s — over the 6.5s slot** |
+| 1:01.6–1:06.6 | end | Hydrangea, so thought never stops. | 2.0s of 5s |
 
 ### Eleven v4
 
@@ -47,6 +48,8 @@ Agents run on self-hosted machines, at home or in a data center, and a running a
 It runs anywhere, even in the cloud.
 
 And it scales without limit, from a few machines to data centers around the world.
+
+From a dead battery to a lost data center, agents keep running.
 
 Hydrangea records each agent as it runs: what it said, what it did, and everything it was working on.
 
