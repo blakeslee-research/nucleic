@@ -13,16 +13,19 @@ import {ORDER} from './Mesh';
 
 // The closing: the camera pulls back out of the guarded workspace to the whole mesh. The
 // workspace shrinks onto the server and becomes its shield badge; the same shield then appears
-// on every machine (SHIELDS) while agents keep working and one moves across (MOVE): everything
-// still running, everything in check. Fractions of the beat.
+// on every machine that runs agents (SHIELDS) while they keep working and one moves across
+// (MOVE): everything still running, everything in check. The phone runs no agents, so it is
+// shown still: part of the mesh, nothing more. Fractions of the beat.
 
 export const PULL = {start: 0.03, end: 0.42};
 /** The mesh fades in once the camera is most of the way out, so it never shows blown up. */
 const REVEAL = {start: 0.24, end: 0.4};
+/** The machines that run agents. */
+export const AGENT_HOSTS: DeviceKind[] = ['laptop', 'desktop', 'server'];
 /** Shields pop on, server first, then outward. */
-export const SHIELD_ORDER: DeviceKind[] = ['server', 'laptop', 'phone', 'desktop'];
+export const SHIELD_ORDER: DeviceKind[] = ['server', 'laptop', 'desktop'];
 export const SHIELDS = {start: 0.42, step: 0.05};
-export const MOVE = {start: 0.6, end: 0.8, from: 'phone' as DeviceKind, to: 'desktop' as DeviceKind};
+export const MOVE = {start: 0.6, end: 0.8, from: 'laptop' as DeviceKind, to: 'server' as DeviceKind};
 
 /** A card's corners, in mesh space. */
 const corner = (kind: DeviceKind, side: 'left' | 'right'): Point => {
@@ -31,8 +34,8 @@ const corner = (kind: DeviceKind, side: 'left' | 'right'): Point => {
 };
 /** The server's shield sits where the workspace lands. */
 const LANDING = corner('server', 'right');
-/** Where the workspace sat in the 'guard' picture (the stack's centre), and how much bigger. */
-const STACK_AT: Point = [182, 200];
+/** Where the workspace starts (the centre of the 'guard' picture's kernel frame), and how much bigger. */
+const STACK_AT: Point = [320, 200];
 const STACK_ZOOM = 9.6;
 const pullEase = Easing.bezier(0.5, 0, 0.2, 1);
 
@@ -95,10 +98,10 @@ export const Closing: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
               return <circle key={`pulse-${i}`} cx={x} cy={y} r={3.2} fill={color.accent} opacity={0.8 * Math.sin(t * Math.PI)} />;
             })}
             {ORDER.map((kind) => (
-              <Device key={kind} kind={kind} at={MESH[kind].at} label={MESH[kind].label} highlight={1} activity={1} frame={frame} />
+              <Device key={kind} kind={kind} at={MESH[kind].at} label={MESH[kind].label} highlight={1} activity={AGENT_HOSTS.includes(kind) ? 1 : 0} frame={frame} />
             ))}
-            {/* Each machine's agent, at work; the phone's moves to the desktop part way through. */}
-            {ORDER.map((kind) => {
+            {/* Each machine's agent, at work; the laptop's moves to the server part way through. */}
+            {AGENT_HOSTS.map((kind) => {
               const home = corner(kind, 'left');
               if (kind !== MOVE.from) return <AgentBadge key={`agent-${kind}`} at={home} r={10} />;
               // Out along the link between the two machines, settling beside the desktop's agent.
