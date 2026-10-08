@@ -437,16 +437,18 @@ const whole = (bus: Bus, s: Scene) => {
     bell(bus, {at: at(0.03 + i * 0.07) + 0.08, midi: ROW_NOTE[i], vel: 0.16, pan: panX(127), decay: 1.6, bright: 0.4});
     linkGlide(bus, [240, row.y], [330, 200], ROW_NOTE[i] - 12, 62, at(0.14 + i * 0.05), 0.16 * (full ? 9 : s.len), 0.1);
   });
-  // The lattice crystallises upward as the sweep crosses it, one bell per ninth of the way; the
-  // denser cells toward the back ring a little more. Too many cells to voice one by one.
-  const CRYSTAL = [69, 71, 74, 76, 78, 81, 83, 86, 88];
-  CRYSTAL.forEach((midi, k) => {
-    const wave = k / (CRYSTAL.length - 1);
-    const near = LATTICE.filter((c) => Math.abs(c.wave - wave) <= 0.5 / (CRYSTAL.length - 1));
-    const fill = near.reduce((n, c) => n + c.fill, 0) / Math.max(1, near.length);
-    const x = near.reduce((n, c) => n + c.at[0], 0) / Math.max(1, near.length);
-    bell(bus, {at: at(latticeStart(wave, fillSpeed)) + 0.04, midi, vel: 0.12 + 0.18 * fill, pan: panX(x), decay: 2.6});
-  });
+  // The lattice crystallises upward, one bell per cell as it fills; the denser cells toward the
+  // back ring a little more.
+  const CRYSTAL = [62, 64, 66, 69, 71, 74, 76, 78, 81, 83, 86, 88];
+  LATTICE.forEach((cell) =>
+    bell(bus, {
+      at: at(latticeStart(cell.wave, fillSpeed)) + 0.04,
+      midi: CRYSTAL[Math.round(cell.wave * (CRYSTAL.length - 1))],
+      vel: 0.09 + 0.15 * cell.fill,
+      pan: panX(cell.at[0]),
+      decay: 2.6,
+    }),
+  );
 };
 
 /** Sandbox.tsx 'place': hosts pop in, agents land round-robin (agentLanded), and each workspace
