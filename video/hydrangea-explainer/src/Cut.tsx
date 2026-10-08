@@ -46,7 +46,10 @@ const SceneFor: React.FC<{beat: Beat; cut: CutId; prev?: Beat; next?: Beat}> = (
       return <Sandbox cards={beat.cards} handOff={next?.id === 'layers'} />;
     case 'layers':
       // Dives out of the sandbox picture when it comes straight after it.
-      return <Sandbox cards={beat.cards} mode="layers" fromHosts={prev?.id === 'sandbox'} />;
+      return <Sandbox cards={beat.cards} mode="layers" fromHosts={prev?.id === 'sandbox'} handOff={next?.id === 'guard'} />;
+    case 'guard':
+      // Carries on from the layers stack, clearing its trace for the next action.
+      return <Sandbox cards={beat.cards} mode="guard" fromLayers={prev?.id === 'layers'} />;
     case 'end':
       return <End />;
   }

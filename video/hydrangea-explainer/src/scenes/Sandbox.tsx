@@ -10,10 +10,11 @@ import {DIAGRAM} from '../layout';
 import type {CaptionCard} from '../timeline';
 import {AgentBadge} from './common';
 
-// Two beats share this picture. 'place': agents are spread evenly across every machine, and the
+// Three beats share this picture. 'place': agents are spread evenly across every machine, and the
 // scratch workspaces they ask for (containers, VMs) are placed on whichever host suits the job.
 // 'layers': the view dives into one workspace to show one agent action observed at every layer,
-// from the shell down to the kernel.
+// from the shell down to the kernel. 'guard': on the same stack, the next action is a write the
+// kernel refuses, because the file is held by another agent.
 
 export type SandboxKind = 'container' | 'linux' | 'mac';
 export type HostId = 'laptop' | 'desktop' | 'server';
@@ -111,7 +112,7 @@ const EYE_X = STACK.x + STACK.w - PAD - 30;
 // One agent action, traced down the stack: what the agent asked for, the command the shell
 // ran, the program it started, and what that program did at the kernel. Each entry sits level
 // with the layer that saw it.
-type TraceKind = 'agent' | 'command' | 'process' | 'file' | 'network';
+type TraceKind = 'agent' | 'command' | 'process' | 'file' | 'network' | 'write';
 export const TRACE: {layer: number; kind: TraceKind; text: string; at: number; dy?: number}[] = [
   {layer: 0, kind: 'agent', text: 'push changes', at: 0.32},
   {layer: 1, kind: 'command', text: 'git push', at: 0.42},
@@ -123,6 +124,22 @@ export const TRACE_FLIGHT = 0.05;
 const TRACE_BOX = {x: 348, y: STACK.y, w: 252, h: STACK.h};
 const SPINE_X = TRACE_BOX.x + 24;
 const traceY = (e: (typeof TRACE)[number]) => rowMid(e.layer) + (e.dy ?? 0);
+
+// 'guard': the last trace clears (CLEAR), and the next action comes down the stack. Its write
+// drops from the program toward the kernel (ATTEMPT) and is stopped there (BLOCK): the kernel's
+// eye turns to a shield, the entry is marked blocked, and the reason follows (HELD).
+// Fractions of the 'guard' beat.
+export const CLEAR = {start: 0.02, end: 0.12};
+export const GUARD_TRACE: typeof TRACE = [
+  {layer: 0, kind: 'agent', text: 'edit api.ts', at: 0.18},
+  {layer: 1, kind: 'command', text: 'sed -i', at: 0.28},
+  {layer: 2, kind: 'process', text: 'sed', at: 0.38},
+  {layer: 3, kind: 'write', text: 'api.ts', at: 0.52, dy: -12},
+];
+export const ATTEMPT = {start: 0.43, end: 0.5};
+export const BLOCK = 0.5;
+export const HELD = 0.62;
+const ATTEMPT_X = STACK.x + STACK.w / 2 + 10;
 
 const SandboxIcon: React.FC<{kind: SandboxKind}> = ({kind}) => {
   const common = {fill: 'none', stroke: color.ink, strokeWidth: 1.6, strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const};
@@ -205,46 +222,115 @@ const EyeTap: React.FC<{at: Point; lit: number; frame: number}> = ({at, lit, fra
 };
 
 /** One trace entry: what kind of event it was, and what it touched. */
-const TraceEntry: React.FC<{y: number; kind: TraceKind; text: string; appear: number}> = ({y, kind, text, appear}) => {
+const TraceEntry: React.FC<{y: number; kind: TraceKind; text: string; appear: number; blocked?: number}> = ({y, kind, text, appear, blocked = 0}) => {
   const w = kind.length * 6.4 + 16;
+  // A refused entry turns pink and gains a 'blocked' pill after its text.
+  const tone = blocked > 0.5 ? color.pink : color.accent;
+  const pillX = w + 8 + text.length * 7.3 + 10;
+  const pillW = 'blocked'.length * 6.4 + 16;
   return (
     <g opacity={appear} transform={`translate(${(1 - appear) * 10} 0)`}>
-      <circle cx={SPINE_X} cy={y} r={4.5} fill={color.accent} />
+      <circle cx={SPINE_X} cy={y} r={4.5} fill={tone} />
       <g transform={`translate(${SPINE_X + 14} ${y})`}>
-        <rect y={-9} width={w} height={18} rx={9} fill={color.panel2} stroke={color.accent} strokeOpacity={0.35} />
-        <text x={w / 2} y={3.6} textAnchor="middle" fontFamily={font.mono} fontSize={10} fill={color.accentDeep}>
+        <rect y={-9} width={w} height={18} rx={9} fill={color.panel2} stroke={tone} strokeOpacity={0.35} />
+        <text x={w / 2} y={3.6} textAnchor="middle" fontFamily={font.mono} fontSize={10} fill={blocked > 0.5 ? color.pink : color.accentDeep}>
           {kind}
         </text>
         <text x={w + 8} y={4.2} fontFamily={font.mono} fontSize={12} fill={color.ink}>
           {text}
         </text>
+        {blocked > 0 ? (
+          <g opacity={blocked} transform={`translate(${pillX + (1 - blocked) * 6} 0)`}>
+            <rect y={-9} width={pillW} height={18} rx={9} fill={color.pink} />
+            <text x={pillW / 2} y={3.6} textAnchor="middle" fontFamily={font.mono} fontSize={10} fill="#fff">
+              blocked
+            </text>
+          </g>
+        ) : null}
       </g>
     </g>
+  );
+};
+
+/** The kernel's eye turned guard: a shield barred across, sending one ring off as it closes. */
+const ShieldTap: React.FC<{at: Point; on: number; ring: number}> = ({at, on, ring}) => (
+  <g transform={`translate(${at[0]} ${at[1]})`} opacity={on}>
+    {ring > 0 && ring < 1 ? <circle r={13 + ring * 14} fill="none" stroke={color.pink} strokeWidth={1.4} opacity={(1 - ring) * 0.6} /> : null}
+    <circle r={13} fill={color.panel} stroke={color.pink} strokeWidth={1.3} />
+    <path d="M0 -7.5l6 2.4v4.1c0 3.8-2.6 6.6-6 7.8-3.4-1.2-6-4-6-7.8v-4.1z" fill={color.pink} fillOpacity={0.15} stroke={color.pink} strokeWidth={1.4} strokeLinejoin="round" />
+    <path d="M-2.8 0.2h5.6" stroke={color.pink} strokeWidth={1.6} strokeLinecap="round" />
+  </g>
+);
+
+/** A small padlock, drawn about its centre. */
+const Padlock: React.FC<{at: Point}> = ({at}) => (
+  <g transform={`translate(${at[0]} ${at[1]})`} fill="none" stroke={color.inkSoft} strokeWidth={1.3} strokeLinejoin="round">
+    <path d="M-3 -1.5v-2.2a3 3 0 0 1 6 0v2.2" strokeLinecap="round" />
+    <rect x={-4.6} y={-1.5} width={9.2} height={7} rx={1.6} fill={color.panel2} />
+  </g>
+);
+
+/** One action's trace: a dotted spine reaching down its entries, each flown in from the eye of
+ *  the layer that saw it. `blocked` marks the last entry as refused. */
+const Trace: React.FC<{
+  entries: typeof TRACE;
+  p: (from: number, to: number, easing?: (t: number) => number) => number;
+  t: (x: number) => number;
+  blocked?: number;
+}> = ({entries, p, t, blocked = 0}) => {
+  const first = traceY(entries[0]);
+  const last = traceY(entries[entries.length - 1]);
+  const reach = p(t(entries[0].at), t(entries[entries.length - 1].at));
+  return (
+    <>
+      <line x1={SPINE_X} y1={first} x2={SPINE_X} y2={first + (last - first) * reach} stroke={color.accent} strokeWidth={1.5} strokeDasharray="2 5" strokeLinecap="round" opacity={0.6} />
+      {entries.map((e, i) => {
+        const y = traceY(e);
+        const from: Point = e.layer === 0 ? [STACK.x + STACK.w - PAD, rowMid(0)] : [EYE_X + 14, rowMid(e.layer)];
+        const k = p(t(e.at) - TRACE_FLIGHT, t(e.at), ease);
+        const inFlight = k > 0 && k < 1;
+        return (
+          <g key={`trace-${i}`}>
+            {inFlight ? (
+              <circle cx={from[0] + (SPINE_X - from[0]) * k} cy={from[1] + (y - from[1]) * k} r={4} fill={color.accent} opacity={Math.min(1, Math.sin(k * Math.PI) * 2.5)} />
+            ) : null}
+            <TraceEntry y={y} kind={e.kind} text={e.text} appear={p(t(e.at), t(e.at) + 0.04)} blocked={i === entries.length - 1 ? blocked : 0} />
+          </g>
+        );
+      })}
+    </>
   );
 };
 
 /**
  * `mode` picks the beat. In 'layers', `fromHosts` opens on the finished 'place' picture and dives
  * out of it (when that beat came just before); otherwise the stack is there from the start.
- * `handOff` blanks the diagram once 'place' ends, so the 'layers' beat that opens on the same
- * picture takes over with a cut instead of two blended copies flashing.
+ * 'guard' always opens on the finished stack; `fromLayers` starts it with the last trace still
+ * showing, which then clears. `handOff` blanks the diagram once the beat ends, so the next beat
+ * opening on the same picture takes over with a cut instead of two blended copies flashing.
  */
-export const Sandbox: React.FC<{cards: CaptionCard[]; mode?: 'place' | 'layers'; fromHosts?: boolean; handOff?: boolean}> = ({
-  cards,
-  mode = 'place',
-  fromHosts = false,
-  handOff = false,
-}) => {
+export const Sandbox: React.FC<{
+  cards: CaptionCard[];
+  mode?: 'place' | 'layers' | 'guard';
+  fromHosts?: boolean;
+  fromLayers?: boolean;
+  handOff?: boolean;
+}> = ({cards, mode = 'place', fromHosts = false, fromLayers = false, handOff = false}) => {
   const frame = useCurrentFrame();
   const length = useSceneLength();
   const p = useProgress();
   const pop = usePop();
-  const layers = mode === 'layers';
+  const guard = mode === 'guard';
+  const layers = mode === 'layers' || guard;
+  // In 'guard' the stack is drawn as 'layers' left it: every layer up, every eye open.
+  const lp: typeof p = (...args) => (guard ? 1 : p(...args));
+  const cleared = !guard ? 0 : fromLayers ? p(CLEAR.start, CLEAR.end) : 1;
+  const blocked = guard ? p(BLOCK, BLOCK + 0.04) : 0;
   // In 'layers' the hosts are drawn as 'place' left them: everything arrived and settled.
   const hp: typeof p = (...args) => (layers ? 1 : p(...args));
   const hpop: typeof pop = (...args) => (layers ? 1 : pop(...args));
-  const diving = layers && fromHosts;
-  const shift = layers && !fromHosts ? NO_DIVE_SHIFT : 0;
+  const diving = mode === 'layers' && fromHosts;
+  const shift = mode === 'layers' && !fromHosts ? NO_DIVE_SHIFT : 0;
   const t = (x: number) => x - shift;
   const dive = !layers ? 0 : fromHosts ? p(DIVE.start, DIVE.end, ease) : 1;
   const target = WORKSPACES[DIVE_INTO];
@@ -252,13 +338,13 @@ export const Sandbox: React.FC<{cards: CaptionCard[]; mode?: 'place' | 'layers';
   const focus: Point = [tx + TILE.w / 2, ty + TILE.h / 2];
   const zoom = 1 + 2.2 * dive;
   const hostView = !layers ? 1 : diving ? 1 - p(DIVE.start + 0.04, DIVE.end) : 0;
-  const stack = !layers ? 0 : diving ? p(DIVE.start + 0.05, DIVE.end + 0.03, ease) : p(0, 0.12, ease);
+  const stack = !layers ? 0 : guard ? 1 : diving ? p(DIVE.start + 0.05, DIVE.end + 0.03, ease) : p(0, 0.12, ease);
   // Unique per player: the web embed can put several on one page.
   const clipId = `sandbox-dive-${useId().replace(/[^a-zA-Z0-9]/g, '')}`;
   const inset = -60 + 76 * dive;
 
   return (
-    <SceneShell fadeIn={diving ? 0 : undefined}>
+    <SceneShell fadeIn={diving || (guard && fromLayers) ? 0 : undefined}>
       <Caption cards={cards} />
       <Stage opacity={handOff && frame >= length ? 0 : 1}>
         {/* The zoom stays inside the diagram's box rather than spilling over the caption, with
@@ -380,10 +466,12 @@ export const Sandbox: React.FC<{cards: CaptionCard[]; mode?: 'place' | 'layers';
             <g transform={`translate(${STACK.x + STACK.w / 2} ${STACK.y + STACK.h / 2}) scale(${0.9 + 0.1 * stack}) translate(${-STACK.x - STACK.w / 2} ${-STACK.y - STACK.h / 2})`}>
               <rect x={STACK.x} y={STACK.y} width={STACK.w} height={STACK.h} rx={18} fill={color.panel} stroke={color.accent} strokeWidth={1.5} strokeDasharray="6 5" />
               {LAYERS.map((name, i) => {
-                const appear = p(t(DIVE.end) - 0.01 + i * 0.03, t(DIVE.end) + 0.07 + i * 0.03);
+                const appear = lp(t(DIVE.end) - 0.01 + i * 0.03, t(DIVE.end) + 0.07 + i * 0.03);
                 // A layer's eye opens when it sees its first event of the action.
                 const first = TRACE.find((e) => e.layer === i);
-                const lit = i === 0 || !first ? 0 : p(t(first.at) - 0.01, t(first.at) + 0.02);
+                const lit = i === 0 || !first ? 0 : lp(t(first.at) - 0.01, t(first.at) + 0.02);
+                // In 'guard' the kernel's eye becomes a shield as it refuses the write.
+                const shield = guard && i === LAYERS.length - 1 ? blocked : 0;
                 return (
                   <g key={name} opacity={appear}>
                     <rect x={STACK.x + PAD} y={rowTop(i)} width={STACK.w - PAD * 2} height={ROW_H} rx={12} fill={color.accent} fillOpacity={0.03 + i * 0.035} />
@@ -391,10 +479,38 @@ export const Sandbox: React.FC<{cards: CaptionCard[]; mode?: 'place' | 'layers';
                     <text x={STACK.x + PAD + (i === 0 ? 56 : 20)} y={rowMid(i) + 6} fontFamily={font.sans} fontWeight={600} fontSize={17} fill={color.ink}>
                       {name}
                     </text>
-                    {i > 0 ? <EyeTap at={[EYE_X, rowMid(i)]} lit={lit} frame={frame} /> : null}
+                    {i > 0 && shield < 1 ? (
+                      <g opacity={1 - shield}>
+                        <EyeTap at={[EYE_X, rowMid(i)]} lit={lit} frame={frame} />
+                      </g>
+                    ) : null}
+                    {shield > 0 ? <ShieldTap at={[EYE_X, rowMid(i)]} on={shield} ring={p(BLOCK, BLOCK + 0.1)} /> : null}
                   </g>
                 );
               })}
+              {/* The write, dropping from the program toward the kernel and stopped at its edge. */}
+              {guard
+                ? (() => {
+                    const k = p(ATTEMPT.start, ATTEMPT.end, Easing.in(Easing.quad));
+                    const recoil = p(BLOCK, BLOCK + 0.06);
+                    const fromY = rowMid(2);
+                    const wallY = rowTop(3) - ROW_GAP / 2;
+                    const y = fromY + (wallY - 6 - fromY) * k - 10 * recoil;
+                    const wall = p(BLOCK - 0.005, BLOCK + 0.03) * (1 - 0.6 * p(BLOCK + 0.12, BLOCK + 0.24));
+                    const tone = blocked > 0 ? color.pink : color.accent;
+                    return (
+                      <g>
+                        {wall > 0 ? <rect x={STACK.x + PAD + 8} y={wallY - 1.5} width={STACK.w - PAD * 2 - 16} height={3} rx={1.5} fill={color.pink} opacity={wall} /> : null}
+                        {k > 0 && recoil < 1 ? (
+                          <g opacity={Math.min(1, k * 4) * (1 - recoil)}>
+                            <circle cx={ATTEMPT_X} cy={y} r={9} fill={tone} opacity={0.18} />
+                            <circle cx={ATTEMPT_X} cy={y} r={4.5} fill={tone} />
+                          </g>
+                        ) : null}
+                      </g>
+                    );
+                  })()
+                : null}
             </g>
             {/* The trace: one action, followed from the agent down to the kernel. */}
             <rect x={TRACE_BOX.x} y={TRACE_BOX.y} width={TRACE_BOX.w} height={TRACE_BOX.h} rx={18} fill={color.panel} stroke={color.line} />
@@ -402,26 +518,23 @@ export const Sandbox: React.FC<{cards: CaptionCard[]; mode?: 'place' | 'layers';
             {LAYERS.map((name, i) => (
               <rect key={`band-${name}`} x={TRACE_BOX.x + PAD} y={rowTop(i)} width={TRACE_BOX.w - PAD * 2} height={ROW_H} rx={12} fill={color.accent} fillOpacity={0.015 + i * 0.02} />
             ))}
-            {(() => {
-              const first = traceY(TRACE[0]);
-              const last = traceY(TRACE[TRACE.length - 1]);
-              const reach = p(t(TRACE[0].at), t(TRACE[TRACE.length - 1].at));
-              return <line x1={SPINE_X} y1={first} x2={SPINE_X} y2={first + (last - first) * reach} stroke={color.accent} strokeWidth={1.5} strokeDasharray="2 5" strokeLinecap="round" opacity={0.6} />;
-            })()}
-            {TRACE.map((e, i) => {
-              const y = traceY(e);
-              const from: Point = e.layer === 0 ? [STACK.x + STACK.w - PAD, rowMid(0)] : [EYE_X + 14, rowMid(e.layer)];
-              const k = p(t(e.at) - TRACE_FLIGHT, t(e.at), ease);
-              const inFlight = k > 0 && k < 1;
-              return (
-                <g key={`trace-${i}`}>
-                  {inFlight ? (
-                    <circle cx={from[0] + (SPINE_X - from[0]) * k} cy={from[1] + (y - from[1]) * k} r={4} fill={color.accent} opacity={Math.min(1, Math.sin(k * Math.PI) * 2.5)} />
-                  ) : null}
-                  <TraceEntry y={y} kind={e.kind} text={e.text} appear={p(t(e.at), t(e.at) + 0.04)} />
+            {cleared < 1 ? (
+              <g opacity={1 - cleared} transform={`translate(0 ${-8 * cleared})`}>
+                <Trace entries={TRACE} p={lp} t={t} />
+              </g>
+            ) : null}
+            {guard ? (
+              <>
+                <Trace entries={GUARD_TRACE} p={p} t={(x) => x} blocked={blocked} />
+                {/* Why it was refused: the file is held by another agent. */}
+                <g opacity={p(HELD, HELD + 0.05)} transform={`translate(${(1 - p(HELD, HELD + 0.05)) * 8} 0)`}>
+                  <Padlock at={[SPINE_X + 22, rowMid(3) + 12]} />
+                  <text x={SPINE_X + 34} y={rowMid(3) + 16} fontFamily={font.mono} fontSize={11} fill={color.inkSoft}>
+                    held by another agent
+                  </text>
                 </g>
-              );
-            })}
+              </>
+            ) : null}
           </g>
         ) : null}
       </Stage>

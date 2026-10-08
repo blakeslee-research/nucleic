@@ -490,6 +490,33 @@ const layers = (bus: Bus, s: Scene) => {
   sandbox.TRACE.forEach((e, i) => bell(bus, {at: at(f(e.at)), midi: TRACE_NOTE[i], vel: 0.22, pan: panX(468), decay: 2.2, bright: 0.45}));
 };
 
+/** Sandbox.tsx 'guard': the last trace clears (CLEAR), the next action steps down the stack
+ *  (GUARD_TRACE), its write drops toward the kernel (ATTEMPT) and is refused (BLOCK), and the
+ *  reason appears (HELD). The refusal is a soft knock and a darker chord, not an alert. */
+const guard = (bus: Bus, s: Scene) => {
+  const {p, at, end} = timing(s);
+  const traced = p(sandbox.GUARD_TRACE[0].at, sandbox.ATTEMPT.end);
+  // The layers bed carries on, then darkens to a held, quieter chord once the write is stopped.
+  bed(bus, [31, 38, 45, 47, 54], s.start, at(sandbox.BLOCK), (t) => 1100 + 500 * traced(t));
+  bed(bus, [29, 36, 43, 48, 52], at(sandbox.BLOCK), end, () => 650, {level: () => 0.85});
+  // The same descending steps as the layers trace, stopping short of the kernel.
+  const STEP = [74, 69, 66];
+  sandbox.GUARD_TRACE.slice(0, 3).forEach((e, i) => bell(bus, {at: at(e.at), midi: STEP[i], vel: 0.2, pan: panX(468), decay: 2, bright: 0.45}));
+  // The write falling toward the kernel, cut off where it meets the wall.
+  glide(bus, {
+    at: at(sandbox.ATTEMPT.start),
+    dur: (sandbox.ATTEMPT.end - sandbox.ATTEMPT.start) * s.len,
+    midi: (u) => 62 - 5 * u * u,
+    amp: (u) => Math.min(1, u * 3),
+    pan: () => panX(192),
+    vel: 0.12,
+    tail: 0.05,
+  });
+  thud(bus, {at: at(sandbox.BLOCK), vel: 0.24, pan: panX(192), midi: 31});
+  bell(bus, {at: at(sandbox.BLOCK) + 0.04, midi: 55, vel: 0.14, pan: panX(468), decay: 2.4, bright: 0.3});
+  pluck(bus, {at: at(sandbox.HELD) + 0.03, midi: 62, vel: 0.1, pan: panX(468), decay: 0.9, bright: 0.3});
+};
+
 /** End.tsx: the mark blooms (0.02–0.4), "Hydrangea" rises (0.14), the line (0.26), the maker's
  *  mark (0.46). */
 const endCard = (bus: Bus, s: Scene) => {
@@ -523,5 +550,6 @@ export const SCENES: Record<SceneId, (bus: Bus, s: Scene) => void> = {
   whole,
   sandbox: place,
   layers,
+  guard,
   end: endCard,
 };
