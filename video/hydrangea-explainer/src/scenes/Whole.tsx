@@ -23,16 +23,19 @@ const H = (R * Math.sqrt(3)) / 2;
  * A cell of the flat-topped grid by column `c` (from the front) and its centre's height in
  * half-steps `h` from y = 200: even columns sit on odd half-steps and odd columns on even ones.
  */
-const hex = (c: number, h: number): Point => [330 + c * 1.5 * R, 200 + h * H];
+const hex = (c: number, h: number): Point => [324 + c * 1.5 * R, 200 + h * H];
+// Roughly a circle with its lower-front quarter cut away: the front and crown above the cut, a
+// smooth rounded back, the lower back filled in, and the stem tapering to a point at the cut's
+// inner corner.
 const CELLS: Point[] = [
-  hex(0, -1), hex(0, 1), // the front
-  hex(1, -2), hex(1, 0), hex(1, 2),
-  hex(2, -3), hex(2, -1), hex(2, 1), // the crown
-  hex(3, -2), hex(3, 0), hex(3, 2),
-  hex(4, -3), hex(4, -1), hex(4, 1), hex(4, 3), hex(4, 5), // the stem dropping from the back half
-  hex(5, 0), hex(5, 4), // the back, and the small lobe tucked in beside the stem
+  hex(0, -1), // the front
+  hex(1, -2), hex(1, 0),
+  hex(2, -3), hex(2, -1),
+  hex(3, -4), hex(3, -2), hex(3, 0), hex(3, 2), hex(3, 4), // the crown down to the stem's point
+  hex(4, -3), hex(4, -1), hex(4, 1), hex(4, 3),
+  hex(5, -2), hex(5, 0), hex(5, 2), // the rounded back
 ];
-const FILL = [0, 0.02, 0.04, 0.06, 0.04, 0.08, 0.1, 0.08, 0.14, 0.18, 0.16, 0.24, 0.28, 0.3, 0.34, 0.38, 0.5, 0.6];
+const FILL = [0, 0.03, 0.05, 0.07, 0.09, 0.12, 0.16, 0.2, 0.24, 0.28, 0.3, 0.34, 0.38, 0.42, 0.48, 0.54, 0.6];
 
 /** `wave` (0 for the first cell, 1 for the last) times each cell's fill as a sweep from the front. */
 export const LATTICE: {at: Point; fill: number; wave: number}[] = CELLS.map((at, i) => ({
@@ -41,11 +44,12 @@ export const LATTICE: {at: Point; fill: number; wave: number}[] = CELLS.map((at,
   wave: i / (CELLS.length - 1),
 }));
 
-// Each row lands on the front cell's matching edge: upper-left vertex, left vertex, lower-left vertex.
+// The rows land along the front's underside, where the quarter is cut away: the front cell's
+// left and lower-left vertices, and the lower-left vertex of the cell behind it.
 const ENDS: Point[] = [
-  [CELLS[0][0] - R / 2, CELLS[0][1] - H],
   [CELLS[0][0] - R, CELLS[0][1]],
   [CELLS[0][0] - R / 2, CELLS[0][1] + H],
+  [CELLS[2][0] - R / 2, CELLS[2][1] + H],
 ];
 
 /** When a cell starts filling: a 0.4-long sweep from the front to the back. */
