@@ -15,7 +15,8 @@ public enum CloudPurposeClassifierMode: String, CaseIterable, Sendable, Identifi
     case automatic
     /// Pin the GPT lane (`gpt-6-luna`).
     case luna
-    /// Pin the Claude lane (`claude-haiku-4-5`).
+    /// Pin the Claude lane (`claude-haiku-5-5`). The raw value names the family rather than a
+    /// version, so a stored choice survives the next Haiku bump.
     case haiku
 
     public static let storageKey = "nucleic.intelligenceCloudClassifier"
@@ -27,7 +28,7 @@ public enum CloudPurposeClassifierMode: String, CaseIterable, Sendable, Identifi
         case .off: return "Off"
         case .automatic: return "Automatic (prefers GPT-6 Luna)"
         case .luna: return "GPT-6 Luna"
-        case .haiku: return "Haiku 4.5"
+        case .haiku: return "Haiku 5.5"
         }
     }
 
@@ -76,13 +77,16 @@ public struct CloudPurposeModel: Sendable, Equatable {
     public let sku: String
     public let backend: BackendID
     public let executable: String
-    /// The model argument the CLI itself takes — an alias for Claude Code, the SKU for Codex.
+    /// The model argument the CLI itself takes. Both lanes pass the full SKU: Claude Code's
+    /// `haiku` alias resolves to whichever Haiku the installed CLI knows, and the agent images
+    /// install it `@latest` at build time, so an older image would quietly answer on Haiku 4.5.
     public let cliModel: String
 
     public static let luna = CloudPurposeModel(
         sku: "gpt-6-luna", backend: .codex, executable: "codex", cliModel: "gpt-6-luna")
     public static let haiku = CloudPurposeModel(
-        sku: "claude-haiku-4-5", backend: .claudeCode, executable: "claude", cliModel: "haiku")
+        sku: "claude-haiku-5-5", backend: .claudeCode, executable: "claude",
+        cliModel: "claude-haiku-5-5")
 }
 
 /// The seam the layered classifier consumes, so tests can stand in for the cloud lane without

@@ -178,6 +178,13 @@ import Testing
         }
     }
 
+    /// Haiku 5.5 is a picker model and the small-task lane (cloud classification, agent-mode
+    /// intelligence), deliberately not a route: it hasn't been scored against the matrix's
+    /// competence numbers, so the router must not pick it on its own.
+    @Test func haiku55IsNeverRouted() {
+        #expect(!IntelligenceRouter.routedModels.contains("claude-haiku-5-5"))
+    }
+
     /// Haiku is currently unused by the matrix; this stays as a forward guard so a future
     /// edit can't put it anywhere it couldn't carry the work.
     @Test func haikuOnlyOnLightReviewAndWritingCells() {

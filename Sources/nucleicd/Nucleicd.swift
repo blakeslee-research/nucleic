@@ -38,7 +38,7 @@ import FoundationNetworking
 ///                                  (default — delegate to AFM-capable mesh devices), "agent"
 ///                                  (one-shot `claude -p` on a small SKU), or "heuristic".
 ///                                  Overrides the `nucleic.runner.intelligenceMode` default
-///   NUCLEIC_RUNNER_INTELLIGENCE_MODEL  the agent mode's model SKU (default "haiku")
+///   NUCLEIC_RUNNER_INTELLIGENCE_MODEL  the agent mode's model SKU (default "claude-haiku-5-5")
 ///   NUCLEIC_RUNNER_CONTROL_PORT    control endpoint port (default 9200). The endpoint
 ///                                  (GET /pairing one-shot + GET /health) starts automatically
 ///                                  in pool/container mode; setting this env starts it on a
@@ -136,7 +136,7 @@ struct Nucleicd {
             .flatMap(RunnerIntelligenceMode.init(rawValue:)) ?? RunnerSettings.intelligenceMode
         switch intelligenceMode {
         case .agent:
-            let model = env["NUCLEIC_RUNNER_INTELLIGENCE_MODEL"] ?? "haiku"
+            let model = env["NUCLEIC_RUNNER_INTELLIGENCE_MODEL"] ?? "claude-haiku-5-5"
             store.intelligence = DelegatedIntelligenceProvider.agent(model: model)
             log("intelligence: agent (claude, model \(model))")
         case .mesh:

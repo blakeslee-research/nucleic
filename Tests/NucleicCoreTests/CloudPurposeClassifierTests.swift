@@ -68,6 +68,15 @@ import Testing
         #expect(CloudPurposeClassifierMode.luna.resolvedModel(connected: [.claudeCode]) == .haiku)
     }
 
+    /// The Claude lane names the full SKU rather than the CLI's `haiku` alias, which an older
+    /// Claude Code would still resolve to Haiku 4.5.
+    @Test func claudeLaneRunsOnHaiku55ByFullSKU() {
+        #expect(CloudPurposeModel.haiku.sku == "claude-haiku-5-5")
+        #expect(CloudPurposeModel.haiku.cliModel == "claude-haiku-5-5")
+        #expect(BackendID.forModel(CloudPurposeModel.haiku.sku) == .claudeCode)
+        #expect(IntelligenceRouter.costTier(of: CloudPurposeModel.haiku.sku) == 0)
+    }
+
     @Test func laneStaysOffWithoutAConnectedProviderOrAnOptIn() {
         #expect(CloudPurposeClassifierMode.automatic.resolvedModel(connected: []) == nil)
         #expect(CloudPurposeClassifierMode.automatic.resolvedModel(connected: [.grok]) == nil)

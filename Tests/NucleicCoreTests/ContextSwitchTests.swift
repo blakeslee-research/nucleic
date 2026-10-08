@@ -506,7 +506,7 @@ struct ContextSwitchTests {
     private func cloudVerdict(_ purpose: PromptPurpose) -> PurposeVerdict {
         PurposeVerdict(
             purpose: purpose, confidence: .high, source: .cloud,
-            reason: "claude-haiku-4-5: cloud")
+            reason: "claude-haiku-5-5: cloud")
     }
 
     @Test func confidentAFMReplyVerdictKeepsTheProseOffTheNetwork() async {

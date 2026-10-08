@@ -37,7 +37,7 @@ public struct AgentCLIIntelligenceBackend: IntelligenceGenerationBackend {
     /// Serializes CLI invocations (and orders a backlog by the wire priority).
     private let queue: AFMRequestQueue
 
-    public init(executable: String = "claude", model: String = "haiku") {
+    public init(executable: String = "claude", model: String = "claude-haiku-5-5") {
         self.executable = executable
         self.model = model
         self.queue = AFMRequestQueue(maxConcurrent: 1)
@@ -235,7 +235,7 @@ public struct DelegatedIntelligenceProvider: IntelligenceProviding {
     /// Mode `agent` (the doc's `AgentIntelligenceProvider`): a small/cheap agent SKU behind
     /// strict prompt templates.
     public static func agent(
-        executable: String = "claude", model: String = "haiku"
+        executable: String = "claude", model: String = "claude-haiku-5-5"
     ) -> DelegatedIntelligenceProvider {
         DelegatedIntelligenceProvider(
             backend: AgentCLIIntelligenceBackend(executable: executable, model: model))
