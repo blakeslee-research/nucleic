@@ -199,12 +199,22 @@ const healScene = (bus: Bus, s: Scene) => {
   const takeOver = p(0.5, 0.58);
   const server = MESH.server.at;
   const laptop = MESH.laptop.at;
-  // The failure is told by the harmony rather than by alerts: Em while the laptop fades, a
-  // quieter, darker C once it's flagged offline (the only sign of the dropped link), and home to
-  // D as the server picks the session up.
+  // The failure is told mostly by the harmony rather than by alerts: Em while the laptop fades,
+  // a quieter, darker C once it's flagged offline, and home to D as the server picks the
+  // session up.
   bed(bus, [40, 47, 50, 54, 55], s.start, at(D), (t) => 1000 - 400 * dead(t));
   bed(bus, [36, 43, 52, 55, 59], at(D), at(0.5), () => 520, {level: () => 0.8});
   bed(bus, [38, 45, 54, 57, 64, 66], at(0.5), end, (t) => 700 + 900 * takeOver(t));
+
+  // Flagged offline (the amber badge popping onto the server–laptop link): a soft, muted
+  // two-note fall from the laptop's own pitch to a fourth below, at the badge, with the link's
+  // tone fading out beneath it as its lines go dotted. Gentle intervals, low and dark, so it
+  // reads as "disconnected" rather than an alarm.
+  const linkX = panX((server[0] + laptop[0]) / 2);
+  const flagAt = at(D) + 0.06;
+  bell(bus, {at: flagAt, midi: NOTE.laptop - 12, vel: 0.17, pan: linkX, decay: 1.6, bright: 0.25});
+  bell(bus, {at: flagAt + 0.2, midi: NOTE.laptop - 17, vel: 0.13, pan: linkX, decay: 2.2, bright: 0.2});
+  glide(bus, {at: flagAt, dur: 0.16 * span, midi: (u) => NOTE.laptop - 24 - 2 * inOut(u), amp: (u) => (1 - u) ** 2, pan: () => linkX, vel: 0.08, tail: 0.2});
 
   // The laptop's battery gives out: one low note slipping down an octave as its screen dies.
   glide(bus, {at: at(0.16), dur: 0.12 * span, midi: (u) => NOTE.laptop - 12 - 12 * inOut(u), amp: (u) => (1 - u) ** 1.5, pan: () => panX(laptop[0]), vel: 0.1, tail: 0.1});
