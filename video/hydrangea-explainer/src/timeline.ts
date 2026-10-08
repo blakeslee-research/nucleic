@@ -101,7 +101,7 @@ export const cuts: Record<CutId, Beat[]> = {
       id: 'guard',
       seconds: fit('6:15'),
       cards: [LINES.guard],
-      vo: "Agents are free to work, with safety built in: a change they shouldn't make stops in the kernel, and the rest carries on.",
+      vo: "Agents are free to work, with safety built in: Hydrangea stops a change they shouldn't make, and lets the rest carry on.",
     },
     {
       id: 'closing',
