@@ -343,18 +343,22 @@ const scaleScene = (bus: Bus, s: Scene) => {
   scaleTraffic(bus, s, live, cam, () => 0, 0);
 };
 
-/** Scale.tsx 'outage' (OUTAGE): the fleet splits into three sites, agents appear, one site goes
- *  dark, its agents move to the middle site and land. */
+/** Scale.tsx 'outage' (OUTAGE): the fleet splits into three regions, agents appear, one VM fails
+ *  and its agent hops to a neighbour, then a whole region goes dark and its agents move to the
+ *  middle region and land. */
 const outage = (bus: Bus, s: Scene) => {
   const {p, at, end} = timing(s);
   const O = scale.OUTAGE;
+  // Every agent that moves lands at the end of its own move; the bed resolves on the last.
+  const movers = scale.AGENTS.flatMap((a, i) => (a.move && a.to !== undefined ? [{a, i, move: a.move, to: a.to}] : []));
+  const landed = Math.max(...movers.map((m) => m.move[1]));
   const split = p(O.split[0], O.split[1]);
   const dark = p(O.dark[0], O.dark[1]);
   const cam = () => ({x: scale.END.x, s: scale.END.s});
   const sx = (x: number) => 320 + scale.END.s * (x - scale.END.x);
-  bed(bus, [40, 47, 54, 55, 62], s.start, at(O.landed), (t) => 1800 - 1000 * dark(t), {width: 1, level: (t) => 1 - 0.3 * dark(t)});
-  bed(bus, [43, 50, 54, 59, 62], at(O.landed), end, (t) => lerp(1100, 1800, p(O.landed, 1)(t)), {width: 1});
-  // One held tone per data center, placed where it sits; the lost one goes out with its lights.
+  bed(bus, [40, 47, 54, 55, 62], s.start, at(landed), (t) => 1800 - 1000 * dark(t), {width: 1, level: (t) => 1 - 0.3 * dark(t)});
+  bed(bus, [43, 50, 54, 59, 62], at(landed), end, (t) => lerp(1100, 1800, p(landed, 1)(t)), {width: 1});
+  // One held tone per region, placed where it sits; the lost one goes out with its lights.
   const SITE = [64, 71, 78];
   [0, 1, 2].forEach((site) => {
     const xs = scale.FLEET.filter((pt) => scale.siteOf(pt) === site).map((pt) => pt[0]);
@@ -374,23 +378,27 @@ const outage = (bus: Bus, s: Scene) => {
   const AGENT_NOTE = [69, 71, 74, 76, 78];
   const spot = (vm: number) => sx(scale.FLEET[vm][0] + 34);
   scale.AGENTS.forEach((a, i) => pluck(bus, {at: at(O.agents + i * 0.02) + LAND, midi: AGENT_NOTE[i], vel: 0.13, pan: panX(spot(a.vm)), decay: 0.5}));
+  // The mild failure: a soft knock where the one VM drops out.
+  thud(bus, {at: at(O.vmFail[0]), vel: 0.14, pan: panX(sx(scale.FLEET[scale.FAILED_VM][0])), midi: 36});
   const lostX = sx(scale.FLEET.filter((pt) => scale.siteOf(pt) === scale.LOST)[0][0] + 100);
   thud(bus, {at: at(O.dark[0]), vel: 0.26, pan: panX(lostX), midi: 31});
-  // The two stranded agents glide across to the middle site and land on the G chord.
-  scale.AGENTS.forEach((a, i) => {
-    if (a.to === undefined) return;
-    const target = [74, 71][i - 3] ?? 74;
+  // Each moving agent glides to its new VM and lands: the hop off the failed VM first, then
+  // the two stranded agents crossing to the middle region on the G chord.
+  const TARGET: Record<number, number> = {2: 71, 3: 74, 4: 71};
+  movers.forEach(({a, i, move, to}) => {
     glide(bus, {
-      at: at(O.move[0]),
-      dur: (O.move[1] - O.move[0]) * s.len,
-      midi: (u) => lerp(AGENT_NOTE[i], target, scale.panEase(u)) - 12,
+      at: at(move[0]),
+      dur: (move[1] - move[0]) * s.len,
+      midi: (u) => lerp(AGENT_NOTE[i], TARGET[i] ?? 74, scale.panEase(u)) - 12,
       amp: (u) => visible(u, 2),
-      pan: (u) => panX(lerp(spot(a.vm), spot(a.to!), scale.panEase(u))),
+      pan: (u) => panX(lerp(spot(a.vm), spot(to), scale.panEase(u))),
       vel: 0.18,
       tail: 0.25,
     });
   });
-  ok(bus, at(O.landed) + 0.04, 79, 0);
+  // A small tick for the single hop, the full one when the region's agents are safe.
+  movers.filter((m) => m.move[1] < landed).forEach((m) => ok(bus, at(m.move[1]) + 0.04, 76, 0));
+  ok(bus, at(landed) + 0.04, 79, 0);
   scaleTraffic(bus, s, () => 1, cam, dark, s.prev?.id === 'scale' ? Math.round(s.prev.seconds * FPS) : 0);
 };
 

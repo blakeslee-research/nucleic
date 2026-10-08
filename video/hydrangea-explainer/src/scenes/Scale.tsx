@@ -12,8 +12,9 @@ import {AgentBadge, CopyBadge} from './common';
 
 // Two beats share this picture. 'grow' picks up exactly where the Boundary scene ends, in the
 // same mesh coordinates, then pans over to the cloud while the cloud's box widens into a fleet
-// of VMs. 'outage' opens on that finished fleet, splits it into three data centers, and takes
-// one of them down while its agents move to the others.
+// of VMs. 'outage' opens on that finished fleet, splits it into three regions, then shows the
+// range of failures it rides out: first one VM fails and its agent hops to a neighbour, then a
+// whole region goes dark and its agents move to another region.
 
 // Camera as (point at the stage centre, scale). The start matches Boundary's resting transform.
 export const START = {x: 320 + (320 - CENTER[0]) / SCALE, y: 203 + (203 - CENTER[1]) / SCALE, s: SCALE};
@@ -45,7 +46,7 @@ export const arriveAt = (pt: Point) => (isOriginal(pt) ? -1 : 0.26 + (distance(p
 
 export const panEase = Easing.bezier(0.45, 0, 0.25, 1);
 
-// The fleet as three data centers, by column: two, three and two columns wide.
+// The fleet as three regions, by column: two, three and two columns wide.
 const COLUMN = (p: Point) => Math.round((p[0] - 726) / 200);
 export const siteOf = (p: Point) => (COLUMN(p) <= 1 ? 0 : COLUMN(p) <= 4 ? 1 : 2);
 const SITES = [0, 1, 2];
@@ -59,13 +60,29 @@ const siteBox = (site: number): Box => {
 const touchesLost = ([i, j]: [number, number]) => siteOf(FLEET[i]) === LOST || siteOf(FLEET[j]) === LOST;
 
 // Agents running across the fleet; the two on the lost site move to the middle one.
-export const AGENTS: {vm: number; to?: number}[] = [{vm: 1}, {vm: 6}, {vm: 9}, {vm: 14, to: 11}, {vm: 16, to: 8}];
+// The mild failure: one VM in a healthy region.
+export const FAILED_VM = 9;
+const touchesFailed = ([i, j]: [number, number]) => i === FAILED_VM || j === FAILED_VM;
+export const OUTAGE = {
+  split: [0.02, 0.14],
+  agents: 0.05,
+  vmFail: [0.18, 0.22],
+  dark: [0.4, 0.48],
+};
+// Each agent that has to move: where to, and when. The one on the failed VM hops to a
+// neighbour; the two in the dark region cross into the middle one.
+export const AGENTS: {vm: number; to?: number; move?: [number, number]}[] = [
+  {vm: 1},
+  {vm: 6},
+  {vm: 9, to: 12, move: [0.23, 0.33]},
+  {vm: 14, to: 11, move: [0.5, 0.66]},
+  {vm: 16, to: 8, move: [0.5, 0.66]},
+];
 const agentSpot = (vm: number): Point => [FLEET[vm][0] + 34, FLEET[vm][1] - 30];
-export const OUTAGE = {split: [0.02, 0.18], agents: 0.06, dark: [0.3, 0.38], move: [0.46, 0.64], landed: 0.62};
 
 /**
  * The cloud side of the picture grows from three VMs to a fleet, all of it one mesh ('grow'), or
- * that fleet loses a data center and carries on ('outage'). `handOff` blanks the diagram once
+ * that fleet loses a VM, then a whole region, and carries on ('outage'). `handOff` blanks the diagram once
  * 'grow' ends so the 'outage' beat, which opens on the same picture, takes over with a cut;
  * `frameOffset` carries the traffic's phase across that cut so nothing jumps.
  */
@@ -87,6 +104,9 @@ export const Scale: React.FC<{cards: CaptionCard[]; mode?: 'grow' | 'outage'; ha
   const o: typeof progress = (...args) => (outage ? progress(...args) : 0);
   const split = o(OUTAGE.split[0], OUTAGE.split[1]);
   const dark = o(OUTAGE.dark[0], OUTAGE.dark[1]);
+  const vmFail = o(OUTAGE.vmFail[0], OUTAGE.vmFail[1]);
+  // How far a link is down: through the failed VM, or into the dark region.
+  const down = (link: [number, number]) => Math.max(touchesLost(link) ? dark : 0, touchesFailed(link) ? vmFail : 0);
   const pan = p(0.04, 0.46, panEase);
   const cam = {x: lerp(START.x, END.x, pan), y: lerp(START.y, END.y, pan), s: lerp(START.s, END.s, pan)};
   // Keep strokes at the Boundary scene's on-screen weight as the view pulls back.
@@ -118,7 +138,7 @@ export const Scale: React.FC<{cards: CaptionCard[]; mode?: 'grow' | 'outage'; ha
           <g opacity={1 - split}>
             <RevealBox box={box} draw={1} fill={1} dash="1.5 9" maskId={`scale-cloud-${id}`} stroke={(1.8 / SCALE) * weight} />
           </g>
-          {/* The fleet, seen as three data centers; the lost one greys over. */}
+          {/* The fleet, seen as three regions; the lost one greys over. */}
           {split > 0
             ? SITES.map((site) => {
                 const b = siteBox(site);
@@ -150,7 +170,7 @@ export const Scale: React.FC<{cards: CaptionCard[]; mode?: 'grow' | 'outage'; ha
             const drawn = original ? 1 : p(from, from + 0.1);
             // A zero-length line still paints its round cap, so skip links that haven't started.
             return drawn > 0 ? (
-              <Link key={`fl-${i}-${j}`} a={FLEET[i]} b={FLEET[j]} progress={drawn} width={2 * weight} broken={touchesLost([i, j]) ? dark : 0} />
+              <Link key={`fl-${i}-${j}`} a={FLEET[i]} b={FLEET[j]} progress={drawn} width={2 * weight} broken={down([i, j])} />
             ) : null;
           })}
           {FLEET_LINKS.filter(([i, j]) => isOriginal(FLEET[i]) && isOriginal(FLEET[j])).map(([i, j]) => (
@@ -158,10 +178,10 @@ export const Scale: React.FC<{cards: CaptionCard[]; mode?: 'grow' | 'outage'; ha
           ))}
           {/* Traffic across the fleet and back to the owner's Server once it's all joined. */}
           {[
-            ...FLEET_LINKS.map(([i, j]): [Point, Point, boolean] => [FLEET[i], FLEET[j], touchesLost([i, j])]),
-            ...CLOUDS.map((c): [Point, Point, boolean] => [MESH.server.at, c, false]),
+            ...FLEET_LINKS.map(([i, j]): [Point, Point, number] => [FLEET[i], FLEET[j], down([i, j])]),
+            ...CLOUDS.map((c): [Point, Point, number] => [MESH.server.at, c, 0]),
           ].map(
-            ([a, b, lost], k) => {
+            ([a, b, gone], k) => {
               const t = (((frame / 36 + k * 0.37) % 1) + 1) % 1;
               const along = k % 2 ? 1 - t : t;
               return (
@@ -171,7 +191,7 @@ export const Scale: React.FC<{cards: CaptionCard[]; mode?: 'grow' | 'outage'; ha
                   cy={a[1] + (b[1] - a[1]) * along}
                   r={3.2 * weight}
                   fill={color.accent}
-                  opacity={live * 0.8 * Math.sin(t * Math.PI) * (lost ? 1 - dark : 1)}
+                  opacity={live * 0.8 * Math.sin(t * Math.PI) * (1 - gone)}
                 />
               );
             },
@@ -185,7 +205,7 @@ export const Scale: React.FC<{cards: CaptionCard[]; mode?: 'grow' | 'outage'; ha
             ))}
           </g>
           {FLEET.map((c, i) => (
-            <g key={`vm-${i}`} opacity={siteOf(c) === LOST ? 1 - 0.6 * dark : 1}>
+            <g key={`vm-${i}`} opacity={1 - 0.6 * Math.max(siteOf(c) === LOST ? dark : 0, i === FAILED_VM ? vmFail : 0)}>
               <CloudCard at={c} appear={appear[i]} label={isOriginal(c) ? detail : 0} />
             </g>
           ))}
@@ -196,11 +216,11 @@ export const Scale: React.FC<{cards: CaptionCard[]; mode?: 'grow' | 'outage'; ha
           {outage
             ? AGENTS.map((agent, i) => {
                 const show = spring(OUTAGE.agents + i * 0.02, 16);
-                const move = agent.to === undefined ? 0 : progress(OUTAGE.move[0], OUTAGE.move[1], panEase);
+                const move = agent.move ? progress(agent.move[0], agent.move[1], panEase) : 0;
                 const from = agentSpot(agent.vm);
                 const to = agent.to === undefined ? from : agentSpot(agent.to);
                 const at: Point = [lerp(from[0], to[0], move), lerp(from[1], to[1], move)];
-                const ok = agent.to === undefined ? 0 : progress(OUTAGE.landed, OUTAGE.landed + 0.05, Easing.out(Easing.back(2)));
+                const ok = agent.move ? progress(agent.move[1] - 0.02, agent.move[1] + 0.03, Easing.out(Easing.back(2))) : 0;
                 return (
                   <g key={`agent-${i}`}>
                     <AgentBadge at={at} r={24} scale={Math.min(1, show)} halo={move > 0 && move < 1 ? 1 : 0} />
