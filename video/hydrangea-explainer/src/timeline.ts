@@ -38,7 +38,7 @@ const LINES = {
   send: {at: 0, title: 'Agents run on', em: 'your infrastructure.'},
   boundary: {at: 0, title: 'Runs anywhere,', em: 'even in the cloud.'},
   scale: {at: 0, title: 'From a few machines', em: 'to a whole fleet.'},
-  outage: {at: 0, title: 'From a dead battery', em: 'to a lost data center.'},
+  outage: {at: 0, title: 'If a data center goes dark,', em: 'agents keep running.'},
   sandbox: {at: 0, title: 'Sandboxed, balanced,', em: 'and placed where it fits.'},
   layers: {at: 0, title: 'Seen at every layer,', em: 'so agents can be trusted.'},
 } satisfies Record<string, CaptionCard>;
