@@ -51,10 +51,12 @@ import Testing
 
     // MARK: Lane resolution
 
-    @Test func automaticPrefersLunaWhereverCodexIsConnected() {
+    @Test func automaticPrefersHaikuWhereverClaudeIsConnected() {
         #expect(
             CloudPurposeClassifierMode.automatic.resolvedModel(
-                connected: [.claudeCode, .codex]) == .luna)
+                connected: [.claudeCode, .codex]) == .haiku)
+        #expect(
+            CloudPurposeClassifierMode.automatic.resolvedModel(connected: [.codex]) == .luna)
         // `codexExec` is the same OpenAI account as `codex`, exactly as the router treats it.
         #expect(
             CloudPurposeClassifierMode.automatic.resolvedModel(connected: [.codexExec]) == .luna)
