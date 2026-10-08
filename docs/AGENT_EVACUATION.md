@@ -24,6 +24,13 @@
 > scenarios, either on one machine or on a disposable mesh. Drills cover every automatic transfer:
 > Evacuation's triggers and the reactive paths, including Resuscitation. Nothing in them is
 > reachable in a shipped build.
+>
+> **Platform decision (2026-10-08):** mid-turn moves become a **step-boundary handoff** instead of
+> R7's interrupt and continuation prompt. The source pauses at the next tool-call boundary, the
+> transfer carries an `AgentStepCheckpoint`, and the refuge continues the same turn. R7's
+> interrupt path stays the fallback for backends without the step capability. This needs the
+> agent-runtime port in the SDK and the mid-turn resume spike; see
+> [HYDRANGEA_PLATFORM_PLAN.md](../hydrangea/docs/HYDRANGEA_PLATFORM_PLAN.md) A4–A5 and B2.
 
 Builds on:
 - [MESH_TRANSFER.md](MESH_TRANSFER.md): the cooperative, source-driven transfer that performs

@@ -18,6 +18,7 @@ It was written against the phase-0 foundation (protocol + durability + continuit
 8. [Repo rollout](#8-repo-rollout)
 9. [Phasing summary & risks](#9-phasing-summary--risks)
 10. [Unified projection layering](#10-unified-projection-layering)
+11. [Platform](#11-platform)
 
 ## 1. Vision & goals
 
@@ -83,6 +84,15 @@ facade, `HydrangeaNode` (§3).
 > Orchestra supervision remains app-side and unchanged. Hydrangea owns only the generic tree,
 > liveness, approval-carriage and extension primitives in §10; Nucleic owns the Orchestra facet
 > vocabulary and every product fold. No Orchestra identifier may enter `hydrangea/Sources`.
+
+> **Owner decision (2026-10-08) — Hydrangea becomes the platform.** The "not absorbing the app"
+> non-goal is superseded for agent execution, containers/VMs and tracing: an agent-runtime port
+> moves into the SDK with the backends as plugins, the container and VM engines and cross-host
+> workspace leases become SDK targets, and shell-to-kernel tracing gets an SDK trace model, with
+> `os/`, `shell/` and `third_party/containerization` moving under `hydrangea/`. Orchestra
+> supervision, product facets and all UI still stay in Nucleic, so the 2026-09-03 decision above
+> is unchanged. The plan and tracker is [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md);
+> see §11.
 
 ## 2. Module graph & rename map
 
@@ -1322,6 +1332,9 @@ comes along. **Ships:** `hydrangead` binary replacing `nucleicd` in the runner c
 > Resolved in direction by owner decision 2026-08-14: `hydrangead` pairs with a companion Nucleic
 > executor over reverse RPC for dispatched-chat execution; agent backends stay app-side, and
 > `nucleic-hostd` remains a monorepo executable linking the SDK. The RPC contract is phase-11 work.
+> Superseded by owner decision 2026-10-08: there is no companion executor. The SDK gains an
+> agent-runtime port with the backends as plugins, so `hydrangead` runs agents with no Nucleic
+> process ([HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md) A1–A3, D1).
 
 ### 5.11 iOS (phone profile)
 
@@ -4300,3 +4313,15 @@ citation held:
 | 9 | one shared broadcast, forwarded unchanged; `send` applies only the dialect | `Sources/NucleicCore/AppStore.swift:15501`, `Sources/NucleicCore/Sync/ConnectionHandler.swift:1082`, `:1261` |
 | 10 | one fixture pair per discriminator tag; v1 Hello pins `clientCaps == nil` | `Tests/NucleicProtocolTests/ProtocolABIFixtureTests.swift:68`, `:248` |
 | 11 | the convergence manifest is executable Python, not JSON | `tools/hydrangea-convergence/check.py:333`, `:386`, `:1564` |
+
+## 11. Platform
+
+*(Added 2026-10-08, owner-approved.)* Hydrangea grows past the SDK this document migrates: it gains
+an agent-runtime port with the backends as plugins, the container and VM engines, cross-host
+workspace leases, a shell-to-kernel trace model, warm-standby failover, step-boundary live moves
+and a `hydrangead` that runs agents on its own. The phases above stay as written; the platform work
+starts after Phase 8, which it promotes to the first blocker so that nothing new is twinned. The
+decisions, tracks, milestones and risks live in
+[HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md), which is the tracker; this section only
+records that it exists and what it supersedes here (§1's "not absorbing the app" non-goal for
+agent execution, containers/VMs and tracing, and §5.10's companion-executor resolution).
