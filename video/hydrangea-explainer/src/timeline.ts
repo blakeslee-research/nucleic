@@ -7,7 +7,7 @@ import {FPS} from './theme';
 // Copy rules: one short line per scene, neutral voice (no "you/your"), nothing that
 // assumes a single laptop or a company — Hydrangea is for individuals and organisations.
 
-export type SceneId = 'hook' | 'intro' | 'mesh' | 'whole' | 'heal' | 'send' | 'boundary' | 'scale' | 'outage' | 'sandbox' | 'layers' | 'guard' | 'end';
+export type SceneId = 'hook' | 'intro' | 'mesh' | 'whole' | 'heal' | 'send' | 'boundary' | 'scale' | 'outage' | 'sandbox' | 'layers' | 'guard' | 'closing' | 'end';
 
 export type CaptionCard = {
   /** Seconds from the start of the scene. */
@@ -40,7 +40,8 @@ const LINES = {
   outage: {at: 0, title: 'Even if a region goes dark,', em: 'agents keep running.'},
   sandbox: {at: 0, title: 'Agents spread evenly,', em: 'each on the right host.'},
   layers: {at: 0, title: 'Every action, traced', em: 'down to the kernel.'},
-  guard: {at: 0, title: 'Any write can be', em: 'blocked in the kernel.'},
+  guard: {at: 0, title: 'Damage stops', em: 'before it lands.'},
+  closing: {at: 0, title: 'Always running,', em: 'always in check.'},
 } satisfies Record<string, CaptionCard>;
 
 
@@ -94,13 +95,19 @@ export const cuts: Record<CutId, Beat[]> = {
       cards: [LINES.layers],
       vo: 'Inside each workspace, every action is observed, from the shell down to the kernel, so any change can be traced back to the agent that made it.',
     },
+    // 'guard' and 'closing' are not recorded yet: their slots are sized to the recorded lines'
+    // pace (~220 wpm). Replace each with fit('<recorded length>') once its chunk is in.
     {
       id: 'guard',
-      // Not recorded yet: sized to the recorded lines' pace (~220 wpm). Replace with
-      // fit('<recorded length>') once the chunk is in.
       seconds: fit('6:00'),
       cards: [LINES.guard],
-      vo: "And Hydrangea can step in: a write an agent shouldn't make is blocked in the kernel, before it ever lands.",
+      vo: "And when a harmless-looking command tries something it shouldn't, Hydrangea stops the change in the kernel, before it lands.",
+    },
+    {
+      id: 'closing',
+      seconds: fit('4:20'),
+      cards: [LINES.closing],
+      vo: 'Every agent, on every machine: always running, and always in check.',
     },
     // A second's rest after the last line, so the video ends on the lockup rather than the voice.
     {id: 'end', seconds: fit('3:03') + 1, cards: [], vo: 'Hydrangea, so thought never stops.'},

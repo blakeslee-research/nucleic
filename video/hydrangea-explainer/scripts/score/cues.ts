@@ -1,6 +1,7 @@
 import {Easing, interpolate} from 'remotion';
 import {MESH, MESH_LINKS, lockPoint, type DeviceKind, type Point} from '../../src/components/Diagram';
 import {CENTER, CLOUDS, CLOUD_LINKS, SCALE} from '../../src/scenes/Boundary';
+import * as closing from '../../src/scenes/Closing';
 import * as heal from '../../src/scenes/Heal';
 import {ORDER} from '../../src/scenes/Mesh';
 import * as sandbox from '../../src/scenes/Sandbox';
@@ -502,6 +503,10 @@ const guard = (bus: Bus, s: Scene) => {
   // The same descending steps as the layers trace, stopping short of the kernel.
   const STEP = [74, 69, 66];
   sandbox.GUARD_TRACE.slice(0, 3).forEach((e, i) => bell(bus, {at: at(e.at), midi: STEP[i], vel: 0.2, pan: panX(468), decay: 2, bright: 0.45}));
+  // The shell passes the harmless-looking command: the usual "ok", kept quiet.
+  sandbox.GUARD_TRACE.forEach((e, i) => {
+    if (e.passed) ok(bus, at(e.at + 0.03), STEP[i], panX(560), 0.14);
+  });
   // The write falling toward the kernel, cut off where it meets the wall.
   glide(bus, {
     at: at(sandbox.ATTEMPT.start),
@@ -515,6 +520,37 @@ const guard = (bus: Bus, s: Scene) => {
   thud(bus, {at: at(sandbox.BLOCK), vel: 0.24, pan: panX(192), midi: 31});
   bell(bus, {at: at(sandbox.BLOCK) + 0.04, midi: 55, vel: 0.14, pan: panX(468), decay: 2.4, bright: 0.3});
   pluck(bus, {at: at(sandbox.HELD) + 0.03, midi: 62, vel: 0.1, pan: panX(468), decay: 0.9, bright: 0.3});
+};
+
+/** Closing.tsx: the camera pulls back (PULL) out of the workspace to the mesh, shields pop on
+ *  each machine (SHIELD_ORDER, SHIELDS), and the phone's agent moves to the desktop (MOVE). */
+const closingScene = (bus: Bus, s: Scene) => {
+  const {p, at, loop, end} = timing(s);
+  const pull = p(closing.PULL.start, closing.PULL.end, inOut);
+  // Out of the guard's dark chord into an open G, brightening as the view widens; the end card
+  // then moves on to A and home to D.
+  bed(bus, [43, 50, 55, 59, 62, 66], s.start, end, (t) => 600 + 1300 * pull(t));
+  // The dive in reverse: a swell opening up and a tone rising as the camera pulls back.
+  const d = (closing.PULL.end - closing.PULL.start) * s.len;
+  swell(bus, {at: at(closing.PULL.start), dur: d, hz: (u) => 300 * (2000 / 300) ** inOut(u), amp: (u) => Math.sin(Math.PI * u), pan: (u) => 0.4 * inOut(u), vel: 0.06});
+  glide(bus, {at: at(closing.PULL.start), dur: d, midi: (u) => 50 + 12 * inOut(u), amp: (u) => Math.sin(Math.PI * u), pan: (u) => 0.4 * inOut(u), vel: 0.1});
+  // Each machine's shield: its own pitch, server first.
+  closing.SHIELD_ORDER.forEach((kind, i) => {
+    const t = i === 0 ? at(closing.PULL.end) : at(closing.SHIELDS.start + (i - 1) * closing.SHIELDS.step) + LAND;
+    bell(bus, {at: t, midi: NOTE[kind], vel: 0.18, pan: panX(MESH[kind].at[0]), decay: 2.2});
+  });
+  // The phone's agent crosses to the desktop and lands.
+  const from = MESH[closing.MOVE.from].at;
+  const to = MESH[closing.MOVE.to].at;
+  linkGlide(bus, from, to, NOTE[closing.MOVE.from] - 12, NOTE[closing.MOVE.to] - 12, at(closing.MOVE.start), (closing.MOVE.end - closing.MOVE.start) * s.len, 0.18, inOut);
+  ok(bus, at(closing.MOVE.end) + 0.04, NOTE[closing.MOVE.to], panX(to[0]), 0.2);
+  // Traffic, sparser than the mesh beat's, once the mesh is in view.
+  MESH_LINKS.forEach(([a, b], i) => {
+    const target = i % 2 ? a : b;
+    loop(40, i * 0.29).forEach((t, n) => {
+      if ((n + i) % 3 === 0 && t > at(closing.PULL.end)) pluck(bus, {at: t, midi: NOTE[target] - 12, vel: 0.07, pan: panX(lockPoint(a, b)[0]), decay: 0.45, bright: 0.25, send: 0.7});
+    });
+  });
 };
 
 /** End.tsx: the mark blooms (0.02–0.4), "Hydrangea" rises (0.14), the line (0.26), the maker's
@@ -551,5 +587,6 @@ export const SCENES: Record<SceneId, (bus: Bus, s: Scene) => void> = {
   sandbox: place,
   layers,
   guard,
+  closing: closingScene,
   end: endCard,
 };
