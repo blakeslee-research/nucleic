@@ -234,7 +234,8 @@ const healScene = (bus: Bus, s: Scene) => {
 };
 
 /** Send.tsx (an 11 s span of action): chats leave the laptop (JOBS), the session is marked
- *  (INTENT), its route previewed, it moves to the desktop (HANDOFF) and lands. */
+ *  (INTENT), its route previewed, it moves to the desktop (HANDOFF), lands, and carries straight
+ *  on to the server (HOP2). */
 const sendScene = (bus: Bus, s: Scene) => {
   const span = send.actionFrames(s.len * FPS) / FPS;
   const {p, at, end} = timing(s, span);
@@ -266,6 +267,18 @@ const sendScene = (bus: Bus, s: Scene) => {
     tail: 0.3,
   });
   ok(bus, at(send.HANDOFF.end - 0.02) + 0.03, NOTE.desktop, panX(desktop[0]));
+  // Then straight on to the server (HOP2): the same voice, desktop pitch to server pitch.
+  const server = MESH.server.at;
+  glide(bus, {
+    at: at(send.HOP2.start),
+    dur: (send.HOP2.end - send.HOP2.start) * span,
+    midi: (u) => lerp(NOTE.desktop, NOTE.server, inOut(u)) - 12,
+    amp: (u) => visible(u),
+    pan: (u) => panX(lerp(desktop[0], server[0], inOut(u))),
+    vel: 0.24,
+    tail: 0.3,
+  });
+  ok(bus, at(send.HOP2.end - 0.02) + 0.03, NOTE.server, panX(server[0]));
 };
 
 /** Boundary.tsx: the view settles (0–0.22), the mesh box draws (0.16–0.42), the cloud box draws

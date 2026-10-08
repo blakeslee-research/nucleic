@@ -28,19 +28,22 @@ const ChatToken: React.FC<{at: Point; opacity: number}> = ({at, opacity}) => (
   </g>
 );
 
-// The laptop's own session is marked for transfer, its route previewed, then it moves.
+// The laptop's own session is marked for transfer, its route previewed, then it moves to the
+// desktop ("at home") and straight on to the server ("or in a data center").
 // Timings below are fractions of a span of action, not of the scene's slot: 11 s when the slot
-// is long enough, otherwise compressed so the handoff (settled at LANDED of the span) still
-// leaves HOLD seconds on screen before the scene ends.
-const LANDED = 0.74;
+// is long enough, otherwise compressed so the second handoff (settled at LANDED of the span)
+// still leaves HOLD seconds on screen before the scene ends.
+const LANDED = 0.9;
 const HOLD = 1;
 export const actionFrames = (length: number) => Math.min(11 * FPS, (length - HOLD * FPS) / LANDED);
 export const INTENT = 0.32;
 export const HANDOFF = {start: 0.46, end: 0.68};
+/** The second hop, desktop → server, starting the moment the first one lands. */
+export const HOP2 = {start: 0.7, end: 0.84};
 
 /**
  * New chats start on the always-on machines; then the laptop's running session is marked
- * for transfer and moves across to the desktop, which picks it up.
+ * for transfer, moves across to the desktop, and carries straight on to the server.
  */
 export const Send: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
   const frame = useCurrentFrame();
@@ -53,7 +56,15 @@ export const Send: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
   const route = p(INTENT + 0.04, HANDOFF.start - 0.01);
   const routeFade = 1 - p(HANDOFF.end - 0.04, HANDOFF.end + 0.04);
   const handoff = p(HANDOFF.start, HANDOFF.end, travel);
-  const landed = p(HANDOFF.end - 0.02, HANDOFF.end + 0.06, Easing.out(Easing.back(2)));
+  const pop = Easing.out(Easing.back(2));
+  // The desktop's tick shows the first landing and clears as the agent leaves for the server.
+  const landed = p(HANDOFF.end - 0.02, HANDOFF.end + 0.06, pop) * (1 - p(HOP2.start, HOP2.start + 0.04));
+  const hop2 = p(HOP2.start, HOP2.end, travel);
+  const landed2 = p(HOP2.end - 0.02, HOP2.end + 0.06, pop);
+  // One agent, two moves: it fades in leaving the laptop, stays visible through the desktop,
+  // and fades out arriving at the server.
+  const agentAt = hop2 > 0 ? lerpPoint(MESH.desktop.at, MESH.server.at, hop2) : lerpPoint(MESH.laptop.at, MESH.desktop.at, handoff);
+  const agentOpacity = Math.min(1, handoff * 5, (1 - hop2) * 5);
 
   return (
     <SceneShell>
@@ -106,13 +117,11 @@ export const Send: React.FC<{cards: CaptionCard[]}> = ({cards}) => {
               highlight={busy}
               activity={busy}
               frame={frame}
-              ok={kind === 'desktop' ? landed : 0}
+              ok={kind === 'desktop' ? landed : kind === 'server' ? landed2 : 0}
             />
           );
         })}
-        {handoff > 0 && handoff < 1 ? (
-          <AgentBadge at={lerpPoint(MESH.laptop.at, MESH.desktop.at, handoff)} opacity={Math.min(1, Math.sin(handoff * Math.PI) * 2.5)} halo={1} />
-        ) : null}
+        {handoff > 0 && hop2 < 1 ? <AgentBadge at={agentAt} opacity={agentOpacity} halo={1} /> : null}
         {JOBS.map((job, i) => {
           const t = p(job.start, job.start + TRIP, travel);
           if (t <= 0 || t >= 1) return null;
