@@ -13,53 +13,33 @@ export const ROWS = [
   {name: 'workspace', y: 250},
 ];
 
-// The lattice the records crystallise into: a handful of hex cells in the rough shape of a brain
-// seen side-on, facing left, so the records flow in at the front. A domed top, a bulge beneath
-// the front half, a stem dropping from the back half and a small lobe tucked behind it. Cells
-// fill in more densely toward the back.
+// A diamond of hex cells, symmetric about y = 200 like the three rows feeding it, filling
+// in more densely toward the right.
 const R = 36;
+export const LATTICE: {at: Point; fill: number}[] = [
+  {at: [366, 200], fill: 0},
+  {at: [420, 169], fill: 0.04},
+  {at: [420, 231], fill: 0.04},
+  {at: [474, 138], fill: 0.1},
+  {at: [474, 200], fill: 0.18},
+  {at: [474, 262], fill: 0.1},
+  {at: [528, 169], fill: 0.3},
+  {at: [528, 231], fill: 0.3},
+  {at: [582, 200], fill: 0.6},
+];
+
+// Each row lands on the first cell's matching edge: upper-left vertex, left vertex, lower-left vertex.
 const H = (R * Math.sqrt(3)) / 2;
-/**
- * A cell of the flat-topped grid by column `c` (from the front) and its centre's height in
- * half-steps `h` from y = 200: even columns sit on odd half-steps and odd columns on even ones.
- */
-const hex = (c: number, h: number): Point => [324 + c * 1.5 * R, 200 + h * H];
-// Roughly a circle with its lower-front quarter cut away: the front and crown above the cut, a
-// smooth rounded back, the lower back filled in, and the stem tapering to a point at the cut's
-// inner corner.
-const CELLS: Point[] = [
-  hex(0, -1), // the front
-  hex(1, -2), hex(1, 0),
-  hex(2, -3), hex(2, -1),
-  hex(3, -4), hex(3, -2), hex(3, 0), hex(3, 2), hex(3, 4), // the crown down to the stem's point
-  hex(4, -3), hex(4, -1), hex(4, 1), hex(4, 3),
-  hex(5, -2), hex(5, 0), hex(5, 2), // the rounded back
-];
-const FILL = [0, 0.03, 0.05, 0.07, 0.09, 0.12, 0.16, 0.2, 0.24, 0.28, 0.3, 0.34, 0.38, 0.42, 0.48, 0.54, 0.6];
-
-/** `wave` (0 for the first cell, 1 for the last) times each cell's fill as a sweep from the front. */
-export const LATTICE: {at: Point; fill: number; wave: number}[] = CELLS.map((at, i) => ({
-  at,
-  fill: FILL[i],
-  wave: i / (CELLS.length - 1),
-}));
-
-// The rows land along the front's underside, where the quarter is cut away: the front cell's
-// left and lower-left vertices, and the lower-left vertex of the cell behind it.
 const ENDS: Point[] = [
-  [CELLS[0][0] - R, CELLS[0][1]],
-  [CELLS[0][0] - R / 2, CELLS[0][1] + H],
-  [CELLS[2][0] - R / 2, CELLS[2][1] + H],
+  [366 - R / 2, 200 - H],
+  [366 - R, 200],
+  [366 - R / 2, 200 + H],
 ];
 
-/** When a cell starts filling: a 0.4-long sweep from the front to the back. */
-export const latticeStart = (wave: number, fillSpeed = 1) => 0.24 + (wave * 0.4) / fillSpeed;
-
-const ROW_END = 222;
+const ROW_END = 240;
 const curve = (y: number, i: number): [Point, Point, Point, Point] => {
   const end = ENDS[i];
-  const reach = (end[0] - ROW_END) * 0.45;
-  return [[ROW_END, y], [ROW_END + reach, y], [end[0] - reach, end[1]], end];
+  return [[ROW_END, y], [ROW_END + 40, y], [end[0] - 36, end[1]], end];
 };
 
 /** Session records crystallising into the permanent, sealed lattice. */
@@ -117,8 +97,8 @@ export const Whole: React.FC<{cards: CaptionCard[]; fillSpeed?: number; actionSe
           }),
         )}
         {LATTICE.map((cell, i) => {
-          // `fillSpeed` compresses both each cell's fill and the sweep from front to back.
-          const start = latticeStart(cell.wave, fillSpeed);
+          // `fillSpeed` compresses both each cell's fill and the stagger between cells.
+          const start = 0.24 + (i * 0.05) / fillSpeed;
           const t = p(start, start + 0.16 / fillSpeed);
           return <Hex key={i} at={cell.at} r={R} fill={cell.fill * t + 0.04 * t} opacity={Math.min(1, t * 1.6)} strokeOpacity={0.5} />;
         })}

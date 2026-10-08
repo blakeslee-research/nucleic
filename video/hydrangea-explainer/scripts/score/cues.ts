@@ -7,7 +7,7 @@ import {ORDER} from '../../src/scenes/Mesh';
 import * as sandbox from '../../src/scenes/Sandbox';
 import * as scale from '../../src/scenes/Scale';
 import * as send from '../../src/scenes/Send';
-import {LATTICE, ROWS, latticeStart} from '../../src/scenes/Whole';
+import {LATTICE, ROWS} from '../../src/scenes/Whole';
 import {FPS} from '../../src/theme';
 import type {Beat, CutId, SceneId} from '../../src/timeline';
 import {bell, glide, pad, pluck, swell, thud, tick, type Bus} from './synth';
@@ -424,7 +424,7 @@ const outage = (bus: Bus, s: Scene) => {
 };
 
 /** Whole.tsx: three record rows slide in (0.03 + i·0.07), their curves draw (0.14 + i·0.05) and
- *  the brain-shaped lattice fills in a sweep from front to back (latticeStart). */
+ *  the lattice fills cell by cell (0.24 + i·0.05/fillSpeed). */
 const whole = (bus: Bus, s: Scene) => {
   // Cut.tsx plays the full cut's lattice on a 9 s span at double fill speed.
   const full = s.cut === 'full';
@@ -437,17 +437,10 @@ const whole = (bus: Bus, s: Scene) => {
     bell(bus, {at: at(0.03 + i * 0.07) + 0.08, midi: ROW_NOTE[i], vel: 0.16, pan: panX(127), decay: 1.6, bright: 0.4});
     linkGlide(bus, [240, row.y], [330, 200], ROW_NOTE[i] - 12, 62, at(0.14 + i * 0.05), 0.16 * (full ? 9 : s.len), 0.1);
   });
-  // The lattice crystallises upward, one bell per cell as it fills; the denser cells toward the
-  // back ring a little more.
-  const CRYSTAL = [62, 64, 66, 69, 71, 74, 76, 78, 81, 83, 86, 88];
-  LATTICE.forEach((cell) =>
-    bell(bus, {
-      at: at(latticeStart(cell.wave, fillSpeed)) + 0.04,
-      midi: CRYSTAL[Math.round(cell.wave * (CRYSTAL.length - 1))],
-      vel: 0.09 + 0.15 * cell.fill,
-      pan: panX(cell.at[0]),
-      decay: 2.6,
-    }),
+  // The lattice crystallises upward; the denser cells (toward the right) ring a little more.
+  const CRYSTAL = [69, 71, 74, 76, 78, 81, 83, 86, 88];
+  LATTICE.forEach((cell, i) =>
+    bell(bus, {at: at(0.24 + (i * 0.05) / fillSpeed) + 0.04, midi: CRYSTAL[i], vel: 0.12 + 0.18 * cell.fill, pan: panX(cell.at[0]), decay: 2.6}),
   );
 };
 
