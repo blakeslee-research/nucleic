@@ -94,11 +94,9 @@ export const cuts: Record<CutId, Beat[]> = {
       cards: [LINES.layers],
       vo: 'Inside each workspace, every action is observed, from the shell down to the kernel, so any change can be traced back to the agent that made it.',
     },
-    // 'closing' is not recorded yet: its slot is sized to the recorded lines' pace (~220 wpm).
-    // Replace it with fit('<recorded length>') once its chunk is in.
     {
       id: 'closing',
-      seconds: fit('4:20'),
+      seconds: fit('4:14'),
       cards: [LINES.closing],
       vo: 'Every agent, on every machine: always running, and always in check.',
     },
