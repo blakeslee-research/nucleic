@@ -72,7 +72,7 @@ export const Cut: React.FC<CutProps> = ({cut, score = false}) => {
   return (
     <AbsoluteFill>
       <Backdrop />
-      {score ? <Html5Audio src={staticFile(`score/hydrangea-${cut}.wav`)} /> : null}
+      {score ? <Html5Audio src={staticFile(`score/hydrangea-${cut}.flac`)} /> : null}
       <BrandBar opacity={brandOpacity} />
       {beats.map((beat, i) => {
         const frames = sceneFrames(beat);

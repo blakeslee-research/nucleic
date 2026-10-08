@@ -1,4 +1,4 @@
-// Renders the score for each cut to public/score/hydrangea-{cut}.wav, which Cut.tsx plays.
+// Renders the score for each cut to public/score/hydrangea-{cut}.flac, which Cut.tsx plays.
 //
 //   npm run score               both cuts
 //   npm run score -- short      one cut
@@ -12,12 +12,12 @@ import {fileURLToPath} from 'node:url';
 import {FPS} from '../../src/theme';
 import {cutFrames, cuts, sceneFrames, sceneStarts, type CutId} from '../../src/timeline';
 import {SCENES} from './cues';
-import {Bus, master, wav} from './synth';
+import {Bus, flac, master, pcm16} from './synth';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const outDir = path.join(root, 'public', 'score');
 
-const scoreFile = (cut: CutId) => `score/hydrangea-${cut}.wav`;
+const scoreFile = (cut: CutId) => `score/hydrangea-${cut}.flac`;
 
 const renderCut = (cut: CutId) => {
   const beats = cuts[cut];
@@ -43,6 +43,6 @@ for (const cut of requested.length ? requested : (['full', 'short'] as const)) {
   const started = Date.now();
   const {L, R, rmsDb} = renderCut(cut);
   const file = path.join(root, 'public', scoreFile(cut));
-  await writeFile(file, wav(L, R));
+  await writeFile(file, flac(pcm16(L, R)));
   console.log(`wrote ${path.relative(root, file)} (${(L.length / 48000).toFixed(2)} s, ${rmsDb.toFixed(1)} dBFS RMS, ${Date.now() - started} ms)`);
 }

@@ -52,19 +52,21 @@ Rendering writes every frame to the temp dir first (about 0.5 GB for the full cu
     "[1:a]asplit[vo][key];[0:a][key]sidechaincompress=threshold=0.03:ratio=5:attack=30:release=500[bed];[bed][vo]amix=inputs=2:duration=first:normalize=0[a]" \
     -map 0:v -map "[a]" -c:v copy -c:a aac out.mp4
   ```
+- **Look:** `src/theme.ts` holds the site tokens, and `src/layout.ts` holds the per-aspect layout. Diagrams are authored once in a 640×400 space and scaled into each layout's stage.
 
 ## Score
 
-`npm run score` synthesises each cut's soundtrack (`scripts/score/`, plain TypeScript, no samples) into `public/score/hydrangea-{cut}.wav` (git-ignored). It is generated from `src/timeline.ts` and from the timing constants each scene exports, so every sound lands on the frame its picture does, and retiming a beat retimes the music. `scripts/score/cues.ts` is the cue sheet:
+`npm run score` synthesises each cut's soundtrack (`scripts/score/`, plain TypeScript, no samples) into `public/score/hydrangea-{cut}.flac` (lossless; git-ignored). It is generated from `src/timeline.ts` and from the timing constants each scene exports, so every sound lands on the frame its picture does, and retiming a beat retimes the music.
+
+It is written to sit under narration, so the link to the picture should be felt rather than noticed. The chords carry the story, and individual sounds are quiet hints. Nothing loops or alarms, notes above E5 are progressively quieter, and the master dips 6 dB around 2.8 kHz (where speech is most intelligible) with a gentle cut above 6 kHz. `scripts/score/cues.ts` is the cue sheet:
 
 - each machine keeps one pitch throughout (laptop A, desktop F♯, server D, phone B), so what lands on the server resolves home
-- anything that travels (a link drawing, a heartbeat, a chat, a moving session, a workspace request) is a tone gliding from its source's pitch to its destination's, panned along its path and as loud as the token is visible
-- arrivals are plucks, settled states are bells, and every green tick is the same "ok" chime (the receiving machine's pitch plus its fifth)
-- traffic pulses sound as each dot crosses its link's padlock
-- the chord changes on the cut: D at the title, B minor as a laptop closes, G for the mesh, E minor into C as a host fails, home to D as the server takes over, and A resolving to D on the end card
+- anything that travels (a link drawing, a chat, a moving session, a copy, a workspace request) is a soft tone gliding from its source's pitch to its destination's, panned along its path and as loud as the token is visible
+- arrivals are plucks, settled states are bells, and every green tick is the same "ok" bell (the receiving machine's pitch, its fifth faintly above)
+- network traffic is a sparse, low murmur: a few of the pulses, about one a second
+- the chord changes on the cut: D at the title, B minor as a laptop closes, G for the mesh, E minor as a host fails, a darker C once it drops off, home to D as the server takes over, and A resolving to D on the end card
 
-The mix sits about 18 dB RMS below full scale, so a VO laid over it needs only light ducking. The web embed doesn't play the score; the compositions do, through `Cut`'s `score` prop.
-- **Look:** `src/theme.ts` holds the site tokens, and `src/layout.ts` holds the per-aspect layout. Diagrams are authored once in a 640×400 space and scaled into each layout's stage.
+The mix sits about 18 dB RMS below full scale; lay the VO over it with the ducking command above. The web embed doesn't play the score; the compositions do, through `Cut`'s `score` prop.
 
 ## Web embed
 

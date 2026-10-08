@@ -15,24 +15,28 @@ import {bell, glide, pad, pluck, swell, thud, tick, type Bus} from './synth';
 // on (imported where the scene exports them, mirrored with a pointer where they're inline), so
 // every sound lands on the frame its picture does and a retimed beat retimes the score.
 //
+// It sits under narration, so the link to the picture is meant to be felt rather than noticed:
+// the chords carry the story, and the individual sounds are quiet hints at what moves. Nothing
+// loops, nothing alarms, and high notes are tamed (see synth.ts).
+//
 // The musical rules that make it read as one piece:
 // - Each machine has its own pitch, kept in every scene, on the D major pentatonic:
 //   laptop A, desktop F♯, server D (home: whatever lands on the server resolves), phone B.
-// - Anything that travels (a link drawing, a heartbeat, a chat, a session, a request) is a
-//   tone that glides from its source's pitch to its destination's, panned along its path, as
-//   loud as the token is visible.
+// - Anything that travels (a link drawing, a chat, a session, a copy, a request) is a soft tone
+//   that glides from its source's pitch to its destination's, panned along its path, as loud
+//   as the token is visible.
 // - Arrivals are mallet plucks, settled states are bells, and every green tick is the same
-//   "ok" chime: the receiving machine's pitch plus its fifth.
-// - Traffic pulses sound as each dot crosses its link's midpoint (where the padlock sits).
+//   "ok" bell: the receiving machine's pitch with its fifth just audible above it.
 // - Each scene holds one chord (a few hold two or three) that changes on the cut; the picture's
 //   dramatic arc is the harmonic arc: home (D) → a laptop closing (Bm) → the mesh (G) → a
-//   failure (Em → C) resolving home when the server takes over (D) → … → the end card (A → D).
+//   failure (Em, then a darker C) resolving home when the server takes over (D) → … → the end
+//   card (A → D).
 
 const NOTE: Record<DeviceKind, number> = {laptop: 81, desktop: 78, server: 74, phone: 71};
 /** The seven florets of the mark, opening. */
 const BLOOM = [62, 66, 69, 73, 76, 78, 81];
-/** The laptop at work: a figure on chord tones shared by the Bm and Em scenes. */
-const WORK = [71, 74, 78, 76, 74, 78, 81, 78];
+/** The laptop at work: a few chord tones, played once through rather than looped. */
+const WORK = [71, 74, 78, 76, 74];
 /** usePop springs read as landed a few frames in. */
 const LAND = 0.05;
 /** Matches Cut.tsx: each scene runs this many frames past its slot. */
@@ -88,9 +92,9 @@ const bed = (bus: Bus, chord: number[], from: number, to: number, cutoff: (abs: 
     level: extra.level ? (t) => extra.level!(from - 0.15 + t) : undefined,
   });
 
-const ok = (bus: Bus, at: number, midi: number, pan: number, vel = 0.5) => {
+const ok = (bus: Bus, at: number, midi: number, pan: number, vel = 0.26) => {
   bell(bus, {at, midi, vel, pan, decay: 2.6});
-  bell(bus, {at: at + 0.06, midi: midi + 7, vel: vel * 0.7, pan, decay: 2.6});
+  bell(bus, {at: at + 0.08, midi: midi + 7, vel: vel * 0.4, pan, decay: 2.6});
 };
 
 const linkGlide = (bus: Bus, a: Point, b: Point, ma: number, mb: number, start: number, dur: number, vel: number, curve: (u: number) => number = ease) =>
@@ -98,7 +102,7 @@ const linkGlide = (bus: Bus, a: Point, b: Point, ma: number, mb: number, start: 
     at: start,
     dur,
     midi: (u) => lerp(ma, mb, curve(u)),
-    amp: (u) => Math.sin(Math.PI * u) ** 0.7,
+    amp: (u) => Math.sin(Math.PI * u) ** 1.2,
     pan: (u) => panX(lerp(a[0], b[0], curve(u))),
     vel,
     tail: 0.25,
@@ -111,13 +115,13 @@ const linkGlide = (bus: Bus, a: Point, b: Point, ma: number, mb: number, start: 
 const intro = (bus: Bus, s: Scene) => {
   const {at, p, when, end} = timing(s);
   const bloom = p(0.02, 0.38);
-  pad(bus, {at: s.start, dur: s.len, chord: [38, 45, 52, 54, 61], vel: 1, cutoff: (t) => 280 + 1500 * bloom(s.start + t), fadeIn: 1.4, fadeOut: 1.1, seed: 3});
+  pad(bus, {at: s.start, dur: s.len, chord: [38, 45, 52, 54, 61], vel: 1, cutoff: (t) => 280 + 1200 * bloom(s.start + t), fadeIn: 1.4, fadeOut: 1.1, seed: 3});
   // One floret per note, from the centre out, on the bloom's own ease (quick, then settling).
   BLOOM.forEach((m, k) => {
     const t = when(bloom, (k + 0.15) / BLOOM.length, 0.02, 0.38);
-    bell(bus, {at: t, midi: m, vel: 0.46 - k * 0.025, pan: (k % 2 ? -1 : 1) * (k / 6) * 0.45, decay: 3});
+    bell(bus, {at: t, midi: m, vel: 0.3 - k * 0.015, pan: (k % 2 ? -1 : 1) * (k / 6) * 0.45, decay: 3});
   });
-  bell(bus, {at: at(0.22) + 0.04, midi: 50, vel: 0.4, pan: 0, decay: 3.2, bright: 0.5});
+  bell(bus, {at: at(0.22) + 0.04, midi: 50, vel: 0.3, pan: 0, decay: 3.2, bright: 0.4});
   // The maker's two lines are two voices, a fourth and a third away from D, that meet on it.
   const rise = p(0.42, 0.64);
   const merge = p(0.6, 0.84, inOut);
@@ -128,7 +132,7 @@ const intro = (bus: Bus, s: Scene) => {
       midi: (u) => lerp(m, 74, merge(lerp(at(0.42), end, u))),
       amp: (u) => rise(lerp(at(0.42), end, u)) * 0.75,
       pan: () => (k ? 0.12 : -0.12),
-      vel: 0.32,
+      vel: 0.18,
       tail: 1.2,
     }),
   );
@@ -139,26 +143,27 @@ const hook = (bus: Bus, s: Scene) => {
   const {p, at, end} = timing(s);
   const appear = p(0, 0.16);
   const lid = p(0.46, 0.66, Easing.bezier(0.55, 0, 0.35, 1));
-  bed(bus, [35, 42, 50, 57, 64], s.start, end, (t) => lerp(1300, 240, lid(t)), {level: (t) => 1 - 0.45 * lid(t)});
-  // The figure runs on a 5-frame grid and stops dead on the frozen frame…
+  bed(bus, [35, 42, 50, 57, 64], s.start, end, (t) => lerp(1100, 240, lid(t)), {level: (t) => 1 - 0.45 * lid(t)});
+  // A few unhurried notes (one every 10 frames) while it works, ending on the frozen frame…
   const freezeAt = Math.round(s.frames * 0.42);
   let k = 0;
-  for (let f = 0; f < freezeAt; f += 5, k++) {
+  for (let f = 4; f < freezeAt; f += 10, k++) {
     const t = s.start + f / FPS;
-    pluck(bus, {at: t, midi: WORK[k % WORK.length], vel: 0.3 * appear(t), pan: 0, decay: 0.4, bright: 0.8});
+    pluck(bus, {at: t, midi: WORK[k % WORK.length], vel: 0.16 * appear(t), pan: 0, decay: 0.5, bright: 0.4});
   }
-  // …and the note it was about to play hangs there, sagging as the lid comes down.
+  // …where the next note hangs, sagging as the lid comes down.
   const held = WORK[k % WORK.length];
+  const from = s.start + freezeAt / FPS;
   glide(bus, {
-    at: s.start + freezeAt / FPS,
-    dur: at(0.66) - (s.start + freezeAt / FPS),
-    midi: (u) => held - 2 * lid(lerp(s.start + freezeAt / FPS, at(0.66), u)),
-    amp: (u) => 1 - lid(lerp(s.start + freezeAt / FPS, at(0.66), u)) * 0.9,
+    at: from,
+    dur: at(0.66) - from,
+    midi: (u) => held - 12 - 2 * lid(lerp(from, at(0.66), u)),
+    amp: (u) => 1 - lid(lerp(from, at(0.66), u)) * 0.9,
     pan: () => 0,
-    vel: 0.32,
+    vel: 0.16,
     tail: 0.3,
   });
-  thud(bus, {at: at(0.66) - 0.02, vel: 0.55, pan: 0, midi: 33});
+  thud(bus, {at: at(0.66) - 0.02, vel: 0.3, pan: 0, midi: 33});
 };
 
 /** Mesh.tsx: devices pop (0.02 + i·0.07), links draw (0.28 + i·0.06 → +0.18), padlocks seal
@@ -167,24 +172,26 @@ const mesh = (bus: Bus, s: Scene) => {
   const {p, at, loop, end} = timing(s);
   const live = p(0.62, 0.72);
   const drawn = p(0.28, 0.76);
-  bed(bus, [43, 50, 54, 57, 59], s.start, end, (t) => 420 + 400 * drawn(t) + 2000 * live(t), {level: (t) => 0.8 + 0.2 * live(t)});
-  ORDER.forEach((kind, i) => bell(bus, {at: at(0.02 + i * 0.07) + LAND, midi: NOTE[kind], vel: 0.5, pan: panX(MESH[kind].at[0]), decay: 2.2}));
+  bed(bus, [43, 50, 54, 57, 59], s.start, end, (t) => 420 + 300 * drawn(t) + 1000 * live(t), {level: (t) => 0.85 + 0.15 * live(t)});
+  ORDER.forEach((kind, i) => bell(bus, {at: at(0.02 + i * 0.07) + LAND, midi: NOTE[kind], vel: 0.26, pan: panX(MESH[kind].at[0]), decay: 2.2}));
   MESH_LINKS.forEach(([a, b], i) =>
-    linkGlide(bus, MESH[a].at, MESH[b].at, NOTE[a] - 12, NOTE[b] - 12, at(0.28 + i * 0.06), 0.18 * s.len, 0.3),
+    linkGlide(bus, MESH[a].at, MESH[b].at, NOTE[a] - 12, NOTE[b] - 12, at(0.28 + i * 0.06), 0.18 * s.len, 0.13),
   );
-  const SEAL = [95, 98, 100, 103, 98, 100];
-  MESH_LINKS.forEach(([a, b], i) => tick(bus, {at: at(0.5 + i * 0.04) + LAND, midi: SEAL[i], vel: 0.55, pan: panX(lockPoint(a, b)[0])}));
+  const SEAL = [83, 86, 88, 90, 86, 88];
+  MESH_LINKS.forEach(([a, b], i) => tick(bus, {at: at(0.5 + i * 0.04) + LAND, midi: SEAL[i], vel: 0.18, pan: panX(lockPoint(a, b)[0])}));
+  // Traffic: each link is voiced on one pass in three, staggered so no two coincide, low and
+  // dark — about one soft pluck a second.
   MESH_LINKS.forEach(([a, b], i) => {
     const to = i % 2 ? a : b;
-    for (const t of loop(40, i * 0.29)) {
+    loop(40, i * 0.29).forEach((t, n) => {
       const v = live(t);
-      if (v > 0.01) pluck(bus, {at: t, midi: NOTE[to], vel: 0.16 * v, pan: panX(lockPoint(a, b)[0]), decay: 0.3, bright: 0.5, send: 0.6});
-    }
+      if ((n + i) % 3 === 0 && v > 0.01) pluck(bus, {at: t, midi: NOTE[to] - 12, vel: 0.08 * v, pan: panX(lockPoint(a, b)[0]), decay: 0.45, bright: 0.25, send: 0.7});
+    });
   });
 };
 
 /** Heal.tsx: heartbeats on the server↔laptop link, the battery dies, the laptop is flagged,
- *  copies stream in, and the server takes over (TAKEOVER) with an ok tick and a burst. */
+ *  copies stream in, and the server takes over (TAKEOVER) and ticks ok. */
 const healScene = (bus: Bus, s: Scene) => {
   const takeoverSeconds = s.beat.cards[1]?.at;
   const span = takeoverSeconds ? takeoverSeconds / heal.TAKEOVER : s.len;
@@ -192,103 +199,70 @@ const healScene = (bus: Bus, s: Scene) => {
   const D = heal.DETECTED;
   const dead = p(0.16, 0.24);
   const takeOver = p(0.5, 0.58);
-  // Em while the laptop is failing, C (without its root's comfort) once it's flagged, home to D
-  // as the server picks the session up.
-  bed(bus, [40, 47, 50, 54, 55], s.start, at(D), (t) => 1200 - 550 * dead(t));
-  bed(bus, [36, 43, 52, 54, 59], at(D), at(0.5), () => 650);
-  bed(bus, [38, 45, 54, 57, 64, 66], at(0.5), end, (t) => 800 + 1900 * takeOver(t));
-
-  // The laptop's figure stutters with the screen's flicker (on 2 frames in 3), then dies.
-  const flickering = (t: number) => p(0.1, 0.11)(t) * (1 - p(0.16, 0.17)(t));
-  for (let f = 0, k = 0; s.start + f / FPS < at(0.24); f += 5, k++) {
-    const t = s.start + f / FPS;
-    const activity = dead(t) > 0 ? 1 - dead(t) : flickering(t) > 0 ? (Math.floor(f / 3) % 3 !== 0 ? 1 : 0.1) : 1;
-    pluck(bus, {at: t, midi: WORK[k % WORK.length], vel: 0.26 * activity, pan: 0, decay: 0.4, bright: 0.8});
-  }
-  glide(bus, {at: at(0.16), dur: 0.14 * span, midi: (u) => 81 - 12 * inOut(u), amp: (u) => (1 - u) ** 1.5, pan: () => 0, vel: 0.28, tail: 0.1});
-
-  // Heartbeats: a ping that travels the link; an unanswered one stalls short and fades.
   const server = MESH.server.at;
   const laptop = MESH.laptop.at;
-  heal.BEATS.forEach((b) => {
-    const [from, to] = b.from === 'server' ? [server, laptop] : [laptop, server];
-    const [mf, mt] = b.from === 'server' ? [NOTE.server, NOTE.laptop] : [NOTE.laptop, NOTE.server];
-    const reach = (u: number) => (b.answered ? u : u * 0.8);
-    pluck(bus, {at: at(b.at), midi: mf, vel: 0.3, pan: panX(from[0]), decay: 0.3});
-    glide(bus, {
-      at: at(b.at),
-      dur: heal.TRIP * span,
-      midi: (u) => lerp(mf, mt, reach(u)) - (b.answered ? 0 : 1.5 * u),
-      amp: (u) => Math.min(1, (b.answered ? Math.sin(u * Math.PI) : 1 - u) * 2),
-      pan: (u) => panX(lerp(from[0], to[0], reach(u))),
-      vel: 0.3,
-    });
+  // The failure is told by the harmony rather than by alerts: Em while the laptop fades, a
+  // quieter, darker C once it's flagged offline (the only sign of the dropped link), and home to
+  // D as the server picks the session up.
+  bed(bus, [40, 47, 50, 54, 55], s.start, at(D), (t) => 1000 - 400 * dead(t));
+  bed(bus, [36, 43, 52, 55, 59], at(D), at(0.5), () => 520, {level: () => 0.8});
+  bed(bus, [38, 45, 54, 57, 64, 66], at(0.5), end, (t) => 700 + 900 * takeOver(t));
+
+  // The laptop's battery gives out: one low note slipping down an octave as its screen dies.
+  glide(bus, {at: at(0.16), dur: 0.12 * span, midi: (u) => NOTE.laptop - 12 - 12 * inOut(u), amp: (u) => (1 - u) ** 1.5, pan: () => panX(laptop[0]), vel: 0.1, tail: 0.1});
+
+  // Heartbeats: a soft, low pluck as each probe leaves; the unanswered ones fall quieter.
+  heal.BEATS.forEach((b, i) => {
+    const from = b.from === 'server' ? server : laptop;
+    const m = b.from === 'server' ? NOTE.server : NOTE.laptop;
+    pluck(bus, {at: at(b.at), midi: m - 12, vel: b.answered ? 0.1 : 0.07 - i * 0.008, pan: panX(from[0]), decay: 0.5, bright: 0.25});
   });
 
-  // Flagged: an amber semitone on the link, then the laptop's links blink every 5 frames.
-  const flagX = (server[0] + laptop[0]) / 2;
-  bell(bus, {at: at(D - 0.01) + 0.03, midi: 84, vel: 0.32, pan: panX(flagX), decay: 1.8});
-  bell(bus, {at: at(D - 0.01) + 0.05, midi: 83, vel: 0.24, pan: panX(flagX), decay: 1.8});
-  for (let f = Math.ceil((at(D) - s.start) * FPS); s.start + f / FPS < at(D + 0.16); f++) {
-    if (Math.floor(f / 5) % 2 === 0 && Math.floor((f - 1) / 5) % 2 !== 0) tick(bus, {at: s.start + f / FPS, midi: 88, vel: 0.22, pan: 0, decay: 0.04});
-  }
-
-  // Copies stream into the server: each one glides home to D.
+  // Copies stream into the server, each one a low tone gliding home to D.
   heal.STREAMS.forEach((st) => {
     const from = MESH[st.from].at;
     glide(bus, {
       at: at(st.start),
       dur: heal.STREAM_TRIP * span,
-      midi: (u) => lerp(NOTE[st.from], NOTE.server, inOut(u)),
-      amp: (u) => visible(u, 2),
+      midi: (u) => lerp(NOTE[st.from], NOTE.server, inOut(u)) - 12,
+      amp: (u) => Math.sin(Math.PI * u),
       pan: (u) => panX(lerp(from[0], server[0], inOut(u))),
-      vel: 0.3,
+      vel: 0.1,
     });
   });
-  ok(bus, at(0.6) + 0.03, NOTE.server + 12, panX(server[0]));
-  swell(bus, {at: at(0.6), dur: 0.14 * span, hz: (u) => 2500 + 4500 * u, amp: (u) => Math.sin(Math.PI * u), pan: () => panX(server[0]), vel: 0.22});
+  ok(bus, at(0.6) + 0.03, NOTE.server, panX(server[0]), 0.22);
 };
 
 /** Send.tsx (an 11 s span of action): chats leave the laptop (JOBS), the session is marked
  *  (INTENT), its route previewed, it moves to the desktop (HANDOFF) and lands. */
 const sendScene = (bus: Bus, s: Scene) => {
   const span = send.ACTION_FRAMES / FPS;
-  const {p, at, when, end} = timing(s, span);
+  const {p, at, end} = timing(s, span);
   const handoff = p(send.HANDOFF.start, send.HANDOFF.end, inOut);
-  bed(bus, [42, 50, 57, 61, 64], s.start, end, (t) => 900 + 900 * handoff(t));
+  bed(bus, [42, 50, 57, 61, 64], s.start, end, (t) => 800 + 700 * handoff(t));
   const laptop = MESH.laptop.at;
+  const desktop = MESH.desktop.at;
   send.JOBS.forEach((job) => {
     const to = MESH[job.to].at;
-    pluck(bus, {at: at(job.start), midi: NOTE.laptop, vel: 0.26, pan: panX(laptop[0]), decay: 0.35});
     glide(bus, {
       at: at(job.start),
       dur: send.TRIP * span,
       midi: (u) => lerp(NOTE.laptop, NOTE[job.to], inOut(u)) - 12,
       amp: (u) => visible(u),
       pan: (u) => panX(lerp(laptop[0], to[0], inOut(u))),
-      vel: 0.26,
+      vel: 0.1,
     });
-    pluck(bus, {at: at(job.start + send.TRIP) - 0.04, midi: NOTE[job.to], vel: 0.3, pan: panX(to[0]), decay: 0.5});
+    pluck(bus, {at: at(job.start + send.TRIP) - 0.04, midi: NOTE[job.to], vel: 0.13, pan: panX(to[0]), decay: 0.5});
   });
-  bell(bus, {at: at(send.INTENT) + LAND, midi: NOTE.laptop, vel: 0.38, pan: 0, decay: 1.8});
-  bell(bus, {at: at(send.INTENT) + LAND + 0.05, midi: NOTE.laptop + 7, vel: 0.28, pan: 0, decay: 1.8});
-  // The dotted route draws on: a run of small ticks stepping down from the laptop to the desktop.
-  const route = p(send.INTENT + 0.04, send.HANDOFF.start - 0.01);
-  const desktop = MESH.desktop.at;
-  const ROUTE = [93, 92, 90, 88, 86, 85, 83, 81];
-  ROUTE.forEach((m, k) => {
-    const level = (k + 0.5) / ROUTE.length;
-    tick(bus, {at: when(route, level, send.INTENT + 0.04, send.HANDOFF.start), midi: m - 2, vel: 0.28, pan: panX(lerp(laptop[0], desktop[0], level)), decay: 0.06});
-  });
+  bell(bus, {at: at(send.INTENT) + LAND, midi: NOTE.laptop - 12, vel: 0.18, pan: 0, decay: 1.8});
   // The session itself: a warm voice that carries the laptop's pitch across to the desktop's.
-  pluck(bus, {at: at(send.HANDOFF.start), midi: NOTE.laptop - 12, vel: 0.3, pan: 0, decay: 0.6});
   glide(bus, {
     at: at(send.HANDOFF.start),
     dur: (send.HANDOFF.end - send.HANDOFF.start) * span,
     midi: (u) => lerp(NOTE.laptop, NOTE.desktop, inOut(u)) - 12,
     amp: (u) => visible(u),
     pan: (u) => panX(lerp(laptop[0], desktop[0], inOut(u))),
-    vel: 0.5,
+    vel: 0.24,
     tail: 0.3,
   });
   ok(bus, at(send.HANDOFF.end - 0.02) + 0.03, NOTE.desktop, panX(desktop[0]));
@@ -299,28 +273,25 @@ const sendScene = (bus: Bus, s: Scene) => {
  *  their copy badges (0.66 + i·0.03). */
 const CLOUD_NOTE = [76, 83, 85];
 const boundary = (bus: Bus, s: Scene) => {
-  const {p, at, when, end} = timing(s);
+  const {p, at, end} = timing(s);
   const open = p(0.16, 0.7);
-  bed(bus, [43, 50, 57, 59, 61], s.start, end, (t) => 700 + 1700 * open(t));
+  bed(bus, [43, 50, 57, 59, 61], s.start, end, (t) => 600 + 1100 * open(t));
   // Cloud positions on screen once the picture has settled.
   const screenX = (pt: Point) => CENTER[0] + (pt[0] - 320) * SCALE;
   const meshMid = screenX([320, 0]);
   const cloudMid = screenX([828, 0]);
-  swell(bus, {at: at(0.16), dur: 0.26 * s.len, hz: (u) => 500 + 1700 * ease(u), amp: (u) => Math.sin(Math.PI * u), pan: () => panX(meshMid), vel: 0.26});
-  swell(bus, {at: at(0.28), dur: 0.24 * s.len, hz: (u) => 900 + 2700 * ease(u), amp: (u) => Math.sin(Math.PI * u), pan: () => panX(cloudMid), vel: 0.26});
-  CLOUDS.forEach((c, i) => bell(bus, {at: at(0.34 + i * 0.05) + LAND, midi: CLOUD_NOTE[i], vel: 0.45, pan: panX(screenX(c)), decay: 2.4}));
-  CLOUD_LINKS.forEach(([i, j]) => linkGlide(bus, [screenX(CLOUDS[i]), 0], [screenX(CLOUDS[j]), 0], CLOUD_NOTE[i] - 12, CLOUD_NOTE[j] - 12, at(0.5), 0.12 * s.len, 0.16));
+  swell(bus, {at: at(0.16), dur: 0.26 * s.len, hz: (u) => 400 + 1000 * ease(u), amp: (u) => Math.sin(Math.PI * u), pan: () => panX(meshMid), vel: 0.055});
+  swell(bus, {at: at(0.28), dur: 0.24 * s.len, hz: (u) => 600 + 1400 * ease(u), amp: (u) => Math.sin(Math.PI * u), pan: () => panX(cloudMid), vel: 0.055});
+  CLOUDS.forEach((c, i) => bell(bus, {at: at(0.34 + i * 0.05) + LAND, midi: CLOUD_NOTE[i], vel: 0.22, pan: panX(screenX(c)), decay: 2.4}));
+  CLOUD_LINKS.forEach(([i, j]) => linkGlide(bus, [screenX(CLOUDS[i]), 0], [screenX(CLOUDS[j]), 0], CLOUD_NOTE[i] - 12, CLOUD_NOTE[j] - 12, at(0.5), 0.12 * s.len, 0.07));
   CLOUDS.forEach((c, i) =>
-    linkGlide(bus, [screenX(MESH.server.at), 0], [screenX(c), 0], NOTE.server - 12, CLOUD_NOTE[i] - 12, at(0.56), 0.14 * s.len, 0.16),
+    linkGlide(bus, [screenX(MESH.server.at), 0], [screenX(c), 0], NOTE.server - 12, CLOUD_NOTE[i] - 12, at(0.56), 0.14 * s.len, 0.07),
   );
-  // Each badge fills hex by hex: one tick per cell.
-  CLOUDS.forEach((c, i) => {
-    const fill = p(0.66 + i * 0.03, 0.76 + i * 0.03);
-    [95, 98, 100].forEach((m, j) => tick(bus, {at: when(fill, (j + 0.5) / 3, 0.66 + i * 0.03, 0.8), midi: m, vel: 0.3, pan: panX(screenX(c))}));
-  });
+  // Each cloud's copy badge settles with one faint tink.
+  CLOUDS.forEach((c, i) => tick(bus, {at: at(0.72 + i * 0.03), midi: [83, 86, 88][i], vel: 0.12, pan: panX(screenX(c))}));
 };
 
-const EM_PENT = [64, 67, 69, 71, 74, 76, 79, 81, 83, 86, 88];
+const EM_PENT = [64, 67, 69, 71, 74, 76, 79, 81, 83];
 
 /** Scale.tsx 'grow': the camera pans out (0.04–0.46) as the cloud box grows into a fleet
  *  (0.18–0.5), new VMs arrive outward (arriveAt), and traffic goes live (0.66–0.76). */
@@ -339,16 +310,17 @@ const scaleTraffic = (bus: Bus, s: Scene, live: (t: number) => number, cam: (t: 
     ...fleetLinks.map(([i, j]): [Point, Point, boolean] => [scale.FLEET[i], scale.FLEET[j], scale.siteOf(scale.FLEET[i]) === scale.LOST || scale.siteOf(scale.FLEET[j]) === scale.LOST]),
     ...CLOUDS.map((c): [Point, Point, boolean] => [MESH.server.at, c, false]),
   ];
-  // Every third pulse sounds, plus all of the Server's: the fleet is too busy to voice in full.
+  // A sparse sample of the fleet's traffic, each voiced link on alternate passes: a low murmur
+  // of activity rather than a pattern.
   links.forEach(([a, b, lost], k) => {
-    if (k % 3 && k < fleetLinks.length) return;
+    if (k % 5) return;
     const mid = (a[0] + b[0]) / 2;
-    const note = EM_PENT[Math.max(0, Math.min(EM_PENT.length - 1, Math.round(((mid - 116) / 1900) * (EM_PENT.length - 1))))];
-    for (const t of loop(36, k * 0.37, 0.5, frameOffset)) {
+    const note = EM_PENT[Math.max(0, Math.min(EM_PENT.length - 1, Math.round(((mid - 116) / 1900) * (EM_PENT.length - 1))))] - 12;
+    loop(36, k * 0.37, 0.5, frameOffset).forEach((t, n) => {
       const v = live(t) * (lost ? 1 - dark(t) : 1);
       const c = cam(t);
-      if (v > 0.01) pluck(bus, {at: t, midi: note, vel: 0.14 * v, pan: panX(320 + c.s * (mid - c.x)), decay: 0.3, bright: 0.5, send: 0.6});
-    }
+      if ((n + k) % 2 === 0 && v > 0.01) pluck(bus, {at: t, midi: note, vel: 0.07 * v, pan: panX(320 + c.s * (mid - c.x)), decay: 0.45, bright: 0.25, send: 0.7});
+    });
   });
 };
 
@@ -358,14 +330,15 @@ const scaleScene = (bus: Bus, s: Scene) => {
   const grow = p(0.18, 0.5, scale.panEase);
   const live = p(0.66, 0.76);
   const cam = (t: number) => ({x: lerp(scale.START.x, scale.END.x, pan(t)), s: lerp(scale.START.s, scale.END.s, pan(t))});
-  bed(bus, [40, 47, 54, 55, 62], s.start, end, (t) => 600 + 2400 * grow(t), {width: 1});
-  swell(bus, {at: at(0.18), dur: 0.32 * s.len, hz: (u) => 400 + 1800 * scale.panEase(u), amp: (u) => Math.sin(Math.PI * u), pan: (u) => 0.35 * (1 - u), vel: 0.2});
+  bed(bus, [40, 47, 54, 55, 62], s.start, end, (t) => 600 + 1200 * grow(t), {width: 1});
+  swell(bus, {at: at(0.18), dur: 0.32 * s.len, hz: (u) => 350 + 900 * scale.panEase(u), amp: (u) => Math.sin(Math.PI * u), pan: (u) => 0.35 * (1 - u), vel: 0.05});
+  // The fleet arrives outward from the first three VMs, rising in pitch as it spreads.
   for (const pt of scale.FLEET) {
     if (scale.isOriginal(pt)) continue;
     const t = at(scale.arriveAt(pt)) + LAND;
     const d = scale.distance(pt) / scale.FARTHEST;
     const c = cam(t);
-    bell(bus, {at: t, midi: EM_PENT[Math.round(d * (EM_PENT.length - 1))], vel: 0.26, pan: panX(320 + c.s * (pt[0] - c.x)), decay: 1.4, bright: 0.7});
+    bell(bus, {at: t, midi: EM_PENT[Math.round(d * (EM_PENT.length - 1))], vel: 0.1, pan: panX(320 + c.s * (pt[0] - c.x)), decay: 1.2, bright: 0.35});
   }
   scaleTraffic(bus, s, live, cam, () => 0, 0);
 };
@@ -379,30 +352,30 @@ const outage = (bus: Bus, s: Scene) => {
   const dark = p(O.dark[0], O.dark[1]);
   const cam = () => ({x: scale.END.x, s: scale.END.s});
   const sx = (x: number) => 320 + scale.END.s * (x - scale.END.x);
-  bed(bus, [40, 47, 54, 55, 62], s.start, at(O.landed), (t) => 2600 - 1600 * dark(t), {width: 1, level: (t) => 1 - 0.3 * dark(t)});
-  bed(bus, [43, 50, 54, 59, 62], at(O.landed), end, (t) => lerp(1400, 2600, p(O.landed, 1)(t)), {width: 1});
+  bed(bus, [40, 47, 54, 55, 62], s.start, at(O.landed), (t) => 1800 - 1000 * dark(t), {width: 1, level: (t) => 1 - 0.3 * dark(t)});
+  bed(bus, [43, 50, 54, 59, 62], at(O.landed), end, (t) => lerp(1100, 1800, p(O.landed, 1)(t)), {width: 1});
   // One held tone per data center, placed where it sits; the lost one goes out with its lights.
   const SITE = [64, 71, 78];
   [0, 1, 2].forEach((site) => {
     const xs = scale.FLEET.filter((pt) => scale.siteOf(pt) === site).map((pt) => pt[0]);
     const x = sx((Math.min(...xs) + Math.max(...xs)) / 2);
     const from = at(O.split[0]) + site * 0.08;
-    bell(bus, {at: from, midi: SITE[site], vel: 0.32, pan: panX(x), decay: 1.8});
+    bell(bus, {at: from, midi: SITE[site], vel: 0.16, pan: panX(x), decay: 1.8});
     glide(bus, {
       at: from,
       dur: end - from,
       midi: () => SITE[site] - 12,
       amp: (u) => split(lerp(from, end, u)) * (site === scale.LOST ? 1 - dark(lerp(from, end, u)) : 1) * 0.5,
       pan: () => panX(x),
-      vel: 0.22,
+      vel: 0.12,
       tail: 0.6,
     });
   });
   const AGENT_NOTE = [69, 71, 74, 76, 78];
   const spot = (vm: number) => sx(scale.FLEET[vm][0] + 34);
-  scale.AGENTS.forEach((a, i) => pluck(bus, {at: at(O.agents + i * 0.02) + LAND, midi: AGENT_NOTE[i], vel: 0.3, pan: panX(spot(a.vm)), decay: 0.5}));
+  scale.AGENTS.forEach((a, i) => pluck(bus, {at: at(O.agents + i * 0.02) + LAND, midi: AGENT_NOTE[i], vel: 0.13, pan: panX(spot(a.vm)), decay: 0.5}));
   const lostX = sx(scale.FLEET.filter((pt) => scale.siteOf(pt) === scale.LOST)[0][0] + 100);
-  thud(bus, {at: at(O.dark[0]), vel: 0.5, pan: panX(lostX), midi: 31});
+  thud(bus, {at: at(O.dark[0]), vel: 0.26, pan: panX(lostX), midi: 31});
   // The two stranded agents glide across to the middle site and land on the G chord.
   scale.AGENTS.forEach((a, i) => {
     if (a.to === undefined) return;
@@ -410,57 +383,49 @@ const outage = (bus: Bus, s: Scene) => {
     glide(bus, {
       at: at(O.move[0]),
       dur: (O.move[1] - O.move[0]) * s.len,
-      midi: (u) => lerp(AGENT_NOTE[i], target, scale.panEase(u)),
+      midi: (u) => lerp(AGENT_NOTE[i], target, scale.panEase(u)) - 12,
       amp: (u) => visible(u, 2),
       pan: (u) => panX(lerp(spot(a.vm), spot(a.to!), scale.panEase(u))),
-      vel: 0.4,
+      vel: 0.18,
       tail: 0.25,
     });
   });
-  ok(bus, at(O.landed) + 0.04, 79, 0, 0.42);
+  ok(bus, at(O.landed) + 0.04, 79, 0);
   scaleTraffic(bus, s, () => 1, cam, dark, s.prev?.id === 'scale' ? Math.round(s.prev.seconds * FPS) : 0);
 };
 
-/** Whole.tsx: three record rows slide in (0.03 + i·0.07), their curves draw (0.14 + i·0.05), the
- *  lattice fills cell by cell (0.24 + i·0.05/fillSpeed) and records stream every 34 frames. */
+/** Whole.tsx: three record rows slide in (0.03 + i·0.07), their curves draw (0.14 + i·0.05) and
+ *  the lattice fills cell by cell (0.24 + i·0.05/fillSpeed). */
 const whole = (bus: Bus, s: Scene) => {
   // Cut.tsx plays the full cut's lattice on a 9 s span at double fill speed.
   const full = s.cut === 'full';
   const fillSpeed = full ? 2 : 1;
-  const {p, at, loop, end} = timing(s, full ? 9 : s.len);
+  const {p, at, end} = timing(s, full ? 9 : s.len);
   const filling = p(0.24, 0.24 + (0.4 + 0.16) / fillSpeed);
-  bed(bus, [38, 45, 52, 54, 61], s.start, end, (t) => 800 + 1600 * filling(t));
+  bed(bus, [38, 45, 52, 54, 61], s.start, end, (t) => 700 + 1000 * filling(t));
   const ROW_NOTE = [69, 66, 62];
   ROWS.forEach((row, i) => {
-    bell(bus, {at: at(0.03 + i * 0.07) + 0.08, midi: ROW_NOTE[i], vel: 0.3, pan: panX(127), decay: 1.6, bright: 0.6});
-    linkGlide(bus, [240, row.y], [330, 200], ROW_NOTE[i] - 12, 62, at(0.14 + i * 0.05), 0.16 * (full ? 9 : s.len), 0.22);
+    bell(bus, {at: at(0.03 + i * 0.07) + 0.08, midi: ROW_NOTE[i], vel: 0.16, pan: panX(127), decay: 1.6, bright: 0.4});
+    linkGlide(bus, [240, row.y], [330, 200], ROW_NOTE[i] - 12, 62, at(0.14 + i * 0.05), 0.16 * (full ? 9 : s.len), 0.1);
   });
-  const CRYSTAL = [74, 76, 78, 81, 83, 86, 88, 90, 93];
+  // The lattice crystallises upward; the denser cells (toward the right) ring a little more.
+  const CRYSTAL = [69, 71, 74, 76, 78, 81, 83, 86, 88];
   LATTICE.forEach((cell, i) =>
-    bell(bus, {at: at(0.24 + (i * 0.05) / fillSpeed) + 0.04, midi: CRYSTAL[i], vel: 0.24 + 0.5 * cell.fill, pan: panX(cell.at[0]), decay: 2.6}),
+    bell(bus, {at: at(0.24 + (i * 0.05) / fillSpeed) + 0.04, midi: CRYSTAL[i], vel: 0.12 + 0.18 * cell.fill, pan: panX(cell.at[0]), decay: 2.6}),
   );
-  // Each row's lead record sounds as it passes the middle of its curve.
-  const flowing = (t: number) => p(0.3, 0.4)(t) * (1 - p(0.9, 1)(t));
-  ROWS.forEach((_, i) => {
-    for (const t of loop(34, i * 0.17)) {
-      const v = flowing(t);
-      if (v > 0.01) pluck(bus, {at: t, midi: ROW_NOTE[i] + 12, vel: 0.13 * v, pan: panX(300), decay: 0.3, bright: 0.5, send: 0.6});
-    }
-  });
 };
 
-/** Sandbox.tsx 'place': hosts pop in, agents land round-robin (agentLanded), each workspace
- *  request travels to its host (requestAt → placed) and starts with a ledger row. */
+/** Sandbox.tsx 'place': hosts pop in, agents land round-robin (agentLanded), and each workspace
+ *  request travels to its host (requestAt → placed) and starts. */
 const place = (bus: Bus, s: Scene) => {
   const {p, at, end} = timing(s);
   const placing = p(sandbox.requestAt(0), sandbox.placed(sandbox.WORKSPACES.length - 1));
-  bed(bus, [35, 42, 50, 57, 61], s.start, end, (t) => 700 + 1400 * placing(t));
+  bed(bus, [35, 42, 50, 57, 61], s.start, end, (t) => 600 + 1000 * placing(t));
   const hostX = (h: sandbox.HostId) => sandbox.HOSTS[h].x + sandbox.HOST.w / 2;
-  sandbox.HOST_ORDER.forEach((h, i) => pluck(bus, {at: at(i * 0.03) + LAND, midi: NOTE[h] - 12, vel: 0.32, pan: panX(hostX(h)), decay: 0.7}));
+  sandbox.HOST_ORDER.forEach((h, i) => pluck(bus, {at: at(i * 0.03) + LAND, midi: NOTE[h] - 12, vel: 0.16, pan: panX(hostX(h)), decay: 0.7}));
   for (let i = 0; i < sandbox.AGENT_COUNT; i++) {
     const host = sandbox.HOST_ORDER[i % sandbox.HOST_ORDER.length];
-    const lap = Math.floor(i / sandbox.HOST_ORDER.length);
-    pluck(bus, {at: at(sandbox.agentLanded(i)), midi: NOTE[host] + lap * 12, vel: 0.26, pan: panX(sandbox.agentAt(i)[0]), decay: 0.5});
+    pluck(bus, {at: at(sandbox.agentLanded(i)), midi: NOTE[host], vel: i < sandbox.HOST_ORDER.length ? 0.12 : 0.08, pan: panX(sandbox.agentAt(i)[0]), decay: 0.5});
   }
   sandbox.WORKSPACES.forEach((w, i) => {
     const agentHost = sandbox.HOST_ORDER[w.agent % sandbox.HOST_ORDER.length];
@@ -472,14 +437,13 @@ const place = (bus: Bus, s: Scene) => {
       midi: (u) => lerp(NOTE[agentHost], NOTE[w.host], inOut(u)) - 12,
       amp: (u) => visible(u, 2),
       pan: (u) => panX(lerp(from, to, inOut(u))),
-      vel: 0.28,
+      vel: 0.12,
     });
     // A workspace starting: a container is light, a VM rings on.
     const t = at(sandbox.placed(i));
     const m = NOTE[w.host] - 12;
-    if (w.kind === 'container') pluck(bus, {at: t, midi: m, vel: 0.38, pan: panX(to), decay: 0.35});
-    else bell(bus, {at: t, midi: m, vel: 0.36, pan: panX(to), decay: w.kind === 'mac' ? 2.6 : 2, bright: w.kind === 'mac' ? 0.5 : 0.9});
-    tick(bus, {at: t + 0.03, midi: 100, vel: 0.2, pan: i < 2 ? -0.3 : 0.3});
+    if (w.kind === 'container') pluck(bus, {at: t, midi: m, vel: 0.18, pan: panX(to), decay: 0.4});
+    else bell(bus, {at: t, midi: m, vel: 0.18, pan: panX(to), decay: w.kind === 'mac' ? 2.6 : 2, bright: w.kind === 'mac' ? 0.3 : 0.5});
   });
 };
 
@@ -492,24 +456,20 @@ const layers = (bus: Bus, s: Scene) => {
   const f = (x: number) => x - shift;
   const dive = fromHosts ? p(sandbox.DIVE.start, sandbox.DIVE.end, inOut) : () => 1;
   const traced = p(f(sandbox.TRACE[0].at), f(sandbox.TRACE[sandbox.TRACE.length - 1].at));
-  bed(bus, [31, 38, 45, 47, 54], s.start, end, (t) => 1500 - 1000 * dive(t) + 900 * traced(t));
+  bed(bus, [31, 38, 45, 47, 54], s.start, end, (t) => 1300 - 900 * dive(t) + 700 * traced(t));
   if (fromHosts) {
     const d = (sandbox.DIVE.end - sandbox.DIVE.start) * s.len;
-    swell(bus, {at: at(sandbox.DIVE.start), dur: d, hz: (u) => 4000 * 0.075 ** inOut(u), amp: (u) => Math.sin(Math.PI * u), pan: (u) => 0.4 * (1 - inOut(u)), vel: 0.3});
-    glide(bus, {at: at(sandbox.DIVE.start), dur: d, midi: (u) => 74 - 12 * inOut(u), amp: (u) => Math.sin(Math.PI * u), pan: (u) => 0.4 * (1 - inOut(u)), vel: 0.22});
+    swell(bus, {at: at(sandbox.DIVE.start), dur: d, hz: (u) => 2000 * 0.15 ** inOut(u), amp: (u) => Math.sin(Math.PI * u), pan: (u) => 0.4 * (1 - inOut(u)), vel: 0.07});
+    glide(bus, {at: at(sandbox.DIVE.start), dur: d, midi: (u) => 62 - 12 * inOut(u), amp: (u) => Math.sin(Math.PI * u), pan: (u) => 0.4 * (1 - inOut(u)), vel: 0.12});
   }
-  const LAYER_NOTE = [86, 81, 78, 74];
+  const LAYER_NOTE = [81, 78, 74, 69];
   sandbox.LAYERS.forEach((_, i) => {
     const t = f(sandbox.DIVE.end) + i * 0.03;
-    if (t >= 0) bell(bus, {at: at(t) + 0.02, midi: LAYER_NOTE[i], vel: 0.26, pan: panX(182), decay: 1.8, bright: 0.6});
+    if (t >= 0) bell(bus, {at: at(t) + 0.02, midi: LAYER_NOTE[i], vel: 0.12, pan: panX(182), decay: 1.8, bright: 0.35});
   });
-  // Each layer's observer lights as the trace reaches it; each entry lands a step lower.
-  sandbox.LAYERS.forEach((_, i) => {
-    const first = sandbox.TRACE.find((e) => e.layer === i);
-    if (i > 0 && first) tick(bus, {at: at(f(first.at) - 0.01), midi: 100, vel: 0.24, pan: panX(290)});
-  });
+  // The trace steps down the stack, each entry a note lower, down to the kernel.
   const TRACE_NOTE = [74, 69, 66, 62, 57];
-  sandbox.TRACE.forEach((e, i) => bell(bus, {at: at(f(e.at)), midi: TRACE_NOTE[i], vel: 0.42, pan: panX(468), decay: 2.2}));
+  sandbox.TRACE.forEach((e, i) => bell(bus, {at: at(f(e.at)), midi: TRACE_NOTE[i], vel: 0.22, pan: panX(468), decay: 2.2, bright: 0.45}));
 };
 
 /** End.tsx: the mark blooms (0.02–0.4), "Hydrangea" rises (0.14), the line (0.26), the maker's
@@ -518,19 +478,19 @@ const endCard = (bus: Bus, s: Scene) => {
   const {p, at, when, end} = timing(s);
   const bloom = p(0.02, 0.4);
   // A, then home to D as the name appears.
-  bed(bus, [33, 40, 50, 52, 57], s.start, at(0.14), () => 1200);
-  pad(bus, {at: at(0.14) - 0.1, dur: end - at(0.14) + 0.1, chord: [38, 45, 52, 54, 57, 62], vel: 1, cutoff: (t) => 1200 + 1200 * Math.min(1, t / 2), fadeIn: 0.5, fadeOut: 0.01, seed: 11});
+  bed(bus, [33, 40, 50, 52, 57], s.start, at(0.14), () => 1100);
+  pad(bus, {at: at(0.14) - 0.1, dur: end - at(0.14) + 0.1, chord: [38, 45, 52, 54, 57, 62], vel: 1, cutoff: (t) => 1100 + 600 * Math.min(1, t / 2), fadeIn: 0.5, fadeOut: 0.01, seed: 11});
   // The intro's bloom again, this time without its unresolved seventh.
   const motif = [62, 66, 69, 74, 76, 78, 81];
   motif.forEach((m, k) => {
     const t = when(bloom, (k + 0.15) / motif.length, 0.02, 0.4);
-    bell(bus, {at: t, midi: m, vel: 0.42 - k * 0.02, pan: (k % 2 ? -1 : 1) * (k / 6) * 0.45, decay: 3});
+    bell(bus, {at: t, midi: m, vel: 0.28 - k * 0.015, pan: (k % 2 ? -1 : 1) * (k / 6) * 0.45, decay: 3});
   });
-  bell(bus, {at: at(0.14) + 0.04, midi: 50, vel: 0.45, pan: 0, decay: 3.5, bright: 0.5});
-  // "So thought never stops": a high A comes in under the line and simply keeps going.
+  bell(bus, {at: at(0.14) + 0.04, midi: 50, vel: 0.3, pan: 0, decay: 3.5, bright: 0.4});
+  // "So thought never stops": an A comes in under the line and simply keeps going.
   const line = p(0.26, 0.42);
-  glide(bus, {at: at(0.26), dur: end - at(0.26), midi: () => 81, amp: (u) => line(lerp(at(0.26), end, u)) * 0.6, pan: () => 0, vel: 0.24});
-  pluck(bus, {at: at(0.46) + 0.05, midi: 74, vel: 0.22, pan: 0, decay: 1.2, bright: 0.5});
+  glide(bus, {at: at(0.26), dur: end - at(0.26), midi: () => 69, amp: (u) => line(lerp(at(0.26), end, u)) * 0.6, pan: () => 0, vel: 0.14});
+  pluck(bus, {at: at(0.46) + 0.05, midi: 74, vel: 0.12, pan: 0, decay: 1.2, bright: 0.4});
 };
 
 export const SCENES: Record<SceneId, (bus: Bus, s: Scene) => void> = {
