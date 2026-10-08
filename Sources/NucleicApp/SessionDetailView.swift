@@ -331,6 +331,13 @@ struct SessionDetailView: View {
             usedTokens: used, windowTokens: ModelCatalog.contextWindow(for: effectiveModel))
     }
 
+    /// The composer's Compact button action. Nil for a chat another device owns: its controller,
+    /// and so its context, lives there.
+    private var compactAction: (() -> Void)? {
+        guard store.openHostID == nil, let id = session?.id else { return nil }
+        return { Task { await store.compactSession(id) } }
+    }
+
     /// Whose subscription quota the composer pill reports. Inferred from the effective model —
     /// the model picker doubles as the backend selector, so switching a chat to a GPT SKU should
     /// switch the pill to Codex usage even before the session's recorded backend catches up —
@@ -3912,7 +3919,11 @@ struct SessionDetailView: View {
                 }
                 QuotaIndicator(
                     palette: palette, contextUsage: contextUsage, backend: quotaBackend,
-                    monochrome: true)
+                    monochrome: true,
+                    onCompact: compactAction,
+                    isCompacting: session.map { store.compactingSessionIDs.contains($0.id) } ?? false,
+                    compactDisabled: isBusy || remoteTyping != nil,
+                    compactIssue: session.flatMap { store.compactionFailures[$0.id] })
             }
             .padding(.trailing, sendButtonWidth + 8)
             // Follow-ups the user submitted while the agent is still working, held to send the
@@ -4862,6 +4873,11 @@ actor TranscriptProjectionWorker {
                 if let context = usage.contextInputTokens { contextInputTokens = context }
             case .userText:
                 currentTurnStart = event.at
+            case .note where SessionController.isContextSwitchDivider(event):
+                // An engine switch or compaction detached the native conversation: the old
+                // context reading no longer describes anything, so show none until the next call
+                // reports (which also hides Compact until the window fills up again).
+                contextInputTokens = nil
             default:
                 break
             }

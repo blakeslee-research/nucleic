@@ -3240,6 +3240,8 @@ private struct AgentsSettingsTab: View {
     @AppStorage(ContainerServiceSettings.grokViaClaudeEnabledKey) private var grokViaClaude = false
     @AppStorage(AgentContextWindowSettings.gpt6SolOneMillionEnabledKey)
     private var gpt6SolOneMillionContext = false
+    @AppStorage(ConversationCompactionModel.storageKey)
+    private var compactionModel = ConversationCompactionModel.haiku.rawValue
 
     /// Live install + auth state per provider, populated by an async probe on appearance and
     /// re-run whenever this tab comes back into view (so logging in/out elsewhere reflects).
@@ -3383,6 +3385,18 @@ private struct AgentsSettingsTab: View {
                         + "900K, leaving headroom for the response. Applies to Codex and to GPT "
                         + "sessions running in the Claude Code harness. Takes effect on the next "
                         + "agent turn; long-context requests can use substantially more quota.")
+                    .settingsCaption()
+                Picker("Compaction model", selection: $compactionModel) {
+                    ForEach(ConversationCompactionModel.allCases) { model in
+                        Text(model.label).tag(model.rawValue)
+                    }
+                }
+                Text(
+                    "Once a chat's context window is more than half full, a Compact button "
+                        + "appears beside the usage figure. It has this model summarize the "
+                        + "conversation, then restarts the agent's context with the summary. "
+                        + "Needs Claude (Haiku 5.5) or Codex (Luna Max) signed in; if the "
+                        + "chosen one isn't, the other is used.")
                     .settingsCaption()
             }
 
