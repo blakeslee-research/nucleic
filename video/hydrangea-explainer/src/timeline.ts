@@ -40,7 +40,7 @@ const LINES = {
   outage: {at: 0, title: 'Even if a region goes dark,', em: 'agents keep running.'},
   sandbox: {at: 0, title: 'Agents spread evenly,', em: 'each on the right host.'},
   layers: {at: 0, title: 'Every action, traced', em: 'down to the kernel.'},
-  guard: {at: 0, title: 'Damage stops', em: 'before it lands.'},
+  guard: {at: 0, title: 'Free to work,', em: 'safe by design.'},
   closing: {at: 0, title: 'Always running,', em: 'always in check.'},
 } satisfies Record<string, CaptionCard>;
 
@@ -99,9 +99,9 @@ export const cuts: Record<CutId, Beat[]> = {
     // pace (~220 wpm). Replace each with fit('<recorded length>') once its chunk is in.
     {
       id: 'guard',
-      seconds: fit('6:00'),
+      seconds: fit('6:15'),
       cards: [LINES.guard],
-      vo: "And when a harmless-looking command tries something it shouldn't, Hydrangea stops the change in the kernel, before it lands.",
+      vo: "Agents are free to work, with safety built in: a change they shouldn't make stops in the kernel, and the rest carries on.",
     },
     {
       id: 'closing',
