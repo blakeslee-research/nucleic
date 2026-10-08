@@ -16509,6 +16509,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         contextSwitchPreparationTokens[id] = nil
         contextSwitchStashedDrafts[id] = nil
         contextSwitchOffers[id] = nil
+        compactionFailures[id] = nil
         contextSwitchCanaryKeys[id] = nil
         contextSwitchThrottle.removeSession(id)
         projectMisrouteAlerts[id] = nil
@@ -20226,6 +20227,80 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         if openSessionID == sessionID { openSession = switched.session }
         broadcast(.sessionUpdated(wireSummary(
             for: switched.session, pendingApprovals: switched.pendingApprovals)))
+    }
+
+    // MARK: - Manual compaction
+
+    /// Sessions whose summary is being written or applied right now (drives the composer button's
+    /// spinner and keeps a second click from starting a second summary).
+    public private(set) var compactingSessionIDs: Set<SessionID> = []
+    /// Why the last compaction of a session did nothing, shown beside the composer button until
+    /// the next attempt. Never set on success.
+    public private(set) var compactionFailures: [SessionID: String] = [:]
+
+    /// Compact a chat's context: the Settings-chosen small model (`ConversationCompactionModel`)
+    /// summarizes the transcript, the chat's native conversation restarts on the same engine, and
+    /// the summary rides the user's next message. The visible transcript keeps everything.
+    public func compactSession(_ sessionID: SessionID) async {
+        guard openHostID == nil, let controller = controllers[sessionID],
+              !compactingSessionIDs.contains(sessionID)
+        else { return }
+        compactionFailures[sessionID] = nil
+
+        func eligible(_ snapshot: SessionController.Snapshot) -> Bool {
+            snapshot.isBetweenTurns && snapshot.pendingApprovals.isEmpty
+                && !snapshot.session.status.isTerminal
+        }
+        guard eligible(await controller.snapshot) else {
+            compactionFailures[sessionID] = "Wait for the agent to finish, then compact."
+            return
+        }
+        guard let model = ConversationCompactionModel.current.resolved(connected: connectedProviders)
+        else {
+            compactionFailures[sessionID] =
+                "Sign in to Claude or Codex in Settings to compact with Haiku 5.5 or Luna Max."
+            return
+        }
+
+        compactingSessionIDs.insert(sessionID)
+        defer { compactingSessionIDs.remove(sessionID) }
+
+        let events = await controller.transcriptSoFar()
+        let transcript = await Task.detached(priority: .userInitiated) {
+            ConversationCompactionPrompt.transcript(from: events)
+        }.value
+        let summary = await ConversationCompactor(model: model).summarize(transcript: transcript)
+        guard let summary else {
+            compactionFailures[sessionID] =
+                "\(model.label) could not write a summary. Nothing was changed."
+            return
+        }
+
+        // The agent may have started a turn while the summary was being written.
+        let latest = await controller.snapshot
+        guard eligible(latest) else {
+            compactionFailures[sessionID] =
+                "The chat became busy while compacting. Nothing was changed."
+            return
+        }
+        let newBackend = backendFactory(latest.session)
+        do {
+            try await controller.compactContext(
+                backend: newBackend,
+                summary: ConversationCompactionPrompt.handover(summary: summary, model: model),
+                modelLabel: model.label)
+        } catch {
+            await newBackend.shutdown()
+            compactionFailures[sessionID] = "Could not compact this chat: \(error)"
+            return
+        }
+
+        let compacted = await controller.snapshot
+        upsertSummary(SessionSummary(
+            compacted.session, pendingApprovals: compacted.pendingApprovals))
+        if openSessionID == sessionID { openSession = compacted.session }
+        broadcast(.sessionUpdated(wireSummary(
+            for: compacted.session, pendingApprovals: compacted.pendingApprovals)))
     }
 
     private func stashContextSwitchDraft(_ text: String, for sessionID: SessionID) {
