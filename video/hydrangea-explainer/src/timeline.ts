@@ -33,7 +33,7 @@ const LINES = {
   whole: {at: 0, title: 'Every agent is', em: 'recorded in full.'},
   heal: {at: 0, title: 'If a host fails,', em: 'thought carries on.'},
   // Lands as the server takes the agent over (half way through the heal beat).
-  healFast: {at: 0, title: 'Restore', em: 'in milliseconds.'},
+  healFast: {at: 0, title: 'Restored', em: 'in milliseconds.'},
   // U+2011 non-breaking hyphens keep these words whole when the line wraps.
   send: {at: 0, title: 'Agents run on', em: 'your infrastructure.'},
   boundary: {at: 0, title: 'Runs anywhere,', em: 'even in the cloud.'},
