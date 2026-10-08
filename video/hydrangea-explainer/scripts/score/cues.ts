@@ -2,7 +2,6 @@ import {Easing, interpolate} from 'remotion';
 import {MESH, MESH_LINKS, lockPoint, type DeviceKind, type Point} from '../../src/components/Diagram';
 import {CENTER, CLOUDS, CLOUD_LINKS, SCALE} from '../../src/scenes/Boundary';
 import * as closing from '../../src/scenes/Closing';
-import * as gate from '../../src/scenes/Gate';
 import * as heal from '../../src/scenes/Heal';
 import {ORDER} from '../../src/scenes/Mesh';
 import * as sandbox from '../../src/scenes/Sandbox';
@@ -492,51 +491,15 @@ const layers = (bus: Bus, s: Scene) => {
   sandbox.TRACE.forEach((e, i) => bell(bus, {at: at(f(e.at)), midi: TRACE_NOTE[i], vel: 0.22, pan: panX(468), decay: 2.2, bright: 0.45}));
 };
 
-/** Gate.tsx: the kernel's row opens into a gate (OPEN), the program's writes cross it to their
- *  files (WRITES), and the one to the locked file is stopped at the gate (BLOCK). Unlike the
- *  layers beat's stepped bells, this one is a texture of moving writes: each a short glide from
- *  the program's pitch to its file's, landing with a pluck. The refusal is a soft knock and a
- *  darker chord, not an alert, and the writes after it carry on in the new harmony. */
-const PROC_NOTE = 57;
-const FILE_NOTE = [69, 71, 74];
-const guard = (bus: Bus, s: Scene) => {
-  const {p, at, end} = timing(s);
-  const open = p(gate.OPEN.start, gate.OPEN.end, inOut);
-  // An open Em, away from the layers beat's G, dimming to a quieter C once the write is stopped.
-  bed(bus, [28, 35, 42, 47, 54], s.start, at(gate.BLOCK), (t) => 500 + 900 * open(t));
-  bed(bus, [24, 31, 40, 43, 47], at(gate.BLOCK), end, () => 600, {level: () => 0.8});
-  // The row opening out: a swell widening across the stereo field.
-  const d = (gate.OPEN.end - gate.OPEN.start) * s.len;
-  swell(bus, {at: at(gate.OPEN.start), dur: d, hz: (u) => 250 * (1800 / 250) ** inOut(u), amp: (u) => Math.sin(Math.PI * u), pan: (u) => -0.3 + 0.6 * inOut(u), vel: 0.06});
-  const fileX = 500;
-  gate.WRITES.forEach((w) => {
-    const blocked = gate.isBlocked(w);
-    // A blocked write only gets as far as the gate, so its glide stops short of its file's pitch.
-    const reach = blocked ? 0.7 : 1;
-    const toX = blocked ? gate.GATE_X : fileX;
-    glide(bus, {
-      at: at(w.at),
-      dur: gate.FLIGHT * s.len,
-      midi: (u) => lerp(PROC_NOTE, FILE_NOTE[w.file], inOut(u) * reach) - 12,
-      amp: (u) => (blocked ? Math.min(1, u * 3) : visible(u)),
-      pan: (u) => panX(lerp(gate.PROC_OUT[0], toX, inOut(u))),
-      vel: 0.12,
-      tail: blocked ? 0.04 : 0.2,
-    });
-    if (!blocked) pluck(bus, {at: at(w.at + gate.FLIGHT) - 0.03, midi: FILE_NOTE[w.file], vel: 0.13, pan: panX(fileX), decay: 0.6, bright: 0.35});
-  });
-  thud(bus, {at: at(gate.BLOCK), vel: 0.26, pan: panX(gate.GATE_X), midi: 31});
-  bell(bus, {at: at(gate.BLOCK) + 0.05, midi: 52, vel: 0.13, pan: panX(gate.GATE_X), decay: 2.6, bright: 0.25});
-};
-
 /** Closing.tsx: the camera pulls back (PULL) out of the workspace to the mesh, shields pop on
- *  each machine (SHIELD_ORDER, SHIELDS), and the phone's agent moves to the desktop (MOVE). */
+ *  each machine that runs agents (SHIELD_ORDER, SHIELDS), and the laptop's agent moves to the
+ *  server (MOVE). */
 const closingScene = (bus: Bus, s: Scene) => {
   const {p, at, loop, end} = timing(s);
   const pull = p(closing.PULL.start, closing.PULL.end, inOut);
-  // Out of the guard's dark chord into an open G, brightening as the view widens; the end card
-  // then moves on to A and home to D.
-  bed(bus, [43, 50, 55, 59, 62, 66], s.start, end, (t) => 600 + 1300 * pull(t));
+  // Away from the layers beat's G into an open Em9, brightening as the view widens; the end
+  // card then moves on to A and home to D (ii–V–I).
+  bed(bus, [40, 47, 54, 55, 59, 62], s.start, end, (t) => 600 + 1300 * pull(t));
   // The dive in reverse: a swell opening up and a tone rising as the camera pulls back.
   const d = (closing.PULL.end - closing.PULL.start) * s.len;
   swell(bus, {at: at(closing.PULL.start), dur: d, hz: (u) => 300 * (2000 / 300) ** inOut(u), amp: (u) => Math.sin(Math.PI * u), pan: (u) => 0.4 * inOut(u), vel: 0.06});
@@ -593,7 +556,6 @@ export const SCENES: Record<SceneId, (bus: Bus, s: Scene) => void> = {
   whole,
   sandbox: place,
   layers,
-  guard,
   closing: closingScene,
   end: endCard,
 };
