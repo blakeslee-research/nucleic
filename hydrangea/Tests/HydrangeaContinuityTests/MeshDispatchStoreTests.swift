@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 import HydrangeaProtocol
+import HydrangeaTestSupport
 
 @testable import HydrangeaContinuity
 
@@ -68,21 +69,6 @@ actor ScriptedMeshDispatchStore: MeshDispatchPersisting {
         if silentlyDropsMutations { return }
         rows.removeAll { $0.projectID == projectID }
     }
-}
-
-func meshDispatchTestRoot() -> URL {
-    FileManager.default.temporaryDirectory
-        .appendingPathComponent("hydrangea-dispatch-\(UUID().uuidString)", isDirectory: true)
-}
-
-func meshDispatchTestRecord(
-    _ id: String, project: String = "project-a", message: String? = nil,
-    createdAt: TimeInterval = 1_700_000_000
-) -> MeshDispatchRecord {
-    MeshDispatchRecord(
-        id: id, projectID: ProjectID(rawValue: project), message: message ?? "message-\(id)",
-        model: "model-\(id)", effort: "high", auto: true,
-        createdAt: Date(timeIntervalSince1970: createdAt))
 }
 
 @Suite("File mesh dispatch store")

@@ -1,5 +1,6 @@
 import Foundation
 import NucleicCore
+import HydrangeaCore
 
 /// M0 spike (PLAN milestone 1): spawn `claude` in stream-json, normalize into
 /// `AgentEvent`s, print to console, write the canonical JSONL transcript, and

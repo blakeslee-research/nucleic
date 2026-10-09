@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// What a session is doing *right now*, in one line: the tool it's in the middle of and the
 /// argument that identifies it ("Running `swift build`", "Reading Sources/AppStore.swift"), or

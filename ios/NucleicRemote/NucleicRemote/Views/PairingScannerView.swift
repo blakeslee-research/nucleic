@@ -1,6 +1,6 @@
 import SwiftUI
 import AVFoundation
-import NucleicProtocol
+import HydrangeaProtocol
 import os
 
 /// Filterable scanner diagnostics — in Console.app / Xcode, filter by subsystem

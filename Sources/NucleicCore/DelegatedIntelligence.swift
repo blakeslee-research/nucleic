@@ -1,5 +1,6 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaMesh
 
 // The runner's replacement for Apple Foundation Models (docs/HYDRANGEA_RUNNER.md §5, item 6):
 // one `IntelligenceProviding` implementation that renders each call into a

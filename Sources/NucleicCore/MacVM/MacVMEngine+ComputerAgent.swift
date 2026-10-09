@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Computer-use over the **native in-guest agent** (docs/MACOS_VM_NATIVE_AGENT.md): the preferred
 /// path when the guest runs `NucleicVMAgent` — ScreenCaptureKit capture, CGEvent input (with a REAL

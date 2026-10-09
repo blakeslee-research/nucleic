@@ -1,6 +1,6 @@
 import Foundation
 import HydrangeaProjectionStore
-import NucleicProtocol
+import HydrangeaProtocol
 
 public struct NucleicPresentedApprovalID: Hashable, Sendable {
     public let presentedFor: NucleicProjectionSessionKey

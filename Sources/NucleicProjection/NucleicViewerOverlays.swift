@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 public struct NucleicProjectionSessionKey: Hashable, Sendable, Codable {
     public let hostID: String

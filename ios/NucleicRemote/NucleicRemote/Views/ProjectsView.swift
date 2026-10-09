@@ -1,5 +1,5 @@
 import SwiftUI
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Projects overview (mirrors the Mac's per-project pages): each project with its session
 /// counts; tap through to that project's sessions + a scoped composer.

@@ -12,15 +12,16 @@ See [`docs/UX_IOS.md`](../../docs/UX_IOS.md) and
 
 ## Architecture
 
-All wire/crypto logic is shared with the Mac via the **`NucleicProtocol`** SwiftPM library
-(this Xcode project links it as a local package at `../..`):
+All wire/crypto logic is shared with the Mac via the **`HydrangeaProtocol`** library of the
+`hydrangea/` SwiftPM package (this Xcode project links that package locally at `../../hydrangea`,
+plus the repo-root package for `NucleicLiveViews`):
 
 - **Transports** — three, all carrying the same Noise-encrypted frames end-to-end:
   **LAN** (`NWFrameChannel` over NWConnection + `LANDiscovery`, Bonjour `_nucleic._tcp`),
-  **tailnet** (an embedded `NucleicTailnet` node dialing the Mac's tailnet address), and the
+  **tailnet** (an embedded `HydrangeaTailnet` node dialing the Mac's tailnet address), and the
   **cloud relay** (`RelayFrameChannel` against the Hydrangea Worker room — which is E2EE-opaque
   and forwards bytes it can't read). A relay session may upgrade to a hole-punched `direct` path.
-- **Engine** — `NucleicProtocol.SyncClient` runs the Noise handshake (XXpsk0 to pair, IK to
+- **Engine** — `HydrangeaProtocol.SyncClient` runs the Noise handshake (XXpsk0 to pair, IK to
   reconnect), exchanges hello/welcome, and turns `HostMsg`s into a `SyncClient.Event` stream.
 - **State** — `RemoteStore` (`ObservableObject`) is the single on-device UI state, a pure
   projection of the hosts. It is **multi-host**: one `HostConnection` per entry in
@@ -38,7 +39,7 @@ All wire/crypto logic is shared with the Mac via the **`NucleicProtocol`** Swift
 ## Build & run
 
 ```sh
-# Resolves the local NucleicProtocol package automatically.
+# Resolves the local hydrangea package automatically.
 xcodebuild -project ios/NucleicRemote/NucleicRemote.xcodeproj \
   -scheme NucleicRemote \
   -destination 'platform=iOS Simulator,name=iPhone 17 Pro' build
@@ -52,5 +53,5 @@ on the same Wi‑Fi; the QR can also carry a tailnet or relay hint, which work f
 
 Shipped. The pair → list → subscribe → approve → reconnect path, the control-scope verbs, all
 three transports, multi-host, push notifications and the Live Activity (UX_IOS §5.1/§5.3) are all
-in place; the protocol/server side is covered by tests in `Tests/NucleicProtocolTests` and
-`Tests/NucleicCoreTests`, and the relay/APNS Worker by `cloud/nucleic-edge/test/`.
+in place; the protocol/server side is covered by tests in `hydrangea/Tests/HydrangeaProtocolTests`,
+`hydrangea/Tests/HydrangeaMeshTests` and `Tests/NucleicCoreTests`, and the relay/APNS Worker by `cloud/nucleic-edge/test/`.

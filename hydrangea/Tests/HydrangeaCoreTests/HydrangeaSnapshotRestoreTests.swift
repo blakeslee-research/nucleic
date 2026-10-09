@@ -261,10 +261,13 @@ struct HydrangeaSnapshotRestoreTests {
 
     // MARK: - Dormant local-ABI spelling migrations
 
+    /// The three local spellings ship dark (runbook §5.3). This pins the compiled default rather
+    /// than the launch-time statics, which read the environment and defaults; the resolver itself
+    /// is covered by `HydrangeaCutoverSwitchTests`.
     @Test func localABISwitchesStartDown() {
-        #expect(HydrangeaProjectKeyServiceMigration.newServiceActivated == false)
-        #expect(HydrangeaSnapshotRefMigration.dualMaintenanceActivated == false)
-        #expect(HydrangeaScratchIndexMigration.newNameActivated == false)
+        #expect(HydrangeaCutoverSwitch.keychainDualWrite.defaultEnabled == false)
+        #expect(HydrangeaCutoverSwitch.refDualWrite.defaultEnabled == false)
+        #expect(HydrangeaCutoverSwitch.scratchIndexName.defaultEnabled == false)
     }
 
     @Test func dormantSnapshotUsesOnlyFrozenRefsAndScratchName() async throws {

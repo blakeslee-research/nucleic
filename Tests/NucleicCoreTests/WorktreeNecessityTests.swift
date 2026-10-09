@@ -2,7 +2,7 @@ import Foundation
 import Testing
 
 @testable import NucleicCore
-@testable import NucleicProtocol
+@testable import HydrangeaProtocol
 
 /// The safety argument for auto-detecting worktrees is entirely about *bias*: a spare worktree is
 /// disk, a missing one is the user's own checkout being edited with no branch to merge and no way

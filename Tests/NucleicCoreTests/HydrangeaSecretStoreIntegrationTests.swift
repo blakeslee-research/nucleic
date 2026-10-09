@@ -2,6 +2,7 @@
 import Foundation
 import Testing
 
+@testable import HydrangeaMesh
 @testable import NucleicCore
 
 @Suite("Hydrangea real Keychain secret store")

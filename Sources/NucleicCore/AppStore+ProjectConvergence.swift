@@ -1,5 +1,7 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaCore
+import HydrangeaNode
 
 /// Live project convergence, phase 1 ("follow the lane"). See `ProjectConvergenceFollower` for the
 /// Git rules and docs/HYDRANGEA_MATERIALIZATION.md for the lanes it reads.

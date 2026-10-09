@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import NucleicCore
+import HydrangeaNode
 
 /// The macOS cockpit (PLAN "macOS UI"). A thin SwiftUI shell over `AppStore` — it
 /// holds no canonical state, just observes the store and sends intents (RUNTIME §3).

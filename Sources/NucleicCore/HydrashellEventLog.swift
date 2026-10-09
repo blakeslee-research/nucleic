@@ -1,6 +1,6 @@
 import Foundation
 import Observation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// The execution environment whose hydrashell process emitted an event.
 ///

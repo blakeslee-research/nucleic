@@ -3,4 +3,4 @@
 // the rest of NucleicCore — and anything importing NucleicCore — keeps referencing
 // AgentEvent, SessionID, Decision, DiffStat, SessionStatus, the wire messages, etc.
 // unqualified, exactly as before the NucleicProtocol split.
-@_exported import NucleicProtocol
+@_exported import HydrangeaProtocol

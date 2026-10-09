@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// An app-originated offer to move an Intelligence-routed chat onto the model that now fits its
 /// work. This is deliberately a core value rather than a wire event: v1 offers are Mac-local, while

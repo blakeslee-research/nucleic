@@ -1,8 +1,8 @@
 import Foundation
 import Network
 import NucleicLiveViews
-import NucleicProtocol
-import NucleicTailnet
+import HydrangeaProtocol
+import HydrangeaTailnet
 #if canImport(UIKit)
 import UIKit
 #endif

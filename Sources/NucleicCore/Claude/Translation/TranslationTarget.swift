@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// The foreign provider selected when a GPT- or Grok-family SKU is run by the Claude harness.
 public struct TranslationTarget: Sendable, Hashable {

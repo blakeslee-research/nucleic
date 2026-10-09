@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 // The wire schema of `com.nucleic.view.shell` and `com.nucleic.view.shell-payload`
 // (docs/REMOTE_LIVE_VIEWS.md §6.1). NucleicProtocol-only, so the iPhone links exactly what the

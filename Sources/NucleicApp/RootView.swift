@@ -3,6 +3,7 @@ import AppKit
 import Combine
 import NucleicCore
 import NucleicProjection
+import HydrangeaContinuity
 
 /// Sidebar (projects → sessions) + detail, the macOS information architecture
 /// from UX_MACOS.

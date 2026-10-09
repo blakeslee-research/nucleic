@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// One render-ready row, folded from the raw `[AgentEvent]` stream. The phone subscribes at
 /// `.full`, so it receives streaming text deltas and every step of a tool call's lifecycle;

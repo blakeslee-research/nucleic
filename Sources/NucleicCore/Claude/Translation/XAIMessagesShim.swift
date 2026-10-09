@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 public enum XAIMessagesShim {
     /// xAI's native Messages schema intentionally gets a conservative allow-list. We preserve the

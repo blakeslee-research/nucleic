@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 // The wire schema of `com.nucleic.view.terminal` (docs/REMOTE_LIVE_VIEWS.md §7): one of a session's
 // shared shells, attached. NucleicProtocol-only, so the Mac and the phone share it and it tests

@@ -31,7 +31,7 @@ struct HydrangeaTailnetListenerCandidate: Sendable {
     let port: UInt16
 }
 
-struct HydrangeaTailnetFactory: Sendable {
+public struct HydrangeaTailnetFactory: Sendable {
     struct Status: Sendable {
         let state: HydrangeaTransportState
         let message: String?
@@ -43,7 +43,7 @@ struct HydrangeaTailnetFactory: Sendable {
     var addresses: @Sendable () async -> (ip4: String?, ip6: String?)?
     var stop: @Sendable () async -> Void
 
-    static let live = HydrangeaTailnetFactory(
+    public static let live = HydrangeaTailnetFactory(
         statusStream: {
             let upstream = await TailnetNode.shared.statusStream()
             return AsyncStream { continuation in
@@ -122,14 +122,14 @@ struct HydrangeaRelayCandidate: Sendable {
     }
 }
 
-struct HydrangeaRelayFactory: Sendable {
+public struct HydrangeaRelayFactory: Sendable {
     var makeRelay: @Sendable (
         DeviceIdentity,
         URL?,
         @escaping @Sendable (String?) -> Void
     ) async -> HydrangeaRelayCandidate
 
-    static func live(secretStore: any VerifiedSecretStore) -> HydrangeaRelayFactory {
+    public static func live(secretStore: any VerifiedSecretStore) -> HydrangeaRelayFactory {
         HydrangeaRelayFactory { identity, baseURL, statusChanged in
         let access = RelayAccess(
             identity: identity, baseURL: baseURL, secretStore: secretStore)
@@ -158,14 +158,14 @@ struct HydrangeaRelayFactory: Sendable {
     }
 }
 
-struct HydrangeaListenerFactory: Sendable {
+public struct HydrangeaListenerFactory: Sendable {
     var makeLANListener: @Sendable (DeviceIdentity) throws -> HydrangeaLANListenerCandidate
     var makeComposite: @Sendable (
         [any SyncListener],
         @escaping CompositeSyncListener.ChildStartFailureHandler
     ) -> any SyncListener
 
-    static let live = HydrangeaListenerFactory(
+    public static let live = HydrangeaListenerFactory(
         makeLANListener: { identity in
             #if canImport(Network)
             let raw = UserDefaults.standard.integer(forKey: "nucleic.sync.lanPort")

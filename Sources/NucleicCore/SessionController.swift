@@ -1,4 +1,7 @@
 import Foundation
+import HydrangeaCore
+import HydrangeaContinuity
+import HydrangeaTransfer
 
 /// Reads the project knowledge graph's digest, already rendered as briefing text. `nil` means the
 /// digest could not be read this turn — the caller simply omits the section rather than blocking

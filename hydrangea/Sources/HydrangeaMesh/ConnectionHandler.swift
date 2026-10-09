@@ -87,6 +87,8 @@ actor ConnectionHandler {
     // inbound frame (a ping, a real message, a handshake step) refreshes `lastInboundAt`.
     private let livenessDeadline: Duration
     private var lastInboundAt: ContinuousClock.Instant?
+    /// Refuse a v2 preamble (the `v2Emit` kill switch, host side; see `SyncHost`).
+    private let refusesV2Offers: Bool
     private var livenessTask: Task<Void, Never>?
 
     // A minimal single-consumer async FIFO. A detached pump task owns the (non-Sendable)
@@ -122,7 +124,8 @@ actor ConnectionHandler {
     init(
         connection: any FrameChannel, bridge: any SyncHostBridge,
         identity: DeviceIdentity, store: any PairedDeviceStore, host: SyncHost,
-        livenessDeadline: Duration = .seconds(60)
+        livenessDeadline: Duration = .seconds(60),
+        refusesV2Offers: Bool = false
     ) {
         self.connection = connection
         self.transport = connection.transport
@@ -131,6 +134,7 @@ actor ConnectionHandler {
         self.store = store
         self.host = host
         self.livenessDeadline = livenessDeadline
+        self.refusesV2Offers = refusesV2Offers
     }
 
     var peerDescription: String { connection.peerDescription }
@@ -224,6 +228,12 @@ actor ConnectionHandler {
         guard let preFrame = await nextFrame() else { throw SyncTransportError.connectionClosed }
         let preamble = try CBORDecoder().decode(HandshakePreamble.self, from: preFrame)
         guard let dialect = HydrangeaWireDialect(protocolVersion: preamble.protocolVersion) else {
+            throw WireError(code: .protocolVersion, message: "handshake protocol mismatch")
+        }
+        // The `v2Emit` kill switch, host side: a device that switched v2 off explicitly refuses
+        // a v2 offer before any Noise traffic, so the dialer's stage-based redial lands it on v1.
+        // Unset (the default) keeps accepting both dialects.
+        if refusesV2Offers, preamble.protocolVersion > SyncProtocol.legacyVersion {
             throw WireError(code: .protocolVersion, message: "handshake protocol mismatch")
         }
         protocolVersion = preamble.protocolVersion

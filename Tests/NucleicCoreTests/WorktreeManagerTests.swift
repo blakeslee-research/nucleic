@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import enum HydrangeaCore.HydrangeaGitWorktreeStateProbe
 
 @testable import NucleicCore
 

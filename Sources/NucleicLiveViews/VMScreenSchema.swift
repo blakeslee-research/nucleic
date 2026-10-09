@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 // The wire schema of `com.nucleic.view.vm-screen` (docs/REMOTE_LIVE_VIEWS.md §6.2), plus the
 // pure policy both ends share: the tier ladder, the per-path budgets, H.264 blob framing, the

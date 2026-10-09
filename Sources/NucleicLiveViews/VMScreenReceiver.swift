@@ -4,7 +4,7 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import ImageIO
-import NucleicProtocol
+import HydrangeaProtocol
 import VideoToolbox
 
 /// One decoded picture of a remote VM screen.

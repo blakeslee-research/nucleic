@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// An on-device cache of the phone's recent chat history — the session list and the transcripts of
 /// the sessions the user has actually opened — so the app can show a read-only history while it's

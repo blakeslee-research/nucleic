@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Owns one ``KnowledgeStore`` per project and hands it out on demand.
 ///

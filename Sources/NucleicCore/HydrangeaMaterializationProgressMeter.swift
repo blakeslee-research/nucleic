@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaCore
 
 /// Folds the destination engine's back-fill progress into one monotone 0...1 fraction for the
 /// asking Mac's "Setting up this project…" bar.

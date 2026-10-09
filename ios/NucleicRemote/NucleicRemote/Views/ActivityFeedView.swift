@@ -1,5 +1,5 @@
 import SwiftUI
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// The phone's fleet activity feed (mesh casting): notable events from every Mac and runner —
 /// finished/needs-input turns, approvals, ships, transfers, dispatches — merged across origins

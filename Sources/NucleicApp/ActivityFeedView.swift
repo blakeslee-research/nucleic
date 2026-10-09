@@ -1,6 +1,6 @@
 import SwiftUI
 import NucleicCore
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// The fleet activity bell (mesh casting): a toolbar button with an unread badge opening a
 /// popover feed of notable events from **every** host on the mesh — finished/needs-input turns,

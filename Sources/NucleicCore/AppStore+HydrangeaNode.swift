@@ -1,5 +1,9 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaCore
+import HydrangeaMesh
+import HydrangeaContinuity
+import HydrangeaNode
 
 /// Narrow node-owned settings facade. It exists so app consumers cannot accidentally regain a
 /// direct UserDefaults authority while the legacy mirror remains writable for rollback.
@@ -144,7 +148,7 @@ extension AppStore {
         let node: HydrangeaNode
         do {
             try HydrangeaNode.validate(configuration: configuration, delegates: delegates)
-            node = HydrangeaNode(
+            node = try HydrangeaNode(
                 configuration: configuration,
                 delegates: delegates,
                 serverDependencies: dependencies)
@@ -778,7 +782,7 @@ extension AppStore {
 extension AppStore: HydrangeaNodeMigrationHook {
     /// The node commits a fresh generation on every transport restart, so this — not
     /// `startSyncServer` — is what keeps `syncHostID`/`syncHost`/`syncPairedStore` current.
-    func nodeServerDidCommit(_ lease: HydrangeaNodeServerLease) async {
+    public func nodeServerDidCommit(_ lease: HydrangeaNodeServerLease) async {
         let snapshot = await hydrangeaNode?.diagnostics.serverSnapshot()
         await foldHydrangeaNode(snapshot: snapshot, lease: lease)
     }
@@ -786,18 +790,18 @@ extension AppStore: HydrangeaNodeMigrationHook {
     /// Retains the leased client surface for this generation. Hydrangea replication, its head
     /// observer, its reconcile task and the transcript mirror slice (with its 90 s cadence) all
     /// live inside the node, over the store it borrows from the app.
-    func nodeClientDidCommit(_ lease: HydrangeaNodeClientLease) async {
+    public func nodeClientDidCommit(_ lease: HydrangeaNodeClientLease) async {
         hydrangeaNodeClientLease = lease
         syncStopRequested = false
         // Mesh dispatch: (re)announce this host's presence card now the mesh is up.
         publishRunnerPresence()
     }
 
-    func nodeGenerationWillStop(_ notice: HydrangeaNodeGenerationStopNotice) async {
+    public func nodeGenerationWillStop(_ notice: HydrangeaNodeGenerationStopNotice) async {
         await stopHydrangeaNodeOwnedClientSlice()
     }
 
-    func nodePairedDevicesChanged(_ devices: [HydrangeaPairedDevice]) async {
+    public func nodePairedDevicesChanged(_ devices: [HydrangeaPairedDevice]) async {
         await foldHydrangeaNode(event: .pairedDevicesChanged(devices))
     }
 }

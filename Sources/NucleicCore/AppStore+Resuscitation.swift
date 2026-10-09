@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// The two app-side rules the shipped item-2 Resuscitate left open (docs/AGENT_RESUSCITATION.md
 /// §10 item 2): which sessions a Mac advertises as rescuable (decision 5's per-project opt-out),

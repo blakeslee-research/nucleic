@@ -39,8 +39,25 @@ public enum GitError: Error, Sendable, Equatable {
 public struct GitRunner: Sendable {
     public var executable: String
 
-    private static let spawnQueue = DispatchQueue(
+    /// The serial queue every pipe-create → fork/exec window runs on. Public so an embedding app's
+    /// own git runner can spawn on this same queue: the serialization only closes the
+    /// fd-inheritance race if it is process-wide.
+    public static let spawnQueue = DispatchQueue(
         label: "hydrangea.gitrunner.spawn", qos: .utility)
+
+    /// How a bare `git` is looked up: the embedder's chance to widen the search environment (the
+    /// process environment overlaid with the call's own), e.g. with a GUI app's login-shell PATH,
+    /// so SDK git runs the same binary as the app's. Nil — the default — searches it as given. Only
+    /// the search is affected; the child's environment is left exactly as the caller composed it.
+    public static var searchEnvironmentAugmenter:
+        (@Sendable ([String: String]) -> [String: String])?
+    {
+        get { searchEnvironmentLock.withLock { installedSearchEnvironmentAugmenter } }
+        set { searchEnvironmentLock.withLock { installedSearchEnvironmentAugmenter = newValue } }
+    }
+    private static let searchEnvironmentLock = NSLock()
+    nonisolated(unsafe) private static var installedSearchEnvironmentAugmenter:
+        (@Sendable ([String: String]) -> [String: String])?
 
     public init(executable: String = "git") {
         self.executable = executable
@@ -53,6 +70,9 @@ public struct GitRunner: Sendable {
     ) throws {
         var searchEnvironment = ProcessInfo.processInfo.environment
         for (key, value) in env { searchEnvironment[key] = value }
+        if let augment = Self.searchEnvironmentAugmenter {
+            searchEnvironment = augment(searchEnvironment)
+        }
 
         let manager = FileManager.default
         let requested = executable as NSString

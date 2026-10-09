@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 // On Linux, URLSession lives in FoundationNetworking and XMLParser in FoundationXML.
 #if canImport(FoundationNetworking)

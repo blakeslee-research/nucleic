@@ -1,5 +1,5 @@
 import SwiftUI
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// The line beneath the Intelligence rail: the stop's name and what it resolves to.
 ///

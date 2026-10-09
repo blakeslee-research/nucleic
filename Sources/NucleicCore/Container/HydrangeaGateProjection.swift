@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 // Kernel gate G3 (docs/HYDRANGEAOS_KERNEL_GATE.md): the host-side, platform-neutral half of the
 // hydrangeaos_gate wiring. Everything here is pure value logic — the projection of the host's lock

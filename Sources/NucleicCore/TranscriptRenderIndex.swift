@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaCore
 
 /// A rebuildable, payload-light companion to a canonical transcript.
 ///

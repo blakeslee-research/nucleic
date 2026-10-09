@@ -1,5 +1,6 @@
 import Foundation
 import NucleicCore
+import HydrangeaNode
 
 /// Selectable model SKUs and effort levels, plus the persistence keys for the per-app
 /// defaults applied to new chats. The chosen SKU also selects the backend

@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// The per-model effort capability rules, extracted from the app-layer `ModelCatalog` so the
 /// Intelligence router (and its tests) can live in NucleicCore. `ModelCatalog` keeps thin

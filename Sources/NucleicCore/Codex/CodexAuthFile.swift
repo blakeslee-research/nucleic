@@ -1,5 +1,6 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaCore
 
 /// Keeps a containerized Codex login coherent with the host's `~/.codex/auth.json` — the single
 /// credential lineage every non-sandbox `codex` client already shares (LOGIN SYNC, the Codex

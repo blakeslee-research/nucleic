@@ -1667,7 +1667,7 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
             lockEngine: lockEngine)
         dependencies.garbageCollectionMode = garbageCollectionMode
         let node = HydrangeaNode(
-            configuration: Self.configuration(enabled: enabled),
+            uncheckedForTesting: Self.configuration(enabled: enabled),
             delegates: HydrangeaNode.Delegates(
                 host: delegate,
                 durability: durabilityDataSource,
@@ -2059,7 +2059,7 @@ final class NodeTestRealSyncHostRuntime: HydrangeaNodeMigrationHook, @unchecked 
                 .appendingPathComponent("hydrangea-node-real-host-transfers", isDirectory: true),
             lockEngine: HydrangeaLockManager())
         return HydrangeaNode(
-            configuration: NodeTestRuntime.configuration(enabled: [.lan, .relay]),
+            uncheckedForTesting: NodeTestRuntime.configuration(enabled: [.lan, .relay]),
             delegates: HydrangeaNode.Delegates(
                 host: delegate,
                 durability: NodeTestEmptyDurabilityDataSource(),

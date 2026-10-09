@@ -67,7 +67,7 @@ Status legend: **todo**, **in progress**, **done**, **blocked (reason)**.
 | Item | Size | Status |
 |---|---|---|
 | F1 Plan and decision records | S | done (2026-10-08) |
-| F2 SDK Phase 8 cutover | L | in progress |
+| F2 SDK Phase 8 cutover | L | in progress (structural cutover on branch; wire/store flip held on fleet gate) |
 | F3 Repo consolidation | M | todo (after F2 flip, owner 2026-10-08) |
 | F4 Validation spikes | M | in progress |
 | F5 Drill harness | M | done (2026-10-09) |
@@ -112,8 +112,8 @@ Gate engineering is done; the flip itself is not.
   requestID/start-verb pair is verified settled.
 - Fleet gate readout with Copy summary added to the Mesh Viewer, so the owner can confirm the fleet
   decode gate. File-level runbook: [HYDRANGEA_CUTOVER_RUNBOOK](HYDRANGEA_CUTOVER_RUNBOOK.md).
-- Remaining: the owner confirms the fleet gate from the app; the cutover change itself; the
-  dispatch-importer gap fix.
+- Remaining: the owner confirms the fleet gate from the app; the switch flip; Windows validation
+  (`./windows/build.ps1 -Target all -Test` on a Windows host).
 
 **F3 Repo consolidation.** `git mv` with history: `os/` → `hydrangea/os/`, `shell/` →
 `hydrangea/shell/`, `third_party/containerization/` → `hydrangea/third_party/containerization/`.

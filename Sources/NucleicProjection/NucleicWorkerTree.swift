@@ -1,6 +1,6 @@
 import Foundation
 import HydrangeaProjectionStore
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// A worker's projected lifecycle. Per design §10.3, the owner must stamp
 /// `SessionStatus.queued` into every prepared or parked worker's published summary.

@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaContinuity
 
 public extension AppStore {
     /// The live mesh topology, for the Hydrangea Mesh Viewer's graph and host list. Computed from

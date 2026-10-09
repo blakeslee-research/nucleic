@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 // The shared contract for the per-project **knowledge graph** — the store behind the four
 // agent-facing MCP tools `nucleic_knowledge_search`, `nucleic_knowledge_get`,

@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// The MCP tool-discovery tool (`ToolSearch`, grok's `search_tool`) and the parse of its result.
 ///

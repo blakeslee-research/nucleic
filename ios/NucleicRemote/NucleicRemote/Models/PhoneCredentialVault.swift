@@ -1,6 +1,6 @@
 import CryptoKit
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 import Security
 
 /// The phone-side credential vault (docs/REMOTE_AGENT_LOGIN.md follow-up: phone as credential

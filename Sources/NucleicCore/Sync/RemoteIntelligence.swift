@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 // The Intelligence rail as a *remote* surface sees it (SYNC_PROTOCOL §5.2).
 //

@@ -1,5 +1,5 @@
 import SwiftUI
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Start a new chat, revealed as a floating bar when the "+" is tapped (see `NewChatAffordance`).
 /// Styled as the same Liquid Glass composer bar the open session carries, for consistency.

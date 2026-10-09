@@ -1,7 +1,11 @@
 import Foundation
 import Testing
 import NucleicProjection
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaCore
+import HydrangeaMesh
+import HydrangeaContinuity
+import HydrangeaNode
 
 @testable import NucleicCore
 

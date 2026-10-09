@@ -45,12 +45,16 @@ on:
       - containers/nucleic-runner/**
       - scripts/build-nucleicd-linux.sh
       - .github/workflows/runner-image.yml
-      # The image's real payload is the nucleicd binary — a Swift change (nucleicd or the
-      # NucleicCore/NucleicProtocol graph it links) that never rebuilds the image ships a
-      # silently stale daemon to every runner. Package.* pin the dependency graph.
+      # The image's real payload is the nucleicd binary — a Swift change (nucleicd, NucleicCore,
+      # or the Hydrangea SDK under hydrangea/ that the root package path-depends on) that never
+      # rebuilds the image ships a silently stale daemon to every runner. Package.* pin the
+      # dependency graph, in both manifests.
       - Sources/**
       - Package.swift
       - Package.resolved
+      - hydrangea/Sources/**
+      - hydrangea/Package.swift
+      - hydrangea/Package.resolved
   workflow_dispatch:
     inputs:
       tag:

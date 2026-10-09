@@ -1,8 +1,11 @@
 import Foundation
 import NucleicLiveViews
-import NucleicProtocol
+import HydrangeaProtocol
 import Testing
+import HydrangeaMesh
+import HydrangeaTestSupport
 
+@testable import HydrangeaNode
 @testable import NucleicCore
 
 /// The Hydrashell Viewer's live view end to end over the loopback pipe: the producer's snapshot,

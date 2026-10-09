@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Incrementally converts OpenAI Responses SSE bytes to the Anthropic Messages lifecycle.
 public struct OpenAIResponsesSSEBridge: Sendable {

@@ -1,5 +1,5 @@
 import SwiftUI
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Pretty rendering of a prompt Nucleic sent *for* the user when it handed a pull request to a chat
 /// — the phone echo of the Mac's `PullRequestHandoffCard`. Those prompts are generated and long (a

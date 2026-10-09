@@ -1,6 +1,6 @@
 import Dispatch
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 import NucleicRemoteProjection
 
 // Flat renderer ABI (docs/WINDOWS_PORT.md §6). The only values crossing C are opaque retained

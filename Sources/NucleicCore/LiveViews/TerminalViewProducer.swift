@@ -1,7 +1,8 @@
+import HydrangeaNode
 #if canImport(SwiftTerm) && os(macOS)
 import Foundation
 import NucleicLiveViews
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Streams one of a chat's shared shells as `com.nucleic.view.terminal` (docs/REMOTE_LIVE_VIEWS.md
 /// §7) and types what the viewer sends into it. The viewer is a client of the ``SharedTerminal``

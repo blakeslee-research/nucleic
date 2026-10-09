@@ -1,5 +1,7 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaCore
+import HydrangeaMesh
 
 /// Nucleic's own Claude subscription credential store.
 ///

@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 import Observation
 
 // The viewer side of `com.nucleic.view.files` (docs/REMOTE_LIVE_VIEWS.md §8), shared by the Mac's

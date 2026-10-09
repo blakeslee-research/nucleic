@@ -1,6 +1,7 @@
 import Foundation
 import NucleicLiveViews
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaNode
 
 /// Streams one session's hydrashell log as `com.nucleic.view.shell` (docs/REMOTE_LIVE_VIEWS.md
 /// §6.1): a `replace` snapshot of the newest tail, then `append` deltas of exactly the rows that

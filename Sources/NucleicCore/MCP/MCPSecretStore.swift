@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaMesh
 
 public protocol MCPSecretResolving: Sendable {
     func get(_ ref: MCPSecretRef) throws -> String?

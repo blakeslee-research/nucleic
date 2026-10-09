@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaProtocol
 #if canImport(CryptoKit)
 import CryptoKit
 #else
@@ -266,9 +267,10 @@ public enum HydrangeaCryptoFloor {
 /// coordinator is platform-neutral so every ordering and failure path is testable on Linux;
 /// only the Security adapter below knows how the items are actually stored.
 public enum HydrangeaProjectKeyServiceMigration {
-    /// Flipped by the SDK cutover, not by runtime configuration. While false, no current-service
-    /// query or migration pass is started and the legacy Keychain code below remains the path.
-    public static let newServiceActivated = false
+    /// The SDK cutover's `keychainDualWrite` switch (off by default; read once per launch). While
+    /// false, no current-service query or migration pass is started and the legacy Keychain code
+    /// below remains the path.
+    public static let newServiceActivated = HydrangeaCutoverActivation.keychainDualWrite
 
     struct Item: Sendable, Equatable {
         let account: String
@@ -381,6 +383,9 @@ public enum HydrangeaProjectKeyServiceMigration {
             operationLock.lock()
             defer { operationLock.unlock() }
             guard activated else {
+                // A dark write advances legacy alone, so the current copy is stale from here on:
+                // never let a later activated read trust a mark earned before it.
+                markUnsafe(account)
                 try store.replace(legacyService, account, data)
                 return
             }

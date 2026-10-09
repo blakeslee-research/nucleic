@@ -1811,6 +1811,15 @@ regenerated merely to reorder keys.
    active. V1 connections continue emitting v1;
    capability keys are dual-advertised and origin keys triple-emitted. Each activation has an
    independent kill switch.
+   - *Status (2026-10-09): structural cutover done, switches off.* Executed on its branch per
+     [HYDRANGEA_CUTOVER_RUNBOOK.md](HYDRANGEA_CUTOVER_RUNBOOK.md), split by owner decision: the repo
+     half landed (monorepo copies deleted, root package path-depends on `hydrangea/`, imports flipped,
+     convergence gate reduced to the projection and ABI-corpus twins), while every activation ships
+     dark behind `HydrangeaCutoverSwitch` (`NUCLEIC_HYDRANGEA_{V2_EMIT,KEYCHAIN_DUAL_WRITE,
+     REF_DUAL_WRITE,SCRATCH_INDEX}` / `nucleic.hydrangea.*`, read once per launch) with
+     `defaultEnabled == false`: `defaultOutboundVersion` stays v1 and the three local statics resolve
+     to false, so wire and store bytes are unchanged. The activation itself is flipping those
+     defaults after the fleet gate; an explicit off-word stays each device's kill switch.
 4. **Post-cutover verification:** continue all dual-writes and rollback tests; do not retire old
    names or decoders on a calendar.
 5. **Blocked remainder:** activate the store-directory and v2-sealing renames only after the two
@@ -2350,6 +2359,10 @@ This keeps the parallel period safe but not free — every moved-code change is 
 That cost is the schedule pressure for §5's phases: each phase permanently shrinks the
 double-maintenance surface.
 
+*Note (2026-10-09):* the parallel period ended at the Phase 8 cutover (structural half, on its
+branch) for every pair except the projection (Phase 12) and the ABI corpus (Phase 13); the reduced
+`tools/hydrangea-convergence/check.py` guards only those.
+
 ### 8.3 The flip
 
 When §5.1–5.7 are complete (the app consumes `HydrangeaNode` for mesh, durability, locks,
@@ -2390,7 +2403,7 @@ releasable. Dependencies run downward unless noted.
 | 5 | Mirroring (§5.5) | `HydrangeaMirror`; format ownership | 2 |
 | 6 | Dispatch/parked/rebalance scheduler (§5.6) | `HydrangeaContinuityTests` exists; dispatch via delegates | 2 |
 | 7 | Persistence import (§5.8, §6) | Eight verified node-owned sources under `durabilityStoreRoot`; frozen envelope-v1 and real-GRDB upgrade→downgrade→upgrade gates | 2 (uses 3–6 stores as they land) |
-| 8 | **Repo + ABI cutover** (§7.4, §8.3) | Copies deleted; app path-depends on `hydrangea/`; negotiated v2 emit and safe local dual-writes activate | 3–7 + cutover gate |
+| 8 | **Repo + ABI cutover** (§7.4, §8.3) | Copies deleted; app path-depends on `hydrangea/`; negotiated v2 emit and safe local dual-writes activate. **Structural cutover done on its branch 2026-10-09** (copies deleted, path dependency, imports flipped; HydrangeaTestSupport (test-only product) added at cutover); the four activations ship behind runtime switches that default **off**, so activating them is a defaults change held on the fleet gate | 3–7 + cutover gate |
 | 9 | Blocked ABI remainder (§7.1) | Store-path and v2-sealing renames after their safety designs are approved. Designs approved and landed 2026-08-22 (§7.1.1, §7.1.2) with both activations off; what remains is raising `HydrangeaCryptoFloor` and `HydrangeaStoreLocation.newInstallPathActivated` | 8 |
 | 10 | Cloud services move (§5.9) | `cloud/` in child; deploys from hydrangea repo | 8 |
 | 11 | `hydrangead` (§5.10) | Daemon binary replaces `nucleicd` in runner image | 8 (wants 10) |

@@ -1,8 +1,11 @@
 import Foundation
 import GRDB
 import Testing
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaContinuity
 
+@testable import HydrangeaMesh
+@testable import HydrangeaNode
 @testable import NucleicCore
 
 #if canImport(Darwin)
@@ -451,7 +454,7 @@ struct HydrangeaPersistenceGRDBRoundTripTests {
         var directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         while directory.path != "/" {
             let url = directory.appendingPathComponent(
-                "Tests/NucleicHydrangeaTests/Node/Fixtures/Persistence")
+                "hydrangea/Tests/HydrangeaNodeTests/Fixtures/Persistence")
                 .appendingPathComponent(name)
             if FileManager.default.fileExists(atPath: url.path) { return url }
             directory.deleteLastPathComponent()

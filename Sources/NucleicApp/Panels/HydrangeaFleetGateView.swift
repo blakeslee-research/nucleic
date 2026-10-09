@@ -1,6 +1,7 @@
 import SwiftUI
 import NucleicCore
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaNode
 
 /// What the **Fleet gate** section of the Hydrangea Mesh Viewer shows, as plain data: the three
 /// gates `HydrangeaFleetGateSummary` aggregates (SDK design §7.4), each fleet-wide and per release

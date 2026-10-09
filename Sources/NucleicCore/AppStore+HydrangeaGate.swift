@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaCore
 
 // os.Logger on Darwin; the stderr shim (PortableLogging.swift) elsewhere.
 #if canImport(os)

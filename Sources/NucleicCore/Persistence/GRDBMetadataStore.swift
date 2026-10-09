@@ -1,5 +1,8 @@
 import Foundation
 import GRDB
+import HydrangeaCore
+import HydrangeaTransfer
+import HydrangeaNode
 
 /// GRDB-backed `SessionMetadataStore` (RUNTIME §4). WAL-mode SQLite on disk;
 /// an in-memory queue for tests. Named to avoid clashing with GRDB's own

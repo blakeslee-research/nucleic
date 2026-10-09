@@ -344,7 +344,7 @@ public final class HydrangeaService {
     /// construction by `HydrangeaDurabilityRuntimeFactory.live` and only on a device that actually
     /// escrows keys (slice-4 §3.1). Nil on a runner and in harnesses: a device that merely receives
     /// keys through the credential mesh is not a producer and must never publish a bundle.
-    package private(set) var projectKeyInventory: HydrangeaProjectKeyProducerInventory?
+    public private(set) var projectKeyInventory: HydrangeaProjectKeyProducerInventory?
     /// Projects whose generation-1 enrollment this process has already recorded, so the per-tick
     /// producer path does not re-read and re-validate the inventory JSON on every capture. A memo
     /// only — the inventory itself is content-gated, so a miss costs a redundant no-op read rather
@@ -2565,7 +2565,7 @@ public final class HydrangeaService {
     }
 
     /// Runtime passthrough used when reset retains the installed durability service.
-    package func rearmStartupLatch() {
+    public func rearmStartupLatch() {
         custody.rearmStartupLatch()
     }
 

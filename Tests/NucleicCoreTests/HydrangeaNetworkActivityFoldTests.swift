@@ -1,6 +1,10 @@
 import Foundation
 import Testing
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaCore
+import HydrangeaContinuity
+import HydrangeaTransfer
+import HydrangeaNode
 @testable import NucleicCore
 
 @Suite("Hydrangea network activity folds")

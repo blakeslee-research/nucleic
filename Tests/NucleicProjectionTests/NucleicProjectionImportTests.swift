@@ -25,7 +25,7 @@ struct NucleicProjectionImportTests {
             }
         }
 
-        #expect(imports == ["Foundation", "HydrangeaProjectionStore", "NucleicProtocol"])
+        #expect(imports == ["Foundation", "HydrangeaProjectionStore", "HydrangeaProtocol"])
         #expect(moduleReferences(in: "@testable import Example") == ["Example"])
         #expect(moduleReferences(in: "@preconcurrency import Example") == ["Example"])
         #expect(moduleReferences(in: "import struct Example.Value") == ["Example"])

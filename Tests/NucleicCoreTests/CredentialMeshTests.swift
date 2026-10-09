@@ -1,7 +1,10 @@
 import Foundation
 import GRDB
 import Testing
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaMesh
+import HydrangeaContinuity
+import HydrangeaTestSupport
 
 #if canImport(Darwin)
 import Darwin
@@ -15,6 +18,8 @@ import CryptoKit
 import Crypto
 #endif
 
+@testable import HydrangeaCore
+@testable import HydrangeaNode
 @testable import NucleicCore
 
 private let projectKeyPermissionChecksAreEffective = getuid() != 0

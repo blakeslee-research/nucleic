@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Small seam between the routing surfaces and the bundled task-specific Core ML model. The
 /// implementation lives in the app layer (Core ML is an app dependency); Core holds the protocol so

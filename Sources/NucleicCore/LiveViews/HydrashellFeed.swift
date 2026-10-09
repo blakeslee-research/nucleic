@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 import NucleicLiveViews
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// What the Hydrashell Viewer reads its rows from. ``HydrashellEventLog`` for a chat this Mac
 /// owns; ``RemoteHydrashellFeed`` for a peer-owned chat, fed by the owner's

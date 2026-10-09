@@ -8,13 +8,13 @@ import Crypto
 #endif
 
 /// SHA-256 hex of some bytes — the transfer manifest's per-item integrity check.
-enum TransferHash {
-    static func sha256Hex(_ data: Data) -> String {
+public enum TransferHash {
+    public static func sha256Hex(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
     /// Stream a file through SHA-256 without loading it whole (transcripts/bundles can be large).
-    static func sha256Hex(ofFileAt url: URL) throws -> String {
+    public static func sha256Hex(ofFileAt url: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var hasher = SHA256()

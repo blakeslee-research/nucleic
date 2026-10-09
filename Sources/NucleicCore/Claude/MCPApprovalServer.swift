@@ -1,5 +1,6 @@
 import Foundation
 import NIOCore
+import HydrangeaContinuity
 
 /// Localhost HTTP MCP server hosted inside the app (ADAPTERS §1.2). Claude Code
 /// is pointed at it via `--mcp-config` + `--permission-prompt-tool`; it exposes a

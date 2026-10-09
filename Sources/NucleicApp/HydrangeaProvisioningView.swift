@@ -1,6 +1,7 @@
 import SwiftUI
 import Foundation
 import NucleicCore
+import HydrangeaContinuity
 
 /// The detail pane for a Hydrangea chat that's been dispatched but has no runner yet (item 5). It
 /// opens the instant the user hits send — replacing the old toast-then-wait — and shows live

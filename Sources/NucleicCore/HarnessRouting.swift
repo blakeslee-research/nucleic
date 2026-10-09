@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Resolves the execution harness for a model without changing its provider identity.
 public enum HarnessRouting {

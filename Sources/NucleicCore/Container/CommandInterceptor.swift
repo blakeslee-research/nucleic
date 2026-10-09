@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaCore
 
 // os.Logger on Darwin; the stderr shim in LinuxSupport.swift elsewhere. (This file is otherwise
 // portable — it only *generates* the in-container shim sources + env — and compiles on Linux.)

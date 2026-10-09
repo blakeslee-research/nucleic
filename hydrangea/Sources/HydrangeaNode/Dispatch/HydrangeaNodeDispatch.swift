@@ -506,8 +506,8 @@ extension HydrangeaNode {
 
     /// RPC budgets frozen by slice-3 §4.2. Materialization matches the existing large clone
     /// budget; the plain-clone arm keeps the budget it has always had.
-    static let materializeBudgetSeconds = 900.0
-    static let cloneBudgetSeconds = 180.0
+    public static let materializeBudgetSeconds = 900.0
+    public static let cloneBudgetSeconds = 180.0
     static let startBudgetSeconds = 300.0
     static let startRetryBudgetSeconds = 30.0
 

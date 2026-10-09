@@ -240,7 +240,8 @@ struct HydrangeaCryptoTests {
         fake.set([key(0x11)], service: legacyService, account: "project")
         let coordinator = makeMigrationCoordinator(fake)
 
-        #expect(HydrangeaProjectKeyServiceMigration.newServiceActivated == false)
+        // The shipped default (runbook §5.3: the compiled default, never process state).
+        #expect(HydrangeaCutoverSwitch.keychainDualWrite.defaultEnabled == false)
         #expect(coordinator.prepare(activated: false).failures.isEmpty)
         #expect(try coordinator.recover(account: "project", activated: false) == key(0x11))
         try coordinator.escrow(key(0x12), account: "project", activated: false)
@@ -425,6 +426,43 @@ struct HydrangeaCryptoTests {
         #expect(fake.values(service: legacyService, account: "project") == [key(0xA1)])
         #expect(fake.values(service: currentService, account: "project") == [key(0xA1)])
         #expect(try coordinator.recover(account: "project") == key(0xA1))
+    }
+
+    /// Runbook §9.2: the switch was up, then down for a while (the legacy item advanced alone),
+    /// then up again. Re-raising must re-copy and re-verify rather than trust the earlier mark —
+    /// across launches (a fresh coordinator) and within one coordinator alike.
+    @Test func reraisingAfterADarkPeriodRecopiesTheAdvancedLegacyItem() throws {
+        let fake = ProjectKeyMigrationStore()
+        fake.set([key(0xB0)], service: legacyService, account: "project")
+
+        // Launch 1, switch up: copied and verified.
+        let first = makeMigrationCoordinator(fake)
+        #expect(first.prepare(activated: true).failures.isEmpty)
+        #expect(first.isVerified("project"))
+        #expect(fake.values(service: currentService, account: "project") == [key(0xB0)])
+
+        // Within that same coordinator, a dark write leaves the current copy stale and drops the
+        // mark, so an activated read falls back to legacy instead of the stale copy.
+        try first.escrow(key(0xB1), account: "project", activated: false)
+        #expect(first.isVerified("project") == false)
+        #expect(try first.recover(account: "project", activated: true) == key(0xB1))
+
+        // Launch 2, switch down: legacy advances again; the current service is never touched.
+        let dark = makeMigrationCoordinator(fake)
+        try dark.escrow(key(0xB2), account: "project", activated: false)
+        #expect(try dark.recover(account: "project", activated: false) == key(0xB2))
+        #expect(fake.values(service: currentService, account: "project") == [key(0xB0)])
+
+        // Launch 3, switch up again: nothing is trusted before preparation, and preparation
+        // re-copies the advanced legacy bytes over the stale current item, then re-verifies.
+        let reraised = makeMigrationCoordinator(fake)
+        #expect(reraised.isVerified("project") == false)
+        #expect(try reraised.recover(account: "project", activated: true) == key(0xB2))
+        #expect(reraised.prepare(activated: true).failures.isEmpty)
+        #expect(reraised.isVerified("project"))
+        #expect(fake.values(service: currentService, account: "project") == [key(0xB2)])
+        #expect(fake.values(service: legacyService, account: "project") == [key(0xB2)])
+        #expect(try reraised.recover(account: "project", activated: true) == key(0xB2))
     }
 
     private var legacyService: String { "nucleic.carbon.projectKey" }

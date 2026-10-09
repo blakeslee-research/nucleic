@@ -1,6 +1,6 @@
 import Foundation
 import Security
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Sends the iPhone client's anonymous DAI (daily active installs) heartbeat at most once per day
 /// (`docs/CLOUD_INFRA.md` §4). Opt-out (default on) via `HeartbeatSettings`; debug builds never

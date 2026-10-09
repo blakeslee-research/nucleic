@@ -120,8 +120,8 @@ binary artifact:
 scripts/build-tailscalekit.sh   # needs Xcode + a Go toolchain (brew install go)
 ```
 
-Output: `third_party/TailscaleKit/TailscaleKit.xcframework` (macOS + iOS + simulator
-slices, ~100 MB, gitignored). Package.swift links it only when it exists; without it
+Output: `hydrangea/third_party/TailscaleKit/TailscaleKit.xcframework` (macOS + iOS + simulator
+slices, ~100 MB, gitignored). The SDK manifest (`hydrangea/Package.swift`) links it only when it exists; without it
 everything still builds and the transport picker reports Tailscale support as not built
 in. `make dev` / `make run` therefore do not generate this large optional artifact on a
 fresh checkout; run `make tailscalekit` once when developing the Tailnet transport.
@@ -247,7 +247,7 @@ Apple's `container` CLI is built on) — in-process, no external CLI or daemon. 
   on — needs macOS 26+, comfortably below this floor. `Package.swift` sets the macOS deployment
   target to 27 and `package-app.sh` sets `LSMinimumSystemVersion` to 27.
   (`containerization` is a dependency of `NucleicCore` only, never of the iOS-linked
-  `NucleicProtocol`, so the iPhone client's build is unaffected.)
+  `HydrangeaProtocol`, so the iPhone client's build is unaffected.)
 - **Entitlements.** Two, both in `signing/nucleic.entitlements`, applied at codesign time by
   `package-app.sh`. Neither is restricted/managed, so distribution needs no special Apple approval
   and no provisioning profile — a Developer ID cert + notarization is enough.

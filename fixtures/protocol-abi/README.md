@@ -38,4 +38,5 @@ The freeze rules match v1's: bytes change only for an intentional wire change, n
 failing test pass; additive optional keys pin at their memberwise defaults and fixture builders are
 not edited to force non-default values; non-default shapes get separate round-trip vectors in the
 tests instead; no fixture is regenerated merely to reorder keys; and both copies are updated
-together because the convergence checker does not compare fixture directories.
+together. Since the SDK Phase 8 cutover, the convergence checker's `abi fixtures` group fails on any
+byte difference between them, until Phase 13 retires the root copy.

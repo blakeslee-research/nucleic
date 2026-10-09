@@ -1,8 +1,8 @@
 import Foundation
 import Testing
-import NucleicProtocol
+import HydrangeaProtocol
 
-@testable import NucleicTailnet
+@testable import HydrangeaTailnet
 
 /// `FDFrameChannel` is the byte layer of the Tailnet transport, but it's fd-generic — so an
 /// ordinary socketpair stands in for the tsnet conn and exercises the real DispatchIO

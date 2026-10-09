@@ -1,10 +1,10 @@
 import Foundation
-import NucleicProtocol  // JSONValue — becomes `import HydrangeaProtocol` at the Phase 8 cutover.
+import HydrangeaProtocol  // JSONValue
 
 // iOS-local, decode-only copies of the Mac app's `PullRequestHandoff` and `PullRequestReview`.
 //
-// The Mac declares the real types (today `Sources/NucleicProtocol`, after the Hydrangea Phase 8
-// cutover `Sources/NucleicCore`). They are app-domain, so they cannot live in the SDK's
+// The Mac declares the real types in `Sources/NucleicCore/PRReview/` (since the Hydrangea Phase 8
+// cutover). They are app-domain, so they cannot live in the SDK's
 // HydrangeaProtocol (purity gate), and the phone must not link NucleicCore — so the phone keeps its
 // own copy. Neither is a sync-envelope message kind; both ride as opaque payloads the phone already
 // receives:

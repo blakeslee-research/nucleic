@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaContinuity
 
 // Identifiers (SessionID/ApprovalID/BackendID/WorktreePath) and AgentInput now live in
 // NucleicProtocol/CoreIdentifiers.swift so the sync wire layer shares them with iOS.

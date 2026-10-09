@@ -109,7 +109,7 @@ extension HydrangeaNode {
         }.sorted { $0.hostID < $1.hostID }
     }
 
-    func requestDispatchDrain() {
+    public func requestDispatchDrain() {
         guard dispatchDrainTask == nil else { return }
         dispatchDrainTask = Task { [weak self] in
             guard let self else { return }

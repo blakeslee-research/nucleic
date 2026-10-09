@@ -3,7 +3,10 @@ import AppKit
 import UniformTypeIdentifiers
 import NucleicCore
 import NucleicLiveViews
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaMesh
+import HydrangeaContinuity
+import HydrangeaNode
 
 /// App settings. A source-list sidebar groups the panes into sections — Interface, Agents & AI,
 /// Environments, Connectivity, Hydrangea — so the panel stays legible and keeps scaling as areas mature. It

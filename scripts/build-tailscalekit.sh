@@ -8,12 +8,13 @@
 # tagged releases — it's an Xcode framework project wrapping a Go c-archive (tsnet), so we
 # build it from a pinned commit and stage the result as a local binary target:
 #
-#   third_party/TailscaleKit/TailscaleKit.xcframework   (macOS + iOS + iOS-simulator slices)
+#   hydrangea/third_party/TailscaleKit/TailscaleKit.xcframework   (macOS + iOS + iOS-simulator slices)
 #
-# Package.swift picks the xcframework up automatically when it exists (see the
-# `tailscaleKitAvailable` conditional there); without it every target still builds — the
-# Tailnet transport just reports "not built in" at runtime. Like Resources/vmlinux-arm64,
-# the artifact is a large binary and is NOT tracked; re-run this script after a clean clone.
+# The Hydrangea SDK manifest (hydrangea/Package.swift) picks the xcframework up automatically when
+# it exists (see the `tailscaleKitAvailable` conditional there) and links it into HydrangeaTailnet;
+# without it every target still builds — the Tailnet transport just reports "not built in" at
+# runtime. Like Resources/vmlinux-arm64, the artifact is a large binary and is NOT tracked; re-run
+# this script after a clean clone.
 #
 # Requirements: Xcode (16.1+) and a Go toolchain (go.mod wants 1.25; any Go >= 1.21 will
 # auto-download the right toolchain via GOTOOLCHAIN=auto).
@@ -26,7 +27,7 @@ LIBTAILSCALE_COMMIT="5e89501def80a6579ca5d0f9a02f336be62b8f2e"
 LIBTAILSCALE_URL="https://github.com/tailscale/libtailscale.git"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-STAGE="$ROOT/third_party/TailscaleKit"
+STAGE="$ROOT/hydrangea/third_party/TailscaleKit"
 CHECKOUT="$STAGE/.build/libtailscale"
 OUT="$STAGE/TailscaleKit.xcframework"
 

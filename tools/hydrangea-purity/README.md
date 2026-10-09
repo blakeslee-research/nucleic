@@ -3,8 +3,9 @@
 This checker implements the Swift-source boundary in
 [`HYDRANGEA_SDK_DESIGN.md` §10.9](../../hydrangea/docs/HYDRANGEA_SDK_DESIGN.md):
 Nucleic product vocabulary may not quietly become part of the standalone Hydrangea SDK. It scans
-identifiers and string-literal contents in every `*.swift` file under `hydrangea/Sources`.
-Line comments, nested block comments, and documentation comments are excluded. Matching is
+identifiers and string-literal contents in every `*.swift` file under `hydrangea/Sources`, except
+the test-only `HydrangeaTestSupport` fixtures target, which is scanned with `hydrangea/Tests` under
+`--include-tests`. Line comments, nested block comments, and documentation comments are excluded. Matching is
 case-insensitive. When stems overlap, the longest match wins; the design's `autoship` and
 `autoShip` spellings therefore form one matcher.
 

@@ -1,6 +1,7 @@
 import Foundation
 import HydrangeaProtocol
 import HydrangeaCore
+import HydrangeaContinuity
 import HydrangeaMesh
 import HydrangeaTransfer
 

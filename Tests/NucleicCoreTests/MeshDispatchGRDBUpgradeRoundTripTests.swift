@@ -1,6 +1,8 @@
 import Foundation
 import Testing
+import HydrangeaTestSupport
 
+@testable import HydrangeaContinuity
 @testable import NucleicCore
 
 @Suite("Mesh dispatch GRDB upgrade round trip", .serialized)

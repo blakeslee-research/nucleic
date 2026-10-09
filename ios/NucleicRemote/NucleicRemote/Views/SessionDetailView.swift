@@ -1,6 +1,6 @@
 import SwiftUI
 import NucleicLiveViews
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// One session: a full-height transcript with a status-driven action bar floating over it on
 /// Liquid Glass; the diff viewer sits behind the ⋯ menu as a sheet (UX_IOS §4). Subscribes on

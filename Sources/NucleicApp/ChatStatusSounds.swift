@@ -1,5 +1,6 @@
 import AppKit
 import NucleicCore
+import HydrangeaMesh
 
 /// Plays a macOS system sound when a chat finishes its work or starts needing the
 /// user. Installed on `AppStore.chatStatusSoundHook` at launch (see `NucleicApp.init`),

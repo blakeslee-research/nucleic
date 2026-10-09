@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Which product commands a host accepts beyond the v1 `com.nucleic.command` table, published in
 /// its peer facet map under ``NucleicCommandsFacet/namespace``. It is Nucleic's counterpart to the

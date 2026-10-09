@@ -111,16 +111,15 @@ This package is the engine, not the application. The following stayed behind on 
 
 - **`AppStore` orchestration** — service lifecycle, the cadence ticker, head broadcasting, lock
   authority wiring, and viewer state.
-- **Concrete mesh host adapters** — `PeerClient`, `ConnectionHandler`, `SyncHost` /
-  `SyncHostBridge`, and the LAN, Tailnet, and relay transports in `NucleicCore/Sync`.
 - **GRDB persistence**, including the frozen `covalence_origin_device_id` column.
-- **Session-transfer implementation** — `SessionHydrangeaCopy`, the transfer coordinator and
-  importer.
-- **Transcript mirror.**
-- **Continuity test seams.** `MeshDispatchQueueTests.swift` depends on `AppStore`, GRDB, git
-  fixtures, and scripted backend machinery; `MeshUnifiedSidebarTests.swift` exercises the mirror
-  through app-level sidebar/`AppStore` behavior. There is therefore no
-  `HydrangeaContinuityTests` target yet.
+- **App-level continuity tests.** `MeshUnifiedSidebarTests.swift` exercises the mirror through
+  app-level sidebar/`AppStore` behavior and stays in `Tests/NucleicCoreTests`. The continuity
+  engine's own tests live here in `HydrangeaContinuityTests`.
+
+The mesh host adapters (`PeerClient`, `ConnectionHandler`, `SyncHost` / `SyncHostBridge` and the
+LAN, tailnet and relay transports), the session-transfer implementation (`HydrangeaTransfer`) and
+the transcript mirror (`HydrangeaMirror`) moved into this package at the SDK Phase 8 cutover
+(2026-10-09); they are no longer app-side.
 - **All macOS and iOS UI.**
 - **Cloud services** — the `nucleic-edge` relay and the `nucleic-runner` control plane — and the
   `nucleicd` headless host.
@@ -133,15 +132,15 @@ persistence protocols such as `MeshDispatchPersisting`.
 
 | Here | Monorepo origin |
 | --- | --- |
-| `Sources/HydrangeaProtocol` | `Sources/NucleicProtocol` |
-| `Sources/HydrangeaTailnet` | `Sources/NucleicTailnet` |
-| `Sources/HydrangeaMesh` | `Sources/NucleicCore/Sync/` plus the explicitly listed Support origins below |
-| `Sources/HydrangeaCore` | `Sources/NucleicCore/Hydrangea/` plus named helpers from the `NucleicCore` root and its Windows sources |
-| `Sources/HydrangeaContinuity` | `Sources/NucleicCore/Cast/` |
-| `Sources/HydrangeaNode` | `Sources/NucleicCore/Node/` |
-| `Tests/HydrangeaProtocolTests`, `Tests/HydrangeaCoreTests` | `Tests/NucleicProtocolTests`, `Tests/NucleicHydrangeaTests` |
-| `Tests/HydrangeaMeshTests` | The portable files listed in the HydrangeaMeshTests provenance table below, duplicated from `Tests/NucleicCoreTests` |
-| `Tests/HydrangeaNodeTests` | `Tests/NucleicHydrangeaTests/Node/` |
+| `Sources/HydrangeaProtocol` | `Sources/NucleicProtocol` — monorepo copy deleted at the SDK Phase 8 cutover (2026-10-09); `hydrangea/` is the only copy |
+| `Sources/HydrangeaTailnet` | `Sources/NucleicTailnet` — monorepo copy deleted at the SDK Phase 8 cutover (2026-10-09); `hydrangea/` is the only copy |
+| `Sources/HydrangeaMesh` | `Sources/NucleicCore/Sync/` plus the explicitly listed Support origins below — monorepo copy deleted at the SDK Phase 8 cutover (2026-10-09); `hydrangea/` is the only copy |
+| `Sources/HydrangeaCore` | `Sources/NucleicCore/Hydrangea/` plus named helpers from the `NucleicCore` root and its Windows sources — monorepo copy deleted at the SDK Phase 8 cutover (2026-10-09); `hydrangea/` is the only copy |
+| `Sources/HydrangeaContinuity` | `Sources/NucleicCore/Cast/` — monorepo copy deleted at the SDK Phase 8 cutover (2026-10-09); `hydrangea/` is the only copy |
+| `Sources/HydrangeaNode` | `Sources/NucleicCore/Node/` — monorepo copy deleted at the SDK Phase 8 cutover (2026-10-09); `hydrangea/` is the only copy |
+| `Tests/HydrangeaProtocolTests`, `Tests/HydrangeaCoreTests` | `Tests/NucleicProtocolTests`, `Tests/NucleicHydrangeaTests` — monorepo copy deleted at the SDK Phase 8 cutover (2026-10-09); `hydrangea/` is the only copy |
+| `Tests/HydrangeaMeshTests` | The portable files listed in the HydrangeaMeshTests provenance table below, duplicated from `Tests/NucleicCoreTests` — monorepo copy deleted at the SDK Phase 8 cutover (2026-10-09); `hydrangea/` is the only copy |
+| `Tests/HydrangeaNodeTests` | `Tests/NucleicHydrangeaTests/Node/` — monorepo copy deleted at the SDK Phase 8 cutover (2026-10-09); `hydrangea/` is the only copy |
 | `Sources/HydrangeaRemoteProjection` | The five SPM-target sources of `ios/NucleicRemote/NucleicRemote/Views/Transcript/` (the folder's ten SwiftUI cards stay app-side) |
 | `Tests/HydrangeaRemoteProjectionTests` | `Tests/NucleicRemoteProjectionTests/` |
 | `fixtures/` | `fixtures/protocol-abi` |
@@ -173,14 +172,14 @@ persistence protocols such as `MeshDispatchPersisting`.
 | `Sources/NucleicCore/Sync/PushRelayClient.swift` | `Sources/HydrangeaMesh/PushRelayClient.swift` | Verbatim modulo module-import rewrites. |
 | `Sources/NucleicCore/SecretStore.swift` | `Sources/HydrangeaMesh/Support/SecretStore.swift` | Vendored verbatim. |
 | `Sources/NucleicCore/KeychainOwnedAccess.swift` | `Sources/HydrangeaMesh/Support/KeychainOwnedAccess.swift` | Vendored verbatim. |
-| `Sources/NucleicCore/PortableLogging.swift` | `Sources/HydrangeaMesh/Support/PortableLogging.swift` | Vendored verbatim. |
-| `Sources/NucleicCore/SecretFile.swift` | `Sources/HydrangeaMesh/Support/SecretFile.swift` | Vendored verbatim. |
-| `Sources/NucleicCore/Windows/FilePermissions.swift` | `Sources/HydrangeaMesh/Support/FilePermissions.swift` | Vendored verbatim. |
+| `Sources/NucleicCore/PortableLogging.swift` | `Sources/HydrangeaMesh/Support/PortableLogging.swift` | Deleted at the Phase 8 cutover; Mesh uses `HydrangeaCore`'s identical copy. |
+| `Sources/NucleicCore/SecretFile.swift` | `Sources/HydrangeaMesh/Support/SecretFile.swift` | Deleted at the Phase 8 cutover; Mesh uses `HydrangeaCore`'s identical copy. |
+| `Sources/NucleicCore/Windows/FilePermissions.swift` | `Sources/HydrangeaMesh/Support/FilePermissions.swift` | Deleted at the Phase 8 cutover with the Mesh `SecretFile`, its only user. |
 | `Sources/NucleicCore/LinuxSupport.swift` (`LinuxSecretStore` only) | `Sources/HydrangeaMesh/Support/LinuxSecretStore.swift` | Shim: verbatim declaration with extraction header. |
 | `Sources/NucleicCore/NucleicPaths.swift` (`dataRoot` only) | `Sources/HydrangeaMesh/Support/NucleicPaths.swift` | Shim: minimal data-root surface. |
 | `Sources/NucleicCore/Transfer/TransferChannel.swift` (`TransferReply`, `TransferChannel`) | `Sources/HydrangeaMesh/Support/TransferChannel.swift` | Shim: verbatim declarations with extraction header. |
-| `Sources/NucleicCore/Transcript.swift` (`SessionHeader`), `Sources/NucleicCore/Cast/CastPersistence.swift` (`CastTip`), `Sources/NucleicCore/Transfer/SessionTransferCoordinator.swift` (`SessionTransferError`) | `Sources/HydrangeaMesh/Support/SyncHostBridgeTypes.swift` | Shim: three verbatim declarations with per-type provenance. |
-| `Sources/NucleicCore/Sync/SyncHostBridge.swift` (`NucleicProtocol.SessionSummary` qualification) | `Sources/HydrangeaMesh/Support/NucleicProtocolNamespace.swift` | Shim: old-module namespace alias for the convergent source. |
+| `Sources/NucleicCore/Transcript.swift` (`SessionHeader`), `Sources/NucleicCore/Cast/CastPersistence.swift` (`CastTip`), `Sources/NucleicCore/Transfer/SessionTransferCoordinator.swift` (`SessionTransferError`) | `Sources/HydrangeaMesh/Support/SyncHostBridgeTypes.swift` | Deleted at the Phase 8 cutover: Mesh now depends on `HydrangeaContinuity` for `CastTip` and uses `HydrangeaTransfer`'s `SessionTransferError`. |
+| `Sources/NucleicCore/Sync/SyncHostBridge.swift` (`NucleicProtocol.SessionSummary` qualification) | `Sources/HydrangeaMesh/Support/NucleicProtocolNamespace.swift` | Deleted at the Phase 8 cutover; `SyncHostBridge` names `HydrangeaProtocol.SessionSummary` directly. |
 
 ### HydrangeaMeshTests provenance
 

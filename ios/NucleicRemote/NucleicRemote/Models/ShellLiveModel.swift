@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 import NucleicLiveViews
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Opens a live view on the Mac running a chat (`RemoteStore.liveViewOpener(session:)`).
 typealias LiveViewOpener = @Sendable (

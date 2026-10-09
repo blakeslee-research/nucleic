@@ -1,6 +1,7 @@
 import SwiftUI
 import NucleicCore
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaCore
 
 // What used to be the sidebar's separate "Systems" pane. That mode is gone: its content — terse
 // Hydrangea health, the live VMs, and the materialized containers — now leads the Control tab

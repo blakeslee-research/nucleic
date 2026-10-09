@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 import NucleicLiveViews
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// A chat's VM screen on the phone, mirrored from its Mac's `com.nucleic.view.vm-screen` live view
 /// (docs/REMOTE_LIVE_VIEWS.md §6.2, §10). Decoding, keyframe recovery, and tier-quantized resizes

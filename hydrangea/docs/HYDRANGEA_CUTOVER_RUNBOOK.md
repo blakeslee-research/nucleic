@@ -108,6 +108,10 @@ Expected: zero failures in both. A failure here blocks the cutover.
 > **Verify during execution:** these filters come from today's test file names. If
 > `swift test --list-tests` shows a suite was renamed, use its new name. Never drop a suite from
 > the filter.
+>
+> **Outcome (2026-10-09):** every filter name still matches a suite: 8 SDK prefixes (6 files for
+> `HydrangeaPersistence*`, 1 file each for the rest) and 4 root suites. On Linux, the full SDK run
+> (§8.1) covered them. On Darwin, the root filter ran 72 tests in 5 suites, with no failures.
 
 ### 1.4 Fleet gate (owner confirms; the merge waits on this)
 
@@ -128,6 +132,10 @@ The owner confirms **all** of the following and records the date under F2 in
    > Until a readout exists, the owner can read the import-marker documents under
    > `<durabilityStoreRoot>/hydrangea/`, or the node diagnostics log. Ask the supervisor which
    > readout to give the owner.
+   >
+   > **Outcome (2026-10-09):** still true. Outside `Node/`, `HydrangeaPersistenceSourceStatus`
+   > appears only in the legacy adapter. The cutover does not add a readout, and the choice of
+   > readout is raised with the supervisor in the execution report as an owner action.
 3. **The §7.2 start-verb pair is settled.** It was resolved and implemented on 2026-08-22.
 4. **Fixture corpus v2 is final.** §1.2 passes, and there are no unreviewed v2 changes.
 5. **The owner accepts the result of the two-Mac drill** (§8.4).
@@ -185,8 +193,7 @@ owner rejected that. Do not create `NucleicPullRequests`, `NucleicPullRequestsTe
    declarations `public`: `NucleicApp` uses them. The `NucleicCore` files that use the types need no
    new import, and every `Sources/NucleicApp` file that uses them already has `import NucleicCore`.
    In both tests, change `@testable import NucleicProtocol` to `@testable import NucleicCore`, and
-   add `import HydrangeaProtocol` to the review test. The `git mv` lines in §4.2 that name
-   `Sources/NucleicPullRequests` and `Tests/NucleicPullRequestsTests` are superseded by this.
+   add `import HydrangeaProtocol` to the review test. §4.2's `git mv` lines move them there.
 2. **iPhone side: already done.** The phone has its own decode-only copies in
    `ios/NucleicRemote/NucleicRemote/PullRequests/PullRequestTypes.swift`. That folder is a
    file-system-synchronized group, so no pbxproj edit was needed. These are not sync-envelope message
@@ -214,7 +221,7 @@ owner rejected that. Do not create `NucleicPullRequests`, `NucleicPullRequestsTe
 
 | Target | Dependencies after cutover |
 | --- | --- |
-| `NucleicCore` | Replace `"NucleicProtocol"`, `"NucleicTailnet"`, and `"HydrangeaProjectionStore"` with `P(HydrangeaProtocol)`, `P(HydrangeaTailnet)`, `P(HydrangeaCore)`, `P(HydrangeaMesh)`, `P(HydrangeaContinuity)`, `P(HydrangeaTransfer)`, `P(HydrangeaMirror)`, `P(HydrangeaNode)`, `P(HydrangeaProjectionStore)`, and `"NucleicPullRequests"`. Keep `NucleicMDM`, `NucleicProjection`, `NucleicLiveViews`, GRDB, SwiftTerm, containerization, and NIO. |
+| `NucleicCore` | Replace `"NucleicProtocol"`, `"NucleicTailnet"`, and `"HydrangeaProjectionStore"` with `P(HydrangeaProtocol)`, `P(HydrangeaTailnet)`, `P(HydrangeaCore)`, `P(HydrangeaMesh)`, `P(HydrangeaContinuity)`, `P(HydrangeaTransfer)`, `P(HydrangeaMirror)`, `P(HydrangeaNode)`, and `P(HydrangeaProjectionStore)`. (The pull-request types now live in NucleicCore itself, `Sources/NucleicCore/PRReview/`.) Keep `NucleicMDM`, `NucleicProjection`, `NucleicLiveViews`, GRDB, SwiftTerm, containerization, and NIO. |
 | `NucleicProjection` | `P(HydrangeaProtocol)`, `P(HydrangeaProjectionStore)` |
 | `NucleicProjectionTests` | `"NucleicProjection"`, `P(HydrangeaProtocol)`, `P(HydrangeaProjectionStore)` |
 | `NucleicLiveViews`, `NucleicLiveViewsTests` | `P(HydrangeaProtocol)` replaces `"NucleicProtocol"` |
@@ -224,8 +231,8 @@ owner rejected that. Do not create `NucleicPullRequests`, `NucleicPullRequestsTe
 | `NucleicProtocolCTests` | `"NucleicProtocolC"`, `P(HydrangeaProtocol)`, `"NucleicRemoteProjection"`. The NIO products are unchanged. |
 | `nucleic-smoke`, `nucleic-punch-harness` | `P(HydrangeaProtocol)` |
 | `nucleicd`, `nucleic-hostd`, `nucleic-spike`, `fake-claude`, `fake-grok`, and the other spikes | `NucleicCore`, unchanged. Add a `P(...)` only where a source file needs a new import. Appendix C lists 1 file each for `nucleicd`, `nucleic-hostd`, and `nucleic-spike`. |
-| `NucleicApp` | Add `P(HydrangeaProtocol)`, `P(HydrangeaCore)`, `P(HydrangeaMesh)`, `P(HydrangeaContinuity)`, `P(HydrangeaTransfer)`, `P(HydrangeaNode)`, and `"NucleicPullRequests"`. Prune any the compiler shows are unused. Appendix C lists 29 NucleicApp files. |
-| `NucleicCoreTests` | Replace `"NucleicTailnet"` with `P(HydrangeaTailnet)`. Add every SDK product its files import; Appendix C lists 90 files. |
+| `NucleicApp` | Add `P(HydrangeaProtocol)`, `P(HydrangeaCore)`, `P(HydrangeaMesh)`, `P(HydrangeaContinuity)`, `P(HydrangeaTransfer)`, and `P(HydrangeaNode)`. Prune any the compiler shows are unused. Appendix C lists 29 NucleicApp files. |
+| `NucleicCoreTests` | Replace `"NucleicTailnet"` with `P(HydrangeaTailnet)`. Add every SDK product its files import; Appendix C lists 90 files. *As executed:* also `P(HydrangeaTestSupport)`, the test-only fixtures product added at the cutover (§2.2 item 5). |
 | `NucleicAppTests` | Add the SDK products used by its 7 files in Appendix C. |
 
 **Do not re-export SDK modules from NucleicCore with `@_exported import`.** A re-export would bring
@@ -278,6 +285,24 @@ Keep this mapping identical to the root manifest's mapping at `Package.swift:27�
 > If the dependency manifest does not see the variable, or the manifest cache serves a stale result,
 > **stop and ask**. The fallback is to make the port and the node-name suffix a
 > `HydrangeaNode.Configuration` value that the app supplies. That is purer, but a larger change.
+>
+> **Outcome (2026-10-09): both hold; no fallback needed.**
+>
+> - **Setup.** The proof ran in the macOS VM with one scratch path: first
+>   `NUCLEIC_CHANNEL=dev swift build --product nucleic-local`, then
+>   `NUCLEIC_CHANNEL=beta swift build --product nucleic-beta`. The beta build finished with
+>   `Build complete! (205.97 sec)`. It is a debug build, because `.define` applies to every
+>   configuration. The proof reads the compiled `HydrangeaMesh` objects and the linked binary.
+> - **Dev.** `static HydrangeaMesh.LANListener.channelPreferredPort.getter` compiled to
+>   `mov w0, #-0x550c`, which is 43764 (the local port). `TailnetTransport.o` held the literal
+>   `-local`, and `manifest.pif` carried 16 × `NUCLEIC_DEV`.
+> - **Beta, same scratch path.** The getter compiled to `mov w0, #-0x550e`, which is 43762, in both
+>   `LANTransport.o` and the linked `Products/Debug/nucleic-beta`. `TailnetTransport.o` held
+>   `-beta`, and `manifest.pif` carried 16 × `NUCLEIC_BETA`.
+> - **Conclusion.** The path dependency's manifest sees the root's `Context.environment`, and
+>   SwiftPM re-evaluated it when only the variable changed.
+> - **Not verified.** `TailnetSupport.isBuiltIn` needs a staged TailscaleKit artifact (§2.3). That
+>   check is an owner action with `make app-canary`.
 
 **2. Windows protocol-only leg.** Add an `HYDRANGEA_PROTOCOL_ONLY=1` narrowing that applies only
 when the manifest is evaluated on Windows:
@@ -293,6 +318,22 @@ already ignores that path. See §2.3.
 
 **4. Dependencies.** Add none. `hydrangea/Package.resolved` must stay valid for the child repo's
 `swift test --disable-automatic-resolution`.
+
+**5. `HydrangeaTestSupport` (test-only product, added at the cutover; owner decision 2026-10-09).**
+Found during execution: about twenty surviving `NucleicCoreTests` files used fixtures that lived only
+in deleted twin test files — `SyncTestSupport.swift`'s in-memory channels, listeners and dialers,
+`FakeSyncBridge`, `EventRecorder` and `poll`, plus `meshDispatchTestRoot/Record`. A root test target
+cannot import the SDK's test targets, and re-creating the twins was ruled out, so the SDK gained one
+library target and product, `HydrangeaTestSupport` (`hydrangea/Sources/HydrangeaTestSupport/`,
+depending on Protocol, Core, Mesh and Continuity). `SyncTestSupport.swift` was `git mv`'d into it
+and the two dispatch helpers moved out of `MeshDispatchStoreTests.swift`; the only changes are
+access levels (`public`, explicit `public init`s, `nonisolated` on `FakeSyncBridge`'s constants) and
+plain instead of `@testable` imports, which it never needed. `HydrangeaMeshTests`,
+`HydrangeaContinuityTests` and root `NucleicCoreTests` depend on it. **No production target may
+depend on it** (both manifests say so), and the purity gate scans it only under `--include-tests`.
+
+*As executed, also:* `hydrangeaMeshTarget` gained `HydrangeaContinuity` (§3.4 `CastTip`), and
+`hydrangeaMeshTestsTarget` gained `HydrangeaContinuity` and `HydrangeaTestSupport`.
 
 ### 2.3 TailscaleKit and the Linux build
 
@@ -496,6 +537,23 @@ it already was. Expect a second wave of errors after the access wave:
 **Initializers.** Swift never makes a memberwise initializer `public`. Any SDK struct the app
 constructs needs an explicit `public init`.
 
+*As executed (2026-10-09):* three compiler waves on Linux (with the two pre-existing Linux
+NucleicCore blockers neutralized locally), then Darwin. Beyond the table above, the app also needed:
+the node's stored seams as `public nonisolated let` (`durabilityRuntimeBox`, `persistenceCoordinator`,
+`serverDependencies`, `transferClaimAuthority`, `projectMutationFence`; across modules an actor's `let`
+needs `nonisolated` for synchronous access) and `public internal(set) var configuration`; the
+server-dependency factories it passes (`HydrangeaNodeIdentityLoader`, `HydrangeaPairedStoreFactory`,
+`HydrangeaListenerFactory`, `HydrangeaTailnetFactory`, `HydrangeaRelayFactory`, `HydrangeaHostFactory`,
+`HydrangeaNodeClock`, each with only its `.live`/`.continuous` constructor public) and an explicit
+`public init` on `HydrangeaNodeServerDependencies`; the whole `HydrangeaDurabilityRuntime` protocol
+(its `HydrangeaService` witnesses and default implementations followed); `HydrangeaService`'s
+`rearmStartupLatch` and `projectKeyInventory`; `Data(base64URLNoPad:)`/`base64URLNoPadEncoded`;
+`HydrangeaAcquisitionJournalPhase.ladderRank`; and an init on `HydrangeaResuscitationLedger.Changes`.
+`HydrangeaNodeTransferTransport`'s two `HydrangeaTransferTransport` witnesses became `package`
+(the protocol stays package). `lockLog` and `logCastError` became app-local helpers in
+`AppStore.swift`. `ConnectionHandler` and `HydrangeaServerBridgeAdapter` stayed internal: their only
+production mentions are comments. No `` was needed; no `Sendable` wave appeared.
+
 **SDK-internal names the app also declares (no action).** In each of these cases the app keeps its
 own declaration and cannot see the SDK's:
 
@@ -509,6 +567,9 @@ own declaration and cannot see the SDK's:
 
 > **Verify during execution:** both of those files should declare their own `ResumeOnce`. If either
 > does not, give that file a local copy. Do not export Tailnet's.
+>
+> **Outcome (2026-10-09):** both declare their own `private final class ResumeOnce`
+> (`MCPApprovalServer.swift:6123`, `NucleicMDMServer.swift:478`). No action; Tailnet's stays internal.
 
 ### 3.4 Type-name collisions and module/type name clashes
 
@@ -537,6 +598,15 @@ stops type-checking. Recommended fix:
 *Verify* that the two declarations match field for field before you unify them. If they differ,
 stop and ask.
 
+*Outcome (2026-10-09):* identical fields (`originHostID`, `channel`, `mode`, `tipSeq`, `floorSeq`) and
+initializer; the only difference was the Mesh shim lacking `Codable`, which unifying onto
+Continuity's type only adds. Executed as recommended: `HydrangeaContinuity` added to
+`hydrangeaMeshTarget`, `Support/SyncHostBridgeTypes.swift` (the `CastTip` and `SessionTransferError`
+shims) deleted, and `SyncHostBridge.swift` imports Continuity and Transfer. The Mesh
+`SecretFile`/`PortableLogging`/`FilePermissions` copies and the `NucleicProtocolNamespace` shim went
+too (`SyncHostBridge` names `HydrangeaProtocol.SessionSummary` directly). `WireSessionSummary` was
+never ambiguous — files importing both Mesh and Continuity already compiled — so both aliases stay.
+
 #### App types that shadow SDK public types
 
 Inside NucleicCore, the local declaration wins. In NucleicApp, and in test targets that import both
@@ -554,6 +624,19 @@ different types.**
 - **Error handling breaks silently.** A `catch let e as GitError` around an SDK call **still
   compiles but never matches**, because the SDK throws `HydrangeaCore.GitError`.
 - Audit every site with `grep -rnE '(as\??|is) GitError|catch .*GitError' Sources Tests`.
+- *As executed (2026-10-09):* no app code constructs `TransferRepository` or `HydrangeaService`
+  (the node's `.live` factories build both with SDK runners). The one boundary call was
+  `WorktreeManager`'s `GeneratedOutputGuard.stageAll`, which now gets
+  `HydrangeaCore.GitRunner(executable: git.executable)` (it only lists and stages). The only
+  `as? GitError` (`AppStore.gitRemoteErrorMessage`) classifies the app runner's own errors, so it is
+  correct; the `catch GitError` sites in `GitRunnerTimeoutTests`/`SpawnArgumentLimitTests` test the app
+  runner. Two real divergences of the shim were closed (owner decision): the app's runner now spawns
+  on `HydrangeaCore.GitRunner.spawnQueue`, so the pipe-create → fork/exec serialization stays
+  process-wide, and `AppStore.init` installs `GitRunner.searchEnvironmentAugmenter =
+  LoginShellPATH.augment` so SDK git resolves the same binary as the app's on a GUI launch.
+  Credential splicing is not a divergence for SDK verbs: snapshot `commit-tree` passes
+  `-c commit.gpgsign=false` (which the app's policy also leaves alone), and the only transport verb is
+  a local-bundle `fetch`.
 
 **`TransferGitProbe`, `RepoTransferShape`.**
 
@@ -579,6 +662,7 @@ different types.**
   the same type, so this should be fine.
 - *Verify:* no ambiguity error appears. If one does, delete the aliases and import
   `HydrangeaProtocol` wherever it is needed.
+- *Outcome (2026-10-09):* no ambiguity on Linux or Darwin; the aliases stay.
 
 #### Module and type with the same name
 
@@ -627,6 +711,19 @@ measured users of now-foreign internal symbols in `Tests/NucleicCoreTests`:
 >
 > If either fails, promote the affected symbol to `@_spi(Testing) public` and import it with
 > `@_spi(Testing) import`. This is a fallback, not the default.
+>
+> **Outcome (2026-10-09, Xcode 27 / Swift 6.4, SwiftBuild):** both hold. The SDK targets build with
+> `ENABLE_TESTABILITY = YES` in debug, test files reach node internals (`HydrangeaPeerClientRuntime`,
+> `HydrangeaServerBridgeAdapter`, …) through `@testable import HydrangeaNode`, and
+> `AppStoreHydrangeaNodeLifecycleTests` uses the still-`package` `HydrangeaNodeTransferMirrorSource`
+> the same way. No `@_spi(Testing)` was needed. About twenty test files gained `@testable` SDK
+> imports; app helpers that shadow SDK internals (`NucleicPaths`, `ConflictDetector`, …) cause no
+> ambiguity in them. Four tests that meant the app's `GitRunner` while also importing HydrangeaCore
+> now say `NucleicCore.GitRunner` (`WorktreeManagerTests` uses a scoped
+> `import enum HydrangeaCore.HydrangeaGitWorktreeStateProbe` instead). One real regression surfaced
+> here: `HydrangeaPersistenceGRDBRoundTripTests` located its marker fixtures under the deleted
+> `Tests/NucleicHydrangeaTests/Node/Fixtures/Persistence`; it now reads the byte-identical canonical
+> copy in `hydrangea/Tests/HydrangeaNodeTests/Fixtures/Persistence`.
 
 ### 3.6 Darwin-only regions only a macOS compile catches
 
@@ -710,13 +807,13 @@ Every difference must trace to a manifest change you can name. Two kinds are kno
 ### 4.2 Commands
 
 ```sh
-mkdir -p Sources/NucleicPullRequests Tests/NucleicPullRequestsTests
+mkdir -p Sources/NucleicCore/PRReview
 
-# The app-only protocol files move first (§2.1).
-git mv Sources/NucleicProtocol/PullRequestHandoff.swift Sources/NucleicPullRequests/PullRequestHandoff.swift
-git mv Sources/NucleicProtocol/PullRequestReview.swift  Sources/NucleicPullRequests/PullRequestReview.swift
-git mv Tests/NucleicProtocolTests/PullRequestHandoffTests.swift Tests/NucleicPullRequestsTests/PullRequestHandoffTests.swift
-git mv Tests/NucleicProtocolTests/PullRequestReviewTests.swift  Tests/NucleicPullRequestsTests/PullRequestReviewTests.swift
+# The app-only protocol files move first, into NucleicCore (§2.1, owner decision 2026-10-09).
+git mv Sources/NucleicProtocol/PullRequestHandoff.swift Sources/NucleicCore/PRReview/PullRequestHandoff.swift
+git mv Sources/NucleicProtocol/PullRequestReview.swift  Sources/NucleicCore/PRReview/PullRequestReview.swift
+git mv Tests/NucleicProtocolTests/PullRequestHandoffTests.swift Tests/NucleicCoreTests/PullRequestHandoffTests.swift
+git mv Tests/NucleicProtocolTests/PullRequestReviewTests.swift  Tests/NucleicCoreTests/PullRequestReviewTests.swift
 
 # Guard: every file left in the two protocol directories must be a mapped twin. This prints nothing
 # when that holds. Any path it prints is unmapped app code that pre-flight must classify first.
@@ -752,8 +849,8 @@ After this step:
   These are the §8.2 carve-out plus the `UserDefaults` facade.
 - `Sources/NucleicCore/Transfer/TransferGit.swift`. It has non-transfer callers, and the mapping
   lists it in `monorepo_ignored`.
-- `PullRequest{Handoff,Review}.swift` and their tests. These **move** (§2.1) rather than being
-  deleted.
+- `PullRequest{Handoff,Review}.swift` and their tests. These **move** (§2.1), into
+  `Sources/NucleicCore/PRReview/` and `Tests/NucleicCoreTests/`, rather than being deleted.
 - `ios/NucleicRemote/NucleicRemote/Views/Transcript/**` and `Tests/NucleicRemoteProjectionTests/**`.
   The projection twins survive until Phase 12 (§8.3 step 1).
 - `Sources/NucleicCore/IncrementalTranscriptProjection.swift` and
@@ -801,65 +898,53 @@ This follows two existing patterns.
 Add one file, `hydrangea/Sources/HydrangeaProtocol/Sync/HydrangeaCutoverSwitch.swift`. It lives in
 the lowest layer, so every SDK module can read it.
 
-```swift
-import Foundation
+**As executed (2026-10-09, split cutover — owner decision: every switch ships OFF).** This runbook's
+draft had each switch default *on*, with off-words as the only setting. The structural cutover
+instead ships all four dark, so with no setting every activation keeps its pre-cutover behavior byte
+for byte, and turning one on later is a defaults change. The file declares:
 
-/// The Phase 8 activations' kill switches (SDK design §7.4 step 3: "each activation has an
-/// independent kill switch"). On by default; `<envKey>=off` (env) or `<defaultsKey> = "off"`
-/// (defaults) forces the pre-cutover behavior. Same env-then-defaults precedence as
-/// ``DirectPathSetting``.
-public enum HydrangeaCutoverSwitch: String, CaseIterable, Sendable {
-    case v2Emit
-    case keychainDualWrite
-    case refDualWrite
-    case scratchIndexName
+- `enum HydrangeaCutoverSwitch: String, CaseIterable, Sendable` with the cases `v2Emit`,
+  `keychainDualWrite`, `refDualWrite` and `scratchIndexName`; `envKey`
+  (`NUCLEIC_HYDRANGEA_{V2_EMIT,KEYCHAIN_DUAL_WRITE,REF_DUAL_WRITE,SCRATCH_INDEX}`) and `defaultsKey`
+  (`nucleic.hydrangea.<case>`).
+- `defaultEnabled` — the compiled default, **`false` for all four**. Activating fleet-wide after the
+  fleet gate is a change to this property alone.
+- `explicitSetting(environment:defaults:) -> Bool?` — tri-state, environment first, then
+  `UserDefaults` (`DirectPathSetting`'s precedence). `on`, `1`, `true` and `yes` (any case) mean on;
+  `off`, `0`, `false` and `no` mean off; anything else, including no value, is `nil` (no setting). A
+  `-bool` default reads back as `1`/`0` and counts.
+- `isEnabled(...)` = `explicitSetting ?? defaultEnabled`.
+- `isForcedOff(...)` = `explicitSetting == false` — the kill switch proper. While the default is off
+  it differs from `!isEnabled`: an unset host keeps its pre-cutover behavior, which for v2 means
+  still *accepting* a v2 offer.
+- `enum HydrangeaCutoverActivation` — the launch snapshot (lazy `static let`s, read once per
+  process): `v2Emit`, `v2Refused` (= `v2Emit.isForcedOff()`), `keychainDualWrite`, `refDualWrite`
+  and `scratchIndexName`.
 
-    public var envKey: String {
-        switch self {
-        case .v2Emit: "NUCLEIC_HYDRANGEA_V2_EMIT"
-        case .keychainDualWrite: "NUCLEIC_HYDRANGEA_KEYCHAIN_DUAL_WRITE"
-        case .refDualWrite: "NUCLEIC_HYDRANGEA_REF_DUAL_WRITE"
-        case .scratchIndexName: "NUCLEIC_HYDRANGEA_SCRATCH_INDEX"
-        }
-    }
-
-    public var defaultsKey: String { "nucleic.hydrangea.\(rawValue)" }
-
-    public func isEnabled(
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        defaults: UserDefaults = .standard
-    ) -> Bool {
-        let raw = environment[envKey] ?? defaults.string(forKey: defaultsKey)
-        switch raw?.lowercased() {
-        case "off", "0", "false", "no": return false
-        default: return true
-        }
-    }
-}
-
-/// Read once per process: a switch must not flip under a running snapshot or handshake, so a
-/// change takes effect at the next launch — like `HydrangeaGarbageCollectionActivation.shippingMode`.
-public enum HydrangeaCutoverActivation {
-    public static let v2Emit = HydrangeaCutoverSwitch.v2Emit.isEnabled()
-    public static let keychainDualWrite = HydrangeaCutoverSwitch.keychainDualWrite.isEnabled()
-    public static let refDualWrite = HydrangeaCutoverSwitch.refDualWrite.isEnabled()
-    public static let scratchIndexName = HydrangeaCutoverSwitch.scratchIndexName.isEnabled()
-}
-```
+So a device opts in early with `defaults write <bundle id> nucleic.hydrangea.v2Emit on` (or the env
+var), and once a default flips to on, an off-word is that device's kill switch.
 
 The `NUCLEIC_` and `nucleic.` prefixes match the existing `NUCLEIC_DIRECT` and
 `nucleic.sync.direct` in the same SDK. They are not in the §10.9 purity stem list.
 
 > **Verify during execution:** the owner may prefer a `HYDRANGEA_` prefix for switches the SDK
 > owns. Ask the supervisor once, and apply the answer to all four switches.
+>
+> **Outcome (2026-10-09):** the cutover task specified the `NUCLEIC_HYDRANGEA_*` /
+> `nucleic.hydrangea.*` names, so they are kept. The purity gate's production counts are unchanged
+> (`NUCLEIC_`/`nucleic.` are not stems).
 
 ### 5.2 The switches
 
-All four switches default to **on** after the cutover. To turn one off, set its environment
-variable or `UserDefaults` key to `off` and relaunch:
+All four switches default to **off** in the split cutover (§5.1). To change one on a device, set
+its environment variable or `UserDefaults` key and relaunch:
 
-- **Mac:** `defaults write <app bundle id> <defaults key> off`
-- **Runner:** set `<env var>=off` in the `nucleicd` environment
+- **Mac:** `defaults write <app bundle id> <defaults key> on` (or `off`)
+- **Runner:** set `<env var>=on` (or `off`) in the `nucleicd` environment
+
+The rest of this section describes each activation and its kill switch as written for the eventual
+default-on flip. With the shipped defaults, "on" below means "explicitly on", and the v2 host-side
+refusal happens only for an explicit off-word (`v2Refused`).
 
 **Negotiated v2 discriminator emit** (§7.2, §7.4 step 3)
 
@@ -880,6 +965,15 @@ variable or `UserDefaults` key to `off` and relaunch:
   - pairing payloads
   - the iPhone and `nucleic-smoke`
 - **When off:** turning it off on **either** end makes that connection negotiate v1.
+- **As executed (2026-10-09).** Dialer: `HydrangeaClientLifecycle.swift:193` passes
+  `HydrangeaCutoverActivation.v2Emit ? SyncProtocol.version : SyncProtocol.defaultOutboundVersion`
+  (the pre-cutover value when off, not a new literal). Host: `SyncHost.init` takes
+  `refusesV2Offers: Bool? = nil` (nil ⇒ `HydrangeaCutoverActivation.v2Refused`,
+  `SyncHost.swift:145`) and hands it to each `ConnectionHandler`, which throws
+  `WireError(code: .protocolVersion, …)` before the Noise session (`ConnectionHandler.swift:236`)
+  only for an explicit off-word, so an unset host still accepts v2 as before.
+  `HydrangeaCutoverHostSwitchTests` (switch-down host refuses v2 and still admits v1; switch-up host
+  accepts v2) and `PeerClientTests.aV2DialerLandsOnV1AgainstASwitchDownHost` cover it.
 
 **Keychain project-key dual-write** (`nucleic.carbon.projectKey` → `nucleic.hydrangea.projectKey`)
 
@@ -963,6 +1057,14 @@ without depending on process state.
 `PeerClientTests` and `DirectStartChatSyncTests` helpers. They read `defaultOutboundVersion`, which
 stays as it is.
 
+*As executed (2026-10-09):* `HydrangeaCryptoTests.projectKeyServiceSwitchStartsDownWithoutTouchingCurrentService`
+and `HydrangeaSnapshotRestoreTests.localABISwitchesStartDown` now pin `defaultEnabled == false`
+(the compiled default, never process state). The resolver suite is
+`HydrangeaProtocolTests/HydrangeaCutoverSwitchTests` (default off, on/off-words from either source,
+`-bool` defaults, environment beats defaults, unrecognized values, independence; each case uses an
+explicit environment and a private, removed defaults suite, so no on-word is ever left in
+`UserDefaults`). The host-refusal tests are listed under §5.2.
+
 ---
 
 ## 6. Retiring the convergence gate
@@ -1021,6 +1123,19 @@ merge held on fleet gate)". Set it to "done" only after the merge.
 **Root docs.** At `BUILD.md:250`, change `NucleicProtocol` to `HydrangeaProtocol`. Also grep the root
 docs for `check-mirror` and `NucleicHydrangeaTests`.
 
+*As executed (2026-10-09):* `scripts/check-hydrangea-mirror.sh` deleted; the Makefile's
+`check-convergence` target replaces `check-mirror` in `.PHONY`, `test-compile` and `test`. `check.py`
+keeps only the two projection groups (renames trimmed) and a new `raw_directory` group, `abi
+fixtures`; `EXPLICIT_FILE_MAPPINGS` is empty (the optional helper twins were not kept: the app copies
+now import the SDK modules their twins live in, so they cannot match modulo a rename) and the
+exclusions are `hydrangea/Package.swift`, `hydrangea/README.md` and `hydrangea/docs/**`. The README
+lists the surviving pairs and their expiry phases. The SDK purity gate
+(`tools/hydrangea-purity/check.py`) scans the new test-only `HydrangeaTestSupport` target only under
+`--include-tests`, so its production counts equal HEAD's (178 hits, the same 8 pre-existing
+UNCLASSIFIED). `hydrangea/README.md` provenance rows, SDK_DESIGN §8.2 (dated note), `BUILD.md`
+(lines 123 and 250) and the nat-sim comments are updated. Design docs under `docs/` that cite
+`Sources/NucleicProtocol/…` paths as history were deliberately left as written.
+
 ### 6.2 Pairs that stay twinned (reduced checker)
 
 | Group | Hydrangea root | Monorepo root | Why | Expires |
@@ -1036,6 +1151,10 @@ stayed, the checker would rewrite that correct import and report drift.
 
 > **Verify during execution:** after the trim, the projection pairs report PASS. Both sides should
 > be byte-identical except for the projection module name.
+>
+> **Outcome (2026-10-09):** all 8 projection pairs PASS, and the raw `abi fixtures` group reports
+> 529 of 529 files byte-identical (`SUMMARY 537 PASS, 0 DRIFT`). A drift self-test on a temp copy
+> (one changed byte, one extra file) exited 1 naming both.
 
 **The fixture group.** The checker already compares fixture pairs as raw bytes (see the Node
 `Fixtures/Persistence/*.json` entries in `NODE_TEST_FILES`). Listing all 529 corpus files by hand is
@@ -1069,11 +1188,10 @@ file under both roots byte for byte and reports any missing or extra files.
    - Give both a `package = PR00000000000000000003 /* … */;` key, shaped like the `SwiftTerm`
      entry's.
    - Update the matching comments on `BF…01`, `BF…03`, and in `packageProductDependencies`.
-3. **Add `NucleicPullRequests`** (§2.1). It resolves from `../..`.
-   - Add `PD00000000000000000005` with `productName = NucleicPullRequests`.
-   - Add `BF00000000000000000006 /* NucleicPullRequests in Frameworks */`.
-   - Add the product to the app target's `packageProductDependencies` and to its Frameworks phase
-     (`BP00000000000000000003`).
+3. **No pull-request product** (§2.1, owner decision 2026-10-09). The phone decodes its own copies in
+   `ios/NucleicRemote/NucleicRemote/PullRequests/PullRequestTypes.swift`, a file-system-synchronized
+   group, so there is no `NucleicPullRequests` product, no `PD…05` and no `BF…06`. That file's
+   `import NucleicProtocol` becomes `import HydrangeaProtocol` with the other iOS imports (step 5).
 4. **Widgets: no change.** The `NucleicRemoteWidgets` target links no packages, and neither
    `ios/Shared` nor `ios/NucleicRemoteWidgets` imports `NucleicProtocol`.
 5. **Swift imports.** §3.2 step 1 flips the 57 iOS Swift files listed in Appendix A.
@@ -1089,6 +1207,13 @@ file under both roots byte for byte and reports any missing or extra files.
 >    `../..`.
 >
 > Whichever form resolves, the scheme must also build (§8.2).
+>
+> **Outcome (2026-10-09):** the top-level reference is accepted: `-resolvePackageDependencies` exits 0
+> with no duplicate-identity error (only the pre-existing swift-nio-ssl fork warning), and the
+> scheme builds (`BUILD SUCCEEDED`, §8.2). Resolution rewrites the project's `Package.resolved`
+> `originHash` (committed); left to itself Xcode also flips the swift-nio-ssl pin's *location* to
+> the apple URL at the same revision, but a file carrying only the new `originHash` re-resolves
+> unchanged, so that is what the branch carries.
 
 ### 7.2 Windows
 
@@ -1137,6 +1262,15 @@ Update the two M0-leg lines in `docs/WINDOWS_PORT.md` §13 to match.
 >
 > This is one of the §10 merge holds. The risk is in manifest and script plumbing, not code: the
 > same SDK sources already compiled on Windows as part of NucleicCore.
+>
+> **Outcome (2026-10-09):** confirmed.
+>
+> - Neither `.gitea/workflows` nor `.github/workflows` has a Windows runner.
+> - The root-level `windows-gha.yml` is a parked workflow that no CI runs. It was still edited to
+>   match the `build.ps1` legs: the protocol job now builds and tests through
+>   `--package-path hydrangea` with `HYDRANGEA_PROTOCOL_ONLY`, and the core job gained the
+>   `NucleicProtocolC` build and the SDK `HydrangeaCoreTests|HydrangeaNodeTests` steps.
+> - The Windows hold stays open.
 
 ### 7.3 `nucleicd` and `nucleic-smoke`
 
@@ -1216,7 +1350,7 @@ swift test --package-path hydrangea --scratch-path "$WT/.build-cutover-sdk" 2>&1
   | tee /tmp/sdk-linux.log | grep -E "Test run|✘|error:" | tail -40
 # Root package — builds NucleicCore, nucleicd, nucleic-smoke, NucleicProtocolC and the Linux test
 # targets (NucleicMDMTests, NucleicProjectionTests, NucleicLiveViewsTests, NucleicProtocolCTests,
-# NucleicRemoteProjectionTests, NucleicPullRequestsTests).
+# NucleicRemoteProjectionTests). The pull-request suites run in the Darwin-only NucleicCoreTests.
 swift build --scratch-path "$WT/.build-cutover-root" --build-tests 2>&1 \
   | tee /tmp/root-linux-build.log | grep -E "error:|warning: .*(exclude|unhandled)" | head -40
 swift test  --scratch-path "$WT/.build-cutover-root" 2>&1 \
@@ -1247,6 +1381,27 @@ The `.build-cutover-*` directories match `.gitignore`'s `.build-*/` pattern.
 > **Verify during execution:** `build-nucleicd-linux.sh` checks the toolchain against its pinned
 > `SWIFT_VERSION`; the workflow uses `swift:6.3-bookworm`. If the scratch container's image does not
 > match, run that one step in a second container created from `swift:6.3-bookworm`.
+>
+> **Outcome (2026-10-09):**
+>
+> - **SDK suite:** 1947 tests in 157 suites, zero failures. This run used a local `TMPDIR` and a
+>   freed container root disk; see the knowledge-graph gotcha
+>   `LinuxContainerTmpdirEnvironmentFailures`.
+> - **Convergence and greps:** the reduced checker is green, and both stale-reference greps return
+>   nothing, not even comments.
+> - **Root build:** fails on Linux, but the failure is pre-existing. NucleicCore does not compile on
+>   Linux at the base commit, in two files this cutover does not touch:
+>   - `Sources/NucleicCore/MacVM/MacVMEngine+QuietNotifications.swift:2:8: error: no such module 'os'`
+>     (dev `382e44084`, 2026-09-28);
+>   - `Sources/NucleicCore/MCP/Client/MCPHTTPTransport.swift:34:51: error: value of type 'URLSession' has no member 'bytes'`
+>     (dev `180ef4a03`, 2026-09-10).
+> - **What builds unmodified:** every target that does not depend on NucleicCore, including
+>   NucleicProtocolC, nucleic-smoke and nucleic-punch-harness.
+> - **With both errors neutralized locally** (and reverted afterwards), the whole graph built,
+>   including NucleicCore and `nucleicd` (226 s). The Linux tests then ran 36 XCTest and 152 Swift
+>   Testing tests in 20 suites, with zero failures.
+> - **Static `nucleicd`:** not run. It depends on NucleicCore, so it is blocked by the same
+>   pre-existing errors. It becomes an owner action once dev fixes them.
 
 ### 8.2 macOS VM: app build, Darwin tests, iOS build
 
@@ -1287,6 +1442,59 @@ When the run is finished, `mac_vm_control op: suspend`.
 
 > **Verify during execution:** that the iOS scheme is named `NucleicRemote`. Check with
 > `xcodebuild -list -project …`. `scripts/ios-release.sh:172` passes the scheme in as `$SCHEME`.
+>
+> **Outcome (2026-10-09):** confirmed; `xcodebuild -list` shows `NucleicRemote` and
+> `NucleicRemoteWidgets`.
+
+**§8.2 outcome (2026-10-09).** The final validation used a fresh `--scratch-path` copied from the
+worktree, verified identical with `diff -rq`, so no stale object could hide a failure.
+
+- **Build.** `swift build --build-tests` printed `Build complete! (595.19 sec)` (exit 0).
+  `NUCLEIC_CHANNEL=dev … --product nucleic-local` exited 0. The beta build is recorded in §2.2.
+- **Root tests.** The task specified running `swift test --skip-build` directly instead of
+  `make test`. `make test`'s own gates are green: `make check-convergence` passes, and
+  `make -n test` resolves to `guard-swift-cache.sh`, then `check.py`, then `run-tests.sh`.
+  - XCTest: every bundle passed.
+  - NucleicCoreTests: 3238 Swift Testing tests in 265 suites, with 48 issues (one of them a known
+    issue).
+  - NucleicAppTests: 478 tests in 53 suites, with 1 issue.
+  - Every failing test is classified below. None is caused by the cutover.
+- **Pre-existing on dev (deterministic).** Each is recorded in the knowledge-graph entities
+  `DevBranchPreexistingTestFailures`, `SessionsReloadAfterRelaunchWatermarkFailure` and
+  `CloneOriginFallbackCloneURLTestFailure`:
+  - `ContextSwitchTests` ×2, which expect `claude-opus-5-5`;
+  - `sandboxBuildGuidanceSaysSwiftUnavailableWithoutHostExec`;
+  - `highConfidenceHeuristicIsAlwaysRight`;
+  - `bundledW8A8MeetsFrozenRuntimeGates`, whose input `ml/purpose-classifier/data/*` is
+    git-ignored and so absent from every checkout;
+  - `sessionsReloadIntoSidebarAfterRelaunch`;
+  - the clone-origin `fallbackCloneURL` test.
+- **Load-sensitive.** These failed only under full-suite load and passed when rerun in isolation
+  against the same binary:
+  - `ProcessStallMonitorTests` ×7, `TerminalHostTests`, `OrchestraSupervisorLockTests`, and
+    `GitRunnerTimeoutTests` (`cancellingARunThatIgnoresSIGTERM…`, `hungCommandIsKilledAtTheDeadline`);
+  - `SessionControllerTests`: the two revert tests, `interruptQueueAction…` and
+    `conversationalMode…`. Both revert tests failed again in a 5-suite rerun and passed 3 of 3
+    alone. This matches the recorded dev behavior;
+  - `AppStoreTests.lockQueueSnapshotReportsHoldersAndWaiters`;
+  - `HydrangeaDispatchConstructionTests`: "Both scheduler timers live in the node" (its clock
+    fixture timed out at 20 s) and "A requester-targeted start publishes only a sanitized origin…".
+  - How many reruns:
+    - **Three times each:** the four tests that failed only in this run (`lockQueueSnapshot…`,
+      both `HydrangeaDispatchConstructionTests` tests, `hungCommandIsKilledAtTheDeadline`) and the
+      two revert tests.
+    - **Once, against the final binary:** the rest. The earlier incremental run's binary had also
+      passed them in isolation.
+- **The real regression this run caught.** `HydrangeaPersistenceGRDBRoundTripTests` read its
+  fixtures from the deleted `Tests/NucleicHydrangeaTests`. It was repointed to
+  `hydrangea/Tests/HydrangeaNodeTests/Fixtures/Persistence`. The §1.3 Darwin gate filter then
+  passes: 72 tests in 5 suites.
+- **SDK on Darwin.** 1943 tests. The run **completed with one known failure**, so it is not
+  literally green: the failure is the recorded key-custody flake "Escrow may re-enter custody from
+  another thread…", which passed 62 of 62 in each of 3 isolated runs.
+- **iOS.** `-resolvePackageDependencies` exits 0, with only the pre-existing nio-ssl warning. The
+  simulator build reports `** BUILD SUCCEEDED **`.
+- **VM.** Suspended afterwards.
 
 ### 8.3 ABI fixtures in the SDK tree
 
@@ -1300,6 +1508,27 @@ git diff --stat dev -- hydrangea/fixtures fixtures          # expect empty
 diff -rq fixtures/protocol-abi hydrangea/fixtures/protocol-abi && echo IDENTICAL
 swift test --scratch-path "$WT/.build-cutover-root" --filter NucleicProtocolCTests   # root-corpus consumer
 ```
+
+**Outcome (2026-10-09):**
+
+- **SDK ABI suites.** `ProtocolABIFixtureTests`, `ProtocolJSONTests` and
+  `ProtocolProjectionVectorTests` pass inside the full SDK runs on Linux (1947 tests, zero
+  failures) and on Darwin.
+- **`NucleicProtocolCTests`** is a Linux-only target (`linuxProtocolCTargets`). Its pass is
+  **inferred from test counts, not logged**: it is part of the Linux root run, which completed
+  green with the two pre-existing NucleicCore errors neutralized (§8.1), and the counts below
+  account for it.
+  - That run had 152 Swift Testing tests in 20 suites.
+  - The same Linux-portable targets on Darwin total 148 tests in 19 suites.
+  - The difference is exactly this target's 4 tests in 1 suite.
+- **Corpus identity.** `diff -rq` reports the corpora `IDENTICAL` (529 files), and the
+  convergence `abi fixtures` group reports `529 of 529 files byte-identical`.
+- **`git diff dev -- fixtures hydrangea/fixtures`** is not empty, but it contains no fixture bytes.
+  - It touches only each corpus `README.md`.
+  - Most of it comes from this branch's pre-flight commit `1e6cb3466` (the v2 status section).
+  - The rest is this cutover's two-line fix to both copies: they had said the convergence checker
+    does not compare fixture directories, which the new raw-directory group makes false.
+  - No `.json` or `.cbor.hex` file changed.
 
 ### 8.4 Two-Mac upgrade/downgrade drill (owner procedure)
 
@@ -1443,6 +1672,13 @@ These rules are frozen. They must hold, and nothing in this cutover may weaken t
 >    from line 271).
 > 2. Find the test that covers lowering and then re-raising the switch.
 > 3. If no such test exists, add one before merge.
+>
+> **Outcome (2026-10-09):** verification marks are process-local (`Coordinator.verifiedAccounts`),
+> so a re-raise in a new launch starts unverified and `prepare` re-copies legacy over a stale current
+> item before re-verifying; across launches that already held. One in-process gap was hardened: a
+> dark (`activated: false`) `escrow` now clears the account's mark, so an activated read in the same
+> coordinator cannot trust a mark earned before the legacy item advanced. No such test existed;
+> `HydrangeaCryptoTests.reraisingAfterADarkPeriodRecopiesTheAdvancedLegacyItem` now covers both.
 
 ---
 
@@ -1451,98 +1687,144 @@ These rules are frozen. They must hold, and nothing in this cutover may weaken t
 Tick these in order. **[hold]** marks an owner gate: the branch can be finished without it, but it
 cannot merge until the gate clears.
 
+*Execution record (2026-10-09, split cutover — structural half only; every activation ships OFF,
+§5.1).* Items below are ticked as executed on branch `nucleic/tidy-coral-lynx-jkxd`.
+
 **Pre-flight**
 
-- [ ] Create the branch from current `dev` and record the base SHA: `________`.
-- [ ] §1.1: both convergence checkers are green. Paste the `SUMMARY` line.
-- [ ] §1.2: the fixture corpora are identical.
-- [ ] §1.3: the persistence and upgrade gate suites are green in the Linux container and in the
-      macOS VM.
-- [ ] §4.1: regenerate the deletion list, diff it against Appendix E, and explain every difference.
+- [x] Create the branch from current `dev` and record the base SHA: `c09d3eeb3`, the branch tip at
+      start. Merge `9cb497f12` brought in local `dev` at `f18457fdc` (2026-10-08). `origin/dev`,
+      `971cf6d5d`, is 39 commits behind that.
+- [x] §1.1: both convergence checkers are green. `SUMMARY 380 PASS, 0 DRIFT, 380 checked (0 missing,
+      0 unmapped); 11 documented exclusions`; mirror: `133 file pair(s) match modulo import lines`.
+- [x] §1.2: the fixture corpora are identical (`IDENTICAL`; 264 v1 + 264 v2 files, 529 total). Last v1
+      changes are the reviewed additive regenerations of 2026-09-05/22/28.
+- [x] §1.3: the persistence and upgrade gate suites are green in the Linux container (inside the full
+      SDK run, §8.1) and in the macOS VM (inside the full root run, §8.2).
+- [x] §4.1: regenerate the deletion list, diff it against Appendix E, and explain every difference.
+      363 paths vs Appendix E's 359; the 4 extras are the 2026-10-09 persistence-gate test twins
+      (`HydrangeaPersistenceGate{EnvelopeV1,RealMediaRoundTrip,SourceFailure}Tests.swift`,
+      `HydrangeaPersistenceGateSupport.swift`), mapped by commit `1e6cb3466`. No exclusion-list path
+      (`CredentialLineage`, `CredentialProvider`, `DiscoveryDomainSetting`, `RemoteIntelligence`,
+      `RunnerCredentialVault`, `RunnerPoolClient`, `MeshDispatchCloudflaredAdoptionTests`, …) is in it.
 
 **Manifest**
 
-- [ ] §2.2 `hydrangea/Package.swift`: add the channel-define passthrough on `HydrangeaMesh` and the
-      `HYDRANGEA_PROTOCOL_ONLY` narrowing.
-- [ ] §2.3: change the TailscaleKit staging path to `hydrangea/third_party/TailscaleKit` in both the
-      script and the Makefile. Move any existing artifact.
-- [ ] §2.1 root `Package.swift`:
-  - [ ] add `.package(path: "hydrangea")`;
-  - [ ] delete the listed targets and products;
-  - [ ] add the `NucleicPullRequests` target, tests and product;
-  - [ ] repoint every dependency;
-  - [ ] drop the stale LAN excludes;
-  - [ ] delete `windowsProtocolOnly`, `tailscaleKitAvailable` and the root `TailscaleKit` binary
+- [x] §2.2 `hydrangea/Package.swift`: add the channel-define passthrough on `HydrangeaMesh` and the
+      `HYDRANGEA_PROTOCOL_ONLY` narrowing. (Also: Continuity dependency for Mesh, and the test-only
+      `HydrangeaTestSupport` target/product, §2.2 item 5.)
+- [x] §2.3: change the TailscaleKit staging path to `hydrangea/third_party/TailscaleKit` in both the
+      script and the Makefile. Move any existing artifact. (None existed in this checkout.)
+- [x] §2.1 root `Package.swift`:
+  - [x] add `.package(path: "hydrangea")`;
+  - [x] delete the listed targets and products;
+  - [x] ~~add the `NucleicPullRequests` target, tests and product~~ — superseded (owner decision
+        2026-10-09): the PR types moved into NucleicCore, no new target;
+  - [x] repoint every dependency;
+  - [x] drop the stale LAN excludes;
+  - [x] delete `windowsProtocolOnly`, `tailscaleKitAvailable` and the root `TailscaleKit` binary
         target.
 
 **Deletions and moves**
 
-- [ ] §4.2: `git mv` the PR files, then `git rm` the generated list and the retired test directories.
-- [ ] §4.3: confirm the keep-list is intact. `git status` should show none of those paths deleted.
+- [x] §4.2: `git mv` the PR files, then `git rm` the generated list and the retired test directories.
+- [x] §4.3: confirm the keep-list is intact. `git status` should show none of those paths deleted.
 
 **Import flip**
 
-- [ ] §3.2 steps 1–2: run the perl rewrites. Review step 3's diff and revert any hits in comments or
-      strings.
-- [ ] §3.2 step 4: add the SDK-module imports from Appendix C, then re-sort the import blocks.
-- [ ] Make every file that uses `PullRequestHandoff` or `PullRequestReview` import
-      `NucleicPullRequests`.
-- [ ] §3.4 SDK dedupes:
-  - [ ] Mesh `SecretFile` and `PortableLogging` (and, optionally, `FilePermissions`);
-  - [ ] the `SessionTransferError` shim;
-  - [ ] `CastTip` unification, after verifying the fields match;
-  - [ ] `WireSessionSummary`, if it is reported ambiguous.
-- [ ] §3.3: loop until `swift build` in the Linux container reports no `inaccessible` errors. Then
+- [x] §3.2 steps 1–2: run the perl rewrites. Review step 3's diff and revert any hits in comments or
+      strings. (283 files; the 7 module-qualified hits were all code.)
+- [x] §3.2 step 4: add the SDK-module imports from Appendix C, then re-sort the import blocks.
+      (Seeded from a fresh symbol-table scan rather than the dated appendix: 138 files.)
+- [x] ~~Make every file that uses `PullRequestHandoff` or `PullRequestReview` import
+      `NucleicPullRequests`~~ — superseded: they live in NucleicCore, which their users import.
+- [x] §3.4 SDK dedupes:
+  - [x] Mesh `SecretFile` and `PortableLogging` (and, optionally, `FilePermissions`);
+  - [x] the `SessionTransferError` shim;
+  - [x] `CastTip` unification, after verifying the fields match;
+  - [x] `WireSessionSummary`, if it is reported ambiguous (it was not; both aliases kept).
+- [x] §3.3: loop until `swift build` in the Linux container reports no `inaccessible` errors. Then
       work through the `Sendable` and `public init` wave.
-- [ ] §3.4 `GitRunner`/`GitError` boundary audit:
-  - [ ] fix the call sites that pass the app runner into `TransferRepository` or `HydrangeaService`;
-  - [ ] fix every `catch` / `as? GitError` around an SDK call.
-- [ ] §3.5: add the test `@testable` imports, and confirm testability of the dependency targets.
+- [x] §3.4 `GitRunner`/`GitError` boundary audit:
+  - [x] fix the call sites that pass the app runner into `TransferRepository` or `HydrangeaService`;
+  - [x] fix every `catch` / `as? GitError` around an SDK call.
+- [x] §3.5: add the test `@testable` imports, and confirm testability of the dependency targets.
 
 **Kill switches**
 
-- [ ] §5.1: add `HydrangeaCutoverSwitch.swift`.
-- [ ] §5.2: wire the four switches. For v2, wire both the dialer and the host; the other three are
+- [x] §5.1: add `HydrangeaCutoverSwitch.swift` (OFF defaults, tri-state).
+- [x] §5.2: wire the four switches. For v2, wire both the dialer and the host; the other three are
       the statics. Leave `defaultOutboundVersion`, `HydrangeaCryptoFloor.raised` and
       `newInstallPathActivated` untouched.
-- [ ] §5.3: replace the dormant-value tests, and add the resolver and host-refusal tests.
-- [ ] §9.2: confirm, or add, the Keychain lower/re-raise test.
+- [x] §5.3: replace the dormant-value tests, and add the resolver and host-refusal tests.
+- [x] §9.2: confirm, or add, the Keychain lower/re-raise test.
 
 **Gate retirement**
 
-- [ ] §6.1: delete `scripts/check-hydrangea-mirror.sh`. In the Makefile, replace `check-mirror` with
+- [x] §6.1: delete `scripts/check-hydrangea-mirror.sh`. In the Makefile, replace `check-mirror` with
       `check-convergence`.
-- [ ] §6.2: reduce `check.py` and update the convergence README. Keep the projection pairs (with
+- [x] §6.2: reduce `check.py` and update the convergence README. Keep the projection pairs (with
       `PROJECTION_RENAMES` trimmed), add the raw-directory fixture group, and optionally keep the
-      helper twins.
-- [ ] §6.1 docs: `hydrangea/README.md` provenance, the SDK_DESIGN §8.2 dated note, `BUILD.md`, and
+      helper twins (not kept).
+- [x] §6.1 docs: `hydrangea/README.md` provenance, the SDK_DESIGN §8.2 dated note, `BUILD.md`, and
       the nat-sim comments.
 
 **Platforms and CI**
 
-- [ ] §7.1: the iOS pbxproj edits.
-- [ ] §7.2: `windows/build.ps1` and `docs/WINDOWS_PORT.md` §13.
-- [ ] §7.4:
-  - [ ] add the paths to `runner-image.yml`;
-  - [ ] remove the stale path from `subtree-sync.yml`;
-  - [ ] propose the `hydrangea/**` trigger for owner approval.
+- [x] §7.1: the iOS pbxproj edits.
+- [x] §7.2: `windows/build.ps1` and `docs/WINDOWS_PORT.md` §13 (and the root `windows-gha.yml`).
+- [x] §7.4:
+  - [x] add the paths to `runner-image.yml`;
+  - [x] remove the stale path from `subtree-sync.yml`;
+  - [x] propose the `hydrangea/**` trigger for owner approval (left as an owner action; not added).
 
 **Validation**
 
-- [ ] §8.1 Linux:
-  - [ ] SDK suite green (test count: ____);
-  - [ ] root build and tests green;
-  - [ ] reduced checker green;
-  - [ ] stale-import greps clean;
-  - [ ] static `nucleicd` builds.
-- [ ] §8.2 macOS VM:
-  - [ ] `--build-tests` compiles;
-  - [ ] dev and beta builds, with the channel define and Tailnet verified;
-  - [ ] `make test` green;
-  - [ ] SDK Darwin suite green;
-  - [ ] iOS simulator build succeeds;
-  - [ ] VM suspended afterwards.
-- [ ] §8.3 ABI: the tests are green, and `git diff dev -- fixtures hydrangea/fixtures` is empty.
+- [ ] §8.1 Linux (scratch container). Every item here is either met or blocked only by pre-existing
+      dev breaks (see the §8.1 outcome):
+  - [x] SDK suite green (test count: 1947 tests in 157 suites, zero failures);
+  - [ ] root build and tests green. **Blocked by pre-existing dev breaks.** At the base commit,
+        NucleicCore does not compile on Linux, in two files this cutover does not touch:
+        `MacVMEngine+QuietNotifications.swift` (`import os`) and `MCPHTTPTransport.swift`
+        (`URLSession.bytes`). Every target outside NucleicCore builds. With both errors neutralized
+        locally, the whole graph builds and the tests pass (36 XCTest, plus 152 Swift Testing tests
+        in 20 suites);
+  - [x] reduced checker green (`537 PASS, 0 DRIFT`);
+  - [x] stale-import greps clean (no hits, not even in comments);
+  - [ ] static `nucleicd` builds. Not run: it is blocked by the same pre-existing errors, so it
+        becomes an owner action once dev fixes them.
+- [ ] §8.2 macOS VM. Everything is met except a literal green on `make test`, whose failures all
+      pre-date the cutover (see the §8.2 outcome):
+  - [x] `--build-tests` compiles (fresh scratch path, `Build complete! (595.19 sec)`);
+  - [x] dev and beta builds, with the channel define verified (§2.2 outcome). Tailnet
+        (`TailnetSupport.isBuiltIn`) needs a staged TailscaleKit; that check is an owner action;
+  - [ ] `make test` green. It ran as the task's `swift test --skip-build` and exited 1. No failure
+        is new: 7 deterministic failures are pre-existing on dev, and the rest are load-sensitive
+        and pass in isolation;
+  - [x] SDK Darwin suite completed with one known failure (1943 tests; the run was **not**
+        literally green: the one failure is the recorded key-custody flake, which passed 62 of 62
+        in each of 3 isolated runs);
+  - [x] iOS simulator build succeeds (`** BUILD SUCCEEDED **`);
+  - [x] VM suspended afterwards.
+- [x] §8.3 ABI: the SDK ABI suites passed (inside the full SDK runs, per the caveat in §8.2), and
+      the corpora are byte-identical. `NucleicProtocolCTests`' pass is **inferred** from test
+      counts (152 Linux vs. 148 on Darwin, a difference of exactly its 4 tests); its own result
+      was not logged. `git diff dev -- fixtures hydrangea/fixtures` touches only the corpus
+      READMEs and no fixture bytes (§8.3 outcome).
+- [x] **Review fix, 2026-10-09: Windows secret-store path.** An adversarial review found that the
+      cutover moved the app's `SecretStores.default` onto the SDK's `FileSecretStore`, whose
+      `NucleicPaths` shim had no Windows channel suffix and no explicit `%APPDATA%` handling. A
+      dev/local or beta Windows build would have looked for secrets in `%APPDATA%\Nucleic\Secrets`
+      instead of `%APPDATA%\Nucleic-local\Secrets` / `Nucleic-beta\Secrets`. The shim now resolves
+      exactly like the app's `NucleicPaths`/`LinuxSecretStore`: `NUCLEIC_SECRETS_DIR` first, then
+      `<dataRoot>\Secrets`, where `dataRoot` is `NUCLEIC_DATA_DIR` or
+      `%APPDATA%\Nucleic<channelSuffix>` (suffix from the same `NUCLEIC_*` defines as
+      `ContainerManager.channelSuffix`). macOS and Linux resolution is unchanged. Covered by
+      `NucleicPathsTests` in `HydrangeaMeshTests` (`windowsDataRootPerChannel`,
+      `windowsSecretsBase`, `dataDirOverride`, `secretsDirOverridePrecedence`,
+      `emptyOverridesIgnored`, `nonWindowsUnchanged`, `compiledChannelSuffix`). The same review
+      made the dependency-injected `HydrangeaNode` initializer throwing and validating, and made
+      `-Test` in `windows/build.ps1` build `NucleicCore` and `nucleic-hostd` first.
 - [ ] Commit on the branch, and do **not** merge. The PR description should include the §5.2 switch
       table, the §9.1 rollback ladder and the open owner approvals.
 
@@ -1551,7 +1833,10 @@ cannot merge until the gate clears.
 - [ ] **[hold]** §1.4: the fleet gate is confirmed and dated in F2.
 - [ ] **[hold]** §8.4: the two-Mac drill passed and is dated in F2.
 - [ ] **[hold]** Windows: `./windows/build.ps1 -Target all -Test` is green on a Windows host, or the
-      owner explicitly accepts Windows as unverified.
+      owner explicitly accepts Windows as unverified. The `-Test` run builds `NucleicCore` and
+      `nucleic-hostd` first (so the Windows app code the cutover touched must compile), then
+      `NucleicProtocolC`, then runs the SDK suites (`HydrangeaProtocolTests`,
+      `HydrangeaCoreTests`, `HydrangeaNodeTests`).
 - [ ] **[hold]** The owner approves the switch-name prefix (§5.1) and the `subtree-sync.yml` trigger
       (§7.4).
 - [ ] **[hold]** Merge to `dev`. Review the child-repo outbound publication and confirm its CI is

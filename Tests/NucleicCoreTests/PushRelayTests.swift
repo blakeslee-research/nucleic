@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 
+@testable import HydrangeaMesh
 @testable import NucleicCore
 
 @Suite struct PushRelayTests {

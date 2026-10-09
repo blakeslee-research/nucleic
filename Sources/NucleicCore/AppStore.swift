@@ -1,9 +1,33 @@
 import Foundation
+import HydrangeaContinuity
+import HydrangeaCore
+import HydrangeaMesh
+import HydrangeaMirror
+import HydrangeaNode
 import HydrangeaProjectionStore
+import HydrangeaTailnet
+import HydrangeaTransfer
 import NucleicLiveViews
 import NucleicProjection
-import NucleicTailnet
 import Observation
+#if canImport(os)
+import os
+#endif
+
+/// The app's lock tracing, in the same "locks" Console.app category the SDK's lock manager uses.
+/// App-local rather than exported from HydrangeaCore.
+private let lockLog = Logger(subsystem: "com.nucleic", category: "locks")
+
+/// Mesh-cast tracing (publish drops, catch-up failures): Console.app category "cast" on Darwin,
+/// stderr elsewhere — the app's side of the SDK's single cast-log choke point.
+private func logCastError(_ message: @autoclosure () -> String) {
+    let rendered = message()
+    #if canImport(os)
+    Logger(subsystem: "com.nucleic", category: "cast").error("\(rendered, privacy: .public)")
+    #else
+    FileHandle.standardError.write(Data("[com.nucleic.cast] error: \(rendered)\n".utf8))
+    #endif
+}
 
 public struct SessionMetadataTransferPersistence: HydrangeaTransferPersistence {
     private let store: any SessionMetadataStore
@@ -4029,6 +4053,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         now: @escaping @Sendable () -> Date = { Date() },
         backendFactory: @escaping BackendFactory
     ) {
+        // SDK git (snapshots, transfer, materialization) finds `git` the way the app's own runner
+        // does — through the login-shell PATH — so both run the same binary on a GUI launch.
+        HydrangeaCore.GitRunner.searchEnvironmentAugmenter = { LoginShellPATH.augment($0) }
         self.meshDiagnostics = MeshDiagnosticsLog(debugLogRoot: NucleicPaths.logsDirectory)
         self.networkActivity = HydrangeaNetworkActivity()
         #if DEBUG

@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 import NucleicCore
 import NucleicLiveViews
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Editing state for the Editor pane, shared via the environment so the pane's
 /// header controls (which live in `PanelContainer`) and its body can both drive it.

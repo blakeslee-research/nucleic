@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 // Manual context compaction: the composer's "Compact" button (shown once a chat's context window is
 // more than half full) has a small cloud model write a summary of the conversation, then restarts

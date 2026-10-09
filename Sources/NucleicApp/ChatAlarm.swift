@@ -1,5 +1,6 @@
 import AppKit
 import NucleicCore
+import HydrangeaMesh
 
 /// Drives the "escalating alarm": while a chat needs the user and they haven't opened it,
 /// repeat the "Submarine" system sound — with a short gap between plays — until they return

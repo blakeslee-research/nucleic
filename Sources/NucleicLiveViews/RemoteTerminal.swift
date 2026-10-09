@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 import Observation
 
 /// The viewer side of `com.nucleic.view.terminal` (docs/REMOTE_LIVE_VIEWS.md §7), shared by a peer

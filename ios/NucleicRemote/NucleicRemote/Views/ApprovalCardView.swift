@@ -1,5 +1,5 @@
 import SwiftUI
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// The defining interaction (UX_IOS §5): answer an approval. High-risk (destructive/network)
 /// still routes through the app (never the notification banner) so approval is a deliberate,

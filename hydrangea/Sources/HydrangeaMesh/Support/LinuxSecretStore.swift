@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaCore
 
 #if !canImport(Security)
 /// Where the Keychain-backed stores keep their secrets on Linux: 0600 files under a 0700 dir,
@@ -7,20 +8,15 @@ import Foundation
 /// CLOUD_RUNTIME §3.5), never in the repo or a mount the agent works in.
 struct LinuxSecretStore: Sendable {
     static var defaultBaseDirectory: URL {
-        if let override = ProcessInfo.processInfo.environment["NUCLEIC_SECRETS_DIR"],
-            !override.isEmpty
-        {
-            return URL(fileURLWithPath: override, isDirectory: true)
-        }
-        #if os(Windows)
-        // Windows has no XDG convention and no dot-dir habit: secrets belong in the same
-        // per-channel data root as the store (docs/WINDOWS_PORT.md §4.2/§4.4), owner-only via
-        // the DACL that `SecretFile` applies below.
-        return NucleicPaths.secretsDirectory
-        #else
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        return home.appendingPathComponent(".config/nucleic/secrets", isDirectory: true)
-        #endif
+        // `NUCLEIC_SECRETS_DIR` override first. Windows has no XDG convention and no dot-dir
+        // habit: secrets belong in the same per-channel data root as the store
+        // (docs/WINDOWS_PORT.md §4.2/§4.4), owner-only via the DACL that `SecretFile` applies
+        // below. The resolution lives in `NucleicPaths` so it is unit-testable on any host.
+        NucleicPaths.secretsBaseDirectory(
+            environment: ProcessInfo.processInfo.environment,
+            channelSuffix: NucleicPaths.channelSuffix,
+            windows: NucleicPaths.hostIsWindows,
+            home: FileManager.default.homeDirectoryForCurrentUser)
     }
 
     let baseDirectory: URL

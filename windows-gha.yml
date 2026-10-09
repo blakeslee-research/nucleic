@@ -3,20 +3,20 @@ name: Windows
 # The Windows-port CI (docs/WINDOWS_PORT.md §13 M0, §14). Three legs:
 #
 #   protocol (REQUIRED)  — Swift toolchain pinned by windows/props/swift-version.txt on
-#     hosted x64 (windows-2025) + ARM64 (windows-11-arm): build NucleicProtocol and run
-#     NucleicProtocolTests. Runs with NUCLEIC_WINDOWS_PROTOCOL_ONLY=1 so `swift test`
-#     builds only the wire layer — NucleicCore's Windows shims land with §12 items 7–9.
+#     hosted x64 (windows-2025) + ARM64 (windows-11-arm): build the SDK's HydrangeaProtocol
+#     (`--package-path hydrangea`) and run HydrangeaProtocolTests. Runs with
+#     HYDRANGEA_PROTOCOL_ONLY=1 so `swift test` builds only the wire layer.
 #
 #   core — the same toolchain WITHOUT the flag, driving the full Windows manifest
-#     (NucleicCore + NucleicHydrangeaTests + nucleic-hostd + NucleicProtocolC). Two tiers,
-#     because the legs are proven to different depths (docs/WINDOWS_PORT.md §12 item 9):
+#     (NucleicCore + nucleic-hostd + NucleicProtocolC, plus the SDK's HydrangeaCoreTests and
+#     HydrangeaNodeTests). Two tiers, because the legs are proven to different depths
+#     (docs/WINDOWS_PORT.md §12 item 9):
 #       * the x64 `swift build --target NucleicCore` step is REQUIRED — it builds green on
 #         Windows 11 amd64 as of the item-9 shims, so a regression must turn CI red;
 #       * ARM64 is still `continue-on-error` (no ARM64 hardware has run it), and
-#         NucleicHydrangeaTests is a per-step probe on both arches, because `swift test`
-#         builds EVERY declared target — nucleic-hostd, NucleicProtocolC, nucleic-smoke —
-#         and those are still §12 items 10+ work. That step's log is what remains of the
-#         M0 "corelibs/toolchain gap list". Both tiers flip to required at M2.
+#         the NucleicProtocolC and SDK Core/Node test steps are per-step probes on both
+#         arches — §12 items 10+ work. Their logs are what remains of the M0
+#         "corelibs/toolchain gap list". Both tiers flip to required at M2.
 #
 #   broker (REQUIRED) — the C# nucleic-brokerd contract tests against FakeWslc
 #     (windows/Nucleic.sln, no wslc NuGet — that path needs -p:UseWslc=true and the M1
@@ -105,9 +105,9 @@ jobs:
             build_arch: arm64
     runs-on: ${{ matrix.runner }}
     env:
-      # Narrow the manifest to the wire layer (see Package.swift): `swift test` builds every
-      # declared target, and NucleicCore doesn't compile on Windows yet.
-      NUCLEIC_WINDOWS_PROTOCOL_ONLY: "1"
+      # Narrow the SDK manifest to the wire layer (see hydrangea/Package.swift): `swift test`
+      # builds every declared target.
+      HYDRANGEA_PROTOCOL_ONLY: "1"
     steps:
       - name: Git line-ending + longpath config
         # Agents run in Linux containers — the repo must stay LF (docs/WINDOWS_PORT.md §4.4);
@@ -122,14 +122,14 @@ jobs:
           swift-build: ${{ needs.swift-version.outputs.swift-build }}
           build_arch: ${{ matrix.build_arch }}
           cache: true
-      - name: Build NucleicProtocol
-        run: swift build --target NucleicProtocol
-      - name: Run NucleicProtocolTests
+      - name: Build HydrangeaProtocol
+        run: swift build --package-path hydrangea --target HydrangeaProtocol
+      - name: Run HydrangeaProtocolTests
         # /FORCE:MULTIPLE is TEMPORARY — the CCryptoBoringSSL / CNIOBoringSSL
         # `p_thread_callback_boringssl` collision (docs/WINDOWS_PORT.md §14.1.1). It bites here
-        # even under NUCLEIC_WINDOWS_PROTOCOL_ONLY, because NucleicProtocol itself links both
+        # even under HYDRANGEA_PROTOCOL_ONLY, because HydrangeaProtocol itself links both
         # Crypto and NIOSSL on Windows. Drop it when one copy prefixes the symbol.
-        run: swift test --filter NucleicProtocolTests -Xlinker "/FORCE:MULTIPLE"
+        run: swift test --package-path hydrangea --filter HydrangeaProtocolTests -Xlinker "/FORCE:MULTIPLE"
 
   core:
     name: Full core (${{ matrix.arch }})
@@ -204,13 +204,16 @@ jobs:
         # `/LIBPATH:`, not `-LIBPATH:` — a leading `-L` is eaten by the driver's GNU-style
         # library-path flag and the linker ends up searching `IBPATH:C:\…` (§14.2).
         run: swift build --target NucleicCore -Xcc "-I$env:SQLITE_INCLUDE" -Xlinker "/LIBPATH:$env:SQLITE_LIB"
-      - name: Run NucleicHydrangeaTests (gap probe)
-        # Advisory on BOTH arches, independently of the job tier: `swift test` builds every
-        # declared target, so this covers nucleic-hostd / NucleicProtocolC / nucleic-smoke —
-        # §12 items 10+ — not just the suite it names. Flips to required with those items.
+      - name: Build NucleicProtocolC (renderer DLL contract)
+        continue-on-error: true
+        run: swift build --target NucleicProtocolC -Xcc "-I$env:SQLITE_INCLUDE" -Xlinker "/LIBPATH:$env:SQLITE_LIB" -Xlinker "/FORCE:MULTIPLE"
+      - name: Run the SDK Core/Node suites (gap probe)
+        # Advisory on BOTH arches, independently of the job tier: the monorepo's
+        # NucleicHydrangeaTests became the SDK's HydrangeaCoreTests/HydrangeaNodeTests at the
+        # Phase 8 cutover. Flips to required with §12 items 10+.
         continue-on-error: true
         # /FORCE:MULTIPLE as in the protocol job — see §14.1.1.
-        run: swift test --filter NucleicHydrangeaTests -Xcc "-I$env:SQLITE_INCLUDE" -Xlinker "/LIBPATH:$env:SQLITE_LIB" -Xlinker "/FORCE:MULTIPLE"
+        run: swift test --package-path hydrangea --filter "HydrangeaCoreTests|HydrangeaNodeTests" -Xlinker "/FORCE:MULTIPLE"
 
   broker:
     name: Broker contract tests

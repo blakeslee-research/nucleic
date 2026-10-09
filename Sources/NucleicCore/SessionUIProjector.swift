@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Per-session reduction of the canonical event stream into batched UI commits
 /// (docs/MAIN_THREAD_PERFORMANCE_PLAN.md item 2).

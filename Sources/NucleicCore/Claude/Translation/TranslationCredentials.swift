@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Resolves foreign-provider inference credentials without ever exposing ChatGPT OAuth tokens.
 public enum TranslationCredentials {

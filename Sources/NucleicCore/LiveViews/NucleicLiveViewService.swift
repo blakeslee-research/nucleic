@@ -1,6 +1,7 @@
 import Foundation
 import NucleicLiveViews
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaNode
 
 /// The app's `HydrangeaLiveViewDelegate`: routes each `com.nucleic.view.*` open to the producer
 /// for that panel (docs/REMOTE_LIVE_VIEWS.md §4, §6). The node has already checked the namespace

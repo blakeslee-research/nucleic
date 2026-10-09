@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// A local chat between the user pressing Send and its session actually existing.
 ///

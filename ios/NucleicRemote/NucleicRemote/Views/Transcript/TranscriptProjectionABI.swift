@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Stateful, platform-neutral transcript projection for non-Swift renderers.
 ///

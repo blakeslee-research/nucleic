@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaCore
 
 /// Mediates ChatGPT/Codex subscription sign-in for Nucleic — the Codex counterpart to
 /// ``ClaudeCredentialBroker``. Nucleic drives the OAuth flow itself, so no external `codex login`
