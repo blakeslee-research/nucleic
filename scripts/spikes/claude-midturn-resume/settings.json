@@ -1,0 +1,13 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "*", "hooks": [ { "type": "command", "command": "\"$F4_HOOK_DIR/pre-tool-use.sh\"" } ] }
+    ],
+    "PostToolUse": [
+      { "matcher": "*", "hooks": [ { "type": "command", "command": "\"$F4_HOOK_DIR/post-tool-use.sh\"" } ] }
+    ],
+    "Stop": [
+      { "hooks": [ { "type": "command", "command": "\"$F4_HOOK_DIR/stop.sh\"" } ] }
+    ]
+  }
+}

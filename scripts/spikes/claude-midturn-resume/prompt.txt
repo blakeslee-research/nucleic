@@ -1,0 +1,5 @@
+Do these three steps strictly in order. Make exactly one tool call per step, never call tools in parallel, and write no commentary between steps.
+1. Use the Read tool on the file a.txt in the current directory.
+2. Use the Write tool to create b.txt in the current directory whose content is the content of a.txt converted to UPPER CASE, followed by a newline.
+3. Use the Read tool on b.txt.
+Then reply with exactly: DONE followed by a space and the content of b.txt.
