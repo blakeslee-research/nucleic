@@ -59,7 +59,7 @@ struct WorkersPanel: View {
         if !hasOpenChat {
             placeholder("No chat open", systemImage: "person.2")
         } else if workers.isEmpty {
-            placeholder("No workers yet", systemImage: "person.2")
+            placeholder("No subagents yet", systemImage: "person.2")
         } else {
             let groups = self.groups
             VStack(spacing: 0) {
@@ -374,7 +374,7 @@ private struct WorkerPanelRow: View {
                 }
                 .buttonStyle(.plain)
                 .help(isExpanded ? "Hide details" : "Show details")
-                .accessibilityLabel(isExpanded ? "Hide worker details" : "Show worker details")
+                .accessibilityLabel(isExpanded ? "Hide subagent details" : "Show subagent details")
                 .padding(.trailing, 6)
             }
             // Collapsed, the live line is the row's second line — the one thing you'd otherwise
@@ -453,7 +453,7 @@ private struct WorkerPanelRow: View {
         // Same folding as the transcript card, but with nothing left inline: the panel is a
         // narrow column stacking every worker, so even a single file's waiting → acquired →
         // released trail belongs on one summary line the reader can expand.
-        LockLinesSection(locks: lockEvents, inlineLimit: 0, subject: "this worker")
+        LockLinesSection(locks: lockEvents, inlineLimit: 0, subject: "this subagent")
             .padding(.leading, 12)
             .padding(.trailing, 8)
             .padding(.bottom, 6)

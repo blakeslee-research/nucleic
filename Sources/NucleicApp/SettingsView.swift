@@ -3409,8 +3409,8 @@ private struct AgentsSettingsTab: View {
                         Text(choice.displayName).tag(choice)
                     }
                 }
-                .help("The model that plans the work and drives the workers. Deep runs at xhigh effort; Max runs at max.")
-                Picker("Worker model", selection: orchestraWorkerBinding) {
+                .help("The model that plans the work and drives the subagents. Deep runs at xhigh effort; Max runs at max.")
+                Picker("Subagent model", selection: orchestraWorkerBinding) {
                     // Intelligent first, above the fixed SKUs it chooses among.
                     Text(ModelCatalog.intelligentWorkerDisplayName)
                         .tag(ModelCatalog.intelligentWorkerModel)
@@ -3435,13 +3435,13 @@ private struct AgentsSettingsTab: View {
                     ModelCatalog.intelligentWorkerBlurb
                         + " The supervisor's own model isn't offered — it stays reserved for the "
                         + "supervisor, so a fan-out can't spend the conductor's allowance on its "
-                        + "own workers.")
-                Picker("Max concurrent workers", selection: $defaultOrchestraMaxWorkers) {
+                        + "own subagents.")
+                Picker("Max concurrent subagents", selection: $defaultOrchestraMaxWorkers) {
                     ForEach(ModelCatalog.orchestraMaxWorkerChoices, id: \.self) { count in
                         Text(count <= 0 ? "Unlimited" : "\(count)").tag(count)
                     }
                 }
-                .help("How many workers the supervisor may run at once. Extra spawns wait for a free slot. The fan-out multiplies token usage, so raise this deliberately.")
+                .help("How many subagents the supervisor may run at once. Extra spawns wait for a free slot. The fan-out multiplies token usage, so raise this deliberately.")
             }
 
             Section("External integrations") {
@@ -3477,13 +3477,13 @@ private struct AgentsSettingsTab: View {
                 Toggle("Run GPT models in the Claude Code harness", isOn: $gptViaClaude)
                 Text(
                     "Runs the model via the Claude Code CLI against your OpenAI credentials for "
-                        + "newly created sessions and workers. Anthropic-only features such as "
+                        + "newly created sessions and subagents. Anthropic-only features such as "
                         + "server-side web search and prompt caching don't apply.")
                     .settingsCaption()
                 Toggle("Run Grok models in the Claude Code harness", isOn: $grokViaClaude)
                 Text(
                     "Runs the model via the Claude Code CLI against your xAI credentials for "
-                        + "newly created sessions and workers. Anthropic-only features such as "
+                        + "newly created sessions and subagents. Anthropic-only features such as "
                         + "server-side web search and prompt caching don't apply.")
                     .settingsCaption()
             }

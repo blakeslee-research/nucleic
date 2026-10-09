@@ -66,12 +66,12 @@ public enum SandboxToolDisplay {
              MCPApprovalServer.linuxVMComputerBatchToolName:    "Linux VM screen"
         case MCPApprovalServer.linuxContainerToolName:          "Linux container"
         case MCPApprovalServer.orchestraWorkerToolName,
-             MCPApprovalServer.legacyOrchestraWorkerToolName:   "Worker"
+             MCPApprovalServer.legacyOrchestraWorkerToolName:   "Subagent"
         case MCPApprovalServer.orchestraPlanToolName:           "Delegation plan"
-        case MCPApprovalServer.orchestraSuperviseToolName:      "Supervising workers"
-        case MCPApprovalServer.orchestraReplyToWorkerToolName:  "Reply to worker"
-        case MCPApprovalServer.orchestraArchiveSubsessionToolName: "Archive worker"
-        case MCPApprovalServer.orchestraUpdateWorkerToolName:  "Update worker"
+        case MCPApprovalServer.orchestraSuperviseToolName:      "Supervising subagents"
+        case MCPApprovalServer.orchestraReplyToWorkerToolName:  "Reply to subagent"
+        case MCPApprovalServer.orchestraArchiveSubsessionToolName: "Archive subagent"
+        case MCPApprovalServer.orchestraUpdateWorkerToolName:  "Update subagent"
         case MCPApprovalServer.orchestraAskSupervisorToolName:  "Question for supervisor"
         case MCPApprovalServer.askUserToolName:                 "Question for you"
         case MCPApprovalServer.planReviewToolName:              "Plan review"
@@ -131,12 +131,12 @@ public enum SandboxToolDisplay {
         // The orchestra pair that *blocks* — spawning a worker and draining worker events — says
         // so, since "waiting" is the whole reason the session looks idle while it runs.
         case MCPApprovalServer.orchestraWorkerToolName,
-             MCPApprovalServer.legacyOrchestraWorkerToolName:   "Delegating to a worker…"
-        case MCPApprovalServer.orchestraPlanToolName:           "Delegating a plan to workers…"
-        case MCPApprovalServer.orchestraSuperviseToolName:      "Waiting on workers…"
-        case MCPApprovalServer.orchestraReplyToWorkerToolName:  "Replying to a worker…"
-        case MCPApprovalServer.orchestraArchiveSubsessionToolName: "Archiving a worker…"
-        case MCPApprovalServer.orchestraUpdateWorkerToolName:  "Updating a worker…"
+             MCPApprovalServer.legacyOrchestraWorkerToolName:   "Delegating to a subagent…"
+        case MCPApprovalServer.orchestraPlanToolName:           "Delegating a plan to subagents…"
+        case MCPApprovalServer.orchestraSuperviseToolName:      "Waiting on subagents…"
+        case MCPApprovalServer.orchestraReplyToWorkerToolName:  "Replying to a subagent…"
+        case MCPApprovalServer.orchestraArchiveSubsessionToolName: "Archiving a subagent…"
+        case MCPApprovalServer.orchestraUpdateWorkerToolName:  "Updating a subagent…"
         case MCPApprovalServer.orchestraAskSupervisorToolName:  "Asking the supervisor…"
         // Both of these park the session on a human, which is the one thing a "working" row that
         // said "Running…" would hide: nothing is going to move until someone answers.
@@ -195,10 +195,10 @@ public enum SandboxToolDisplay {
              MCPApprovalServer.legacyOrchestraWorkerToolName:
             ("task", HeuristicSummary.subagentVerb)
         case MCPApprovalServer.orchestraPlanToolName:           ("delegateplan", "Delegated a plan")
-        case MCPApprovalServer.orchestraSuperviseToolName:      ("supervise", "Waited on workers")
-        case MCPApprovalServer.orchestraReplyToWorkerToolName:  ("replytoworker", "Replied to a worker")
-        case MCPApprovalServer.orchestraArchiveSubsessionToolName: ("archivesubsession", "Archived a worker")
-        case MCPApprovalServer.orchestraUpdateWorkerToolName:  ("updateworker", "Updated a worker")
+        case MCPApprovalServer.orchestraSuperviseToolName:      ("supervise", "Waited on subagents")
+        case MCPApprovalServer.orchestraReplyToWorkerToolName:  ("replytoworker", "Replied to a subagent")
+        case MCPApprovalServer.orchestraArchiveSubsessionToolName: ("archivesubsession", "Archived a subagent")
+        case MCPApprovalServer.orchestraUpdateWorkerToolName:  ("updateworker", "Updated a subagent")
         case MCPApprovalServer.orchestraAskSupervisorToolName:  ("asksupervisor", "Asked the supervisor")
         case MCPApprovalServer.askUserToolName:                 ("askuser", "Asked you")
         case MCPApprovalServer.planReviewToolName:              ("planreview", "Presented a plan")
@@ -348,7 +348,7 @@ public enum SandboxToolDisplay {
         // Scoped to one batch or draining every worker; either way the count isn't known until
         // the call returns, so the scope is all there is to say up front.
         case MCPApprovalServer.orchestraSuperviseToolName:
-            return arg("batch").map { "batch \(singleLine($0))" } ?? "all workers"
+            return arg("batch").map { "batch \(singleLine($0))" } ?? "all subagents"
 
         case MCPApprovalServer.orchestraReplyToWorkerToolName:
             return arg("reply").map(singleLine)

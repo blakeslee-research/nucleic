@@ -306,7 +306,7 @@ struct IntelligenceSlider: View {
             + "Command Option with an arrow key adjusts this from the message field. "
             + "Type slash override colon model dash level to lock a concrete selection."
         if orchestraAvailable {
-            hint += " The stop past Max is Orchestra, which fans work out to parallel workers."
+            hint += " The stop past Max is Orchestra, which fans work out to parallel subagents."
         }
         return hint
     }
@@ -323,7 +323,7 @@ struct IntelligenceSlider: View {
             + "(⌘⌥→/⌘⌥←) while typing. Type /override:<model>-<level> to lock a "
             + "concrete model and effort."
         if orchestraAvailable {
-            text += " The node past Max is Orchestra: parallel workers."
+            text += " The node past Max is Orchestra: parallel subagents."
         }
         return text
     }

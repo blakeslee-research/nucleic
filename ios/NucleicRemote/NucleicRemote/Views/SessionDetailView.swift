@@ -392,7 +392,7 @@ struct SessionDetailView: View {
             }
             if !store.workers(of: sessionID).isEmpty {
                 Button { showWorkers = true } label: {
-                    Label("Workers", systemImage: "person.2")
+                    Label("Subagents", systemImage: "person.2")
                 }
             }
             if PlanSheet.latestPlan(in: store.openEvents) != nil {

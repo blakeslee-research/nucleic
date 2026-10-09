@@ -484,12 +484,12 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         // (usually `.running`) state hide a run that's actually waiting on the user.
         if !needsOwnAttention, workerApprovalCount > 0 {
             if let workerQuestionCount {
-                return workerQuestionCount > 1 ? "Worker Questions" : "Worker Question"
+                return workerQuestionCount > 1 ? "Subagent Questions" : "Subagent Question"
             }
-            return workerApprovalCount > 1 ? "Workers Need Approval" : "Worker Needs Approval"
+            return workerApprovalCount > 1 ? "Subagents Need Approval" : "Subagent Needs Approval"
         }
         if !needsOwnAttention, workerAttentionCount > 0 {
-            return workerAttentionCount > 1 ? "Workers Need You" : "Worker Needs You"
+            return workerAttentionCount > 1 ? "Subagents Need You" : "Subagent Needs You"
         }
         if status == .awaitingInput, disposition == .completed { return "Done" }
         // Waiting on an armed background watch (`nucleic_monitor`) — not done, not blocked on you.
@@ -4776,7 +4776,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // because a running supervisor can see the interrupted rows through `nucleic_supervise`.
         guard snapshot.isBetweenTurns, snapshot.pendingApprovals.isEmpty else { return }
 
-        let plural = workers.count == 1 ? "worker was" : "workers were"
+        let plural = workers.count == 1 ? "subagent was" : "subagents were"
         await controller.note(
             "Restart recovery — \(workers.count) \(plural) interrupted when Nucleic last quit.",
             icon: "arrow.clockwise")
@@ -12428,9 +12428,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 guard let owner = sandboxOwner ?? scratchOwner else { return nil }
                 let kind: String
                 if sandboxOwner != nil {
-                    kind = owner.isWorker ? "Worker sandbox" : "Session"
+                    kind = owner.isWorker ? "Subagent sandbox" : "Session"
                 } else {
-                    kind = owner.isWorker ? "Worker container" : "Container"
+                    kind = owner.isWorker ? "Subagent container" : "Container"
                 }
                 return ControlContainerEntry(
                     typeLabel: "\(kind) · \(owner.title)",
@@ -15240,7 +15240,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     private static func orchestraWorkerTitle(for task: String) -> String {
         let trimmed = task.trimmingCharacters(in: .whitespacesAndNewlines)
-        let base = trimmed.isEmpty ? "Orchestra worker" : trimmed
+        let base = trimmed.isEmpty ? "Orchestra subagent" : trimmed
         let collapsed = base.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
         return collapsed.count <= 64 ? collapsed : String(collapsed.prefix(61)) + "..."
     }
@@ -28412,7 +28412,7 @@ extension AppStore: SyncHostBridge {
                 purpose: purpose,
                 level: .max,
                 reason: "\(purpose.displayName) · Orchestra — the supervisor from Settings, "
-                    + "with managed workers"))
+                    + "with managed subagents"))
         }
     }
 

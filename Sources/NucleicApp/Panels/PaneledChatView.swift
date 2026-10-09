@@ -160,9 +160,9 @@ struct PaneledChatView: View {
         guard let tree = store.openProjection?.workerTree else { return "No chat open" }
         let count = tree.workers.count
         switch count {
-        case 0: return "No workers"
-        case 1: return "1 worker"
-        default: return "\(count) workers"
+        case 0: return "No subagents"
+        case 1: return "1 subagent"
+        default: return "\(count) subagents"
         }
     }
 

@@ -24,7 +24,7 @@ enum PanelKind: String, Codable, CaseIterable, Identifiable, Hashable, Sendable 
         case .editor: "Editor"
         case .terminal: "Terminal"
         case .vmMonitor: "VM Monitor"
-        case .workers: "Workers"
+        case .workers: "Subagents"
         case .hydrashellViewer: "Shell Viewer"
         case .plan: "Plan"
         case .pullRequest: "Pull Request"

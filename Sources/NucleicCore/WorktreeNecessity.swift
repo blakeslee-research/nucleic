@@ -99,7 +99,7 @@ public enum WorktreeNecessity {
         if orchestra {
             // Orchestra workers inherit the supervisor's checkout (`inheritWorktreeFrom`), so the
             // supervisor must have one to lend.
-            return automatic(true, "Orchestra workers run in this chat's checkout.")
+            return automatic(true, "Orchestra subagents run in this chat's checkout.")
         }
         if mainCheckoutBusy {
             return automatic(true, "Another chat is already running in the main checkout.")

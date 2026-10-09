@@ -2048,8 +2048,8 @@ private struct OrchestraExchangeCard: View {
     private var headerTitle: String {
         switch exchange.kind {
         case .askedSupervisor: "Asked supervisor"
-        case .repliedToWorker: "Replied to worker"
-        case .supervised: "Worker updates"
+        case .repliedToWorker: "Replied to subagent"
+        case .supervised: "Subagent updates"
         }
     }
 
@@ -2097,7 +2097,7 @@ private struct OrchestraExchangeCard: View {
 
         case .supervised(let events, let remainingRunning):
             if events.isEmpty {
-                remainingRunning == 0 ? "All workers have reported." : "No new worker updates."
+                remainingRunning == 0 ? "All subagents have reported." : "No new subagent updates."
             } else {
                 Self.oneLine(
                     events.map { "\($0.task) — \(Self.eventLabel($0.kind).lowercased())" }
@@ -2142,7 +2142,7 @@ private struct OrchestraExchangeCard: View {
         case .repliedToWorker(
             let workerID, let question, let answer, let delivered, let message,
             let grantedScope):
-            workerRow(workerID: workerID, fallbackTask: question?.task ?? "Worker")
+            workerRow(workerID: workerID, fallbackTask: question?.task ?? "Subagent")
             if let question {
                 Divider().overlay(accent.opacity(0.14))
                 exchangeBody(label: "Question", text: question.body)
@@ -2163,7 +2163,7 @@ private struct OrchestraExchangeCard: View {
 
         case .supervised(let events, let remainingRunning):
             if events.isEmpty {
-                Text(remainingRunning == 0 ? "All workers have reported." : "No new worker updates.")
+                Text(remainingRunning == 0 ? "All subagents have reported." : "No new subagent updates.")
                     .font(.callout).foregroundStyle(.secondary)
                     .padding(.horizontal, 12).padding(.vertical, 10)
             } else {
@@ -2192,7 +2192,7 @@ private struct OrchestraExchangeCard: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("Open this worker’s session")
+            .help("Open this subagent’s session")
             .padding(.horizontal, 12)
         } else {
             Label(fallbackTask, systemImage: "person.crop.circle")
@@ -3020,7 +3020,7 @@ private struct SubagentCard: View {
                     .foregroundStyle(accent)
                     .frame(width: 18)
                 HStack(alignment: .firstTextBaseline, spacing: 0) {
-                    Text(TranscriptRow.isManagedWorkerCall(call) ? "Worker" : "Subagent")
+                    Text("Subagent")
                     if let type = presentation?.type ?? Subagent.type(call) {
                         Text(" · \(type)").foregroundStyle(.secondary)
                     }
@@ -3145,13 +3145,6 @@ private struct OrchestrationCard: View {
     /// Workers panel owns the complete fan-out.
     private static let inlineLimit = 8
 
-    /// Whether every call in the wave is a Nucleic-managed worker spawn, which is what
-    /// entitles the card to say "Workers".
-    private var allManaged: Bool {
-        calls.allSatisfy { TranscriptRow.isManagedWorkerCall($0.call) }
-    }
-    private var noun: String { allManaged ? "worker" : "subagent" }
-
     /// Overall wave status: failed if any subagent failed, else running if any is still
     /// working, else done.
     private var overall: WorkerRunState {
@@ -3203,10 +3196,10 @@ private struct OrchestrationCard: View {
                 .foregroundStyle(accent)
                 .frame(width: 18)
             VStack(alignment: .leading, spacing: 1) {
-                Text(allManaged ? "Multiple Workers" : "Multiple Subagents")
+                Text("Multiple Subagents")
                     .font(.body.weight(.semibold))
                     .foregroundStyle(AppTheme.primaryText)
-                Text("\(calls.count) \(noun)s · \(doneCount) done")
+                Text("\(calls.count) subagents · \(doneCount) done")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -3222,14 +3215,14 @@ private struct OrchestrationCard: View {
                 Button(action: onOpenWorkers) {
                     HStack(spacing: 6) {
                         Image(systemName: "person.2.fill")
-                        Text("View \(hidden) more in Workers panel")
+                        Text("View \(hidden) more in Subagents panel")
                         Spacer(minLength: 0)
                         Image(systemName: "chevron.right").font(.caption2)
                     }
                     .contentShape(Rectangle())
                 }
             } else {
-                Label("\(hidden) more \(noun)s", systemImage: "person.2.fill")
+                Label("\(hidden) more subagents", systemImage: "person.2.fill")
             }
         }
         .font(.caption.weight(.medium))
@@ -3506,7 +3499,7 @@ private struct OrchestrationPlanCard: View {
             store.openSession(
                 SessionSummary(row: node.row, localHostID: store.projectionLocalHostID))
         }
-        .help("Open this worker's session")
+        .help("Open this subagent's session")
     }
 
     /// Tasks Nucleic could not spawn — surfaced so a short plan doesn't silently read as complete.
@@ -3537,8 +3530,8 @@ private struct OrchestrationPlanCard: View {
             HStack(spacing: 6) {
                 Image(systemName: "person.2.fill")
                 Text(hidden > 0
-                    ? "View \(hidden) more in Workers panel"
-                    : "View all \(total) in Workers panel")
+                    ? "View \(hidden) more in Subagents panel"
+                    : "View all \(total) in Subagents panel")
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.right").font(.caption2)
             }
@@ -3559,7 +3552,7 @@ private struct OrchestrationPlanCard: View {
                 .foregroundStyle(accent)
                 .frame(width: 18)
             VStack(alignment: .leading, spacing: 1) {
-                Text("Multiple Workers")
+                Text("Multiple Subagents")
                     .font(.body.weight(.semibold))
                     .foregroundStyle(AppTheme.primaryText)
                 Text(subtitle(states))
@@ -3583,7 +3576,7 @@ private struct OrchestrationPlanCard: View {
             return presentation?.planText ?? DelegatedPlan.planText(call) ?? "Dispatching plan…"
         }
         var parts = [
-            "\(workers.count) worker\(workers.count == 1 ? "" : "s")",
+            "\(workers.count) subagent\(workers.count == 1 ? "" : "s")",
             "\(doneCount(workers, states)) done",
         ]
         if batches.count > 1 { parts.append("\(batches.count) batches") }
