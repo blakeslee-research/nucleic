@@ -177,7 +177,7 @@ struct ResuscitationSection: View {
         case .noCodeSource:
             return "\(project) · Add this project on this Mac first"
         case .optedOut:
-            return "\(project) · This project can't be resuscitated"
+            return "\(project) · Resuscitation is turned off for this project on this Mac"
         case .eligible, nil:
             return project
         }

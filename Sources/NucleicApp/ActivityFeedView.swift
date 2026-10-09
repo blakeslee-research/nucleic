@@ -130,7 +130,9 @@ private struct ActivityFeedRow: View {
         case .responded: event.detail ?? "Answered"
         case .shipped: event.detail.map { "Shipped · \($0)" } ?? "Shipped"
         case .transferredOut: "Moved to \(event.counterpartHostName ?? "another Mac")"
-        case .transferredIn: "Arrived from \(event.counterpartHostName ?? "another Mac")"
+        case .transferredIn:
+            ResuscitationProvenance.feedHeadline(
+                counterpartHostName: event.counterpartHostName, detail: event.detail)
         case .error: event.detail.map { "Error: \($0)" } ?? "Error"
         case .dispatched: "Dispatched here via Mesh"
         default: event.kind.rawValue  // a newer build's kind — render generically, never drop

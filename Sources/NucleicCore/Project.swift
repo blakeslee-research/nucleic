@@ -1464,6 +1464,11 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
     /// Durable project-wide opt-out for the composer suggestion offered after Autoship pushes a
     /// session branch. False by default; it does not affect pushing or manual PR creation.
     public var suppressPushPRPrompt: Bool
+    /// Per-project opt-out from resuscitation (AGENT_RESUSCITATION decision 5): when true, this
+    /// Mac stops publishing the ownership stamp for the project's sessions, so no peer's ledger
+    /// keeps them as candidates and no peer offers Resuscitate for them. False (the default)
+    /// means rescuable. Per host: it governs what *this* Mac publishes, not what peers hold.
+    public var resuscitationOptOut: Bool
     public var defaultBackend: BackendID?
     /// Override for where session worktrees are created. `nil` → the default
     /// sibling dir on the same volume (WORKTREE_MANAGER §2).
@@ -1492,6 +1497,7 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
         defaultBranch: GitRef,
         autoShipBranch: GitRef? = nil,
         suppressPushPRPrompt: Bool = false,
+        resuscitationOptOut: Bool = false,
         defaultBackend: BackendID? = .claudeCode,
         worktreeBase: String? = nil,
         setupScript: String? = nil,
@@ -1509,6 +1515,7 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
         self.defaultBranch = defaultBranch
         self.autoShipBranch = autoShipBranch
         self.suppressPushPRPrompt = suppressPushPRPrompt
+        self.resuscitationOptOut = resuscitationOptOut
         self.defaultBackend = defaultBackend
         self.worktreeBase = worktreeBase
         self.setupScript = setupScript

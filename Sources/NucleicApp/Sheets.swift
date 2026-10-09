@@ -210,6 +210,8 @@ struct ProjectSettingsSheet: View {
     /// magic string the user would have to type into the branch box.
     @State private var autoShipPush: Bool
     @State private var suggestPullRequestAfterAutoshipPush: Bool
+    /// The inverse of `Project.resuscitationOptOut`: on means peers may resuscitate its chats.
+    @State private var allowResuscitation: Bool
     @State private var sandboxEnabled: Bool
     @State private var image: String
     @State private var idleMinutes: Int
@@ -253,6 +255,7 @@ struct ProjectSettingsSheet: View {
         _autoShipPush = State(initialValue: shipDestination?.isPush ?? false)
         _suggestPullRequestAfterAutoshipPush = State(
             initialValue: !project.suppressPushPRPrompt)
+        _allowResuscitation = State(initialValue: !project.resuscitationOptOut)
         let sandbox = project.sandbox ?? ProjectSandbox()
         // A control project is always sandboxed (project-wide), regardless of any stored flag.
         _sandboxEnabled = State(initialValue: project.isNucleicControlled || sandbox.enabled)
@@ -330,6 +333,23 @@ struct ProjectSettingsSheet: View {
                     : "Where autoship merges finished chats. Leave blank to use the project "
                         + "root repo (the default branch above). Individual chats can override this.")
                     .font(.caption).foregroundStyle(.secondary)
+            }
+            .padding(14)
+            .background(AppTheme.surface, in: .rect(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
+
+            VStack(alignment: .leading, spacing: 10) {
+                Toggle(isOn: $allowResuscitation) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Let other Macs resuscitate this project's chats")
+                        Text("If this Mac goes offline for good, a paired Mac can rebuild its "
+                            + "chats in this project and continue them. Turn it off to keep them "
+                            + "from being rebuilt elsewhere. This Mac stops advertising them at "
+                            + "once; it applies to this Mac only.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                }
             }
             .padding(14)
             .background(AppTheme.surface, in: .rect(cornerRadius: 12))
@@ -619,6 +639,7 @@ struct ProjectSettingsSheet: View {
             GitRef(ship)
         }
         updated.suppressPushPRPrompt = !suggestPullRequestAfterAutoshipPush
+        updated.resuscitationOptOut = !allowResuscitation
         updated.mcp = mcpOverrides.isEmpty ? nil : ProjectMCPConfiguration(overrides: mcpOverrides)
         let trimmed = image.trimmingCharacters(in: .whitespacesAndNewlines)
         updated.sandbox = ProjectSandbox(
@@ -645,6 +666,12 @@ struct ProjectSettingsSheet: View {
             updated.nvrsion = nil
         }
         await store.updateProject(updated)
+        // The save above stores the flag; this republishes the project's live sessions without
+        // (or with) their ownership stamp so peers update their candidates now.
+        if updated.resuscitationOptOut != project.resuscitationOptOut {
+            await store.setProjectResuscitationOptOut(
+                project.id, optedOut: updated.resuscitationOptOut)
+        }
         dismiss()
     }
 }
