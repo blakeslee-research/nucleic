@@ -3602,7 +3602,7 @@ public actor SessionController {
            finished.outcome == .interrupted
         {
             await ingest(synthetic(.error(AgentError(
-                recoverable: true, message: "The worker was interrupted before it completed."))))
+                recoverable: true, message: "The subagent was interrupted before it completed."))))
         }
         let queuedEvent = eventMarkingQueuedInterruption(incoming)
         var event = await eventMarkingLockWait(queuedEvent)

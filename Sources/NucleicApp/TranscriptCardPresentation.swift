@@ -890,7 +890,7 @@ struct TranscriptCardPresentationBuilder {
         guard let body = nonEmpty(body) else { return nil }
         return .init(
             workerID: SessionID(rawValue: worker),
-            task: nonEmpty(raw["task"]?.stringValue) ?? "Worker",
+            task: nonEmpty(raw["task"]?.stringValue) ?? "Subagent",
             kind: kind,
             body: body)
     }

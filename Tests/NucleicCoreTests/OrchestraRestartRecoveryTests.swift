@@ -159,7 +159,7 @@ struct OrchestraRestartRecoveryTests {
         let supervisorRow = try #require(relaunched.summaries.first { $0.id == supervisorID })
         #expect(supervisorRow.workerAttentionCount == 0)
         #expect(supervisorRow.workerApprovalCount == 0)
-        #expect(supervisorRow.statusLabel != "Worker Needs You")
+        #expect(supervisorRow.statusLabel != "Subagent Needs You")
 
         // The supervisor's agent is told, in a turn the user did not type.
         await waitFor { backends.get()[supervisorID]?.lastResume != nil }

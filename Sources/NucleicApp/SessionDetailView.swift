@@ -1094,7 +1094,7 @@ struct SessionDetailView: View {
             purpose: routedPurpose,
             level: .max,
             reason: "\(routedPurpose.displayName) · Orchestra — the supervisor from Settings, "
-                + "with managed workers"))
+                + "with managed subagents"))
     }
 
     /// Whether the chat's own lane is inside a reached quota window right now — the
@@ -1882,7 +1882,7 @@ struct SessionDetailView: View {
     /// Names what this chat is, since a worker session otherwise looks like any other chat while
     /// being invisible in the sidebar and owned by a parent turn.
     private var workerBadge: some View {
-        Text("Worker")
+        Text("Subagent")
             .font(.caption2.weight(.medium))
             .foregroundStyle(AppTheme.orchestra)
             .padding(.horizontal, 6).padding(.vertical, 2)
@@ -5496,11 +5496,11 @@ struct WorkerChatReadOnlyBar: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label("Worker chat is read-only", systemImage: "lock.fill")
+            Label("Subagent chat is read-only", systemImage: "lock.fill")
                 .font(.callout.weight(.semibold))
                 .foregroundStyle(accent)
             Text(
-                "This worker is controlled by the primary Orchestra chat. You can follow its "
+                "This subagent is controlled by the primary Orchestra chat. You can follow its "
                     + "progress here, but you can’t interact with it or change its chat settings.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -5531,14 +5531,14 @@ struct WorkerLockWaitBanner: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label("Worker “\(wait.title)” is waiting for file access", systemImage: "hourglass")
+            Label("Subagent “\(wait.title)” is waiting for file access", systemImage: "hourglass")
                 .font(.callout.weight(.semibold))
                 .foregroundStyle(AppTheme.orchestra)
             Text(
                 "Waiting for \(fileList). It resumes automatically when the lock becomes available."
                     + (additionalWaiterCount > 0
                         ? " \(additionalWaiterCount) other "
-                            + (additionalWaiterCount == 1 ? "worker is" : "workers are")
+                            + (additionalWaiterCount == 1 ? "subagent is" : "subagents are")
                             + " also waiting."
                         : ""))
                 .font(.caption)
@@ -5547,7 +5547,7 @@ struct WorkerLockWaitBanner: View {
             HStack {
                 Spacer()
                 Button(action: onView) {
-                    Label("View workers", systemImage: "sidebar.right")
+                    Label("View subagents", systemImage: "sidebar.right")
                         .font(.caption.weight(.semibold))
                 }
                 .buttonStyle(.bordered)
@@ -5720,14 +5720,14 @@ struct WorkersWorkingBar: View {
             // rather than calling a worker parked on its own background watch "queued".
             if progress.waiting == 0, progress.monitoring > 0 {
                 return progress.monitoring == 1
-                    ? "A worker is watching for events"
-                    : "\(progress.monitoring) workers are watching for events"
+                    ? "A subagent is watching for events"
+                    : "\(progress.monitoring) subagents are watching for events"
             }
             return (progress.waiting == 1
-                ? "A worker is queued" : "\(progress.waiting) workers are queued") + monitoring
-        case 1: return "A worker is working" + waiting + monitoring
+                ? "A subagent is queued" : "\(progress.waiting) subagents are queued") + monitoring
+        case 1: return "A subagent is working" + waiting + monitoring
         default:
-            return "\(progress.running) workers are working in parallel" + waiting + monitoring
+            return "\(progress.running) subagents are working in parallel" + waiting + monitoring
         }
     }
 
@@ -5763,13 +5763,13 @@ struct WorkersWorkingBar: View {
                     .foregroundStyle(AppTheme.softText)
                 Spacer(minLength: 8)
                 Button(action: onView) {
-                    Label("View workers", systemImage: "sidebar.right")
+                    Label("View subagents", systemImage: "sidebar.right")
                         .font(.caption.weight(.semibold))
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .tint(accent)
-                .help("Open the Workers panel and watch them work")
+                .help("Open the Subagents panel and watch them work")
             }
         }
         .padding(12)
@@ -6118,7 +6118,7 @@ struct ApprovalBar: View {
                 Image(systemName: "pause.circle.fill").foregroundStyle(palette.attention).font(.title)
                 VStack(alignment: .leading, spacing: 2) {
                     if let worker = store.presentedWorkerTitle(for: request) {
-                        Label("From worker: \(worker)", systemImage: "person.2.fill")
+                        Label("From subagent: \(worker)", systemImage: "person.2.fill")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(AppTheme.orchestra)
                     }
@@ -6768,7 +6768,7 @@ struct AskUserQuestionBar: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             if let worker = store.presentedWorkerTitle(for: request) {
-                Label("From worker: \(worker)", systemImage: "person.2.fill")
+                Label("From subagent: \(worker)", systemImage: "person.2.fill")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(AppTheme.orchestra)
             }

@@ -180,10 +180,10 @@ struct SandboxToolDisplayTests {
     /// says what the session is doing, in both the qualified and bare forms.
     @Test func orchestraToolsReadAsDelegation() {
         #expect(SandboxToolDisplay.label(for: "mcp__nucleic__nucleic_supervise")
-            == "Supervising workers")
+            == "Supervising subagents")
         #expect(SandboxToolDisplay.label(for: "nucleic_delegate_plan") == "Delegation plan")
-        #expect(SandboxToolDisplay.label(for: "nucleic_worker") == "Worker")
-        #expect(SandboxToolDisplay.label(for: "nucleic_reply_to_worker") == "Reply to worker")
+        #expect(SandboxToolDisplay.label(for: "nucleic_worker") == "Subagent")
+        #expect(SandboxToolDisplay.label(for: "nucleic_reply_to_worker") == "Reply to subagent")
         #expect(SandboxToolDisplay.label(for: "nucleic_ask_supervisor") == "Question for supervisor")
     }
 
@@ -191,9 +191,9 @@ struct SandboxToolDisplayTests {
     /// Workers rename, so it must present exactly like the current one — otherwise reopening an
     /// old chat turns its gold rows back into raw `mcp__nucleic__…` names.
     @Test func legacySpawnNamePresentsLikeTheCurrentOne() {
-        #expect(SandboxToolDisplay.label(for: "nucleic_subagent") == "Worker")
-        #expect(SandboxToolDisplay.label(for: "mcp__nucleic__nucleic_subagent") == "Worker")
-        #expect(SandboxToolDisplay.gerund(for: "nucleic_subagent") == "Delegating to a worker…")
+        #expect(SandboxToolDisplay.label(for: "nucleic_subagent") == "Subagent")
+        #expect(SandboxToolDisplay.label(for: "mcp__nucleic__nucleic_subagent") == "Subagent")
+        #expect(SandboxToolDisplay.gerund(for: "nucleic_subagent") == "Delegating to a subagent…")
         #expect(SandboxToolDisplay.icon(for: "nucleic_subagent")
             == SandboxToolDisplay.icon(for: "nucleic_worker"))
         #expect(SandboxToolDisplay.family(for: "nucleic_subagent")?.key
@@ -205,10 +205,10 @@ struct SandboxToolDisplayTests {
     /// its workers, not stuck.
     @Test func orchestraGerundsNameTheWait() {
         #expect(SandboxToolDisplay.gerund(for: "mcp__nucleic__nucleic_supervise")
-            == "Waiting on workers…")
-        #expect(SandboxToolDisplay.gerund(for: "nucleic_worker") == "Delegating to a worker…")
+            == "Waiting on subagents…")
+        #expect(SandboxToolDisplay.gerund(for: "nucleic_worker") == "Delegating to a subagent…")
         #expect(SandboxToolDisplay.gerund(for: "mcp__nucleic__nucleic_delegate_plan")
-            == "Delegating a plan to workers…")
+            == "Delegating a plan to subagents…")
     }
 
     /// A spawn shows the worker's task label, not its (long) prompt; a supervise call names the
@@ -223,7 +223,7 @@ struct SandboxToolDisplayTests {
         #expect(SandboxToolDisplay.detail(for: "nucleic_subagent", input: spawn)
             == "Audit the parser")
         #expect(SandboxToolDisplay.detail(for: "nucleic_supervise", input: .object([:]))
-            == "all workers")
+            == "all subagents")
         #expect(SandboxToolDisplay.detail(
             for: "nucleic_supervise", input: .object(["batch": .string("api")]))
             == "batch api")

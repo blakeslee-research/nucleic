@@ -419,7 +419,7 @@ struct SubagentCard: View {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Image(systemName: "person.2.fill")
                     .font(.callout).foregroundStyle(Palette.orchestra).frame(width: 18)
-                (Text(group.isManagedWorker ? "Worker" : "Subagent")
+                (Text("Subagent")
                     + (Subagent.type(group).map { Text(" · \($0)").foregroundColor(.secondary) } ?? Text("")))
                     .font(.callout.weight(.semibold))
                 Spacer(minLength: 6)
@@ -443,11 +443,6 @@ struct SubagentCard: View {
 /// reveal its activity stream and report. Mirrors the Mac's `OrchestrationCard`.
 struct OrchestrationCard: View {
     let groups: [ToolGroup]
-
-    /// Whether every call in the wave is a Nucleic-managed worker spawn, which is what entitles
-    /// the card to say "Workers". A mixed wave takes the broader word.
-    private var allManaged: Bool { groups.allSatisfy(\.isManagedWorker) }
-    private var noun: String { allManaged ? "worker" : "subagent" }
 
     /// Overall wave status: failed if any failed, else running if any is still working, else done.
     private var overall: WorkerRunState {
@@ -476,9 +471,9 @@ struct OrchestrationCard: View {
             Image(systemName: "rectangle.3.group.fill")
                 .font(.callout).foregroundStyle(Palette.orchestra).frame(width: 18)
             VStack(alignment: .leading, spacing: 1) {
-                Text(allManaged ? "Multiple Workers" : "Multiple Subagents")
+                Text("Multiple Subagents")
                     .font(.callout.weight(.semibold))
-                Text("\(groups.count) \(noun)s · \(doneCount) done")
+                Text("\(groups.count) subagents · \(doneCount) done")
                     .font(.caption2).foregroundStyle(.secondary)
             }
             Spacer(minLength: 6)

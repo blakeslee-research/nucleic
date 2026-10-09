@@ -3153,7 +3153,7 @@ public actor MCPApprovalServer {
                     : ("Spawn a Nucleic-managed worker to carry out a delegated subtask. "
                         + "Use this instead of the native Task/Agent tools (which are disabled): "
                         + "Nucleic runs the worker as an ordinary observed session — shown in the "
-                        + "Workers panel with its own transcript and approvals — using the "
+                        + "Subagents panel with its own transcript and approvals — using the "
                         + "configured worker model. BLOCKING: the call runs the worker to completion "
                         + "and returns its final report inline, so use it exactly like a Task "
                         + "subagent. Pass `task`: a short label, and `prompt`: the complete, "
@@ -3364,7 +3364,7 @@ public actor MCPApprovalServer {
                                                 "type": .string("string"),
                                                 "description": .string(
                                                     "Short sequence name; it labels the connected "
-                                                        + "chain in the Workers panel."),
+                                                        + "chain in the Subagents panel."),
                                             ]),
                                             "purpose": .object([
                                                 "type": .string("string"),

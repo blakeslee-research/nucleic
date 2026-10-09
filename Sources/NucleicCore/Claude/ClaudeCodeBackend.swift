@@ -2969,7 +2969,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         if blockNativeSubagentSpawns, call.toolName == "Task" || call.toolName == "Agent" {
             return .deny(message:
                 "Delegation must go through Nucleic's `nucleic_worker` tool so Nucleic can "
-                    + "run the worker as an observed session (shown in the Workers panel) and enforce "
+                    + "run the worker as an observed session (shown in the Subagents panel) and enforce "
                     + "the configured worker model. Call `nucleic_worker` with a short task label and "
                     + "a complete, self-contained worker prompt — it works just like the Task tool.")
         }

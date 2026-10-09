@@ -80,7 +80,7 @@ struct WorkersSheet: View {
             let workers = store.workers(of: sessionID)
             List {
                 if workers.isEmpty {
-                    Text("This chat hasn't started any workers.")
+                    Text("This chat hasn't started any subagents.")
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(workers, id: \.sessionID) { worker in
@@ -88,7 +88,7 @@ struct WorkersSheet: View {
                     }
                 }
             }
-            .navigationTitle("Workers")
+            .navigationTitle("Subagents")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
