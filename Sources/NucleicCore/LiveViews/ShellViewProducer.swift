@@ -440,6 +440,10 @@ extension ShellViewDetails {
             self = .dropped(count: count)
         case .policy(let lever, let value, let action, let note):
             self = .policy(lever: lever, value: value, action: action, note: note)
+        // Remote viewers get summary-only kernel rows until the platform plan's C3 trace model
+        // replaces this feed (a wire tag for the structured gate facts isn't worth adding first).
+        case .kernel:
+            self = .unknown
         }
     }
 }

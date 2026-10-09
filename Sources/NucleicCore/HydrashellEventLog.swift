@@ -68,6 +68,27 @@ public struct HydrashellEnvironment: Sendable, Hashable {
     }
 }
 
+/// What the kernel gate decided about one event (mirrors ``HydrangeaGateEvent/Verdict``).
+public enum HydrashellKernelVerdict: String, Sendable, Hashable, CaseIterable {
+    /// Allowed and reported.
+    case observed
+    /// Observe mode: a lock rule would have denied this; it was allowed.
+    case wouldDeny
+    /// Enforce mode: refused with EPERM.
+    case denied
+
+    /// Whether the viewer styles the row as a refusal (denied, or would-deny in observe mode).
+    public var isRefusal: Bool { self != .observed }
+
+    public var label: String {
+        switch self {
+        case .observed: "observed"
+        case .wouldDeny: "would deny"
+        case .denied: "denied"
+        }
+    }
+}
+
 /// Where a command sat in the pipeline it ran as part of (`brush_core::gate::PipelineSlot`).
 ///
 /// The `id` is shared with the `pipe` events for the same pipeline, which is what lets the viewer
@@ -145,6 +166,10 @@ public struct HydrashellEvent: Identifiable, Sendable, Equatable {
         case fallback
         case dropped
         case policy
+        /// What the kernel gate observed in a container VM (`HydrangeaGateEvent`: exec, write,
+        /// credential read, connect, mount), not the shell. Interim app-side surface until the
+        /// platform plan's C3 trace model.
+        case kernel
 
         /// How the filter menu groups the kinds. The split is what an operator is actually looking
         /// for: the data hydrashell intercepted, the shell state it watched change, or a problem with the
@@ -153,12 +178,14 @@ public struct HydrashellEvent: Identifiable, Sendable, Equatable {
             case dataFlow
             case shell
             case problems
+            case kernel
 
             public var label: String {
                 switch self {
                 case .dataFlow: "Data flow"
                 case .shell: "Shell activity"
                 case .problems: "Problems"
+                case .kernel: "Kernel gate"
                 }
             }
         }
@@ -168,6 +195,7 @@ public struct HydrashellEvent: Identifiable, Sendable, Equatable {
             case .redirect, .cmdsub, .pipe: .dataFlow
             case .exec, .cd, .export: .shell
             case .fallback, .dropped, .policy: .problems
+            case .kernel: .kernel
             }
         }
 
@@ -184,6 +212,7 @@ public struct HydrashellEvent: Identifiable, Sendable, Equatable {
             case .fallback: "Bash fallbacks"
             case .dropped: "Dropped events"
             case .policy: "Shell policy"
+            case .kernel: "Kernel events"
             }
         }
 
@@ -200,6 +229,7 @@ public struct HydrashellEvent: Identifiable, Sendable, Equatable {
             case .fallback: "bash"
             case .dropped: "lost"
             case .policy: "policy"
+            case .kernel: "kernel"
             }
         }
 
@@ -233,6 +263,21 @@ public struct HydrashellEvent: Identifiable, Sendable, Equatable {
         /// from the environment — the agent's own writable channel — and `honored` for one the
         /// trusted policy file set.
         case policy(lever: String, value: String, action: String, note: String)
+        /// A kernel gate event (``HydrangeaGateEvent``), flattened to strings so the on-disk JSON
+        /// survives enum growth on either side: `gate` is the gate kind (`exec`, `write`,
+        /// `credentialRead`, `connect`, `mount`, `unknown`), `verdict` a ``HydrashellKernelVerdict``
+        /// raw value, `target` the path or address, `operation` a write's operation name, `port` a
+        /// connect's destination port, `guestSeq` the guest-monotonic sequence number. The session
+        /// is the row's ``HydrashellEvent/sessionID`` and the container its ``environment``.
+        case kernel(
+            gate: String, target: String, verdict: String, command: String, pid: Int,
+            operation: String?, port: Int?, guestSeq: UInt64)
+
+        /// The verdict of a `kernel` row; nil for every other kind.
+        public var kernelVerdict: HydrashellKernelVerdict? {
+            guard case .kernel(_, _, let verdict, _, _, _, _, _) = self else { return nil }
+            return HydrashellKernelVerdict(rawValue: verdict) ?? .observed
+        }
     }
 
     /// Per-launch sequence — the row identity (`at` collides within a batch, since a hydrashell batch of
@@ -275,6 +320,9 @@ public struct HydrashellEvent: Identifiable, Sendable, Equatable {
     public let isRunning: Bool
 
     public var id: UInt64 { seq }
+
+    /// The kernel gate's verdict for a `kernel` row; nil for shell rows.
+    public var kernelVerdict: HydrashellKernelVerdict? { details.kernelVerdict }
 
     /// The pipeline this row belongs to, for the two kinds that name one: a `pipe` link, and a
     /// command hydrashell saw running as one of that pipeline's stages.
@@ -571,6 +619,50 @@ public final class HydrashellEventLog {
         if let trimmedFrom { pruneRunningRows(sessionID: sessionID, below: trimmedFrom) }
         notify(sessionID, .upserted(landed))
         return landed
+    }
+
+    /// Record kernel gate events (G3, docs/HYDRANGEAOS_KERNEL_GATE.md) into the same per-session
+    /// ring and durable feed the shell rows use, so one timeline holds what the shell observed and
+    /// what the kernel observed. Events attribute to ``HydrashellEnvironment/container(name:)`` of
+    /// the container they came from — the environment that container's shell rows carry — and file
+    /// under the session the gate attributed them to. An event the host could not attribute to a
+    /// session (`sessionID == nil`) has no ring to land in and is skipped; the diagnostic log still
+    /// has it.
+    ///
+    /// Bounded exactly like shell rows: each session's ring trims to `capacity` once per batch, the
+    /// durable table to ``HydrashellRetention``. Returns the rows as they landed.
+    @discardableResult
+    public func recordKernelGate(events: [HydrangeaGateEvent]) -> [HydrashellEvent] {
+        var bySession: [SessionID: [HydrangeaGateEvent]] = [:]
+        for event in events {
+            guard let sessionID = event.sessionID else { continue }
+            bySession[sessionID, default: []].append(event)
+        }
+        var all: [HydrashellEvent] = []
+        for (sessionID, batch) in bySession {
+            var landed: [HydrashellEvent] = []
+            landed.reserveCapacity(batch.count)
+            var trimmedFrom: UInt64?
+            withRing(sessionID) { bucket in
+                for gate in batch {
+                    let event = Self.projectKernelGate(seq: nextSeq, sessionID: sessionID, gate: gate)
+                    nextSeq += 1
+                    bucket.append(event)
+                    environmentsBySession[sessionID, default: []].insert(event.environment)
+                    totalsBySession[sessionID, default: [:]][.kernel, default: 0] += 1
+                    enqueue(event)
+                    landed.append(event)
+                }
+                if bucket.count > capacity {
+                    bucket.removeFirst(bucket.count - capacity)
+                    trimmedFrom = bucket.first?.seq ?? 0
+                }
+            }
+            if let trimmedFrom { pruneRunningRows(sessionID: sessionID, below: trimmedFrom) }
+            notify(sessionID, .upserted(landed))
+            all.append(contentsOf: landed)
+        }
+        return all
     }
 
     /// Land one projected row in `bucket` — appending it, or folding it into the in-flight row it
@@ -895,6 +987,37 @@ public final class HydrashellEventLog {
                 .policy, "\(action) \(assignment)", detail: note.isEmpty ? nil : note,
                 details: .policy(lever: lever, value: value, action: action, note: note))
         }
+    }
+
+    /// One gate event as a feed row. A refusal's verdict leads the summary, for the same reason a
+    /// policy row leads with its verb: it is the fact a scan of the feed is looking for.
+    nonisolated static func projectKernelGate(
+        seq: UInt64, sessionID: SessionID, gate: HydrangeaGateEvent
+    ) -> HydrashellEvent {
+        let what: String = switch gate.kind {
+        case .exec: "exec"
+        case .write: "write"
+        case .credentialRead: "read credential"
+        case .connect: "connect"
+        case .mount: "mount"
+        case .unknown: "event"
+        }
+        let prefix: String = switch gate.verdict {
+        case .observed: ""
+        case .wouldDeny: "would deny "
+        case .denied: "denied "
+        }
+        let operation = gate.writeOperation.map { String(describing: $0) }
+        var detail = gate.command.isEmpty ? "pid \(gate.pid)" : "\(gate.command) · pid \(gate.pid)"
+        if let operation { detail += " · \(operation)" }
+        return HydrashellEvent(
+            seq: seq, at: gate.timestamp, sessionID: sessionID,
+            environment: .container(name: gate.containerID), shellID: "",
+            kind: .kernel, summary: "\(prefix)\(what) \(gate.target)", detail: detail,
+            details: .kernel(
+                gate: gate.kind.rawValue, target: gate.target, verdict: gate.verdict.rawValue,
+                command: gate.command, pid: Int(gate.pid), operation: operation,
+                port: gate.port.map { Int($0) }, guestSeq: gate.seq))
     }
 
     /// hydrashell sends previews base64-encoded so arbitrary bytes survive JSON. Non-UTF-8 payloads

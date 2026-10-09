@@ -556,6 +556,7 @@ public actor ContainerManager {
             // physical name; callers keep using the stable logical name (returned here).
             let phys = materializePhysical(spec.name)
             let (_, gateway) = try await engine.ensureRunning(spec.renamed(phys))
+            await attachKernelGate(spec, physical: phys)
             if spec.installCloudflared { await ensureCloudflared(logical: spec.name, physical: phys) }
             if spec.name.hasPrefix(Self.agentContainerNamePrefix) {
                 agentContainerSpecs[spec.name] = spec
@@ -566,6 +567,30 @@ public actor ContainerManager {
             finishBookkeeping(spec.name)
             throw error
         }
+    }
+
+    /// Hand the container's current VM generation to the kernel gate (docs/HYDRANGEAOS_KERNEL_GATE.md
+    /// G3), which pushes its lock-projected policy and subscribes to its events. Idempotent per
+    /// generation, so the every-turn call costs one actor hop; a replaced VM (restart, emergency
+    /// replacement) is a new generation and re-attaches. Darwin engine only — the wslc engine has no
+    /// guest gate.
+    private func attachKernelGate(_ spec: ContainerSpec, physical phys: String) async {
+        #if canImport(Containerization)
+        guard let engine = engine as? ContainerEngine,
+            let transport = engine.gateTransport(name: phys)
+        else { return }
+        await HydrangeaGateCoordinator.shared.containerRunning(
+            HydrangeaGateContainerDescriptor(
+                containerID: phys, logicalName: spec.name, kind: .session,
+                writableMounts: spec.mounts.filter { !$0.readOnly }.map(\.container)),
+            transport: transport)
+        #endif
+    }
+
+    /// The container's kernel-gate diagnostic (`gate: observe (2 subjects)`, `gate: unavailable
+    /// (…)`), keyed by logical name; nil when the gate never attached (not running, non-Darwin).
+    public func kernelGateStatus(name: String) async -> HydrangeaGateStatus? {
+        await HydrangeaGateCoordinator.shared.status(container: physical(name))
     }
 
     /// Put `cloudflared` in the container for a project with "SSH over cloudflared" on, before the

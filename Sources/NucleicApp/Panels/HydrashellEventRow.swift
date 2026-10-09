@@ -146,6 +146,9 @@ extension HydrashellEvent.Kind {
         // A refused lever is the strongest signal in this feed — something tried to switch its own
         // observation off — so it takes the danger accent rather than the softer attention one.
         case .policy: palette.danger
+        // Kernel rows are mostly background narration like shell activity, so they stay neutral;
+        // the row itself overrides this for a refusal (`HydrashellEventRow.accent`).
+        case .kernel: palette.neutral
         }
     }
 }
@@ -214,7 +217,20 @@ struct HydrashellEventRow: View {
     /// point of the neutral shell-activity color is that a finished command shouldn't compete with
     /// the data-flow rows, and a command that hasn't returned yet is the one thing on the feed that
     /// is still happening.
-    private var accent: Color { event.isRunning ? palette.active : event.kind.accent(palette) }
+    private var accent: Color {
+        if event.isRunning { return palette.active }
+        // A kernel refusal takes the problem colors: danger once the kernel actually blocked it,
+        // attention while it is only what enforce mode *would* block.
+        switch event.kernelVerdict {
+        case .denied: return palette.danger
+        case .wouldDeny: return palette.attention
+        case .observed, nil: return event.kind.accent(palette)
+        }
+    }
+    /// Background wash for a kernel refusal, so it stands out of a column of observed rows.
+    private var refusalTint: Color {
+        event.kernelVerdict?.isRefusal == true ? accent.opacity(0.08) : .clear
+    }
     private var hasPayload: Bool { event.preview != nil }
 
     /// Built once for the row and shared with its inspector, so the flow line and the chain diagram
@@ -245,7 +261,7 @@ struct HydrashellEventRow: View {
         .padding(.vertical, 3)
         .padding(.horizontal, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(hovering ? AppTheme.surface.opacity(0.6) : .clear, in: .rect(cornerRadius: 5))
+        .background(hovering ? AppTheme.surface.opacity(0.6) : refusalTint, in: .rect(cornerRadius: 5))
         .contentShape(.rect)
         .onTapGesture { toggle() }
         .onHover { hovering = $0 }
@@ -308,6 +324,8 @@ struct HydrashellEventRow: View {
         case .fallback: "!"
         case .dropped: "✕"
         case .policy: "⊘"
+        // The same stop sign as a refused lever for a refusal; a quiet diamond for the rest.
+        case .kernel: event.kernelVerdict?.isRefusal == true ? "⊘" : "◈"
         }
     }
 
@@ -379,6 +397,50 @@ struct HydrashellEventRow: View {
                     ? "operator lever \(lever)=\(value)"
                     : "refused \(lever)=\(value) from the environment")
                 .font(.caption).foregroundStyle(palette.danger).lineLimit(1)
+        case .kernel(let gate, let target, let verdict, _, _, _, _, _):
+            kernelContent(gate: gate, target: target, verdict: HydrashellKernelVerdict(rawValue: verdict) ?? .observed)
+        }
+    }
+
+    /// `verb target`, with the verdict as a pill when it is a refusal. A remote row carries no
+    /// structured facts (empty `gate`), so it reads its summary, which already leads with the verdict.
+    @ViewBuilder
+    private func kernelContent(gate: String, target: String, verdict: HydrashellKernelVerdict) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+            if verdict.isRefusal {
+                Text(verdict.label)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(accent)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(accent.opacity(0.14), in: .rect(cornerRadius: 3))
+                    .layoutPriority(1)
+            }
+            if gate.isEmpty {
+                Text(event.summary)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            } else {
+                Text(Self.kernelVerb(gate))
+                    .font(.caption.monospaced().weight(.semibold))
+                    .foregroundStyle(verdict == .denied ? AnyShapeStyle(palette.danger) : AnyShapeStyle(.primary))
+                    .layoutPriority(1)
+                Text(target)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        }
+    }
+
+    private static func kernelVerb(_ gate: String) -> String {
+        switch gate {
+        case "credentialRead": "read credential"
+        case "exec", "write", "connect", "mount": gate
+        default: "event"
         }
     }
 
@@ -485,6 +547,17 @@ struct HydrashellEventRow: View {
         case .policy(let lever, let value, let action, let note):
             return [("lever", lever), ("value", value), ("action", action)]
                 + (note.isEmpty ? [] : [("note", note)])
+        case .kernel(let gate, let target, let verdict, let command, let pid, let operation, let port, _):
+            // Empty fields are a remote row's (no structured facts on the wire) — leave them out.
+            var facts = [("verdict", (HydrashellKernelVerdict(rawValue: verdict) ?? .observed).label)]
+            if !gate.isEmpty { facts.append(("kernel", Self.kernelVerb(gate))) }
+            if !target.isEmpty { facts.append(("target", target)) }
+            if let operation { facts.append(("op", operation)) }
+            if let port { facts.append(("port", "\(port)")) }
+            if !command.isEmpty { facts.append(("command", command)) }
+            if pid != 0 { facts.append(("pid", "\(pid)")) }
+            facts.append(("in", event.environment.label))
+            return facts
         }
     }
 

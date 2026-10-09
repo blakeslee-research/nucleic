@@ -6,7 +6,26 @@ flip — the securityfs control-plane ABI is frozen in
 `os/kernel/hydrangeaos_gate/README.md`. G2 landed as vendored patch #21
 (`third_party/containerization/PATCHES.md`): vminitd's `SetGatePolicy`/`GateEvents`
 RPCs and the host `LinuxContainer.setGatePolicy`/`gateEvents` client, built into
-`vminit:0.34.0-nucleic6` (not yet published). G3 (app wiring) is next. The rest of this doc maps the design space that produced that plan.
+`vminit:0.34.0-nucleic6` (not yet published). The rest of this doc maps the design space that produced that plan.
+
+**G3 (2026-10-08): app wiring landed, inert until the pins flip.** `ensureKernel` now keys its
+`vmlinux-arm64` cache on `ProjectSandbox.kernelImage` (a `.provenance` file beside the blob; a
+pin bump refetches, bundled/Apple-CLI kernels are offline fallbacks only).
+`HydrangeaGateCoordinator` (`Sources/NucleicCore/Container/HydrangeaGate*.swift`) projects
+`HydrangeaLockManager` holds into per-VM `GateRule`s (each session's worktree copy of a locked
+path → enforce-W rule naming the holder's subject; one subject per lock identity, so Orchestra
+workers share their supervisor's), binds each session exec's cgroup before it starts, binds a
+scratch box wholesale to its owner (worktree + git mounts as roots), re-pushes on every
+grant/release (debounced, chained off the app's lock event handler), and streams `GateEvents`
+into `AppStore.hydrangeaGateEventsDidArrive` as typed `HydrangeaGateEvent`s (bounded sink, drop
+counter; the `gate` log category for now). Mode switch: `nucleic.container.kernelGateMode`
+(`off|observe|enforce`, default **observe**). A guest without the gate (stock kernel, `-nucleic5`
+vminit) is logged once and runs ungated, its container reporting `gate: unavailable`. Fenced
+releases are not projected (they resolve without a lock event). **Remaining owner actions:**
+publish `nucleic-kernel` (hydrangeaOS build) and `vminit:0.34.0-nucleic6` to GHCR; bump
+`ProjectSandbox.kernelImage` and `ContainerEngine.vminitReference`; a week of observe-mode
+dogfooding (read the `GATEEVENT … WOULD_DENY` lines); then default the mode to `enforce`. The
+shell-viewer feed kind for gate events is the next app step (`surfaceHydrangeaGateEventsInFeed`).
 The approved plan merged the old K0/K1/K2 milestones; where this doc says "K0/K1/K2"
 read "G0/G1/G2". This doc originally mapped the design space for
 enforcing harness file locks (LOCKING.md) *below* user space, proposes a concrete
