@@ -1778,12 +1778,14 @@ regenerated merely to reorder keys.
      frozen IDs `verified` (no `unused`/missing/extra), and `HydrangeaPersistenceGateSourceFailureTests`
      proves per source that one unverifiable source keeps `serverPrerequisites` closed with zero
      host-key generation, then a retry verifies all eight (Linux SDK + Darwin twins green).
-   - *Envelope-v1 Phase-6-write/Phase-7-read gate* — **verified 2026-10-09 with one open gap:**
+   - *Envelope-v1 Phase-6-write/Phase-7-read gate* — **verified 2026-10-09; the one gap found is fixed 2026-10-09:**
      all eight rows are checked field for field and six corrupt/unsupported envelopes are repaired by
-     the next verified import (`HydrangeaPersistenceGateEnvelopeV1Tests`); but with the marker file lost
-     *and* a downgrade having deleted a parked dispatch, `MeshDispatchImporter`'s first-import path
-     cannot converge and the node fails closed (tracked as a known issue in
-     `lostEnvelopeAfterDowngradeDeletionConverges`).
+     the next verified import (`HydrangeaPersistenceGateEnvelopeV1Tests`). The gap was that with the
+     marker file lost *and* a downgrade having deleted a parked dispatch, `MeshDispatchImporter`'s
+     first-import path could not converge and the node failed closed. **Fixed 2026-10-09:** with no
+     readable marker the first-import path now reconciles legacy-authoritatively (§6.2), removing
+     node-only rows before the exact check and repairing the envelope;
+     `lostEnvelopeAfterDowngradeDeletionConverges` now asserts for real (no `withKnownIssue`).
    - *Upgrade→downgrade→upgrade* — **verified 2026-10-09:** Linux over real `UserDefaults`, real files
      and the 0600 file secret store (`HydrangeaPersistenceGateRealMediaRoundTripTests`, three upgrade
      legs, downgrade played by the old binary's own stores); Darwin over a reopened real GRDB database

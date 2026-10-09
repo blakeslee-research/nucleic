@@ -138,23 +138,15 @@ extension HydrangeaPersistenceGateEnvelopeV1Tests {
         try await fixture.legacyDispatch.removeMeshDispatch(id: "dispatch-seed")
         try Data("not json at all".utf8).write(to: fixture.paths.importMarkers, options: .atomic)
 
-        // GATE GAP (reported, production code deliberately untouched): with no marker the
-        // importer takes its first-import path, which imports legacy rows and then demands the
-        // node queue equal the legacy rows exactly. The node-only `dispatch-seed` row makes that
-        // comparison fail forever, so `grdb.mesh_dispatch.v28` never verifies, the unmarked
-        // envelope is never repaired for that source, and `serverPrerequisites` stays closed.
-        // §6.2 says the next verified import repairs the envelope; here none can verify. Every
-        // other source reconciles legacy-authoritatively with or without a marker. Remove this
-        // wrapper once `MeshDispatchImporter.importIfNeeded` reconciles on a missing marker.
+        // With no readable marker the importer's first-import path reconciles the dispatch queue
+        // legacy-authoritatively like the other seven sources (fixed 2026-10-09): the node-only
+        // `dispatch-seed` row is removed, the source verifies, and the envelope is repaired.
         let second = fixture.makeRun()
-        await withKnownIssue(
-            "MeshDispatchImporter first-import path cannot converge when the node queue holds rows the legacy table no longer has"
-        ) {
-            #expect(await second.coordinator.prepareAndRequireVerified(.serverPrerequisites))
-            gateAssertEightVerified(await second.coordinator.statuses())
-            let queued = try? await second.nodeDispatch.queuedMeshDispatches()
-            #expect(queued?.isEmpty == true)
-        }
+        #expect(await second.coordinator.prepareAndRequireVerified(.serverPrerequisites))
+        gateAssertEightVerified(await second.coordinator.statuses())
+        try gateAssertCompleteEnvelope(at: fixture.paths.importMarkers)
+        let queued = try await second.nodeDispatch.queuedMeshDispatches()
+        #expect(queued.isEmpty)
     }
 }
 

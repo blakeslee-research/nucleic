@@ -103,6 +103,22 @@ public actor MeshDispatchImporter: HydrangeaPersistencePreparing {
                 return failedImport(rowsRead: legacyRows.count)
             }
 
+            // §6.2: a missing or unreadable marker claims no completion, and the next verified
+            // import repairs it. The legacy table stays authoritative here exactly as it does
+            // once marked, so a row only the node holds (a downgraded build drained it while the
+            // marker was also lost) is removed rather than left to fail the exact check below
+            // forever. Replay already ran, so a node-only row with unreplayed primary intent was
+            // pushed to legacy first and is not node-only. Same-id/different-bytes corruption is
+            // refused before anything is deleted: neither side is allowed to win it.
+            for (id, legacyRecord) in legacyByID {
+                if let nodeRecord = beforeByID[id], nodeRecord != legacyRecord {
+                    return failedImport(rowsRead: legacyRows.count)
+                }
+            }
+            for id in beforeByID.keys.sorted() where legacyByID[id] == nil {
+                try await node.reconcileDelete(id: id)
+            }
+
             var written = 0
             var alreadyPresent = 0
             for record in legacyRows {

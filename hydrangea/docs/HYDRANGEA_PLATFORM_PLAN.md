@@ -103,10 +103,11 @@ Gate engineering is done; the flip itself is not.
 - Eight-source persistence gates, envelope-v1 gate and upgrade→downgrade→upgrade with host-key
   fingerprint preservation are tested on files, real GRDB, UserDefaults and Keychain (SDK tests pass
   on Linux; Darwin GRDB/Keychain legs pass).
-- Known gap, tracked by a `withKnownIssue` test: a lost or corrupt import marker plus a downgraded
-  build deleting a parked dispatch leaves `MeshDispatchImporter`'s first-import path unable to
-  verify. It fails closed with no data loss, but contradicts SDK_DESIGN §6.2 ("next verified import
-  repairs").
+- Gap **fixed 2026-10-09** (was tracked by a `withKnownIssue` test): a lost or corrupt import marker
+  plus a downgraded build deleting a parked dispatch left `MeshDispatchImporter`'s first-import path
+  unable to verify. It failed closed with no data loss, but contradicted SDK_DESIGN §6.2 ("next
+  verified import repairs"). The first-import path now reconciles legacy-authoritatively and the
+  test asserts for real.
 - Fixture corpus v2 frozen (264 files per tree, both corpora byte-identical, count pinned); the
   requestID/start-verb pair is verified settled.
 - Fleet gate readout with Copy summary added to the Mesh Viewer, so the owner can confirm the fleet
