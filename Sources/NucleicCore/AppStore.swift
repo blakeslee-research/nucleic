@@ -2805,7 +2805,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// the persisted ledger (AGENT_RESUSCITATION §10 item 2). `nil` until first loaded.
     public private(set) var resuscitationCandidates: [SessionID: HydrangeaResuscitationCandidate]?
     /// Asks the relay whether a peer still holds its own room. Replaceable for tests.
-    var relayPresenceProbe = HydrangeaRelayPresenceProbe()
+    var relayPresenceProbe = HydrangeaRelayPresenceProbe(clock: .continuous)
     /// Synchronous main-actor projection of the selected claim authority. This is the safety read
     /// for app guards; node events are only a redundant observable mirror.
     private var transferClaimSnapshot = HydrangeaTransferClaimSnapshot(

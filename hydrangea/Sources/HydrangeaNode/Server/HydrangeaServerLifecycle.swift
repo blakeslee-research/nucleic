@@ -431,6 +431,7 @@ extension HydrangeaNode {
                 identity: identity,
                 generationID: generationID,
                 dependencies: serverDependencies,
+                drills: drills,
                 statusChanged: { [weak self] transport, state, message, loginURL in
                     await self?.transportStatusChanged(
                         generationID: generationID,

@@ -93,6 +93,7 @@ public final class HydrangeaDrillController: @unchecked Sendable {
     private let lock = NSLock()
     private var state: HydrangeaDrillState?
     private var ending: (HydrangeaDrillID, HydrangeaDrillEnding)?
+    private var faultObservers: [UUID: @Sendable (HydrangeaDrillFaultPoint) -> Void] = [:]
 
     /// Nil unless the host opted in (I6).
     public convenience init?(
@@ -183,11 +184,41 @@ public final class HydrangeaDrillController: @unchecked Sendable {
         try mutate { $0.overlay.announce(transition, at: announced, deadline: announced + seconds) }
     }
 
-    /// Arms a fault point, replacing any armed fault of the same kind.
+    /// Arms a fault point, replacing any armed fault of the same kind. Observers hear about it
+    /// once the fault is armed, outside the controller's lock.
     public func arm(_ fault: HydrangeaDrillFaultPoint) throws {
         try mutate { drill in
             drill.faults.removeAll { $0.kind == fault.kind }
             drill.faults.append(fault)
+        }
+        let observers = lock.withLock { Array(faultObservers.values) }
+        for observer in observers { observer(fault) }
+    }
+
+    /// Calls `observer` each time a fault point is armed, so a fault that acts on live state (a
+    /// blackout dropping connections) acts when it is armed rather than the next time something
+    /// looks. Returns the call that removes the observer. Nothing is persisted: a relaunch has no
+    /// observers and no faults.
+    public func observeFaults(
+        _ observer: @escaping @Sendable (HydrangeaDrillFaultPoint) -> Void
+    ) -> @Sendable () -> Void {
+        let id = UUID()
+        lock.withLock { faultObservers[id] = observer }
+        return { [weak self] in
+            guard let self else { return }
+            lock.withLock { faultObservers[id] = nil }
+        }
+    }
+
+    /// Takes `fault` out of the armed set if it is armed while a drill runs, and says whether it
+    /// was. The check and the removal are one step, so a fault point that fires once fires once
+    /// even when two callers reach it together.
+    public func consume(_ fault: HydrangeaDrillFaultPoint) -> Bool {
+        lock.withLock {
+            guard var drill = liveState(), drill.faults.contains(fault) else { return false }
+            drill.faults.removeAll { $0 == fault }
+            state = drill
+            return true
         }
     }
 
@@ -211,6 +242,12 @@ public final class HydrangeaDrillController: @unchecked Sendable {
 
     /// Whether a blackout holds every mesh connection down right now.
     public var isBlackedOut: Bool { faultPoint(.blackout) != nil }
+
+    /// When the running blackout ends, on the node's clock, or nil when none holds.
+    public var blackoutDeadline: Date? {
+        if case .blackout(let until)? = faultPoint(.blackout) { return until }
+        return nil
+    }
 
     private func mutate(_ change: (inout HydrangeaDrillState) -> Void) throws {
         try lock.withLock {

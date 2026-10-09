@@ -24,13 +24,16 @@ public struct HydrangeaRelayPresenceProbe: Sendable {
     private let sleep: @Sendable (Duration) async throws -> Void
     private let timeout: Duration
 
+    /// The timeout reads the node clock (AGENT_RESUSCITATION §12), so a drill's virtual time
+    /// drives it; `sleep` overrides it for tests that need a bespoke timer.
     public init(
         timeout: Duration = .seconds(10),
-        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        clock: HydrangeaNodeClock = .continuous,
+        sleep: (@Sendable (Duration) async throws -> Void)? = nil,
         connect: @escaping Connect = Self.liveConnect
     ) {
         self.timeout = timeout
-        self.sleep = sleep
+        self.sleep = sleep ?? clock.sleep
         self.connect = connect
     }
 

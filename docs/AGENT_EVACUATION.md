@@ -34,7 +34,12 @@
 > Their liveness expectations name the capability they need (`automaticFailover`,
 > `subSecondDetection`, `hostConditions`, `evacuation`) and report pending until B1 and B4 land.
 > The simulated condition source has nothing to wrap until `HydrangeaHostConditionSource` exists
-> (B1 TODO). Not built: the pure runner, the live runner, `hydrangea-drill`, the Drills section,
+> (B1 TODO). *Fault points wired (2026-10-09):* `HydrangeaNode.drills` holds the controller, and
+> two points now act on real code: `blackout(seconds)` drops every accepted mesh connection
+> without a goodbye and refuses new ones until the drill clock passes the deadline, and
+> `cutAt(step)` aborts a move at the named 2PC step through the transfer persistence seam, in
+> `blackout-reconnect`, `cut-at-offering` and `cut-at-tombstoned`; `refugeRefuses`,
+> `refugeDeparts` and `windDownHangs` stay inert until their production code exists. Not built: the pure runner, the live runner, `hydrangea-drill`, the Drills section,
 > the recorder and the drill mesh.
 >
 > **Platform decision (2026-10-08):** mid-turn moves become a **step-boundary handoff** instead of

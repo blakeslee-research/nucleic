@@ -227,6 +227,87 @@ private final class HydrangeaFailureRecordingListener: SyncListener, @unchecked 
     func stop() { listener.stop() }
 }
 
+/// The `blackout(seconds)` fault point (docs/AGENT_EVACUATION.md R19.3), on the connections this
+/// node accepts. While a blackout is armed the host is a vanished host to its peers: every
+/// accepted connection is closed at once, on the channel itself, so no goodbye frame is sent,
+/// and any connection a peer tries before the blackout's deadline is closed the moment it
+/// arrives and never reaches the host. The deadline is read from the drill controller, which
+/// reads the node's injected clock. Once it passes nothing more is done: peers redial through
+/// their own reconnect backoff and are accepted again.
+///
+/// Only a node built with drills gets this wrapper. Dialing out is the client leg, which does
+/// not run through the transport manager and is not gated here.
+private final class HydrangeaBlackoutListener: SyncListener, @unchecked Sendable {
+    private struct Accepted {
+        weak var channel: (any FrameChannel)?
+    }
+
+    private let inner: any SyncListener
+    private let drills: HydrangeaDrillController
+    private let lock = NSLock()
+    private var accepted: [Accepted] = []
+    private var forwarding: Task<Void, Never>?
+    private var forwarded: AsyncStream<any FrameChannel>.Continuation?
+    private var stopObserving: (@Sendable () -> Void)?
+
+    init(wrapping inner: any SyncListener, drills: HydrangeaDrillController) {
+        self.inner = inner
+        self.drills = drills
+    }
+
+    func start() throws -> AsyncStream<any FrameChannel> {
+        let upstream = try inner.start()
+        let (stream, continuation) = AsyncStream<any FrameChannel>.makeStream()
+        let observation = drills.observeFaults { [weak self] fault in
+            if case .blackout = fault { self?.dropAll() }
+        }
+        let task = Task { [weak self] in
+            for await channel in upstream {
+                guard let self else { break }
+                if drills.isBlackedOut {
+                    channel.close()
+                } else {
+                    track(channel)
+                    continuation.yield(channel)
+                }
+            }
+            continuation.finish()
+        }
+        lock.withLock {
+            forwarding = task
+            forwarded = continuation
+            stopObserving = observation
+        }
+        return stream
+    }
+
+    func stop() {
+        let (task, continuation, observation) = lock.withLock {
+            defer { forwarding = nil; forwarded = nil; stopObserving = nil; accepted = [] }
+            return (forwarding, forwarded, stopObserving)
+        }
+        observation?()
+        inner.stop()
+        task?.cancel()
+        continuation?.finish()
+    }
+
+    private func track(_ channel: any FrameChannel) {
+        lock.withLock {
+            accepted.removeAll { $0.channel == nil }
+            accepted.append(Accepted(channel: channel))
+        }
+    }
+
+    private func dropAll() {
+        let channels = lock.withLock {
+            defer { accepted = [] }
+            return accepted.compactMap(\.channel)
+        }
+        for channel in channels { channel.close() }
+    }
+}
+
 private final class HydrangeaEmptyListener: SyncListener, @unchecked Sendable {
     func start() throws -> AsyncStream<any FrameChannel> {
         AsyncStream { $0.finish() }
@@ -304,6 +385,7 @@ final class HydrangeaTransportManager: @unchecked Sendable {
     private let tailnetCandidate: HydrangeaTailnetListenerCandidate?
     private let tailnetFactory: HydrangeaTailnetFactory
     private let tailnetStatusTask: Task<Void, Never>?
+    private let clock: HydrangeaNodeClock
     private let retirementLock = NSLock()
     private var retired = false
     private var rendezvousPublisher: HydrangeaRendezvousPublisher?
@@ -326,8 +408,10 @@ final class HydrangeaTransportManager: @unchecked Sendable {
         lanCandidate: HydrangeaLANListenerCandidate?,
         tailnetCandidate: HydrangeaTailnetListenerCandidate?,
         tailnetFactory: HydrangeaTailnetFactory,
-        tailnetStatusTask: Task<Void, Never>?
+        tailnetStatusTask: Task<Void, Never>?,
+        clock: HydrangeaNodeClock
     ) {
+        self.clock = clock
         self.listener = listener
         self.hasViableListener = hasViableListener
         self.noViableListenerMessage = noViableListenerMessage
@@ -353,6 +437,7 @@ final class HydrangeaTransportManager: @unchecked Sendable {
         identity: DeviceIdentity,
         generationID: UInt64,
         dependencies: HydrangeaNodeServerDependencies,
+        drills: HydrangeaDrillController? = nil,
         statusChanged: @escaping StatusChanged
     ) async -> HydrangeaTransportManager {
         let runtimeState = HydrangeaTransportRuntimeState(enabled: selection.enabled)
@@ -450,7 +535,7 @@ final class HydrangeaTransportManager: @unchecked Sendable {
                 transport, state: .unavailable, message: message, loginURL: nil)
             Task { await statusChanged(transport, .unavailable, message, nil) }
         }
-        let listener: any SyncListener
+        var listener: any SyncListener
         if listeners.isEmpty {
             listener = HydrangeaEmptyListener()
         } else if listeners.count == 1 {
@@ -460,6 +545,11 @@ final class HydrangeaTransportManager: @unchecked Sendable {
         } else {
             listener = dependencies.listenerFactory.makeComposite(
                 listeners, recordStartFailure)
+        }
+        // The `blackout` fault point (R19.3) sits between the transports and the host, and only
+        // on a node built with drills.
+        if let drills, !listeners.isEmpty {
+            listener = HydrangeaBlackoutListener(wrapping: listener, drills: drills)
         }
 
         let rows = runtimeState.snapshot()
@@ -482,7 +572,8 @@ final class HydrangeaTransportManager: @unchecked Sendable {
             lanCandidate: lanCandidate,
             tailnetCandidate: tailnetCandidate,
             tailnetFactory: dependencies.tailnetFactory,
-            tailnetStatusTask: tailnetStatusTask)
+            tailnetStatusTask: tailnetStatusTask,
+            clock: dependencies.clock)
     }
 
     var allListenersFailed: Bool {
@@ -576,7 +667,7 @@ final class HydrangeaTransportManager: @unchecked Sendable {
             lanCandidates: lanCandidates,
             tailnet: tailnet,
             relayRoomID: relayRoomID,
-            updatedAt: Date())
+            updatedAt: clock.now())
         return addresses.isEmpty ? nil : addresses
     }
 

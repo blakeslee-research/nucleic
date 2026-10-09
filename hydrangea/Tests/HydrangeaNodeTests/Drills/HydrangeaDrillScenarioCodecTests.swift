@@ -16,6 +16,9 @@ enum HydrangeaDrillScenarioLibrary {
         "battery-lies",
         "lan-blip-false-positive",
         "sub-second-path-takeover",
+        "blackout-reconnect",
+        "cut-at-offering",
+        "cut-at-tombstoned",
     ]
 
     static let codecFixture = directory.appendingPathComponent("Codec/every-kind.json")
