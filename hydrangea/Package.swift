@@ -129,16 +129,31 @@ let projectionStoreTarget: Target = .target(
     name: "HydrangeaProjectionStore",
     dependencies: ["HydrangeaProtocol"])
 
+// The agent-runtime port (docs/HYDRANGEA_RUNTIME_PORT.md): the backend protocol, its run/resume
+// specs and process vocabulary, and the host port a runtime host implements. Foundation +
+// HydrangeaProtocol only — no NIO, no Apple frameworks, no conditional platform code — so the app,
+// a headless daemon and a test can each host it.
+let runtimeTarget: Target = .target(
+    name: "HydrangeaRuntime",
+    dependencies: ["HydrangeaProtocol"])
+
 // Shared test fixtures — in-memory channels, listeners and dialers, a scriptable host bridge,
 // polling — for the SDK's own test targets and the embedding monorepo's app tests. Test-only: no
 // production target may depend on it.
 let testSupportTarget: Target = .target(
     name: "HydrangeaTestSupport",
-    dependencies: ["HydrangeaProtocol", "HydrangeaCore", "HydrangeaMesh", "HydrangeaContinuity"])
+    dependencies: [
+        "HydrangeaProtocol", "HydrangeaCore", "HydrangeaMesh", "HydrangeaContinuity",
+        "HydrangeaRuntime",
+    ])
 
 let protocolTestsTarget: Target = .testTarget(
     name: "HydrangeaProtocolTests",
     dependencies: ["HydrangeaProtocol"])
+
+let runtimeTestsTarget: Target = .testTarget(
+    name: "HydrangeaRuntimeTests",
+    dependencies: ["HydrangeaRuntime", "HydrangeaProtocol", "HydrangeaTestSupport"])
 
 let hydrangeaTestsTarget: Target = .testTarget(
     name: "HydrangeaCoreTests",
@@ -194,6 +209,7 @@ let allProducts: [Product] = [
     .library(name: "HydrangeaNode", targets: ["HydrangeaNode"]),
     .library(name: "HydrangeaRemoteProjection", targets: ["HydrangeaRemoteProjection"]),
     .library(name: "HydrangeaProjectionStore", targets: ["HydrangeaProjectionStore"]),
+    .library(name: "HydrangeaRuntime", targets: ["HydrangeaRuntime"]),
     // Test-only fixtures (see `testSupportTarget`); never linked by a production target.
     .library(name: "HydrangeaTestSupport", targets: ["HydrangeaTestSupport"]),
 ]
@@ -209,6 +225,7 @@ let allTargets: [Target] = [
     hydrangeaNodeTarget,
     remoteProjectionTarget,
     projectionStoreTarget,
+    runtimeTarget,
     testSupportTarget,
     protocolTestsTarget,
     hydrangeaTestsTarget,
@@ -219,6 +236,7 @@ let allTargets: [Target] = [
     hydrangeaTransferTestsTarget,
     remoteProjectionTestsTarget,
     projectionStoreTestsTarget,
+    runtimeTestsTarget,
 ] + (tailscaleKitAvailable
     ? [.binaryTarget(
         name: "TailscaleKit",

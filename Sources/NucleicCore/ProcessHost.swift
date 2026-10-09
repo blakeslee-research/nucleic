@@ -10,78 +10,9 @@ import Glibc
 
 // MARK: - ProcessHost contract (ADAPTERS §0.1)
 
-public enum StdinMode: Sendable {
-    case pipe
-    case closed
-}
-
-public struct ProcessSpec: Sendable {
-    public let executable: String
-    public let args: [String]
-    public let cwd: String
-    public let env: [String: String]
-    public let stdinMode: StdinMode
-    /// Keys to strip from the *inherited* app environment before the child launches. A launched
-    /// child normally inherits Nucleic's own process environment; this lets a caller guarantee a
-    /// credential the app happened to inherit (e.g. an ambient `ANTHROPIC_API_KEY`) never reaches a
-    /// subprocess. `env` still wins over the inherited value; removal applies after that merge.
-    public let removeFromEnvironment: Set<String>
-
-    public init(
-        executable: String, args: [String], cwd: String,
-        env: [String: String] = [:], stdinMode: StdinMode = .pipe,
-        removeFromEnvironment: Set<String> = []
-    ) {
-        self.executable = executable
-        self.args = args
-        self.cwd = cwd
-        self.env = env
-        self.stdinMode = stdinMode
-        self.removeFromEnvironment = removeFromEnvironment
-    }
-}
-
-public protocol ProcessHandle: Sendable {
-    /// NDJSON-friendly: one line per element, newline stripped, partial trailing
-    /// bytes held across pipe reads.
-    var stdoutLines: AsyncThrowingStream<Data, Error> { get }
-    var stderrLines: AsyncThrowingStream<Data, Error> { get }
-    var processID: Int32 { get }
-    func writeLine(_ data: Data) throws
-    func closeStdin()
-    func sendSignal(_ sig: Int32)
-    func wait() async -> Int32
-    /// Finish the stdout/stderr line streams immediately, independent of the process's exit, so a
-    /// consumer blocked on `for await stdoutLines` is released. Only meaningful when the streams can
-    /// outlive a killed process (the containerized handle, whose stream closure rides a guest RPC
-    /// that can stall); the host pipe handle EOFs reliably on exit, so its default is a no-op.
-    func forceCloseStreams()
-
-    /// Monotonic uptime-nanoseconds (`DispatchTime`) of the most recent stdout/stderr chunk this
-    /// process produced — or of launch, before any output. Drives ``ProcessStallMonitor``: a handle
-    /// whose output has gone silent is a hang candidate. Default: "just now", so a handle that
-    /// doesn't track activity never looks stalled.
-    var lastActivityNanos: UInt64 { get }
-
-    /// Whether ``processID`` is a real host pid whose CPU time can be sampled from this machine (a
-    /// host ``ChildProcess``). False for guest/VM handles, whose `processID` is a guest pid or a
-    /// socket fd — for those ``ProcessStallMonitor`` falls back to the output-idle signal alone.
-    var supportsHostCPUSampling: Bool { get }
-}
-
-extension ProcessHandle {
-    /// Default: nothing to force. The host `ChildProcess` reads OS pipes that EOF the moment the
-    /// process dies, so the line streams always finish on their own. ``ContainerizedProcessHandle``
-    /// overrides this because its streams close only when a guest wait RPC resolves.
-    public func forceCloseStreams() {}
-
-    /// Default: treat the handle as perpetually active, so a handle that opts out of activity
-    /// tracking is never mistaken for a hang. The concrete host/container/VM handles override this.
-    public var lastActivityNanos: UInt64 { DispatchTime.now().uptimeNanoseconds }
-
-    /// Default: not host-CPU-samplable. Only the host ``ChildProcess`` overrides this to `true`.
-    public var supportsHostCPUSampling: Bool { false }
-}
+// `StdinMode`, `ProcessSpec` and the `ProcessHandle` protocol (with its public defaults) live in the
+// SDK now (`hydrangea/Sources/HydrangeaRuntime/Process/`), re-exported through ProtocolExports.swift.
+// The launcher behind them (`ProcessHost`, `ChildProcess`) and the escalation helpers stay here.
 
 /// A thread-safe "last time output was seen" marker for one process, sampled by
 /// ``ProcessStallMonitor`` to tell a busy-but-quiet command from a wedged one. Backed by

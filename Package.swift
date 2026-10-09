@@ -149,6 +149,7 @@ let darwinOnlyTargets: [Target] = [
             "NucleicExceptionGuard",
             // The SDK modules the app's mesh, store and viewer surfaces name directly.
             hydrangea("HydrangeaProtocol"),
+            hydrangea("HydrangeaRuntime"),
             hydrangea("HydrangeaCore"),
             hydrangea("HydrangeaMesh"),
             hydrangea("HydrangeaContinuity"),
@@ -213,6 +214,7 @@ let darwinOnlyTargets: [Target] = [
         dependencies: [
             "NucleicCore", "NucleicProjection", "NucleicLiveViews",
             hydrangea("HydrangeaProtocol"),
+            hydrangea("HydrangeaRuntime"),
             hydrangea("HydrangeaTailnet"),
             hydrangea("HydrangeaCore"),
             hydrangea("HydrangeaMesh"),
@@ -237,6 +239,7 @@ let darwinOnlyTargets: [Target] = [
         dependencies: [
             "NucleicApp", "NucleicCore",
             hydrangea("HydrangeaProtocol"),
+            hydrangea("HydrangeaRuntime"),
             hydrangea("HydrangeaCore"),
             hydrangea("HydrangeaMesh"),
             hydrangea("HydrangeaContinuity"),
@@ -501,8 +504,10 @@ let crossPlatformTargets: [Target] = [
             name: "NucleicCore",
             dependencies: [
                 // The Hydrangea SDK: wire protocol, Tailnet transport, and the mesh, durability,
-                // continuity, transfer, mirror and node layers the app embeds.
+                // continuity, transfer, mirror and node layers the app embeds, and the agent-runtime
+                // port the backends implement (re-exported by ProtocolExports.swift).
                 hydrangea("HydrangeaProtocol"),
+                hydrangea("HydrangeaRuntime"),
                 hydrangea("HydrangeaTailnet"),
                 hydrangea("HydrangeaCore"),
                 hydrangea("HydrangeaMesh"),

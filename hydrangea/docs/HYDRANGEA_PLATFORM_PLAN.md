@@ -182,7 +182,7 @@ test and the sudden-death drill on a real drill mesh remain.
 
 | Item | Size | Status |
 |---|---|---|
-| A1 `HydrangeaRuntime` port | M | todo |
+| A1 `HydrangeaRuntime` port | M | in progress (steps 1–5 landed 2026-10-09; adapters left) |
 | A2 Backends become plugins | XL | todo |
 | A3 Approvals and session control in the SDK | M | todo |
 | A4 Step boundaries | M | todo |
@@ -192,6 +192,18 @@ test and the sudden-death drill on a real drill mesh remain.
 `RunSpec`, `ResumeSpec`, `BackendCapabilities` and the `AgentEvent` vocabulary into a new SDK
 target. Add a `HydrangeaRuntimeHost` port for what backends need from their host: approvals,
 credentials, workspace exec, the MCP approval endpoint and process supervision.
+
+*Status 2026-10-09 (in progress).* Design and implementation record:
+[HYDRANGEA_RUNTIME_PORT.md](HYDRANGEA_RUNTIME_PORT.md). The `AgentEvent` vocabulary was already in
+`HydrangeaProtocol` and stays there. The `HydrangeaRuntime` target now holds `AgentBackend`,
+`BackendCapabilities`, `ApprovalPolicy`, `BackendError`, the process vocabulary, `ContainerSpec`,
+`RunSpec`/`ResumeSpec` (Nucleic-only fields ride a typed `RunExtensions` bag behind app-side
+accessors, so call sites are unchanged), and the host port: approvals plus policy, credentials,
+workspace exec, tool endpoint, process supervision, and a sixth edit-gate concern for lock
+arbitration. There is no step sink: per the owner's A4 decision, step markers are `AgentEvent`
+kinds. `SandboxMode` moved to `HydrangeaProtocol` for the A4 checkpoint. `FakeRuntimeHost` and a
+shared `RuntimePortContract` are in TestSupport. Left: the Nucleic adapters other than approvals
+(checklist step 6).
 
 **A2 Backends become plugins.** The largest refactor in the plan. Move Claude, Codex, Grok and ACP
 into `hydrangea/Plugins/*` targets. Move or put behind ports their dependencies: `MCPApprovalServer`,
