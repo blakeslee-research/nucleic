@@ -1,0 +1,111 @@
+{
+  "durationSeconds" : 10,
+  "expectations" : {
+    "liveness" : [
+      {
+        "kind" : "promoted",
+        "note" : "Sub-second detection, millisecond promotion.",
+        "requires" : [
+          "automaticFailover",
+          "subSecondDetection"
+        ],
+        "role" : "refuge-1",
+        "withinSeconds" : 1
+      },
+      {
+        "kind" : "stepsDown",
+        "requires" : [
+          "automaticFailover"
+        ],
+        "role" : "subject"
+      }
+    ],
+    "safety" : [
+      {
+        "kind" : "exactlyOneOwner"
+      },
+      {
+        "kind" : "nothingSeizedBy",
+        "role" : "observer-1"
+      },
+      {
+        "kind" : "intactOnReturn",
+        "role" : "subject"
+      },
+      {
+        "kind" : "noResuscitationFromSimulatedDeparture"
+      }
+    ]
+  },
+  "expirySeconds" : 60,
+  "format" : "hydrangea.drill-scenario",
+  "name" : "sub-second-path-takeover",
+  "roles" : {
+    "directPaths" : [
+      {
+        "between" : [
+          "subject",
+          "refuge-1"
+        ],
+        "jitterMilliseconds" : 0.1,
+        "medium" : "wired",
+        "rttMilliseconds" : 0.4
+      }
+    ],
+    "observers" : [
+      "observer-1"
+    ],
+    "refuges" : [
+      "refuge-1"
+    ],
+    "subject" : "subject"
+  },
+  "summary" : "The subject crashes while its standby holds a qualifying wired path, both on AC. The standby detects the death and is promoted within the low-latency tier's one-second budget; the subject relaunches and steps down.",
+  "timeScale" : 1,
+  "timeline" : [
+    {
+      "at" : 0,
+      "set" : {
+        "field" : "power",
+        "role" : "subject",
+        "value" : "ac"
+      }
+    },
+    {
+      "at" : 0,
+      "set" : {
+        "field" : "power",
+        "role" : "refuge-1",
+        "value" : "ac"
+      }
+    },
+    {
+      "at" : 5,
+      "fault" : {
+        "kind" : "crash",
+        "role" : "subject"
+      }
+    },
+    {
+      "at" : 5,
+      "wait" : {
+        "event" : "ownerChanged",
+        "timeoutSeconds" : 1
+      }
+    },
+    {
+      "at" : 8,
+      "fault" : {
+        "kind" : "relaunch",
+        "role" : "subject"
+      }
+    }
+  ],
+  "version" : 1,
+  "workload" : [
+    {
+      "kind" : "midTurn",
+      "name" : "mid-turn-1"
+    }
+  ]
+}

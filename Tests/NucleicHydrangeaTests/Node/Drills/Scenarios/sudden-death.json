@@ -1,0 +1,87 @@
+{
+  "durationSeconds" : 400,
+  "expectations" : {
+    "liveness" : [
+      {
+        "kind" : "promoted",
+        "note" : "T_dead (45 s) plus relay confirmation and election.",
+        "requires" : [
+          "automaticFailover"
+        ],
+        "role" : "refuge-1",
+        "withinSeconds" : 90
+      },
+      {
+        "kind" : "stepsDown",
+        "note" : "The returning owner self-tombstones (decision 7).",
+        "requires" : [
+          "automaticFailover"
+        ],
+        "role" : "subject"
+      }
+    ],
+    "safety" : [
+      {
+        "kind" : "exactlyOneOwner"
+      },
+      {
+        "kind" : "nothingSeizedBy",
+        "note" : "Observers watch; they never take a session.",
+        "role" : "observer-1"
+      },
+      {
+        "kind" : "intactOnReturn",
+        "note" : "Still its own, or cleanly moved under the fence.",
+        "role" : "subject"
+      },
+      {
+        "kind" : "noResuscitationFromSimulatedDeparture"
+      }
+    ]
+  },
+  "expirySeconds" : 600,
+  "format" : "hydrangea.drill-scenario",
+  "name" : "sudden-death",
+  "roles" : {
+    "observers" : [
+      "observer-1"
+    ],
+    "refuges" : [
+      "refuge-1"
+    ],
+    "subject" : "subject"
+  },
+  "summary" : "The subject crashes with no warning (power loss), then comes back five minutes later. Detection and election per AGENT_RESUSCITATION §6; manual reconstruction (item 2) has a truly dead host to work against.",
+  "timeScale" : 1,
+  "timeline" : [
+    {
+      "at" : 30,
+      "fault" : {
+        "kind" : "crash",
+        "role" : "subject"
+      }
+    },
+    {
+      "at" : 330,
+      "fault" : {
+        "kind" : "relaunch",
+        "role" : "subject"
+      }
+    }
+  ],
+  "version" : 1,
+  "workload" : [
+    {
+      "kind" : "idle",
+      "name" : "idle-1"
+    },
+    {
+      "kind" : "midTurn",
+      "name" : "mid-turn-1"
+    },
+    {
+      "kind" : "dirty",
+      "name" : "dirty-1"
+    }
+  ]
+}

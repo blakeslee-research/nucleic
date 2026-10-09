@@ -25,6 +25,18 @@
 > Evacuation's triggers and the reactive paths, including Resuscitation. Nothing in them is
 > reachable in a shipped build.
 >
+> *Status (2026-10-09), platform plan F5:* the scenario model and codec
+> (`HydrangeaProtocol/Drills`), the node seam (`HydrangeaNode/Drills`: `Configuration.drills`,
+> nil by default; the drill controller with its expiry, overlay and fault points; a virtual
+> clock) and the **node runner** (`HydrangeaNodeTests/Drills`) are built. Six scenarios run in
+> `swift test`: `sudden-death`, `asleep-in-bag`, `observer-partition`, `battery-lies`,
+> `lan-blip-false-positive` and `sub-second-path-takeover`. Their safety expectations pass today.
+> Their liveness expectations name the capability they need (`automaticFailover`,
+> `subSecondDetection`, `hostConditions`, `evacuation`) and report pending until B1 and B4 land.
+> The simulated condition source has nothing to wrap until `HydrangeaHostConditionSource` exists
+> (B1 TODO). Not built: the pure runner, the live runner, `hydrangea-drill`, the Drills section,
+> the recorder and the drill mesh.
+>
 > **Platform decision (2026-10-08):** mid-turn moves become a **step-boundary handoff** instead of
 > R7's interrupt and continuation prompt. The source pauses at the next tool-call boundary, the
 > transfer carries an `AgentStepCheckpoint`, and the refuge continues the same turn. R7's
@@ -1009,6 +1021,11 @@ Drills (R19) grow with the phases. A phase is not done until its drill scenarios
 below lists the drill work it adds.
 
 - **E0: Validate and measure.** No product code. Blocks everything after it.
+  *2026-10-09:* mid-turn resume spikes are in [docs/spikes](spikes/README.md). Claude works through
+  a `PreToolUse` hook returning `permissionDecision: "defer"` ([F4_CLAUDE_RESUME](spikes/F4_CLAUDE_RESUME.md));
+  Codex works through the app-server protocol (`thread/resume` then `turn/start`), verified against a
+  mock model with the real-model run pending ([F4_CODEX_RESUME](spikes/F4_CODEX_RESUME.md)). Both take
+  the adapter path; the two-Mac items below await the owner ([F4_TWO_MAC_PROCEDURE](spikes/F4_TWO_MAC_PROCEDURE.md)).
   1. Run the two-Mac transfer still pending in MESH_TRANSFER Phase 5.
   2. Run a bulk hand-off of five or more sessions.
   3. Run a move with the network pulled mid-way, and confirm recovery on both sides.

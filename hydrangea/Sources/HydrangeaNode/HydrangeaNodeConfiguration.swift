@@ -88,6 +88,9 @@ public extension HydrangeaNode {
         public var inboundPairingPolicy: InboundPairingPolicy
         public var durabilityStoreRoot: URL
         public var profile: Profile
+        /// Drills (docs/AGENT_EVACUATION.md R19, I6). Nil, the default, leaves the node with no
+        /// drill seam at all; Nucleic sets it only in `dev`-channel builds.
+        public var drills: DrillOptions?
 
         public init(
             hostName: String,
@@ -96,7 +99,8 @@ public extension HydrangeaNode {
             transports: TransportSelection,
             inboundPairingPolicy: InboundPairingPolicy,
             durabilityStoreRoot: URL,
-            profile: Profile = .full
+            profile: Profile = .full,
+            drills: DrillOptions? = nil
         ) {
             self.hostName = hostName
             self.selfKind = selfKind
@@ -105,11 +109,12 @@ public extension HydrangeaNode {
             self.inboundPairingPolicy = inboundPairingPolicy
             self.durabilityStoreRoot = durabilityStoreRoot
             self.profile = profile
+            self.drills = drills
         }
 
         private enum CodingKeys: String, CodingKey {
             case hostName, selfKind, releaseChannel, transports, inboundPairingPolicy
-            case durabilityStoreRoot, profile
+            case durabilityStoreRoot, profile, drills
         }
 
         /// Configurations persisted before profiles existed describe the only then-supported
@@ -127,6 +132,7 @@ public extension HydrangeaNode {
             self.durabilityStoreRoot = try container.decode(
                 URL.self, forKey: .durabilityStoreRoot)
             self.profile = try container.decodeIfPresent(Profile.self, forKey: .profile) ?? .full
+            self.drills = try container.decodeIfPresent(DrillOptions.self, forKey: .drills)
         }
     }
 

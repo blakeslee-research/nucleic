@@ -610,7 +610,7 @@ let crossPlatformTargets: [Target] = [
         .testTarget(
             name: "NucleicHydrangeaTests",
             dependencies: ["NucleicCore"],
-            exclude: ["Node/Fixtures"]
+            exclude: ["Node/Fixtures", "Node/Drills/Scenarios"]
         ),
 ]
 
