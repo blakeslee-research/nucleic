@@ -170,40 +170,44 @@ No other root test target exists only to test twins. Two test targets stay:
 - `NucleicRemoteProjectionTests`, because `NucleicRemoteProjection` survives until Phase 12.
 - `NucleicProtocolCTests`, which the Windows build needs.
 
-**Add a target for the app-only protocol files.** `PullRequestHandoff.swift` and
-`PullRequestReview.swift` are app-domain types. They live in `NucleicProtocol` only because the
-iPhone links that module (the §8.2 carve-out). They must not go into `HydrangeaProtocol`, because
-that would break §10.9 purity.
+**App-only protocol files: do NOT create a `NucleicPullRequests` target (owner decision, 2026-10-09).**
+`PullRequestHandoff.swift` and `PullRequestReview.swift` are app-domain types. They must not go into
+`HydrangeaProtocol` (§10.9 purity: product vocabulary, i.e. the `nucleic:pr-handoff` marker and the
+`nucleic_pull_request_review` tool name, plus GitHub review semantics). An earlier draft of this
+runbook proposed a new root target `NucleicPullRequests` so the iPhone could keep linking them. The
+owner rejected that. Do not create `NucleicPullRequests`, `NucleicPullRequestsTests`, a
+`NucleicPullRequests` product, or the iPhone pbxproj entries `PD00000000000000000005` and
+`BF00000000000000000006`. Do this instead:
 
-```swift
-// App-domain pull-request cards shared by the Mac app and the iPhone remote. Not mesh code, so not
-// Hydrangea (SDK design §8.2 carve-out); split out of NucleicProtocol at the Phase 8 cutover.
-let nucleicPullRequestsTarget: Target = .target(
-    name: "NucleicPullRequests",
-    dependencies: [.product(name: "HydrangeaProtocol", package: "hydrangea")])
-
-let nucleicPullRequestsTestsTarget: Target = .testTarget(
-    name: "NucleicPullRequestsTests",
-    dependencies: ["NucleicPullRequests", .product(name: "HydrangeaProtocol", package: "hydrangea")])
-```
-
-Then wire it up:
-
-1. Move the four files with their history. The commands are in §4.2.
-2. Add `import HydrangeaProtocol` to `PullRequestReview.swift`, which uses `JSONValue`.
-3. In both tests, change `@testable import NucleicProtocol` to `@testable import NucleicPullRequests`
-   and add `import HydrangeaProtocol`.
-4. Add `.library(name: "NucleicPullRequests", targets: ["NucleicPullRequests"])` to `coreProducts`.
-   The iPhone links it (§7.1).
-5. Add both targets to `crossPlatformTargets`.
-6. Add `import NucleicPullRequests` to every file that uses these types: 9 in `Sources/NucleicCore`,
-   7 in `Sources/NucleicApp`, and 3 in `ios/NucleicRemote`. Find them with
-   `grep -rlE '\bPullRequest(Handoff|Review)\b' Sources ios --include=*.swift`.
-
-> **Verify during execution:** `NucleicPullRequests` is a proposed name. The alternative is to fold
-> these files into `NucleicProjection`, which is cross-platform, sits below NucleicCore, and already
-> depends on the protocol. If you take that route, the iPhone must link `NucleicProjection` instead.
-> Ask the supervisor once if you are unsure.
+1. **Mac side: the types go into `NucleicCore`.** `git mv` the two sources into
+   `Sources/NucleicCore/PRReview/` and the two tests into `Tests/NucleicCoreTests/`. Add
+   `import HydrangeaProtocol` to `PullRequestReview.swift` (it uses `JSONValue`). Keep the
+   declarations `public`: `NucleicApp` uses them. The `NucleicCore` files that use the types need no
+   new import, and every `Sources/NucleicApp` file that uses them already has `import NucleicCore`.
+   In both tests, change `@testable import NucleicProtocol` to `@testable import NucleicCore`, and
+   add `import HydrangeaProtocol` to the review test. The `git mv` lines in §4.2 that name
+   `Sources/NucleicPullRequests` and `Tests/NucleicPullRequestsTests` are superseded by this.
+2. **iPhone side: already done.** The phone has its own decode-only copies in
+   `ios/NucleicRemote/NucleicRemote/PullRequests/PullRequestTypes.swift`. That folder is a
+   file-system-synchronized group, so no pbxproj edit was needed. These are not sync-envelope message
+   kinds. The handoff is JSON in a first-line HTML-comment marker inside a user message's text, and
+   the review is the `input` of the `nucleic_pull_request_review` tool call, parsed leniently from a
+   `JSONValue`. The handoff's JSON spellings are pinned by an explicit `CodingKeys` in the phone copy.
+   The three iPhone call sites (`TranscriptRow.swift`, `PullRequestHandoffCard.swift`,
+   `PullRequestReviewCard.swift`) were not edited; unqualified names now resolve to the local types.
+   The iOS app target built clean for `generic/platform=iOS Simulator` with this change. The Mac and
+   phone copies must be kept in sync by hand.
+3. **One iPhone edit remains at the cutover.** `PullRequestTypes.swift` has `import NucleicProtocol`
+   (for `JSONValue`). Change it to `import HydrangeaProtocol` together with the other iPhone imports (§7.1).
+4. **After the cutover the iPhone must not import `NucleicProtocol` anywhere.** The only symbols in
+   `NucleicProtocol` that `HydrangeaProtocol` lacks are `PullRequestHandoff` and `PullRequestReview`.
+   `diff -rq Sources/NucleicProtocol hydrangea/Sources/HydrangeaProtocol` lists exactly those two
+   files; every other file is byte-identical. The phone no longer takes them from the shared module,
+   so no iPhone-used symbol is missing. Re-run that `diff -rq` before the cutover. Any newly listed
+   file whose symbols the iPhone uses is a cutover blocker. One non-import reference also needs
+   changing: `typealias WireSessionSummary = NucleicProtocol.SessionSummary` at
+   `ios/NucleicRemote/NucleicRemote/Models/RemoteStore.swift:13` must become
+   `HydrangeaProtocol.SessionSummary`.
 
 **Repoint every remaining dependency.** In this table, `P(x)` means
 `.product(name: "x", package: "hydrangea")`.
