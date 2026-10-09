@@ -49,6 +49,12 @@ struct HydrangeaPersistenceUpgradeRoundTripTests {
         #expect(firstIdentity == fixture.initialIdentityBytes)
         #expect(try DeviceIdentity(importingRaw: firstIdentity).fingerprint
             == fixture.initialIdentityFingerprint)
+        // §6.3: compare against the *current legacy source*, not only the seed constant.
+        let legacyIdentityAfterFirst = try #require(
+            fixture.legacySecrets.stored(account: HostIdentityStore.account))
+        #expect(firstIdentity == legacyIdentityAfterFirst)
+        #expect(try DeviceIdentity(importingRaw: legacyIdentityAfterFirst).fingerprint
+            == fixture.initialIdentityFingerprint)
         #expect(fixture.identityGenerator.count == 0)
 
         let phaseSevenBytes = try Data(contentsOf: fixture.paths.importMarkers)
@@ -107,6 +113,11 @@ struct HydrangeaPersistenceUpgradeRoundTripTests {
             fixture.nodeSecrets.stored(account: HostIdentityStore.account))
         #expect(secondIdentity == fixture.downgradedIdentityBytes)
         #expect(try DeviceIdentity(importingRaw: secondIdentity).fingerprint
+            == fixture.downgradedIdentityFingerprint)
+        let legacyIdentityAfterSecond = try #require(
+            fixture.legacySecrets.stored(account: HostIdentityStore.account))
+        #expect(secondIdentity == legacyIdentityAfterSecond)
+        #expect(try DeviceIdentity(importingRaw: legacyIdentityAfterSecond).fingerprint
             == fixture.downgradedIdentityFingerprint)
         #expect(fixture.identityGenerator.count == 0)
         #expect(fixture.nodeSecrets.stored(account: RelayCredentialStore.account)
@@ -491,7 +502,8 @@ private final class RoundTripIdentityGenerator: @unchecked Sendable {
     }
 }
 
-private struct PhaseSixImportMarker: Codable, Equatable {
+/// Shared with the gate suites (`HydrangeaPersistenceGate*`): the shipped Phase-6 marker shape.
+struct PhaseSixImportMarker: Codable, Equatable {
     let source: String
     let version: Int
     let fingerprint: String
@@ -504,7 +516,9 @@ private struct PhaseSixImportMarker: Codable, Equatable {
         completedAt: Date(timeIntervalSince1970: 1_700_000_000))
 }
 
-private final class PhaseSixImportMarkerStore {
+/// Shared with the gate suites (`HydrangeaPersistenceGate*`): the shipped Phase-6 marker store,
+/// including its sticky load-failure write path.
+final class PhaseSixImportMarkerStore {
     private struct Envelope: Codable {
         var version: Int
         var markers: [String: PhaseSixImportMarker]

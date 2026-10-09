@@ -40,8 +40,12 @@ Run it from anywhere in the checkout:
 python3 tools/hydrangea-convergence/check.py
 ```
 
-A converged tree exits zero after checking 328 mapped files plus 11 documented exclusions (339
-total); the checker's summary is authoritative. Drift exits nonzero and includes a normalized
+A converged tree exits zero after checking 356 mapped files plus 11 documented exclusions (367
+total); the checker's summary is authoritative. The last reconciliation (F2, SDK Phase 8
+cutover prep) ported the monorepo's newer `HydrangeaService` restore fix and cloudflared/purpose
+test coverage into the SDK, added `JSONValueDecoder`, `HydrangeaChunkerTests` and
+`HydrangeaExpectations` (core and node test copies) as twins, and named `CredentialLineage.swift`
+as an app-side monorepo ignore of the mesh source root. Drift exits nonzero and includes a normalized
 unified diff for every affected file.
 
 ## Manifest

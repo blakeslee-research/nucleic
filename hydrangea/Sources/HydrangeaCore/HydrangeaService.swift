@@ -2011,12 +2011,16 @@ public final class HydrangeaService {
             else { continue }
             proven[ref] = tip
         }
+        // Unlike a dispatch pin, the history lane may be *ahead* of the root lane here: a landed
+        // merge produces base history at once (the fenced lock release) while the root checkout is
+        // recaptured on its own cadence. Refs follow the newest proven tips; the root replay is
+        // the follower's to defer until the checked-out branch sits at `headTipSHA` again.
         let headRef = "refs/heads/\(headBranch)"
-        guard proven[headRef] == headTip else {
+        guard let provenHeadTip = proven[headRef] else {
             throw HydrangeaRestoreError.promisedTipMissing(headTip)
         }
         // The checked-out branch first, as a dispatch pin orders it; the rest in a stable order.
-        let branches = [HydrangeaPinnedBranch(ref: headRef, tipSHA: headTip)]
+        let branches = [HydrangeaPinnedBranch(ref: headRef, tipSHA: provenHeadTip)]
             + proven.filter { $0.key != headRef }.sorted { $0.key < $1.key }
                 .map { HydrangeaPinnedBranch(ref: $0.key, tipSHA: $0.value) }
 

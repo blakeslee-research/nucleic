@@ -34,6 +34,9 @@ ALLOWED_EXTRA_IN_MIRROR = {
     "hydrangea/Tests/HydrangeaNodeTests/MacToMacPairingEndToEndTests.swift",
     # The SILGen-workaround helper is one file in the monorepo target and one per package target.
     "hydrangea/Tests/HydrangeaNodeTests/HydrangeaExpectations.swift",
+    # Lives in the monorepo's Tests/NucleicCoreTests (not NucleicHydrangeaTests); the convergence
+    # gate (tools/hydrangea-convergence/check.py) compares it against that twin byte-for-byte.
+    "hydrangea/Tests/HydrangeaCoreTests/GitRunnerTimeoutTests.swift",
 }
 IMPORT = re.compile(r"^\s*(@testable\s+)?import\s")
 

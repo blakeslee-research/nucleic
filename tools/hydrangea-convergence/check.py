@@ -26,11 +26,15 @@ PROTOCOL_FILES = (
     "CBOR/WireFraming.swift",
     "CodexUsage.swift",
     "CoreIdentifiers.swift",
+    "Drills/HydrangeaDrillConditionOverlay.swift",
+    "Drills/HydrangeaDrillScenario.swift",
+    "Drills/HydrangeaDrillScenarioCodec.swift",
     "ExitPlanMode.swift",
     "GrokUsage.swift",
     "Intelligence/IntelligenceSliderMath.swift",
     "Intelligence/PromptPurpose.swift",
     "JSONValue.swift",
+    "JSONValueDecoder.swift",
     "LockDigest.swift",
     "Noise/NoiseHandshake.swift",
     "Noise/NoisePrimitives.swift",
@@ -162,9 +166,11 @@ CORE_FILES = (
 
 CORE_TEST_FILES = (
     "HydrangeaCadenceTests.swift",
+    "HydrangeaChunkerTests.swift",
     "HydrangeaCryptoTests.swift",
     "HydrangeaDurabilityEscrowTests.swift",
     "HydrangeaEvictionPlannerTests.swift",
+    "HydrangeaExpectations.swift",
     "HydrangeaHoldingLedgerTests.swift",
     "HydrangeaKeyCustodyTests.swift",
     "HydrangeaLockFenceTests.swift",
@@ -273,6 +279,11 @@ NODE_FILES = (
     "Dispatch/HydrangeaNodeDispatch.swift",
     "Dispatch/HydrangeaNodePresence.swift",
     "Dispatch/HydrangeaNodeRebalance.swift",
+    "Drills/HydrangeaDrillClock.swift",
+    "Drills/HydrangeaDrillController.swift",
+    "Drills/HydrangeaDrillOptions.swift",
+    "Drills/HydrangeaDrillReport.swift",
+    "Drills/HydrangeaSimulatedConditionSource.swift",
     "HydrangeaCredentialDelegate.swift",
     "HydrangeaDispatchDelegate.swift",
     "HydrangeaDurabilityDataSource.swift",
@@ -315,6 +326,10 @@ NODE_TEST_FILES = (
     "HydrangeaPersistenceDocumentStoreTests.swift",
     "HydrangeaPersistenceDualWriteTests.swift",
     "HydrangeaPersistenceUpgradeRoundTripTests.swift",
+    "HydrangeaPersistenceGateSupport.swift",
+    "HydrangeaPersistenceGateEnvelopeV1Tests.swift",
+    "HydrangeaPersistenceGateRealMediaRoundTripTests.swift",
+    "HydrangeaPersistenceGateSourceFailureTests.swift",
     "HydrangeaPersistenceStartupGateTests.swift",
     "HydrangeaSessionAttributionTests.swift",
     "HydrangeaSessionFenceTests.swift",
@@ -344,6 +359,18 @@ NODE_TEST_FILES = (
     "HydrangeaNodeTestSupport.swift",
     "Fixtures/Persistence/phase6-import-markers.json",
     "Fixtures/Persistence/phase7-import-markers.json",
+    "Drills/HydrangeaDrillControllerTests.swift",
+    "Drills/HydrangeaDrillFailoverPolicies.swift",
+    "Drills/HydrangeaDrillNodeRunner.swift",
+    "Drills/HydrangeaDrillScenarioCodecTests.swift",
+    "Drills/HydrangeaDrillScenarioLibraryTests.swift",
+    "Drills/Scenarios/asleep-in-bag.json",
+    "Drills/Scenarios/battery-lies.json",
+    "Drills/Scenarios/lan-blip-false-positive.json",
+    "Drills/Scenarios/observer-partition.json",
+    "Drills/Scenarios/sub-second-path-takeover.json",
+    "Drills/Scenarios/sudden-death.json",
+    "Drills/Scenarios/Codec/every-kind.json",
 )
 
 TRANSFER_FILES = (
@@ -560,6 +587,10 @@ TREE_MAPPINGS = (
             "RemoteIntelligence.swift",
             "RunnerCredentialVault.swift",
             "RunnerPoolClient.swift",
+            # The Mac-to-Mac provider-login lineage clock. A `UserDefaults`-backed store whose only
+            # consumers are `CredentialProvider` (above) and the app's `AppStore` credential-sync
+            # extension, so it stays app-side alongside them; no twinned Sync file uses it.
+            "CredentialLineage.swift",
             # App/MDM persistence facade over the shared `DiscoveryDomainConfiguration` that
             # lives in the twinned `WideAreaDiscovery.swift`. It reads `UserDefaults`, which the
             # standalone package deliberately does not depend on, so only the monorepo has it.
@@ -632,6 +663,9 @@ TREE_MAPPINGS = (
             # DTO directly. The shared lower half is already gated by the twinned
             # `HydrangeaNodePairingTests`/`HydrangeaNodePairingViabilityTests`.
             "MacToMacPairingEndToEndTests.swift",
+            # The SILGen-workaround helper is one file in the monorepo's single test target and one
+            # per package test target; compared by EXPLICIT_FILE_MAPPINGS below.
+            "HydrangeaExpectations.swift",
         ),
         module_renames=NODE_RENAMES,
     ),
@@ -689,6 +723,12 @@ EXPLICIT_FILE_MAPPINGS = (
         "hydrangea/Tests/HydrangeaCoreTests/GitRunnerTimeoutTests.swift",
         "Tests/NucleicCoreTests/GitRunnerTimeoutTests.swift",
         CORE_TEST_RENAMES,
+    ),
+    (
+        "node test helper",
+        "hydrangea/Tests/HydrangeaNodeTests/HydrangeaExpectations.swift",
+        "Tests/NucleicHydrangeaTests/HydrangeaExpectations.swift",
+        NODE_RENAMES,
     ),
     (
         "core helper",
@@ -1566,6 +1606,24 @@ PINNED_FILE_DIFFERENCES = {
             f"Tests/NucleicHydrangeaTests/Node/{filename}",
         ): (
             (
+                "import Foundation\nimport Testing\nimport HydrangeaProtocol\nimport HydrangeaContinuity\n\n@testable import HydrangeaMesh\n@testable import HydrangeaNode\n",
+                "import Foundation\nimport Testing\nimport NucleicProtocol\n\n@testable import NucleicCore\n",
+                "package protocol, continuity, mesh, and node test imports collapse inside NucleicCore",
+            ),
+        )
+        for filename in (
+            "HydrangeaPersistenceGateSupport.swift",
+            "HydrangeaPersistenceGateEnvelopeV1Tests.swift",
+            "HydrangeaPersistenceGateRealMediaRoundTripTests.swift",
+            "HydrangeaPersistenceGateSourceFailureTests.swift",
+        )
+    },
+    **{
+        (
+            f"hydrangea/Tests/HydrangeaNodeTests/{filename}",
+            f"Tests/NucleicHydrangeaTests/Node/{filename}",
+        ): (
+            (
                 "import HydrangeaProtocol\nimport HydrangeaCore\n@testable import HydrangeaNode\n",
                 "import NucleicProtocol\n@testable import NucleicCore\n",
                 "package protocol, core, and node test imports collapse inside NucleicCore",
@@ -1613,22 +1671,48 @@ PINNED_FILE_DIFFERENCES = {
             "package protocol, mesh, core, and node test imports collapse inside NucleicCore",
         ),
     ),
+    **{
+        (
+            f"hydrangea/Tests/HydrangeaNodeTests/Drills/{filename}",
+            f"Tests/NucleicHydrangeaTests/Node/Drills/{filename}",
+        ): (
+            (
+                "import HydrangeaProtocol\n\n@testable import HydrangeaNode\n",
+                "import NucleicProtocol\n\n@testable import NucleicCore\n",
+                "package node test import collapses inside NucleicCore",
+            ),
+        )
+        for filename in (
+            "HydrangeaDrillControllerTests.swift",
+            "HydrangeaDrillScenarioLibraryTests.swift",
+        )
+    },
+    (
+        "hydrangea/Tests/HydrangeaNodeTests/Drills/HydrangeaDrillNodeRunner.swift",
+        "Tests/NucleicHydrangeaTests/Node/Drills/HydrangeaDrillNodeRunner.swift",
+    ): (
+        (
+            "import HydrangeaProtocol\nimport HydrangeaContinuity\n\n@testable import HydrangeaNode\n",
+            "import NucleicProtocol\n\n@testable import NucleicCore\n",
+            "package protocol, continuity, and node test imports collapse inside NucleicCore",
+        ),
+    ),
 }
 
 EXPECTED_GROUP_COUNTS = {
-    "protocol sources": 74,
+    "protocol sources": 78,
     "tailnet sources": 4,
     "protocol tests": 36,
     "core sources": 20,
-    "core tests": 24,
+    "core tests": 26,
     "continuity sources": 10,
     "continuity tests": 7,
     "mesh sources": 25,
     "mesh tests": 19,
     "mirror sources": 2,
     "mirror tests": 1,
-    "node sources": 43,
-    "node tests": 37,
+    "node sources": 48,
+    "node tests": 53,
     "transfer sources": 12,
     "transfer tests": 4,
     "projection sources": 5,

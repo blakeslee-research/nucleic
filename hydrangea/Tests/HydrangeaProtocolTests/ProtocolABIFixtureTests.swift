@@ -124,6 +124,26 @@ import Testing
         }
     }
 
+    /// v2 is finalized (2026-10-08): the corpus is exactly `client/` and `host/`, one `.json` plus
+    /// one `.cbor.hex` per message kind, and nothing else. `verify` pins the per-directory name
+    /// sets; this pins the tree shape and the total so a stray file or directory fails loudly.
+    @Test(arguments: HydrangeaWireDialect.allCases)
+    func corpusTreeHasNoUnpinnedEntries(wireDialect: HydrangeaWireDialect) throws {
+        let root = Self.fixtureRoot(for: wireDialect)
+        let top = Set(try FileManager.default.contentsOfDirectory(atPath: root.path))
+        #expect(top == ["client", "host"])
+
+        let client = Self.clientMessages(protocolVersion: wireDialect.rawValue)
+        let host = Self.hostMessages(protocolVersion: wireDialect.rawValue)
+        var files = 0
+        for directory in ["client", "host"] {
+            files += try FileManager.default.contentsOfDirectory(
+                atPath: root.appendingPathComponent(directory).path).count
+        }
+        #expect(files == 2 * (client.count + host.count))
+        #expect(files == 264)
+    }
+
     private static func discriminator(of json: Data) throws -> String? {
         let object = try JSONSerialization.jsonObject(with: json) as? [String: Any]
         return object?["t"] as? String

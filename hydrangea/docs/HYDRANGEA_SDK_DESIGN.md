@@ -1774,6 +1774,35 @@ regenerated merely to reorder keys.
    require all eight §6 source IDs verified; pass the frozen envelope-v1 Phase-6-write/Phase-7-read
    gate and upgrade→downgrade→upgrade for files, real GRDB, UserDefaults and secret-store data,
    including host-key fingerprint preservation on both upgrade legs.
+   - *Eight §6 sources* — **verified 2026-10-09:** every round-trip suite asserts exactly the eight
+     frozen IDs `verified` (no `unused`/missing/extra), and `HydrangeaPersistenceGateSourceFailureTests`
+     proves per source that one unverifiable source keeps `serverPrerequisites` closed with zero
+     host-key generation, then a retry verifies all eight (Linux SDK + Darwin twins green).
+   - *Envelope-v1 Phase-6-write/Phase-7-read gate* — **verified 2026-10-09 with one open gap:**
+     all eight rows are checked field for field and six corrupt/unsupported envelopes are repaired by
+     the next verified import (`HydrangeaPersistenceGateEnvelopeV1Tests`); but with the marker file lost
+     *and* a downgrade having deleted a parked dispatch, `MeshDispatchImporter`'s first-import path
+     cannot converge and the node fails closed (tracked as a known issue in
+     `lostEnvelopeAfterDowngradeDeletionConverges`).
+   - *Upgrade→downgrade→upgrade* — **verified 2026-10-09:** Linux over real `UserDefaults`, real files
+     and the 0600 file secret store (`HydrangeaPersistenceGateRealMediaRoundTripTests`, three upgrade
+     legs, downgrade played by the old binary's own stores); Darwin over a reopened real GRDB database
+     with in-memory, independent real-Keychain and aliased real-Keychain secret media
+     (`HydrangeaPersistenceGRDBRoundTripTests`).
+   - *Host-key fingerprints* — **verified 2026-10-09:** on every upgrade leg of both suites the imported
+     bytes equal the current legacy source, the fingerprint is preserved, generator calls are zero, and
+     the runner-pool credential and unrelated `carbon/` bytes are unchanged.
+   - *Settle the §7.2 requestID/start-verb pair* — **settled (verified 2026-10-08):** the owner
+     decision recorded in §7.2's resolution block is final and implemented. The v2 encoder rejects
+     `startChat` and `startChatDirect` without a request ID (`requireStartChatRequestID`,
+     `MessageEnvelope.swift:823,828,1315`), `ClientMsg.startChatDirect` carries remote-control
+     starts and is answered by `HostMsg.chatStarted`, and both verbs and the reply have fixtures in
+     both dialects' corpora. Nothing in §7.2 remains open.
+   - *Finalize fixture corpus v2* — **finalized (2026-10-08):** `v2` is frozen under v1's rules
+     at 264 files (76 client + 56 host pairs, one per `ClientMsg`/`HostMsg` discriminator;
+     `HostMsg.unknown` excluded), byte-identical between `fixtures/protocol-abi/v2` and
+     `hydrangea/fixtures/protocol-abi/v2`. `ProtocolABIFixtureTests` (both trees) additionally
+     pins the tree shape and the total, and `fixtures/protocol-abi/README.md` states the freeze.
 3. **Repo + ABI cutover (§8):** in the same release, flip imports; activate negotiated v2
    discriminator emit; begin verified Keychain and git-ref dual-write; use the new scratch name;
    and keep the §6 selector-less node/legacy data dual-writes and legacy-authoritative recovery

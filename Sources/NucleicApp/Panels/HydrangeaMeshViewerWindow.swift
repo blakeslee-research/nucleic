@@ -130,6 +130,7 @@ struct HydrangeaMeshViewerView: View {
                         queuedCount: queued.count, transferCount: transfers.count,
                         hydrangeaSessionCount: hydrangeaSessions.count)
                     MeshHostsSection()
+                    HydrangeaFleetGateSection()
                     if !hydrangeaSessions.isEmpty {
                         HydrangeaSessionsSection(sessions: hydrangeaSessions)
                     }
