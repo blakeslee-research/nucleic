@@ -188,9 +188,18 @@ struct VMMonitorPanel: View {
                                 ),
                                 geometry.size.width / monitorAspectRatio
                             ))
+                            // The frame above can be squeezed to nothing in a short pane, but a frame
+                            // doesn't clip: without this the letterboxed guest screen and its state
+                            // overlay draw past it, over the pane header above and the log below.
+                            .clipped()
                         Divider()
                         shellLog
+                            .clipped()
                     }
+                    // A pane shorter than the log's own floor must cut it off at the pane's edge
+                    // rather than overflow into the neighbouring panels.
+                    .frame(width: geometry.size.width, height: geometry.size.height, alignment: .top)
+                    .clipped()
                 }
             } else {
                 monitorStage
