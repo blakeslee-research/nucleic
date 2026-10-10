@@ -1255,10 +1255,7 @@ Update the two M0-leg lines in `docs/WINDOWS_PORT.md` §13 to match.
 > `.github/workflows` has a Windows job, and `subtree-sync.yml` only projects `windows/`. None of
 > this cutover's validation environments can build Windows either.
 >
-> **Before merge, the owner must do one of these:**
->
-> - run `./windows/build.ps1 -Target all -Test` on a Windows host, or
-> - explicitly accept Windows as unverified.
+> **Owner decision 2026-10-10:** Windows accepted as unverified for the structural cutover merge; the `-Test` leg is to be run after merge on a Windows host.
 >
 > This is one of the §10 merge holds. The risk is in manifest and script plumbing, not code: the
 > same SDK sources already compiled on Windows as part of NucleicCore.
@@ -1270,7 +1267,7 @@ Update the two M0-leg lines in `docs/WINDOWS_PORT.md` §13 to match.
 >   match the `build.ps1` legs: the protocol job now builds and tests through
 >   `--package-path hydrangea` with `HYDRANGEA_PROTOCOL_ONLY`, and the core job gained the
 >   `NucleicProtocolC` build and the SDK `HydrangeaCoreTests|HydrangeaNodeTests` steps.
-> - The Windows hold stays open.
+> - Owner decision 2026-10-10: Windows accepted as unverified for the structural cutover merge; the `-Test` leg is to be run after merge on a Windows host.
 
 ### 7.3 `nucleicd` and `nucleic-smoke`
 
@@ -1832,11 +1829,12 @@ cannot merge until the gate clears.
 
 - [ ] **[hold]** §1.4: the fleet gate is confirmed and dated in F2.
 - [ ] **[hold]** §8.4: the two-Mac drill passed and is dated in F2.
-- [ ] **[hold]** Windows: `./windows/build.ps1 -Target all -Test` is green on a Windows host, or the
+- [x] **[hold]** Windows: `./windows/build.ps1 -Target all -Test` is green on a Windows host, or the
       owner explicitly accepts Windows as unverified. The `-Test` run builds `NucleicCore` and
       `nucleic-hostd` first (so the Windows app code the cutover touched must compile), then
       `NucleicProtocolC`, then runs the SDK suites (`HydrangeaProtocolTests`,
       `HydrangeaCoreTests`, `HydrangeaNodeTests`).
+      Owner decision 2026-10-10: Windows accepted as unverified for the structural cutover merge; the `-Test` leg is to be run after merge on a Windows host.
 - [ ] **[hold]** The owner approves the switch-name prefix (§5.1) and the `subtree-sync.yml` trigger
       (§7.4).
 - [ ] **[hold]** Merge to `dev`. Review the child-repo outbound publication and confirm its CI is
