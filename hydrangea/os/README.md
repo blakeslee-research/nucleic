@@ -1,7 +1,7 @@
 # os/ — the hydrangeaOS build tree
 
 This directory builds **hydrangeaOS** (the Hydrangea Agent Runtime OS) per
-[docs/HYDRANGEAOS.md](../docs/HYDRANGEAOS.md): a Debian-trixie-derived rootfs assembled from scratch
+[docs/HYDRANGEAOS.md](../../docs/HYDRANGEAOS.md): a Debian-trixie-derived rootfs assembled from scratch
 with `mmdebstrap` against a pinned `snapshot.debian.org` date, plus a Nucleic apt package
 layer (hydrashell, hydrangeaos-init, tier meta-packages, …). CI (`.gitea/workflows/hydrangeaos.yml`)
 publishes OCI images to the Gitea registry with a transitional GHCR dual-push — `hydrangeaos-base` and `hydrangeaos-agent`, both shipping today

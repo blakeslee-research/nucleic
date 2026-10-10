@@ -28,10 +28,10 @@ name: Build runner image + roll out
 # the repo owner's own namespace. Nothing is pushed to GHCR.
 #
 # Sequencing (HYDRANGEAOS.md N2 caution, inherited by N3): the FROM tag
-# `hydrangeaos-agent:<os/VERSION>` exists only after hydrangeaos.yml has run green and pushed the
+# `hydrangeaos-agent:<hydrangea/os/VERSION>` exists only after hydrangeaos.yml has run green and pushed the
 # index. The preflight below fails fast with a pointed message when it hasn't — rerun this
 # workflow once hydrangeaos.yml is green. It also asserts the Dockerfile's HYDRANGEAOS_VERSION default
-# equals os/VERSION (the §8 lockstep: the version constant collapses to one file, and the
+# equals hydrangea/os/VERSION (the §8 lockstep: the version constant collapses to one file, and the
 # forced Dockerfile edit on a bump is what naturally retriggers this build).
 #
 # Setup: add a CLOUDFLARE_API_TOKEN repo secret (Workers Scripts:Edit — that permission group
@@ -109,15 +109,15 @@ jobs:
         # Fail fast — before the (slow) Swift cross-build — when either half of the hydrangeaOS
         # version contract is broken:
         #   1. Lockstep (HYDRANGEAOS.md §8): the Dockerfile's HYDRANGEAOS_VERSION default must equal
-        #      os/VERSION, so the runner can never silently build on a stale base.
+        #      hydrangea/os/VERSION, so the runner can never silently build on a stale base.
         #   2. Sequencing (HYDRANGEAOS.md N2/N3): the hydrangeaos-agent tag must already be published
         #      with an amd64 slice — it exists only after hydrangeaos.yml ran green. When it
         #      isn't, this is an ordering problem, not a defect: rerun after hydrangeaos.yml.
         run: |
-          ver="$(cat os/VERSION)"
+          ver="$(cat hydrangea/os/VERSION)"
           pinned="$(sed -n 's/^ARG HYDRANGEAOS_VERSION=\(.*\)$/\1/p' containers/nucleic-runner/Dockerfile)"
           if [ "$pinned" != "$ver" ]; then
-            echo "::error::containers/nucleic-runner/Dockerfile pins HYDRANGEAOS_VERSION=${pinned:-<missing>} but os/VERSION is ${ver} — bump the Dockerfile ARG in lockstep (HYDRANGEAOS.md §8)"
+            echo "::error::containers/nucleic-runner/Dockerfile pins HYDRANGEAOS_VERSION=${pinned:-<missing>} but hydrangea/os/VERSION is ${ver} — bump the Dockerfile ARG in lockstep (HYDRANGEAOS.md §8)"
             exit 1
           fi
           base="ghcr.io/${GHCR_OWNER}/hydrangeaos-agent:${ver}"

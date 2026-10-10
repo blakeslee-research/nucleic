@@ -325,7 +325,7 @@ extension MacVMEngine {
         }
         // NOTE: no guest-agent binaries ride in this payload. The vsock control agent, the AT-SPI
         // semantic agent (docs/LINUX_VM_SEMANTIC_AGENT.md) and the Mutter geometry helper are all baked
-        // into the rootfs from the hydrangeaOS apt pool (os/mkimage/profiles/vm*.hydrangeaos-pkgs). The host used to
+        // into the rootfs from the hydrangeaOS apt pool (hydrangea/os/mkimage/profiles/vm*.hydrangeaos-pkgs). The host used to
         // additionally download them from GHCR and have the bootstrap overlay them, which gave the same
         // agent two independent sources that could silently diverge; apt is now the only one.
         try stageKernelModules(into: dir, kernel: kernel)

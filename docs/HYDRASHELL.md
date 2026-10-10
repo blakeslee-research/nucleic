@@ -110,7 +110,7 @@ memoized, sentinel-fenced `$SHELL -ilc 'env -0'` snapshot, diffed against the ap
 `removeFromEnvironment` runs after injection) behind `nucleic.host.loginEnvSnapshot`;
 **`CommandInterceptor.hostShellArgv`** (§7.7.6) — bundled-hydrashell `-c` when `nucleic.host.shell` =
 hydrashell and `Nucleic.app/Contents/MacOS/hydrashell` exists (embedded + hardened-runtime-signed by
-`package-app.sh`; dev fallback to `shell/dist/macos/hydrashell`), silent total degradation to
+`package-app.sh`; dev fallback to `hydrangea/shell/dist/macos/hydrashell`), silent total degradation to
 `/bin/zsh -lc` otherwise; the **`nucleic.host.*` settings** (§9.6: `shell` default `zsh` until
 the gates pass, `shellCapture` default `meta` per §7.7.4, `loginEnvSnapshot`, `legacyShell` as
 the revert-everything lever); the **three spawn sites flipped** through the helper — `runOnHost`,
@@ -128,7 +128,7 @@ run (late/forged posts 401; no spool by design), delivering into
 `AppStore.observeAppScopedShellEvent` under synthetic origin ids (`buildrun:<projectID>`) —
 Build/Run now wires hydrashell observation through it (`HostShellEventListenerTests`, 2/2, real
 loopback HTTP incl. wrong-token refusal and origin attribution). And the §10.6 **differential
-replay harness** exists: `shell/corpus/host_differential.py` replays each corpus command under
+replay harness** exists: `hydrangea/shell/corpus/host_differential.py` replays each corpus command under
 `zsh -lc` vs `hydrashell -c` in identical disposable workspaces (or a `--worktree` clone), diffing
 exit/stdout/**filesystem** (stderr informational), with explicit `excluded:<reason>` reporting
 and built-in *self-test* entries (word splitting, no-match globbing, echo escapes) the diff
@@ -145,15 +145,15 @@ the harness, not the platform), the Terminal pane (stays §7.7.5-gated), and the
 default.
 
 Prior milestone detail: M0: vendored brush
-(`brush-shell-v0.4.0`) at `third_party/brush/`; replay harness at
-`shell/corpus/` reports **94/94 = 100% parity** vs bash after fixing fork
-divergence D1 (`shell/corpus/DIVERGENCES.md`). M1 (Rust half): the `Gate`
+(`brush-shell-v0.4.0`) at `hydrangea/third_party/brush/`; replay harness at
+`hydrangea/shell/corpus/` reports **94/94 = 100% parity** vs bash after fixing fork
+divergence D1 (`hydrangea/shell/corpus/DIVERGENCES.md`). M1 (Rust half): the `Gate`
 trait is live in brush-core (allow-all, verdict-shaped, §4.2 as locked);
 `hydrashell-observe` emits exec/cd/export-names/fallback/dropped events with
 near-live batching over unix-socket HTTP → TCP → JSONL spool; the `-c`
 parse-failure fallback re-execs preserved real bash after posting a `fallback`
 event; the kill switch works (an env var at M2; the §4.3 policy file since). Verified: 8/8 end-to-end
-observation tests (`shell/hydrashell/tests/observe.rs`), corpus 100% with capture
+observation tests (`hydrangea/shell/hydrashell/tests/observe.rs`), corpus 100% with capture
 off AND on, brush compat suite unchanged vs baseline (1684/6/377/38 —
 environmental failures only). M1 (Swift half) also complete: `/shell-event`
 route + `ShellReportCall` decoding (`parseShellBatch`, 3 tests) →
@@ -829,10 +829,10 @@ upgrades from clobbering the links.)
 Version lockstep: the four-place `v7 → v8` bump originally planned here (Dockerfile
 content, `sandbox-image.yml:36` `IMAGE_TAG`, `Project.swift:119` `defaultImage`,
 `nucleic-runner/Dockerfile:38` base pin) is **superseded by hydrangeaOS** — it collapses to the
-single `os/VERSION` constant plus the `Project.swift` pin flip to
+single `hydrangea/os/VERSION` constant plus the `Project.swift` pin flip to
 `ghcr.io/blakeslee-research/hydrangeaos-agent:<stable>`, with a CI assertion that the pin matches a
 published stable tag (HYDRANGEAOS §8). `containers/nucleic-sandbox/` retires into
-`os/images/agent/`; the runner rebases `FROM hydrangeaos-agent` (HYDRANGEAOS §7.2).
+`hydrangea/os/images/agent/`; the runner rebases `FROM hydrangeaos-agent` (HYDRANGEAOS §7.2).
 
 ### 7.2 Swift-side exec paths (sandbox + `linux_container`)
 
@@ -1106,7 +1106,7 @@ not scheduled work in this plan.
 
 ## 8. Build and distribution
 
-- **Toolchain**: Rust stable, `cargo` workspace at `shell/`. Targets:
+- **Toolchain**: Rust stable, `cargo` workspace at `hydrangea/shell/`. Targets:
   `aarch64-unknown-linux-musl`, `x86_64-unknown-linux-musl` (static, no libc drift across
   Debian/VM rootfs), `aarch64-apple-darwin` (arm64 only — see §8's darwin note).
 - **CI**: `.gitea/workflows/hydrashell.yml` builds and tests the native arm64 macOS binary on
@@ -1119,7 +1119,7 @@ not scheduled work in this plan.
     `ghcr.io/blakeslee-research/hydrangea-hydrashell-darwin:<ver>` (+ `latest`) — the same registry and
     `GHCR_USER`/`GHCR_TOKEN` credentials the hydrangeaos images use — with `scripts/build-hydrashell-macos.sh` as the shared local build
     path. `scripts/package-app.sh` embeds it at `Resources/macvm/hydrashell` (best-effort: prebuilt
-    `shell/dist/macos/hydrashell`, else built when cargo exists) and `MacVMEngine+Provision.swift`
+    `hydrangea/shell/dist/macos/hydrashell`, else built when cargo exists) and `MacVMEngine+Provision.swift`
     stages it into the provisioning share beside `provision-macos-guest.sh`.
 - **Host distribution (locked decision: in-bundle)**: the host copy ships as
   `Nucleic.app/Contents/MacOS/hydrashell`, not an install to `/usr/local/bin`. It needs no installer,
@@ -1314,7 +1314,7 @@ round-trip, per surface, with its own design doc.
 | Persisted previews put (redacted) command data at rest | Redaction runs in-guest before transport (§5.4); previews only, hard caps; transcript retention caps + `shellCapture` level can drop payloads entirely; transcript store already holds session data under the same protections |
 | Full iPhone sync strains LAN/relay bandwidth and phone storage | Previews are capped/redacted before they ever reach the sync layer; data-flow frames are low-priority behind approvals; phone-side ring with retention caps; relay verbosity throttling remains the backstop if measured cost is too high |
 | `hash` product name collides with a shell builtin | The executable is `hydrashell`, never `hash`: POSIX-shell builtins shadow PATH lookups in bash/zsh, so a bare `hash` binary could not be invoked there. `/usr/local/bin/hydrashell`, its version string, and `NUCLEIC_HYDRASHELL=1` make the binary contract unambiguous. |
-| Image/tag lockstep mistakes | Superseded by hydrangeaOS: one `os/VERSION` constant + a CI assertion that the `Project.swift` pin matches a published stable `hydrangeaos-agent` tag (HYDRANGEAOS §8) |
+| Image/tag lockstep mistakes | Superseded by hydrangeaOS: one `hydrangea/os/VERSION` constant + a CI assertion that the `Project.swift` pin matches a published stable `hydrangeaos-agent` tag (HYDRANGEAOS §8) |
 | **Agent turns hydrashell off via its own environment** (`NUCLEIC_HYDRASHELL_DISABLE=1`, `NUCLEIC_REAL_BASH=…`, `NUCLEIC_SHELL_CAPTURE=off`) | **Closed** (§4.3, decided 2026-07-27 — previously "accepted"). Levers move to the root-owned `/etc/nucleic/hydrashell.conf`; the env forms are ignored and emit a `policy` event, so the attempt is a feed row instead of a silence. `require_observation` also makes a stripped transport env spool rather than run silent |
 | Agent bypasses hydrashell another way (`exec /usr/bin/bash.real`, `python3 -c`, `sudo` over the policy file) | Accepted (non-goal §1); the exec event recording the bypass is itself the observability win; `.real` paths can be policy-flagged in feed classification. Genuinely closing this means moving the boundary outside the sandbox (drop passwordless `sudo`, root-only `.real` binaries, runtime exec auditing) — a separate decision with real cost to agent workflows |
 | macOS zsh-isms | M5 gated; per-op `shell:` escape hatch; auto-fallback to zsh on parse failure |

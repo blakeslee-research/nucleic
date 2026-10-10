@@ -907,22 +907,22 @@ for byte, and turning one on later is a defaults change. The file declares:
   `keychainDualWrite`, `refDualWrite` and `scratchIndexName`; `envKey`
   (`NUCLEIC_HYDRANGEA_{V2_EMIT,KEYCHAIN_DUAL_WRITE,REF_DUAL_WRITE,SCRATCH_INDEX}`) and `defaultsKey`
   (`nucleic.hydrangea.<case>`).
-- `defaultEnabled` — the compiled default, **`false` for all four**. Activating fleet-wide after the
-  fleet gate is a change to this property alone.
+- `defaultEnabled` — the compiled default: **`false` for all four as first shipped; `true` for all
+  four since 2026-10-10**, when the fleet gate was confirmed. The flip was a change to this property
+  alone.
 - `explicitSetting(environment:defaults:) -> Bool?` — tri-state, environment first, then
   `UserDefaults` (`DirectPathSetting`'s precedence). `on`, `1`, `true` and `yes` (any case) mean on;
   `off`, `0`, `false` and `no` mean off; anything else, including no value, is `nil` (no setting). A
   `-bool` default reads back as `1`/`0` and counts.
 - `isEnabled(...)` = `explicitSetting ?? defaultEnabled`.
-- `isForcedOff(...)` = `explicitSetting == false` — the kill switch proper. While the default is off
-  it differs from `!isEnabled`: an unset host keeps its pre-cutover behavior, which for v2 means
-  still *accepting* a v2 offer.
+- `isForcedOff(...)` = `explicitSetting == false` — the kill switch proper. It is the host-side
+  v2 refusal trigger: only an explicit off-word refuses a v2 offer.
 - `enum HydrangeaCutoverActivation` — the launch snapshot (lazy `static let`s, read once per
   process): `v2Emit`, `v2Refused` (= `v2Emit.isForcedOff()`), `keychainDualWrite`, `refDualWrite`
   and `scratchIndexName`.
 
-So a device opts in early with `defaults write <bundle id> nucleic.hydrangea.v2Emit on` (or the env
-var), and once a default flips to on, an off-word is that device's kill switch.
+Since the 2026-10-10 flip an off-word, e.g. `defaults write <bundle id> nucleic.hydrangea.v2Emit
+off` (or the env var), is that device's kill switch; an on-word is a no-op.
 
 The `NUCLEIC_` and `nucleic.` prefixes match the existing `NUCLEIC_DIRECT` and
 `nucleic.sync.direct` in the same SDK. They are not in the §10.9 purity stem list.
@@ -936,15 +936,19 @@ The `NUCLEIC_` and `nucleic.` prefixes match the existing `NUCLEIC_DIRECT` and
 
 ### 5.2 The switches
 
-All four switches default to **off** in the split cutover (§5.1). To change one on a device, set
-its environment variable or `UserDefaults` key and relaunch:
+All four switches default to **on** since 2026-10-10 (§5.1). They shipped off in the split
+cutover and were flipped once the owner confirmed the fleet gate from the Mesh Viewer on the canary
+channel: *Decode gate pass 2/2 (both paired devices, including the iPhone, attest they decode wire
+v2), crypto floor pass 1/1, retained restore roots pass 1/1, unknown channel 0.* An explicit
+off-word is now each device's kill switch. To change one on a device, set its environment variable
+or `UserDefaults` key and relaunch:
 
-- **Mac:** `defaults write <app bundle id> <defaults key> on` (or `off`)
-- **Runner:** set `<env var>=on` (or `off`) in the `nucleicd` environment
+- **Mac:** `defaults write <app bundle id> <defaults key> off` (or `on`, now a no-op)
+- **Runner:** set `<env var>=off` (or `on`) in the `nucleicd` environment
 
-The rest of this section describes each activation and its kill switch as written for the eventual
-default-on flip. With the shipped defaults, "on" below means "explicitly on", and the v2 host-side
-refusal happens only for an explicit off-word (`v2Refused`).
+The rest of this section describes each activation and its kill switch. With the shipped defaults
+"on" below is the default state, and the v2 host-side refusal happens only for an explicit
+off-word (`v2Refused`).
 
 **Negotiated v2 discriminator emit** (§7.2, §7.4 step 3)
 
@@ -1058,9 +1062,11 @@ without depending on process state.
 stays as it is.
 
 *As executed (2026-10-09):* `HydrangeaCryptoTests.projectKeyServiceSwitchStartsDownWithoutTouchingCurrentService`
-and `HydrangeaSnapshotRestoreTests.localABISwitchesStartDown` now pin `defaultEnabled == false`
-(the compiled default, never process state). The resolver suite is
-`HydrangeaProtocolTests/HydrangeaCutoverSwitchTests` (default off, on/off-words from either source,
+and `HydrangeaSnapshotRestoreTests.localABISwitchesStartDown` pinned `defaultEnabled == false`
+(the compiled default, never process state); after the 2026-10-10 flip they pin `true` (the latter
+is renamed `localABISwitchesStartUp`) and tests that need the OFF behavior pass it explicitly. The
+resolver suite is
+`HydrangeaProtocolTests/HydrangeaCutoverSwitchTests` (default on, on/off-words from either source,
 `-bool` defaults, environment beats defaults, unrecognized values, independence; each case uses an
 explicit environment and a private, removed defaults suite, so no on-word is ever left in
 `UserDefaults`). The host-refusal tests are listed under §5.2.
@@ -1827,7 +1833,9 @@ cannot merge until the gate clears.
 
 **Owner holds**
 
-- [ ] **[hold]** §1.4: the fleet gate is confirmed and dated in F2.
+- [x] **[hold]** §1.4: the fleet gate is confirmed and dated in F2. Confirmed 2026-10-10 from the
+      Mesh Viewer on the canary channel (decode gate 2/2, crypto floor 1/1, retained restore roots
+      1/1, unknown channel 0); the four switch defaults flipped to on the same day.
 - [ ] **[hold]** §8.4: the two-Mac drill passed and is dated in F2.
 - [x] **[hold]** Windows: `./windows/build.ps1 -Target all -Test` is green on a Windows host, or the
       owner explicitly accepts Windows as unverified. The `-Test` run builds `NucleicCore` and

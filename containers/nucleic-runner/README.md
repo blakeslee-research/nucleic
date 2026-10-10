@@ -3,7 +3,7 @@
 The Hydrangea runner's host-of-record container (design:
 [docs/HYDRANGEA_RUNNER.md](../../docs/HYDRANGEA_RUNNER.md) §2, §9; hydrangeaOS milestone N3:
 [docs/HYDRANGEAOS.md](../../docs/HYDRANGEAOS.md) §7.2). Extends the **hydrangeaOS agent tier**
-(`ghcr.io/blakeslee-research/hydrangeaos-agent`, built from [`os/`](../../os) — it replaced
+(`ghcr.io/blakeslee-research/hydrangeaos-agent`, built from [`hydrangea/os/`](../../hydrangea/os) — it replaced
 [`nucleic-sandbox`](../nucleic-sandbox)) with the `nucleicd` daemon, so a single container
 is both the sync host of record and the agent sandbox — the CLOUD_RUNTIME `RunSpec.container =
 nil` model, where the container *is* the sandbox. The base brings hydrashell forced as `/bin/sh`
@@ -61,7 +61,7 @@ none of that — `wrangler containers push` authenticates with the account's
 `.github/workflows/runner-image.yml` does the build + push in CI (below); the base
 `hydrangeaos-agent` image is published to Gitea with a transitional GHCR dual-push because the runner still pulls GHCR at *build* time (by Docker in
 CI), never by Cloudflare. The FROM tag is pinned by the Dockerfile's `HYDRANGEAOS_VERSION` arg,
-whose default must match `os/VERSION` (CI asserts the lockstep) — and the tag exists only
+whose default must match `hydrangea/os/VERSION` (CI asserts the lockstep) — and the tag exists only
 after `.gitea/workflows/hydrangeaos.yml` has published that release, so sequence a version bump
 as: hydrangeaos.yml green first, then this image.
 

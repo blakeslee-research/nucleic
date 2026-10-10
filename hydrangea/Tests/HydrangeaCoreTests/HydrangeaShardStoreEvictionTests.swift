@@ -95,6 +95,11 @@ struct HydrangeaShardStoreEvictionTests {
             ownerGeneration: second.ownerGeneration, snapshotSeq: second.snapshotSeq,
             ownerDeviceID: second.ownerDeviceID)
         try encoder.encode([changed, first]).write(to: headsURL(root, project))
+        // Same inode and size as the previous write; the store memoizes on (inode, size, mtime),
+        // so make the mtime differ rather than rely on filesystem timestamp granularity.
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(5)],
+            ofItemAtPath: headsURL(root, project).path)
         #expect(try await store.headsDigest(project: project) != digest)
     }
 

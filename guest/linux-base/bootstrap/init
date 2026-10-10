@@ -75,7 +75,7 @@ else
 fi
 
 # The guest agents are NOT installed here: they are baked into the rootfs by their debs from the
-# hydrangeaOS apt pool (os/mkimage/profiles/vm*.hydrangeaos-pkgs), which is the single source of truth. This
+# hydrangeaOS apt pool (hydrangea/os/mkimage/profiles/vm*.hydrangeaos-pkgs), which is the single source of truth. This
 # bootstrap used to overlay a separately-published GHCR build of nucleic-linux-agent (and the
 # optional a11y agent) on top, which meant a rootfs could ship one build and boot another. The deb
 # also ships the unit at /usr/lib/systemd/system + its own static multi-user.target.wants enable
@@ -113,7 +113,7 @@ if [ -f /mnt/prov/nucleic-provision.env ]; then
 fi
 # The AT-SPI semantic agent (vsock 2036) and the Mutter geometry helper GNOME Shell extension are
 # likewise rootfs-baked, not overlaid: the desktop flavor pulls them in via nucleic-a11y-agent and
-# hydrangeaos-desktop-config (os/mkimage/profiles/vm-desktop.hydrangeaos-pkgs). The headless flavor has no
+# hydrangeaos-desktop-config (hydrangea/os/mkimage/profiles/vm-desktop.hydrangeaos-pkgs). The headless flavor has no
 # graphical session, so it ships without them and the host falls back to screenshot + pixels.
 
 # Enable: module setup EARLY (sysinit, before the agent), then first-boot provisioning (removes

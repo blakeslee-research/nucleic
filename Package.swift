@@ -424,7 +424,7 @@ let packageDependencies: [Package.Dependency] = [
         // can't be kept while pointing at this revision.)
         //
         // EXPECTED NOISE while this pin is in place: four "Conflicting identity for
-        // swift-nio-ssl" warnings, because third_party/containerization, async-http-client,
+        // swift-nio-ssl" warnings, because hydrangea/third_party/containerization, async-http-client,
         // swift-nio-extras and grpc-swift-nio-transport all reach the upstream URL. The root
         // package wins, so the build is correct — but SwiftPM says it "will be escalated to an
         // error in future versions", which is a second reason not to sit on this fork.
@@ -441,13 +441,13 @@ let packageDependencies: [Package.Dependency] = [
         .package(url: "https://github.com/apple/swift-asn1.git", from: "1.7.0"),
         .package(url: "https://github.com/migueldeicaza/SwiftTerm.git", from: "1.2.0"),
         // Apple's containerization framework — the in-process runtime the `container` CLI is built
-        // on. **Vendored** (third_party/containerization) at upstream commit 6b7b42ca rather than
+        // on. **Vendored** (hydrangea/third_party/containerization) at upstream commit 6b7b42ca rather than
         // pulled from github, because we carry a small patch: `LinuxContainer.Configuration` forwards
         // `vmExtensions` into `VMConfiguration.extensions` so we can attach a memory-balloon device
-        // (see third_party/containerization/PATCHES.md). The package is pre-1.0 (source stability
+        // (see hydrangea/third_party/containerization/PATCHES.md). The package is pre-1.0 (source stability
         // holds only within a minor version); to bump, re-vendor the new commit and re-apply the
         // patch. All framework calls are centralized in `ContainerEngine`/`MemoryBalloon`.
-        .package(path: "third_party/containerization"),
+        .package(path: "hydrangea/third_party/containerization"),
     ] + (nonDarwin ? [] : [
         // Sparkle — in-app auto-update for the directly-distributed (non-App-Store) macOS
         // builds. macOS-only and used ONLY by the NucleicApp executable target, so the iOS

@@ -297,8 +297,8 @@ public actor ContainerEngine {
     /// at runtime and materialized to an ext4, rather than bundled or cross-compiled.
     ///
     /// This is Nucleic's **custom** build (not Apple's stock `ghcr.io/apple/containerization/vminit`),
-    /// because we carry guest-side patches in `third_party/containerization/vminitd` — see
-    /// `third_party/containerization/PATCHES.md`. It is built locally with `make vminit-image` (root
+    /// because we carry guest-side patches in `hydrangea/third_party/containerization/vminitd` — see
+    /// `hydrangea/third_party/containerization/PATCHES.md`. It is built locally with `make vminit-image` (root
     /// Makefile) FROM the vendored source, so the guest vminitd and the host `Containerization`
     /// framework compile from the same pinned commit and speak the same vsock protocol. (Built locally
     /// rather than in CI because the host framework needs the macOS 26+ Virtualization SDK that

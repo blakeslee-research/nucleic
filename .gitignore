@@ -55,7 +55,7 @@ DerivedData/
 # untracked, they dirty the autoship merge target and block integration.
 test-transcripts/
 nucleic-*.md
-# Python bytecode from the shell/corpus harnesses (replay.py imported by overhead.py).
+# Python bytecode from the hydrangea/shell/corpus harnesses (replay.py imported by overhead.py).
 __pycache__/
 # Bundled Linux kernel staged by scripts/fetch-kernel.sh — large binary, not tracked.
 # (Resources/ otherwise holds tracked items like AppIcon.icns.)
@@ -71,7 +71,7 @@ AuthKey*
 
 # hydrashell observe test artifact (placeholder token file) — never re-commit if a test
 # ever writes relative `creds.txt` under the package cwd again.
-shell/hydrashell/creds.txt
+hydrangea/shell/hydrashell/creds.txt
 
 # nucleic-smoke scratch (runner smoke tests stage transient state — incl. credentials — here;
 # never tracked).

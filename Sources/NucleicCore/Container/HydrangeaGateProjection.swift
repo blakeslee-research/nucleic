@@ -203,7 +203,7 @@ public enum HydrangeaGateSubject {
 // MARK: - The projection
 
 public enum HydrangeaGateProjection {
-    /// Kernel table caps (os/kernel/hydrangeaos_gate: HG_MAX_ROOTS / HG_MAX_RULES / path < 4096).
+    /// Kernel table caps (hydrangea/os/kernel/hydrangeaos_gate: HG_MAX_ROOTS / HG_MAX_RULES / path < 4096).
     static let maxRoots = 64
     static let maxRules = 4096
     static let maxPathBytes = 4095

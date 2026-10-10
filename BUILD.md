@@ -297,10 +297,10 @@ Apple's `container` CLI is built on) — in-process, no external CLI or daemon. 
   re-seeding). Launch-time reconcile is on-disk GC, not orphan-VM reaping.
 
 > Pre-1.0 dependency: `containerization` is **vendored**, not pulled — `Package.swift` references it
-> as `.package(path: "third_party/containerization")`, a local copy of upstream commit `6b7b42ca`
+> as `.package(path: "hydrangea/third_party/containerization")`, a local copy of upstream commit `6b7b42ca`
 > carrying our own patches — a numbered host- and guest-side list, the first being
 > `LinuxContainer.Configuration` forwarding `vmExtensions` so we can attach a
-> memory balloon; see [`third_party/containerization/PATCHES.md`](third_party/containerization/PATCHES.md).
+> memory balloon; see [`hydrangea/third_party/containerization/PATCHES.md`](hydrangea/third_party/containerization/PATCHES.md).
 > To bump it, re-vendor the new upstream commit and re-apply the patches, also rebuild/bump
 > `ContainerEngine.vminitReference` to the matching `vminit:<version>-nucleicN` (host framework and
 > guest vminitd must speak the same vsock protocol) and re-verify the API (all framework calls are

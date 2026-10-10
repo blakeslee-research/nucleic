@@ -129,7 +129,7 @@ extension MacVMEngine {
             return bundled
         }
         guard let root = Self.devRepoRoot() else { return nil }
-        let dist = root.appendingPathComponent("shell/dist/macos/hydrashell")
+        let dist = root.appendingPathComponent("hydrangea/shell/dist/macos/hydrashell")
         return FileManager.default.isExecutableFile(atPath: dist.path) ? dist : nil
     }
 
@@ -840,7 +840,7 @@ extension MacVMEngine {
             throw MacVMError.provisionFailed(
                 "no darwin hydrashell binary is available to stage — hydrashell is the required agent shell in "
                     + "every virtualized environment (docs/HYDRASHELL.md §7.5). Build it with "
-                    + "scripts/build-hydrashell-macos.sh (staged from shell/dist/macos/hydrashell) or use a "
+                    + "scripts/build-hydrashell-macos.sh (staged from hydrangea/shell/dist/macos/hydrashell) or use a "
                     + "packaged app that embeds it at Resources/macvm/hydrashell.")
         }
         try fm.copyItem(at: hydrashell, to: stageDir.appendingPathComponent("hydrashell"))

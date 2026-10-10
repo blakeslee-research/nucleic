@@ -1811,7 +1811,14 @@ regenerated merely to reorder keys.
    active. V1 connections continue emitting v1;
    capability keys are dual-advertised and origin keys triple-emitted. Each activation has an
    independent kill switch.
-   - *Status (2026-10-09): structural cutover done, switches off.* Executed on its branch per
+   - *Status (2026-10-10): **complete.*** The fleet gate was confirmed from the Mesh Viewer on the
+     canary channel (decode gate pass 2/2 including the iPhone, crypto floor pass 1/1, retained
+     restore roots pass 1/1, unknown channel 0) and all four `HydrangeaCutoverSwitch` defaults
+     flipped to **on**: negotiated v2 emit and the safe local dual-writes are active, and an
+     explicit off-word stays each device's kill switch. `defaultOutboundVersion` is unchanged (v1).
+     The two-Mac upgrade/downgrade/upgrade drill (runbook §8.4) remains an owner validation on the
+     first build carrying the flip.
+   - *Earlier status (2026-10-09): structural cutover done, switches off.* Executed on its branch per
      [HYDRANGEA_CUTOVER_RUNBOOK.md](HYDRANGEA_CUTOVER_RUNBOOK.md), split by owner decision: the repo
      half landed (monorepo copies deleted, root package path-depends on `hydrangea/`, imports flipped,
      convergence gate reduced to the projection and ABI-corpus twins), while every activation ships
@@ -2403,7 +2410,7 @@ releasable. Dependencies run downward unless noted.
 | 5 | Mirroring (§5.5) | `HydrangeaMirror`; format ownership | 2 |
 | 6 | Dispatch/parked/rebalance scheduler (§5.6) | `HydrangeaContinuityTests` exists; dispatch via delegates | 2 |
 | 7 | Persistence import (§5.8, §6) | Eight verified node-owned sources under `durabilityStoreRoot`; frozen envelope-v1 and real-GRDB upgrade→downgrade→upgrade gates | 2 (uses 3–6 stores as they land) |
-| 8 | **Repo + ABI cutover** (§7.4, §8.3) | Copies deleted; app path-depends on `hydrangea/`; negotiated v2 emit and safe local dual-writes activate. **Structural cutover done on its branch 2026-10-09** (copies deleted, path dependency, imports flipped; HydrangeaTestSupport (test-only product) added at cutover); the four activations ship behind runtime switches that default **off**, so activating them is a defaults change held on the fleet gate | 3–7 + cutover gate |
+| 8 | **Repo + ABI cutover** (§7.4, §8.3) | Copies deleted; app path-depends on `hydrangea/`; negotiated v2 emit and safe local dual-writes activate. **Complete 2026-10-10.** Structural cutover done 2026-10-09 (copies deleted, path dependency, imports flipped; HydrangeaTestSupport (test-only product) added at cutover); after the fleet gate was confirmed 2026-10-10 the four activations' runtime switches default **on** (explicit off-word = per-device kill switch) | 3–7 + cutover gate |
 | 9 | Blocked ABI remainder (§7.1) | Store-path and v2-sealing renames after their safety designs are approved. Designs approved and landed 2026-08-22 (§7.1.1, §7.1.2) with both activations off; what remains is raising `HydrangeaCryptoFloor` and `HydrangeaStoreLocation.newInstallPathActivated` | 8 |
 | 10 | Cloud services move (§5.9) | `cloud/` in child; deploys from hydrangea repo | 8 |
 | 11 | `hydrangead` (§5.10) | Daemon binary replaces `nucleicd` in runner image | 8 (wants 10) |

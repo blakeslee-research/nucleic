@@ -31,7 +31,7 @@ already get one container each — `ContainerManager.containerName(for:)` — so
 the *shared control* container).
 
 The low-level per-patch detail lives in
-[`third_party/containerization/PATCHES.md`](../third_party/containerization/PATCHES.md) (the vendored
+[`hydrangea/third_party/containerization/PATCHES.md`](../hydrangea/third_party/containerization/PATCHES.md) (the vendored
 Apple `containerization` framework carries Nucleic patches #1–#12). This doc is the "why + where + how
 to build/validate" overview.
 
@@ -56,7 +56,7 @@ container" concern applies only to the container's init/lifecycle agent, not to 
 - **Host-side** patches compile into the app via a normal `swift build` (the `Containerization`
   library) — they take effect the moment the code is in `dev`, no image work. This is the stdio fixes,
   the connection-leak fix, the bounded teardown, and the recoverable-error mapping.
-- **Guest-side** patches live in `third_party/containerization/vminitd/` (the guest agent, PID 1). They
+- **Guest-side** patches live in `hydrangea/third_party/containerization/vminitd/` (the guest agent, PID 1). They
   ride the **vminit initfs OCI image** and are **inert until that image is rebuilt and published** and
   `ContainerEngine.vminitReference` points at it. This is the offload (#8) and the cgroups work (#9).
   The materialized initfs (`…/Nucleic/containers/initfs/vminit.ext4`) is cached **keyed on the image
@@ -178,7 +178,7 @@ it needs auditing below userspace (`docs/HYDRANGEAOS_KERNEL_GATE.md`).
 
 The Apple `containerization` framework is vendored at a pinned commit with Nucleic patches #1–#12. When
 re-vendoring a newer upstream, re-apply every `[Nucleic vendored patch]` site (grep for that marker) per
-[`PATCHES.md`](../third_party/containerization/PATCHES.md), then rebuild + publish the image and bump
+[`PATCHES.md`](../hydrangea/third_party/containerization/PATCHES.md), then rebuild + publish the image and bump
 `vminitReference`.
 
 ## 7. Open follow-up

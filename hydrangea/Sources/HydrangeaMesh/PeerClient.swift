@@ -2001,8 +2001,13 @@ public actor PeerClient {
     ) async {
         guard var record = await store.device(deviceID) else { return }
         let now = Date()
-        record.wireObservation = (record.wireObservation ?? PeerWireObservation()).merging(
-            PeerWireObservation(hydrangeaStorage: storage, observedAt: now))
+        // Storage-only fold: a push is not a handshake, so it must not pass through `merge`, which
+        // would reset the sticky crypto/restore advertisements to `false` and read as regressed.
+        // Storage-only fold: a push is not a handshake, so it must not pass through `merge`, which
+        // would reset the sticky crypto/restore advertisements to `false` and read as regressed.
+        var observation = record.wireObservation ?? PeerWireObservation()
+        observation.mergeStorage(storage, observedAt: now)
+        record.wireObservation = observation
         await store.upsert(record)
     }
 

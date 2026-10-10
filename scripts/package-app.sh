@@ -297,13 +297,13 @@ echo "  • embedded macOS VM policy (FDA + Network Volumes; targeted notificati
 # only surfaced hours later, inside someone's base build. So: fail the packaging run instead.
 # Signed with the app identity in the inside-out pass below (a bare Mach-O in Resources must be
 # signed for notarization).
-HYDRASHELL_DIST="$ROOT/shell/dist/macos/hydrashell"
+HYDRASHELL_DIST="$ROOT/hydrangea/shell/dist/macos/hydrashell"
 if [ ! -x "$HYDRASHELL_DIST" ]; then
   if ! command -v cargo >/dev/null 2>&1; then
     echo "  ✗ hash is missing and there is no Rust toolchain to build it." >&2
     echo "    hash is REQUIRED: the macOS VM's exec surface runs hash and nothing else" >&2
     echo "    (docs/HYDRASHELL.md §7.5), so an app packaged without it cannot build a VM base." >&2
-    echo "    Install Rust (or prebuild shell/dist/macos/hydrashell) and re-run." >&2
+    echo "    Install Rust (or prebuild hydrangea/shell/dist/macos/hydrashell) and re-run." >&2
     exit 1
   fi
   "$ROOT/scripts/build-hydrashell-macos.sh"   # not silenced, not `|| true`: its failure fails packaging

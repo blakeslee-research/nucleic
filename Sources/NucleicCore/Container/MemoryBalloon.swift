@@ -11,7 +11,7 @@ import Virtualization
 /// `apple/containerization` already plumbs `VMConfiguration.extensions` into the VZ config, but
 /// `LinuxContainer` — the only entry point the engine uses — didn't forward them; our vendored patch
 /// adds `LinuxContainer.Configuration.vmExtensions` to bridge that gap (see
-/// `third_party/containerization/PATCHES.md`).
+/// `hydrangea/third_party/containerization/PATCHES.md`).
 ///
 /// `ContainerEngine`'s autoballoon loop drives `setTarget` from the guest's live working set; the
 /// `MemoryManagementLevel` / ``BalloonPolicy`` picks how aggressively.

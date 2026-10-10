@@ -800,7 +800,7 @@ struct ContainerSandboxTests {
     }
 
     /// The hydrangeaOS `agent` user's uid is a three-way lockstep: this constant (what host seeding
-    /// assumes is baked), `os/images/agent/Dockerfile`'s `useradd --uid` (what IS baked — CI
+    /// assumes is baked), `hydrangea/os/images/agent/Dockerfile`'s `useradd --uid` (what IS baked — CI
     /// smoke asserts it), and the default single-user macOS uid SessionController passes as
     /// `runAsUID`. HYDRANGEAOS.md §6.1.
     @Test func hydrangeaosAgentUIDMatchesBakedImageUser() {
@@ -814,7 +814,7 @@ struct ContainerSandboxTests {
         #expect(ProjectSandbox.legacyImage == "ghcr.io/blakeslee-research/nucleic-sandbox:v7")
     }
 
-    /// The hydrangeaOS version lockstep (HYDRANGEAOS.md §8): `os/VERSION` is the one version constant, and
+    /// The hydrangeaOS version lockstep (HYDRANGEAOS.md §8): `hydrangea/os/VERSION` is the one version constant, and
     /// every in-tree pin must carry it — the sandbox default image tag (`Project.swift`), the
     /// runner Dockerfile's `HYDRANGEAOS_VERSION` base arg (N3; also asserted by runner-image.yml's CI
     /// preflight), and the Linux-VM rootfs image tag + reported OS version (N4). Catching a drifted
@@ -825,7 +825,7 @@ struct ContainerSandboxTests {
             .deletingLastPathComponent()  // NucleicCoreTests
             .deletingLastPathComponent()  // Tests
         let version = try String(
-            contentsOf: repoRoot.appendingPathComponent("os/VERSION"), encoding: .utf8
+            contentsOf: repoRoot.appendingPathComponent("hydrangea/os/VERSION"), encoding: .utf8
         ).trimmingCharacters(in: .whitespacesAndNewlines)
         #expect(!version.isEmpty)
         #expect(ProjectSandbox.defaultImage == "ghcr.io/blakeslee-research/hydrangeaos-agent:\(version)")
@@ -835,7 +835,7 @@ struct ContainerSandboxTests {
         #expect(runnerDockerfile.contains("ARG HYDRANGEAOS_VERSION=\(version)\n"))
         #expect(runnerDockerfile.contains("FROM ghcr.io/blakeslee-research/hydrangeaos-agent:${HYDRANGEAOS_VERSION}"))
         // N4/N5: the default Linux-VM rootfs pin (§7.4 — the desktop flavor is the default) and the
-        // OS version the base reports. Both track os/VERSION.
+        // OS version the base reports. Both track hydrangea/os/VERSION.
         #expect(MacVMSettings.defaultLinuxRootfsImage == "ghcr.io/blakeslee-research/hydrangeaos-vm-desktop:\(version)")
         #expect(MacVMSettings.defaultLinuxOSVersion == version)
     }

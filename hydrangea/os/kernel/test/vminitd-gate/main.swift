@@ -1,5 +1,5 @@
 // vminitd gate-client suite. Compiled together with
-// third_party/containerization/vminitd/Sources/VminitdCore/HydrangeaGate.swift and
+// hydrangea/third_party/containerization/vminitd/Sources/VminitdCore/HydrangeaGate.swift and
 // run as PID 1 under QEMU against the locally built kernel (run-qemu.sh). It
 // drives HydrangeaGate exactly as vminitd does — apply() for SetGatePolicy, the
 // cgroup-created/deleted hooks from ManagedProcess/ManagedContainer, events() for

@@ -7,10 +7,13 @@ schema_version = 1
 scan_allowlist = "tools/subtree-sync/gitleaks.toml"
 
 # Phase 1: the prefix is already in its end-state location.
+# F3 (2026-10-10): prefix moved under hydrangea/ by git mv. Disabled per the
+# README "Prefix migration" runbook until the owner's --onto=<P> rehearsal
+# proves the new split descends from the published child; then re-enable.
 [[children]]
 name = "nucleic-brush"
-prefix = "third_party/brush"
-enabled = true
+prefix = "hydrangea/third_party/brush"
+enabled = false
 branches = ["dev", "main"]
 visibility_policy = "public-candidate"
 build_cmd = "cargo test --workspace"
@@ -19,10 +22,13 @@ pat_secret = "NUCLEIC_BRUSH_BOT_PAT"
 scan_policy = "every-outbound"
 
 # Phase 2: the prefix is already in its end-state location.
+# F3 (2026-10-10): prefix moved under hydrangea/ by git mv. Disabled per the
+# README "Prefix migration" runbook until the owner's --onto=<P> rehearsal
+# proves the new split descends from the published child; then re-enable.
 [[children]]
 name = "containerization"
-prefix = "third_party/containerization"
-enabled = true
+prefix = "hydrangea/third_party/containerization"
+enabled = false
 branches = ["dev", "main"]
 visibility_policy = "public-candidate"
 build_cmd = "swift test --disable-automatic-resolution"
@@ -30,14 +36,17 @@ ssh_key_secret = "CONTAINERIZATION_BOT_SSH_KEY"
 pat_secret = "CONTAINERIZATION_BOT_PAT"
 scan_policy = "every-outbound"
 
-# Phase 2.5: shell/ is hydrashell's clean single prefix (no restructuring).
-# Prerequisite: nucleic-brush must be public first — shell/'s Cargo git-deps
+# Phase 2.5: hydrangea/shell/ is hydrashell's clean single prefix (no restructuring).
+# Prerequisite: nucleic-brush must be public first — the shell's Cargo git-deps
 # on nucleic-brush must resolve publicly from the child. License: MIT
-# (shell/LICENSE). Public-candidate.
+# (hydrangea/shell/LICENSE). Public-candidate.
+# F3 (2026-10-10): prefix moved under hydrangea/ by git mv. Disabled per the
+# README "Prefix migration" runbook until the owner's --onto=<P> rehearsal
+# proves the new split descends from the published child; then re-enable.
 [[children]]
 name = "hydrashell"
-prefix = "shell"
-enabled = true
+prefix = "hydrangea/shell"
+enabled = false
 branches = ["dev", "main"]
 visibility_policy = "public-candidate"
 build_cmd = "cargo test --workspace"
@@ -119,12 +128,15 @@ ssh_key_secret = "NUCLEIC_SANDBOX_BOT_SSH_KEY"
 pat_secret = "NUCLEIC_SANDBOX_BOT_PAT"
 scan_policy = "pre-publish"
 
-# Phase 7: os/ is the hydrangeaOS source tree. shell/ is not part of this projection;
-# it projects separately as hydrashell. Public-candidate; license MIT.
+# Phase 7: hydrangea/os/ is the hydrangeaOS source tree. hydrangea/shell/ is not part of
+# this projection; it projects separately as hydrashell. Public-candidate; license MIT.
+# F3 (2026-10-10): prefix moved under hydrangea/ by git mv. Disabled per the
+# README "Prefix migration" runbook until the owner's --onto=<P> rehearsal
+# proves the new split descends from the published child; then re-enable.
 [[children]]
 name = "hydrangeaos"
-prefix = "os"
-enabled = true
+prefix = "hydrangea/os"
+enabled = false
 branches = ["dev", "main"]
 visibility_policy = "public-candidate"
 build_cmd = "make test"
@@ -145,6 +157,8 @@ pat_secret = "CONTROL_VM_AGENT_BOT_PAT"
 scan_policy = "pre-publish"
 
 # Phase 0: hydrangea/ is the package's end-state prefix (extracted 2026-08-12).
+# Since F3 (2026-10-10) it also carries os/, shell/ and third_party/{containerization,brush};
+# those still project separately through the four children above.
 # Supersedes the never-enabled "hydrangea-protocol" entry (prefix
 # packages/NucleicProtocol), which should be deleted in the same change.
 [[children]]

@@ -239,7 +239,7 @@ own native config, not on Nucleic's bridge.
   container-local servers without a status feed, which Systems' own copy calls out explicitly
   (`ControlPanelView.swift:292-294`, "reported by Claude Code").
 - **`uv`/`uvx` in the image**: Astral's Python tool runner is installed, pinned, and checksum-verified
-  in the agent container image (`os/images/agent/Dockerfile`), so a container-local server defined as
+  in the agent container image (`hydrangea/os/images/agent/Dockerfile`), so a container-local server defined as
   `uvx <package>` (a common way to ship a Python-based MCP server without a pre-built environment)
   works out of the box.
 - **Secrets**: exactly the same shell-wrapper mechanism as every other backend —

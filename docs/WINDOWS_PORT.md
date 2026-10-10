@@ -557,7 +557,7 @@ which is how §13.2's findings were obtained).
 External dependencies (from `Package.resolved`): GRDB 7.11 (**Windows support since 7.10**),
 swift-crypto, swift-nio(+ssl), swift-certificates/asn1, swift-log, swift-system,
 swift-collections etc. — all portable. `SwiftTerm` and `Sparkle` are App-target-only
-(replaced on Windows). `third_party/containerization` (Apple's framework, vendored/patched)
+(replaced on Windows). `hydrangea/third_party/containerization` (Apple's framework, vendored/patched)
 and `TailscaleKit.xcframework` are Apple-only binaries.
 
 ### 1.3 NucleicCore internals: what needs what
@@ -610,7 +610,7 @@ Key mechanics that carry over unchanged (all guest-side / protocol-level, OS-agn
   `NUCLEIC_GIT_HOOK_URL`/`NUCLEIC_GH_HOOK_URL` with a bearer token. Optional bash command
   tracer + batch poster in `Container/CommandInterceptor.swift` (also home of
   `CommandInterceptor.hookEnv(...)`, the single source of interceptor endpoint env, and
-  `agentShellArgv`/`hostShellArgv` for hydrashell selection). The hydrashell shell (`shell/`, Rust)
+  `agentShellArgv`/`hostShellArgv` for hydrashell selection). The hydrashell shell (`hydrangea/shell/`, Rust)
   reports `/shell-event`.
 - **Agent run flow** (`Claude/ClaudeCodeBackend.swift` `runLoop`, `:766-1087`; Codex/Grok
   backends identical shape): resolve approval server via `ApprovalServerRegistry` →
@@ -630,7 +630,7 @@ Key mechanics that carry over unchanged (all guest-side / protocol-level, OS-agn
   `controlBridgePort = 9099`, `proxyBridgePort = 9098`. Built by
   `SessionController.containerSpec()` (`SessionController.swift:643`) from
   `Project.sandbox` (`ProjectSandbox`, `Project.swift:77`).
-- **Images:** agent rootfs `ghcr.io/blakeslee-research/hydrangeaos-agent:26.07` (hydrangeaOS, built from `os/` by
+- **Images:** agent rootfs `ghcr.io/blakeslee-research/hydrangeaos-agent:26.07` (hydrangeaOS, built from `hydrangea/os/` by
   `.gitea/workflows/hydrangeaos.yml`; contract in `docs/HYDRANGEAOS.md`: `hydrangeaos-init` PID 1,
   `agent` uid 501, hydrashell as `/bin/sh`, `HYDRANGEAOS_BRIDGE=1` supervises control-bridge); legacy
   `ghcr.io/blakeslee-research/nucleic-sandbox:v7` (`containers/nucleic-sandbox/Dockerfile`). The
@@ -1282,7 +1282,7 @@ implemented, the kind stops being returned and the `capabilities` hello gains a 
 ### 9.4 Explicitly out of scope (D4)
 `MacVM/` computer-use (mac_vm_* and GUI linux_vm_* tools stay unadvertised — they're
 per-token-registered, so simply don't register handlers), `NucleicMDM` server role,
-`NucleicPowerHelper`, Sparkle, SwiftTerm, `shell/` hydrashell host-side use (hydrashell still ships
+`NucleicPowerHelper`, Sparkle, SwiftTerm, `hydrangea/shell/` hydrashell host-side use (hydrashell still ships
 *inside* the containers and is fully used there).
 
 ### 9.5 nvrsion pre-land hooks — deferred to the hydrashell port
@@ -1409,7 +1409,7 @@ and safe to start immediately on macOS hardware.
 14. **Packaging/release** — MSIX projects, appinstaller templates,
     `cloud/nucleic-updates` `/win/<channel>/latest` routes, `release-windows.ps1`,
     Trusted Signing.
-15. **hydrangeaos multi-arch** — extend `os/` + `.gitea/workflows/hydrangeaos.yml` to push an
+15. **hydrangeaos multi-arch** — extend `hydrangea/os/` + `.gitea/workflows/hydrangeaos.yml` to push an
     amd64+arm64 manifest list to the Gitea registry with a transitional GHCR dual-push (D10).
 16. **Phi Silica provider** (§9.2), accessibility/theming parity, polish. Accessibility
     parity is not only the palettes and text sizes: every custom-drawn control needs its own
@@ -2365,7 +2365,7 @@ Two Windows blockers live in SwiftNIO rather than in this repo. Both are pinned 
 | `swift-nio-ssl` → `Joannis/swift-nio-ssl` @ `bc3bd900` | NIOSSL's **Swift** layer has no Windows support upstream, not even on `main` as of 2.37.2 — only the C layer was fixed (#585). PR apple/swift-nio-ssl#567 ports it. | apple/swift-nio-ssl#567 merges → restore `.package(url: "https://github.com/apple/swift-nio-ssl.git", from: "2.27.0")` and re-resolve. |
 
 While the NIOSSL fork pin is in place, `swift build` prints four **"Conflicting identity for
-swift-nio-ssl"** warnings — `third_party/containerization`, `async-http-client`,
+swift-nio-ssl"** warnings — `hydrangea/third_party/containerization`, `async-http-client`,
 `swift-nio-extras` and `grpc-swift-nio-transport` all reach the upstream URL. The root
 package's URL wins and the build is correct, but SwiftPM warns this "will be escalated to an
 error in future versions", so this pin is not a resting place.

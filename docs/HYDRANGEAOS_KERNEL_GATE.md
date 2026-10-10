@@ -1,10 +1,10 @@
 # hydrangeaOS kernel gate — kernel-level observation and gating of agent file I/O
 
 **Status: IN PROGRESS.** G0 (own kernel build) and G1 (the `hydrangeaos_gate` LSM +
-QEMU behavior suite) have landed under `os/kernel/` and are inert until the pins
+QEMU behavior suite) have landed under `hydrangea/os/kernel/` and are inert until the pins
 flip — the securityfs control-plane ABI is frozen in
-`os/kernel/hydrangeaos_gate/README.md`. G2 landed as vendored patch #21
-(`third_party/containerization/PATCHES.md`): vminitd's `SetGatePolicy`/`GateEvents`
+`hydrangea/os/kernel/hydrangeaos_gate/README.md`. G2 landed as vendored patch #21
+(`hydrangea/third_party/containerization/PATCHES.md`): vminitd's `SetGatePolicy`/`GateEvents`
 RPCs and the host `LinuxContainer.setGatePolicy`/`gateEvents` client, built into
 `vminit:0.34.0-nucleic6` (not yet published). The rest of this doc maps the design space that produced that plan.
 
@@ -52,7 +52,7 @@ Every enforcement point Nucleic has today is **user-space and cooperative**:
 | --- | --- | --- |
 | PreToolUse edit gate | `ClaudeCodeBackend.swift:1471-1503` → `AppStore.arbitrate` (`AppStore.swift:4202`) | `Edit`/`Write`/`MultiEdit`/`NotebookEdit` on locked paths — the only *hard* gate |
 | WorktreeMutationGuard | `WorktreeMutationGuard.swift:24` | A known list of raw-shell mutators (`sed -i`, `tee`, `dd of=`, redirects, …) — deliberately conservative heuristic |
-| hydrashell `Gate` | `third_party/brush/brush-core/src/gate.rs:99` | Nothing yet — verdict-shaped but allow-all (`hydrashell-observe/src/lib.rs:367`); `/shell-gate` reserved, unbuilt (HYDRASHELL.md §4.2) |
+| hydrashell `Gate` | `hydrangea/third_party/brush/brush-core/src/gate.rs:99` | Nothing yet — verdict-shaped but allow-all (`hydrashell-observe/src/lib.rs:367`); `/shell-gate` reserved, unbuilt (HYDRASHELL.md §4.2) |
 
 The bypass surface is structural, not a bug list: any file write that isn't one of four
 structured tools and isn't on the mutation guard's list goes through ungated — a
@@ -78,7 +78,7 @@ matter most, Nucleic already supplies that kernel binary and can swap it freely.
 
 | Surface | Kernel | File path to project tree | Kernel-gate verdict |
 | --- | --- | --- | --- |
-| Sandbox containers / `linux_container` | Host-supplied `vmlinux-arm64`: Kata prebuilt via `scripts/fetch-kernel.sh`, or GHCR `nucleic-kernel` OCI artifact (`ensureKernel`, `ContainerEngine.swift:319`; `kernel-image.yml`); cmdline host-owned (`ContainerEngine.swift:304-305`); full kernel build toolchain already vendored (`third_party/containerization/kernel/{build.sh,config-arm64}`) | Apple in-VMM virtiofs share at the identical host path (`ContainerEngine.swift:579`) | **Fully feasible** — swap one blob, no image/rootfs change |
+| Sandbox containers / `linux_container` | Host-supplied `vmlinux-arm64`: Kata prebuilt via `scripts/fetch-kernel.sh`, or GHCR `nucleic-kernel` OCI artifact (`ensureKernel`, `ContainerEngine.swift:319`; `kernel-image.yml`); cmdline host-owned (`ContainerEngine.swift:304-305`); full kernel build toolchain already vendored (`hydrangea/third_party/containerization/kernel/{build.sh,config-arm64}`) | Apple in-VMM virtiofs share at the identical host path (`ContainerEngine.swift:579`) | **Fully feasible** — swap one blob, no image/rootfs change |
 | Linux VM | Host-supplied raw `Image` via `VZLinuxBootLoader` (`MacVMEngine+LinuxConfig.swift:34-41`); today Ubuntu's kernel, but the URL is a setting | virtiofs tag `nucleicshare`, bind-mounted to host paths | **Feasible** — needs a matching modules story; aligns with hydrangeaOS N4 |
 | Cloudflare runner | Cloudflare's Firecracker host kernel (`-cloudflare-firecracker`) — immutable to us | Container-local ephemeral disk (git clone) | **Not possible.** Ceiling here = hydrashell `Gate` + `/shell-gate` |
 | macOS VM / host Mac | macOS | virtiofs / local | Out of scope (Linux-only, as hydrangeaOS) |
@@ -119,7 +119,7 @@ and carry.
 
 Replace the fetched Kata blob with a **self-built hydrangeaOS kernel**: same LTS line Kata
 tracks (≥ 6.12, VZ-compatible), config seeded from the vendored
-`third_party/containerization/kernel/config-arm64`, built by the vendored `build.sh` in
+`hydrangea/third_party/containerization/kernel/config-arm64`, built by the vendored `build.sh` in
 CI, published through the existing `kernel-image.yml` → `nucleic-kernel` GHCR channel.
 Nucleic patch content at K0: none — K0 is purely proving the build/publish/boot loop and
 taking ownership of the config (the fetched Kata kernel's config isn't even ours today;
