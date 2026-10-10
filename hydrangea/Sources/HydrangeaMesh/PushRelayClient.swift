@@ -1,5 +1,7 @@
 import Foundation
 import HydrangeaProtocol
+// The portable `Logger` stand-in on platforms without `os`.
+import HydrangeaCore
 
 #if canImport(os)
 import os

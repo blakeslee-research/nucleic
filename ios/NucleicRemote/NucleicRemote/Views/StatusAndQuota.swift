@@ -1,5 +1,5 @@
 import SwiftUI
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// The Mac's usage gauges and provider-status pill, rendered from the dashboard's wire
 /// projections (`DashboardSnapshot.usage` / `.statusFeeds`) — same thresholds, icons, and

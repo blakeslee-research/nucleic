@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Lenient Anthropic Messages request. The raw object is retained so new beta fields never make
 /// decoding fail; each provider translator explicitly preserves or strips fields it understands.

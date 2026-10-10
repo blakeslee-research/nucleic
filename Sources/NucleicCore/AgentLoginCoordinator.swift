@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 // Remote agent sign-in, host side (docs/REMOTE_AGENT_LOGIN.md §4). The brokers own everything
 // secret (PKCE, exchange, persistence); what varies is only how the consent URL reaches a

@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 struct OpenAIResponseEvent: Sendable, Equatable {
     let type: String

@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Presentation for Nucleic's own sandbox-escape tools — the macOS/Linux VM pair, their
 /// computer-use siblings, and `linux_container` — plus the shell tool, whose wire name is still
@@ -45,7 +45,7 @@ enum SandboxToolDisplay {
         case "linux_vm_exec", "linux_vm_control":           "Linux VM"
         case "linux_vm_computer", "linux_vm_computer_batch": "Linux VM screen"
         case "linux_container":                             "Linux container"
-        case "nucleic_supervise":                            "Supervising workers"
+        case "nucleic_supervise":                            "Supervising subagents"
         case AskUserQuestion.nucleicToolName:                 "Question for you"
         case "nucleic_knowledge_search":                     "Search project knowledge"
         case "nucleic_knowledge_get":                        "Read project knowledge"
@@ -79,7 +79,7 @@ enum SandboxToolDisplay {
         case "mac_vm_request_operator":        "Waiting for you to drive the VM…"
         case "mac_vm_control":                 "Managing the macOS VM…"
         case "linux_vm_control":               "Managing the Linux VM…"
-        case "nucleic_supervise":              "Waiting on workers…"
+        case "nucleic_supervise":              "Waiting on subagents…"
         case AskUserQuestion.nucleicToolName:   "Waiting on your answer…"
         case "nucleic_knowledge_search":       "Searching project knowledge…"
         case "nucleic_knowledge_get":          "Reading project knowledge…"

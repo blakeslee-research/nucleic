@@ -3,6 +3,7 @@ import {SceneLength} from './anim';
 import {Backdrop} from './components/Backdrop';
 import {BrandBar} from './components/BrandBar';
 import {useBrandFonts} from './fonts';
+import {Closing} from './scenes/Closing';
 import {End} from './scenes/End';
 import {Heal} from './scenes/Heal';
 import {Hook} from './scenes/Hook';
@@ -47,6 +48,8 @@ const SceneFor: React.FC<{beat: Beat; cut: CutId; prev?: Beat; next?: Beat}> = (
     case 'layers':
       // Dives out of the sandbox picture when it comes straight after it.
       return <Sandbox cards={beat.cards} mode="layers" fromHosts={prev?.id === 'sandbox'} />;
+    case 'closing':
+      return <Closing cards={beat.cards} />;
     case 'end':
       return <End />;
   }

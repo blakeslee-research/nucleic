@@ -1,8 +1,9 @@
+import HydrangeaMesh
 #if os(Windows)
 import Foundation
 import NIOCore
 import NIOPosix
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Loopback-only sync listener for the WinUI renderer (WINDOWS_PORT §2.4/§11).
 ///

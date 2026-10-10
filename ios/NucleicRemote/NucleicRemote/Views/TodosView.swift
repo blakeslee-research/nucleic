@@ -1,5 +1,5 @@
 import SwiftUI
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// The to-do inbox (mirrors the Mac's idea inbox): capture ideas, group by project, then
 /// complete, dispatch (start an agent), or delete each — all control scope.

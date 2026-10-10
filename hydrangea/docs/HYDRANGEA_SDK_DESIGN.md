@@ -18,6 +18,7 @@ It was written against the phase-0 foundation (protocol + durability + continuit
 8. [Repo rollout](#8-repo-rollout)
 9. [Phasing summary & risks](#9-phasing-summary--risks)
 10. [Unified projection layering](#10-unified-projection-layering)
+11. [Platform](#11-platform)
 
 ## 1. Vision & goals
 
@@ -83,6 +84,15 @@ facade, `HydrangeaNode` (§3).
 > Orchestra supervision remains app-side and unchanged. Hydrangea owns only the generic tree,
 > liveness, approval-carriage and extension primitives in §10; Nucleic owns the Orchestra facet
 > vocabulary and every product fold. No Orchestra identifier may enter `hydrangea/Sources`.
+
+> **Owner decision (2026-10-08) — Hydrangea becomes the platform.** The "not absorbing the app"
+> non-goal is superseded for agent execution, containers/VMs and tracing: an agent-runtime port
+> moves into the SDK with the backends as plugins, the container and VM engines and cross-host
+> workspace leases become SDK targets, and shell-to-kernel tracing gets an SDK trace model, with
+> `os/`, `shell/` and `third_party/containerization` moving under `hydrangea/`. Orchestra
+> supervision, product facets and all UI still stay in Nucleic, so the 2026-09-03 decision above
+> is unchanged. The plan and tracker is [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md);
+> see §11.
 
 ## 2. Module graph & rename map
 
@@ -1322,6 +1332,9 @@ comes along. **Ships:** `hydrangead` binary replacing `nucleicd` in the runner c
 > Resolved in direction by owner decision 2026-08-14: `hydrangead` pairs with a companion Nucleic
 > executor over reverse RPC for dispatched-chat execution; agent backends stay app-side, and
 > `nucleic-hostd` remains a monorepo executable linking the SDK. The RPC contract is phase-11 work.
+> Superseded by owner decision 2026-10-08: there is no companion executor. The SDK gains an
+> agent-runtime port with the backends as plugins, so `hydrangead` runs agents with no Nucleic
+> process ([HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md) A1–A3, D1).
 
 ### 5.11 iOS (phone profile)
 
@@ -1761,12 +1774,52 @@ regenerated merely to reorder keys.
    require all eight §6 source IDs verified; pass the frozen envelope-v1 Phase-6-write/Phase-7-read
    gate and upgrade→downgrade→upgrade for files, real GRDB, UserDefaults and secret-store data,
    including host-key fingerprint preservation on both upgrade legs.
+   - *Eight §6 sources* — **verified 2026-10-09:** every round-trip suite asserts exactly the eight
+     frozen IDs `verified` (no `unused`/missing/extra), and `HydrangeaPersistenceGateSourceFailureTests`
+     proves per source that one unverifiable source keeps `serverPrerequisites` closed with zero
+     host-key generation, then a retry verifies all eight (Linux SDK + Darwin twins green).
+   - *Envelope-v1 Phase-6-write/Phase-7-read gate* — **verified 2026-10-09; the one gap found is fixed 2026-10-09:**
+     all eight rows are checked field for field and six corrupt/unsupported envelopes are repaired by
+     the next verified import (`HydrangeaPersistenceGateEnvelopeV1Tests`). The gap was that with the
+     marker file lost *and* a downgrade having deleted a parked dispatch, `MeshDispatchImporter`'s
+     first-import path could not converge and the node failed closed. **Fixed 2026-10-09:** with no
+     readable marker the first-import path now reconciles legacy-authoritatively (§6.2), removing
+     node-only rows before the exact check and repairing the envelope;
+     `lostEnvelopeAfterDowngradeDeletionConverges` now asserts for real (no `withKnownIssue`).
+   - *Upgrade→downgrade→upgrade* — **verified 2026-10-09:** Linux over real `UserDefaults`, real files
+     and the 0600 file secret store (`HydrangeaPersistenceGateRealMediaRoundTripTests`, three upgrade
+     legs, downgrade played by the old binary's own stores); Darwin over a reopened real GRDB database
+     with in-memory, independent real-Keychain and aliased real-Keychain secret media
+     (`HydrangeaPersistenceGRDBRoundTripTests`).
+   - *Host-key fingerprints* — **verified 2026-10-09:** on every upgrade leg of both suites the imported
+     bytes equal the current legacy source, the fingerprint is preserved, generator calls are zero, and
+     the runner-pool credential and unrelated `carbon/` bytes are unchanged.
+   - *Settle the §7.2 requestID/start-verb pair* — **settled (verified 2026-10-08):** the owner
+     decision recorded in §7.2's resolution block is final and implemented. The v2 encoder rejects
+     `startChat` and `startChatDirect` without a request ID (`requireStartChatRequestID`,
+     `MessageEnvelope.swift:823,828,1315`), `ClientMsg.startChatDirect` carries remote-control
+     starts and is answered by `HostMsg.chatStarted`, and both verbs and the reply have fixtures in
+     both dialects' corpora. Nothing in §7.2 remains open.
+   - *Finalize fixture corpus v2* — **finalized (2026-10-08):** `v2` is frozen under v1's rules
+     at 264 files (76 client + 56 host pairs, one per `ClientMsg`/`HostMsg` discriminator;
+     `HostMsg.unknown` excluded), byte-identical between `fixtures/protocol-abi/v2` and
+     `hydrangea/fixtures/protocol-abi/v2`. `ProtocolABIFixtureTests` (both trees) additionally
+     pins the tree shape and the total, and `fixtures/protocol-abi/README.md` states the freeze.
 3. **Repo + ABI cutover (§8):** in the same release, flip imports; activate negotiated v2
    discriminator emit; begin verified Keychain and git-ref dual-write; use the new scratch name;
    and keep the §6 selector-less node/legacy data dual-writes and legacy-authoritative recovery
    active. V1 connections continue emitting v1;
    capability keys are dual-advertised and origin keys triple-emitted. Each activation has an
    independent kill switch.
+   - *Status (2026-10-09): structural cutover done, switches off.* Executed on its branch per
+     [HYDRANGEA_CUTOVER_RUNBOOK.md](HYDRANGEA_CUTOVER_RUNBOOK.md), split by owner decision: the repo
+     half landed (monorepo copies deleted, root package path-depends on `hydrangea/`, imports flipped,
+     convergence gate reduced to the projection and ABI-corpus twins), while every activation ships
+     dark behind `HydrangeaCutoverSwitch` (`NUCLEIC_HYDRANGEA_{V2_EMIT,KEYCHAIN_DUAL_WRITE,
+     REF_DUAL_WRITE,SCRATCH_INDEX}` / `nucleic.hydrangea.*`, read once per launch) with
+     `defaultEnabled == false`: `defaultOutboundVersion` stays v1 and the three local statics resolve
+     to false, so wire and store bytes are unchanged. The activation itself is flipping those
+     defaults after the fleet gate; an explicit off-word stays each device's kill switch.
 4. **Post-cutover verification:** continue all dual-writes and rollback tests; do not retire old
    names or decoders on a calendar.
 5. **Blocked remainder:** activate the store-directory and v2-sealing renames only after the two
@@ -2306,6 +2359,10 @@ This keeps the parallel period safe but not free — every moved-code change is 
 That cost is the schedule pressure for §5's phases: each phase permanently shrinks the
 double-maintenance surface.
 
+*Note (2026-10-09):* the parallel period ended at the Phase 8 cutover (structural half, on its
+branch) for every pair except the projection (Phase 12) and the ABI corpus (Phase 13); the reduced
+`tools/hydrangea-convergence/check.py` guards only those.
+
 ### 8.3 The flip
 
 When §5.1–5.7 are complete (the app consumes `HydrangeaNode` for mesh, durability, locks,
@@ -2346,7 +2403,7 @@ releasable. Dependencies run downward unless noted.
 | 5 | Mirroring (§5.5) | `HydrangeaMirror`; format ownership | 2 |
 | 6 | Dispatch/parked/rebalance scheduler (§5.6) | `HydrangeaContinuityTests` exists; dispatch via delegates | 2 |
 | 7 | Persistence import (§5.8, §6) | Eight verified node-owned sources under `durabilityStoreRoot`; frozen envelope-v1 and real-GRDB upgrade→downgrade→upgrade gates | 2 (uses 3–6 stores as they land) |
-| 8 | **Repo + ABI cutover** (§7.4, §8.3) | Copies deleted; app path-depends on `hydrangea/`; negotiated v2 emit and safe local dual-writes activate | 3–7 + cutover gate |
+| 8 | **Repo + ABI cutover** (§7.4, §8.3) | Copies deleted; app path-depends on `hydrangea/`; negotiated v2 emit and safe local dual-writes activate. **Structural cutover done on its branch 2026-10-09** (copies deleted, path dependency, imports flipped; HydrangeaTestSupport (test-only product) added at cutover); the four activations ship behind runtime switches that default **off**, so activating them is a defaults change held on the fleet gate | 3–7 + cutover gate |
 | 9 | Blocked ABI remainder (§7.1) | Store-path and v2-sealing renames after their safety designs are approved. Designs approved and landed 2026-08-22 (§7.1.1, §7.1.2) with both activations off; what remains is raising `HydrangeaCryptoFloor` and `HydrangeaStoreLocation.newInstallPathActivated` | 8 |
 | 10 | Cloud services move (§5.9) | `cloud/` in child; deploys from hydrangea repo | 8 |
 | 11 | `hydrangead` (§5.10) | Daemon binary replaces `nucleicd` in runner image | 8 (wants 10) |
@@ -4300,3 +4357,15 @@ citation held:
 | 9 | one shared broadcast, forwarded unchanged; `send` applies only the dialect | `Sources/NucleicCore/AppStore.swift:15501`, `Sources/NucleicCore/Sync/ConnectionHandler.swift:1082`, `:1261` |
 | 10 | one fixture pair per discriminator tag; v1 Hello pins `clientCaps == nil` | `Tests/NucleicProtocolTests/ProtocolABIFixtureTests.swift:68`, `:248` |
 | 11 | the convergence manifest is executable Python, not JSON | `tools/hydrangea-convergence/check.py:333`, `:386`, `:1564` |
+
+## 11. Platform
+
+*(Added 2026-10-08, owner-approved.)* Hydrangea grows past the SDK this document migrates: it gains
+an agent-runtime port with the backends as plugins, the container and VM engines, cross-host
+workspace leases, a shell-to-kernel trace model, warm-standby failover, step-boundary live moves
+and a `hydrangead` that runs agents on its own. The phases above stay as written; the platform work
+starts after Phase 8, which it promotes to the first blocker so that nothing new is twinned. The
+decisions, tracks, milestones and risks live in
+[HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md), which is the tracker; this section only
+records that it exists and what it supersedes here (§1's "not absorbing the app" non-goal for
+agent execution, containers/VMs and tracing, and §5.10's companion-executor resolution).

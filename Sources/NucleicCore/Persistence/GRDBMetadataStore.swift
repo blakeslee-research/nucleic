@@ -1,5 +1,8 @@
 import Foundation
 import GRDB
+import HydrangeaCore
+import HydrangeaTransfer
+import HydrangeaNode
 
 /// GRDB-backed `SessionMetadataStore` (RUNTIME §4). WAL-mode SQLite on disk;
 /// an in-memory queue for tests. Named to avoid clashing with GRDB's own
@@ -646,6 +649,19 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
                 );
                 """)
         }
+        migrator.registerMigration("v56-resuscitation-opt-out-and-provenance") { db in
+            // The per-project opt-out (AGENT_RESUSCITATION decision 5): rescuable unless set.
+            try db.execute(sql: """
+                ALTER TABLE project
+                ADD COLUMN resuscitation_opt_out BOOLEAN NOT NULL DEFAULT 0;
+                """)
+            // Whether a session arrived here by resuscitation rather than a cooperative
+            // transfer, so the destination can say "Resuscitated from <Mac>".
+            try db.execute(sql: """
+                ALTER TABLE session
+                ADD COLUMN arrived_by_resuscitation BOOLEAN NOT NULL DEFAULT 0;
+                """)
+        }
         return migrator
     }
 
@@ -1286,6 +1302,8 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
             nativeTranscriptPath: manifest.nativeTranscriptPath,
             arrivedFromDeviceID: manifest.sourceDeviceID,
             arrivedAt: activation.activatedAt,
+            arrivedByResuscitation: ResuscitationProvenance.isResuscitation(
+                transferID: manifest.transferID),
             hydrangeaOriginDeviceID: manifest.record.hydrangeaOriginDeviceID,
             createdAt: manifest.record.createdAt,
             updatedAt: activation.activatedAt)
@@ -2315,6 +2333,7 @@ private struct ProjectRow: Codable, FetchableRecord, PersistableRecord {
     var default_branch: String
     var auto_ship_branch: String?
     var suppress_push_pr_prompt: Bool
+    var resuscitation_opt_out: Bool
     var default_backend: String?
     var worktree_base: String?
     var setup_script: String?
@@ -2333,6 +2352,7 @@ private struct ProjectRow: Codable, FetchableRecord, PersistableRecord {
         default_branch = p.defaultBranch.value
         auto_ship_branch = p.autoShipBranch?.value
         suppress_push_pr_prompt = p.suppressPushPRPrompt
+        resuscitation_opt_out = p.resuscitationOptOut
         default_backend = p.defaultBackend?.rawValue
         worktree_base = p.worktreeBase
         setup_script = p.setupScript
@@ -2361,6 +2381,7 @@ private struct ProjectRow: Codable, FetchableRecord, PersistableRecord {
             defaultBranch: GitRef(default_branch),
             autoShipBranch: auto_ship_branch.map { GitRef($0) },
             suppressPushPRPrompt: suppress_push_pr_prompt,
+            resuscitationOptOut: resuscitation_opt_out,
             defaultBackend: default_backend.flatMap(BackendID.init(rawValue:)),
             worktreeBase: worktree_base,
             setupScript: setup_script,
@@ -2427,6 +2448,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
     var moved_at: Date?
     var arrived_from_device_id: String?
     var arrived_at: Date?
+    var arrived_by_resuscitation: Bool
     var covalence_origin_device_id: String?
     var unseen_completion: Bool
     var completion_acknowledged_at: Date?
@@ -2492,6 +2514,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         container["moved_at"] = moved_at
         container["arrived_from_device_id"] = arrived_from_device_id
         container["arrived_at"] = arrived_at
+        container["arrived_by_resuscitation"] = arrived_by_resuscitation
         container["unseen_completion"] = unseen_completion
         container["completion_acknowledged_at"] = completion_acknowledged_at
         container["last_event_was_autoship"] = last_event_was_autoship
@@ -2557,6 +2580,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         moved_at = s.movedAt
         arrived_from_device_id = s.arrivedFromDeviceID
         arrived_at = s.arrivedAt
+        arrived_by_resuscitation = s.arrivedByResuscitation
         covalence_origin_device_id = s.hydrangeaOriginDeviceID
         unseen_completion = s.unseenCompletion
         completion_acknowledged_at = s.completionAcknowledgedAt
@@ -2629,6 +2653,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
             movedAt: moved_at,
             arrivedFromDeviceID: arrived_from_device_id,
             arrivedAt: arrived_at,
+            arrivedByResuscitation: arrived_by_resuscitation,
             hydrangeaOriginDeviceID: covalence_origin_device_id,
             unseenCompletion: unseen_completion,
             completionAcknowledgedAt: completion_acknowledged_at,

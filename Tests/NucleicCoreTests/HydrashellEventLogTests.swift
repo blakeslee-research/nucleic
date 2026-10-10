@@ -2,6 +2,7 @@ import Foundation
 import Testing
 
 @testable import NucleicCore
+import NucleicLiveViews
 
 /// `HydrashellEventLog` is the Hydrashell Viewer's source: it projects every hydrashell emission kind onto one flat
 /// row shape and keeps a per-session ring, so a chatty session can't evict another's history.
@@ -364,6 +365,158 @@ import Testing
         #expect(log.events(for: session).count == 1)
         #expect(log.events(for: session)[0].detail == "in /w · exit 2 · 9.0s")
     }
+
+    // MARK: Kernel gate events (G3)
+
+    private func gate(
+        _ kind: HydrangeaGateEvent.Kind = .write, target: String = "/w/a.txt",
+        verdict: HydrangeaGateEvent.Verdict = .observed, session: SessionID? = nil,
+        container: String = "nucleic-s1", seq: UInt64 = 1,
+        operation: HydrangeaGateEvent.WriteOperation? = nil, port: UInt32? = nil
+    ) -> HydrangeaGateEvent {
+        HydrangeaGateEvent(
+            containerID: container, sessionID: session ?? self.session, kind: kind, target: target,
+            verdict: verdict, timestamp: at, seq: seq, pid: 42, command: "touch",
+            writeOperation: operation, port: port)
+    }
+
+    @Test func projectsKernelGateEventsInTheContainersEnvironment() {
+        let row = HydrashellEventLog.projectKernelGate(
+            seq: 5, sessionID: session,
+            gate: gate(.write, target: "/w/a.txt", operation: .create))
+        #expect(row.kind == .kernel)
+        #expect(row.summary == "write /w/a.txt")
+        #expect(row.detail == "touch · pid 42 · create")
+        // The same environment the shell rows of that container carry, so the viewer groups them.
+        #expect(row.environment == HydrashellEnvironment.container(name: "nucleic-s1"))
+        #expect(row.sessionID == session)
+        #expect(row.kernelVerdict == .observed)
+        #expect(
+            row.details
+                == .kernel(
+                    gate: "write", target: "/w/a.txt", verdict: "observed", command: "touch", pid: 42,
+                    operation: "create", port: nil, guestSeq: 1))
+        #expect(row.pipelineKey == nil)
+        #expect(row.preview == nil)
+    }
+
+    @Test func kernelRefusalsLeadTheSummaryWithTheirVerdict() {
+        let wouldDeny = HydrashellEventLog.projectKernelGate(
+            seq: 1, sessionID: session, gate: gate(.write, verdict: .wouldDeny))
+        #expect(wouldDeny.summary == "would deny write /w/a.txt")
+        #expect(wouldDeny.kernelVerdict == .wouldDeny)
+        #expect(wouldDeny.kernelVerdict?.isRefusal == true)
+
+        let denied = HydrashellEventLog.projectKernelGate(
+            seq: 2, sessionID: session, gate: gate(.mount, target: "/dev/sda", verdict: .denied))
+        #expect(denied.summary == "denied mount /dev/sda")
+        #expect(denied.kernelVerdict == .denied)
+
+        let credential = HydrashellEventLog.projectKernelGate(
+            seq: 3, sessionID: session, gate: gate(.credentialRead, target: "/root/.ssh/id_ed25519"))
+        #expect(credential.summary == "read credential /root/.ssh/id_ed25519")
+        #expect(credential.kernelVerdict?.isRefusal == false)
+
+        let connect = HydrashellEventLog.projectKernelGate(
+            seq: 4, sessionID: session, gate: gate(.connect, target: "tcp4 1.2.3.4:443", port: 443))
+        guard case .kernel(let kind, _, _, _, _, _, let port, _) = connect.details else {
+            Issue.record("expected kernel details")
+            return
+        }
+        #expect(kind == "connect")
+        #expect(port == 443)
+
+        // Shell rows have no verdict.
+        #expect(project(.cd(from: "/", to: "/a")).kernelVerdict == nil)
+    }
+
+    /// The details are stored as JSON in `nash_event.details`, so the case must round-trip.
+    @Test func kernelDetailsRoundTripThroughJSON() throws {
+        let details: HydrashellEvent.Details = .kernel(
+            gate: "connect", target: "tcp4 1.2.3.4:443", verdict: "denied", command: "curl", pid: 7,
+            operation: nil, port: 443, guestSeq: 99)
+        let data = try JSONEncoder().encode(details)
+        #expect(try JSONDecoder().decode(HydrashellEvent.Details.self, from: data) == details)
+    }
+
+    @MainActor
+    @Test func recordsKernelEventsIntoTheSessionTimelineBesideShellRows() {
+        let log = HydrashellEventLog()
+        let container = HydrashellEnvironment.container(name: "nucleic-s1")
+        log.record(
+            sessionID: session,
+            call: .init(kind: .cd(from: "/", to: "/w"), sessionID: session.rawValue),
+            environment: container, at: at)
+        var seen: [HydrashellEvent] = []
+        log.addObserver(for: session) { change in
+            if case .upserted(let rows) = change { seen += rows }
+        }
+        let landed = log.recordKernelGate(events: [
+            gate(.exec, target: "/usr/bin/touch", seq: 1),
+            gate(.write, verdict: .wouldDeny, seq: 2),
+        ])
+        #expect(landed.count == 2)
+        #expect(seen.map(\.id) == landed.map(\.id))
+        let rows = log.events(for: session)
+        #expect(rows.map(\.kind) == [.cd, .kernel, .kernel])
+        #expect(rows.map(\.environment) == [container, container, container])
+        #expect(Set(rows.map(\.id)).count == 3)
+        #expect(log.total(for: session, kind: .kernel) == 2)
+        #expect(log.total(for: session) == 3)
+        #expect(log.environments(for: session) == [container])
+    }
+
+    /// Per-session filtering: each row files under the session the gate attributed it to, and an
+    /// event the host could not attribute has no timeline to land in.
+    @MainActor
+    @Test func kernelEventsFileUnderTheirOwnSession() {
+        let other = SessionID(rawValue: "s2")
+        let log = HydrashellEventLog()
+        let landed = log.recordKernelGate(events: [
+            gate(.write, target: "/w/1", session: session),
+            gate(.write, target: "/w/2", session: other, container: "nucleic-s2"),
+            HydrangeaGateEvent(
+                containerID: "nucleic-s1", sessionID: nil, kind: .exec, target: "/bin/sh",
+                verdict: .observed, timestamp: at, seq: 3, pid: 1, command: "sh"),
+        ])
+        #expect(landed.count == 2)
+        #expect(log.events(for: session).map(\.summary) == ["write /w/1"])
+        #expect(log.events(for: other).map(\.summary) == ["write /w/2"])
+        #expect(log.events(for: other)[0].environment == HydrashellEnvironment.container(name: "nucleic-s2"))
+    }
+
+    @MainActor
+    @Test func kernelRowsShareTheBoundedRing() {
+        let log = HydrashellEventLog(capacity: 3)
+        log.recordKernelGate(events: (1...10).map { gate(.write, target: "/w/\($0)", seq: UInt64($0)) })
+        #expect(log.events(for: session).map(\.summary) == ["write /w/8", "write /w/9", "write /w/10"])
+        // Lifetime totals survive the trim, like the shell kinds'.
+        #expect(log.total(for: session, kind: .kernel) == 10)
+    }
+
+    /// The viewer's filter: `kernel` is its own kind in its own group, so "Only kernel gate" hides
+    /// every shell kind and the shell groups never offer it.
+    @Test func kernelKindHasItsOwnFilterGroup() {
+        #expect(HydrashellEvent.Kind.kernel.group == .kernel)
+        #expect(HydrashellEvent.Kind.kernel.carriesPayload == false)
+        #expect(HydrashellEvent.Kind.allCases.filter { $0.group == .kernel } == [.kernel])
+        for group in HydrashellEvent.Kind.Group.allCases where group != .kernel {
+            #expect(HydrashellEvent.Kind.allCases.filter { $0.group == group }.contains(.kernel) == false)
+        }
+        #expect(HydrashellEvent.Kind.Group.kernel.label == "Kernel gate")
+        #expect(HydrashellEvent.Kind.kernel.label == "Kernel events")
+    }
+
+    /// Remote viewers get summary-only kernel rows: the wire has no kernel tag, but a refusal is
+    /// still recognizable from its summary.
+    @Test func remoteKernelRowsKeepTheirVerdict() {
+        #expect(RemoteHydrashellFeed.kernelDetails(summary: "denied write /w/a").kernelVerdict == .denied)
+        #expect(RemoteHydrashellFeed.kernelDetails(summary: "would deny write /w/a").kernelVerdict == .wouldDeny)
+        #expect(RemoteHydrashellFeed.kernelDetails(summary: "exec /bin/ls").kernelVerdict == .observed)
+        let local = HydrashellEventLog.projectKernelGate(
+            seq: 1, sessionID: session, gate: gate(.write, verdict: .denied))
+        #expect(ShellViewDetails(local.details) == .unknown)
+    }
 }
 
 /// The durable half of the feed (docs/HYDRASHELL.md §9.4): rows written through `HydrashellEventPersisting`
@@ -604,6 +757,37 @@ import Testing
         #expect(kept.compactMap(\.preview) == ["1111111111", "2222222222"])
         // The payload sweep is a global budget, so it also took the payload-free rows below them.
         #expect(kept.count == 2)
+    }
+
+    /// Kernel rows persist through the same table — the gate facts ride in the `details` JSON — and
+    /// come back with their verdict, container and counts intact.
+    @Test func restoresKernelGateRows() async throws {
+        let db = try store()
+        let first = log(db, launch: "run-1")
+        cd(first, "/a")
+        first.recordKernelGate(events: [
+            HydrangeaGateEvent(
+                containerID: "nucleic-s1", sessionID: session, kind: .write, target: "/w/a.txt",
+                verdict: .denied, timestamp: Date(timeIntervalSince1970: 1_700_000_000), seq: 9,
+                pid: 42, command: "touch", writeOperation: .unlink)
+        ])
+        await first.flush()
+
+        let second = log(db, launch: "run-2")
+        await second.hydrate(sessionID: session)
+        let rows = second.events(for: session)
+        #expect(rows.map(\.kind) == [.cd, .kernel])
+        let kernel = rows[1]
+        #expect(kernel.summary == "denied write /w/a.txt")
+        #expect(kernel.kernelVerdict == .denied)
+        #expect(kernel.environment == HydrashellEnvironment.container(name: "nucleic-s1"))
+        #expect(
+            kernel.details
+                == .kernel(
+                    gate: "write", target: "/w/a.txt", verdict: "denied", command: "touch", pid: 42,
+                    operation: "unlink", port: nil, guestSeq: 9))
+        #expect(second.total(for: session, kind: .kernel) == 1)
+        #expect(second.environments(for: session).contains(.container(name: "nucleic-s1")))
     }
 
     /// No store — the pre-existing behavior, unchanged: a live ring and nothing on disk.

@@ -2,15 +2,15 @@ import Foundation
 import Network
 import SwiftUI
 import NucleicLiveViews
-import NucleicProtocol
-import NucleicTailnet
+import HydrangeaProtocol
+import HydrangeaTailnet
 #if canImport(UIKit)
 import UIKit
 #endif
 
 /// On the phone there's no app-side `SessionSummary` view-model to collide with, so the wire
 /// type *is* the model. Alias it under the host's name so the shared vocabulary reads the same.
-typealias WireSessionSummary = NucleicProtocol.SessionSummary
+typealias WireSessionSummary = HydrangeaProtocol.SessionSummary
 
 /// The phone's single source of UI state — a pure projection of the host (UX_IOS §1.2). Owns
 /// the `SyncClient`, reflects connectivity truth, and exposes the session list + the open

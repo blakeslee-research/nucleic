@@ -1,6 +1,6 @@
 import Foundation
 import HydrangeaProjectionStore
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// A worker's projected lifecycle. Per design §10.3, the owner must stamp
 /// `SessionStatus.queued` into every prepared or parked worker's published summary.
@@ -165,7 +165,7 @@ public struct NucleicWorkerProgress: Sendable, Equatable {
         if monitoring > 0 { parts.append("\(monitoring) monitoring") }
         if done > 0 { parts.append("\(done) done") }
         if failed > 0 { parts.append("\(failed) failed") }
-        return parts.isEmpty ? "no workers" : parts.joined(separator: " · ")
+        return parts.isEmpty ? "no subagents" : parts.joined(separator: " · ")
     }
 
     public init(workers: [NucleicWorkerNode]) {

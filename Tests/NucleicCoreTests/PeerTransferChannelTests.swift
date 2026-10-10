@@ -1,7 +1,11 @@
 import Foundation
 import Testing
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaCore
+import HydrangeaMesh
+import HydrangeaTestSupport
 
+@testable import HydrangeaTransfer
 @testable import NucleicCore
 
 /// Mesh P5 — the source-side driver: a real `PeerClient` transfer channel driving a
@@ -149,7 +153,7 @@ import NucleicProtocol
         let destRoot = (destContainer as NSString).appendingPathComponent("repo")
         try FileManager.default.createDirectory(atPath: destContainer, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(atPath: destContainer) }
-        try await GitRunner().checked(["clone", repo.root, destRoot], in: destContainer)
+        try await NucleicCore.GitRunner().checked(["clone", repo.root, destRoot], in: destContainer)
         let destProject = Project(id: .generate(), name: "dest", rootPath: destRoot, defaultBranch: "main", createdAt: now)
         let destStore = try GRDBMetadataStore(path: nil)
         try await destStore.saveProject(destProject)

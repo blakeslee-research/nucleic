@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import NucleicCore
+import HydrangeaCore
 
 /// A renderer-neutral snapshot of one inline Markdown run. SwiftUI's `Text` and
 /// Foundation's `AttributedString` are deliberately not archived: neither is a stable on-disk

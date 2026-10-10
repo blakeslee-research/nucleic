@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 // The pure half of how a tool call presents itself in the transcript: what it's called, the
 // one-line gist of what it was asked to do, and how to read its result. No SwiftUI, so it builds

@@ -392,6 +392,12 @@ between a Mac host and a runner.
 
 ### 4.1 Mesh remote environments — planned (added 2026-07-29)
 
+*(Platform decision 2026-10-08: the container and VM engines and these leases move into the
+Hydrangea SDK, with Linux hosts serving workspaces as KVM microVMs on the hydrangeaOS kernel and
+Windows hosts through a Hyper-V utility VM. Leases carry the owning session's kernel-gate policy,
+and their trace events flow back to that session. The phasing below is unchanged; see
+[HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md) C1, C4 and C5.)*
+
 The tiering above is *local*: what one host can virtualize on its own silicon. The mesh adds
 the missing axis — **an agent on any mesh member can lease an environment on any other member**,
 run as a remote container/VM, whenever its own host cannot provide the class or architecture

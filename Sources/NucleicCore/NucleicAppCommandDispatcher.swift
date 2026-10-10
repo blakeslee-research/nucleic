@@ -1,6 +1,6 @@
 import Foundation
 import NucleicProjection
-import NucleicProtocol
+import HydrangeaProtocol
 
 // MARK: - Outbound events
 

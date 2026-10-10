@@ -1,6 +1,6 @@
 import Foundation
 import HydrangeaProjectionStore
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Product half of unified-projection readiness, advertised at `com.nucleic.projection`.
 public struct NucleicPeerFacet: Sendable, Codable, Equatable {

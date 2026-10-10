@@ -1,6 +1,6 @@
 import HydrangeaProjectionStore
 import NucleicProjection
-import NucleicProtocol
+import HydrangeaProtocol
 import Testing
 
 @Suite("Nucleic projection fold")

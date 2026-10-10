@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 enum TranslationEffort {
     static let supported = Set(["none", "low", "medium", "high", "xhigh", "max"])

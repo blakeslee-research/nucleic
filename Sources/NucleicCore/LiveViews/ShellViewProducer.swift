@@ -1,6 +1,7 @@
 import Foundation
 import NucleicLiveViews
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaNode
 
 /// Streams one session's hydrashell log as `com.nucleic.view.shell` (docs/REMOTE_LIVE_VIEWS.md
 /// §6.1): a `replace` snapshot of the newest tail, then `append` deltas of exactly the rows that
@@ -440,6 +441,10 @@ extension ShellViewDetails {
             self = .dropped(count: count)
         case .policy(let lever, let value, let action, let note):
             self = .policy(lever: lever, value: value, action: action, note: note)
+        // Remote viewers get summary-only kernel rows until the platform plan's C3 trace model
+        // replaces this feed (a wire tag for the structured gate facts isn't worth adding first).
+        case .kernel:
+            self = .unknown
         }
     }
 }

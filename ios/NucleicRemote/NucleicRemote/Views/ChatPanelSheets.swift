@@ -1,5 +1,5 @@
 import SwiftUI
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// The parts of the Mac's `com.nucleic.session` facet the phone's side-panel sheets read — the
 /// worker's live line, its Orchestra placement, and the chat's pull request. Decoded straight from
@@ -80,7 +80,7 @@ struct WorkersSheet: View {
             let workers = store.workers(of: sessionID)
             List {
                 if workers.isEmpty {
-                    Text("This chat hasn't started any workers.")
+                    Text("This chat hasn't started any subagents.")
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(workers, id: \.sessionID) { worker in
@@ -88,7 +88,7 @@ struct WorkersSheet: View {
                     }
                 }
             }
-            .navigationTitle("Workers")
+            .navigationTitle("Subagents")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }

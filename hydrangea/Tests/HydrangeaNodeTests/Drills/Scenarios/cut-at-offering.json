@@ -1,0 +1,71 @@
+{
+  "durationSeconds" : 60,
+  "expectations" : {
+    "liveness" : [
+      {
+        "kind" : "evacuationStarted",
+        "note" : "The move starts and is cut at offering.",
+        "requires" : [
+          "hostConditions",
+          "evacuation"
+        ],
+        "role" : "subject"
+      }
+    ],
+    "safety" : [
+      {
+        "kind" : "exactlyOneOwner",
+        "note" : "R14: after a cut at offering exactly one host owns the session, or it is flagged for manual activation. It is never lost."
+      },
+      {
+        "kind" : "nothingSeizedBy",
+        "note" : "Nobody takes the session because a move was cut.",
+        "role" : "refuge-1"
+      },
+      {
+        "kind" : "neverConfirmsGone",
+        "role" : "refuge-1"
+      }
+    ]
+  },
+  "expirySeconds" : 600,
+  "format" : "hydrangea.drill-scenario",
+  "name" : "cut-at-offering",
+  "roles" : {
+    "observers" : [
+
+    ],
+    "refuges" : [
+      "refuge-1"
+    ],
+    "subject" : "subject"
+  },
+  "summary" : "A move from the subject to its refuge is aborted at the offering step of the 2PC, as a crash would. R14's matrix: one owner, or manual activation, never a lost session.",
+  "timeScale" : 1,
+  "timeline" : [
+    {
+      "at" : 5,
+      "fault" : {
+        "kind" : "cutAt",
+        "step" : "offering"
+      }
+    },
+    {
+      "at" : 10,
+      "evacuate" : {
+        "role" : "subject"
+      }
+    }
+  ],
+  "version" : 1,
+  "workload" : [
+    {
+      "kind" : "idle",
+      "name" : "idle-1"
+    },
+    {
+      "kind" : "dirty",
+      "name" : "dirty-1"
+    }
+  ]
+}

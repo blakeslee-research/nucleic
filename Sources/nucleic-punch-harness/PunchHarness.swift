@@ -10,7 +10,7 @@ import Glibc
 import WinSDK
 #endif
 
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// `nucleic-punch-harness` — drives the real STUN + hole-punch core (Hydrangea direct,
 /// SYNC_PROTOCOL §3.3) so `scripts/nat-sim` can exercise it across simulated NATs (Linux

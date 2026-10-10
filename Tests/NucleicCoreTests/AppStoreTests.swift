@@ -1,5 +1,10 @@
 import Foundation
 import Testing
+import HydrangeaCore
+import HydrangeaMesh
+import HydrangeaTransfer
+import HydrangeaNode
+import HydrangeaTestSupport
 
 @testable import NucleicCore
 
@@ -670,7 +675,7 @@ struct AppStoreTests {
         #expect(blocked.blockingApprovalCount == 1)  // …but the user answers it here
         #expect(blocked.workerAttentionCount == 1)
         #expect(blocked.needsAttention)  // the amber wash + pause icon the sidebar draws
-        #expect(blocked.statusLabel == "Worker Needs Approval")  // instead of "Running"
+        #expect(blocked.statusLabel == "Subagent Needs Approval")  // instead of "Running"
 
         // A fresh supervisor event rebuilds its raw summary. The derived worker alarm must be
         // reapplied rather than reset to zero until that worker is actually answered.
@@ -771,7 +776,7 @@ struct AppStoreTests {
         #expect(quiet.workerApprovalCount == 0)
         #expect(quiet.workerAttentionCount == 0)
         #expect(quiet.needsAttention == false)
-        #expect(quiet.statusLabel != "Worker Needs You")
+        #expect(quiet.statusLabel != "Subagent Needs You")
         // …and no audible cue was raised for a block the user can't reach.
         #expect(alarmEdges.get().contains(true) == false)
 

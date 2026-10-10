@@ -24,6 +24,20 @@
 >    placeholder generation 1, and a lower generation never advances a head (SHARDING §10). So a
 >    session's first generation is 1, and existing rows back-fill to 1 (§4.1, §4.3).
 
+> **Platform decisions (2026-10-08).** These extend the decisions above; see
+> [HYDRANGEA_PLATFORM_PLAN.md](../hydrangea/docs/HYDRANGEA_PLATFORM_PLAN.md) B4–B7.
+> - **Warm standby for every live session** whenever an always-on or AC peer can hold the
+>   project (per-project opt-out). The standby keeps the worktree lane, transcript and latest
+>   step checkpoint live, and promotes by claiming generation+1 under the fence.
+> - **Two detection tiers** replace `T_dead` (45 s) as the only mode: about 2–5 s in general, and
+>   sub-second on qualifying low-latency direct paths (same LAN or wired, measured RTT/jitter,
+>   both ends on AC). Promotion after detection is millisecond-scale. `T_dead` remains the
+>   fallback for sessions with no standby.
+> - **Redo policy:** the standby re-runs the interrupted step automatically unless the trace shows
+>   it reached the network or wrote outside the worktree; then it asks the owner.
+> - **Open:** decision 5 keeps automatic failover opt-in. The platform plan proposes turning it
+>   on for standby-covered sessions; that is not yet decided.
+
 > **Status (2026-07-13): design draft; nothing built.** This doc specifies automatic failover
 > of live agent sessions across the Hydrangea mesh: when the host/runner that owns a running
 > session goes offline, another eligible host reconstructs and resumes that session from the
@@ -737,10 +751,10 @@ to committed+pushed state.
 >   section (`ResuscitationSection`). It groups the candidate ledger by Mac, shows only Macs not
 >   connected right now, asks the relay about each Mac when it appears (with "Check Again"), and
 >   enables "Resuscitate on This Mac…" only on `hostAbsent` with a complete mirror and the
->   project present. The confirmation says what continues and what is lost. Not yet done: the
->   per-project opt-out (decision 5; eligibility passes `optedOut: false` until the owner
->   publishes it) and "Resuscitated from" wording on the arrived row, which still reads
->   "Arrived from".
+>   project present. The confirmation says what continues and what is lost. The per-project
+>   opt-out (decision 5) and the "Resuscitated from" wording, which this step first left undone
+>   (eligibility passed `optedOut: false`; the arrived row read "Arrived from"), shipped on
+>   2026-10-08: see "Ship tail" below.
 > - *Step 6 done (in-process).* `ResuscitationLoopbackTests` runs two Macs in one process over
 >   real parts: Mac A's chat (committed, staged, unstaged and untracked work) is captured into a
 >   real shard store; Mac B, a clone holding only `main`, rebuilds it through the resuscitator,
@@ -748,6 +762,39 @@ to committed+pushed state.
 >   for byte, B owns it at generation 2 and publishes that stamp, and A, coming back, steps down
 >   to "Moved to" B. The real drill mesh (`sudden-death` with killed processes, AGENT_EVACUATION
 >   R19) is still separate work, as is the resume test (decision 6), which gates shipping.
+> - *Ship tail (2026-10-08): the opt-out and the wording are done; the resume test and the
+>   sudden-death drill remain.*
+>   - *Opt-out (decision 5).* `Project.resuscitationOptOut` (default false: rescuable), stored in
+>     a new `project.resuscitation_opt_out` column (GRDB v56) and set by the "Let other Macs
+>     resuscitate this project's chats" toggle in the project settings sheet. There is no
+>     `canBeResuscitated` field on the wire; the marker a peer reads is the ownership stamp on
+>     `SessionSummary` (decision 2), so the opt-out is expressed by withholding it:
+>     `AppStore.publishedOwnership(for:)` returns nil for a session in an opted-out project, and
+>     `setProjectResuscitationOptOut` republishes the project's live sessions at once. A connected
+>     peer's ledger then drops the candidate (`reconcile` removes a session whose summary lost its
+>     stamp) and no peer offers Resuscitate for it. No wire or twinned type changed. The same
+>     setting also makes `resuscitationEligibility` return `.optedOut` for a peer session in a
+>     project this Mac opted out, so that Mac won't rebuild it either. **Per host:** the flag
+>     lives on each Mac's own project row, so it governs what *this* Mac advertises and rebuilds;
+>     it is not synced, and a peer's setting never changes what this Mac publishes. Withdrawing
+>     the stamp also withdraws the owner's promise to step down when outranked (decision 2 ties
+>     them), which is moot: nobody can claim a session that is not a candidate. Transfers are
+>     cooperative and unaffected. A candidate a peer already holds while that peer is
+>     disconnected stays until it reconnects, as for any ledger entry.
+>   - *"Resuscitated from" wording.* `Session.arrivedByResuscitation` (GRDB v56
+>     `session.arrived_by_resuscitation`) is set at activation when the transfer ID carries the
+>     resuscitator's `resuscitate-` prefix (`ResuscitationProvenance`, in
+>     `AppStore+Resuscitation.swift`; a Mac-local marker, no wire field changed). Aligned: the
+>     sidebar arrival tooltip (`RootView`), the activity-feed headline (`ActivityFeedView`; the
+>     event keeps kind `transferredIn` and carries `detail: "resuscitated"`, so older builds
+>     still render the row as "Arrived from"), the network-activity line ("Resuscitated here")
+>     and the transfer diagnostics line the Mesh Viewer lists. The shape matches "Moved to
+>     <host>". iOS and peer mirrors keep "Arrived from", since the marker is not on the wire.
+>     No separate transcript marker or notification exists for an arrival today, so nothing
+>     else needed aligning.
+>   - *Still open:* the resume test (decision 6; needs the owner logged in to `claude` on a
+>     Mac; a containerised version is covered by the F4 spike) and the `sudden-death` drill on a
+>     real drill mesh (the F5 harness).
 >
 > **Update 2026-10-05.** Item 1 is in progress, in parallel with AGENT_EVACUATION E1–E4
 > (decision 1). Item 2 now includes SHARDING phase 4 (decision 3), and the resume spike

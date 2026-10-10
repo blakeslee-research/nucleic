@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// The Intelligence rail's state and preview on the phone (SYNC_PROTOCOL §5.2).
 ///
@@ -137,7 +137,7 @@ extension RemoteStore {
             defaultLevel: 3,
             orchestraDisplayName: "Orchestra",
             orchestraBlurb:
-                "Max, plus managed workers: the work fans out in parallel and one "
+                "Max, plus managed subagents: the work fans out in parallel and one "
                 + "supervisor pulls the results together. Nucleic Control projects only.",
             orchestraAvailable: true)
     }

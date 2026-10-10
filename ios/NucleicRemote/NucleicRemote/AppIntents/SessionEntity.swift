@@ -1,5 +1,5 @@
 import AppIntents
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// A Nucleic agent session exposed to Siri / Shortcuts / Spotlight (docs/APP_INTENTS_OPPORTUNITIES
 /// §4.6). Backed by the host's `SessionSummary` projection the phone already holds; the entity id

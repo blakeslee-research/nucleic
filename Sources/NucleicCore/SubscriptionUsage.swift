@@ -1,5 +1,6 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaCore
 
 #if canImport(FoundationNetworking)
 import FoundationNetworking

@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// The live-view namespaces Nucleic serves over Hydrangea (docs/REMOTE_LIVE_VIEWS.md §5.2).
 /// Hydrangea only checks their grammar; what each one means is decided here and in the host's

@@ -1,7 +1,10 @@
 import SwiftUI
 import AppKit
 import NucleicCore
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaCore
+import HydrangeaMesh
+import HydrangeaNode
 
 // MARK: - Shared settings vocabulary
 

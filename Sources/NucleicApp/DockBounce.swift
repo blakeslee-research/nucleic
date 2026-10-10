@@ -1,5 +1,6 @@
 import AppKit
 import NucleicCore
+import HydrangeaMesh
 
 /// Bounces the app's Dock icon to call the user back to a chat that has needed them for a
 /// while. `AppStore` tracks *which* chats are blocked-and-unviewed and calls `setPending(_:)`

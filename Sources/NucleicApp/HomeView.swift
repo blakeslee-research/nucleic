@@ -1,7 +1,7 @@
 import SwiftUI
 import Foundation
 import NucleicCore
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// The home dashboard shown when no chat is selected: a greeting, activity and streak,
 /// a composer, and rollup stats alongside subscription usage.

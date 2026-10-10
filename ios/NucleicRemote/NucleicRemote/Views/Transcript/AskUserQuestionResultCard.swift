@@ -1,5 +1,5 @@
 import SwiftUI
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Pretty rendering of a *completed* `AskUserQuestion` tool call — the phone echo of the Mac's
 /// `AskUserQuestionResultCard`. Once the user has answered, the raw "AskUserQuestion {…}" card reads

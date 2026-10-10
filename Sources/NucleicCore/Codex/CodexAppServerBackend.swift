@@ -39,14 +39,20 @@ public actor CodexAppServerBackend: AgentBackend {
         /// Interactive approval policy passed to `thread/start`.
         public var approvalPolicy: String
         public var now: @Sendable () -> Date
+        /// A4 step boundaries (`CodexStepBoundary`): emit `stepStarted`/`stepCompleted` from item
+        /// starts and the tailed rollout, and honor `pauseAtNextStep()`. Off by default until B2's
+        /// real-CLI end-to-end; it also needs the rollout to be readable from this process.
+        public var stepBoundaries: Bool
 
         public init(
             executable: String = "codex",
             clientName: String = "Nucleic",
             clientVersion: String = "0.1",
             approvalPolicy: String = "on-request",
-            now: @escaping @Sendable () -> Date = { Date() }
+            now: @escaping @Sendable () -> Date = { Date() },
+            stepBoundaries: Bool = false
         ) {
+            self.stepBoundaries = stepBoundaries
             self.executable = executable
             self.clientName = clientName
             self.clientVersion = clientVersion
@@ -114,6 +120,17 @@ public actor CodexAppServerBackend: AgentBackend {
     /// The in-flight turn's id, needed for `turn/interrupt`.
     private var currentTurnID: String?
     public private(set) var backendSessionID: String?
+    /// A4 step state for the live turn; nil unless `Configuration.stepBoundaries` is on and the
+    /// thread's rollout is readable here.
+    private var stepTracker: CodexStepBoundary.Tracker?
+    private var stepRun: RunSpec?
+    private var stepRolloutPath: String?
+    private var stepRolloutReader: CodexStepBoundary.LineReader?
+    private var stepRolloutTail: Task<Void, Never>?
+    /// The `pauseAtNextStep()` caller, resumed with the checkpoint once the process is gone.
+    private var stepPauseWaiter: CheckedContinuation<AgentStepCheckpoint, Error>?
+    /// The checkpoint of a turn killed at a durable boundary; such a turn emits no `runFinished`.
+    private var stepCheckpoint: AgentStepCheckpoint?
 
     public init(
         configuration: Configuration = Configuration(),
@@ -564,6 +581,9 @@ public actor CodexAppServerBackend: AgentBackend {
                         toolNames: [],
                         nativeTranscriptPath: thread["path"]?.stringValue)),
                 nativeType: "thread/start")
+            if configuration.stepBoundaries {
+                startStepTracking(run: run, rolloutPath: thread["path"]?.stringValue)
+            }
 
             // Populate account usage after the session's authoritative opening event.
             // Notifications only describe changes, so a new app-server process may otherwise
@@ -651,6 +671,11 @@ public actor CodexAppServerBackend: AgentBackend {
                     #endif
                     emit(decoded.kind, nativeType: decoded.nativeType)
                 }
+                if var tracker = stepTracker {
+                    let steps = tracker.notification(method: note.method, params: note.params)
+                    stepTracker = tracker
+                    for kind in steps { emit(kind, nativeType: note.method) }
+                }
                 switch note.method {
                 case "turn/completed":
                     let status = (note.params["turn"] ?? note.params)["status"]?.stringValue
@@ -665,10 +690,15 @@ public actor CodexAppServerBackend: AgentBackend {
                 if sawTerminal { break }
             }
 
+            // A4: settle whatever the rollout made durable before the turn's end is reported.
+            readRolloutTail()
             // 7. The notification stream ran dry without a terminal turn event → the process
             //    exited mid-turn. Classify like Claude does (ADAPTERS §1.5).
             if !sawTerminal {
-                if interruptRequested {
+                if stepCheckpoint != nil {
+                    // A4 pause: we killed it at a durable step boundary. Not an error and not an
+                    // ending; the turn is parked and emits no `runFinished`.
+                } else if interruptRequested {
                     outcome = .interrupted
                 } else if terminating {
                     outcome = .completed
@@ -683,7 +713,7 @@ public actor CodexAppServerBackend: AgentBackend {
                 }
             }
 
-            finishRun(outcome: outcome)
+            if stepCheckpoint == nil { finishRun(outcome: outcome) }
             stderrTask.cancel()
             await approvals.cancelOutstanding(reason: "Run ended")
             await teardownTurn()
@@ -692,7 +722,12 @@ public actor CodexAppServerBackend: AgentBackend {
             // A deliberate stop (interrupt/shutdown) can abort an in-flight request — settle
             // the run cleanly. Any other error is a genuine failure; throw so SessionController
             // synthesizes the terminal error + runFinished (matching ClaudeCodeBackend §1.5).
-            if interruptRequested || terminating {
+            if stepCheckpoint != nil {
+                // A4 pause: the kill at the step boundary aborted an in-flight request. Parked.
+                await approvals.cancelOutstanding(reason: "Run paused at a step boundary")
+                await teardownTurn()
+                continuation.finish()
+            } else if interruptRequested || terminating {
                 if !sawRunFinished {
                     finishRun(outcome: interruptRequested ? .interrupted : .completed)
                 }
@@ -777,6 +812,98 @@ public actor CodexAppServerBackend: AgentBackend {
         }
         currentTurnID = nil
         fileChangePathsByItem.removeAll()
+        settleStepPause()
+    }
+
+    // MARK: - A4 step boundaries (CodexStepBoundary)
+
+    public nonisolated var supportsStepBoundaries: Bool { configuration.stepBoundaries }
+
+    /// Arm a pause at the next durable `function_call_output` and wait until the app-server has
+    /// been killed there. The run's stream then ends with no `runFinished`.
+    public func pauseAtNextStep() async throws -> AgentStepCheckpoint {
+        guard configuration.stepBoundaries else {
+            throw BackendError.unsupported("Codex step boundaries are off for this backend")
+        }
+        guard handle != nil, stepTracker != nil, stepPauseWaiter == nil else {
+            throw BackendError.notRunning
+        }
+        return try await withCheckedThrowingContinuation { waiter in
+            stepPauseWaiter = waiter
+            stepTracker?.pauseArmed = true
+        }
+    }
+
+    /// Begin tailing the thread's rollout from its current end. Without a rollout this process
+    /// can read, step tracking stays off for the turn (no step would ever be durable here).
+    private func startStepTracking(run: RunSpec, rolloutPath: String?) {
+        guard let rolloutPath, FileManager.default.isReadableFile(atPath: rolloutPath) else {
+            return
+        }
+        let size = ((try? FileManager.default.attributesOfItem(atPath: rolloutPath))?[.size]
+            as? NSNumber)?.uint64Value ?? 0
+        stepTracker = CodexStepBoundary.Tracker()
+        stepRun = run
+        stepCheckpoint = nil
+        stepRolloutPath = rolloutPath
+        stepRolloutReader = CodexStepBoundary.LineReader(startingAt: size)
+        stepRolloutTail = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: CodexStepBoundary.pollInterval)
+                await self?.readRolloutTail()
+            }
+        }
+    }
+
+    /// Read whatever the rollout gained since the last poll and feed it to the tracker. When an
+    /// armed pause lands on a durable output, cut the checkpoint and kill the app-server there.
+    private func readRolloutTail() {
+        guard var tracker = stepTracker, var reader = stepRolloutReader,
+            let path = stepRolloutPath, let file = FileHandle(forReadingAtPath: path)
+        else { return }
+        defer { try? file.close() }
+        guard (try? file.seek(toOffset: reader.offset)) != nil,
+            let chunk = try? file.readToEnd(), !chunk.isEmpty
+        else { return }
+        var parked = false
+        for (line, endOffset) in reader.consume(chunk) where !parked {
+            let (events, landed) = tracker.rolloutLine(line, endOffset: endOffset)
+            for kind in events { emit(kind, nativeType: "rollout") }
+            parked = landed
+        }
+        stepTracker = tracker
+        stepRolloutReader = reader
+        guard parked, stepCheckpoint == nil, let sessionID, let run = stepRun,
+            let checkpoint = tracker.checkpoint(
+                sessionID: sessionID, threadID: currentThreadID ?? backendSessionID ?? "",
+                turnID: currentTurnID, rolloutPath: path, run: run,
+                createdAt: configuration.now())
+        else { return }
+        stepCheckpoint = checkpoint
+        stepRolloutTail?.cancel()
+        // F4: kill, not `turn/interrupt` (which writes a `<turn_aborted>` message into the thread).
+        handle?.sendSignal(SIGKILL)
+        handle?.forceCloseStreams()
+    }
+
+    /// Turn teardown: hand the waiter its checkpoint (or `notRunning` when the turn ended before
+    /// a boundary) and drop the turn's step state.
+    private func settleStepPause() {
+        stepRolloutTail?.cancel()
+        stepRolloutTail = nil
+        if let waiter = stepPauseWaiter {
+            stepPauseWaiter = nil
+            if let stepCheckpoint {
+                waiter.resume(returning: stepCheckpoint)
+            } else {
+                waiter.resume(throwing: BackendError.notRunning)
+            }
+        }
+        stepTracker = nil
+        stepRun = nil
+        stepRolloutPath = nil
+        stepRolloutReader = nil
+        stepCheckpoint = nil
     }
 
     #if os(macOS)

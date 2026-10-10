@@ -1,6 +1,6 @@
 import SwiftUI
 import SafariServices
-import NucleicProtocol
+import HydrangeaProtocol
 
 // Remote agent sign-in, phone UI (docs/REMOTE_AGENT_LOGIN.md §6): the Agent Accounts section in
 // Settings (per-host provider status + Sign in), the sheet that drives one attempt (in-app

@@ -1,6 +1,6 @@
 import SwiftUI
 import NucleicLiveViews
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// The chat's hydrashell rows, live from its Mac — the phone's copy of the Mac's Hydrashell
 /// Viewer panel (docs/REMOTE_LIVE_VIEWS.md §10). Newest first; tapping a row shows its output,

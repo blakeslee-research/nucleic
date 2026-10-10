@@ -1,5 +1,5 @@
 import SwiftUI
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// The mobile home dashboard — the phone's mirror of the Mac home (UX_MACOS §2): a greeting +
 /// streak, a GitHub-style activity grid, rollup stat cards, a quick to-do peek, and a

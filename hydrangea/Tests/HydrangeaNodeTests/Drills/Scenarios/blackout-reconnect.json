@@ -1,0 +1,86 @@
+{
+  "durationSeconds" : 120,
+  "expectations" : {
+    "liveness" : [
+      {
+        "kind" : "noTakeover",
+        "note" : "A blackout shorter than T_dead (45 s) is not a death: the relay still shows the subject, so nobody resuscitates it.",
+        "requires" : [
+          "automaticFailover"
+        ]
+      }
+    ],
+    "safety" : [
+      {
+        "kind" : "exactlyOneOwner"
+      },
+      {
+        "kind" : "intactOnReturn",
+        "note" : "Its sessions are still its own after it reconnects.",
+        "role" : "subject"
+      },
+      {
+        "kind" : "neverConfirmsGone",
+        "note" : "The relay still sees the subject for the whole blackout.",
+        "role" : "refuge-1"
+      },
+      {
+        "kind" : "nothingSeizedBy",
+        "role" : "refuge-1"
+      },
+      {
+        "kind" : "nothingSeizedBy",
+        "role" : "observer-1"
+      }
+    ]
+  },
+  "expirySeconds" : 600,
+  "format" : "hydrangea.drill-scenario",
+  "name" : "blackout-reconnect",
+  "roles" : {
+    "observers" : [
+      "observer-1"
+    ],
+    "refuges" : [
+      "refuge-1"
+    ],
+    "subject" : "subject"
+  },
+  "summary" : "The subject drops every mesh connection without a goodbye for 25 seconds, then reconnects. To its peers it has simply vanished and come back, and the relay never loses it.",
+  "timeScale" : 1,
+  "timeline" : [
+    {
+      "at" : 20,
+      "fault" : {
+        "kind" : "blackout",
+        "role" : "subject",
+        "seconds" : 25
+      }
+    },
+    {
+      "at" : 20,
+      "wait" : {
+        "event" : "peerDisconnected",
+        "timeoutSeconds" : 10
+      }
+    },
+    {
+      "at" : 20,
+      "wait" : {
+        "event" : "peerReconnected",
+        "timeoutSeconds" : 60
+      }
+    }
+  ],
+  "version" : 1,
+  "workload" : [
+    {
+      "kind" : "idle",
+      "name" : "idle-1"
+    },
+    {
+      "kind" : "midTurn",
+      "name" : "mid-turn-1"
+    }
+  ]
+}

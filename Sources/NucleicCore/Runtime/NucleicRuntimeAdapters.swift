@@ -1,0 +1,65 @@
+import Foundation
+
+// Nucleic's implementations of the SDK runtime-host ports (hydrangea/docs/HYDRANGEA_RUNTIME_PORT.md
+// §3, checklist step 6), one concern per file in this directory:
+//
+//   approvals          this file                      ApprovalCoordinator, NucleicApprovalPolicyAdapter
+//   credentials        NucleicCredentialPort          the Claude broker and the host Codex login
+//   workspace exec     NucleicWorkspaceExec           ProcessHost, ContainerManager, ContainerControlPlane
+//   tool endpoint      NucleicToolEndpoint            ApprovalServerRegistry, MCPApprovalServer
+//   supervision        NucleicProcessSupervision      ProcessStallMonitor and the handle escalation
+//   edit gate          ConflictCoordinator            conforms in ConflictCoordinator.swift
+//
+// `NucleicRuntimeHost` (NucleicRuntimeHost.swift) composes them, and `AppStore` holds one. Nothing
+// passes it to the backends yet: they keep their direct calls until A2 swaps them over one concern at
+// a time.
+
+/// The coordinator already has the broker's exact shape; its `ResolveOutcome` is the SDK type.
+extension ApprovalCoordinator: HydrangeaApprovalBroker {}
+
+/// Nucleic's approval policy behind the SDK port: risk from `RiskClassifier`, explicit-decision
+/// calls from `NucleicApprovalPolicy`. The port's `shouldAutoApprove` then agrees with
+/// `NucleicApprovalPolicy.shouldAutoApprove` call for call.
+public struct NucleicApprovalPolicyAdapter: HydrangeaApprovalPolicy {
+    public init() {}
+
+    public func risk(toolName: String, input: JSONValue) -> Risk {
+        RiskClassifier.classify(toolName: toolName, input: input)
+    }
+
+    public func requiresExplicitUserDecision(toolName: String, input: JSONValue) -> Bool {
+        NucleicApprovalPolicy.requiresExplicitUserDecision(toolName: toolName, input: input)
+    }
+}
+
+/// The per-session approval brokers behind `HydrangeaRuntimeHost.approvals(for:)`: one fresh
+/// ``ApprovalCoordinator`` per session, created on first use, which is today's one coordinator per
+/// backend instance. A session's broker lives until `discard`, so the second `approvals(for:)` for a
+/// session reaches the same waiters the first one parked.
+public final class NucleicApprovalBrokers: @unchecked Sendable {
+    private let lock = NSLock()
+    private var bySession: [SessionID: ApprovalCoordinator] = [:]
+    private let make: @Sendable () -> ApprovalCoordinator
+
+    public init(make: @escaping @Sendable () -> ApprovalCoordinator = { ApprovalCoordinator() }) {
+        self.make = make
+    }
+
+    public func broker(for session: SessionID) -> ApprovalCoordinator {
+        lock.withLock {
+            if let existing = bySession[session] { return existing }
+            let coordinator = make()
+            bySession[session] = coordinator
+            return coordinator
+        }
+    }
+
+    /// The session ended: drop its broker. Anything still parked on it should have been settled
+    /// with `cancelOutstanding` first.
+    public func discard(_ session: SessionID) {
+        _ = lock.withLock { bySession.removeValue(forKey: session) }
+    }
+
+    /// Sessions that currently have a broker.
+    public var sessionCount: Int { lock.withLock { bySession.count } }
+}

@@ -1,7 +1,9 @@
 import Foundation
 import Testing
 import HydrangeaProtocol
+import HydrangeaContinuity
 import HydrangeaCore
+import HydrangeaTestSupport
 
 @testable import HydrangeaMesh
 
@@ -16,11 +18,14 @@ import HydrangeaCore
         let listener = ManualListener()
         let host: SyncHost
 
-        init(bridge: FakeSyncBridge, directPathEnabled: Bool? = nil) async throws {
+        init(
+            bridge: FakeSyncBridge, directPathEnabled: Bool? = nil, refusesV2Offers: Bool? = nil
+        ) async throws {
             self.bridge = bridge
             self.host = SyncHost(
                 identity: identity, bridge: bridge, store: store,
-                dedupGrace: .milliseconds(50), directPathEnabled: directPathEnabled)
+                dedupGrace: .milliseconds(50), directPathEnabled: directPathEnabled,
+                refusesV2Offers: refusesV2Offers)
             try await host.start(listener: listener)
         }
     }
@@ -1676,6 +1681,37 @@ import HydrangeaCore
         _ = await poll { (await b.presences()).filter(\.connected) }
 
         #expect(dialer.offeredVersions.allSatisfy { $0 == SyncProtocol.legacyVersion })
+
+        await b.stop()
+        await a.host.stop()
+    }
+
+    /// The `v2Emit` kill switch (runbook §5.2): a real host with the switch explicitly off refuses
+    /// the v2 preamble itself, and a v2-dialing client lands on v1 on both legs — the same
+    /// stage-based redial a pre-negotiation host triggers.
+    @Test func aV2DialerLandsOnV1AgainstASwitchDownHost() async throws {
+        let hostAddresses = PeerAddresses(lanHint: "mac-a.local:41000")
+        let bridge = FakeSyncBridge(localAddresses: hostAddresses)
+        let a = try await HostEnd(bridge: bridge, refusesV2Offers: true)
+        // Admits both dialects, so every refusal below is the host's own.
+        let dialer = LegacyOnlyPeerDialer(
+            admits: [SyncProtocol.legacyVersion, SyncProtocol.version])
+        dialer.route(host: "mac-a.local", to: a.listener)
+        let (b, bIdentity, bStore) = makePeerClient(
+            dialer: dialer, outboundProtocolVersion: SyncProtocol.version)
+        _ = await b.start()
+
+        let payload = await a.host.beginPairing(lanHost: "mac-a.local", lanPort: 41000)
+        try await b.pair(with: payload.qrString())
+        #expect(await bStore.all().first?.deviceID == a.identity.hostID)
+        #expect(await a.store.all().first?.deviceID == bIdentity.hostID)
+
+        let connected = await poll { (await b.presences()).filter(\.connected) }
+        #expect(connected.first?.deviceID == a.identity.hostID)
+
+        let offered = dialer.offeredVersions
+        #expect(offered.prefix(2) == [SyncProtocol.version, SyncProtocol.legacyVersion])
+        #expect(offered.filter { $0 == SyncProtocol.legacyVersion }.count >= 2)
 
         await b.stop()
         await a.host.stop()

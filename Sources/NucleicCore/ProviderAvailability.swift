@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Install + auth state of one agent provider (backend), for the Settings → Agents →
 /// Backend list. A provider is "connected" only when its CLI is both **installed**

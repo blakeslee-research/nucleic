@@ -1,4 +1,6 @@
 import Foundation
+import HydrangeaCore
+import HydrangeaMesh
 
 #if !canImport(Security)
 /// Where the Keychain-backed stores keep their secrets on Linux: 0600 files under a 0700 dir,

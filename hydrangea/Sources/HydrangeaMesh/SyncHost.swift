@@ -42,6 +42,9 @@ public actor SyncHost {
     /// An owning node supplies an explicit policy. Legacy callers omit it and retain the ambient
     /// `DirectPathSetting` behavior byte-for-byte.
     private let directPathEnabled: Bool?
+    /// The `v2Emit` cutover kill switch, host side (`HydrangeaCutoverActivation.v2Refused` unless a
+    /// test injects it): when set, every connection refuses a v2 preamble so the dialer redials at v1.
+    private let refusesV2Offers: Bool
 
     /// Phones we push Live Activity updates to (UX_IOS §5.3): device id → its activity's APNS
     /// update token. Kept across disconnects on purpose — the whole point is to refresh the
@@ -127,7 +130,8 @@ public actor SyncHost {
         dedupGrace: Duration = .seconds(2),
         reconnectNudgeGrace: Duration = .seconds(3),
         connectionLivenessDeadline: Duration = .seconds(60),
-        directPathEnabled: Bool? = nil
+        directPathEnabled: Bool? = nil,
+        refusesV2Offers: Bool? = nil
     ) {
         self.identity = identity
         self.bridge = bridge
@@ -138,6 +142,7 @@ public actor SyncHost {
         self.reconnectNudgeGrace = reconnectNudgeGrace
         self.connectionLivenessDeadline = connectionLivenessDeadline
         self.directPathEnabled = directPathEnabled
+        self.refusesV2Offers = refusesV2Offers ?? HydrangeaCutoverActivation.v2Refused
     }
 
     // MARK: - Lifecycle
@@ -204,7 +209,8 @@ public actor SyncHost {
         let handler = ConnectionHandler(
             connection: channel, bridge: bridge,
             identity: identity, store: store, host: self,
-            livenessDeadline: connectionLivenessDeadline)
+            livenessDeadline: connectionLivenessDeadline,
+            refusesV2Offers: refusesV2Offers)
         Task { await handler.run() }
     }
 

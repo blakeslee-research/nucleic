@@ -1,6 +1,6 @@
 import SwiftUI
 import NucleicLiveViews
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// One session: a full-height transcript with a status-driven action bar floating over it on
 /// Liquid Glass; the diff viewer sits behind the ⋯ menu as a sheet (UX_IOS §4). Subscribes on
@@ -392,7 +392,7 @@ struct SessionDetailView: View {
             }
             if !store.workers(of: sessionID).isEmpty {
                 Button { showWorkers = true } label: {
-                    Label("Workers", systemImage: "person.2")
+                    Label("Subagents", systemImage: "person.2")
                 }
             }
             if PlanSheet.latestPlan(in: store.openEvents) != nil {

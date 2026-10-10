@@ -2,13 +2,15 @@ import Foundation
 import HydrangeaProtocol
 
 public enum HydrangeaSnapshotRefMigration {
-    /// Flipped only at the local-ABI cutover. While false, snapshots touch carbon refs only.
-    public static let dualMaintenanceActivated = false
+    /// The local-ABI cutover's `refDualWrite` switch (off by default; read once per launch). While
+    /// false, snapshots touch carbon refs only.
+    public static let dualMaintenanceActivated = HydrangeaCutoverActivation.refDualWrite
 }
 
 public enum HydrangeaScratchIndexMigration {
-    /// Independent from ref maintenance so each local spelling can be trialed and rolled back.
-    public static let newNameActivated = false
+    /// Independent from ref maintenance so each local spelling can be trialed and rolled back: the
+    /// `scratchIndexName` switch (off by default; read once per launch).
+    public static let newNameActivated = HydrangeaCutoverActivation.scratchIndexName
 }
 
 enum HydrangeaAnchorRefLeaf: String, CaseIterable, Sendable {
@@ -3044,7 +3046,7 @@ public actor HydrangeaSnapshotter {
 /// agent wrote is as likely source as output, so those names alone never qualify. Tracked files
 /// are staged exactly as before — nothing already in the index can be skipped — and the skipped
 /// directories are only ever regenerable, so the reclaim that force-removes them loses nothing.
-enum GeneratedOutputGuard {
+public enum GeneratedOutputGuard {
     /// Directory names that only ever hold generated output or fetched dependencies.
     static let directoryNames: Set<String> = [
         ".build", "DerivedData", ".derivedData", "node_modules", "__pycache__", ".gradle",
@@ -3060,7 +3062,7 @@ enum GeneratedOutputGuard {
     /// Stage everything in `cwd` into the index `env` selects, as `git add -A` would, except
     /// untracked generated output. Returns the repo-relative paths it left unstaged.
     @discardableResult
-    static func stageAll(
+    public static func stageAll(
         in cwd: String, git: GitRunner, env: [String: String] = [:]
     ) async throws -> [String] {
         // `--directory` reports a directory with nothing tracked beneath it as one entry, so

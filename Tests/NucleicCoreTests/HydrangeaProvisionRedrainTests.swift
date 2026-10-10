@@ -1,7 +1,9 @@
+import HydrangeaMesh
+import HydrangeaContinuity
 #if os(macOS)
 import Foundation
 import Testing
-import NucleicProtocol
+import HydrangeaProtocol
 
 #if canImport(CryptoKit)
 import CryptoKit
@@ -9,6 +11,8 @@ import CryptoKit
 import Crypto
 #endif
 
+@testable import HydrangeaCore
+@testable import HydrangeaNode
 @testable import NucleicCore
 
 /// Slice-4 §8.3: the whole provision → presence → redrain chain, on two real `AppStore`s with no

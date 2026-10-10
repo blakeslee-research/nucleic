@@ -1,5 +1,5 @@
 import SwiftUI
-import NucleicProtocol
+import HydrangeaProtocol
 
 private struct TranscriptWorktreeRootKey: EnvironmentKey {
     static let defaultValue: String? = nil

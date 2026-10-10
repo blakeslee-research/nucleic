@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// The origin-qualified row consumed by every Nucleic list and worker surface.
 public struct NucleicSessionRow: Identifiable, Sendable, Equatable {
@@ -80,12 +80,12 @@ public struct NucleicSessionRow: Identifiable, Sendable, Equatable {
         }
         if !needsOwnAttention, workerApprovalCount > 0 {
             if let workerQuestionCount {
-                return workerQuestionCount > 1 ? "Worker Questions" : "Worker Question"
+                return workerQuestionCount > 1 ? "Subagent Questions" : "Subagent Question"
             }
-            return workerApprovalCount > 1 ? "Workers Need Approval" : "Worker Needs Approval"
+            return workerApprovalCount > 1 ? "Subagents Need Approval" : "Subagent Needs Approval"
         }
         if !needsOwnAttention, workerAttentionCount > 0 {
-            return workerAttentionCount > 1 ? "Workers Need You" : "Worker Needs You"
+            return workerAttentionCount > 1 ? "Subagents Need You" : "Subagent Needs You"
         }
         if status == .awaitingInput, disposition == .completed { return "Done" }
         if status == .awaitingInput, disposition == .waitingBackground { return "Monitoring…" }

@@ -1,6 +1,6 @@
 import SwiftUI
 import NucleicCore
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// The detail pane for the second or two between sending a new chat and its session existing.
 ///

@@ -152,6 +152,10 @@ public actor ClaudeTokenProxy {
         /// Reserving before the first body read bounds both NIO's queued chunks and URLSession's
         /// one-chunk bridge even when all 128 service connections upload concurrently.
         var maximumBufferedInputBytes: Int
+        /// How long the upstream may take to answer with response headers. Anthropic sends none
+        /// until prefill finishes, which for a near-1M-token context takes well over 30 seconds
+        /// even with a warm cache, so this must sit far above that. A shorter value turned every
+        /// large-session request into a self-generated 502 retry loop.
         var upstreamHeaderDeadline: Duration
         var streamIdleLease: Duration
 
@@ -172,7 +176,7 @@ public actor ClaudeTokenProxy {
                 requestTooLargeResponse: ClaudeTokenProxy.requestTooLargeResponse),
             maximumRequestBodyBytes: 32 * 1024 * 1024,
             maximumBufferedInputBytes: 64 * 1024 * 1024,
-            upstreamHeaderDeadline: .seconds(30),
+            upstreamHeaderDeadline: .seconds(300),
             streamIdleLease: .seconds(90))
     }
 
@@ -303,7 +307,13 @@ public actor ClaudeTokenProxy {
         } catch {
             claudeAuthLog.error(
                 "Claude token proxy upstream failed: \(String(describing: error), privacy: .public)")
-            try? await Self.writeSimpleResponse(502, "Bad Gateway", to: writer)
+            // A header timeout is the gateway giving up, not the upstream answering badly, so it
+            // gets its own status; otherwise it reads as an Anthropic 502 in the client.
+            if (error as? ProxyError) == .upstreamHeaderTimeout {
+                try? await Self.writeSimpleResponse(504, "Gateway Timeout", to: writer)
+            } else {
+                try? await Self.writeSimpleResponse(502, "Bad Gateway", to: writer)
+            }
             await writer.finish(close: true)
             return
         }
@@ -522,6 +532,7 @@ public actor ClaudeTokenProxy {
         case 500: return "Internal Server Error"
         case 502: return "Bad Gateway"
         case 503: return "Service Unavailable"
+        case 504: return "Gateway Timeout"
         default: return status < 400 ? "OK" : "Error"
         }
     }
@@ -550,6 +561,11 @@ public actor ClaudeTokenProxy {
     /// a URLSession data delegate under watermark flow control.
     public static let liveUpstream: Upstream = makeLiveUpstream(base: upstreamBase)
 
+    /// URLSession's idle timeout for forwarded requests: just past the header deadline so the
+    /// deadline fires first and reports itself, while mid-stream silence is still bounded by
+    /// `streamIdleLease`.
+    static let upstreamRequestTimeout: TimeInterval = 330
+
     /// Internal seam so tests can run the real URLSession bridge against a loopback server.
     static func makeLiveUpstream(base: String) -> Upstream {
         { request in
@@ -558,6 +574,9 @@ public actor ClaudeTokenProxy {
             }
             var urlRequest = URLRequest(url: url)
             urlRequest.httpMethod = request.method
+            // URLSession's 60s default would cut a long prefill off before the proxy's own
+            // header deadline; the deadline stays the single authority on how long to wait.
+            urlRequest.timeoutInterval = ClaudeTokenProxy.upstreamRequestTimeout
             for (name, value) in request.headers {
                 urlRequest.setValue(value, forHTTPHeaderField: name)
             }

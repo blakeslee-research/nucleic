@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// One row of the transcript as *displayed*: a projected item, or a run of adjacent file-lock
 /// notes gathered into a single row.

@@ -1,9 +1,33 @@
 import Foundation
+import HydrangeaContinuity
+import HydrangeaCore
+import HydrangeaMesh
+import HydrangeaMirror
+import HydrangeaNode
 import HydrangeaProjectionStore
+import HydrangeaTailnet
+import HydrangeaTransfer
 import NucleicLiveViews
 import NucleicProjection
-import NucleicTailnet
 import Observation
+#if canImport(os)
+import os
+#endif
+
+/// The app's lock tracing, in the same "locks" Console.app category the SDK's lock manager uses.
+/// App-local rather than exported from HydrangeaCore.
+private let lockLog = Logger(subsystem: "com.nucleic", category: "locks")
+
+/// Mesh-cast tracing (publish drops, catch-up failures): Console.app category "cast" on Darwin,
+/// stderr elsewhere — the app's side of the SDK's single cast-log choke point.
+private func logCastError(_ message: @autoclosure () -> String) {
+    let rendered = message()
+    #if canImport(os)
+    Logger(subsystem: "com.nucleic", category: "cast").error("\(rendered, privacy: .public)")
+    #else
+    FileHandle.standardError.write(Data("[com.nucleic.cast] error: \(rendered)\n".utf8))
+    #endif
+}
 
 public struct SessionMetadataTransferPersistence: HydrangeaTransferPersistence {
     private let store: any SessionMetadataStore
@@ -61,6 +85,7 @@ public struct SessionMetadataTransferPersistence: HydrangeaTransferPersistence {
             revertEpoch: m.revertEpoch, transcriptPath: m.transcriptURL.path,
             nativeTranscriptPath: m.nativeTranscriptPath,
             arrivedFromDeviceID: m.sourceDeviceID, arrivedAt: activation.activatedAt,
+            arrivedByResuscitation: ResuscitationProvenance.isResuscitation(transferID: m.transferID),
             hydrangeaOriginDeviceID: m.record.hydrangeaOriginDeviceID,
             createdAt: m.record.createdAt, updatedAt: activation.activatedAt)
     }
@@ -484,12 +509,12 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         // (usually `.running`) state hide a run that's actually waiting on the user.
         if !needsOwnAttention, workerApprovalCount > 0 {
             if let workerQuestionCount {
-                return workerQuestionCount > 1 ? "Worker Questions" : "Worker Question"
+                return workerQuestionCount > 1 ? "Subagent Questions" : "Subagent Question"
             }
-            return workerApprovalCount > 1 ? "Workers Need Approval" : "Worker Needs Approval"
+            return workerApprovalCount > 1 ? "Subagents Need Approval" : "Subagent Needs Approval"
         }
         if !needsOwnAttention, workerAttentionCount > 0 {
-            return workerAttentionCount > 1 ? "Workers Need You" : "Worker Needs You"
+            return workerAttentionCount > 1 ? "Subagents Need You" : "Subagent Needs You"
         }
         if status == .awaitingInput, disposition == .completed { return "Done" }
         // Waiting on an armed background watch (`nucleic_monitor`) — not done, not blocked on you.
@@ -1554,6 +1579,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Shared conflict coordinator (nil in tests). The same instance the backend factory hands
     /// to each `ClaudeCodeBackend`; `activateConflictArbitration()` registers self as its arbiter.
     private let conflictCoordinator: ConflictCoordinator?
+    /// The SDK runtime host composed over the services above (`AppStore+Runtime.swift`). Not yet
+    /// passed to the backends.
+    let runtimeHost: NucleicRuntimeHost
 
     private var controllers: [SessionID: SessionController] = [:]
     /// Lightweight rows for every locally-owned persisted session in an active project. These are
@@ -2780,7 +2808,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// the persisted ledger (AGENT_RESUSCITATION §10 item 2). `nil` until first loaded.
     public private(set) var resuscitationCandidates: [SessionID: HydrangeaResuscitationCandidate]?
     /// Asks the relay whether a peer still holds its own room. Replaceable for tests.
-    var relayPresenceProbe = HydrangeaRelayPresenceProbe()
+    var relayPresenceProbe = HydrangeaRelayPresenceProbe(clock: .continuous)
     /// Synchronous main-actor projection of the selected claim authority. This is the safety read
     /// for app guards; node events are only a redundant observable mirror.
     private var transferClaimSnapshot = HydrangeaTransferClaimSnapshot(
@@ -4028,6 +4056,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         now: @escaping @Sendable () -> Date = { Date() },
         backendFactory: @escaping BackendFactory
     ) {
+        // SDK git (snapshots, transfer, materialization) finds `git` the way the app's own runner
+        // does — through the login-shell PATH — so both run the same binary on a GUI launch.
+        HydrangeaCore.GitRunner.searchEnvironmentAugmenter = { LoginShellPATH.augment($0) }
         self.meshDiagnostics = MeshDiagnosticsLog(debugLogRoot: NucleicPaths.logsDirectory)
         self.networkActivity = HydrangeaNetworkActivity()
         #if DEBUG
@@ -4108,6 +4139,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         self.grokCredentialBroker = grokCredentialBroker
         self.macVMManager = macVMManager
         self.conflictCoordinator = conflictCoordinator
+        self.runtimeHost = Self.makeRuntimeHost(
+            containerManager: containerManager, claudeCredentialBroker: claudeCredentialBroker,
+            codexSubscriptionPlanProvider: codexSubscriptionPlanProvider,
+            conflictCoordinator: conflictCoordinator)
         self.githubService = githubService
         self.obsidianManager = obsidianManager
         self.obsidianProjectOverrides = obsidianProjectOverrides
@@ -4776,7 +4811,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // because a running supervisor can see the interrupted rows through `nucleic_supervise`.
         guard snapshot.isBetweenTurns, snapshot.pendingApprovals.isEmpty else { return }
 
-        let plural = workers.count == 1 ? "worker was" : "workers were"
+        let plural = workers.count == 1 ? "subagent was" : "subagents were"
         await controller.note(
             "Restart recovery — \(workers.count) \(plural) interrupted when Nucleic last quit.",
             icon: "arrow.clockwise")
@@ -8812,6 +8847,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public func activateConflictArbitration() async {
         await conflictCoordinator?.setArbiter(self)
         await activateMergeQueue()
+        await activateHydrangeaGate()
     }
 
     /// Attach the merge-queue integrator (runs the actual squash-merge for a request) and
@@ -8823,6 +8859,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
         await lockManager.setLockEventHandler { [weak self] sid, event in
             await self?.recordLockEvent(sid, event)
+            await self?.hydrangeaGateLockStateChanged(sid, event)
         }
         // Reap dead waiters (LOCKING invariant 7): a queued session whose chat has been deleted,
         // gone terminal, or been archived can never consume a grant — granting it would strand
@@ -12428,9 +12465,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 guard let owner = sandboxOwner ?? scratchOwner else { return nil }
                 let kind: String
                 if sandboxOwner != nil {
-                    kind = owner.isWorker ? "Worker sandbox" : "Session"
+                    kind = owner.isWorker ? "Subagent sandbox" : "Session"
                 } else {
-                    kind = owner.isWorker ? "Worker container" : "Container"
+                    kind = owner.isWorker ? "Subagent container" : "Container"
                 }
                 return ControlContainerEntry(
                     typeLabel: "\(kind) · \(owner.title)",
@@ -15240,7 +15277,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     private static func orchestraWorkerTitle(for task: String) -> String {
         let trimmed = task.trimmingCharacters(in: .whitespacesAndNewlines)
-        let base = trimmed.isEmpty ? "Orchestra worker" : trimmed
+        let base = trimmed.isEmpty ? "Orchestra subagent" : trimmed
         let collapsed = base.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
         return collapsed.count <= 64 ? collapsed : String(collapsed.prefix(61)) + "..."
     }
@@ -16509,6 +16546,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         contextSwitchPreparationTokens[id] = nil
         contextSwitchStashedDrafts[id] = nil
         contextSwitchOffers[id] = nil
+        compactionFailures[id] = nil
         contextSwitchCanaryKeys[id] = nil
         contextSwitchThrottle.removeSession(id)
         projectMisrouteAlerts[id] = nil
@@ -20226,6 +20264,80 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         if openSessionID == sessionID { openSession = switched.session }
         broadcast(.sessionUpdated(wireSummary(
             for: switched.session, pendingApprovals: switched.pendingApprovals)))
+    }
+
+    // MARK: - Manual compaction
+
+    /// Sessions whose summary is being written or applied right now (drives the composer button's
+    /// spinner and keeps a second click from starting a second summary).
+    public private(set) var compactingSessionIDs: Set<SessionID> = []
+    /// Why the last compaction of a session did nothing, shown beside the composer button until
+    /// the next attempt. Never set on success.
+    public private(set) var compactionFailures: [SessionID: String] = [:]
+
+    /// Compact a chat's context: the Settings-chosen small model (`ConversationCompactionModel`)
+    /// summarizes the transcript, the chat's native conversation restarts on the same engine, and
+    /// the summary rides the user's next message. The visible transcript keeps everything.
+    public func compactSession(_ sessionID: SessionID) async {
+        guard openHostID == nil, let controller = controllers[sessionID],
+              !compactingSessionIDs.contains(sessionID)
+        else { return }
+        compactionFailures[sessionID] = nil
+
+        func eligible(_ snapshot: SessionController.Snapshot) -> Bool {
+            snapshot.isBetweenTurns && snapshot.pendingApprovals.isEmpty
+                && !snapshot.session.status.isTerminal
+        }
+        guard eligible(await controller.snapshot) else {
+            compactionFailures[sessionID] = "Wait for the agent to finish, then compact."
+            return
+        }
+        guard let model = ConversationCompactionModel.current.resolved(connected: connectedProviders)
+        else {
+            compactionFailures[sessionID] =
+                "Sign in to Claude or Codex in Settings to compact with Haiku 5.5 or Luna Max."
+            return
+        }
+
+        compactingSessionIDs.insert(sessionID)
+        defer { compactingSessionIDs.remove(sessionID) }
+
+        let events = await controller.transcriptSoFar()
+        let transcript = await Task.detached(priority: .userInitiated) {
+            ConversationCompactionPrompt.transcript(from: events)
+        }.value
+        let summary = await ConversationCompactor(model: model).summarize(transcript: transcript)
+        guard let summary else {
+            compactionFailures[sessionID] =
+                "\(model.label) could not write a summary. Nothing was changed."
+            return
+        }
+
+        // The agent may have started a turn while the summary was being written.
+        let latest = await controller.snapshot
+        guard eligible(latest) else {
+            compactionFailures[sessionID] =
+                "The chat became busy while compacting. Nothing was changed."
+            return
+        }
+        let newBackend = backendFactory(latest.session)
+        do {
+            try await controller.compactContext(
+                backend: newBackend,
+                summary: ConversationCompactionPrompt.handover(summary: summary, model: model),
+                modelLabel: model.label)
+        } catch {
+            await newBackend.shutdown()
+            compactionFailures[sessionID] = "Could not compact this chat: \(error)"
+            return
+        }
+
+        let compacted = await controller.snapshot
+        upsertSummary(SessionSummary(
+            compacted.session, pendingApprovals: compacted.pendingApprovals))
+        if openSessionID == sessionID { openSession = compacted.session }
+        broadcast(.sessionUpdated(wireSummary(
+            for: compacted.session, pendingApprovals: compacted.pendingApprovals)))
     }
 
     private func stashContextSwitchDraft(_ text: String, for sessionID: SessionID) {
@@ -26056,11 +26168,18 @@ extension AppStore: SyncHostBridge {
         let summary = SessionSummary(session, pendingApprovalCount: 0)
         upsertSummary(summary)
         broadcast(.sessionUpdated(wireSummary(for: session)))
-        noteNetworkActivity(kind: .transfer, peerID: session.arrivedFromDeviceID, direction: .inbound, summary: "Transfer activated here")
-        meshDiag(.transfer, "transfer in: \"\(session.title)\" activated here")
-        // Fleet activity feed: the session arrived here from its source Mac.
+        let resuscitated = session.arrivedByResuscitation
+        noteNetworkActivity(
+            kind: .transfer, peerID: session.arrivedFromDeviceID, direction: .inbound,
+            summary: resuscitated ? "Resuscitated here" : "Transfer activated here")
+        meshDiag(.transfer, resuscitated
+            ? "resuscitated here: \"\(session.title)\" from \(session.arrivedFromDeviceID.map { meshHostLabel($0) } ?? "another Mac")"
+            : "transfer in: \"\(session.title)\" activated here")
+        // Fleet activity feed: the session arrived here from its source Mac. A resuscitation
+        // keeps the `transferredIn` kind (every build renders it) and marks itself in `detail`.
         recordFeedEvent(
             .transferredIn, session: session,
+            detail: resuscitated ? ResuscitationProvenance.feedDetail : nil,
             counterpartHostID: session.arrivedFromDeviceID,
             counterpartHostName: arrivedSource(for: session)?.deviceName)
     }
@@ -26422,13 +26541,46 @@ extension AppStore: SyncHostBridge {
     /// The stamp this Mac publishes for one of its sessions: only for a live row it owns, and only
     /// once it knows its own device ID. Publishing it is a promise to step down when outranked
     /// (`observeSessionOwnership(in:)`), so the two ship together (decision 2).
+    /// A project this Mac opted out of resuscitation publishes none (decision 5): a summary
+    /// without the stamp never becomes a peer's candidate, so peers don't offer Resuscitate for it.
     private func publishedOwnership(for session: Session) -> SessionOwnership? {
-        guard session.movedToDeviceID == nil,
-              let localDeviceID = hydrangeaOwnerDeviceIDProvider.value()
-        else { return nil }
-        return SessionOwnership(
-            ownerDeviceID: localDeviceID,
-            generation: sessionOwnerGenerations[session.id] ?? SessionOwnership.baselineGeneration)
+        ResuscitationPolicy.publishedOwnership(
+            sessionMovedAway: session.movedToDeviceID != nil,
+            localDeviceID: hydrangeaOwnerDeviceIDProvider.value(),
+            generation: sessionOwnerGenerations[session.id],
+            projectOptedOut: projectsByID[session.projectID]?.resuscitationOptOut == true)
+    }
+
+    /// Whether this Mac's sessions in `projectID` are kept out of resuscitation.
+    public func projectOptsOutOfResuscitation(_ projectID: ProjectID) -> Bool {
+        projectsByID[projectID]?.resuscitationOptOut == true
+    }
+
+    /// Whether `id` arrived here by resuscitation, for the "Resuscitated from" wording.
+    public func sessionArrivedByResuscitation(_ id: SessionID) -> Bool {
+        persistedSessionRecords[id]?.arrivedByResuscitation == true
+    }
+
+    /// Turns resuscitation off or on for a project (decision 5). The stamp is part of every
+    /// published summary, so the project's live sessions are published again at once: peers drop
+    /// (or pick up) their candidates on the next fold instead of waiting for the next event.
+    public func setProjectResuscitationOptOut(_ projectID: ProjectID, optedOut: Bool) async {
+        guard var project = projectsByID[projectID] else { return }
+        if project.resuscitationOptOut != optedOut {
+            project.resuscitationOptOut = optedOut
+            do {
+                try await database.saveProject(project)
+                await loadProjects()
+            } catch {
+                lastError = "Update project failed: \(error)"
+                return
+            }
+        }
+        for controller in controllers.values {
+            let session = await controller.snapshot.session
+            guard session.projectID == projectID, !session.archived else { continue }
+            broadcast(.sessionUpdated(wireSummary(for: session)))
+        }
     }
 
     /// Re-reads the fence generations from the store: at launch, and after anything that changes
@@ -26504,7 +26656,12 @@ extension AppStore: SyncHostBridge {
         return HydrangeaResuscitationLedger.eligibility(
             of: candidate, heldSeq: await mirrorStore.heldSeq(candidate.sessionID),
             mirrorRevertEpoch: await mirrorStore.heldEpoch(candidate.sessionID),
-            hasShards: hasProject, hasCloneURL: false, optedOut: false)
+            hasShards: hasProject, hasCloneURL: false,
+            // An owner that opted the project out publishes no stamp, so it never becomes a
+            // candidate at all. This is the same switch on this Mac: a project it opted out is
+            // not rebuilt here either.
+            optedOut: projectOptsOutOfResuscitation(
+                ProjectID(rawValue: candidate.summary.projectID)))
     }
 
     /// Manual Resuscitate (AGENT_RESUSCITATION §10 item 2): rebuild a confirmed-dead peer's
@@ -28337,7 +28494,7 @@ extension AppStore: SyncHostBridge {
                 purpose: purpose,
                 level: .max,
                 reason: "\(purpose.displayName) · Orchestra — the supervisor from Settings, "
-                    + "with managed workers"))
+                    + "with managed subagents"))
         }
     }
 

@@ -1,5 +1,5 @@
 import SwiftUI
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// The line beneath the Intelligence rail: the stop's name and what it resolves to.
 ///
@@ -47,7 +47,7 @@ struct IntelligenceRouteLine: View {
     /// which the rail above already shows. Orchestra states its mode rather than a pair — the
     /// supervisor model isn't the interesting fact there.
     private var summary: String {
-        if orchestra { return "Parallel workers" }
+        if orchestra { return "Parallel subagents" }
         if let unavailableReason { return unavailableReason.localizedCapitalized }
         guard let model, let effort else { return "" }
         return "\(modelCatalog.displayName(model)) · "

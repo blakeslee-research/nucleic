@@ -1,8 +1,11 @@
+import HydrangeaMesh
 #if os(macOS)
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 import Testing
 
+@testable import HydrangeaCore
+@testable import HydrangeaNode
 @testable import NucleicCore
 
 /// Slice 3's release gate: two production AppStores, joined through the real Noise/CBOR mesh,
@@ -881,7 +884,7 @@ private func checkoutEntries(_ root: String) throws -> [String: MaterializedChec
 }
 
 private func assertGitCheckoutEqual(
-    source: String, destination: String, git: GitRunner
+    source: String, destination: String, git: NucleicCore.GitRunner
 ) async throws {
     let commands: [[String]] = [
         ["status", "--porcelain=v2", "--no-renames", "--untracked-files=all"],

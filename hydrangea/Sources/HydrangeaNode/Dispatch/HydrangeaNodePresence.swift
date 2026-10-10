@@ -22,7 +22,10 @@ public extension HydrangeaNode {
         guard let dispatch = delegates.dispatch,
               let hostID = serverDependencies.ownerDeviceIDProvider.value()
         else { return }
-        let card = await dispatch.presenceCard()
+        let composed = await dispatch.presenceCard()
+        // The node overlays the evacuation fields itself (AGENT_EVACUATION R8), so a host cannot
+        // forget them. Without a condition source the card is exactly what the delegate composed.
+        let card = await presenceConditionFields().map { composed.overlaying($0) } ?? composed
         guard !Self.samePresenceContent(lastPublishedRunnerPresence, card) else { return }
         lastPublishedRunnerPresence = card
         await serverDependencies.clientDependencies.castMigrationPort.publishRunnerPresence(card)
@@ -109,7 +112,7 @@ extension HydrangeaNode {
         }.sorted { $0.hostID < $1.hostID }
     }
 
-    func requestDispatchDrain() {
+    public func requestDispatchDrain() {
         guard dispatchDrainTask == nil else { return }
         dispatchDrainTask = Task { [weak self] in
             guard let self else { return }
@@ -189,5 +192,14 @@ extension HydrangeaNode {
             && lhs.decryptableProjectKeyGenerations == rhs.decryptableProjectKeyGenerations
             // A scoring input too: a slot filling or freeing has to reach the mesh.
             && lhs.environmentProfile == rhs.environmentProfile
+            // The evacuation fields (AGENT_EVACUATION R8, E-a) gate dispatch and refuge choice on
+            // every peer, so a battery bucket or strain change on its own has to republish.
+            && lhs.powerSource == rhs.powerSource
+            && lhs.batteryBucket == rhs.batteryBucket
+            && lhs.alwaysOn == rhs.alwaysOn
+            && lhs.hostStrain == rhs.hostStrain
+            && lhs.failureDomain == rhs.failureDomain
+            && lhs.drill == rhs.drill
+            && lhs.departing == rhs.departing
     }
 }

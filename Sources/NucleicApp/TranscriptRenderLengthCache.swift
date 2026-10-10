@@ -1,5 +1,6 @@
 import Foundation
 import NucleicCore
+import HydrangeaCore
 
 /// Inputs that can change a transcript segment's vertical length without changing its row ids.
 ///

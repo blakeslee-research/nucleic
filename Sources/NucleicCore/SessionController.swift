@@ -1,4 +1,7 @@
 import Foundation
+import HydrangeaCore
+import HydrangeaContinuity
+import HydrangeaTransfer
 
 /// Reads the project knowledge graph's digest, already rendered as briefing text. `nil` means the
 /// digest could not be read this turn — the caller simply omits the section rather than blocking
@@ -340,6 +343,8 @@ public actor SessionController {
             .turnCompleted, .runFinished, .error, .note, .fileChange, .usage,
             .rateLimit, .codexUsage:
             return false
+        case .stepStarted, .stepCompleted:
+            return true  // A4 step markers name the turn's tool calls, like `toolCallStarted`
         }
     }
 
@@ -2566,6 +2571,44 @@ public actor SessionController {
         try? await metadataStore?.saveSession(session)
     }
 
+    /// Restart this chat's native context on the same engine, leaving a summary to be read first.
+    ///
+    /// Same between-turn contract as `switchEngine`, but model, effort and routing are left alone:
+    /// only what the agent remembers is replaced. The canonical transcript stays in full; a
+    /// divider marks the seam. Like a switch it starts nothing — `summary` rides the user's next
+    /// message (`setPendingHandover`).
+    public func compactContext(
+        backend newBackend: any AgentBackend, summary: String, modelLabel: String
+    ) async throws {
+        guard runTask == nil else { throw EngineSwitchError.runInFlight }
+        guard !preparingTurn else { throw EngineSwitchError.turnPreparationInProgress }
+        guard pendingQueue.isEmpty else { throw EngineSwitchError.queuedInput }
+        guard pendingApprovals.isEmpty else { throw EngineSwitchError.pendingApproval }
+        guard !session.status.isTerminal else { throw EngineSwitchError.terminalSession }
+        guard !switchingEngine else { throw EngineSwitchError.engineSwitchInProgress }
+
+        switchingEngine = true
+        defer { switchingEngine = false }
+
+        await backend.shutdown()
+        backend = newBackend
+        session.backendSessionID = nil
+        session.nativeTranscriptPath = nil
+        session.lastTurnDisposition = nil
+        session.updatedAt = now()
+
+        // A brief still waiting from an earlier switch is joined, not replaced: it never reached
+        // the transcript, so the summary below knows nothing of it.
+        await note(
+            "\(Self.contextCompactionDividerPrefix) by \(modelLabel) "
+                + "· your next message carries the summary",
+            icon: Self.contextSwitchDividerIcon)
+        latestContextSwitchDividerSeq = history.last?.seq
+        await setPendingHandover(summary)
+        try? await transcript.sync()
+        try? await metadataStore?.saveSession(session)
+    }
+
     /// Hold the outgoing agent's handover brief for the user's next message. An accepted switch
     /// deliberately starts nothing: the new engine is idle until the user speaks, and the brief is
     /// invisible until then — `startConversationalTurn` folds it into that turn's backend prompt
@@ -3542,6 +3585,8 @@ public actor SessionController {
         case .sessionStarted, .userText, .approvalRequested, .approvalResolved,
             .turnCompleted, .runFinished, .error, .note:
             return true
+        case .stepStarted, .stepCompleted:
+            return false  // A4 step markers: tool-cadence bookkeeping, not session activity
         }
     }
 
@@ -3564,7 +3609,7 @@ public actor SessionController {
            finished.outcome == .interrupted
         {
             await ingest(synthetic(.error(AgentError(
-                recoverable: true, message: "The worker was interrupted before it completed."))))
+                recoverable: true, message: "The subagent was interrupted before it completed."))))
         }
         let queuedEvent = eventMarkingQueuedInterruption(incoming)
         var event = await eventMarkingLockWait(queuedEvent)
@@ -3895,12 +3940,17 @@ public actor SessionController {
             backend: session.backend, nativeType: nil, kind: kind)
     }
 
+    /// Shared by every divider that detaches the native conversation (an engine switch or a
+    /// compaction). The transcript's context-usage fold resets at one, and `revert` refuses to
+    /// cross one.
     private static let contextSwitchDividerIcon = "arrow.triangle.2.circlepath"
     private static let contextSwitchDividerPrefix = "⇄ Context switched"
+    private static let contextCompactionDividerPrefix = "⇄ Context compacted"
 
-    private static func isContextSwitchDivider(_ event: AgentEvent) -> Bool {
+    public static func isContextSwitchDivider(_ event: AgentEvent) -> Bool {
         guard case .note(let note) = event.kind else { return false }
         return note.icon == contextSwitchDividerIcon
-            && note.text.hasPrefix(contextSwitchDividerPrefix)
+            && (note.text.hasPrefix(contextSwitchDividerPrefix)
+                || note.text.hasPrefix(contextCompactionDividerPrefix))
     }
 }

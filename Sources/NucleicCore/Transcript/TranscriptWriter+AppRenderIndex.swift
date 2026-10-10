@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaCore
 
 /// The app's live render index, adapting the internal `TranscriptRenderIndexAppender` /
 /// `TranscriptRenderIndex` to the portable port ``TranscriptRenderIndexPort``. The port exists so

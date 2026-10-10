@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 extension MacVMEngine {
     /// Drain hydrashell's spooled shell-event batches out of a **Linux** guest (docs/HYDRASHELL.md §6.2, §7.4, M4).

@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Stable-prefix incremental projector (docs/TRANSCRIPT_INCREMENTAL_PROJECTION.md).
 ///
@@ -287,6 +287,8 @@ final class IncrementalTranscriptProjection {
                 spans[result.toolCallID]?.resultSeen = true
             case .toolCallInputDelta, .fileChange, .approvalResolved, .codexUsage:
                 break  // refs (if any) tracked above; creates nothing
+            case .stepStarted, .stepCompleted:
+                break  // A4 step markers: no transcript row, creates nothing
             case .runFinished:
                 creations[r] = .separator
                 lastBoundary = r

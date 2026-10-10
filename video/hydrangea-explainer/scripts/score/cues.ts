@@ -1,6 +1,7 @@
 import {Easing, interpolate} from 'remotion';
 import {MESH, MESH_LINKS, lockPoint, type DeviceKind, type Point} from '../../src/components/Diagram';
 import {CENTER, CLOUDS, CLOUD_LINKS, SCALE} from '../../src/scenes/Boundary';
+import * as closing from '../../src/scenes/Closing';
 import * as heal from '../../src/scenes/Heal';
 import {ORDER} from '../../src/scenes/Mesh';
 import * as sandbox from '../../src/scenes/Sandbox';
@@ -166,8 +167,7 @@ const hook = (bus: Bus, s: Scene) => {
   thud(bus, {at: at(0.66) - 0.02, vel: 0.3, pan: 0, midi: 33});
 };
 
-/** Mesh.tsx: devices pop (0.02 + i·0.07), links draw (0.28 + i·0.06 → +0.18), padlocks seal
- *  (0.5 + i·0.04), the mesh goes live (0.62–0.72) and traffic loops every 40 frames. */
+/** Mesh.tsx: devices pop (0.02 + i·0.07), links draw (0.28 + i·0.06 → +0.18), the mesh goes live (0.62–0.72) and traffic loops every 40 frames. */
 const mesh = (bus: Bus, s: Scene) => {
   const {p, at, loop, end} = timing(s);
   const live = p(0.62, 0.72);
@@ -177,8 +177,6 @@ const mesh = (bus: Bus, s: Scene) => {
   MESH_LINKS.forEach(([a, b], i) =>
     linkGlide(bus, MESH[a].at, MESH[b].at, NOTE[a] - 12, NOTE[b] - 12, at(0.28 + i * 0.06), 0.18 * s.len, 0.13),
   );
-  const SEAL = [83, 86, 88, 90, 86, 88];
-  MESH_LINKS.forEach(([a, b], i) => tick(bus, {at: at(0.5 + i * 0.04) + LAND, midi: SEAL[i], vel: 0.18, pan: panX(lockPoint(a, b)[0])}));
   // Traffic: each link is voiced on one pass in three, staggered so no two coincide, low and
   // dark — about one soft pluck a second.
   MESH_LINKS.forEach(([a, b], i) => {
@@ -201,12 +199,22 @@ const healScene = (bus: Bus, s: Scene) => {
   const takeOver = p(0.5, 0.58);
   const server = MESH.server.at;
   const laptop = MESH.laptop.at;
-  // The failure is told by the harmony rather than by alerts: Em while the laptop fades, a
-  // quieter, darker C once it's flagged offline (the only sign of the dropped link), and home to
-  // D as the server picks the session up.
+  // The failure is told mostly by the harmony rather than by alerts: Em while the laptop fades,
+  // a quieter, darker C once it's flagged offline, and home to D as the server picks the
+  // session up.
   bed(bus, [40, 47, 50, 54, 55], s.start, at(D), (t) => 1000 - 400 * dead(t));
   bed(bus, [36, 43, 52, 55, 59], at(D), at(0.5), () => 520, {level: () => 0.8});
   bed(bus, [38, 45, 54, 57, 64, 66], at(0.5), end, (t) => 700 + 900 * takeOver(t));
+
+  // Flagged offline (the amber badge popping onto the server–laptop link): a soft, muted
+  // two-note fall from the laptop's own pitch to a fourth below, at the badge, with the link's
+  // tone fading out beneath it as its lines go dotted. Gentle intervals, low and dark, so it
+  // reads as "disconnected" rather than an alarm.
+  const linkX = panX((server[0] + laptop[0]) / 2);
+  const flagAt = at(D) + 0.06;
+  bell(bus, {at: flagAt, midi: NOTE.laptop - 12, vel: 0.17, pan: linkX, decay: 1.6, bright: 0.25});
+  bell(bus, {at: flagAt + 0.2, midi: NOTE.laptop - 17, vel: 0.13, pan: linkX, decay: 2.2, bright: 0.2});
+  glide(bus, {at: flagAt, dur: 0.16 * span, midi: (u) => NOTE.laptop - 24 - 2 * inOut(u), amp: (u) => (1 - u) ** 2, pan: () => linkX, vel: 0.08, tail: 0.2});
 
   // The laptop's battery gives out: one low note slipping down an octave as its screen dies.
   glide(bus, {at: at(0.16), dur: 0.12 * span, midi: (u) => NOTE.laptop - 12 - 12 * inOut(u), amp: (u) => (1 - u) ** 1.5, pan: () => panX(laptop[0]), vel: 0.1, tail: 0.1});
@@ -493,6 +501,38 @@ const layers = (bus: Bus, s: Scene) => {
   sandbox.TRACE.forEach((e, i) => bell(bus, {at: at(f(e.at)), midi: TRACE_NOTE[i], vel: 0.22, pan: panX(468), decay: 2.2, bright: 0.45}));
 };
 
+/** Closing.tsx: the camera pulls back (PULL) out of the workspace to the mesh, shields pop on
+ *  each machine that runs agents (SHIELD_ORDER, SHIELDS), and the laptop's agent moves to the
+ *  server (MOVE). */
+const closingScene = (bus: Bus, s: Scene) => {
+  const {p, at, loop, end} = timing(s);
+  const pull = p(closing.PULL.start, closing.PULL.end, inOut);
+  // Away from the layers beat's G into an open Em9, brightening as the view widens; the end
+  // card then moves on to A and home to D (ii–V–I).
+  bed(bus, [40, 47, 54, 55, 59, 62], s.start, end, (t) => 600 + 1300 * pull(t));
+  // The dive in reverse: a swell opening up and a tone rising as the camera pulls back.
+  const d = (closing.PULL.end - closing.PULL.start) * s.len;
+  swell(bus, {at: at(closing.PULL.start), dur: d, hz: (u) => 300 * (2000 / 300) ** inOut(u), amp: (u) => Math.sin(Math.PI * u), pan: (u) => 0.4 * inOut(u), vel: 0.06});
+  glide(bus, {at: at(closing.PULL.start), dur: d, midi: (u) => 50 + 12 * inOut(u), amp: (u) => Math.sin(Math.PI * u), pan: (u) => 0.4 * inOut(u), vel: 0.1});
+  // Each machine's shield: its own pitch, server first.
+  closing.SHIELD_ORDER.forEach((kind, i) => {
+    const t = i === 0 ? at(closing.PULL.end) : at(closing.SHIELDS.start + (i - 1) * closing.SHIELDS.step) + LAND;
+    bell(bus, {at: t, midi: NOTE[kind], vel: 0.18, pan: panX(MESH[kind].at[0]), decay: 2.2});
+  });
+  // The phone's agent crosses to the desktop and lands.
+  const from = MESH[closing.MOVE.from].at;
+  const to = MESH[closing.MOVE.to].at;
+  linkGlide(bus, from, to, NOTE[closing.MOVE.from] - 12, NOTE[closing.MOVE.to] - 12, at(closing.MOVE.start), (closing.MOVE.end - closing.MOVE.start) * s.len, 0.18, inOut);
+  ok(bus, at(closing.MOVE.end) + 0.04, NOTE[closing.MOVE.to], panX(to[0]), 0.2);
+  // Traffic, sparser than the mesh beat's, once the mesh is in view.
+  MESH_LINKS.forEach(([a, b], i) => {
+    const target = i % 2 ? a : b;
+    loop(40, i * 0.29).forEach((t, n) => {
+      if ((n + i) % 3 === 0 && t > at(closing.PULL.end)) pluck(bus, {at: t, midi: NOTE[target] - 12, vel: 0.07, pan: panX(lockPoint(a, b)[0]), decay: 0.45, bright: 0.25, send: 0.7});
+    });
+  });
+};
+
 /** End.tsx: the mark blooms (0.02–0.4), "Hydrangea" rises (0.14), the line (0.26), the maker's
  *  mark (0.46). */
 const endCard = (bus: Bus, s: Scene) => {
@@ -526,5 +566,6 @@ export const SCENES: Record<SceneId, (bus: Bus, s: Scene) => void> = {
   whole,
   sandbox: place,
   layers,
+  closing: closingScene,
   end: endCard,
 };

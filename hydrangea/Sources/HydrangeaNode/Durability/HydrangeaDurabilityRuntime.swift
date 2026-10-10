@@ -3,25 +3,25 @@ import HydrangeaProtocol
 import HydrangeaMesh
 import HydrangeaCore
 
-struct HydrangeaDurabilityEscrowSeam: Sendable {
-    var prepareProjectKeyServiceMigration: (@Sendable () -> Void)?
-    var escrow: (@Sendable (HydrangeaCrypto.ProjectKey, UUID) throws -> Void)?
-    var recover: (@Sendable (UUID) throws -> HydrangeaCrypto.ProjectKey?)?
+public struct HydrangeaDurabilityEscrowSeam: Sendable {
+    public var prepareProjectKeyServiceMigration: (@Sendable () -> Void)?
+    public var escrow: (@Sendable (HydrangeaCrypto.ProjectKey, UUID) throws -> Void)?
+    public var recover: (@Sendable (UUID) throws -> HydrangeaCrypto.ProjectKey?)?
     /// Generation-aware escrow, bound onto custody after the service is constructed. A
     /// materialization reads whichever generation the origin's pin names, and a device that only
     /// knows how to ask for generation 1 cannot open content written after a rotation.
-    var escrowGeneration:
+    public var escrowGeneration:
         (@Sendable (HydrangeaCrypto.ProjectKey, UUID, UInt64) throws -> Void)?
-    var recoverGeneration: (@Sendable (UUID, UInt64) throws -> HydrangeaCrypto.ProjectKey?)?
+    public var recoverGeneration: (@Sendable (UUID, UInt64) throws -> HydrangeaCrypto.ProjectKey?)?
     /// Keep custody closed until AppStore reconstructs durable tombstones and suppression.
-    var startLatched: Bool
+    public var startLatched: Bool
     /// The standalone `.live` route owns no AppStore startup coordinator, so it must carry its
     /// own verified reconstruction-and-release authority. AppStore supplies nil and performs its
     /// broader vault/ledger reconstruction before calling custody's release API itself.
-    var releaseStartupLatch:
+    public var releaseStartupLatch:
         (@Sendable @MainActor (HydrangeaService) throws -> Void)?
 
-    init(
+    public init(
         prepareProjectKeyServiceMigration: (@Sendable () -> Void)?,
         escrow: (@Sendable (HydrangeaCrypto.ProjectKey, UUID) throws -> Void)?,
         recover: (@Sendable (UUID) throws -> HydrangeaCrypto.ProjectKey?)?,
@@ -49,16 +49,16 @@ struct HydrangeaDurabilityEscrowSeam: Sendable {
     /// receives them. Exactly "it can escrow": the durability factory binds the producer inventory
     /// only to a producing seam, which is what keeps a runner that was handed a key bundle from
     /// turning itself into an escrow authority and re-publishing the fleet's keys as its own.
-    var producesProjectKeys: Bool { escrow != nil || escrowGeneration != nil }
+    public var producesProjectKeys: Bool { escrow != nil || escrowGeneration != nil }
 
     /// Whether custody bound to this seam may *mint* a project key. Deliberately the same fact as
     /// `producesProjectKeys` rather than a second switch: a device that cannot escrow a key it made
     /// has nowhere to put it and no way to tell the fleet it exists, so any key it minted would be
     /// content only it can read. Naming it separately is what lets custody enforce that instead of
     /// trusting every caller to check the seam first.
-    var canMintProjectKeys: Bool { producesProjectKeys }
+    public var canMintProjectKeys: Bool { producesProjectKeys }
 
-    static let live = makeLive(
+    public static let live = makeLive(
         projectKeyServiceActivated: HydrangeaProjectKeyServiceMigration.newServiceActivated,
         startLatched: true,
         releaseStartupLatch: { service in
@@ -68,7 +68,7 @@ struct HydrangeaDurabilityEscrowSeam: Sendable {
     /// - Parameter runnerRecoverGeneration: A non-escrowing device's read-only source for a key it
     ///   was given — the runner credential vault (slice-4 §4.2). Supplied only where such a source
     ///   exists; a Mac with a Keychain ignores it and keeps `HydrangeaKeyEscrow`.
-    static func makeLive(
+    public static func makeLive(
         projectKeyServiceActivated: Bool,
         runnerRecoverGeneration: (
             @Sendable (UUID, UInt64) throws -> HydrangeaCrypto.ProjectKey?
@@ -118,7 +118,7 @@ struct HydrangeaDurabilityEscrowSeam: Sendable {
     /// custody's "never generates" stays literally true and `producesProjectKeys` is false.
     /// `recover` exists only so a pre-rotation caller asking for the unqualified key reaches the
     /// same source; generation 1 is spelled explicitly rather than left to custody's fallback.
-    static func runner(
+    public static func runner(
         recoverGeneration: (@Sendable (UUID, UInt64) throws -> HydrangeaCrypto.ProjectKey?)?,
         startLatched: Bool = true,
         releaseStartupLatch: (
@@ -141,7 +141,7 @@ struct HydrangeaDurabilityEscrowSeam: Sendable {
             releaseStartupLatch: releaseStartupLatch)
     }
 
-    static let none = HydrangeaDurabilityEscrowSeam(
+    public static let none = HydrangeaDurabilityEscrowSeam(
         prepareProjectKeyServiceMigration: nil, escrow: nil, recover: nil,
         escrowGeneration: nil, recoverGeneration: nil, startLatched: false,
         releaseStartupLatch: nil)
@@ -149,32 +149,32 @@ struct HydrangeaDurabilityEscrowSeam: Sendable {
 
 /// Synchronous identity seam used by owner-stamping core code. The unchecked conformance is
 /// justified by the lock around the complete optional value and every access to it.
-final class HydrangeaOwnerDeviceIDProvider: @unchecked Sendable {
+public final class HydrangeaOwnerDeviceIDProvider: @unchecked Sendable {
     private let lock = NSLock()
     private var deviceID: String?
 
-    init() {}
+    public init() {}
 
-    func install(_ deviceID: String) {
+    public func install(_ deviceID: String) {
         precondition(!deviceID.isEmpty, "Hydrangea owner device ID must not be empty")
         lock.lock()
         self.deviceID = deviceID
         lock.unlock()
     }
 
-    func invalidate() {
+    public func invalidate() {
         lock.lock()
         deviceID = nil
         lock.unlock()
     }
 
-    func value() -> String? {
+    public func value() -> String? {
         lock.lock()
         defer { lock.unlock() }
         return deviceID
     }
 
-    func isResolved() -> Bool { value() != nil }
+    public func isResolved() -> Bool { value() != nil }
 }
 
 public struct HydrangeaDurabilityPolicy: Sendable, Equatable {
@@ -201,7 +201,7 @@ public struct HydrangeaDurabilityPolicy: Sendable, Equatable {
 }
 
 @MainActor
-protocol HydrangeaDurabilityRuntime: AnyObject, Sendable {
+public protocol HydrangeaDurabilityRuntime: AnyObject, Sendable {
     var onHeadAdvanced: (@MainActor (HydrangeaHead) -> Void)? { get set }
     var onLockLedgerAdvanced: (@MainActor (HydrangeaHead) -> Void)? { get set }
 
@@ -362,43 +362,43 @@ protocol HydrangeaDurabilityRuntime: AnyObject, Sendable {
 }
 
 extension HydrangeaDurabilityRuntime {
-    func tickSessions(
+    public func tickSessions(
         _ sessions: [HydrangeaService.SessionInput],
         projects: [HydrangeaService.ProjectInput],
         now: Date
     ) async {
         await tick(sessions: sessions, projects: projects, now: now)
     }
-    func tickProject(_ project: HydrangeaService.ProjectInput, now: Date) async {}
-    func compactSessionHistory(
+    public func tickProject(_ project: HydrangeaService.ProjectInput, now: Date) async {}
+    public func compactSessionHistory(
         _ sessionID: String, project: HydrangeaService.ProjectInput, repoPath: String
     ) async -> UInt64? { nil }
-    func deleteSessionStreams(_ sessionID: String, project: HydrangeaService.ProjectInput) async
+    public func deleteSessionStreams(_ sessionID: String, project: HydrangeaService.ProjectInput) async
         -> Int? { nil }
-    func ownedSessionIDs(projectUUID: UUID) async -> [String] { [] }
-    func restoreNativeTranscript(
+    public func ownedSessionIDs(projectUUID: UUID) async -> [String] { [] }
+    public func restoreNativeTranscript(
         projectUUID: UUID, sessionID: String, to fileURL: URL
     ) async throws -> String? { nil }
-    func runStorageEvictionPass(
+    public func runStorageEvictionPass(
         inventory: HydrangeaStorageInventorySnapshot?, connectedPeers: Set<String>,
         now: Date, inspectAll: Bool
     ) async -> HydrangeaEvictionPassReport? { nil }
-    func reconcileHoldingLedgers(now: Date) async {}
-    func recoverPendingEvictions() async -> [UUID] { [] }
-    func evictionRecoveryCounts() async -> (recovered: Int, unresolved: Int) { (0, 0) }
-    func locallyEvictedProjects() async -> Set<UUID>? { nil }
-    func reevaluateBudget() async {}
-    func projectKeyBundle(
+    public func reconcileHoldingLedgers(now: Date) async {}
+    public func recoverPendingEvictions() async -> [UUID] { [] }
+    public func evictionRecoveryCounts() async -> (recovered: Int, unresolved: Int) { (0, 0) }
+    public func locallyEvictedProjects() async -> Set<UUID>? { nil }
+    public func reevaluateBudget() async {}
+    public func projectKeyBundle(
         producerDeviceID: String
     ) async throws -> HydrangeaProjectKeyBundle? { nil }
-    func purgeProjectKeys(projectUUID: UUID, throughGeneration: UInt64) async {}
-    func rearmStartupLatch() {}
-    func setProjectKeyInventoryObserver(_ observer: @escaping @MainActor () -> Void) async {}
-    var hydrangeaService: HydrangeaService? { get async { nil } }
+    public func purgeProjectKeys(projectUUID: UUID, throughGeneration: UInt64) async {}
+    public func rearmStartupLatch() {}
+    public func setProjectKeyInventoryObserver(_ observer: @escaping @MainActor () -> Void) async {}
+    public var hydrangeaService: HydrangeaService? { get async { nil } }
 }
 
-struct HydrangeaDurabilityRuntimeFactory: Sendable {
-    var makeRuntime: @Sendable @MainActor (
+public struct HydrangeaDurabilityRuntimeFactory: Sendable {
+    public var makeRuntime: @Sendable @MainActor (
         _ root: URL,
         _ escrow: HydrangeaDurabilityEscrowSeam,
         _ ownerDeviceID: HydrangeaOwnerDeviceIDProvider
@@ -409,13 +409,13 @@ struct HydrangeaDurabilityRuntimeFactory: Sendable {
     /// business knowing about project arbitration, and every existing factory literal keeps its
     /// arity. `HydrangeaNode.init` sets this to the one instance it created; nil only in harnesses
     /// that never construct a node.
-    var projectMutationFence: HydrangeaProjectMutationFence? = nil
+    public var projectMutationFence: HydrangeaProjectMutationFence? = nil
 
     /// No `usageProvider` here on purpose: the service measures the store itself (strict total
     /// usage plus the counted-against-cap allow-list). The injection seam exists for tests, and
     /// leaving it nil in production used to mean the live runtime reported *no* usage at all — an
     /// Optimized Mac then advertised a full budget it did not have.
-    static let live = HydrangeaDurabilityRuntimeFactory { root, escrow, ownerDeviceID in
+    public static let live = HydrangeaDurabilityRuntimeFactory { root, escrow, ownerDeviceID in
         let service = HydrangeaService(
             root: root,
             escrow: escrow.escrow,
@@ -458,7 +458,7 @@ struct HydrangeaDurabilityRuntimeFactory: Sendable {
 
 /// Process-lifetime runtime holder and the single admission/drain barrier for owner-stamping
 /// writes. Reads and replication use `withRuntime`; only producing calls use the gated variant.
-actor HydrangeaDurabilityRuntimeBox {
+public actor HydrangeaDurabilityRuntimeBox {
     private var runtime: (any HydrangeaDurabilityRuntime)?
     private var ownerDeviceID: HydrangeaOwnerDeviceIDProvider?
     private var cachedPolicy: HydrangeaDurabilityPolicy?
@@ -469,7 +469,7 @@ actor HydrangeaDurabilityRuntimeBox {
     private var producingOperations = 0
     private var drainWaiters: [CheckedContinuation<Void, Never>] = []
 
-    func installIfNeeded(
+    public func installIfNeeded(
         factory: HydrangeaDurabilityRuntimeFactory,
         root: URL,
         escrow: HydrangeaDurabilityEscrowSeam,
@@ -507,7 +507,7 @@ actor HydrangeaDurabilityRuntimeBox {
         self.ownerDeviceID = ownerDeviceID
     }
 
-    func updatePolicy(_ policy: HydrangeaDurabilityPolicy) async {
+    public func updatePolicy(_ policy: HydrangeaDurabilityPolicy) async {
         guard cachedPolicy.map({ policy.revision >= $0.revision }) ?? true else { return }
         cachedPolicy = policy
         guard runtime != nil else { return }
@@ -518,7 +518,7 @@ actor HydrangeaDurabilityRuntimeBox {
         }
     }
 
-    func replacePlacementRoster(_ roster: HydrangeaPlacementRosterSnapshot) async {
+    public func replacePlacementRoster(_ roster: HydrangeaPlacementRosterSnapshot) async {
         cachedPlacementRoster = roster
         guard runtime != nil else { return }
         var applied: HydrangeaPlacementRosterSnapshot?
@@ -532,7 +532,7 @@ actor HydrangeaDurabilityRuntimeBox {
     /// the box also has to *answer* it. `evictOrphanProjectStores` is a destructive pass whose
     /// holder-confirmation round is only as good as the peer set it is given, and the port had no
     /// way to learn one.
-    func updatePeerConnections(_ connections: [String: Bool]) async {
+    public func updatePeerConnections(_ connections: [String: Bool]) async {
         for (peer, connected) in connections {
             if connected {
                 connectedPeerIDs.insert(peer)
@@ -543,27 +543,27 @@ actor HydrangeaDurabilityRuntimeBox {
         await withRuntime { runtime in await runtime.updatePeerConnections(connections) }
     }
 
-    func currentConnectedPeerIDs() -> Set<String> { connectedPeerIDs }
+    public func currentConnectedPeerIDs() -> Set<String> { connectedPeerIDs }
 
-    func startProducing() { acceptingProduction = true }
+    public func startProducing() { acceptingProduction = true }
 
-    func producerIsRunning() -> Bool { acceptingProduction && runtime != nil }
+    public func producerIsRunning() -> Bool { acceptingProduction && runtime != nil }
 
-    func beginStoppingProduction() { acceptingProduction = false }
+    public func beginStoppingProduction() { acceptingProduction = false }
 
-    func rearmStartupLatch() async {
+    public func rearmStartupLatch() async {
         _ = await withRuntime { runtime in runtime.rearmStartupLatch() }
     }
 
-    func drainProducingOperations() async {
+    public func drainProducingOperations() async {
         guard producingOperations > 0 else { return }
         await withCheckedContinuation { drainWaiters.append($0) }
     }
 
     /// Install-time crash-recovery counts, for the storage diagnostics snapshot.
-    func evictionRecoveryCounts() -> (recovered: Int, unresolved: Int) { evictionRecovery }
+    public func evictionRecoveryCounts() -> (recovered: Int, unresolved: Int) { evictionRecovery }
 
-    func withProducingRuntime<Result: Sendable>(
+    public func withProducingRuntime<Result: Sendable>(
         _ operation: @escaping @Sendable @MainActor (
             any HydrangeaDurabilityRuntime
         ) async -> Result
@@ -577,7 +577,7 @@ actor HydrangeaDurabilityRuntimeBox {
         return await operation(runtime)
     }
 
-    func withRuntime<Result: Sendable>(
+    public func withRuntime<Result: Sendable>(
         _ operation: @escaping @Sendable @MainActor (
             any HydrangeaDurabilityRuntime
         ) async -> Result
@@ -597,13 +597,13 @@ actor HydrangeaDurabilityRuntimeBox {
 
 @MainActor
 extension HydrangeaService: HydrangeaDurabilityRuntime {
-    var hydrangeaService: HydrangeaService? { self }
+    public var hydrangeaService: HydrangeaService? { self }
 
-    func setProjectKeyInventoryObserver(_ observer: @escaping @MainActor () -> Void) async {
+    public func setProjectKeyInventoryObserver(_ observer: @escaping @MainActor () -> Void) async {
         onProjectKeyInventoryChanged = observer
     }
 
-    func updatePolicy(_ policy: HydrangeaDurabilityPolicy) async {
+    public func updatePolicy(_ policy: HydrangeaDurabilityPolicy) async {
         await updatePolicy(HydrangeaServiceStoragePolicy(
             role: policy.role,
             capBytes: policy.capBytes,
@@ -611,15 +611,15 @@ extension HydrangeaService: HydrangeaDurabilityRuntime {
             revision: policy.revision))
     }
 
-    func manifestBlob(id: String, projectUUID: UUID) async -> Data? {
+    public func manifestBlob(id: String, projectUUID: UUID) async -> Data? {
         await store.manifestBlob(id: id, projectUUID: projectUUID)
     }
 
-    func shardBlob(id: String, projectUUID: UUID) async -> Data? {
+    public func shardBlob(id: String, projectUUID: UUID) async -> Data? {
         await store.shard(id: id, projectUUID: projectUUID)
     }
 
-    func remoteLockAuthority(projectUUID: UUID, localDeviceID: String?) async -> String? {
+    public func remoteLockAuthority(projectUUID: UUID, localDeviceID: String?) async -> String? {
         let key = HydrangeaStreamKey(
             projectUUID: projectUUID,
             stream: .lock,
@@ -633,13 +633,13 @@ extension HydrangeaService: HydrangeaDurabilityRuntime {
         return manifest.ownerDeviceID
     }
 
-    func lockFenceSatisfied(
+    public func lockFenceSatisfied(
         _ heads: [HydrangeaHead], projectRoots: [UUID: String]
     ) async -> Bool {
         await makeLockFence(repoPath: { projectRoots[$0] }).satisfied(heads)
     }
 
-    func runStorageEvictionPass(
+    public func runStorageEvictionPass(
         inventory: HydrangeaStorageInventorySnapshot?,
         connectedPeers: Set<String>,
         now: Date,
@@ -652,11 +652,11 @@ extension HydrangeaService: HydrangeaDurabilityRuntime {
             inspectLimit: inspectAll ? Int.max : 32)
     }
 
-    func knownStoreProjects() async -> [UUID] {
+    public func knownStoreProjects() async -> [UUID] {
         await store.knownProjects()
     }
 
-    func evictStoreProject(_ projectUUID: UUID) async {
+    public func evictStoreProject(_ projectUUID: UUID) async {
         try? await store.evict(project: projectUUID)
     }
 }
@@ -669,14 +669,14 @@ extension HydrangeaService: HydrangeaDurabilityRuntime {
 /// remote-session bindings the ledger append needs for attribution and answers the wire trio
 /// directly. Nothing lock-shaped belongs on this port: routing a lock decision through an
 /// operation seam would put the authorization record on one side and the decision on the other.
-actor HydrangeaNodeDurabilityPort {
+public actor HydrangeaNodeDurabilityPort {
     private let runtimeBox: HydrangeaDurabilityRuntimeBox
 
-    init(runtimeBox: HydrangeaDurabilityRuntimeBox) { self.runtimeBox = runtimeBox }
+    public init(runtimeBox: HydrangeaDurabilityRuntimeBox) { self.runtimeBox = runtimeBox }
 
-    func producerIsRunning() async -> Bool { await runtimeBox.producerIsRunning() }
+    public func producerIsRunning() async -> Bool { await runtimeBox.producerIsRunning() }
 
-    func produceSessionHistoryNow(
+    public func produceSessionHistoryNow(
         _ session: HydrangeaService.SessionInput
     ) async -> HydrangeaHead? {
         await runtimeBox.withProducingRuntime { runtime in
@@ -684,7 +684,7 @@ actor HydrangeaNodeDurabilityPort {
         } ?? nil
     }
 
-    func produceBaseHistoryNow(
+    public func produceBaseHistoryNow(
         _ project: HydrangeaService.ProjectInput, branch: String?
     ) async -> HydrangeaHead? {
         await runtimeBox.withProducingRuntime { runtime in
@@ -697,7 +697,7 @@ actor HydrangeaNodeDurabilityPort {
     /// caller must treat exactly like a typed ineligibility rather than as a pin. A `.failure`
     /// carries the service's `HydrangeaProjectCaptureError` verbatim so the caller can map each
     /// case to its own honest outcome.
-    func captureProjectForDispatch(
+    public func captureProjectForDispatch(
         _ project: HydrangeaService.ProjectInput
     ) async -> Result<HydrangeaMaterializationPin, any Error>? {
         await runtimeBox.withProducingRuntime { runtime in
@@ -715,7 +715,7 @@ actor HydrangeaNodeDurabilityPort {
     /// Read the validated pin already present in the local writer lane. Unlike capture this never
     /// produces, but it uses the same producing-runtime admission so a stopped service cannot make
     /// the cockpit advertise materialization from stale on-disk state.
-    func existingDurablePin(
+    public func existingDurablePin(
         for project: HydrangeaService.ProjectInput
     ) async -> Result<HydrangeaMaterializationPin?, any Error>? {
         await runtimeBox.withProducingRuntime { runtime in
@@ -734,7 +734,7 @@ actor HydrangeaNodeDurabilityPort {
     /// same meaning it does for capture — no producing runtime, so there is no engine to ask —
     /// and the caller must journal that as a failure rather than proceeding as if nothing
     /// happened. A `.failure` carries the engine's own error verbatim.
-    func materializeProject(
+    public func materializeProject(
         _ request: HydrangeaProjectMaterializationRequest,
         progress: @escaping @Sendable (HydrangeaAcquisitionJournalPhase) async -> Void
     ) async -> Result<HydrangeaMaterializedProject, any Error>? {
@@ -753,7 +753,7 @@ actor HydrangeaNodeDurabilityPort {
 
     /// §6.2/§7.1 revalidation: both stored heads at the pinned positions, and every promised
     /// object live in this repository with the right type.
-    func verifyAppliedPin(
+    public func verifyAppliedPin(
         _ pin: HydrangeaMaterializationPin, projectID: ProjectID, repositoryPath: String
     ) async -> Result<HydrangeaAppliedPinVerification, any Error>? {
         await runtimeBox.withProducingRuntime { runtime in
@@ -777,7 +777,7 @@ actor HydrangeaNodeDurabilityPort {
     /// lane carries its own key generation: a snapshot written after a rotation is unreadable with
     /// generation 1, and a replay that quietly read the wrong generation would hand the agent an
     /// empty tree instead of an error.
-    func redirtyExistingWorktree(
+    public func redirtyExistingWorktree(
         _ pin: HydrangeaMaterializationPin, at worktreePath: String
     ) async -> Result<Void, any Error>? {
         await runtimeBox.withProducingRuntime { runtime in
@@ -795,7 +795,7 @@ actor HydrangeaNodeDurabilityPort {
 
     /// Live project convergence: every other writer's validated pin this device holds lanes for.
     /// `nil` means no producing runtime, exactly as for ``existingDurablePin(for:)``.
-    func followablePins(
+    public func followablePins(
         projectUUID: UUID
     ) async -> Result<[HydrangeaMaterializationPin], any Error>? {
         await runtimeBox.withProducingRuntime { runtime in
@@ -812,7 +812,7 @@ actor HydrangeaNodeDurabilityPort {
 
     /// Live project convergence: index a followed pin's objects into `repositoryPath` without
     /// moving a ref or touching a working tree.
-    func applyFollowedPinObjects(
+    public func applyFollowedPinObjects(
         _ pin: HydrangeaMaterializationPin, repositoryPath: String
     ) async -> Result<HydrangeaPinnedCheckoutObjects, any Error>? {
         await runtimeBox.withProducingRuntime { runtime in
@@ -829,7 +829,7 @@ actor HydrangeaNodeDurabilityPort {
         } ?? nil
     }
 
-    func fetchCopies(
+    public func fetchCopies(
         projectUUID: UUID, candidates: [String],
         progress: @escaping @Sendable (HydrangeaBackfillProgress) -> Void
     ) async throws -> HydrangeaFetchOutcome {
@@ -845,7 +845,7 @@ actor HydrangeaNodeDurabilityPort {
         return try admitted.get()
     }
 
-    func rebuildSession(
+    public func rebuildSession(
         sessionID: String, projectUUID: UUID, repoPath: String, worktreePath: String,
         manifestID: String? = nil, candidates: [String],
         progress: @escaping @Sendable (HydrangeaBackfillProgress) -> Void
@@ -873,7 +873,7 @@ actor HydrangeaNodeDurabilityPort {
     /// authorization — `HydrangeaGarbageCollectionActivation.shippingMode`'s orphan collection —
     /// and cannot be used to
     /// smuggle an unauthorized `.full` pass in from the UI.
-    func collectGarbageNow(
+    public func collectGarbageNow(
         projectUUID: UUID, now: Date
     ) async -> HydrangeaGCProjectReport? {
         await runtimeBox.withProducingRuntime { runtime in
@@ -884,7 +884,7 @@ actor HydrangeaNodeDurabilityPort {
         }
     }
 
-    func runStorageEvictionPass(
+    public func runStorageEvictionPass(
         inventory: HydrangeaStorageInventorySnapshot?,
         connectedPeers: Set<String>,
         now: Date,
@@ -914,7 +914,7 @@ actor HydrangeaNodeDurabilityPort {
     /// confirmations can never be gathered — which sounds safe but is the opposite: it is the
     /// reason this seam could delete a project's only remaining copies without a single peer ever
     /// being asked whether it held one.
-    func evictOrphanProjectStores(keeping: Set<UUID>) async -> [UUID] {
+    public func evictOrphanProjectStores(keeping: Set<UUID>) async -> [UUID] {
         guard !keeping.isEmpty else { return [] }
         let connectedPeers = await runtimeBox.currentConnectedPeerIDs()
         let inventory = HydrangeaStorageInventorySnapshot(

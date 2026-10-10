@@ -1,7 +1,7 @@
 import Foundation
 import HydrangeaProjectionStore
 import NucleicProjection
-import NucleicProtocol
+import HydrangeaProtocol
 import Testing
 
 /// The fold is the one whole-mesh pass the app runs per publish, and the row lookup behind it runs

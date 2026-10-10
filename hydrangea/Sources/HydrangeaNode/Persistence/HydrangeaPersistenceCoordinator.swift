@@ -702,20 +702,20 @@ fileprivate actor HydrangeaPersistenceImportResources {
     }
 }
 
-struct HydrangeaPersistencePreparation: Sendable {
-    let prepare: @Sendable () async -> Bool
+public struct HydrangeaPersistencePreparation: Sendable {
+    public let prepare: @Sendable () async -> Bool
 
-    init(prepare: @escaping @Sendable () async -> Bool) {
+    public init(prepare: @escaping @Sendable () async -> Bool) {
         self.prepare = prepare
     }
 }
 
-struct HydrangeaPersistenceServingControl: Sendable {
-    let enable: @Sendable () async -> Void
-    let disable: @Sendable () async -> Void
-    let isEnabled: @Sendable () async -> Bool
+public struct HydrangeaPersistenceServingControl: Sendable {
+    public let enable: @Sendable () async -> Void
+    public let disable: @Sendable () async -> Void
+    public let isEnabled: @Sendable () async -> Bool
 
-    init(
+    public init(
         enable: @escaping @Sendable () async -> Void,
         disable: @escaping @Sendable () async -> Void,
         isEnabled: @escaping @Sendable () async -> Bool
@@ -728,17 +728,17 @@ struct HydrangeaPersistenceServingControl: Sendable {
 
 /// One construction ledger for startup preparation. The wrapper and factory are both required so
 /// an app adapter can only be created from the coordinator-supplied verifying defaults instance.
-struct HydrangeaPersistenceRuntime: Sendable {
-    typealias LegacyPortFactory = @Sendable (HydrangeaVerifyingUserDefaults) ->
+public struct HydrangeaPersistenceRuntime: Sendable {
+    public typealias LegacyPortFactory = @Sendable (HydrangeaVerifyingUserDefaults) ->
         any HydrangeaLegacyPersistencePort
 
-    let verifyingDefaults: HydrangeaVerifyingUserDefaults
-    let legacyPortFactory: LegacyPortFactory
-    let preparations: [HydrangeaPersistenceSourceID: HydrangeaPersistencePreparation]
-    let servingGates: [HydrangeaPersistenceSourceID: HydrangeaPersistenceServingControl]
+    public let verifyingDefaults: HydrangeaVerifyingUserDefaults
+    public let legacyPortFactory: LegacyPortFactory
+    public let preparations: [HydrangeaPersistenceSourceID: HydrangeaPersistencePreparation]
+    public let servingGates: [HydrangeaPersistenceSourceID: HydrangeaPersistenceServingControl]
     fileprivate let importResources: HydrangeaPersistenceImportResources?
 
-    init(
+    public init(
         verifyingDefaults: HydrangeaVerifyingUserDefaults,
         legacyPortFactory: @escaping LegacyPortFactory,
         dispatchPreparation: HydrangeaPersistencePreparation,
@@ -752,7 +752,7 @@ struct HydrangeaPersistenceRuntime: Sendable {
             importResources: nil)
     }
 
-    init(
+    public init(
         verifyingDefaults: HydrangeaVerifyingUserDefaults,
         legacyPortFactory: @escaping LegacyPortFactory,
         legacySecretStore: any VerifiedSecretStore,
@@ -801,7 +801,7 @@ struct HydrangeaPersistenceRuntime: Sendable {
 
     /// Standalone construction uses the frozen Application Support paths, defaults domain, and
     /// platform secret medium. All eight persistence gates are active at this boundary.
-    static var live: HydrangeaPersistenceRuntime {
+    public static var live: HydrangeaPersistenceRuntime {
         let domainName = Bundle.main.bundleIdentifier ?? "org.hydrangea.node"
         let applicationSupport = FileManager.default.urls(
             for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -830,21 +830,21 @@ struct HydrangeaPersistenceRuntime: Sendable {
                 enable: {}, disable: {}, isEnabled: { true }))
     }
 
-    var identitySecretStore: any VerifiedSecretStore {
+    public var identitySecretStore: any VerifiedSecretStore {
         guard let importResources else {
             preconditionFailure("identity persistence resources are required")
         }
         return importResources.identityServingStore
     }
 
-    var relaySecretStore: any VerifiedSecretStore {
+    public var relaySecretStore: any VerifiedSecretStore {
         guard let importResources else {
             preconditionFailure("relay persistence resources are required")
         }
         return importResources.relayServingStore
     }
 
-    var pairedDevicesURL: URL? {
+    public var pairedDevicesURL: URL? {
         importResources?.nodePairedDevicesURL
     }
 }

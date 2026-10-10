@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// A decoded `com.nucleic.view.shell` frame.
 public enum ShellViewFrame: Sendable, Equatable {

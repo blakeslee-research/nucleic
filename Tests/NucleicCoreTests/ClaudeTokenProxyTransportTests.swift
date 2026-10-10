@@ -14,7 +14,10 @@ struct ClaudeTokenProxyTransportTests {
         #expect(limits.maximumRequestBodyBytes == 32 * 1024 * 1024)
         #expect(limits.maximumBufferedInputBytes == 64 * 1024 * 1024)
         #expect(limits.transport.maximumRequestBytes == (64 * 1024) + (32 * 1024 * 1024))
-        #expect(limits.upstreamHeaderDeadline == .seconds(30))
+        #expect(limits.upstreamHeaderDeadline == .seconds(300))
+        #expect(
+            Double(limits.upstreamHeaderDeadline.components.seconds)
+                < ClaudeTokenProxy.upstreamRequestTimeout)
         #expect(limits.streamIdleLease == .seconds(90))
         #expect(limits.transport.outputHighWatermark == 4 * 1024 * 1024)
         #expect(limits.transport.outputLowWatermark == 1024 * 1024)
@@ -23,7 +26,7 @@ struct ClaudeTokenProxyTransportTests {
         #expect(limits.transport.pipelinedRequests == 1)
     }
 
-    @Test func upstreamHeaderDeadlineReturns502AndCancelsUpstream() async throws {
+    @Test func upstreamHeaderDeadlineReturns504AndCancelsUpstream() async throws {
         let cancellation = CancellationObservation()
         var limits = ClaudeTokenProxy.LimitPolicy.phase1
         limits.upstreamHeaderDeadline = .milliseconds(25)
@@ -47,8 +50,8 @@ struct ClaudeTokenProxyTransportTests {
         request.httpBody = Data("{}".utf8)
         let (body, response) = try await URLSession.shared.data(for: request)
 
-        #expect((response as? HTTPURLResponse)?.statusCode == 502)
-        #expect(String(decoding: body, as: UTF8.self) == "Bad Gateway")
+        #expect((response as? HTTPURLResponse)?.statusCode == 504)
+        #expect(String(decoding: body, as: UTF8.self) == "Gateway Timeout")
         #expect(cancellation.wasCancelled)
     }
 

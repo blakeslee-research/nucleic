@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Per-session reduction of the canonical event stream into batched UI commits
 /// (docs/MAIN_THREAD_PERFORMANCE_PLAN.md item 2).
@@ -113,6 +113,8 @@ public actor SessionUIProjector {
         case .sessionStarted, .userText, .approvalRequested, .approvalResolved,
             .rateLimit, .codexUsage, .turnCompleted, .runFinished, .error, .note:
             return true
+        case .stepStarted, .stepCompleted:
+            return false  // A4 step markers change nothing on screen
         }
     }
 

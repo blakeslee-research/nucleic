@@ -1,5 +1,6 @@
 import Foundation
 import NucleicCore
+import HydrangeaCore
 
 /// M0 spike (PLAN milestone 1): spawn `claude` in stream-json, normalize into
 /// `AgentEvent`s, print to console, write the canonical JSONL transcript, and
@@ -206,6 +207,8 @@ struct Spike {
             print("\(prefix) 📝 \(note.text)")
         case .raw(let raw):
             print("\(prefix) ❓ raw[\(event.nativeType ?? "?")] \(raw.native.canonicalString().prefix(120))")
+        case .stepStarted, .stepCompleted:
+            break  // A4 step markers: runtime bookkeeping, not transcript content
         }
     }
 

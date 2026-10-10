@@ -3,7 +3,7 @@ import {Img} from 'remotion';
 import {HYDRANGEA_MARK, asset} from '../assets';
 
 // SVG primitives in the page's figure vocabulary: soft device cards, accent links,
-// green padlocks, and the hex-shard lattice. All coordinates are 640×400 diagram space.
+// and the hex-shard lattice. All coordinates are 640×400 diagram space.
 
 export type DeviceKind = 'laptop' | 'desktop' | 'phone' | 'server';
 export type Point = [number, number];
@@ -37,8 +37,9 @@ const isDiagonal = (a: DeviceKind, b: DeviceKind) => {
 
 
 /**
- * Where a link's padlock sits. The two diagonals cross at the diamond's centre, so their
- * padlocks sit off-centre (a third of the way from the top/left device) to stay apart.
+ * A reference point on a link (its midpoint, or a third of the way along for the two diagonals,
+ * which cross at the diamond's centre). Used to place markers such as the outage flag, and by
+ * the score to pan a link's sounds.
  */
 export const lockPoint = (a: DeviceKind, b: DeviceKind): Point => {
   if (!isDiagonal(a, b)) return midpoint(MESH[a].at, MESH[b].at);
@@ -329,12 +330,6 @@ export const Link: React.FC<{a: Point; b: Point; progress?: number; opacity?: nu
   </g>
 );
 
-export const Padlock: React.FC<{at: Point; scale?: number; opacity?: number}> = ({at, scale = 1, opacity = 1}) => (
-  <g transform={`translate(${at[0]} ${at[1]}) scale(${scale}) translate(-9 -13)`} opacity={opacity}>
-    <rect x={0} y={6} width={18} height={13} rx={3} fill={color.paper} stroke={color.green} strokeWidth={1.6} />
-    <path d="M4 6V4a5 5 0 0 1 10 0v2" fill="none" stroke={color.green} strokeWidth={1.6} />
-  </g>
-);
 
 /** Flat-topped hexagon centred on `at`, the page's shard cell. */
 export const Hex: React.FC<{at: Point; r?: number; fill?: number; opacity?: number; strokeOpacity?: number}> = ({

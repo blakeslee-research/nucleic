@@ -1,6 +1,6 @@
 import SwiftUI
 import NucleicLiveViews
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// The chat's VM screen, live from its Mac — the phone's copy of the Mac's VM Monitor panel
 /// (docs/REMOTE_LIVE_VIEWS.md §6.2, §10). Look-only like the monitor: pinch and drag to read

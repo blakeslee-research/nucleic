@@ -1,5 +1,5 @@
 import SwiftUI
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// The user's preferred appearance (Settings → Appearance). `system` follows iOS.
 /// Same storage key and semantics as the Mac's `AppAppearance`.

@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 public enum NucleicCommandDestination: Sendable, Equatable, Hashable {
     case host(hostID: String)

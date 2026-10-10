@@ -1,5 +1,6 @@
 import Foundation
 import NucleicCore
+import HydrangeaNode
 
 /// Selectable model SKUs and effort levels, plus the persistence keys for the per-app
 /// defaults applied to new chats. The chosen SKU also selects the backend
@@ -176,7 +177,7 @@ enum ModelCatalog {
     /// One-line description of what orchestra does, for the menu item's help tooltip.
     static let orchestraBlurb =
         "Orchestra: maximum-effort orchestration. Runs at xhigh and lets the agent fan work "
-        + "out to parallel workers on its own for thorough, verified results (uses more tokens)."
+        + "out to parallel subagents on its own for thorough, verified results (uses more tokens)."
 
     /// Why Orchestra may be unavailable: it's a Nucleic Control capability (the hardened,
     /// sandboxed path), so it's only offered for projects under Nucleic Control. Shown as the
@@ -325,7 +326,7 @@ enum ModelCatalog {
     static let intelligentWorkerDisplayName = "Intelligent"
 
     static let intelligentWorkerBlurb =
-        "Routes each worker to the model that suits its task — from the purpose and effort the "
+        "Routes each subagent to the model that suits its task — from the purpose and effort the "
         + "supervisor states for it — so a quick fix runs cheap and a hard subtask runs strong."
 
     /// Workers default to Intelligent: a fan-out's subtasks vary far more in difficulty than one

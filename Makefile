@@ -34,18 +34,19 @@ BUILDSYS :=
 
 # TailscaleKit (the embedded tsnet node behind the Tailnet sync transport) has no SwiftPM
 # distribution — scripts/build-tailscalekit.sh builds it from a pinned libtailscale commit into
-# third_party/TailscaleKit/ (untracked, ~100 MB, needs Go + Xcode). Package.swift declares the
-# binary target only when the xcframework exists; without it the app builds but reports "not
+# hydrangea/third_party/TailscaleKit/ (untracked, ~100 MB, needs Go + Xcode), where the SDK's
+# HydrangeaTailnet target looks for it. hydrangea/Package.swift declares the binary target only
+# when the xcframework exists; without it the app builds but reports "not
 # built in" from the Settings transport picker. Development builds deliberately keep that fallback:
 # a fresh checkout (including a disposable macOS VM session) must be able to compile the SwiftUI app
 # without first cloning libtailscale, downloading a Go toolchain, and building three Xcode slices.
 # Shipped/package targets still require the framework so release artifacts keep Tailnet support.
-TAILSCALE_XCFRAMEWORK := third_party/TailscaleKit/TailscaleKit.xcframework
+TAILSCALE_XCFRAMEWORK := hydrangea/third_party/TailscaleKit/TailscaleKit.xcframework
 
 $(TAILSCALE_XCFRAMEWORK): scripts/build-tailscalekit.sh
 	./scripts/build-tailscalekit.sh
 
-.PHONY: swift-cache-guard check-mirror test-compile dev run canary beta rc stable test clean tailscalekit app-dev app-canary app-beta app-rc app-stable apps \
+.PHONY: swift-cache-guard check-convergence test-compile dev run canary beta rc stable test clean tailscalekit app-dev app-canary app-beta app-rc app-stable apps \
         dmg-canary dmg-beta dmg-rc dmg-stable release-canary release-beta release-rc release-stable \
         ios-release ios-release-beta ios-release-canary \
         sync-versions edge-deps edge-build edge-test edge-deploy \
@@ -57,14 +58,15 @@ $(TAILSCALE_XCFRAMEWORK): scripts/build-tailscalekit.sh
 swift-cache-guard:
 	@bash ./scripts/lib/guard-swift-cache.sh "$(CURDIR)"
 
-## check-mirror: fail if hydrangea/ (the hand-synced package mirror) drifted from Sources/Tests
-check-mirror:
-	@bash ./scripts/check-hydrangea-mirror.sh
+## check-convergence: fail if a pair still twinned with hydrangea/ drifted (the iOS projection
+## sources/tests and the root ABI fixture corpus; see tools/hydrangea-convergence/README.md)
+check-convergence:
+	@python3 tools/hydrangea-convergence/check.py
 
 ## test-compile: build every test target without running one. A test target that does not
 ## compile on the pinned toolchain is a merge blocker in its own right — the 0.8.1 (996) ordering
 ## bug shipped because NucleicHydrangeaTests had silently stopped compiling.
-test-compile: swift-cache-guard check-mirror
+test-compile: swift-cache-guard check-convergence
 	swift build $(SCRATCH) $(BUILDSYS) --build-tests
 
 ## tailscalekit: build the vendored TailscaleKit.xcframework (Tailnet sync transport)
@@ -180,7 +182,7 @@ ios-release: ios-release-beta
 # that fact completely: a working run and a hung one are the same blank screen. That
 # combination cost nine hours of a shared host on 2026-08-03. The wrapper adds the deadline,
 # a heartbeat that survives the filter, and a `sample`-based post-mortem naming the hung test.
-test: swift-cache-guard check-mirror
+test: swift-cache-guard check-convergence
 	@bash ./scripts/lib/run-tests.sh $(SCRATCH) $(BUILDSYS)
 
 ## clean: remove build products

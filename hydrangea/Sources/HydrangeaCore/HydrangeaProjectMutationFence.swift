@@ -5,10 +5,10 @@ import Foundation
 import os
 #endif
 
-package struct HydrangeaProjectReaderLease: Sendable, Equatable {
-    package let id: UUID
+public struct HydrangeaProjectReaderLease: Sendable, Equatable {
+    public let id: UUID
     /// Canonically sorted; a nonblocking batch contains only the projects actually granted.
-    package let projectUUIDs: [UUID]
+    public let projectUUIDs: [UUID]
 
     fileprivate init(id: UUID, projectUUIDs: [UUID]) {
         self.id = id
@@ -27,18 +27,18 @@ package struct HydrangeaProjectReaderLease: Sendable, Equatable {
 /// transfer never mutate the same thing: a merge moves the project's branches and main checkout,
 /// a move takes one session's worktree, and the session they could share is arbitrated by the
 /// session claim (`HydrangeaTransferClaimAuthority`), which the integrate path takes too.
-package enum HydrangeaProjectWriterLane: String, Sendable, Hashable, CaseIterable {
+public enum HydrangeaProjectWriterLane: String, Sendable, Hashable, CaseIterable {
     /// Integration and every other mutation of the project's own checkout and branches.
     case integration
     /// Session transfer: outbound moves, inbound imports and transfer recovery.
     case sessionTransfer
 }
 
-package struct HydrangeaProjectWriterLease: Sendable, Equatable {
-    package let id: UUID
-    package let projectUUID: UUID
-    package let reason: String
-    package let lane: HydrangeaProjectWriterLane
+public struct HydrangeaProjectWriterLease: Sendable, Equatable {
+    public let id: UUID
+    public let projectUUID: UUID
+    public let reason: String
+    public let lane: HydrangeaProjectWriterLane
 
     fileprivate init(id: UUID, projectUUID: UUID, reason: String, lane: HydrangeaProjectWriterLane) {
         self.id = id
@@ -51,15 +51,15 @@ package struct HydrangeaProjectWriterLease: Sendable, Equatable {
 /// What a writer in one lane is waiting behind right now, for diagnostics and the waiting
 /// writer's own status line. Empty `activeWriterReasons` and zero `activeReaders` with
 /// `queuedAhead` zero means it is about to be granted.
-package struct HydrangeaProjectWriterBlockers: Sendable, Equatable {
+public struct HydrangeaProjectWriterBlockers: Sendable, Equatable {
     /// Periodic captures or dispatch barriers holding the project.
-    package let activeReaders: Int
+    public let activeReaders: Int
     /// The reason of the writer holding this lane, if any.
-    package let activeWriterReasons: [String]
+    public let activeWriterReasons: [String]
     /// Writers queued in this lane ahead of a new request, oldest first.
-    package let queuedAhead: [String]
+    public let queuedAhead: [String]
 
-    package var isEmpty: Bool {
+    public var isEmpty: Bool {
         activeReaders == 0 && activeWriterReasons.isEmpty && queuedAhead.isEmpty
     }
 }
@@ -72,7 +72,7 @@ package struct HydrangeaProjectWriterBlockers: Sendable, Equatable {
 /// This is the outer lock of the global project-then-session order. Every path that needs both
 /// takes its lease here before `HydrangeaTransferClaimAuthority` and releases in reverse; nothing
 /// may acquire a project lease while already holding a session lease.
-package actor HydrangeaProjectMutationFence {
+public actor HydrangeaProjectMutationFence {
     private struct LaneKey: Hashable {
         let projectUUID: UUID
         let lane: HydrangeaProjectWriterLane
@@ -108,11 +108,11 @@ package actor HydrangeaProjectMutationFence {
     private var pendingReaders: [UUID: [PendingReader]] = [:]
     private var pendingWriters: [LaneKey: [PendingWriter]] = [:]
 
-    package init() {}
+    public init() {}
 
     /// Nonblocking periodic-capture admission. The result may contain zero or only a subset of
     /// the requested projects; it never waits behind an active or queued writer.
-    package func tryAcquireReaders(
+    public func tryAcquireReaders(
         projectUUIDs: [UUID]
     ) -> HydrangeaProjectReaderLease {
         let requested = Array(Set(projectUUIDs)).sorted { $0.uuidString < $1.uuidString }
@@ -122,7 +122,7 @@ package actor HydrangeaProjectMutationFence {
 
     /// Waiting reader used by the dispatch barrier. Cancellation removes a queued request; if
     /// cancellation races a grant, the granted lease is released before cancellation is thrown.
-    package func acquireReader(
+    public func acquireReader(
         projectUUID: UUID
     ) async throws -> HydrangeaProjectReaderLease {
         // One answer for a cancelled caller on both paths: an uncontended project must not hand
@@ -148,7 +148,7 @@ package actor HydrangeaProjectMutationFence {
         return lease
     }
 
-    package func releaseReader(_ lease: HydrangeaProjectReaderLease) {
+    public func releaseReader(_ lease: HydrangeaProjectReaderLease) {
         guard let held = readerLeases.removeValue(forKey: lease.id) else { return }
         for projectUUID in held {
             let remaining = max(0, (readersByProject[projectUUID] ?? 0) - 1)
@@ -162,7 +162,7 @@ package actor HydrangeaProjectMutationFence {
     }
 
     /// FIFO, writer-preferred exclusive project mutation lease within `lane`.
-    package func acquireWriter(
+    public func acquireWriter(
         projectUUID: UUID, reason: String,
         lane: HydrangeaProjectWriterLane = .integration
     ) async throws -> HydrangeaProjectWriterLease {
@@ -194,7 +194,7 @@ package actor HydrangeaProjectMutationFence {
         return lease
     }
 
-    package func releaseWriter(_ lease: HydrangeaProjectWriterLease) {
+    public func releaseWriter(_ lease: HydrangeaProjectWriterLease) {
         guard let key = writerLeases[lease.id], key.projectUUID == lease.projectUUID,
               let writer = activeWriters[key],
               writer.leaseID == lease.id
@@ -205,7 +205,7 @@ package actor HydrangeaProjectMutationFence {
     }
 
     /// Deterministic race-test seam: true as soon as writer preference has closed later readers.
-    package func hasPendingWriter(projectUUID: UUID) -> Bool {
+    public func hasPendingWriter(projectUUID: UUID) -> Bool {
         HydrangeaProjectWriterLane.allCases.contains {
             !(pendingWriters[LaneKey(projectUUID: projectUUID, lane: $0)]?.isEmpty ?? true)
         }
@@ -213,7 +213,7 @@ package actor HydrangeaProjectMutationFence {
 
     /// What a writer requesting `lane` now would wait behind — the diagnostics a stalled merge
     /// reports instead of an unexplained "Shipping…".
-    package func writerBlockers(
+    public func writerBlockers(
         projectUUID: UUID, lane: HydrangeaProjectWriterLane
     ) -> HydrangeaProjectWriterBlockers {
         let key = LaneKey(projectUUID: projectUUID, lane: lane)

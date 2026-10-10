@@ -1,6 +1,6 @@
 import ActivityKit
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Owns the one aggregate session Live Activity (UX_IOS §5.3): started when work exists,
 /// updated as sessions change, ended when everything is idle or the device unpairs. State

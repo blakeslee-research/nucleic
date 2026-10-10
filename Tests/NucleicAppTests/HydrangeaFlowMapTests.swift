@@ -1,7 +1,8 @@
 import Foundation
 import SwiftUI
 import Testing
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaContinuity
 
 @testable import NucleicApp
 @testable import NucleicCore

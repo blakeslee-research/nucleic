@@ -1,6 +1,6 @@
 import HydrangeaProjectionStore
 import NucleicProjection
-import NucleicProtocol
+import HydrangeaProtocol
 import Testing
 
 @Suite("Nucleic approvals and supervisor rollups")
@@ -86,7 +86,7 @@ struct NucleicApprovalRollupTests {
         #expect(row.workerApprovalCount == 1)
         #expect(row.workerQuestionCount == 2)
         #expect(row.workerAttentionCount == 3)
-        #expect(row.statusLabel == "Worker Questions")
+        #expect(row.statusLabel == "Subagent Questions")
 
         let answered = NucleicViewerOverlays(sessions: [
             rootKey: NucleicViewerSessionOverlay(

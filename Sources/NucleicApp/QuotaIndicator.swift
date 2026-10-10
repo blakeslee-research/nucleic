@@ -1,6 +1,6 @@
 import SwiftUI
 import NucleicCore
-import NucleicProtocol
+import HydrangeaProtocol
 
 // MARK: - Context-window usage
 
@@ -168,6 +168,18 @@ struct QuotaIndicator: View {
     /// When true, render every metric in `.secondary` (to sit quietly beside the chat
     /// composer's branch label) instead of the per-utilization calm/amber/red colors.
     var monochrome: Bool = false
+    /// Compacts the chat's context. Nil (no chat, or one another device owns) hides the button.
+    /// Offered beside the context metric once that passes ``compactThreshold`` percent.
+    var onCompact: (() -> Void)? = nil
+    /// A compaction is in flight: the button shows a spinner and ignores clicks.
+    var isCompacting: Bool = false
+    /// The agent is mid-turn, so the context can't be swapped out from under it.
+    var compactDisabled: Bool = false
+    /// Why the last compaction attempt did nothing, surfaced on the button's tooltip.
+    var compactIssue: String? = nil
+
+    /// Context-window utilization (percent) above which Compact is offered.
+    static let compactThreshold = 50.0
 
     private struct Metric: Identifiable {
         let id: String
@@ -206,6 +218,7 @@ struct QuotaIndicator: View {
                 ForEach(metrics) { metric in
                     Label(metric.text, systemImage: metric.icon)
                         .foregroundStyle(monochrome ? AnyShapeStyle(.secondary) : AnyShapeStyle(metric.color))
+                    if metric.id == "context", showsCompact { compactButton }
                 }
             }
             .help(helpText(now: now))
@@ -214,6 +227,44 @@ struct QuotaIndicator: View {
                 .foregroundStyle(.secondary)
                 .help(placeholderHelp)
         }
+    }
+
+    private var showsCompact: Bool {
+        guard onCompact != nil, let ctx = contextUsage else { return false }
+        return ctx.utilization > Self.compactThreshold
+    }
+
+    /// Summarizes the conversation and restarts the agent's context with the summary. The model is
+    /// the Settings choice (`ConversationCompactionModel`), named in the tooltip.
+    private var compactButton: some View {
+        Button {
+            onCompact?()
+        } label: {
+            HStack(spacing: 4) {
+                if isCompacting {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: compactIssue == nil ? "arrow.down.right.and.arrow.up.left" : "exclamationmark.triangle")
+                }
+                Text(isCompacting ? "Compacting…" : "Compact")
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 1)
+            .overlay(Capsule().strokeBorder(Color.secondary.opacity(0.4), lineWidth: 1))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(compactIssue == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(palette.attention))
+        .disabled(isCompacting || compactDisabled)
+        .help(compactHelp)
+    }
+
+    private var compactHelp: String {
+        if let compactIssue { return compactIssue }
+        if compactDisabled { return "Compact is available once the agent finishes its turn." }
+        let model = ConversationCompactionModel.current.label
+        return "Summarize this conversation with \(model) and restart the agent's context "
+            + "with that summary. The transcript here stays as it is."
     }
 
     /// The tooltip for the dataless "Usage" placeholder, phrased for the provider in play.

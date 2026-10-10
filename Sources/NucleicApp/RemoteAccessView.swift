@@ -1,8 +1,9 @@
 import SwiftUI
 import CoreImage.CIFilterBuiltins
 import NucleicCore
-import NucleicProtocol
-import NucleicTailnet
+import HydrangeaProtocol
+import HydrangeaTailnet
+import HydrangeaMesh
 
 /// SF Symbol for a peer, matching the Hydrangea Mesh Viewer's per-kind icon
 /// (`MeshHostRow.kindSymbol`) so the Peers section and the viewer stay visually consistent.

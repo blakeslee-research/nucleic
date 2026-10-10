@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaCore
 #if canImport(os)
 import os
 #endif
@@ -576,6 +577,10 @@ public actor ClaudeCodeBackend: AgentBackend {
         /// focused tests can run the same policy on millisecond clocks.
         public var processStallConfig: ProcessStallConfig
         public var now: @Sendable () -> Date
+        /// A4 step boundaries (`ClaudeStepBoundary`): install the PreToolUse http hook, emit
+        /// `stepStarted`/`stepCompleted`, and honor `pauseAtNextStep()`. Off by default: the
+        /// mechanism is CLI-version coupled and B2 turns it on after a real-CLI end-to-end.
+        public var stepBoundaries: Bool
 
         public init(
             executable: String = "claude",
@@ -588,8 +593,10 @@ public actor ClaudeCodeBackend: AgentBackend {
             hostCommandTimeoutNanos: UInt64 = 30 * 60 * 1_000_000_000,
             containerCommandTimeoutNanos: UInt64 = 30 * 60 * 1_000_000_000,
             processStallConfig: ProcessStallConfig = .default,
-            now: @escaping @Sendable () -> Date = { Date() }
+            now: @escaping @Sendable () -> Date = { Date() },
+            stepBoundaries: Bool = false
         ) {
+            self.stepBoundaries = stepBoundaries
             self.executable = executable
             self.includePartialMessages = includePartialMessages
             self.allowedTools = allowedTools
@@ -839,6 +846,16 @@ public actor ClaudeCodeBackend: AgentBackend {
     private var interruptRequested = false
     private var terminating = false
     private var sawRunFinished = false
+    /// A4 step state for the live run; nil unless `Configuration.stepBoundaries` installed the hook.
+    private var stepTracker: ClaudeStepBoundary.Tracker?
+    /// The live run's spec, which the step checkpoint's worktree and resume context read.
+    private var stepRun: RunSpec?
+    /// The `pauseAtNextStep()` caller, resumed with the checkpoint once the CLI is gone.
+    private var stepPauseWaiter: CheckedContinuation<AgentStepCheckpoint, Error>?
+    /// The checkpoint of a run that ended parked on a `defer`; such a run emits no `runFinished`.
+    private var stepCheckpoint: AgentStepCheckpoint?
+    /// The `0600` `--settings` file carrying the hook (it names the bearer token).
+    private var stepHookSettingsFilePath: String?
     /// True once the agent's first stdout line reaches the decode loop. The containerized spawn
     /// watchdog disarms on this; while it's false past the deadline the run is a stalled spawn.
     private var sawFirstOutput = false
@@ -1893,6 +1910,14 @@ public actor ClaudeCodeBackend: AgentBackend {
                 guard let self else { return .deny(message: "Session terminated") }
                 return await self.handleApprovalCall(call)
             }
+            if configuration.stepBoundaries {
+                stepTracker = ClaudeStepBoundary.Tracker()
+                stepRun = run
+                stepCheckpoint = nil
+                await server.registerClaudePreToolUse(token: token) { [weak self] call in
+                    await self?.handleStepHook(call) ?? .proceed
+                }
+            }
             let bridgedRegistration = await registerNucleicTools(
                 on: server, token: token, run: run)
             // Git-interceptor bridge (Nucleic Control containers): the in-container `git` shim
@@ -2008,7 +2033,24 @@ public actor ClaudeCodeBackend: AgentBackend {
             if configuration.strictMCPConfig && !allowsExternalMCP {
                 args.append("--strict-mcp-config")
             }
-            if let settings = configuration.settings {
+            if configuration.stepBoundaries {
+                // A4: the configured settings with the PreToolUse http hook merged in, as a
+                // private file because the hook's header carries this run's bearer token.
+                let document = ClaudeStepBoundary.mergedSettings(
+                    base: configuration.settings,
+                    hookSettings: ClaudeStepBoundary.hookSettings(
+                        baseURL: "http://\(controlHost):\(port)", token: token)
+                ).canonicalString()
+                if let path = writeStepHookSettingsFile(document, run: run) {
+                    args += ["--settings", path]
+                } else if let settings = configuration.settings {
+                    // No private place for the token: run without step boundaries.
+                    stepTracker = nil
+                    args += ["--settings", settings]
+                } else {
+                    stepTracker = nil
+                }
+            } else if let settings = configuration.settings {
                 args += ["--settings", settings]
             }
             var allowedTools = configuration.allowedTools
@@ -2443,7 +2485,22 @@ public actor ClaudeCodeBackend: AgentBackend {
                     await MCPContainerStatusBoard.shared.report(
                         sessionID: sessionUUID, containerName: run.container?.name, servers: reports)
                 }
+                // A4: the turn's `result` makes every step durable; a `tool_deferred` one is the
+                // pause landing, which ends the stream without a turn end or `runFinished`.
+                var parkedAtStep = false
+                if stepTracker != nil {
+                    let text = String(decoding: line, as: UTF8.self)
+                    if ClaudeStepBoundary.isResultLine(text) {
+                        parkedAtStep = settleStepsAtResult(line: text)
+                    }
+                }
                 for decoded in decoder.decode(line: line) {
+                    if parkedAtStep {
+                        switch decoded.kind {
+                        case .turnCompleted, .runFinished: continue
+                        default: break
+                        }
+                    }
                     #if os(macOS)
                     let decodedAt = DispatchTime.now().uptimeNanoseconds
                     containerTurnActivityPublisher?.publish(.decodedEvent, at: decodedAt)
@@ -2504,7 +2561,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             }
             stderrTask.cancel()
             capture?.close()
-            if !sawRunFinished {
+            if !sawRunFinished && stepCheckpoint == nil {
                 // A nonzero exit is only an error if we didn't ask the process to stop
                 // (interrupt or session shutdown both end it deliberately). A stalled spawn already
                 // emitted its own error and SIGKILLed the process, so don't also report that kill as
@@ -2700,6 +2757,99 @@ public actor ClaudeCodeBackend: AgentBackend {
         return url.path
     }
 
+    // MARK: - A4 step boundaries (ClaudeStepBoundary)
+
+    public nonisolated var supportsStepBoundaries: Bool { configuration.stepBoundaries }
+
+    /// Arm a `defer` for the next tool call and wait until the CLI has parked on it and exited.
+    /// The run's stream then ends with no `runFinished` (the turn is paused, not over).
+    public func pauseAtNextStep() async throws -> AgentStepCheckpoint {
+        guard configuration.stepBoundaries else {
+            throw BackendError.unsupported("Claude step boundaries are off for this backend")
+        }
+        guard handle != nil, stepTracker != nil, stepPauseWaiter == nil else {
+            throw BackendError.notRunning
+        }
+        return try await withCheckedThrowingContinuation { waiter in
+            stepPauseWaiter = waiter
+            stepTracker?.pauseArmed = true
+        }
+    }
+
+    /// One PreToolUse hook call: emit the step events it implies and answer proceed or `defer`.
+    private func handleStepHook(_ call: ClaudeStepBoundary.HookCall) -> ClaudeStepBoundary.HookAnswer {
+        guard var tracker = stepTracker else { return .proceed }
+        let (events, answer) = tracker.preToolUse(
+            call, transcriptLength: ClaudeStepBoundary.fileLength(call.transcriptPath))
+        stepTracker = tracker
+        for kind in events { emit(kind, nativeType: "PreToolUse") }
+        return answer
+    }
+
+    /// The turn's `result` line: close the open step, and when the turn ended on our `defer`,
+    /// cut the checkpoint and let the CLI exit. Returns true when the run is parked.
+    private func settleStepsAtResult(line: String) -> Bool {
+        guard var tracker = stepTracker else { return false }
+        let length = ClaudeStepBoundary.fileLength(tracker.transcriptPath)
+        for kind in tracker.turnEnded(transcriptLength: length) {
+            emit(kind, nativeType: "result")
+        }
+        stepTracker = tracker
+        guard ClaudeStepBoundary.deferredToolUse(inResultLine: line) != nil,
+            let sessionID, let run = stepRun,
+            let checkpoint = tracker.checkpoint(
+                sessionID: sessionID, fallbackBackendSessionID: backendSessionID, run: run,
+                createdAt: configuration.now())
+        else { return false }
+        stepCheckpoint = checkpoint
+        // With stdin held open the CLI emits the deferred result but does not exit (F4).
+        handle?.closeStdin()
+        return true
+    }
+
+    /// Run teardown: hand the waiter its checkpoint (or `notRunning` when the turn ended before a
+    /// boundary) and drop the run's step state and hook settings file.
+    private func settleStepPause() {
+        if let waiter = stepPauseWaiter {
+            stepPauseWaiter = nil
+            if let stepCheckpoint {
+                waiter.resume(returning: stepCheckpoint)
+            } else {
+                waiter.resume(throwing: BackendError.notRunning)
+            }
+        }
+        stepTracker = nil
+        stepRun = nil
+        stepCheckpoint = nil
+        if let path = stepHookSettingsFilePath {
+            stepHookSettingsFilePath = nil
+            try? FileManager.default.removeItem(atPath: path)
+        }
+    }
+
+    /// Write the hook-bearing `--settings` document `0600` next to the MCP config, where the CLI
+    /// (host or container) can read it. Nil when there is no such place.
+    private func writeStepHookSettingsFile(_ document: String, run: RunSpec) -> String? {
+        guard let directory = Self.mcpConfigDirectory(for: run) else { return nil }
+        let suffix = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16)
+            .lowercased()
+        let url = URL(fileURLWithPath: directory, isDirectory: true)
+            .appendingPathComponent("nucleic-step-hook-\(suffix).json")
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(
+                at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            guard fm.createFile(
+                atPath: url.path, contents: Data(document.utf8),
+                attributes: [.posixPermissions: 0o600])
+            else { return nil }
+        } catch {
+            return nil
+        }
+        stepHookSettingsFilePath = url.path
+        return url.path
+    }
+
     /// Unlink the document written above. Idempotent — every teardown path runs it, including the
     /// failure paths that never got as far as writing one.
     private func removeMCPConfigFile() {
@@ -2752,6 +2902,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         // The MCP launch document is this run's: it names the run's bearer token, so it must not
         // outlive the token that was just retired.
         removeMCPConfigFile()
+        settleStepPause()
         runServer = nil
         if let name = activeContainerName {
             await containerManager?.finished(name: name)
@@ -2969,7 +3120,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         if blockNativeSubagentSpawns, call.toolName == "Task" || call.toolName == "Agent" {
             return .deny(message:
                 "Delegation must go through Nucleic's `nucleic_worker` tool so Nucleic can "
-                    + "run the worker as an observed session (shown in the Workers panel) and enforce "
+                    + "run the worker as an observed session (shown in the Subagents panel) and enforce "
                     + "the configured worker model. Call `nucleic_worker` with a short task label and "
                     + "a complete, self-contained worker prompt — it works just like the Task tool.")
         }

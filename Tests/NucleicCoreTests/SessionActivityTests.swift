@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 import Testing
 
 @testable import NucleicCore
@@ -125,7 +125,7 @@ struct SessionActivityTests {
         #expect(SessionActivity.verb(forTool: "Write") == "Writing")
         #expect(SessionActivity.verb(forTool: "Grep") == "Searching")
         #expect(SessionActivity.verb(forTool: "mcp__nucleic__mac_vm_exec") == "Running on a macOS VM")
-        #expect(SessionActivity.verb(forTool: "mcp__nucleic__nucleic_supervise") == "Waiting on workers")
+        #expect(SessionActivity.verb(forTool: "mcp__nucleic__nucleic_supervise") == "Waiting on subagents")
         #expect(SessionActivity.verb(forTool: "Whatever") == "Running Whatever")
     }
 

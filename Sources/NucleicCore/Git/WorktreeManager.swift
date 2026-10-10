@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaCore
 
 // MARK: - Worktree value types (WORKTREE_MANAGER §7)
 
@@ -743,7 +744,10 @@ public actor GitWorktreeManager: WorktreeManaging {
         case .auto(let message):
             // Everything but untracked build output the repo doesn't ignore, which would otherwise
             // live on in the chat's branch and its Hydrangea history.
-            try await GeneratedOutputGuard.stageAll(in: worktree.path, git: git)
+            // The guard is the SDK's (shared with the snapshotter), so it takes the SDK's runner;
+            // it only lists and stages, which need none of the Managed Git credentials.
+            try await GeneratedOutputGuard.stageAll(
+                in: worktree.path, git: HydrangeaCore.GitRunner(executable: git.executable))
             let staged = try await git.run(["diff", "--cached", "--quiet"], in: worktree.path)
             if staged.status != 0 {  // 1 ⇒ there are staged changes to commit
                 // Commit as the Managed Git identity, signed with the configured Managed Git key. For

@@ -24,6 +24,37 @@
 > scenarios, either on one machine or on a disposable mesh. Drills cover every automatic transfer:
 > Evacuation's triggers and the reactive paths, including Resuscitation. Nothing in them is
 > reachable in a shipped build.
+>
+> *Status (2026-10-09), platform plan F5:* the scenario model and codec
+> (`HydrangeaProtocol/Drills`), the node seam (`HydrangeaNode/Drills`: `Configuration.drills`,
+> nil by default; the drill controller with its expiry, overlay and fault points; a virtual
+> clock) and the **node runner** (`HydrangeaNodeTests/Drills`) are built. Six scenarios run in
+> `swift test`: `sudden-death`, `asleep-in-bag`, `observer-partition`, `battery-lies`,
+> `lan-blip-false-positive` and `sub-second-path-takeover`. Their safety expectations pass today.
+> Their liveness expectations name the capability they need (`automaticFailover`,
+> `subSecondDetection`, `hostConditions`, `evacuation`) and report pending until B1 and B4 land.
+> The simulated condition source has nothing to wrap until `HydrangeaHostConditionSource` exists
+> (B1 TODO). *Fault points wired (2026-10-09):* `HydrangeaNode.drills` holds the controller, and
+> two points now act on real code: `blackout(seconds)` drops every accepted mesh connection
+> without a goodbye and refuses new ones until the drill clock passes the deadline, and
+> `cutAt(step)` aborts a move at the named 2PC step through the transfer persistence seam, in
+> `blackout-reconnect`, `cut-at-offering` and `cut-at-tombstoned`; `refugeRefuses`,
+> `refugeDeparts` and `windDownHangs` stay inert until their production code exists. Not built: the pure runner, the live runner, `hydrangea-drill`, the Drills section,
+> the recorder and the drill mesh.
+>
+> *Capability split (2026-10-09, owner decision):* the drill capability `evacuation` now means
+> evacuation started by R4's **automatic** triggers (E4, platform plan B3). Explicit,
+> user-requested evacuation (R5, R11, E2) is the new capability `manualEvacuation`, which B1
+> declares once its runner runs the sweep. The raw value `evacuation` is unchanged, so
+> `battery-lies.json` stays as it is and its `evacuationStarted` expectation ("12 % with 30
+> minutes left is Soon") stays pending until B3.
+>
+> **Platform decision (2026-10-08):** mid-turn moves become a **step-boundary handoff** instead of
+> R7's interrupt and continuation prompt. The source pauses at the next tool-call boundary, the
+> transfer carries an `AgentStepCheckpoint`, and the refuge continues the same turn. R7's
+> interrupt path stays the fallback for backends without the step capability. This needs the
+> agent-runtime port in the SDK and the mid-turn resume spike; see
+> [HYDRANGEA_PLATFORM_PLAN.md](../hydrangea/docs/HYDRANGEA_PLATFORM_PLAN.md) A4–A5 and B2.
 
 Builds on:
 - [MESH_TRANSFER.md](MESH_TRANSFER.md): the cooperative, source-driven transfer that performs
@@ -427,7 +458,16 @@ New additive, optional fields on `RunnerPresence`
 - `powerSource`: `ac`, `battery` or `ups`;
 - `batteryBucket`: coarse only (`>50`, `20–50`, `10–20`, `<10`);
 - `alwaysOn`;
+- `hostStrain`: the strains the host shows, sorted and unique: `lowPowerMode`, `thermalSerious`,
+  `thermalCritical`, `diskCriticallyLow`. *(Added 2026-10-09, owner-approved.)* R6's hard filters
+  and R4's advisory rows exclude a host in Low Power Mode, hot, or critically low on disk, and
+  peers can apply those rules only if presence carries the facts. A strained host takes no new
+  dispatch and is never a refuge; a strain value an older build does not know counts for nothing;
 - `departing`: `{reason, deadline, evacuationID, strandedSessionIDs?}`.
+
+B1 also carries `failureDomain` (platform plan E-a) and `drill` (R19 I3) on the same card. Each
+field is encoded only when it is non-default, so a card from a host without a condition source is
+byte-identical to its pre-B1 encoding.
 
 Rules:
 - **Publishing.** Presence is change-driven, with a two-second debounce, and never a heartbeat
@@ -1002,6 +1042,11 @@ Drills (R19) grow with the phases. A phase is not done until its drill scenarios
 below lists the drill work it adds.
 
 - **E0: Validate and measure.** No product code. Blocks everything after it.
+  *2026-10-09:* mid-turn resume spikes are in [docs/spikes](spikes/README.md). Claude works through
+  a `PreToolUse` hook returning `permissionDecision: "defer"` ([F4_CLAUDE_RESUME](spikes/F4_CLAUDE_RESUME.md));
+  Codex works through the app-server protocol (`thread/resume` then `turn/start`), verified against a
+  mock model with the real-model run pending ([F4_CODEX_RESUME](spikes/F4_CODEX_RESUME.md)). Both take
+  the adapter path; the two-Mac items below await the owner ([F4_TWO_MAC_PROCEDURE](spikes/F4_TWO_MAC_PROCEDURE.md)).
   1. Run the two-Mac transfer still pending in MESH_TRANSFER Phase 5.
   2. Run a bulk hand-off of five or more sessions.
   3. Run a move with the network pulled mid-way, and confirm recovery on both sides.

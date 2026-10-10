@@ -1,6 +1,6 @@
 import AppIntents
 #if NUCLEIC_APP
-import NucleicProtocol
+import HydrangeaProtocol
 #endif
 
 /// The interactive approve / deny an aggregate Live Activity (or widget) button fires — the flagship

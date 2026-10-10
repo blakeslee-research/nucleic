@@ -1,0 +1,6 @@
+SPIKE-TASK dir=__DIR__
+Do exactly these three steps, one tool call each, in order, and do not combine them:
+1. Read the file __DIR__/a.txt.
+2. Create the file __DIR__/b.txt containing the contents of a.txt in upper case.
+3. Read __DIR__/b.txt back.
+Then reply with one line: "DONE: " followed by the contents of b.txt.

@@ -2,7 +2,7 @@ import CoreGraphics
 import CoreText
 import Foundation
 import ImageIO
-import NucleicProtocol
+import HydrangeaProtocol
 import Testing
 import UniformTypeIdentifiers
 

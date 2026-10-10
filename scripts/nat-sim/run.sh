@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # NAT-traversal simulation for Hydrangea direct (SYNC_PROTOCOL §3.3). Stands up two "home
 # networks" behind NATs, joined by a middle "internet" namespace running a STUN server, and
-# drives the REAL punch core (`nucleic-punch-harness`, which is `NucleicProtocol/Sync/Direct`)
-# across them — so a green run is evidence about the shipping STUN/punch logic, not a mock.
+# drives the REAL punch core (`nucleic-punch-harness`, which is
+# `hydrangea/Sources/HydrangeaProtocol/Sync/Direct`) across them — so a green run is evidence about
+# the shipping STUN/punch logic, not a mock.
 #
 # Topology (all Linux network namespaces + veth pairs):
 #

@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 public enum TranslationEngineError: Error, Sendable, Equatable, CustomStringConvertible {
     case invalidRequest(String)

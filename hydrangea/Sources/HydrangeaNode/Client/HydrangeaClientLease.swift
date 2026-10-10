@@ -6,8 +6,8 @@ import HydrangeaTransfer
 /// Narrow, read/send-only handle onto the committed node client, held by the app for the calls
 /// it still originates. Every operation revalidates the generation in `HydrangeaNode`; no raw
 /// client or lifecycle setter is reachable through this lease.
-actor HydrangeaNodeClientLease {
-    nonisolated let generationID: UInt64
+public actor HydrangeaNodeClientLease {
+    public nonisolated let generationID: UInt64
     private weak var node: HydrangeaNode?
 
     init(generationID: UInt64, node: HydrangeaNode) {
@@ -15,7 +15,7 @@ actor HydrangeaNodeClientLease {
         self.node = node
     }
 
-    func openRemoteSession(
+    public func openRemoteSession(
         _ sessionID: SessionID,
         on deviceID: String,
         sinceSeq: UInt64? = nil
@@ -27,11 +27,11 @@ actor HydrangeaNodeClientLease {
             generationID: generationID) ?? AsyncStream { $0.finish() }
     }
 
-    func closeRemoteSession() async {
+    public func closeRemoteSession() async {
         await node?.closeRemoteSession(generationID: generationID)
     }
 
-    func openLiveView(
+    public func openLiveView(
         namespace: String,
         sessionID: SessionID?,
         params: JSONValue = .null,
@@ -52,7 +52,7 @@ actor HydrangeaNodeClientLease {
             generationID: generationID)
     }
 
-    func sendRemoteInput(
+    public func sendRemoteInput(
         _ input: AgentInput,
         to sessionID: SessionID,
         on deviceID: String
@@ -64,7 +64,7 @@ actor HydrangeaNodeClientLease {
             generationID: generationID)
     }
 
-    func respondRemoteApproval(
+    public func respondRemoteApproval(
         _ id: ApprovalID,
         _ decision: Decision,
         on deviceID: String
@@ -77,7 +77,7 @@ actor HydrangeaNodeClientLease {
     }
 
     @discardableResult
-    func sendCommand(_ message: ClientMsg, to deviceID: String) async -> Bool {
+    public func sendCommand(_ message: ClientMsg, to deviceID: String) async -> Bool {
         await node?.sendCommand(
             message,
             to: deviceID,
@@ -86,7 +86,7 @@ actor HydrangeaNodeClientLease {
 
     /// Start a chat on the peer that owns the project, and wait for the created session's id.
     /// The correlated sibling of `sendCommand(.startChat…)` — see `HydrangeaNode.startDirectChat`.
-    func startDirectChat(
+    public func startDirectChat(
         _ request: StartChatRequest,
         on deviceID: String,
         options: HydrangeaRequestOptions
@@ -100,7 +100,7 @@ actor HydrangeaNodeClientLease {
     }
 
     /// Resolve or clone a project on a peer while retaining the lease's generation fence.
-    func createRemoteProject(
+    public func createRemoteProject(
         _ request: WireCreateProjectRequest,
         on deviceID: String,
         options: HydrangeaRequestOptions
@@ -113,7 +113,7 @@ actor HydrangeaNodeClientLease {
             generationID: generationID)
     }
 
-    func hydrangeaLockAcquire(
+    public func hydrangeaLockAcquire(
         projectUUID: UUID,
         domainRef: String,
         sessionID: String,
@@ -132,7 +132,7 @@ actor HydrangeaNodeClientLease {
     }
 
     @discardableResult
-    func hydrangeaLockRelease(
+    public func hydrangeaLockRelease(
         projectUUID: UUID,
         domainRef: String,
         sessionID: String,
@@ -150,21 +150,21 @@ actor HydrangeaNodeClientLease {
             generationID: generationID) ?? false
     }
 
-    func refreshAfterWake(reconnectStaleTransports: Bool = true) async {
+    public func refreshAfterWake(reconnectStaleTransports: Bool = true) async {
         await node?.refreshAfterWake(
             reconnectStaleTransports: reconnectStaleTransports,
             generationID: generationID)
     }
 
-    func reconcile() async {
+    public func reconcile() async {
         await node?.reconcile(generationID: generationID)
     }
 
-    func pushRoster(_ roster: MeshRosterPush) async {
+    public func pushRoster(_ roster: MeshRosterPush) async {
         await node?.pushRoster(roster, generationID: generationID)
     }
 
-    func pushCredentialRevocation(_ tombstones: [CredentialTombstone]) async {
+    public func pushCredentialRevocation(_ tombstones: [CredentialTombstone]) async {
         await node?.pushCredentialRevocation(
             tombstones,
             generationID: generationID)

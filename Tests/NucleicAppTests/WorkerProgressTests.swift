@@ -1,7 +1,7 @@
 import Foundation
 import NucleicCore
 import NucleicProjection
-import NucleicProtocol
+import HydrangeaProtocol
 import Testing
 
 @testable import NucleicApp
@@ -29,7 +29,7 @@ struct WorkerProgressTests {
         pendingApprovals: Int = 0,
         createdAt: TimeInterval = 0
     ) -> NucleicSessionRow {
-        let summary = NucleicProtocol.SessionSummary(
+        let summary = HydrangeaProtocol.SessionSummary(
             sessionID: SessionID(rawValue: name),
             projectID: "p",
             projectName: "p",

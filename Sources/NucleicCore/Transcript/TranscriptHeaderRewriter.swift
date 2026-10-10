@@ -1,5 +1,6 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaCore
 
 /// Rewrites the header (line 0) of an existing transcript file in place, preserving every event
 /// line after it. Used by a session-transfer import to point the header at the destination's

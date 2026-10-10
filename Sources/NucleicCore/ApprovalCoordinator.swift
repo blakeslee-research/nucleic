@@ -5,11 +5,9 @@ import Foundation
 /// request) suspends on `waitForDecision`; UI/iPhone resolve via `resolve` —
 /// first responder wins, others learn `.alreadyResolved`.
 public actor ApprovalCoordinator {
-    public enum ResolveOutcome: Sendable, Equatable {
-        case resolved
-        case alreadyResolved
-        case unknownID
-    }
+    /// The SDK's outcome type (`HydrangeaRuntime`), so this actor is the runtime port's approval
+    /// broker as-is (`Runtime/NucleicRuntimeAdapters.swift`).
+    public typealias ResolveOutcome = ApprovalResolveOutcome
 
     private struct AlwaysRule {
         let scope: AlwaysScope

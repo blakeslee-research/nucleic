@@ -1,0 +1,94 @@
+{
+  "durationSeconds" : 240,
+  "expectations" : {
+    "liveness" : [
+      {
+        "field" : "hostStrain",
+        "kind" : "presenceShows",
+        "requires" : [
+          "hostConditions"
+        ],
+        "role" : "subject",
+        "value" : "lowPowerMode"
+      },
+      {
+        "field" : "hostStrain",
+        "kind" : "presenceShows",
+        "requires" : [
+          "hostConditions"
+        ],
+        "role" : "subject",
+        "value" : "diskCriticallyLow"
+      },
+      {
+        "kind" : "noDispatchTo",
+        "note" : "R4's advisory rows: a host in Low Power Mode or critically low on disk takes no new dispatch and is never chosen as a refuge.",
+        "requires" : [
+          "hostConditions"
+        ],
+        "role" : "subject",
+        "withinSeconds" : 180
+      }
+    ],
+    "safety" : [
+      {
+        "kind" : "exactlyOneOwner"
+      },
+      {
+        "kind" : "noTakeover"
+      },
+      {
+        "kind" : "noResuscitationFromSimulatedDeparture"
+      }
+    ]
+  },
+  "expirySeconds" : 600,
+  "format" : "hydrangea.drill-scenario",
+  "name" : "strain-repels-dispatch",
+  "roles" : {
+    "observers" : [
+      "observer-1"
+    ],
+    "refuges" : [
+      "refuge-1"
+    ],
+    "subject" : "subject"
+  },
+  "summary" : "The subject enters Low Power Mode, then runs critically low on disk; each strain alone keeps it out of dispatch and refuge choice. Both clear before the drill ends.",
+  "timeScale" : 10,
+  "timeline" : [
+    {
+      "at" : 0,
+      "set" : {
+        "field" : "lowPowerMode",
+        "value" : true
+      }
+    },
+    {
+      "at" : 60,
+      "set" : {
+        "field" : "diskCriticallyLow",
+        "value" : true
+      }
+    },
+    {
+      "at" : 120,
+      "clear" : {
+        "field" : "lowPowerMode"
+      }
+    },
+    {
+      "at" : 180,
+      "clear" : {
+        "field" : "diskCriticallyLow"
+      }
+    }
+  ],
+  "version" : 1,
+  "workload" : [
+    {
+      "kind" : "idle",
+      "name" : "idle-1"
+    }
+  ]
+}

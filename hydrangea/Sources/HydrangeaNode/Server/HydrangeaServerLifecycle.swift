@@ -5,7 +5,7 @@ import HydrangeaCore
 import HydrangeaTransfer
 import HydrangeaMirror
 
-protocol HydrangeaNodeMigrationHook: Sendable {
+public protocol HydrangeaNodeMigrationHook: Sendable {
     func nodeServerDidCommit(_ lease: HydrangeaNodeServerLease) async
     func nodeClientDidCommit(_ lease: HydrangeaNodeClientLease) async
     func nodeGenerationWillStop(_ notice: HydrangeaNodeGenerationStopNotice) async
@@ -13,19 +13,19 @@ protocol HydrangeaNodeMigrationHook: Sendable {
 }
 
 extension HydrangeaNodeMigrationHook {
-    func nodeClientDidCommit(_ lease: HydrangeaNodeClientLease) async {}
-    func nodeGenerationWillStop(_ notice: HydrangeaNodeGenerationStopNotice) async {}
+    public func nodeClientDidCommit(_ lease: HydrangeaNodeClientLease) async {}
+    public func nodeGenerationWillStop(_ notice: HydrangeaNodeGenerationStopNotice) async {}
 }
 
-struct HydrangeaNodeGenerationStopNotice: Sendable {
-    let generationID: UInt64
+public struct HydrangeaNodeGenerationStopNotice: Sendable {
+    public let generationID: UInt64
 }
 
-actor HydrangeaNodeServerLease {
-    nonisolated let generationID: UInt64
-    nonisolated let identity: DeviceIdentity
-    nonisolated let store: any PairedDeviceStore
-    nonisolated let host: SyncHost
+public actor HydrangeaNodeServerLease {
+    public nonisolated let generationID: UInt64
+    public nonisolated let identity: DeviceIdentity
+    public nonisolated let store: any PairedDeviceStore
+    public nonisolated let host: SyncHost
 
     init(
         generationID: UInt64,
@@ -40,8 +40,8 @@ actor HydrangeaNodeServerLease {
     }
 }
 
-struct HydrangeaNodeIdentityLoader: Sendable {
-    var load: @Sendable () async throws -> DeviceIdentity
+public struct HydrangeaNodeIdentityLoader: Sendable {
+    public var load: @Sendable () async throws -> DeviceIdentity
     var reset: @Sendable () async -> Void
     var persistenceCoordinatorOwned: Bool
 
@@ -55,7 +55,7 @@ struct HydrangeaNodeIdentityLoader: Sendable {
         self.persistenceCoordinatorOwned = persistenceCoordinatorOwned
     }
 
-    static func live(secretStore: any VerifiedSecretStore) -> HydrangeaNodeIdentityLoader {
+    public static func live(secretStore: any VerifiedSecretStore) -> HydrangeaNodeIdentityLoader {
         HydrangeaNodeIdentityLoader(
             load: { try HostIdentityStore.load(from: secretStore) },
             reset: {
@@ -66,7 +66,7 @@ struct HydrangeaNodeIdentityLoader: Sendable {
     }
 }
 
-struct HydrangeaPairedStoreFactory: Sendable {
+public struct HydrangeaPairedStoreFactory: Sendable {
     var makeStore: @Sendable (URL?) -> any PairedDeviceStore
     var resetStore: @Sendable (URL?, any PairedDeviceStore) async -> Void
     var persistenceCoordinatorOwned: Bool
@@ -81,7 +81,7 @@ struct HydrangeaPairedStoreFactory: Sendable {
         self.persistenceCoordinatorOwned = persistenceCoordinatorOwned
     }
 
-    static let live = HydrangeaPairedStoreFactory(
+    public static let live = HydrangeaPairedStoreFactory(
         makeStore: { url in
             if let url { return FilePairedDeviceStore(url: url) }
             return InMemoryPairedDeviceStore()
@@ -99,7 +99,7 @@ struct HydrangeaPairedStoreFactory: Sendable {
         persistenceCoordinatorOwned: true)
 }
 
-struct HydrangeaHostFactory: Sendable {
+public struct HydrangeaHostFactory: Sendable {
     var makeHost: @Sendable (
         _ identity: DeviceIdentity,
         _ bridge: any SyncHostBridge,
@@ -112,7 +112,7 @@ struct HydrangeaHostFactory: Sendable {
     // The stop boundary owns the listener stored by SyncHost.start; SyncHost.stop() must stop it.
     var stopHost: @Sendable (SyncHost) async -> Void
 
-    static let live = HydrangeaHostFactory(
+    public static let live = HydrangeaHostFactory(
         makeHost: { identity, bridge, store, pushRelay, directPathEnabled, relayMembership in
             SyncHost(
                 identity: identity,
@@ -126,17 +126,17 @@ struct HydrangeaHostFactory: Sendable {
         stopHost: { host in await host.stop() })
 }
 
-struct HydrangeaNodeClock: Sendable {
+public struct HydrangeaNodeClock: Sendable {
     var now: @Sendable () -> Date
     var sleep: @Sendable (Duration) async throws -> Void
 
-    static let continuous = HydrangeaNodeClock(
+    public static let continuous = HydrangeaNodeClock(
         now: Date.init,
         sleep: { try await Task.sleep(for: $0) })
 }
 
-struct HydrangeaNodeServerDependencies: Sendable {
-    var identityLoader: HydrangeaNodeIdentityLoader
+public struct HydrangeaNodeServerDependencies: Sendable {
+    public var identityLoader: HydrangeaNodeIdentityLoader
     var pairedStoreFactory: HydrangeaPairedStoreFactory
     var pairedStoreURL: URL?
     var listenerFactory: HydrangeaListenerFactory
@@ -149,9 +149,9 @@ struct HydrangeaNodeServerDependencies: Sendable {
     var migrationHook: any HydrangeaNodeMigrationHook
     var supplementalListeners: [any SyncListener]
     var clientDependencies: HydrangeaNodeClientDependencies = .live
-    var durabilityRuntimeFactory: HydrangeaDurabilityRuntimeFactory
-    var durabilityEscrow: HydrangeaDurabilityEscrowSeam
-    var ownerDeviceIDProvider: HydrangeaOwnerDeviceIDProvider
+    public var durabilityRuntimeFactory: HydrangeaDurabilityRuntimeFactory
+    public var durabilityEscrow: HydrangeaDurabilityEscrowSeam
+    public var ownerDeviceIDProvider: HydrangeaOwnerDeviceIDProvider
     var transferPersistence: any HydrangeaTransferPersistence
     var transferRepository: any HydrangeaTransferRepository
     var transferMirrorSource: any HydrangeaTransferMirrorSource
@@ -172,6 +172,62 @@ struct HydrangeaNodeServerDependencies: Sendable {
     /// only for newly constructed nodes.
     var garbageCollectionMode: HydrangeaGCMode =
         HydrangeaGarbageCollectionActivation.shippingMode
+
+    /// The embedding app's construction route (the memberwise shape, spelled out because Swift
+    /// never makes a synthesized memberwise initializer public).
+    public init(
+        identityLoader: HydrangeaNodeIdentityLoader,
+        pairedStoreFactory: HydrangeaPairedStoreFactory,
+        pairedStoreURL: URL?,
+        listenerFactory: HydrangeaListenerFactory,
+        tailnetFactory: HydrangeaTailnetFactory,
+        relayFactory: HydrangeaRelayFactory,
+        hostFactory: HydrangeaHostFactory,
+        clock: HydrangeaNodeClock,
+        persistenceRuntime: HydrangeaPersistenceRuntime,
+        hostBridge: any SyncHostBridge,
+        migrationHook: any HydrangeaNodeMigrationHook,
+        supplementalListeners: [any SyncListener],
+        clientDependencies: HydrangeaNodeClientDependencies = .live,
+        durabilityRuntimeFactory: HydrangeaDurabilityRuntimeFactory,
+        durabilityEscrow: HydrangeaDurabilityEscrowSeam,
+        ownerDeviceIDProvider: HydrangeaOwnerDeviceIDProvider,
+        transferPersistence: any HydrangeaTransferPersistence,
+        transferRepository: any HydrangeaTransferRepository,
+        transferMirrorSource: any HydrangeaTransferMirrorSource,
+        transferClaimProjection: any HydrangeaTransferClaimProjection,
+        transferTransport: HydrangeaNodeTransferTransport,
+        transferStagingRoot: URL,
+        mirrorStore: TranscriptMirrorStore? = nil,
+        lockEngine: HydrangeaLockManager,
+        garbageCollectionMode: HydrangeaGCMode = HydrangeaGarbageCollectionActivation.shippingMode
+    ) {
+        self.identityLoader = identityLoader
+        self.pairedStoreFactory = pairedStoreFactory
+        self.pairedStoreURL = pairedStoreURL
+        self.listenerFactory = listenerFactory
+        self.tailnetFactory = tailnetFactory
+        self.relayFactory = relayFactory
+        self.hostFactory = hostFactory
+        self.clock = clock
+        self.persistenceRuntime = persistenceRuntime
+        self.hostBridge = hostBridge
+        self.migrationHook = migrationHook
+        self.supplementalListeners = supplementalListeners
+        self.clientDependencies = clientDependencies
+        self.durabilityRuntimeFactory = durabilityRuntimeFactory
+        self.durabilityEscrow = durabilityEscrow
+        self.ownerDeviceIDProvider = ownerDeviceIDProvider
+        self.transferPersistence = transferPersistence
+        self.transferRepository = transferRepository
+        self.transferMirrorSource = transferMirrorSource
+        self.transferClaimProjection = transferClaimProjection
+        self.transferTransport = transferTransport
+        self.transferStagingRoot = transferStagingRoot
+        self.mirrorStore = mirrorStore
+        self.lockEngine = lockEngine
+        self.garbageCollectionMode = garbageCollectionMode
+    }
 
     static func live(
         hostObservation: any HydrangeaHostObservationDelegate,
@@ -375,6 +431,7 @@ extension HydrangeaNode {
                 identity: identity,
                 generationID: generationID,
                 dependencies: serverDependencies,
+                drills: drills,
                 statusChanged: { [weak self] transport, state, message, loginURL in
                     await self?.transportStatusChanged(
                         generationID: generationID,

@@ -27,7 +27,6 @@ on:
       - containers/nucleic-sandbox/**
       - os/**
       - guest/NucleicVMAgent/**
-      - packages/NucleicProtocol/**
       - windows/**
       - ios/**
       - tools/subtree-sync/**

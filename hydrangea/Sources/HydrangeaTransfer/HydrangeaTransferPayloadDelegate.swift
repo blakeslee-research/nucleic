@@ -29,25 +29,25 @@ public extension HydrangeaTransferPayloadDelegate {
     func inboundTransferStranded(_ transfer: TransferRecoverableInboundTransfer) async {}
 }
 
-package protocol HydrangeaTransferMirrorSource: Sendable {
+public protocol HydrangeaTransferMirrorSource: Sendable {
     func completeMirroredTranscript(
         sessionID: SessionID, from deviceID: String, throughSeq: UInt64
     ) async -> URL?
 }
 
-package struct ClosureHydrangeaTransferMirrorSource: HydrangeaTransferMirrorSource {
-    package let resolve: @Sendable (SessionID, String, UInt64) async -> URL?
-    package init(
+public struct ClosureHydrangeaTransferMirrorSource: HydrangeaTransferMirrorSource {
+    public let resolve: @Sendable (SessionID, String, UInt64) async -> URL?
+    public init(
         resolve: @escaping @Sendable (SessionID, String, UInt64) async -> URL?
     ) { self.resolve = resolve }
-    package func completeMirroredTranscript(
+    public func completeMirroredTranscript(
         sessionID: SessionID, from deviceID: String, throughSeq: UInt64
     ) async -> URL? { await resolve(sessionID, deviceID, throughSeq) }
 }
 
-package struct EmptyHydrangeaTransferMirrorSource: HydrangeaTransferMirrorSource {
-    package init() {}
-    package func completeMirroredTranscript(
+public struct EmptyHydrangeaTransferMirrorSource: HydrangeaTransferMirrorSource {
+    public init() {}
+    public func completeMirroredTranscript(
         sessionID: SessionID, from deviceID: String, throughSeq: UInt64
     ) async -> URL? { nil }
 }

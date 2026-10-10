@@ -149,7 +149,7 @@ private final class NodeRendezvousRevocationFixture: @unchecked Sendable {
         dependencies.persistenceRuntime = .nodeTest
         dependencies.durabilityRuntimeFactory = .nodeTestInert
         return HydrangeaNode(
-            configuration: NodeTestRuntime.configuration(enabled: [.relay]),
+            uncheckedForTesting: NodeTestRuntime.configuration(enabled: [.relay]),
             delegates: .init(
                 host: delegate,
                 durability: NodeTestEmptyDurabilityDataSource(),

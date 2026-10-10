@@ -1,7 +1,7 @@
 import {Easing, useCurrentFrame} from 'remotion';
 import {useProgress, useSceneLength} from '../anim';
 import {Caption} from '../components/Caption';
-import {Device, Link, MESH, MESH_LINKS, Padlock, Shard, lockPoint, midpoint, type DeviceKind} from '../components/Diagram';
+import {Device, Link, MESH, MESH_LINKS, Shard, midpoint, type DeviceKind} from '../components/Diagram';
 import {SceneShell} from '../components/SceneShell';
 import {Stage} from '../components/Stage';
 import {FPS, color} from '../theme';
@@ -84,14 +84,6 @@ export const Heal: React.FC<{cards: CaptionCard[]; takeoverSeconds?: number}> = 
             b={MESH[b].at}
             broken={touchesLaptop(a, b) ? gone : 0}
             opacity={touchesLaptop(a, b) ? linkFlash : 1}
-          />
-        ))}
-        {MESH_LINKS.map(([a, b], i) => (
-          // The flag takes the padlock's place on the server↔laptop link.
-          <Padlock
-            key={`lock-${i}`}
-            at={lockPoint(a, b)}
-            opacity={touchesLaptop(a, b) ? (a === 'server' || b === 'server' ? 1 - flagged : 1 - gone) : 1}
           />
         ))}
         {BEATS.map((b, i) => {

@@ -1,0 +1,15 @@
+# Codex config for the F4 mid-turn resume spike (mock mode).
+# __PORT__ is substituted by the driver script. In real mode this file is NOT used: the real run
+# keeps the default OpenAI provider and the owner's CODEX_HOME/auth.json.
+model = "mock-model"
+model_provider = "mock"
+approval_policy = "never"
+sandbox_mode = "danger-full-access"   # the scratch container is the isolation boundary
+check_for_update_on_startup = false
+
+[model_providers.mock]
+name = "mock"
+base_url = "http://127.0.0.1:__PORT__/v1"
+wire_api = "responses"
+requires_openai_auth = false
+supports_websockets = false

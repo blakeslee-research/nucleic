@@ -1,7 +1,11 @@
 import Foundation
 import Testing
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaCore
+import HydrangeaMesh
+import HydrangeaContinuity
 
+@testable import HydrangeaNode
 @testable import NucleicCore
 
 /// §5/§6 as the app sees them: which destination a materialization resolves to, what the

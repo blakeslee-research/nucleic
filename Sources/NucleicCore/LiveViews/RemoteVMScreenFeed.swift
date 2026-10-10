@@ -2,7 +2,7 @@
 import Foundation
 import Observation
 import NucleicLiveViews
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// A peer-owned chat's VM screen, mirrored from the owner's `com.nucleic.view.vm-screen` live view
 /// (docs/REMOTE_LIVE_VIEWS.md §6.2, §10) for the VM Monitor.

@@ -1,5 +1,5 @@
 import SwiftUI
-import NucleicProtocol
+import HydrangeaProtocol
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -527,7 +527,7 @@ struct IntelligenceRail: View {
             + "thorough results and cost more. Swipe up or down to change it."
         if orchestraAvailable {
             hint += " The stop past \(catalog.displayName(forLevel: maxRawLevel)) is "
-                + "\(catalog.orchestraDisplayName), which fans work out to parallel workers."
+                + "\(catalog.orchestraDisplayName), which fans work out to parallel subagents."
         }
         return hint
     }

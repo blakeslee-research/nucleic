@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 public struct NucleicFacetDiagnostic: Sendable, Equatable {
     public enum Reason: String, Sendable, Equatable {

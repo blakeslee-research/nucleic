@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 import NucleicLiveViews
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// What the Hydrashell Viewer reads its rows from. ``HydrashellEventLog`` for a chat this Mac
 /// owns; ``RemoteHydrashellFeed`` for a peer-owned chat, fed by the owner's
@@ -290,7 +290,8 @@ public final class RemoteHydrashellFeed: HydrashellFeed {
             seq: row.seq, at: Date(timeIntervalSince1970: Double(row.atMs) / 1000),
             sessionID: sessionID, environment: environment, shellID: shell(row.shell),
             kind: kind, summary: row.summary, detail: row.detail,
-            details: Self.details(row.details), preview: row.previewHead, bytes: row.bytes,
+            details: kind == .kernel ? Self.kernelDetails(summary: row.summary) : Self.details(row.details),
+            preview: row.previewHead, bytes: row.bytes,
             truncated: row.truncated, hash: row.hash, isRunning: row.isRunning)
         if row.previewMore { partialPreviews.insert(row.seq) } else { partialPreviews.remove(row.seq) }
         if case .command(let argv, _, let exitCode, _, .some(let slot)) = event.details,
@@ -318,6 +319,17 @@ public final class RemoteHydrashellFeed: HydrashellFeed {
         HydrashellEnvironment(
             kind: HydrashellEnvironment.Kind(rawValue: wire.kind) ?? .host, id: wire.id,
             label: wire.label)
+    }
+
+    /// The wire carries no structured gate facts (`ShellViewDetails` has no kernel tag), but the
+    /// owner's summary leads with a refusal's verdict, so a remote kernel row can still be styled
+    /// as one. The empty `gate` and `target` tell the row to read its summary instead.
+    nonisolated static func kernelDetails(summary: String) -> HydrashellEvent.Details {
+        let verdict: HydrashellKernelVerdict =
+            summary.hasPrefix("denied ") ? .denied : summary.hasPrefix("would deny ") ? .wouldDeny : .observed
+        return .kernel(
+            gate: "", target: "", verdict: verdict.rawValue, command: "", pid: 0, operation: nil,
+            port: nil, guestSeq: 0)
     }
 
     nonisolated static func details(_ wire: ShellViewDetails) -> HydrashellEvent.Details {

@@ -88,6 +88,16 @@ public extension HydrangeaNode {
         public var inboundPairingPolicy: InboundPairingPolicy
         public var durabilityStoreRoot: URL
         public var profile: Profile
+        /// Drills (docs/AGENT_EVACUATION.md R19, I6). Nil, the default, leaves the node with no
+        /// drill seam at all; Nucleic sets it only in `dev`-channel builds.
+        public var drills: DrillOptions?
+        /// The host's own location group, when it knows one (platform plan E-a): `nucleicd` passes
+        /// its pool's region. A user-set group wins over it. Never derived from a network name or
+        /// a location (AGENT_EVACUATION R17).
+        public var failureDomainHint: String?
+        /// The host does not go away on its own: the app sets it for a desktop Mac (no lid, no
+        /// battery). A `.cloud` host is always on without it (AGENT_EVACUATION R8 `alwaysOn`).
+        public var alwaysOnHint: Bool
 
         public init(
             hostName: String,
@@ -96,7 +106,10 @@ public extension HydrangeaNode {
             transports: TransportSelection,
             inboundPairingPolicy: InboundPairingPolicy,
             durabilityStoreRoot: URL,
-            profile: Profile = .full
+            profile: Profile = .full,
+            drills: DrillOptions? = nil,
+            failureDomainHint: String? = nil,
+            alwaysOnHint: Bool = false
         ) {
             self.hostName = hostName
             self.selfKind = selfKind
@@ -105,11 +118,31 @@ public extension HydrangeaNode {
             self.inboundPairingPolicy = inboundPairingPolicy
             self.durabilityStoreRoot = durabilityStoreRoot
             self.profile = profile
+            self.drills = drills
+            self.failureDomainHint = failureDomainHint
+            self.alwaysOnHint = alwaysOnHint
         }
 
         private enum CodingKeys: String, CodingKey {
             case hostName, selfKind, releaseChannel, transports, inboundPairingPolicy
-            case durabilityStoreRoot, profile
+            case durabilityStoreRoot, profile, drills
+            case failureDomainHint, alwaysOnHint
+        }
+
+        /// Writes each field as the synthesized encoder did, then the two evacuation hints only
+        /// when set, so a configuration without them encodes exactly as it did before B1.
+        public func encode(to encoder: any Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(hostName, forKey: .hostName)
+            try container.encode(selfKind, forKey: .selfKind)
+            try container.encodeIfPresent(releaseChannel, forKey: .releaseChannel)
+            try container.encode(transports, forKey: .transports)
+            try container.encode(inboundPairingPolicy, forKey: .inboundPairingPolicy)
+            try container.encode(durabilityStoreRoot, forKey: .durabilityStoreRoot)
+            try container.encode(profile, forKey: .profile)
+            try container.encodeIfPresent(drills, forKey: .drills)
+            try container.encodeIfPresent(failureDomainHint, forKey: .failureDomainHint)
+            if alwaysOnHint { try container.encode(true, forKey: .alwaysOnHint) }
         }
 
         /// Configurations persisted before profiles existed describe the only then-supported
@@ -127,6 +160,11 @@ public extension HydrangeaNode {
             self.durabilityStoreRoot = try container.decode(
                 URL.self, forKey: .durabilityStoreRoot)
             self.profile = try container.decodeIfPresent(Profile.self, forKey: .profile) ?? .full
+            self.drills = try container.decodeIfPresent(DrillOptions.self, forKey: .drills)
+            self.failureDomainHint = try container.decodeIfPresent(
+                String.self, forKey: .failureDomainHint)
+            self.alwaysOnHint =
+                try container.decodeIfPresent(Bool.self, forKey: .alwaysOnHint) ?? false
         }
     }
 
@@ -158,6 +196,14 @@ public extension HydrangeaNode {
         /// Required at every construction site even though the capability is optional. A full
         /// profile must supply it; phone and headless profiles deliberately pass nil.
         public var dispatch: (any HydrangeaDispatchDelegate)?
+        /// The host's condition (AGENT_EVACUATION R2, R3), built by the host and handed in: the
+        /// node never polls the OS itself. Nil overlays nothing on presence, so the card is exactly
+        /// what the dispatch delegate composed. With drills on, the node wraps it (or
+        /// `HydrangeaHostCondition.unknown`) in the simulated source (R19.2).
+        public var hostConditions: (any HydrangeaHostConditionSource)? = nil
+        /// Supplies evacuation candidates and hears each run's result (R1, R5). Nil: no
+        /// evacuation, and every plan is empty.
+        public var evacuation: (any HydrangeaEvacuationDelegate)? = nil
 
         /// Full-scope construction: one witness of the composed `HydrangeaHostDelegate` populates
         /// observation and control alike. This is the pre-split signature, unchanged.

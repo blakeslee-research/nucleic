@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 // This host's environment profile on its mesh presence card: which containers and VMs it runs and
 // how full they are (HYDRANGEA_RUNNER §4.1, phase 1 of the 2026-10-03 amendment). Dispatch and
