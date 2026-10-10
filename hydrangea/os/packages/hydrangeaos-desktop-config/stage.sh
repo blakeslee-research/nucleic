@@ -5,7 +5,7 @@
 stage() {
   local dest="$1"
   local ext="$dest/usr/share/gnome-shell/extensions/nucleic-geometry@nucleic.xyz"
-  local src="$OS_DIR/../guest/mutter-geometry-helper"
+  local src="$OS_DIR/../../guest/mutter-geometry-helper"
   install -D -m 0644 "$src/metadata.json" "$ext/metadata.json"
   install -D -m 0644 "$src/extension.js" "$ext/extension.js"
 }

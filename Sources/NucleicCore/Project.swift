@@ -108,13 +108,13 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
     /// + unpacks at runtime (`ContainerEngine`), cached by this exact ref.
     ///
     /// **hydrangeaOS** (docs/HYDRANGEAOS.md, milestone N2): the default is now `hydrangeaos-agent` — the Nucleic
-    /// Agent Runtime OS agent tier, built by `.gitea/workflows/hydrangeaos.yml` from `os/` (mmdebstrap
-    /// trixie base + `os/images/agent/Dockerfile`). It supersedes `nucleic-sandbox:v7`
+    /// Agent Runtime OS agent tier, built by `.gitea/workflows/hydrangeaos.yml` from `hydrangea/os/` (mmdebstrap
+    /// trixie base + `hydrangea/os/images/agent/Dockerfile`). It supersedes `nucleic-sandbox:v7`
     /// (there is no v8): same control bridge, agent CLIs, and Playwright/Chromium — CI's
-    /// parity sweep (`os/tests/parity-sweep.sh`) guards the tool inventory — plus hydrangeaOS identity
+    /// parity sweep (`hydrangea/os/tests/parity-sweep.sh`) guards the tool inventory — plus hydrangeaOS identity
     /// (`ID=hydrangeaos`), **hydrashell forced as `/bin/sh`/`/bin/bash`** (HYDRASHELL.md §7.1/M3), `hydrangeaos-init` as
     /// PID 1, the `agent` user (uid `ContainerSpec.hydrangeaosAgentUID`), baked Rust/Go/mise toolchains,
-    /// and warm shared caches. The tag tracks `os/VERSION`; bump the pin when cutting a release
+    /// and warm shared caches. The tag tracks `hydrangea/os/VERSION`; bump the pin when cutting a release
     /// (single-constant lockstep, asserted in CI — HYDRANGEAOS.md §8 — replacing the old four-place bump).
     ///
     /// **Rollback levers**, strongest first: repoint this pin to ``legacyImage`` (image-level
@@ -1251,7 +1251,7 @@ public enum MacVMSettings {
     /// flavor** (`hydrangeaos-vm-desktop`, N5) — GNOME 50 / Mutter baked from a pinned Debian forky snapshot,
     /// for computer-use + the AT-SPI semantic agent (it replaces the retired Ubuntu guest). The headless
     /// flavor (`hydrangeaos-vm`, N4 — exec-only, trixie) is available by overriding the key. Override the ref
-    /// via the key; empty → the pinned default. Bump the tag with `os/VERSION`.
+    /// via the key; empty → the pinned default. Bump the tag with `hydrangea/os/VERSION`.
     public static let linuxRootfsImageKey = "nucleic.linuxvm.rootfsImage"
     public static let defaultLinuxRootfsImage = "ghcr.io/blakeslee-research/hydrangeaos-vm-desktop:26.07"
 
@@ -1264,13 +1264,13 @@ public enum MacVMSettings {
         + "ubuntu-26.04-server-cloudimg-arm64.manifest"
 
     /// The OS version the Linux VM base reports (stamped into `bundle.json`, shown in Settings). Bump
-    /// with `os/VERSION`.
+    /// with `hydrangea/os/VERSION`.
     public static let defaultLinuxOSVersion = "26.07"
 
     // The **Linux guest agents** (`nucleic-linux-agent`, the static-C vsock control agent; and
     // `nucleic-a11y-agent`, the Rust AT-SPI semantic agent) have no settings here on purpose. They are
     // versioned with the rootfs and baked into it from the hydrangeaOS apt pool
-    // (os/mkimage/profiles/vm*.hydrangeaos-pkgs) — the same debs published to the hosted repo. The host once
+    // (hydrangea/os/mkimage/profiles/vm*.hydrangeaos-pkgs) — the same debs published to the hosted repo. The host once
     // also pulled them from a `nucleic-{linux,a11y}-agent:latest` GHCR package and had the phase-1
     // bootstrap overlay them onto the unpacked rootfs, so a VM could ship one build of the agent and
     // run another (`:latest` moved independently of the rootfs tag). Pinning `linuxRootfsImage` now

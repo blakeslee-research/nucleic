@@ -2,7 +2,7 @@
 
 Nucleic builds the Linux kernel that boots inside the sandbox container VMs
 (replacing the fetched Kata blob), so it can ship the built-in `hydrangeaos_gate`
-LSM. Rationale and roadmap: [docs/HYDRANGEAOS_KERNEL_GATE.md](../../docs/HYDRANGEAOS_KERNEL_GATE.md).
+LSM. Rationale and roadmap: [docs/HYDRANGEAOS_KERNEL_GATE.md](../../../docs/HYDRANGEAOS_KERNEL_GATE.md).
 
 ## Layout
 

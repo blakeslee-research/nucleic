@@ -36,6 +36,25 @@ is specified in [`docs/HYDRANGEA_SDK_DESIGN.md`](docs/HYDRANGEA_SDK_DESIGN.md).
 | `HydrangeaNodeTests` | Public-contract coding fixtures plus deterministic server/client lifecycle, pairing, and correlated-request race gates. |
 | `HydrangeaRemoteProjectionTests` | Incremental-vs-batch projection prefix-equivalence, display-row grouping, and tool-presentation suites. |
 
+## Consolidated layout
+
+Since F3 (2026-10-10, [PLATFORM_PLAN](docs/HYDRANGEA_PLATFORM_PLAN.md)) the platform's non-Swift
+trees live beside the package, moved with `git mv` so history follows:
+
+| Directory | What it is | Projects as |
+| --- | --- | --- |
+| `os/` | hydrangeaOS: mmdebstrap profiles, packages, images, kernel gate | `hydrangeaos` |
+| `shell/` | hydrashell Cargo workspace (`hydrashell`, `hydrashell-observe`, `hydrangeaos-init`) | `hydrashell` |
+| `third_party/containerization/` | Vendored, patched Apple Containerization (see its `PATCHES.md`); the monorepo `Package.swift` depends on it by path | `containerization` |
+| `third_party/brush/` | Vendored brush fork; the shell's `../../third_party/brush` Cargo path deps still resolve | `nucleic-brush` |
+| `third_party/TailscaleKit/` | Untracked, staged by `scripts/build-tailscalekit.sh` | — |
+
+None of them is a SwiftPM target: every target here uses `Sources/` or `Tests/`, so SwiftPM ignores
+the nested trees (including Containerization's own `Package.swift`), and `tools/hydrangea-purity`
+and `tools/hydrangea-convergence` scan only `Sources/` and `Tests/`. Each tree still projects to its
+own child repo through `tools/subtree-sync/projections.toml`, and it also appears in the `hydrangea`
+child.
+
 ## Building & testing
 
 - swift-tools **6.2**

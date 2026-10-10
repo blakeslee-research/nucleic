@@ -2,7 +2,7 @@ import Foundation
 
 /// hydrashell's trusted operator policy, as the guest agent sees it (docs/HYDRASHELL.md §4.3).
 ///
-/// The Swift twin of `shell/hydrashell/src/policy.rs` — deliberately a *reader only*, and deliberately
+/// The Swift twin of `hydrangea/shell/hydrashell/src/policy.rs` — deliberately a *reader only*, and deliberately
 /// the same file hydrashell itself reads, so the daemon's shell choice and the shells hydrashell goes on to
 /// spawn cannot disagree about whether observation is on.
 ///

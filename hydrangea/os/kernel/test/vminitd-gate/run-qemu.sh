@@ -6,11 +6,11 @@
 #   /opt/swift (Swift 6.3 linux toolchain), the 6.3 static-linux SDK installed,
 #   qemu-system-arm, gcc, cpio.
 #
-#   KERNEL=/build/vmlinux-arm64 os/kernel/test/vminitd-gate/run-qemu.sh
+#   KERNEL=/build/vmlinux-arm64 hydrangea/os/kernel/test/vminitd-gate/run-qemu.sh
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO="$(cd "$HERE/../../../.." && pwd)"
+REPO="$(cd "$HERE/../../../../.." && pwd)"
 KERNEL="${KERNEL:-/build/vmlinux-arm64}"
 WORK="${WORK:-/build/vminitd-gate}"
 export PATH="/opt/swift/usr/bin:$PATH"
@@ -18,7 +18,7 @@ export PATH="/opt/swift/usr/bin:$PATH"
 [ -f "$KERNEL" ] || { echo "no kernel at $KERNEL" >&2; exit 1; }
 mkdir -p "$WORK/pkg/Sources/gatetest"
 cp "$HERE/main.swift" "$WORK/pkg/Sources/gatetest/main.swift"
-cp "$REPO/third_party/containerization/vminitd/Sources/VminitdCore/HydrangeaGate.swift" \
+cp "$REPO/hydrangea/third_party/containerization/vminitd/Sources/VminitdCore/HydrangeaGate.swift" \
    "$WORK/pkg/Sources/gatetest/HydrangeaGate.swift"
 cat > "$WORK/pkg/Package.swift" <<'EOF'
 // swift-tools-version:6.0

@@ -102,7 +102,7 @@ storageRoot/
   docs/LINUX_VM_SEMANTIC_AGENT.md) are **not** host-side artifacts at all: they arrive **inside the
   rootfs**. `hydrangeaos.yml` cross-builds both for arm64 + amd64 (zig/musl), packages them as debs, publishes
   them to the hosted apt repo, and bakes them into the rootfs from that same pool
-  (`os/mkimage/profiles/vm.hydrangeaos-pkgs`, `vm-desktop.hydrangeaos-pkgs`). Pinning `linuxRootfsImage` therefore
+  (`hydrangea/os/mkimage/profiles/vm.hydrangeaos-pkgs`, `vm-desktop.hydrangeaos-pkgs`). Pinning `linuxRootfsImage` therefore
   pins the agents too, and the phase-1 bootstrap installs no agent of its own.
 
   > Previously the Mac host *also* pulled a `nucleic-{linux,a11y}-agent:latest` GHCR package and had the

@@ -38,8 +38,8 @@ on:
   push:
     branches: [main, dev]
     paths:
-      - shell/**
-      - third_party/brush/**
+      - hydrangea/shell/**
+      - hydrangea/third_party/brush/**
       - scripts/build-hydrashell-macos.sh
       - .gitea/workflows/hydrashell.yml
 
@@ -72,7 +72,7 @@ jobs:
           rustup toolchain install stable --profile minimal --target aarch64-apple-darwin
 
       - name: Test (hydrashell + hydrashell-observe, native arm64)
-        working-directory: shell
+        working-directory: hydrangea/shell
         run: cargo test --release -p hydrashell -p hydrashell-observe
 
       - name: Build binary
@@ -103,7 +103,7 @@ jobs:
       - name: Resolve crate version
         id: ref
         run: |
-          ver="$(sed -n 's/^version = "\(.*\)"/\1/p' shell/hydrashell/Cargo.toml | head -1)"
+          ver="$(sed -n 's/^version = "\(.*\)"/\1/p' hydrangea/shell/hydrashell/Cargo.toml | head -1)"
           test -n "$ver"
           echo "version=$ver" >> "$GITHUB_OUTPUT"
 

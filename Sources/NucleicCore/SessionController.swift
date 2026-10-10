@@ -941,7 +941,7 @@ public actor SessionController {
     /// The build-environment guidance text. Separated from `environmentSystemPrompt` so it can be
     /// unit-tested without standing up a full controller. Describes the container's own toolchain
     /// (Node/npm, Python/pip, make/gcc, and — since hydrangeaOS 26.07 — a Linux Swift toolchain at
-    /// `/opt/swift`; see os/images/agent/Dockerfile) and routes *Apple-SDK* builds (SwiftUI/AppKit,
+    /// `/opt/swift`; see hydrangea/os/images/agent/Dockerfile) and routes *Apple-SDK* builds (SwiftUI/AppKit,
     /// `xcodebuild`, `codesign`) to the host via `host_exec` when that's permitted. The Swift split
     /// is the point: pure-Swift packages build in-container, anything importing an Apple framework
     /// cannot, because Linux has no Apple SDKs.
@@ -1596,7 +1596,7 @@ public actor SessionController {
         // `/usr/local/bin` leads — ahead of the mise shims, unlike hydrangeaos-env.sh — so the
         // root-installed git/gh interceptor shims can never be shadowed by a managed toolchain of
         // the same name; that interception feeds the conflict coordinator and isn't optional.
-        // Keep in sync with os/images/agent/files/etc/profile.d/hydrangeaos-env.sh.
+        // Keep in sync with hydrangea/os/images/agent/files/etc/profile.d/hydrangeaos-env.sh.
         env["PATH"] =
             "/usr/local/bin:/opt/mise/shims:/opt/cache/cargo/bin:/usr/local/go/bin"
             + ":/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin"

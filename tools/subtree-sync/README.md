@@ -54,11 +54,11 @@ not liveness. Dry runs and runs with no enabled projections do not mutate it.
 
 Owner-approved plan amendment (projections follow phased enablement):
 
-- **`hydrashell`** — new public-candidate child (MIT, `shell/LICENSE`). Live prefix
-  `shell/` needs no restructuring. Activates as Phase 2.5 immediately after
+- **`hydrashell`** — new public-candidate child (MIT, `hydrangea/shell/LICENSE`). Live prefix
+  `hydrangea/shell/` needs no restructuring. Activates as Phase 2.5 immediately after
   `containerization`. Prerequisite: `nucleic-brush` must be public
-  first so `shell/`'s Cargo git-deps on brush resolve from the child.
-- **`hydrangeaos`** — public-candidate (MIT), projected from `os/`. `shell/` is not
+  first so `hydrangea/shell/`'s Cargo git-deps on brush resolve from the child.
+- **`hydrangeaos`** — public-candidate (MIT), projected from `hydrangea/os/`. `hydrangea/shell/` is not
   part of the hydrangeaOS projection; it projects separately as `hydrashell`.
 
 ## Reconciliation decisions

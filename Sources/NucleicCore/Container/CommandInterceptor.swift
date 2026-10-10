@@ -306,7 +306,7 @@ public enum CommandInterceptor {
     /// (`hydrashell-default-shell`). Each is a complete, unobserved shell one path away.
     public static let realShellPaths = [realBashPath, "/usr/bin/dash.real"]
 
-    /// The image's passwordless-sudo grant for its `agent` user (os/images/agent/Dockerfile).
+    /// The image's passwordless-sudo grant for its `agent` user (hydrangea/os/images/agent/Dockerfile).
     static let agentSudoersPath = "/etc/sudoers.d/hydrangeaos-agent"
 
     /// hydrashell's fallback spool (and, beneath it, the per-shell exec journal — docs/HYDRASHELL.md
@@ -387,7 +387,7 @@ public enum CommandInterceptor {
             if FileManager.default.fileExists(
                 atPath: dir.appendingPathComponent("scripts/build-hydrashell-macos.sh").path)
             {
-                let dist = dir.appendingPathComponent("shell/dist/macos/hydrashell").path
+                let dist = dir.appendingPathComponent("hydrangea/shell/dist/macos/hydrashell").path
                 return FileManager.default.isExecutableFile(atPath: dist) ? dist : nil
             }
             dir = dir.deletingLastPathComponent()

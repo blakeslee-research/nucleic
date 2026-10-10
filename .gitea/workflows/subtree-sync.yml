@@ -13,19 +13,19 @@ on:
   push:
     branches: [dev, main]
     paths:
-      # Mostly post-move end-state prefixes. shell/** is hydrashell's live prefix
+      # Mostly post-move end-state prefixes. hydrangea/shell/** is hydrashell's live prefix
       # today (no restructuring). Every other rollout phase adds or swaps its
       # prefix here in the SAME PR as the corresponding git mv.
-      - third_party/brush/**
-      - third_party/containerization/**
-      - shell/**
+      - hydrangea/third_party/brush/**
+      - hydrangea/third_party/containerization/**
+      - hydrangea/shell/**
       - ml/purpose-classifier/**
       - cloud/nucleic-site/**
       - cloud/nucleic-edge/**
       - cloud/nucleic-updates/**
       - cloud/nucleic-runner/**
       - containers/nucleic-sandbox/**
-      - os/**
+      - hydrangea/os/**
       - guest/NucleicVMAgent/**
       - windows/**
       - ios/**

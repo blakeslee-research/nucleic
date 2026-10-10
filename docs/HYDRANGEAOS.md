@@ -3,14 +3,14 @@
 **Status: N2 implemented (image layer + host-side swap), pending its first CI build +
 the M3 dogfood gates; N3 (runner) implemented in-tree, pending the same CI sequencing.**
 N3 state: `containers/nucleic-runner/Dockerfile` is rebased `FROM
-ghcr.io/blakeslee-research/hydrangeaos-agent:${HYDRANGEAOS_VERSION}` (default = `os/VERSION`, amd64 slice) — it
+ghcr.io/blakeslee-research/hydrangeaos-agent:${HYDRANGEAOS_VERSION}` (default = `hydrangea/os/VERSION`, amd64 slice) — it
 keeps the `nucleicd` COPY/ENTRYPOINT + `WITH_TAILSCALE` arg (tailscale suite bumped
 bookworm→trixie; the not-yet-live `hydrangeaos.sources` hosted-repo entry is parked around its
 `apt-get update`), and stamps the runner tier directly (`VARIANT_ID=runner` + manifest
 `.tier`, since the `hydrangeaos-tier-runner` meta needs the hosted repo). `runner-image.yml` now
-preflights BOTH the `HYDRANGEAOS_VERSION` ↔ `os/VERSION` lockstep and the published-base
+preflights BOTH the `HYDRANGEAOS_VERSION` ↔ `hydrangea/os/VERSION` lockstep and the published-base
 availability (fails fast with the N2 sequencing message when `hydrangeaos.yml` hasn't pushed the
-tag yet); a Swift test (`hydrangeaosVersionLockstepAcrossPins`) holds `os/VERSION`,
+tag yet); a Swift test (`hydrangeaosVersionLockstepAcrossPins`) holds `hydrangea/os/VERSION`,
 `Project.swift`'s pin, and the runner `ARG` in lockstep locally. **HYDRASHELL ride-along**
 (HYDRASHELL.md §7.3): on a hydrangeaOS host (`/etc/os-release` `ID=hydrangeaos` —
 `CommandInterceptor.hostIsHydrangeaOS`), host-run Claude sessions (`RunSpec.container = nil`,
@@ -22,15 +22,15 @@ approval server (observation there is a follow-up). Remaining for N3 exit: hydra
 → rerun runner-image.yml (preflight enforces the order) → Cloudflare push + Worker roll →
 a Hydrangea session end-to-end on hydrangeaOS with the amd64 event stream in the feed.
 
-Prior status (N2): the agent tier now exists end-to-end in-tree: `os/images/agent/`
+Prior status (N2): the agent tier now exists end-to-end in-tree: `hydrangea/os/images/agent/`
 builds `hydrangeaos-agent` as an OCI **layer** FROM the imported hydrangeaos-base (hydrangeaos-tier-agent
 meta = the Debian half incl. sudo/gh/yq; NodeSource Node 22; rustup + stable; Go 1.26.5
 pinned+checksummed; mise; warm caches under `/opt/cache` wired via
 `/etc/profile.d/hydrangeaos-env.sh`; `agent` uid 501 + NOPASSWD sudoers; claude/codex/grok/yarn
 CLIs; Playwright+Chromium; manifest/VARIANT stamped) — deliberate dogfood: every RUN
 executes under the diverted hydrashell. CI (`hydrangeaos.yml`) builds/smokes/pushes it per arch and
-gates on `os/tests/parity-sweep.sh` vs `nucleic-sandbox:v7` (allowlist:
-`os/tests/parity-allowlist.txt`, expected to need iteration on the first runs). Host side
+gates on `hydrangea/os/tests/parity-sweep.sh` vs `nucleic-sandbox:v7` (allowlist:
+`hydrangea/os/tests/parity-allowlist.txt`, expected to need iteration on the first runs). Host side
 is swapped: `ProjectSandbox.defaultImage` → `ghcr.io/blakeslee-research/hydrangeaos-agent:26.07`
 (`legacyImage` = v7 kept as the image rollback), PID 1 prefers `/usr/sbin/hydrangeaos-init`
 (HYDRANGEAOS_BRIDGE=1; sleep-loop fallback for non-hydrangeaOS images), the bridge probe fast-paths
@@ -59,7 +59,7 @@ rootfs from the pinned trixie snapshot + pool in 127 s** — smoke-tested in chr
 into the build: the **divert must be the image's final configure step** (apt's configure
 order otherwise runs remaining Debian postinsts under hydrashell — hence
 `profiles/<tier>.late-pkgs` + the dpkg-i finish hook), and a real hydrashell byte-mangling
-divergence (**D2**, `shell/corpus/DIVERGENCES.md`: non-ASCII bytes re-encoded through
+divergence (**D2**, `hydrangea/shell/corpus/DIVERGENCES.md`: non-ASCII bytes re-encoded through
 `read` — found when `ca-certificates`' postinst broke). **D2 is fixed in the fork**
 (incremental UTF-8 decode in the read builtin; corpus now 97/97 incl. three new
 `utf8-*` cases; compat-suite failure set identical to pristine baseline;
@@ -133,7 +133,7 @@ image consumers), [OBSERVABILITY_AND_TESTING.md](OBSERVABILITY_AND_TESTING.md).
 - **A general-purpose public distribution** (in v1). hydrangeaOS is built for Nucleic's agent
   surfaces; publishing it more broadly is a possible later story, not a requirement.
 - **Building our own kernel.** Containers use the host-provided kernel
-  (`third_party/containerization`); the VM continues to use the externally-sourced
+  (`hydrangea/third_party/containerization`); the VM continues to use the externally-sourced
   kernel/initrd flow of [LINUX_VM.md](LINUX_VM.md). hydrangeaOS owns the *rootfs*.
 - **Replacing the container engine or isolation model.** hydrangeaOS is the contents of the
   rootfs, not the runtime around it ([CONTAINER_ISOLATION.md](CONTAINER_ISOLATION.md)
@@ -238,15 +238,15 @@ passthrough — and every other command in those tests runs under the preload al
 ### 3.1 Packages
 
 Nucleic components become real Debian packages, built in CI from in-repo sources
-(`os/packages/*/debian/`):
+(`hydrangea/os/packages/*/debian/`):
 
 | Package | Contents | Source |
 | --- | --- | --- |
-| `hydrashell` | `/usr/local/bin/hydrashell` (static musl, per-arch) | `shell/hydrashell` (existing build) |
+| `hydrashell` | `/usr/local/bin/hydrashell` (static musl, per-arch) | `hydrangea/shell/hydrashell` (existing build) |
 | `hydrashell-default-shell` | The HYDRASHELL.md §7.1 divert block as maintainer scripts: divert `bash`/`dash`/`sh` → `.real`, symlink to hydrashell; ships the root-owned `/etc/nucleic/hydrashell.conf` operator policy (HYDRASHELL.md §4.3) — no `NUCLEIC_REAL_BASH` export, since an env lever is one the agent can rewrite; `prerm` cleanly reverts. Depends: `hydrashell` | new |
-| `hydrangeaos-init` | PID-1 supervisor (§5) | new crate, `shell/hydrangeaos-init` |
+| `hydrangeaos-init` | PID-1 supervisor (§5) | new crate, `hydrangea/shell/hydrangeaos-init` |
 | `hydrangeaos` (CLI) | `hydrangeaos info/version` introspection tool (§6.3); may ship as a multi-call binary with hydrangeaos-init | new |
-| `hydrangeaos-identity` | `uname(2)` release-tag interposer + `/etc/ld.so.preload` registration and the `/lib/modules` alias unit (§2.3) — the one artifact in `os/` that is a dynamic glibc `.so`, since it must interpose glibc processes | `os/src/hydrangeaos-identity` |
+| `hydrangeaos-identity` | `uname(2)` release-tag interposer + `/etc/ld.so.preload` registration and the `/lib/modules` alias unit (§2.3) — the one artifact in `hydrangea/os/` that is a dynamic glibc `.so`, since it must interpose glibc processes | `hydrangea/os/src/hydrangeaos-identity` |
 | `nucleic-bridge` | `/opt/nucleic/control-bridge.js` (Depends: `nodejs`) | `containers/nucleic-sandbox/control-bridge.js` |
 | `nucleic-linux-agent` | the vsock exec agent (VM tier) | `guest/nucleic-linux-agent` |
 | `hydrangeaos-keyring` | apt signing public key + sources.list.d entry | new |
@@ -409,7 +409,7 @@ bakes the hydrashell divert, **this single image swap executes HYDRASHELL.md §7
 step of hydrashell M3 becomes "bump to hydrangeaos-agent". The Swift-side changes are exactly HYDRASHELL.md
 §7.2 (exec argv → hydrashell, passwd seed → hydrashell/agent, `hookEnv` already done in M1) plus the
 PID-1 swap to hydrangeaos-init (§5). `containers/nucleic-sandbox/` is retired in favor of
-`os/images/agent/`.
+`hydrangea/os/images/agent/`.
 
 ### 7.2 Runner
 
@@ -418,7 +418,7 @@ its `nucleicd` COPY/ENTRYPOINT and the `WITH_TAILSCALE` arg; the Cloudflare
 managed-registry push pipeline (`runner-image.yml`) is unchanged. The runner inherits
 hydrashell, hydrangeaos identity, and the agent-UX layer with zero further work.
 
-Implemented (N3): the base pin is `ARG HYDRANGEAOS_VERSION` (default = `os/VERSION`; the §8
+Implemented (N3): the base pin is `ARG HYDRANGEAOS_VERSION` (default = `hydrangea/os/VERSION`; the §8
 lockstep is asserted by a `runner-image.yml` preflight AND a Swift test), the image stamps
 `VARIANT_ID=runner` + manifest `.tier = "runner"` directly (the `hydrangeaos-tier-runner` meta
 waits on the hosted repo), and the preflight also verifies the base tag is published with
@@ -496,7 +496,7 @@ Mutter build) moves from being a *gate on shipping* to being N5's **acceptance t
   stable is a tag, not a rebuild.
 - **The lockstep collapses**: today's four-place `v7→v8` bump (Dockerfile, workflow
   `IMAGE_TAG`, `Project.swift`, runner base pin) becomes one version constant in
-  `os/VERSION` propagated by CI, with a CI assertion that `Project.swift`'s pin matches a
+  `hydrangea/os/VERSION` propagated by CI, with a CI assertion that `Project.swift`'s pin matches a
   published stable tag (extending the existing tag-lockstep check in HYDRASHELL.md §12).
 - **CI** (`.gitea/workflows/hydrangeaos.yml`): package builds → Gitea Debian registry plus signed
   legacy apt repo publish to R2 → mmdebstrap per tier × arch → OCI images publish to GHCR
