@@ -1079,7 +1079,10 @@ private extension PairedDevice {
             capabilities: device.capabilities,
             addresses: device.addresses,
             relayMembershipToken: device.relayMembershipToken,
-            relayURL: device.relayURL)
+            relayURL: device.relayURL,
+            // The fleet-gate evidence the Mesh Viewer reads (`store.pairedDevices`). The memberwise
+            // default is nil, so omitting this line compiles clean and reports "no evidence".
+            wireObservation: device.wireObservation)
     }
 }
 
