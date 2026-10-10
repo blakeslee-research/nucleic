@@ -21,7 +21,7 @@ The target is not another narrow repair for the latest blocking call. The target
 
 ### 1.1 Existing chats cease mid-turn
 
-The strongest observation is that agents which were already producing output go silent during the same turn. Their raw stdout and stderr have already acquired separate vsock connections, and the host reads those established descriptors directly; those bytes do not re-enter `LinuxContainer.state`. `LinuxProcess.start()` creates three listeners and connects the resulting handles before `startProcess`, while `ContainerizedProcessHandle` exposes those streams directly to the backend. (`third_party/containerization/Sources/Containerization/LinuxProcess.swift:331-407`, `Sources/NucleicCore/Container/ContainerizedProcessHandle.swift:45-74`)
+The strongest observation is that agents which were already producing output go silent during the same turn. Their raw stdout and stderr have already acquired separate vsock connections, and the host reads those established descriptors directly; those bytes do not re-enter `LinuxContainer.state`. `LinuxProcess.start()` creates three listeners and connects the resulting handles before `startProcess`, while `ContainerizedProcessHandle` exposes those streams directly to the backend. (`hydrangea/third_party/containerization/Sources/Containerization/LinuxProcess.swift:331-407`, `Sources/NucleicCore/Container/ContainerizedProcessHandle.swift:45-74`)
 
 Therefore a wedged `LinuxContainer.state` mutex is not a sufficient initiating cause. It can prevent a later exec, statistics sample, signal, wait, or cleanup operation, but it cannot independently halt an established stdout fd. The initiating wedge must first affect something an in-flight turn still needs: the shared control/token path, the guest relay poller, the VM/vsock substrate, or a resource ceiling severe enough to stop those paths.
 
@@ -91,7 +91,7 @@ Every shared-container session uses one container-scoped approval server and one
 
 The Node bridge opens one upstream connection for every inbound connection and pipes bytes in both directions. It has no admission counter, connection registry, handshake deadline, or idle deadline. The same Node event loop hosts the control and optional proxy forwarders. (`containers/nucleic-sandbox/control-bridge.js:39-71`, `containers/nucleic-sandbox/control-bridge.js:73-84`)
 
-`VsockProxy` registers both directions of every established proxied connection with `ProcessSupervisor.default`; the supervisor invokes all registered handlers synchronously on one epoll thread. Exec stdio uses that same registration surface. (`third_party/containerization/vminitd/Sources/VminitdCore/ProcessSupervisor.swift:55-82`, `third_party/containerization/vminitd/Sources/VminitdCore/VsockProxy.swift:340-443`, `third_party/containerization/vminitd/Sources/VminitdCore/IOPair.swift:175-200`)
+`VsockProxy` registers both directions of every established proxied connection with `ProcessSupervisor.default`; the supervisor invokes all registered handlers synchronously on one epoll thread. Exec stdio uses that same registration surface. (`hydrangea/third_party/containerization/vminitd/Sources/VminitdCore/ProcessSupervisor.swift:55-82`, `hydrangea/third_party/containerization/vminitd/Sources/VminitdCore/VsockProxy.swift:340-443`, `hydrangea/third_party/containerization/vminitd/Sources/VminitdCore/IOPair.swift:175-200`)
 
 On the host, the approval server's AF_UNIX accept source, blocking reads, and blocking writes all target `DispatchQueue.global(qos: .userInitiated)`. Its current serve loop starts a handler and immediately reads the next keep-alive request. Thus the comment claiming an approval wait holds no read thread is false for the verified keep-alive/SSE case. (`Sources/NucleicCore/Claude/MCPApprovalServer.swift:1432-1445`, `Sources/NucleicCore/Claude/MCPApprovalServer.swift:1946-1976`, `Sources/NucleicCore/Claude/MCPApprovalServer.swift:2035-2047`, `Sources/NucleicCore/Claude/MCPApprovalServer.swift:4412-4500`)
 
@@ -120,15 +120,15 @@ The constrained-pool limit on current Darwin is `max(64, 5 × ncpu)`, not an inv
              Claude decode loop
 ```
 
-Each non-terminal exec performs up to three synchronous guest vsock `connect()` calls while `ManagedContainer.createExec` is executing actor-isolated synchronous work. Host acceptance of those stdio connections is already bounded by three seconds, but the guest `connect()` calls themselves have no deadline. (`third_party/containerization/vminitd/Sources/VminitdCore/ManagedContainer.swift:201-225`, `third_party/containerization/vminitd/Sources/VminitdCore/StandardIO.swift:52-130`, `third_party/containerization/Sources/Containerization/LinuxProcess.swift:176-196`)
+Each non-terminal exec performs up to three synchronous guest vsock `connect()` calls while `ManagedContainer.createExec` is executing actor-isolated synchronous work. Host acceptance of those stdio connections is already bounded by three seconds, but the guest `connect()` calls themselves have no deadline. (`hydrangea/third_party/containerization/vminitd/Sources/VminitdCore/ManagedContainer.swift:201-225`, `hydrangea/third_party/containerization/vminitd/Sources/VminitdCore/StandardIO.swift:52-130`, `hydrangea/third_party/containerization/Sources/Containerization/LinuxProcess.swift:176-196`)
 
-The guest has one NIO event-loop thread and a two-thread NIO blocking pool for its gRPC service, plus the separate epoll, memory-monitor, GCD, and Swift runtime workers. Describing the whole guest as “four threads” is incorrect. (`third_party/containerization/vminitd/Sources/VminitdCore/AgentCommand.swift:147-159`)
+The guest has one NIO event-loop thread and a two-thread NIO blocking pool for its gRPC service, plus the separate epoll, memory-monitor, GCD, and Swift runtime workers. Describing the whole guest as “four threads” is incorrect. (`hydrangea/third_party/containerization/vminitd/Sources/VminitdCore/AgentCommand.swift:147-159`)
 
 ### 2.3 Turn-churn load model
 
 Chat count is only a proxy. The direct load variable is concurrent turn churn.
 
-Every `start` or `resume` creates a new `claude -p` run. A containerized turn performs one agent dial, one `createProcess`, up to three guest-to-host stdio connects, one `startProcess`, and later one `deleteProcess` plus connection teardown. (`Sources/NucleicCore/Claude/ClaudeCodeBackend.swift:661-692`, `Sources/NucleicCore/Container/ContainerEngine.swift:712-745`, `third_party/containerization/Sources/Containerization/LinuxProcess.swift:331-407`, `Sources/NucleicCore/Container/ContainerizedProcessHandle.swift:54-73`)
+Every `start` or `resume` creates a new `claude -p` run. A containerized turn performs one agent dial, one `createProcess`, up to three guest-to-host stdio connects, one `startProcess`, and later one `deleteProcess` plus connection teardown. (`Sources/NucleicCore/Claude/ClaudeCodeBackend.swift:661-692`, `Sources/NucleicCore/Container/ContainerEngine.swift:712-745`, `hydrangea/third_party/containerization/Sources/Containerization/LinuxProcess.swift:331-407`, `Sources/NucleicCore/Container/ContainerizedProcessHandle.swift:54-73`)
 
 For `N` busy chats at `r` turns/minute, serialized setup demand is:
 
@@ -157,16 +157,16 @@ The design separates **initiators**, which can stop an in-flight turn, from **pe
 
 ### 3.2 Initiator I2 — guest poller or vminitd data-plane wedge
 
-**Verified structure.** All exec I/O and all registered `VsockProxy` relay handlers run inline on the singleton `ProcessSupervisor` poller. Prior `-nucleic4`/`-nucleic5` incidents demonstrated both a blocking-write class and a cross-direction counter spin with exactly this container-wide blast radius. The deployed guest is `0.34.0-nucleic5`. (`third_party/containerization/vminitd/Sources/VminitdCore/ProcessSupervisor.swift:63-82`, `third_party/containerization/PATCHES.md:208-259`, `Sources/NucleicCore/Container/ContainerEngine.swift:214-231`)
+**Verified structure.** All exec I/O and all registered `VsockProxy` relay handlers run inline on the singleton `ProcessSupervisor` poller. Prior `-nucleic4`/`-nucleic5` incidents demonstrated both a blocking-write class and a cross-direction counter spin with exactly this container-wide blast radius. The deployed guest is `0.34.0-nucleic5`. (`hydrangea/third_party/containerization/vminitd/Sources/VminitdCore/ProcessSupervisor.swift:63-82`, `hydrangea/third_party/containerization/PATCHES.md:208-259`, `Sources/NucleicCore/Container/ContainerEngine.swift:214-231`)
 
 The deployed fixes make normal relay work nonblocking and generation-check recycled fds, so “there is one epoll thread” is not itself a root cause. Remaining code-level hazards are:
 
-- `IOPair` and `VsockProxy` log and continue if `fcntl(... O_NONBLOCK)` fails, leaving a valid blocking fd eligible for poller use. (`third_party/containerization/vminitd/Sources/VminitdCore/IOPair.swift:164-173`, `third_party/containerization/vminitd/Sources/VminitdCore/VsockProxy.swift:256-270`)
-- `IOPair.pump` and `OSFile.relay` drain in unbudgeted loops; a continuously ready pair can monopolize the poller without blocking. (`third_party/containerization/vminitd/Sources/VminitdCore/IOPair.swift:203-288`, `third_party/containerization/vminitd/Sources/VminitdCore/OSFile+Splice.swift:72-120`)
-- `VsockProxy` performs a blocking backend `connect()` before nonblocking conversion. It is not on the poller, but it can stall connection setup. (`third_party/containerization/vminitd/Sources/VminitdCore/VsockProxy.swift:218-270`)
-- an empty poll result ends the only poller thread, while an unexpected epoll error traps PID 1. Infinite timeout makes the empty case dormant today, not safe. (`third_party/containerization/vminitd/Sources/VminitdCore/ProcessSupervisor.swift:63-70`, `third_party/containerization/Sources/ContainerizationOS/Linux/Epoll.swift:159-176`)
+- `IOPair` and `VsockProxy` log and continue if `fcntl(... O_NONBLOCK)` fails, leaving a valid blocking fd eligible for poller use. (`hydrangea/third_party/containerization/vminitd/Sources/VminitdCore/IOPair.swift:164-173`, `hydrangea/third_party/containerization/vminitd/Sources/VminitdCore/VsockProxy.swift:256-270`)
+- `IOPair.pump` and `OSFile.relay` drain in unbudgeted loops; a continuously ready pair can monopolize the poller without blocking. (`hydrangea/third_party/containerization/vminitd/Sources/VminitdCore/IOPair.swift:203-288`, `hydrangea/third_party/containerization/vminitd/Sources/VminitdCore/OSFile+Splice.swift:72-120`)
+- `VsockProxy` performs a blocking backend `connect()` before nonblocking conversion. It is not on the poller, but it can stall connection setup. (`hydrangea/third_party/containerization/vminitd/Sources/VminitdCore/VsockProxy.swift:218-270`)
+- an empty poll result ends the only poller thread, while an unexpected epoll error traps PID 1. Infinite timeout makes the empty case dormant today, not safe. (`hydrangea/third_party/containerization/vminitd/Sources/VminitdCore/ProcessSupervisor.swift:63-70`, `hydrangea/third_party/containerization/Sources/ContainerizationOS/Linux/Epoll.swift:159-176`)
 
-**Verified setting.** `vminitd` configures its own cgroup with `memory.high = 80 MiB` and `memory.low = 50 MiB`; this source establishes the configured values, not their runtime effect. (`third_party/containerization/vminitd/Sources/VminitdCore/AgentCommand.swift:117-145`)
+**Verified setting.** `vminitd` configures its own cgroup with `memory.high = 80 MiB` and `memory.low = 50 MiB`; this source establishes the configured values, not their runtime effect. (`hydrangea/third_party/containerization/vminitd/Sources/VminitdCore/AgentCommand.swift:117-145`)
 
 **Authoritative kernel semantics.** The Linux cgroup-v2 documentation defines `memory.high` as a throttle boundary: usage above it puts the cgroup under heavy reclaim pressure, does not invoke the OOM killer, and may exceed the boundary under extreme conditions. ([Linux kernel cgroup-v2 documentation, `memory.high`](https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html#memory-interface-files))
 
@@ -178,31 +178,31 @@ The deployed fixes make normal relay work nonblocking and generation-check recyc
 
 These are candidates, not incident-proven causes.
 
-**Host file descriptors.** Each active exec owns a dedicated agent connection and up to three stdio connections; each proxied control connection adds a relay pair plus the server's accepted socket. Accept failures in the approval and token-proxy servers return without logging errno or shedding load. `SOMAXCONN` increases backlog, not fd capacity. (`third_party/containerization/Sources/Containerization/LinuxContainer.swift:920-939`, `third_party/containerization/Sources/Containerization/LinuxProcess.swift:331-365`, `third_party/containerization/Sources/Containerization/UnixSocketRelay.swift:211-275`, `Sources/NucleicCore/Claude/MCPApprovalServer.swift:1432-1445`, `Sources/NucleicCore/Claude/ClaudeTokenProxy.swift:391-399`)
+**Host file descriptors.** Each active exec owns a dedicated agent connection and up to three stdio connections; each proxied control connection adds a relay pair plus the server's accepted socket. Accept failures in the approval and token-proxy servers return without logging errno or shedding load. `SOMAXCONN` increases backlog, not fd capacity. (`hydrangea/third_party/containerization/Sources/Containerization/LinuxContainer.swift:920-939`, `hydrangea/third_party/containerization/Sources/Containerization/LinuxProcess.swift:331-365`, `hydrangea/third_party/containerization/Sources/Containerization/UnixSocketRelay.swift:211-275`, `Sources/NucleicCore/Claude/MCPApprovalServer.swift:1432-1445`, `Sources/NucleicCore/Claude/ClaudeTokenProxy.swift:391-399`)
 
-Guest `RLIMIT_NOFILE` is raised to `/proc/sys/fs/nr_open`, so a small default guest limit is refuted; leakage or kernel-wide exhaustion remains possible. Past `VsockProxy` fd leakage did reach `EMFILE`, but the current deployed patch contains that known leak. (`third_party/containerization/vminitd/Sources/VminitdCore/AgentCommand.swift:199-209`, `third_party/containerization/PATCHES.md:187-206`)
+Guest `RLIMIT_NOFILE` is raised to `/proc/sys/fs/nr_open`, so a small default guest limit is refuted; leakage or kernel-wide exhaustion remains possible. Past `VsockProxy` fd leakage did reach `EMFILE`, but the current deployed patch contains that known leak. (`hydrangea/third_party/containerization/vminitd/Sources/VminitdCore/AgentCommand.swift:199-209`, `hydrangea/third_party/containerization/PATCHES.md:187-206`)
 
 **Unbounded host buffering.** Container stdout/stderr streams use default buffering, `StreamWriter` ignores `yield` results, JSON-RPC notifications are explicitly unbounded, pending JSON-RPC requests have no timeout, and `LineSplitter` has no maximum partial-line size. (`Sources/NucleicCore/Container/ContainerEngine.swift:721-725`, `Sources/NucleicCore/Container/ContainerizedProcessHandle.swift:136-155`, `Sources/NucleicCore/JSONRPCConnection.swift:61-118`, `Sources/NucleicCore/ProcessHost.swift:430-451`)
 
 The token proxy wraps upstream bytes in a default-buffered `AsyncThrowingStream`; if the downstream writer stalls, queued model chunks can grow without a defined high watermark. (`Sources/NucleicCore/Claude/ClaudeTokenProxy.swift:245-284`, `Sources/NucleicCore/Claude/ClaudeTokenProxy.swift:157-180`)
 
-**Host GCD pressure.** Approval-server reads are the largest verified parked-reader population. Per-exec host stdin writes and guest `ManagedProcess.start` work also consume GCD workers when blocked. (`third_party/containerization/Sources/Containerization/LinuxProcess.swift:270-300`, `third_party/containerization/vminitd/Sources/VminitdCore/ManagedProcess.swift:160-178`)
+**Host GCD pressure.** Approval-server reads are the largest verified parked-reader population. Per-exec host stdin writes and guest `ManagedProcess.start` work also consume GCD workers when blocked. (`hydrangea/third_party/containerization/Sources/Containerization/LinuxProcess.swift:270-300`, `hydrangea/third_party/containerization/vminitd/Sources/VminitdCore/ManagedProcess.swift:160-178`)
 
 **Symptoms produced.** At saturation these ceilings can degrade the host app, vminitd, or the affected VM sufficiently to stop both shared planes. Their current contribution must be measured with fd, buffered-byte, thread, RSS, and PSI telemetry.
 
 ### 3.4 Perpetuator P1 — async mutex across deadline-free RPC
 
-`LinuxContainer` has one `AsyncMutex<State>`. Both exec overloads await `dialAgent()` while holding it, and `statistics()` holds it across dial, RPC, and graceful connection close. (`third_party/containerization/Sources/Containerization/LinuxContainer.swift:136`, `third_party/containerization/Sources/Containerization/LinuxContainer.swift:904-987`, `third_party/containerization/Sources/Containerization/LinuxContainer.swift:1031-1049`, `third_party/containerization/Sources/Containerization/LinuxContainer.swift:1366-1378`)
+`LinuxContainer` has one `AsyncMutex<State>`. Both exec overloads await `dialAgent()` while holding it, and `statistics()` holds it across dial, RPC, and graceful connection close. (`hydrangea/third_party/containerization/Sources/Containerization/LinuxContainer.swift:136`, `hydrangea/third_party/containerization/Sources/Containerization/LinuxContainer.swift:904-987`, `hydrangea/third_party/containerization/Sources/Containerization/LinuxContainer.swift:1031-1049`, `hydrangea/third_party/containerization/Sources/Containerization/LinuxContainer.swift:1366-1378`)
 
-`AsyncMutex` has no deadline, cancellation handler, or canceled-waiter removal. A canceled waiter can later acquire the mutex and run its body. (`third_party/containerization/Sources/ContainerizationExtras/AsyncMutex.swift:17-58`)
+`AsyncMutex` has no deadline, cancellation handler, or canceled-waiter removal. A canceled waiter can later acquire the mutex and run its body. (`hydrangea/third_party/containerization/Sources/ContainerizationExtras/AsyncMutex.swift:17-58`)
 
 **Symptoms produced.** Once any stats or dial operation hangs, later spawns, samples, diagnostics, and lifecycle calls queue indefinitely. Established stdio does not use the mutex, so this perpetuates rather than initiates mid-turn cessation.
 
 ### 3.5 Perpetuator P2 — no comprehensive deadlines
 
-`containerStatistics`, `createProcess`, and `startProcess` use default gRPC call options; `Vminitd.close()` starts graceful shutdown and then waits unboundedly for `connectionTask`. `deleteProcess` has a 30-second deadline. `waitProcess` can accept a timeout, but ordinary `ContainerizedProcessHandle` waiting calls `process.wait()` with the default `nil`; only container shutdown passes five seconds. (`third_party/containerization/Sources/Containerization/Vminitd.swift:37-68`, `third_party/containerization/Sources/Containerization/Vminitd.swift:103-110`, `third_party/containerization/Sources/Containerization/Vminitd.swift:224-266`, `third_party/containerization/Sources/Containerization/Vminitd.swift:292-341`, `Sources/NucleicCore/Container/ContainerizedProcessHandle.swift:54-62`, `third_party/containerization/Sources/Containerization/LinuxContainer.swift:807-816`)
+`containerStatistics`, `createProcess`, and `startProcess` use default gRPC call options; `Vminitd.close()` starts graceful shutdown and then waits unboundedly for `connectionTask`. `deleteProcess` has a 30-second deadline. `waitProcess` can accept a timeout, but ordinary `ContainerizedProcessHandle` waiting calls `process.wait()` with the default `nil`; only container shutdown passes five seconds. (`hydrangea/third_party/containerization/Sources/Containerization/Vminitd.swift:37-68`, `hydrangea/third_party/containerization/Sources/Containerization/Vminitd.swift:103-110`, `hydrangea/third_party/containerization/Sources/Containerization/Vminitd.swift:224-266`, `hydrangea/third_party/containerization/Sources/Containerization/Vminitd.swift:292-341`, `Sources/NucleicCore/Container/ContainerizedProcessHandle.swift:54-62`, `hydrangea/third_party/containerization/Sources/Containerization/LinuxContainer.swift:807-816`)
 
-The VM adds a second unbounded `AsyncLock`: `dialAgent`, ordinary `dial`, and lifecycle operations await Virtualization work while holding it. A wedged VZ connect can block all later dials for that VM even after the outer mutex is narrowed. (`third_party/containerization/Sources/Containerization/VZVirtualMachineInstance.swift:99-140`, `third_party/containerization/Sources/Containerization/VZVirtualMachineInstance.swift:241-295`, `third_party/containerization/Sources/ContainerizationExtras/AsyncLock.swift:19-60`)
+The VM adds a second unbounded `AsyncLock`: `dialAgent`, ordinary `dial`, and lifecycle operations await Virtualization work while holding it. A wedged VZ connect can block all later dials for that VM even after the outer mutex is narrowed. (`hydrangea/third_party/containerization/Sources/Containerization/VZVirtualMachineInstance.swift:99-140`, `hydrangea/third_party/containerization/Sources/Containerization/VZVirtualMachineInstance.swift:241-295`, `hydrangea/third_party/containerization/Sources/ContainerizationExtras/AsyncLock.swift:19-60`)
 
 **Symptoms produced.** Boundary black holes remain immortal, retain reservations and connections, and feed P1.
 
@@ -222,13 +222,13 @@ The usage probe has neither a timeout nor a `defer` reset, and one container is 
 
 Recovery waits up to about ten minutes for `active[name]` to reach zero and then refuses restart if it remains nonzero. The count decrements only during backend teardown; a turn suspended in exec or streaming never reaches it. (`Sources/NucleicCore/Container/ContainerManager.swift:293-320`, `Sources/NucleicCore/Container/ContainerManager.swift:398-401`, `Sources/NucleicCore/Container/ContainerManager.swift:509-560`, `Sources/NucleicCore/Container/ContainerManager.swift:611-621`, `Sources/NucleicCore/Claude/ClaudeCodeBackend.swift:1413-1427`)
 
-Normal restart is not a force lane: `ContainerEngine.restart` awaits `stop`, engine stop awaits `LinuxContainer.stop`, and `LinuxContainer.stop` begins by acquiring the same state mutex. (`Sources/NucleicCore/Container/ContainerEngine.swift:780-826`, `third_party/containerization/Sources/Containerization/LinuxContainer.swift:760-871`)
+Normal restart is not a force lane: `ContainerEngine.restart` awaits `stop`, engine stop awaits `LinuxContainer.stop`, and `LinuxContainer.stop` begins by acquiring the same state mutex. (`Sources/NucleicCore/Container/ContainerEngine.swift:780-826`, `hydrangea/third_party/containerization/Sources/Containerization/LinuxContainer.swift:760-871`)
 
 **Symptoms produced.** Hung turns permanently veto recovery, and an attempted normal restart can join the mutex queue and become another lifecycle barrier.
 
 ### 3.9 Missing detector — no independent correlation or heartbeat
 
-The guest starts the poller thread into a local variable and never retains, probes, or restarts it. There is no guest-to-host heartbeat from that thread. (`third_party/containerization/vminitd/Sources/VminitdCore/ProcessSupervisor.swift:55-82`)
+The guest starts the poller thread into a local variable and never retains, probes, or restarts it. There is no guest-to-host heartbeat from that thread. (`hydrangea/third_party/containerization/vminitd/Sources/VminitdCore/ProcessSupervisor.swift:55-82`)
 
 Current monitors reason per process or per spawn. No component computes the defining signature “multiple sessions in the same container became output-idle at approximately the same time.” Recovery deduplicates reports by container name but does not interpret the pile-up as evidence. (`Sources/NucleicCore/Container/ContainerManager.swift:44-47`, `Sources/NucleicCore/Container/ContainerManager.swift:529-560`)
 
@@ -242,21 +242,21 @@ The intervention history is a pendulum between host shared executors and the gue
 | --- | --- | --- | --- |
 | 07-09 | Revalidate a cached approval listener | Self-healed one dead-listener shape | `6ecef44a0` |
 | 07-10–13 | Expansion-freeze and hang-detection tuning | Detection only | `e21e44fc0`, `d0ef4f8ba`, `e03aa8d00` |
-| 07-13 | Nonblocking stdio, bounded delete, start offload | Blast-radius containment | `third_party/containerization/PATCHES.md:51-79`, `third_party/containerization/PATCHES.md:147-154` |
+| 07-13 | Nonblocking stdio, bounded delete, start offload | Blast-radius containment | `hydrangea/third_party/containerization/PATCHES.md:51-79`, `hydrangea/third_party/containerization/PATCHES.md:147-154` |
 | 07-13 | Call `LinuxProcess.delete()` after each turn | Root cause: per-turn connection/task/guest-record leak | `Sources/NucleicCore/Container/ContainerizedProcessHandle.swift:54-73` |
-| 07-13 | Per-exec cgroups and optional memory ceiling | Resource containment; runtime caveat remained | `third_party/containerization/PATCHES.md:156-185` |
+| 07-13 | Per-exec cgroups and optional memory ceiling | Resource containment; runtime caveat remained | `hydrangea/third_party/containerization/PATCHES.md:156-185` |
 | 07-14 | Shutdown-before-close fd lifetime | Root cause: stale read on a recycled fd | `Sources/NucleicCore/Claude/MCPApprovalServer.swift:4418-4428` |
-| 07-15 | Accept-loop, relay, proxy, backlog, recovery work | Fixed black-hole listener/leak shapes; recovery still fate-shared | `third_party/containerization/PATCHES.md:81-101`, `third_party/containerization/PATCHES.md:187-206` |
+| 07-15 | Accept-loop, relay, proxy, backlog, recovery work | Fixed black-hole listener/leak shapes; recovery still fate-shared | `hydrangea/third_party/containerization/PATCHES.md:81-101`, `hydrangea/third_party/containerization/PATCHES.md:187-206` |
 | 07-17–22 | ToolSearch, chat-stall, VM-exec diagnostics | Detection/UI changes | `fcc4916c0`, `b306e3e64`, `41a6cc536`, `0960eebd8` |
 | 07-28 | Move main-actor lock reconciliation work | Root cause in host responsiveness | `9828a470e` |
-| 07-28 | Add guest EAGAIN backpressure | Containment that exposed the shared-counter spin | `third_party/containerization/PATCHES.md:208-237` |
-| 07-28/29 | Per-direction splice state, lossless teardown, fd generations | Root cause for `-nucleic4` poller spin; deployed as `-nucleic5` | `third_party/containerization/PATCHES.md:239-299`, `Sources/NucleicCore/Container/ContainerEngine.swift:225-231` |
-| 07-28 | Move Git/Transcript/stdin blocking work off cooperative executors | Root causes in shared pool starvation | `ef0a4f63a`, `e90b405da`, `third_party/containerization/PATCHES.md:301-308` |
+| 07-28 | Add guest EAGAIN backpressure | Containment that exposed the shared-counter spin | `hydrangea/third_party/containerization/PATCHES.md:208-237` |
+| 07-28/29 | Per-direction splice state, lossless teardown, fd generations | Root cause for `-nucleic4` poller spin; deployed as `-nucleic5` | `hydrangea/third_party/containerization/PATCHES.md:239-299`, `Sources/NucleicCore/Container/ContainerEngine.swift:225-231` |
+| 07-28 | Move Git/Transcript/stdin blocking work off cooperative executors | Root causes in shared pool starvation | `ef0a4f63a`, `e90b405da`, `hydrangea/third_party/containerization/PATCHES.md:301-308` |
 | 07-28 | Replace per-VM event-loop groups with one four-thread group | Fixed thread proliferation | `Sources/NucleicCore/Container/ContainerEngine.swift:336-342` |
 | 07-28–08-04 | Main-thread cost, transcript folding, alerts | Symptom relief and detection | `2fab493f8`, `b925c29df`, `f784dcea2` |
 | 08-03 | Remove `.utility` QoS clamp after 3.2× slowdown | Example of a stall fix causing timeout fallout | `848a351fe`, `e756bd5a1` |
 
-Two bug shapes repeated across layers: stale fd numbers first appeared in the host approval socket and later in guest epoll registrations; backpressure added for one incident made a latent cross-direction counter spin reachable. (`Sources/NucleicCore/Claude/MCPApprovalServer.swift:4418-4428`, `third_party/containerization/PATCHES.md:239-299`)
+Two bug shapes repeated across layers: stale fd numbers first appeared in the host approval socket and later in guest epoll registrations; backpressure added for one incident made a latent cross-direction counter spin reachable. (`Sources/NucleicCore/Claude/MCPApprovalServer.swift:4418-4428`, `hydrangea/third_party/containerization/PATCHES.md:239-299`)
 
 The recurring fate-sharing loop is:
 
@@ -355,7 +355,7 @@ Keep `socket.pipe` backpressure. Do not buffer HTTP bodies in the bridge and do 
 
 **Files**
 
-- `third_party/containerization/vminitd/Sources/VminitdCore/ProcessSupervisor.swift`
+- `hydrangea/third_party/containerization/vminitd/Sources/VminitdCore/ProcessSupervisor.swift`
 - `IOPair.swift`
 - `VsockProxy.swift`
 - `OSFile+Splice.swift`
@@ -373,14 +373,14 @@ Every pump invocation gets a byte/syscall budget, then re-arms itself so another
 
 **Files**
 
-- `third_party/containerization/Sources/ContainerizationExtras/AsyncMutex.swift`
-- `third_party/containerization/Sources/ContainerizationExtras/AsyncLock.swift`
-- `third_party/containerization/Sources/Containerization/LinuxContainer.swift`
-- `third_party/containerization/Sources/Containerization/VZVirtualMachineInstance.swift`
-- `third_party/containerization/Sources/Containerization/VirtualMachineInstance.swift`
+- `hydrangea/third_party/containerization/Sources/ContainerizationExtras/AsyncMutex.swift`
+- `hydrangea/third_party/containerization/Sources/ContainerizationExtras/AsyncLock.swift`
+- `hydrangea/third_party/containerization/Sources/Containerization/LinuxContainer.swift`
+- `hydrangea/third_party/containerization/Sources/Containerization/VZVirtualMachineInstance.swift`
+- `hydrangea/third_party/containerization/Sources/Containerization/VirtualMachineInstance.swift`
 - `Sources/NucleicCore/Container/ContainerEngine.swift`
 - `Sources/NucleicCore/Container/ContainerManager.swift`
-- `third_party/containerization/PATCHES.md`
+- `hydrangea/third_party/containerization/PATCHES.md`
 
 Change protected closures to synchronous functions, making `await` under the lock unrepresentable. Waiters carry IDs and deadlines; cancellation removes the waiter before resuming it. Do not retain an async-lock escape hatch.
 
@@ -399,9 +399,9 @@ For `VZVirtualMachineInstance`, replace the async lock with a short lifecycle ga
 
 **Files**
 
-- `third_party/containerization/Sources/Containerization/Vminitd.swift`
-- `third_party/containerization/Sources/Containerization/LinuxProcess.swift`
-- `third_party/containerization/Sources/Containerization/VZVirtualMachineInstance.swift`
+- `hydrangea/third_party/containerization/Sources/Containerization/Vminitd.swift`
+- `hydrangea/third_party/containerization/Sources/Containerization/LinuxProcess.swift`
+- `hydrangea/third_party/containerization/Sources/Containerization/VZVirtualMachineInstance.swift`
 - `Sources/NucleicCore/JSONRPCConnection.swift`
 - `Sources/NucleicCore/Container/ContainerEngine.swift`
 - `Sources/NucleicCore/Claude/MCPApprovalServer.swift`
@@ -439,7 +439,7 @@ Timeout tests must assert that fd count, pending continuations, reservations, an
 
 **Files**
 
-- `third_party/containerization/vminitd/Sources/VminitdCore/ManagedContainer.swift`
+- `hydrangea/third_party/containerization/vminitd/Sources/VminitdCore/ManagedContainer.swift`
 - `ManagedProcess.swift`
 - `StandardIO.swift`
 - `TerminalIO.swift`
@@ -453,10 +453,10 @@ Refactor `ManagedProcess.startBlocking` into a single-flight state machine. Do n
 
 **Files**
 
-- `third_party/containerization/vminitd/Sources/VminitdCore/ProcessSupervisor.swift`
+- `hydrangea/third_party/containerization/vminitd/Sources/VminitdCore/ProcessSupervisor.swift`
 - `ManagedProcess.swift`
 
-The present problem is an unbounded convoy, not a classical lock-order inversion: the supervisor releases its mutex before `process.start`, so no reverse cycle exists. However, a process is registered before start; SIGCHLD can hold the supervisor mutex while `proc.pid` waits for the starting process's mutex, which is held across deadline-free pipe reads. (`third_party/containerization/vminitd/Sources/VminitdCore/ProcessSupervisor.swift:138-180`, `third_party/containerization/vminitd/Sources/VminitdCore/ManagedProcess.swift:181-309`)
+The present problem is an unbounded convoy, not a classical lock-order inversion: the supervisor releases its mutex before `process.start`, so no reverse cycle exists. However, a process is registered before start; SIGCHLD can hold the supervisor mutex while `proc.pid` waits for the starting process's mutex, which is held across deadline-free pipe reads. (`hydrangea/third_party/containerization/vminitd/Sources/VminitdCore/ProcessSupervisor.swift:138-180`, `hydrangea/third_party/containerization/vminitd/Sources/VminitdCore/ManagedProcess.swift:181-309`)
 
 Replace the process array with a pid-keyed registry and bounded early-exit table:
 
@@ -470,7 +470,7 @@ Replace the process array with a pid-keyed registry and bounded early-exit table
 
 **Files**
 
-- `third_party/containerization/vminitd/Sources/VminitdCore/AgentCommand.swift`
+- `hydrangea/third_party/containerization/vminitd/Sources/VminitdCore/AgentCommand.swift`
 - `MemoryMonitor.swift`
 - host health-message plumbing
 
@@ -512,13 +512,13 @@ Phase 2 may use correlation to authorize automatic replacement only after the in
 
 **Files**
 
-- `third_party/containerization/vminitd/Sources/VminitdCore/ProcessSupervisor.swift`
-- `third_party/containerization/Sources/ContainerizationOS/Linux/Epoll.swift`
+- `hydrangea/third_party/containerization/vminitd/Sources/VminitdCore/ProcessSupervisor.swift`
+- `hydrangea/third_party/containerization/Sources/ContainerizationOS/Linux/Epoll.swift`
 - guest/host vsock configuration plumbing
-- `third_party/containerization/Sources/Containerization/VZVirtualMachineInstance.swift`
+- `hydrangea/third_party/containerization/Sources/Containerization/VZVirtualMachineInstance.swift`
 - `Sources/NucleicCore/Container/ContainerEngine.swift`
 
-Create a dedicated, non-gRPC vsock channel at VM creation. Register a `timerfd` with a one-second periodic interval in the same epoll set used by `ProcessSupervisor`; when that fd becomes readable, the poller's normal event-dispatch path drains it and emits a fixed-size nonblocking heartbeat containing generation, sequence, loop-progress counter, active exec count, and pressure flags. Keep `epoll_wait`'s infinite timeout: changing it to a one-second timeout would expose the current empty-result termination bug on the first idle interval. (`third_party/containerization/vminitd/Sources/VminitdCore/ProcessSupervisor.swift:63-70`, `third_party/containerization/Sources/ContainerizationOS/Linux/Epoll.swift:159-176`) The heartbeat channel is not an `IOPair` or `VsockProxy` registration on the exec/control relay it monitors, and a full or broken heartbeat fd must be recorded and skipped rather than blocking the poller.
+Create a dedicated, non-gRPC vsock channel at VM creation. Register a `timerfd` with a one-second periodic interval in the same epoll set used by `ProcessSupervisor`; when that fd becomes readable, the poller's normal event-dispatch path drains it and emits a fixed-size nonblocking heartbeat containing generation, sequence, loop-progress counter, active exec count, and pressure flags. Keep `epoll_wait`'s infinite timeout: changing it to a one-second timeout would expose the current empty-result termination bug on the first idle interval. (`hydrangea/third_party/containerization/vminitd/Sources/VminitdCore/ProcessSupervisor.swift:63-70`, `hydrangea/third_party/containerization/Sources/ContainerizationOS/Linux/Epoll.swift:159-176`) The heartbeat channel is not an `IOPair` or `VsockProxy` registration on the exec/control relay it monitors, and a full or broken heartbeat fd must be recorded and skipped rather than blocking the poller.
 
 In `ProcessSupervisor.swift`, replace `events.isEmpty { return }` with `continue` and a log-once invariant event. In `Epoll.swift`, replace the `preconditionFailure` on an unexpected `epoll_wait` error with a reported error result; `ProcessSupervisor` must publish a fatal poller-health event and exit the loop cleanly, allowing the host deadman to recover the generation rather than trapping PID 1.
 
@@ -528,8 +528,8 @@ A dedicated host thread receives heartbeat records and owns a monotonic deadman.
 
 **Files**
 
-- `third_party/containerization/Sources/Containerization/VZVirtualMachineInstance.swift`
-- `third_party/containerization/Sources/Containerization/VirtualMachineInstance.swift`
+- `hydrangea/third_party/containerization/Sources/Containerization/VZVirtualMachineInstance.swift`
+- `hydrangea/third_party/containerization/Sources/Containerization/VirtualMachineInstance.swift`
 - `Sources/NucleicCore/Container/ContainerEngine.swift`
 - `Sources/NucleicCore/Container/ContainerManager.swift`
 

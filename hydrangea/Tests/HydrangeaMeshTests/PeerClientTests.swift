@@ -956,6 +956,60 @@ import HydrangeaTestSupport
         await a.host.stop()
     }
 
+    /// Regression: a live `hydrangeaStorageChanged` push used to be folded through
+    /// `PeerWireObservation.merge` as a storage-only observation, whose non-optional
+    /// `lastAdvertised*` flags default to `false`. A peer with a sticky v2-opener / retained-root
+    /// attestation therefore flipped to *regressed* (Fleet gate FAIL) a few seconds after its
+    /// handshake, without ever advertising anything false. A push carries no capability evidence.
+    @Test func liveHydrangeaStoragePushDoesNotRegressStickyFleetGateAttestation() async throws {
+        let initial = WireHydrangeaStoragePresence(
+            hydrangeaStorageMode: .all,
+            hydrangeaRemainingBudgetBytes: 2_147_483_648,
+            hydrangeaAcceptsNewPlacements: true,
+            hydrangeaAlwaysOn: true)
+        let updated = WireHydrangeaStoragePresence(
+            hydrangeaStorageMode: .optimize,
+            hydrangeaRemainingBudgetBytes: 536_870_912,
+            hydrangeaAcceptsNewPlacements: false,
+            hydrangeaAlwaysOn: false)
+        let bridge = FakeSyncBridge(
+            capabilities: WireCapabilities(
+                canModifyToolInput: true, allowAlwaysScopes: [], hydrangeaStorage: initial,
+                canOpenSealedV2: true, canRestoreHydrangeaRetainedRootsV1: true),
+            localAddresses: PeerAddresses(lanHint: "mac-a.local:41000"))
+        let a = try await HostEnd(bridge: bridge)
+        let dialer = LoopbackPeerDialer()
+        dialer.route(host: "mac-a.local", to: a.listener)
+        let (b, _, store) = makePeerClient(dialer: dialer)
+        _ = await b.start()
+        try await b.pair(with: (await a.host.beginPairing(
+            lanHost: "mac-a.local", lanPort: 41000)).qrString())
+        let attested = await poll {
+            (await store.all()).filter {
+                $0.wireObservation?.canOpenSealedV2At != nil
+                    && $0.wireObservation?.canRestoreHydrangeaRetainedRootsV1At != nil
+            }
+        }
+        #expect(attested.count == 1)
+        _ = await poll {
+            (await b.presences()).filter { $0.connected && $0.hydrangeaStorage == initial }
+        }
+
+        await bridge.push(.hydrangeaStorageChanged(updated))
+        let pushed = await poll {
+            (await store.all()).filter { $0.wireObservation?.hydrangeaStorage == updated }
+        }
+        let observation = try #require(pushed.first?.wireObservation)
+        #expect(observation.canOpenSealedV2At != nil)
+        #expect(observation.lastAdvertisedCanOpenSealedV2)
+        #expect(observation.canRestoreHydrangeaRetainedRootsV1At != nil)
+        #expect(observation.lastAdvertisedCanRestoreHydrangeaRetainedRootsV1)
+        #expect(observation.maxDecodableWireDialect == SyncProtocol.version)
+
+        await b.stop()
+        await a.host.stop()
+    }
+
     @Test func offlinePresenceSeedsHydrangeaStorageFromWireObservation() async throws {
         let advertised = WireHydrangeaStoragePresence(
             hydrangeaStorageMode: .optimize,

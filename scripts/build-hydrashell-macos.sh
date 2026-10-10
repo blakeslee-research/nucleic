@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 #
-# Build hydrashell (shell/hydrashell — docs/HYDRASHELL.md) as an arm64 macOS binary: the one darwin artifact
+# Build hydrashell (hydrangea/shell/hydrashell — docs/HYDRASHELL.md) as an arm64 macOS binary: the one darwin artifact
 # that M5 (macOS-VM provisioning stages it → guest /usr/local/bin/hydrashell, HYDRASHELL.md §7.5) and
 # M5.5 (the in-app-bundle host copy, §7.7/§8) both consume. Linux slices are built elsewhere
 # (hydrangeaos.yml, static musl); this script is the darwin counterpart, run on the HOST or CI —
 # never in the guest.
 #
-#   ./scripts/build-hydrashell-macos.sh [output-dir]     # default output: shell/dist/macos
+#   ./scripts/build-hydrashell-macos.sh [output-dir]     # default output: hydrangea/shell/dist/macos
 #
 # Produces <output-dir>/hydrashell (arm64 only — no x86_64 slice, no lipo). Both consumers floor at
 # macOS 27 (Package.swift; the MACOS_VM_NATIVE_AGENT.md guest pin), and macOS 26 was Apple's last
@@ -16,7 +16,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-WORKSPACE="$REPO_ROOT/shell"
+WORKSPACE="$REPO_ROOT/hydrangea/shell"
 OUT_DIR="${1:-$WORKSPACE/dist/macos}"
 
 # Keep cargo's target dir off virtiofs when building from a macOS-VM share — same rationale as

@@ -3,7 +3,7 @@
 Vendored copy of [reubeno/brush](https://github.com/reubeno/brush), pinned at
 tag **`brush-shell-v0.4.0`** (upstream commit `96a26d0`), consumed by the
 `shell/` workspace to build **hash**, the Hydrangea agent shell
-([docs/HYDRASHELL.md](../../docs/HYDRASHELL.md)).
+([docs/HYDRASHELL.md](../../../docs/HYDRASHELL.md)).
 
 Every fork change is marked with a `// hydrashell:` comment. Current patches:
 

@@ -212,7 +212,7 @@ extension MacVMEngine {
         // The OCI blob is a gzip tar; name the cache `.tar.gz` so the payload stager + bootstrap `/init`
         // take the gunzip path (stageProvisioningPayload keys on the file extension). The tag stays in
         // the name so a *tag* bump is visible on disk, but freshness is decided by the layer digest —
-        // `:26.07` is republished in place whenever os/ is rebuilt at the same version.
+        // `:26.07` is republished in place whenever hydrangea/os/ is rebuilt at the same version.
         let cached = linuxArtifactsDir.appendingPathComponent("hydrangeaos-vm-" + Self.linuxRefSlug(ref) + ".tar.gz")
         do {
             return try await cachedOCIArtifact(ref: ref, cache: cached, label: "the hydrangeaOS VM rootfs")

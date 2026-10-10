@@ -2,7 +2,7 @@ name: Build hydrangeaOS
 
 # hydrangeaOS build pipeline (docs/HYDRANGEAOS.md §8): Rust binaries (hydrashell, hydrangeaos-init) → Nucleic
 # .debs → Gitea Debian registry + signed apt repo (R2) → mmdebstrap hydrangeaos-base
-# rootfs per arch → hydrangeaos-agent OCI layer (os/images/agent) with smoke + parity-sweep
+# rootfs per arch → hydrangeaos-agent OCI layer (hydrangea/os/images/agent) with smoke + parity-sweep
 # gates → OCI images on GHCR. GHCR is the primary image registry by owner decision:
 # this residential-IP Gitea instance cannot be grey-clouded, and its Cloudflare
 # ~100 MB request-body cap is confirmed; docker-imported whole-rootfs layers exceed it.
@@ -30,7 +30,7 @@ name: Build hydrangeaOS
 #   grep -n 'SKIP-AMD64' .gitea/workflows/hydrangeaos.yml
 #
 # and uncomment each marked block (each one names exactly what it replaced). While skipped:
-# no amd64 .debs are produced, so os/repo/publish.sh writes an EMPTY dists/<channel>/main/
+# no amd64 .debs are produced, so hydrangea/os/repo/publish.sh writes an EMPTY dists/<channel>/main/
 # binary-amd64/Packages and r2-sync.sh's `rclone sync` of dists/ propagates that — the pool
 # objects survive (`rclone copy`), but amd64 guests see nothing installable from this channel
 # until the matrix is restored. The GHCR indexes likewise become arm64-only.
@@ -39,8 +39,8 @@ on:
   push:
     branches: [main, dev]
     paths:
-      - os/**
-      - shell/**
+      - hydrangea/os/**
+      - hydrangea/shell/**
       - .gitea/workflows/hydrangeaos.yml
   schedule:
     # Gitea cron fires from the DEFAULT branch copy of this workflow.
@@ -84,7 +84,7 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       # cargo-zigbuild (zig as the musl cross-linker) instead of `cross`: cross mounts
-      # only the cargo workspace (shell/) into its build container, which would hide the
+      # only the cargo workspace (hydrangea/shell/) into its build container, which would hide the
       # ../third_party/brush path dependencies.
       - name: Install cargo-zigbuild
         uses: https://github.com/taiki-e/install-action@v2
@@ -99,7 +99,7 @@ jobs:
         # throwaway container, so there is nothing here to break.
         run: pip3 install --break-system-packages ziglang
       - name: Build hydrashell + hydrangeaos-init (Rust musl static, ${{ matrix.arch }})
-        working-directory: shell
+        working-directory: hydrangea/shell
         run: cargo zigbuild --release --target ${{ matrix.target }} -p hydrashell -p hydrangeaos-init
       - name: Build nucleic-a11y-agent (Rust musl static, ${{ matrix.arch }})
         # The AT-SPI semantic agent (guest/nucleic-a11y-agent), packaged as a deb for the desktop VM
@@ -112,15 +112,15 @@ jobs:
       - name: Build nucleic-linux-agent (static C, ${{ matrix.arch }})
         # The Linux-VM guest vsock control-plane agent (guest/nucleic-linux-agent), packaged as a deb
         # for the hydrangeaos-vm tier (HYDRANGEAOS.md §3.1, §7.4). Cross-compiled with the same zig toolchain
-        # cargo-zigbuild already uses above, so the whole os/ binary set comes from one linker.
+        # cargo-zigbuild already uses above, so the whole hydrangea/os/ binary set comes from one linker.
         run: |
           case "${{ matrix.arch }}" in
             amd64) zt=x86_64-linux-musl ;;
             arm64) zt=aarch64-linux-musl ;;
           esac
-          mkdir -p os/dist/bin
+          mkdir -p hydrangea/os/dist/bin
           python3 -m ziglang cc -target "$zt" -O2 -static -pthread \
-            -o os/dist/bin/nucleic-linux-agent-${{ matrix.arch }} \
+            -o hydrangea/os/dist/bin/nucleic-linux-agent-${{ matrix.arch }} \
             guest/nucleic-linux-agent/src/agent.c
       - name: Ensure a native C toolchain for the identity shim
         # Both legs now run on their own arch, so build.sh takes its native `cc` path and the
@@ -135,21 +135,21 @@ jobs:
           }
       - name: Build hydrangeaos-identity shim (glibc shared, ${{ matrix.arch }})
         # The kernel identity interposer (HYDRANGEAOS.md §2.3). Stock gcc, not the zig toolchain
-        # above: this is the one artifact in os/ that must be a DYNAMIC glibc shared object —
+        # above: this is the one artifact in hydrangea/os/ that must be a DYNAMIC glibc shared object —
         # it interposes uname(2) in glibc processes via /etc/ld.so.preload, which a musl or
         # static build could not do.
-        run: os/src/hydrangeaos-identity/build.sh ${{ matrix.arch }}
+        run: hydrangea/os/src/hydrangeaos-identity/build.sh ${{ matrix.arch }}
       - name: Stage binaries for packaging
         run: |
-          mkdir -p os/dist/bin
-          cp shell/target/${{ matrix.target }}/release/hydrashell os/dist/bin/hydrashell-${{ matrix.arch }}
-          cp shell/target/${{ matrix.target }}/release/hydrangeaos-init os/dist/bin/hydrangeaos-init-${{ matrix.arch }}
+          mkdir -p hydrangea/os/dist/bin
+          cp hydrangea/shell/target/${{ matrix.target }}/release/hydrashell hydrangea/os/dist/bin/hydrashell-${{ matrix.arch }}
+          cp hydrangea/shell/target/${{ matrix.target }}/release/hydrangeaos-init hydrangea/os/dist/bin/hydrangeaos-init-${{ matrix.arch }}
           cp guest/nucleic-a11y-agent/target/${{ matrix.target }}/release/nucleic-a11y-agent \
-             os/dist/bin/nucleic-a11y-agent-${{ matrix.arch }}
+             hydrangea/os/dist/bin/nucleic-a11y-agent-${{ matrix.arch }}
       - uses: https://github.com/christopherHX/gitea-upload-artifact@v4
         with:
           name: hydrangeaos-bin-${{ matrix.arch }}
-          path: os/dist/bin/*
+          path: hydrangea/os/dist/bin/*
 
   packages:
     name: debs → Gitea Debian registry + signed apt repo → R2
@@ -176,11 +176,11 @@ jobs:
       # - uses: https://github.com/christopherHX/gitea-download-artifact@v4
       #   with:
       #     name: hydrangeaos-bin-amd64
-      #     path: os/dist/bin
+      #     path: hydrangea/os/dist/bin
       - uses: https://github.com/christopherHX/gitea-download-artifact@v4
         with:
           name: hydrangeaos-bin-arm64
-          path: os/dist/bin
+          path: hydrangea/os/dist/bin
       - name: Install packaging tools (dpkg-dev, apt-utils, GnuPG)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dpkg-dev apt-utils unzip gnupg
       - name: Import signing key
@@ -194,20 +194,20 @@ jobs:
       - name: Materialize Gitea Debian repository key for hydrangeaos-keyring
         run: |
           set -euo pipefail
-          mkdir -p os/repo/keys
+          mkdir -p hydrangea/os/repo/keys
           curl --fail --location --silent --show-error --retry 5 --retry-all-errors \
             https://version.blakeslee.xyz/api/packages/blakeslee-research/debian/repository.key \
             | gpg --batch --yes --dearmor \
-                --output os/repo/keys/hydrangeaos-archive-keyring.gpg
-          test -s os/repo/keys/hydrangeaos-archive-keyring.gpg
+                --output hydrangea/os/repo/keys/hydrangeaos-archive-keyring.gpg
+          test -s hydrangea/os/repo/keys/hydrangeaos-archive-keyring.gpg
       - name: Build packages
         run: |
-          chmod +x os/dist/bin/* || true
+          chmod +x hydrangea/os/dist/bin/* || true
           # --require: the guest agents must exist for EVERY arch. A missing prebuilt binary otherwise
           # only warns, which is how nucleic-a11y-agent/amd64 went missing from the repo unnoticed.
           # SKIP-AMD64: was `--arch arm64,amd64`. --require would (correctly) fail the job on
           # the absent amd64 guest-agent binaries, so the arch list drops amd64 with them.
-          os/packages/build-all.sh --arch arm64 --channel "$CHANNEL" \
+          hydrangea/os/packages/build-all.sh --arch arm64 --channel "$CHANNEL" \
             --require nucleic-linux-agent,nucleic-a11y-agent
       - name: Upload packages to the Gitea Debian registry
         if: ${{ env.HAS_GITEA == 'true' }}
@@ -228,7 +228,7 @@ jobs:
               "$upload_url"
           }
 
-          for deb in os/dist/pool/*.deb; do
+          for deb in hydrangea/os/dist/pool/*.deb; do
             status="$(put_deb "$deb")"
             case "$status" in
               201)
@@ -268,7 +268,7 @@ jobs:
           done
       # Keep the Hydrangea R2 tree at apt.os.hydrangea.blakeslee.xyz published and signed.
       - name: Publish apt tree
-        run: os/repo/publish.sh --channel "$CHANNEL" ${HYDRANGEAOS_APT_KEYID:+--sign "$HYDRANGEAOS_APT_KEYID"}
+        run: hydrangea/os/repo/publish.sh --channel "$CHANNEL" ${HYDRANGEAOS_APT_KEYID:+--sign "$HYDRANGEAOS_APT_KEYID"}
       # Ubuntu's rclone package trails upstream substantially. Pin the official binary so
       # its Go TLS stack and Cloudflare R2 backend do not vary with the runner image.
       - name: Install rclone
@@ -296,11 +296,11 @@ jobs:
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           R2_JURISDICTION: ${{ secrets.R2_JURISDICTION }}
         run: |
-          os/repo/r2-sync.sh
+          hydrangea/os/repo/r2-sync.sh
       - uses: https://github.com/christopherHX/gitea-upload-artifact@v4
         with:
           name: hydrangeaos-pool
-          path: os/dist/pool/
+          path: hydrangea/os/dist/pool/
 
   rootfs:
     name: base rootfs + hydrangeaos-agent image, gated (${{ matrix.arch }})
@@ -330,7 +330,7 @@ jobs:
       - uses: https://github.com/christopherHX/gitea-download-artifact@v4
         with:
           name: hydrangeaos-pool
-          path: os/dist/pool
+          path: hydrangea/os/dist/pool
       # Every leg now straps its NATIVE arch, so the qemu-user-static/binfmt/arch-test extras
       # this caller used to need are gone — same bare invocation as the linux-vm job.
       - uses: ./.github/actions/debootstrap-tools
@@ -343,20 +343,20 @@ jobs:
           sudo -E env \
             HYDRANGEAOS_STRICT="$strict" \
             DEBIAN_ARCHIVE_KEYRING=/usr/share/keyrings/debian-archive-keyring.gpg \
-            os/mkimage/build-rootfs.sh base ${{ matrix.arch }} \
-              --pool os/dist/pool --channel "$CHANNEL"
+            hydrangea/os/mkimage/build-rootfs.sh base ${{ matrix.arch }} \
+              --pool hydrangea/os/dist/pool --channel "$CHANNEL"
       - name: Smoke test (base)
         run: |
-          VER="$(cat os/VERSION)"
+          VER="$(cat hydrangea/os/VERSION)"
           docker import --platform "linux/${{ matrix.arch }}" \
-            "os/dist/hydrangeaos-base-$VER-${{ matrix.arch }}.tar" hydrangeaos-test
-          os/tests/smoke-rootfs.sh base hydrangeaos-test ${{ matrix.arch }}
+            "hydrangea/os/dist/hydrangeaos-base-$VER-${{ matrix.arch }}.tar" hydrangeaos-test
+          hydrangea/os/tests/smoke-rootfs.sh base hydrangeaos-test ${{ matrix.arch }}
       # The agent tier is an OCI layer FROM the just-built base (HYDRANGEAOS.md §4, N2):
       # hydrangeaos-tier-agent from the pool, NodeSource Node 22, rustup, Go, mise, caches,
       # the agent user, agent CLIs, Playwright — the same path sandbox-image.yml used for
       # v6/v7, and now native on both slices rather than emulated on the arm64 one.
       - name: Build hydrangeaos-agent image
-        run: os/images/agent/build.sh ${{ matrix.arch }} --base hydrangeaos-test --tag hydrangeaos-agent-test
+        run: hydrangea/os/images/agent/build.sh ${{ matrix.arch }} --base hydrangeaos-test --tag hydrangeaos-agent-test
       - name: Smoke test (agent)
         run: |
           docker run --rm --platform "linux/${{ matrix.arch }}" hydrangeaos-agent-test /usr/bin/hydrashell -lc '
@@ -426,12 +426,12 @@ jobs:
             echo "::error::$reference could not be pulled. GHCR has no rename, so the org move (abkslm → blakeslee-research) leaves the reference image behind until it is re-pushed: oras copy ghcr.io/abkslm/nucleic-sandbox:v7 $reference" >&2
             exit 1
           fi
-          os/tests/parity-sweep.sh hydrangeaos-agent-test "$reference"
+          hydrangea/os/tests/parity-sweep.sh hydrangeaos-agent-test "$reference"
           docker image rm "$reference"
       - name: Push to GHCR
         if: ${{ github.event_name != 'pull_request' && env.HAS_GHCR == 'true' }}
         run: |
-          VER="$(cat os/VERSION)"
+          VER="$(cat hydrangea/os/VERSION)"
           base="ghcr.io/blakeslee-research/hydrangeaos-base:${VER}-${{ matrix.arch }}"
           agent="ghcr.io/blakeslee-research/hydrangeaos-agent:${VER}-${{ matrix.arch }}"
           docker tag hydrangeaos-test "$base"
@@ -461,7 +461,7 @@ jobs:
       - name: Create GHCR indexes
         if: ${{ env.HAS_GHCR == 'true' }}
         run: |
-          VER="$(cat os/VERSION)"
+          VER="$(cat hydrangea/os/VERSION)"
           for tier in base agent; do
             img="ghcr.io/blakeslee-research/hydrangeaos-${tier}"
             # SKIP-AMD64: the source list was `"$img:$VER-amd64" "$img:$VER-arm64"`. The rootfs
@@ -482,7 +482,7 @@ jobs:
     #               vm-desktop→forky), for computer-use + the AT-SPI semantic agent.
     #
     # ONE job over both flavors: they differed only in the build-rootfs.sh tier and their smoke
-    # assertions (now os/tests/smoke-rootfs.sh). Every path derives from the flavor —
+    # assertions (now hydrangea/os/tests/smoke-rootfs.sh). Every path derives from the flavor —
     # build-rootfs.sh emits hydrangeaos-<flavor>-<ver>-<arch>.tar.
     #
     # Each tarball is published TWICE, to the two things that read it:
@@ -516,7 +516,7 @@ jobs:
       - uses: https://github.com/christopherHX/gitea-download-artifact@v4
         with:
           name: hydrangeaos-pool
-          path: os/dist/pool
+          path: hydrangea/os/dist/pool
       - uses: ./.github/actions/debootstrap-tools
         with:
           extra-packages: unzip
@@ -528,24 +528,24 @@ jobs:
           sudo -E env \
             HYDRANGEAOS_STRICT="$strict" \
             DEBIAN_ARCHIVE_KEYRING=/usr/share/keyrings/debian-archive-keyring.gpg \
-            os/mkimage/build-rootfs.sh ${{ matrix.flavor }} arm64 --pool os/dist/pool --channel "$CHANNEL"
+            hydrangea/os/mkimage/build-rootfs.sh ${{ matrix.flavor }} arm64 --pool hydrangea/os/dist/pool --channel "$CHANNEL"
       - name: Smoke test (${{ matrix.flavor }})
         run: |
-          VER="$(cat os/VERSION)"
+          VER="$(cat hydrangea/os/VERSION)"
           docker import --platform linux/arm64 \
-            "os/dist/hydrangeaos-${{ matrix.flavor }}-$VER-arm64.tar" hydrangeaos-${{ matrix.flavor }}-test
-          os/tests/smoke-rootfs.sh ${{ matrix.flavor }} hydrangeaos-${{ matrix.flavor }}-test arm64
+            "hydrangea/os/dist/hydrangeaos-${{ matrix.flavor }}-$VER-arm64.tar" hydrangeaos-${{ matrix.flavor }}-test
+          hydrangea/os/tests/smoke-rootfs.sh ${{ matrix.flavor }} hydrangeaos-${{ matrix.flavor }}-test arm64
       - name: Compress the rootfs tarball
         run: |
-          VER="$(cat os/VERSION)"
-          gzip -9 -c "os/dist/hydrangeaos-${{ matrix.flavor }}-$VER-arm64.tar" \
-            > "os/dist/hydrangeaos-${{ matrix.flavor }}-$VER-arm64.tar.gz"
+          VER="$(cat hydrangea/os/VERSION)"
+          gzip -9 -c "hydrangea/os/dist/hydrangeaos-${{ matrix.flavor }}-$VER-arm64.tar" \
+            > "hydrangea/os/dist/hydrangeaos-${{ matrix.flavor }}-$VER-arm64.tar.gz"
       - uses: https://github.com/christopherHX/gitea-upload-artifact@v4
         with:
           name: hydrangeaos-${{ matrix.flavor }}-rootfs-arm64
-          # The `*` stands in for os/VERSION. Each matrix leg has its own workspace and builds
+          # The `*` stands in for hydrangea/os/VERSION. Each matrix leg has its own workspace and builds
           # exactly one flavor, so the vm glob cannot pick up a vm-desktop tarball.
-          path: os/dist/hydrangeaos-${{ matrix.flavor }}-*-arm64.tar.gz
+          path: hydrangea/os/dist/hydrangeaos-${{ matrix.flavor }}-*-arm64.tar.gz
           if-no-files-found: error
       # The rootfs goes to GHCR as a single-blob OCI artifact — one gzipped tar layer, no image
       # manifest to assemble — because that is exactly what the app's puller understands: it reads
@@ -555,7 +555,7 @@ jobs:
       #
       # Tags mirror the index job's: the immutable `$VER` (what the app pins) plus the moving
       # `$CHANNEL` alias. No `-arm64` suffix and no multi-arch index — the VM guest is arm64-only,
-      # so there is no second arch to fold in. `:$VER` is republished in place when os/ is rebuilt
+      # so there is no second arch to fold in. `:$VER` is republished in place when hydrangea/os/ is rebuilt
       # at the same version; the app's cache keys on the layer digest, so that is handled.
       - uses: https://github.com/oras-project/setup-oras@v1
         if: ${{ github.event_name != 'pull_request' && env.HAS_GHCR == 'true' }}
@@ -566,11 +566,11 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
         run: |
           set -euo pipefail
-          VER="$(cat os/VERSION)"
+          VER="$(cat hydrangea/os/VERSION)"
           img="ghcr.io/blakeslee-research/hydrangeaos-${{ matrix.flavor }}"
           tarball="hydrangeaos-${{ matrix.flavor }}-$VER-arm64.tar.gz"
           printf '%s' "$GHCR_TOKEN" | oras login ghcr.io --username "$GHCR_USER" --password-stdin
-          cd os/dist
+          cd hydrangea/os/dist
           oras push "$img:$VER" \
             --artifact-type application/vnd.hydrangeaos.rootfs \
             "$tarball:application/gzip"
@@ -627,8 +627,8 @@ jobs:
                  RCLONE_CONFIG_R2_REGION=auto \
                  RCLONE_CONFIG_R2_ACL=private \
                  RCLONE_CONFIG_R2_NO_CHECK_BUCKET=true
-          VER="$(cat os/VERSION)"
-          source="os/dist/hydrangeaos-${{ matrix.flavor }}-$VER-arm64.tar.gz"
+          VER="$(cat hydrangea/os/VERSION)"
+          source="hydrangea/os/dist/hydrangeaos-${{ matrix.flavor }}-$VER-arm64.tar.gz"
           versioned="hydrangeaos-${{ matrix.flavor }}-$VER-arm64.tar.gz"
           alias="hydrangeaos-${{ matrix.flavor }}-$CHANNEL-arm64.tar.gz"
           rclone copyto "$source" "r2:$bucket/images/$versioned" --checksum

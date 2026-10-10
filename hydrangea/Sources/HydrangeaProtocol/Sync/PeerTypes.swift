@@ -199,6 +199,25 @@ public struct PeerWireObservation: Sendable, Codable, Equatable, Hashable {
         return copy
     }
 
+    /// Fold a live storage-posture push (`HostMsg.hydrangeaStorageChanged`) onto this record.
+    ///
+    /// `merge(_:)` is for a **handshake** observation only: `lastAdvertisedCanOpenSealedV2` and
+    /// `lastAdvertisedCanRestoreHydrangeaRetainedRootsV1` are non-optional, so they cannot say "not
+    /// observed", and `merge` copies them verbatim. Handing it a storage-only observation
+    /// (`PeerWireObservation(hydrangeaStorage:observedAt:)`) therefore rewrote both to their
+    /// default `false` — and a device with a sticky confirmation plus a `false` live advertisement
+    /// is exactly what the fleet gate reports as *regressed*. A peer that pushed a storage change
+    /// a few seconds after its handshake flipped a passing gate to FAIL without ever advertising
+    /// anything false. A push carries no capability evidence, so this touches only the live storage
+    /// posture (and the not-older guard) and leaves every handshake-derived field alone.
+    public mutating func mergeStorage(
+        _ storage: WireHydrangeaStoragePresence?, observedAt: Date
+    ) {
+        if let recorded = self.observedAt, observedAt < recorded { return }
+        hydrangeaStorage = storage
+        self.observedAt = observedAt
+    }
+
     private enum CodingKeys: String, CodingKey {
         case canOpenSealedV2At, lastAdvertisedCanOpenSealedV2, maxDecodableWireDialect
         case canRestoreHydrangeaRetainedRootsV1At

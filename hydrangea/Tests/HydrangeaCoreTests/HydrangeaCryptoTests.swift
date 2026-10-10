@@ -240,8 +240,9 @@ struct HydrangeaCryptoTests {
         fake.set([key(0x11)], service: legacyService, account: "project")
         let coordinator = makeMigrationCoordinator(fake)
 
-        // The shipped default (runbook §5.3: the compiled default, never process state).
-        #expect(HydrangeaCutoverSwitch.keychainDualWrite.defaultEnabled == false)
+        // The kill-switched state (runbook §5.3): the shipped default is now on (2026-10-10), so
+        // this passes `activated: false` explicitly, as a device with the off-word set resolves.
+        #expect(HydrangeaCutoverSwitch.keychainDualWrite.defaultEnabled == true)
         #expect(coordinator.prepare(activated: false).failures.isEmpty)
         #expect(try coordinator.recover(account: "project", activated: false) == key(0x11))
         try coordinator.escrow(key(0x12), account: "project", activated: false)

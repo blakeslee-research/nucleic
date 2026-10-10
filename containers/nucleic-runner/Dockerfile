@@ -10,7 +10,7 @@
 # the app, built by scripts/build-nucleicd-linux.sh).
 #
 # NOTE: every RUN below executes under hydrashell — /bin/sh is already diverted in the base. That
-# is deliberate dogfood (the same posture as os/images/agent/Dockerfile); hydrashell's `-c`
+# is deliberate dogfood (the same posture as hydrangea/os/images/agent/Dockerfile); hydrashell's `-c`
 # parse-failure fallback re-execs the preserved /usr/bin/bash.real, so a hydrashell regression
 # degrades loudly in CI rather than silently corrupting the image.
 #
@@ -35,7 +35,7 @@
 #     caution). hydrangeaos.yml publishes a multi-arch Gitea index plus a transitional GHCR dual-push
 #     (linux/amd64 + linux/arm64); this
 #     build's --platform linux/amd64 takes the amd64 slice. runner-image.yml preflights
-#     both the tag's availability and the HYDRANGEAOS_VERSION ↔ os/VERSION lockstep.
+#     both the tag's availability and the HYDRANGEAOS_VERSION ↔ hydrangea/os/VERSION lockstep.
 #   • Push this image to **Cloudflare's managed registry** (`registry.cloudflare.com/<ACCOUNT_ID>/
 #     nucleic-runner`) — NOT GHCR, which Wrangler/Cloudflare Containers can't pull without extra
 #     `wrangler containers registries configure` + credentials. `wrangler containers push` handles
@@ -45,8 +45,8 @@
 #     it, and a self-hosted box runs `nucleicd` natively with no container at all.
 #     (The FROM base below stays on GHCR — it's pulled only at build time, by Docker in CI.)
 #
-# Version lockstep (HYDRANGEAOS.md §8): HYDRANGEAOS_VERSION's default must equal os/VERSION — asserted
-# in runner-image.yml, so an os/VERSION bump forces the matching edit here (which is also
+# Version lockstep (HYDRANGEAOS.md §8): HYDRANGEAOS_VERSION's default must equal hydrangea/os/VERSION — asserted
+# in runner-image.yml, so a hydrangea/os/VERSION bump forces the matching edit here (which is also
 # what triggers this image's rebuild onto the new base). Rollback: the last nucleic-sandbox
 # based image tag remains published in the managed registry, exactly as v7 backs the
 # sandbox pin.

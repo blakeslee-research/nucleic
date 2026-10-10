@@ -64,7 +64,7 @@ identity="$({
   for package_file in \
     "$root/Package.swift" \
     "$root/Package.resolved" \
-    "$root/third_party/containerization/Package.swift"
+    "$root/hydrangea/third_party/containerization/Package.swift"
   do
     printf 'package-graph:%s=%s\n' \
       "${package_file#"$root"/}" "$(file_fingerprint "$package_file")"

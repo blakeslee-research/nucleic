@@ -67,8 +67,8 @@ Status legend: **todo**, **in progress**, **done**, **blocked (reason)**.
 | Item | Size | Status |
 |---|---|---|
 | F1 Plan and decision records | S | done (2026-10-08) |
-| F2 SDK Phase 8 cutover | L | in progress (structural cutover on branch; wire/store flip held on fleet gate) |
-| F3 Repo consolidation | M | todo (after F2 flip, owner 2026-10-08) |
+| F2 SDK Phase 8 cutover | L | done (2026-10-10) |
+| F3 Repo consolidation | M | done (2026-10-10) |
 | F4 Validation spikes | M | in progress |
 | F5 Drill harness | M | done (2026-10-09) |
 
@@ -94,7 +94,13 @@ and detection tiers) and both copies of `HYDRANGEA_RUNNER.md` (§4.1).
 - Validation: full Linux suite in a scratch container, macOS app build in a macOS VM, ABI
   fixtures, an upgrade/downgrade drill on two Macs.
 
-*Status 2026-10-09 (in progress; owner: prepare the cutover, hold the flip until fleet evidence).*
+*Status 2026-10-10 (done).* The owner confirmed the fleet gate from the Mesh Viewer on the canary
+channel (decode gate pass 2/2 including the iPhone, crypto floor pass 1/1, retained restore roots
+pass 1/1, unknown channel 0), and the four `HydrangeaCutoverSwitch` defaults (v2 emit, Keychain
+and git-ref dual-writes, scratch index name) are now on. The two-Mac upgrade/downgrade/upgrade
+drill (runbook §8.4) remains an owner validation on the first build carrying the flip.
+
+*Earlier status 2026-10-09 (in progress; owner: prepare the cutover, hold the flip until fleet evidence).*
 Gate engineering is done; the flip itself is not.
 - Convergence checkers green: 380 PASS / 0 DRIFT, mirror 133 pairs in sync, with the SDK a superset
   of the monorepo twins. `JSONValueDecoder` ported to `HydrangeaProtocol`; `CredentialLineage`
@@ -121,7 +127,25 @@ Update `tools/subtree-sync/projections.toml`, the `.gitea/workflows/{hydrangeaos
 paths and the monorepo `Package.swift` dependency paths. User actions: child-repo/projection
 changes and secrets. Can run during F2's measurement wait.
 
-*Status 2026-10-09:* todo; runs after the F2 flip merges (owner, 2026-10-08).
+*Status 2026-10-10:* done. `os/`, `shell/`, `third_party/containerization/` and (shell-only
+dependency) `third_party/brush/` moved under `hydrangea/` with `git mv`; paths updated in
+`Package.swift`, the Makefile, scripts, the `.gitea`/`.github` workflows and docs. Published image
+names and GHCR coordinates are unchanged; `kernel-image.yml` referenced no moved path. The four
+re-prefixed projections (`hydrangeaos`, `hydrashell`, `containerization`, `nucleic-brush`) are set
+`enabled = false` per the subtree-sync "Prefix migration" runbook. Owner actions:
+1. Per child, rehearse in a private mirror: `git subtree split --prefix=<new prefix> --onto=<P> --rejoin`
+   (P = `refs/nucleic-sync/published/<child>/<branch>`, dev and main). Require P to be an ancestor of
+   the split and the split tree to match the old child tree, install the cache ref with one
+   non-force push, run `tools/subtree-sync/reconcile.sh --child <child> --dry-run` twice with stable
+   SHAs, then flip `enabled = true`.
+2. The `hydrangea` child gains `os/`, `shell/` and `third_party/{containerization,brush}` on its next
+   sync, with history starting at the move commit. Decide whether its CI (`swift test`) should also
+   run the os/shell checks; no new secrets are needed.
+3. Child-repo CI and docs that name the old monorepo paths (e.g. `shell/`, `os/VERSION`) need no
+   change: child trees are prefix-relative. Only monorepo-side consumers moved.
+4. Secrets unchanged: `GHCR_USER`/`GHCR_TOKEN`, `BR_PACKAGES_*`, the per-child bot keys and
+   `NUCLEIC_SUBTREE_SYNC_BOT_*` keep their names. Local checkouts: delete any stale untracked
+   `shell/target`, `shell/dist` or `third_party/containerization/{.build,bin}` left at the old paths.
 
 **F4 Validation spikes** (AGENT_EVACUATION E0, extended). Runs in parallel with F2.
 - Live two-Mac transfer (MESH_TRANSFER Phase 5) and a bulk hand-off of 5+ sessions.

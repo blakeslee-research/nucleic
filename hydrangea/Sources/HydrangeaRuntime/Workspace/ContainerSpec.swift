@@ -109,7 +109,7 @@ public struct ContainerSpec: Sendable, Equatable {
     /// The uid the hydrangeaOS agent image bakes for its `agent` user (HYDRANGEAOS.md §6.1) — chosen to equal
     /// `getuid()` on a default single-user Mac, the value the host passes as `runAsUID`,
     /// so the baked passwd entry and host-side seeding agree without an appended entry. Keep in
-    /// lockstep with `os/images/agent/Dockerfile`'s `useradd --uid` (CI smoke asserts the image
+    /// lockstep with `hydrangea/os/images/agent/Dockerfile`'s `useradd --uid` (CI smoke asserts the image
     /// side; the app's `ContainerSpecTests` assert this side). A host uid that differs (a second
     /// macOS user account) still works — seeding appends a passwd entry for it, as it always has.
     public static let hydrangeaosAgentUID = 501

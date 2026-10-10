@@ -2,7 +2,7 @@
 
 `hydrangeaos_gate` is a built-in LSM in Nucleic's sandbox guest kernel. It reports
 a session's activity and enforces the host's file locks below user space. The
-design rationale is in [docs/HYDRANGEAOS_KERNEL_GATE.md](../../../docs/HYDRANGEAOS_KERNEL_GATE.md);
+design rationale is in [docs/HYDRANGEAOS_KERNEL_GATE.md](../../../../docs/HYDRANGEAOS_KERNEL_GATE.md);
 this file is the wire contract between the kernel and its only client, **vminitd
 (PID 1)** — the G2 patch and the G3 host code decode exactly these bytes.
 

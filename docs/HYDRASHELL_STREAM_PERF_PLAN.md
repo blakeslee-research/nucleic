@@ -24,10 +24,10 @@ thousands of events per minute during builds.
 - **Capture (guest, brush-core fork).** When a gate is installed, every pipeline link
   `a | b` gets *two* pipes instead of one plus a freshly spawned `hydrashell-pipe-tee` thread
   that copies all bytes through userspace in 32 KiB chunks, mirroring a 64 KiB prefix
-  (`third_party/brush/brush-core/src/interp.rs`, `hydrashell_spawn_pipe_tee`). Redirects hand
+  (`hydrangea/third_party/brush/brush-core/src/interp.rs`, `hydrashell_spawn_pipe_tee`). Redirects hand
   the child the real fd and read back ≤64 KiB post-exit; cmdsub output is hashed/previewed
   from memory.
-- **Eventing (guest, `shell/hydrashell-observe`).** Events flow through a bounded channel
+- **Eventing (guest, `hydrangea/shell/hydrashell-observe`).** Events flow through a bounded channel
   (drop-not-block) to a flusher thread batching 200 events / 500 ms; batches are one JSON
   body POSTed over a unix socket or TCP with `Connection: close`, falling back to a JSONL
   disk spool. Redaction + base64 of previews happens at event-construction time — i.e. on
@@ -135,7 +135,7 @@ Readings:
 
 ### Regression guard
 
-Extend `shell/corpus/overhead.py`:
+Extend `hydrangea/shell/corpus/overhead.py`:
 
 - add a **CPU-time** column (rusage) alongside wall — the tee's cost is invisible to a
   wall-only gate on idle hardware;

@@ -240,9 +240,9 @@ runner-test: $(RUNNER_DIR)/node_modules
 runner-deploy: runner-build
 	cd $(RUNNER_DIR) && npm run deploy
 
-# --- custom vminitd guest image (third_party/containerization) ---
+# --- custom vminitd guest image (hydrangea/third_party/containerization) ---
 # Nucleic boots a CUSTOM vminit initfs (guest PID 1, gRPC over vsock) instead of Apple's stock image,
-# because we carry guest-side patches in third_party/containerization/vminitd (see its PATCHES.md).
+# because we carry guest-side patches in hydrangea/third_party/containerization/vminitd (see its PATCHES.md).
 # NUCLEIC_VMINIT_REF is the tag this builds — the NEXT image. ContainerEngine.vminitReference is the
 # currently-deployed/validated tag. On a new guest patch: bump the `-nucleicN` suffix here, `make
 # vminit-image` + `make vminit-image-push`, validate in a real container, THEN set vminitReference to
@@ -255,7 +255,7 @@ runner-deploy: runner-build
 # WARNINGS_AS_ERRORS=false is forced because Xcode's Swift 6.4 rejects upstream's `-warnings-as-errors`
 # once SwiftPM also passes `-suppress-warnings` to dependencies.
 
-CTZN_DIR := third_party/containerization
+CTZN_DIR := hydrangea/third_party/containerization
 NUCLEIC_VMINIT_REF ?= ghcr.io/blakeslee-research/vminit:0.34.0-nucleic6
 
 .PHONY: vminit-image-prep vminit-image vminit-image-login vminit-image-push

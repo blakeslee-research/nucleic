@@ -8,7 +8,7 @@
 stage() {
   local dest="$1" arch="$2"
   local bin="$OS_DIR/dist/bin/nucleic-linux-agent-$arch"
-  local unit="$OS_DIR/../guest/nucleic-linux-agent/systemd/nucleic-linux-agent.service"
+  local unit="$OS_DIR/../../guest/nucleic-linux-agent/systemd/nucleic-linux-agent.service"
   if [ ! -x "$bin" ]; then
     echo "prebuilt binary missing: $bin" > "$dest/.skip-reason"
     return 1

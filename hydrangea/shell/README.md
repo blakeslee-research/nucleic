@@ -1,6 +1,6 @@
 # shell/ — hydrashell: hash, the Hydrangea agent shell
 
-Design doc: [docs/HYDRASHELL.md](../docs/HYDRASHELL.md). Vendored fork base:
+Design doc: [docs/HYDRASHELL.md](../../docs/HYDRASHELL.md). Vendored fork base:
 [`third_party/brush/`](../third_party/brush/) (brush, pinned at
 `brush-shell-v0.4.0`; fork patches are marked with `// hydrashell:` comments).
 

@@ -3,13 +3,14 @@ import Foundation
 /// The Phase 8 activations' switches (SDK design §7.4 step 3: "each activation has an independent
 /// kill switch"; runbook `hydrangea/docs/HYDRANGEA_CUTOVER_RUNBOOK.md` §5).
 ///
-/// The structural cutover shipped every activation **off** (`defaultEnabled == false`), so with no
-/// setting each one behaves exactly as before the cutover. A device opts in or out explicitly:
-/// `<envKey>=on|off` (env) or `<defaultsKey> = "on"|"off"` (defaults), with the same
-/// env-then-defaults precedence as ``DirectPathSetting``. `on`, `1`, `true` and `yes` turn a switch
-/// on; `off`, `0`, `false` and `no` turn it off; anything else, including no value, leaves the
-/// compiled default. Activating fleet-wide later is a change to ``defaultEnabled`` alone, and the
-/// off-words remain each device's kill switch from then on.
+/// The structural cutover shipped every activation **off** (`defaultEnabled == false`). On
+/// 2026-10-10 the owner confirmed the fleet gate from the Mesh Viewer on the canary channel
+/// (decode gate pass 2/2 including the iPhone, crypto floor pass 1/1, retained restore roots
+/// pass 1/1, unknown channel 0) and all four defaults flipped **on** (SDK design §8.3). A device
+/// opts in or out explicitly: `<envKey>=on|off` (env) or `<defaultsKey> = "on"|"off"` (defaults),
+/// with the same env-then-defaults precedence as ``DirectPathSetting``. `on`, `1`, `true` and
+/// `yes` turn a switch on; `off`, `0`, `false` and `no` turn it off; anything else, including no
+/// value, leaves the compiled default. The off-words are each device's kill switch.
 public enum HydrangeaCutoverSwitch: String, CaseIterable, Sendable {
     /// Negotiated v2 discriminator emit (§7.2).
     case v2Emit
@@ -31,11 +32,11 @@ public enum HydrangeaCutoverSwitch: String, CaseIterable, Sendable {
 
     public var defaultsKey: String { "nucleic.hydrangea.\(rawValue)" }
 
-    /// The value with no explicit setting. Off for all four until the owner activates them after
-    /// the fleet gate (§7.4 step 2).
+    /// The value with no explicit setting. On for all four since the fleet gate passed
+    /// (2026-10-10, §7.4 step 2).
     public var defaultEnabled: Bool {
         switch self {
-        case .v2Emit, .keychainDualWrite, .refDualWrite, .scratchIndexName: false
+        case .v2Emit, .keychainDualWrite, .refDualWrite, .scratchIndexName: true
         }
     }
 

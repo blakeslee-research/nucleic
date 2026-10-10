@@ -1,7 +1,7 @@
 name: Install mmdebstrap + Debian archive keyring
 description: >
   Installs mmdebstrap and provisions /usr/share/keyrings/debian-archive-keyring.gpg from a
-  checksum-pinned debian-archive-keyring .deb — the toolchain every os/mkimage/build-rootfs.sh
+  checksum-pinned debian-archive-keyring .deb — the toolchain every hydrangea/os/mkimage/build-rootfs.sh
   invocation needs. Pinned here ONCE: this block used to be copy-pasted into all three rootfs
   jobs in hydrangeaos.yml, so a keyring bump meant editing the version and the SHA256 in three places
   and a missed copy failed only that one job.
