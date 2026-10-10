@@ -1579,6 +1579,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Shared conflict coordinator (nil in tests). The same instance the backend factory hands
     /// to each `ClaudeCodeBackend`; `activateConflictArbitration()` registers self as its arbiter.
     private let conflictCoordinator: ConflictCoordinator?
+    /// The SDK runtime host composed over the services above (`AppStore+Runtime.swift`). Not yet
+    /// passed to the backends.
+    let runtimeHost: NucleicRuntimeHost
 
     private var controllers: [SessionID: SessionController] = [:]
     /// Lightweight rows for every locally-owned persisted session in an active project. These are
@@ -4136,6 +4139,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         self.grokCredentialBroker = grokCredentialBroker
         self.macVMManager = macVMManager
         self.conflictCoordinator = conflictCoordinator
+        self.runtimeHost = Self.makeRuntimeHost(
+            containerManager: containerManager, claudeCredentialBroker: claudeCredentialBroker,
+            codexSubscriptionPlanProvider: codexSubscriptionPlanProvider,
+            conflictCoordinator: conflictCoordinator)
         self.githubService = githubService
         self.obsidianManager = obsidianManager
         self.obsidianProjectOverrides = obsidianProjectOverrides

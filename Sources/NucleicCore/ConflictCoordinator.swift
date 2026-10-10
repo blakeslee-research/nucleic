@@ -181,3 +181,81 @@ public actor ConflictCoordinator {
         await arbiter?.dequeueHostCommandWait(sessionID: sessionID)
     }
 }
+
+// MARK: - Runtime edit-gate port
+
+/// The coordinator is the app's lock arbitration, so it is also the SDK's edit-gate port
+/// (hydrangea/docs/HYDRANGEA_RUNTIME_PORT.md §3.6): the generic DTOs are mapped from
+/// ``ArbitrationOutcome``, ``ShellWriteClearance`` and ``ProjectMisrouteMatch``, with the agent-facing
+/// texts the backends' own edit gates use today. Fail-open like everything above: with no arbiter
+/// attached every edit is `.clear` and nothing is out of scope.
+extension ConflictCoordinator: HydrangeaEditGatePort {
+    public func clearEdit(
+        session: SessionID, task: String, files: [String], toolCallID: String?
+    ) async -> EditClearance {
+        let outcome = await arbitrate(
+            sessionID: session, task: task, files: files, toolUseID: toolCallID)
+        switch outcome.resolution {
+        // Neither refusal tells the agent to *stop*: real contention parks inside `arbitrate`, so
+        // these fire only on the user's own decision, and a "stop now" costs the agent the rest of
+        // its turn. A notice the arbiter attached states a specific reason and beats the generic text.
+        case .deferred:
+            return .deny(
+                reason: outcome.denialNotice
+                    ?? "This edit was not applied: it overlaps work another active Nucleic agent has "
+                    + "in progress, and the user filed it on Nucleic's to-do list to be handled "
+                    + "later. Leave these files as they are and carry on with the rest of your "
+                    + "task, then tell the user this edit was deferred.")
+        case .cancelled:
+            return .deny(
+                reason: outcome.denialNotice
+                    ?? "This edit was not applied: it overlaps work another active Nucleic agent has "
+                    + "in progress, and the user declined it. Leave these files as they are and "
+                    + "carry on with the rest of your task, then tell the user this edit was "
+                    + "declined.")
+        case .proceed, .noConflict:
+            // Lock held. A refresh notice means update-on-grant pulled a parent change into a file
+            // this edit targets: block this one edit so the agent re-grounds (LOCKING §4.5).
+            if let notice = outcome.refreshNotice { return .deny(reason: notice) }
+            return .clear
+        }
+    }
+
+    public func clearShellWrites(
+        session: SessionID, command: String, workdir: String?, toolCallID: String?
+    ) async -> EditClearance {
+        switch await arbitrateShellWrites(
+            sessionID: session, command: command, workdir: workdir, toolUseID: toolCallID)
+        {
+        case .clear: return .clear
+        case .deny(let reason): return .deny(reason: reason)
+        }
+    }
+
+    public func checkScope(session: SessionID, paths: [String]) async -> ScopeMismatch? {
+        guard let match = await checkProjectScope(sessionID: session, paths: paths) else {
+            return nil
+        }
+        return ScopeMismatch(
+            message: ProjectMisroutePrompt.denial(match: match), paths: [match.evidencePath])
+    }
+
+    public func observe(_ observation: WorkspaceObservation, session: SessionID) async {
+        switch observation {
+        case .gitOp(let argv, let exitCode):
+            await observeGitOp(sessionID: session, argv: argv, exitCode: exitCode)
+        case .ghOp(let argv, let exitCode):
+            await observeGhOp(sessionID: session, argv: argv, exitCode: exitCode)
+        case .command(let argv, let cwd, let exitCode):
+            await observeCommand(
+                sessionID: session,
+                call: MCPApprovalServer.CommandReportCall(
+                    command: argv.first, argv: argv, commandLine: nil, cwd: cwd ?? "",
+                    exitCode: exitCode, durationMs: nil, stdout: "", stderr: "", truncated: false,
+                    source: .shim, sessionID: session.rawValue))
+        case .shell(let observations):
+            await observeShellEvents(
+                sessionID: session, calls: observations.compactMap { $0.shellReportCall() })
+        }
+    }
+}

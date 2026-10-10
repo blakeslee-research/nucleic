@@ -1,0 +1,56 @@
+import Foundation
+
+/// Nucleic's `HydrangeaRuntimeHost` (hydrangea/docs/HYDRANGEA_RUNTIME_PORT.md §3): the app's services
+/// aggregated behind the six concern ports. It holds the very instances the backend factory hands each
+/// backend, so a backend that reaches a concern through the host reaches the service the app already
+/// runs; the ports are views, not copies.
+///
+/// A struct of references, so copies share state: a lease taken through one read of `toolEndpoint` is
+/// released through another, and every read of `approvals(for:)` for a session reaches the same broker.
+/// `AppStore` builds one at init (``AppStore/makeRuntimeHost(containerManager:claudeCredentialBroker:codexSubscriptionPlanProvider:conflictCoordinator:)``);
+/// nothing passes it to the backends until A2.
+public struct NucleicRuntimeHost: HydrangeaRuntimeHost {
+    /// The per-session brokers; `approvals(for:)` reads through it.
+    public let approvalBrokers: NucleicApprovalBrokers
+    /// The approval-server registry the tool endpoint leases from.
+    public let approvalServers: ApprovalServerRegistry
+    /// The concrete adapters, for tests and for the app to reach the one service it owns.
+    public let toolEndpointAdapter: NucleicToolEndpoint
+    public let workspaceExecAdapter: NucleicWorkspaceExec
+    public let supervisionAdapter: NucleicProcessSupervision
+    private let policy: NucleicApprovalPolicyAdapter
+    private let credentialPort: NucleicCredentialPort
+    private let gate: ConflictCoordinator?
+
+    public init(
+        approvalBrokers: NucleicApprovalBrokers = NucleicApprovalBrokers(),
+        approvalServers: ApprovalServerRegistry = ApprovalServerRegistry(),
+        containerManager: ContainerManager?,
+        credentials: NucleicCredentialPort,
+        supervision: NucleicProcessSupervision = NucleicProcessSupervision(),
+        processHost: ProcessHost = ProcessHost(),
+        conflictCoordinator: ConflictCoordinator?
+    ) {
+        self.approvalBrokers = approvalBrokers
+        self.approvalServers = approvalServers
+        let endpoint = NucleicToolEndpoint(registry: approvalServers)
+        self.toolEndpointAdapter = endpoint
+        self.workspaceExecAdapter = NucleicWorkspaceExec(
+            processHost: processHost, containerManager: containerManager, endpoint: endpoint)
+        self.supervisionAdapter = supervision
+        self.policy = NucleicApprovalPolicyAdapter()
+        self.credentialPort = credentials
+        self.gate = conflictCoordinator
+    }
+
+    public func approvals(for session: SessionID) -> any HydrangeaApprovalBroker {
+        approvalBrokers.broker(for: session)
+    }
+    public var approvalPolicy: any HydrangeaApprovalPolicy { policy }
+    public var credentials: any HydrangeaCredentialPort { credentialPort }
+    public var workspaces: any HydrangeaWorkspaceExecPort { workspaceExecAdapter }
+    public var toolEndpoint: any HydrangeaToolEndpointPort { toolEndpointAdapter }
+    public var supervision: any HydrangeaProcessSupervisionPort { supervisionAdapter }
+    /// `nil` when the host runs no lock system (tests, headless without a coordinator).
+    public var editGate: (any HydrangeaEditGatePort)? { gate }
+}

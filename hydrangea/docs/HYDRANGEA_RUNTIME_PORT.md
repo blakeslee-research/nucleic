@@ -1,7 +1,8 @@
 # HydrangeaRuntime port (platform plan A1)
 
-Status: IMPLEMENTING, 2026-10-09. Checklist steps 1–5 landed, plus the approvals slice of step 6;
-the rest of step 6 is open. The owner has answered §6, and decision 1 went against the
+Status: LANDED, 2026-10-09. Checklist steps 1–6 are in (step 6's outcomes are in
+[§7.4](#74-step-6-the-nucleic-adapters-and-the-composed-host)); step 7 is the plan tracker. The
+owner has answered §6, and decision 1 went against the
 recommendation, so §3's step sink is superseded (see
 [§7](#7-implementation-record-2026-10-09)). Item A1 of
 [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md#track-a-agent-runtime-in-the-sdk-needs-f2-staffed-first-alongside-b).
@@ -662,6 +663,74 @@ B5/B6 stream it to the standby. So:
   fixtures to `hydrangea/Tests/HydrangeaRuntimeTests/Fixtures/checkpoint-v1/`. `TransferOffer` then
   carries `Data`.
 
+### 4.5 What landed (2026-10-09)
+
+The owner's A4 decisions (§7.1: step marks on the wire, capability-gated; the checkpoint a typed
+wire DTO) supersede §4.1's sink row and the `StepMark`/`StepBoundarySupport` sketch.
+
+**Events.** `AgentEvent.Kind` gained `stepStarted(StepStarted)` and `stepCompleted(StepCompleted)`
+(`HydrangeaProtocol/AgentEvent.swift`). Payloads: `stepIndex` (0-based per turn), `toolCallID?`,
+`toolName?`; the completed one adds `durability: StepDurabilityMarker {source: claudeJSONL |
+codexRollout, byteOffset?}`. Every existing tag is unchanged. `Kind.isStepBoundary` names the two.
+
+**Gate.** `WireClientCapabilities.canReceiveStepEvents` (Hello), default `false`, encoded only when
+`true`, so every `protocol-abi` vector is byte-identical and neither corpus was regenerated.
+`PeerClient`'s node/app overlay sets it; protocol-only clients (iOS, `nucleic-smoke`) keep `false`.
+No host-side bit: transcript events only flow host → client. `ConnectionHandler.outboundMessage`
+runs every frame through `downconvertingStepEvents(in:)`, which for a non-advertising client turns
+step events in `events`, `snapshot.recentEvents` and `transcriptChunk` into `raw` (the marker's JSON,
+same seq and `nativeType`). Downconverted, not dropped: `TranscriptMirrorStore.append` accepts only
+seq-contiguous runs, so a dropped seq would stall an older peer's mirror for good.
+
+**Checkpoint.** `HydrangeaProtocol/AgentStepCheckpoint.swift`, as §4.3 with these changes: no
+`ownerGeneration` or `transcriptSeq` (an adapter cannot know them; B2 adds them as optional keys);
+`TurnPosition.turnIndex`, `WorktreePin.headCommit`/`uncommittedDigest` and the native `byteLength`/
+`sha256`/`relativePath` are optional for the same reason; `PendingToolCall` and `PendingApproval`
+are the checkpoint's own sub-DTOs rather than `ToolCall`/`ApprovalRequest`; `WorktreePin` is a new
+minimal type (`HydrangeaMaterializationPin` pins a project, not a worktree). A decoder refuses a
+version above `currentVersion` and an unknown `Boundary`. Corpus:
+`hydrangea/fixtures/runtime-checkpoint/v1/{minimal,claude-defer,codex-output,with-approvals}.json`,
+pinned by `AgentStepCheckpointFixtureTests` (regenerate with `NUCLEIC_UPDATE_RUNTIME_CHECKPOINT=1`).
+
+**Port.** `AgentBackend.supportsStepBoundaries` (default `false`), `pauseAtNextStep()` (default
+throws `.unsupported`) and A5's `resume(at:spec:)` (default stream finishes with `.unsupported`).
+`BackendCapabilities` is unchanged; the flag is per instance because the adapters gate it on
+configuration.
+
+**Claude** (`Sources/NucleicCore/Claude/ClaudeStepBoundary.swift`). With
+`ClaudeCodeBackend.Configuration.stepBoundaries` on, the run's `--settings` (merged with any
+configured settings, written `0600` beside the MCP config because it names the bearer token) adds a
+`PreToolUse` hook of type `http` posting to `MCPApprovalServer`'s new `/claude-pre-tool-use` route.
+The hook answers `{}` (no decision, so `--permission-prompt-tool` still gates the call; `allow` would
+bypass it) or `defer`. `stepStarted(N)` fires at hook N; `stepCompleted(N)` at hook N+1 or at the
+turn's `result` line, with the JSONL size as the offset: those are the moments results 1..N are
+observably on disk. `PostToolUse` is not used (F4: the result is flushed only after it returns).
+`pauseAtNextStep()` arms the next hook to `defer`; the `tool_deferred` result becomes the checkpoint
+(`pendingToolCall` = `deferred_tool_use`), its `turnCompleted`/`runFinished` are suppressed, stdin is
+closed, and the waiter gets the checkpoint at run teardown.
+
+**Codex app-server** (`Sources/NucleicCore/Codex/CodexStepBoundary.swift`). With
+`CodexAppServerBackend.Configuration.stepBoundaries` on and the thread's rollout readable from this
+process, `stepStarted` fires on `item/started` for `commandExecution`/`fileChange`/`mcpToolCall`,
+and `stepCompleted` when a 20 ms rollout tail sees the matching `function_call_output` (or
+`custom_tool_call_output`) line, with the offset just past it. `item/completed` closes nothing. A
+pause kills the app-server (SIGKILL, not `turn/interrupt`) on that record; the stream ends without
+`runFinished` or an error, and the checkpoint has no pending call.
+
+**Default off.** Both flags default to `false` and `supportsStepBoundaries` reports them. The
+mechanisms are CLI-version coupled (`ClaudeStepBoundary.verifiedCLIVersion` 2.1.293, pinned to the
+F4 evidence by `ClaudeStepBoundaryTests`; `CodexStepBoundary.verifiedCLIVersion` 0.161.0, mock model
+only). B2 turns them on after a real-CLI Darwin end-to-end. Known limits: subagent tool calls count
+as parent steps (Claude); parallel calls lose all but the last deferred call (Claude, F4); a Codex
+run whose rollout lives only inside a container gets no step events.
+
+**Tests.** `StepEventWireTests`, `AgentStepCheckpointFixtureTests` (HydrangeaProtocolTests);
+`StepEventGateSyncTests` (HydrangeaMeshTests: legacy vs capable client over a real `SyncHost` for
+snapshot and live batches, the gate function for `transcriptChunk`); `ClaudeStepBoundaryTests`
+(the F4 `h-predefer2` hook order, result line and JSONL; the control-server route over HTTP);
+`CodexStepBoundaryTests` (F4-shaped rollout lines, and a scripted `sh` app-server that the pause
+must kill on the record rather than the notification).
+
 ## 5. A1 implementation checklist
 
 Each step is one worker, has disjoint file scopes, and leaves the tree green. Common validation:
@@ -682,7 +751,7 @@ Each step is one worker, has disjoint file scopes, and leaves the tree green. Co
 | 3 | **Backend core.** Move `BackendCapabilities`, `ApprovalPolicy`, `BackendError` and `AgentBackend` (+ defaults) verbatim; move `SandboxMode` to `HydrangeaProtocol` (§4.3). | `hydrangea/Sources/HydrangeaRuntime/Backend/*.swift`, `hydrangea/Sources/HydrangeaProtocol/SandboxMode.swift`; `Sources/NucleicCore/Backend.swift` (delete exactly those decls, lines 8–48 and 1141–1159 and 1531–1596) | L-SDK, L-ROOT with `BackendRoutingTests\|ApprovalCoordinatorTests`, PURITY, MAC full test build | `SandboxModeCodableTests` (raw values pinned); `AgentBackendDefaultsTests` (a minimal conformer gets the no-op defaults) |
 | 4 | **Specs + bag.** Move `ContainerSpec` (SDK default constants). Add `RunExtensions`/`RunExtensionKey`. Move DTO-ified `RunSpec`/`ResumeSpec` with `extensions`. Add the app compat file: keys, read accessors, legacy-label convenience inits, `isUnattendedOrchestraRun`. | `hydrangea/Sources/HydrangeaRuntime/{Specs,Workspace}/*.swift`; `Sources/NucleicCore/Backend.swift` (delete `ContainerSpec`, `RunSpec`, `ResumeSpec` only); new `Sources/NucleicCore/Runtime/NucleicRunExtensions.swift` | L-SDK, L-ROOT with `ContainerSpecTests\|CodexAppServerBackendTests\|MCPBackendApprovalTests`, PURITY, MAC full suite subset plus app build | SDK: `RunExtensionsTests` (default, set/get, independent keys, copy semantics). App: `RunSpecCompatTests` (every legacy label round-trips; `runSpec(resuming:)` helpers carry every extension, the regression this step can cause; `isUnattendedOrchestraRun` parity); `ContainerSpecDefaultsTests` (SDK defaults == `ContainerServiceSettings`) |
 | 5 | **Port protocols + DTOs.** §3 in code: `HydrangeaRuntimeHost`, the six concern protocols, `ApprovalResolveOutcome`, `PermissionPromptCall`/`Reply`, `PreToolUseCall`/`Decision` (allow/deny only; `defer` is A4), `WorkspacePlacement`, `PreparedWorkspace`, `WorkspaceExitDiagnosis`, `ToolEndpointRequest`/`Lease`/`Callbacks`, `AdvertisedTool`, `PlatformToolGrants`, `ProcessStallReport`, `EditClearance`, `ScopeMismatch`, `WorkspaceObservation`, and a no-op `HydrangeaStepSink` default. `FakeRuntimeHost` in test support. | `hydrangea/Sources/HydrangeaRuntime/Host/*.swift`; `hydrangea/Sources/HydrangeaTestSupport/FakeRuntimeHost.swift`; `hydrangea/Package.swift` (TestSupport deps line only) | L-SDK, PURITY | `RuntimeHostPortTests` against `FakeRuntimeHost`: approval first-responder wins, `cancelOutstanding` resumes waiters with deny, `outstandingRequests` order; lease/release bookkeeping; supervision `end` stops reports |
-| 6 | **Nucleic adapters (no behavior change).** `extension ApprovalCoordinator: HydrangeaApprovalBroker` (+ `ResolveOutcome` typealias). `NucleicApprovalPolicyAdapter`, `NucleicCredentialPort`, `NucleicWorkspaceExec`, `NucleicToolEndpoint`, `NucleicProcessSupervision`, `NucleicEditGate`, and the `NucleicRuntimeHost` composition. Built in `NucleicApp.swift` / `NucleicHeadless.swift` next to the factory and held by `AppStore`, but **not yet passed to backends**. Typealiases for the three DTO-ified `MCPApprovalServer` nested types. | `Sources/NucleicCore/Runtime/*.swift` (new); `Sources/NucleicCore/ApprovalCoordinator.swift` (`ResolveOutcome` → typealias only); `Sources/NucleicCore/Claude/MCPApprovalServer.swift` (the three nested decls → typealiases only); `Sources/NucleicApp/NucleicApp.swift` and `Sources/NucleicCore/NucleicHeadless.swift` (construct host; factory region untouched) | L-ROOT with `ApprovalCoordinatorTests\|MCPBackendApprovalTests`, MAC full suite plus app build, PURITY | `NucleicRuntimeHostContractTests`: the SDK's shared port contract suite (exported from TestSupport as a generic test helper) run against the Nucleic adapters, with the tool endpoint leased against a real in-process `MCPApprovalServer` on a temp unix socket (macOS leg) and the workspace port in `.host` placement launching `/bin/echo` |
+| 6 | ✅ done 2026-10-09 (§7.4). **Nucleic adapters (no behavior change).** `extension ApprovalCoordinator: HydrangeaApprovalBroker` (+ `ResolveOutcome` typealias). `NucleicApprovalPolicyAdapter`, `NucleicCredentialPort`, `NucleicWorkspaceExec`, `NucleicToolEndpoint`, `NucleicProcessSupervision`, `NucleicEditGate`, and the `NucleicRuntimeHost` composition. Built in `NucleicApp.swift` / `NucleicHeadless.swift` next to the factory and held by `AppStore`, but **not yet passed to backends**. Typealiases for the three DTO-ified `MCPApprovalServer` nested types. | `Sources/NucleicCore/Runtime/*.swift` (new); `Sources/NucleicCore/ApprovalCoordinator.swift` (`ResolveOutcome` → typealias only); `Sources/NucleicCore/Claude/MCPApprovalServer.swift` (the three nested decls → typealiases only); `Sources/NucleicApp/NucleicApp.swift` and `Sources/NucleicCore/NucleicHeadless.swift` (construct host; factory region untouched) | L-ROOT with `ApprovalCoordinatorTests\|MCPBackendApprovalTests`, MAC full suite plus app build, PURITY | `NucleicRuntimeHostContractTests`: the SDK's shared port contract suite (exported from TestSupport as a generic test helper) run against the Nucleic adapters, with the tool endpoint leased against a real in-process `MCPApprovalServer` on a temp unix socket (macOS leg) and the workspace port in `.host` placement launching `/bin/echo` |
 | 7 | **Docs/tracker.** Mark A1 done in the plan and link this doc; record knowledge-graph entities (`HydrangeaRuntime`, `HydrangeaRuntimeHost`, relation to `AgentBackend`). | `hydrangea/docs/HYDRANGEA_PLATFORM_PLAN.md` (A1 row + paragraph), this doc's status line | — | — |
 
 Ordering: 1 → 2 → 3 → 4 run in sequence, because they touch `Backend.swift` / `ProcessHost.swift`
@@ -769,14 +838,10 @@ changes no wire or store bytes.
 | 3 Backend core | yes | `HydrangeaRuntime/Backend/`, `HydrangeaProtocol/SandboxMode.swift` |
 | 4 Specs + bag | yes | `HydrangeaRuntime/{Specs,Workspace}/`, `Sources/NucleicCore/Runtime/NucleicRunExtensions.swift` |
 | 5 Port protocols + DTOs | yes | `HydrangeaRuntime/Host/`, `HydrangeaTestSupport/{FakeRuntimeHost,RuntimePortContract}.swift` |
-| 6 Nucleic adapters | approvals only | `Sources/NucleicCore/Runtime/NucleicRuntimeAdapters.swift`: `extension ApprovalCoordinator: HydrangeaApprovalBroker` (its `ResolveOutcome` is now a typealias), `NucleicApprovalPolicyAdapter` |
+| 6 Nucleic adapters | yes (see [§7.4](#74-step-6-the-nucleic-adapters-and-the-composed-host)) | `Sources/NucleicCore/Runtime/*.swift` (one file per concern), `AppStore+Runtime.swift`, the edit-gate conformance in `ConflictCoordinator.swift`, the typealiases in `MCPApprovalServer.swift` |
 
-Step 6 still owes `NucleicCredentialPort`, `NucleicWorkspaceExec`, `NucleicToolEndpoint`,
-`NucleicProcessSupervision`, `NucleicEditGate`, the `NucleicRuntimeHost` composition and its
-construction in `NucleicApp.swift`/`NucleicHeadless.swift`, and the `MCPApprovalServer` nested
-typealiases (`ApprovalCall`/`Reply`/`PreToolUseCall`/`PreToolUseDecision` → the SDK DTOs, with
-`wireJSON()` kept as app extensions). `RuntimePortContract` (TestSupport) is where the remaining
-concern contracts go, so each adapter is checked by the same code that checks `FakeRuntimeHost`.
+Step 6 first landed its approvals slice (`extension ApprovalCoordinator: HydrangeaApprovalBroker`, whose
+`ResolveOutcome` is now a typealias, and `NucleicApprovalPolicyAdapter`); the rest followed the same day.
 
 ### 7.3 Deviations from the sketches above
 
@@ -811,3 +876,76 @@ concern contracts go, so each adapter is checked by the same code that checks `F
   excluded, `MCP/Client/MCPHTTPTransport.swift` calls `URLSession.bytes`, which corelibs Foundation
   lacks. Neither was fixed here; the macOS build is the NucleicCore compile gate for A1.
 
+
+### 7.4 Step 6: the Nucleic adapters and the composed host
+
+All six concerns now have a Nucleic implementation, composed into `NucleicRuntimeHost`. No backend
+reads any of it yet (A2 swaps them in, one concern at a time), so nothing about a running session
+changed. Each adapter is a view over the service the app already runs.
+
+| Concern | Adapter | Wraps |
+|---|---|---|
+| Approvals | `ApprovalCoordinator: HydrangeaApprovalBroker`; `NucleicApprovalBrokers` | One fresh coordinator per session, created on first use (today's one per backend instance); `discard(_:)` when the session ends |
+| Approval policy | `NucleicApprovalPolicyAdapter` | `RiskClassifier.classify`, `NucleicApprovalPolicy.requiresExplicitUserDecision` |
+| Credentials | `NucleicCredentialPort` (`Sources` struct of closures) | `ClaudeCredentialBroker` (`freshAccessToken`, `prepare(container:)`) and `CodexAuthFile.currentSubscriptionPlanType`. `agentEnvironment` builds exactly the `CLAUDE_CODE_OAUTH_TOKEN` merge that `SessionController.preparedContainerSpec` and the Claude host launch do; API keys and the Codex/Grok homes stay in `SessionController` until A2. The mesh's `HydrangeaCredentialDelegate` lands and seals the same `CredentialKind`s; the port is the consuming half and does not call the delegate |
+| Workspace exec | `NucleicWorkspaceExec` | `ProcessHost.launch` for `.host`; `ContainerControlPlane.bringUp`, `ContainerManager.exec`, `registerContainerAttachedRun`/`unregisterContainerAttachedRun` (macOS), `finished(name:)` and `diagnoseContainerKill` for `.container` |
+| Tool endpoint | `NucleicToolEndpoint` (actor) | `ApprovalServerRegistry` and `MCPApprovalServer`: shared control containers join the registry's server, any other run gets a server of its own that `release` stops |
+| Supervision | `NucleicProcessSupervision` | `ProcessStallMonitor` (host CPU/IO samplers for host children, output-idle for guest handles) and the handle's `terminate`/`terminateTree`/`interruptThenKill` |
+| Edit gate | `extension ConflictCoordinator: HydrangeaEditGatePort` | `arbitrate`, `arbitrateShellWrites`, `checkProjectScope`, `observeGitOp`/`GhOp`/`Command`/`ShellEvents`, with the backends' own denial texts |
+| Composition | `NucleicRuntimeHost` | A struct of references, so a lease taken through one read of `toolEndpoint` is released through another |
+
+**Where it is built.** `AppStore.init` makes one (`AppStore.makeRuntimeHost`, `AppStore+Runtime.swift`)
+and holds it as `runtimeHost`, from the container manager, Claude broker, Codex plan provider and
+conflict coordinator it was handed: the same instances the backend factory gives each backend. That is
+one construction for both entry points: `NucleicApp.swift` and `NucleicHeadless.makeStore` (and so
+`nucleicd`) both build an `AppStore`. The step-6 sketch said to build it in those two files next to the
+factory; neither needed an edit.
+
+**Deviations and assumptions.**
+
+- **The host's `ApprovalServerRegistry` is its own.** `AppStore` is not handed the registry that the
+  app and the headless entry point each build for their backend factory, so the composed host gets a
+  fresh, unbound one (it binds nothing until a lease asks). A2 must pass the factory's shared registry
+  into `makeRuntimeHost(approvalServers:)`, so that backends and the host share one server per control
+  container; a second registry on the same container would fight over its single relayed socket.
+- **The lease serves the native gates only.** `lease` registers the permission prompt (`approve`), the
+  pre-tool-use gate and the shell-event report from the callbacks, and `tools` advertises only what is
+  served (`approve`). The platform and product tools are still registered by the backends; A2's
+  `NucleicPlatformTools` moves them behind this endpoint, and `tools` then lists them.
+- **No `NucleicEditGate` type.** The coordinator conforms to the port directly, which is where the
+  mapping from `ArbitrationOutcome`/`ShellWriteClearance`/`ProjectMisrouteMatch` lives. `.wait` is never
+  produced: real contention parks inside `arbitrate`, as it does for the backends today.
+- **`attachRun` learns the session from `prepare`.** The port's `attachRun` carries no session id, but
+  the manager's registration needs one, so `prepare` records it in the workspace's instrumentation env
+  under a private key that `launch` strips before spawning. A cleaner fix (a session on
+  `PreparedWorkspace`) is an SDK change for A2.
+- **Spawn-boundary watchdogs stay in the backends.** `prepare` is a plain `bringUp`; the Claude
+  backend's phase watchdog and `ContainerTurnActivityPublisher` are backend concerns until A2.
+- **Container-stall sampling is not on the supervision port.** `supervise` samples host children from
+  the process table and guest handles by output-idle only; the container resource sampler the backend
+  adds for scratch-container execs moves with the platform-tool runtime.
+- **`ShellObservation`'s wire shape.** `ShellReportCall.observation` / `ShellObservation.shellReportCall()`
+  (`Runtime/NucleicShellObservation.swift`) are exact inverses over every kind `parseShellBatch` produces,
+  with the batch envelope fields riding on each event.
+- **The DTO typealiases.** `MCPApprovalServer.ApprovalCall`, `Reply`, `PreToolUseCall` and
+  `PreToolUseDecision` are typealiases of `PermissionPromptCall`, `PermissionPromptReply`,
+  `PreToolUseCall` and `PreToolUseDecision`; their MCP and hook-program encodings (`wireJSON()`) are app
+  extensions in `Runtime/NucleicApprovalWire.swift`.
+
+**Contract.** `RuntimePortContract` gained `checkCredentials`, `checkWorkspaceExec`,
+`checkToolEndpoint`, `checkProcessSupervision`, `checkEditGate` and `checkRuntimeHost`, plus
+`ContractProcessHandle` (a silent process that exits only when signalled), all additive. They run
+against `FakeRuntimeHost`'s concerns on Linux (`RuntimeFakeContractTests`) and against every Nucleic
+adapter and the composed host on Darwin (`NucleicRuntimeHostContractTests`, which also leases a real
+`MCPApprovalServer` on loopback and drives `approve`, `/pre-tool-use` and `/shell-event` over HTTP, and
+runs a real process through the host workspace). The unix-socket leg (a container's relayed control
+socket) needs a container engine and is not covered here.
+
+**Validation (2026-10-09).** Darwin (macOS VM, local-disk copy, taken while A4's new `AgentEvent`
+kinds were still being threaded through the app's exhaustive switches, so those switches and A4's
+Claude emission site were patched or reverted in the copy only): `swift build --build-tests`,
+`NUCLEIC_CHANNEL=dev swift build --product nucleic-local`, and `swift test --skip-build --filter
+'NucleicRuntimeHostContract|AppStoreRuntimeHost|RunSpecCompat|Approval|ConflictCoordinator|MCPApproval|ProcessStall|ClaudeCodeBackend'`
+all pass; the 23 new runtime-host tests pass. Linux: `swift build --build-tests` for `hydrangea/` and
+`swift test --no-parallel --filter HydrangeaRuntime` (39 tests). Purity unchanged at 178 hits / 8
+unclassified, none under `HydrangeaRuntime/` or `RuntimePortContract.swift`.
