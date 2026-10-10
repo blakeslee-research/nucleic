@@ -941,6 +941,8 @@ struct TranscriptRow: View, Equatable {
             label(note.icon ?? "arrow.triangle.branch", note.text, .secondary)
         case .raw(let raw):
             label("questionmark.circle", "[\(event.nativeType ?? "?")] \(Self.compact(raw.native))", .secondary)
+        case .stepStarted, .stepCompleted:
+            EmptyView()  // A4 step markers: runtime bookkeeping, not a transcript row
         }
     }
 

@@ -113,6 +113,8 @@ public actor SessionUIProjector {
         case .sessionStarted, .userText, .approvalRequested, .approvalResolved,
             .rateLimit, .codexUsage, .turnCompleted, .runFinished, .error, .note:
             return true
+        case .stepStarted, .stepCompleted:
+            return false  // A4 step markers change nothing on screen
         }
     }
 

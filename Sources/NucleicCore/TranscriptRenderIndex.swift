@@ -1147,6 +1147,8 @@ extension TranscriptRenderIndex.Record {
     case .raw(let raw):
       lifecycle = .init(isFinished: true, hiddenByDefault: true)
       payload = raw.native
+    case .stepStarted, .stepCompleted:
+      lifecycle = .init(isFinished: true, hiddenByDefault: true)  // A4 runtime bookkeeping
     }
 
     return Self(

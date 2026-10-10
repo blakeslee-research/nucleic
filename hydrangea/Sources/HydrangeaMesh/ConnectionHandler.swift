@@ -49,6 +49,9 @@ actor ConnectionHandler {
     private var clientServesTreeApprovals = false
     private var clientRoutesAppMessages = false
     private var clientServesUnifiedProjection = false
+    /// Whether the client's decoder knows the A4 step markers (`canReceiveStepEvents`). False ⇒
+    /// every outbound transcript event of those kinds is downconverted to `raw` (`outboundMessage`).
+    private var clientReceivesStepEvents = false
     private var appEventTask: Task<Void, Never>?
     /// This connection's live-view scheduler (docs/REMOTE_LIVE_VIEWS.md §4). Created at hello only
     /// when we advertise `canServeLiveViews` and the client advertised `canReceiveLiveViews`; nil
@@ -304,6 +307,7 @@ actor ConnectionHandler {
         self.clientMirrorsHydrangea = hello.clientCaps?.canMirrorHydrangea ?? false
         self.clientReadsHydrangeaWriterHeads =
             hello.clientCaps?.canReadHydrangeaWriterHeads ?? false
+        self.clientReceivesStepEvents = hello.clientCaps?.canReceiveStepEvents ?? false
         // Offered AFM execution (HYDRANGEA_RUNNER §5): remember the worker profile so
         // `SyncHost.register` can enroll this device in the mesh intelligence queue.
         if hello.clientCaps?.canProvideIntelligence == true {
@@ -1492,6 +1496,8 @@ actor ConnectionHandler {
     }
 
     private func outboundMessage(_ message: HostMsg) -> HostMsg {
+        let message = clientReceivesStepEvents
+            ? message : Self.downconvertingStepEvents(in: message)
         guard !clientServesUnifiedProjection else { return message }
         switch message {
         case .sessionList(let summaries): return .sessionList(summaries.map(downconvertQueued))
@@ -1503,6 +1509,41 @@ actor ConnectionHandler {
                 treePendingApprovals: snapshot.treePendingApprovals))
         case .sessionUpdated(let summary): return .sessionUpdated(downconvertQueued(summary))
         default: return message
+        }
+    }
+
+    /// The A4 step-marker gate for a client that did not advertise `canReceiveStepEvents`: every
+    /// message that carries transcript events (a live `events` batch, a subscribe `snapshot`'s
+    /// `recentEvents`, a mirror fetch's `transcriptChunk`) has its `stepStarted`/`stepCompleted`
+    /// events downconverted to `raw` at the same seq (`AgentEvent.downconvertingStepBoundary`).
+    /// An older decoder throws on the new tags and so would reject the whole frame. They are not
+    /// dropped: `TranscriptMirrorStore.append` accepts only a seq-contiguous run and stops at the
+    /// first hole, so a dropped seq would stall the peer's mirror at that event for good, and a
+    /// fetch's `throughSeq` would name an event the peer never got. Every outbound frame passes
+    /// through `outboundMessage`, so no send site can bypass this.
+    static func downconvertingStepEvents(in message: HostMsg) -> HostMsg {
+        func convert(_ events: [AgentEvent]) -> [AgentEvent]? {
+            guard events.contains(where: { $0.kind.isStepBoundary }) else { return nil }
+            return events.map { $0.downconvertingStepBoundary() }
+        }
+        switch message {
+        case .events(let batch):
+            guard let events = convert(batch.events) else { return message }
+            return .events(EventBatch(sessionID: batch.sessionID, events: events))
+        case .snapshot(let snapshot):
+            guard let events = convert(snapshot.recentEvents) else { return message }
+            return .snapshot(SessionSnapshot(
+                summary: snapshot.summary, recentEvents: events,
+                pendingApprovals: snapshot.pendingApprovals, cursor: snapshot.cursor,
+                toolSummaries: snapshot.toolSummaries,
+                treePendingApprovals: snapshot.treePendingApprovals))
+        case .transcriptChunk(let chunk):
+            guard let events = convert(chunk.events) else { return message }
+            return .transcriptChunk(TranscriptChunk(
+                requestID: chunk.requestID, sessionID: chunk.sessionID,
+                batchIndex: chunk.batchIndex, events: events))
+        default:
+            return message
         }
     }
 

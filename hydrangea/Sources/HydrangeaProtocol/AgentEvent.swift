@@ -77,6 +77,14 @@ extension AgentEvent {
         case note(NoteEvent)
         /// Unrecognized native event, passthrough (drift signal — OBSERVABILITY A.5).
         case raw(Raw)
+        /// A tool-call step began (platform plan A4). **Capability-gated on the wire**: an older
+        /// peer's decoder throws on the tag (see `Kind.init(from:)`), so a host sends it only to a
+        /// client that advertised `WireClientCapabilities.canReceiveStepEvents` and downconverts it
+        /// to `raw` for everyone else.
+        case stepStarted(StepStarted)
+        /// A tool-call step's result is durable in the backend's native transcript, so a pause
+        /// here resumes the same turn (A4). Gated exactly like `stepStarted`.
+        case stepCompleted(StepCompleted)
 
         /// Stable tag, used as the Codable discriminator and in logs/metrics.
         public var tag: String {
@@ -100,8 +108,31 @@ extension AgentEvent {
             case .error: "error"
             case .note: "note"
             case .raw: "raw"
+            case .stepStarted: "stepStarted"
+            case .stepCompleted: "stepCompleted"
             }
         }
+
+        /// The A4 step markers, the kinds an older peer cannot decode. The mesh gate keys on this.
+        public var isStepBoundary: Bool {
+            switch self {
+            case .stepStarted, .stepCompleted: true
+            default: false
+            }
+        }
+    }
+
+    /// This event as a peer that did not advertise `canReceiveStepEvents` may receive it: a step
+    /// marker becomes `raw` carrying the marker's own JSON, at the **same** seq and `nativeType`;
+    /// every other kind is returned unchanged. Downconverted rather than dropped, because the
+    /// receiving mirror (`TranscriptMirrorStore.append`) accepts only seq-contiguous runs and would
+    /// stall at the first hole for good; `raw` is a kind every deployed decoder knows, and the
+    /// transcript projections hide it outside debug views.
+    public func downconvertingStepBoundary() -> AgentEvent {
+        guard kind.isStepBoundary else { return self }
+        let native = (try? JSONEncoder().encode(kind)).flatMap { try? JSONValue(parsing: $0) }
+            ?? .object(["type": .string(kind.tag)])
+        return replacingKind(.raw(Raw(native: native)))
     }
 }
 
@@ -672,6 +703,60 @@ public struct Raw: Sendable, Codable, Equatable {
     public init(native: JSONValue) { self.native = native }
 }
 
+/// A tool-call step began (A4). `stepIndex` is 0-based within the turn and counts the steps this
+/// adapter observed; the same index rides the matching `StepCompleted`.
+public struct StepStarted: Sendable, Codable, Equatable {
+    public let stepIndex: Int
+    public let toolCallID: String?
+    public let toolName: String?
+
+    public init(stepIndex: Int, toolCallID: String?, toolName: String?) {
+        self.stepIndex = stepIndex
+        self.toolCallID = toolCallID
+        self.toolName = toolName
+    }
+}
+
+/// A tool-call step whose result is durable in the native transcript (A4).
+public struct StepCompleted: Sendable, Codable, Equatable {
+    public let stepIndex: Int
+    public let toolCallID: String?
+    public let toolName: String?
+    /// Where the native transcript stood when the adapter knew the result was on disk.
+    public let durability: StepDurabilityMarker
+
+    public init(
+        stepIndex: Int, toolCallID: String?, toolName: String?, durability: StepDurabilityMarker
+    ) {
+        self.stepIndex = stepIndex
+        self.toolCallID = toolCallID
+        self.toolName = toolName
+        self.durability = durability
+    }
+}
+
+/// The durability evidence on a `StepCompleted`: which native transcript, and how far into it the
+/// step's result is known to be persisted.
+public struct StepDurabilityMarker: Sendable, Codable, Equatable {
+    public enum Source: String, Sendable, Codable {
+        /// Claude Code's session JSONL. Results 1..N are on disk once the `PreToolUse` hook for
+        /// call N+1 fires, or once the turn's `result` arrives (F4: never at `PostToolUse`).
+        case claudeJSONL
+        /// Codex's rollout JSONL: the call's `function_call_output` line has landed (F4:
+        /// `item/completed` precedes it and is only a hint).
+        case codexRollout
+    }
+    public let source: Source
+    /// The native file's byte length when the boundary was observed (the file is valid up to here).
+    /// Nil when the adapter could not read the file (e.g. it lives only inside a container).
+    public let byteOffset: UInt64?
+
+    public init(source: Source, byteOffset: UInt64?) {
+        self.source = source
+        self.byteOffset = byteOffset
+    }
+}
+
 // MARK: - Kind Codable
 // Wire shape: {"type":"assistantText", ...payload fields merged at the same level}.
 // Payload key sets are disjoint from "type", so encoding the payload into the same
@@ -703,7 +788,14 @@ extension AgentEvent.Kind: Codable {
         case "error": self = .error(try AgentError(from: decoder))
         case "note": self = .note(try NoteEvent(from: decoder))
         case "raw": self = .raw(try Raw(from: decoder))
+        case "stepStarted": self = .stepStarted(try StepStarted(from: decoder))
+        case "stepCompleted": self = .stepCompleted(try StepCompleted(from: decoder))
         default:
+            // Strict on purpose, and the reason new kinds are capability-gated: a build that
+            // predates a tag throws here, which fails the *whole* batch (`EventBatch`, a snapshot's
+            // `recentEvents`, a `TranscriptChunk`) it rides in. So a kind added after the fleet
+            // shipped (`stepStarted`/`stepCompleted`, A4) reaches only peers that advertised it;
+            // the host downconverts it to `raw` for the rest (`ConnectionHandler`).
             throw DecodingError.dataCorruptedError(
                 forKey: .type, in: container, debugDescription: "Unknown event kind \(tag)")
         }
@@ -732,6 +824,8 @@ extension AgentEvent.Kind: Codable {
         case .error(let p): try p.encode(to: encoder)
         case .note(let p): try p.encode(to: encoder)
         case .raw(let p): try p.encode(to: encoder)
+        case .stepStarted(let p): try p.encode(to: encoder)
+        case .stepCompleted(let p): try p.encode(to: encoder)
         }
     }
 }

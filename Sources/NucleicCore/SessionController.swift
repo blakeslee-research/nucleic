@@ -343,6 +343,8 @@ public actor SessionController {
             .turnCompleted, .runFinished, .error, .note, .fileChange, .usage,
             .rateLimit, .codexUsage:
             return false
+        case .stepStarted, .stepCompleted:
+            return true  // A4 step markers name the turn's tool calls, like `toolCallStarted`
         }
     }
 
@@ -3583,6 +3585,8 @@ public actor SessionController {
         case .sessionStarted, .userText, .approvalRequested, .approvalResolved,
             .turnCompleted, .runFinished, .error, .note:
             return true
+        case .stepStarted, .stepCompleted:
+            return false  // A4 step markers: tool-cadence bookkeeping, not session activity
         }
     }
 

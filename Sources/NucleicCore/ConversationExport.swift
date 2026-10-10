@@ -100,6 +100,8 @@ public enum ConversationExport {
             return "\(seq) _\(note.text)_\n\n"
         case .raw(let raw):
             return "\(seq) `raw[\(event.nativeType ?? "?")]` \(raw.native.canonicalString().prefix(500))\n\n"
+        case .stepStarted, .stepCompleted:
+            return ""  // A4 step markers: runtime bookkeeping, not conversation
         }
     }
 

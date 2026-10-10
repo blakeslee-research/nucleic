@@ -29,6 +29,10 @@ extension SessionStatus {
         case .usage, .rateLimit, .codexUsage, .note:
             // Pure telemetry / injected log lines — never change the lifecycle state.
             return current
+        case .stepStarted, .stepCompleted:
+            // A4 step markers are runtime bookkeeping; a pause ends the run without a terminal
+            // event, and the host, not this transition, decides what a paused session shows.
+            return current
         case .userText:
             // The user submitted a turn; the agent is about to work.
             return .running

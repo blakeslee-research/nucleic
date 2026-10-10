@@ -46,6 +46,23 @@ public protocol AgentBackend: Sendable {
 
     /// Terminate the process/connection and release resources.
     func shutdown() async
+
+    /// Whether this backend can park a turn at a durable step boundary (platform plan A4) and so
+    /// honor `pauseAtNextStep()`. The host reads it before offering a live move; `false` means
+    /// only a quiescent move is possible.
+    var supportsStepBoundaries: Bool { get }
+
+    /// Arm a pause at the next durable step boundary of the running turn and return once the
+    /// backend is parked there with its process gone (A4). On return the event stream has finished
+    /// **without** a `runFinished`: the turn is paused, not over. Throws `BackendError.unsupported`
+    /// when `supportsStepBoundaries` is false and `BackendError.notRunning` when no turn is running
+    /// or the turn ended before reaching a boundary.
+    func pauseAtNextStep() async throws -> AgentStepCheckpoint
+
+    /// Continue the paused turn a checkpoint describes, with no new user message (A5). `spec`
+    /// carries what the native CLI does not persist (permissions, tools, model).
+    func resume(at checkpoint: AgentStepCheckpoint, spec: ResumeSpec)
+        -> AsyncThrowingStream<AgentEvent, Error>
 }
 
 extension AgentBackend {
@@ -60,6 +77,24 @@ extension AgentBackend {
     /// Default: nothing armed. Only a backend that owns monitor watches overrides this; every other
     /// backend inherits this no-op.
     public func stopArmedMonitors() async -> [String] { [] }
+
+    /// Default: no durable step boundary. Grok, ACP and `codex exec` inherit this.
+    public var supportsStepBoundaries: Bool { false }
+
+    /// Default: unsupported, matching `supportsStepBoundaries == false`.
+    public func pauseAtNextStep() async throws -> AgentStepCheckpoint {
+        throw BackendError.unsupported("\(Self.id.rawValue) has no durable step boundary")
+    }
+
+    /// Default: unsupported. A5 implements it for the backends that support step boundaries.
+    public func resume(at checkpoint: AgentStepCheckpoint, spec: ResumeSpec)
+        -> AsyncThrowingStream<AgentEvent, Error>
+    {
+        AsyncThrowingStream {
+            $0.finish(throwing: BackendError.unsupported(
+                "\(Self.id.rawValue) cannot resume at a step checkpoint"))
+        }
+    }
 }
 
 public enum BackendError: Error, Sendable {
