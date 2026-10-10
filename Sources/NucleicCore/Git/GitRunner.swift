@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaCore
 
 /// Result of one `git` invocation.
 public struct GitCommandResult: Sendable {
@@ -68,9 +69,10 @@ public struct GitRunner: Sendable {
     ///     does the blocking work; no cooperative thread ever waits on a spawn.
     /// (2) Being serial, it *is* the process-wide serialization of the pipe-create → fork/exec
     ///     window — the fd-inheritance race documented at `run(_:in:env:)` — which an `NSLock`
-    ///     previously provided (by blocking whoever contended on it).
-    private static let spawnQueue = DispatchQueue(
-        label: "nucleic.gitrunner.spawn", qos: .utility)
+    ///     previously provided (by blocking whoever contended on it). It is the Hydrangea SDK's queue,
+    ///     shared rather than duplicated: the SDK runs its own git runner in this process, and two
+    ///     queues would serialize each runner only against itself.
+    static let spawnQueue = HydrangeaCore.GitRunner.spawnQueue
 
     public init(executable: String = "git", credentialPolicy: CredentialPolicy = .managed) {
         self.executable = executable

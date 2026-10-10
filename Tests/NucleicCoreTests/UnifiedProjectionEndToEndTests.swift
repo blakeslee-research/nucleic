@@ -1,9 +1,13 @@
 import Foundation
 import HydrangeaProjectionStore
 import NucleicProjection
-import NucleicProtocol
+import HydrangeaProtocol
 import Testing
+import HydrangeaMesh
+import HydrangeaTransfer
+import HydrangeaTestSupport
 
+@testable import HydrangeaNode
 @testable import NucleicCore
 
 /// Phase 3's integration gate (HYDRANGEA_SDK_DESIGN §10.13–10.14): two real AppStores, each

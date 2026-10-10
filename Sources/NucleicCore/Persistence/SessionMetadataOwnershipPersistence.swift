@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaNode
 
 /// The app's implementation of the node's session-fence port, over the session table. It binds the
 /// local device ID, which the store needs to resolve its NULL "this host" owner.

@@ -393,13 +393,13 @@ public enum RelayRoomCredentialStore {
 
 // base64url helpers matching the Worker's `b64urlEncode`/`b64Decode` (no padding).
 extension Data {
-    init?(base64URLNoPad string: String) {
+    public init?(base64URLNoPad string: String) {
         var b64 = string.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
         while b64.count % 4 != 0 { b64.append("=") }
         self.init(base64Encoded: b64)
     }
 
-    var base64URLNoPadEncoded: String {
+    public var base64URLNoPadEncoded: String {
         base64EncodedString()
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")

@@ -1,6 +1,6 @@
 import Foundation
 import NucleicCore
-import NucleicProtocol
+import HydrangeaProtocol
 import Testing
 
 @testable import NucleicApp

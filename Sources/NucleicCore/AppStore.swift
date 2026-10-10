@@ -1,9 +1,33 @@
 import Foundation
+import HydrangeaContinuity
+import HydrangeaCore
+import HydrangeaMesh
+import HydrangeaMirror
+import HydrangeaNode
 import HydrangeaProjectionStore
+import HydrangeaTailnet
+import HydrangeaTransfer
 import NucleicLiveViews
 import NucleicProjection
-import NucleicTailnet
 import Observation
+#if canImport(os)
+import os
+#endif
+
+/// The app's lock tracing, in the same "locks" Console.app category the SDK's lock manager uses.
+/// App-local rather than exported from HydrangeaCore.
+private let lockLog = Logger(subsystem: "com.nucleic", category: "locks")
+
+/// Mesh-cast tracing (publish drops, catch-up failures): Console.app category "cast" on Darwin,
+/// stderr elsewhere — the app's side of the SDK's single cast-log choke point.
+private func logCastError(_ message: @autoclosure () -> String) {
+    let rendered = message()
+    #if canImport(os)
+    Logger(subsystem: "com.nucleic", category: "cast").error("\(rendered, privacy: .public)")
+    #else
+    FileHandle.standardError.write(Data("[com.nucleic.cast] error: \(rendered)\n".utf8))
+    #endif
+}
 
 public struct SessionMetadataTransferPersistence: HydrangeaTransferPersistence {
     private let store: any SessionMetadataStore
@@ -61,6 +85,7 @@ public struct SessionMetadataTransferPersistence: HydrangeaTransferPersistence {
             revertEpoch: m.revertEpoch, transcriptPath: m.transcriptURL.path,
             nativeTranscriptPath: m.nativeTranscriptPath,
             arrivedFromDeviceID: m.sourceDeviceID, arrivedAt: activation.activatedAt,
+            arrivedByResuscitation: ResuscitationProvenance.isResuscitation(transferID: m.transferID),
             hydrangeaOriginDeviceID: m.record.hydrangeaOriginDeviceID,
             createdAt: m.record.createdAt, updatedAt: activation.activatedAt)
     }
@@ -1554,6 +1579,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Shared conflict coordinator (nil in tests). The same instance the backend factory hands
     /// to each `ClaudeCodeBackend`; `activateConflictArbitration()` registers self as its arbiter.
     private let conflictCoordinator: ConflictCoordinator?
+    /// The SDK runtime host composed over the services above (`AppStore+Runtime.swift`). Not yet
+    /// passed to the backends.
+    let runtimeHost: NucleicRuntimeHost
 
     private var controllers: [SessionID: SessionController] = [:]
     /// Lightweight rows for every locally-owned persisted session in an active project. These are
@@ -2780,7 +2808,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// the persisted ledger (AGENT_RESUSCITATION §10 item 2). `nil` until first loaded.
     public private(set) var resuscitationCandidates: [SessionID: HydrangeaResuscitationCandidate]?
     /// Asks the relay whether a peer still holds its own room. Replaceable for tests.
-    var relayPresenceProbe = HydrangeaRelayPresenceProbe()
+    var relayPresenceProbe = HydrangeaRelayPresenceProbe(clock: .continuous)
     /// Synchronous main-actor projection of the selected claim authority. This is the safety read
     /// for app guards; node events are only a redundant observable mirror.
     private var transferClaimSnapshot = HydrangeaTransferClaimSnapshot(
@@ -4028,6 +4056,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         now: @escaping @Sendable () -> Date = { Date() },
         backendFactory: @escaping BackendFactory
     ) {
+        // SDK git (snapshots, transfer, materialization) finds `git` the way the app's own runner
+        // does — through the login-shell PATH — so both run the same binary on a GUI launch.
+        HydrangeaCore.GitRunner.searchEnvironmentAugmenter = { LoginShellPATH.augment($0) }
         self.meshDiagnostics = MeshDiagnosticsLog(debugLogRoot: NucleicPaths.logsDirectory)
         self.networkActivity = HydrangeaNetworkActivity()
         #if DEBUG
@@ -4108,6 +4139,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         self.grokCredentialBroker = grokCredentialBroker
         self.macVMManager = macVMManager
         self.conflictCoordinator = conflictCoordinator
+        self.runtimeHost = Self.makeRuntimeHost(
+            containerManager: containerManager, claudeCredentialBroker: claudeCredentialBroker,
+            codexSubscriptionPlanProvider: codexSubscriptionPlanProvider,
+            conflictCoordinator: conflictCoordinator)
         self.githubService = githubService
         self.obsidianManager = obsidianManager
         self.obsidianProjectOverrides = obsidianProjectOverrides
@@ -8812,6 +8847,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public func activateConflictArbitration() async {
         await conflictCoordinator?.setArbiter(self)
         await activateMergeQueue()
+        await activateHydrangeaGate()
     }
 
     /// Attach the merge-queue integrator (runs the actual squash-merge for a request) and
@@ -8823,6 +8859,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
         await lockManager.setLockEventHandler { [weak self] sid, event in
             await self?.recordLockEvent(sid, event)
+            await self?.hydrangeaGateLockStateChanged(sid, event)
         }
         // Reap dead waiters (LOCKING invariant 7): a queued session whose chat has been deleted,
         // gone terminal, or been archived can never consume a grant — granting it would strand
@@ -26131,11 +26168,18 @@ extension AppStore: SyncHostBridge {
         let summary = SessionSummary(session, pendingApprovalCount: 0)
         upsertSummary(summary)
         broadcast(.sessionUpdated(wireSummary(for: session)))
-        noteNetworkActivity(kind: .transfer, peerID: session.arrivedFromDeviceID, direction: .inbound, summary: "Transfer activated here")
-        meshDiag(.transfer, "transfer in: \"\(session.title)\" activated here")
-        // Fleet activity feed: the session arrived here from its source Mac.
+        let resuscitated = session.arrivedByResuscitation
+        noteNetworkActivity(
+            kind: .transfer, peerID: session.arrivedFromDeviceID, direction: .inbound,
+            summary: resuscitated ? "Resuscitated here" : "Transfer activated here")
+        meshDiag(.transfer, resuscitated
+            ? "resuscitated here: \"\(session.title)\" from \(session.arrivedFromDeviceID.map { meshHostLabel($0) } ?? "another Mac")"
+            : "transfer in: \"\(session.title)\" activated here")
+        // Fleet activity feed: the session arrived here from its source Mac. A resuscitation
+        // keeps the `transferredIn` kind (every build renders it) and marks itself in `detail`.
         recordFeedEvent(
             .transferredIn, session: session,
+            detail: resuscitated ? ResuscitationProvenance.feedDetail : nil,
             counterpartHostID: session.arrivedFromDeviceID,
             counterpartHostName: arrivedSource(for: session)?.deviceName)
     }
@@ -26497,13 +26541,46 @@ extension AppStore: SyncHostBridge {
     /// The stamp this Mac publishes for one of its sessions: only for a live row it owns, and only
     /// once it knows its own device ID. Publishing it is a promise to step down when outranked
     /// (`observeSessionOwnership(in:)`), so the two ship together (decision 2).
+    /// A project this Mac opted out of resuscitation publishes none (decision 5): a summary
+    /// without the stamp never becomes a peer's candidate, so peers don't offer Resuscitate for it.
     private func publishedOwnership(for session: Session) -> SessionOwnership? {
-        guard session.movedToDeviceID == nil,
-              let localDeviceID = hydrangeaOwnerDeviceIDProvider.value()
-        else { return nil }
-        return SessionOwnership(
-            ownerDeviceID: localDeviceID,
-            generation: sessionOwnerGenerations[session.id] ?? SessionOwnership.baselineGeneration)
+        ResuscitationPolicy.publishedOwnership(
+            sessionMovedAway: session.movedToDeviceID != nil,
+            localDeviceID: hydrangeaOwnerDeviceIDProvider.value(),
+            generation: sessionOwnerGenerations[session.id],
+            projectOptedOut: projectsByID[session.projectID]?.resuscitationOptOut == true)
+    }
+
+    /// Whether this Mac's sessions in `projectID` are kept out of resuscitation.
+    public func projectOptsOutOfResuscitation(_ projectID: ProjectID) -> Bool {
+        projectsByID[projectID]?.resuscitationOptOut == true
+    }
+
+    /// Whether `id` arrived here by resuscitation, for the "Resuscitated from" wording.
+    public func sessionArrivedByResuscitation(_ id: SessionID) -> Bool {
+        persistedSessionRecords[id]?.arrivedByResuscitation == true
+    }
+
+    /// Turns resuscitation off or on for a project (decision 5). The stamp is part of every
+    /// published summary, so the project's live sessions are published again at once: peers drop
+    /// (or pick up) their candidates on the next fold instead of waiting for the next event.
+    public func setProjectResuscitationOptOut(_ projectID: ProjectID, optedOut: Bool) async {
+        guard var project = projectsByID[projectID] else { return }
+        if project.resuscitationOptOut != optedOut {
+            project.resuscitationOptOut = optedOut
+            do {
+                try await database.saveProject(project)
+                await loadProjects()
+            } catch {
+                lastError = "Update project failed: \(error)"
+                return
+            }
+        }
+        for controller in controllers.values {
+            let session = await controller.snapshot.session
+            guard session.projectID == projectID, !session.archived else { continue }
+            broadcast(.sessionUpdated(wireSummary(for: session)))
+        }
     }
 
     /// Re-reads the fence generations from the store: at launch, and after anything that changes
@@ -26579,7 +26656,12 @@ extension AppStore: SyncHostBridge {
         return HydrangeaResuscitationLedger.eligibility(
             of: candidate, heldSeq: await mirrorStore.heldSeq(candidate.sessionID),
             mirrorRevertEpoch: await mirrorStore.heldEpoch(candidate.sessionID),
-            hasShards: hasProject, hasCloneURL: false, optedOut: false)
+            hasShards: hasProject, hasCloneURL: false,
+            // An owner that opted the project out publishes no stamp, so it never becomes a
+            // candidate at all. This is the same switch on this Mac: a project it opted out is
+            // not rebuilt here either.
+            optedOut: projectOptsOutOfResuscitation(
+                ProjectID(rawValue: candidate.summary.projectID)))
     }
 
     /// Manual Resuscitate (AGENT_RESUSCITATION §10 item 2): rebuild a confirmed-dead peer's

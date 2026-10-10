@@ -1,8 +1,9 @@
+import HydrangeaNode
 #if canImport(VideoToolbox) && canImport(Virtualization)
 import CoreGraphics
 import Foundation
 import NucleicLiveViews
-import NucleicProtocol
+import HydrangeaProtocol
 
 extension AppStore {
     /// A running per-session VM's framebuffer undecoded, for the remote VM screen

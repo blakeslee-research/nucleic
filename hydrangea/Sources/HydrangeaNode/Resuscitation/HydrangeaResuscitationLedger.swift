@@ -53,6 +53,13 @@ public enum HydrangeaResuscitationLedger {
         public var upserts: [HydrangeaResuscitationCandidate] = []
         public var removals: Set<SessionID> = []
 
+        public init(
+            upserts: [HydrangeaResuscitationCandidate] = [], removals: Set<SessionID> = []
+        ) {
+            self.upserts = upserts
+            self.removals = removals
+        }
+
         public var isEmpty: Bool { upserts.isEmpty && removals.isEmpty }
     }
 

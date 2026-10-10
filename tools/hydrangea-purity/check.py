@@ -274,7 +274,16 @@ def scan(include_tests: bool) -> tuple[list[Hit], int]:
     roots = [REPO_ROOT / "hydrangea/Sources"]
     if include_tests:
         roots.append(REPO_ROOT / "hydrangea/Tests")
-    paths = sorted(path for root in roots for path in root.rglob("*.swift"))
+    # Test-only library targets under hydrangea/Sources (fixtures no production target links) are
+    # test code: scanned only with --include-tests, like hydrangea/Tests.
+    TEST_ONLY_SOURCE_DIRS = ("hydrangea/Sources/HydrangeaTestSupport",)
+    excluded = () if include_tests else tuple(REPO_ROOT / d for d in TEST_ONLY_SOURCE_DIRS)
+    paths = sorted(
+        path
+        for root in roots
+        for path in root.rglob("*.swift")
+        if not any(path.is_relative_to(directory) for directory in excluded)
+    )
     hits = sorted(
         (hit for path in paths for hit in scan_file(path)),
         key=lambda hit: (hit.path, hit.line, hit.column, hit.stem.casefold()),

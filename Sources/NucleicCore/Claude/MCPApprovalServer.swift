@@ -1,5 +1,7 @@
 import Foundation
 import NIOCore
+import HydrangeaContinuity
+import HydrangeaRuntime
 
 /// Localhost HTTP MCP server hosted inside the app (ADAPTERS §1.2). Claude Code
 /// is pointed at it via `--mcp-config` + `--permission-prompt-tool`; it exposes a
@@ -8,32 +10,11 @@ import NIOCore
 /// One server can serve all sessions: requests are authenticated by a per-session
 /// bearer token, which keys the registered handler.
 public actor MCPApprovalServer {
-    public struct ApprovalCall: Sendable {
-        public let toolName: String
-        public let input: JSONValue
-        public let toolUseID: String?
-    }
-
-    public enum Reply: Sendable {
-        case allow(updatedInput: JSONValue)
-        case deny(message: String)
-
-        /// The confirmed wire shape: a JSON-stringified `{behavior,…}` object
-        /// placed inside an MCP text content block — `behavior`/`message`/
-        /// `updatedInput`, NOT `decision`/`reason` (ADAPTERS §1.2 ✅).
-        public func wireJSON() -> String {
-            switch self {
-            case .allow(let updatedInput):
-                return JSONValue.object([
-                    "behavior": .string("allow"), "updatedInput": updatedInput,
-                ]).canonicalString()
-            case .deny(let message):
-                return JSONValue.object([
-                    "behavior": .string("deny"), "message": .string(message),
-                ]).canonicalString()
-            }
-        }
-    }
+    /// The permission-prompt call and its reply are the SDK's DTOs
+    /// (`hydrangea/Sources/HydrangeaRuntime/Host/Approvals.swift`); `Reply.wireJSON()`, the MCP
+    /// encoding, stays app-side in `Runtime/NucleicApprovalWire.swift`.
+    public typealias ApprovalCall = HydrangeaRuntime.PermissionPromptCall
+    public typealias Reply = HydrangeaRuntime.PermissionPromptReply
 
     /// A `host_exec` tool call: the agent asks to run a shell command on the *host* machine,
     /// outside the sandbox container (e.g. to build/run a macOS binary the Linux container
@@ -594,43 +575,14 @@ public actor MCPApprovalServer {
     /// the report routes below this one is a *gate*: the handler suspends for as long as the
     /// arbitration takes (a contended file parks it in the lock queue) and its verdict decides
     /// whether the tool runs at all.
-    public struct PreToolUseCall: Sendable {
-        /// codex's normalized tool name — `apply_patch` for a patch, `Bash` for a shell command.
-        public let toolName: String
-        /// The tool's arguments as codex passes them to the hook (`tool_input`).
-        public let input: JSONValue
-        /// The tool call's id (`tool_use_id`) — the same attribution key an `Edit` carries into
-        /// `arbitrate`, so lock notes nest under the right transcript row.
-        public let toolUseID: String?
-        /// The turn's working directory, used to resolve a patch's relative paths.
-        public let cwd: String?
-        public init(toolName: String, input: JSONValue, toolUseID: String?, cwd: String?) {
-            self.toolName = toolName
-            self.input = input
-            self.toolUseID = toolUseID
-            self.cwd = cwd
-        }
-    }
-
-    /// The gate's verdict for a ``PreToolUseCall``. `deny` carries the message the model sees
-    /// ("Command blocked by PreToolUse hook: …"); codex honors no other decision, which is why
-    /// there is no `ask` case.
-    public enum PreToolUseDecision: Sendable, Equatable {
-        case allow
-        case deny(reason: String)
-
-        /// The JSON body the hook program reads (``CodexToolGate/hookScriptSource``).
-        public func wireJSON() -> String {
-            switch self {
-            case .allow:
-                return JSONValue.object(["decision": .string("allow")]).canonicalString()
-            case .deny(let reason):
-                return JSONValue.object([
-                    "decision": .string("deny"), "reason": .string(reason),
-                ]).canonicalString()
-            }
-        }
-    }
+    ///
+    /// The call and its verdict (`allow`, or `deny` carrying the message the model sees — codex
+    /// honors no other decision, so there is no `ask` case) are the SDK's DTOs
+    /// (`hydrangea/Sources/HydrangeaRuntime/Host/Approvals.swift`). The hook program's JSON body,
+    /// `PreToolUseDecision.wireJSON()` (``CodexToolGate/hookScriptSource``), stays app-side in
+    /// `Runtime/NucleicApprovalWire.swift`.
+    public typealias PreToolUseCall = HydrangeaRuntime.PreToolUseCall
+    public typealias PreToolUseDecision = HydrangeaRuntime.PreToolUseDecision
 
     /// A ground-truth report from the in-container `git` interceptor shim: the real git the
     /// agent ran (argv + cwd + exit code) in a Nucleic Control container. Delivered over a
@@ -1351,6 +1303,8 @@ public actor MCPApprovalServer {
     private var commandReportHandlers: [String: CommandReportHandler] = [:]
     private var shellReportHandlers: [String: ShellReportHandler] = [:]
     private var preToolUseHandlers: [String: PreToolUseHandler] = [:]
+    /// Claude's A4 step-boundary hook (`ClaudeStepBoundary.hookPath`), keyed by run token.
+    private var claudePreToolUseHandlers: [String: ClaudeStepBoundary.HookHandler] = [:]
     private var ghGateHandlers: [String: GhGateHandler] = [:]
     private var gitGateHandlers: [String: GitGateHandler] = [:]
     private struct BridgedServerRegistration: Sendable {
@@ -1477,6 +1431,7 @@ public actor MCPApprovalServer {
         handlers.removeAll()
         planReviewHandlers.removeAll()
         preToolUseHandlers.removeAll()
+        claudePreToolUseHandlers.removeAll()
         hostExecHandlers.removeAll()
         copyArtifactHandlers.removeAll()
         macVMExecHandlers.removeAll()
@@ -1925,6 +1880,13 @@ public actor MCPApprovalServer {
         preToolUseHandlers[token] = handler
     }
 
+    /// Register a Claude run's A4 step-boundary hook (`POST ClaudeStepBoundary.hookPath`). Only
+    /// runs with `ClaudeCodeBackend.Configuration.stepBoundaries` on install the hook that posts
+    /// here; an unregistered token answers "proceed", so a stale hook can never block a tool.
+    func registerClaudePreToolUse(token: String, handler: @escaping ClaudeStepBoundary.HookHandler) {
+        claudePreToolUseHandlers[token] = handler
+    }
+
     public func unregister(token: String) async {
         // The token's run is over: unwind its suspended calls first (a parked `nucleic_worker`
         // spawn, a dangling `approve`) so nothing keeps working on behalf of the dead run. The
@@ -1934,6 +1896,7 @@ public actor MCPApprovalServer {
         await unregisterBridgedServers(token: token)
         handlers.removeValue(forKey: token)
         preToolUseHandlers.removeValue(forKey: token)
+        claudePreToolUseHandlers.removeValue(forKey: token)
         hostExecHandlers.removeValue(forKey: token)
         copyArtifactHandlers.removeValue(forKey: token)
         macVMExecHandlers.removeValue(forKey: token)
@@ -2460,6 +2423,11 @@ public actor MCPApprovalServer {
         // fire-and-forget: its reply is what allows or blocks the agent's edit.
         if request.path == Self.preToolUsePath {
             return await handlePreToolUse(request)
+        }
+        // Claude's A4 step-boundary hook (an http hook, so it posts the CLI's own hook input and
+        // reads the CLI's own hook output). Awaited: the reply decides proceed or `defer`.
+        if request.path == ClaudeStepBoundary.hookPath {
+            return await handleClaudePreToolUse(request)
         }
 
         let authorization = request.headers["authorization"] ?? ""
@@ -5338,6 +5306,25 @@ public actor MCPApprovalServer {
                 toolUseID: message["tool_use_id"]?.stringValue,
                 cwd: message["cwd"]?.stringValue))
         return reply(decision)
+    }
+
+    /// Handle a `POST ClaudeStepBoundary.hookPath` from Claude's PreToolUse http hook (A4). Unlike
+    /// the Codex gate above, an unknown token or an unreadable body answers *proceed* (`{}`), never
+    /// a denial: this route only observes step boundaries and parks a run on request; Nucleic's
+    /// permission gate (`--permission-prompt-tool`) still decides every call after it.
+    private func handleClaudePreToolUse(_ request: HTTPRequest) async -> HTTPResponse {
+        func reply(_ answer: ClaudeStepBoundary.HookAnswer) -> HTTPResponse {
+            HTTPResponse(
+                status: 200, statusText: "OK", contentType: "application/json",
+                body: Data(answer.wireJSON().utf8))
+        }
+        guard let handler = claudePreToolUseHandlers[Self.bearerToken(of: request)],
+            let message = try? JSONValue(parsing: request.body),
+            let call = ClaudeStepBoundary.HookCall(hookInput: message)
+        else {
+            return reply(.proceed)
+        }
+        return reply(await handler(call))
     }
 
     /// Most stages any one pipeline is credited with. Real pipelines are a handful of stages; this

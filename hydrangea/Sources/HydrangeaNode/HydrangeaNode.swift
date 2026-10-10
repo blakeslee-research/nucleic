@@ -49,22 +49,27 @@ public actor HydrangeaNode {
 
     public nonisolated let diagnostics: HydrangeaDiagnostics
     public nonisolated let events: AsyncStream<Event>
-    nonisolated let durabilityPort: HydrangeaNodeDurabilityPort
+    public nonisolated let durabilityPort: HydrangeaNodeDurabilityPort
 
-    var configuration: Configuration
+    public internal(set) var configuration: Configuration
     let delegates: Delegates
-    let serverDependencies: HydrangeaNodeServerDependencies
-    let persistenceCoordinator: HydrangeaPersistenceCoordinator
+    public nonisolated let serverDependencies: HydrangeaNodeServerDependencies
+    public nonisolated let persistenceCoordinator: HydrangeaPersistenceCoordinator
     let eventsContinuation: HydrangeaNodeEventContinuation
     let diagnosticsLog: HydrangeaNodeDiagnosticsLog
-    let durabilityRuntimeBox: HydrangeaDurabilityRuntimeBox
+    public nonisolated let durabilityRuntimeBox: HydrangeaDurabilityRuntimeBox
     let durabilityAnnouncementIngress: HydrangeaDurabilityAnnouncementIngress
-    let transferClaimAuthority: HydrangeaTransferClaimAuthority
+    public nonisolated let transferClaimAuthority: HydrangeaTransferClaimAuthority
     /// The node's one project fence — the outer lock of the global project-then-session order.
     /// Periodic capture, the dispatch barrier, integration, session transfer and materialization
     /// all arbitrate through this instance; a second one would arbitrate nothing.
-    let projectMutationFence: HydrangeaProjectMutationFence
+    public nonisolated let projectMutationFence: HydrangeaProjectMutationFence
     let transferEngine: HydrangeaTransferEngine
+    /// The drill seam (docs/AGENT_EVACUATION.md R19), built from `configuration.drills` and nil
+    /// unless the host opted in (I6). A fault point reads it as `drills?.faultPoint(...)`, which
+    /// with drills off is a nil check. It is built on the node's injected clock, so a drill's
+    /// expiry and a blackout's end read the same time as every other node timer.
+    public nonisolated let drills: HydrangeaDrillController?
 
     var desiredRunning = false
     var desiredRevision: UInt64 = 0
@@ -87,6 +92,9 @@ public actor HydrangeaNode {
     var runnerPresenceCursorByOrigin: [String: UInt64] = [:]
     var lastPublishedRunnerPresence: RunnerPresence?
     var presencePublishTask: Task<Void, Never>?
+    /// The host's latest condition (AGENT_EVACUATION R2), nil until the source first reports.
+    public internal(set) var hostCondition: HydrangeaHostCondition?
+    var hostConditionTask: Task<Void, Never>?
     var lastGossipedRoster: MeshRosterPush?
     var chatStartedWaiters: [CorrelationIdentity: PendingCorrelation<WireChatStarted>] = [:]
     var projectCreatedWaiters: [CorrelationIdentity: PendingCorrelation<WireProjectCreated>] = [:]
@@ -136,7 +144,7 @@ public actor HydrangeaNode {
     public init(configuration: Configuration, delegates: Delegates) throws {
         try Self.validate(configuration: configuration, delegates: delegates)
         self.init(
-            configuration: configuration,
+            uncheckedForTesting: configuration,
             delegates: delegates,
             serverDependencies: .live(
                 hostObservation: delegates.hostObservation,
@@ -145,16 +153,34 @@ public actor HydrangeaNode {
                 liveViews: delegates.liveViews))
     }
 
-    /// Shared by the public facade and the app's dependency-injected construction route. The
-    /// internal initializer remains non-throwing so test harnesses can install partial runtimes.
-    static func validate(configuration: Configuration, delegates: Delegates) throws {
+    /// Shared by both public construction routes (the facade and the dependency-injected one).
+    /// Only the internal `init(uncheckedForTesting:…)` skips it, so test harnesses can install
+    /// partial runtimes.
+    public static func validate(configuration: Configuration, delegates: Delegates) throws {
         if configuration.profile == .full, delegates.dispatch == nil {
             throw ConfigurationError.dispatchDelegateRequired(profile: configuration.profile)
         }
     }
 
-    init(
+    /// The app's dependency-injected construction route. Validates exactly like
+    /// ``init(configuration:delegates:)``: a `.full` profile without a dispatch delegate throws.
+    public init(
         configuration: Configuration,
+        delegates: Delegates,
+        serverDependencies: HydrangeaNodeServerDependencies
+    ) throws {
+        try Self.validate(configuration: configuration, delegates: delegates)
+        self.init(
+            uncheckedForTesting: configuration,
+            delegates: delegates,
+            serverDependencies: serverDependencies)
+    }
+
+    /// Unvalidated designated initializer. Internal: tests that intentionally build partial
+    /// runtimes (no dispatch delegate under the `.full` profile, say) use this via
+    /// `@testable import`; every public route validates first.
+    init(
+        uncheckedForTesting configuration: Configuration,
         delegates: Delegates,
         serverDependencies: HydrangeaNodeServerDependencies
     ) {
@@ -215,9 +241,18 @@ public actor HydrangeaNode {
         self.durabilityAnnouncementIngress = durabilityAnnouncementIngress
         self.transferClaimAuthority = transferClaimAuthority
         self.projectMutationFence = projectMutationFence
+        let drills = configuration.drills.map {
+            HydrangeaDrillController(options: $0, clock: dependencies.clock)
+        }
+        self.drills = drills
         self.transferEngine = HydrangeaTransferEngine(dependencies: .init(
             payloadDelegate: delegates.transferPayloads,
-            persistence: dependencies.transferPersistence,
+            // The `cutAt` fault point sees each 2PC step as a write through this seam; with
+            // drills off the engine keeps the persistence it was given.
+            persistence: drills.map { (controller) -> any HydrangeaTransferPersistence in
+                HydrangeaDrillTransferPersistence(
+                    wrapping: dependencies.transferPersistence, drills: controller)
+            } ?? dependencies.transferPersistence,
             repository: dependencies.transferRepository,
             transport: dependencies.transferTransport,
             mirrorSource: dependencies.transferMirrorSource,
@@ -292,6 +327,7 @@ public actor HydrangeaNode {
             desiredRunning = true
             desiredRevision &+= 1
         }
+        startHostConditionSubscription()
         guard committedServer == nil else { return }
         await reconcileServerIfNeeded()
         try? await persistenceCoordinator.synchronizeSettingsConsumer()
@@ -300,6 +336,7 @@ public actor HydrangeaNode {
     /// Invalidates the active generation, closes pairing fail-closed, and drains its resources.
     public func stop() async {
         cancelDispatchScheduling()
+        stopHostConditionSubscription()
         desiredRunning = false
         desiredRevision &+= 1
         startingGenerationID = nil
@@ -480,21 +517,21 @@ public struct HydrangeaMirrorPrioritizeRequest: Sendable, Equatable {
 }
 
 extension HydrangeaNode {
-    func receiveTransferOffer(
+    public func receiveTransferOffer(
         _ offer: TransferOffer, from deviceID: String
     ) async -> [HostMsg] {
         await transferEngine.receiveOffer(offer, from: deviceID)
     }
 
-    func receiveTransferChunk(_ chunk: TransferChunk) async -> [HostMsg] {
+    public func receiveTransferChunk(_ chunk: TransferChunk) async -> [HostMsg] {
         await transferEngine.receiveChunk(chunk)
     }
 
-    func receiveTransferCommit(_ transferID: String) async -> [HostMsg] {
+    public func receiveTransferCommit(_ transferID: String) async -> [HostMsg] {
         await transferEngine.receiveCommit(transferID)
     }
 
-    func receiveTransferCancel(_ transferID: String) async {
+    public func receiveTransferCancel(_ transferID: String) async {
         await transferEngine.receiveCancel(transferID)
     }
 }

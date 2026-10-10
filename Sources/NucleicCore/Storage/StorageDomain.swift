@@ -1,4 +1,6 @@
 import Foundation
+import HydrangeaCore
+import HydrangeaNode
 #if canImport(Darwin)
 import Darwin
 import IOKit

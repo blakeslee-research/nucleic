@@ -1,7 +1,10 @@
 import SwiftUI
 import AppKit
 import NucleicCore
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaContinuity
+import HydrangeaTransfer
+import HydrangeaNode
 
 /// The **Hydrangea Mesh Viewer** — a standalone diagnostics window over the mesh (docs/HYDRANGEA_QUEUE.md,
 /// OBSERVABILITY §A.4's "in-app Diagnostics panel", scoped to Hydrangea). Top pane: live mesh state —
@@ -130,6 +133,7 @@ struct HydrangeaMeshViewerView: View {
                         queuedCount: queued.count, transferCount: transfers.count,
                         hydrangeaSessionCount: hydrangeaSessions.count)
                     MeshHostsSection()
+                    HydrangeaFleetGateSection()
                     if !hydrangeaSessions.isEmpty {
                         HydrangeaSessionsSection(sessions: hydrangeaSessions)
                     }

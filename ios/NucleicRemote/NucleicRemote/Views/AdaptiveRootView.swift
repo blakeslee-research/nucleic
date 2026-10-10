@@ -1,5 +1,5 @@
 import SwiftUI
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Chooses the navigation shell by width so one universal binary serves both idioms:
 ///   • **compact** (iPhone, and iPad in Slide Over / narrow split) → the five-tab `TabView`.

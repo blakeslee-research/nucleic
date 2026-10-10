@@ -2,7 +2,7 @@ import Foundation
 import Testing
 
 @testable import NucleicCore
-@testable import NucleicProtocol
+@testable import HydrangeaProtocol
 
 @Suite("Conversation compaction")
 struct ConversationCompactionTests {

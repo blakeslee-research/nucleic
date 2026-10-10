@@ -1774,12 +1774,52 @@ regenerated merely to reorder keys.
    require all eight §6 source IDs verified; pass the frozen envelope-v1 Phase-6-write/Phase-7-read
    gate and upgrade→downgrade→upgrade for files, real GRDB, UserDefaults and secret-store data,
    including host-key fingerprint preservation on both upgrade legs.
+   - *Eight §6 sources* — **verified 2026-10-09:** every round-trip suite asserts exactly the eight
+     frozen IDs `verified` (no `unused`/missing/extra), and `HydrangeaPersistenceGateSourceFailureTests`
+     proves per source that one unverifiable source keeps `serverPrerequisites` closed with zero
+     host-key generation, then a retry verifies all eight (Linux SDK + Darwin twins green).
+   - *Envelope-v1 Phase-6-write/Phase-7-read gate* — **verified 2026-10-09; the one gap found is fixed 2026-10-09:**
+     all eight rows are checked field for field and six corrupt/unsupported envelopes are repaired by
+     the next verified import (`HydrangeaPersistenceGateEnvelopeV1Tests`). The gap was that with the
+     marker file lost *and* a downgrade having deleted a parked dispatch, `MeshDispatchImporter`'s
+     first-import path could not converge and the node failed closed. **Fixed 2026-10-09:** with no
+     readable marker the first-import path now reconciles legacy-authoritatively (§6.2), removing
+     node-only rows before the exact check and repairing the envelope;
+     `lostEnvelopeAfterDowngradeDeletionConverges` now asserts for real (no `withKnownIssue`).
+   - *Upgrade→downgrade→upgrade* — **verified 2026-10-09:** Linux over real `UserDefaults`, real files
+     and the 0600 file secret store (`HydrangeaPersistenceGateRealMediaRoundTripTests`, three upgrade
+     legs, downgrade played by the old binary's own stores); Darwin over a reopened real GRDB database
+     with in-memory, independent real-Keychain and aliased real-Keychain secret media
+     (`HydrangeaPersistenceGRDBRoundTripTests`).
+   - *Host-key fingerprints* — **verified 2026-10-09:** on every upgrade leg of both suites the imported
+     bytes equal the current legacy source, the fingerprint is preserved, generator calls are zero, and
+     the runner-pool credential and unrelated `carbon/` bytes are unchanged.
+   - *Settle the §7.2 requestID/start-verb pair* — **settled (verified 2026-10-08):** the owner
+     decision recorded in §7.2's resolution block is final and implemented. The v2 encoder rejects
+     `startChat` and `startChatDirect` without a request ID (`requireStartChatRequestID`,
+     `MessageEnvelope.swift:823,828,1315`), `ClientMsg.startChatDirect` carries remote-control
+     starts and is answered by `HostMsg.chatStarted`, and both verbs and the reply have fixtures in
+     both dialects' corpora. Nothing in §7.2 remains open.
+   - *Finalize fixture corpus v2* — **finalized (2026-10-08):** `v2` is frozen under v1's rules
+     at 264 files (76 client + 56 host pairs, one per `ClientMsg`/`HostMsg` discriminator;
+     `HostMsg.unknown` excluded), byte-identical between `fixtures/protocol-abi/v2` and
+     `hydrangea/fixtures/protocol-abi/v2`. `ProtocolABIFixtureTests` (both trees) additionally
+     pins the tree shape and the total, and `fixtures/protocol-abi/README.md` states the freeze.
 3. **Repo + ABI cutover (§8):** in the same release, flip imports; activate negotiated v2
    discriminator emit; begin verified Keychain and git-ref dual-write; use the new scratch name;
    and keep the §6 selector-less node/legacy data dual-writes and legacy-authoritative recovery
    active. V1 connections continue emitting v1;
    capability keys are dual-advertised and origin keys triple-emitted. Each activation has an
    independent kill switch.
+   - *Status (2026-10-09): structural cutover done, switches off.* Executed on its branch per
+     [HYDRANGEA_CUTOVER_RUNBOOK.md](HYDRANGEA_CUTOVER_RUNBOOK.md), split by owner decision: the repo
+     half landed (monorepo copies deleted, root package path-depends on `hydrangea/`, imports flipped,
+     convergence gate reduced to the projection and ABI-corpus twins), while every activation ships
+     dark behind `HydrangeaCutoverSwitch` (`NUCLEIC_HYDRANGEA_{V2_EMIT,KEYCHAIN_DUAL_WRITE,
+     REF_DUAL_WRITE,SCRATCH_INDEX}` / `nucleic.hydrangea.*`, read once per launch) with
+     `defaultEnabled == false`: `defaultOutboundVersion` stays v1 and the three local statics resolve
+     to false, so wire and store bytes are unchanged. The activation itself is flipping those
+     defaults after the fleet gate; an explicit off-word stays each device's kill switch.
 4. **Post-cutover verification:** continue all dual-writes and rollback tests; do not retire old
    names or decoders on a calendar.
 5. **Blocked remainder:** activate the store-directory and v2-sealing renames only after the two
@@ -2319,6 +2359,10 @@ This keeps the parallel period safe but not free — every moved-code change is 
 That cost is the schedule pressure for §5's phases: each phase permanently shrinks the
 double-maintenance surface.
 
+*Note (2026-10-09):* the parallel period ended at the Phase 8 cutover (structural half, on its
+branch) for every pair except the projection (Phase 12) and the ABI corpus (Phase 13); the reduced
+`tools/hydrangea-convergence/check.py` guards only those.
+
 ### 8.3 The flip
 
 When §5.1–5.7 are complete (the app consumes `HydrangeaNode` for mesh, durability, locks,
@@ -2359,7 +2403,7 @@ releasable. Dependencies run downward unless noted.
 | 5 | Mirroring (§5.5) | `HydrangeaMirror`; format ownership | 2 |
 | 6 | Dispatch/parked/rebalance scheduler (§5.6) | `HydrangeaContinuityTests` exists; dispatch via delegates | 2 |
 | 7 | Persistence import (§5.8, §6) | Eight verified node-owned sources under `durabilityStoreRoot`; frozen envelope-v1 and real-GRDB upgrade→downgrade→upgrade gates | 2 (uses 3–6 stores as they land) |
-| 8 | **Repo + ABI cutover** (§7.4, §8.3) | Copies deleted; app path-depends on `hydrangea/`; negotiated v2 emit and safe local dual-writes activate | 3–7 + cutover gate |
+| 8 | **Repo + ABI cutover** (§7.4, §8.3) | Copies deleted; app path-depends on `hydrangea/`; negotiated v2 emit and safe local dual-writes activate. **Structural cutover done on its branch 2026-10-09** (copies deleted, path dependency, imports flipped; HydrangeaTestSupport (test-only product) added at cutover); the four activations ship behind runtime switches that default **off**, so activating them is a defaults change held on the fleet gate | 3–7 + cutover gate |
 | 9 | Blocked ABI remainder (§7.1) | Store-path and v2-sealing renames after their safety designs are approved. Designs approved and landed 2026-08-22 (§7.1.1, §7.1.2) with both activations off; what remains is raising `HydrangeaCryptoFloor` and `HydrangeaStoreLocation.newInstallPathActivated` | 8 |
 | 10 | Cloud services move (§5.9) | `cloud/` in child; deploys from hydrangea repo | 8 |
 | 11 | `hydrangead` (§5.10) | Daemon binary replaces `nucleicd` in runner image | 8 (wants 10) |

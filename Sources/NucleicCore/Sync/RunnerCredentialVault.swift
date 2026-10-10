@@ -1,5 +1,7 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaCore
+import HydrangeaMesh
 
 #if canImport(CryptoKit)
 import CryptoKit

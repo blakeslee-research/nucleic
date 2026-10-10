@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// The Intelligence rail's state and preview on the phone (SYNC_PROTOCOL §5.2).
 ///

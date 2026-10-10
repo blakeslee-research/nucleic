@@ -1,6 +1,8 @@
 import Foundation
 import HydrangeaProtocol
 import HydrangeaCore
+import HydrangeaContinuity
+import HydrangeaTransfer
 
 /// The accepting host's result for a Mac trust prompt. `busy` is distinct from a user decline so
 /// another transport for the same ceremony can fail locally without lying to the joining user.
@@ -695,9 +697,9 @@ public struct WorkerSessionTree: Sendable {
     }
 }
 
-/// The wire `SessionSummary` lives in NucleicProtocol but collides by name with the app's
+/// The wire `SessionSummary` lives in HydrangeaProtocol but collides by name with the app's
 /// own view-model `SessionSummary`; alias it so host code is unambiguous.
-public typealias WireSessionSummary = NucleicProtocol.SessionSummary
+public typealias WireSessionSummary = HydrangeaProtocol.SessionSummary
 
 /// A host-side change worth pushing to subscribers. `SyncHost` translates these into
 /// `HostMsg`s, filtered by each connection's subscriptions and verbosity.

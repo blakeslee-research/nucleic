@@ -1,5 +1,5 @@
 import SwiftUI
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Attention-first home (UX_IOS §3): NEEDS YOU pinned at top, then RUNNING, then DONE, then a
 /// collapsible ARCHIVED group at the bottom (mirrors the Mac sidebar); disposition splits "needs

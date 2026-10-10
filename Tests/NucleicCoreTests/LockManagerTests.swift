@@ -1,6 +1,8 @@
 import Foundation
 import Testing
+import HydrangeaTestSupport
 
+@testable import HydrangeaCore
 @testable import NucleicCore
 
 private let dev = LockDomain("dev")

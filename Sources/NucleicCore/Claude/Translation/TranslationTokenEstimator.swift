@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 public enum TranslationTokenEstimator {
     /// Returns the minimal Anthropic count_tokens response. The estimate deliberately rounds high:

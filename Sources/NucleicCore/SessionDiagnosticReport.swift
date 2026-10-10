@@ -1,5 +1,6 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaCore
 
 /// A point-in-time, agent-consumable capture of one session. Unlike ``ConversationExport``,
 /// this is a versioned data model rather than a rendered view: receiving automation can decode

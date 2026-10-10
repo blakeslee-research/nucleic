@@ -3,6 +3,7 @@ import AppKit
 import Combine
 import NucleicCore
 import NucleicProjection
+import HydrangeaContinuity
 
 /// Sidebar (projects → sessions) + detail, the macOS information architecture
 /// from UX_MACOS.
@@ -1482,6 +1483,7 @@ struct RootView: View {
                    projectName: projectName,
                    isOrchestraActive: isOrchestraActive(summary, projected: projected),
                    movedToName: movedToName, arrivedFromName: arrivedFromName,
+                   arrivedByResuscitation: store.sessionArrivedByResuscitation(summary.id),
                    remoteHostName: projectName == nil ? nil : remoteHostName)
             .contentShape(Rectangle())
             .onTapGesture { store.openSession(summary) }
@@ -1810,6 +1812,8 @@ struct SessionRow: View {
     /// When this session arrived from another Mac (mesh P5), that Mac's current display name
     /// (resolved live by the call site). Non-nil ⇒ a subtle inbound marker sits by the title.
     var arrivedFromName: String? = nil
+    /// Whether that arrival was a resuscitation: the tooltip then reads "Resuscitated from <name>".
+    var arrivedByResuscitation: Bool = false
     /// When this session lives on a peer Mac (mesh session sync) *and* the row renders outside
     /// its project's header (the cross-project Recents section), that Mac's display name —
     /// drives a small globe by the project subtext, the same mark the project header carries.
@@ -1878,7 +1882,8 @@ struct SessionRow: View {
                     if let arrivedFromName {
                         Image(systemName: "arrow.down.forward")
                             .font(.system(size: 8)).foregroundStyle(AppTheme.softText)
-                            .help("Arrived from \(arrivedFromName)")
+                            .help(ResuscitationProvenance.arrivalLabel(
+                                from: arrivedFromName, byResuscitation: arrivedByResuscitation))
                     }
                 }
                 HStack(spacing: 4) {

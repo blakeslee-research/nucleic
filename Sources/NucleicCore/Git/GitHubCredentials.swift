@@ -1,4 +1,6 @@
 import Foundation
+import HydrangeaCore
+import HydrangeaMesh
 
 #if canImport(CryptoKit)
 import CryptoKit

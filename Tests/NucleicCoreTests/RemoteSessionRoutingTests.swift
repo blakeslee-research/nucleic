@@ -1,8 +1,9 @@
 import Foundation
 import Testing
+import HydrangeaMesh
 
 @testable import NucleicCore
-@testable import NucleicProtocol
+@testable import HydrangeaProtocol
 
 /// A mirrored (mesh) chat's routing provenance must survive the wire → `Session` projection.
 ///

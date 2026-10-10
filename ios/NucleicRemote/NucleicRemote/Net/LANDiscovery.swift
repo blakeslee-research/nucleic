@@ -1,6 +1,6 @@
 import Foundation
 import Network
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Browses Bonjour for nucleic hosts on the LAN (`_nucleic._tcp`) and resolves an endpoint to
 /// connect to. The phone tries the QR's explicit LAN hint first (fast path), then falls back

@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 public struct NucleicProjectProjection: Identifiable, Sendable, Equatable {
     public let id: NucleicProjectionProjectKey

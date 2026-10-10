@@ -1,5 +1,7 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaCore
+import HydrangeaNode
 
 // MARK: - Per-dispatch project-key delivery (HYDRANGEA_MATERIALIZATION §5.1)
 //

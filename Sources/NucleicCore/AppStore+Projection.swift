@@ -1,7 +1,9 @@
 import Foundation
 import HydrangeaProjectionStore
 import NucleicProjection
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaMesh
+import HydrangeaNode
 
 enum NucleicAppRequestCorrelationError: Error, LocalizedError, Sendable, Equatable {
     case timedOut(hostID: String)

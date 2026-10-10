@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 import HydrangeaProtocol
+import HydrangeaTestSupport
 
 @testable import HydrangeaContinuity
 

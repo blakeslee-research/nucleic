@@ -29,6 +29,10 @@ extension SessionStatus {
         case .usage, .rateLimit, .codexUsage, .note:
             // Pure telemetry / injected log lines — never change the lifecycle state.
             return current
+        case .stepStarted, .stepCompleted:
+            // A4 step markers are runtime bookkeeping; a pause ends the run without a terminal
+            // event, and the host, not this transition, decides what a paused session shows.
+            return current
         case .userText:
             // The user submitted a turn; the agent is about to work.
             return .running
@@ -171,6 +175,10 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     public var arrivedFromDeviceID: String?
     /// When the session arrived here; nil unless `arrivedFromDeviceID` is set.
     public var arrivedAt: Date?
+    /// Whether the session arrived by resuscitation (AGENT_RESUSCITATION) rather than a
+    /// cooperative transfer: the source was gone, so the destination says "Resuscitated from
+    /// <Mac>" instead of "Arrived from". False unless `arrivedFromDeviceID` is set.
+    public var arrivedByResuscitation: Bool
     /// Hydrangea (mesh work queue): the device this chat was dispatched from via the composer's
     /// "Hydrangea" run target. Non-nil ⇒ the session is *Hydrangea-managed* — between turns the owning
     /// host re-ranks the mesh and moves the session to a strictly better host when one opens
@@ -304,6 +312,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         movedAt: Date? = nil,
         arrivedFromDeviceID: String? = nil,
         arrivedAt: Date? = nil,
+        arrivedByResuscitation: Bool = false,
         hydrangeaOriginDeviceID: String? = nil,
         unseenCompletion: Bool = false,
         completionAcknowledgedAt: Date? = nil,
@@ -364,6 +373,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.movedAt = movedAt
         self.arrivedFromDeviceID = arrivedFromDeviceID
         self.arrivedAt = arrivedAt
+        self.arrivedByResuscitation = arrivedByResuscitation
         self.hydrangeaOriginDeviceID = hydrangeaOriginDeviceID
         self.unseenCompletion = unseenCompletion
         self.completionAcknowledgedAt = completionAcknowledgedAt

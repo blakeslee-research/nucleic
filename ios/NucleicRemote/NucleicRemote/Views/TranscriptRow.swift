@@ -1,5 +1,5 @@
 import SwiftUI
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Read-friendly rendering of one projected transcript row (UX_IOS §4) — the mobile echo of the
 /// Mac transcript. Assistant/user prose as Markdown bubbles, tool calls as collapsible cards,

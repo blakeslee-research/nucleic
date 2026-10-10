@@ -1,7 +1,7 @@
 #if canImport(SwiftTerm) && os(macOS)
 import Foundation
 import NucleicLiveViews
-import NucleicProtocol
+import HydrangeaProtocol
 import Testing
 
 @testable import NucleicCore

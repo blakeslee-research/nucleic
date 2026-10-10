@@ -1,5 +1,6 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaCore
 
 /// Live project convergence, phase 1 ("follow the lane"): the Git half that turns another
 /// writer's already-indexed project pin into this device's refs and root checkout.

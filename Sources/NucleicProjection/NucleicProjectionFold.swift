@@ -1,6 +1,6 @@
 import Foundation
 import HydrangeaProjectionStore
-import NucleicProtocol
+import HydrangeaProtocol
 
 public struct NucleicUpdateRequiredEntry: Identifiable, Sendable, Equatable {
     public var id: String { hostID }

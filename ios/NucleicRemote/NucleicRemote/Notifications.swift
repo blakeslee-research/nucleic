@@ -1,7 +1,7 @@
 import Foundation
 import UserNotifications
 import UIKit
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// The phone's notification pipeline (UX_IOS §5.1): local notifications for approvals and
 /// needs-input transitions while the app is backgrounded, actionable Allow/Deny for low-risk

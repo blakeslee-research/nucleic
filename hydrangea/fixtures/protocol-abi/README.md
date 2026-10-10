@@ -2,7 +2,7 @@
 
 The checked-in ABI has two full-parity corpora, `v1/` and `v2/`. Each corpus contains one paired
 vector (`.json` plus matching `.cbor.hex`) for every known `ClientMsg` and `HostMsg` wire
-discriminator: `client/` has 132 files (66 pairs), and `host/` has 104 files (52 pairs). The
+discriminator: `client/` has 152 files (76 pairs), and `host/` has 112 files (56 pairs). The
 `.json` file is the exact UTF-8 document exposed by `NucleicProtocolC.dll`; the matching
 `.cbor.hex` file is the exact CBOR wire payload.
 
@@ -24,3 +24,19 @@ NUCLEIC_UPDATE_PROTOCOL_ABI=1 swift test --filter ProtocolABIFixtureTests.checke
 
 The updater regenerates both dialects in one run. Review the fixture diff as an ABI change. Do not
 update it merely to make a failing test pass.
+
+## Corpus status
+
+`v1` is frozen forever. `v2` was finalized on 2026-10-08 (SDK design §7.3, §7.4 step 2): like v1 it
+holds 264 files, a `.json`/`.cbor.hex` pair for every `ClientMsg` and `HostMsg` discriminator
+(76 + 56 pairs, including `startChatDirect` and its `chatStarted` reply), and the root and
+`hydrangea/` copies are byte-identical. `ProtocolABIFixtureTests` pins the per-directory file
+names, the tree shape and the 264 total, so any addition, removal or regeneration must be an
+intentional, reviewed change to that test.
+
+The freeze rules match v1's: bytes change only for an intentional wire change, never to make a
+failing test pass; additive optional keys pin at their memberwise defaults and fixture builders are
+not edited to force non-default values; non-default shapes get separate round-trip vectors in the
+tests instead; no fixture is regenerated merely to reorder keys; and both copies are updated
+together. Since the SDK Phase 8 cutover, the convergence checker's `abi fixtures` group fails on any
+byte difference between them, until Phase 13 retires the root copy.

@@ -1,5 +1,5 @@
 import AppIntents
-import NucleicProtocol
+import HydrangeaProtocol
 
 // MARK: - Decision option (§6 enums)
 

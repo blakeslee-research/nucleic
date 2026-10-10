@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 // The purpose classifier's opt-in **cloud lane** (Settings → Agents → Intelligence). Everything
 // else in the classifier stack is local by construction — keyword heuristics, the bundled Core ML

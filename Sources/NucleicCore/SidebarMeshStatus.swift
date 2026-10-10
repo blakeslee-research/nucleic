@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaMesh
 
 /// One status row the Sessions tab shows for a paired Mac whose chats are missing from the tree
 /// because it isn't connected. Without it, a relaunch looked like every one of that Mac's chats had

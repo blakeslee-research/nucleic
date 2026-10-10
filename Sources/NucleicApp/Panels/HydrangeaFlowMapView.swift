@@ -1,6 +1,7 @@
 import SwiftUI
 import NucleicCore
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaContinuity
 
 /// The Hydrangea network-activity viewer's **flow map**: the same topology `MeshGraphView` draws
 /// (this Mac in the middle, peers on rings, one line per link — same layout, same insets, same

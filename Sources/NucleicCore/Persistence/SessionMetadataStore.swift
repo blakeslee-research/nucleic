@@ -1,4 +1,7 @@
 import Foundation
+import HydrangeaCore
+import HydrangeaTransfer
+import HydrangeaNode
 
 /// A persisted, derived rollup of one session's transcript activity — the home
 /// dashboard's message count and per-day histogram, cached so the dashboard never

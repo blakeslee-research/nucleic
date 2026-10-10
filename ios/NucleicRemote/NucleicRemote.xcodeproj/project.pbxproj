@@ -7,9 +7,9 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		BF00000000000000000001 /* NucleicProtocol in Frameworks */ = {isa = PBXBuildFile; productRef = PD00000000000000000001 /* NucleicProtocol */; };
+		BF00000000000000000001 /* HydrangeaProtocol in Frameworks */ = {isa = PBXBuildFile; productRef = PD00000000000000000001 /* HydrangeaProtocol */; };
 		BF00000000000000000002 /* NucleicRemoteWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = FR00000000000000000002 /* NucleicRemoteWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
-		BF00000000000000000003 /* NucleicTailnet in Frameworks */ = {isa = PBXBuildFile; productRef = PD00000000000000000002 /* NucleicTailnet */; };
+		BF00000000000000000003 /* HydrangeaTailnet in Frameworks */ = {isa = PBXBuildFile; productRef = PD00000000000000000002 /* HydrangeaTailnet */; };
 		BF00000000000000000004 /* NucleicLiveViews in Frameworks */ = {isa = PBXBuildFile; productRef = PD00000000000000000003 /* NucleicLiveViews */; };
 		BF00000000000000000005 /* SwiftTerm in Frameworks */ = {isa = PBXBuildFile; productRef = PD00000000000000000004 /* SwiftTerm */; };
 		E7D43FF12FF0806800BF2407 /* app-logo-file.icon in Resources */ = {isa = PBXBuildFile; fileRef = E7D43FF02FF0806800BF2407 /* app-logo-file.icon */; };
@@ -95,8 +95,8 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				BF00000000000000000001 /* NucleicProtocol in Frameworks */,
-				BF00000000000000000003 /* NucleicTailnet in Frameworks */,
+				BF00000000000000000001 /* HydrangeaProtocol in Frameworks */,
+				BF00000000000000000003 /* HydrangeaTailnet in Frameworks */,
 				BF00000000000000000004 /* NucleicLiveViews in Frameworks */,
 				BF00000000000000000005 /* SwiftTerm in Frameworks */,
 			);
@@ -158,8 +158,8 @@
 			);
 			name = NucleicRemote;
 			packageProductDependencies = (
-				PD00000000000000000001 /* NucleicProtocol */,
-				PD00000000000000000002 /* NucleicTailnet */,
+				PD00000000000000000001 /* HydrangeaProtocol */,
+				PD00000000000000000002 /* HydrangeaTailnet */,
 				PD00000000000000000003 /* NucleicLiveViews */,
 				PD00000000000000000004 /* SwiftTerm */,
 			);
@@ -217,6 +217,7 @@
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
 				PR00000000000000000001 /* XCLocalSwiftPackageReference "../.." */,
+				PR00000000000000000003 /* XCLocalSwiftPackageReference "../../hydrangea" */,
 				PR00000000000000000002 /* XCRemoteSwiftPackageReference "SwiftTerm" */,
 			);
 			preferredProjectObjectVersion = 77;
@@ -514,6 +515,10 @@
 			isa = XCLocalSwiftPackageReference;
 			relativePath = ../..;
 		};
+		PR00000000000000000003 /* XCLocalSwiftPackageReference "../../hydrangea" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../../hydrangea;
+		};
 /* End XCLocalSwiftPackageReference section */
 
 /* Begin XCRemoteSwiftPackageReference section */
@@ -528,13 +533,15 @@
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
-		PD00000000000000000001 /* NucleicProtocol */ = {
+		PD00000000000000000001 /* HydrangeaProtocol */ = {
 			isa = XCSwiftPackageProductDependency;
-			productName = NucleicProtocol;
+			package = PR00000000000000000003 /* XCLocalSwiftPackageReference "../../hydrangea" */;
+			productName = HydrangeaProtocol;
 		};
-		PD00000000000000000002 /* NucleicTailnet */ = {
+		PD00000000000000000002 /* HydrangeaTailnet */ = {
 			isa = XCSwiftPackageProductDependency;
-			productName = NucleicTailnet;
+			package = PR00000000000000000003 /* XCLocalSwiftPackageReference "../../hydrangea" */;
+			productName = HydrangeaTailnet;
 		};
 		PD00000000000000000003 /* NucleicLiveViews */ = {
 			isa = XCSwiftPackageProductDependency;

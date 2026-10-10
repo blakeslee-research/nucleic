@@ -1,7 +1,7 @@
 import Foundation
 import HydrangeaProjectionStore
 import NucleicProjection
-import NucleicProtocol
+import HydrangeaProtocol
 
 enum ProjectionFixture {
     static let epoch = Date(timeIntervalSince1970: 1_700_000_000)

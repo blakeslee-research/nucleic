@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Computer-use over the macOS guest: the agent SEES the VM's screen (screenshots) and DRIVES its
 /// mouse / keyboard / apps, using the VM as its own Mac development simulator. The framework has no

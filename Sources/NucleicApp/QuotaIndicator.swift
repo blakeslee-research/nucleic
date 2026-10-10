@@ -1,6 +1,6 @@
 import SwiftUI
 import NucleicCore
-import NucleicProtocol
+import HydrangeaProtocol
 
 // MARK: - Context-window usage
 

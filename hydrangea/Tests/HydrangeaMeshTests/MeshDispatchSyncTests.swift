@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 import HydrangeaProtocol
+import HydrangeaTestSupport
 
 @testable import HydrangeaMesh
 
@@ -80,5 +81,34 @@ import HydrangeaProtocol
             {"canModifyToolInput": true, "allowAlwaysScopes": []}
             """.utf8))
         #expect(caps.canAcknowledgeDispatch == false)
+    }
+
+    /// The origin device's "SSH over cloudflared" setting rides the start request, and the
+    /// three-state distinction it depends on survives the wire: absent ≠ false.
+    @Test func cloudflaredFlagRoundTripsAndIsAbsentOnLegacyRequests() throws {
+        func roundTrip(_ value: StartChatRequest) throws -> StartChatRequest {
+            try CBORDecoder().decode(StartChatRequest.self, from: CBOREncoder().encode(value))
+        }
+        for want in [true, false] {
+            let request = StartChatRequest(
+                projectID: ProjectID(rawValue: "p1"), message: "go", requestID: "req-cf",
+                sshOverCloudflared: want)
+            #expect(try roundTrip(request).sshOverCloudflared == want)
+        }
+        #expect(try roundTrip(StartChatRequest(
+            projectID: ProjectID(rawValue: "p1"), message: "go")).sshOverCloudflared == nil)
+
+        // A peer that predates the field says NOTHING — which must decode `nil`, not `false`.
+        // `false` is the origin device ordering the tunnel off; `nil` leaves this host's own
+        // setting alone.
+        let legacy = try JSONDecoder().decode(StartChatRequest.self, from: Data("""
+            {"projectID": "p1", "message": "go", "useWorktree": true}
+            """.utf8))
+        #expect(legacy.sshOverCloudflared == nil)
+        let off = try JSONDecoder().decode(StartChatRequest.self, from: Data("""
+            {"projectID": "p1", "message": "go", "useWorktree": true,
+             "sshOverCloudflared": false}
+            """.utf8))
+        #expect(off.sshOverCloudflared == false)
     }
 }

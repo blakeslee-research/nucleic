@@ -188,6 +188,10 @@ extension HydrangeaNode {
             directEnabled: server.configuration.transports.directPathEnabled,
             mirrorsHydrangea: true,
             alwaysOn: server.configuration.selfKind == .cloud,
+            // §7.2's sole emit knob, behind the `v2Emit` cutover switch (off by default, which
+            // keeps the pre-cutover `defaultOutboundVersion` offer).
+            outboundProtocolVersion: HydrangeaCutoverActivation.v2Emit
+                ? SyncProtocol.version : SyncProtocol.defaultOutboundVersion,
             revokeRelayMembership: { deviceID in
                 do { try await server.transports.revokeRelayMembership(deviceID: deviceID) }
                 catch {

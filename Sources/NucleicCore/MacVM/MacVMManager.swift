@@ -2,7 +2,7 @@ import Foundation
 #if canImport(CoreGraphics)
 import CoreGraphics
 #endif
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// One running guest VM, for the VM settings panel and the Control panel's Virtual Machines section.
 /// `os` lets the Control panel show whether the guest is a macOS or Linux VM as its subtext; it

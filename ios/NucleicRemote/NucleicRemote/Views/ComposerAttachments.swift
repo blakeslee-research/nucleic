@@ -1,7 +1,7 @@
 import SwiftUI
 import PhotosUI
 import UniformTypeIdentifiers
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// A file or image the user has staged in a composer but not yet sent. Holds the (already
 /// compressed, for images) bytes plus a display name and, when it's an image, a small preview for

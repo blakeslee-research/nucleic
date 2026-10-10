@@ -3,7 +3,7 @@ import HydrangeaProtocol
 
 /// The synchronous projection consumed by AppStore's main-actor guards. Implementations must not
 /// return until every guard can observe the supplied revision.
-package protocol HydrangeaTransferClaimProjection: Sendable {
+public protocol HydrangeaTransferClaimProjection: Sendable {
     func publishTransferClaims(_ snapshot: HydrangeaTransferClaimSnapshot) async
 }
 
@@ -26,9 +26,9 @@ public struct HydrangeaTransferClaimSnapshot: Codable, Sendable, Equatable {
     }
 }
 
-package struct HydrangeaDurabilityCaptureLease: Sendable, Equatable {
-    package let id: UUID
-    package let sessionIDs: [SessionID]
+public struct HydrangeaDurabilityCaptureLease: Sendable, Equatable {
+    public let id: UUID
+    public let sessionIDs: [SessionID]
 
     fileprivate init(id: UUID, sessionIDs: [SessionID]) {
         self.id = id
@@ -36,10 +36,10 @@ package struct HydrangeaDurabilityCaptureLease: Sendable, Equatable {
     }
 }
 
-package struct HydrangeaTransferClaimLease: Sendable, Equatable {
-    package let id: UUID
-    package let sessionID: SessionID
-    package let transferID: String
+public struct HydrangeaTransferClaimLease: Sendable, Equatable {
+    public let id: UUID
+    public let sessionID: SessionID
+    public let transferID: String
 
     fileprivate init(id: UUID, sessionID: SessionID, transferID: String) {
         self.id = id
@@ -50,13 +50,13 @@ package struct HydrangeaTransferClaimLease: Sendable, Equatable {
 
 /// An exclusive, non-transfer session lease. It shares the writer lane so durability captures
 /// and session moves cannot enter while the holder mutates the session worktree.
-package struct HydrangeaExclusiveSessionLease: Sendable, Equatable {
+public struct HydrangeaExclusiveSessionLease: Sendable, Equatable {
     fileprivate let transferLease: HydrangeaTransferClaimLease
 }
 
 /// FIFO writer-preferred arbitration between durability captures (readers) and session moves
 /// (writers). A queued writer immediately closes admission to later readers for its session.
-package actor HydrangeaTransferClaimAuthority {
+public actor HydrangeaTransferClaimAuthority {
     private struct ActiveWriter {
         let transferID: String
         var leaseID: UUID?
@@ -80,11 +80,11 @@ package actor HydrangeaTransferClaimAuthority {
     private var transferLeases: [UUID: SessionID] = [:]
     private var pendingWriters: [SessionID: [PendingWriter]] = [:]
 
-    package init() {}
+    public init() {}
 
     /// Installs crash-durable claims without disturbing a live lease. Repeated launch/start calls
     /// are idempotent; recovery adopts a matching durable writer through `acquireTransfer`.
-    package func bootstrap(from locks: [SessionTransferLock]) -> HydrangeaTransferClaimSnapshot {
+    public func bootstrap(from locks: [SessionTransferLock]) -> HydrangeaTransferClaimSnapshot {
         var changed = false
         for lock in locks where lock.state.isActive {
             guard activeWriters[lock.sessionID] == nil else { continue }
@@ -98,7 +98,7 @@ package actor HydrangeaTransferClaimAuthority {
 
     /// Grants only IDs for which no writer is active or queued. The returned token must be held
     /// through the final durability read and explicitly released on every exit path.
-    package func acquireDurabilityCapture(
+    public func acquireDurabilityCapture(
         sessionIDs: [SessionID]
     ) -> HydrangeaDurabilityCaptureLease {
         let requested = Array(Set(sessionIDs)).sorted { $0.rawValue < $1.rawValue }
@@ -111,7 +111,7 @@ package actor HydrangeaTransferClaimAuthority {
         return lease
     }
 
-    package func releaseDurabilityCapture(_ lease: HydrangeaDurabilityCaptureLease) {
+    public func releaseDurabilityCapture(_ lease: HydrangeaDurabilityCaptureLease) {
         guard let held = captureLeases.removeValue(forKey: lease.id) else { return }
         for sessionID in held {
             let remaining = max(0, (readersBySession[sessionID] ?? 0) - 1)
@@ -124,7 +124,7 @@ package actor HydrangeaTransferClaimAuthority {
         }
     }
 
-    package func acquireExclusiveSessionLease(
+    public func acquireExclusiveSessionLease(
         sessionID: SessionID,
         reason: String
     ) async throws -> HydrangeaExclusiveSessionLease {
@@ -135,11 +135,11 @@ package actor HydrangeaTransferClaimAuthority {
         return HydrangeaExclusiveSessionLease(transferLease: lease)
     }
 
-    package func releaseExclusiveSessionLease(_ lease: HydrangeaExclusiveSessionLease) {
+    public func releaseExclusiveSessionLease(_ lease: HydrangeaExclusiveSessionLease) {
         _ = releaseTransfer(lease.transferLease)
     }
 
-    package func acquireTransfer(
+    public func acquireTransfer(
         sessionID: SessionID,
         transferID: String
     ) async throws -> (HydrangeaTransferClaimLease, HydrangeaTransferClaimSnapshot) {
@@ -180,7 +180,7 @@ package actor HydrangeaTransferClaimAuthority {
         return result
     }
 
-    package func releaseTransfer(
+    public func releaseTransfer(
         _ lease: HydrangeaTransferClaimLease
     ) -> HydrangeaTransferClaimSnapshot {
         guard transferLeases.removeValue(forKey: lease.id) == lease.sessionID,
@@ -197,7 +197,7 @@ package actor HydrangeaTransferClaimAuthority {
     /// The sessions being *moved*. An exclusive session lease (integration, rebuild) shares the
     /// writer lane but is not a move, so it is left out: the projection's guards treat a claimed
     /// session as gone from this Mac, and a chat that is merely being merged is not.
-    package func snapshot() -> HydrangeaTransferClaimSnapshot {
+    public func snapshot() -> HydrangeaTransferClaimSnapshot {
         HydrangeaTransferClaimSnapshot(
             sessionIDs: activeWriters.filter {
                 !$0.value.transferID.hasPrefix(Self.exclusiveTransferIDPrefix)
@@ -209,7 +209,7 @@ package actor HydrangeaTransferClaimAuthority {
 
     /// Deterministic race-test/diagnostic seam: true only after writer preference has closed
     /// admission to later durability readers for this session.
-    package func hasPendingTransfer(sessionID: SessionID) -> Bool {
+    public func hasPendingTransfer(sessionID: SessionID) -> Bool {
         !(pendingWriters[sessionID]?.isEmpty ?? true)
     }
 

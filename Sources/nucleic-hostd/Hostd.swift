@@ -1,5 +1,6 @@
 import Foundation
 import NucleicCore
+import HydrangeaCore
 #if canImport(WinSDK)
 import WinSDK
 #endif

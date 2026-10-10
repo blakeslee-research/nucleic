@@ -698,7 +698,7 @@ public actor SessionTransferImporter {
         return isSafePathComponent(value)
     }
 
-    package static func isSafePathComponent(_ value: String) -> Bool {
+    public static func isSafePathComponent(_ value: String) -> Bool {
         guard !value.isEmpty, value.count <= 255, value != ".", value != ".." else { return false }
         if value.hasPrefix(".") || value.hasPrefix("-") { return false }
         if value.contains("/") || value.contains("\\") || value.contains("\0") || value.contains("..") {

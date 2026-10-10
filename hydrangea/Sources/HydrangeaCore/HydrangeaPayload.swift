@@ -240,7 +240,7 @@ enum HydrangeaChunker {
 /// Scoped with a task local rather than a global: a measurement sees only the work performed inside
 /// its own `measure` body, so an unrelated capture running in another test's task cannot perturb
 /// it. Recording is a no-op — one task-local read — when nothing is measuring.
-enum HydrangeaStreamingInstrumentation {
+public enum HydrangeaStreamingInstrumentation {
     /// The maxima observed inside one ``measure(_:)`` scope. A class because the scope hands the
     /// same instance to everything it encloses and reads it afterwards.
     final class Counters: @unchecked Sendable {
@@ -300,7 +300,7 @@ enum HydrangeaStreamingInstrumentation {
 
     static func holdPlaintext(_ bytes: Int) { counters?.holdPlaintext(bytes) }
     static func releasePlaintext(_ bytes: Int) { counters?.releasePlaintext(bytes) }
-    static func notePumpBuffered(_ bytes: Int) { counters?.notePumpBuffered(bytes) }
+    public static func notePumpBuffered(_ bytes: Int) { counters?.notePumpBuffered(bytes) }
 }
 
 public enum HydrangeaRestoreError: Error, Equatable {

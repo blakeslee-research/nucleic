@@ -41,7 +41,7 @@ public enum HydrangeaAcquisitionJournalPhase: String, Sendable, Codable, Equatab
 extension HydrangeaAcquisitionJournalPhase {
     /// Position in the forward ladder. `failed` sits outside it — it is reachable from anywhere
     /// short of `registered` and leads nowhere.
-    var ladderRank: Int {
+    public var ladderRank: Int {
         switch self {
         case .staging: return 0
         case .objectsVerified: return 1

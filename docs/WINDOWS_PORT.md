@@ -1433,8 +1433,10 @@ the Trusted Signing cert.
 Swift 6.3-windows (pinned in `windows/props/swift-version.txt`, x64 + arm64 toolchains;
 the pin has a floor — the hosted runners' VS 2026 STL hard-errors STL1000 on a bundled
 clang older than 20, which rules out Swift 6.2.x)
-builds `NucleicProtocol`; `NucleicProtocolTests` + `NucleicHydrangeaTests` (the designated
-cross-platform suites, `Package.swift:391-401`) green on hosted `windows-2025` (x64) and
+builds `HydrangeaProtocol` (`hydrangea/`, `HYDRANGEA_PROTOCOL_ONLY=1`); `HydrangeaProtocolTests` +
+`HydrangeaCoreTests`/`HydrangeaNodeTests` (the designated cross-platform suites — the monorepo's
+`NucleicProtocolTests` + `NucleicHydrangeaTests` before the SDK Phase 8 cutover; driven by
+`windows/build.ps1`) green on hosted `windows-2025` (x64) and
 `windows-11-arm` runners, including GRDB/SQLite linkage.
 *Exit: `windows.yml` green on both arches; corelibs/toolchain gap list filed as issues.*
 

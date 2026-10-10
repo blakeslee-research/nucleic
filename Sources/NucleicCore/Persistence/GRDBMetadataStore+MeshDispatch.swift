@@ -1,6 +1,7 @@
 import Foundation
 import GRDB
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaContinuity
 
 /// Durable mesh-dispatch queue persistence (`MeshDispatchPersisting`) over the `mesh_dispatch`
 /// table (v28).

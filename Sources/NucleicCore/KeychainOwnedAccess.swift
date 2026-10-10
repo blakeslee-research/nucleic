@@ -1,3 +1,4 @@
+import HydrangeaMesh
 // Darwin-only by nature: distribution builds use the data-protection Keychain. On Linux the
 // callers branch to the 0600-file `LinuxSecretStore` instead.
 #if canImport(Security)

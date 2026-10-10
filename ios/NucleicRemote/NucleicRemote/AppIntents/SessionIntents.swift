@@ -1,5 +1,5 @@
 import AppIntents
-import NucleicProtocol
+import HydrangeaProtocol
 
 // MARK: - Open a session (deep-link intent, §4.4)
 

@@ -1,6 +1,6 @@
 import Foundation
 import NucleicLiveViews
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// The viewer side of remote live views (docs/REMOTE_LIVE_VIEWS.md §10): which feed a side panel
 /// reads for the open chat, and the opener that reaches the owning peer through the node lease.

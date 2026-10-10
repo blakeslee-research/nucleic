@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 // Compiled ONLY on Windows (this directory is excluded elsewhere — Package.swift).
 

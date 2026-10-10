@@ -1,6 +1,8 @@
 import Foundation
 import Testing
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaMesh
+import HydrangeaTestSupport
 
 #if canImport(CryptoKit)
 import CryptoKit
@@ -8,6 +10,8 @@ import CryptoKit
 import Crypto
 #endif
 
+@testable import HydrangeaCore
+@testable import HydrangeaNode
 @testable import NucleicCore
 
 /// Gate for the cases below that write the process-wide credential store — the developer's own

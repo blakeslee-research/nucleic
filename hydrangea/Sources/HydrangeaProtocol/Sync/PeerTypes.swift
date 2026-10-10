@@ -383,6 +383,16 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
     /// Whether this client consumes live views: it accepts `viewFrames`/`viewClosed` pushes and
     /// returns credit (docs/REMOTE_LIVE_VIEWS.md §4). Omitted ⇒ `false`.
     public let canReceiveLiveViews: Bool
+    /// Whether this client's `AgentEvent.Kind` decoder knows the A4 step markers
+    /// (`stepStarted`/`stepCompleted`). Unlike `canOpenSealedV2` this one **does** gate traffic: a
+    /// host sends those kinds only to a client that set it and downconverts them to `raw` (same
+    /// seq) for every other one, because an older decoder throws on the tag and fails the whole
+    /// batch. Truthful-or-false on the `canOpenSealedV2` model: never defaulted `true` in this
+    /// module, so a protocol-only client (iOS, `nucleic-smoke`), whose transcript surfaces have no
+    /// use for step markers, keeps the honest-false memberwise default; the node/app overlay
+    /// (`PeerClient.Config.clientCaps`) sets it. Encoded only when `true`, like
+    /// `canReceiveLiveViews`, so every existing `Hello` stays byte-identical. Omitted ⇒ `false`.
+    public let canReceiveStepEvents: Bool
 
     public init(
         mesh: Int = 0, canHost: Bool = false, canRunAgents: Bool = false,
@@ -400,7 +410,8 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         canRouteAppMessages: Bool = false,
         canServeUnifiedProjection: Bool = false,
         canReadHydrangeaWriterHeads: Bool = false,
-        canReceiveLiveViews: Bool = false
+        canReceiveLiveViews: Bool = false,
+        canReceiveStepEvents: Bool = false
     ) {
         self.mesh = mesh
         self.canHost = canHost
@@ -421,6 +432,7 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         self.canServeUnifiedProjection = canServeUnifiedProjection
         self.canReadHydrangeaWriterHeads = canReadHydrangeaWriterHeads
         self.canReceiveLiveViews = canReceiveLiveViews
+        self.canReceiveStepEvents = canReceiveStepEvents
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -439,6 +451,7 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         case canRestoreHydrangeaRetainedRootsV1
         case canServeTreeApprovals, canRouteAppMessages, canServeUnifiedProjection
         case canReadHydrangeaWriterHeads, canReceiveLiveViews
+        case canReceiveStepEvents
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -475,6 +488,8 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canReadHydrangeaWriterHeads) ?? false
         self.canReceiveLiveViews =
             try c.decodeIfPresent(Bool.self, forKey: .canReceiveLiveViews) ?? false
+        self.canReceiveStepEvents =
+            try c.decodeIfPresent(Bool.self, forKey: .canReceiveStepEvents) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -505,6 +520,9 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         }
         if canReceiveLiveViews {
             try c.encode(true, forKey: .canReceiveLiveViews)
+        }
+        if canReceiveStepEvents {
+            try c.encode(true, forKey: .canReceiveStepEvents)
         }
     }
 }

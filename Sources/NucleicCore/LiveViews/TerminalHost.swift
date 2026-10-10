@@ -1,6 +1,6 @@
 import Foundation
 import NucleicLiveViews
-import NucleicProtocol
+import HydrangeaProtocol
 
 #if canImport(SwiftTerm) && os(macOS)
 import SwiftTerm

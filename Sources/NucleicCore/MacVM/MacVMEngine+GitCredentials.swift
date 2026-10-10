@@ -1,5 +1,6 @@
 import Foundation
 import os
+import HydrangeaCore
 
 /// Same subsystem/category as the engine's own log, so a failed key install shows up in the one
 /// `log stream --predicate 'subsystem == "com.nucleic" && category == "macvm"'` an operator watches.

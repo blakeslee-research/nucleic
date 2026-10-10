@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaMesh
 
 // Secure stores for the user-supplied API keys Nucleic Control sessions use when the
 // corresponding `ContainerServiceSettings.*AuthMode == .apiKey`. On macOS these are Keychain

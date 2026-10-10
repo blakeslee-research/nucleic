@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Repo-shape facts that make a project ineligible for session transfer (mesh P5). Each maps to
 /// a typed `TransferRejectReason` so the user sees why a session can't move.

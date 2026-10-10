@@ -700,6 +700,8 @@ public final class IncrementalTranscriptProjection {
                 }
             case .raw:
                 creations[r] = .transparent  // debug passthrough row (pings handled above)
+            case .stepStarted, .stepCompleted:
+                break  // A4 step markers: no transcript row, creates nothing
             }
         }
 

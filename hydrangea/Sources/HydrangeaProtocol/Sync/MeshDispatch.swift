@@ -151,6 +151,13 @@ public enum MeshDispatchScorer {
         case presenceNotReady
         /// The host's build does not support materialization.
         case welcomeIncapable
+        /// The host's presence card carries a departure notice (AGENT_EVACUATION R8), real or
+        /// simulated by a drill.
+        case departing
+        /// The host is on battery in bucket `low` or `critical` (R8).
+        case lowBattery
+        /// The host is in Low Power Mode, hot, or critically low on disk (R4's advisory rows).
+        case hostStrained
     }
 
     /// One host's materializer-tier verdict: empty `misses` means it qualified.
@@ -356,8 +363,12 @@ public enum MeshDispatchScorer {
     }
 
     /// The tier-independent eligibility gates (§3.1), each failure named. `rank` admits a
-    /// candidate only when this is empty.
-    private static func commonMisses(
+    /// candidate only when this is empty, and refuge ranking (`evacuationTargets`) reads the same
+    /// list, so dispatch, rebalance and refuge choice all share the evacuation gates.
+    ///
+    /// The three evacuation gates (AGENT_EVACUATION R8) fail only on information a card actually
+    /// carries: a peer older than B1 publishes none of it and ranks exactly as before.
+    static func commonMisses(
         _ candidate: Candidate, backend: BackendID?, excluding: Set<String>
     ) -> [MaterializerMiss] {
         var misses: [MaterializerMiss] = []
@@ -376,6 +387,9 @@ public enum MeshDispatchScorer {
            candidate.presence.activeSessionCount >= cap {
             misses.append(.atCapacity)
         }
+        if candidate.presence.departing != nil { misses.append(.departing) }
+        if candidate.presence.isOnLowBattery { misses.append(.lowBattery) }
+        if candidate.presence.isStrained { misses.append(.hostStrained) }
         return misses
     }
 

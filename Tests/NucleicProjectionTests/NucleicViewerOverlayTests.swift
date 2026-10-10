@@ -1,6 +1,6 @@
 import Foundation
 import NucleicProjection
-import NucleicProtocol
+import HydrangeaProtocol
 import Testing
 
 @Suite("Nucleic viewer overlays")

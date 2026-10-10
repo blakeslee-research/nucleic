@@ -24,10 +24,11 @@
                               SQLite silently strips the entire platform link path.
 
 .PARAMETER Target
-    protocol — the wire layer only (the required CI leg; needs no SQLite).
-    core     — NucleicCore, the full Windows manifest. With -Test it builds EVERY declared
-               target (nucleic-hostd, NucleicProtocolC, nucleic-smoke) and runs
-               NucleicHydrangeaTests. Both build and test are green on Windows 11 amd64 as of
+    protocol — the wire layer only: the Hydrangea SDK's HydrangeaProtocol (`hydrangea/`), the
+               required CI leg; needs no SQLite.
+    core     — NucleicCore, the full Windows manifest. With -Test it builds the
+               NucleicProtocolC DLL contract and runs the SDK's HydrangeaCoreTests and
+               HydrangeaNodeTests. Both build and test are green on Windows 11 amd64 as of
                2026-07-29, so a failure here is a REGRESSION, not a gap — this leg used to
                be reported as expected-to-fail and that wording is exactly what let a real
                `git` spawn bug read as an items-10+ gap for a day.
@@ -185,11 +186,12 @@ function Invoke-Swift([string[]]$SwiftArgs, [hashtable]$Sql) {
 }
 
 function Build-Protocol([hashtable]$sql) {
-    # Narrows the manifest to the wire layer. Read at MANIFEST EVALUATION time, so it has
-    # to be in the environment before swift starts, not exported inside the build.
-    $env:NUCLEIC_WINDOWS_PROTOCOL_ONLY = '1'
+    # Narrows the SDK manifest (hydrangea/Package.swift) to the wire layer. Read at MANIFEST
+    # EVALUATION time, so it has to be in the environment before swift starts, not exported
+    # inside the build.
+    $env:HYDRANGEA_PROTOCOL_ONLY = '1'
     try {
-        Write-Step 'protocol: building NucleicProtocol'
+        Write-Step 'protocol: building HydrangeaProtocol (hydrangea/)'
         $code = if ($Test) {
             # SwiftPM 6.3.3 on Windows still schedules index units for test discovery even with
             # `--disable-index-store`, then a clean build dies opening units it never emitted.
@@ -197,12 +199,12 @@ function Build-Protocol([hashtable]$sql) {
             # and Windows reports sharing violations as "permission denied". Serialize test
             # builds until SwiftPM fixes that pair of index-store bugs; ordinary builds stay
             # parallel.
-            Invoke-Swift @('test', '-j', '1', '--filter', 'NucleicProtocolTests') $sql
+            Invoke-Swift @('test', '--package-path', 'hydrangea', '-j', '1', '--filter', 'HydrangeaProtocolTests') $sql
         } else {
-            Invoke-Swift @('build', '--target', 'NucleicProtocol') $sql
+            Invoke-Swift @('build', '--package-path', 'hydrangea', '--target', 'HydrangeaProtocol') $sql
         }
     } finally {
-        Remove-Item Env:\NUCLEIC_WINDOWS_PROTOCOL_ONLY -ErrorAction SilentlyContinue
+        Remove-Item Env:\HYDRANGEA_PROTOCOL_ONLY -ErrorAction SilentlyContinue
     }
     return $code
 }
@@ -210,26 +212,38 @@ function Build-Protocol([hashtable]$sql) {
 function Build-Core([hashtable]$sql) {
     Write-Step 'core: building NucleicCore (full Windows manifest)'
     if ($Test) {
-        Write-Note '-Test builds EVERY target (hostd, NucleicProtocolC, smoke) and runs NucleicHydrangeaTests.'
+        Write-Note '-Test builds NucleicCore and nucleic-hostd, then the NucleicProtocolC DLL contract, and runs the SDK''s HydrangeaCoreTests and HydrangeaNodeTests.'
     }
-    # NucleicCore only EXISTS when NUCLEIC_WINDOWS_PROTOCOL_ONLY is absent: with it set,
-    # Package.swift narrows the manifest to [NucleicProtocol, NucleicProtocolTests] and this
-    # fails with "no target named 'NucleicCore'". CI never sets it for this job, but a local
-    # shell that ran the protocol leg by hand keeps it — so clear it just for this build and
-    # hand it back afterwards.
-    $inherited = $env:NUCLEIC_WINDOWS_PROTOCOL_ONLY
+    # The root package path-depends on hydrangea/, so NucleicCore needs the FULL SDK manifest.
+    # With HYDRANGEA_PROTOCOL_ONLY set, hydrangea/Package.swift narrows itself to
+    # [HydrangeaProtocol, HydrangeaProtocolTests] and the root build fails on the missing SDK
+    # products. CI never sets it for this job, but a local shell that ran the protocol leg by
+    # hand keeps it — so clear it just for this build and hand it back afterwards.
+    $inherited = $env:HYDRANGEA_PROTOCOL_ONLY
     if ($inherited) {
-        Write-Note 'Ignoring inherited NUCLEIC_WINDOWS_PROTOCOL_ONLY — core needs the full manifest.'
-        Remove-Item Env:\NUCLEIC_WINDOWS_PROTOCOL_ONLY
+        Write-Note 'Ignoring inherited HYDRANGEA_PROTOCOL_ONLY — core needs the full SDK manifest.'
+        Remove-Item Env:\HYDRANGEA_PROTOCOL_ONLY
     }
     try {
         if ($Test) {
-            # See Build-Protocol: clean Windows test builds require indexing + one frontend job.
-            return Invoke-Swift @('test', '-j', '1', '--filter', 'NucleicHydrangeaTests') $sql
+            # The renderer DLL's compile contract, then the SDK suites that used to run here as
+            # the monorepo's NucleicHydrangeaTests. See Build-Protocol: clean Windows test
+            # builds require indexing + one frontend job.
+            #
+            # Compile the Windows app code first, then the contract and SDK checks: the SDK
+            # suites alone never build NucleicCore or the host executable, so without these two
+            # a green -Test run would not prove the app side of the SDK cutover compiles.
+            $code = Invoke-Swift @('build', '--target', 'NucleicCore') $sql
+            if ($code -ne 0) { return $code }
+            $code = Invoke-Swift @('build', '--product', 'nucleic-hostd') $sql
+            if ($code -ne 0) { return $code }
+            $code = Invoke-Swift @('build', '--target', 'NucleicProtocolC') $sql
+            if ($code -ne 0) { return $code }
+            return Invoke-Swift @('test', '--package-path', 'hydrangea', '-j', '1', '--filter', 'HydrangeaCoreTests|HydrangeaNodeTests') $sql
         }
         return Invoke-Swift @('build', '--target', 'NucleicCore') $sql
     } finally {
-        if ($inherited) { $env:NUCLEIC_WINDOWS_PROTOCOL_ONLY = $inherited }
+        if ($inherited) { $env:HYDRANGEA_PROTOCOL_ONLY = $inherited }
     }
 }
 

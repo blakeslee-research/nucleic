@@ -1,7 +1,12 @@
 import Foundation
 import GRDB
 import Testing
+import HydrangeaCore
+import HydrangeaMesh
+import HydrangeaContinuity
+import HydrangeaTransfer
 
+@testable import HydrangeaNode
 @testable import NucleicCore
 
 // `.isolatedContainerSettings`: `controllerPersistsThroughPipeline` starts a SessionController

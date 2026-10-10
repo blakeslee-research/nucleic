@@ -1,5 +1,8 @@
 import Foundation
 import Testing
+import HydrangeaMesh
+import HydrangeaContinuity
+import HydrangeaNode
 
 @testable import NucleicCore
 

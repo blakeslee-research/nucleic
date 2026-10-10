@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// One privacy-bounded record that Context Switch would have surfaced while its global toggle was
 /// off. Prompt/reply text is intentionally absent; the canary needs only the resolved situation and

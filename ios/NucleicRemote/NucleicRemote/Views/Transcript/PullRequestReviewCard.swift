@@ -1,5 +1,5 @@
 import SwiftUI
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// The findings an agent filed with `nucleic_pull_request_review`, rendered as a review rather than
 /// as a tool call — the phone echo of the Mac's `PullRequestReviewCard`.

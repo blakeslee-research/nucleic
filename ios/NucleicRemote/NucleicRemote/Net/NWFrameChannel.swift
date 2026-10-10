@@ -1,6 +1,6 @@
 import Foundation
 import Network
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Client-side `FrameChannel` over an outbound `NWConnection` (SYNC_PROTOCOL §3.1). De-frames
 /// inbound bytes with `FrameAccumulator`; length-prefixes outbound frames. Mirrors the host's

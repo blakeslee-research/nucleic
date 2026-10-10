@@ -33,6 +33,29 @@ struct HydrangeaNodeProfileTests {
             delegates: delegates(dispatch: FakeDispatchDelegate()))
     }
 
+    @Test("The dependency-injected public init validates the dispatch delegate like the facade")
+    func dependencyInjectedInitRejectsFullProfileWithoutDispatch() throws {
+        func dependencies(_ delegates: HydrangeaNode.Delegates) -> HydrangeaNodeServerDependencies {
+            .live(
+                hostObservation: delegates.hostObservation,
+                hostControl: delegates.hostControl,
+                appMessages: delegates.appMessages,
+                liveViews: delegates.liveViews)
+        }
+        let missing = delegates(dispatch: nil)
+        #expect(throws: HydrangeaNode.ConfigurationError.dispatchDelegateRequired(profile: .full)) {
+            _ = try HydrangeaNode(
+                configuration: configuration(profile: .full),
+                delegates: missing,
+                serverDependencies: dependencies(missing))
+        }
+        let wired = delegates(dispatch: FakeDispatchDelegate())
+        _ = try HydrangeaNode(
+            configuration: configuration(profile: .full),
+            delegates: wired,
+            serverDependencies: dependencies(wired))
+    }
+
     @Test("Profile governs dispatch only")
     func otherOptionalDelegatesRemainOptional() throws {
         let configured = delegates(dispatch: FakeDispatchDelegate())

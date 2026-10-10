@@ -1,6 +1,7 @@
 import Foundation
 import GRDB
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaContinuity
 
 /// Mesh-cast persistence (`CastPersisting`) over the `cast_event` table (v27). Every method is
 /// one write transaction, so seq assignment, compaction, and retention can't tear.

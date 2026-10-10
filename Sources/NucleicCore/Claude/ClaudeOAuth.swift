@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaCore
 
 #if canImport(FoundationNetworking)
 import FoundationNetworking

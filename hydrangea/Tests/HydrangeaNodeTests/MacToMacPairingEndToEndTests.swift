@@ -357,7 +357,7 @@ private final class PairingEndToEndNodeEndpoint: @unchecked Sendable {
         dependencies.clientDependencies = clientDependencies
 
         return HydrangeaNode(
-            configuration: HydrangeaNode.Configuration(
+            uncheckedForTesting: HydrangeaNode.Configuration(
                 hostName: name,
                 selfKind: .mac,
                 transports: TransportSelection(enabled: [.lan], directPathEnabled: false),

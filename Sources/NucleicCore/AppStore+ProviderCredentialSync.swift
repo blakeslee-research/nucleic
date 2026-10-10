@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 // Provider logins converging across the user's Macs over the credential mesh.
 //

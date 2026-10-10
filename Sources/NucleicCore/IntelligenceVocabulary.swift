@@ -1,4 +1,4 @@
-import NucleicProtocol
+import HydrangeaProtocol
 
 // The Intelligence rail's vocabulary — the level ladder, prompt purposes, the deterministic
 // classifier, and the rail's fraction↔level geometry — lives in **NucleicProtocol**
@@ -10,8 +10,8 @@ import NucleicProtocol
 // NucleicCore re-exports them under their original names so every host call site — the router,
 // the composers, the session record, the tests — is unchanged by where they now live.
 
-public typealias IntelligenceLevel = NucleicProtocol.IntelligenceLevel
-public typealias PromptPurpose = NucleicProtocol.PromptPurpose
-public typealias PurposeVerdict = NucleicProtocol.PurposeVerdict
-public typealias HeuristicPurposeClassifier = NucleicProtocol.HeuristicPurposeClassifier
-public typealias IntelligenceSliderMath = NucleicProtocol.IntelligenceSliderMath
+public typealias IntelligenceLevel = HydrangeaProtocol.IntelligenceLevel
+public typealias PromptPurpose = HydrangeaProtocol.PromptPurpose
+public typealias PurposeVerdict = HydrangeaProtocol.PurposeVerdict
+public typealias HeuristicPurposeClassifier = HydrangeaProtocol.HeuristicPurposeClassifier
+public typealias IntelligenceSliderMath = HydrangeaProtocol.IntelligenceSliderMath

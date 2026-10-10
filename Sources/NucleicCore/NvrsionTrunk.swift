@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaCore
 
 // os.Logger on Darwin; the stderr shim in LinuxSupport.swift elsewhere.
 #if canImport(os)

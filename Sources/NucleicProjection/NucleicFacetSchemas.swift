@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Reverse-DNS namespaces owned or reserved by Nucleic's projection layer.
 public enum NucleicFacetNamespace {

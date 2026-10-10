@@ -439,15 +439,58 @@ public actor ContainerEngine {
     /// streams are light, multiplexed work; a few shared loops carry any number of VMs.
     private static let vmEventLoopGroup = MultiThreadedEventLoopGroup(numberOfThreads: 4)
 
+    /// Where the cached kernel came from, recorded beside it (`vmlinux-arm64.provenance`). The cache
+    /// is keyed on this — not on the file merely existing — so bumping `ProjectSandbox.kernelImage`
+    /// (e.g. to the hydrangeaOS gate kernel) refetches instead of booting whatever kernel happened to
+    /// be cached first, and a bundled / Apple-CLI stand-in is never mistaken for the pinned image.
+    struct KernelProvenance: Codable, Equatable, Sendable {
+        enum Source: String, Codable, Sendable {
+            /// Pulled from `reference` (the pinned GHCR package).
+            case registry
+            /// Offline stand-ins, used only when the pull failed: retried on the next launch.
+            case bundled, appleCLI
+        }
+        var source: Source
+        /// The kernel image reference this file was pulled from, or stood in for.
+        var reference: String
+        /// The pulled layer's content digest (registry pulls only).
+        var digest: String?
+    }
+
+    /// A cached kernel is reusable only when it was pulled from exactly the image being asked for.
+    static func kernelCacheIsCurrent(_ provenance: KernelProvenance?, wanted: String) -> Bool {
+        guard let provenance else { return false }  // pre-provenance cache: unknown origin
+        return provenance.source == .registry && provenance.reference == wanted
+    }
+
+    static func kernelProvenanceURL(for cacheURL: URL) -> URL {
+        cacheURL.deletingLastPathComponent()
+            .appendingPathComponent(cacheURL.lastPathComponent + ".provenance")
+    }
+
+    static func readKernelProvenance(for cacheURL: URL) -> KernelProvenance? {
+        guard let data = try? Data(contentsOf: kernelProvenanceURL(for: cacheURL)) else { return nil }
+        return try? JSONDecoder().decode(KernelProvenance.self, from: data)
+    }
+
+    static func writeKernelProvenance(_ provenance: KernelProvenance, for cacheURL: URL) {
+        guard let data = try? JSONEncoder().encode(provenance) else { return }
+        try? data.write(to: kernelProvenanceURL(for: cacheURL), options: .atomic)
+    }
+
     /// Resolve the Linux kernel, acquiring it automatically the first time so users run no setup
     /// step. Resolution order (first hit wins, cached after):
     ///   1. `NUCLEIC_KERNEL_PATH` env (dev override).
-    ///   2. The engine's on-disk cache.
-    ///   3. A kernel bundled in the app's Resources (optional dev/offline fast-path).
-    ///   4. Apple `container` CLI's installed kernel, if present — reused with no download.
-    ///   5. Pull the kernel from the `ProjectSandbox.kernelImage` GHCR package — anonymously when the
-    ///      package is public, else authenticated with the app's GitHub token (as the sandbox image).
-    private func ensureKernel() async throws -> URL {
+    ///   2. The engine's on-disk cache — only when its recorded provenance says it was pulled from
+    ///      `image` (``kernelCacheIsCurrent``).
+    ///   3. Pull the kernel from `image` (the `ProjectSandbox.kernelImage` GHCR package) —
+    ///      anonymously when the package is public, else authenticated with the app's GitHub token
+    ///      (as the sandbox image).
+    ///   4. Offline fallback when the pull fails: the previously cached kernel (whatever its
+    ///      origin), else one bundled in the app's Resources, else Apple `container` CLI's installed
+    ///      kernel (both skipped under `NUCLEIC_KERNEL_NO_REUSE`). The provenance keeps naming the
+    ///      stand-in, so the next launch retries the pull.
+    func ensureKernel(image: String = ProjectSandbox.kernelImage) async throws -> URL {
         if let p = ProcessInfo.processInfo.environment["NUCLEIC_KERNEL_PATH"],
             FileManager.default.fileExists(atPath: p)
         {
@@ -456,46 +499,65 @@ public actor ContainerEngine {
         let dir = storageRoot.appendingPathComponent("kernel", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let cacheURL = dir.appendingPathComponent("vmlinux-arm64")
-        if FileManager.default.fileExists(atPath: cacheURL.path) { return cacheURL }
+        let haveCache = FileManager.default.fileExists(atPath: cacheURL.path)
+        if haveCache, Self.kernelCacheIsCurrent(Self.readKernelProvenance(for: cacheURL), wanted: image) {
+            return cacheURL
+        }
 
-        // `NUCLEIC_KERNEL_NO_REUSE` forces the download path, skipping the local fast-paths — for
-        // testing the download, or when a local/CLI kernel is present but incompatible.
+        // Download it (background, cached per pinned image). The raw blob GET gives no incremental
+        // size, so this phase shows as an indeterminate "Downloading runtime kernel" bar — fine,
+        // since the kernel is small next to the sandbox image that follows. Pulled beside the cache
+        // and moved over it only on success, so a failed pull never destroys the offline fallback.
+        let pullError: Error
+        do {
+            beginDownload(.kernel)
+            defer { endDownload() }
+            let staging = dir.appendingPathComponent("vmlinux-arm64.download")
+            let digest = try await downloadKernel(image, to: staging)
+            if haveCache { _ = try FileManager.default.replaceItemAt(cacheURL, withItemAt: staging) }
+            else { try FileManager.default.moveItem(at: staging, to: cacheURL) }
+            Self.writeKernelProvenance(
+                .init(source: .registry, reference: image, digest: digest), for: cacheURL)
+            return cacheURL
+        } catch {
+            pullError = error
+        }
+
+        if haveCache { return cacheURL }
+        // `NUCLEIC_KERNEL_NO_REUSE` skips the local stand-ins — for testing the download, or when a
+        // local/CLI kernel is present but incompatible.
         if ProcessInfo.processInfo.environment["NUCLEIC_KERNEL_NO_REUSE"] == nil {
             // Bundled (optional) — copy into the cache so the path is stable.
             if let bundled = Bundle.main.url(forResource: "vmlinux-arm64", withExtension: nil),
                 (try? FileManager.default.copyItem(at: bundled, to: cacheURL)) != nil
             {
+                Self.writeKernelProvenance(.init(source: .bundled, reference: image), for: cacheURL)
                 return cacheURL
             }
-            // Opportunistic: reuse Apple `container` CLI's kernel if it's already on disk (no download).
+            // Reuse Apple `container` CLI's kernel if it's already on disk.
             let cliKernel = FileManager.default.homeDirectoryForCurrentUser
                 .appending(path: "Library/Application Support/com.apple.container/kernels/default.kernel-arm64")
                 .resolvingSymlinksInPath()
             if FileManager.default.fileExists(atPath: cliKernel.path),
                 (try? FileManager.default.copyItem(at: cliKernel, to: cacheURL)) != nil
             {
+                Self.writeKernelProvenance(.init(source: .appleCLI, reference: image), for: cacheURL)
                 return cacheURL
             }
         }
-        // Download it (background, one-time, cached). The raw blob GET gives no incremental size,
-        // so this phase shows as an indeterminate "Downloading runtime kernel" bar — fine, since the
-        // kernel is small next to the sandbox image that follows.
-        beginDownload(.kernel)
-        defer { endDownload() }
-        try await downloadKernel(to: cacheURL)
-        return cacheURL
+        throw pullError
     }
 
-    /// Download the kernel from the `ProjectSandbox.kernelImage` GHCR package to `dest`. The kernel
-    /// ships as an OCI artifact (one raw `vmlinux-arm64` blob), so this speaks the registry's
+    /// Download the kernel from the `image` GHCR package to `dest`, returning the layer digest. The
+    /// kernel ships as an OCI artifact (one raw `vmlinux-arm64` blob), so this speaks the registry's
     /// distribution API directly: exchange credentials for a pull token, fetch the manifest, then
     /// fetch the single layer blob. A token is **optional** — when the package is public the pull is
     /// anonymous (the point of shipping the kernel as a package: it can be public while the repo stays
     /// private). When the package is private it authenticates with the same GitHub token used for the
     /// sandbox image. Resolution mirrors `registryAuth`.
-    private func downloadKernel(to dest: URL) async throws {
+    private func downloadKernel(_ image: String, to dest: URL) async throws -> String {
         do {
-            try await OCIArtifact.fetchSingleBlob(imageRef: ProjectSandbox.kernelImage, to: dest)
+            return try await OCIArtifact.fetchSingleBlob(imageRef: image, to: dest)
         } catch let e as OCIArtifact.FetchError {
             // Re-wrap with the kernel-specific recovery hint (a local `NUCLEIC_KERNEL_PATH`).
             switch e {
@@ -844,6 +906,15 @@ public actor ContainerEngine {
         let cancellation = ContainerExecCancellation()
 
         return try await withTaskCancellationHandler {
+            // Kernel gate (docs/HYDRANGEAOS_KERNEL_GATE.md G3): bind this exec's cgroup to its
+            // session's subject before the guest creates it, so nothing the session runs goes
+            // unattributed. Bounded and fail-open; a no-op on a VM that can't gate. Only session
+            // execs carry `NUCLEIC_SESSION_ID` (the hook env); Nucleic's own maintenance execs stay
+            // unbound, which the gate never checks.
+            if let sid = childEnvironment["NUCLEIC_SESSION_ID"], !sid.isEmpty {
+                await HydrangeaGateCoordinator.shared.willStartExec(
+                    container: name, execID: execID, session: SessionID(rawValue: sid))
+            }
             ContainerSpawnPhaseHooks.shared.report(
                 id: spawnAttemptID, phase: .dialing, generation: generation)
             let process = try await live.container.exec(execID) { p in
@@ -944,6 +1015,17 @@ public actor ContainerEngine {
         // into a container that can't be brought back up (e.g. sending a chat after an idle stop).
         try? network?.releaseInterface(name)
         syncBackgroundActivity()
+        await HydrangeaGateCoordinator.shared.containerStopped(name)
+    }
+
+    /// The kernel gate transport for `name`'s current VM generation (vendored patch #21), or nil
+    /// when it isn't running. Read off the lock-backed emergency registry, so it never queues on
+    /// this actor. `ContainerManager` attaches it to ``HydrangeaGateCoordinator`` on every start.
+    nonisolated func gateTransport(name: String) -> (any HydrangeaGateTransport)? {
+        guard let entry = emergencyVMs.entry(name: name) else { return nil }
+        return LinuxContainerGateTransport(
+            container: entry.container,
+            generationID: "\(entry.handle.id.uuidString)-\(entry.handle.generation)")
     }
 
     /// Begin/end the process-activity assertion so it tracks `live`: hold it while any VM is running,

@@ -1,6 +1,7 @@
 import Foundation
 import Observation
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaContinuity
 
 public enum HydrangeaNetworkFlowKind: String, Codable, Sendable, CaseIterable, Comparable {
     case link, cast, presence, transfer, dispatch, projectKey, replication, rebuild

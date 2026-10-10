@@ -1,5 +1,9 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaCore
+import HydrangeaContinuity
+import HydrangeaTransfer
+import HydrangeaNode
 
 /// A structural event produced by a pure fold, before resolving app-owned peer labels.
 struct HydrangeaNetworkActivityNote {

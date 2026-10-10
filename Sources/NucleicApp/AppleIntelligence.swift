@@ -1,7 +1,7 @@
 import Foundation
 import IOKit.ps
 import NucleicCore
-import NucleicProtocol
+import HydrangeaProtocol
 
 #if canImport(FoundationModels)
 import FoundationModels

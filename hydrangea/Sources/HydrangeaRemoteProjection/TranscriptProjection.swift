@@ -644,6 +644,8 @@ enum TranscriptProjection {
                 guard showRaw else { break }
                 items.append(.init(id: "raw-\(event.seq)", seq: event.seq,
                                    kind: .raw(type: event.nativeType ?? "raw", body: raw.native.compactSummary)))
+            case .stepStarted, .stepCompleted:
+                break  // A4 step markers: runtime bookkeeping, not a transcript row
             }
         }
         // A redacted (empty) thinking block draws no row but would still cost one inter-row gap

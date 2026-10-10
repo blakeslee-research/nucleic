@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 public struct ObsidianCLIInvocation: Sendable, Equatable {
     public let verb: String

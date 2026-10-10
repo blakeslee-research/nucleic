@@ -1,4 +1,7 @@
 import Foundation
+import HydrangeaMesh
+import HydrangeaContinuity
+import HydrangeaNode
 
 public enum HydrangeaLegacyPersistenceAdapterError: Error, Sendable, Equatable {
     case invalidDocument(HydrangeaPersistenceSourceID, String)

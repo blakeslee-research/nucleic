@@ -1,5 +1,9 @@
 import Foundation
 import Testing
+import HydrangeaCore
+import HydrangeaMesh
+import HydrangeaMirror
+import HydrangeaNode
 
 @testable import NucleicCore
 
@@ -25,7 +29,7 @@ struct ResuscitationLoopbackTests {
     }
 
     /// What a user would see of a checkout: status, tip, and the content of every touched file.
-    private func fingerprint(_ worktree: String, git: GitRunner) async throws -> [String] {
+    private func fingerprint(_ worktree: String, git: NucleicCore.GitRunner) async throws -> [String] {
         let status = try await git.checked(
             ["status", "--porcelain=v1", "--untracked-files=all"], in: worktree)
         let tip = try await git.checked(["rev-parse", "HEAD"], in: worktree)
@@ -39,7 +43,7 @@ struct ResuscitationLoopbackTests {
     @Test func aDeadMacsSessionIsRebuiltHereAndTheReturningOriginalStepsDown() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
-        let git = GitRunner()
+        let git = NucleicCore.GitRunner()
         let base = repo.container as NSString
         let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
 

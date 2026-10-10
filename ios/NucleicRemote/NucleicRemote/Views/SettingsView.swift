@@ -1,8 +1,8 @@
 import SwiftUI
 import CoreImage.CIFilterBuiltins
 import NucleicLiveViews
-import NucleicProtocol
-import NucleicTailnet
+import HydrangeaProtocol
+import HydrangeaTailnet
 import UIKit
 
 struct SettingsView: View {

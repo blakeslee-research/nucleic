@@ -209,7 +209,10 @@ public actor PeerClient {
                 canServeUnifiedProjection: true,
                 canReadHydrangeaWriterHeads: true,
                 // Remote panels (docs/REMOTE_LIVE_VIEWS.md): this Mac opens views on its peers.
-                canReceiveLiveViews: true)
+                canReceiveLiveViews: true,
+                // A4 step markers: this build's `AgentEvent.Kind` decodes `stepStarted` /
+                // `stepCompleted`, so the host need not downconvert them to `raw` for us.
+                canReceiveStepEvents: true)
         }
     }
 

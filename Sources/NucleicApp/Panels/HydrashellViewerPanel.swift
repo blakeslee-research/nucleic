@@ -19,6 +19,12 @@ import NucleicCore
 /// that the panel went quiet during exactly the commands worth watching, and the row for a
 /// five-minute build showed up only once the build was over.
 ///
+/// The same timeline also carries what the kernel gate saw in container VMs (exec, write, credential
+/// read, connect, mount — `HydrashellEvent.Kind.kernel`), filed under the session and container
+/// they belong to. They are their own group in the kinds menu ("Kernel gate"), so the shell's view
+/// and the kernel's view of one container read side by side or filter apart; a refusal (denied, or
+/// would-deny in observe mode) is tinted in the row.
+///
 /// Reads straight off `AppStore.hydrashellEvents`, so it fills in as the agent, its VMs, host
 /// commands, and managed containers work — and, because that log is durable (docs/HYDRASHELL.md §9.4),
 /// opening a chat from a previous run shows the history it recorded then rather than an empty

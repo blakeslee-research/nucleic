@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 // The wire schema of `com.nucleic.view.files` (docs/REMOTE_LIVE_VIEWS.md §8): a worktree
 // directory listing (one-shot) or one file's content (one-shot, or live), and the save a

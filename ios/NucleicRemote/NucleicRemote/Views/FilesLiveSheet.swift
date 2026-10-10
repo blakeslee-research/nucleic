@@ -1,6 +1,6 @@
 import SwiftUI
 import NucleicLiveViews
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// The chat's worktree on its Mac — the phone's copy of the Mac's Files and Editor panels
 /// (docs/REMOTE_LIVE_VIEWS.md §8). Each directory is listed when it's pushed (pull to list it

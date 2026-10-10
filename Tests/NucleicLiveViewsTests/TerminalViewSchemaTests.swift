@@ -1,6 +1,6 @@
 import Foundation
 import NucleicLiveViews
-import NucleicProtocol
+import HydrangeaProtocol
 import Testing
 
 @Suite("Terminal view schema")

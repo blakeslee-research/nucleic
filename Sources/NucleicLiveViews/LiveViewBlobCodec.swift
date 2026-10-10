@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 #if canImport(Compression)
 import Compression
 #endif

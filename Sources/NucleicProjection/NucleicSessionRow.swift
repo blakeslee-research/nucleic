@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// The origin-qualified row consumed by every Nucleic list and worker surface.
 public struct NucleicSessionRow: Identifiable, Sendable, Equatable {

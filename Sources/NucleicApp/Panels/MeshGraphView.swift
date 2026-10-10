@@ -1,6 +1,7 @@
 import SwiftUI
 import NucleicCore
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaContinuity
 
 /// The Hydrangea Mesh Viewer's **graph** of the mesh: this Mac at the center, everything it can
 /// reach right now on an inner ring, everything known-but-unreachable on the outer one, and one

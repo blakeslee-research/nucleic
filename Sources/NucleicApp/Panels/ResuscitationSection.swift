@@ -1,5 +1,6 @@
 import NucleicCore
 import SwiftUI
+import HydrangeaNode
 
 /// Manual Resuscitate (docs/AGENT_RESUSCITATION.md §10 item 2): the sessions of Macs this one can
 /// no longer reach, each rebuildable here once the relay confirms its Mac is gone. Nothing is
@@ -177,7 +178,7 @@ struct ResuscitationSection: View {
         case .noCodeSource:
             return "\(project) · Add this project on this Mac first"
         case .optedOut:
-            return "\(project) · This project can't be resuscitated"
+            return "\(project) · Resuscitation is turned off for this project on this Mac"
         case .eligible, nil:
             return project
         }

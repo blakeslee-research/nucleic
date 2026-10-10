@@ -1,6 +1,8 @@
 import Foundation
 import NucleicLiveViews
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaTransfer
+import HydrangeaNode
 
 // The host side of `com.nucleic.view.files` (docs/REMOTE_LIVE_VIEWS.md §8): a worktree listing,
 // one file's content — live when asked, resent only when the file actually changed — and the

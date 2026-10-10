@@ -1,7 +1,7 @@
 import SwiftUI
 import SwiftTerm
 import NucleicLiveViews
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// One of the chat's shells on its Mac — the phone's copy of the Mac's Terminal panel
 /// (docs/REMOTE_LIVE_VIEWS.md §7). The very shell the Mac shows, typed into from here with the

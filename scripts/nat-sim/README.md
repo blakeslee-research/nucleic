@@ -1,7 +1,7 @@
 # NAT-traversal simulation (Hydrangea direct, SYNC_PROTOCOL §3.3)
 
-Drives the **real** STUN + hole-punch core (`Sources/NucleicProtocol/Sync/Direct`, via the
-`nucleic-punch-harness` executable) across Linux network namespaces joined by NAT gateways —
+Drives the **real** STUN + hole-punch core (`hydrangea/Sources/HydrangeaProtocol/Sync/Direct`, via
+the `nucleic-punch-harness` executable) across Linux network namespaces joined by NAT gateways —
 so results are evidence about the shipping punch logic, not a mock.
 
 ## Running

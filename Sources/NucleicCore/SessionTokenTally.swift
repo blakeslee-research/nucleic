@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// The one definition of "tokens used by a session" behind the chat header's `… tok` readout.
 ///

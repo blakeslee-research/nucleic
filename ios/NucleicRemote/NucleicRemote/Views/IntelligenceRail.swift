@@ -1,5 +1,5 @@
 import SwiftUI
-import NucleicProtocol
+import HydrangeaProtocol
 #if canImport(UIKit)
 import UIKit
 #endif

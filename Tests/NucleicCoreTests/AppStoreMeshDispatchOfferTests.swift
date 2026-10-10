@@ -1,7 +1,10 @@
 import Foundation
 import Testing
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaCore
+import HydrangeaMesh
 
+@testable import HydrangeaNode
 @testable import NucleicCore
 
 /// The composer's Here/Hydrangea destination control is shown iff `meshDispatchOfferable`, and the

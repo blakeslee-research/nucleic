@@ -12,16 +12,16 @@ import PackageDescription
 //   • a compile-time define (`NUCLEIC_STABLE/RC/BETA/CANARY/DEV`) read by NucleicApp for its build
 //     identity + warning banner (red local / yellow canary / blue beta / gold release-candidate /
 //     none stable), and by NucleicCore's `ContainerManager` to suffix non-release container names.
+//     The Hydrangea SDK manifest (hydrangea/Package.swift) maps the same variable to the same
+//     define for HydrangeaMesh's per-channel LAN port and tailnet node name — keep the two in step.
 // Branch mapping (see BUILD.md): dev builds from `dev`, canary from `canary`, beta from `staging`,
 // rc from `rc`, stable from `main`.
 // TailscaleKit (the embedded tsnet node behind the Tailnet sync transport) has no SwiftPM
 // distribution — it's an Xcode framework built from a pinned libtailscale commit by
-// scripts/build-tailscalekit.sh into third_party/TailscaleKit/ (untracked, ~100 MB). The
-// binary target is declared only when the artifact exists so a fresh clone builds without
-// Go/Xcode legwork; NucleicTailnet compiles either way (`#if canImport(TailscaleKit)`) and
-// reports "not built in" at runtime when the framework is absent.
-let tailscaleKitAvailable = FileManager.default.fileExists(
-    atPath: Context.packageDirectory + "/third_party/TailscaleKit/TailscaleKit.xcframework")
+// scripts/build-tailscalekit.sh into hydrangea/third_party/TailscaleKit/ (untracked, ~100 MB).
+// The SDK manifest declares the binary target only when the artifact exists, so a fresh clone
+// builds without Go/Xcode legwork; HydrangeaTailnet compiles either way
+// (`#if canImport(TailscaleKit)`) and reports "not built in" at runtime when it is absent.
 
 let nucleicChannel = (Context.environment["NUCLEIC_CHANNEL"] ?? "dev").lowercased()
 let (appProductName, channelDefine): (String, String) = {
@@ -57,7 +57,7 @@ let appDisableIsolationChecks: [SwiftSetting] =
 // The Linux build (docs/HYDRANGEA_RUNNER.md §9, docs/CLOUD_RUNTIME.md Phase 2): the headless
 // `nucleicd` runner host compiles for Linux with the Apple-only surface gated out — no SwiftUI
 // app or spikes, no Apple containerization (the cloud container IS the sandbox;
-// `RunSpec.container` stays nil), CryptoKit backed by swift-crypto inside NucleicProtocol.
+// `RunSpec.container` stays nil), CryptoKit backed by swift-crypto inside HydrangeaProtocol.
 // `#if os(Linux)` here runs at manifest-evaluation time on the build machine. Most Apple-only
 // *package dependencies* stay declared on Linux so dependency resolution (and Package.resolved)
 // is identical on every platform; their products are simply never linked there. The exception is
@@ -75,7 +75,7 @@ let onLinux = false
 // The Windows port (docs/WINDOWS_PORT.md): the same headless shape as the Linux leg — a
 // `nucleic-hostd` host process owns NucleicCore while a WinUI 3 renderer speaks the sync
 // protocol over loopback — so `nonDarwin` gates everything the two non-Apple platforms share:
-// no SwiftUI app / spikes / Sparkle, and NucleicProtocol's swift-crypto + NIO legs. Windows
+// no SwiftUI app / spikes / Sparkle, and HydrangeaProtocol's swift-crypto + NIO legs. Windows
 // differs from Linux in one place: it COMPILES the container-policy layer
 // (`Container/ContainerManager.swift`, retargeted onto the `SandboxEngine` protocol) because
 // the wslc broker supplies a real sandbox mechanism there, where Linux keeps the
@@ -87,16 +87,15 @@ let onWindows = false
 #endif
 let nonDarwin = onLinux || onWindows
 
-// M0 CI leg (docs/WINDOWS_PORT.md §13): `NUCLEIC_WINDOWS_PROTOCOL_ONLY=1` narrows the
-// Windows manifest to the wire layer — NucleicProtocol + its tests — because `swift test`
-// builds every declared target, and NucleicCore doesn't compile on Windows until the §12
-// item 7–9 shims land. The flag is manifest-eval-time env, like NUCLEIC_CHANNEL, and is set
-// only by `windows/build.ps1 -Target protocol` (the core leg runs WITHOUT it, so
-// the full-core gap list stays visible in CI as the expected-failing leg).
-let windowsProtocolOnly =
-    onWindows && Context.environment["NUCLEIC_WINDOWS_PROTOCOL_ONLY"] == "1"
+// The Hydrangea SDK (hydrangea/docs/HYDRANGEA_SDK_DESIGN.md §8.3), consumed from the projected
+// prefix as a path dependency. SwiftPM names the package after its directory, so every product
+// reference is `package: "hydrangea"`. Its Windows protocol-only CI leg (docs/WINDOWS_PORT.md
+// §13) lives in that manifest now (`HYDRANGEA_PROTOCOL_ONLY=1`).
+func hydrangea(_ product: String) -> Target.Dependency {
+    .product(name: product, package: "hydrangea")
+}
 
-// The iPhone app's transcript projection (pure Foundation + NucleicProtocol model
+// The iPhone app's transcript projection (pure Foundation + HydrangeaProtocol model
 // folding), compiled here as a host-testable library. The iOS app target compiles these
 // same sources directly via its file-system-synchronized group; this target exists so the
 // incremental projector's prefix-equivalence suite (a required safety net —
@@ -107,7 +106,7 @@ let windowsProtocolOnly =
 // Linux's DLL/projection CI contract (docs/WINDOWS_PORT.md §6).
 let projectionTarget: Target = .target(
     name: "NucleicRemoteProjection",
-    dependencies: ["NucleicProtocol"],
+    dependencies: [hydrangea("HydrangeaProtocol")],
     path: "ios/NucleicRemote/NucleicRemote/Views/Transcript",
     // The folder's other files are SwiftUI views compiled only by the Xcode iOS app
     // target; excluding them keeps this host-testable library building just the two
@@ -148,6 +147,14 @@ let darwinOnlyTargets: [Target] = [
             "NucleicLiveViews",
             "NucleicPowerProtocol",
             "NucleicExceptionGuard",
+            // The SDK modules the app's mesh, store and viewer surfaces name directly.
+            hydrangea("HydrangeaProtocol"),
+            hydrangea("HydrangeaRuntime"),
+            hydrangea("HydrangeaCore"),
+            hydrangea("HydrangeaMesh"),
+            hydrangea("HydrangeaContinuity"),
+            hydrangea("HydrangeaTransfer"),
+            hydrangea("HydrangeaNode"),
             .product(name: "SwiftTerm", package: "SwiftTerm"),
             // Auto-update for direct (non-App-Store) distribution. macOS-only.
             .product(name: "Sparkle", package: "Sparkle"),
@@ -204,7 +211,22 @@ let darwinOnlyTargets: [Target] = [
     .executableTarget(name: "fake-grok", dependencies: ["NucleicCore"]),
     .testTarget(
         name: "NucleicCoreTests",
-        dependencies: ["NucleicCore", "NucleicTailnet", "NucleicProjection", "NucleicLiveViews"],
+        dependencies: [
+            "NucleicCore", "NucleicProjection", "NucleicLiveViews",
+            hydrangea("HydrangeaProtocol"),
+            hydrangea("HydrangeaRuntime"),
+            hydrangea("HydrangeaTailnet"),
+            hydrangea("HydrangeaCore"),
+            hydrangea("HydrangeaMesh"),
+            hydrangea("HydrangeaContinuity"),
+            hydrangea("HydrangeaTransfer"),
+            hydrangea("HydrangeaMirror"),
+            hydrangea("HydrangeaNode"),
+            hydrangea("HydrangeaProjectionStore"),
+            // The SDK's shared test fixtures (in-memory channels, a scriptable host bridge,
+            // polling). Test targets only: no production target may depend on it.
+            hydrangea("HydrangeaTestSupport"),
+        ],
         resources: [.copy("Fixtures")],
         // The TailscaleKit binary framework is staged at the build-products root, which
         // executables reach via their default rpath but .xctest bundles do not (their
@@ -214,7 +236,15 @@ let darwinOnlyTargets: [Target] = [
     ),
     .testTarget(
         name: "NucleicAppTests",
-        dependencies: ["NucleicApp", "NucleicCore"],
+        dependencies: [
+            "NucleicApp", "NucleicCore",
+            hydrangea("HydrangeaProtocol"),
+            hydrangea("HydrangeaRuntime"),
+            hydrangea("HydrangeaCore"),
+            hydrangea("HydrangeaMesh"),
+            hydrangea("HydrangeaContinuity"),
+            hydrangea("HydrangeaNode"),
+        ],
         resources: [.copy("Fixtures")],
         // NucleicApp links Sparkle. Test bundles need to walk back from
         // Contents/MacOS/<test> to SwiftPM's products directory to find the framework.
@@ -245,7 +275,7 @@ let darwinOnlyTargets: [Target] = [
     projectionTarget,
     .testTarget(
         name: "NucleicRemoteProjectionTests",
-        dependencies: ["NucleicRemoteProjection", "NucleicProtocol"]),
+        dependencies: ["NucleicRemoteProjection", hydrangea("HydrangeaProtocol")]),
 ]
 
 // The Windows shipping surface (docs/WINDOWS_PORT.md §10): the headless hostd host and the
@@ -253,7 +283,7 @@ let darwinOnlyTargets: [Target] = [
 // contract, but its dynamic product and hostd remain Windows-only.
 let protocolCTarget: Target = .target(
     name: "NucleicProtocolC",
-    dependencies: ["NucleicProtocol", "NucleicRemoteProjection"],
+    dependencies: [hydrangea("HydrangeaProtocol"), "NucleicRemoteProjection"],
     // The C header consumed by the C# P/Invoke layer, not compiled by SwiftPM.
     exclude: ["include"],
     swiftSettings: [.define(channelDefine)])
@@ -277,14 +307,14 @@ let linuxProtocolCTargets: [Target] = onLinux ? [
         name: "NucleicProtocolCTests",
         dependencies: [
             "NucleicProtocolC",
-            "NucleicProtocol",
+            hydrangea("HydrangeaProtocol"),
             "NucleicRemoteProjection",
             .product(name: "NIOCore", package: "swift-nio"),
             .product(name: "NIOPosix", package: "swift-nio"),
         ]),
     .testTarget(
         name: "NucleicRemoteProjectionTests",
-        dependencies: ["NucleicRemoteProjection", "NucleicProtocol"]),
+        dependencies: ["NucleicRemoteProjection", hydrangea("HydrangeaProtocol")]),
 ] : []
 
 // The platform-gated list concatenations below are hoisted OUT of the `Package(...)` call:
@@ -292,27 +322,23 @@ let linuxProtocolCTargets: [Target] = onLinux ? [
 // ("unable to type-check this expression in reasonable time" — hit first on the Linux
 // toolchain), so each list gets its own explicitly-typed `let` and the call site only
 // concatenates typed arrays.
+// The wire protocol, Tailnet transport and projection store are the SDK's products now
+// (`hydrangea/Package.swift`); the iPhone client links them from that package directly.
 let coreProducts: [Product] = [
-        .library(name: "NucleicProtocol", targets: ["NucleicProtocol"]),
-        // The Tailnet transport (embedded tsnet node + fd-backed FrameChannel). A separate
-        // product because the iPhone client links it directly (NucleicCore is host-only).
-        .library(name: "NucleicTailnet", targets: ["NucleicTailnet"]),
         .library(name: "NucleicCore", targets: ["NucleicCore"]),
-        // The unified projection store (docs §10.8): NucleicProtocol-only, so the iPhone client
-        // links the same folding the host uses.
-        .library(name: "HydrangeaProjectionStore", targets: ["HydrangeaProjectionStore"]),
         .library(name: "NucleicProjection", targets: ["NucleicProjection"]),
-        // Nucleic's live-view schemas (docs/REMOTE_LIVE_VIEWS.md): NucleicProtocol-only, so the
+        // Nucleic's live-view schemas (docs/REMOTE_LIVE_VIEWS.md): HydrangeaProtocol-only, so the
         // iPhone decodes exactly what the host's producers encode.
         .library(name: "NucleicLiveViews", targets: ["NucleicLiveViews"]),
         // Headless mesh client for runner smoke tests (docs/HYDRANGEA_RUNNER.md §0.2 item 2):
         // pairs from a pairing code, dials the relay, starts a chat, answers approvals over the
-        // wire. NucleicProtocol-only, so it builds everywhere — incl. the static musl target.
+        // wire. HydrangeaProtocol-only, so it builds everywhere — incl. the static musl target.
         .executable(name: "nucleic-smoke", targets: ["nucleic-smoke"]),
         // NAT-traversal test harness (Hydrangea direct, SYNC §3.3): drives the real STUN +
-        // punch core (`NucleicProtocol/Sync/Direct`) so `scripts/nat-sim` can exercise it
-        // across simulated NATs (netns + nftables masquerade). NucleicProtocol-only, so it
-        // builds everywhere the punch core does — including inside the sim's network namespaces.
+        // punch core (`hydrangea/Sources/HydrangeaProtocol/Sync/Direct`) so `scripts/nat-sim` can
+        // exercise it across simulated NATs (netns + nftables masquerade). HydrangeaProtocol-only,
+        // so it builds everywhere the punch core does — including inside the sim's network
+        // namespaces.
         .executable(name: "nucleic-punch-harness", targets: ["nucleic-punch-harness"]),
 ]
 
@@ -336,7 +362,7 @@ let windowsOnlyProducts: [Product] = [
     // The Windows headless host (docs/WINDOWS_PORT.md §11): hostd owns AppStore + SyncHost;
     // the WinUI 3 renderer is a client over loopback.
     .executable(name: "nucleic-hostd", targets: ["nucleic-hostd"]),
-    // The renderer's protocol client (docs/WINDOWS_PORT.md §6): NucleicProtocol + the
+    // The renderer's protocol client (docs/WINDOWS_PORT.md §6): HydrangeaProtocol + the
     // transcript projection behind a flat C ABI, P/Invoked by the WinUI app.
     .library(name: "NucleicProtocolC", type: .dynamic, targets: ["NucleicProtocolC"]),
 ]
@@ -357,19 +383,24 @@ let darwinOnlyProducts: [Product] = [
 ]
 
 let packageDependencies: [Package.Dependency] = [
+        // Phase 8 cutover (hydrangea/docs/HYDRANGEA_CUTOVER_RUNBOOK.md): the SDK is consumed from
+        // the projected prefix as a path dependency; hydrangea/ stays the single source of truth.
+        .package(path: "hydrangea"),
         .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.0.0"),
         // The Noise/CBOR crypto on Linux (docs/HYDRANGEA_RUNNER.md §9): swift-crypto is the
-        // cross-platform CryptoKit — NucleicProtocol imports it only where CryptoKit is absent
-        // (`#if canImport(CryptoKit)`), and the NucleicProtocolTests Noise/enrollment vectors
-        // pin the two backends byte-for-byte. Already in the graph transitively (containerization
-        // → grpc-swift), so this adds no new resolution.
+        // cross-platform CryptoKit — HydrangeaProtocol imports it only where CryptoKit is absent
+        // (`#if canImport(CryptoKit)`), and the SDK's HydrangeaProtocolTests Noise/enrollment
+        // vectors pin the two backends byte-for-byte. NucleicMDM links it directly. Already in the
+        // graph transitively (containerization → grpc-swift), so this adds no new
+        // resolution.
         .package(url: "https://github.com/apple/swift-crypto.git", from: "3.0.0"),
         // The relay WebSocket on Linux (docs/HYDRANGEA_RUNNER.md §9): corelibs-foundation's
         // URLSessionWebSocketTask rides libcurl's experimental WS support, absent from distro
         // builds — so the runner's socket is SwiftNIO end to end (TLS via NIOSSL, HTTP/1.1
         // upgrade, RFC 6455 client framing). Darwin/iOS keep URLSessionWebSocketTask; these
-        // products are linked into NucleicProtocol on Linux only. Both packages are already in
-        // the graph transitively (containerization → grpc-swift), so this adds no resolution.
+        // products are linked into HydrangeaProtocol on Linux only (the SDK manifest declares the
+        // same packages). Both packages are already in the graph transitively (containerization →
+        // grpc-swift), so this adds no resolution.
         // Floor is 2.101.3 for WINDOWS, not for any API we call: NIOPosix didn't compile on
         // Windows before it (apple/swift-nio#3433). 2.101.2 fails three ways — `HANDLE` is an
         // opaque pointer whose `Sendable` conformance is unavailable, so `ThreadOpsWindows`
@@ -428,91 +459,29 @@ let packageDependencies: [Package.Dependency] = [
         .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.6.0"),
     ])
 
-// Pure, platform-agnostic: identifiers, the AgentEvent model, the sync wire
-// protocol (ClientMsg/HostMsg), CBOR framing, and the Noise SecureChannel.
-// No GRDB / Process / Network — compiles for macOS, iOS, Linux, and Windows alike
-// (CryptoKit on Darwin, swift-crypto elsewhere; see the swift-crypto dependency note).
-// Out-of-line because the `windowsProtocolOnly` M0 CI leg declares JUST this pair.
-let protocolTarget: Target = .target(
-            name: "NucleicProtocol",
-            dependencies: [
-                .product(
-                    name: "Crypto", package: "swift-crypto",
-                    condition: .when(platforms: [.linux, .windows])),
-                // The non-Apple relay WebSocket (RelayTransport.swift's `#else` leg) — see the
-                // swift-nio dependency note above. Windows rides the same NIO leg as Linux
-                // (docs/WINDOWS_PORT.md §4.1).
-                .product(
-                    name: "NIOCore", package: "swift-nio",
-                    condition: .when(platforms: [.linux, .windows])),
-                .product(
-                    name: "NIOPosix", package: "swift-nio",
-                    condition: .when(platforms: [.linux, .windows])),
-                .product(
-                    name: "NIOHTTP1", package: "swift-nio",
-                    condition: .when(platforms: [.linux, .windows])),
-                .product(
-                    name: "NIOWebSocket", package: "swift-nio",
-                    condition: .when(platforms: [.linux, .windows])),
-                .product(
-                    name: "NIOFoundationCompat", package: "swift-nio",
-                    condition: .when(platforms: [.linux, .windows])),
-                .product(
-                    name: "NIOSSL", package: "swift-nio-ssl",
-                    condition: .when(platforms: [.linux, .windows])),
-            ],
-            linkerSettings: [
-                // Sync/Direct is hand-rolled BSD sockets (DirectSocketShim.swift). On Windows
-                // that means Winsock, and interface enumeration has no getifaddrs equivalent —
-                // it goes through GetAdaptersAddresses, which lives in the IP Helper API.
-                .linkedLibrary("ws2_32", .when(platforms: [.windows])),
-                .linkedLibrary("iphlpapi", .when(platforms: [.windows])),
-            ])
-
-let protocolTestsTarget: Target = .testTarget(
-    name: "NucleicProtocolTests",
-    dependencies: ["NucleicProtocol"])
-
-// The unified projection store: schema-blind folding of wire DTOs into lineage, project pools,
-// connectivity and approval buckets. Foundation + NucleicProtocol only, so every platform the
-// protocol reaches — including iOS — can link it.
-let projectionStoreTarget: Target = .target(
-    name: "HydrangeaProjectionStore",
-    dependencies: ["NucleicProtocol"])
-
-let projectionStoreTestsTarget: Target = .testTarget(
-    name: "HydrangeaProjectionStoreTests",
-    dependencies: ["HydrangeaProjectionStore", "NucleicProtocol"])
-
 // Nucleic-owned facet schemas, app messages, readiness, and viewer overlays. This stays
 // cross-platform and below NucleicCore; the product fold is added in the following step.
 let nucleicProjectionTarget: Target = .target(
     name: "NucleicProjection",
-    dependencies: ["NucleicProtocol", "HydrangeaProjectionStore"])
+    dependencies: [hydrangea("HydrangeaProtocol"), hydrangea("HydrangeaProjectionStore")])
 
 let nucleicProjectionTestsTarget: Target = .testTarget(
     name: "NucleicProjectionTests",
-    dependencies: ["NucleicProjection", "NucleicProtocol", "HydrangeaProjectionStore"])
+    dependencies: [
+        "NucleicProjection", hydrangea("HydrangeaProtocol"), hydrangea("HydrangeaProjectionStore"),
+    ])
 
 // Nucleic's live-view wire schemas and blob codec (docs/REMOTE_LIVE_VIEWS.md §5–§6).
-// NucleicProtocol-only: the host's producers and every viewer, iOS included, share it.
+// HydrangeaProtocol-only: the host's producers and every viewer, iOS included, share it.
 let nucleicLiveViewsTarget: Target = .target(
     name: "NucleicLiveViews",
-    dependencies: ["NucleicProtocol"])
+    dependencies: [hydrangea("HydrangeaProtocol")])
 
 let nucleicLiveViewsTestsTarget: Target = .testTarget(
     name: "NucleicLiveViewsTests",
-    dependencies: ["NucleicLiveViews", "NucleicProtocol"])
+    dependencies: ["NucleicLiveViews", hydrangea("HydrangeaProtocol")])
 
 let crossPlatformTargets: [Target] = [
-        protocolTarget,
-        // The Tailnet sync transport (SYNC_PROTOCOL §3): an embedded tsnet node
-        // (TailscaleKit) plus the fd-backed FrameChannel both sides speak over it. Compiles
-        // for macOS (host listener) and iOS (phone dialer) alike; when the TailscaleKit
-        // artifact is absent the module still builds and `TailnetSupport.isBuiltIn` is false.
-        .target(
-            name: "NucleicTailnet",
-            dependencies: ["NucleicProtocol"] + (tailscaleKitAvailable ? ["TailscaleKit"] : [])),
         // The host-side MDM plane (docs/MACOS_VM_MDM.md), factored out of NucleicCore so it
         // builds and tests in **isolation** — pure Swift + crypto/ASN.1, no Virtualization or
         // containerization — which is what makes `swift test --filter NucleicMDMTests` fast. The
@@ -534,12 +503,22 @@ let crossPlatformTargets: [Target] = [
         .target(
             name: "NucleicCore",
             dependencies: [
-                "NucleicProtocol",
-                "NucleicTailnet",
+                // The Hydrangea SDK: wire protocol, Tailnet transport, and the mesh, durability,
+                // continuity, transfer, mirror and node layers the app embeds, and the agent-runtime
+                // port the backends implement (re-exported by ProtocolExports.swift).
+                hydrangea("HydrangeaProtocol"),
+                hydrangea("HydrangeaRuntime"),
+                hydrangea("HydrangeaTailnet"),
+                hydrangea("HydrangeaCore"),
+                hydrangea("HydrangeaMesh"),
+                hydrangea("HydrangeaContinuity"),
+                hydrangea("HydrangeaTransfer"),
+                hydrangea("HydrangeaMirror"),
+                hydrangea("HydrangeaNode"),
                 "NucleicMDM",
                 // Unified projection (SDK design §10): the schema-blind row/content stores and the
                 // product fold the app's viewer surfaces read instead of deriving rows themselves.
-                "HydrangeaProjectionStore",
+                hydrangea("HydrangeaProjectionStore"),
                 "NucleicProjection",
                 // Live-view schemas (docs/REMOTE_LIVE_VIEWS.md): the host's producers encode them.
                 "NucleicLiveViews",
@@ -581,9 +560,10 @@ let crossPlatformTargets: [Target] = [
             // Non-Darwin platforms compile NucleicCore without the Apple-framework surfaces: the
             // containerization sandbox engine + macOS-VM engine (stub actors in
             // LinuxSupport.swift keep the shared signatures compiling; the pure value/spec
-            // files — MacVMSpec/MacVMSurface/MacVMPackage/CommandInterceptor — stay) and the
-            // Network.framework LAN transport (a runner listens relay/tailnet-first;
-            // docs/HYDRANGEA_RUNNER.md §9). Linux additionally drops the container-policy layer
+            // files — MacVMSpec/MacVMSurface/MacVMPackage/CommandInterceptor — stay). (The
+            // Network.framework LAN transport is the SDK's now; HydrangeaMesh gates it with
+            // `#if canImport(Network)` — a runner listens relay/tailnet-first,
+            // docs/HYDRANGEA_RUNNER.md §9.) Linux additionally drops the container-policy layer
             // (`Container/ContainerManager.swift` — the LinuxSupport.swift stub is the Linux
             // story), which Windows KEEPS: there the manager compiles against the platform-
             // neutral `SandboxEngine` protocol and the wslc broker supplies the mechanism
@@ -595,35 +575,25 @@ let crossPlatformTargets: [Target] = [
             // local-dev build's containers don't collide with a release's on the shared on-disk
             // container store (ContainerEngine.defaultStorageRoot). Same define NucleicApp's banner uses.
             swiftSettings: [.define(channelDefine)]),
-        .executableTarget(name: "nucleic-smoke", dependencies: ["NucleicProtocol"]),
-        .executableTarget(name: "nucleic-punch-harness", dependencies: ["NucleicProtocol"]),
-        protocolTestsTarget,
-        projectionStoreTarget,
-        projectionStoreTestsTarget,
+        .executableTarget(name: "nucleic-smoke", dependencies: [hydrangea("HydrangeaProtocol")]),
+        .executableTarget(
+            name: "nucleic-punch-harness", dependencies: [hydrangea("HydrangeaProtocol")]),
         nucleicProjectionTarget,
         nucleicProjectionTestsTarget,
         nucleicLiveViewsTarget,
         nucleicLiveViewsTestsTarget,
-        // Hydrangea's shard/crypto suites (docs/HYDRANGEA_SHARDING.md §16), split out of the
-        // Darwin-only NucleicCoreTests because phase acceptance requires them green on macOS
-        // AND Linux (the frozen vectors pin CryptoKit and swift-crypto byte-for-byte).
-        .testTarget(
-            name: "NucleicHydrangeaTests",
-            dependencies: ["NucleicCore"],
-            exclude: ["Node/Fixtures"]
-        ),
 ]
 
 let package = Package(
     name: "Nucleic",
-    // NucleicProtocol (the shared sync wire layer) must build for iOS too — that's what the
-    // NucleicRemote iPhone client links. The host-only targets (NucleicCore/App/spike) use
+    // NucleicLiveViews (with the SDK's HydrangeaProtocol under it) must build for iOS too — the
+    // NucleicRemote iPhone client links it. The host-only targets (NucleicCore/App/spike) use
     // macOS-only APIs and are simply never built for iOS.
     //
     // macOS floor is 27: the app depends on macOS 27-only features. (The container sandbox is also
     // built directly on Apple's `containerization` framework, whose in-process vmnet networking
     // requires macOS 26 + Apple silicon — comfortably below our 27 floor.) `containerization` is a
-    // dependency of NucleicCore ONLY (never of the iOS-linked NucleicProtocol), so the iOS build
+    // dependency of NucleicCore ONLY (never of the iOS-linked HydrangeaProtocol), so the iOS build
     // resolves the package graph but never compiles it.
     //
     // iOS floor is 18.1: TailscaleKit ships with an 18.1 minimum (its `state()` methods use
@@ -631,23 +601,14 @@ let package = Package(
     // SwiftPM has no per-target floors, so the iOS-linked targets rise with it. Every device
     // that runs iOS 17 also runs 18.1, so this drops no hardware — only stale installs.
     platforms: [.macOS("27.0"), .iOS("18.1")],
-    products: windowsProtocolOnly
-        ? [.library(name: "NucleicProtocol", targets: ["NucleicProtocol"])]
-        : coreProducts
-            + (onWindows ? windowsOnlyProducts : nonWindowsProducts)
-            + (nonDarwin ? [] : darwinOnlyProducts),
+    products: coreProducts
+        + (onWindows ? windowsOnlyProducts : nonWindowsProducts)
+        + (nonDarwin ? [] : darwinOnlyProducts),
     dependencies: packageDependencies,
-    targets: windowsProtocolOnly
-        ? [protocolTarget, protocolTestsTarget]
-        : crossPlatformTargets
-            + (nonDarwin ? [] : darwinOnlyTargets)
-            + linuxProtocolCTargets
-            + (onWindows ? windowsOnlyTargets : nonWindowsTargets)
-            + (tailscaleKitAvailable
-                ? [.binaryTarget(
-                    name: "TailscaleKit",
-                    path: "third_party/TailscaleKit/TailscaleKit.xcframework")]
-                : [])
+    targets: crossPlatformTargets
+        + (nonDarwin ? [] : darwinOnlyTargets)
+        + linuxProtocolCTargets
+        + (onWindows ? windowsOnlyTargets : nonWindowsTargets)
 )
 
 // NucleicCore's per-platform `exclude` list (hoisted out of the target declaration for the
@@ -686,8 +647,6 @@ func computeNucleicCoreExcludes() -> [String] {
         "MacVM/MacVMEngine+ShellDrain.swift",
         "MacVM/MacVMExecChannel.swift",
         "MacVM/MacVMManager.swift",
-        "Sync/LANTransport.swift", "Sync/LANBrowser.swift",
-        "Sync/LANAddress.swift", "Sync/MeshPathMonitor.swift",
     ]
     let windowsOnlyDirs = ["Windows", "Container/Windows"]
     if onWindows { return appleOnlyEngineFiles }

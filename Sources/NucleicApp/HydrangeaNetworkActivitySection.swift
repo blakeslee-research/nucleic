@@ -1,6 +1,8 @@
 import SwiftUI
 import NucleicCore
-import NucleicProtocol
+import HydrangeaProtocol
+import HydrangeaContinuity
+import HydrangeaNode
 
 /// Settings ▸ Hydrangea ▸ Diagnostics — the **Network activity** viewer: what this Mac is
 /// exchanging with its peers, read three ways over the same `HydrangeaNetworkActivity` model —

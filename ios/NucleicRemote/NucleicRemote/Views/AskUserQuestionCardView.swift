@@ -1,5 +1,5 @@
 import SwiftUI
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Answer UI for Claude Code's built-in `AskUserQuestion` tool — the mobile mirror of
 /// the Mac's `AskUserQuestionBar`. Unlike a permission gate, this *collects* the user's

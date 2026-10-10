@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 // On Linux, URLSession (the relay REST leg) lives in FoundationNetworking.
 #if canImport(FoundationNetworking)

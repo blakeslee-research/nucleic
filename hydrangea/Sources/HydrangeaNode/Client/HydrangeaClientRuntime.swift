@@ -6,7 +6,7 @@ import HydrangeaMirror
 
 /// Permanent transfer transport. It binds directly to the currently committed node client and
 /// never calls through the legacy selector helper.
-actor HydrangeaNodeTransferTransport: HydrangeaTransferTransport {
+public actor HydrangeaNodeTransferTransport: HydrangeaTransferTransport {
     private struct Generation {
         let id: UInt64
         let runtime: any HydrangeaPeerClientRuntime
@@ -14,6 +14,8 @@ actor HydrangeaNodeTransferTransport: HydrangeaTransferTransport {
 
     private var generation: Generation?
     private var openGenerations: [String: Generation] = [:]
+
+    public init() {}
 
     func install(runtime: any HydrangeaPeerClientRuntime, generationID: UInt64) {
         generation = Generation(id: generationID, runtime: runtime)
@@ -29,7 +31,7 @@ actor HydrangeaNodeTransferTransport: HydrangeaTransferTransport {
         }
     }
 
-    func openChannel(to deviceID: String) async -> (any TransferChannel)? {
+    package func openChannel(to deviceID: String) async -> (any TransferChannel)? {
         if let stale = openGenerations.removeValue(forKey: deviceID) {
             await stale.runtime.closeTransferChannel(to: deviceID)
         }
@@ -52,7 +54,7 @@ actor HydrangeaNodeTransferTransport: HydrangeaTransferTransport {
         return channel
     }
 
-    func closeTransferChannel(to deviceID: String) async {
+    package func closeTransferChannel(to deviceID: String) async {
         guard let opened = openGenerations.removeValue(forKey: deviceID) else { return }
         await opened.runtime.closeTransferChannel(to: deviceID)
     }
@@ -516,9 +518,17 @@ private struct HydrangeaLivePeerClientRuntime: HydrangeaPeerClientRuntime {
 
 /// What one ranking pass learned from candidates' own heads replies for a pin: the applied-pin
 /// proof (who has it checked out) and shard residency (who already holds its content).
-struct HydrangeaPinPlacementEvidence: Sendable, Equatable {
-    var held: [String: MeshDispatchScorer.HeldPinnedState] = [:]
-    var residency: [String: MeshDispatchScorer.ShardResidency] = [:]
+public struct HydrangeaPinPlacementEvidence: Sendable, Equatable {
+    public var held: [String: MeshDispatchScorer.HeldPinnedState] = [:]
+    public var residency: [String: MeshDispatchScorer.ShardResidency] = [:]
+
+    public init(
+        held: [String: MeshDispatchScorer.HeldPinnedState] = [:],
+        residency: [String: MeshDispatchScorer.ShardResidency] = [:]
+    ) {
+        self.held = held
+        self.residency = residency
+    }
 }
 
 extension HydrangeaNode {
@@ -526,7 +536,7 @@ extension HydrangeaNode {
     /// residency both come from the one reply. Only hosts with no fresh reply are probed, and one
     /// three-second deadline covers the whole pass so ranking cannot fan latency out with the
     /// number of candidates.
-    func pinPlacementEvidence(
+    public func pinPlacementEvidence(
         for pin: HydrangeaMaterializationPin, hostIDs: Set<String>
     ) async -> HydrangeaPinPlacementEvidence {
         guard let committed = currentCommittedClient() else { return .init() }
@@ -770,7 +780,7 @@ struct HydrangeaPathMonitorFactory: Sendable {
 }
 
 /// Private app migration ports for data ownership that intentionally remains outside 2b.
-protocol HydrangeaNodeCastMigrationPort: Sendable {
+public protocol HydrangeaNodeCastMigrationPort: Sendable {
     func subscriptionCursors() async -> [CastCursor]
     func runnerPresenceSnapshot() async -> [String: RunnerPresence]
     func publishRunnerPresence(_ presence: RunnerPresence) async
@@ -781,7 +791,7 @@ protocol HydrangeaNodeCastMigrationPort: Sendable {
     func ingest(_ event: PeerClient.PeerCastEvent, from deviceID: String) async
 }
 
-protocol HydrangeaNodeRevertMigrationPort: Sendable {
+public protocol HydrangeaNodeRevertMigrationPort: Sendable {
     func apply(
         sessionID: SessionID,
         throughSeq: UInt64,
@@ -810,20 +820,20 @@ private struct HydrangeaNoopNodeRevertMigrationPort: HydrangeaNodeRevertMigratio
     ) async {}
 }
 
-struct HydrangeaNodeClientDependencies: Sendable {
+public struct HydrangeaNodeClientDependencies: Sendable {
     var peerRuntimeFactory: HydrangeaPeerRuntimeFactory = .live
     var discoveryFactory: HydrangeaLANDiscoveryFactory = .live
     var pathMonitorFactory: HydrangeaPathMonitorFactory = .live
-    var intelligenceProfile: IntelligenceWorkerProfile?
-    var castMigrationPort: any HydrangeaNodeCastMigrationPort =
+    public var intelligenceProfile: IntelligenceWorkerProfile?
+    public var castMigrationPort: any HydrangeaNodeCastMigrationPort =
         HydrangeaNoopNodeCastMigrationPort()
-    var revertMigrationPort: any HydrangeaNodeRevertMigrationPort =
+    public var revertMigrationPort: any HydrangeaNodeRevertMigrationPort =
         HydrangeaNoopNodeRevertMigrationPort()
     /// Borrowed, never constructed (HYDRANGEA_SDK_DESIGN §3.2): the app owns the single
     /// `TranscriptMirrorStore` for the process lifetime and hands it in only when the node is to
     /// own mirroring. `nil` — the default — means no mirror policy is constructed for the
     /// generation at all, so mirroring stays exactly where it is.
-    var mirrorStore: TranscriptMirrorStore?
+    public var mirrorStore: TranscriptMirrorStore?
 
-    static let live = HydrangeaNodeClientDependencies()
+    public static let live = HydrangeaNodeClientDependencies()
 }

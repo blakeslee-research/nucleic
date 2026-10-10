@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaMesh
 
 /// App/MDM persistence facade for routed DNS-SD discovery. Environment values take precedence
 /// over `UserDefaults`; the default mode is explicitly off.
