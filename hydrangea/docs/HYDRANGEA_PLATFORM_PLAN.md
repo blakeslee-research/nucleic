@@ -182,10 +182,10 @@ test and the sudden-death drill on a real drill mesh remain.
 
 | Item | Size | Status |
 |---|---|---|
-| A1 `HydrangeaRuntime` port | M | in progress (steps 1–5 landed 2026-10-09; adapters left) |
+| A1 `HydrangeaRuntime` port | M | done 2026-10-09 |
 | A2 Backends become plugins | XL | todo |
 | A3 Approvals and session control in the SDK | M | todo |
-| A4 Step boundaries | M | todo |
+| A4 Step boundaries | M | landed 2026-10-09 (adapters behind default-off flags) |
 | A5 Resume from a step | M (XL with fallback) | blocked (F4) |
 
 **A1 `HydrangeaRuntime` port.** Move the `AgentBackend` protocol (`Sources/NucleicCore/Backend.swift`),
@@ -202,8 +202,18 @@ accessors, so call sites are unchanged), and the host port: approvals plus polic
 workspace exec, tool endpoint, process supervision, and a sixth edit-gate concern for lock
 arbitration. There is no step sink: per the owner's A4 decision, step markers are `AgentEvent`
 kinds. `SandboxMode` moved to `HydrangeaProtocol` for the A4 checkpoint. `FakeRuntimeHost` and a
-shared `RuntimePortContract` are in TestSupport. Left: the Nucleic adapters other than approvals
-(checklist step 6).
+shared `RuntimePortContract` are in TestSupport.
+
+*Done 2026-10-09 (uncommitted).* Step 6 closed the item: every concern has a Nucleic adapter
+(credentials over the Claude broker and host Codex login, workspace exec over `ProcessHost` and the
+container control plane, the tool endpoint over `ApprovalServerRegistry`/`MCPApprovalServer`, process
+supervision over `ProcessStallMonitor`, the edit gate as a `ConflictCoordinator` conformance) and
+`NucleicRuntimeHost` composes them; `AppStore` builds one at init, which covers the app and
+`nucleicd`. No behavior change: backends keep their direct calls until A2, and the shared contract runs
+against every adapter and the composed host as well as `FakeRuntimeHost`. A2 must pass the backend
+factory's shared `ApprovalServerRegistry` into the host (it has its own until then) and move the
+platform tools behind the lease. Outcomes and deviations:
+[HYDRANGEA_RUNTIME_PORT.md §7.4](HYDRANGEA_RUNTIME_PORT.md#74-step-6-the-nucleic-adapters-and-the-composed-host).
 
 **A2 Backends become plugins.** The largest refactor in the plan. Move Claude, Codex, Grok and ACP
 into `hydrangea/Plugins/*` targets. Move or put behind ports their dependencies: `MCPApprovalServer`,
@@ -220,6 +230,21 @@ through the existing hook/approval path; Codex: item started/completed events). 
 session, turn, step index, backend session ID and native-transcript position, pending tool call,
 pending approvals, worktree pin.
 
+*Status 2026-10-09 (landed, uncommitted).* Record:
+[HYDRANGEA_RUNTIME_PORT.md §4.5](HYDRANGEA_RUNTIME_PORT.md#45-what-landed-2026-10-09). `stepStarted`
+/ `stepCompleted` are new `AgentEvent` kinds, gated by the additive Hello capability
+`canReceiveStepEvents`: `ConnectionHandler` downconverts them to `raw` at the same seq for a client
+that did not advertise it, so older decoders never see the tags and mirror fetches stay
+seq-contiguous. `AgentStepCheckpoint` (v1) is in `HydrangeaProtocol` with its own corpus,
+`hydrangea/fixtures/runtime-checkpoint/v1/`; `protocol-abi` bytes did not change. `AgentBackend`
+gained `supportsStepBoundaries`, `pauseAtNextStep()` and `resume(at:spec:)` (A5's), defaulting to
+unsupported. Claude's boundary is a PreToolUse http hook answering `defer`; Codex app-server's is
+the `function_call_output` record in the tailed rollout. Both adapters sit behind
+`Configuration.stepBoundaries`, **default off**: B2 turns them on after a real-CLI Darwin
+end-to-end, since both mechanisms are CLI-version coupled (Claude 2.1.293, codex-cli 0.161.0).
+Nothing calls `pauseAtNextStep()` yet, and the host's handling of a run that ends paused (no
+`runFinished`) is B2's.
+
 **A5 Resume from a step.** `resume(at: AgentStepCheckpoint)`. If F4 shows a backend can't resume
 mid-turn natively, that backend gets a Hydrangea-native loop. This is the main schedule risk.
 
@@ -229,7 +254,7 @@ mid-turn natively, that backend gets a Hydrangea-native loop. This is the main s
 
 | Item | Size | Status |
 |---|---|---|
-| B1 Evacuation E1–E2 | M | todo |
+| B1 Evacuation E1–E2 | M | in progress (pure-SDK wave landed; sensing, sweep, app open) |
 | B2 Live moves v1: step-boundary handoff | L | todo |
 | B3 Evacuation E4 | M | todo |
 | B4 Failover control plane and detection tiers | L | todo |
@@ -244,6 +269,19 @@ A `HydrangeaHostCondition` source per platform (macOS IOPS/clamshell/power notif
 UPower/logind; Windows power broadcasts); the R8 presence fields plus the pulled-forward
 `failureDomain` field (E-a); manual "Evacuate this Mac" for quiescent sessions, with the bulk
 hand-off rebuilt on it.
+
+*Status 2026-10-09 (in progress).* Implementation plan:
+[HYDRANGEA_EVACUATION_B1_PLAN](HYDRANGEA_EVACUATION_B1_PLAN.md). The pure-SDK half has landed:
+the `HydrangeaHostCondition` model, its hysteresis and the `HydrangeaHostConditionSource`
+protocol (`HydrangeaProtocol/Evacuation`); the R8 presence fields plus `hostStrain` (owner-approved
+2026-10-09) and `failureDomain`, absent from the wire when default; the `departing`, low-battery
+and strain gates shared by dispatch, rebalance and refuge choice; R6 refuge ranking and the pure
+evacuation planner with R13 reasons (`HydrangeaNode/Evacuation`); the node's condition
+subscription and presence overlay; the drill overlay over the real source; and the
+`manualEvacuation` drill capability (`evacuation` now means B3's automatic triggers). Still open:
+the `HydrangeaHostSensing` target (Linux, Darwin, Windows), the evacuation sweep and ledger (N2),
+the `TransferOffer` evacuation context (N3), the two node settings, the remaining drill scenarios
+(D1), and the app (A1–A3).
 
 **B2 Live moves v1: step-boundary handoff.** The source pauses at the next step. The 2PC carries
 the checkpoint (an additive `TransferOffer` context) plus the uncommitted worktree. The destination
