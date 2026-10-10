@@ -2,12 +2,7 @@ import Foundation
 
 /// Simulated host-condition fields over time (AGENT_EVACUATION R19.2): an overlay, not a
 /// replacement. A field the drill has not set has no value here, and the host's real value passes
-/// through.
-///
-/// TODO(B1 HydrangeaHostCondition): `HydrangeaHostCondition` (R2) does not exist yet. When it
-/// lands, add `apply(to condition:at:)` here, overriding the condition field by field from
-/// `values(at:)` and folding `transition` into its `pendingTransition`. Until then the overlay is
-/// observable only through `values(at:)`, and no node behaviour reads it.
+/// through. `apply(to:at:)` lays it over a real `HydrangeaHostCondition` (R2).
 public struct HydrangeaDrillConditionOverlay: Sendable, Equatable {
     public struct PendingTransition: Sendable, Equatable {
         public var kind: HydrangeaDrillTransition
@@ -105,5 +100,35 @@ public struct HydrangeaDrillConditionOverlay: Sendable, Equatable {
     public func transitionDue(at date: Date) -> PendingTransition? {
         guard let transition, date >= transition.deadline else { return nil }
         return transition
+    }
+
+    /// `condition` with every field the drill sets at `date` overridden, and every other field at
+    /// its real value (R19.2). The announced transition becomes `pendingTransition`, keeping its
+    /// deadline. A value that fails ``HydrangeaDrillConditionField/accepts(_:)`` is ignored, so
+    /// the real value passes through rather than anything trapping.
+    public func apply(
+        to condition: HydrangeaHostCondition, at date: Date
+    ) -> HydrangeaHostCondition {
+        var result = condition
+        for (field, value) in values(at: date) where field.accepts(value) {
+            switch (field, value) {
+            case (.power, .text(let text)): result.power = HydrangeaPowerSource(rawValue: text)
+            case (.lid, .text(let text)): result.lid = HydrangeaLidState(rawValue: text)
+            case (.thermal, .text(let text)): result.thermal = HydrangeaThermalState(rawValue: text)
+            case (.batteryPercent, .number(let number)): result.batteryPercent = number
+            case (.minutesRemaining, .number(let number)): result.minutesRemaining = number
+            case (.lowPowerMode, .bool(let flag)): result.lowPowerMode = flag
+            case (.networkExpensive, .bool(let flag)): result.networkExpensive = flag
+            case (.networkConstrained, .bool(let flag)): result.networkConstrained = flag
+            case (.diskCriticallyLow, .bool(let flag)): result.diskCriticallyLow = flag
+            default: break
+            }
+        }
+        if let transition {
+            result.pendingTransition = HydrangeaHostTransition(
+                kind: HydrangeaHostTransition.Kind(rawValue: transition.kind.rawValue),
+                deadline: transition.deadline)
+        }
+        return result
     }
 }

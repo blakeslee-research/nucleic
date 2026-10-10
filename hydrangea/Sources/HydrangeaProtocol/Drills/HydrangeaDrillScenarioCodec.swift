@@ -193,6 +193,19 @@ public extension HydrangeaDrillScenario {
         case .promoted:
             guard expectation.role != nil, let within = expectation.withinSeconds, within > 0
             else { throw invalid("promoted needs a role and withinSeconds") }
+        case .presenceShows:
+            let presenceFields: Set<String> = [
+                "powerSource", "batteryBucket", "alwaysOn", "hostStrain", "failureDomain",
+                "drill", "departing",
+            ]
+            guard expectation.role != nil, let field = expectation.field,
+                  presenceFields.contains(field), expectation.value != nil
+            else { throw invalid("presenceShows needs a role, a presence field and a value") }
+        case .noDispatchTo:
+            guard expectation.role != nil else { throw invalid("needs a role") }
+            if let within = expectation.withinSeconds, within <= 0 {
+                throw invalid("noDispatchTo needs a positive withinSeconds")
+            }
         }
     }
 }

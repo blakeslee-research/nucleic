@@ -842,6 +842,125 @@ import Testing
                 + "444546")
     }
 
+    // MARK: - Evacuation presence fields (AGENT_EVACUATION R8, platform plan B1, 2026-10-09)
+
+    private static let evacuationPresence = RunnerPresence(
+        hostName: "Laptop", kind: .mac, canRunAgents: true, acceptsMeshDispatch: true,
+        activeSessionCount: 1, backends: [], projects: [], updatedAt: date,
+        powerSource: .battery, batteryBucket: .low, alwaysOn: true,
+        hostStrain: [.lowPowerMode], failureDomain: "home",
+        drill: HydrangeaDrillID(rawValue: "drill-1"),
+        departing: HydrangeaDeparture(
+            reason: .userRequested, deadline: date + 60,
+            evacuationID: HydrangeaEvacuationID(rawValue: "evac-1"),
+            strandedSessionIDs: [SessionID(rawValue: "s-1")]))
+
+    @Test func evacuationRunnerPresenceIsSeparatelyPinned() throws {
+        try Self.expectPinned(
+            Self.evacuationPresence,
+            json: #"{"acceptsMeshDispatch":true,"activeSessionCount":1,"alwaysOn":true,"backends":[],"batteryBucket":"low","canCreateProjects":false,"canRunAgents":true,"departing":{"deadline":1294.5,"evacuationID":"evac-1","reason":"userRequested","strandedSessionIDs":["s-1"]},"drill":"drill-1","failureDomain":"home","hostName":"Laptop","hostStrain":["lowPowerMode"],"kind":"mac","powerSource":"battery","projects":[],"updatedAt":1234.5}"#,
+            cborHex: "b0646b696e64636d6163656472696c6c676472696c6c2d3168616c776179734f6ef568626163"
+                + "6b656e64738068686f73744e616d65664c6170746f706870726f6a6563747380696465706172"
+                + "74696e67a466726561736f6e6d7573657252657175657374656468646561646c696e65fb4094"
+                + "3a00000000006c65766163756174696f6e494466657661632d3172737472616e646564536573"
+                + "73696f6e4944738163732d3169757064617465644174fb40934a00000000006a686f73745374"
+                + "7261696e816c6c6f77506f7765724d6f64656b706f776572536f757263656762617474657279"
+                + "6c63616e52756e4167656e7473f56d626174746572794275636b6574636c6f776d6661696c75"
+                + "7265446f6d61696e64686f6d657163616e43726561746550726f6a65637473f4726163746976"
+                + "6553657373696f6e436f756e740173616363657074734d6573684469737061746368f5")
+    }
+
+    @Test func defaultEvacuationFieldsStayOffTheWire() throws {
+        // A card overlaid with the default fields is the card it was, byte for byte.
+        let plain = RunnerPresence(
+            hostName: "Laptop", kind: .mac, canRunAgents: true, acceptsMeshDispatch: true,
+            activeSessionCount: 1, backends: [], projects: [], updatedAt: Self.date)
+        let overlaid = plain.overlaying(HydrangeaPresenceConditionFields(powerSource: .unknown))
+        for wireDialect in HydrangeaWireDialect.allCases {
+            let json = String(
+                decoding: try ProtocolJSON.encode(overlaid, wireDialect: wireDialect),
+                as: UTF8.self)
+            for key in [
+                "powerSource", "batteryBucket", "alwaysOn", "hostStrain", "failureDomain",
+                "drill", "departing",
+            ] {
+                #expect(!json.contains(key), "\(key) in \(json)")
+            }
+            #expect(try ProtocolJSON.encode(overlaid, wireDialect: wireDialect)
+                == ProtocolJSON.encode(plain, wireDialect: wireDialect))
+            #expect(try CBOREncoder(wireDialect: wireDialect).encode(overlaid)
+                == CBOREncoder(wireDialect: wireDialect).encode(plain))
+        }
+        // And pre-B1 bytes decode with every field at its default.
+        let decoded = try ProtocolJSON.decode(
+            RunnerPresence.self, from: ProtocolJSON.encode(plain))
+        #expect(decoded.conditionFields == HydrangeaPresenceConditionFields())
+    }
+
+    @Test func runnerPresenceEvacuationFieldsTolerateUnknownsAndMalformed() throws {
+        let presence = try ProtocolJSON.decode(RunnerPresence.self, from: Data(#"""
+            {"hostName":"Laptop","kind":"mac","canRunAgents":true,"acceptsMeshDispatch":true,
+            "activeSessionCount":1,"backends":[],"projects":[],"canCreateProjects":false,
+            "updatedAt":1234.5,"powerSource":"fuelCell","batteryBucket":"nearlyEmpty",
+            "alwaysOn":"yes","hostStrain":["melting","lowPowerMode","lowPowerMode"],
+            "failureDomain":"Home Office!","departing":{"reason":"userRequested"}}
+            """#.utf8))
+        #expect(presence.hostName == "Laptop")
+        // An unknown power source is unknown, and is not carried.
+        #expect(presence.powerSource == nil)
+        // An unknown bucket and an unknown strain decode as themselves, and gate nothing.
+        #expect(presence.batteryBucket?.rawValue == "nearlyEmpty")
+        #expect(presence.hostStrain.map(\.rawValue) == ["lowPowerMode", "melting"])
+        // Malformed values cost only their own field.
+        #expect(presence.alwaysOn == false)
+        #expect(presence.failureDomain == nil)
+        #expect(presence.departing == nil)
+        // A strain this build does not know is no strain.
+        let unknownOnly = try ProtocolJSON.decode(RunnerPresence.self, from: Data(#"""
+            {"hostName":"Laptop","kind":"mac","hostStrain":["melting"],"powerSource":"battery",
+            "batteryBucket":"nearlyEmpty"}
+            """#.utf8))
+        #expect(!unknownOnly.isStrained)
+        #expect(!unknownOnly.isOnLowBattery)
+    }
+
+    @Test func failureDomainIsNormalizedOnBothEncodeAndDecode() throws {
+        #expect(HydrangeaFailureDomain.normalized("  Office-SF ") == "office-sf")
+        #expect(HydrangeaFailureDomain.normalized("aws/us-east-1") == "aws/us-east-1")
+        #expect(HydrangeaFailureDomain.normalized("rack_2.b") == "rack_2.b")
+        #expect(HydrangeaFailureDomain.normalized("") == nil)
+        #expect(HydrangeaFailureDomain.normalized("   ") == nil)
+        #expect(HydrangeaFailureDomain.normalized("home office") == nil)
+        #expect(HydrangeaFailureDomain.normalized("café") == nil)
+        #expect(HydrangeaFailureDomain.normalized(String(repeating: "a", count: 64)) != nil)
+        #expect(HydrangeaFailureDomain.normalized(String(repeating: "a", count: 65)) == nil)
+        let presence = RunnerPresence(
+            hostName: "Runner", kind: .cloud, canRunAgents: true, acceptsMeshDispatch: true,
+            activeSessionCount: 0, backends: [], projects: [], updatedAt: Self.date,
+            failureDomain: " AWS/US-East-1 ")
+        #expect(presence.failureDomain == "aws/us-east-1")
+        let decoded = try ProtocolJSON.decode(RunnerPresence.self, from: Data(#"""
+            {"hostName":"Runner","kind":"cloud","failureDomain":"  Home  "}
+            """#.utf8))
+        #expect(decoded.failureDomain == "home")
+    }
+
+    /// R17: presence carries buckets, never a percentage or a time left.
+    @Test func presenceFixtureCarriesNoPercentage() throws {
+        let pattern = try NSRegularExpression(pattern: "percent|minutes", options: .caseInsensitive)
+        for wireDialect in HydrangeaWireDialect.allCases {
+            let json = String(
+                decoding: try ProtocolJSON.encode(Self.evacuationPresence, wireDialect: wireDialect),
+                as: UTF8.self)
+            #expect(pattern.firstMatch(
+                in: json, range: NSRange(json.startIndex..., in: json)) == nil)
+            let cbor = try CBOREncoder(wireDialect: wireDialect).encode(Self.evacuationPresence)
+            let text = String(decoding: cbor, as: UTF8.self)
+            #expect(pattern.firstMatch(
+                in: text, range: NSRange(text.startIndex..., in: text)) == nil)
+        }
+    }
+
     // MARK: - Environment profile (2026-10-03)
 
     private static let environmentProfile = EnvironmentProfile(

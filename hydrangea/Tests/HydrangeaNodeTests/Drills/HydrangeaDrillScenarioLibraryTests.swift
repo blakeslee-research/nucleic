@@ -29,8 +29,10 @@ import HydrangeaProtocol
         #expect(scenario.name == name)
     }
 
+    /// Since B1 the runner has `hostConditions`: a liveness expectation that needs only that
+    /// passes, and every other one is pending on exactly what is still missing.
     @Test(arguments: Library.names)
-    func safetyHoldsAndLivenessIsPendingToday(name: String) async throws {
+    func safetyHoldsAndLivenessIsPendingOrPassesToday(name: String) async throws {
         let scenario = try Library.load(name)
         let wall = ContinuousClock.now
         let report = try await HydrangeaDrillNodeRunner.run(scenario)
@@ -40,9 +42,16 @@ import HydrangeaProtocol
         #expect(report.safetyHolds)
         #expect(!report.results(.liveness).isEmpty)
         for result in report.results(.liveness) {
-            #expect(result.outcome == .pending(missing: (result.expectation.requires ?? []).sorted()))
+            let missing = Set(result.expectation.requires ?? []).subtracting([.hostConditions])
+            if missing.isEmpty {
+                #expect(
+                    result.outcome == .pass,
+                    "\(name) \(result.expectation.kind): \(result.outcome)")
+            } else {
+                #expect(result.outcome == .pending(missing: missing.sorted()))
+            }
         }
-        #expect(report.capabilities.isEmpty)
+        #expect(report.capabilities == [.hostConditions])
         #expect(report.endedBy == .completed)
         // I3: every event is marked with the drill.
         #expect(report.events.allSatisfy { $0.drillID == report.drillID })
@@ -58,7 +67,7 @@ import HydrangeaProtocol
         #expect(failures(report, .safety).isEmpty, "\(failures(report, .safety))")
         for result in report.results(.liveness) {
             let requires = Set(result.expectation.requires ?? [])
-            if requires.isSubset(of: [.automaticFailover]) {
+            if requires.isSubset(of: [.automaticFailover, .hostConditions]) {
                 #expect(result.outcome == .pass, "\(name) \(result.expectation.kind): \(result.outcome)")
             } else {
                 #expect(!result.outcome.isPass && !result.outcome.isFailure)
@@ -85,6 +94,69 @@ import HydrangeaProtocol
         // Three missed 100 ms heartbeats.
         #expect(claim.at - crash.at < 0.5)
         #expect(claim.role == "refuge-1")
+    }
+
+    // MARK: Host conditions (B1)
+
+    private func presenceTimeline(
+        _ report: HydrangeaDrillReport, role: String = "subject"
+    ) -> [(at: Double, detail: String)] {
+        report.events.filter { $0.role == role && $0.kind == "presenceChanged" }
+            .map { ($0.at, $0.detail) }
+    }
+
+    /// E1's exit criterion on the node runner: battery and low show, dispatch avoids the subject,
+    /// the bucket rises only at 25 %, and clearing the fields restores the real reading (I4).
+    @Test func lowBatteryPresenceFollowsTheHysteresisAndRestoresTheRealValue() async throws {
+        let report = try await HydrangeaDrillNodeRunner.run(Library.load("low-battery-presence"))
+        #expect(report.passed, "\(failures(report, .safety) + failures(report, .liveness))")
+        let timeline = presenceTimeline(report)
+        #expect(timeline.map(\.detail) == [
+            "powerSource=ac batteryBucket=high",
+            "powerSource=battery batteryBucket=low drill",
+            "powerSource=battery batteryBucket=medium drill",
+            "powerSource=ac batteryBucket=high",
+        ])
+        // The ramp starts at 60 s from 15 % at 0.1 % a second: 25 % at 160 s, not 20 % at 110 s.
+        #expect(timeline[2].at >= 160 && timeline[2].at <= 161)
+        #expect(timeline[3].at > 300)
+        // Peers dispatch to the subject again once its bucket is medium, and never before.
+        let eligibility = report.events.filter {
+            $0.role == "subject" && $0.kind == "dispatchEligibility"
+        }
+        #expect(eligibility.map(\.detail.first) == ["e", "i", "e"])
+        #expect(eligibility[2].at == timeline[2].at)
+    }
+
+    @Test func strainKeepsTheSubjectOutOfDispatchAndRefugeChoice() async throws {
+        let report = try await HydrangeaDrillNodeRunner.run(
+            Library.load("strain-repels-dispatch"))
+        #expect(report.passed, "\(failures(report, .safety) + failures(report, .liveness))")
+        #expect(presenceTimeline(report).map(\.detail) == [
+            "powerSource=ac batteryBucket=high",
+            "powerSource=ac batteryBucket=high hostStrain=lowPowerMode drill",
+            "powerSource=ac batteryBucket=high hostStrain=diskCriticallyLow,lowPowerMode drill",
+            "powerSource=ac batteryBucket=high hostStrain=diskCriticallyLow drill",
+            // Nothing is simulated any more, so the drill marker goes too (I3).
+            "powerSource=ac batteryBucket=high",
+        ])
+        let eligibility = report.events.filter {
+            $0.role == "subject" && $0.kind == "dispatchEligibility"
+        }
+        #expect(eligibility.map(\.detail.first) == ["e", "i", "e"])
+        #expect(eligibility.last.map { $0.at > 180 } == true)
+    }
+
+    @Test func aDispatchToTheSubjectFailsNoDispatchTo() async throws {
+        // The same file with the strain removed: the subject stays eligible, and the expectation
+        // says so.
+        var scenario = try Library.load("strain-repels-dispatch")
+        scenario.timeline = [.init(at: 0, .set(.init(field: .networkExpensive, value: .bool(true))))]
+        let report = try await HydrangeaDrillNodeRunner.run(scenario)
+        let result = try #require(report.results(.liveness).first {
+            $0.expectation.kind == .noDispatchTo
+        })
+        #expect(result.outcome.isFailure)
     }
 
     // MARK: The harness fails what it should

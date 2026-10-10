@@ -42,6 +42,13 @@
 > `refugeDeparts` and `windDownHangs` stay inert until their production code exists. Not built: the pure runner, the live runner, `hydrangea-drill`, the Drills section,
 > the recorder and the drill mesh.
 >
+> *Capability split (2026-10-09, owner decision):* the drill capability `evacuation` now means
+> evacuation started by R4's **automatic** triggers (E4, platform plan B3). Explicit,
+> user-requested evacuation (R5, R11, E2) is the new capability `manualEvacuation`, which B1
+> declares once its runner runs the sweep. The raw value `evacuation` is unchanged, so
+> `battery-lies.json` stays as it is and its `evacuationStarted` expectation ("12 % with 30
+> minutes left is Soon") stays pending until B3.
+>
 > **Platform decision (2026-10-08):** mid-turn moves become a **step-boundary handoff** instead of
 > R7's interrupt and continuation prompt. The source pauses at the next tool-call boundary, the
 > transfer carries an `AgentStepCheckpoint`, and the refuge continues the same turn. R7's
@@ -451,7 +458,16 @@ New additive, optional fields on `RunnerPresence`
 - `powerSource`: `ac`, `battery` or `ups`;
 - `batteryBucket`: coarse only (`>50`, `20–50`, `10–20`, `<10`);
 - `alwaysOn`;
+- `hostStrain`: the strains the host shows, sorted and unique: `lowPowerMode`, `thermalSerious`,
+  `thermalCritical`, `diskCriticallyLow`. *(Added 2026-10-09, owner-approved.)* R6's hard filters
+  and R4's advisory rows exclude a host in Low Power Mode, hot, or critically low on disk, and
+  peers can apply those rules only if presence carries the facts. A strained host takes no new
+  dispatch and is never a refuge; a strain value an older build does not know counts for nothing;
 - `departing`: `{reason, deadline, evacuationID, strandedSessionIDs?}`.
+
+B1 also carries `failureDomain` (platform plan E-a) and `drill` (R19 I3) on the same card. Each
+field is encoded only when it is non-default, so a card from a host without a condition source is
+byte-identical to its pre-B1 encoding.
 
 Rules:
 - **Publishing.** Presence is change-driven, with a two-second debounce, and never a heartbeat

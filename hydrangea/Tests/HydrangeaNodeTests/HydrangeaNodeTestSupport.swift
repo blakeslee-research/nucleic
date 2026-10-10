@@ -1490,6 +1490,7 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
     private let persistenceRuntime: HydrangeaPersistenceRuntime
     private let hostBridge: (any SyncHostBridge)?
     private let dispatchDelegate: (any HydrangeaDispatchDelegate)?
+    private let hostConditions: (any HydrangeaHostConditionSource)?
     let ownerDeviceIDProvider: HydrangeaOwnerDeviceIDProvider
     /// When set, the identity loader answers with this instead of the fixed harness identity,
     /// sampled at the moment the load is CALLED (before any suspension) — so a test can change
@@ -1554,8 +1555,10 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
         timeoutClock: NodeTestClockProbe? = nil,
         probedSleepDurations: Set<Duration>? = nil,
         castMigrationPort: NodeTestCastMigrationPort = NodeTestCastMigrationPort(),
-        dispatchDelegate: (any HydrangeaDispatchDelegate)? = nil
+        dispatchDelegate: (any HydrangeaDispatchDelegate)? = nil,
+        hostConditions: (any HydrangeaHostConditionSource)? = nil
     ) {
+        self.hostConditions = hostConditions
         self.suspension = suspension
         self.listenerModes = listenerModes
         self.pairedStoreURL = pairedStoreURL
@@ -1666,12 +1669,14 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
                 .appendingPathComponent("hydrangea-node-test-transfers", isDirectory: true),
             lockEngine: lockEngine)
         dependencies.garbageCollectionMode = garbageCollectionMode
+        var delegates = HydrangeaNode.Delegates(
+            host: delegate,
+            durability: durabilityDataSource,
+            dispatch: dispatchDelegate)
+        delegates.hostConditions = hostConditions
         let node = HydrangeaNode(
             uncheckedForTesting: Self.configuration(enabled: enabled),
-            delegates: HydrangeaNode.Delegates(
-                host: delegate,
-                durability: durabilityDataSource,
-                dispatch: dispatchDelegate),
+            delegates: delegates,
             serverDependencies: dependencies)
         lock.nodeTestWithLock { self.node = node }
         return node

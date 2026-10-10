@@ -94,6 +94,7 @@ public final class HydrangeaDrillController: @unchecked Sendable {
     private var state: HydrangeaDrillState?
     private var ending: (HydrangeaDrillID, HydrangeaDrillEnding)?
     private var faultObservers: [UUID: @Sendable (HydrangeaDrillFaultPoint) -> Void] = [:]
+    private var conditionObservers: [UUID: @Sendable () -> Void] = [:]
 
     /// Nil unless the host opted in (I6).
     public convenience init?(
@@ -135,7 +136,7 @@ public final class HydrangeaDrillController: @unchecked Sendable {
         guard expiry.isFinite, expiry > 0 else {
             throw HydrangeaDrillControllerError.invalidExpiry(expiry)
         }
-        return try lock.withLock {
+        let drill = try lock.withLock {
             if let running = liveState() {
                 throw HydrangeaDrillControllerError.alreadyRunning(running.id)
             }
@@ -147,27 +148,33 @@ public final class HydrangeaDrillController: @unchecked Sendable {
             ending = nil
             return drill
         }
+        notifyConditionObservers()
+        return drill
     }
 
     /// Ends the running drill, dropping every override and fault. Returns what was running.
     @discardableResult
     public func stop() -> HydrangeaDrillState? {
-        lock.withLock {
+        let stopped: HydrangeaDrillState? = lock.withLock {
             guard let running = liveState() else { return nil }
             state = nil
             ending = (running.id, .stopped)
             return running
         }
+        if stopped != nil { notifyConditionObservers() }
+        return stopped
     }
 
     public func set(
         _ field: HydrangeaDrillConditionField, _ value: HydrangeaDrillConditionValue
     ) throws {
         try mutate { $0.overlay.set(field, value) }
+        notifyConditionObservers()
     }
 
     public func clear(_ field: HydrangeaDrillConditionField) throws {
         try mutate { $0.overlay.clear(field) }
+        notifyConditionObservers()
     }
 
     public func ramp(
@@ -175,6 +182,7 @@ public final class HydrangeaDrillController: @unchecked Sendable {
     ) throws {
         let start = now()
         try mutate { $0.overlay.ramp(field, from: from, to: to, starting: start, over: seconds) }
+        notifyConditionObservers()
     }
 
     public func announce(
@@ -182,6 +190,7 @@ public final class HydrangeaDrillController: @unchecked Sendable {
     ) throws {
         let announced = now()
         try mutate { $0.overlay.announce(transition, at: announced, deadline: announced + seconds) }
+        notifyConditionObservers()
     }
 
     /// Arms a fault point, replacing any armed fault of the same kind. Observers hear about it
@@ -208,6 +217,28 @@ public final class HydrangeaDrillController: @unchecked Sendable {
             guard let self else { return }
             lock.withLock { faultObservers[id] = nil }
         }
+    }
+
+    /// Calls `observer` after anything that can change the simulated condition: a drill starting
+    /// or stopping, and every `set`, `clear`, `ramp` and `announce`. It says only that something
+    /// changed; the caller reads `current` again. A ramp moves with time and an expiry happens on
+    /// a read, so neither calls it: a consumer that needs them polls while a drill runs (the
+    /// simulated condition source does, once a second). Returns the call that removes the
+    /// observer.
+    public func observeConditions(
+        _ observer: @escaping @Sendable () -> Void
+    ) -> @Sendable () -> Void {
+        let id = UUID()
+        lock.withLock { conditionObservers[id] = observer }
+        return { [weak self] in
+            guard let self else { return }
+            lock.withLock { conditionObservers[id] = nil }
+        }
+    }
+
+    private func notifyConditionObservers() {
+        let observers = lock.withLock { Array(conditionObservers.values) }
+        for observer in observers { observer() }
     }
 
     /// Takes `fault` out of the armed set if it is armed while a drill runs, and says whether it

@@ -13,8 +13,12 @@ import HydrangeaContinuity
 // relay sees. Every timer reads one `HydrangeaDrillVirtualClock` (R19.4, one clock).
 //
 // The node has no detection, election or automatic failover yet (platform plan B4), so nothing
-// here claims a session unless a test injects a `DrillFailoverPolicy`. Without one the runner has
-// no capabilities, and every liveness expectation reports pending.
+// here claims a session unless a test injects a `DrillFailoverPolicy`. Without one the runner's
+// only capability is `hostConditions` (B1): each host's real condition, an AC desktop-class
+// reading, goes through the real `HydrangeaSimulatedConditionSource`, and the card it yields is
+// built with the real `RunnerPresence.overlaying` and judged with the real scorer. Explicit
+// evacuation (`manualEvacuation`) is not declared until the `.evacuate` step runs the planner and
+// sweep (plan item D1).
 
 /// One host's session rows, reduced to their stamps, with the compare-and-set a real store must
 /// provide (the contract `HydrangeaSessionOwnershipPersistence` documents).
@@ -79,6 +83,12 @@ final class DrillFakeHost {
     var confirmedGone: Set<String> = []
     var reachable = true
     var recordedTransition: HydrangeaDrillConditionOverlay.PendingTransition?
+    /// The host's real condition (R19.2 wraps it): on AC, with a full battery and an open lid.
+    let realCondition = HydrangeaPushedHostConditionSource(
+        HydrangeaHostCondition(power: .ac, batteryPercent: 100, lid: .open))
+    let conditions: HydrangeaSimulatedConditionSource
+    /// The presence card this host last published; peers keep it while the host is down.
+    var presence: RunnerPresence?
 
     init(role: String, isRefuge: Bool, clock: HydrangeaDrillVirtualClock) {
         self.role = role
@@ -88,6 +98,8 @@ final class DrillFakeHost {
             localDeviceID: deviceID, persistence: ownership, now: { clock.now() })
         self.drills = HydrangeaDrillController(
             options: HydrangeaNode.DrillOptions(), clock: clock.nodeClock)
+        self.conditions = HydrangeaSimulatedConditionSource(
+            wrapping: realCondition, controller: drills, clock: clock.nodeClock)
         self.lastRelayContact = clock.now()
     }
 }
@@ -164,6 +176,19 @@ final class HydrangeaDrillNodeRunner {
     private var scheduledCrashes: [(at: Double, role: String)] = []
     private var faultTimes: [(at: Double, role: String)] = []
     private var knownPower: [String: String] = [:]
+    /// Role → every card it published, with when.
+    private var presenceHistory: [String: [(at: Double, card: RunnerPresence)]] = [:]
+    /// Role → when the first condition step aimed at it was applied.
+    private var firstConditionAt: [String: Double] = [:]
+    /// Role → ticks at which some peer would have dispatched to it or chosen it as a refuge. Only
+    /// roles a `noDispatchTo` expectation names are watched.
+    private var dispatchableAt: [String: [Double]] = [:]
+    private var lastDispatchable: [String: Bool] = [:]
+    private var drillEndedAt: Double?
+
+    static let drillProject = ProjectDescriptor(
+        projectID: ProjectID(rawValue: "drill-project"), name: "Drill",
+        rootCommitSHA: "drill-root", normalizedRemote: nil, defaultBranch: "main")
 
     /// Refuses a scenario that names a real session (I1) or has no expiry (I4), among others.
     init(scenario: HydrangeaDrillScenario, options: DrillRunOptions = DrillRunOptions()) throws {
@@ -193,7 +218,9 @@ final class HydrangeaDrillNodeRunner {
         try await HydrangeaDrillNodeRunner(scenario: scenario, options: options).run()
     }
 
-    var capabilities: Set<HydrangeaDrillCapability> { options.policy?.capabilities ?? [] }
+    var capabilities: Set<HydrangeaDrillCapability> {
+        (options.policy?.capabilities ?? []).union([.hostConditions])
+    }
 
     private var elapsed: Double { clock.now().timeIntervalSince(Self.epoch) }
 
@@ -299,6 +326,7 @@ final class HydrangeaDrillNodeRunner {
         let now = clock.now()
         for host in hosts where canReachRelay(host) { host.lastRelayContact = now }
         updateKnownPower(at: now)
+        await publishPresence()
 
         for (index, a) in hosts.enumerated() {
             for b in hosts[(index + 1)...] {
@@ -323,6 +351,7 @@ final class HydrangeaDrillNodeRunner {
             }
         }
 
+        judgeDispatch()
         try await gossip(now: now)
         try await gateAndPolicy(now: now)
         await checkOwnership()
@@ -458,6 +487,94 @@ final class HydrangeaDrillNodeRunner {
         }
     }
 
+    /// Each running host publishes the card its condition yields (AGENT_EVACUATION R8): the real
+    /// condition through the simulated source, the bucket's hysteresis starting from its last
+    /// card. A host that is down publishes nothing, so peers keep its last card.
+    private func publishPresence() async {
+        for host in hosts where isActive(host) {
+            let condition = await host.conditions.currentCondition()
+            let fields = HydrangeaPresenceConditionFields(
+                condition: condition, previousBucket: host.presence?.batteryBucket,
+                alwaysOn: false, failureDomain: nil, drill: host.conditions.drillMarker)
+            let card = RunnerPresence(
+                hostName: host.role, kind: .mac, canRunAgents: true, acceptsMeshDispatch: true,
+                activeSessionCount: 0, backends: [.claudeCode], projects: [Self.drillProject],
+                updatedAt: Self.epoch
+            ).overlaying(fields)
+            guard card != host.presence else { continue }
+            host.presence = card
+            presenceHistory[host.role, default: []].append((elapsed, card))
+            record(host.role, "presenceChanged", Self.describe(card))
+        }
+    }
+
+    /// For each watched role, whether any running peer would dispatch to it or pick it as a
+    /// refuge right now, judged with the real scorer from that peer's side.
+    private func judgeDispatch() {
+        let watched = Set((scenario.expectations.safety + scenario.expectations.liveness)
+            .filter { $0.kind == .noDispatchTo }
+            .map { $0.role ?? scenario.roles.subject })
+        for role in watched.sorted() {
+            guard let target = byRole[role] else { continue }
+            var chosenBy: String?
+            for observer in hosts where observer !== target && isActive(observer) {
+                let candidates = hosts.compactMap { host -> MeshDispatchScorer.Candidate? in
+                    guard host !== observer, let card = host.presence else { return nil }
+                    return MeshDispatchScorer.Candidate(
+                        hostID: host.deviceID, presence: card, live: isLinked(observer, host),
+                        canAcknowledgeDispatch: true, canReceiveSessionTransfer: true)
+                }
+                let dispatched = MeshDispatchScorer.rank(
+                    candidates: candidates, project: Self.drillProject, backend: .claudeCode)
+                let refuges = MeshDispatchScorer.evacuationTargets(
+                    project: Self.drillProject, backend: .claudeCode, candidates: candidates,
+                    excluding: [observer.deviceID])
+                if dispatched.contains(where: { $0.hostID == target.deviceID })
+                    || refuges.contains(where: { $0.hostID == target.deviceID })
+                {
+                    chosenBy = observer.role
+                    break
+                }
+            }
+            if chosenBy != nil { dispatchableAt[role, default: []].append(elapsed) }
+            let eligible = chosenBy != nil
+            if lastDispatchable[role] != eligible {
+                lastDispatchable[role] = eligible
+                record(
+                    role, "dispatchEligibility",
+                    eligible ? "eligible from \(chosenBy ?? "")" : "ineligible everywhere")
+            }
+        }
+    }
+
+    static func describe(_ card: RunnerPresence) -> String {
+        var parts = ["powerSource=\(card.powerSource?.rawValue ?? "unknown")"]
+        parts.append("batteryBucket=\(card.batteryBucket?.rawValue ?? "none")")
+        if card.alwaysOn { parts.append("alwaysOn") }
+        if !card.hostStrain.isEmpty {
+            parts.append("hostStrain=" + card.hostStrain.map(\.rawValue).joined(separator: ","))
+        }
+        if card.drill != nil { parts.append("drill") }
+        if card.departing != nil { parts.append("departing") }
+        return parts.joined(separator: " ")
+    }
+
+    /// Whether `card` shows `field` = `value`, for `presenceShows`.
+    static func shows(
+        _ card: RunnerPresence, _ field: String, _ value: HydrangeaDrillConditionValue
+    ) -> Bool {
+        switch (field, value) {
+        case ("powerSource", .text(let text)): card.powerSource?.rawValue == text
+        case ("batteryBucket", .text(let text)): card.batteryBucket?.rawValue == text
+        case ("alwaysOn", .bool(let flag)): card.alwaysOn == flag
+        case ("hostStrain", .text(let text)): card.hostStrain.contains { $0.rawValue == text }
+        case ("failureDomain", .text(let text)): card.failureDomain == text
+        case ("drill", .bool(let flag)): (card.drill != nil) == flag
+        case ("departing", .bool(let flag)): (card.departing != nil) == flag
+        default: false
+        }
+    }
+
     /// R19.6: no two running hosts hold a session at once.
     private func checkOwnership() async {
         for session in sessions {
@@ -546,7 +663,7 @@ final class HydrangeaDrillNodeRunner {
         case .evacuate(let evacuation):
             record(
                 host(evacuation.role).role, "evacuateRequested",
-                "not run: the node has no evacuation yet (capability evacuation)")
+                "not run: the runner has no evacuation sweep yet (capability manualEvacuation)")
         case .wait(let wait):
             if let seconds = wait.seconds {
                 try await advance(to: elapsed + seconds)
@@ -574,6 +691,7 @@ final class HydrangeaDrillNodeRunner {
         let target = host(role)
         do {
             try change(target.drills)
+            if firstConditionAt[target.role] == nil { firstConditionAt[target.role] = elapsed }
             record(target.role, kind, detail)
         } catch {
             record(target.role, kind, "ignored: \(target.role) runs no drill (\(error))")
@@ -658,6 +776,7 @@ final class HydrangeaDrillNodeRunner {
             if host.state == .frozen { host.state = .running }
             heal(host)
         }
+        drillEndedAt = elapsed
         record(nil, "drillEnded", endedBy.rawValue)
     }
 
@@ -734,6 +853,29 @@ final class HydrangeaDrillNodeRunner {
             return .pass
         case .evacuationStarted:
             return .fail("the node runner cannot observe an evacuation")
+        case .presenceShows:
+            guard let field = expectation.field, let value = expectation.value else {
+                return .fail("presenceShows needs a field and a value")
+            }
+            let deadline = expectation.withinSeconds ?? .infinity
+            let shown = (presenceHistory[role] ?? []).first {
+                $0.at <= deadline + 1e-9 && Self.shows($0.card, field, value)
+            }
+            return shown == nil
+                ? .fail("\(role)'s presence never showed \(field)=\(value)")
+                : .pass
+        case .noDispatchTo:
+            guard let start = firstConditionAt[role] else {
+                return .fail("no condition step was aimed at \(role)")
+            }
+            let end = min(
+                start + (expectation.withinSeconds ?? .infinity), drillEndedAt ?? elapsed)
+            let chosen = (dispatchableAt[role] ?? []).first {
+                $0 > start + 1e-9 && $0 <= end + 1e-9
+            }
+            return chosen.map {
+                .fail("a peer would have dispatched to \(role) at \(format($0))s")
+            } ?? .pass
         }
     }
 

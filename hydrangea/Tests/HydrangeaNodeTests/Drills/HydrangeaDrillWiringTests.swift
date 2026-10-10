@@ -325,9 +325,10 @@ import HydrangeaTransfer
             options: DrillRunOptions(policy: DrillConfirmedGoneElectionPolicy()))
         #expect(report.safetyHolds, "\(report.results(.safety))")
         #expect(report.events.contains { $0.kind == "cutAt" && $0.detail == "node fault point armed" })
-        // The runner has no 2PC to cut; the move itself is the evacuation capability.
+        // The runner has no 2PC to cut; the move itself is the evacuation capability. Host
+        // conditions it has since B1.
         #expect(report.results(.liveness).allSatisfy {
-            $0.outcome == .pending(missing: [.evacuation, .hostConditions])
+            $0.outcome == .pending(missing: [.evacuation])
         })
     }
 

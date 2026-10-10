@@ -329,6 +329,23 @@ public struct RunnerPresence: CastPayload, Equatable {
     /// The containers/VMs this host can run and how full they are (HYDRANGEA_RUNNER §4.1). Nil
     /// from a host that predates it, which scorers treat as "unknown", never as "empty".
     public let environmentProfile: EnvironmentProfile?
+    /// Where the host's power comes from (AGENT_EVACUATION R8). Nil is unknown; `unknown` is never
+    /// carried.
+    public let powerSource: HydrangeaPowerSource?
+    /// The coarse battery level, with hysteresis (R8). Never a percentage (R17). Nil: no battery,
+    /// or unknown.
+    public let batteryBucket: HydrangeaBatteryBucket?
+    /// A runner, or a desktop with no battery and no lid: it does not go away on its own (R6).
+    public let alwaysOn: Bool
+    /// The strains the host shows (an extension of R8, 2026-10-09), sorted and unique. A strained
+    /// host takes no new dispatch and is no refuge.
+    public let hostStrain: [HydrangeaHostStrain]
+    /// The host's location group (platform plan E-a), normalized. Nil: none declared.
+    public let failureDomain: String?
+    /// Set while the host's condition is only simulated by a drill (R19 I3).
+    public let drill: HydrangeaDrillID?
+    /// The departure notice (R8). Honoured only from the publishing host's own card.
+    public let departing: HydrangeaDeparture?
 
     public init(
         hostName: String, kind: PeerKind, canRunAgents: Bool, acceptsMeshDispatch: Bool,
@@ -337,7 +354,14 @@ public struct RunnerPresence: CastPayload, Equatable {
         updatedAt: Date,
         canMaterializeProjects: Bool = false,
         decryptableProjectKeyGenerations: [HydrangeaDecryptableProjectKey] = [],
-        environmentProfile: EnvironmentProfile? = nil
+        environmentProfile: EnvironmentProfile? = nil,
+        powerSource: HydrangeaPowerSource? = nil,
+        batteryBucket: HydrangeaBatteryBucket? = nil,
+        alwaysOn: Bool = false,
+        hostStrain: [HydrangeaHostStrain] = [],
+        failureDomain: String? = nil,
+        drill: HydrangeaDrillID? = nil,
+        departing: HydrangeaDeparture? = nil
     ) {
         self.hostName = hostName
         self.kind = kind
@@ -352,6 +376,13 @@ public struct RunnerPresence: CastPayload, Equatable {
         self.canMaterializeProjects = canMaterializeProjects
         self.decryptableProjectKeyGenerations = decryptableProjectKeyGenerations
         self.environmentProfile = environmentProfile
+        self.powerSource = powerSource?.isKnown == true ? powerSource : nil
+        self.batteryBucket = batteryBucket
+        self.alwaysOn = alwaysOn
+        self.hostStrain = Array(Set(hostStrain)).sorted()
+        self.failureDomain = HydrangeaFailureDomain.normalized(failureDomain)
+        self.drill = drill
+        self.departing = departing
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -359,6 +390,7 @@ public struct RunnerPresence: CastPayload, Equatable {
         case maxConcurrent, backends, projects, canCreateProjects, updatedAt
         case canMaterializeProjects, decryptableProjectKeyGenerations
         case environmentProfile
+        case powerSource, batteryBucket, alwaysOn, hostStrain, failureDomain, drill, departing
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -386,12 +418,28 @@ public struct RunnerPresence: CastPayload, Equatable {
         // Lenient: a profile this build cannot read costs only the profile, never the card.
         self.environmentProfile =
             (try? c.decodeIfPresent(EnvironmentProfile.self, forKey: .environmentProfile)) ?? nil
+        // The evacuation fields (R8, E-a) are just as lenient: a malformed value costs only that
+        // field, and a raw-string value from a newer build decodes as itself.
+        let power = (try? c.decodeIfPresent(HydrangeaPowerSource.self, forKey: .powerSource)) ?? nil
+        self.powerSource = power?.isKnown == true ? power : nil
+        self.batteryBucket =
+            (try? c.decodeIfPresent(HydrangeaBatteryBucket.self, forKey: .batteryBucket)) ?? nil
+        self.alwaysOn = (try? c.decodeIfPresent(Bool.self, forKey: .alwaysOn)) ?? false
+        let strain =
+            (try? c.decodeIfPresent([HydrangeaHostStrain].self, forKey: .hostStrain)) ?? nil
+        self.hostStrain = Array(Set(strain ?? [])).sorted()
+        self.failureDomain = HydrangeaFailureDomain.normalized(
+            (try? c.decodeIfPresent(String.self, forKey: .failureDomain)) ?? nil)
+        self.drill = (try? c.decodeIfPresent(HydrangeaDrillID.self, forKey: .drill)) ?? nil
+        self.departing =
+            (try? c.decodeIfPresent(HydrangeaDeparture.self, forKey: .departing)) ?? nil
     }
 
     /// Writes every legacy field in the order and with the optionality the synthesized encoder
     /// used, then each later addition only when it is non-default — so a presence card from a host
     /// that cannot materialize and publishes no environment profile is byte-identical to its
-    /// pre-slice-3 encoding.
+    /// pre-slice-3 encoding. The evacuation fields follow the same rule, so a card from a host
+    /// with no condition source is byte-identical to its pre-B1 encoding.
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(hostName, forKey: .hostName)
@@ -412,6 +460,13 @@ public struct RunnerPresence: CastPayload, Equatable {
                 decryptableProjectKeyGenerations, forKey: .decryptableProjectKeyGenerations)
         }
         try c.encodeIfPresent(environmentProfile, forKey: .environmentProfile)
+        try c.encodeIfPresent(powerSource, forKey: .powerSource)
+        try c.encodeIfPresent(batteryBucket, forKey: .batteryBucket)
+        if alwaysOn { try c.encode(true, forKey: .alwaysOn) }
+        if !hostStrain.isEmpty { try c.encode(hostStrain, forKey: .hostStrain) }
+        try c.encodeIfPresent(failureDomain, forKey: .failureDomain)
+        try c.encodeIfPresent(drill, forKey: .drill)
+        try c.encodeIfPresent(departing, forKey: .departing)
     }
 }
 

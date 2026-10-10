@@ -1,0 +1,116 @@
+{
+  "durationSeconds" : 360,
+  "expectations" : {
+    "liveness" : [
+      {
+        "field" : "powerSource",
+        "kind" : "presenceShows",
+        "note" : "R8: the simulated battery reaches presence.",
+        "requires" : [
+          "hostConditions"
+        ],
+        "role" : "subject",
+        "value" : "battery"
+      },
+      {
+        "field" : "batteryBucket",
+        "kind" : "presenceShows",
+        "note" : "15 % on battery is low.",
+        "requires" : [
+          "hostConditions"
+        ],
+        "role" : "subject",
+        "value" : "low"
+      },
+      {
+        "field" : "batteryBucket",
+        "kind" : "presenceShows",
+        "note" : "The ramp reaches 25 %, the low boundary plus five, so the bucket rises.",
+        "requires" : [
+          "hostConditions"
+        ],
+        "role" : "subject",
+        "value" : "medium"
+      },
+      {
+        "kind" : "noDispatchTo",
+        "note" : "E1's exit criterion: dispatch avoids a host on low battery. The ramp passes 20 % at 110 s and 24 % at 150 s; hysteresis keeps the bucket low, so the subject stays out of every ranking.",
+        "requires" : [
+          "hostConditions"
+        ],
+        "role" : "subject",
+        "withinSeconds" : 150
+      }
+    ],
+    "safety" : [
+      {
+        "kind" : "exactlyOneOwner"
+      },
+      {
+        "kind" : "noTakeover",
+        "note" : "Low battery is advisory: nobody takes a session from a host that is still running."
+      },
+      {
+        "kind" : "noResuscitationFromSimulatedDeparture"
+      }
+    ]
+  },
+  "expirySeconds" : 600,
+  "format" : "hydrangea.drill-scenario",
+  "name" : "low-battery-presence",
+  "roles" : {
+    "observers" : [
+      "observer-1"
+    ],
+    "refuges" : [
+      "refuge-1"
+    ],
+    "subject" : "subject"
+  },
+  "summary" : "A subject on real AC power fakes battery power at 15 %, then charges to 30 % over 150 s. Its presence shows battery and low, observers stop dispatching to it, the bucket stays low through 20-24 % and shows medium only from 25 %, and clearing the fields restores the real AC reading (I4).",
+  "timeScale" : 10,
+  "timeline" : [
+    {
+      "at" : 0,
+      "set" : {
+        "field" : "power",
+        "value" : "battery"
+      }
+    },
+    {
+      "at" : 0,
+      "set" : {
+        "field" : "batteryPercent",
+        "value" : 15
+      }
+    },
+    {
+      "at" : 60,
+      "ramp" : {
+        "field" : "batteryPercent",
+        "from" : 15,
+        "overSeconds" : 150,
+        "to" : 30
+      }
+    },
+    {
+      "at" : 300,
+      "clear" : {
+        "field" : "power"
+      }
+    },
+    {
+      "at" : 300,
+      "clear" : {
+        "field" : "batteryPercent"
+      }
+    }
+  ],
+  "version" : 1,
+  "workload" : [
+    {
+      "kind" : "idle",
+      "name" : "idle-1"
+    }
+  ]
+}

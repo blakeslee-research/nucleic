@@ -369,6 +369,15 @@ public extension HydrangeaDrillScenario {
             case stepsDown
             /// `role` starts an evacuation (AGENT_EVACUATION E1-E2).
             case evacuationStarted
+            /// At some point in the run (within `withinSeconds` of the drill's start, when set),
+            /// `role`'s presence card shows `field` = `value` (AGENT_EVACUATION R8). `field` names
+            /// a presence key: `powerSource`, `batteryBucket`, `alwaysOn`, `hostStrain` (the value
+            /// is one of the listed strains), `failureDomain`, `drill` or `departing` (a bool:
+            /// whether the card carries one).
+            case presenceShows
+            /// From the first condition step aimed at `role` (for `withinSeconds`, or until the
+            /// drill ends), no peer ranks `role` for dispatch or offers it as a refuge.
+            case noDispatchTo
         }
 
         public var kind: Kind
@@ -379,11 +388,15 @@ public extension HydrangeaDrillScenario {
         public var requires: [HydrangeaDrillCapability]?
         /// Why the expectation exists, for the report.
         public var note: String?
+        /// The presence key a `presenceShows` expectation reads.
+        public var field: String?
+        /// The value a `presenceShows` expectation wants to see.
+        public var value: HydrangeaDrillConditionValue?
 
         public init(
             _ kind: Kind, role: String? = nil, session: String? = nil,
             withinSeconds: Double? = nil, requires: [HydrangeaDrillCapability]? = nil,
-            note: String? = nil
+            note: String? = nil, field: String? = nil, value: HydrangeaDrillConditionValue? = nil
         ) {
             self.kind = kind
             self.role = role
@@ -391,6 +404,8 @@ public extension HydrangeaDrillScenario {
             self.withinSeconds = withinSeconds
             self.requires = requires
             self.note = note
+            self.field = field
+            self.value = value
         }
     }
 }
@@ -418,8 +433,13 @@ public struct HydrangeaDrillCapability: RawRepresentable, Codable, Sendable, Has
 
     /// The node consumes a `HydrangeaHostConditionSource` (AGENT_EVACUATION R2; platform plan B1).
     public static let hostConditions = Self(rawValue: "hostConditions")
-    /// Proactive evacuation (AGENT_EVACUATION E1-E2; platform plan B1).
+    /// Evacuation started by the node's own automatic triggers (AGENT_EVACUATION R4, E4; platform
+    /// plan B3). Until 2026-10-09 this also covered explicit evacuation, which is now
+    /// ``manualEvacuation``; the raw value is unchanged, so existing scenario files still decode.
     public static let evacuation = Self(rawValue: "evacuation")
+    /// The node runs an explicit, user-requested evacuation of quiescent sessions (AGENT_EVACUATION
+    /// R5, R11, E2; platform plan B1).
+    public static let manualEvacuation = Self(rawValue: "manualEvacuation")
     /// Detection, election and unattended failover (AGENT_RESUSCITATION §10 items 3-4; plan B4).
     public static let automaticFailover = Self(rawValue: "automaticFailover")
     /// The sub-second detection tier on qualifying direct paths (platform plan B4).

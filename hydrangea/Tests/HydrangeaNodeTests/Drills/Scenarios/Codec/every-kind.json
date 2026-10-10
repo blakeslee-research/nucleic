@@ -26,6 +26,23 @@
           "evacuation"
         ],
         "role" : "subject"
+      },
+      {
+        "field" : "batteryBucket",
+        "kind" : "presenceShows",
+        "requires" : [
+          "hostConditions"
+        ],
+        "role" : "subject",
+        "value" : "low",
+        "withinSeconds" : 30
+      },
+      {
+        "kind" : "noDispatchTo",
+        "requires" : [
+          "hostConditions"
+        ],
+        "role" : "subject"
       }
     ],
     "safety" : [

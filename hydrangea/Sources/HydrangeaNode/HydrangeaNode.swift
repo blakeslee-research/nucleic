@@ -92,6 +92,9 @@ public actor HydrangeaNode {
     var runnerPresenceCursorByOrigin: [String: UInt64] = [:]
     var lastPublishedRunnerPresence: RunnerPresence?
     var presencePublishTask: Task<Void, Never>?
+    /// The host's latest condition (AGENT_EVACUATION R2), nil until the source first reports.
+    public internal(set) var hostCondition: HydrangeaHostCondition?
+    var hostConditionTask: Task<Void, Never>?
     var lastGossipedRoster: MeshRosterPush?
     var chatStartedWaiters: [CorrelationIdentity: PendingCorrelation<WireChatStarted>] = [:]
     var projectCreatedWaiters: [CorrelationIdentity: PendingCorrelation<WireProjectCreated>] = [:]
@@ -324,6 +327,7 @@ public actor HydrangeaNode {
             desiredRunning = true
             desiredRevision &+= 1
         }
+        startHostConditionSubscription()
         guard committedServer == nil else { return }
         await reconcileServerIfNeeded()
         try? await persistenceCoordinator.synchronizeSettingsConsumer()
@@ -332,6 +336,7 @@ public actor HydrangeaNode {
     /// Invalidates the active generation, closes pairing fail-closed, and drains its resources.
     public func stop() async {
         cancelDispatchScheduling()
+        stopHostConditionSubscription()
         desiredRunning = false
         desiredRevision &+= 1
         startingGenerationID = nil
