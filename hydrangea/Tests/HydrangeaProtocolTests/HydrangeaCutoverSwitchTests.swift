@@ -16,14 +16,37 @@ import Testing
         try body(defaults)
     }
 
-    /// The structural cutover ships every activation dark: with no setting each one keeps its
-    /// pre-cutover behavior.
-    @Test func everySwitchDefaultsOff() {
+    /// Since the fleet gate passed (2026-10-10) every activation is on with no setting; only an
+    /// explicit off-word (the per-device kill switch) turns one off.
+    @Test func everySwitchDefaultsOn() {
         withSuite { defaults in
             for flag in HydrangeaCutoverSwitch.allCases {
-                #expect(flag.defaultEnabled == false)
+                #expect(flag.defaultEnabled == true)
                 #expect(flag.explicitSetting(environment: [:], defaults: defaults) == nil)
-                #expect(flag.isEnabled(environment: [:], defaults: defaults) == false)
+                #expect(flag.isEnabled(environment: [:], defaults: defaults) == true)
+                #expect(flag.isForcedOff(environment: [:], defaults: defaults) == false)
+            }
+        }
+    }
+
+    /// Per switch: an explicit off-word (env, then the defaults key) disables it, and an on-word
+    /// is a no-op now that the default is on.
+    @Test func offWordKillsEachSwitchAndOnWordChangesNothing() {
+        for flag in HydrangeaCutoverSwitch.allCases {
+            withSuite { defaults in
+                let unset = flag.isEnabled(environment: [:], defaults: defaults)
+                #expect(unset)
+                #expect(flag.isEnabled(environment: [flag.envKey: "on"], defaults: defaults) == unset)
+
+                #expect(!flag.isEnabled(environment: [flag.envKey: "off"], defaults: defaults))
+                #expect(flag.isForcedOff(environment: [flag.envKey: "off"], defaults: defaults))
+
+                defaults.set("off", forKey: flag.defaultsKey)
+                #expect(!flag.isEnabled(environment: [:], defaults: defaults))
+                #expect(flag.isForcedOff(environment: [:], defaults: defaults))
+
+                defaults.set("on", forKey: flag.defaultsKey)
+                #expect(flag.isEnabled(environment: [:], defaults: defaults) == unset)
                 #expect(flag.isForcedOff(environment: [:], defaults: defaults) == false)
             }
         }
@@ -108,13 +131,14 @@ import Testing
     /// One switch's setting never leaks into another's.
     @Test func switchesAreIndependent() {
         withSuite { defaults in
-            let env = [HydrangeaCutoverSwitch.v2Emit.envKey: "on"]
-            defaults.set("on", forKey: HydrangeaCutoverSwitch.refDualWrite.defaultsKey)
-            #expect(HydrangeaCutoverSwitch.v2Emit.isEnabled(environment: env, defaults: defaults))
-            #expect(HydrangeaCutoverSwitch.refDualWrite.isEnabled(environment: env, defaults: defaults))
-            #expect(!HydrangeaCutoverSwitch.keychainDualWrite.isEnabled(
+            let env = [HydrangeaCutoverSwitch.v2Emit.envKey: "off"]
+            defaults.set("off", forKey: HydrangeaCutoverSwitch.refDualWrite.defaultsKey)
+            #expect(!HydrangeaCutoverSwitch.v2Emit.isEnabled(environment: env, defaults: defaults))
+            #expect(!HydrangeaCutoverSwitch.refDualWrite.isEnabled(
                 environment: env, defaults: defaults))
-            #expect(!HydrangeaCutoverSwitch.scratchIndexName.isEnabled(
+            #expect(HydrangeaCutoverSwitch.keychainDualWrite.isEnabled(
+                environment: env, defaults: defaults))
+            #expect(HydrangeaCutoverSwitch.scratchIndexName.isEnabled(
                 environment: env, defaults: defaults))
         }
     }

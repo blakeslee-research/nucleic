@@ -227,7 +227,10 @@ struct HydrangeaSnapshotRestoreTests {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
         let store = makeStore(f)
-        let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+        // Pins the persistent-index mechanics under the legacy name (switch explicitly off).
+        let snapshotter = HydrangeaSnapshotter(
+            store: store, keyProvider: { [key] _ in key },
+            newScratchIndexNameActivated: false)
         let (baseSHA, ctx) = try await populateSession(f)
 
         // The persistent scratch index (and any stale lock) lives in the worktree's own git
@@ -261,20 +264,24 @@ struct HydrangeaSnapshotRestoreTests {
 
     // MARK: - Dormant local-ABI spelling migrations
 
-    /// The three local spellings ship dark (runbook §5.3). This pins the compiled default rather
-    /// than the launch-time statics, which read the environment and defaults; the resolver itself
-    /// is covered by `HydrangeaCutoverSwitchTests`.
-    @Test func localABISwitchesStartDown() {
-        #expect(HydrangeaCutoverSwitch.keychainDualWrite.defaultEnabled == false)
-        #expect(HydrangeaCutoverSwitch.refDualWrite.defaultEnabled == false)
-        #expect(HydrangeaCutoverSwitch.scratchIndexName.defaultEnabled == false)
+    /// The three local spellings default on since the fleet gate passed (runbook §5.3,
+    /// 2026-10-10). This pins the compiled default rather than the launch-time statics, which
+    /// read the environment and defaults; the resolver itself is covered by
+    /// `HydrangeaCutoverSwitchTests`.
+    @Test func localABISwitchesStartUp() {
+        #expect(HydrangeaCutoverSwitch.keychainDualWrite.defaultEnabled == true)
+        #expect(HydrangeaCutoverSwitch.refDualWrite.defaultEnabled == true)
+        #expect(HydrangeaCutoverSwitch.scratchIndexName.defaultEnabled == true)
     }
 
     @Test func dormantSnapshotUsesOnlyFrozenRefsAndScratchName() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
         let store = makeStore(f)
-        let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+        // The dark state is the kill-switched one now that the defaults are on: set it explicitly.
+        let snapshotter = HydrangeaSnapshotter(
+            store: store, keyProvider: { [key] _ in key },
+            dualRefMaintenanceActivated: false, newScratchIndexNameActivated: false)
         let (baseSHA, ctx) = try await populateSession(f)
         let legacyWT = anchorRef(current: false, sessionID: ctx.sessionID, leaf: .wt)
         let legacyIDX = anchorRef(current: false, sessionID: ctx.sessionID, leaf: .idx)
@@ -375,7 +382,10 @@ struct HydrangeaSnapshotRestoreTests {
             try await refValue(currentWT, in: f.sessionWT, git: f.git))
         #expect(try await refValue(legacyWT, in: f.sessionWT, git: f.git) == activatedCommit)
 
-        let dormant = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+        // "Down" is the kill-switched state; the defaults are on now, so say so explicitly.
+        let dormant = HydrangeaSnapshotter(
+            store: store, keyProvider: { [key] _ in key },
+            dualRefMaintenanceActivated: false, newScratchIndexNameActivated: false)
         try f.write("README.md", "down-window legacy update\n", in: f.sessionWT)
         guard case .snapshotted = try await dormant.snapshotWorktree(ctx) else {
             Issue.record("expected dormant snapshot")
@@ -403,7 +413,10 @@ struct HydrangeaSnapshotRestoreTests {
         let activatedCommit = try #require(
             try await refValue(currentWT, in: f.sessionWT, git: f.git))
 
-        let dormant = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+        // "Down" is the kill-switched state; the defaults are on now, so say so explicitly.
+        let dormant = HydrangeaSnapshotter(
+            store: store, keyProvider: { [key] _ in key },
+            dualRefMaintenanceActivated: false, newScratchIndexNameActivated: false)
         await dormant.dropAnchorRefs(sessionID: ctx.sessionID, repoPath: f.sessionWT)
 
         #expect(try await refValue(legacyWT, in: f.sessionWT, git: f.git) == nil)
@@ -416,7 +429,10 @@ struct HydrangeaSnapshotRestoreTests {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
         let store = makeStore(f)
-        let dormant = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+        // "Down" is the kill-switched state; the defaults are on now, so say so explicitly.
+        let dormant = HydrangeaSnapshotter(
+            store: store, keyProvider: { [key] _ in key },
+            dualRefMaintenanceActivated: false, newScratchIndexNameActivated: false)
         let (baseSHA, ctx) = try await populateSession(f)
         let legacyWT = anchorRef(current: false, sessionID: ctx.sessionID, leaf: .wt)
         let currentWT = anchorRef(current: true, sessionID: ctx.sessionID, leaf: .wt)
