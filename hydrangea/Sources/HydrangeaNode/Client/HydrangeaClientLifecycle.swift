@@ -218,7 +218,11 @@ extension HydrangeaNode {
                         else { return nil }
                         return toWire(advertisement)
                     } ?? nil
-                })
+                },
+                pathHeartbeat: PeerClient.PathHeartbeatConfig(
+                    hub: server.transports.pathHeartbeats,
+                    interval: .milliseconds(
+                        server.configuration.subSecondDetection.heartbeatMilliseconds)))
         } catch {
             await discovery?.stop()
             guard clientStartIsCurrent(

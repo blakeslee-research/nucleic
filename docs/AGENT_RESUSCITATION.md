@@ -891,10 +891,13 @@ to committed+pushed state.
      `subSecondDetection` and starts each such drill with a full healthy window behind it. An
      over-eager detector (`missTolerance` 1) fails `noTakeover` and `exactlyOneOwner`, and the fence
      makes the original step down.
-   - *Still open.* No runtime calls `PeerClient.setPathHeartbeat` yet and no host passes a
-     `HydrangeaMeshPathSampleSource` to `installResuscitationMonitor`, so production runs only the
-     general tier until that wiring lands; the app activation port and the native-resume ship gate
-     are unchanged.
+   - *Live in production (2026-10-13, wave 7).* The client runtime calls
+     `PeerClient.setPathHeartbeat` when it builds its `PeerClient` (interval from
+     `subSecondDetection.heartbeatMilliseconds`, LAN connections only), and
+     `installResuscitationMonitor` defaults its sample source to the node's own, a
+     `HydrangeaMeshPathSampleSource` over the committed transport manager's hub and the two ends'
+     presence `powerSource`. A card without `powerSource` yields nil, so such a path never
+     qualifies. The app activation port and the native-resume ship gate are unchanged.
    - *Validation 2026-10-13:* Linux scratch build passed; the resuscitation/drill/transport/ABI
      filter passed 158 tests; the full SDK suite passed 2,209 tests. The Darwin `NucleicCore`
      build could not run: the host's macOS VM limit was reached.

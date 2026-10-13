@@ -133,7 +133,8 @@ extension AppStore {
             inboundPairingPolicy: meshAutoApprovePairing ? .autoApprove : .requireApproval,
             durabilityStoreRoot: hydrangeaDurabilityStoreRoot,
             failureDomainHint: hydrangeaFailureDomain,
-            alwaysOnHint: hydrangeaAlwaysOnHint(for: hostConditions))
+            alwaysOnHint: hydrangeaAlwaysOnHint(for: hostConditions),
+            evacuation: Self.hydrangeaEvacuationPolicy())
         // The credential/intelligence delegates the node routes every credential and intelligence
         // call to once its generation commits.
         var delegates = HydrangeaNode.Delegates(
@@ -421,6 +422,33 @@ extension AppStore {
         hydrangeaSettings = snapshot
         hydrangeaFullStorageEnabled = snapshot.storageMode == .all
         hydrangeaSettingsChangedHook?(snapshot)
+    }
+}
+
+// MARK: - Automatic evacuation setting (platform plan B3)
+
+extension AppStore {
+    static let automaticEvacuationDefaultsKey = "nucleic.evacuation.auto"
+
+    /// R16's single `auto` switch is a per-Mac policy on the node (`Configuration.evacuation`),
+    /// not a project field, so the setting is global to this Mac. Off unless the user turned it on.
+    public static func automaticEvacuationSetting(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: automaticEvacuationDefaultsKey)
+    }
+
+    /// The node's evacuation policy at construction: the defaults with `auto` from the setting.
+    static func hydrangeaEvacuationPolicy(
+        defaults: UserDefaults = .standard
+    ) -> HydrangeaEvacuationPolicy {
+        HydrangeaEvacuationPolicy(auto: automaticEvacuationSetting(in: defaults))
+    }
+
+    public var automaticEvacuationEnabled: Bool { Self.automaticEvacuationSetting() }
+
+    /// Persists the choice, then applies it to the running node without touching its thresholds.
+    public func setAutomaticEvacuationEnabled(_ enabled: Bool) async {
+        UserDefaults.standard.set(enabled, forKey: Self.automaticEvacuationDefaultsKey)
+        await setAutomaticEvacuation(enabled)
     }
 }
 

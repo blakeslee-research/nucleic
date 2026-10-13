@@ -370,8 +370,9 @@ public actor HydrangeaNode {
     /// Install after supplying ledger/mirror evidence and an atomic activation adapter.
     /// Final activation shares the node's session writer lane with transfers and captures;
     /// reconstruction ports retain their existing project-then-session lease ordering.
-    /// `pathSamples` switches on the low-latency detection tier (thresholds from
-    /// `configuration.subSecondDetection`); without it only the general tier runs.
+    /// `pathSamples` feeds the low-latency detection tier (thresholds from
+    /// `configuration.subSecondDetection`); by default it is the node's own
+    /// `HydrangeaMeshPathSampleSource` over live LAN pong timing, so the tier is live in production.
     public func installResuscitationMonitor(
         localDeviceID: String, environment: HydrangeaResuscitationMonitorEnvironment,
         resuscitator: HydrangeaSessionResuscitator,
@@ -382,9 +383,9 @@ public actor HydrangeaNode {
         let monitor = HydrangeaResuscitationMonitor(
             localDeviceID: localDeviceID, clock: serverDependencies.clock,
             policy: configuration.resuscitationPolicy, environment: environment,
-            subSecond: pathSamples.map {
-                HydrangeaSubSecondDetection(parameters: configuration.subSecondDetection, source: $0)
-            },
+            subSecond: HydrangeaSubSecondDetection(
+                parameters: configuration.subSecondDetection,
+                source: pathSamples ?? HydrangeaNodePathSampleSource(node: self)),
             drills: drills,
             restore: { [transferClaimAuthority] candidate, evidence, validate in
                 _ = try await resuscitator.resuscitateAutomatically(
@@ -575,7 +576,13 @@ extension HydrangeaNode {
     public func receiveTransferOffer(
         _ offer: TransferOffer, from deviceID: String
     ) async -> [HostMsg] {
-        await transferEngine.receiveOffer(offer, from: deviceID)
+        // A host that has published `departing` (R8) takes no new sessions: its own card, folded
+        // locally, or the notice it is about to publish.
+        let selfHostID = serverDependencies.ownerDeviceIDProvider.value()
+        let departing = evacuation.departure != nil
+            || selfHostID.flatMap { runnerPresenceByHost[$0]?.departing } != nil
+        return await transferEngine.receiveOffer(
+            offer, from: deviceID, localHostDeparting: departing)
     }
 
     public func receiveTransferChunk(_ chunk: TransferChunk) async -> [HostMsg] {

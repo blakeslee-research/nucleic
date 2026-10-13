@@ -1151,7 +1151,13 @@ below lists the drill work it adds.
   - Runner SIGTERM: `nucleicd` calls `AppStore.evacuateForTermination` with the grace period
     (`NUCLEIC_RUNNER_TERM_GRACE_SECONDS`, default 20) and exits after it.
     `NUCLEIC_RUNNER_AUTO_EVACUATE=1` turns `auto` on for a runner.
-  - Not built: the app's settings for `auto` and the thresholds, the host feeds for shutdown and
+  - *Inbound refusal and the setting (2026-10-13, wave 7).* A host whose own card says
+    `departing` refuses an inbound transfer offer with the additive reject reason `departing`
+    (R8), before it takes any claim; the reason rides the existing `TransferReject.reason` field,
+    so no wire bytes change, and the sweep tries another refuge. The app has an "Automatic
+    evacuation" toggle in Project Settings (one switch per Mac, default off, `UserDefaults` key
+    `nucleic.evacuation.auto`) that sets `Configuration.evacuation.auto` at node construction.
+  - Not built: the app's settings for the thresholds, the host feeds for shutdown and
     logout (`pendingTransition` from `willPowerOff`, logind, `WM_QUERYENDSESSION`), the app's
     adapter from `DarwinPowerAssertion` to the node's port, the R9 budget, `scripts/drills/` and
     the harness faults. A mid-turn session still follows B2's rules.

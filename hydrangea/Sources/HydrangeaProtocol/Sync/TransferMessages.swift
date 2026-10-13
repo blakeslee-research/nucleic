@@ -93,6 +93,9 @@ public struct TransferRejectReason: RawRepresentable, Sendable, Codable, Equatab
     public static let verificationFailed = TransferRejectReason(rawValue: "verificationFailed")
     /// The destination hit an unexpected internal error.
     public static let internalError = TransferRejectReason(rawValue: "internalError")
+    /// The destination's own presence card says `departing` (AGENT_EVACUATION R8): it is leaving
+    /// the mesh and will not take new sessions. Not source-side, so a sweep tries another refuge.
+    public static let departing = TransferRejectReason(rawValue: "departing")
 
     public static let unsupportedFormatSourceMessage =
         "Update Nucleic on the destination Mac, then try the transfer again."
@@ -115,6 +118,7 @@ public struct TransferRejectReason: RawRepresentable, Sendable, Codable, Equatab
         case .alreadyTransferring: "This session is already being transferred."
         case .verificationFailed: "The transfer data failed verification."
         case .internalError: "The other Mac hit an error importing the session."
+        case .departing: "The other Mac is shutting down and isn't taking new sessions."
         default: "This session can't be transferred (\(rawValue))."
         }
     }

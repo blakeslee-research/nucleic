@@ -336,7 +336,16 @@ public actor HydrangeaTransferEngine {
         }
     }
 
-    public func receiveOffer(_ offer: TransferOffer, from deviceID: String) async -> [HostMsg] {
+    /// `localHostDeparting` is the destination's own presence card saying `departing` (R8): the
+    /// offer is refused before any claim or lease is taken. The reason rides the existing
+    /// `TransferReject.reason` field as its raw string, so no wire shape changes.
+    public func receiveOffer(
+        _ offer: TransferOffer, from deviceID: String, localHostDeparting: Bool = false
+    ) async -> [HostMsg] {
+        if localHostDeparting {
+            return [.transferReject(TransferReject(
+                transferID: offer.transferID, reason: .departing))]
+        }
         guard (try? await start()) != nil else {
             return [.transferReject(TransferReject(
                 transferID: offer.transferID, reason: .transferUnavailable))]

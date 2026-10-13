@@ -300,3 +300,28 @@ public struct HydrangeaMeshPathSampleSource: HydrangeaPathSampleSource {
         return HydrangeaPathEvidence.build(drained, localPower: local, peerPower: { peers[$0] })
     }
 }
+
+/// The node's live sample source. The hub belongs to the committed transport generation, so it is
+/// resolved at each drain: a restarted server swaps hubs without reinstalling the monitor.
+struct HydrangeaNodePathSampleSource: HydrangeaPathSampleSource {
+    let node: HydrangeaNode
+
+    func drain() async -> [HydrangeaPathEvidence] {
+        guard let source = await node.livePathSampleSource() else { return [] }
+        return await source.drain()
+    }
+}
+
+extension HydrangeaNode {
+    /// `HydrangeaMeshPathSampleSource` over the committed transport manager's hub and the two
+    /// ends' presence `powerSource`; nil while no server is committed.
+    func livePathSampleSource() -> HydrangeaMeshPathSampleSource? {
+        guard let server = currentCommittedServer() else { return nil }
+        let local = serverDependencies.ownerDeviceIDProvider.value()
+            .flatMap { runnerPresenceByHost[$0]?.powerSource }
+        let peers = runnerPresenceByHost.compactMapValues(\.powerSource)
+        return HydrangeaMeshPathSampleSource(
+            hub: server.transports.pathHeartbeats,
+            localPower: { local }, peerPower: { peers[$0] })
+    }
+}
