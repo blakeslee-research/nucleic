@@ -1,6 +1,5 @@
 import SwiftUI
 import NucleicCore
-import IOKit.ps
 
 /// The "start a new chat" composer: pick a project (with its model, effort, auto/ship,
 /// and base branch/worktree), type the first message, and start a chat. Shared by two
@@ -2203,18 +2202,9 @@ enum LocalMachine {
         return String(decoding: buffer.prefix { $0 != 0 }, as: UTF8.self)
     }
 
-    private static var hasInternalBattery: Bool {
-        guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
-              let sources = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef]
-        else { return false }
-        return sources.contains { source in
-            guard let desc = IOPSGetPowerSourceDescription(snapshot, source)?
-                .takeUnretainedValue() as? [String: Any],
-                let type = desc[kIOPSTypeKey] as? String
-            else { return false }
-            return type == kIOPSInternalBatteryType
-        }
-    }
+    /// A laptop is a Mac with a battery; the Hydrangea node's host condition says whether this one
+    /// has one.
+    private static var hasInternalBattery: Bool { HydrangeaLocalHostCondition.shared.hasBattery }
 }
 
 private struct ComposerActionColumnHeightKey: PreferenceKey {

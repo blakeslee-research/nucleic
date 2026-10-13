@@ -70,6 +70,7 @@ struct RemoteAccessSection: View {
                 // and leaving — folded into this section now that "Remote access" and
                 // "Mesh" are one. Only meaningful while the meshing service runs.
                 MeshMacsView(showPairing: $showPairing)
+                FailureDomainField()
             }
         }
         .sheet(isPresented: $showPairing, onDismiss: { Task { await store.endPairing() } }) {
@@ -1170,5 +1171,39 @@ struct PairingQRSheet: View {
         let context = CIContext()
         guard let cg = context.createCGImage(scaled, from: scaled.extent) else { return nil }
         return NSImage(cgImage: cg, size: NSSize(width: scaled.extent.width, height: scaled.extent.height))
+    }
+}
+
+/// Settings ▸ Hydrangea ▸ Devices ▸ "Location group (optional)": the opaque label (`home`,
+/// `office-sf`) that tells the mesh which of your machines share a failure domain, so an
+/// evacuation can prefer a refuge somewhere else (docs/AGENT_EVACUATION.md R8, R17). It is only
+/// ever what you type here: a Mac never derives it from the network name or its location.
+private struct FailureDomainField: View {
+    @Environment(AppStore.self) private var store
+    @State private var text = ""
+    @State private var loaded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            TextField("Location group (optional)", text: $text, prompt: Text("home"))
+                .autocorrectionDisabled()
+                .onSubmit { commit() }
+            Text("Never set automatically. Letters, digits and . _ / - only; leave empty for none.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .onAppear {
+            guard !loaded else { return }
+            loaded = true
+            text = store.hydrangeaFailureDomain ?? ""
+        }
+        .onDisappear { commit() }
+    }
+
+    private func commit() {
+        guard loaded else { return }
+        store.setHydrangeaFailureDomain(text)
+        // Show what was kept: the stored value is trimmed and lowercased, and an invalid one is
+        // dropped rather than saved.
+        text = store.hydrangeaFailureDomain ?? ""
     }
 }

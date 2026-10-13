@@ -3,6 +3,7 @@ import HydrangeaProtocol
 import HydrangeaCore
 import HydrangeaMesh
 import HydrangeaContinuity
+import HydrangeaHostSensing
 import HydrangeaNode
 
 /// Narrow node-owned settings facade. It exists so app consumers cannot accidentally regain a
@@ -44,6 +45,49 @@ extension AppStore {
     static var hydrangeaNodeServerDependenciesOverride:
         ((AppStore, HydrangeaNodeServerDependencies) -> HydrangeaNodeServerDependencies)?
 
+    // Test seam: the host-condition source the node reads. Nil leaves the platform source in
+    // production, and no source when the node's dependencies are faked (below).
+    static var hydrangeaHostConditionSourceOverride:
+        ((AppStore) -> (any HydrangeaHostConditionSource)?)?
+
+    /// The user's "Location group", persisted under the node settings key and handed to the node
+    /// as its failure-domain hint (platform plan E-a). Nil when unset. Never derived from a
+    /// network name or a location (AGENT_EVACUATION R17).
+    public var hydrangeaFailureDomain: String? {
+        HydrangeaFailureDomain.normalized(
+            UserDefaults.standard.string(forKey: HydrangeaNodeSettings.failureDomainKey))
+    }
+
+    /// Stores the Location group and tells the running node, which republishes presence.
+    public func setHydrangeaFailureDomain(_ value: String?) {
+        let normalized = HydrangeaFailureDomain.normalized(value)
+        if let normalized {
+            UserDefaults.standard.set(normalized, forKey: HydrangeaNodeSettings.failureDomainKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: HydrangeaNodeSettings.failureDomainKey)
+        }
+        guard let node = hydrangeaNode else { return }
+        Task { await node.setFailureDomain(normalized) }
+    }
+
+    /// The platform source for this host's power, lid, heat and disk (R2, R3). Tests that fake the
+    /// node's dependencies do not read the machine they run on, so they get no source unless they
+    /// install one.
+    func hydrangeaHostConditionSource() -> (any HydrangeaHostConditionSource)? {
+        if let override = Self.hydrangeaHostConditionSourceOverride { return override(self) }
+        guard Self.hydrangeaNodeServerDependenciesOverride == nil else { return nil }
+        return HydrangeaHostSensing.makeDefaultSource(dataRoot: hydrangeaDurabilityStoreRoot)
+    }
+
+    /// A Mac with no battery and no lid never goes away on its own (a mini, Studio or Pro), so
+    /// presence says `alwaysOn` (R8). A laptop, and any host the source cannot read, is not.
+    func hydrangeaAlwaysOnHint(for source: (any HydrangeaHostConditionSource)?) -> Bool {
+        guard meshSelfKind == .mac,
+              let source = source as? any HydrangeaRereadableHostConditionSource
+        else { return false }
+        return HydrangeaLocalHostCondition.isDesktop(source.refresh())
+    }
+
     func resolvedHydrangeaTransportSelection() -> TransportSelection {
         var enabled = SyncTransportSetting.resolveEnabled()
         if UserDefaults.standard.bool(forKey: SyncedSettings.resolveApprovalsViaCloudKey) {
@@ -80,16 +124,19 @@ extension AppStore {
         if let hydrangeaNode { return hydrangeaNode }
         if syncHostName == "Mac" { syncHostName = Host.current().localizedName ?? "Mac" }
 
+        let hostConditions = hydrangeaHostConditionSource()
         let configuration = HydrangeaNode.Configuration(
             hostName: syncHostName,
             selfKind: meshSelfKind,
             releaseChannel: releaseChannel,
             transports: resolvedHydrangeaTransportSelection(),
             inboundPairingPolicy: meshAutoApprovePairing ? .autoApprove : .requireApproval,
-            durabilityStoreRoot: hydrangeaDurabilityStoreRoot)
+            durabilityStoreRoot: hydrangeaDurabilityStoreRoot,
+            failureDomainHint: hydrangeaFailureDomain,
+            alwaysOnHint: hydrangeaAlwaysOnHint(for: hostConditions))
         // The credential/intelligence delegates the node routes every credential and intelligence
         // call to once its generation commits.
-        let delegates = HydrangeaNode.Delegates(
+        var delegates = HydrangeaNode.Delegates(
             host: self,
             durability: self,
             dispatch: self,
@@ -98,6 +145,8 @@ extension AppStore {
             intelligence: HydrangeaAppStoreIntelligenceExecutor(store: self),
             transferPayloads: self,
             liveViews: NucleicLiveViewService(store: self))
+        // The node reads the host's condition through this and overlays it on every presence card.
+        delegates.hostConditions = hostConditions
         let durabilityRuntimeFactory = HydrangeaDurabilityRuntimeFactory.live
         // A runner has no Keychain to escrow to and mints nothing: the keys it can read arrived
         // over the credential mesh, so the recover half of its seam reads the vault and the escrow
@@ -264,6 +313,9 @@ extension AppStore {
                 break
             case .settingsChanged(let settings):
                 foldHydrangeaSettings(settings)
+            case .hostConditionChanged(let condition):
+                // The node owns the reading; the UI's synchronous power and battery reads mirror it.
+                HydrangeaLocalHostCondition.shared.update(condition)
             case .identityResolved(let hostID):
                 verifiedHydrangeaIdentityMemo.hostID = hostID
                 verifiedHydrangeaIdentityMemo.checked = true
@@ -271,6 +323,9 @@ extension AppStore {
                 // The memo is `@ObservationIgnored`, so no didSet sees this change of local id.
                 rememberLocalHostID()
                 projectionRebindLocalIfIdentityMoved()
+            case .evacuation:
+                // The evacuation sheet subscribes to `evacuationEvents` itself (B1 A1/A2).
+                break
             }
         }
 

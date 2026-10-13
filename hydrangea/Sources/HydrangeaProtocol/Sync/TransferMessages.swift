@@ -716,13 +716,22 @@ public struct TransferOffer: Sendable, Codable, Equatable {
     /// Opaque v2 payload descriptors. Kept outside `knownItems` so a v1 enum decoder never sees
     /// `.backendPayload` while eagerly decoding an offer it will reject at the format gate.
     public let backendPayloadItems: [TransferBackendPayloadDescriptor]
+    /// Additive: present when the move is part of an evacuation (R7). Encoded only when non-nil; a
+    /// malformed value drops only this field, and an older destination ignores it.
+    public let evacuation: HydrangeaEvacuationContext?
+    /// Additive: where the agent run paused at a durable step boundary, so the destination can
+    /// continue the same turn (platform plan B2). Encoded only when non-nil; a malformed value
+    /// drops only this field and the destination does a quiescent import.
+    public let stepCheckpoint: AgentStepCheckpoint?
 
     public init(
         transferID: String, formatVersion: Int = SessionTransferFormat.version,
         record: SessionTransferRecord, project: ProjectDescriptor,
         transcriptHeaderVersion: Int, availableBaseSHAs: [String],
         knownItems: [TransferItemDescriptor],
-        backendPayloadItems: [TransferBackendPayloadDescriptor] = []
+        backendPayloadItems: [TransferBackendPayloadDescriptor] = [],
+        evacuation: HydrangeaEvacuationContext? = nil,
+        stepCheckpoint: AgentStepCheckpoint? = nil
     ) {
         self.transferID = transferID
         self.formatVersion = formatVersion
@@ -732,11 +741,13 @@ public struct TransferOffer: Sendable, Codable, Equatable {
         self.availableBaseSHAs = availableBaseSHAs
         self.knownItems = knownItems
         self.backendPayloadItems = backendPayloadItems
+        self.evacuation = evacuation
+        self.stepCheckpoint = stepCheckpoint
     }
 
     private enum CodingKeys: String, CodingKey {
         case transferID, formatVersion, record, project, transcriptHeaderVersion
-        case availableBaseSHAs, knownItems, backendPayloadItems
+        case availableBaseSHAs, knownItems, backendPayloadItems, evacuation, stepCheckpoint
     }
 
     public init(from decoder: Decoder) throws {
@@ -750,6 +761,8 @@ public struct TransferOffer: Sendable, Codable, Equatable {
         knownItems = try c.decode([TransferItemDescriptor].self, forKey: .knownItems)
         backendPayloadItems =
             try c.decodeIfPresent([TransferBackendPayloadDescriptor].self, forKey: .backendPayloadItems) ?? []
+        evacuation = (try? c.decodeIfPresent(HydrangeaEvacuationContext.self, forKey: .evacuation)) ?? nil
+        stepCheckpoint = (try? c.decodeIfPresent(AgentStepCheckpoint.self, forKey: .stepCheckpoint)) ?? nil
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -764,6 +777,8 @@ public struct TransferOffer: Sendable, Codable, Equatable {
         if !backendPayloadItems.isEmpty {
             try c.encode(backendPayloadItems, forKey: .backendPayloadItems)
         }
+        try c.encodeIfPresent(evacuation, forKey: .evacuation)
+        try c.encodeIfPresent(stepCheckpoint, forKey: .stepCheckpoint)
     }
 }
 

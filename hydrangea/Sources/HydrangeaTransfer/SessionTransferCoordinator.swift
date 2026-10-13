@@ -10,6 +10,13 @@ public enum SessionTransferError: Error, Sendable, Equatable {
     case committedButUnconfirmed
 }
 
+/// The source-side hook that attaches a step checkpoint to an outbound offer (platform plan B2).
+/// The engine calls it once per move, after the source lease is acquired and before the offer is
+/// built, so a host that paused the agent at a step boundary (`pauseAtNextStep`) can hand the
+/// destination the point to continue from. Nil, or a nil answer, sends a quiescent offer.
+public typealias TransferSourceStepCheckpointProvider =
+    @Sendable (TransferSourceLease) async -> AgentStepCheckpoint?
+
 /// The source-side transfer engine. App-owned state crosses this actor only as an acquired DTO
 /// lease; persistence and git operations use DTO-only ports.
 public actor SessionTransferCoordinator {
@@ -53,6 +60,7 @@ public actor SessionTransferCoordinator {
     /// is left (the commit, its confirmation, discarding the source worktree) only waits on the
     /// other Mac, so the engine stops holding the project's transfer lane here.
     private let onTombstoned: (@Sendable () async -> Void)?
+    private let stepCheckpoint: TransferSourceStepCheckpointProvider?
     private var package: SessionHydrangeaCopy?
     private var lease: TransferSourceLease?
     private var tombstonedAt: Date?
@@ -70,11 +78,13 @@ public actor SessionTransferCoordinator {
         payloadDelegate: (any HydrangeaTransferPayloadDelegate)?,
         channel: any TransferChannel, persistence: any HydrangeaTransferPersistence,
         repository: any HydrangeaTransferRepository, config: Config = Config(),
-        onTombstoned: (@Sendable () async -> Void)? = nil
+        onTombstoned: (@Sendable () async -> Void)? = nil,
+        stepCheckpoint: TransferSourceStepCheckpointProvider? = nil
     ) {
         self.request = request; self.transferID = transferID; self.payloadDelegate = payloadDelegate
         self.channel = channel; self.persistence = persistence; self.repository = repository
         self.config = config; self.onTombstoned = onTombstoned
+        self.stepCheckpoint = stepCheckpoint
     }
 
     @discardableResult
@@ -118,7 +128,12 @@ public actor SessionTransferCoordinator {
         lease = acquired
 
         do {
-            package = try SessionHydrangeaCopy.prepare(lease: acquired, repository: repository)
+            // The request's evacuation context rides on the offer as is; the step checkpoint is
+            // asked for only now, with the session already held by the lease.
+            let checkpoint = await stepCheckpoint?(acquired)
+            package = try SessionHydrangeaCopy.prepare(
+                lease: acquired, repository: repository, evacuation: request.evacuation,
+                stepCheckpoint: checkpoint)
             let completion = try await drive(now: now)
             await payloadDelegate.releaseTransferSourceLease(TransferSourceLeaseRelease(
                 leaseID: acquired.leaseID, transferID: transferID, sessionID: request.sessionID,

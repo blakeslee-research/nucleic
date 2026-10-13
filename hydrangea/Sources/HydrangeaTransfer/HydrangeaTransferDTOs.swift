@@ -414,16 +414,23 @@ public struct TransferStagedSessionManifest: Codable, Sendable, Equatable {
     public let nativeTranscriptPath: String?
     public let revertEpoch: UInt64
     public let stagedAt: Date
+    /// The offer's evacuation context, kept with the staged arrival so activation reports it
+    /// after a relaunch too. Encoded only when non-nil; a malformed value drops only this field.
+    public let evacuation: HydrangeaEvacuationContext?
+    /// The offer's step checkpoint (platform plan B2), kept the same way.
+    public let stepCheckpoint: AgentStepCheckpoint?
     private enum CodingKeys: String, CodingKey {
         case manifestVersion, transferID, sourceDeviceID, record, project, worktree, transcriptURL
         case payloads, effectiveBackendSessionID, nativeTranscriptPath, revertEpoch, stagedAt
+        case evacuation, stepCheckpoint
     }
     public init(
         manifestVersion: Int = 1, transferID: String, sourceDeviceID: String,
         record: SessionTransferRecord, project: TransferDestinationProject,
         worktree: TransferStagedWorktree, transcriptURL: URL,
         payloads: [TransferStagedPayload], effectiveBackendSessionID: String?,
-        nativeTranscriptPath: String?, revertEpoch: UInt64, stagedAt: Date
+        nativeTranscriptPath: String?, revertEpoch: UInt64, stagedAt: Date,
+        evacuation: HydrangeaEvacuationContext? = nil, stepCheckpoint: AgentStepCheckpoint? = nil
     ) {
         self.manifestVersion = manifestVersion; self.transferID = transferID
         self.sourceDeviceID = sourceDeviceID; self.record = record; self.project = project
@@ -432,6 +439,7 @@ public struct TransferStagedSessionManifest: Codable, Sendable, Equatable {
         self.effectiveBackendSessionID = effectiveBackendSessionID
         self.nativeTranscriptPath = nativeTranscriptPath; self.revertEpoch = revertEpoch
         self.stagedAt = stagedAt
+        self.evacuation = evacuation; self.stepCheckpoint = stepCheckpoint
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -447,7 +455,11 @@ public struct TransferStagedSessionManifest: Codable, Sendable, Equatable {
             effectiveBackendSessionID: try c.decodeIfPresent(String.self, forKey: .effectiveBackendSessionID),
             nativeTranscriptPath: try c.decodeIfPresent(String.self, forKey: .nativeTranscriptPath),
             revertEpoch: try c.decode(UInt64.self, forKey: .revertEpoch),
-            stagedAt: try c.decode(Date.self, forKey: .stagedAt))
+            stagedAt: try c.decode(Date.self, forKey: .stagedAt),
+            evacuation: (try? c.decodeIfPresent(
+                HydrangeaEvacuationContext.self, forKey: .evacuation)) ?? nil,
+            stepCheckpoint: (try? c.decodeIfPresent(
+                AgentStepCheckpoint.self, forKey: .stepCheckpoint)) ?? nil)
     }
 }
 
@@ -466,6 +478,11 @@ public struct TransferDestinationActivation: Codable, Sendable, Equatable {
     ) {
         self.manifest = manifest; self.status = status; self.activatedAt = activatedAt
     }
+    /// Set when the arrival is part of an evacuation: the app records its reason beside the
+    /// arrival's provenance (AGENT_EVACUATION R16).
+    public var evacuation: HydrangeaEvacuationContext? { manifest.evacuation }
+    /// Where the source's agent run paused, when it moved mid-turn (platform plan B2).
+    public var stepCheckpoint: AgentStepCheckpoint? { manifest.stepCheckpoint }
 }
 
 public enum TransferDestinationDiscardReason: String, Codable, Sendable, Equatable {
@@ -506,9 +523,28 @@ public struct TransferRecoverableInboundTransfer: Codable, Sendable, Equatable {
 public struct TransferRequest: Codable, Sendable, Equatable {
     public let sessionID: SessionID
     public let destinationDeviceID: String
-    private enum CodingKeys: String, CodingKey { case sessionID, destinationDeviceID }
-    public init(sessionID: SessionID, destinationDeviceID: String) {
+    /// Additive: set when the move is part of an evacuation; the engine copies it onto the offer.
+    /// Encoded only when non-nil; a malformed value is dropped rather than failing the request.
+    public let evacuation: HydrangeaEvacuationContext?
+    private enum CodingKeys: String, CodingKey { case sessionID, destinationDeviceID, evacuation }
+    public init(
+        sessionID: SessionID, destinationDeviceID: String,
+        evacuation: HydrangeaEvacuationContext? = nil
+    ) {
         self.sessionID = sessionID; self.destinationDeviceID = destinationDeviceID
+        self.evacuation = evacuation
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sessionID = try c.decode(SessionID.self, forKey: .sessionID)
+        destinationDeviceID = try c.decode(String.self, forKey: .destinationDeviceID)
+        evacuation = (try? c.decodeIfPresent(HydrangeaEvacuationContext.self, forKey: .evacuation)) ?? nil
+    }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(sessionID, forKey: .sessionID)
+        try c.encode(destinationDeviceID, forKey: .destinationDeviceID)
+        try c.encodeIfPresent(evacuation, forKey: .evacuation)
     }
 }
 

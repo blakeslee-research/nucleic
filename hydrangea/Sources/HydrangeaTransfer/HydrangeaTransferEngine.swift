@@ -243,8 +243,14 @@ public actor HydrangeaTransferEngine {
         return snapshot
     }
 
+    /// Moves one session. `request.evacuation` rides on the offer as is. `stepCheckpoint` is the
+    /// source-side hook for a mid-turn move (B2): asked once the source lease is held, and its
+    /// answer rides on the offer too. Both reach the destination's activation.
     @discardableResult
-    public func transfer(_ request: TransferRequest) async throws -> TransferResult {
+    public func transfer(
+        _ request: TransferRequest,
+        stepCheckpoint: TransferSourceStepCheckpointProvider? = nil
+    ) async throws -> TransferResult {
         _ = try await start()
         guard dependencies.payloadDelegate != nil else {
             throw SessionTransferError.unavailable(
@@ -300,7 +306,8 @@ public actor HydrangeaTransferEngine {
                 // waits for the destination. Releasing is idempotent per lease, so the later
                 // `releaseAndPublish` of this claim is a harmless repeat.
                 if let projectLease { await fence?.releaseWriter(projectLease) }
-            })
+            },
+            stepCheckpoint: stepCheckpoint)
         do {
             let result = try await coordinator.run(now: dependencies.now())
             await dependencies.transport.closeTransferChannel(to: request.destinationDeviceID)

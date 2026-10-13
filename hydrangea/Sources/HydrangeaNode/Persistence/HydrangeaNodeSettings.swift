@@ -210,3 +210,18 @@ public struct HydrangeaSettingsPatch: Codable, Sendable, Equatable {
         }
     }
 }
+
+/// Evacuation's user settings (docs/HYDRANGEA_EVACUATION_B1_PLAN.md §2.2, N1). The key names are
+/// what a host persists them under; they are not fields of the revisioned snapshot above, which
+/// stays byte-compatible with the frozen carbon settings. A host reads its stored value and hands
+/// it to the node (`HydrangeaNode.setFailureDomain(_:)`, the evacuation delegate).
+extension HydrangeaNodeSettings {
+    /// The user's "Location group": an opaque label such as `home` or `office-sf` (a `String?`, nil
+    /// by default). Normalized by `HydrangeaFailureDomain.normalized`. Never derived from a network
+    /// name or a location (AGENT_EVACUATION R17).
+    public static let failureDomainKey = "nucleic.mesh.failureDomain"
+    public static let failureDomainDefault: String? = nil
+
+    /// Hosts the user prefers as refuges, in order (a `[String]`, empty by default).
+    public static let preferredRefugeHostIDsKey = "nucleic.evacuation.preferredRefugeHostIDs"
+}

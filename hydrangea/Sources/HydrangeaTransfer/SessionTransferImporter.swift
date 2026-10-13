@@ -537,7 +537,8 @@ public actor SessionTransferImporter {
                 transcriptURL: transcriptURL, payloads: stagedPayloads,
                 effectiveBackendSessionID: effectiveBackendSessionID,
                 nativeTranscriptPath: nativeTranscriptPath,
-                revertEpoch: sourceHeader.revertEpoch ?? 0, stagedAt: now())
+                revertEpoch: sourceHeader.revertEpoch ?? 0, stagedAt: now(),
+                evacuation: entry.offer.evacuation, stepCheckpoint: entry.offer.stepCheckpoint)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
             encoder.dateEncodingStrategy = .iso8601

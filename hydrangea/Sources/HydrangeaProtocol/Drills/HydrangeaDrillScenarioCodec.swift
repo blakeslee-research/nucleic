@@ -206,6 +206,13 @@ public extension HydrangeaDrillScenario {
             if let within = expectation.withinSeconds, within <= 0 {
                 throw invalid("noDispatchTo needs a positive withinSeconds")
             }
+        case .evacuationOutcome:
+            guard expectation.role != nil, let outcome = expectation.outcome,
+                  Expectation.evacuationOutcomes.contains(outcome)
+            else { throw invalid("evacuationOutcome needs a role and a known outcome") }
+            if let refuge = expectation.refuge, !hosts.contains(refuge) {
+                throw HydrangeaDrillScenarioError.unknownRole(refuge)
+            }
         }
     }
 }

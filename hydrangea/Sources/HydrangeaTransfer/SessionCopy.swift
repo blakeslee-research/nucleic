@@ -50,7 +50,9 @@ public final class SessionHydrangeaCopy: @unchecked Sendable {
     }
 
     public static func prepare(
-        lease: TransferSourceLease, repository: any HydrangeaTransferRepository
+        lease: TransferSourceLease, repository: any HydrangeaTransferRepository,
+        evacuation: HydrangeaEvacuationContext? = nil,
+        stepCheckpoint: AgentStepCheckpoint? = nil
     ) throws -> SessionHydrangeaCopy {
         let stagingDir = lease.stagingRoot.appendingPathComponent(lease.transferID, isDirectory: true)
         try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
@@ -94,7 +96,8 @@ public final class SessionHydrangeaCopy: @unchecked Sendable {
             transferID: lease.transferID, record: record, project: lease.project,
             transcriptHeaderVersion: lease.payloads.transcript.headerVersion,
             availableBaseSHAs: lease.worktree.availableBaseSHAs,
-            knownItems: [transcript.legacyDescriptor], backendPayloadItems: descriptors)
+            knownItems: [transcript.legacyDescriptor], backendPayloadItems: descriptors,
+            evacuation: evacuation, stepCheckpoint: stepCheckpoint)
         return SessionHydrangeaCopy(
             lease: lease, offer: offer, stagingDir: stagingDir,
             stagedItems: items, repository: repository)

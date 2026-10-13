@@ -114,6 +114,10 @@ public extension HydrangeaDrillScenario {
             case nested
             case large
             case lfsRepo
+            /// The host's post-turn pipeline is still running for the session (AGENT_EVACUATION
+            /// R5's hold): the sweep waits for it, then strands it as `pipelineBusy`. The generic
+            /// name for what `autoship` meant.
+            case pipelineBusy
         }
 
         /// The scenario's own name for the session. Steps and expectations refer to it by this.
@@ -378,6 +382,11 @@ public extension HydrangeaDrillScenario {
             /// From the first condition step aimed at `role` (for `withinSeconds`, or until the
             /// drill ends), no peer ranks `role` for dispatch or offers it as a refuge.
             case noDispatchTo
+            /// `role`'s evacuation ended `session` (or every session, with no `session`) with
+            /// `outcome`: `moved`, `movedAckPending`, `refused`, `stranded` or `cancelled`. With
+            /// `reason`, the strand or refusal reason must match; with `refuge`, the session must
+            /// have landed on that role (AGENT_EVACUATION R5, R13).
+            case evacuationOutcome
         }
 
         public var kind: Kind
@@ -392,11 +401,18 @@ public extension HydrangeaDrillScenario {
         public var field: String?
         /// The value a `presenceShows` expectation wants to see.
         public var value: HydrangeaDrillConditionValue?
+        /// The outcome an `evacuationOutcome` expectation wants.
+        public var outcome: String?
+        /// The strand or refusal reason an `evacuationOutcome` expectation wants, if any.
+        public var reason: String?
+        /// The role an `evacuationOutcome` expectation wants the session to land on, if any.
+        public var refuge: String?
 
         public init(
             _ kind: Kind, role: String? = nil, session: String? = nil,
             withinSeconds: Double? = nil, requires: [HydrangeaDrillCapability]? = nil,
-            note: String? = nil, field: String? = nil, value: HydrangeaDrillConditionValue? = nil
+            note: String? = nil, field: String? = nil, value: HydrangeaDrillConditionValue? = nil,
+            outcome: String? = nil, reason: String? = nil, refuge: String? = nil
         ) {
             self.kind = kind
             self.role = role
@@ -406,7 +422,15 @@ public extension HydrangeaDrillScenario {
             self.note = note
             self.field = field
             self.value = value
+            self.outcome = outcome
+            self.reason = reason
+            self.refuge = refuge
         }
+
+        /// The outcomes an `evacuationOutcome` expectation can name.
+        public static let evacuationOutcomes: Set<String> = [
+            "moved", "movedAckPending", "refused", "stranded", "cancelled",
+        ]
     }
 }
 
