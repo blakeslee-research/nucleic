@@ -6,30 +6,8 @@ import os
 
 private let containerSpawnLog = Logger(subsystem: "com.nucleic", category: "container.spawn")
 
-/// What `ClaudeCodeBackend.registerNucleicTools` did with a run's bridged MCP servers.
-///
-/// A bridged server is only reachable because a registration put it on a virtual path of the
-/// approval server. When that registration cannot happen, advertising the server anyway gives the
-/// agent a tool surface where every call 404s, so every harness reads `skipped` and leaves those
-/// servers out of its config and its pre-allow list.
-struct MCPBridgedRegistration: Sendable {
-    /// Servers now reachable under this run's token.
-    var registered: [MCPBridgedServer] = []
-    /// Servers the run asked for that could not be wired up.
-    var skipped: [MCPBridgedServer] = []
-    /// Why, in a fragment that reads inside a parenthetical.
-    var reason: String?
-
-    var skippedNames: Set<String> { Set(skipped.map(\.name)) }
-
-    /// `spec` with the unreachable servers removed, so one expression covers "don't advertise it".
-    func advertised(in spec: MCPLaunchSpec?) -> MCPLaunchSpec? {
-        guard var spec, !skipped.isEmpty else { return spec }
-        let unreachable = skippedNames
-        spec.bridged.removeAll { unreachable.contains($0.name) }
-        return spec
-    }
-}
+// `MCPBridgedRegistration` (what registering a run's bridged MCP servers did) moved to
+// `Runtime/NucleicProductTools.swift` with the registration itself.
 
 extension MCPContainerServer {
     /// The per-server harness variable prefix secrets travel under. Per-server rather than global so
@@ -582,6 +560,39 @@ public actor ClaudeCodeBackend: AgentBackend {
         /// mechanism is CLI-version coupled and B2 turns it on after a real-CLI end-to-end.
         public var stepBoundaries: Bool
 
+        /// Developer setting for the step-boundary flags (this one and the Codex app-server's).
+        /// Tri-state like `HydrangeaCutoverSwitch`: `NUCLEIC_STEP_BOUNDARIES` (env) wins over the
+        /// `nucleic.runtime.stepBoundaries` UserDefaults string; `on`/`1`/`true`/`yes` enable,
+        /// `off`/`0`/`false`/`no` disable (an off-word in env beats an on-word in defaults), and
+        /// anything else leaves ``compiledDefault`` (off).
+        public enum StepBoundarySetting {
+            public static let envKey = "NUCLEIC_STEP_BOUNDARIES"
+            public static let defaultsKey = "nucleic.runtime.stepBoundaries"
+            public static let compiledDefault = false
+
+            public static func explicitSetting(
+                environment: [String: String] = ProcessInfo.processInfo.environment,
+                defaults: UserDefaults = .standard
+            ) -> Bool? {
+                let raw = environment[envKey] ?? defaults.string(forKey: defaultsKey)
+                switch raw?.lowercased() {
+                case "on", "1", "true", "yes": return true
+                case "off", "0", "false", "no": return false
+                default: return nil
+                }
+            }
+
+            public static func resolve(
+                environment: [String: String] = ProcessInfo.processInfo.environment,
+                defaults: UserDefaults = .standard
+            ) -> Bool {
+                explicitSetting(environment: environment, defaults: defaults) ?? compiledDefault
+            }
+
+            /// Read once per launch: the flag must not flip under a running session.
+            public static let launchValue: Bool = resolve()
+        }
+
         public init(
             executable: String = "claude",
             includePartialMessages: Bool = false,
@@ -594,7 +605,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             containerCommandTimeoutNanos: UInt64 = 30 * 60 * 1_000_000_000,
             processStallConfig: ProcessStallConfig = .default,
             now: @escaping @Sendable () -> Date = { Date() },
-            stepBoundaries: Bool = false
+            stepBoundaries: Bool = StepBoundarySetting.launchValue
         ) {
             self.stepBoundaries = stepBoundaries
             self.executable = executable
@@ -855,11 +866,6 @@ public actor ClaudeCodeBackend: AgentBackend {
     private var platformToolEventSink: (@Sendable (AgentEvent.Kind, String?) -> Void)?
     public private(set) var backendSessionID: String?
 
-    /// The session's Obsidian watch closure and the subscriptions successfully armed through it.
-    /// These survive individual CLI turns and are reaped only when the backend session shuts down.
-    private var obsidianWatchHandler:
-        (@Sendable (ObsidianWatchRequest) async -> ObsidianWatchReply)?
-    private var obsidianWatchSubscriptions: Set<String> = []
     /// The directory the agent's Bash tool runs in — the session container's workdir when
     /// sandboxed, else the host worktree. Set at run start and used to resolve a shell command's
     /// relative write targets into lockable paths before the command runs (docs/HYDRASHELL.md §5.2).
@@ -880,8 +886,35 @@ public actor ClaudeCodeBackend: AgentBackend {
             approvals: approvals,
             emit: { kind, nativeType in port.emit(kind, nativeType: nativeType, at: now()) },
             cancelRun: { [weak self] in await self?.interruptForBridgedCancel() },
-            shellReport: { [weak self] calls in await self?.handleShellReport(calls) })
+            shellReport: { [weak self] calls in await self?.reportRoutes.handleShellReport(calls) })
     }()
+    /// The host-side product tools (Orchestra, mesh, knowledge, Obsidian, PR review, ask-user, plan
+    /// review, the bridged MCP servers): registration, handlers, and the Obsidian watch state that
+    /// used to live in this actor. Platform plan A2 P4 moved them to ``NucleicProductTools``.
+    private lazy var productTools: NucleicProductTools = {
+        let port = platformEventPort
+        let now = configuration.now
+        return NucleicProductTools(
+            approvals: approvals, now: now,
+            emit: { kind, nativeType in port.emit(kind, nativeType: nativeType, at: now()) },
+            cancelRun: { [weak self] in await self?.interruptForBridgedCancel() })
+    }()
+    /// The git/gh/command/shell report routes and the publish gates behind them
+    /// (``NucleicReportRoutes``). Their approval cards enter this run's own stream.
+    private var reportRoutesStorage: NucleicReportRoutes?
+    private var reportRoutes: NucleicReportRoutes {
+        if let reportRoutesStorage { return reportRoutesStorage }
+        let port = platformEventPort
+        let now = configuration.now
+        let routes = NucleicReportRoutes(
+            editGate: editGate, conflictCoordinator: conflictCoordinator, approvals: approvals,
+            sessionID: { [weak self] in await self?.sessionID },
+            now: now,
+            emit: { kind, nativeType in port.emit(kind, nativeType: nativeType, at: now()) },
+            isAlive: { [weak self] in self != nil })
+        reportRoutesStorage = routes
+        return routes
+    }
 
     public init(
         configuration: Configuration = Configuration(),
@@ -916,6 +949,8 @@ public actor ClaudeCodeBackend: AgentBackend {
         autoApprove = run.autoApprove
         platformToolEventSink = eventSink
         await platformTools.configure(
+            sessionID: run.sessionID, autoApprove: run.autoApprove, eventSink: eventSink)
+        await productTools.configure(
             sessionID: run.sessionID, autoApprove: run.autoApprove, eventSink: eventSink)
         // The agent's Bash tool runs inside the session container when sandboxed, else on the host
         // worktree — the same `workdir` the host-exec bridge captures. The container's workdir is
@@ -963,198 +998,11 @@ public actor ClaudeCodeBackend: AgentBackend {
         bridgedApproval: MCPBridgedToolApprovalHandler? = nil
     ) async -> MCPBridgedRegistration {
         await registerPlatformTools(on: server, token: token, run: run)
-        // Host MCP servers retain their real server identity by living at separate virtual paths on
-        // this token-multiplexed HTTP server. The same RunSpec path is used by fresh runs and by
-        // ResumeSpec after runSpec(forResume:) carries resume.mcp forward.
-        var registration = MCPBridgedRegistration()
-        let bridged = run.mcp?.bridged ?? []
-        if !bridged.isEmpty {
-            if let bridge, let sessionUUID = UUID(uuidString: run.sessionID.rawValue) {
-                let scope = MCPBridgeScope(
-                    // The run's own project, resolved with the spec — not "whichever bridged server
-                    // happens to carry one". Only project-scoped imports set `config.projectID`, so
-                    // a run whose servers are all global used to hand the bridge a nil project and
-                    // share one stdio child process with every other project's session.
-                    projectID: run.mcp?.projectID,
-                    sessionID: sessionUUID,
-                    worktree: run.worktree)
-                let approval: MCPBridgedToolApprovalHandler = bridgedApproval ?? {
-                    [weak self] call in
-                    guard let self else { return .deny(reason: "Session terminated") }
-                    return await self.handleBridgedToolApproval(call)
-                }
-                await server.registerBridgedServers(
-                    token: token, servers: bridged, scope: scope, bridge: bridge,
-                    approval: approval)
-                registration.registered = bridged
-            } else {
-                // Both are real failure modes, not hypotheticals — no bridge is installed in a
-                // process that never registered one, and a backend-assigned session id is not a
-                // UUID. Either way the virtual paths do not exist, so the run must say so out loud
-                // rather than advertise servers whose every call would 404 with the agent left to
-                // guess why.
-                registration.skipped = bridged
-                registration.reason = bridge == nil
-                    ? "Nucleic's MCP bridge is not running"
-                    : "this session has no UUID identity"
-                let names = bridged.map(\.name).sorted().joined(separator: ", ")
-                emit(
-                    .note(NoteEvent(
-                        text: """
-                            MCP server\(bridged.count == 1 ? "" : "s") unavailable this turn \
-                            (\(registration.reason ?? "")): \(names). \
-                            \(bridged.count == 1 ? "It was" : "They were") not advertised to the \
-                            agent.
-                            """,
-                        icon: "exclamationmark.triangle")),
-                    nativeType: nil)
-            }
-        }
-        // Orchestra worker bridge: the fan-out tool creates Nucleic sessions instead of opaque
-        // provider-native background tasks, so Nucleic enforces the configured worker model and
-        // observes the worker lifecycle/transcript like any other chat.
-        if run.orchestraActive, let spawner = run.orchestraWorkerSpawner {
-            await server.registerOrchestraWorker(token: token) { call in
-                let request = OrchestraWorkerRequest(
-                    task: call.task, prompt: call.prompt, batch: call.batch, files: call.files,
-                    intent: call.intent,
-                    rebindWorkerID: call.rebindWorkerID.map(SessionID.init(rawValue:)))
-                return await spawner(request)
-            }
-        }
-        // Plan delegation: `nucleic_delegate_plan` takes the supervisor's whole batched task list in one
-        // call and spawns a worker per task. The supervisor's primary dispatch path; the single-spawn
-        // tool above remains for one-off follow-up workers.
-        if run.orchestraActive, let planHandler = run.orchestraPlanHandler {
-            await server.registerOrchestraPlan(token: token) { call in
-                let request = OrchestraPlanRequest(
-                    plan: call.plan, batches: call.batches, sequences: call.sequences)
-                return await planHandler(request)
-            }
-        }
-        // Managed-worker bridge (non-Orchestra, Nucleic Control projects): the same
-        // `nucleic_worker` tool in its BLOCKING shape — the call runs a worker session to
-        // completion and returns its final reply inline, a drop-in for the native Task/Agent tool
-        // (which is denied while this is active). Registered on the same handler slot as the
-        // Orchestra spawner; the two are mutually exclusive per run, and the absence of a
-        // `supervise` handler is what makes the tool advertise its blocking description.
-        else if let blockingSpawner = run.blockingWorkerSpawner {
-            await server.registerOrchestraWorker(token: token) { call in
-                let request = OrchestraWorkerRequest(task: call.task, prompt: call.prompt)
-                return await blockingSpawner(request)
-            }
-        }
-        // Supervisor drive loop: `nucleic_supervise` (block for worker events) and
-        // `nucleic_reply_to_worker` (answer a worker's question). Present for an active supervisor
-        // alongside the spawner.
-        if run.orchestraActive, let supervise = run.orchestraSuperviseHandler {
-            await server.registerOrchestraSupervise(token: token) { batch in await supervise(batch) }
-        }
-        // Ask-the-user bridge: `nucleic_ask_user`, the provider-neutral counterpart to Claude Code's
-        // built-in `AskUserQuestion`. Registered for every run EXCEPT a machine-spawned worker — a
-        // worker has no user to reach and must route questions to its supervisor
-        // (`nucleic_ask_supervisor`), whose handler's presence is this run's worker marker. Handled
-        // here rather than app-side because the whole exchange is an approval round-trip this actor
-        // already owns, which is what makes it work identically on Claude, Codex, and Grok.
-        if run.orchestraAskSupervisorHandler == nil {
-            await server.registerAskUser(token: token) { [weak self] call in
-                guard let self else {
-                    return .unavailable(message: "The session ended before the user could answer.")
-                }
-                return await self.handleAskUserCall(call)
-            }
-        }
-        // The provider-neutral ExitPlanMode counterpart. Unlike ordinary questions, plan approval
-        // is available to every agent, including managed workers, so they all reach the user through
-        // one explicit Accept / Revise / Deny interface.
-        await server.registerPlanReview(token: token) { [weak self] call in
-            guard let self else {
-                return .denied(
-                    message: "The session ended before the plan could be reviewed; do not implement it.")
-            }
-            return await self.handlePlanReviewCall(call)
-        }
-        if run.orchestraActive, let replyToWorker = run.orchestraReplyToWorkerHandler {
-            await server.registerOrchestraReplyToWorker(token: token) { call in
-                let request = OrchestraReplyRequest(
-                    workerID: SessionID(rawValue: call.workerID), reply: call.reply,
-                    files: call.files, scopeMode: call.scopeMode)
-                return await replyToWorker(request)
-            }
-        }
-        if run.orchestraActive, let archiveSubsession = run.orchestraArchiveSubsessionHandler {
-            await server.registerOrchestraArchiveSubsession(token: token) { workerID in
-                await archiveSubsession(SessionID(rawValue: workerID))
-            }
-        }
-        if run.orchestraActive, let updateWorker = run.orchestraUpdateWorkerHandler {
-            await server.registerOrchestraUpdateWorker(token: token) { call in
-                let request = OrchestraWorkerUpdateRequest(
-                    workerID: SessionID(rawValue: call.workerID), files: call.files,
-                    scopeMode: call.scopeMode, batch: call.batch,
-                    batchPurpose: call.batchPurpose)
-                return await updateWorker(request)
-            }
-        }
-        // Worker-side bridge: `nucleic_ask_supervisor`. Present ONLY for a machine-spawned worker
-        // (the app injects the handler iff this run is a worker), so it's the run's worker marker.
-        if let askSupervisor = run.orchestraAskSupervisorHandler {
-            await server.registerOrchestraAskSupervisor(token: token) { call in
-                await askSupervisor(call.question)
-            }
-        }
-        // Mesh messaging bridge: `nucleic_send_message` + `nucleic_subscribe_topic` (mesh
-        // casting "messages" channel). Present only when the user enabled agent messaging in
-        // Settings; the host stamps sender provenance, so tool args can't forge an identity.
-        if let mesh = run.meshMessaging {
-            await server.registerMeshMessaging(
-                token: token,
-                send: { request in await mesh.send(request) },
-                subscribe: { topic in await mesh.subscribe(topic) },
-                waitForMessage: { topic, timeout in await mesh.waitForMessage(topic, timeout) })
-        }
-        // Project knowledge-graph bridge: `nucleic_knowledge_search` / `_get` / `_add` / `_edit`.
-        // One registration serves all four, so a session either has the project's graph or has none
-        // of the tools. Present only when the app wired this run to a project-backed store.
-        if let knowledge = run.knowledge {
-            await server.registerKnowledge(token: token, handlers: knowledge)
-        }
-        // Obsidian vault bridge: all thirteen tools are one capability. The watch closure is wrapped
-        // only to remember armed subscription ids, so session shutdown can unsubscribe deterministically;
-        // approval for mutating calls remains on Claude's generic permission path.
-        if let obsidian = run.obsidian {
-            obsidianWatchHandler = obsidian.watch
-            let watchDeliveryAvailable = run.obsidianEvents != nil
-            let wrapped = ObsidianToolHandlers(
-                status: obsidian.status,
-                list: obsidian.list,
-                read: obsidian.read,
-                search: obsidian.search,
-                graph: obsidian.graph,
-                watch: { [weak self] request in
-                    guard watchDeliveryAvailable else {
-                        return .denied(
-                            message: "Obsidian watch delivery is unavailable in this session.")
-                    }
-                    guard let self else { return .denied(message: "Session terminated.") }
-                    return await self.handleObsidianWatch(request, using: obsidian.watch)
-                },
-                write: obsidian.write,
-                patch: obsidian.patch,
-                move: obsidian.move,
-                delete: obsidian.delete,
-                open: obsidian.open,
-                command: obsidian.command,
-                plugins: obsidian.plugins)
-            await server.registerObsidian(token: token, handlers: wrapped)
-        }
-        // Structured pull-request review: `nucleic_pull_request_review`. Present only when the app
-        // wired this run to a chat that was opened *for* a pull request, so the tool cannot exist
-        // somewhere there is nothing to review.
-        if let pullRequestReview = run.pullRequestReview {
-            await server.registerPullRequestReview(
-                token: token, handler: { review in await pullRequestReview.submit(review) })
-        }
+        // The product tools (Orchestra, mesh, knowledge, Obsidian, PR review, ask-user, plan review,
+        // the bridged MCP servers) are registered by ``NucleicProductTools``.
+        let registration = await productTools.register(
+            on: server, token: token, run: NucleicProductToolRun(run), bridge: bridge,
+            bridgedApproval: bridgedApproval)
         // Monitor bridge: `nucleic_monitor`, registered by ``NucleicPlatformTools`` whenever the host
         // wired an event sink. `activeContainerName` is already resolved (the container was brought up
         // before this).
@@ -1245,33 +1093,6 @@ public actor ClaudeCodeBackend: AgentBackend {
         ]
     }
 
-    private func handleObsidianWatch(
-        _ request: ObsidianWatchRequest,
-        using handler: @escaping @Sendable (ObsidianWatchRequest) async -> ObsidianWatchReply
-    ) async -> ObsidianWatchReply {
-        let reply = await handler(request)
-        guard case .result(let value) = reply else { return reply }
-        switch request.action {
-        case .subscribe:
-            if let id = value["subscription_id"]?.stringValue {
-                obsidianWatchSubscriptions.insert(id)
-            }
-        case .unsubscribe:
-            if let id = request.subscriptionID { obsidianWatchSubscriptions.remove(id) }
-        }
-        return reply
-    }
-
-    private func teardownObsidianWatches() async {
-        let ids = obsidianWatchSubscriptions
-        obsidianWatchSubscriptions.removeAll()
-        guard let handler = obsidianWatchHandler else { return }
-        obsidianWatchHandler = nil
-        for id in ids {
-            _ = await handler(ObsidianWatchRequest(action: .unsubscribe, subscriptionID: id))
-        }
-    }
-
     public func send(_ input: AgentInput) async throws {
         guard let handle else { throw BackendError.notRunning }
         try handle.writeLine(Self.userMessageLine(for: input))
@@ -1321,7 +1142,7 @@ public actor ClaudeCodeBackend: AgentBackend {
     public func shutdown() async {
         terminating = true
         await approvals.cancelOutstanding(reason: "Session terminated")
-        await teardownObsidianWatches()
+        await productTools.teardownObsidianWatches()
         // Kill any armed `nucleic_monitor` watches (their processes are owned by this actor, not the
         // CLI, so they'd otherwise outlive the session as orphans).
         await platformTools.teardownMonitors()
@@ -1626,67 +1447,12 @@ public actor ClaudeCodeBackend: AgentBackend {
             }
             let bridgedRegistration = await registerNucleicTools(
                 on: server, token: token, run: run)
-            // Git-interceptor bridge (Nucleic Control containers): the in-container `git` shim
-            // reports each mutating git op to `POST /git-event`. Fire-and-forget — record it and
-            // return immediately so a report never blocks the agent's git call.
-            //
-            // A host run on a hydrangeaOS host takes the same routes (docs/HYDRANGEAOS.md N3): on the
-            // Hydrangea runner image the container IS the sandbox (`RunSpec.container = nil`),
-            // no shims are seeded, but `/bin/sh` is hydrashell by the base's divert — so the shell
-            // route is that surface's whole interception layer, and the git/gh convergence in
-            // `AppStore.observeShellEvent` (hydrashell exec events whose argv head is git/gh feed
-            // `observeGitOp`/`observeGhOp`, docs/HYDRASHELL.md §9.4) restores git/gh observation the
-            // shims provide elsewhere. The git/gh/command routes are registered alongside for
-            // uniformity; without shims they simply stay idle.
-            // Third disjunct (docs/HYDRASHELL.md §7.7.3): a host run on a *Mac* with the host shell set
-            // to hydrashell — `hostIsHydrangeaOS` is false on macOS by construction, so without it a Mac host
-            // run would register no `/shell-event` route and hydrashell's posts would 401.
-            if run.container?.installGitInterceptor == true
-                || (run.container == nil && CommandInterceptor.hostIsHydrangeaOS)
-                || (run.container == nil && HostShellSettings.hydrashellEnabled)
-            {
-                await server.registerGitReport(token: token) { [weak self] call in
-                    Task { await self?.handleGitReport(call) }
-                }
-                // The *blocking* half of the same shim: before it writes a commit under the user's
-                // name or pushes one out, it asks here and waits (``GitPublishGate``).
-                await server.registerGitGate(token: token) { [weak self] call in
-                    guard let self else {
-                        return .deny(reason: "This Nucleic session has ended; nothing was committed.")
-                    }
-                    return await self.gateGitPublish(call)
-                }
-                // The sibling `gh` shim reports agentic GitHub actions (PR/release/API) to
-                // `POST /gh-event`. Same fire-and-forget contract as the git report.
-                await server.registerGhReport(token: token) { [weak self] call in
-                    Task { await self?.handleGhReport(call) }
-                }
-                // The *blocking* half of the same shim: before it publishes anything the user's
-                // colleagues can read, it asks here and waits (``GitHubPublishGate``).
-                await server.registerGhGate(token: token) { [weak self] call in
-                    guard let self else {
-                        return .deny(reason: "This Nucleic session has ended; nothing was posted.")
-                    }
-                    return await self.gateGhPublish(call)
-                }
-                // The non-git command interceptor (shims + bash tracer) reports to `/command-event`
-                // under the same gate/token — every command the agent's shell ran, for the GUI feed
-                // and logs. Also fire-and-forget so a report never blocks the agent.
-                await server.registerCommandReport(token: token) { [weak self] call in
-                    Task { await self?.handleCommandReport(call) }
-                }
-                // The hydrashell agent shell's exec gate reports to `/shell-event` under the same
-                // gate/token (docs/HYDRASHELL.md §6) — ground-truth exec/cd/export/fallback events for
-                // the feeds. Same fire-and-forget contract.
-                await server.registerShellReport(token: token) { [weak self] calls in
-                    Task { await self?.handleShellReport(calls) }
-                }
-            } else if run.container != nil {
-                // Non-Control sandbox runs do not install the git/gh/command shims, but their
-                // default `linux_container` children can still reuse this control socket for hydrashell.
-                await server.registerShellReport(token: token) { [weak self] calls in
-                    Task { await self?.handleShellReport(calls) }
-                }
+            // Git/gh/command/shell report routes and the publish gates, registered by
+            // ``NucleicReportRoutes`` for the placements that install the interceptors (a Nucleic
+            // Control container, a host run on a hydrangeaOS host or under hydrashell) or, for any
+            // other sandbox, just the hydrashell shell route.
+            if let surface = NucleicReportRoutes.surface(forContainer: run.container) {
+                await reportRoutes.register(on: server, token: token, surface: surface)
             }
             // A bridged server that could not be registered has no virtual path, so it is left out
             // of both the config document and the pre-allow list below (M5); the note explaining
@@ -3024,118 +2790,12 @@ public actor ClaudeCodeBackend: AgentBackend {
 
     // MARK: - Human-decision bridges
 
-    /// Present an agent's Markdown plan through the shared approval coordinator and translate the
-    /// ordinary Nucleic decision back into the plan tool's explicit three-way result.
-    private func handlePlanReviewCall(
-        _ call: MCPApprovalServer.PlanReviewCall
-    ) async -> PlanReviewResult {
-        let request = ApprovalRequest(
-            id: .generate(),
-            sessionID: sessionID ?? SessionID(rawValue: "unknown"),
-            toolCallID: nil,
-            toolName: PlanReview.toolName,
-            input: call.input,
-            title: "Review plan",
-            risk: .readOnly,
-            createdAt: configuration.now())
-
-        emit(.approvalRequested(request), nativeType: "mcp/tools/call")
-        let resolved = await approvals.waitForDecision(request)
-        emit(.approvalResolved(resolved), nativeType: nil)
-
-        switch resolved.decision {
-        case .allow, .allowAlways:
-            return .approved
-        case .deny(let reason):
-            if let feedback = PlanReview.revisionFeedback(from: reason) {
-                return .revise(feedback: feedback)
-            }
-            return .denied(
-                message: reason ?? "The user denied the plan. Do not begin implementation.")
-        case .cancelRun:
-            interruptRequested = true
-            handle?.sendSignal(SIGINT)
-            return .denied(message: "The user cancelled the run. Do not begin implementation.")
-        }
-    }
-
-    /// Put the agent's multiple-choice questions in front of the human and block until they answer —
-    /// Nucleic's provider-neutral `AskUserQuestion`.
-    ///
-    /// It deliberately raises an approval whose `toolName` is `AskUserQuestion`, because that is what
-    /// every one of Nucleic's question surfaces keys on: the Mac `AskUserQuestionBar` wizard, the iOS
-    /// card, the "Question(s) Asked" status, and the settled transcript card. So a Codex or Grok
-    /// orchestrator's question renders exactly like Claude's built-in one, with no new UI.
-    ///
-    /// Unlike a permission gate this can never be auto-answered: the handler goes straight to
-    /// `waitForDecision` without consulting the always-rule cache or auto-approve policy (which
-    /// `NucleicApprovalPolicy.requiresExplicitUserDecision` excludes `AskUserQuestion` from anyway), so
-    /// a question always reaches a person. The answers ride back in the decision's `updatedInput` — the
-    /// same channel the Claude CLI expects — and are read out of it here.
-    private func handleAskUserCall(_ call: MCPApprovalServer.AskUserCall) async -> AskUserResult {
-        let request = ApprovalRequest(
-            id: .generate(),
-            sessionID: sessionID ?? SessionID(rawValue: "unknown"),
-            toolCallID: nil,
-            toolName: AskUserQuestion.toolName,
-            input: call.input,
-            title: call.questions.first?.question ?? "The agent has a question",
-            // Answering a question changes nothing on its own; the risk of the *work* is gated where
-            // that work happens.
-            risk: .readOnly,
-            createdAt: configuration.now())
-
-        emit(.approvalRequested(request), nativeType: "mcp/tools/call")
-        let resolved = await approvals.waitForDecision(request)
-        emit(.approvalResolved(resolved), nativeType: nil)
-
-        switch resolved.decision {
-        case .deny(let reason):
-            return .declined(
-                message: reason ?? "The user dismissed the question; proceed on your best judgment.")
-        case .cancelRun:
-            interruptRequested = true
-            handle?.sendSignal(SIGINT)
-            return .declined(message: "The user cancelled the run.")
-        case .allow(let updatedInput):
-            guard let updatedInput else {
-                return .declined(
-                    message: "The user allowed the question without choosing an answer; proceed on "
-                        + "your best judgment.")
-            }
-            let answers = Self.askUserAnswers(from: updatedInput, questions: call.questions)
-            return answers.isEmpty
-                ? .declined(
-                    message: "The user answered without selecting an option; proceed on your best "
-                        + "judgment.")
-                : .answered(answers: answers)
-        case .allowAlways:
-            // No surface offers "always" for a question, but if one ever did there is nothing to read.
-            return .declined(
-                message: "No answer was recorded for the question; proceed on your best judgment.")
-        }
-    }
-
-    /// Read the user's picks out of an answered `AskUserQuestion` payload, in the order the questions
-    /// were asked. Mirrors `AskUserQuestion.updatedInput`: `answers` is keyed by the exact question
-    /// text, with a string for a single-select and an array for a `multiSelect`. Questions the user
-    /// left blank are omitted.
+    /// Read the user's picks out of an answered `AskUserQuestion` payload; see
+    /// ``NucleicProductTools/askUserAnswers(from:questions:)``.
     static func askUserAnswers(
         from updatedInput: JSONValue, questions: [AskUserQuestion.Question]
     ) -> [(question: String, labels: [String])] {
-        guard let answers = updatedInput["answers"] else { return [] }
-        return questions.compactMap { question in
-            guard let recorded = answers[question.question] else { return nil }
-            let labels: [String]
-            if let array = recorded.arrayValue {
-                labels = array.compactMap { $0.stringValue }.filter { !$0.isEmpty }
-            } else if let single = recorded.stringValue, !single.isEmpty {
-                labels = [single]
-            } else {
-                labels = []
-            }
-            return labels.isEmpty ? nil : (question: question.question, labels: labels)
-        }
+        NucleicProductTools.askUserAnswers(from: updatedInput, questions: questions)
     }
 
     // MARK: - Host exec bridge (HOST_EXEC)
@@ -3145,9 +2805,7 @@ public actor ClaudeCodeBackend: AgentBackend {
     func handleBridgedToolApproval(
         _ call: MCPBridgedToolCall
     ) async -> MCPBridgedToolDecision {
-        await handleBridgedToolApproval(call) { [weak self] in
-            await self?.interruptForBridgedCancel()
-        }
+        await productTools.handleBridgedToolApproval(call)
     }
 
     /// The interrupt half of the shared approval flow, as Claude itself performs it.
@@ -3156,7 +2814,8 @@ public actor ClaudeCodeBackend: AgentBackend {
         handle?.sendSignal(SIGINT)
     }
 
-    /// Gate a call to a user-configured MCP server through Nucleic's shared approval surface.
+    /// Gate a call to a user-configured MCP server through Nucleic's shared approval surface, with an
+    /// `onCancel` of the caller's choosing.
     ///
     /// Shared by every backend. Codex and ACP nest this runtime for its Nucleic tool surface but run
     /// the agent in a process of their own, so they pass this as `registerNucleicTools`'
@@ -3166,71 +2825,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         _ call: MCPBridgedToolCall,
         onCancel: @Sendable () async -> Void
     ) async -> MCPBridgedToolDecision {
-        let input = call.arguments ?? .object([:])
-        let risk = MCPToolRisk.risk(for: call.annotations)
-
-        // The external MCP boundary is not a filesystem path, so the project-misroute and lock
-        // policies intentionally do not apply here. The upstream server owns the action after this
-        // explicit tool-level gate.
-        if call.approvalMode == .autoAllow {
-            return MCPBridgedToolPolicy.preDecision(
-                call: call, autoApprove: autoApprove, remembered: { _, _ in false }) ?? .allow
-        }
-
-        let hasRememberedRule: Bool
-        if risk == .destructive {
-            hasRememberedRule = false
-        } else {
-            hasRememberedRule = await approvals.cachedDecision(
-                toolName: call.qualifiedName, input: input) != nil
-        }
-        if let decision = MCPBridgedToolPolicy.preDecision(
-            call: call,
-            autoApprove: autoApprove,
-            remembered: { qualifiedName, arguments in
-                qualifiedName == call.qualifiedName
-                    && (arguments ?? .object([:])) == input
-                    && hasRememberedRule
-            })
-        {
-            return decision
-        }
-
-        let heading = "MCP \(call.serverName): \(call.toolName)"
-        let summary = call.toolDescription?
-            .split(whereSeparator: { $0.isNewline })
-            .first.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let title = summary.flatMap { $0.isEmpty ? nil : "\(heading)\n\($0)" } ?? heading
-        let request = ApprovalRequest(
-            id: .generate(),
-            sessionID: sessionID ?? SessionID(rawValue: "unknown"),
-            toolCallID: nil,
-            toolName: call.qualifiedName,
-            // Approval surfaces render JSONValue with prettyString(), keeping the exact upstream
-            // arguments visible while preserving the same value for remembered-rule matching.
-            input: input,
-            title: title,
-            risk: risk,
-            createdAt: configuration.now())
-
-        emit(.approvalRequested(request), nativeType: "mcp/tools/call")
-        let resolved = await approvals.waitForDecision(request)
-        emit(.approvalResolved(resolved), nativeType: nil)
-
-        switch resolved.decision {
-        case .allow:
-            return .allow
-        case .allowAlways:
-            // The normal approval surfaces answer this button with `.toolName`, which the shared
-            // coordinator records under call.qualifiedName. Destructive calls never offer the
-            // button and the policy above never consults a remembered rule for them.
-            return .allow
-        case .deny(let reason):
-            return .deny(reason: reason ?? "The user denied this MCP tool call.")
-        case .cancelRun:
-            await onCancel()
-            return .deny(reason: "The user cancelled the run.")
-        }
+        await productTools.handleBridgedToolApproval(call, onCancel: onCancel)
     }
 
     /// Records the run's host `cwd` onto a `host_exec` tool call event, so the transcript's in-chat
@@ -3265,75 +2860,6 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
         platformEventPort.emit(kind, nativeType: nativeType, at: configuration.now())
     }
-
-    /// Forward a ground-truth git op reported by the in-container interceptor shim (hopped onto
-    /// this actor from the fire-and-forget `/git-event` handler) to the host via the shared
-    /// `ConflictCoordinator`. `AppStore` owns the
-    /// semantics: releasing file locks the moment a merge lands ([[git-event]] → the lock
-    /// system) and recording an agent-performed merge as an autoship ship. Best-effort: dropped
-    /// when there's no coordinator (pipeline tests).
-    private func handleGitReport(_ call: MCPApprovalServer.GitReportCall) async {
-        guard let sessionID, let editGate else { return }
-        await editGate.observe(.gitOp(argv: call.argv, exitCode: call.exitCode), session: sessionID)
-    }
-
-    /// Forward a ground-truth `gh` action reported by the in-container interceptor shim to the host
-    /// via the shared `ConflictCoordinator` — the same seam as `handleGitReport`. `AppStore` records
-    /// the agentic GitHub action (open/merge a PR, cut a release, …) in the Control activity feed.
-    /// Best-effort: dropped when there's no coordinator (pipeline tests).
-    private func handleGhReport(_ call: MCPApprovalServer.GhReportCall) async {
-        guard let sessionID, let editGate else { return }
-        await editGate.observe(.ghOp(argv: call.argv, exitCode: call.exitCode), session: sessionID)
-    }
-
-    /// Decide whether the in-container `gh` shim may publish this command — the *blocking* seam
-    /// (`POST /gh-gate`) that stands in front of anything the user's colleagues would read. Reads
-    /// and non-publishing ops resolve `.allow` without prompting; a real publish surfaces an
-    /// approval card and suspends here until the user answers. See ``GitHubPublishGate``.
-    func gateGhPublish(_ call: MCPApprovalServer.GhGateCall) async
-        -> MCPApprovalServer.GhGateDecision
-    {
-        await GitHubPublishGate.decide(
-            call,
-            sessionID: sessionID ?? SessionID(rawValue: "unknown"),
-            approvals: approvals,
-            now: { self.configuration.now() },
-            emit: { self.emit($0, nativeType: nil) })
-    }
-
-    /// Decide whether the in-container `git` shim may commit or push — the sibling seam
-    /// (`POST /git-gate`) standing in front of anything that lands under the user's name. Reads and
-    /// non-writing ops resolve `.allow` without prompting; a commit or push surfaces an approval
-    /// card and suspends here until the user answers. See ``GitPublishGate``.
-    func gateGitPublish(_ call: MCPApprovalServer.GitGateCall) async
-        -> MCPApprovalServer.GitGateDecision
-    {
-        await GitPublishGate.decide(
-            call,
-            sessionID: sessionID ?? SessionID(rawValue: "unknown"),
-            approvals: approvals,
-            now: { self.configuration.now() },
-            emit: { self.emit($0, nativeType: nil) })
-    }
-
-    /// Forward a non-git command the interceptor reported (shim or bash tracer) to the host via
-    /// the shared `ConflictCoordinator` — the same seam `handleGitReport` uses. `AppStore` owns the
-    /// semantics: classify, gate to Nucleic Control sessions, and record into the command-activity
-    /// feed + structured log. Best-effort: dropped when there's no coordinator (pipeline tests).
-    private func handleCommandReport(_ call: MCPApprovalServer.CommandReportCall) async {
-        guard let sessionID, let conflictCoordinator else { return }
-        await conflictCoordinator.observeCommand(sessionID: sessionID, call: call)
-    }
-
-    /// Forward a hydrashell agent-shell event (`/shell-event`) to the host via the shared
-    /// `ConflictCoordinator` — the same seam as `handleCommandReport`. `AppStore` owns the
-    /// semantics: converge exec events onto the command/git/gh feeds and log shell state changes
-    /// (docs/HYDRASHELL.md §9). Best-effort: dropped when there's no coordinator (pipeline tests).
-    private func handleShellReport(_ calls: [MCPApprovalServer.ShellReportCall]) async {
-        guard let sessionID, let conflictCoordinator else { return }
-        await conflictCoordinator.observeShellEvents(sessionID: sessionID, calls: calls)
-    }
-
     /// NDJSON user-message envelope (ADAPTERS §1.3 — pinned by the M0 live capture).
     static func userMessageLine(for input: AgentInput) -> Data {
         var blocks: [JSONValue] = []

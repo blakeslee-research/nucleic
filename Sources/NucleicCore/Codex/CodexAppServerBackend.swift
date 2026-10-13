@@ -50,7 +50,7 @@ public actor CodexAppServerBackend: AgentBackend {
             clientVersion: String = "0.1",
             approvalPolicy: String = "on-request",
             now: @escaping @Sendable () -> Date = { Date() },
-            stepBoundaries: Bool = false
+            stepBoundaries: Bool = ClaudeCodeBackend.Configuration.StepBoundarySetting.launchValue
         ) {
             self.stepBoundaries = stepBoundaries
             self.executable = executable
@@ -371,36 +371,8 @@ public actor CodexAppServerBackend: AgentBackend {
                     let token = UUID().uuidString
                     interceptorServer = server
                     interceptorToken = token
-                    await server.registerGitReport(token: token) { [weak self] call in
-                        Task { await self?.handleGitReport(call) }
-                    }
-                    // The *blocking* half of the same shim: before it writes a commit under the
-                    // user's name or pushes one out, it asks here and waits (``GitPublishGate``).
-                    await server.registerGitGate(token: token) { [weak self] call in
-                        guard let self else {
-                            return .deny(
-                                reason: "This Nucleic session has ended; nothing was committed.")
-                        }
-                        return await self.gateGitPublish(call)
-                    }
-                    await server.registerGhReport(token: token) { [weak self] call in
-                        Task { await self?.handleGhReport(call) }
-                    }
-                    // The *blocking* half of the same shim: before it publishes anything the user's
-                    // colleagues can read, it asks here and waits (``GitHubPublishGate``).
-                    await server.registerGhGate(token: token) { [weak self] call in
-                        guard let self else {
-                            return .deny(
-                                reason: "This Nucleic session has ended; nothing was posted.")
-                        }
-                        return await self.gateGhPublish(call)
-                    }
-                    await server.registerCommandReport(token: token) { [weak self] call in
-                        Task { await self?.handleCommandReport(call) }
-                    }
-                    await server.registerShellReport(token: token) { [weak self] calls in
-                        Task { await self?.handleShellReport(calls) }
-                    }
+                    await makeReportRoutes().register(
+                        on: server, token: token, surface: .interceptors)
                     // The edit gate (docs/LOCKING.md §4.6). Codex has no client-side choke point
                     // for its internal `apply_patch` — it applies a patch without asking whenever
                     // the write stays in its writable roots, which under Nucleic is always — so the
@@ -984,46 +956,18 @@ public actor CodexAppServerBackend: AgentBackend {
 
     // MARK: - Interceptor reporting (Nucleic Control containers)
 
-    /// Forward a ground-truth git op reported by the in-container `git` shim to the conflict
-    /// coordinator (lock release on merge + autoship), the same seam Claude/Grok use. Best-effort.
-    private func handleGitReport(_ call: MCPApprovalServer.GitReportCall) async {
-        guard let sessionID, let editGate else { return }
-        await editGate.observe(.gitOp(argv: call.argv, exitCode: call.exitCode), session: sessionID)
-    }
-
-    /// Forward a ground-truth `gh` action (PR/release/API) reported by the in-container `gh` shim.
-    private func handleGhReport(_ call: MCPApprovalServer.GhReportCall) async {
-        guard let sessionID, let editGate else { return }
-        await editGate.observe(.ghOp(argv: call.argv, exitCode: call.exitCode), session: sessionID)
-    }
-
-    /// Decide whether the in-container `gh` shim may publish this command — the *blocking* seam
-    /// (`POST /gh-gate`) that stands in front of anything the user's colleagues would read. Reads
-    /// and non-publishing ops resolve `.allow` without prompting; a real publish surfaces an
-    /// approval card and suspends here until the user answers. See ``GitHubPublishGate``.
-    func gateGhPublish(_ call: MCPApprovalServer.GhGateCall) async
-        -> MCPApprovalServer.GhGateDecision
-    {
-        await GitHubPublishGate.decide(
-            call,
-            sessionID: sessionID ?? SessionID(rawValue: "unknown"),
-            approvals: approvals,
-            now: { self.configuration.now() },
-            emit: { self.emit($0, nativeType: nil) })
-    }
-
-    /// Decide whether the in-container `git` shim may commit or push (`POST /git-gate`) — the
-    /// sibling of ``gateGhPublish(_:)``, standing in front of anything that lands under the user's
-    /// name. See ``GitPublishGate``.
-    func gateGitPublish(_ call: MCPApprovalServer.GitGateCall) async
-        -> MCPApprovalServer.GitGateDecision
-    {
-        await GitPublishGate.decide(
-            call,
-            sessionID: sessionID ?? SessionID(rawValue: "unknown"),
-            approvals: approvals,
-            now: { self.configuration.now() },
-            emit: { self.emit($0, nativeType: nil) })
+    /// The git/gh/command/shell report routes and publish gates, which ``NucleicReportRoutes``
+    /// registers and serves for every backend (platform plan A2 P4). A gate's approval card enters
+    /// this backend's stream through `emit`.
+    private func makeReportRoutes() -> NucleicReportRoutes {
+        NucleicReportRoutes(
+            editGate: editGate, conflictCoordinator: conflictCoordinator, approvals: approvals,
+            sessionID: { [weak self] in await self?.sessionID },
+            now: configuration.now,
+            emit: { [weak self] kind, nativeType in
+                Task { await self?.emit(kind, nativeType: nativeType) }
+            },
+            isAlive: { [weak self] in self != nil })
     }
 
     // MARK: - Edit gate (codex PreToolUse hook — LOCKING §4.6)
@@ -1038,18 +982,6 @@ public actor CodexAppServerBackend: AgentBackend {
         await CodexToolGate.arbitrate(
             call, sessionID: sessionID ?? SessionID(rawValue: "unknown"),
             worktreeRoot: agentShellWorkdir, coordinator: conflictCoordinator)
-    }
-
-    /// Forward a non-git command the interceptor reported (shim or bash tracer) for the command feed.
-    private func handleCommandReport(_ call: MCPApprovalServer.CommandReportCall) async {
-        guard let sessionID, let conflictCoordinator else { return }
-        await conflictCoordinator.observeCommand(sessionID: sessionID, call: call)
-    }
-
-    /// Forward a hydrashell agent-shell event (`/shell-event`) for the feeds (docs/HYDRASHELL.md §9).
-    private func handleShellReport(_ calls: [MCPApprovalServer.ShellReportCall]) async {
-        guard let sessionID, let conflictCoordinator else { return }
-        await conflictCoordinator.observeShellEvents(sessionID: sessionID, calls: calls)
     }
 
     private func interruptCurrentTurn() async {

@@ -3491,6 +3491,22 @@ private struct AgentsSettingsTab: View {
                     .settingsCaption()
             }
 
+            #if !(NUCLEIC_STABLE || NUCLEIC_RC || NUCLEIC_BETA || NUCLEIC_CANARY)
+            // Dev-channel only (same channel switch as `RunnerSettings.isAvailable`).
+            Section("Developer") {
+                Toggle("Step boundaries (experimental)", isOn: Binding(
+                    get: { ClaudeCodeBackend.Configuration.StepBoundarySetting.resolve() },
+                    set: { UserDefaults.standard.set(
+                        $0 ? "on" : "off",
+                        forKey: ClaudeCodeBackend.Configuration.StepBoundarySetting.defaultsKey) }))
+                Text(
+                    "Emits step boundaries and lets a session move mid-turn (Claude and Codex "
+                        + "app-server). Takes effect at next launch. NUCLEIC_STEP_BOUNDARIES "
+                        + "overrides this setting.")
+                    .settingsCaption()
+            }
+            #endif
+
             Section("Backend") {
                 ForEach(providers) { provider in
                     HStack(spacing: 8) {
