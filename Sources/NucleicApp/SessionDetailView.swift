@@ -67,7 +67,6 @@ struct SessionDetailView: View {
     /// while the message field and its controls remain pinned on-screen.
     @State private var composerChromeHeight: CGFloat = 128
     @State private var renaming = false
-    @State private var renameDraft = ""
     /// Orchestra workers are hidden sessions, so their persisted lock lifecycle is polled into the
     /// parent composer. This survives the lock reconciler folding the queue entry onto the
     /// supervisor (the holder of record), which otherwise makes a worker's waiting popup vanish.
@@ -757,10 +756,14 @@ struct SessionDetailView: View {
         .sheet(item: $sessionReport) { attachment in
             SessionReportSheet(diagnostics: attachment.diagnostics)
         }
-        .alert("Rename chat", isPresented: $renaming) {
-            TextField("Name", text: $renameDraft)
-            Button("Cancel", role: .cancel) {}
-            Button("Rename") { Task { await store.renameOpenSession(to: renameDraft) } }
+        .sheet(isPresented: $renaming) {
+            RenameChatSheet(
+                initialTitle: session?.title ?? "",
+                onRename: { title in
+                    Task { await store.renameOpenSession(to: title) }
+                    renaming = false
+                },
+                onCancel: { renaming = false })
         }
         .confirmationDialog(
             "Revert to this message?",
@@ -1836,7 +1839,6 @@ struct SessionDetailView: View {
             Spacer()
             if !isWorkerChat {
                 Button {
-                    renameDraft = session?.title ?? ""
                     renaming = true
                 } label: {
                     Image(systemName: "pencil")

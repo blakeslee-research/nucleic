@@ -5342,8 +5342,21 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 tokens: Self.headerTokens(in: prepared.events))
         }
         await observe(controller, session.id)
-        if changed || !approvals.isEmpty {
-            upsertSummary(SessionSummary(session, pendingApprovals: approvals))
+        if !approvals.isEmpty {
+            // Persisted requests belong to a process that no longer exists, so the backend built
+            // for this controller has no waiter to answer; retire them (after `observe`, so the
+            // resolution reaches the UI and mesh) rather than present a card whose buttons only
+            // fail with "No outstanding approval".
+            await controller.retireApprovalsOrphanedByRelaunch()
+            let retired = await controller.snapshot
+            session = retired.session
+            persistedPendingApprovals[session.id] = retired.pendingApprovals
+            persistedSessionRecords[session.id] = session
+            changed = true
+        }
+        if changed {
+            upsertSummary(SessionSummary(
+                session, pendingApprovals: persistedPendingApprovals[session.id] ?? []))
         }
 
         // Put the selected transcript on screen before activity-cache or normalized-row writes.
@@ -9326,6 +9339,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                         await controller?.note(
                             "\(NoteEvent.autoshipPrefix) committed changes", icon: "checkmark.circle")
                     },
+                    onKeptOut: { [weak controller] paths in
+                        await controller?.note(Self.keptOutNote(paths), icon: "eye.slash")
+                    },
                     onStash: { [weak controller] in
                         await controller?.note(
                             "\(NoteEvent.autoshipPrefix) set aside local changes in \(target) before merging",
@@ -9398,6 +9414,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 onCommit: { [weak controller] in
                     await controller?.note(
                         "\(NoteEvent.autoshipPrefix) committed changes", icon: "checkmark.circle")
+                },
+                onKeptOut: { [weak controller] paths in
+                    await controller?.note(Self.keptOutNote(paths), icon: "eye.slash")
                 })
             switch outcome {
             case .pushed(let remote, let branch, let commit):
@@ -9413,6 +9432,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         } catch {
             return .failed("\(error)")
         }
+    }
+
+    /// The transcript note for files autoship left out of a ship (`ShipExclusion`): they stay in
+    /// the chat's checkout, uncommitted, and a manual Integrate still lands them if they're wanted.
+    nonisolated static func keptOutNote(_ paths: [String]) -> String {
+        let list = paths.prefix(5).joined(separator: ", ")
+        let more = paths.count > 5 ? " and \(paths.count - 5) more" : ""
+        return "\(NoteEvent.autoshipPrefix) kept \(paths.count == 1 ? "1 file" : "\(paths.count) files") "
+            + "out of the branch (build output or local-only files): \(list)\(more). "
+            + "They stay in this chat's checkout, uncommitted."
     }
 
     /// Land a finished worker's edits in the chat that spawned it, and report what happened in one

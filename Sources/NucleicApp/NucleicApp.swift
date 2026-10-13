@@ -32,6 +32,9 @@ struct NucleicApp: App {
         // A login-agent launch that finds Nucleic already running must leave before it opens the
         // store a second time (see `BackgroundService`).
         BackgroundService.exitIfDuplicateBackgroundLaunch()
+        // A write to a pipe or socket whose reader is gone must fail with EPIPE, not deliver a
+        // SIGPIPE that kills the app without a crash report (see `BrokenPipeGuard`).
+        BrokenPipeGuard.install()
         // Startup instrumentation (docs/MAIN_THREAD_PERFORMANCE_PLAN.md item 6/9): open the
         // launch → first-interactive-frame signpost as the first code we own (the dyld +
         // runtime slice before init is Instruments' App Launch template's territory). Closed

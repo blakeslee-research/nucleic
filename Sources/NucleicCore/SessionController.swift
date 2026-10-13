@@ -3441,25 +3441,31 @@ public actor SessionController {
     /// destination** — the footprint autoship checks to decide whether there's anything to
     /// ship (and which empties once the work lands there). Equals `unmergedFiles` when the
     /// ship destination matches the fork base (the default), and diverges only when the user
-    /// points autoship at a different branch. Returns `[]` for a worktree-less session.
+    /// points autoship at a different branch. Files autoship would keep out of the branch
+    /// (`ShipExclusion`) don't count. Returns `[]` for a worktree-less session.
     public func shippableFiles() async throws -> [String] {
         guard let worktreeManager, let worktree, let project else { return [] }
-        return try await worktreeManager.unmergedFiles(of: worktree, into: shipTarget(project))
+        return try await worktreeManager.shippableFiles(of: worktree, into: shipTarget(project))
     }
 
     /// Finalize (commit) then land the session's branch into its ship destination. The hub
     /// the macOS "Integrate" flow and autoship both call (UX_MACOS).
+    ///
+    /// `onKeptOut`, when set, makes the commit autoship's: files the branch would add to its
+    /// destination that aren't source (`ShipExclusion`) stay out of it, and are reported here.
+    /// Left `nil` (a manual Integrate, or an explicit `commit` option) the commit takes everything.
     public func integrate(
         strategy: IntegrationStrategy, commit: CommitOption? = nil,
         onCommit: (@Sendable () async -> Void)? = nil,
+        onKeptOut: (@Sendable ([String]) async -> Void)? = nil,
         onStash: (@Sendable () async -> Void)? = nil,
         onSync: (@Sendable () async -> Void)? = nil,
         onSigned: (@Sendable (String) async -> Void)? = nil
     ) async throws -> IntegrationResult {
         let (manager, worktree) = try gitContext()
         guard let project else { throw BackendError.unsupported("no project configured") }
-        let commitOption = commit ?? .auto(message: "Nucleic: \(session.title)")
-        try await manager.finalize(worktree, commit: commitOption, onCommit: onCommit)
+        try await finalize(manager, worktree, commit: commit, against: shipTarget(project),
+                           onCommit: onCommit, onKeptOut: onKeptOut)
         return try await manager.integrate(
             worktree, in: project, into: shipTarget(project), strategy: strategy, message: nil,
             onStash: onStash, onSync: onSync, onSigned: onSigned)
@@ -3470,12 +3476,32 @@ public actor SessionController {
     /// commit step is deliberately identical so both ship paths capture the turn's work the
     /// same way.
     public func pushUpstream(
-        commit: CommitOption? = nil, onCommit: (@Sendable () async -> Void)? = nil
+        commit: CommitOption? = nil, onCommit: (@Sendable () async -> Void)? = nil,
+        onKeptOut: (@Sendable ([String]) async -> Void)? = nil
     ) async throws -> PushOutcome {
         let (manager, worktree) = try gitContext()
-        let commitOption = commit ?? .auto(message: "Nucleic: \(session.title)")
-        try await manager.finalize(worktree, commit: commitOption, onCommit: onCommit)
+        let target = project.map(shipTarget) ?? GitRef(worktree.baseSHA)
+        try await finalize(manager, worktree, commit: commit, against: target,
+                           onCommit: onCommit, onKeptOut: onKeptOut)
         return try await manager.push(worktree)
+    }
+
+    /// The commit step `integrate` and `pushUpstream` share: autoship's filtered commit when the
+    /// caller asked to hear what was kept out, else `commit` (default `.auto`) as given.
+    private func finalize(
+        _ manager: any WorktreeManaging, _ worktree: Worktree, commit: CommitOption?,
+        against target: GitRef, onCommit: (@Sendable () async -> Void)?,
+        onKeptOut: (@Sendable ([String]) async -> Void)?
+    ) async throws {
+        let message = "Nucleic: \(session.title)"
+        guard commit == nil, let onKeptOut else {
+            try await manager.finalize(
+                worktree, commit: commit ?? .auto(message: message), onCommit: onCommit)
+            return
+        }
+        let keptOut = try await manager.finalizeForShip(
+            worktree, against: target, message: message, onCommit: onCommit)
+        if !keptOut.isEmpty { await onKeptOut(keptOut) }
     }
 
     /// Whether this session holds work its upstream doesn't have yet — the push destination's
@@ -4104,6 +4130,17 @@ public actor SessionController {
                             decidedBy: "system",
                             decidedAt: now()))))
         }
+    }
+
+    /// Retire the approvals a controller was rebuilt with. A request's continuation lives only in
+    /// the process that raised it, so once Nucleic has relaunched (or the controller was dropped and
+    /// re-hydrated) the freshly built backend has no waiter for any of them: the agent process that
+    /// asked is gone, and every backend answers a response for such an id with "No outstanding
+    /// approval". Left pending, the card is a dead Allow/Deny that reappears after each click.
+    /// Goes through the same synthetic-deny `ingest` path as a run ending unanswered, so the
+    /// transcript, `approval.resolved_at`, the UI and any connected phone all converge.
+    public func retireApprovalsOrphanedByRelaunch() async {
+        await resolveOrphanedApprovals(reason: "Nucleic was closed before this request was answered.")
     }
 
     private func finishRun() async {

@@ -3048,7 +3048,7 @@ public actor HydrangeaSnapshotter {
 /// directories are only ever regenerable, so the reclaim that force-removes them loses nothing.
 public enum GeneratedOutputGuard {
     /// Directory names that only ever hold generated output or fetched dependencies.
-    static let directoryNames: Set<String> = [
+    public static let directoryNames: Set<String> = [
         ".build", "DerivedData", ".derivedData", "node_modules", "__pycache__", ".gradle",
         ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache", ".pytest_cache",
         ".mypy_cache", ".ruff_cache",
@@ -3111,6 +3111,12 @@ public enum GeneratedOutputGuard {
             generatedOutput(
                 under: path + "/" + $0.lastPathComponent, root: root, depth: depth + 1)
         }
+    }
+
+    /// Whether `directory` holds only generated output by the rules above — for callers that judge
+    /// a path already in the index, which the untracked-directory walk never sees.
+    public static func isGeneratedDirectory(_ directory: URL) -> Bool {
+        isGeneratedOutput(directory, fm: .default)
     }
 
     private static func isGeneratedOutput(_ directory: URL, fm: FileManager) -> Bool {

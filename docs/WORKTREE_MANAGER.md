@@ -118,10 +118,22 @@ Two phases: **finalize** (make the branch represent the work) then **integrate**
 ### 6.1 Finalize — handle uncommitted work
 
 `CommitOption`:
-- `.auto(message)` — stage all (`git add -A`) and commit a snapshot so the branch is clean.
+- `.auto(message)` — stage all (`git add -A`, minus wholly-untracked generated-output
+  directories: `GeneratedOutputGuard`) and commit a snapshot so the branch is clean.
   Default; message templated from session title.
 - `.manual` — require the agent/user to have committed; refuse to integrate a dirty tree.
 - `.none` — leave as-is (only valid for `discard`).
+
+**Autoship's finalize** (`finalizeForShip`, used by autoship and worker hand-back, never by a
+manual Integrate) is `.auto` plus `ShipExclusion` (`Sources/NucleicCore/Git/ShipExclusion.swift`):
+every file the branch would *add* to its target (index vs. merge base, so it covers what the agent
+committed itself as well as what was just staged) is dropped from the index if it is build output
+(under a generated-output directory, `*.o`/`*.pyc`/`*.class`), OS/editor litter (`.DS_Store`,
+swap files, `*~`), a log, a local secret (`.env`, `.env.*` except templates, `*.pem`, `id_rsa`…),
+or larger than 50 MB and not in Git LFS. Kept-out files stay on disk, uncommitted, and the chat
+gets a note listing them. Files the target already tracks are never touched. The same rules make
+the "anything to ship?" checks (`shippableFiles`, `hasUnpushedWork`) ignore those files, so they
+don't re-trigger a ship every turn.
 
 ### 6.2 Integrate — land the branch
 

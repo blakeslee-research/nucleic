@@ -242,6 +242,9 @@ public protocol WorktreeManaging: Sendable {
     func status(of worktree: Worktree) async throws -> WorktreeStatus
     func diff(of worktree: Worktree, _ options: DiffOptions) async throws -> Diff
     func unmergedFiles(of worktree: Worktree, into target: GitRef) async throws -> [String]
+    /// `unmergedFiles` minus what autoship would keep out of the branch (`ShipExclusion`): the
+    /// "is there anything to ship?" footprint, so a stray `.env` or log doesn't re-ship forever.
+    func shippableFiles(of worktree: Worktree, into target: GitRef) async throws -> [String]
     /// Blob shas for `paths` in `ref` (absent path ⇒ absent key) — the landed check's
     /// "did the parent move?" input (LOCKING §4.4).
     func blobSHAs(of worktree: Worktree, ref: GitRef, paths: [String]) async throws -> [String: String]
@@ -250,6 +253,14 @@ public protocol WorktreeManaging: Sendable {
     func operationInProgress(of worktree: Worktree) async throws -> String?
     func updateFromParent(_ worktree: Worktree, parentRef: GitRef, requestedFiles: [String]) async throws -> ParentUpdate
     func finalize(_ worktree: Worktree, commit: CommitOption, onCommit: (@Sendable () async -> Void)?) async throws
+    /// Autoship's commit step: `finalize(.auto)`, except that files the branch would add to
+    /// `target` which `ShipExclusion` rules out are left out of the index — staged or already
+    /// committed by the agent — and stay on disk uncommitted. Returns the paths it kept out.
+    @discardableResult
+    func finalizeForShip(
+        _ worktree: Worktree, against target: GitRef, message: String,
+        onCommit: (@Sendable () async -> Void)?
+    ) async throws -> [String]
     func integrate(_ worktree: Worktree, in project: Project, into target: GitRef, strategy: IntegrationStrategy, message: String?, onStash: (@Sendable () async -> Void)?, onSync: (@Sendable () async -> Void)?, onSigned: (@Sendable (String) async -> Void)?) async throws -> IntegrationResult
     func openPullRequest(_ worktree: Worktree, draft: PullRequestDraft, githubClient: GitHubAPIClient?) async throws -> OpenedPullRequest
     /// Publish `worktree.branch` to its default upstream — the push ship destination
@@ -575,6 +586,16 @@ public actor GitWorktreeManager: WorktreeManaging {
         return changed.intersection(differing).sorted()
     }
 
+    public func shippableFiles(of worktree: Worktree, into target: GitRef) async throws -> [String] {
+        let unmerged = try await unmergedFiles(of: worktree, into: target)
+        let unshippable = await ShipExclusion.unshippable(unmerged, in: worktree.path, git: git)
+        guard !unshippable.isEmpty else { return unmerged }
+        // Only a file the target lacks is kept out; one it already tracks ships like any edit.
+        let inTarget = try await blobSHAs(of: worktree, ref: target, paths: unshippable)
+        let keptOut = Set(unshippable.filter { inTarget[$0] == nil })
+        return unmerged.filter { !keptOut.contains($0) }
+    }
+
     /// Blob shas for `paths` as they exist in `ref` — the "has the parent itself moved?" input to
     /// the landed check (LOCKING §4.4). A path absent from `ref` is simply absent from the result.
     /// One `ls-tree` per call, so a holder's whole held set normally costs a single process.
@@ -748,26 +769,60 @@ public actor GitWorktreeManager: WorktreeManaging {
             // it only lists and stages, which need none of the Managed Git credentials.
             try await GeneratedOutputGuard.stageAll(
                 in: worktree.path, git: HydrangeaCore.GitRunner(executable: git.executable))
-            let staged = try await git.run(["diff", "--cached", "--quiet"], in: worktree.path)
-            if staged.status != 0 {  // 1 ⇒ there are staged changes to commit
-                // Commit as the Managed Git identity, signed with the configured Managed Git key. For
-                // a Nucleic-managed key that means author = Nucleic, signed with that key; for a user
-                // `.ssh` key it's the human's identity signed with their key when they opted in.
-                // `commitConfig` also guarantees a managed-key project never falls through to the
-                // host's ambient signing key — it signs with the managed key or leaves the commit
-                // unsigned. Empty flags + env for `.none`/`.token`, so the commit runs as before.
-                let (commitFlags, commitEnv, commitCleanup) = GitHubCredentialProvisioner.commitConfig()
-                defer { commitCleanup() }
-                try await git.checked(
-                    commitFlags + ["commit", "-m", message], in: worktree.path, env: commitEnv)
-                await onCommit?()
-            }
+            try await commitStaged(worktree, message: message, onCommit: onCommit)
         case .manual:
             let porcelain = try await git.checked(["status", "--porcelain"], in: worktree.path)
             if !porcelain.isEmpty { throw GitError.dirtyTree(path: worktree.path) }
         case .none:
             break
         }
+    }
+
+    @discardableResult
+    public func finalizeForShip(
+        _ worktree: Worktree, against target: GitRef, message: String,
+        onCommit: (@Sendable () async -> Void)? = nil
+    ) async throws -> [String] {
+        try await GeneratedOutputGuard.stageAll(
+            in: worktree.path, git: HydrangeaCore.GitRunner(executable: git.executable))
+        // Everything the branch would bring its target that the target never had: the index
+        // against the merge base covers both what was just staged and what the agent committed
+        // itself. With no merge base (an unrelated or missing target) only the new staging counts.
+        let mergeBase = (try? await git.checked(["merge-base", "HEAD", target.value], in: worktree.path))
+            .flatMap { $0.isEmpty ? nil : $0 } ?? "HEAD"
+        let added = try await git.checked(
+            ["-c", "core.quotePath=false", "diff", "--cached", "--name-only", "--no-renames",
+             "--diff-filter=A", mergeBase, "--"], in: worktree.path)
+        let keptOut = await ShipExclusion.unshippable(
+            added.split(separator: "\n").map(String.init), in: worktree.path, git: git)
+        if !keptOut.isEmpty {
+            // Index only: the files stay in the checkout, now untracked. One the agent committed
+            // leaves the branch in the commit below, so the target never receives it.
+            try await git.checkedSpliced(
+                ["rm", "--cached", "-q", "--ignore-unmatch", "--"],
+                keptOut.map { ":(literal)\($0)" }, in: worktree.path)
+        }
+        try await commitStaged(worktree, message: message, onCommit: onCommit)
+        return keptOut
+    }
+
+    /// Commit whatever is staged in `worktree`, if anything.
+    private func commitStaged(
+        _ worktree: Worktree, message: String, onCommit: (@Sendable () async -> Void)?
+    ) async throws {
+        let staged = try await git.run(["diff", "--cached", "--quiet"], in: worktree.path)
+        guard staged.status != 0 else { return }  // 1 ⇒ there are staged changes to commit
+        // Commit as the Managed Git identity, signed with the configured Managed Git key. For
+        // a Nucleic-managed key that means author = Nucleic, signed with that key; for a user
+        // `.ssh` key it's the human's identity signed with their key when they opted in.
+        // `commitConfig` also guarantees a managed-key project never falls through to the
+        // host's ambient signing key — it signs with the managed key or leaves the commit
+        // unsigned. Empty flags + env for `.none`/`.token`, so the commit runs as before.
+        let (commitFlags, commitEnv, commitCleanup) = GitHubCredentialProvisioner.commitConfig()
+        defer { commitCleanup() }
+        try await git.checked(
+            commitFlags + ["commit", "-m", message], in: worktree.path, env: commitEnv)
+        await onCommit?()
     }
 
     // MARK: integrate
@@ -1100,8 +1155,15 @@ public actor GitWorktreeManager: WorktreeManaging {
     /// work by definition). Deliberately cheap and local — no fetch — matching `unmergedFiles`,
     /// which this stands in for on the push path.
     public func hasUnpushedWork(_ worktree: Worktree) async throws -> Bool {
-        let porcelain = try await git.checked(["status", "--porcelain"], in: worktree.path)
-        if !porcelain.isEmpty { return true }
+        let tracked = try await git.checked(
+            ["status", "--porcelain", "--untracked-files=no"], in: worktree.path)
+        if !tracked.isEmpty { return true }
+        // An untracked file autoship would keep out (`ShipExclusion`) is not work to push.
+        let untracked = try await untrackedPaths(in: worktree.path)
+        if !untracked.isEmpty {
+            let keptOut = await ShipExclusion.unshippable(untracked, in: worktree.path, git: git)
+            if keptOut.count < untracked.count { return true }
+        }
 
         let head = try await git.checked(["rev-parse", "HEAD"], in: worktree.path)
         if let upstream = try await configuredUpstream(of: worktree, env: [:]) {
