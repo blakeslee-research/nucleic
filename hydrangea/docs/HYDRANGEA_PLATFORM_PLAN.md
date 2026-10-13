@@ -256,6 +256,15 @@ types gained `NativeToolRole`, `serverName`, `tokenEnvVar` and the `emit`/`cance
 SDK-typed). Not yet leased by any backend (P5), and the product tools are still registered by the backends
 (P4).
 
+*2026-10-13 (P4 landed, uncommitted).* The product tools (Orchestra, mesh messaging, the knowledge graph,
+Obsidian with its watch teardown, PR review, `nucleic_ask_user`, `nucleic_review_plan`, the user's bridged
+MCP servers) moved out of `ClaudeCodeBackend.registerNucleicTools` into `NucleicProductTools`, and the
+git/gh/command/shell report routes and publish gates that Claude, Codex (both) and ACP each registered
+privately moved into `NucleicReportRoutes`; both live in `Sources/NucleicCore/Runtime/`. The lease
+registers and advertises all of them (with `replacesNative` roles for the worker, ask-user and plan tools),
+and `RegisteredToolListGoldenTests` still passes byte-for-byte with the lease now expected to serve the
+full pinned list. Backends delegate until P5 stops nesting.
+
 **A3 Approvals and session control in the SDK.** Move the approval pipeline and
 interrupt/skip/monitor controls behind the port, so a headless host runs complete sessions.
 
@@ -302,8 +311,8 @@ the flags on after a real-CLI Darwin end-to-end.
 |---|---|---|
 | B1 Evacuation E1–E2 | M | in progress (SDK, sensing, sweep and the app's sheet/delegate landed; provenance column, menu-bar and multi-select entry points, nucleicd, hardware exit test open) |
 | B2 Live moves v1: step-boundary handoff | L | landed (behind the step-boundary flags; real-CLI e2e pending) |
-| B3 Evacuation E4 | M | landed in the SDK behind `auto` (off by default); open: app settings and host feeds (shutdown, logout), the Darwin bridge adapter in the app, the cooperative handover verb, hardware and drill-mesh runs |
-| B4 Failover control plane and detection tiers | L | in progress (both tiers pass their drills 2026-10-13; open: live heartbeat wiring, app activation port, F4 thresholds, native-resume gate) |
+| B3 Evacuation E4 | M | landed in the SDK behind `auto` (off by default); inbound refusal by a departing host and the app's "Automatic evacuation" toggle landed 2026-10-13; open: host feeds (shutdown, logout), the Darwin bridge adapter in the app, the cooperative handover verb, hardware and drill-mesh runs |
+| B4 Failover control plane and detection tiers | L | in progress (both tiers pass their drills 2026-10-13; sub-second tier wired live 2026-10-13; open: app activation port, F4 thresholds, native-resume gate) |
 | B5 Live state streaming | L | todo |
 | B6 Warm standby | L | todo |
 | B7 Redo policy | M | todo |
@@ -430,6 +439,26 @@ received the sessions is a follow-up under SHARDING §17.5. Drills: `battery-dra
 mid-turn winding down (B2/R7), the R9 budget, `unplug-then-lid`, `bag-overheats`,
 `authority-leaves` and `office-outage` as scenario files, and the drill mesh.
 
+*2026-10-13 (wave 7).* (1) A host whose own presence card says `departing` (or that is about to
+publish it) refuses every inbound offer with the additive reject reason `departing` (R8).
+`HydrangeaTransferEngine.receiveOffer(_:from:localHostDeparting:)` answers before taking any claim
+or lease; `HydrangeaNode.receiveTransferOffer` supplies the flag from its local card. The reason
+rides the existing `TransferReject.reason` string, so no fixture bytes changed (the full ABI
+corpus tests pass unchanged) and an older source reads it as an unknown raw reason; the sweep
+treats it as a destination refusal and tries the next refuge. (2) The app's "Automatic
+evacuation" toggle (Project Settings, beside Automatic failover) is one switch per Mac, because
+`HydrangeaEvacuationPolicy` is the node's, not a project's. It persists in `UserDefaults`
+(`nucleic.evacuation.auto`, default off), flows into `Configuration.evacuation` at node
+construction (`AppStore.hydrangeaEvacuationPolicy()`), and applies to a running node through
+`setAutomaticEvacuation`. Thresholds still have no UI. (3) Verified on Darwin (macOS VM, same
+day, after the first pass): the root `swift build --build-tests`, `NUCLEIC_CHANNEL=dev swift build
+--product nucleic-local` and `swift build --product nucleicd` all complete; the iOS simulator
+build succeeds; `EvacuationPolicySettingTests` needed two test-only compile fixes (`@MainActor`
+on the suite, `directPathEnabled:` on `TransportSelection`) and then passes with
+`StepBoundaryFlagTests`, `RegisteredToolListGoldenTests` and the Orchestra suites. `nucleicd`
+builds on Darwin only: on Linux the scratch container has no `sqlite3.h` (GRDB) and no disk for
+`libsqlite3-dev`.
+
 **B4 Failover control plane** ([AGENT_RESUSCITATION](../../docs/AGENT_RESUSCITATION.md) §10).
 
 *2026-10-12:* General tier landed in `HydrangeaNode`: relay-gated 3 s standby debounce / 45 s
@@ -444,9 +473,20 @@ p99 RTT ≤ 5 ms, jitter ≤ 1 ms and both ends `powerSource == ac`; three silen
 qualified path elect and reconstruct at once. `lan-blip-false-positive` and
 `sub-second-path-takeover` pass with the real monitor (promotion 300 ms after the crash on virtual
 time). **Thresholds are proposed defaults pending the F4 LAN measurements**
-(`Configuration.subSecondDetection`). Not done: no runtime yet starts `PeerClient`'s heartbeat or
-hands the sample source to `installResuscitationMonitor`, so production runs the general tier only;
-the app activation port and the native-resume ship gate are open.
+(`Configuration.subSecondDetection`). Not done: the app activation port and the native-resume ship
+gate are open.
+
+*2026-10-13 (wave 7, wired live).* `HydrangeaPeerRuntimeFactory.live` calls
+`PeerClient.setPathHeartbeat` (`HydrangeaClientRuntime.swift`) with a `PathHeartbeatConfig` over
+the transport manager's hub at `subSecondDetection.heartbeatMilliseconds`; the call site is
+`startCommittedClient` (`HydrangeaClientLifecycle.swift`). `PeerClient` probes LAN connections only.
+`installResuscitationMonitor` now defaults `pathSamples` to `HydrangeaNodePathSampleSource`, which
+resolves the committed server's hub on each drain and builds a `HydrangeaMeshPathSampleSource`
+over it and the presence cards' `powerSource`. `HydrangeaLivePathWiringTests` feeds fake pong
+timing into the node's hub and shows a 61 s clean window arrives as a qualified path (and a peer on
+battery does not). Darwin verification: the `hydrangea/` package builds with tests and the
+`LivePathWiring|SubSecond|Resuscitat|Transfer|Departing|HostSensing` filter passes (the four live
+path tests included); the Linux per-target suites (all twelve targets) pass.
 Finish item 2's ship tail; build item 3 (detection and election in `HydrangeaNode` on the injected
 clock) and item 4 (automatic failover). Then the detection tiers:
 - *General:* about 2–5 s, combining relay presence with loss of the direct path, under the

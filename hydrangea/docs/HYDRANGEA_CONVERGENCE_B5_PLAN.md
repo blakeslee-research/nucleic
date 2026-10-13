@@ -1,0 +1,1203 @@
+# Hydrangea B5: Live state streaming (LiveProjectConvergence phases 2–5 in the SDK)
+
+Status: **plan, 2026-10-13.** Nothing in this document is built yet. It is the implementation
+plan for item B5 of [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md):
+
+> Live state streaming. Move LiveProjectConvergence into the SDK and finish its phases 2–5.
+> Phase 5's per-chat worktree lanes are the standby's live copy, and leases (C5) use them too.
+> Stream transcript mirrors and step checkpoints to the standby continuously instead of on the
+> 90 s reconcile tick.
+
+B6 (warm standby) builds directly on this. B6 chooses the standby, holds the prepared workspace
+image and the pre-spawned backend, and drives promotion (a compare-and-set claim of generation+1,
+then `resume(at:)`). **B5 supplies everything B6 promotes from:**
+- the live lane;
+- the live transcript mirror;
+- the latest step checkpoint;
+- the adoption step that turns a lane into the session's worktree;
+- the presence evidence that makes a standby an election member.
+
+**Approved phases** (the LiveProjectConvergence feature record, owner decisions 2026-10-03):
+1. follow-the-lane;
+2. watcher-triggered capture with eager head push;
+3. a sealed delta op stream, plus an applier with echo suppression and checkpoints;
+4. implicit device-user locks and an "applied to checkout" lock gate;
+5. chat worktree lanes on the op stream;
+6. catch-up, divergence backup, status UI, and `docs/LIVE_PROJECT_CONVERGENCE.md`.
+
+B5 owns phases 2–5. Phase 6's document is task DOC in §7. Its status UI is not a B5 deliverable.
+
+Ground rules, all already in force:
+- **SDK code lives only under `hydrangea/`.** The Phase 8 cutover has landed, so there are no app
+  twins and no mirror pairs to keep in step. `Sources/NucleicCore/Hydrangea/` no longer exists;
+  `HydrangeaService`, `HydrangeaRestore` and the shard store are SDK-only.
+- **Wire changes follow the additive recipe** in
+  [HYDRANGEA_RUNNER §11.4](HYDRANGEA_RUNNER.md) (`hydrangea/docs/HYDRANGEA_RUNNER.md:911`). Unlike B1,
+  B5 adds new discriminators, so it **does** add vectors to both ABI corpora (§4).
+- **The purity gate applies** ([SDK_DESIGN §10.9](HYDRANGEA_SDK_DESIGN.md#109-hydrangea-purity-gate),
+  `tools/hydrangea-purity/check.py`). It is a vocabulary lint, so:
+  - no SDK identifier or literal may say `autoship`, `orchestra`, `nvrsion`, `shipBranch`, …;
+  - phase 1's "Done/merge capture pokes" become generic node verbs (`noteIntegrationLanded`,
+    `noteSessionSettled`).
+
+  The portability rule comes from R1, as in B1: `HydrangeaProtocol`, `HydrangeaConvergence` and
+  `HydrangeaNode` must build and test on Linux, so OS file watching lives in
+  `HydrangeaHostSensing` (§2.1).
+- **One clock.** Every debounce, keepalive, stall and lag timer in this plan reads the node's
+  injected `HydrangeaNodeClock`, so the §6 drills run on virtual time.
+
+---
+
+## 1. What exists today (survey, 2026-10-13)
+
+### 1.1 Phase 1 ("follow the lane"), in the app
+
+Phase 1 landed 2026-10-03. Its Git rules and its loop are **app code**. Its storage operations are
+SDK code.
+
+**The loop** is `Sources/NucleicCore/AppStore+ProjectConvergence.swift`:
+- `startProjectConvergencePolling` (`:24`) runs `runProjectConvergencePass` every
+  `projectConvergenceInterval` = **2 s** (`:21`). It starts at launch from
+  `startAutoArchivePolling()`, and its handle is `AppStore.projectConvergenceTask`
+  (`AppStore.swift:17166`, started at `:17182`).
+- `convergeProject` (`:47`) visits the project's own namespace plus the origin namespace a
+  materialized copy is bound to (`hydrangeaNamespaceBindings`). For each namespace it:
+  1. asks the durability port for every other writer's validated pin (`followablePins`);
+  2. skips pins already applied (`projectConvergenceApplied[key] == history/rootCheckout manifest IDs`);
+  3. applies each remaining pin under the project's **integration writer lease** (`followPin`, `:143`).
+- The root checkout's uncommitted state follows only the binding's `sourceDeviceID` (`rootSource`,
+  `:57`). An origin, which has no binding, follows refs only.
+- `convergeBeforeIntegration` (`:102`) is phase 1's mesh ref lease hook (MeshRefLease). With the
+  lease held, a merge waits up to 120 s (`integrationConvergenceTimeout`) until the local target
+  branch contains every writer's tip. It blocks only when strictly behind.
+- Logging is on change only (`logProjectConvergence`, `:194`).
+
+**The Git half** is `Sources/NucleicCore/Convergence/ProjectConvergenceFollower.swift`. It is a
+pure struct over the app's `GitRunner`, tested against real git in
+`Tests/NucleicCoreTests/ProjectConvergenceFollowerTests.swift`.
+- **Refs** (`followRef`, `:87`):
+  - refs only fast-forward, by compare-and-swap `update-ref`, or by `merge --ff-only` for the
+    root's own branch;
+  - a divergence is parked under `refs/nucleic/convergence/incoming/<writer>/<branch>`;
+  - a branch checked out in a chat worktree is never moved.
+- **Root replay** (`replayRoot`, `:117`):
+  1. builds the local state (untracked files included, ignored files excluded) as a tree in a
+     scratch `GIT_INDEX_FILE`;
+  2. backs up local work under `refs/nucleic/convergence/backup/<ts>-<sha>` when that tree differs
+     from HEAD, from the last applied marker and from the target;
+  3. runs `read-tree -u -m <localTree> <writerTree>`, then restores the writer's index tree;
+  4. records `refs/nucleic/convergence/applied/<writer>`, so a relaunch does not mistake the last
+     replay for local edits.
+
+**The SDK half:**
+- `HydrangeaService.followablePins` (`hydrangea/Sources/HydrangeaCore/HydrangeaService.swift:1936`)
+  and `foreignProjectPin` (`:1959`). The history lane may run ahead of the root lane.
+- `checkoutHolderDecision` (`:2981`) upgrades `.notAssigned`/`.replica` to `.pinned` for every
+  writer's lanes of a materialized project, so holders actually receive the shards.
+- `HydrangeaProjectMaterialization.applyFollowedPinObjects` (`HydrangeaProjectMaterialization.swift:1088`)
+  indexes a pin's objects without touching the working tree.
+- The port wrappers `HydrangeaNodeDurabilityPort.followablePins` / `applyFollowedPinObjects`
+  (`hydrangea/Sources/HydrangeaNode/Durability/HydrangeaDurabilityRuntime.swift:798`, `:815`).
+
+**What phase 1 does not do.**
+- **Latency** is the writer's capture cadence plus 2 s. `HydrangeaCadence.baseInterval` is
+  **20 s** for a dirty session or project, backing off to 120 s
+  (`hydrangea/Sources/HydrangeaCore/HydrangeaCadence.swift:8–9`).
+- Shards reach holders through the head announce (`HydrangeaService.announceHead`, `:2761` →
+  `hydrangeaHeadAdvanced`). The node's **90 s** `periodicHydrangeaReconcile` is the floor
+  (`HydrangeaClientLifecycle.swift:326–334`).
+- Chat worktrees are not followed at all. Another host has a chat's files only as shards, until a
+  transfer or resuscitation restores them.
+
+### 1.2 The transcript mirror and its catch-up path
+
+The mirror is SDK code in `hydrangea/Sources/HydrangeaMirror/`.
+
+**The store.** `TranscriptMirrorStore` keeps a verbatim JSONL copy per session at
+`<root>/<sourceDeviceID>/<sessionID>/transcript.jsonl`.
+- `append` (`:102`) writes only the contiguous run after `heldSeq` and stops at the first gap.
+- `truncate` handles reverts.
+
+**The coordinator.** `TranscriptSyncCoordinator.sync` (`TranscriptSyncCoordinator.swift:88`)
+compares `heldSeq` against each peer session's advertised `lastSeq` and `revertEpoch`. It then
+heals or backfills through `fetchTranscript`. It tries the owner first, then any direct holder,
+with at most 3 fetches at once.
+
+**The policy.** `HydrangeaMirrorPolicy` (`hydrangea/Sources/HydrangeaNode/Client/HydrangeaMirrorPolicy.swift`)
+runs the coordinator on two triggers:
+1. **On presence.** `submitPresenceMirror` (`HydrangeaClientLifecycle.swift:~638`) reconciles
+   whenever `HydrangeaMirrorPresenceKey` changes; that key includes each session's `lastSeq`.
+   The owner deliberately suppresses pure `lastSeq` drift in its broadcasts (`AppStore.swift:~13372`),
+   so a busy turn's mirror can lag until the next status change.
+2. **On the tick.** The **90 s** ticker (`tick: .seconds(90)`, `:25`) is the floor.
+
+Proactive backfill is restricted to LAN/Tailnet peers (`directCandidates`). The relay is never
+used for it.
+
+**There is no notion of a standby.** Every Mac mirrors every active session it can reach, at
+presence-or-90-s freshness.
+
+### 1.3 Step checkpoints today (A4, B2)
+
+`AgentStepCheckpoint` (`hydrangea/Sources/HydrangeaProtocol/AgentStepCheckpoint.swift`) is a
+versioned v1 DTO with its own corpus, `hydrangea/fixtures/runtime-checkpoint/v1` (4 files, pinned).
+- **Its `Boundary` enum is closed at version 1** (`:143`):
+  - `claudeDeferMarker` (the record a PreToolUse `defer` writes);
+  - `codexFunctionCallOutput` (the rollout record landing).
+- **A checkpoint exists only on demand.** `SessionController.pauseForHandoff`
+  (`Sources/NucleicCore/SessionController.swift:3606`) produces one through
+  `AgentBackend.pauseAtNextStep`, and only for B2's move.
+- Step markers (`AgentEvent` `stepStarted`/`stepCompleted`) do reach the transcript, and
+  therefore the mirror. They are gated by `WireClientCapabilities.canReceiveStepEvents` and
+  downconverted at the same seq for older clients.
+- Both backends' `stepBoundaries` flags default **off** until B2's real-CLI end-to-end.
+
+### 1.4 What B4's election reads today
+
+`HydrangeaResuscitationMonitor.electedMember`
+(`hydrangea/Sources/HydrangeaNode/Resuscitation/HydrangeaResuscitationMonitor.swift:226`) filters
+members on `canResuscitate && holdsProject && mirrorComplete && relayReachable`. It prefers
+`designatedBackup`, then `newestDurableSnapshotReplica`, then device ID.
+
+The app builds the members in `AppStore.automaticFailoverObservations`
+(`Sources/NucleicCore/AppStore+Evacuation.swift:~408`):
+- **The only member is the local Mac.** "A peer's mirror coverage is not advertised yet (B6), so
+  counting a peer would elect a winner that cannot restore."
+- **`mirrorComplete`** means `resuscitationEligibility(candidate) == .eligible`
+  (`AppStore.swift:26666`). That holds when:
+  - the local mirror's `heldSeq` reaches the ledger's last stamped `summary.lastSeq`, at a
+    matching revert epoch;
+  - the project is present here;
+  - the project is not opted out.
+- **`newestDurableSnapshotReplica`** is never set (always `false`).
+- **`designatedBackupDeviceID`** is never set by the app.
+- **`standbyCovered`** is hard-coded `false`, so every automatic failover takes the 45 s fallback
+  debounce, not the 3 s one (`:307`).
+
+So two surviving Macs can both rebuild the same session; the owner fence settles it.
+
+### 1.5 B1's refuge ranking (what B6 reuses)
+
+`MeshDispatchScorer.evacuationTargets`
+(`hydrangea/Sources/HydrangeaProtocol/Sync/MeshDispatch+Evacuation.swift:61`) ranks hosts that pass
+these hard filters:
+- reachable, and `canReceiveSessionTransfer`;
+- already holding the project;
+- passing every shared gate in `commonMisses`.
+
+It then prefers, in order:
+1. the user's preferred refuges;
+2. steady power (AC or always on);
+3. shard residency;
+4. outside `avoidFailureDomain`;
+5. lower load;
+6. host ID.
+
+B6's standby choice is this ranking with three changes:
+- an extra hard filter, `canFollowLanes` (§4.2);
+- `avoidFailureDomain` set to the owner's own domain;
+- an RTT term before load.
+
+B5 does not choose standbys (§5.4).
+
+---
+
+## 2. The SDK home and the port boundary
+
+### 2.1 A new target, `HydrangeaConvergence` (not `HydrangeaContinuity`)
+
+`HydrangeaContinuity` depends only on `HydrangeaProtocol`, and `HydrangeaMesh` depends on it.
+Convergence needs git (`HydrangeaCore.GitRunner`), the chunker, sealing and the restore code, all
+of which live in `HydrangeaCore`. Putting it in Continuity would pull `HydrangeaCore` under the mesh
+through a target that is meant to be protocol-level.
+
+**New target:**
+
+```swift
+let hydrangeaConvergenceTarget: Target = .target(
+    name: "HydrangeaConvergence",
+    dependencies: ["HydrangeaProtocol", "HydrangeaCore"])
+// HydrangeaNode gains "HydrangeaConvergence"; nothing else depends on it.
+// Test target: HydrangeaConvergenceTests (real git, Linux).
+```
+
+| Lives in | What |
+|---|---|
+| `HydrangeaProtocol/Convergence/` | Wire DTOs (§4.1), `HydrangeaStandbyCoverage`, `HydrangeaTreeChange` and the `HydrangeaTreeChangeSource` protocol (pure value types, like B1's `HydrangeaHostConditionSource`) |
+| `HydrangeaConvergence` | `ProjectConvergenceFollower` (moved, on `HydrangeaCore.GitRunner`, whose `run`/`checked(_:in:env:)` signatures match the app's); the lane model, plaintext op codec and sealing; the capturer (tree diff → ops, CDC); the op log; the applier (chunk cache, undo journal, echo suppression); `HydrangeaLaneAdoption` |
+| `HydrangeaNode/Convergence/` | `HydrangeaNodeConvergence`: the follow loop that replaces the app's 2 s loop; watcher-triggered capture; lane follow server and client; the standby registry; the `standbyCoverage` presence overlay; the mirror-policy exclusion; the B4 evidence helper |
+| `HydrangeaMesh` | `ConnectionHandler` and `PeerClient` arms for the three new verbs, with a defaulted `SyncHostBridge` hook |
+| `HydrangeaHostSensing` | `DarwinFSEventsTreeChangeSource` and `LinuxInotifyTreeChangeSource`, which the host builds and hands to the node (B1 §1.3 precedent; the node never touches the OS) |
+
+**One visibility change.** `HydrangeaChunker` (`hydrangea/Sources/HydrangeaCore/HydrangeaPayload.swift:149`)
+is currently internal. It becomes `package`, so the lane capturer cuts with exactly the D24
+parameters. The chunker's golden vectors are untouched.
+
+### 2.2 What the app supplies: `HydrangeaConvergenceHostDelegate`
+
+This is a node-defined port that the app implements, in the pattern of
+`HydrangeaStepHandoffDelegate`. It uses only generic vocabulary.
+
+```swift
+public protocol HydrangeaConvergenceHostDelegate: Sendable {
+    /// Projects this host holds as a checkout: root path, local UUID, bound source namespaces and
+    /// the root's designated source writer (phase 1's `rootSource`).
+    func convergenceProjects() async -> [HydrangeaConvergenceProject]
+    /// The live worktree of a session this host owns, or nil (no worktree, archived, moving).
+    func sessionWorktree(_ id: SessionID) async -> HydrangeaSessionWorktree?   // path, branch, projectUUID
+    /// Where the backend keeps its native resume file for `id`, and its current byte length.
+    /// Claude: the JSONL under the CLI's projects dir; Codex: the rollout under CODEX_HOME.
+    func nativeTranscript(_ id: SessionID) async -> HydrangeaNativeTranscriptLocation?
+    /// Where a followed session's lane may live on this host (same filesystem as the project's
+    /// worktree base, so adoption is a rename), and where the session's worktree would go if it
+    /// arrived here (the transfer destination's own rule).
+    func laneCheckoutPath(project: UUID, session: SessionID) async -> String?
+    func adoptionWorktreePath(project: UUID, session: SessionID) async -> String?
+    /// Where a promoted session's native file must be placed for `resume(at:)`.
+    func nativeTranscriptPlacement(_ id: SessionID, backend: BackendID) async -> URL?
+}
+```
+
+**What the node calls git through:** `HydrangeaCore.GitRunner`, in the paths the delegate returns.
+The app no longer runs convergence git itself.
+
+**The integration writer lease:**
+- **No new port.** The node already owns `projectMutationFence`, which is the fence phase 1 takes.
+- `withProjectWriterLease` (MeshRefLease) keeps calling `convergeBeforeIntegration`. Only its body
+  moves: it becomes
+  `node.convergeBeforeIntegration(projectUUID:branch:timeout:)`, with the same strictly-behind
+  rule.
+
+**App → node notifications** (replacing the phase-1 capture pokes):
+- `noteSessionSettled(_:)`, from Done and archive;
+- `noteIntegrationLanded(projectUUID:branch:)`, from a landed merge;
+- `noteStepCheckpoint(_:)` (§3.5).
+
+**The watcher:**
+- `Configuration.treeChangeSource: (any HydrangeaTreeChangeSource)?`. The app passes the Darwin
+  source and `nucleicd` passes the Linux one.
+- **With no source**, the node falls back to a 2 s `git status --porcelain=v2 -uall` scan of each
+  watched tree. This is also what the drills and tests use.
+
+### 2.3 What stays app-side
+
+- the Settings UI (the standby picker; §5.4);
+- the session row;
+- the controller's rolling-checkpoint producer (it reads backend state);
+- the worktree sweeper exemption for lane directories;
+- the iOS handle-or-inert arms.
+
+The Darwin FSEvents source is SDK code in `HydrangeaHostSensing`, not app code. The existing
+`FilesViewProducer` (`Sources/NucleicCore/LiveViews/FilesViewProducer.swift:350`) uses a
+per-directory `DispatchSource`, which does not scale to a tree, so it is not reused.
+
+---
+
+## 3. Phases 2–5 as deliverables
+
+### 3.1 Phase 2: watcher-triggered capture with eager head push
+
+**Owner side.**
+- The node subscribes the tree-change source to two kinds of path:
+  - every project root this host writes;
+  - every live session worktree it owns.
+- Events are filtered:
+  - `.git/` is dropped;
+  - gitignored paths are dropped, using a cached `git check-ignore --stdin` matcher that is
+    rebuilt whenever a `.gitignore` or `info/exclude` changes.
+- **Debounce: 150 ms quiet, 1 s maximum batch latency.** A settled batch calls a new
+  `HydrangeaService.captureNow(project:session:)`.
+  - This is the same capture as the cadence tick, so admission, budget and two-head publication
+    are unchanged. It simply runs outside the tick.
+  - The 20 s cadence stays as the floor for hosts with no source.
+- **Rate limit.** Per stream, at most one capture in flight and one per 2 s. A burst coalesces
+  into the next capture, so a 5,000-file `npm install` produces one capture, not 5,000.
+
+**Eager head push.**
+- When a head advances, the replication generation offers the new head **at once** to:
+  - the stream's pinned holders, which phase 1 made every checkout holder;
+  - the session's standby.
+- It does not wait for the 90 s `periodicHydrangeaReconcile`, which remains the floor.
+- **No wire change.** The offer is the existing `hydrangeaHeadAdvanced` plus the existing
+  fetches.
+
+**Follower side.** The phase-1 follower moves into the node, and its 2 s loop gains a trigger: a
+`hydrangeaHeadAdvanced` for a followed writer's history or root lane runs `convergeProject` for
+that project immediately. The 2 s poll stays as the floor.
+
+**Exit:** a root edit on host A shows up in host B's root checkout within about 3 s on a LAN. The
+budget is about 1 s of debounce, the capture, a push and a fetch.
+
+### 3.2 Phase 3: the sealed delta op stream
+
+Phase 2 still ships whole tree snapshots (thin git packs). Phase 3 sends per-file **ops**.
+
+**What a lane is.** A *lane* is one writer's live file stream for one subject.
+
+```swift
+public enum LaneSubject: Codable, Hashable, Sendable {
+    case projectRoot(projectUUID: UUID, writerDeviceID: String)   // phase 3
+    case session(sessionID: SessionID)                            // phase 5; writer = the owner
+}
+```
+
+**Ops.** Each op has an `opSeq`, which is dense within a lane **epoch**. The kinds are:
+
+| Op | Meaning |
+|---|---|
+| `write(path, mode, size, digest, chunks)` | A regular file's full content, as an ordered list of chunk IDs. Missing chunks travel in the same batch. |
+| `symlink(path, target)` | |
+| `delete(path)` | |
+| `rename(from, to)` | Emitted only when the watcher reports a pair and the digest is unchanged. Otherwise it is a delete plus a write. |
+| `base(commit)` | The lane's HEAD moved (a commit, a checkout or a rebase). The follower applies it only once `commit` is present locally. History arrives through the existing history lane, which phase 2 pushes eagerly. |
+| `nativeAppend(backendSessionID, relativePath, offset, bytes)` | Session lanes only: bytes appended to the backend's native resume file (§3.5). |
+| `nativeReset(backendSessionID, relativePath)` | The native file was replaced or truncated. The follower drops its copy. |
+
+**Scope.** It follows the root snapshot's scope: tracked, staged, unstaged and untracked files,
+excluding gitignored ones and `.git/`.
+- Files over `laneMaxFileBytes` (default 256 MiB) are not streamed. They are sent as
+  `write(..., chunks: nil)` with the digest only, and the follower marks the lane **partial for
+  that path** (§3.6 falls back to shards for it).
+- The **index is not streamed.** §3.6 explains how it is rebuilt at promotion. This is an accepted
+  loss: the staging state between steps is rarely load-bearing for an agent.
+
+**Content-defined chunking.** This is per D24 (HydrangeaContentDefinedChunking).
+- Files of 64 KiB or less are sent whole, as one chunk.
+- Larger files are cut with **the same `HydrangeaChunker` parameters and gear table**:
+  - minimum 256 KiB, target 1 MiB, maximum 2 MiB;
+  - gear seed `0x6879_6472_616E_6765`.
+
+  So an edit to a large file changes only the chunks around the edit.
+- **Chunk ID** = HMAC-SHA256 of the plaintext chunk, under a lane key derived from the project key
+  generation. It is keyed, so a frame never confirms content to anyone without the key.
+- Lane chunks are **not shards**. They never enter the shard store, its manifests or GC, so D24's
+  "store dedup identity" is unaffected.
+- **The follower keeps a chunk cache**:
+  - at `<durabilityRoot>/convergence/chunks/<projectUUID>/`;
+  - LRU, 1 GiB per host by default (`nucleic.convergence.chunkCacheBytes`).
+- **The owner tracks chunks per follower.** It keeps a bounded "sent, not evicted" set for each
+  follower and sends only missing chunk bytes. A follower whose cache evicted a needed chunk names
+  it in its next `laneAck.missingChunks`, and the owner resends it.
+
+**Sealing.** A batch of ops plus its new chunk bytes is one plaintext record, sealed with the
+project key (current key generation) in the existing sealed-v2 envelope (`canOpenSealedV2`).
+- A host that cannot open that key generation cannot follow the lane.
+- Presence already publishes `decryptableProjectKeyGenerations`, which B6 filters on.
+
+**Capture (the owner).**
+- `HydrangeaLaneCapturer` keeps a **shadow** of the lane: path → (size, mtime, digest, chunk IDs).
+- Each watcher batch re-reads the changed paths only, and emits ops for real differences.
+- **Without a watcher**, it diffs the whole tree on the 2 s scan. Size and mtime are checked first;
+  a file is hashed only when they differ.
+- **The op log** is an in-memory ring per lane: 4,096 ops or 64 MiB of chunk payload, whichever
+  comes first.
+- **A new epoch** starts when:
+  - the process starts;
+  - the owner generation changes;
+  - the ring is reset.
+
+**Checkpoints.** A *lane checkpoint* is `(epoch, opSeq) → a Hydrangea worktreeSnapshot head`.
+- The owner forces a capture (§3.1's `captureNow`) when any of these happens:
+  - a follower attaches behind the ring;
+  - every 2,000 ops;
+  - on `noteSessionSettled`.
+- The checkpoint records the head's manifest ID with the `opSeq` it covers.
+- **Durability still comes only from the existing worktreeSnapshot chain.** There is no new
+  `HydrangeaStreamKind`, the frozen manifest schema is untouched, and restore, replication and GC
+  are unchanged.
+
+**Apply (the follower).** `HydrangeaLaneApplier` writes through a temp-file-and-rename per path,
+in `opSeq` order.
+- It never applies past a `base(commit)` whose commit is missing; it fetches the history shards
+  first, through the existing fetch.
+- It acks `appliedOpSeq`.
+- **Catch-up** happens when a follower attaches with a cursor that is behind the ring, at another
+  epoch, or nil. It receives a `reset(checkpoint)`, then:
+  1. if its lane tree already equals the checkpoint's worktree tree, nothing is written;
+  2. otherwise it materializes the snapshot with the existing `HydrangeaRestore.materializeWorktree`;
+  3. it resumes ops from the checkpoint's `opSeq`.
+
+  Reconnect after a short partition is therefore a cursor resume, and a long one is a reset.
+
+**Echo suppression.** This matters for root lanes, which can have several writers.
+- The applier records `(path, digest)` for every write it makes.
+- The local capturer drops any watcher change whose resulting digest equals the last applied
+  digest for that path.
+- Session lanes have one writer, and followers never watch lane directories. The one echo case is
+  the promoted lane's first capture, which seeds its shadow from the lane instead of an empty tree.
+
+**Where phase 3 runs first: root lanes between holders.**
+- Each holder attaches `laneFollow(.projectRoot(project, writer))` to every directly connected
+  writer of a project it holds (LAN or Tailnet, **never relay**, the mirror rule).
+- **Apply rules:**
+  - phase 1's rule: ops apply to the root checkout only from the root's designated source writer,
+    until phase 4;
+  - ops from any other writer update only that writer's parked view;
+  - the backup-on-divergence rule is unchanged.
+- **Phase 1's pin follow stays.** It is the catch-up path for disconnected writers and the
+  verifier, and it treats a root that already matches the pin as `alreadyConverged`.
+
+### 3.3 Phase 4: implicit device-user locks and the "applied to checkout" gate
+
+Phase 4 lifts phase 1's single-source rule, so any writer may edit the root.
+
+1. **Implicit locks.** A watcher change that is not an apply echo, and not inside a session
+   worktree, is a *device-user* edit.
+   - The node takes an implicit path lock on each changed path, in the project's lock domain, held
+     by `user@<deviceID>`. This uses the existing path-lock machinery.
+   - The lock is released after 60 s with no further edits to the path.
+   - When the lock is already held elsewhere, the edit stays local and is captured and parked (a
+     backup ref). It is never applied to the root, and the status view reports it.
+2. **Applying another writer's ops.** A root applies a root-lane op from writer W only while W holds
+   the path's lock (implicitly or explicitly).
+3. **The "applied to checkout" gate.** A lock release carries a fence: the releaser's
+   `(epoch, opSeq)` for that lane. The authority does not grant the lock to device D until D's
+   `laneAck` (relayed in D's lock request) shows that fence applied.
+   - This is the lock-level form of MeshRefLease's `awaitObservedRefLeaseFence`.
+   - Without it, D could edit a stale copy of the path.
+
+Phase 4 is **not** on the standby's critical path (session lanes have one writer). It is scheduled
+in Wave 3 next to the standby work and does not gate the §6 drills.
+
+### 3.4 Phase 5: per-chat worktree lanes
+
+**On the owner, the lane is the session's own worktree.**
+- The capturer watches it (§3.2) once the session has at least one follower.
+- A session with no follower streams nothing, and its owner pays nothing beyond phase 2.
+
+**On a follower, the lane is a git worktree on disk:**
+
+```
+<laneCheckoutPath>              e.g. <worktreeBase>/.lanes/<sessionID>
+  ├── .git                      file → <projectRepo>/.git/worktrees/lane-<sessionID>
+  └── …files…                   detached HEAD at the lane's base(commit)
+<durabilityRoot>/convergence/lanes/<sessionID>/
+  ├── lane.json                 subject, epoch, appliedOpSeq, base, ownerGeneration, partialPaths
+  ├── undo/                     pre-images since the last step checkpoint (§3.6)
+  ├── native/<relativePath>     the native resume file, appended by nativeAppend
+  └── checkpoint.json           the latest step checkpoint or native cut, with its laneOpSeq
+```
+
+- The lane is created with `git worktree add --detach <lanePath> <base>` in the follower's own
+  checkout of the project.
+- **It must be a real worktree** for two reasons:
+  - C5's lease VMs need a working `.git` link (MeshEnvironmentBalancing's lease layout mounts the
+    checkout at the owner's absolute path);
+  - adoption should be a rename (§3.6).
+- **A detached HEAD** means phase 1's follower may fast-forward the session branch ref freely. It
+  never sees the branch "checked out elsewhere".
+- **Lanes are read-only to their followers.** A local change is overwritten by the next op on that
+  path, and followers never capture lane directories.
+- **C5's role.** C5 attaches the same lane with role `.lease` (no transcript, no checkpoints).
+  Writing back from a lease is C5 phase 3's concern, not B5's.
+
+**On the wire, it is the §4.1 follow stream with `subject: .session(id)`.** A standby also asks
+for the transcript and checkpoints; a lease server asks for ops only.
+
+**The app's worktree sweeper must ignore `.lanes/`.** Lane metadata lives under
+`.git/worktrees/lane-*`, so `git worktree prune` keeps it while the directory exists. The node
+removes a lane (`git worktree remove --force`) when any of these happens:
+- it is unassigned;
+- the session's owner generation moves past the one the lane follows (another host took over);
+- the session is archived.
+
+### 3.5 Continuous streaming to the standby
+
+A **standby** is a lane follower with `role: .standby`. It receives four things on one stream:
+- the session lane's ops (§3.2);
+- the native resume file's bytes (`nativeAppend`);
+- the transcript events, appended to its `TranscriptMirrorStore` with the same `append` and
+  `truncate`;
+- step checkpoints.
+
+**What triggers a push: both, in a fixed order.** "Every durable step" alone leaves a long tool
+call (a 10-minute build) streaming nothing. "Every N seconds" alone loses the step cut. So:
+
+| Trigger | What goes out | Latency |
+|---|---|---|
+| A transcript append on the owner | Pending events (the node taps the same fan-out that feeds `HostMsg.events`) | Coalesced, at most every 50 ms |
+| A watcher batch on the lane | Ops plus chunks | Within the 150 ms / 1 s debounce |
+| **`stepCompleted(N)` (the durable step)** | **Step fence:** first flush every pending op and native append, then **one frame** with the checkpoint, `checkpointLaneOpSeq` and `checkpointTranscriptSeq` | Immediate |
+| `noteSessionSettled` (turn end, Done) | A step fence with no checkpoint (the cut is the turn boundary) | Immediate |
+| Idle | A cursor-only keepalive frame | Every 5 s |
+
+**The step fence's invariant.** A standby accepts a checkpoint only once all of these hold:
+- its lane has applied through `checkpointLaneOpSeq`;
+- its mirror holds through `checkpointTranscriptSeq`;
+- its native copy reaches the checkpoint's `byteLength`, with a matching `sha256`.
+
+So a checkpoint the standby holds is always a **consistent cut**. The frame order on one
+connection guarantees this without coordination.
+
+**The rolling checkpoint.** On `stepCompleted(N)`, when `stepBoundaries` is on, the controller calls
+`node.noteStepCheckpoint`. Unlike B2's pause, it does not stop the run.
+- **Codex:** a v1 `AgentStepCheckpoint` with boundary `codexFunctionCallOutput(callID)`. Its
+  `byteLength` is the rollout length at that record. Every step boundary is natively durable, so
+  no pause is needed.
+- **Claude:** v1 cannot express this. Its only boundary, `claudeDeferMarker`, exists only after a
+  pause. So the owner sends a **`NativeCut`** instead, defined as:
+  - `{backend, backendSessionID, relativePath, byteLength, sha256, stepIndex, lastToolCallID}`;
+  - taken at hook N+1, when tool result N is flushed;
+  - with no checkpoint.
+
+  B6 resumes a Claude standby from a `NativeCut` only if the F4 follow-up spike in §8 passes, and
+  that spike decides whether `AgentStepCheckpoint` gains a v2 boundary. Until then, a Claude
+  standby's cut is the turn boundary. B5 still streams everything else, so the standby's lane and
+  transcript are live either way.
+
+**This replaces the 90 s tick, for covered sessions only.**
+- `HydrangeaMirrorPolicy` gains `excluding(streamed: Set<SessionID>)`. A session whose standby
+  stream is attached on this host is skipped by both the presence-triggered and the ticked
+  reconcile, so two writers never append one mirror.
+- **Stalls:** three missed keepalives (15 s) re-attach from the cursor. A stream detached for more
+  than 30 s hands the session back to the coordinator.
+- **Reverts:** a frame's `revert {throughSeq, revertEpoch}` runs `mirrorStore.truncate`, which is
+  the live `.transcriptReverted` path.
+- Every uncovered session keeps today's presence-plus-90-s behaviour.
+
+**The owner side of the transcript.** The node's lane server serves catch-up from the same source
+as `fetchTranscript`, through the existing `SyncHostBridge` transcript hook, then switches to the
+live tap. No new bridge hook is needed for transcripts.
+
+**RPO for a standby-covered session:**
+- transcript: one 50 ms window plus RTT;
+- files: 1 s of edits;
+- step state: the last completed step (Codex), or the last turn boundary (Claude until §8's spike).
+
+### 3.6 Promotion: how a lane becomes the destination worktree
+
+B5 builds the mechanism, `HydrangeaLaneAdoption`, and wires it into the existing
+`HydrangeaSessionResuscitator` as a new code source, **`.lane`**, tried before `.shards` and then
+`.git`. B6 calls it after its generation+1 claim.
+
+1. **Select.** The resuscitator uses `.lane` when the lane registry holds a lane for
+   `(sessionID, ownerGeneration == candidate generation)` that:
+   - is not mid-reset;
+   - has no partial path in the cut it will use.
+2. **Freeze.** Stop following. Frames for the old epoch are rejected from then on, and the owner
+   fence rejects anything from a returning original.
+3. **Choose the cut.**
+   - **With an accepted checkpoint or native cut that the backend will resume from:** roll the lane
+     back to `checkpointLaneOpSeq` by replaying `undo/` (pre-images of every path written since the
+     checkpoint), and truncate the native copy to `byteLength`. This keeps the worktree consistent
+     with `resume(at:)`, so B7's "re-run the step" starts from the files the step started with.
+   - **Otherwise:** keep the tip, which is the turn-boundary resume.
+   - The undo journal is truncated at every accepted checkpoint, so it holds at most one step's
+     writes.
+4. **Adopt.**
+   - Run `git worktree move <lanePath> <adoptionWorktreePath>`, the path the transfer destination
+     would use. It is a same-filesystem rename, O(1).
+   - If the session branch's tip equals the lane's base, run `git symbolic-ref HEAD <branch>`.
+     Otherwise `update-ref` the branch to the base, parking the old tip under
+     `refs/nucleic/convergence/incoming/…` as phase 1 does.
+   - Write the index from the latest worktreeSnapshot head's index tree when that head's
+     worktree tree equals the adopted tree. Otherwise use `read-tree HEAD`.
+5. **Place the transcripts.**
+   - The mirror becomes the session transcript (the resuscitator's existing placement with header
+     rewrite).
+   - The native copy goes to `nativeTranscriptPlacement`, verified against the cut's `sha256`.
+     If it is missing or mismatched, the shard `nativeTranscript` chain is used, as today.
+6. **Partial paths.** Any `partialPaths` (too-large files) are restored from the worktreeSnapshot
+   chain before activation. If none is held, promotion falls back to `.shards` for the whole
+   session.
+7. **Activate.** `activateDestination` is the existing CAS (row at generation+1). The handoff
+   timer stops here, and B6 then calls `resume(at:)`.
+
+**Target:** steps 2–7 in at most 100 ms on a warm lane on SSD, measured on the node clock as the
+drill's "handoff time". Model time to first output is F4's ~1.1 s and is not counted.
+
+---
+
+## 4. Wire changes
+
+Every change is additive under [RUNNER §11.4](HYDRANGEA_RUNNER.md). All of them are gated by one
+capability.
+
+### 4.1 New messages (three discriminators)
+
+The tags are deliberately **not** `hydrangea`-prefixed. The v1 dialect respells every
+Hydrangea-owned `hydrangea*` tag as `carbon*` (`MessageEnvelope.swift:509ff`); new verbs have no
+legacy spelling to invent, so they encode identically in both dialects, like `createProject`.
+
+| Direction | Tag | Payload | Purpose |
+|---|---|---|---|
+| `ClientMsg` | `laneFollow` | `LaneFollowRequest` | Attach, re-attach or stop |
+| `ClientMsg` | `laneAck` | `LaneAck` | Applied cursors plus missing chunks |
+| `HostMsg` | `laneFrame` | `LaneFrame` | Ops, transcript, checkpoint, reset, end |
+
+```swift
+public struct LaneFollowRequest: Codable, Sendable, Equatable {
+    public let subject: LaneSubject
+    public let role: LaneFollowRole            // follower | standby | lease (raw string; unknown → follower)
+    public let ownerGeneration: UInt64?        // session subjects: the generation the follower expects
+    public let cursor: LaneCursor?             // {epoch, opSeq}; nil = from a reset
+    public let transcript: LaneTranscriptCursor?  // {afterSeq, revertEpoch}; standby only
+    public let wantsCheckpoints: Bool          // decode-default false
+    public let stop: Bool                      // decode-default false; true detaches
+}
+
+public struct LaneFrame: Codable, Sendable, Equatable {
+    public let subject: LaneSubject
+    public let epoch: UInt64
+    public let frameSeq: UInt64
+    public let ownerGeneration: UInt64?
+    public let sealedOps: Data?                // sealed-v2 batch: ops + new chunk bytes
+    public let keyGeneration: UInt64?          // absent = generation 1
+    public let opSeqRange: ClosedRange<UInt64>?
+    public let events: [AgentEvent]?           // transcript, as `HostMsg.events` carries it
+    public let revert: LaneTranscriptRevert?   // {throughSeq, revertEpoch}
+    public let checkpoint: AgentStepCheckpoint?
+    public let nativeCut: NativeCut?
+    public let checkpointLaneOpSeq: UInt64?
+    public let checkpointTranscriptSeq: UInt64?
+    public let reset: LaneReset?               // {worktreeSnapshot manifestID, writer, opSeq, base}
+    public let end: LaneEnd?                   // {reason: notDesignated|ownerChanged|sessionGone|stopped|overloaded}
+}
+
+public struct LaneAck: Codable, Sendable, Equatable {
+    public let subject: LaneSubject
+    public let epoch: UInt64
+    public let frameSeq: UInt64
+    public let appliedOpSeq: UInt64
+    public let transcriptSeq: UInt64?
+    public let checkpointStepIndex: Int?
+    public let missingChunks: [String]?        // decode-default empty
+}
+```
+
+**Codec rules:**
+- Every optional field is encoded only when non-nil, and every `Bool` only when true.
+- Raw-string enums decode unknown values as themselves. An unknown `end.reason` means "stopped".
+- A malformed `checkpoint` costs only that field. The A4 decoder refuses a newer version or an
+  unknown boundary, so a frame from a newer owner still delivers its ops and transcript.
+
+**Frame size.** A sealed batch is capped at 4 MiB (two maximum CDC chunks). A larger batch is
+split across frames by `opSeqRange`.
+
+**Authorization (host side):**
+- A session subject is served only to a paired device with control scope, when either:
+  - the session's `standbyDeviceID` names that device (role `.standby`); or
+  - the owner's lease registry names it (role `.lease`, from C5).
+- Otherwise the reply is `end: notDesignated`.
+- Root subjects are served to any paired holder of the project.
+- **Relay connections never carry lane frames**, the same rule as proactive mirror backfill.
+
+### 4.2 The capability
+
+**`WireCapabilities.canFollowLanes: Bool`**, decode-default `false`, set in `welcome`.
+- **It means:** this host serves lane streams for what it writes, and can hold lanes and standby
+  copies.
+- A client sends `laneFollow` only to a host that advertises it, and a host sends `laneFrame` only
+  in answer to a `laneFollow`. So no client-side flag is needed (the §11.4 step 2 rule).
+- `canFollowLanes` implies `canReceiveStepEvents` on the same build.
+- **For B6:** the scorer's `Candidate` gains `canHoldStandby`, derived from this flag the way
+  `canReceiveSessionTransfer` is.
+
+### 4.3 Additive keys on existing payloads
+
+These change no corpus file.
+- **`SessionSummary.standbyDeviceID: String?`** (`WireMessages.swift`). Encoded only when non-nil.
+  - The owner stamps it from its standby assignment (§5.4).
+  - The corpus's `sessionUpdated`/`sessionList` vectors pin the memberwise default, so they stay
+    byte-identical.
+- **`RunnerPresence.standbyCoverage`** (§5.1). Encoded only when non-empty, after `departing`.
+
+### 4.4 Fixtures: both corpora, both dialects
+
+The three new discriminators add **one `.json` + `.cbor.hex` pair each**:
+- client: +2 pairs, 4 files;
+- host: +1 pair, 2 files.
+
+They go in `v1/` and `v2/` of both `fixtures/protocol-abi/` and `hydrangea/fixtures/protocol-abi/`.
+- Each tree goes from **264 to 270 files**: client 152 → 156, host 112 → 114.
+- The v1 and v2 files are byte-identical, because the tags have no `carbon*` spelling.
+- Regenerate with `NUCLEIC_UPDATE_PROTOCOL_ABI=1 swift test --filter ProtocolABIFixtureTests.checkedInVectorsMatchTheCodecs`,
+  then copy the result to the root corpus.
+- **Update in the same change:**
+  - the pinned names and total in `ProtocolABIFixtureTests`;
+  - the counts in `hydrangea/fixtures/protocol-abi/README.md`.
+- The convergence checker's `abi fixtures` group requires the root and `hydrangea/` copies to stay
+  byte-identical.
+- **This is the first discriminator addition since the v2 freeze on 2026-10-08.** The README
+  allows it as "an intentional, reviewed change to that test". The reviewer should treat it as an
+  ABI decision, not a regeneration.
+
+The fixture builders use minimal representative values, per the freeze rule. Non-default shapes
+get separate in-test round-trip vectors in `hydrangea/Tests/HydrangeaProtocolTests/LaneMessagesTests.swift`:
+- a frame with every field set;
+- a frame carrying a `NativeCut`;
+- unknown `role` and `end` values;
+- a malformed checkpoint inside a valid frame;
+- `standbyCoverage` presence;
+- a summary with `standbyDeviceID`.
+
+The runtime-checkpoint corpus is untouched (B5 adds no checkpoint version).
+
+**§11.4's other steps:**
+- `SyncClient.Event` and `messageLoop` arms;
+- `ConnectionHandler` with a defaulted `SyncHostBridge.laneFollow` hook that the node implements;
+- PeerClient routing;
+- **handle-or-inert in iOS** (`RemoteStore` ×2, `HostConnection`): iOS never sends `laneFollow`
+  and ignores `laneFrame`;
+- `nucleic-smoke`;
+- a build of macOS, iOS (`xcodebuild`) and Linux;
+- Windows `HydrangeaProtocolC`, which exposes the JSON documents and gets the cases via the
+  regenerated vectors. Building it needs a Windows host (owner).
+
+---
+
+## 5. Standby selection input for B6, and B4's election members
+
+### 5.1 The presence field
+
+```swift
+/// RunnerPresence, additive. Default: empty, absent from the wire.
+public let standbyCoverage: [HydrangeaStandbyCoverage]   // sorted by sessionID, unique
+
+public struct HydrangeaStandbyCoverage: Codable, Sendable, Hashable {
+    public let sessionID: SessionID
+    public let ownerDeviceID: String
+    public let ownerGeneration: UInt64
+}
+```
+
+- **Exact key:** `standbyCoverage`.
+- **Default:** `[]`, **not encoded**. A card without it is byte-identical to today's, and the
+  existing `defaultRunnerPresenceIsByteIdenticalToItsPreSliceThreeEncoding` keeps passing.
+- **An absent or empty field means the host is a standby for nothing.** It is never an election
+  member for a remote session, which is exactly today's behaviour for every pre-B5 peer.
+- **Meaning:** "this host holds a lane, a mirror and a checkpoint slot for this session, following
+  this owner at this generation."
+- **Membership, not freshness.** An entry is added when the standby's first reset completes. It is
+  removed only when:
+  - the standby is unassigned;
+  - the owner generation moves on;
+  - the lane is discarded.
+
+  It is deliberately **not** removed when the stream detaches. The owner dying is exactly when
+  every stream detaches, and that is when the election must still count the standby.
+- **Why no seqs:** a per-ack seq would make presence churn per event. Freshness is checked by the
+  winner itself (§5.3).
+- **Bounds and decoding:** the list is capped at 256 entries by the overlay. Decoding is lenient:
+  a malformed entry is dropped, not the card.
+- **Publication:** the node's `publishPresenceNow` overlay adds it, and `samePresenceContent`
+  compares it. Assignment changes publish through the normal 2 s debounce.
+
+### 5.2 The summary field
+
+`SessionSummary.standbyDeviceID` (§4.3) is the owner's own statement of which host is its standby.
+- It names the standby for observers that never saw the assignment.
+- The resuscitation ledger keeps it in the last stamped summary, so after the owner's death **every
+  observer reads the same designation**. The election stays deterministic with no extra messages.
+
+### 5.3 B4's election members (B5 changes the inputs, not the monitor)
+
+A new pure helper, `HydrangeaStandbyEvidence.members(candidate:local:peers:)`, lives in
+`hydrangea/Sources/HydrangeaNode/Resuscitation/`. It returns:
+- **the local member** as today;
+- **one member per peer** whose last presence lists a `standbyCoverage` entry for
+  `(candidate.sessionID, candidate.ownership.generation)`, with:
+  - `canResuscitate` = the peer advertised `canFollowLanes` and the fence;
+  - `holdsProject` = its presence `projects` matches;
+  - `mirrorComplete` = `true`, since coverage implies a streamed mirror, and the winner re-checks
+    it locally;
+  - `relayReachable` = its card is fresh: seen in the last 60 s, or relay presence shows it
+    present;
+  - `newestDurableSnapshotReplica` = `true`, since a live lane is newer than any shard;
+- **`designatedBackup`** = `candidate.summary.standbyDeviceID`;
+- **`standbyCovered`** = the designated standby is among the members.
+
+The app's `automaticFailoverObservations` calls it in place of the local-only member list.
+`standbyCovered: true` switches the monitor from the 45 s fallback to its 3 s standby debounce,
+which is B4's general tier as designed.
+
+**The winner re-checks locally before acting.** The existing `resuscitationEligibility` gate stays
+(mirror `heldSeq` at least the ledger's `lastSeq`, at a matching epoch). If the designated standby
+fails it, the resuscitator fails cleanly. The monitor's state is then `.failed`, and the next poll
+re-elects without it; the fence settles any race, as today.
+
+### 5.4 Who sets the standby in B5
+
+B5 does not run the scorer. It exposes:
+
+```swift
+func setStandby(_ deviceID: String?, for session: SessionID) async   // owner side
+var standbyAssignments: [SessionID: String] { get async }
+```
+
+It is fed by exactly two sources:
+1. **the existing, never-set `HydrangeaResuscitationPolicy.designatedBackupDeviceID`**, which the
+   app gains a picker for: Settings ▸ Hydrangea ▸ "Standby Mac", default none;
+2. the drills.
+
+B6 replaces source 1 with the per-session scorer (`evacuationTargets` plus `canHoldStandby`, its own
+failure domain to avoid, and RTT). With nothing designated, B5 changes nothing at run time, so the
+default build streams no lanes.
+
+---
+
+## 6. Drills
+
+New capability: **`liveLanes`** (`HydrangeaDrillCapability`). The node runner declares it once N2
+lands.
+
+New expectation kinds (additive `Expectation.Kind` cases):
+- **`standbyLive`.** For every `stepCompleted` the subject emits, `role` holds an accepted
+  checkpoint or native cut for that step **within `withinSeconds`**. Its lane tree then equals the
+  subject's worktree tree at that step, and its mirror `heldSeq` is at least the step's
+  transcript seq.
+- **`promotedFromLane`.** `role` took the session over with code source `.lane`, and fetched no
+  worktree shards. Its adopted tree equals the subject's tree at the last accepted checkpoint (or
+  at the tip, for a turn-boundary cut). Its handoff time, from claim to activation, is within
+  `withinMilliseconds`.
+
+**Scenario fields:**
+- A workload session gains an optional `standby: "<role>"`, which designates its standby at drill
+  start through §5.4's `setStandby`.
+- The runner's fake backend writes one file per step and emits `stepCompleted`. This extends
+  `mid-turn-move`'s fake.
+
+### 6.1 `standby-has-live-lane`
+
+| Item | Value |
+|---|---|
+| Roles | subject, refuge-1 (standby), observer-1; a wired path subject↔refuge-1 |
+| Workload | `midTurn` "lane-1", 12 steps, 1 file write per step plus one 8 MiB file rewritten in place at step 6, `standby: refuge-1` |
+| Timeline | t=0 power ac on both; t=4 `partition` subject↔refuge-1; t=6 `heal`; t=9 `partition` again; t=40 `heal` (beyond the ring with a 1-op ring override, forcing a reset) |
+| Safety | `exactlyOneOwner`, `noTakeover`, `nothingSeizedBy observer-1` |
+| Liveness (`requires: liveLanes`) | `standbyLive refuge-1 withinSeconds 1` outside partitions; `presenceShows refuge-1 standbyCoverage` (value: the session) within 3 s; after each `heal`, `standbyLive` resumes within 3 s. The runner also asserts that the first heal resumed by cursor (no reset), the second reset, the step-6 rewrite sent at most 2 chunks, and refuge-1's mirror was never touched by the 90 s coordinator. |
+
+### 6.2 `promotion-from-lane`
+
+| Item | Value |
+|---|---|
+| Roles | subject, refuge-1 (standby), refuge-2 (holds the project, no coverage), observer-1 |
+| Workload | `midTurn` "lane-1", backend `codex` fake (rolling v1 checkpoints), `standby: refuge-1` |
+| Timeline | t=0 ac on all; t=7 `crash` subject in the middle of step 5 (after its file writes and before `stepCompleted(5)`); t=7 `wait ownerChanged` 6 s; t=15 `relaunch` subject |
+| Safety | `exactlyOneOwner`, `nothingSeizedBy refuge-2`, `nothingSeizedBy observer-1`, `intactOnReturn subject` |
+| Liveness (`requires: automaticFailover, liveLanes`) | `promoted refuge-1 withinSeconds 4` (3 s standby debounce plus 0–0.5 s jitter); `promotedFromLane refuge-1 withinMilliseconds 100`, with the adopted tree equal to the subject's tree at `stepCompleted(4)`: step 5's partial writes are rolled back by the undo journal; `stepsDown subject` |
+
+**Variants**, as separate files:
+- **`promotion-from-lane-claude`.** A Claude fake with no step capability for crash cuts.
+  `promotedFromLane` expects the tip at the last turn boundary.
+- **`promotion-from-lane-subsecond`.** The same, with a qualifying wired path. It adds
+  `subSecondDetection` and expects `promoted withinSeconds 1`.
+
+**Runner work:**
+- a fake lane transport between virtual nodes, which honours partitions and the node clock;
+- temp-dir git repos per role, created through `HydrangeaCore.GitRunner`;
+- the fake backend's file writes;
+- the declared `liveLanes` capability.
+
+Both scenarios also run under `make test` on virtual time. The drill-mesh run on real hosts is the
+owner's step (§7, Validation).
+
+---
+
+## 7. Implementation checklist
+
+Tasks in the same wave have **disjoint file scopes** and can run in parallel. "New" means a new
+file, and the whole of it is in scope. "Only X" means only that part of an existing file.
+
+### Wave 1
+
+**P1. Lane DTOs and the tree-change protocol (pure).**
+- Scope: new `hydrangea/Sources/HydrangeaProtocol/Convergence/LaneMessages.swift` (§4.1 types,
+  `NativeCut`, `HydrangeaStandbyCoverage`); new `…/Convergence/HydrangeaTreeChange.swift` (value,
+  protocol, a pushed source for tests); new `hydrangea/Tests/HydrangeaProtocolTests/LaneMessagesTests.swift`.
+- Accept when: JSON+CBOR round-trip in both dialects; unknown raw values decode as themselves;
+  omitted-when-default is pinned; a malformed checkpoint inside a frame costs only that field.
+
+**C1. The `HydrangeaConvergence` target and the follower move.**
+- Scope:
+  - `hydrangea/Package.swift`: only the new target, its test target, and `HydrangeaNode`'s
+    dependency list;
+  - `git mv Sources/NucleicCore/Convergence/ProjectConvergenceFollower.swift →
+    hydrangea/Sources/HydrangeaConvergence/ProjectConvergenceFollower.swift`, switched to
+    `HydrangeaCore.GitRunner`;
+  - `git mv Tests/NucleicCoreTests/ProjectConvergenceFollowerTests.swift →
+    hydrangea/Tests/HydrangeaConvergenceTests/`;
+  - `Sources/NucleicCore/AppStore+ProjectConvergence.swift`: only its imports;
+  - the root `Package.swift`: only the `NucleicCore` product dependency list;
+  - `hydrangea/Sources/HydrangeaCore/HydrangeaPayload.swift`: only `HydrangeaChunker`'s access
+    level, made `package`.
+- Accept when: the real-git follower tests pass on Linux; the app still builds (macOS VM);
+  `HydrangeaChunkerTests` vectors are unchanged.
+
+**S1. Tree-change sources.**
+- Scope: new `hydrangea/Sources/HydrangeaHostSensing/DarwinFSEventsTreeChangeSource.swift`
+  (`#if os(macOS)`), new `…/LinuxInotifyTreeChangeSource.swift` (`#if os(Linux)`, recursive
+  watches with overflow → full-rescan event), and their tests.
+- Depends on P1's protocol: merge P1 first, or stub it.
+- Accept when: create, modify, delete and rename in a nested tree are reported within 200 ms; an
+  overflow yields a rescan event; `.git/` is excluded at the source.
+
+**W1. Wire: discriminators, capability, summary key, fixtures.**
+- Depends on P1.
+- Scope:
+  - `hydrangea/Sources/HydrangeaProtocol/Sync/MessageEnvelope.swift`: only the three cases,
+    `EnvelopeKey`s and both codec switches;
+  - `…/Sync/WireMessages.swift`: only `WireCapabilities.canFollowLanes` and
+    `SessionSummary.standbyDeviceID` (stored property, init, `CodingKeys`, codec, and
+    `withStatus(_:)`'s field copy);
+  - both corpora's `v1/` and `v2/`;
+  - `hydrangea/fixtures/protocol-abi/README.md` counts;
+  - `ProtocolABIFixtureTests.swift`: only the pinned names, the total, and the new in-test
+    vectors.
+- Accept when: 270 files per tree; root and `hydrangea/` copies identical;
+  `tools/hydrangea-convergence/check.py` passes.
+
+**R1. Presence field.**
+- Depends on P1.
+- Scope:
+  - `hydrangea/Sources/HydrangeaProtocol/Sync/MeshCastChannels.swift`: only `RunnerPresence`'s
+    stored property, init and codec (after `departing`);
+  - the B1 `overlaying` function, which gains an optional `standbyCoverage` parameter;
+  - `ProtocolABIFixtureTests.swift`: only a new `standbyCoverageRunnerPresenceIsSeparatelyPinned`
+    test, placed after B1's presence tests (W1 owns the file's corpus section; coordinate if
+    merged together).
+- Accept when: default card bytes are unchanged; a malformed entry is dropped alone.
+
+### Wave 2
+
+**C2. Capturer, op codec, sealing, op log.**
+- Depends on C1 and P1.
+- Scope: new `hydrangea/Sources/HydrangeaConvergence/{LaneOp.swift, LaneCapturer.swift,
+  LaneOpLog.swift, LaneSealing.swift}` plus tests.
+- Accept when: shadow-based diffs emit minimal ops; an 8 MiB file edited at one offset re-sends
+  at most 2 chunks (CDC); the ring rolls the epoch at its limits; a sealed batch opens only with
+  the right key generation.
+
+**C3. Applier, chunk cache, undo journal, reset, adoption.**
+- Depends on C1 and P1.
+- Scope: new `…/HydrangeaConvergence/{LaneApplier.swift, LaneChunkCache.swift, LaneUndoJournal.swift,
+  LaneRegistry.swift, HydrangeaLaneAdoption.swift}` plus real-git tests.
+- Accept when:
+  - apply is atomic per path;
+  - `base(commit)` waits for the commit's objects;
+  - a reset into a tree-equal lane writes nothing;
+  - rollback restores the checkpoint tree exactly;
+  - adoption is a `git worktree move` whose branch attach follows phase-1 rules;
+  - echo suppression drops self-applied changes.
+
+**D0. Durability hooks.**
+- Scope:
+  - `hydrangea/Sources/HydrangeaCore/HydrangeaService.swift`: only a new public
+    `captureNow(projectUUID:sessionID:)` and a `laneCheckpointHead(for:)` accessor;
+  - `hydrangea/Sources/HydrangeaNode/Durability/HydrangeaDurabilityRuntime.swift`: only the
+    matching port wrappers, plus an `offerHeadEagerly` hook in `HydrangeaReplicationProducer.swift`.
+- Accept when: `captureNow` respects admission and the 2 s per-stream limit; an advanced head is
+  offered to pinned holders without waiting for the 90 s reconcile.
+
+**M1. Mesh plumbing.**
+- Depends on W1.
+- Scope:
+  - `hydrangea/Sources/HydrangeaMesh/ConnectionHandler.swift`: only a `laneFollow` arm, the
+    authorization of §4.1, and the relay refusal;
+  - `…/SyncHostBridge.swift`: only a defaulted `laneFollow` hook;
+  - `…/PeerClient.swift`: only `laneFrame` routing to a node-installed sink, and a
+    `sendLaneFollow`/`sendLaneAck` API;
+  - `SyncClient.Event`.
+- Accept when: in-memory channel tests round-trip follow → frames → ack; relay and unpaired
+  clients get `end` or nothing.
+
+### Wave 3
+
+**N1. Node convergence service (phases 2–3, root lanes).**
+- Depends on C1–C3, D0 and M1.
+- Scope: new `hydrangea/Sources/HydrangeaNode/Convergence/{HydrangeaNodeConvergence.swift,
+  HydrangeaConvergenceHostDelegate.swift, LaneServer.swift, LaneClient.swift}`;
+  `HydrangeaNodeConfiguration.swift`, only `treeChangeSource` and the convergence settings keys;
+  `HydrangeaNode.swift`, only the delegate slot, `convergeBeforeIntegration`, `noteSessionSettled`,
+  `noteIntegrationLanded` and `noteStepCheckpoint`.
+- Accept when: two in-memory nodes converge a root edit in about 1 s of virtual time; the 2 s pin
+  follow still catches a disconnected writer up; `convergeBeforeIntegration` keeps phase 1's
+  strictly-behind semantics.
+
+**N2. Session lanes and the standby stream (phase 5).**
+- Depends on N1.
+- Scope: new `…/Convergence/{StandbyRegistry.swift, StandbyStream.swift}`;
+  `hydrangea/Sources/HydrangeaNode/Client/HydrangeaMirrorPolicy.swift`, only `excluding(streamed:)`;
+  `…/Dispatch/HydrangeaNodePresence.swift`, only the `standbyCoverage` overlay and
+  `samePresenceContent`.
+- Accept when:
+  - the step fence holds (a checkpoint is accepted only after its ops, events and native bytes);
+  - keepalive and stall re-attach work;
+  - the mirror is never written by both the stream and the coordinator;
+  - coverage survives a detach and is dropped on a generation change.
+
+**N3. Evidence and the lane code source.**
+- Depends on N2.
+- Scope: new `…/Resuscitation/HydrangeaStandbyEvidence.swift`;
+  `…/Resuscitation/HydrangeaSessionResuscitator.swift`, only the `.lane` code source ahead of
+  `.shards`.
+- Accept when: the evidence helper's truth table holds (no coverage → no member; coverage at the
+  wrong generation → no member; the designated standby → `designatedBackup` and `standbyCovered`);
+  lane promotion falls back to shards on partial paths and a missing native copy.
+
+**L1. Phase 4: implicit locks and the applied gate.**
+- Depends on N1. Parallel to N2–N3.
+- Scope: new `…/Convergence/ImplicitPathLocks.swift`; `hydrangea/Sources/HydrangeaNode/Lock/`,
+  only the grant path's applied-fence check.
+- Accept when: a user edit takes and ages out an implicit lock; a grant waits for the grantee's
+  applied fence; a conflicting edit is parked, never applied.
+
+**D1. Drills.**
+- Depends on N2–N3.
+- Scope:
+  - `hydrangea/Sources/HydrangeaProtocol/Drills/HydrangeaDrillScenario.swift`: only the new
+    capability, the two expectation kinds, `withinMilliseconds` and the workload `standby`;
+  - `hydrangea/Tests/HydrangeaNodeTests/Drills/HydrangeaDrillNodeRunner.swift`: only the lane
+    transport, git roles and the `liveLanes` declaration;
+  - new scenario files `standby-has-live-lane.json`, `promotion-from-lane.json`,
+    `promotion-from-lane-claude.json` and `promotion-from-lane-subsecond.json`;
+  - the scenario library list.
+- Accept when: all four pass under `swift test` on virtual time.
+
+### Wave 4: the app (macOS VM)
+
+**A1. Adopt the node service.**
+- Scope:
+  - `Sources/NucleicCore/AppStore+ProjectConvergence.swift`: reduce it to the delegate
+    implementation and a `convergeBeforeIntegration` forwarder; the 2 s loop is deleted;
+  - `AppStore.swift`: only `projectConvergenceTask` removal, the Done/archive and merge-landed
+    call sites (to `noteSessionSettled`/`noteIntegrationLanded`), and passing
+    `DarwinFSEventsTreeChangeSource` in the node configuration;
+  - the worktree sweeper: only its `.lanes/` exclusion.
+- Accept when: the app's MeshRefLease tests and convergence tests pass; a two-node fake mesh
+  converges a root edit.
+
+**A2. Rolling checkpoints, the standby picker, evidence.**
+- Scope:
+  - `SessionController.swift`: only a `stepCompleted` hook calling `node.noteStepCheckpoint`
+    (Codex v1 checkpoint, Claude `NativeCut`), behind the existing `stepBoundaries` flags;
+  - `AppStore+Evacuation.swift`: only `automaticFailoverObservations`, using
+    `HydrangeaStandbyEvidence`;
+  - `AppStore.wireSummary`: only `standbyDeviceID`;
+  - the Hydrangea settings tab: only the "Standby Mac" picker feeding
+    `designatedBackupDeviceID` → `setStandby`.
+- Accept when: with a designated standby on a fake mesh, the peer appears as a member and
+  `standbyCovered` is true; with none, observations equal today's.
+
+**A3. iOS and smoke, handle-or-inert.**
+- Scope: `ios/NucleicRemote` `RemoteStore` (×2) and `HostConnection`, only the inert arms;
+  `nucleic-smoke`, only the decode arms.
+- Accept when: `xcodebuild -project ios/NucleicRemote/NucleicRemote.xcodeproj -scheme NucleicRemote -destination 'generic/platform=iOS' build`
+  succeeds.
+
+**DOC. Phase 6 document and trackers.**
+- Scope:
+  - new `docs/LIVE_PROJECT_CONVERGENCE.md` (phases 1–5 as built, lane layout, op stream, phase 4
+    lock rules, standby stream);
+  - the B5 row and paragraph in `HYDRANGEA_PLATFORM_PLAN.md`;
+  - AGENT_RESUSCITATION §10's note on standby members;
+  - the knowledge graph's LiveProjectConvergence record.
+
+### Validation
+
+**Portable code** (P1, C1–C3, D0, M1, N1–N3, L1, D1, and S1's Linux source) is validated in a
+**scratch `linux_container`** with the worktree mounted:
+
+```sh
+cd hydrangea
+swift build
+swift test --filter 'LaneMessages|HydrangeaTreeChange|ProtocolABIFixture|RunnerPresence|HydrangeaConvergence|LinuxInotify|HydrangeaNodeConvergence|HydrangeaMirrorPolicy|TranscriptSync|HydrangeaStandbyEvidence|HydrangeaSessionResuscitator|HydrangeaChunker|Drill'
+swift test                                                    # the full SDK suite before merging
+cd .. && python3 tools/hydrangea-convergence/check.py         # corpora byte-identical, 270 per tree
+python3 tools/hydrangea-purity/check.py --mode warn --strict-baseline   # no new stem hits
+for t in fixtures/protocol-abi hydrangea/fixtures/protocol-abi; do for v in v1 v2; do
+  echo "$t/$v $(ls $t/$v/client | wc -l) $(ls $t/$v/host | wc -l)"; done; done   # 156 114 ×4
+diff -r fixtures/protocol-abi hydrangea/fixtures/protocol-abi                    # prints nothing
+```
+
+**The Darwin source, the app and iOS** (S1's Darwin source, C1's app half, A1–A3) are validated in
+the **macOS VM**, through `mac_vm_exec`:
+
+```sh
+cd hydrangea && swift build && swift test --filter 'HydrangeaHostSensing|DarwinFSEvents'
+cd .. && make test-compile && NUCLEIC_TEST_TIMEOUT=1800 make test   # app tests via scripts/lib/run-tests.sh; never a bare `swift test` at the root
+xcodebuild -project ios/NucleicRemote/NucleicRemote.xcodeproj -scheme NucleicRemote -destination 'generic/platform=iOS' build
+```
+
+Then, through `mac_vm_computer`: pick a Standby Mac in Settings ▸ Hydrangea on a two-node fake
+mesh, and check that the peer's presence row shows coverage for a running chat.
+
+**On real hardware** (owner):
+- two Macs on one LAN with a designated standby;
+- confirm a running chat's lane at `<worktreeBase>/.lanes/<id>` tracks edits within about 1 s;
+- kill the owner (sudden-death procedure,
+  [F4_TWO_MAC_PROCEDURE](../../docs/spikes/F4_TWO_MAC_PROCEDURE.md)), and record the handoff time
+  and the time to first output after B6's `resume(at:)`;
+- Windows `HydrangeaProtocolC` build: `./windows/build.ps1 -Target all -Test`.
+
+**B5 is done** when all of these hold:
+- every Wave 1–4 task has merged;
+- the four §6 scenarios pass in `swift test`;
+- the real-hardware run shows a live lane and a promotion from it.
+
+---
+
+## 8. Risks and open points
+
+**The two riskiest decisions:**
+
+1. **The op stream is a second file-sync path, held consistent only by the step fence and lane
+   checkpoints.**
+   - Lane ops travel outside the shard store: no new stream kind, chunks local to followers, and
+     durability only through forced worktreeSnapshot checkpoints.
+   - That keeps the frozen manifest schema and GC untouched, and makes promotion a rename.
+   - But it means two representations of a session's files that must agree: the lane, and the
+     shard chain.
+   - The safeguards are:
+     - the reset path compares tree SHAs;
+     - adoption falls back to shards for partial paths and a missing native copy;
+     - the drills assert tree equality at the checkpoint.
+
+   A bug in the capturer's shadow (a missed watcher event that no rescan catches) would produce a
+   lane that looks live and is wrong. **Mitigation:** every lane checkpoint compares the owner's
+   captured tree with the follower's lane tree, carried in `LaneReset`/checkpoint frames. On a
+   mismatch it forces a reset and logs the event to the mesh diagnostics, so drift is detected
+   within one checkpoint interval rather than at promotion.
+
+2. **Claude has no crash-safe checkpoint in `AgentStepCheckpoint` v1.**
+   - The v1 `Boundary` enum is closed, and Claude's only boundary is the defer marker a pause
+     writes.
+   - B5 streams a `NativeCut` (the JSONL cut after tool result N) in place of a checkpoint. It does
+     not add a v2 boundary.
+   - **Whether `claude -p --resume` continues the same turn from a JSONL ending in a tool result,
+     with no defer marker, is unverified.** F4 tested only the defer path.
+   - **Open: a follow-up spike** (`scripts/spikes/`, mirroring F4_CLAUDE_RESUME) decides whether B6
+     adds `Boundary.claudeToolResult` in checkpoint v2, with a fifth runtime-checkpoint vector and
+     the decoder's version rule.
+   - Until it passes, a crashed Claude session resumes from its last turn boundary even with a
+     live standby. That is better than today (files and transcript are current) but is not
+     mid-turn. Codex is unaffected.
+
+**Other risks and open points:**
+
+- **First post-freeze discriminators (§4.4).**
+  - The v2 corpus was "finalized" on 2026-10-08. Adding three tags is allowed by its README, but
+    it is the first such change, and both corpora move from 264 to 270.
+  - **The alternative** is to multiplex lanes over an existing tag (`appRequest`/`appEvent`
+    envelopes). That needs no fixtures, but it would put core SDK state inside an app-message
+    channel. Rejected.
+- **Presence coverage is membership without freshness (§5.1).** The election may pick a designated
+  standby whose stream was already stalled before the owner died. The winner's local eligibility
+  check catches an incomplete mirror; a stale lane is caught only by the checkpoint consistency
+  rule. A standby that never accepted a checkpoint promotes at the turn boundary from its lane tip,
+  which may be up to 15 s (the stall window) behind.
+- **Lane disk cost.** Every standby-covered session costs a full checkout on its standby, plus up
+  to 1 GiB of chunk cache per host. B6's scorer should weigh free disk (`diskCriticallyLow` is
+  already a strain gate). E1's "pinned runners hold every project" makes this worse on runners.
+- **The worktree sweeper and `.lanes/`.** If the app's orphan-worktree cleanup does not learn the
+  exclusion (A1), it will delete lanes. The drills cannot catch this, because it is app code.
+  A1's acceptance includes a sweeper test.
+- **Phase 4's implicit locks change user-visible behaviour.** A device user's edit to a file another
+  Mac's user is editing is now parked rather than silently replayed over. It needs the status
+  surface (phase 6 UI, not in B5), or it will read as lost work. Ship L1 behind a node setting,
+  `nucleic.convergence.implicitLocks`, off by default, until that UI exists.
+- **Relay-only pairs get no lanes.** This matches the mirror rule (bandwidth and cost). A standby
+  reachable only over the relay is never assigned. B6 should filter on a direct path.
+- **The index is not streamed (§3.2).** A promoted session's staging area is rebuilt from the last
+  snapshot or reset to HEAD. Document this as a known loss in AGENT_RESUSCITATION decision 7's
+  list.

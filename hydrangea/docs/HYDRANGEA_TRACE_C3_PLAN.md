@@ -1,0 +1,1239 @@
+# Hydrangea C3: the trace model
+
+Status: **plan, 2026-10-13.** Nothing here is built yet. Implementation plan for item C3 of
+[HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md):
+
+> `HydrangeaTrace` events: agent step, shell command (`hydrashell-observe`), process exec, file
+> write, network connect, credential read. Each is attributed to a session and a step (A4's step
+> marks correlated with gate cgroup subjects). Stored durably as a sealed, replicated shard stream,
+> so the recorded session covers what the agent did. Query API for the viewers; the `nash_event`
+> GRDB table moves into the node's store. The guest's DNS answers are captured (`vminitd`/resolver
+> hook), so a connect reads as a hostname, not an IP.
+
+C3 feeds two later items:
+- **B7 (redo policy):** "Classify the interrupted step from its trace slice: network access or
+  writes outside the worktree mean ask; anything else is re-run."
+- **C4 (coverage of every host type):** every new capture source (KVM microVMs, the Hyper-V utility
+  VM, Endpoint Security in macOS VM guests) feeds this model and reports its coverage through it.
+
+**Ordering.** The owner placed C1 (workspace engines into the SDK) before C3. This plan keeps that
+order only for **engine-side capture**. The model, storage, app-side ingestion, query API and
+viewer do not depend on where the engines live, so they can land first. §7 marks each task.
+
+Ground rules, all already in force:
+- **SDK code lives only under `hydrangea/`.** The Phase 8 cutover has landed, so there are no app
+  twins.
+- **Wire changes follow the additive recipe** ([HYDRANGEA_RUNNER §11.4](../../docs/HYDRANGEA_RUNNER.md)).
+  - The frozen `protocol-abi` corpora (264 files per tree) gain no files.
+  - New encodings get their own corpus, as `runtime-checkpoint/` did for A4.
+- **The purity gate applies** ([SDK_DESIGN §10.9](HYDRANGEA_SDK_DESIGN.md#109-hydrangea-purity-gate),
+  `tools/hydrangea-purity/check.py`).
+  - It is a lint on Nucleic product stems, not a Foundation-only rule.
+  - Trace code says "lock identity" and "shared subject", never the product name of the feature
+    that creates one.
+- **Portability:** `HydrangeaProtocol`, the new `HydrangeaTrace` target and `HydrangeaNode` must
+  build and test on Linux.
+
+---
+
+## 0. What exists today (survey, 2026-10-13)
+
+**Kernel gate (C2/G3).** App-side, and inert until the pins flip.
+- **Records.** `hydrangeaos_gate` (`hydrangea/os/kernel/hydrangeaos_gate/`) reports `EXEC`,
+  `WRITE`, `READ` (credential report rules only), `CONNECT` and `MOUNT` as fixed records.
+  - Each record carries `seq`, `subject_id`, `cgroup_id`, `dropped`, `pid` (init-ns tgid), `type`,
+    `action`, `aux` (write op or port), `comm[16]` and `path[256]`.
+  - There is **no timestamp and no parent pid**.
+  - The ring holds 2048 records. On overflow it drops the oldest and bumps `dropped`.
+- **What is reported.**
+  - Ordinary allowed writes are reported **only under a root**. Today the roots are the member
+    sessions' worktrees and git dirs (`HydrangeaGateProjection.plan`).
+  - Denials and would-denies are reported everywhere.
+  - No report-R (credential) rules are projected yet, so `credentialRead` never fires.
+- **Connects.** `CONNECT` is observe-only. The address is formatted as text (`tcp4 1.2.3.4:443`,
+  `tcp6 [..]:p`, `unix`, `af=N`). Unconnected UDP `sendto` is not hooked.
+- **Subjects are per lock identity, not per session** (`HydrangeaGateSubject.id(for:)`).
+  - A worker writing under its supervisor's locks shares the supervisor's subject, so its events
+    attribute to the supervisor.
+  - The raw event's `cgroupID` is per exec, but `HydrangeaGateEvent` drops it.
+  - The host has no cgroup→exec map: vminitd registers `cgroup_id → subject_id` itself (vendored
+    patch #21).
+- **Delivery.**
+  - `HydrangeaGateCoordinator.deliver` stamps host receive time and yields to
+    `HydrangeaGateEventSink`, which keeps the newest 64 batches and counts drops.
+  - `AppStore.hydrangeaGateEventsDidArrive` logs `GATEEVENT` lines, then calls
+    `HydrashellEventLog.recordKernelGate`. That files the rows as the `kernel` kind under
+    `HydrashellEnvironment.container(name:)`.
+  - Events with no session are dropped.
+
+**Shell observation.**
+- **One seam.** `AppStore.observeShellEvents(sessionID:calls:)` receives every hydrashell batch:
+  agent container, host, and the macOS and Linux VM drains. It records into `HydrashellEventLog`
+  first, then routes each call.
+- **`HydrashellEventLog`** (`@MainActor`) keeps a per-session ring and flushes to the durable
+  `nash_event` table through `HydrashellEventPersisting`.
+  - Retention is 5,000 rows per session plus a 64 MiB global preview budget.
+  - `launch_id` keeps a run from re-hydrating its own rows.
+  - Previews arrive already redacted from `hydrashell-observe`, capped at 64 KB.
+- **Frozen spellings:**
+  - table `nash_event`, migration `v35-nash-event`, index `idx_nash_event_session`;
+  - PanelKind raw value `nashViewer`;
+  - the `details` JSON case labels: `command`, `directory`, `environment`, `redirect`,
+    `substitution`, `pipe`, `fallback`, `dropped`, `policy`, `kernel`.
+- **App-scoped origins** (`buildrun:<projectID>`) are stored in the same table, under synthetic ids
+  that no session row exists for.
+- **The runtime port** already carries shell events untyped: `ShellObservation { event: JSONValue }`
+  (`HydrangeaRuntime/Host/ToolEndpoint.swift`), with the note "a later item types it". C3 is that
+  item.
+
+**Step marks (A4).** Behind default-off flags.
+- `AgentEvent.Kind.stepStarted(StepStarted)` and `.stepCompleted(StepCompleted)` carry:
+  - `stepIndex`, 0-based per turn;
+  - `toolCallID?` and `toolName?`;
+  - on completion, `durability`: a `StepDurabilityMarker` (`claudeJSONL` or `codexRollout`, plus
+    `byteOffset?`).
+- `AgentStepCheckpoint` v1 is pinned by its own corpus, `hydrangea/fixtures/runtime-checkpoint/v1/`.
+- Both adapters sit behind `Configuration.stepBoundaries`, which is **off by default**. In
+  production today the only step evidence is `toolCallStarted` / `toolResult`.
+
+**Shard store and replication.**
+- **Closed enums.** `HydrangeaStreamKind` (`worktreeSnapshot`, `history`, `nativeTranscript`,
+  `lock`) and `HydrangeaPayloadKind` (`gitPack`, `jsonlSegment`, `lockEvent`) are frozen raw-value
+  enums with no unknown case.
+- **All-or-nothing decoding.** `HydrangeaHeadsReply.heads` decodes `[HydrangeaHead]` whole, so
+  **one head with an unknown stream fails the entire reply**. `heads.json` decodes the same way.
+- **GC.** The shipped mode is `orphanOnly`. It walks only the `objects/` and `manifests/` fan-outs
+  and reclaims anything older than 48 h that is unreachable from `heads.json`.
+- **Payloads.** They are cut by `HydrangeaChunker` (CDC, ≤ 2 MiB) and sealed per shard with the
+  deterministic AEAD (`HydrangeaCrypto.seal`, version from `HydrangeaCryptoFloor.current`).
+- **Fencing.**
+  - Manifests carry `ownerGeneration` and a `snapshotSeq` that is monotonic per (stream, session,
+    generation).
+  - The §10 head-advance rule never lets `(generation, seq)` go down.
+  - The baseline generation is 1 (`SessionOwnership.baselineGeneration`).
+- **Retention.** Archived sessions' chains are preserved indefinitely (owner decision 2026-08-25).
+- **Node persistence.**
+  - The SDK has no database. Node documents are atomic JSON/CBOR files and append-only logs
+    (SDK_DESIGN §6.1).
+  - Imports are copy-never-move, idempotent and verified, with markers (§6.2).
+  - The rollback gate enumerates exactly eight source IDs (§6.3).
+
+**Drills.** `HydrangeaDrillReport` carries free-form `Event { kind, detail }` rows and
+capability-pending outcomes. There is no trace capability yet.
+
+---
+
+## 1. The event model
+
+### 1.1 Where it lives
+
+| Piece | Target | Why |
+|---|---|---|
+| DTOs: event, attribution, bodies, coverage, segment header, query, page, step summary | `HydrangeaProtocol/Trace/` | It is the wire and storage format, read by every viewer (iOS later too) |
+| Pure logic: shell decoder, correlator, scope classifiers, DNS join, coalescer, summarizer, legacy-row converter | New target `HydrangeaTrace`, depending on `HydrangeaProtocol` only | Testable without a node, and reusable by `hydrangead` and drills |
+| Ingest queue, producer, trace store, journal, query surface, import | `HydrangeaNode/Trace/` | Needs the shard store, crypto, clock and fence |
+
+`HydrangeaTrace` is Foundation-only by choice, not because the purity gate requires it.
+
+### 1.2 Shape
+
+An event has a common header, an attribution block and a typed body:
+
+```swift
+public struct HydrangeaTraceEvent: Sendable, Codable, Equatable {
+    public let seq: UInt64          // per (session, generation), from 1, assigned by the producer
+    public let generation: UInt64   // the session's ownerGeneration when recorded; 0 = legacy import
+    public let atMs: UInt64         // host-observed wall clock, ms since 1970 (display only, never order)
+    public let sessionID: SessionID
+    public let attribution: HydrangeaTraceAttribution
+    public let body: HydrangeaTraceBody
+    public var id: String { "g\(generation).\(seq)" }   // stable across hosts and replicas
+}
+```
+
+`(generation, seq)` defines the order; `atMs` is only for display. Dates are integer milliseconds,
+like the manifest's `createdAtMs`, so non-Swift viewers can decode them without `deferredToDate`
+arithmetic.
+
+**Attribution** (on every event):
+
+| Field | Type | Meaning |
+|---|---|---|
+| `turn` | `Int?` | The host's turn index (what `AgentStepCheckpoint.TurnPosition.turnIndex` is stamped with) |
+| `step` | `HydrangeaTraceStepRef` | `index?`, `phase`, `basis`, `overlaps?` (§2) |
+| `host` | `String` | Device ID of the host that observed the event (the owner at that time) |
+| `environment` | `{ kind, id }` | Kind is `container`, `linuxVM`, `macVM`, `host`, `runner` or `wsl`. `id` is stable; for a container it is the logical name |
+| `subject` | `{ id: UInt64, cgroup: UInt64?, precision: exact \| lockIdentity }?` | The kernel subject. `lockIdentity` when more than one session shares it (§2.4) |
+| `process` | `{ pid: UInt32?, comm: String?, role: agentRuntime \| tool \| unknown }?` | `agentRuntime` marks the backend CLI's own process (§2.5) |
+| `source` | enum | `kernel`, `shell`, `agent`, `resolver`, `broker`, `ingest` or `legacy` |
+| `sourceSeq` | `UInt64?` | The guest kernel `seq` (unique per container VM generation), or hydrashell batch order. Used for dedup |
+| `sourceGeneration` | `String?` | The container VM generation that `sourceSeq` belongs to |
+| `coverage` | `HydrangeaTraceCoverage` | The environment's facets when the event was recorded (§6) |
+| `verdict` | `observed \| wouldDeny \| denied` | On kernel-gated bodies only; omitted otherwise |
+
+**Bodies** (`HydrangeaTraceBody`, a tagged enum). Each tag is a frozen `type` string:
+
+| `type` | Payload | Source today |
+|---|---|---|
+| `agentStep` | `phase` (`turnStarted`, `stepStarted`, `stepCompleted`, `toolCall`, `toolResult`, `paused`, `turnEnded`), `stepIndex?`, `toolCallID?`, `toolName?`, `isError?`, `durability?` (`StepDurabilityMarker`) | The `AgentEvent` stream |
+| `shellCommand` | `argv`, `cwd`, `exitCode?`, `durationMs?`, `pipeline?` (`id`, `index`, `length`), `shellID` | Hydrashell `exec`. An `exec-start` is not recorded; its completion is |
+| `shellActivity` | `activity` (`cd`, `export`, `redirect`, `substitution`, `pipe`, `fallback`, `policy`); the matching fields of `HydrashellEvent.Details`; `shellID`; `payload?` (`bytes`, `hash`, `truncated`, `preview?`) | Hydrashell |
+| `processExec` | `path`, `comm`, `pid` | Kernel `EXEC` |
+| `fileWrite` | `path`; `op` (`openForWrite`, `truncate`, `create`, `unlink`, `rmdir`, `symlink`, `link`, `rename`, `redirect`); `scope` (§3.6); `count` (≥ 1 after coalescing); `aggregated` (true when `path` is a directory prefix standing for many files) | Kernel `WRITE`; hydrashell `redirect` targets as weak evidence |
+| `networkConnect` | `family` (`tcp4`, `tcp6`, `unix`, `other`), `address?`, `port?`, `hostname?`, `hostnameBasis` (`exactAnswer`, `ambiguous`, `stale`, `none`), `candidates?`, `scope` (§3.6) | Kernel `CONNECT`, joined with resolver answers (§5) |
+| `credentialRead` | `path?`, `label?`, `via` (`kernel`, `broker`) | Kernel report-R rules (§3.6, task A3); the host credential broker |
+| `environment` | `environment`, `coverage`, `gate` (status text), `roots` (`[{ path, scope }]`), `hostServices` (`[address:port]`), `agentPid?` | Ingestion, when an environment attaches or changes |
+| `gap` | `source`; `reason` (`kernelRing`, `deliverySink`, `shellDropped`, `ingestOverflow`, `producerCrash`, `ownerChange`, `newerFormat`, `truncated`); `count?`, `fromMs?`, `toMs?` | Ingestion and the producer |
+| `nameResolution` | `qname`, `answers`, `rcode` | The resolver (§5). Additive: lands with G1, and is produced only for queries that no later connect used |
+| *unknown* | `type` plus the raw JSON | A newer writer's kind, kept verbatim (§1.3) |
+
+**Previews and argv.**
+- A `shellActivity` preview is capped at **4 KiB** in the trace, in every copy, so each event has
+  one representation.
+- The full 64 KB preview stays in the viewer's local cache, keyed by event id: `nash_event` during
+  the rollback window (§3.8), then a node-local `previews/` side file.
+- Argv is recorded as hydrashell reports it. The transcript already holds the same text.
+- Previews are redacted in-guest (HYDRASHELL §5.4), and nothing here re-redacts them.
+
+### 1.3 Encoding and versioning
+
+- **Encoding.**
+  - One event encodes as one `ProtocolJSON` line: sorted keys, UTF-8, no trailing spaces.
+  - `attribution` and `body` are nested objects, so body fields can never collide with header
+    fields.
+  - Optional fields are omitted when nil.
+- **Segments carry the version; events do not.**
+  - A segment payload is JSONL. Line 1 is the `HydrangeaTraceSegmentHeader`:
+    `{"traceFormat":1, "sessionID", "generation", "firstSeq", "lastSeq", "throughMs", "producer",
+    "turns", "steps", "compaction"?}`. One event per line follows.
+  - Query pages and live-tail frames carry the same `traceFormat` in their headers.
+- **Open kinds, closed major version.**
+  - Additive, with no `traceFormat` bump: a new body type, body field, attribution field, or enum
+    value.
+  - A reader keeps an unknown body as `.unknown(type:raw:)` and re-encodes it byte for byte. An
+    older node compacting a chain (§3.4) therefore never drops a newer node's events.
+  - An unknown enum value inside a known body decodes to that enum's `unknown` case.
+  - A reader that sees a `traceFormat` above its maximum refuses the segment. The query returns a
+    `gap(reason: newerFormat)` in its place.
+  - Only a change that breaks an existing field bumps the version.
+- **Fixture-pinned.** A new corpus, `hydrangea/fixtures/trace/v1/`, documented like
+  `runtime-checkpoint/README.md`, contains:
+  - one file per body type, each with full and minimal attribution;
+  - `segment-minimal.jsonl` and `segment-mixed.jsonl`;
+  - an unknown-kind round trip;
+  - a `legacy-*.json` pair (row in, event out) for each frozen `nash_event` details case.
+
+  `HydrangeaTraceFixtureTests` checks the bytes and the round trips, and pins the file set.
+  Regenerate with `NUCLEIC_UPDATE_TRACE_FIXTURES=1`.
+- **Frozen strings** (never rename):
+  - every `type` tag and every enum raw value;
+  - the stream kind `trace` and the payload kind `traceSegment`;
+  - the capability key `canServeHydrangeaTrace` (§3.3).
+
+---
+
+## 2. Attribution: sessions and steps
+
+### 2.1 The step clock
+
+`HydrangeaTraceCorrelator` (pure, in `HydrangeaTrace`) keeps one clock per session. It is fed the
+session's agent events in order.
+
+- **A4 markers, when present** (`basis: a4`). `stepStarted(N)` opens step N and `stepCompleted(N)`
+  closes it. N is A4's 0-based index, used verbatim.
+- **Tool calls otherwise** (`basis: toolCall`). This is the production path until B2 turns the step
+  flags on.
+  - `toolCallStarted` opens the next ordinal in the turn, numbered from 0 as A4 numbers steps.
+  - The `toolResult` with the matching call id closes it.
+- **Turns.**
+  - `turnStarted` (the host's run start) increments `turn` and sets the phase to
+    `beforeFirstStep`.
+  - `turnCompleted` or `runFinished` moves the phase to `outsideTurn`, after the late grace
+    described in §2.2.
+
+B7 accepts only `basis: a4`, because B2/B6 resume needs A4 anyway. The viewer shows either basis.
+
+### 2.2 Placing an event
+
+The rules apply in this order:
+
+1. **Shell lineage** (`basis: shellLineage`). A hydrashell process (`shellID`) is pinned to the step
+   during which it was first seen. All its later events go to that step, even after the step
+   closes. This catches background shells (`run_in_background`) that outlive their step.
+2. **One open step** (`basis: window`). The event goes to that step.
+3. **Several open steps** (parallel tool calls). `index` is nil and `overlaps` lists every open
+   index. Summaries charge the event to every step in the list (§4.3).
+4. **No open step, but within `lateGrace` of the last close** (`basis: late`). The event goes to the
+   step that just closed.
+   - Default 1.5 s. It is a correlator parameter, to be set from measured delivery latency.
+   - Kernel batches, the bounded sink and hydrashell's batch flush all deliver after the act.
+   - The gap between steps (model latency) is normally longer than that delay.
+5. **Otherwise**, `index` is nil and the phase records where the event fell:
+   - `betweenSteps`, with `after: lastClosed`;
+   - `beforeFirstStep`;
+   - `outsideTurn`.
+
+**Before the first step.** Events in a turn before any tool call form the turn's **preamble**: the
+CLI starting up, reading its config, writing its transcript. The preamble belongs to the turn and
+to no step.
+
+**Outside any turn.** Events from background processes, the user's own commands, and container
+maintenance under the session's subject get phase `outsideTurn` under the last turn index. No step
+slice includes them.
+
+**No session.** An event whose subject maps to no session on this host has no stream to land in.
+- It stays in a node-local diagnostic ring, bounded and never replicated.
+- It is counted in diagnostics, as `GATEEVENT` lines are today.
+
+### 2.3 Gate subjects and cgroups
+
+The kernel names a subject, and the coordinator maps the subject to a session. Today that session
+is the lock identity. Exact per-session attribution needs the exec's cgroup.
+
+- **v1 (no guest change).**
+  - The event carries `subject.id` and `subject.cgroup`. `cgroup` is the raw `cgroupID`, which
+    `HydrangeaGateEvent` must stop dropping (task A1).
+  - `precision` is `exact` when the lock identity has exactly one member session in that
+    container, and `lockIdentity` otherwise.
+- **With G1 (vminitd binding report).**
+  - When vminitd registers an exec's cgroup, it emits a binding record
+    `{execID, cgroupID, subjectID}` on the `GateEvents` stream.
+  - The host already knows `execID → session` (`willStartExec`), so it builds `cgroupID → session`
+    per container generation. Every event then has `precision: exact`.
+  - The binding record precedes any event from that cgroup, because registration happens while the
+    exec is parked on its ack pipe.
+
+### 2.4 Shared subjects
+
+While `precision` is `lockIdentity`:
+- the event is filed under the lock-identity session, with `subject.precision = lockIdentity`;
+- every other member session whose step window overlaps the event's arrival gets a
+  `sharedSubject` mark in its summary. Its kernel coverage for that window is reported as unknown,
+  never as clean.
+
+This matters for B7. Without the mark, a worker session would look free of side effects that were
+actually filed under its supervisor.
+
+### 2.5 The agent's own process
+
+The backend CLI runs as a session exec (`ContainerEngine.exec` with `NUCLEIC_SESSION_ID`), so every
+process it starts shares its cgroup. The CLI's own model traffic and transcript writes are not tool
+side effects, so they must be told apart.
+
+- **Recording the pid.** The host records the exec's guest pid when the CLI starts, in an
+  `environment` event (`agentPid`), using `LinuxProcess.pid`.
+  - **UNVERIFIED:** whether that pid is the init-ns tgid the kernel reports. Task A3 checks this
+    first.
+- **Marking events.** Events from that pid get `process.role = agentRuntime`. They stay in the
+  trace but are excluded from the network and outside-worktree evidence in §4.3.
+- **The blind spot.** Tools that run inside the CLI process (Claude's `WebFetch` and `WebSearch`)
+  therefore leave no tool evidence. B7 must classify them by tool name, and §4.3 passes `toolName`
+  through for that.
+
+---
+
+## 3. Storage
+
+### 3.1 The stream
+
+- **Stream kind `trace`**: a new `HydrangeaStreamKind` case, one chain per session (`sessionID`
+  set).
+- **Payload kind `traceSegment`**: a new `HydrangeaPayloadKind` case. A segment's plaintext is the
+  §1.3 JSONL.
+- **Manifest schema otherwise unchanged.**
+  - `ownerGeneration` is the session's fence generation.
+  - `snapshotSeq` is monotonic per (trace, session, generation).
+  - `parentManifest` links the chain.
+- **Not writer-discriminated.** The stream is session-scoped, so `HydrangeaStoredHeadKey` keys it as
+  `(streamKey, nil)`, the same as `nativeTranscript`.
+- **Only the owner produces**, as with the snapshotter. Mirrors only hold.
+
+### 3.2 A separate store root
+
+The trace goes in a **second `HydrangeaShardStore` instance**:
+- It is rooted at a sibling of the shard store root, named `hydrangea-trace/`.
+- It uses the same `<projectUUID>/{objects,manifests,heads.json}` layout.
+- Its `heads.json` holds only trace heads.
+
+The reason is downgrade safety, not tidiness:
+- A pre-C3 build that decodes a `heads.json` containing a `trace` head fails the strict load for the
+  whole project.
+- A pre-C3 build's `orphanOnly` GC would see trace objects in the shared `objects/` fan-out as
+  unreachable, and delete them after 48 h.
+
+Neither can happen when the trace lives under a root an older build never opens. The cost is that
+trace and git payloads share no dedup, and they share no bytes anyway.
+
+Everything else is reused unchanged:
+- verify on write and on read, and quarantine;
+- atomic writes;
+- the `(generation, seq)` head rule;
+- the reachability GC, which now runs once per root over that root's own heads.
+
+Coupling the two roots needs explicit wiring (task N3):
+- **Eviction.** Project eviction (§7.3.1) drops the project's directory in both roots, under the same
+  holding ledger. The ledger stays in the main root.
+- **Accounting.** Usage and the peer-held disk cap count both roots.
+- **Fetching.** A fetch by manifest or shard ID looks in the main store first, then the trace store.
+  IDs are content hashes, so they cannot collide.
+
+### 3.3 Wire and the capability
+
+- **The capability.** `canServeHydrangeaTrace` is added to both the client capabilities (`Hello`)
+  and the server capabilities (`Welcome`).
+  - It is encoded only when true, like `canReceiveStepEvents`, so every existing hello stays
+    byte-identical.
+  - It is pinned by in-test vectors appended to `ProtocolABIFixtureTests`. The corpus gains no
+    files.
+- **Filtering is mandatory.** `ConnectionHandler` removes `trace` heads from `hydrangeaHeads`
+  replies and from `hydrangeaHeadAdvanced` pushes to any peer that did not advertise the capability.
+  - The heads list decodes all-or-nothing. One leaked head would break that peer's entire heads
+    exchange for the project, including its `history` and snapshot durability.
+  - This is the plan's first-ranked risk (§8). It gets a dedicated test: an old-shaped decoder must
+    read every reply this build sends it.
+- **Placement.** Trace rides the project's existing R=2 rendezvous replica set.
+  - A replica member without the capability holds no trace, so during rollout a trace can have
+    fewer copies than its project.
+  - Durability accounting reports trace separately ("trace: 1 of 2 copies").
+- **Switch sites.** Every exhaustive `switch` over `HydrangeaStreamKind` or `HydrangeaPayloadKind`,
+  in the SDK and the app, gets an explicit `trace` / `traceSegment` arm.
+  - Where the meaning matches, the new case shares the `nativeTranscript` / `jsonlSegment` arm. An
+    example is `PeerClient`'s `case .nativeTranscript, .lock: return false`.
+  - Task N1 produces the list by grep.
+
+### 3.4 Segments, cadence, retention
+
+**Journal.** Each session has an append-only journal:
+`<durabilityStoreRoot>/hydrangea/trace/<sessionID>/open-g<generation>.jsonl`.
+- It is fsync'd at most every 250 ms.
+- It is the crash-safe record of events not yet sealed.
+
+**Sealing** turns the journal into a segment: header plus lines, cut by `HydrangeaChunker` and
+sealed per shard, then a manifest and a head advance with the usual `hydrangeaHeadAdvanced` push.
+A seal happens on the first of:
+- **a step boundary**, coalesced to at most one seal per second per session. `stepStarted` matters
+  most, because B7 needs the start of the interrupted step to be durable;
+- **turn end**;
+- **256 KiB** pending;
+- **5 s idle** with events pending;
+- **quiesce** for shutdown, a transfer's source lease (§3.9), or a change of owner.
+
+**Coalescing at ingest** (`HydrangeaTraceCoalescer`, pure):
+- `fileWrite` events with the same (step, path, op) increment `count` rather than adding a line.
+- In `worktree` scope, `fileWrite` events under well-known build output prefixes fold into one
+  `aggregated` event per (step, prefix, op). The prefix list is configurable and starts with
+  `node_modules/`, `.build/`, `target/` and `dist/`.
+- Events in any scope other than `worktree` are only deduplicated, never aggregated.
+
+**Retention.** The trace chain is retained like `nativeTranscript`:
+- the whole chain while the session is live;
+- indefinitely once the session is archived (owner decision 2026-08-25);
+- deleted with the session.
+
+**The per-session cap.** `traceBytesPerSession` defaults to 64 MiB sealed. When it is exceeded, the
+owner writes a **compaction manifest**.
+- It is a rebase, like `nativeTranscript`'s handling of a rewritten file: `parentManifest` is nil,
+  the payload is the whole compacted trace, and the header's `compaction` field records what was
+  folded.
+- Compaction first drops `shellActivity` previews.
+- It then aggregates, into per-step counts, `worktree`-scope observed writes and `processExec`
+  events older than the newest 64 steps.
+- It **never** drops `agentStep`, `environment`, `gap`, refusals (`wouldDeny`/`denied`),
+  `networkConnect`, `credentialRead`, or writes outside the worktree.
+- If the trace is still over the cap after compaction, the producer appends `gap(reason: truncated)`
+  and from then on records only the never-dropped kinds.
+
+**The manifest count.** A chain longer than 256 manifests is also compacted, so small step-boundary
+segments do not pile up as files. The trace root's GC collects the orphaned old chain, as it does
+after a `history` re-cut.
+
+### 3.5 Fence and owner changes
+
+- **Fencing.** Every manifest carries the session's current `ownerGeneration`. The §10 rule
+  therefore fences a superseded owner's chain exactly as it fences the transcript.
+- **Takeover (B4/B6).** The new owner's producer continues the chain.
+  - Its first manifest under `generation + 1` names the newest trace manifest it holds as
+    `parentManifest`.
+  - Its first event is `gap(reason: ownerChange, fromMs: <last event it holds>)`, saying that events
+    from the old owner after that point may be missing.
+- **The returning superseded original** discards its post-claim output (AGENT_RESUSCITATION
+  decision 7). For the trace, v1 keeps that post-claim tail **locally**.
+  - The tail stays unsealed in the original's own trace root for 30 days.
+  - The original shows "N trace events recorded after this session moved were not merged".
+  - It is kept because those events record side effects that really happened.
+  - Merging them as a side lane would need writer-discriminated session streams. The
+    `SessionStreamFenceNeverSatisfied` history argues against touching those now (open point 4,
+    §8).
+
+### 3.6 Scope classification
+
+Scopes are classified at ingest and stored on the event:
+- Classification uses the environment layout in force when the event was recorded.
+- The result is never recomputed after a move, because paths and mounts differ per host.
+
+| `fileWrite.scope` | Rule |
+|---|---|
+| `worktree` | Under the session's canonical worktree |
+| `gitDir` | Under the repo's common git dir, when it lies outside the worktree |
+| `sharedMount` | Under any other writable host-shared mount (agent home, extra mounts) |
+| `containerLocal` | Inside the container's own rootfs. It is ephemeral, and recorded only when refused, since the roots exclude it |
+| `host` | A host-side path: host shell redirects, and later C4's macOS sources |
+| `unknown` | No layout is known |
+
+**Roots must be extended.** For this to be evidence, the gate's roots must cover every writable
+shared mount, not just the worktree and git dir (task A3).
+- Without that, a write to the agent home or another shared mount is never reported, yet such a
+  write survives the container and is exactly what B7 cares about.
+- Today's roots are the member worktrees and git dirs only. The kernel's cap is 64 roots.
+
+| `networkConnect.scope` | Rule |
+|---|---|
+| `unix` | `AF_UNIX`: the control bridge and approval sockets |
+| `loopback` | 127.0.0.0/8 and ::1 |
+| `hostService` | The container gateway, at a port the host declared in the environment's `hostServices` (token proxy, approval server, relays) |
+| `privateNetwork` | RFC 1918, ULA, link-local, and the vmnet subnet |
+| `internet` | Everything else |
+| `unknown` | An address that does not parse |
+
+### 3.7 Ingestion into the node
+
+The node exposes one ordered, bounded ingest queue: `HydrangeaNodeTrace.ingest`.
+- It is a nonisolated `yield`, modelled on `HydrangeaGateEventSink`.
+- On overflow it counts the drops and emits `gap(reason: ingestOverflow)`.
+- It takes **observations**, not finished events: source facts in SDK types, which the correlator
+  turns into events.
+
+| Observation | Before C1 (in the app) | After C1 |
+|---|---|---|
+| `agent(sessionID, turn, AgentEvent.Kind, atMs)`: `toolCallStarted`, `toolResult`, `stepStarted`, `stepCompleted`, `turnCompleted`, `runFinished`, and the host's run start | The session controller's single event-append point | The runtime (A3) directly |
+| `shell(sessionID, environment, [ShellObservation], atMs)` | `AppStore.observeShellEvents`, right after `hydrashellEvents.record` | The runtime port's `shellObserved` callback |
+| `kernel(container, generation, [records], atMs)`. Each record carries `seq`, `subject`, `cgroup`, `dropped`, `pid`, `type`, `action`, `aux`, `comm`, `path`, and the coordinator's session mapping | `AppStore.hydrangeaGateEventsDidArrive`, fed by a `HydrangeaGateEvent` extended with `cgroupID`, `generationID` and `guestDropped` | The engine's gate coordinator |
+| `binding(container, generation, execID, cgroupID, subjectID)` | The coordinator, after G1 | The engine |
+| `resolver(container, generation, answer)` | The coordinator, after G1 | The engine |
+| `environment(sessionID, environment, coverage, roots, hostServices, agentPid?, gateStatus)` | Gate status changes, container start, and the CLI's exec start | The engine |
+| `brokerCredentialRead(sessionID, label, consumer)` | The app's credential-broker serve paths | The runtime host's credentials concern |
+| `loss(source, count)` | `HydrangeaGateEventSink.droppedEvents` deltas, kernel `dropped` jumps, hydrashell `dropped` events | Same |
+
+**Processing rules:**
+- **Dedup.** `(sourceGeneration, sourceSeq)` drops a kernel record delivered twice, for example after
+  a stream re-subscribe.
+- **Loss in a shared container.** A kernel loss marks a `gap` in every member session of that
+  container, because the lost records cannot be attributed.
+- **The live ring.** `HydrashellEventLog` stays the live in-memory ring that the viewer scrolls.
+  The node trace is the durable authority behind it (§3.8).
+
+### 3.8 Migrating `nash_event` into the node
+
+This follows SDK_DESIGN §6.2 and §6.3. Session rows move; the table and its frozen spellings stay.
+
+**Source ID and marker.**
+- The source ID is `grdb.nash_event.v35`.
+- Its marker lives in its own file, `<durabilityStoreRoot>/hydrangea/trace/import-markers.json`.
+  It uses the §6.2 marker envelope v1, plus `importedThroughRowID`, `traceLaunchIDs` and per-session
+  counts.
+- It is deliberately **not** added to `settings/import-markers.json`. §6.3's acceptance gate requires
+  exactly the eight existing source IDs, and a ninth would change that gate.
+
+**The port.** `HydrangeaTraceLegacyShellSource` is implemented by the host.
+- Methods: `fingerprint()`, `maxRowID()`, `sessions()`, `rows(session:afterRowID:limit:)`.
+- Each row is a `HydrangeaTraceLegacyShellRow`: a Foundation-only struct mirroring the frozen
+  columns.
+- Nucleic implements the port over GRDB (task A2). `hydrangead` has no legacy source.
+
+**Conversion** (pure, in `HydrangeaTrace`). Each frozen `details` case maps to a body:
+
+| `details` case | Body |
+|---|---|
+| `command` | `shellCommand` |
+| `directory`, `environment`, `redirect`, `substitution`, `pipe`, `fallback`, `policy` | `shellActivity` |
+| `dropped` | `gap` |
+| `kernel` | `processExec`, `fileWrite`, `networkConnect` or `credentialRead`, chosen by its `gate` string. Carries `verdict`, and `sourceSeq = guestSeq` |
+
+Imported events take:
+- `generation 0` and `seq = row id`;
+- `source: legacy` and `step: { phase: unknown, basis: legacy }`;
+- an unknown coverage.
+
+Unreadable rows are counted and skipped, as `toRecord()` does today.
+
+**Copy, never move.**
+- The importer writes legacy segments into the session's trace chain under the current generation,
+  so they replicate.
+- A manifest's `snapshotSeq` and an event's `seq` are separate counters, so generation-0 events can
+  sit in a generation-1 manifest.
+- The importer verifies the counts per session, and only then marks the session complete.
+
+**Watermark.**
+- At first activation the marker records `importedThroughRowID = maxRowID()` and adds the current
+  `launch_id` to `traceLaunchIDs`.
+- A row above the watermark that was written by a launch in `traceLaunchIDs` is a dual-write of an
+  event the node already ingested live. It is skipped.
+
+**Dual-write.** During the rollback window, `HydrashellEventLog` keeps flushing shell and kernel
+rows to `nash_event` unchanged. A downgraded build therefore still finds its viewer history
+complete.
+
+**Startup reconcile.** Every start during the window checks rows above the watermark. A row whose
+`launch_id` is not in `traceLaunchIDs` was written by a downgraded build, so it is imported then.
+Upgrade→downgrade→upgrade loses nothing.
+
+**Dual-read.** `HydrashellEventLog.hydrate` reads the node trace for sessions marked complete, and
+falls back to `nash_event` for the rest.
+
+**App-scoped origins** (`buildrun:*`) have no session and no trace stream. They stay in
+`nash_event`, which is kept as the app's store for them (open point 3).
+
+**Retirement**, after the declared downgrade floor:
+1. Session rows stop being written to `nash_event`, and the viewer reads only from the node.
+2. A separately reviewed migration then deletes the session rows.
+
+The table, its migration id, its index and the `nashViewer` raw value stay frozen.
+
+### 3.9 Moves (B2 and quiescent transfers)
+
+- The source seals its open segment inside the source lease, before the tombstone.
+- The offer carries the trace head as an additive optional field:
+  `TransferOffer.traceHead: HydrangeaHead?`. The destination continues the chain at once and
+  fetches the parent lazily.
+- A destination without `canServeHydrangeaTrace` ignores the field. It starts a new chain, preceded
+  by `gap(ownerChange)`.
+
+---
+
+## 4. Query API
+
+### 4.1 The node surface
+
+```swift
+extension HydrangeaNode {
+    public var trace: HydrangeaNodeTrace { get }
+}
+
+public actor HydrangeaNodeTrace {
+    func ingest(_ batch: [HydrangeaTraceObservation])          // nonisolated, ordered, bounded
+    func query(_ q: HydrangeaTraceQuery) async throws -> HydrangeaTracePage
+    func steps(sessionID: SessionID, turn: Int?) async throws -> [HydrangeaTraceStepIndexEntry]
+    func stepSlice(sessionID: SessionID, turn: Int, step: Int) async throws -> HydrangeaTraceStepSlice
+    func stepSummary(sessionID: SessionID, turn: Int, step: Int) async throws -> HydrangeaTraceStepSummary
+    func tail(sessionID: SessionID) -> AsyncStream<[HydrangeaTraceEvent]>   // live, for viewers
+    func coverage(sessionID: SessionID) async -> [HydrangeaTraceEnvironmentCoverage]
+}
+```
+
+**`HydrangeaTraceQuery` filters:**
+- `sessionID`;
+- `turns: ClosedRange<Int>?`;
+- `step: { turn, index }?`, which also matches events whose `overlaps` contains the step;
+- `kinds: Set<type>?` and `verdicts: Set<…>?`;
+- `pathPrefix: String?`, matched componentwise against `fileWrite.path`, `credentialRead.path`,
+  `processExec.path` and `shellCommand.cwd`;
+- `fileScopes` and `networkScopes`;
+- `environments: Set<id>?`;
+- `roles`, so a viewer can hide `agentRuntime`;
+- `text: String?`, a substring match over `argv`, `path` and `hostname`.
+
+**Paging:**
+- `after: HydrangeaTraceCursor?`, a `(generation, seq)` cursor;
+- `limit`, at most 1,000;
+- `order`, ascending or descending.
+
+**`HydrangeaTracePage`** returns:
+- the events;
+- `nextCursor`;
+- the `gap` events that intersect the range;
+- `traceFormat`.
+
+**Where the data comes from.** Reads come from:
+- the open journal;
+- decoded sealed segments, held in an in-memory LRU. Decoding needs the project key, so a replica
+  without the key answers `keyMissing`;
+- on a replica, segments fetched on demand from the chain.
+
+**The step index.** Each session has a plaintext sidecar, `index.json`, which makes `steps()`
+cheap.
+- It maps each manifest ID to turn and step ranges, per-kind counts, and flags.
+- It holds no content, so it sits at the same trust level as `heads.json`.
+
+**`HydrangeaTraceStepIndexEntry`** holds:
+- `turn`, `index` and `basis`;
+- `toolName` and `toolCallID`;
+- the start and end cursors;
+- counts by kind;
+- flags: `refusal`, `network`, `outsideWorktreeWrite`, `credentialRead`, `gap`.
+
+**No new mesh verb in v1.**
+- The owner's viewer reads locally.
+- A remote viewer of a live session uses the existing live view (`ShellViewProducer`). The app
+  feeds it from `tail` instead of the ring.
+- A replica's viewer reads its own copy.
+
+### 4.2 Viewers
+
+- **Hydrashell Viewer.** Hydration becomes dual-read (§3.8). Its `kernel` rows and filters keep
+  working, because the live ring is unchanged.
+- **Trace timeline** (new, task A4). A Hydrashell Viewer mode that groups the trace by turn and step:
+  - one row per step, with its tool name and flags;
+  - the preamble and the between-step bands shown separately;
+  - `late`, `overlaps` and `lockIdentity` attributions badged;
+  - gaps drawn as gaps;
+  - coverage shown per environment.
+
+  It is the human-readable view of what B7 decides on.
+
+### 4.3 What B7 needs
+
+```swift
+public struct HydrangeaTraceStepSummary: Sendable, Codable, Equatable {
+    public enum Evidence: Sendable, Codable, Equatable {
+        case observed([String])          // event ids
+        case notObserved                 // coverage present for the facet, slice complete, nothing seen
+        case unknown([UnknownReason])    // facetMissing(env), gap, sharedSubject, openTail, basisNotA4
+    }
+    public let turn: Int, step: Int
+    public let toolNames: [String]                   // from agentStep; B7's tool-kind policy input
+    public let networkReach: Evidence                // privateNetwork ∪ internet, role ≠ agentRuntime
+    public let outsideWorktreeWrite: Evidence        // scope ∈ {sharedMount, host, unknown}
+    public let gitDirWrite: Evidence                 // reported separately (open point 5)
+    public let credentialRead: Evidence
+    public let refusals: Int
+    public let coverage: HydrangeaTraceCoverage      // intersection over environments active in the slice
+    public let completeness: Completeness            // sealedThrough(cursor), liveThrough(ms), openTail(lastMs)
+}
+```
+
+**The slice of step N** is:
+- the events with `index == N`;
+- the events whose `overlaps` contains N;
+- the `late` events attributed to N;
+- the `betweenSteps` events after N and before step N+1 starts. For the interrupted step, this runs
+  to the end of what was received.
+
+**The evidence classes:**
+- **`networkReach`**: a `networkConnect` in scope `privateNetwork` or `internet`, from a process
+  whose role is not `agentRuntime`.
+- **`outsideWorktreeWrite`**: a `fileWrite` in scope `sharedMount`, `host` or `unknown`.
+  - `containerLocal` writes are excluded: they die with the container and a re-run recreates them.
+  - `gitDir` writes are reported separately, not folded in, and B7 decides (open point 5).
+
+**Evidence is tri-state.** It is `notObserved` only when all three of these hold:
+1. Every environment active in the slice has the relevant facet (§6).
+2. There is no `gap` and no `sharedSubject` mark in the window.
+3. Completeness covers the slice.
+
+Anything less is `unknown`.
+
+**Recommended mapping for B7.** The decision is B7's:
+
+| Evidence | Recommendation |
+|---|---|
+| `observed` | Ask |
+| `unknown`, for a step whose tool can reach the network or write files | Ask (B7's pre-C3 rule, still in force) |
+| `notObserved`; or `unknown` for a tool on B7's pure list (read-only in-process tools) | Re-run |
+
+Tools that run inside the CLI process (§2.5) leave no tool evidence, so B7 keeps its tool-name
+policy alongside the trace.
+
+**Completeness after a host dies** is the irreducible hole: events from the last moments before
+death may never leave the host.
+- **Before B5:** the trace reaches the standby only through sealing and replication. An interrupted
+  tool step is usually `unknown`, so B7 asks.
+- **With B5:** C3 defines `HydrangeaTraceTail`, a frame carrying the events since the last seal plus
+  `liveThroughMs`. B5 streams it to the standby at the cadence of its other live state.
+- **The residual window** is then B5's cadence. §8 documents it as a bounded risk.
+
+---
+
+## 5. DNS capture
+
+### 5.1 Where
+
+**Recommended: a resolver shim in vminitd**, as vendored patch #22, shipped in
+`vminit:0.34.0-nucleic7`.
+
+- **Setup.**
+  - `ConfigureDnsRequest` gains an additive `capture` flag.
+  - When the flag is set, vminitd starts a stub resolver on `127.0.0.53:53`: UDP, plus TCP for
+    truncated answers.
+  - It writes `nameserver 127.0.0.53` into the container's `resolv.conf`.
+  - It forwards to the nameservers the host passed. Today that is the vmnet gateway
+    (`ContainerEngine`: `config.dns = DNS(nameservers: [gateway])`).
+- **Records.** For each reply, the shim parses the question and the A, AAAA and CNAME answers.
+  - It emits a resolver record `{qname, cnameChain, addresses, ttl, rcode}` on the **existing
+    `GateEvents` stream**, as an additive message beside the kernel records.
+  - **It emits the record before returning the reply to the client.** Any `CONNECT` that uses an
+    answer therefore follows that answer on the same ordered stream, so the join is exact rather
+    than time-windowed.
+- **UNVERIFIED:** whether a session container shares vminitd's network namespace. If it does not,
+  the shim binds inside the container's namespace with `setns`. This is G1's first check.
+
+**Alternatives rejected:**
+
+| Option | Why not |
+|---|---|
+| Parsing DNS in the kernel LSM | It puts an attacker-controlled parser in the kernel |
+| Intercepting at the host | The vmnet gateway's `:53` belongs to Apple's forwarder, and `resolv.conf` cannot name another port |
+| A guest DNAT rule to a host-side forwarder | Viable, but needs netfilter rules maintained in the guest, and gains nothing over the shim. Kept as the fallback if patch #22 is refused |
+
+### 5.2 The join (`HydrangeaTraceResolverJoin`, pure)
+
+**The table.** One table per container VM generation maps IP → `[(qname, canonical, atSeq, ttl)]`.
+- It holds at most 4,096 addresses.
+- Each entry is kept for `max(ttl, 600 s)`, because connects routinely outlive short TTLs.
+
+**Joining.** A `networkConnect` to IP X takes the most recent answer that contains X:
+
+| Situation | `hostnameBasis` |
+|---|---|
+| One name maps to X | `exactAnswer` |
+| Several names map to X (CDNs) | `ambiguous`. `candidates` lists them and `hostname` is the most recent |
+| The entry is past its TTL | `stale` |
+| No entry | `none` |
+
+**Shared containers.** Answers are per container, not per session. In a shared control container,
+one session's query can name another session's connect. The IP-to-name mapping is still correct for
+the address.
+
+**`nameResolution` events.** These are produced only for a query that no connect used within 30 s.
+- This records lookups that are themselves the side effect (DNS exfiltration), without duplicating
+  every connect.
+- They are attributed by the open-step rule to the sessions with an open step in that container. If
+  no step is open, the event is not stored.
+
+**Bypasses.**
+- A process that uses its own resolver (`dig @8.8.8.8`, DNS over HTTPS) bypasses the shim, and its
+  connects read as IPs.
+- Session execs run without capabilities and with `no_new_privs`, so they cannot rewrite the
+  root-owned `resolv.conf`. A scratch box runs as root and can.
+- Hostnames are best-effort annotation either way: B7 depends on scope, not on names.
+
+### 5.3 Other environments
+
+- **Linux VM:** the same shim, in `nucleic-linux-agent` (C4).
+- **macOS VM and host:** Endpoint Security has no network events. Network attribution there needs a
+  Network Extension filter. That is listed in C4 and not built here.
+- **Cloud runner:** none, because Nucleic has no kernel control there.
+
+### 5.4 Owner actions for DNS
+
+1. **Approve vendored patch #22.** It is one patch with two parts: the resolver shim, and the
+   binding report from §2.3.
+2. **Publish `vminit:0.34.0-nucleic7`** to GHCR and bump `ContainerEngine.vminitReference`.
+   - Recommendation: **do not hold `-nucleic6`** for this. Publish `-nucleic6` now so G3's
+     observe-mode dogfood week can start, and ship `-nucleic7` after.
+   - The kernel is unchanged, so `nucleic-kernel` needs no republish.
+3. **Optional, later: kernel record v2**, adding `ppid` and a boot-time ns timestamp.
+   - It turns window attribution into process lineage for kernel events (§8).
+   - It needs a `nucleic-kernel` republish and a record-size ABI bump.
+
+---
+
+## 6. Coverage levels (for C4)
+
+**Coverage is a set of facets:** `shellCommands`, `processExec`, `fileWrites`, `network`, `dns` and
+`credentialReads`.
+- It is carried on every event (`attribution.coverage`) and on every `environment` event.
+- Named levels are derived from the set, for the UI and for C4's reporting:
+
+| Level | Facets | Meaning |
+|---|---|---|
+| `full` | Shell plus kernel: `shellCommands`, `processExec`, `fileWrites`, `network`. Also `dns` once G1 ships and `credentialReads` once A3 ships | C4's "full kernel+shell" |
+| `kernelOnly` | The kernel facets, without `shellCommands` | A scratch box or image without hydrashell, or the `legacyShell` lever. Degraded for the viewer, but as good as `full` for B7 |
+| `shellOnly` | `shellCommands`, plus redirect writes as weak, positive-only `fileWrites` evidence | C4's "shell-only" |
+| `none` | ∅ | C4's "none" |
+
+**B7 reads facets, not levels.** Shell-observed redirects can show that a write happened, but never
+that none did. So `shellOnly` never yields `notObserved` for writes or network.
+
+| Environment | Today | After G1 + A3 | After C4 |
+|---|---|---|---|
+| Session container: gate active, hydrashell | full, without `dns` and `credentialReads` | full | full |
+| Session container: gate unavailable (stock kernel or `-nucleic5`) | shellOnly | shellOnly | — |
+| `linux_container` scratch box | kernelOnly (plus shell when present) | Same, with `dns` | Same |
+| Linux VM | shellOnly (spool drain) | shellOnly | full (hydrangeaOS kernel and the shim) |
+| macOS VM | shellOnly (`hydrashell-darwin` drain) | shellOnly | `processExec` + `fileWrites` + shell (ES), no `network` |
+| Host (`host_exec`) | shellOnly when the host shell is hydrashell, otherwise none | Same | Same |
+| Cloud runner (Firecracker) | shellOnly (a permanent gap) | Same | Same |
+| Windows (`wslc`) | shellOnly or none | Same | full (the Hyper-V utility VM) |
+
+Coverage changes are recorded as `environment` events when they happen, for example when a
+container's gate becomes `unavailable` mid-session. A query can therefore always say what was
+observable at any moment.
+
+---
+
+## 7. Implementation checklist
+
+**Scopes are disjoint.**
+- "New" means a new file, and the whole file is in scope.
+- A scope that names part of an existing file covers only that part.
+
+**Pre-C1 and post-C1.**
+- **Pre-C1** tasks do not depend on where the engines live.
+- **Post-C1** tasks are the engine-side capture.
+
+### Wave 1: model and pure logic (pre-C1, SDK, Linux)
+
+**T1. The DTOs and their corpus.**
+- Scope:
+  - new `hydrangea/Sources/HydrangeaProtocol/Trace/HydrangeaTraceEvent.swift`: the event, the
+    attribution, the bodies, and the unknown-kind round trip;
+  - new `…/Trace/HydrangeaTraceCoverage.swift`;
+  - new `…/Trace/HydrangeaTraceSegment.swift`: the header, `traceFormat`, `HydrangeaTraceTail`;
+  - new `…/Trace/HydrangeaTraceQuery.swift`: the query, cursor, page, step index entry, step slice,
+    step summary and evidence;
+  - new `…/Trace/HydrangeaTraceObservation.swift`: the §3.7 ingest inputs;
+  - new `hydrangea/fixtures/trace/` (README and `v1/`);
+  - new `hydrangea/Tests/HydrangeaProtocolTests/HydrangeaTraceFixtureTests.swift` and
+    `HydrangeaTraceEventTests.swift`.
+- Accept when:
+  - every body type and attribution field round-trips;
+  - an unknown body type and unknown enum values re-encode byte-identically;
+  - a higher `traceFormat` is refused;
+  - the corpus file set is pinned;
+  - `git diff --stat fixtures/protocol-abi hydrangea/fixtures/protocol-abi` prints nothing.
+
+**T2. The `HydrangeaTrace` target: correlator, classifiers, coalescer, summarizer.**
+- Depends on T1. Merge T1 first, or stub its types.
+- Scope:
+  - `hydrangea/Package.swift`: only the new target, test target and product entries;
+  - new `hydrangea/Sources/HydrangeaTrace/HydrangeaTraceCorrelator.swift` (§2);
+  - new `…/HydrangeaTraceScopes.swift` (§3.6);
+  - new `…/HydrangeaTraceCoalescer.swift` (§3.4);
+  - new `…/HydrangeaTraceSummarizer.swift` (§4.3);
+  - new `…/HydrangeaTraceShellDecoder.swift`: `ShellObservation`'s JSON → bodies, mirroring the wire
+    keys in `NucleicShellObservation`;
+  - new tests under `hydrangea/Tests/HydrangeaTraceTests/`, one file each for the correlator,
+    scopes, coalescer, summarizer and decoder.
+- Accept when:
+  - truth tables cover every placement rule: A4 basis, tool-call basis, shell lineage, overlaps,
+    late grace, between-steps, preamble, outside-turn, and the `lockIdentity` marking of the other
+    members;
+  - scope tables cover every row of §3.6;
+  - evidence is `notObserved` only under the three §4.3 conditions;
+  - the decoder agrees with the app's `wireEvent()` keys on a shared vector set.
+
+**T3. The DNS join and the legacy-row converter (pure).**
+- Depends on T2's target entry.
+- Scope:
+  - new `hydrangea/Sources/HydrangeaTrace/HydrangeaTraceResolverJoin.swift`;
+  - new `…/HydrangeaTraceLegacyShellRow.swift`;
+  - new `hydrangea/Tests/HydrangeaTraceTests/HydrangeaTraceResolverJoinTests.swift`;
+  - new `…/HydrangeaTraceLegacyRowTests.swift`, which consumes T1's `legacy-*.json` vectors.
+- Accept when:
+  - the join's tests cover `exactAnswer`, `ambiguous`, `stale`, `none`, CNAME chains, eviction at
+    4,096, and answer-before-connect ordering;
+  - every frozen `details` case converts;
+  - an undecodable row is skipped and counted.
+
+**G1. vminitd patch #22: the resolver shim and the binding report.**
+- Runs in parallel with the other wave-1 tasks. The owner's publish follows.
+- Scope:
+  - `hydrangea/third_party/containerization/Sources/Containerization/SandboxContext/SandboxContext.proto`
+    and its regenerated stubs: only the additive `capture` flag and the resolver and binding
+    messages;
+  - the vminitd DNS handler, and a new `vminitd/…/HydrangeaResolverShim.swift`;
+  - `vminitd/…/HydrangeaGate.swift`: only the binding emission;
+  - the host client's `GateEvent` decoding;
+  - `hydrangea/third_party/containerization/PATCHES.md`: append #22;
+  - new tests under `hydrangea/os/kernel/test/vminitd-gate/`.
+- Accept when, under QEMU:
+  - a `getent hosts` answer is emitted before its `CONNECT`, on one stream;
+  - TCP fallback works;
+  - the binding record precedes the exec's first event;
+  - with `capture` off, `resolv.conf` and behavior are unchanged.
+
+### Wave 2: storage, replication, import, query (pre-C1, SDK, Linux)
+
+**N1. Stream kind, payload kind, capability, filtering.**
+- Scope:
+  - `hydrangea/Sources/HydrangeaProtocol/Sync/HydrangeaMessages.swift`: only the two enum cases;
+  - `…/Sync/PeerTypes.swift`: only `canServeHydrangeaTrace`, in both capability structs and their
+    codecs;
+  - `hydrangea/Sources/HydrangeaMesh/ConnectionHandler.swift`: only the heads-reply and
+    head-advanced filters;
+  - every exhaustive switch site over the two enums. List them in the PR, from
+    `grep -rn "HydrangeaStreamKind\|HydrangeaPayloadKind\|case .nativeTranscript" hydrangea/Sources Sources`;
+  - `hydrangea/Tests/HydrangeaProtocolTests/ProtocolABIFixtureTests.swift`: append only;
+  - new `hydrangea/Tests/HydrangeaMeshTests/HydrangeaTraceHeadsFilterTests.swift`.
+- Accept when:
+  - the capability is absent from encodings when false, and every existing vector is
+    byte-identical;
+  - a decoder built from the pre-C3 enum (a test-local copy) decodes every reply and push this build
+    sends to a peer without the capability;
+  - a capable peer receives trace heads.
+
+**N2. Trace store, journal, producer and fence.**
+- Depends on T1, T2 and N1.
+- Scope:
+  - new `hydrangea/Sources/HydrangeaNode/Trace/HydrangeaNodeTrace.swift`: the actor, the ingest queue,
+    hosting the correlator;
+  - new `…/Trace/HydrangeaTraceJournal.swift`;
+  - new `…/Trace/HydrangeaTraceProducer.swift`: seal triggers, chunk, seal, manifest, head advance,
+    the `ownerChange` gap, compaction;
+  - `hydrangea/Sources/HydrangeaNode/HydrangeaNode.swift`: only constructing the second store at
+    `hydrangea-trace/`, and the `trace` accessor;
+  - new `hydrangea/Tests/HydrangeaNodeTests/HydrangeaNodeTraceTests.swift`.
+- Accept when:
+  - a journal survives a simulated crash, and its records are sealed on the next start;
+  - seals happen on each trigger, on virtual time;
+  - a takeover continues the chain under `generation + 1`, with the gap;
+  - a superseded writer cannot advance the head;
+  - compaction keeps every never-dropped kind, and re-encodes unknown kinds verbatim;
+  - a `heads.json` written by this build in the **main** root is byte-identical to one written before
+    N2.
+
+**N3. Replication routing, eviction and accounting.**
+- Depends on N2.
+- Scope:
+  - `hydrangea/Sources/HydrangeaCore/HydrangeaSyncCoordinator.swift`: only the store routing by
+    stream;
+  - the node's fetch-serving path: only the main-then-trace lookup;
+  - the eviction pass: only dropping the trace root's project directory, under the same ledger;
+  - usage accounting: only summing both roots;
+  - new `hydrangea/Tests/HydrangeaNodeTests/HydrangeaTraceReplicationTests.swift`.
+- Accept when:
+  - two fake nodes replicate a trace chain to R=2;
+  - a third node without the capability receives no trace head, and keeps its `history` exchange;
+  - evicting a project removes both directories;
+  - the disk cap counts trace bytes.
+
+**N4. The legacy import.**
+- Depends on T3 and N2.
+- Scope:
+  - new `hydrangea/Sources/HydrangeaNode/Trace/HydrangeaTraceLegacyImport.swift`: the port, the
+    marker file, the watermark, `traceLaunchIDs`, the reconcile;
+  - new `hydrangea/Tests/HydrangeaNodeTests/HydrangeaTraceLegacyImportTests.swift`.
+- Accept when:
+  - the import is idempotent;
+  - counts are verified per session, and completion is refused on a mismatch;
+  - dual-written rows are skipped;
+  - rows written by a downgraded build are imported on the next start;
+  - the eight-row `settings/import-markers.json` is untouched;
+  - an upgrade→downgrade→upgrade round trip on a fake source loses nothing.
+
+**N5. The query surface.**
+- Depends on N2.
+- Scope:
+  - new `hydrangea/Sources/HydrangeaNode/Trace/HydrangeaNodeTraceQuery.swift`: `query`, `steps`,
+    `stepSlice`, `stepSummary`, `tail`, `coverage`, the LRU and `index.json`;
+  - new `hydrangea/Tests/HydrangeaNodeTests/HydrangeaNodeTraceQueryTests.swift`.
+- Accept when:
+  - every filter is exercised;
+  - paging is stable across seals;
+  - a replica with the key answers from fetched segments, and one without it answers `keyMissing`;
+  - `stepSummary` matches the summarizer on the same events.
+
+**N6. Moves carry the trace head.**
+- Depends on N2.
+- Scope:
+  - `hydrangea/Sources/HydrangeaProtocol/Transfer/…TransferOffer…`: only the additive optional
+    `traceHead`;
+  - the transfer engine's source-lease hook: only the seal call;
+  - a test appended to the transfer tests.
+- Accept when:
+  - an older offer decodes;
+  - the destination's first trace manifest names the source's head as its parent;
+  - a destination without the capability starts a new chain with `gap(ownerChange)`.
+
+### Wave 3: the app (pre-C1, macOS VM)
+
+**A1. Ingestion taps.**
+- Depends on N2.
+- Scope:
+  - new `Sources/NucleicCore/AppStore+HydrangeaTrace.swift`: the mapping for every §3.7
+    observation;
+  - `Sources/NucleicCore/AppStore.swift`: only one call in `observeShellEvents`;
+  - `Sources/NucleicCore/AppStore+HydrangeaGate.swift`: only one call in
+    `hydrangeaGateEventsDidArrive`, plus the status-change feed;
+  - `Sources/NucleicCore/Container/HydrangeaGateProjection.swift`: only adding `cgroupID`,
+    `generationID` and `guestDropped` to `HydrangeaGateEvent`;
+  - `…/HydrangeaGateCoordinator.swift`: only `deliver` filling those fields;
+  - the session controller's event-append point: only forwarding the step-relevant kinds.
+- Accept when:
+  - a fake-gate container session produces a trace with correct step placement;
+  - sink drops become gaps;
+  - nothing on the main actor waits on the node.
+
+**A2. The legacy source and dual-read.**
+- Depends on N4.
+- Scope:
+  - new `Sources/NucleicCore/Persistence/GRDBMetadataStore+HydrangeaTraceLegacy.swift`;
+  - `Sources/NucleicCore/HydrashellEventLog.swift`: only `hydrate` (the dual-read).
+- Accept when:
+  - real-GRDB round-trip tests (Darwin) import a seeded `nash_event` and read it back through the
+    node;
+  - `buildrun:` rows stay in GRDB only.
+
+**A3. Gate projection for evidence.**
+- Depends on A1.
+- Scope:
+  - `HydrangeaGateProjection.plan`: only the roots (every writable shared mount, within the 64-root
+    cap) and the credential report-R rules;
+  - `HydrangeaGateProviders`: only the new `writableMounts` and `credentialPaths` providers;
+  - the CLI's exec start: only recording `agentPid`. First check that `LinuxProcess.pid` is the
+    init-ns tgid.
+- Accept when:
+  - projection tests show the new roots and rules;
+  - a write to the agent home is reported in observe mode, on a real container in the macOS VM with
+    `-nucleic6` pinned locally;
+  - the agent's own connects carry `agentRuntime`.
+
+**A4. The trace timeline viewer.**
+- Depends on N5 and A1.
+- Scope:
+  - new `Sources/NucleicApp/Panels/TraceTimelineView.swift`;
+  - `Sources/NucleicApp/Panels/HydrashellViewerPanel.swift`: only the mode switch;
+  - `Sources/NucleicCore/LiveViews/ShellViewProducer.swift`: only sourcing from `tail`.
+- Accept when:
+  - checked through `mac_vm_computer` on a seeded session, the timeline shows steps, flags, gaps and
+    coverage;
+  - `nashViewer` panel layouts persisted before the change still load.
+
+**A5. DNS wiring.**
+- Depends on G1, A1, and the owner's `-nucleic7` publish.
+- Scope:
+  - `HydrangeaGateContainerTransport.swift`: only decoding the resolver and binding records;
+  - the coordinator's binding table;
+  - `ContainerEngine`: only setting `capture` on `config.dns`.
+- Accept when:
+  - in a real container, `curl https://example.com` yields a `networkConnect` with
+    `hostname: example.com` and basis `exactAnswer`;
+  - sessions that share a subject get `precision: exact`.
+
+**A6. Broker credential reads.**
+- Depends on A1.
+- Scope: only the credential-broker serve sites (token proxy, gh helper), with one ingest call each.
+- Accept when: a token served to a session appears as a `credentialRead(via: broker)` in that
+  session's trace.
+
+### Waits for C1 (engine-side capture)
+
+- **E1. The engines feed the trace.** The gate coordinator, transport and exec binding move with
+  `ContainerEngine` into `HydrangeaWorkspacesDarwin`.
+  - The engine feeds `HydrangeaNodeTrace.ingest` directly.
+  - A1's kernel half, A3's providers and A5 move with it.
+  - The app taps for agent and shell events stay until A3 (runtime) moves them.
+- **E2. `hydrangead` traces without the app.** In D1, the runtime port's `shellObserved`, the
+  runtime's agent events and the engines' kernel records all reach the same ingest.
+- **E3. C4's sources.** KVM microVMs, the Hyper-V utility VM, ES in macOS VM guests, and the Linux VM
+  shim report through §6's facets. Each needs only an observation adapter.
+- **Not C1, but after it:**
+  - B5 carries `HydrangeaTraceTail` to the standby.
+  - The optional kernel record v2 (§5.4) adds a `lineage` basis to the correlator.
+
+### Validation
+
+**SDK tasks** (T1–T3, N1–N6) run in a scratch `linux_container`:
+- The scratch path is on the worktree mount.
+- `TMPDIR` is on container-local disk, because the key-custody tests fail on virtiofs.
+
+```sh
+cd hydrangea
+export TMPDIR=/tmp
+swift build --scratch-path .build/c3
+swift test --scratch-path .build/c3 --filter 'HydrangeaTrace|ProtocolABIFixture|HydrangeaNodeTrace|HydrangeaTraceHeadsFilter|HydrangeaTraceReplication|HydrangeaTraceLegacy|Transfer'
+swift test --scratch-path .build/c3                     # the full SDK suite, before merging
+cd .. && python3 tools/hydrangea-convergence/check.py
+python3 tools/hydrangea-purity/check.py --mode warn --strict-baseline
+git diff --stat fixtures/protocol-abi hydrangea/fixtures/protocol-abi   # must print nothing
+```
+
+**G1** runs in a scratch container, under QEMU. Check `run-qemu.sh`'s usage line for the exact
+suite argument.
+
+```sh
+cd hydrangea/os/kernel/test && ./run-qemu.sh vminitd-gate
+```
+
+**App tasks** (A1–A6) run in the macOS VM, through `mac_vm_exec`. Never run a bare `swift test` at
+the repo root.
+
+```sh
+make test-compile && NUCLEIC_TEST_TIMEOUT=1800 make test
+```
+
+Then check end to end in a real container session, with `kernelGateMode=observe` and `-nucleic6` /
+`-nucleic7` pinned locally:
+1. Run `curl`.
+2. Write a file in the worktree.
+3. Write a file in the agent home.
+4. Read the timeline and confirm all three appear with the right scopes.
+
+**C3 is done when:**
+- every pre-C1 task has merged;
+- a container session on a Mac produces a replicated trace whose step summaries match a scripted
+  workload: one clean step, one networked step, one write outside the worktree, one refused write;
+- the `nash_event` import has passed the round trip on a real database;
+- `vminit -nucleic7` is published;
+- the explainer's "layers" beat has been re-audited against the code. (Milestone M3 needs C4 too.)
+
+---
+
+## 8. Risks, decisions, open points
+
+### The two riskiest decisions
+
+**1. A new stream kind in a second store root, behind a capability, instead of reusing an existing
+stream.**
+- **The danger is all-or-nothing decoding.** `HydrangeaHeadsReply.heads` and `heads.json` both fail
+  whole on an unknown stream.
+- **The failure mode.** One `trace` head leaked to a pre-C3 peer breaks that peer's entire heads
+  exchange for the project, including `history` and snapshot durability. A leak could come from a
+  missed filter, or from a new code path that builds heads replies.
+- **Mitigations:**
+  - the separate `hydrangea-trace/` root, so old builds never read trace heads or GC trace objects;
+  - filtering at the single reply seam;
+  - N1's old-decoder test;
+  - auditing every exhaustive switch in one task.
+- **Why not a lossy heads decoder instead:** it would only protect builds that already have it, so
+  it cannot help peers in the field today.
+
+**2. Window attribution plus tri-state evidence as the basis of B7's re-run.**
+- **Each of these can make a step with a side effect look clean:**
+  - steps are placed by ingest order and short grace windows, not by process lineage, because the
+    kernel record has no `ppid` and no time;
+  - subjects are per lock identity until G1;
+  - ordinary writes are reported only under roots until A3;
+  - the dead host's last moments may never replicate.
+- **The plan answers each one conservatively:**
+  - shell lineage;
+  - `overlaps` charged to every overlapping step;
+  - between-step events charged to the preceding step;
+  - `sharedSubject` downgrades;
+  - extended roots;
+  - facets that refuse `notObserved` in shell-only environments;
+  - a `gap` on every loss;
+  - `unknown` wherever completeness is not proven.
+- **The irreducible residual** is the events in the final window before a crash. Once B5 lands that
+  window is about B5's streaming cadence. Until then, interrupted tool steps mostly come back
+  `unknown`, so B7 asks.
+- **This reads the owner's rule deliberately.** The rule says re-run "unless the trace *shows*…".
+  The plan asks on positive evidence, and also asks when coverage is missing for a tool that can
+  act.
+
+### Other risks
+
+- **Volume.** Builds touch tens of thousands of files.
+  - Coalescing and directory aggregation bound the common case.
+  - The 64 MiB cap, with compaction, bounds the rest.
+  - Measure a real `npm install` before setting the defaults.
+- **The plaintext journal on the owner.** It holds argv and paths, at the trust level `nash_event`
+  already has. Replicas hold only sealed segments.
+- **The `lateGrace` default (1.5 s) is a guess.** Set it from gate and hydrashell delivery latency
+  measured during G3's dogfood week.
+
+### Open points for the owner
+
+1. **Wire and storage.** Approve the `trace` stream kind, the `traceSegment` payload kind,
+   `canServeHydrangeaTrace`, and the separate `hydrangea-trace/` root (§3.2–3.3).
+2. **vminit.** Approve vendored patch #22, and publish `-nucleic7` after `-nucleic6` (§5.4).
+3. **App-scoped shell rows** (`buildrun:*`). Recommended: they stay in `nash_event` indefinitely, as
+   an app store, rather than gaining a non-session trace stream.
+4. **A superseded original's post-claim trace tail.** Recommended for v1: keep it locally only,
+   rather than merging it as a writer-discriminated side lane.
+5. **Git dir writes, for B7.** Should writes to the repo's common git dir (commits, refs) count as
+   "outside the worktree"?
+   - Recommended: ref updates ask, object-only writes do not.
+   - C3 reports `gitDir` separately so B7 can choose.
+6. **Optional kernel record v2** (`ppid`, boot-time ns) for lineage attribution. It needs the
+   `nucleic-kernel` republish and the record ABI bump (§5.4).
