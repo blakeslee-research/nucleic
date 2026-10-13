@@ -56,6 +56,11 @@ public final class NucleicWorkspaceExec: HydrangeaWorkspaceExecPort, @unchecked 
             if let lease, let endpoint { server = await endpoint.server(forToken: lease.token) }
             let ready = try await ContainerControlPlane.bringUp(
                 spec: spec, manager: containerManager, server: server)
+            // The platform tools (host shells, scratch containers) read the relayed socket's host path.
+            if let lease, let endpoint {
+                await endpoint.noteHostShellSocket(
+                    forToken: lease.token, path: ready.hostShellSocketPath)
+            }
             var env = lease?.hookEnv ?? [:]
             env[Self.sessionEnvKey] = session.rawValue
             return PreparedWorkspace(

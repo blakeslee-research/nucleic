@@ -11,22 +11,73 @@ import Foundation
 /// (``ContainerControlPlane`` binds the relayed socket after the container exists), so its lease only
 /// names the in-guest loopback bridge; a host run's server is bound here, on loopback.
 ///
-/// Scope of A1: the lease serves what the callbacks carry, the permission prompt (`approve`), the
-/// pre-tool-use gate and the shell-event report. The platform and product tools are still registered
-/// by the backends themselves; A2 moves them behind this endpoint (`NucleicPlatformTools`), and the
-/// lease's `tools` will then list them. Until then `tools` advertises only what is actually served.
+/// Scope: the lease serves what the callbacks carry, the permission prompt (`approve`), the
+/// pre-tool-use gate and the shell-event report, and — when the endpoint was built with
+/// ``PlatformServices`` — the platform tools (`host_exec`, `copy_artifact`, the VM tools,
+/// `linux_container`, `nucleic_monitor`), registered by ``NucleicPlatformTools`` exactly as the Claude
+/// backend registers them on its own server today. The lease's `tools` lists what is served. The
+/// product tools (Orchestra, knowledge, Obsidian, mesh, PR review, ask-user, plan review) are still
+/// registered by the backends themselves until P4.
+///
+/// The platform tools are held per session, not per lease: a turn's lease ends, but the session's
+/// grants, scratch containers and armed monitors persist across turns, as they did on the Claude
+/// actor. `endSession` ends them.
 public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
+    /// The MCP server name every tool lives under (`mcp__nucleic__<tool>`); lease data, so a plugin
+    /// never spells it.
+    public static let serverName = GrokMCPConfig.serverName
+    /// The env var a plugin exports the lease's token under for its hook shims.
+    public static let tokenEnvVar = CodexGateOwnership.tokenEnvVar
+
+    /// What the platform tools need from the host beyond the lease.
+    struct PlatformServices: Sendable {
+        var processHost: ProcessHost
+        var containerManager: ContainerManager?
+        var macVMManager: MacVMManager?
+        var conflictCoordinator: ConflictCoordinator?
+        var brokers: NucleicApprovalBrokers
+        var configuration = NucleicPlatformToolConfiguration()
+    }
+
     private struct Entry {
         let server: MCPApprovalServer
         /// The lease created this server, so it stops it on release; a registry server is shared.
         let ownsServer: Bool
+        let session: SessionID
     }
 
     private let registry: ApprovalServerRegistry
+    private let platform: PlatformServices?
     private var entries: [String: Entry] = [:]
+    private var platformTools: [SessionID: NucleicPlatformTools] = [:]
 
     public init(registry: ApprovalServerRegistry) {
         self.registry = registry
+        self.platform = nil
+    }
+
+    init(registry: ApprovalServerRegistry, platform: PlatformServices?) {
+        self.registry = registry
+        self.platform = platform
+    }
+
+    /// The platform tools held for a session, for tests and for `endSession`.
+    func platformTools(for session: SessionID) -> NucleicPlatformTools? { platformTools[session] }
+
+    /// The session ended: stop its armed monitors, reap its in-flight host and container commands, and
+    /// drop its platform tools. Backends call this from `shutdown` once they lease their tools.
+    public func endSession(_ session: SessionID) async {
+        guard let tools = platformTools.removeValue(forKey: session) else { return }
+        await tools.teardownMonitors()
+        await tools.stopVMShellDrain()
+        await tools.reapInFlightPlatformCommands()
+    }
+
+    /// A containerized lease's relayed control socket, once the workspace port has bound it. Host
+    /// shells the platform tools spawn post their hydrashell events there.
+    func noteHostShellSocket(forToken token: String, path: String?) async {
+        guard let session = entries[token]?.session, let tools = platformTools[session] else { return }
+        await tools.setHostShellSocketPath(path)
     }
 
     /// Leases currently held.
@@ -86,14 +137,63 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
                 Task { await shellObserved(observations) }
             }
         }
-        entries[token] = Entry(server: server, ownsServer: ownsServer)
+        if let platform {
+            tools += await registerPlatformTools(
+                on: server, token: token, port: port, request: request, callbacks: callbacks,
+                platform: platform)
+        }
+        entries[token] = Entry(server: server, ownsServer: ownsServer, session: request.sessionID)
 
         return ToolEndpointLease(
             token: token, url: "http://127.0.0.1:\(port)/mcp",
             mcpConfigJSON: server.mcpConfigJSON(
                 port: port, token: token, launchSpec: request.extensions[MCPLaunchKey.self]),
             tools: tools,
-            hookEnv: Self.hookEnv(for: request, port: port, token: token))
+            hookEnv: Self.hookEnv(for: request, port: port, token: token),
+            serverName: Self.serverName, tokenEnvVar: Self.tokenEnvVar)
+    }
+
+    /// Register the platform tools on the leased server, the way a Claude run registers them on its
+    /// own, and return what they advertise.
+    private func registerPlatformTools(
+        on server: MCPApprovalServer, token: String, port: UInt16, request: ToolEndpointRequest,
+        callbacks: ToolEndpointCallbacks, platform: PlatformServices
+    ) async -> [AdvertisedTool] {
+        let run = NucleicPlatformToolRun(request)
+        let tools: NucleicPlatformTools
+        if let existing = platformTools[request.sessionID] {
+            tools = existing
+        } else {
+            tools = NucleicPlatformTools(
+                configuration: platform.configuration, processHost: platform.processHost,
+                containerManager: platform.containerManager, macVMManager: platform.macVMManager,
+                conflictCoordinator: platform.conflictCoordinator,
+                approvals: platform.brokers.broker(for: request.sessionID),
+                emit: { _, _ in }, cancelRun: {}, shellReport: { _ in })
+            platformTools[request.sessionID] = tools
+        }
+        let observed = callbacks.shellObserved
+        await tools.bind(
+            cancelRun: { await callbacks.cancelRun?() },
+            shellReport: { calls in await observed?(calls.map(\.observation)) })
+        await tools.configure(
+            sessionID: request.sessionID, autoApprove: run.autoApprove, eventSink: callbacks.emit)
+        await tools.beginRun(sessionID: request.sessionID, autoApprove: run.autoApprove)
+
+        var link = NucleicPlatformToolRunLink(server: server, token: token)
+        switch request.placement {
+        case .host:
+            link.hostControlEndpoint = ("127.0.0.1", port, token)
+        case .container:
+            // The relayed socket is bound later, by the workspace port's `prepare`, which reports it
+            // through `noteHostShellSocket`.
+            break
+        }
+        await tools.register(on: server, token: token, run: run, link: link)
+        await tools.registerMonitor(on: server, token: token, run: run)
+        return NucleicPlatformTools.advertisedTools(
+            for: run, hasContainerManager: platform.containerManager != nil,
+            hasMacVMManager: platform.macVMManager != nil)
     }
 
     public func release(_ lease: ToolEndpointLease) async {
@@ -110,6 +210,28 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
             let command = call.input["command"]?.stringValue
         else { return }
         await entry.server.skipToolCall(name: call.name, command: command)
+    }
+
+    public func resolveProcessStall(_ lease: ToolEndpointLease, stallID: String, kill: Bool) async {
+        guard let session = entries[lease.token]?.session, let tools = platformTools[session] else {
+            return
+        }
+        await tools.resolveProcessStall(stallID: stallID, kill: kill)
+    }
+
+    public func interruptTools(_ lease: ToolEndpointLease) async {
+        guard let session = entries[lease.token]?.session, let tools = platformTools[session] else {
+            return
+        }
+        await tools.noteStopRequested()
+        await tools.interruptProcesses()
+    }
+
+    public func stopMonitors(_ lease: ToolEndpointLease) async -> [String] {
+        guard let session = entries[lease.token]?.session, let tools = platformTools[session] else {
+            return []
+        }
+        return await tools.stopArmedMonitors()
     }
 
     /// The env the git/gh/command interceptors and the hydrashell exec gate read, for the placements

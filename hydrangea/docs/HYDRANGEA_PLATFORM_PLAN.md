@@ -245,6 +245,17 @@ into `hydrangea/Plugins/*` targets. Move or put behind ports their dependencies:
 `ShellLexer` for approval cards, and provider login and credential flows (the credential mesh is
 already SDK-side). Nucleic links the same plugins.
 
+*2026-10-13 (P3 landed, uncommitted).* Plan:
+[HYDRANGEA_PLUGINS_A2_PLAN.md §5.4](HYDRANGEA_PLUGINS_A2_PLAN.md#54-progress). The platform tools
+(`host_exec`, `copy_artifact`, the macOS and Linux VM tools, `linux_container`, `nucleic_monitor`) moved
+out of `ClaudeCodeBackend` into `NucleicPlatformTools` (`Sources/NucleicCore/Runtime/`), one actor per
+session, which the Claude backend, the nested Codex/Grok/ACP runtimes and `NucleicToolEndpoint.lease` all
+register through; the lease now advertises them in `tools`. The registered tool list is pinned per grant
+combination by `RegisteredToolListGoldenTests`, captured before the move and unchanged after it. The lease
+types gained `NativeToolRole`, `serverName`, `tokenEnvVar` and the `emit`/`cancelRun` callbacks (additive,
+SDK-typed). Not yet leased by any backend (P5), and the product tools are still registered by the backends
+(P4).
+
 **A3 Approvals and session control in the SDK.** Move the approval pipeline and
 interrupt/skip/monitor controls behind the port, so a headless host runs complete sessions.
 
@@ -289,9 +300,9 @@ the flags on after a real-CLI Darwin end-to-end.
 
 | Item | Size | Status |
 |---|---|---|
-| B1 Evacuation E1–E2 | M | in progress (pure-SDK wave landed; sensing, sweep, app open) |
-| B2 Live moves v1: step-boundary handoff | L | todo |
-| B3 Evacuation E4 | M | todo |
+| B1 Evacuation E1–E2 | M | in progress (SDK, sensing, sweep and the app's sheet/delegate landed; provenance column, menu-bar and multi-select entry points, nucleicd, hardware exit test open) |
+| B2 Live moves v1: step-boundary handoff | L | landed (behind the step-boundary flags; real-CLI e2e pending) |
+| B3 Evacuation E4 | M | landed in the SDK behind `auto` (off by default); open: app settings and host feeds (shutdown, logout), the Darwin bridge adapter in the app, the cooperative handover verb, hardware and drill-mesh runs |
 | B4 Failover control plane and detection tiers | L | in progress (both tiers pass their drills 2026-10-13; open: live heartbeat wiring, app activation port, F4 thresholds, native-resume gate) |
 | B5 Live state streaming | L | todo |
 | B6 Warm standby | L | todo |
@@ -330,6 +341,19 @@ hook; both reach the destination's activation, after a relaunch too (N3). The dr
 part). The lock-authority handover and the departure notice are named, empty hooks for B3. Still
 open: the other six cut-at scenarios, the settings' snapshot route, and the app (A1–A3).
 
+*2026-10-13 (app):* The app side of manual evacuation is in: `AppStore` is the evacuation delegate
+(`AppStore+Evacuation.swift`), the bulk hand-off (`transferableSessions`, `moveSessionsToPeer`) runs
+on `node.evacuationPlan` / `node.evacuate`, `EvacuationSheet` replaces the deleted `HandoffSheet`
+(plan preview with per-row refuge, stranded reasons, live outcomes, Cancel, summary) behind
+**Evacuate this Mac…** in Settings ▸ Hydrangea ▸ Peers and the Window menu, and the `.evacuation`
+event arm writes the mesh log and network activity. B1 stays *in progress*, not done: the
+`evacuation_reason` provenance column, the menu-bar extra's item, "Send to another Mac…" for a
+multi-selection (`RootView`), the `MESH_TRANSFER.md` line, the fake-mesh UI test, nucleicd (A3),
+the Windows broker emitter and the hardware exit test are open. Same day, for B4: the app
+implements the automatic-failover activation port on GRDB (one-transaction compare-and-set on the
+session owner fence) and the per-project "Automatic failover" toggle (default off) that installs
+the monitor; see [AGENT_RESUSCITATION](../../docs/AGENT_RESUSCITATION.md).
+
 **B2 Live moves v1: step-boundary handoff.** The source pauses at the next step. The 2PC carries
 the checkpoint (an additive `TransferOffer` context) plus the uncommitted worktree. The destination
 calls `resume(at:)`, so the same turn continues with no re-prompt. Pending approvals travel with
@@ -338,9 +362,73 @@ capability. Used by manual moves, evacuation (replacing E3's interrupt+prompt) a
 rebalance. Drill: a move during a long tool-using turn, with output that matches the same turn
 left in place.
 
+*2026-10-13 (landed, behind the step-boundary flags; real-CLI e2e pending):* The port is
+`HydrangeaStepHandoffDelegate` (`HydrangeaNode/HydrangeaNodeTransferStepHandoff.swift`), an
+optional `Delegates.stepHandoff`. When it is unset, the node looks for the port on the transfer
+payload delegate, which is where the app implements it (`AppStore+Transfer.swift`). Its methods
+are `pauseForHandoff`, `continueAfterHandoff` and `stepHandoffPayloadDestination`.
+
+A move goes through these steps in order:
+1. **Lease.** The engine takes the source lease with `TransferSourceLeaseRequest.stepHandoff`
+   set. `TransferClassifier` lifts `.notQuiescent` only when `stepHandoffRequested` and the
+   host-reported `supportsStepBoundaries` are both true. A plain move of a mid-turn session still
+   rejects, and without a pause hook the lease is never asked to lift.
+2. **Pause.** Inside the N2 hook, with the lease held, the session's controller runs
+   `pauseAtNextStep`. It waits for the run to close and commits the worktree the pause left. It
+   stamps the turn index, the pending approvals and `HEAD` into the checkpoint, and keeps those
+   approvals from being denied as orphans.
+3. **Offer and payload.** The checkpoint rides on `TransferOffer.stepCheckpoint`. Claude's native
+   transcript travels in its existing item. Codex adds a `codex-step-rollout` opaque item: the
+   rollout cut to `byteLength`, placed at `<CODEX_HOME>/<relativePath>` by the destination host
+   and never by the app's payload policy.
+4. **Activation and resume.** After a live commit activates the arrival, the node's payload
+   wrapper hands the host a `.arrived` continuation. The controller then runs
+   `resume(at:spec:)`, shows carried approvals under their own IDs and folds the continued run's
+   matching request into them. An answer given early is held and forwarded once.
+
+Failure handling:
+- A checkpoint the backend refuses (`StepResumeError`, or step boundaries off on the
+  destination) leaves the session waiting for the user, and a chat note and an activity-feed
+  entry explain why.
+- A move that fails before the tombstone continues the turn on the source (`.restored`).
+- A recovered "Activate anyway" arrival is never continued (`.heldForUser`;
+  `TransferDestinationActivation.origin`).
+
+Evacuation asks for step handoffs by default (`TransferRequest.stepHandoff` defaults to true with
+an evacuation context). The app's evacuation candidates must still report the two eligibility
+facts before the planner stops stranding mid-turn sessions.
+
+Drill: `mid-turn-move` runs on the node with the fake backend. It moves an eight-step turn at
+step 3 and passes. The refuge's transcript equals the unmoved turn's, each tool call runs exactly
+once, there is one owner throughout, and only the refuge's backend runs after the handoff. Open:
+the real-CLI Darwin end-to-end that turns the `stepBoundaries` flags on, rebalance's use of the
+handoff, and the evacuation delegate's two facts.
+
 **B3 Evacuation E4.** Automatic triggers (lid closed on battery, low battery, shutdown), the sleep
 bridge, runner SIGTERM, the departure notice and the lock-authority handover. Default policy
 follows the spec (`auto=off`) until dogfooded.
+
+*2026-10-13 (landed in the SDK).* `HydrangeaEvacuationTriggers` is R4's table as a pure function
+over the host condition (Imminent: announced shutdown, restart, logout or termination, lid closed
+on battery in either order, battery at 10 % or 10 minutes, UPS; Soon: battery at 20 %, thermal
+critical; Advisory: AC lost, thermal serious, Low Power Mode, costly network, low disk), with the
+spec's hysteresis (a battery row re-arms five points above its threshold, on AC, or when the lid
+opens). The node feeds it every condition; with `Configuration.evacuation.auto` on, a row that
+fires at Soon or Imminent runs the sweep at that urgency, publishes the departure notice
+(`departing` on presence at once, held while the trigger stands) and, for a closed lid or an
+announced sleep, holds the R10 bridge: a power assertion for at most `bridgeSeconds`, ended by
+thermal `serious`, critical battery or the budget (the port is the host's; macOS has
+`DarwinPowerAssertion`, drills take a simulated lease; `pmset` is never called). No move starts in
+the last three seconds of an OS deadline. `HydrangeaNode.evacuateForTermination` is the runner's
+SIGTERM path (`nucleicd` calls it through `AppStore`). The lock-authority handover needed no new
+verb: the departing authority refuses new grants and publishes its final head, and the one
+deterministic successor (lowest eligible host ID) drops the departed host from its §17.3 roster
+and claims `authorityChanged(gen+1)` at once; the cooperative verb that would name the refuge that
+received the sessions is a follow-up under SHARDING §17.5. Drills: `battery-drain`,
+`lid-then-unplug`, `os-shutdown` and `runner-sigterm` pass on the node runner, and
+`battery-lies` now starts its evacuation at Soon and promotes only what it left behind. Not done:
+mid-turn winding down (B2/R7), the R9 budget, `unplug-then-lid`, `bag-overheats`,
+`authority-leaves` and `office-outage` as scenario files, and the drill mesh.
 
 **B4 Failover control plane** ([AGENT_RESUSCITATION](../../docs/AGENT_RESUSCITATION.md) §10).
 

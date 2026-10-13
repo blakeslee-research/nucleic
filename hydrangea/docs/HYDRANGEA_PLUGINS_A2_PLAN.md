@@ -1,6 +1,7 @@
 # Backends become plugins (platform plan A2)
 
-Status: IN PROGRESS, 2026-10-12. P0, P1 and the first half of P2 (threading the host) are done; see
+Status: IN PROGRESS, 2026-10-13. P0, P1, the first half of P2 (threading the host) and P3 (the platform
+tools behind `NucleicPlatformTools`) are done; see
 [§5.4](#54-progress) for the tracker and [§6](#6-risks-and-owner-decisions) for the owner decisions. Item A2 of
 [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md#track-a-agent-runtime-in-the-sdk-needs-f2-staffed-first-alongside-b).
 Builds on A1 ([HYDRANGEA_RUNTIME_PORT.md](HYDRANGEA_RUNTIME_PORT.md), commit `bdc8d7269`).
@@ -666,7 +667,60 @@ commits. P6 and P8 are M. Everything else is S.
   re-narrows them). `NIOFoundationCompat`/`NIOWebSocket`/`NIOSSL`/`Crypto` stay linux+windows, so
   `NIOClientFrameChannel`'s `canImport(NIOFoundationCompat)` gate still excludes it on macOS. Any future
   plugin target that needs another NIO product on macOS must widen that product's condition the same way.
-- [ ] P3–P12: not started. Neither `GRDBMetadataStore`'s unknown-backend fallback (P9e) nor
+- [x] **P3 Extract `NucleicPlatformTools` (verbatim).** `Sources/NucleicCore/Runtime/NucleicPlatformTools.swift`
+  (an `actor`, one per session) now owns everything that was the platform half of `ClaudeCodeBackend`:
+  the registrations and handlers for `copy_artifact`, `host_exec`, `mac_vm_exec`, `mac_vm_computer`,
+  `mac_vm_computer_batch`, `mac_vm_request_operator`, `mac_vm_clear_notifications`, `mac_vm_control`,
+  `linux_vm_exec`, `linux_vm_computer`, `linux_vm_computer_batch`, `linux_vm_control`,
+  `linux_container` and `nucleic_monitor` (process and WebSocket sources, deadlines, idle and stall
+  watches), plus the per-session state they used (grant flags, in-flight host and container handles,
+  stalled-handle maps, scratch-container specs, VM shell-drain poller, armed monitors). The handler
+  bodies were cut out of `ClaudeCodeBackend.swift` by anchor and pasted unchanged; the only edits to
+  them are `handle?.sendSignal(SIGINT)` → `await cancelRun()` (six sites: the run-cancel callback),
+  three `private` → internal on methods the backend and endpoint call, and one `ClaudeCodeBackend.` →
+  `Self.`. `ClaudeCodeBackend` shrank from 6,349 to about 3,400 lines.
+  - **Seams.** The handlers reach the app through `NucleicPlatformToolConfiguration` (the three limits
+    they read from `Configuration`), `NucleicPlatformToolRun` (the `RunSpec` fields registration reads,
+    under their `RunSpec` names), `NucleicPlatformToolRunLink` (the run's server, token, loopback control
+    endpoint and relayed shell-socket path), and three closures: `emit`, `cancelRun`, `shellReport`.
+    `emit` is a synchronous hand-off (`PlatformToolEventPort`, a lock around the stream continuation and
+    a provisional sequence), not a `Task` per event, so a tool's start note still precedes its result;
+    a nested runtime (Codex, Grok, ACP) still routes through its own `eventSink`.
+  - **`ClaudeCodeBackend`** keeps `registerPlatformTools`, `registerNucleicTools`,
+    `configurePlatformToolRuntime`, `interruptPlatformToolProcesses`, `resolveProcessStall` and
+    `stopArmedMonitors` as thin delegates, so the nested runtimes keep working unchanged. Its own run loop
+    still registers on its own server and token; it switches to the lease's list in P5, when Claude
+    starts leasing (nothing leases yet).
+  - **The lease.** `NucleicToolEndpoint` takes optional `PlatformServices` (built by `NucleicRuntimeHost`
+    from the managers it already holds, plus an optional `macVMManager:`), registers the platform tools
+    on the leased server through the same `NucleicPlatformTools`, and returns them in `tools` with
+    `approvalGated`/`longRunning`/`replacesNative` (`nucleic_monitor` replaces `NativeToolRole.monitor`).
+    The tools are held **per session**, not per lease, so grants, scratch containers and armed monitors
+    persist across turns as they did on the Claude actor; `endSession(_:)` ends them. The port gained
+    `resolveProcessStall`, `interruptTools` and `stopMonitors` (default no-ops in an extension, so
+    `FakeRuntimeHost` and the contract needed no change). A containerized lease learns its relayed
+    control-socket path from `NucleicWorkspaceExec.prepare` (`noteHostShellSocket`).
+  - **§2.3 lease additions, SDK-typed and defaulted** (`hydrangea/Sources/HydrangeaRuntime/Host/ToolEndpoint.swift`):
+    `NativeToolRole` (open `RawRepresentable`; `subagentSpawn`, `monitor`, `askUser`, `planExit`),
+    `AdvertisedTool.replacesNative: [NativeToolRole]` and `longRunning`, `ToolEndpointLease.serverName`
+    (`"nucleic"`) and `tokenEnvVar` (`NUCLEIC_MCP_TOKEN`), `ToolEndpointCallbacks.emit` and `cancelRun`.
+    Not yet added (nothing consumes them before P4/P5): `AdvertisedServer`/`servers`/`skipped` and the
+    `risk` field. `HydrangeaRuntimeTests` pass on Linux (41 tests).
+  - **Golden.** `Tests/NucleicCoreTests/RegisteredToolListGoldenTests.swift` pins the `tools/list`
+    names plus a SHA-256 of each tool's `inputSchema` and of its whole entry, for 13 grant, manager,
+    monitor and worker combinations. It was captured from the **pre-move** code, and the same pinned
+    values pass after the move. A second test leases the same combinations through
+    `NucleicToolEndpoint` and checks that the lease serves the golden list minus the product tools and
+    that `lease.tools` equals what the server serves. Plan deviation: the plan names this
+    `LeaseToolSetGoldenTests`; the owner's slice named it `RegisteredToolListGoldenTests`.
+  - **Left for P4/P5.** The lease does not serve the product tools (`nucleic_ask_user`,
+    `nucleic_review_plan`, Orchestra, mesh, knowledge, Obsidian, PR review, bridged MCP) or the
+    interceptor reports; `AppStore.makeRuntimeHost` does not pass a `macVMManager` yet, so a leased
+    endpoint on the real host advertises no VM tools until P5 wires it; Claude still registers on its
+    own server rather than leasing; `reportHostStall`'s auto-kill still keys off
+    `isUnattendedOrchestraRun` (the run value is computed from the same keys) and becomes
+    `RunSpec.unattended` in P5.
+- [ ] P4–P12: not started. Neither `GRDBMetadataStore`'s unknown-backend fallback (P9e) nor
   `SessionController` needed a change for this slice: `SessionController` receives its backend from the
   factory and never constructs one.
 

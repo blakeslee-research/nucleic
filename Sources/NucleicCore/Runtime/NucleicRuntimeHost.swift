@@ -29,11 +29,21 @@ public struct NucleicRuntimeHost: HydrangeaRuntimeHost {
         credentials: NucleicCredentialPort,
         supervision: NucleicProcessSupervision = NucleicProcessSupervision(),
         processHost: ProcessHost = ProcessHost(),
-        conflictCoordinator: ConflictCoordinator?
+        conflictCoordinator: ConflictCoordinator?,
+        macVMManager: MacVMManager? = nil
     ) {
         self.approvalBrokers = approvalBrokers
         self.approvalServers = approvalServers
-        let endpoint = NucleicToolEndpoint(registry: approvalServers)
+        // The endpoint registers the platform tools (host_exec, the VM tools, linux_container,
+        // copy_artifact, nucleic_monitor) over the very services this host already holds; a VM tool is
+        // advertised only when a macOS-VM manager is wired, a container tool only with a container
+        // manager.
+        let endpoint = NucleicToolEndpoint(
+            registry: approvalServers,
+            platform: NucleicToolEndpoint.PlatformServices(
+                processHost: processHost, containerManager: containerManager,
+                macVMManager: macVMManager, conflictCoordinator: conflictCoordinator,
+                brokers: approvalBrokers))
         self.toolEndpointAdapter = endpoint
         self.workspaceExecAdapter = NucleicWorkspaceExec(
             processHost: processHost, containerManager: containerManager, endpoint: endpoint)

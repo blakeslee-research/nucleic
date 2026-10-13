@@ -223,18 +223,18 @@ import Testing
     /// commands do not qualify.
     @Test func detectsTerminalBufferingTail() {
         // Non-follow tail as the terminal stage — the exact shape that read as a hang.
-        #expect(ClaudeCodeBackend.terminalStageBuffersOutput("make vminit-image-push 2>&1 | tail -6"))
-        #expect(ClaudeCodeBackend.terminalStageBuffersOutput("some-cmd | tail -n 20"))
-        #expect(ClaudeCodeBackend.terminalStageBuffersOutput("cd foo && ./build.sh | tail -6"))
+        #expect(NucleicPlatformTools.terminalStageBuffersOutput("make vminit-image-push 2>&1 | tail -6"))
+        #expect(NucleicPlatformTools.terminalStageBuffersOutput("some-cmd | tail -n 20"))
+        #expect(NucleicPlatformTools.terminalStageBuffersOutput("cd foo && ./build.sh | tail -6"))
         // Following tail streams — not buffering.
-        #expect(!ClaudeCodeBackend.terminalStageBuffersOutput("some-cmd | tail -f log.txt"))
-        #expect(!ClaudeCodeBackend.terminalStageBuffersOutput("some-cmd | tail -F log.txt"))
-        #expect(!ClaudeCodeBackend.terminalStageBuffersOutput("some-cmd | tail --follow=name x"))
+        #expect(!NucleicPlatformTools.terminalStageBuffersOutput("some-cmd | tail -f log.txt"))
+        #expect(!NucleicPlatformTools.terminalStageBuffersOutput("some-cmd | tail -F log.txt"))
+        #expect(!NucleicPlatformTools.terminalStageBuffersOutput("some-cmd | tail --follow=name x"))
         // tail is not the terminal stage (something reads after it) — streams through.
-        #expect(!ClaudeCodeBackend.terminalStageBuffersOutput("some-cmd | tail -100 | grep err"))
+        #expect(!NucleicPlatformTools.terminalStageBuffersOutput("some-cmd | tail -100 | grep err"))
         // head streams its first N lines as they arrive; a plain command has no tail at all.
-        #expect(!ClaudeCodeBackend.terminalStageBuffersOutput("some-cmd | head -6"))
-        #expect(!ClaudeCodeBackend.terminalStageBuffersOutput("swift build"))
+        #expect(!NucleicPlatformTools.terminalStageBuffersOutput("some-cmd | head -6"))
+        #expect(!NucleicPlatformTools.terminalStageBuffersOutput("swift build"))
     }
 
     /// A monitor's closing note re-invokes the agent as a full turn, so it may only buy one when it is
@@ -245,20 +245,20 @@ import Testing
         // Superseded watch ends quietly while a replacement is armed — the replacement will wake the
         // agent, so the notice rides along with it instead of costing a turn.
         #expect(
-            ClaudeCodeBackend.monitorNoticeCanBeParked(
+            NucleicPlatformTools.monitorNoticeCanBeParked(
                 hasTrailingOutput: false, otherMonitorsArmed: true))
         // Last watch ends with nothing left armed: the note is the only remaining wake-up, so it must
         // go now — otherwise the agent waits on a watch that is already dead.
         #expect(
-            !ClaudeCodeBackend.monitorNoticeCanBeParked(
+            !NucleicPlatformTools.monitorNoticeCanBeParked(
                 hasTrailingOutput: false, otherMonitorsArmed: false))
         // Trailing output means the wake is already happening; the note rides out in that same turn
         // rather than being parked for a later one.
         #expect(
-            !ClaudeCodeBackend.monitorNoticeCanBeParked(
+            !NucleicPlatformTools.monitorNoticeCanBeParked(
                 hasTrailingOutput: true, otherMonitorsArmed: true))
         #expect(
-            !ClaudeCodeBackend.monitorNoticeCanBeParked(
+            !NucleicPlatformTools.monitorNoticeCanBeParked(
                 hasTrailingOutput: true, otherMonitorsArmed: false))
     }
 }
