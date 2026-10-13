@@ -11,17 +11,18 @@ import Foundation
 /// (``ContainerControlPlane`` binds the relayed socket after the container exists), so its lease only
 /// names the in-guest loopback bridge; a host run's server is bound here, on loopback.
 ///
-/// Scope: the lease serves what the callbacks carry, the permission prompt (`approve`), the
-/// pre-tool-use gate and the shell-event report, and — when the endpoint was built with
-/// ``PlatformServices`` — the platform tools (`host_exec`, `copy_artifact`, the VM tools,
-/// `linux_container`, `nucleic_monitor`), registered by ``NucleicPlatformTools`` exactly as the Claude
-/// backend registers them on its own server today. The lease's `tools` lists what is served. The
-/// product tools (Orchestra, knowledge, Obsidian, mesh, PR review, ask-user, plan review) are still
-/// registered by the backends themselves until P4.
+/// Scope: the lease serves what the callbacks carry, the permission prompt (`approve`) and the
+/// pre-tool-use gate, and — when the endpoint was built with ``PlatformServices`` — everything the host
+/// registers: the platform tools (`host_exec`, `copy_artifact`, the VM tools, `linux_container`,
+/// `nucleic_monitor`) through ``NucleicPlatformTools``, the product tools (Orchestra, mesh, knowledge,
+/// Obsidian, PR review, ask-user, plan review, the bridged MCP servers) through
+/// ``NucleicProductTools``, and the git/gh/command/shell report routes and publish gates through
+/// ``NucleicReportRoutes``, each exactly as the Claude backend registers them on its own server
+/// today. The lease's `tools` lists what is served.
 ///
-/// The platform tools are held per session, not per lease: a turn's lease ends, but the session's
-/// grants, scratch containers and armed monitors persist across turns, as they did on the Claude
-/// actor. `endSession` ends them.
+/// The platform and product tools are held per session, not per lease: a turn's lease ends, but the
+/// session's grants, scratch containers, armed monitors and Obsidian watch subscriptions persist across
+/// turns, as they did on the Claude actor. `endSession` ends them.
 public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
     /// The MCP server name every tool lives under (`mcp__nucleic__<tool>`); lease data, so a plugin
     /// never spells it.
@@ -50,6 +51,7 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
     private let platform: PlatformServices?
     private var entries: [String: Entry] = [:]
     private var platformTools: [SessionID: NucleicPlatformTools] = [:]
+    private var productTools: [SessionID: NucleicProductTools] = [:]
 
     public init(registry: ApprovalServerRegistry) {
         self.registry = registry
@@ -64,9 +66,16 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
     /// The platform tools held for a session, for tests and for `endSession`.
     func platformTools(for session: SessionID) -> NucleicPlatformTools? { platformTools[session] }
 
-    /// The session ended: stop its armed monitors, reap its in-flight host and container commands, and
-    /// drop its platform tools. Backends call this from `shutdown` once they lease their tools.
+    /// The product tools held for a session, for tests.
+    func productTools(for session: SessionID) -> NucleicProductTools? { productTools[session] }
+
+    /// The session ended: unsubscribe its Obsidian watches, stop its armed monitors, reap its in-flight
+    /// host and container commands, and drop its platform and product tools. Backends call this from
+    /// `shutdown` once they lease their tools.
     public func endSession(_ session: SessionID) async {
+        if let product = productTools.removeValue(forKey: session) {
+            await product.teardownObsidianWatches()
+        }
         guard let tools = platformTools.removeValue(forKey: session) else { return }
         await tools.teardownMonitors()
         await tools.stopVMShellDrain()
@@ -130,6 +139,15 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
         if let preToolUse = callbacks.preToolUse {
             await server.registerPreToolUse(token: token) { call in await preToolUse(call) }
         }
+        var launchSpec = request.extensions[MCPLaunchKey.self]
+        if let platform {
+            // The report routes first: a plugin's own `shellObserved` below replaces the default
+            // `/shell-event` handler when it supplies one.
+            if let surface = NucleicReportRoutes.surface(forContainer: request.containerSpec) {
+                await reportRoutes(request: request, callbacks: callbacks, platform: platform)
+                    .register(on: server, token: token, surface: surface)
+            }
+        }
         if let shellObserved = callbacks.shellObserved {
             // Fire-and-forget, like the route's own contract: a report never blocks the agent.
             await server.registerShellReport(token: token) { calls in
@@ -141,13 +159,19 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
             tools += await registerPlatformTools(
                 on: server, token: token, port: port, request: request, callbacks: callbacks,
                 platform: platform)
+            let product = await registerProductTools(
+                on: server, token: token, request: request, callbacks: callbacks,
+                platform: platform)
+            tools += product.tools
+            // A bridged server that could not be registered has no virtual path, so it is left out of
+            // the config document.
+            launchSpec = product.registration.advertised(in: launchSpec)
         }
         entries[token] = Entry(server: server, ownsServer: ownsServer, session: request.sessionID)
 
         return ToolEndpointLease(
             token: token, url: "http://127.0.0.1:\(port)/mcp",
-            mcpConfigJSON: server.mcpConfigJSON(
-                port: port, token: token, launchSpec: request.extensions[MCPLaunchKey.self]),
+            mcpConfigJSON: server.mcpConfigJSON(port: port, token: token, launchSpec: launchSpec),
             tools: tools,
             hookEnv: Self.hookEnv(for: request, port: port, token: token),
             serverName: Self.serverName, tokenEnvVar: Self.tokenEnvVar)
@@ -194,6 +218,44 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
         return NucleicPlatformTools.advertisedTools(
             for: run, hasContainerManager: platform.containerManager != nil,
             hasMacVMManager: platform.macVMManager != nil)
+    }
+
+    /// The git/gh/command/shell report routes for a leased run: the lock system and the session's
+    /// approval broker, with the gates' cards going out through the lease's `emit`.
+    private func reportRoutes(
+        request: ToolEndpointRequest, callbacks: ToolEndpointCallbacks, platform: PlatformServices
+    ) -> NucleicReportRoutes {
+        let session = request.sessionID
+        let emit = callbacks.emit
+        return NucleicReportRoutes(
+            editGate: platform.conflictCoordinator,
+            conflictCoordinator: platform.conflictCoordinator,
+            approvals: platform.brokers.broker(for: session),
+            sessionID: { session }, now: platform.configuration.now,
+            emit: { kind, nativeType in emit?(kind, nativeType) })
+    }
+
+    /// Register the product tools on the leased server, the way a Claude run registers them on its own,
+    /// and return what they advertise and what became of the run's bridged servers.
+    private func registerProductTools(
+        on server: MCPApprovalServer, token: String, request: ToolEndpointRequest,
+        callbacks: ToolEndpointCallbacks, platform: PlatformServices
+    ) async -> (tools: [AdvertisedTool], registration: MCPBridgedRegistration) {
+        let run = NucleicProductToolRun(request)
+        let product: NucleicProductTools
+        if let existing = productTools[request.sessionID] {
+            product = existing
+        } else {
+            product = NucleicProductTools(
+                approvals: platform.brokers.broker(for: request.sessionID),
+                now: platform.configuration.now, emit: { _, _ in }, cancelRun: {})
+            productTools[request.sessionID] = product
+        }
+        await product.bind(cancelRun: { await callbacks.cancelRun?() })
+        await product.configure(
+            sessionID: request.sessionID, autoApprove: run.autoApprove, eventSink: callbacks.emit)
+        let registration = await product.register(on: server, token: token, run: run)
+        return (NucleicProductTools.advertisedTools(for: run), registration)
     }
 
     public func release(_ lease: ToolEndpointLease) async {
@@ -252,5 +314,13 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
                 host: "127.0.0.1", port: port, token: token, sessionID: request.sessionID,
                 commandTracing: false)
         }
+    }
+}
+
+private extension ToolEndpointRequest {
+    /// The container the run executes in, or nil for a host run.
+    var containerSpec: ContainerSpec? {
+        if case .container(let spec) = placement { return spec }
+        return nil
     }
 }

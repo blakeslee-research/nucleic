@@ -171,17 +171,11 @@ import Testing
         ]))
     }
 
-    /// The tools the backend's `registerNucleicTools` registers that are not platform tools (P4 moves
-    /// them): the lease does not serve these yet.
-    static let productToolNames: Set<String> = [
-        MCPApprovalServer.askUserToolName, MCPApprovalServer.planReviewToolName,
-        MCPApprovalServer.orchestraAskSupervisorToolName,
-    ]
-
-    /// The endpoint's lease serves the platform tools through the same registrar, so for every grant
-    /// combination it serves exactly the golden list minus the product tools, with identical schemas
-    /// and entries, and its `tools` advertise what the server actually serves.
-    @Test func leaseServesThePinnedPlatformSubsetAndAdvertisesIt() async throws {
+    /// The endpoint's lease registers the platform tools, the product tools and the report routes through
+    /// the same registrars the Claude backend uses, so for every grant combination it serves exactly the
+    /// golden list, with identical schemas and entries, and its `tools` advertise what the server
+    /// actually serves.
+    @Test func leaseServesThePinnedToolListAndAdvertisesIt() async throws {
         for scenario in Self.scenarios {
             let run = scenario.runSpec()
             let endpoint = NucleicToolEndpoint(
@@ -201,12 +195,9 @@ import Testing
             let served = try await Self.listTools(port: port, token: lease.token)
 
             let pinned = try #require(Self.golden[scenario.label])
-            let expected = pinned.filter { line in
-                !Self.productToolNames.contains(String(line.split(separator: " ")[0]))
-            }
             #expect(
-                served.map(\.description) == expected,
-                "lease tool list differs from the pinned platform subset for \(scenario.label)")
+                served.map(\.description) == pinned,
+                "lease tool list differs from the pinned list for \(scenario.label)")
             #expect(
                 Set(lease.tools.map(\.name)) == Set(served.map(\.name)),
                 "lease.tools does not match the served tools for \(scenario.label)")
@@ -216,6 +207,235 @@ import Testing
             await endpoint.release(lease)
             await endpoint.endSession(run.sessionID)
         }
+    }
+
+    // MARK: Product tools through the lease
+
+    /// An Orchestra supervisor with every product capability wired.
+    static func supervisorRun(label: String) -> RunSpec {
+        RunSpec(
+            sessionID: SessionID(rawValue: "product-\(label)"), worktree: "/repo",
+            prompt: AgentInput(parts: []),
+            orchestraActive: true,
+            orchestraWorkerSpawner: { _ in .denied(message: "spawner") },
+            orchestraPlanHandler: { _ in .denied(message: "plan") },
+            orchestraSuperviseHandler: { batch in
+                OrchestraSuperviseResult(events: [], remainingRunning: 0, awaitedBatch: batch)
+            },
+            orchestraReplyToWorkerHandler: { _ in .unknown(message: "reply") },
+            orchestraArchiveSubsessionHandler: { _ in .denied(message: "archive") },
+            orchestraUpdateWorkerHandler: { _ in .denied(message: "update") },
+            meshMessaging: RunSpecCompatTests.mesh, knowledge: RunSpecCompatTests.knowledge,
+            obsidian: RunSpecCompatTests.obsidian, obsidianEvents: { _, _ in },
+            pullRequestReview: PullRequestReviewHandlers { _ in "pr" },
+            monitorEventSink: { _, _ in })
+    }
+
+    /// A machine-spawned worker that also has the knowledge graph.
+    static func workerRun(label: String) -> RunSpec {
+        RunSpec(
+            sessionID: SessionID(rawValue: "product-\(label)"), worktree: "/repo",
+            prompt: AgentInput(parts: []),
+            blockingWorkerSpawner: { _ in .denied(message: "blocking") },
+            orchestraAskSupervisorHandler: { _ in .answered("continue") },
+            knowledge: RunSpecCompatTests.knowledge)
+    }
+
+    static func leaseEndpoint() -> NucleicToolEndpoint {
+        NucleicToolEndpoint(
+            registry: ApprovalServerRegistry(),
+            platform: NucleicToolEndpoint.PlatformServices(
+                processHost: ProcessHost(), containerManager: nil, macVMManager: nil,
+                conflictCoordinator: nil, brokers: NucleicApprovalBrokers()))
+    }
+
+    static func hostRequest(_ run: RunSpec) -> ToolEndpointRequest {
+        ToolEndpointRequest(
+            sessionID: run.sessionID, backend: .claudeCode, placement: .host,
+            grants: PlatformToolGrants(run),
+            extensions: run.extensions.withPlatformToolRunScope(PlatformToolRunScope(run)))
+    }
+
+    /// For a run that wires every product capability, the lease serves the same entries (name,
+    /// description, schema, annotations) the backend's own registration serves, and `lease.tools`
+    /// advertises exactly those names.
+    @Test func leaseServesTheWholeProductSurfaceTheBackendServes() async throws {
+        for run in [Self.supervisorRun(label: "supervisor"), Self.workerRun(label: "worker")] {
+            let backendServer = MCPApprovalServer()
+            let backendPort = try await backendServer.start()
+            let backend = ClaudeCodeBackend(containerManager: nil, macVMManager: nil)
+            await backend.registerNucleicTools(on: backendServer, token: "backend", run: run)
+            let viaBackend = try await Self.listTools(port: backendPort, token: "backend")
+            await backendServer.stop()
+
+            let endpoint = Self.leaseEndpoint()
+            let lease = try await endpoint.lease(
+                Self.hostRequest(run), callbacks: ToolEndpointCallbacks())
+            let port = try #require(URL(string: lease.url)?.port.flatMap { UInt16(exactly: $0) })
+            let viaLease = try await Self.listTools(port: port, token: lease.token)
+
+            #expect(viaLease.count > 5, "the run should serve a product surface")
+            #expect(viaLease.map(\.description) == viaBackend.map(\.description))
+            #expect(Set(lease.tools.map(\.name)) == Set(viaLease.map(\.name)))
+            await endpoint.release(lease)
+            await endpoint.endSession(run.sessionID)
+        }
+    }
+
+    /// The native roles the product tools supersede are lease data, so a plugin can block the native
+    /// equivalents without naming a product tool.
+    @Test func productToolsAdvertiseTheNativeRolesTheySupersede() async throws {
+        let endpoint = Self.leaseEndpoint()
+        let supervisor = Self.supervisorRun(label: "roles")
+        let lease = try await endpoint.lease(
+            Self.hostRequest(supervisor), callbacks: ToolEndpointCallbacks())
+        func tool(_ name: String) -> AdvertisedTool? { lease.tools.first { $0.name == name } }
+        #expect(tool(MCPApprovalServer.orchestraWorkerToolName)?.replacesNative == [.subagentSpawn])
+        #expect(tool(MCPApprovalServer.askUserToolName)?.replacesNative == [.askUser])
+        #expect(tool(MCPApprovalServer.askUserToolName)?.approvalGated == true)
+        #expect(tool(MCPApprovalServer.planReviewToolName)?.replacesNative == [.planExit])
+        #expect(tool(MCPApprovalServer.planReviewToolName)?.approvalGated == true)
+        #expect(tool(MCPApprovalServer.monitorToolName)?.replacesNative == [.monitor])
+        #expect(tool(MCPApprovalServer.knowledgeSearchToolName)?.replacesNative == [])
+        await endpoint.release(lease)
+
+        // A worker gets the blocking shape of `nucleic_worker`, no `nucleic_ask_user`, and can still
+        // review a plan.
+        let worker = Self.workerRun(label: "roles-worker")
+        let workerLease = try await endpoint.lease(
+            Self.hostRequest(worker), callbacks: ToolEndpointCallbacks())
+        let names = Set(workerLease.tools.map(\.name))
+        #expect(names.contains(MCPApprovalServer.orchestraWorkerToolName))
+        #expect(names.contains(MCPApprovalServer.orchestraAskSupervisorToolName))
+        #expect(names.contains(MCPApprovalServer.planReviewToolName))
+        #expect(!names.contains(MCPApprovalServer.askUserToolName))
+        await endpoint.release(workerLease)
+        await endpoint.endSession(supervisor.sessionID)
+        await endpoint.endSession(worker.sessionID)
+    }
+
+    final class WatchLog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var requests: [ObsidianWatchRequest] = []
+        func record(_ request: ObsidianWatchRequest) { lock.withLock { requests.append(request) } }
+        var all: [ObsidianWatchRequest] { lock.withLock { requests } }
+    }
+
+    /// An Obsidian watch armed through the leased tool is unsubscribed when the session ends, and the
+    /// lease alone (a turn boundary) does not drop it.
+    @Test func obsidianWatchesUnsubscribeWhenTheSessionEnds() async throws {
+        let log = WatchLog()
+        let obsidian = ObsidianToolHandlers(
+            status: { _ in .denied(message: "n/a") }, list: { _ in .result(.array([])) },
+            read: { _ in .result(.object([:])) }, search: { _ in .result(.array([])) },
+            graph: { _ in .result(.object([:])) },
+            watch: { request in
+                log.record(request)
+                return .result(.object(["subscription_id": .string("sub-1")]))
+            },
+            write: { _ in .ran(.object([:])) }, patch: { _ in .ran(.object([:])) },
+            move: { _ in .ran(.object([:])) }, delete: { _ in .ran(.object([:])) },
+            open: { _ in .ran(.object([:])) }, command: { _ in .ran(.object([:])) },
+            plugins: { _ in .ran(.object([:])) })
+        let run = RunSpec(
+            sessionID: SessionID(rawValue: "product-watch"), worktree: "/repo",
+            prompt: AgentInput(parts: []), obsidian: obsidian, obsidianEvents: { _, _ in })
+        let endpoint = Self.leaseEndpoint()
+        let lease = try await endpoint.lease(Self.hostRequest(run), callbacks: ToolEndpointCallbacks())
+
+        var http = URLRequest(url: URL(string: lease.url)!)
+        http.httpMethod = "POST"
+        http.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        http.setValue("Bearer \(lease.token)", forHTTPHeaderField: "Authorization")
+        http.httpBody = try JSONValue.object([
+            "jsonrpc": .string("2.0"), "id": .number(3), "method": .string("tools/call"),
+            "params": .object([
+                "name": .string(MCPApprovalServer.obsidianWatchToolName),
+                "arguments": .object(["action": .string("subscribe")]),
+            ]),
+        ]).encodedData()
+        _ = try await URLSession.shared.data(for: http)
+        let product = try #require(await endpoint.productTools(for: run.sessionID))
+        #expect(await product.armedObsidianWatches == ["sub-1"])
+
+        await endpoint.release(lease)
+        #expect(await product.armedObsidianWatches == ["sub-1"], "a turn's lease ending keeps the watch")
+        await endpoint.endSession(run.sessionID)
+        #expect(await product.armedObsidianWatches.isEmpty)
+        let unsubscribes = log.all.filter { $0.action == .unsubscribe }
+        #expect(unsubscribes.map(\.subscriptionID) == ["sub-1"])
+        #expect(await endpoint.productTools(for: run.sessionID) == nil)
+    }
+
+    // MARK: Report routes
+
+    /// The report routes register on a server and answer the way the backends' own did: a report is
+    /// accepted with 202 and reaches the lock system, a gate allows what is not a publish and denies once
+    /// the owning session is gone, and the shell route can be redirected.
+    @Test func reportRoutesRegisterOnTheirSurfaceAndServeTheGates() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+        let alive = AliveFlag()
+        let routes = NucleicReportRoutes(
+            editGate: nil, conflictCoordinator: nil, approvals: ApprovalCoordinator(),
+            sessionID: { SessionID(rawValue: "routes") }, now: { Date() }, emit: { _, _ in },
+            isAlive: { alive.value })
+
+        await routes.register(on: server, token: "full", surface: .interceptors)
+        await routes.register(on: server, token: "shell", surface: .shellOnly)
+
+        func post(_ path: String, token: String, body: JSONValue) async throws -> (Int, JSONValue?) {
+            var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)\(path)")!)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            request.httpBody = try body.encodedData()
+            let (data, response) = try await URLSession.shared.data(for: request)
+            return ((response as? HTTPURLResponse)?.statusCode ?? 0, try? JSONValue(parsing: data))
+        }
+        let gitEvent = JSONValue.object([
+            "argv": .array([.string("status")]), "cwd": .string("/repo"), "exitCode": .number(0),
+            "subcommand": .string("status"), "sessionId": .string("s1"),
+        ])
+        // The full surface serves the git report; the shell-only surface does not register it.
+        #expect(try await post(MCPApprovalServer.gitEventPath, token: "full", body: gitEvent).0 == 202)
+        #expect(try await post(MCPApprovalServer.gitEventPath, token: "shell", body: gitEvent).0 != 202)
+
+        // A gate allows a read-only op without asking.
+        let gate = JSONValue.object([
+            "argv": .array([.string("status")]), "cwd": .string("/repo"),
+            "subcommand": .string("status"), "sessionId": .string("s1"),
+        ])
+        let allowed = try await post(MCPApprovalServer.gitGatePath, token: "full", body: gate)
+        #expect(allowed.0 == 200)
+        #expect(allowed.1?["decision"]?.stringValue == "allow")
+
+        // Once the owning session has ended, the gate refuses outright.
+        alive.value = false
+        let denied = try await post(MCPApprovalServer.gitGatePath, token: "full", body: gate)
+        #expect(denied.1?["decision"]?.stringValue == "deny")
+    }
+
+    final class AliveFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var flag = true
+        var value: Bool {
+            get { lock.withLock { flag } }
+            set { lock.withLock { flag = newValue } }
+        }
+    }
+
+    /// Which routes a placement installs.
+    @Test func reportRouteSurfaceFollowsThePlacement() {
+        func spec(interceptor: Bool) -> ContainerSpec {
+            ContainerSpec(
+                name: "c", image: "test", mounts: [], workdir: "/work", env: [:],
+                idleTimeout: 3_600, claudeHomeStaging: "/staging", claudeHomeWritable: "/home",
+                installGitInterceptor: interceptor)
+        }
+        #expect(NucleicReportRoutes.surface(forContainer: spec(interceptor: false)) == .shellOnly)
+        #expect(NucleicReportRoutes.surface(forContainer: spec(interceptor: true)) == .interceptors)
     }
 
     final class EventLog: @unchecked Sendable {

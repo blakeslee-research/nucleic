@@ -1,7 +1,7 @@
 # Backends become plugins (platform plan A2)
 
-Status: IN PROGRESS, 2026-10-13. P0, P1, the first half of P2 (threading the host) and P3 (the platform
-tools behind `NucleicPlatformTools`) are done; see
+Status: IN PROGRESS, 2026-10-13. P0, P1, the first half of P2 (threading the host), P3 (the platform
+tools behind `NucleicPlatformTools`) and P4 (the product tools and report routes) are done; see
 [§5.4](#54-progress) for the tracker and [§6](#6-risks-and-owner-decisions) for the owner decisions. Item A2 of
 [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md#track-a-agent-runtime-in-the-sdk-needs-f2-staffed-first-alongside-b).
 Builds on A1 ([HYDRANGEA_RUNTIME_PORT.md](HYDRANGEA_RUNTIME_PORT.md), commit `bdc8d7269`).
@@ -713,14 +713,83 @@ commits. P6 and P8 are M. Everything else is S.
     `NucleicToolEndpoint` and checks that the lease serves the golden list minus the product tools and
     that `lease.tools` equals what the server serves. Plan deviation: the plan names this
     `LeaseToolSetGoldenTests`; the owner's slice named it `RegisteredToolListGoldenTests`.
-  - **Left for P4/P5.** The lease does not serve the product tools (`nucleic_ask_user`,
+  - **Left for P4/P5 (P4 has since landed; see below).** The lease did not serve the product tools (`nucleic_ask_user`,
     `nucleic_review_plan`, Orchestra, mesh, knowledge, Obsidian, PR review, bridged MCP) or the
     interceptor reports; `AppStore.makeRuntimeHost` does not pass a `macVMManager` yet, so a leased
     endpoint on the real host advertises no VM tools until P5 wires it; Claude still registers on its
     own server rather than leasing; `reportHostStall`'s auto-kill still keys off
     `isUnattendedOrchestraRun` (the run value is computed from the same keys) and becomes
     `RunSpec.unattended` in P5.
-- [ ] P4–P12: not started. Neither `GRDBMetadataStore`'s unknown-backend fallback (P9e) nor
+- [x] **P4 Host product tools and report routes (verbatim).** Two new files in
+  `Sources/NucleicCore/Runtime/` took the rest of `registerNucleicTools` and every backend's duplicated
+  interceptor registrations. This slice touched only app-side files (the SDK is untouched).
+  - **`NucleicProductTools`** (an `actor`, one per session) now owns, with the handler bodies moved
+    unchanged: the user's bridged MCP servers (the `MCPBridgeLocator` registration, the "unavailable this
+    turn" note, and the `handleBridgedToolApproval` gate in both of its shapes); `nucleic_worker` (the
+    Orchestra and the blocking shape, with the `else if` that ties the blocking worker to the plan
+    handler's `if` kept as it was), `nucleic_delegate_plan`, `nucleic_supervise`,
+    `nucleic_reply_to_worker`, `archive_subsession`, `nucleic_update_worker` and `nucleic_ask_supervisor`;
+    `nucleic_send_message`, `nucleic_subscribe_topic` and `nucleic_wait_for_message`; the four
+    `nucleic_knowledge_*` tools; the 13 `obsidian_*` tools with the watch wrapper, the armed-subscription
+    set and `teardownObsidianWatches`; `nucleic_pull_request_review`; `nucleic_ask_user` and
+    `nucleic_review_plan` (the approval round-trips, `askUserAnswers` included). It is the only code that
+    reads the product keys of `RunExtensions`, through a `NucleicProductToolRun` that reads a `RunSpec` or a
+    lease request the same way. `MCPBridgedRegistration` moved into the file with it. The only edits to the
+    moved bodies: `interruptRequested = true; handle?.sendSignal(SIGINT)` is `await cancelRun()` (three
+    sites: ask-user, plan review, the bridged gate's default), `self.configuration.now()` is `now()`, and
+    the run's session id and auto-approve flag are set by `register` (they were backend fields).
+  - **`NucleicReportRoutes`** (a `Sendable` struct of closures and services) owns the git, gh, command and
+    shell report routes and the two publish gates (`GitPublishGate`, `GitHubPublishGate`), the six
+    forwarding methods that every backend carried a private copy of, and `surface(forContainer:)`, the
+    placement rule (full interceptors for a Control container, a hydrangeaOS host or a hydrashell host run;
+    `shellOnly` for any other sandbox; none otherwise). A gate answers `deny` with its original text once
+    `isAlive()` is false, which is what the `guard let self else` in each backend closure did.
+  - **`ClaudeCodeBackend`** keeps `registerNucleicTools` as a thin delegate (platform, then product, then
+    the monitor), so the nested Codex/Grok/ACP runtimes keep calling it unchanged; `handleBridgedToolApproval`
+    (both shapes) and `askUserAnswers` forward. Its run loop registers the routes through
+    `reportRoutes.register(on:token:surface:)`. The file lost about 640 lines.
+  - **Codex app-server, Codex exec and ACP** each dropped their six registrations and their six private
+    handler copies for `makeReportRoutes().register(...)`. Their gates' approval cards now reach `emit`
+    through a `Task` hop (the same hop their nested platform tools already use), where they were a direct
+    actor call.
+  - **The lease.** `NucleicToolEndpoint.lease` now registers the report routes for the request's placement
+    (a plugin's own `shellObserved` still replaces the default `/shell-event` handler), then the platform
+    tools, then the product tools through a per-session `NucleicProductTools`, and returns all of them in
+    `tools`. `NucleicProductTools.advertisedTools` states the registration's conditions, with
+    `replacesNative`: `nucleic_worker` supersedes `.subagentSpawn`, `nucleic_ask_user` `.askUser`,
+    `nucleic_review_plan` `.planExit`, and the ask and plan tools are `approvalGated`. The config document
+    drops bridged servers whose registration was skipped (`MCPBridgedRegistration.advertised(in:)`).
+    `endSession` also unsubscribes the session's Obsidian watches.
+  - **Golden.** `RegisteredToolListGoldenTests` still pins the same 13 scenarios and 104 entries,
+    unchanged (the pinned values were not touched), and the lease test now expects the **full** list
+    instead of the golden minus the product tools. New tests there: the lease serves the same entries as
+    the backend for a supervisor with every product capability and for a worker; the native roles and
+    `approvalGated` flags; an Obsidian watch survives a lease and is unsubscribed by `endSession`; the
+    report routes' surfaces and gates (accept, allow, deny after the session ends).
+  - **Validation (macOS VM, local-disk copy).** Root `swift build --build-tests` and
+    `NUCLEIC_CHANNEL=dev swift build --product nucleic-local` build. The filtered `swift test`
+    (`RegisteredToolList|ClaudeCodeBackend|MCPApprovalServer|Orchestra|Knowledge|Obsidian|PlanReview|AskUser|PRReview|NucleicRuntimeHost|Codex|Grok|ACP`,
+    635 tests) passes except three tests that this slice does not touch: two Orchestra chat-creation tests
+    that throw `notPrepared([.sessionAttribution])` from `AppStore` (the node's persistence prerequisites),
+    and `unixSocketStartSelfHealsAfterFileRemoved`, which passes when re-run alone (a load flake). The two
+    Orchestra failures were not baselined against a clean HEAD. The copy omitted a sibling's in-progress
+    `EvacuationPolicySettingTests.swift`, which did not compile at the time.
+  - **Deviations.** (1) The plan puts the Obsidian teardown at `release(lease)`; it is at `endSession`,
+    because the subscriptions deliver events as fresh turns across turns, which the Claude actor kept
+    until shutdown. (2) The plan splits `NucleicInteractionTools` from `NucleicProductTools`; ask-user and
+    plan review are the same approval round-trips over the same state, so they stayed in one actor, and
+    the same goes for `NucleicWorkspaceInstrumentation`, which is `NucleicReportRoutes` here. (3) The SDK
+    additions the plan lists for P4 (`AdvertisedServer`, `servers`, `skipped`, `risk`, `FakeRuntimeHost`
+    updates) are not made: this slice was scoped to app-side files, and nothing consumes them before P5.
+  - **Left for P5.** Claude still registers on its own server rather than leasing, and the nested runtimes
+    still call `registerNucleicTools`; the lease has no `servers`/`skipped` fields, so a plugin gets bridged
+    servers only inside `mcpConfigJSON`; fail-closed native-subagent blocking (`NativeSubagentPolicy.applies`
+    is true for an Orchestra supervisor whose spawner is missing, when no `nucleic_worker` is advertised to
+    carry `.subagentSpawn`) needs either a lease field or `RunSpec.unattended`-style resolved data;
+    `.askUser` and `.planExit` are advertised but no plugin blocks the natives yet (Claude's `AskUserQuestion`
+    and `ExitPlanMode` still arrive through the permission prompt); `reportHostStall`'s auto-kill still
+    keys off `isUnattendedOrchestraRun`.
+- [ ] P5–P12: not started. Neither `GRDBMetadataStore`'s unknown-backend fallback (P9e) nor
   `SessionController` needed a change for this slice: `SessionController` receives its backend from the
   factory and never constructs one.
 

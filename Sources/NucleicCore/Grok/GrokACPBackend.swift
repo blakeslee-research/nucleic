@@ -335,36 +335,8 @@ public actor ACPBackend: AgentBackend {
                     interceptorServer = server
                     interceptorToken = token
                     nucleicMCPURL = "http://127.0.0.1:\(ContainerSpec.controlBridgePort)/mcp"
-                    await server.registerGitReport(token: token) { [weak self] call in
-                        Task { await self?.handleGitReport(call) }
-                    }
-                    // The *blocking* half of the same shim: before it writes a commit under the
-                    // user's name or pushes one out, it asks here (``GitPublishGate``).
-                    await server.registerGitGate(token: token) { [weak self] call in
-                        guard let self else {
-                            return .deny(
-                                reason: "This Nucleic session has ended; nothing was committed.")
-                        }
-                        return await self.gateGitPublish(call)
-                    }
-                    await server.registerGhReport(token: token) { [weak self] call in
-                        Task { await self?.handleGhReport(call) }
-                    }
-                    // The *blocking* half of the same shim: before it publishes anything the user's
-                    // colleagues can read, it asks here and waits (``GitHubPublishGate``).
-                    await server.registerGhGate(token: token) { [weak self] call in
-                        guard let self else {
-                            return .deny(
-                                reason: "This Nucleic session has ended; nothing was posted.")
-                        }
-                        return await self.gateGhPublish(call)
-                    }
-                    await server.registerCommandReport(token: token) { [weak self] call in
-                        Task { await self?.handleCommandReport(call) }
-                    }
-                    await server.registerShellReport(token: token) { [weak self] calls in
-                        Task { await self?.handleShellReport(calls) }
-                    }
+                    await makeReportRoutes().register(
+                        on: server, token: token, surface: .interceptors)
                     await nucleicToolRuntime.configurePlatformToolRuntime(for: run) {
                         [weak self] kind, nativeType in
                         Task { await self?.emit(kind, nativeType: nativeType) }
@@ -767,57 +739,18 @@ public actor ACPBackend: AgentBackend {
 
     // MARK: - Interceptor reporting (Nucleic Control containers)
 
-    /// Forward a ground-truth git op reported by the in-container `git` shim to the conflict
-    /// coordinator (locks + autoship), the same seam Claude's interceptor uses. Best-effort.
-    private func handleGitReport(_ call: MCPApprovalServer.GitReportCall) async {
-        guard let sessionID, let editGate else { return }
-        await editGate.observe(.gitOp(argv: call.argv, exitCode: call.exitCode), session: sessionID)
-    }
-
-    /// Forward a ground-truth `gh` action (PR/release/API) reported by the in-container `gh` shim.
-    private func handleGhReport(_ call: MCPApprovalServer.GhReportCall) async {
-        guard let sessionID, let editGate else { return }
-        await editGate.observe(.ghOp(argv: call.argv, exitCode: call.exitCode), session: sessionID)
-    }
-
-    /// Decide whether the in-container `gh` shim may publish this command — the *blocking* seam
-    /// (`POST /gh-gate`) that stands in front of anything the user's colleagues would read. Reads
-    /// and non-publishing ops resolve `.allow` without prompting; a real publish surfaces an
-    /// approval card and suspends here until the user answers. See ``GitHubPublishGate``.
-    func gateGhPublish(_ call: MCPApprovalServer.GhGateCall) async
-        -> MCPApprovalServer.GhGateDecision
-    {
-        await GitHubPublishGate.decide(
-            call,
-            sessionID: sessionID ?? SessionID(rawValue: "unknown"),
-            approvals: approvals,
-            now: { self.configuration.now() },
-            emit: { self.emit($0, nativeType: nil) })
-    }
-
-    /// Decide whether the in-container `git` shim may commit or push (`POST /git-gate`) — the
-    /// sibling of ``gateGhPublish(_:)``. See ``GitPublishGate``.
-    func gateGitPublish(_ call: MCPApprovalServer.GitGateCall) async
-        -> MCPApprovalServer.GitGateDecision
-    {
-        await GitPublishGate.decide(
-            call,
-            sessionID: sessionID ?? SessionID(rawValue: "unknown"),
-            approvals: approvals,
-            now: { self.configuration.now() },
-            emit: { self.emit($0, nativeType: nil) })
-    }
-
-    /// Forward a non-git command the interceptor reported (shim or bash tracer) for the command feed.
-    private func handleCommandReport(_ call: MCPApprovalServer.CommandReportCall) async {
-        guard let sessionID, let conflictCoordinator else { return }
-        await conflictCoordinator.observeCommand(sessionID: sessionID, call: call)
-    }
-
-    /// Forward a hydrashell agent-shell event (`/shell-event`) for the feeds (docs/HYDRASHELL.md §9).
-    private func handleShellReport(_ calls: [MCPApprovalServer.ShellReportCall]) async {
-        guard let sessionID, let conflictCoordinator else { return }
-        await conflictCoordinator.observeShellEvents(sessionID: sessionID, calls: calls)
+    /// The git/gh/command/shell report routes and publish gates, which ``NucleicReportRoutes``
+    /// registers and serves for every backend (platform plan A2 P4). A gate's approval card enters
+    /// this backend's stream through `emit`.
+    private func makeReportRoutes() -> NucleicReportRoutes {
+        NucleicReportRoutes(
+            editGate: editGate, conflictCoordinator: conflictCoordinator, approvals: approvals,
+            sessionID: { [weak self] in await self?.sessionID },
+            now: configuration.now,
+            emit: { [weak self] kind, nativeType in
+                Task { await self?.emit(kind, nativeType: nativeType) }
+            },
+            isAlive: { [weak self] in self != nil })
     }
 
     /// Cooperatively cancel the in-flight turn: ACP `session/cancel` (a notification); the agent
