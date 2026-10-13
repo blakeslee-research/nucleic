@@ -60,6 +60,13 @@ final class ScriptedEvacuationDelegate: HydrangeaEvacuationDelegate, @unchecked 
     private var candidates: [HydrangeaEvacuationCandidate]
     private var pipelineFreeAt: Date
     private var finishedRuns: [HydrangeaEvacuationRun] = []
+    private var bridgePort: (any HydrangeaPowerAssertionPort)?
+
+    /// What holds the Mac awake under the R10 bridge. A drill hands in a simulated lease (R19.2).
+    var sleepAssertionPort: (any HydrangeaPowerAssertionPort)? {
+        get { lock.withLock { bridgePort } }
+        set { lock.withLock { bridgePort = newValue } }
+    }
 
     init(
         _ candidates: [HydrangeaEvacuationCandidate] = [], pipelineFreeAt: Date = .distantFuture,

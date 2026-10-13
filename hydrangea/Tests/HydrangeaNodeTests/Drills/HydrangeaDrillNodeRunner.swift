@@ -223,6 +223,11 @@ final class HydrangeaDrillNodeRunner {
     private var evacuationOutcomes: [SessionID: (role: String, outcome: HydrangeaEvacuationOutcome)] = [:]
     /// Role → the real node that runs that host's evacuations, built on its first `.evacuate`.
     private var evacuationNodes: [String: (node: HydrangeaNode, delegate: ScriptedEvacuationDelegate)] = [:]
+    /// Automatic triggers (`evacuation`, B3): the last condition each host's table saw, the level
+    /// last reported, and the bridges already recorded.
+    private var lastTriggerCondition: [String: HydrangeaHostCondition] = [:]
+    private var lastTriggerLevel: [String: HydrangeaEvacuationTriggerLevel] = [:]
+    private var recordedBridges: Set<HydrangeaEvacuationID> = []
 
     static let drillProject = ProjectDescriptor(
         projectID: ProjectID(rawValue: "drill-project"), name: "Drill",
@@ -260,7 +265,7 @@ final class HydrangeaDrillNodeRunner {
 
     var capabilities: Set<HydrangeaDrillCapability> {
         (options.policy?.capabilities ?? [.automaticFailover, .subSecondDetection])
-            .union([.hostConditions, .manualEvacuation])
+            .union([.hostConditions, .manualEvacuation, .evacuation])
     }
 
     private var elapsed: Double { clock.now().timeIntervalSince(Self.epoch) }
@@ -421,6 +426,7 @@ final class HydrangeaDrillNodeRunner {
         let now = clock.now()
         for host in hosts where canReachRelay(host) { host.lastRelayContact = now }
         updateKnownPower(at: now)
+        try await runTriggers()
         await publishPresence()
 
         for (index, a) in hosts.enumerated() {
@@ -623,9 +629,13 @@ final class HydrangeaDrillNodeRunner {
     private func publishPresence() async {
         for host in hosts where isActive(host) {
             let condition = await host.conditions.currentCondition()
+            // The departure notice of an automatic run (R8), marked as the drill's (I3).
+            let departing = await evacuationNodes[host.role]?.node.evacuationDeparture
             let fields = HydrangeaPresenceConditionFields(
                 condition: condition, previousBucket: host.presence?.batteryBucket,
-                alwaysOn: false, failureDomain: nil, drill: host.conditions.drillMarker)
+                alwaysOn: false, failureDomain: nil,
+                drill: host.conditions.drillMarker ?? (departing == nil ? nil : drillID),
+                departing: departing)
             let card = RunnerPresence(
                 hostName: host.role, kind: .mac, canRunAgents: true, acceptsMeshDispatch: true,
                 activeSessionCount: 0, backends: [.claudeCode], projects: [Self.drillProject],
@@ -876,7 +886,16 @@ final class HydrangeaDrillNodeRunner {
         case .sigterm:
             let grace = fault.seconds ?? 0
             scheduledCrashes.append((elapsed + grace, target.role))
-            record(target.role, "sigterm", "exits after \(grace)s; no evacuation runs")
+            if automaticEvacuation {
+                // The runner's SIGTERM path (R4, R18): the node announces `terminate` with the
+                // grace period as its deadline and evacuates within it.
+                record(target.role, "sigterm", "evacuates within \(grace)s, then exits")
+                try await feedTriggers(target) { node in
+                    await node.announceTermination(graceSeconds: grace)
+                }
+            } else {
+                record(target.role, "sigterm", "exits after \(grace)s; no evacuation runs")
+            }
         case .degrade:
             record(target.role, "degrade", "no effect: the fake mesh has no link budget")
         }
@@ -885,8 +904,12 @@ final class HydrangeaDrillNodeRunner {
     private func crashHost(_ host: DrillFakeHost, detail: String) {
         guard host.state != .crashed else { return }
         host.state = .crashed
-        // The process is gone, and its in-memory drill state with it.
+        // The process is gone, and its in-memory drill state with it, including the node that
+        // ran its evacuations and the trigger table's history.
         host.drills.stop()
+        evacuationNodes[host.role] = nil
+        lastTriggerCondition[host.role] = nil
+        lastTriggerLevel[host.role] = nil
         faultTimes.append((elapsed, host.role))
         record(host.role, "crash", detail)
     }
@@ -961,6 +984,12 @@ final class HydrangeaDrillNodeRunner {
             }
             let within = expectation.withinSeconds ?? 0
             for id in scope.sorted(by: { $0.rawValue < $1.rawValue }) {
+                // A session the subject's own evacuation had already moved needs no promotion:
+                // "whatever the evacuation did not move" (battery-lies).
+                if let ended = evacuationOutcomes[id], ended.role == scenario.roles.subject,
+                   ended.outcome.countsAsMoved {
+                    continue
+                }
                 let promoted = claims.contains {
                     $0.session == id && $0.role == role && $0.at >= lost.at - 1e-9
                         && $0.at <= lost.at + within + 1e-9
@@ -1191,5 +1220,153 @@ extension HydrangeaDrillNodeRunner {
             }
         }
         return .pass
+    }
+}
+
+// MARK: Automatic triggers (B3 `evacuation`)
+
+extension HydrangeaDrillNodeRunner {
+    /// A scenario that needs `evacuation` (an expectation names it) turns the nodes' automatic
+    /// evacuation on. A scenario that does not leaves every node's policy at its default (`auto`
+    /// off), so the B1 scenarios behave exactly as before.
+    var automaticEvacuation: Bool {
+        (scenario.expectations.safety + scenario.expectations.liveness).contains {
+            $0.requires?.contains(.evacuation) == true
+        }
+    }
+
+    /// R4 on the node runner: every running host's new condition (the real one through the
+    /// simulated source, so `set`, `ramp` and `announce` steps arrive as the OS would deliver
+    /// them) goes through a real node's trigger table. A row that fires at Soon or Imminent
+    /// starts a real run over the fake mesh. A host whose condition shows nothing the table
+    /// reads never gets a node.
+    func runTriggers() async throws {
+        guard automaticEvacuation else { return }
+        for host in hosts where isActive(host) {
+            let condition = await host.conditions.currentCondition()
+            guard lastTriggerCondition[host.role] != condition else { continue }
+            lastTriggerCondition[host.role] = condition
+            if evacuationNodes[host.role] == nil {
+                let probe = HydrangeaEvacuationTriggers.evaluate(
+                    condition, state: .init(), policy: HydrangeaEvacuationPolicy(auto: true),
+                    ownedSessions: 1, now: clock.now())
+                if probe.decision.entries.isEmpty { continue }
+            }
+            try await feedTriggers(host) { node in await node.hostConditionDidChange(condition) }
+        }
+    }
+
+    /// Runs `feed` against `source`'s node with the fake 2PC and the fake mesh's refuges bound,
+    /// then drives any automatic run it started to its end (the mesh holds still meanwhile, as
+    /// for `.evacuate`) and records what happened.
+    func feedTriggers(
+        _ source: DrillFakeHost, _ feed: (HydrangeaNode) async -> Void
+    ) async throws {
+        let fresh = evacuationNodes[source.role] == nil
+        let (node, delegate) = evacuationNode(for: source)
+        if fresh {
+            // A drill takes a simulated lease for the R10 bridge (R19.2), and the scenario's
+            // `evacuation` expectations turn the node's automatic evacuation on.
+            delegate.sleepAssertionPort = HydrangeaSimulatedPowerAssertion()
+            await node.setEvacuationPolicy(HydrangeaEvacuationPolicy(auto: true))
+            await node.startEvacuationTriggers(watchLockHandover: false)
+        }
+        let owned = await source.ownership.snapshot()
+        let kinds = Dictionary(
+            scenario.workload.map { ($0.name, $0.kind) }, uniquingKeysWith: { first, _ in first })
+        delegate.prepare(
+            sessions.compactMap { session in
+                guard owned[session.id]?.ownerDeviceID == source.deviceID,
+                      let kind = kinds[session.name]
+                else { return nil }
+                return .workload(session.id, kind: kind, project: Self.drillProject)
+            },
+            pipelineFreeAt: clock.now() + Self.drillPipelineSeconds)
+        let refuges = hosts.compactMap { peer -> MeshDispatchScorer.Candidate? in
+            guard peer !== source, let card = peer.presence else { return nil }
+            return MeshDispatchScorer.Candidate(
+                hostID: peer.deviceID, presence: card, live: isLinked(source, peer),
+                canAcknowledgeDispatch: true, canReceiveSessionTransfer: true)
+        }
+        let side = { (host: DrillFakeHost) in
+            DrillEvacuation2PC.Side(
+                deviceID: host.deviceID, ownership: host.ownership, drills: host.drills)
+        }
+        let clock = self.clock
+        let moves = DrillEvacuation2PC(
+            source: side(source), peers: hosts.filter { $0 !== source }.map(side),
+            refuges: refuges, now: { clock.now() })
+
+        let progress = node.evacuationEvents
+        let before = await node.completedAutomaticRunCount
+        await HydrangeaNode.$evacuationTransferOperation.withValue({ _, request in
+            try await moves.transfer(request)
+        }) {
+            await HydrangeaNode.$evacuationRefugeSource.withValue({ _ in moves.refuges() }) {
+                await feed(node)
+            }
+        }
+
+        // The mesh holds still while the sweep runs, so no tick reads a move half-applied. Drill
+        // time moves only while the sweep itself waits on it, for a hold; the node's own timers
+        // (the OS-deadline cutoff, the bridge budget) are not the sweep's waits.
+        let baseline = clock.pendingSleepers
+        var spins = 0
+        while await node.automaticRunInFlight {
+            let timers = await node.automaticRunTimerCount
+            if clock.pendingSleepers > baseline + timers {
+                clock.advance(by: .milliseconds(Int64((tickSeconds * 1000).rounded())))
+            } else {
+                try await Task.sleep(for: .milliseconds(1))
+            }
+            spins += 1
+            if spins > 30_000 {
+                record(source.role, "evacuationTimedOut", "an automatic run did not end")
+                break
+            }
+        }
+
+        if let decision = await node.evacuationTriggerDecision {
+            if !decision.fired.isEmpty || lastTriggerLevel[source.role] != decision.level {
+                record(
+                    source.role, "trigger",
+                    "\(decision.level) \(decision.fired.map(\.rawValue).joined(separator: ","))")
+                lastTriggerLevel[source.role] = decision.level
+            }
+        }
+        let completed = await node.completedAutomaticRunCount - before
+        guard completed > 0 else { return }
+        var open = 0
+        var finished = 0
+        var iterator = progress.makeAsyncIterator()
+        while finished < completed, let event = await iterator.next() {
+            recordEvacuation(event, by: source)
+            switch event {
+            case .started: open += 1
+            case .finished(let run):
+                finished += 1
+                open -= 1
+                for (id, outcome) in run.outcomes { evacuationOutcomes[id] = (source.role, outcome) }
+            default: break
+            }
+        }
+        if let report = await node.lastSleepBridgeReport, recordedBridges.insert(report.evacuationID).inserted {
+            record(
+                source.role, "bridge",
+                "\(report.outcome.rawValue)"
+                    + (report.simulated ? " (simulated lease, pmset never called)" : "")
+                    + " after \(format(report.releasedAt.timeIntervalSince(report.takenAt)))s "
+                    + "of \(format(report.budgetSeconds))s")
+        }
+        for deviceID in moves.departures.sorted() {
+            if let refuge = byDevice[deviceID] {
+                crashHost(refuge, detail: "departed mid-move (refugeDeparts)")
+            }
+        }
+        for (id, deviceID) in moves.awaitingActivation {
+            record(
+                role(of: deviceID), "flaggedForActivation",
+                "\(name(of: id)): tombstoned at \(source.role), staged here, not activated (R14)")
+        }
     }
 }

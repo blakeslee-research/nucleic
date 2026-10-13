@@ -23,6 +23,10 @@ enum HydrangeaDrillScenarioLibrary {
         "strain-repels-dispatch",
         "explicit-evacuate",
         "refuge-vanishes",
+        "battery-drain",
+        "lid-then-unplug",
+        "os-shutdown",
+        "runner-sigterm",
     ]
 
     static let codecFixture = directory.appendingPathComponent("Codec/every-kind.json")

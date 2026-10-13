@@ -5,8 +5,10 @@ import HydrangeaTransfer
 // The node's evacuation API (docs/AGENT_EVACUATION.md R5, R11, R14;
 // hydrangea/docs/HYDRANGEA_EVACUATION_B1_PLAN.md §3): the plan, the run, cancel, and progress.
 //
-// B3 hooks, not B1's: the departure notice on presence (`willBeginEvacuationRun`) and the lock
-// authority handover for each moved session (`didMoveEvacuee`) are named below and do nothing yet.
+// B3 hooks: the departure notice on presence (`willBeginEvacuationRun`), the lock authority
+// handover for each moved session (`didMoveEvacuee`) and the end of a run (`didFinishEvacuationRun`)
+// are at the bottom of this file; their bodies are in HydrangeaNodeEvacuationTriggers.swift and
+// HydrangeaLockAuthorityHandover.swift.
 
 /// The node's evacuation state, held on the actor.
 struct HydrangeaNodeEvacuationState: Sendable {
@@ -18,6 +20,30 @@ struct HydrangeaNodeEvacuationState: Sendable {
     var preferredRefugeHostIDs: [String] = []
     /// Built on first use from the durability store root.
     var ledger: (any HydrangeaEvacuationLedgerStore)?
+
+    // B3: automatic triggers (R4), the departure notice (R8), the sleep bridge (R10).
+    /// `start()` armed the trigger table.
+    var triggersArmed = false
+    var triggers = HydrangeaEvacuationTriggerState()
+    var lastTrigger: HydrangeaEvacuationTriggerDecision?
+    let triggerHub = HydrangeaEvacuationTriggerHub()
+    /// The runner's SIGTERM, as the `terminate` transition the OS would have announced.
+    var terminateTransition: HydrangeaHostTransition?
+    /// Set from a decision until the run's departure notice reads it.
+    var departureContext: HydrangeaDepartureContext?
+    /// The notice on the published card, nil when the host is not leaving.
+    var departure: HydrangeaDeparture?
+    var departureAutomatic = false
+    var automaticRun: Task<Void, Never>?
+    var lastAutomaticRun: HydrangeaEvacuationRun?
+    /// Automatic runs that ended with a result, since the node was built.
+    var completedAutomaticRuns = 0
+    /// A more urgent trigger that fired while a run was in flight.
+    var pendingFollowUp: HydrangeaEvacuationTriggerDecision?
+    var bridge: HydrangeaSleepBridge?
+    var lastBridgeReport: HydrangeaSleepBridgeReport?
+    // B3: R15's lock-authority handover.
+    var handover = HydrangeaLockHandoverState()
 }
 
 public extension HydrangeaNode {
@@ -43,18 +69,30 @@ public extension HydrangeaNode {
     ///   `evacuationEvents` and as `Event.evacuation`.
     /// - The delegate hears `evacuationDidFinish` once, with the totals.
     ///
-    /// Throws `unavailable` without an evacuation delegate, `unsupportedUrgency` for anything but
-    /// `explicit` (B3 runs the others), and `alreadyRunning` while another run is in progress.
+    /// - `request.urgency` drives the planner's capacity: hard at `explicit` and `soon`, soft at
+    ///   `imminent` (R6). The automatic triggers (R4) start `soon` and `imminent` runs; a caller
+    ///   may too.
+    /// - The run publishes the departure notice before its first move (R8) and hands lock
+    ///   authority over as sessions land (R15).
+    ///
+    /// Throws `unavailable` without an evacuation delegate, and `alreadyRunning` while another run
+    /// is in progress.
     @discardableResult
     func evacuate(_ request: HydrangeaEvacuationRequest) async throws -> HydrangeaEvacuationRun {
+        try await evacuate(request, planID: nil)
+    }
+
+    /// `evacuate(_:)` with the run's ID chosen by the caller (the automatic path names its run
+    /// before the sleep bridge is built).
+    @discardableResult
+    internal func evacuate(
+        _ request: HydrangeaEvacuationRequest, planID: HydrangeaEvacuationID?
+    ) async throws -> HydrangeaEvacuationRun {
         guard let delegate = delegates.evacuation else { throw HydrangeaEvacuationError.unavailable }
-        guard request.urgency == .explicit else {
-            throw HydrangeaEvacuationError.unsupportedUrgency(request.urgency)
-        }
         if let running = evacuation.runningID {
             throw HydrangeaEvacuationError.alreadyRunning(running)
         }
-        let id = request.plan?.id ?? HydrangeaEvacuationID.generate()
+        let id = request.plan?.id ?? planID ?? HydrangeaEvacuationID.generate()
         // Claimed before the first suspension, so a second caller sees it.
         evacuation.runningID = id
         evacuation.cancelRequested = false
@@ -81,7 +119,7 @@ public extension HydrangeaNode {
             run.outcomes[row.sessionID] = .stranded(reason)
             emitEvacuation(.stranded(sessionID: row.sessionID, reason: reason))
         }
-        await willBeginEvacuationRun(plan)
+        await willBeginEvacuationRun(plan, request: request)
 
         let sweep = HydrangeaEvacuationSweep(
             context: HydrangeaEvacuationContext(
@@ -96,6 +134,7 @@ public extension HydrangeaNode {
         let finished = run
         await ledger.update { HydrangeaEvacuationLedger.finish(&$0, run: finished) }
         emitEvacuation(.finished(run))
+        await didFinishEvacuationRun(run)
         await delegate.evacuationDidFinish(run)
         return run
     }
@@ -298,9 +337,27 @@ extension HydrangeaNode {
 
     // MARK: B3 hooks
 
-    /// B3: publish the departure notice on presence before the first move. Nothing in B1.
-    func willBeginEvacuationRun(_ plan: HydrangeaEvacuationPlan) async {}
+    /// Before the first move: record which project each evacuee belongs to (the lock handover
+    /// needs it after the session has left), then publish the departure notice on presence at
+    /// once (R8, R15).
+    func willBeginEvacuationRun(
+        _ plan: HydrangeaEvacuationPlan, request: HydrangeaEvacuationRequest
+    ) async {
+        await noteLockProjects(of: plan)
+        await beginDeparture(for: plan, request: request)
+    }
 
-    /// B3: hand the session's lock authority to its refuge once it has landed. Nothing in B1.
-    func didMoveEvacuee(_ sessionID: SessionID, to refuge: String) async {}
+    /// Once a session has landed on `refuge`: the first evacuee of a project that this host holds
+    /// lock authority for picks the successor and closes the authority (R15).
+    func didMoveEvacuee(_ sessionID: SessionID, to refuge: String) async {
+        await beginLockAuthorityHandover(forSession: sessionID, to: refuge)
+    }
+
+    /// After the last move and before the delegate hears the totals: let in-flight grants drain,
+    /// publish the final lock-ledger head (R15), and end an explicit run's departure notice. An
+    /// automatic run's notice holds while its trigger stands.
+    func didFinishEvacuationRun(_ run: HydrangeaEvacuationRun) async {
+        await completeLockAuthorityHandover(run: run)
+        if !evacuation.departureAutomatic { await clearDeparture() }
+    }
 }

@@ -48,10 +48,13 @@ extension HydrangeaNode {
         if hostConditionIsNewsworthy(condition, after: previous) {
             eventsContinuation.yield(.hostConditionChanged(condition))
         }
+        // R4: the same reading goes through the trigger table, which may start a run (and with it
+        // the departure notice). Presence below then publishes whatever it now carries.
+        await evaluateEvacuationTriggers(condition)
         let before = lastPublishedRunnerPresence?.conditionFields
         let after = presenceConditionFields(for: condition)
         guard let after, before != after else { return }
-        if before?.drill != after.drill {
+        if before?.drill != after.drill || before?.departing != after.departing {
             await publishPresenceNow()
         } else {
             schedulePresencePublication()
@@ -101,16 +104,18 @@ extension HydrangeaNode {
         for condition: HydrangeaHostCondition?
     ) -> HydrangeaPresenceConditionFields? {
         guard let condition, effectiveHostConditionSource != nil else { return nil }
-        let drill = drills.flatMap {
+        var drill = drills.flatMap {
             HydrangeaSimulatedConditionSource(controller: $0, now: serverDependencies.clock.now)
                 .drillMarker
         }
+        // A departure a drill started is marked too (I3), though no condition is simulated.
+        if drill == nil, evacuation.departure != nil { drill = drills?.current?.id }
         return HydrangeaPresenceConditionFields(
             condition: condition,
             previousBucket: lastPublishedRunnerPresence?.batteryBucket,
             alwaysOn: configuration.selfKind == .cloud || configuration.alwaysOnHint,
             failureDomain: effectiveFailureDomain,
-            drill: drill)
+            drill: drill, departing: evacuation.departure)
     }
 
     /// The host's location group (platform plan E-a): the construction-time hint, which

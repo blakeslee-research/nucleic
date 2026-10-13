@@ -25,7 +25,10 @@ public extension HydrangeaNode {
         let composed = await dispatch.presenceCard()
         // The node overlays the evacuation fields itself (AGENT_EVACUATION R8), so a host cannot
         // forget them. Without a condition source the card is exactly what the delegate composed.
-        let card = await presenceConditionFields().map { composed.overlaying($0) } ?? composed
+        let overlaid = await presenceConditionFields().map { composed.overlaying($0) } ?? composed
+        // The departure notice (R8, R15) rides every card while the host is leaving, even one
+        // with no condition source behind it.
+        let card = applyingDepartureNotice(to: overlaid)
         guard !Self.samePresenceContent(lastPublishedRunnerPresence, card) else { return }
         lastPublishedRunnerPresence = card
         await serverDependencies.clientDependencies.castMigrationPort.publishRunnerPresence(card)

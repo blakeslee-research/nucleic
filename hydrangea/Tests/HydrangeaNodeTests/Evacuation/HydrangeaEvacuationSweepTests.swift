@@ -399,7 +399,7 @@ private struct JournalPersistence: HydrangeaTransferPersistence {
 
     // MARK: The API's edges
 
-    @Test func noDelegateNoUrgencyButExplicitAndOneRunAtATime() async throws {
+    @Test func noDelegateEveryUrgencyAndOneRunAtATime() async throws {
         let clock = SteppingClock()
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("evacuation-\(UUID().uuidString)", isDirectory: true)
@@ -423,8 +423,12 @@ private struct JournalPersistence: HydrangeaTransferPersistence {
         #expect(await bare.evacuationPlan(.init()).rows.isEmpty)
 
         let harness = Self.harness([Self.session("one"), Self.session("two")])
-        await #expect(throws: HydrangeaEvacuationError.unsupportedUrgency(.imminent)) {
-            try await harness.node.evacuate(.init(urgency: .imminent))
+        // Every urgency runs since B3: a caller (the R4 triggers above all) may ask for soon or
+        // imminent. With no refuge here both sessions strand, and neither run throws.
+        for urgency in [HydrangeaEvacuationUrgency.soon, .imminent] {
+            let run = try await harness.node.evacuate(.init(urgency: urgency))
+            #expect(run.request.urgency == urgency)
+            #expect(run.strandedCount == 2)
         }
         let node = harness.node
         let log = MoveLog(onStart: { _ in

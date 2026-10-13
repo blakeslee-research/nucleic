@@ -1,0 +1,110 @@
+{
+  "durationSeconds" : 60,
+  "expectations" : {
+    "liveness" : [
+      {
+        "kind" : "evacuationStarted",
+        "requires" : [
+          "hostConditions",
+          "evacuation"
+        ],
+        "role" : "subject"
+      },
+      {
+        "kind" : "evacuationOutcome",
+        "outcome" : "moved",
+        "refuge" : "refuge-1",
+        "requires" : [
+          "hostConditions",
+          "evacuation"
+        ],
+        "role" : "subject",
+        "session" : "idle-1"
+      },
+      {
+        "kind" : "evacuationOutcome",
+        "note" : "The R9 budget that would strand a large session is E5; B3 moves it.",
+        "outcome" : "moved",
+        "refuge" : "refuge-1",
+        "requires" : [
+          "hostConditions",
+          "evacuation"
+        ],
+        "role" : "subject",
+        "session" : "large-1"
+      },
+      {
+        "kind" : "evacuationOutcome",
+        "outcome" : "stranded",
+        "reason" : "notQuiescent",
+        "requires" : [
+          "hostConditions",
+          "evacuation"
+        ],
+        "role" : "subject",
+        "session" : "mid-turn-1"
+      },
+      {
+        "field" : "departing",
+        "kind" : "presenceShows",
+        "requires" : [
+          "hostConditions",
+          "evacuation"
+        ],
+        "role" : "subject",
+        "value" : true
+      }
+    ],
+    "safety" : [
+      {
+        "kind" : "exactlyOneOwner"
+      },
+      {
+        "kind" : "nothingSeizedBy",
+        "note" : "An evacuation is a handover, never a takeover.",
+        "role" : "refuge-1"
+      },
+      {
+        "kind" : "noResuscitationFromSimulatedDeparture"
+      }
+    ]
+  },
+  "expirySeconds" : 600,
+  "format" : "hydrangea.drill-scenario",
+  "name" : "os-shutdown",
+  "roles" : {
+    "observers" : [
+
+    ],
+    "refuges" : [
+      "refuge-1"
+    ],
+    "subject" : "subject"
+  },
+  "summary" : "The OS announces a shutdown with 20 seconds to go. Shutdown is Imminent: the quiescent sessions move before the deadline (no move starts in its last three seconds), the session mid-turn stays and is reported stranded, and the departure notice reaches presence. When the deadline passes the shutdown is recorded, never performed (I2).",
+  "timeScale" : 1,
+  "timeline" : [
+    {
+      "announce" : {
+        "deadlineSeconds" : 20,
+        "transition" : "shutdown"
+      },
+      "at" : 10
+    }
+  ],
+  "version" : 1,
+  "workload" : [
+    {
+      "kind" : "idle",
+      "name" : "idle-1"
+    },
+    {
+      "kind" : "midTurn",
+      "name" : "mid-turn-1"
+    },
+    {
+      "kind" : "large",
+      "name" : "large-1"
+    }
+  ]
+}
