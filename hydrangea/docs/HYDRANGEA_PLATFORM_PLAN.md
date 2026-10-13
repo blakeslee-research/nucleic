@@ -210,7 +210,7 @@ test and the sudden-death drill on a real drill mesh remain.
 | A2 Backends become plugins | XL | todo |
 | A3 Approvals and session control in the SDK | M | todo |
 | A4 Step boundaries | M | landed 2026-10-09 (adapters behind default-off flags) |
-| A5 Resume from a step | M (XL with fallback) | blocked (F4) |
+| A5 Resume from a step | M (XL with fallback) | landed (behind flags; B2 turns on after a real-CLI e2e) |
 
 **A1 `HydrangeaRuntime` port.** Move the `AgentBackend` protocol (`Sources/NucleicCore/Backend.swift`),
 `RunSpec`, `ResumeSpec`, `BackendCapabilities` and the `AgentEvent` vocabulary into a new SDK
@@ -272,6 +272,17 @@ Nothing calls `pauseAtNextStep()` yet, and the host's handling of a run that end
 **A5 Resume from a step.** `resume(at: AgentStepCheckpoint)`. If F4 shows a backend can't resume
 mid-turn natively, that backend gets a Hydrangea-native loop. This is the main schedule risk.
 
+*2026-10-13: landed, no native loop.* F4 showed both backends resume natively, so
+`ClaudeCodeBackend.resume(at:spec:)` runs `claude -p --resume <id>` with no prompt, the same
+permission flags and hook, and the re-fired `PreToolUse` for the deferred `tool_use` id (answering
+`updatedInput` only when the worktree path moved), and `CodexAppServerBackend.resume(at:spec:)`
+issues `thread/resume` then `turn/start {input: []}` on the shipped rollout. Both stay behind the
+default-off `stepBoundaries` flags; refusals are the typed `StepResumeError`. Details, field
+mapping and what is unverified (`ask`+`updatedInput`, a real model on an empty continuation, the
+destination sqlite `rollout_path`) are in
+[HYDRANGEA_RUNTIME_PORT.md §4.6](HYDRANGEA_RUNTIME_PORT.md#46-a5-resumeatspec-2026-10-13). B2 turns
+the flags on after a real-CLI Darwin end-to-end.
+
 ---
 
 ## Track B: Continuity (first priority; built on A)
@@ -281,7 +292,7 @@ mid-turn natively, that backend gets a Hydrangea-native loop. This is the main s
 | B1 Evacuation E1–E2 | M | in progress (pure-SDK wave landed; sensing, sweep, app open) |
 | B2 Live moves v1: step-boundary handoff | L | todo |
 | B3 Evacuation E4 | M | todo |
-| B4 Failover control plane and detection tiers | L | todo |
+| B4 Failover control plane and detection tiers | L | in progress (both tiers pass their drills 2026-10-13; open: live heartbeat wiring, app activation port, F4 thresholds, native-resume gate) |
 | B5 Live state streaming | L | todo |
 | B6 Warm standby | L | todo |
 | B7 Redo policy | M | todo |
@@ -307,6 +318,18 @@ the `HydrangeaHostSensing` target (Linux, Darwin, Windows), the evacuation sweep
 the `TransferOffer` evacuation context (N3), the two node settings, the remaining drill scenarios
 (D1), and the app (A1–A3).
 
+*2026-10-13:* The node's explicit evacuation runs (N2). `HydrangeaNode.evacuate` moves quiescent
+sessions through the existing 2PC, one move at a time per refuge and in parallel across refuges,
+falling through to the next ranked refuge on a refusal or a vanished refuge; it records every row
+in a durable ledger under the durability store root, supports `cancelEvacuation`, and reports
+progress on `evacuationEvents` and as the additive `Event.evacuation` case. The transfer engine now
+copies the request's evacuation context onto the offer and has B2's source-side step-checkpoint
+hook; both reach the destination's activation, after a relaunch too (N3). The drill runner declares
+`manualEvacuation` and runs `.evacuate` on the real node over a fake 2PC: `explicit-evacuate` and
+`refuge-vanishes` pass, and the cut-at pair's safety now holds with the move actually cut (D1, in
+part). The lock-authority handover and the departure notice are named, empty hooks for B3. Still
+open: the other six cut-at scenarios, the settings' snapshot route, and the app (A1–A3).
+
 **B2 Live moves v1: step-boundary handoff.** The source pauses at the next step. The 2PC carries
 the checkpoint (an additive `TransferOffer` context) plus the uncommitted worktree. The destination
 calls `resume(at:)`, so the same turn continues with no re-prompt. Pending approvals travel with
@@ -320,6 +343,22 @@ bridge, runner SIGTERM, the departure notice and the lock-authority handover. De
 follows the spec (`auto=off`) until dogfooded.
 
 **B4 Failover control plane** ([AGENT_RESUSCITATION](../../docs/AGENT_RESUSCITATION.md) §10).
+
+*2026-10-12:* General tier landed in `HydrangeaNode`: relay-gated 3 s standby debounce / 45 s
+fallback, deterministic jittered election, and automatic reconstruction under an atomic owner
+CAS activation port. The real monitor replaces the drill's general-tier reference. Automatic
+failover remains opt-in per project; B6 revisits the default. App adoption must implement the new
+activation port. The native-resume ship gate remains open.
+
+*2026-10-13:* Low-latency tier landed in the same monitor. It reuses the wire's `.ping`/`.pong`
+at 100 ms on LAN connections (no new frame); a path qualifies after a sustained 60 s window with
+p99 RTT ≤ 5 ms, jitter ≤ 1 ms and both ends `powerSource == ac`; three silent slots (300 ms) on a
+qualified path elect and reconstruct at once. `lan-blip-false-positive` and
+`sub-second-path-takeover` pass with the real monitor (promotion 300 ms after the crash on virtual
+time). **Thresholds are proposed defaults pending the F4 LAN measurements**
+(`Configuration.subSecondDetection`). Not done: no runtime yet starts `PeerClient`'s heartbeat or
+hands the sample source to `installResuscitationMonitor`, so production runs the general tier only;
+the app activation port and the native-resume ship gate are open.
 Finish item 2's ship tail; build item 3 (detection and election in `HydrangeaNode` on the injected
 clock) and item 4 (automatic failover). Then the detection tiers:
 - *General:* about 2–5 s, combining relay presence with loss of the direct path, under the

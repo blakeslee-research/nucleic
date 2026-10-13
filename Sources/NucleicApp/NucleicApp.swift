@@ -141,6 +141,13 @@ struct NucleicApp: App {
             let githubService = GitHubService()
             let obsidianProjectOverrides = AppStore.ObsidianProjectOverrides()
             let obsidianManager = ObsidianManager(projectOverrides: obsidianProjectOverrides)
+            // The SDK runtime host over these same services, built once on the shared approval-server
+            // registry and handed to the store and to every backend below (platform plan A2).
+            let runtimeHost = AppStore.makeRuntimeHost(
+                containerManager: containerManager,
+                claudeCredentialBroker: claudeCredentialBroker,
+                conflictCoordinator: conflictCoordinator,
+                approvalServers: approvalServerRegistry)
             let store = AppStore(
                 database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
                 storageLocations: locations,
@@ -150,7 +157,8 @@ struct NucleicApp: App {
                 grokCredentialBroker: grokCredentialBroker,
                 macVMManager: macVMManager, conflictCoordinator: conflictCoordinator,
                 githubService: githubService,
-                obsidianManager: obsidianManager, obsidianProjectOverrides: obsidianProjectOverrides
+                obsidianManager: obsidianManager, obsidianProjectOverrides: obsidianProjectOverrides,
+                runtimeHost: runtimeHost
             ) { session in
                 switch session.backend {
                 case .codex:
@@ -162,7 +170,8 @@ struct NucleicApp: App {
                         containerManager: containerManager,
                         macVMManager: macVMManager,
                         conflictCoordinator: conflictCoordinator,
-                        approvalServerRegistry: approvalServerRegistry)
+                        approvalServerRegistry: approvalServerRegistry,
+                        host: runtimeHost)
                 case .codexExec:
                     // Unattended Codex (codex exec --json), fail-closed (ADAPTERS §3). Execs in its
                     // control container on the vsock control-plane path; `--ask-for-approval never`
@@ -171,7 +180,8 @@ struct NucleicApp: App {
                         containerManager: containerManager,
                         macVMManager: macVMManager,
                         conflictCoordinator: conflictCoordinator,
-                        approvalServerRegistry: approvalServerRegistry)
+                        approvalServerRegistry: approvalServerRegistry,
+                        host: runtimeHost)
                 case .claudeCode:
                     // Each chat turn is a single-shot run (stdin closed), with follow-ups
                     // resumed via --resume. This is the only reliable way to use the
@@ -186,7 +196,8 @@ struct NucleicApp: App {
                         approvalServerRegistry: approvalServerRegistry,
                         // A host-run turn authenticates with the login the user signed into through
                         // Nucleic (refreshed on demand), not `claude`'s own credential store.
-                        oauthTokenProvider: { await claudeCredentialBroker.freshAccessToken() })
+                        oauthTokenProvider: { await claudeCredentialBroker.freshAccessToken() },
+                        host: runtimeHost)
                 case .grok:
                     // Grok is a first-class headless provider: `grok -p` with native NDJSON,
                     // native resume, and explicit `--reasoning-effort`. It receives the same
@@ -196,7 +207,8 @@ struct NucleicApp: App {
                         conflictCoordinator: conflictCoordinator,
                         containerManager: containerManager,
                         macVMManager: macVMManager,
-                        approvalServerRegistry: approvalServerRegistry)
+                        approvalServerRegistry: approvalServerRegistry,
+                        host: runtimeHost)
                 case .opencode, .openclaw, .hermes, .cursorAgent, .acp:
                     // ACP agents (`opencode acp`, `openclaw acp`, `hermes acp`,
                     // `cursor-agent acp`): standards JSON-RPC over stdio with a native
@@ -212,7 +224,8 @@ struct NucleicApp: App {
                         conflictCoordinator: conflictCoordinator,
                         containerManager: containerManager,
                         macVMManager: macVMManager,
-                        approvalServerRegistry: approvalServerRegistry)
+                        approvalServerRegistry: approvalServerRegistry,
+                        host: runtimeHost)
                 }
             }
             store.intelligence = AppleIntelligenceProvider()

@@ -1,8 +1,10 @@
 import Foundation
 import Testing
+import HydrangeaProtocol
+import HydrangeaRuntime
 import HydrangeaTestSupport
 
-@testable import NucleicCore
+@testable import HydrangeaPluginKit
 
 #if canImport(Darwin)
   import Darwin

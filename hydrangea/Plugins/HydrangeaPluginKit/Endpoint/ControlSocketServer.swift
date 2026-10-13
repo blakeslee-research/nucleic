@@ -25,13 +25,13 @@ import NIOPosix
 /// streaming handler opts into immediate channel teardown with
 /// ``ControlSocketResponseWriter/closeImmediatelyOnTokenCancellation()``; that path does not wait
 /// for buffered output to flush.
-final class ControlSocketServer: @unchecked Sendable {
-  typealias Handler = @Sendable (ControlSocketRequest, ControlSocketResponseWriter) async -> Void
-  typealias PressureHandler = @Sendable () -> Void
+public final class ControlSocketServer: @unchecked Sendable {
+  public typealias Handler = @Sendable (ControlSocketRequest, ControlSocketResponseWriter) async -> Void
+  public typealias PressureHandler = @Sendable () -> Void
 
   static let eventLoopGroup = MultiThreadedEventLoopGroup(numberOfThreads: 2)
 
-  let policy: ControlSocketLimitPolicy
+  public let policy: ControlSocketLimitPolicy
   private let handler: Handler
   private let pressureHandler: PressureHandler?
   private let admission: ControlSocketAdmission
@@ -44,7 +44,7 @@ final class ControlSocketServer: @unchecked Sendable {
   private var unixGeneration: UInt64 = 0
   private var unixBindAttempt: ControlSocketBindAttempt?
 
-  init(
+  public init(
     policy: ControlSocketLimitPolicy = .approval,
     onPressure: PressureHandler? = nil,
     handler: @escaping Handler
@@ -55,18 +55,18 @@ final class ControlSocketServer: @unchecked Sendable {
     self.admission = ControlSocketAdmission(policy: policy)
   }
 
-  var isTCPListening: Bool {
+  public var isTCPListening: Bool {
     lock.withLock { tcpChannel?.isActive == true }
   }
 
-  func isUnixListening(at path: String) -> Bool {
+  public func isUnixListening(at path: String) -> Bool {
     lock.withLock {
       unixChannel?.isActive == true && unixPath == path
         && FileManager.default.fileExists(atPath: path)
     }
   }
 
-  func startTCP(host: String, port: Int = 0) async throws -> UInt16 {
+  public func startTCP(host: String, port: Int = 0) async throws -> UInt16 {
     let callGeneration = lock.withLock { tcpGeneration }
     while true {
       guard callGeneration == lock.withLock({ tcpGeneration }) else {
@@ -138,7 +138,7 @@ final class ControlSocketServer: @unchecked Sendable {
   }
 
   #if !os(Windows)
-    func startUnix(path: String) async throws -> String {
+    public func startUnix(path: String) async throws -> String {
       if lock.withLock({
         unixChannel != nil
           && (unixPath != path || !FileManager.default.fileExists(atPath: path))
@@ -224,7 +224,7 @@ final class ControlSocketServer: @unchecked Sendable {
     }
   #endif
 
-  func stopTCP() {
+  public func stopTCP() {
     let stopped = lock.withLock { () -> (Channel?, Task<Channel, Error>?) in
       tcpGeneration &+= 1
       defer { tcpChannel = nil }
@@ -234,7 +234,7 @@ final class ControlSocketServer: @unchecked Sendable {
     stopped.0?.close(promise: nil)
   }
 
-  func stopUnix() {
+  public func stopUnix() {
     let stopped = lock.withLock { () -> (Channel?, String?, Task<Channel, Error>?) in
       unixGeneration &+= 1
       defer {
@@ -248,13 +248,13 @@ final class ControlSocketServer: @unchecked Sendable {
     if let path = stopped.1 { try? FileManager.default.removeItem(atPath: path) }
   }
 
-  func stop() {
+  public func stop() {
     stopTCP()
     stopUnix()
     admission.stopAll()
   }
 
-  func cancel(token: String) {
+  public func cancel(token: String) {
     admission.cancel(token: token)
   }
 
@@ -297,22 +297,52 @@ final class ControlSocketServer: @unchecked Sendable {
   }
 }
 
-struct ControlSocketLimitPolicy: Sendable {
-  var serviceConnections: Int
-  var tokenConnections: Int
-  var tokenHandlers: Int
-  var globalHandlers: Int
-  var pipelinedRequests: Int
-  var maximumHeaderBytes: Int
-  var maximumRequestBytes: Int
-  var outputHighWatermark: Int
-  var outputLowWatermark: Int
-  var headerIdleTimeout: TimeAmount
-  var bodyIdleTimeout: TimeAmount
-  var outputIdleTimeout: TimeAmount
-  var requestTooLargeResponse: ControlSocketRejectionResponse
+public struct ControlSocketLimitPolicy: Sendable {
+  public var serviceConnections: Int
+  public var tokenConnections: Int
+  public var tokenHandlers: Int
+  public var globalHandlers: Int
+  public var pipelinedRequests: Int
+  public var maximumHeaderBytes: Int
+  public var maximumRequestBytes: Int
+  public var outputHighWatermark: Int
+  public var outputLowWatermark: Int
+  public var headerIdleTimeout: TimeAmount
+  public var bodyIdleTimeout: TimeAmount
+  public var outputIdleTimeout: TimeAmount
+  public var requestTooLargeResponse: ControlSocketRejectionResponse
 
-  static let approval = ControlSocketLimitPolicy(
+  public init(
+    serviceConnections: Int,
+    tokenConnections: Int,
+    tokenHandlers: Int,
+    globalHandlers: Int,
+    pipelinedRequests: Int,
+    maximumHeaderBytes: Int,
+    maximumRequestBytes: Int,
+    outputHighWatermark: Int,
+    outputLowWatermark: Int,
+    headerIdleTimeout: TimeAmount,
+    bodyIdleTimeout: TimeAmount,
+    outputIdleTimeout: TimeAmount,
+    requestTooLargeResponse: ControlSocketRejectionResponse
+  ) {
+    self.serviceConnections = serviceConnections
+    self.tokenConnections = tokenConnections
+    self.tokenHandlers = tokenHandlers
+    self.globalHandlers = globalHandlers
+    self.pipelinedRequests = pipelinedRequests
+    self.maximumHeaderBytes = maximumHeaderBytes
+    self.maximumRequestBytes = maximumRequestBytes
+    self.outputHighWatermark = outputHighWatermark
+    self.outputLowWatermark = outputLowWatermark
+    self.headerIdleTimeout = headerIdleTimeout
+    self.bodyIdleTimeout = bodyIdleTimeout
+    self.outputIdleTimeout = outputIdleTimeout
+    self.requestTooLargeResponse = requestTooLargeResponse
+  }
+
+  public static let approval = ControlSocketLimitPolicy(
     serviceConnections: 128,
     tokenConnections: 8,
     tokenHandlers: 16,
@@ -328,26 +358,33 @@ struct ControlSocketLimitPolicy: Sendable {
     requestTooLargeResponse: .plainRequestTooLarge)
 }
 
-struct ControlSocketRejectionResponse: Sendable {
-  let status: Int
-  let reason: String
-  let contentType: String?
-  let body: Data
+public struct ControlSocketRejectionResponse: Sendable {
+  public let status: Int
+  public let reason: String
+  public let contentType: String?
+  public let body: Data
 
-  static let plainRequestTooLarge = ControlSocketRejectionResponse(
+  public init(status: Int, reason: String, contentType: String?, body: Data) {
+    self.status = status
+    self.reason = reason
+    self.contentType = contentType
+    self.body = body
+  }
+
+  public static let plainRequestTooLarge = ControlSocketRejectionResponse(
     status: 413,
     reason: "Payload Too Large",
     contentType: "text/plain; charset=utf-8",
     body: Data("Request body too large.".utf8))
 }
 
-enum ControlSocketTimeout: Error, Equatable, Sendable {
+public enum ControlSocketTimeout: Error, Equatable, Sendable {
   case headerIdle
   case bodyIdle
   case outputIdle
 }
 
-enum ControlSocketServerError: Error, Sendable {
+public enum ControlSocketServerError: Error, Sendable {
   case missingBoundPort
   case startCancelled
   case bodyAlreadyBeingRead
@@ -368,23 +405,23 @@ private final class ControlSocketBindAttempt: @unchecked Sendable {
   }
 }
 
-struct ControlSocketRequest: Sendable {
-  let method: String
-  let path: String
-  let headers: [String: String]
-  let body: ControlSocketRequestBody
+public struct ControlSocketRequest: Sendable {
+  public let method: String
+  public let path: String
+  public let headers: [String: String]
+  public let body: ControlSocketRequestBody
 
-  var bearerToken: String {
+  public var bearerToken: String {
     let authorization = headers["authorization"] ?? ""
     return authorization.hasPrefix("Bearer ") ? String(authorization.dropFirst(7)) : ""
   }
 
-  var requestsConnectionClose: Bool {
+  public var requestsConnectionClose: Bool {
     headers["connection"]?.lowercased() == "close"
   }
 }
 
-final class ControlSocketRequestBody: @unchecked Sendable {
+public final class ControlSocketRequestBody: @unchecked Sendable {
   private let maximumBytes: Int
   private let lock = NSLock()
   private var chunks: [Data] = []
@@ -396,7 +433,7 @@ final class ControlSocketRequestBody: @unchecked Sendable {
     self.maximumBytes = maximumBytes
   }
 
-  func next() async throws -> Data? {
+  public func next() async throws -> Data? {
     try await withCheckedThrowingContinuation { continuation in
       lock.lock()
       if !chunks.isEmpty {
@@ -419,7 +456,7 @@ final class ControlSocketRequestBody: @unchecked Sendable {
     }
   }
 
-  func collect() async throws -> Data {
+  public func collect() async throws -> Data {
     var result = Data()
     while let chunk = try await next() { result.append(chunk) }
     return result
@@ -469,13 +506,13 @@ final class ControlSocketRequestBody: @unchecked Sendable {
   }
 }
 
-final class ControlSocketKeepalive: @unchecked Sendable {
+public final class ControlSocketKeepalive: @unchecked Sendable {
   private let lock = NSLock()
   private var task: RepeatedTask?
 
   fileprivate init(_ task: RepeatedTask) { self.task = task }
 
-  func cancel() {
+  public func cancel() {
     let task = lock.withLock { () -> RepeatedTask? in
       defer { self.task = nil }
       return self.task
@@ -486,7 +523,7 @@ final class ControlSocketKeepalive: @unchecked Sendable {
   deinit { cancel() }
 }
 
-final class ControlSocketResponseWriter: @unchecked Sendable {
+public final class ControlSocketResponseWriter: @unchecked Sendable {
   private let channel: Channel
   private let state: ControlSocketChannelState
   private let predecessor: EventLoopFuture<Void>
@@ -510,7 +547,7 @@ final class ControlSocketResponseWriter: @unchecked Sendable {
     self.completion = completion
   }
 
-  func writeHead(
+  public func writeHead(
     status: Int,
     reason: String,
     headers: [(String, String)]
@@ -525,7 +562,7 @@ final class ControlSocketResponseWriter: @unchecked Sendable {
     try await channel.writeAndFlush(HTTPServerResponsePart.head(head)).get()
   }
 
-  func writeBody(_ data: Data) async throws {
+  public func writeBody(_ data: Data) async throws {
     try await waitForTurn()
     let chunkSize = max(1, state.policy.outputHighWatermark - state.policy.outputLowWatermark)
     var offset = 0
@@ -539,7 +576,7 @@ final class ControlSocketResponseWriter: @unchecked Sendable {
     }
   }
 
-  func writeKeepaliveIfWritable(_ data: Data) {
+  public func writeKeepaliveIfWritable(_ data: Data) {
     channel.eventLoop.execute { [channel, state] in
       guard state.canEmitKeepalive else { return }
       self.lock.withLock { self.keepaliveEmissions += 1 }
@@ -549,7 +586,7 @@ final class ControlSocketResponseWriter: @unchecked Sendable {
     }
   }
 
-  func scheduleKeepalives(every interval: TimeAmount, bytes: Data) -> ControlSocketKeepalive {
+  public func scheduleKeepalives(every interval: TimeAmount, bytes: Data) -> ControlSocketKeepalive {
     let repeated = channel.eventLoop.scheduleRepeatedTask(
       initialDelay: interval, delay: interval
     ) { [weak self] _ in
@@ -561,7 +598,7 @@ final class ControlSocketResponseWriter: @unchecked Sendable {
   /// Marks a streaming response for immediate channel teardown if its bearer token is cancelled.
   /// Normal request/response handlers intentionally do not opt in: cancellation may be part of
   /// their response contract, so they retain an opportunity to flush that response first.
-  func closeImmediatelyOnTokenCancellation() {
+  public func closeImmediatelyOnTokenCancellation() {
     let shouldClose = lock.withLock { () -> Bool in
       closeImmediatelyWhenTokenCancelled = true
       return tokenCancellationRequested
@@ -569,7 +606,7 @@ final class ControlSocketResponseWriter: @unchecked Sendable {
     if shouldClose { channel.close(promise: nil) }
   }
 
-  func finish(close: Bool = false) async {
+  public func finish(close: Bool = false) async {
     let shouldFinish = lock.withLock { () -> Bool in
       guard !finished else { return false }
       finished = true

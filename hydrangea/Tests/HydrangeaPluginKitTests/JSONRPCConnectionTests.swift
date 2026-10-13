@@ -1,7 +1,9 @@
 import Foundation
+import HydrangeaProtocol
+import HydrangeaRuntime
 import Testing
 
-@testable import NucleicCore
+@testable import HydrangeaPluginKit
 
 /// `JSONRPCConnection`: the JSON-RPC 2.0 transport over a process's stdio (ADAPTERS §0.2), shared
 /// by the codex app-server backend (header omitted) and the Grok ACP backend (header present).

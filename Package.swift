@@ -215,6 +215,7 @@ let darwinOnlyTargets: [Target] = [
             "NucleicCore", "NucleicProjection", "NucleicLiveViews",
             hydrangea("HydrangeaProtocol"),
             hydrangea("HydrangeaRuntime"),
+            hydrangea("HydrangeaPluginKit"),
             hydrangea("HydrangeaTailnet"),
             hydrangea("HydrangeaCore"),
             hydrangea("HydrangeaMesh"),
@@ -222,6 +223,7 @@ let darwinOnlyTargets: [Target] = [
             hydrangea("HydrangeaTransfer"),
             hydrangea("HydrangeaMirror"),
             hydrangea("HydrangeaNode"),
+            hydrangea("HydrangeaHostSensing"),
             hydrangea("HydrangeaProjectionStore"),
             // The SDK's shared test fixtures (in-memory channels, a scriptable host bridge,
             // polling). Test targets only: no production target may depend on it.
@@ -508,6 +510,7 @@ let crossPlatformTargets: [Target] = [
                 // port the backends implement (re-exported by ProtocolExports.swift).
                 hydrangea("HydrangeaProtocol"),
                 hydrangea("HydrangeaRuntime"),
+                hydrangea("HydrangeaPluginKit"),
                 hydrangea("HydrangeaTailnet"),
                 hydrangea("HydrangeaCore"),
                 hydrangea("HydrangeaMesh"),
@@ -515,6 +518,9 @@ let crossPlatformTargets: [Target] = [
                 hydrangea("HydrangeaTransfer"),
                 hydrangea("HydrangeaMirror"),
                 hydrangea("HydrangeaNode"),
+                // The platform sources behind the node's host-condition delegate (power, lid,
+                // thermal, disk): IOKit on the Mac, sysfs on a Linux runner.
+                hydrangea("HydrangeaHostSensing"),
                 "NucleicMDM",
                 // Unified projection (SDK design §10): the schema-blind row/content stores and the
                 // product fold the app's viewer surfaces read instead of deriving rows themselves.

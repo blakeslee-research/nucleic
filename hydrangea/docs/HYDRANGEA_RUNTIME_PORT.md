@@ -731,6 +731,97 @@ snapshot and live batches, the gate function for `transcriptChunk`); `ClaudeStep
 `CodexStepBoundaryTests` (F4-shaped rollout lines, and a scripted `sh` app-server that the pause
 must kill on the record rather than the notification).
 
+### 4.6 A5: `resume(at:spec:)` (2026-10-13)
+
+F4 showed both backends resume a paused turn natively, so neither gets a Hydrangea-native loop. A5 is
+the destination half of the A4 pause: `AgentBackend.resume(at: AgentStepCheckpoint, spec: ResumeSpec)`
+continues the *same turn* with no new user message. Both implementations sit behind the same
+default-off `Configuration.stepBoundaries` flag as A4 (flag off: the stream finishes with
+`BackendError.unsupported`; `supportsStepBoundaries` reports the flag). B2 turns them on after the
+real-CLI Darwin end-to-end. The sender ships the native transcript first (B2); A5 assumes it is in
+place under the destination's config home.
+
+**Claude** (`ClaudeStepBoundary.ResumePlan`, entry point `ClaudeCodeBackend.resume(at:spec:)`).
+
+| Checkpoint field | Becomes |
+|---|---|
+| `native.backendSessionID` | `claude -p … --resume <id>`, nothing else (no prompt written, stdin closed; no `--fork-session`) |
+| `native.relativePath` | `<CLAUDE_CONFIG_DIR or ~/.claude>/projects/<hash>/<id>.jsonl`, read for the pre-flight marker check only (`--resume <id>` finds the session under either project-hash dir, F4) |
+| `native.boundary = .claudeDeferMarker(toolUseID)` + `pendingToolCall` | the `tool_use` id the CLI re-fires `PreToolUse` for; the first hook of the run is matched against it |
+| `stepIndex` | `Tracker(resumingAfter:)`, so `stepStarted` for the replayed call is step `stepIndex` and numbering continues |
+| `worktree.path` vs `spec.worktree` | when they differ, the re-fired hook answers `updatedInput` with every string that is an absolute path under the source worktree moved to the destination (F4: otherwise the write lands in the old host's path) |
+| `spec.autoApprove`, model, effort, tools, MCP | re-derived by the normal launch (`runSpec(forResume:)`): permission mode, `--allowedTools` and the `--settings` hook do not persist across `--resume` |
+
+The run is an ordinary `runLoop`, so the event stream, `stepStarted`/`stepCompleted`, a second
+`pauseAtNextStep()` and the stderr-to-`error` mapping all work unchanged. **Hook answer.** With no
+path rewrite the hook answers `{}` (no decision), so `--permission-prompt-tool` still gates the
+replayed call: the `defer` fired *before* the permission gate, so the call was never approved, and
+an unconditional `allow` (what the F4 script did under `bypassPermissions`) would approve it on the
+user's behalf. A rewrite must carry a decision, so it answers `allow` when the run is auto-approve
+and `ask` otherwise (`ask` + `updatedInput` keeps the gate; **not yet verified against the real
+CLI**, F4 only exercised `allow`).
+
+**Codex app-server** (`CodexStepBoundary.ResumePlan`, entry point
+`CodexAppServerBackend.resume(at:spec:)`).
+
+| Checkpoint field | Becomes |
+|---|---|
+| `native.backendSessionID` | `thread/resume {threadId}` (with the usual per-turn overrides), then `turn/start {threadId, input: []}` (+ model/effort); no `thread/start`, no user message |
+| `native.relativePath` | `<CODEX_HOME>/sessions/…/rollout-….jsonl`, checked before spawning: present, at least `byteLength` long, SHA-256 of its first `byteLength` bytes equal to `sha256`, and the `boundary` call's output record inside that prefix |
+| `native.boundary = .codexFunctionCallOutput(callID)` | the pre-flight check above; Codex rebuilds history from the rollout and continues after its last `response_item` |
+| `stepIndex` | `Tracker(resumingAfter:)` for the tailed rollout, so step numbers continue |
+| `worktree.path` vs `spec.worktree` | `cwd` on `thread/resume` only when they differ (Codex then appends an `<environment_context>` and runs later calls there) |
+
+`turn/start` opens a new turn id (F4: the old one stays interrupted), which is why the existing
+"no prompt means re-attach only, skip `turn/start`" rule in `runLoop` has one exception: a run that
+came from `resume(at:)`. **Rollout path.** The checkpoint records only the *relative* rollout path.
+The destination absolute path is `<its CODEX_HOME>/<relative>`; an app-server resumes by thread id
+through `state_5.sqlite`'s absolute `threads.rollout_path`, so B2 must ship only `sessions/` (no
+sqlite, F4 §5.1: the sqlite is rebuildable) or rewrite that column; a different `CODEX_HOME` with a
+stale sqlite fails `thread/resume` with `no rollout found`. A5 does not rewrite sqlite or pass the
+unstable `path` param of `thread/resume` (unverified on codex-cli 0.161.0). Bytes past `byteLength`
+are tolerated by the pre-flight, but the sender should ship exactly `byteLength` bytes: a call that
+began after the boundary resumes as a synthetic `"aborted"`.
+
+**Errors** (`StepResumeError`, public, shared; the stream finishes by *throwing* it before any
+process is spawned, never a crash): `wrongBackend`, `wrongBoundary`, `missingPendingCall`,
+`sessionMismatch`, `promptNotAllowed` (a step resume takes no new message), `forkNotAllowed`,
+`markerMissing` (Claude: no live `hook_deferred_tool` marker for the call in a readable transcript,
+either never shipped or already consumed, which is the double-execution guard), `rolloutMissing`,
+`rolloutMismatch`, `boundaryMissing` (Codex). A transcript that is not readable from this process
+(container-only) skips the pre-flight, and the CLI's own `No deferred tool marker found` surfaces as
+the usual non-recoverable `error` event with the stderr tail
+(`ClaudeStepBoundary.isMarkerMissingMessage` names it). A flag-off backend throws
+`BackendError.unsupported`.
+
+**Not done / owned elsewhere.** Nothing calls `resume(at:spec:)` yet and the real-CLI end-to-end is
+B2's. Claude's `ask`+`updatedInput` and Codex's `input: []` against a *real model* are unverified
+(F4 §8). Parallel tool calls lose all but the last deferred call; sudden death leaves no marker
+(prompted, at-least-once resume is the degraded path, not built here).
+
+**Tests.** `ClaudeStepBoundaryTests` (resume plan from the `h-predefer2` checkpoint; the
+`r-D2-diffnew-rewrite` hook sequence: same tool_use id re-fired, `updatedInput` equal to the
+recorded one, step numbering; no-rewrite means no decision; marker dropped and stale-marker
+transcripts are `markerMissing`; every refusal; path-rewrite edge cases; the route serving an
+`updatedInput` answer), `CodexStepBoundaryTests` (the plan, the rollout checks against F4-shaped
+lines, and a scripted `sh` app-server that records its requests: `thread/resume` with the
+destination `cwd`, then `turn/start` with `input: []`, no `thread/start`, steps continuing at the
+checkpoint's index), and `AgentBackendStepBoundaryDefaultsTests` (HydrangeaRuntimeTests: a plugin
+with no step support reports `supportsStepBoundaries == false` and its `resume(at:)` stream throws
+`.unsupported` with no events).
+
+**Validation (2026-10-13).** Darwin (macOS VM, local-disk copy without `.git`, `GIT_CONFIG_COUNT=0`,
+local scratch, `-j 2`): the full `swift build --build-tests` compiled `NucleicCore` and every test
+target but failed to link the unrelated `nucleic-smoke` executable (undefined
+`NIOCore.ByteBuffer.readData(length:)` from `HydrangeaProtocol`, in-progress sibling work, not
+touched here), so `NucleicCoreTests` was built with `swift build --target NucleicCoreTests` and run
+with `swift test --skip-build --disable-xctest --filter
+'ClaudeStepBoundary|CodexStepBoundary|ClaudeCodeBackend|Codex'`: 150 tests in 20 suites pass (the
+other test bundles were not built, so `--disable-xctest` was needed to skip them). Linux:
+`swift build --build-tests` for `hydrangea/` and `swift test --filter
+'AgentBackendStepBoundaryDefaultsTests|AgentBackendDefaultsTests'` (6 tests) pass. No sibling
+manifest target was commented out.
+
 ## 5. A1 implementation checklist
 
 Each step is one worker, has disjoint file scopes, and leaves the tree green. Common validation:

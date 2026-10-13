@@ -9,3 +9,7 @@
 // same reason, so every file that names them compiles unchanged. Drop this once the backends
 // leave NucleicCore (platform plan A2).
 @_exported import HydrangeaRuntime
+// The code every agent plugin shares (hydrangea/docs/HYDRANGEA_PLUGINS_A2_PLAN.md, P1): the JSON-RPC
+// connection and the control-socket listener moved there. Re-exported so NucleicCore's backends, the
+// token proxy and the approval server compile unchanged; dropped in P9e with the plugin re-exports.
+@_exported import HydrangeaPluginKit

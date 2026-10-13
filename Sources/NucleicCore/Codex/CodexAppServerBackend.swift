@@ -86,6 +86,13 @@ public actor CodexAppServerBackend: AgentBackend {
     /// below as a second gate for runs whose policy does ask. The interceptor reports merges/commands
     /// for release + the activity feed. `nil` → not joined.
     private let conflictCoordinator: ConflictCoordinator?
+    /// The composed runtime host this backend was constructed with (platform plan A2); `nil` in
+    /// tests. The raw-shell lock check and the git/gh observations reach the lock system through its
+    /// edit-gate port.
+    private let host: (any HydrangeaRuntimeHost)?
+    private var editGate: (any HydrangeaEditGatePort)? {
+        resolveBackendEditGate(host: host, coordinator: conflictCoordinator)
+    }
     /// Vends the shared, token-multiplexed Nucleic MCP server for a control container. Native
     /// command/file approvals still arrive over app-server JSON-RPC; Nucleic-owned tools use MCP.
     private let approvalServerRegistry: ApprovalServerRegistry?
@@ -131,6 +138,8 @@ public actor CodexAppServerBackend: AgentBackend {
     private var stepPauseWaiter: CheckedContinuation<AgentStepCheckpoint, Error>?
     /// The checkpoint of a turn killed at a durable boundary; such a turn emits no `runFinished`.
     private var stepCheckpoint: AgentStepCheckpoint?
+    /// A5: the checkpoint a `resume(at:spec:)` run is continuing (empty-input `turn/start`).
+    private var stepResume: CodexStepBoundary.ResumePlan?
 
     public init(
         configuration: Configuration = Configuration(),
@@ -140,7 +149,8 @@ public actor CodexAppServerBackend: AgentBackend {
         macVMManager: MacVMManager? = nil,
         conflictCoordinator: ConflictCoordinator? = nil,
         approvalServer: MCPApprovalServer = MCPApprovalServer(),
-        approvalServerRegistry: ApprovalServerRegistry? = nil
+        approvalServerRegistry: ApprovalServerRegistry? = nil,
+        host: (any HydrangeaRuntimeHost)? = nil
     ) {
         self.configuration = configuration
         self.processHost = processHost
@@ -150,8 +160,10 @@ public actor CodexAppServerBackend: AgentBackend {
             processHost: processHost, approvals: approvals,
             containerManager: containerManager, macVMManager: macVMManager,
             conflictCoordinator: conflictCoordinator,
-            approvalServerRegistry: approvalServerRegistry)
+            approvalServerRegistry: approvalServerRegistry,
+            host: host)
         self.conflictCoordinator = conflictCoordinator
+        self.host = host
         self.hostApprovalServer = approvalServer
         self.approvalServerRegistry = approvalServerRegistry
     }
@@ -556,6 +568,7 @@ public actor CodexAppServerBackend: AgentBackend {
                     for: run, isHostRun: isHostRun,
                     approvalPolicy: configuration.approvalPolicy)
                 resumeParams["threadId"] = .string(resumeThreadID)
+                if let cwd = stepResume?.resumeCWD { resumeParams["cwd"] = .string(cwd) }
                 threadResult = try await rpc.request("thread/resume", params: .object(resumeParams))
             } else {
                 var startParams = Self.threadRuntimeParams(
@@ -596,7 +609,8 @@ public actor CodexAppServerBackend: AgentBackend {
             let decoder = CodexAppServerDecoder()
 
             // 5. Start the turn (skip for a re-attach-only resume with no prompt).
-            if run.prompt.parts.isEmpty {
+            // A step resume (A5) is the exception: its `turn/start` carries `input: []`.
+            if run.prompt.parts.isEmpty && stepResume == nil {
                 finishRun(outcome: .completed)
                 stderrTask.cancel()
                 await teardownTurn()
@@ -815,6 +829,44 @@ public actor CodexAppServerBackend: AgentBackend {
         settleStepPause()
     }
 
+    // MARK: - A5 resume at a step checkpoint
+
+    /// Continue the turn a checkpoint paused: `thread/resume` on the shipped rollout, then
+    /// `turn/start` with empty input. See `CodexStepBoundary.ResumePlan` for the mapping.
+    public nonisolated func resume(at checkpoint: AgentStepCheckpoint, spec: ResumeSpec)
+        -> AsyncThrowingStream<AgentEvent, Error>
+    {
+        guard configuration.stepBoundaries else {
+            return ClaudeStepBoundary.failedStream(
+                BackendError.unsupported("Codex step boundaries are off for this backend"))
+        }
+        let plan: CodexStepBoundary.ResumePlan
+        do {
+            plan = try CodexStepBoundary.resumePlan(
+                checkpoint: checkpoint, spec: spec,
+                rolloutPath: CodexStepBoundary.localRolloutPath(
+                    checkpoint: checkpoint, spec: spec))
+        } catch {
+            return ClaudeStepBoundary.failedStream(error)
+        }
+        let run = Self.runSpec(resuming: spec)
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                await self.runStepResume(plan: plan, run: run, continuation: continuation)
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    private func runStepResume(
+        plan: CodexStepBoundary.ResumePlan, run: RunSpec,
+        continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation
+    ) async {
+        stepResume = plan
+        await runLoop(run: run, resumeThreadID: plan.threadID, continuation: continuation)
+        stepResume = nil
+    }
+
     // MARK: - A4 step boundaries (CodexStepBoundary)
 
     public nonisolated var supportsStepBoundaries: Bool { configuration.stepBoundaries }
@@ -842,7 +894,7 @@ public actor CodexAppServerBackend: AgentBackend {
         }
         let size = ((try? FileManager.default.attributesOfItem(atPath: rolloutPath))?[.size]
             as? NSNumber)?.uint64Value ?? 0
-        stepTracker = CodexStepBoundary.Tracker()
+        stepTracker = CodexStepBoundary.Tracker(resumingAfter: stepResume?.stepIndex ?? 0)
         stepRun = run
         stepCheckpoint = nil
         stepRolloutPath = rolloutPath
@@ -935,16 +987,14 @@ public actor CodexAppServerBackend: AgentBackend {
     /// Forward a ground-truth git op reported by the in-container `git` shim to the conflict
     /// coordinator (lock release on merge + autoship), the same seam Claude/Grok use. Best-effort.
     private func handleGitReport(_ call: MCPApprovalServer.GitReportCall) async {
-        guard let sessionID, let conflictCoordinator else { return }
-        await conflictCoordinator.observeGitOp(
-            sessionID: sessionID, argv: call.argv, exitCode: call.exitCode)
+        guard let sessionID, let editGate else { return }
+        await editGate.observe(.gitOp(argv: call.argv, exitCode: call.exitCode), session: sessionID)
     }
 
     /// Forward a ground-truth `gh` action (PR/release/API) reported by the in-container `gh` shim.
     private func handleGhReport(_ call: MCPApprovalServer.GhReportCall) async {
-        guard let sessionID, let conflictCoordinator else { return }
-        await conflictCoordinator.observeGhOp(
-            sessionID: sessionID, argv: call.argv, exitCode: call.exitCode)
+        guard let sessionID, let editGate else { return }
+        await editGate.observe(.ghOp(argv: call.argv, exitCode: call.exitCode), session: sessionID)
     }
 
     /// Decide whether the in-container `gh` shim may publish this command — the *blocking* seam
@@ -1099,17 +1149,17 @@ public actor CodexAppServerBackend: AgentBackend {
         // — Codex only asks when its sandbox/approval policy requires it; the residue-capture
         // backstop covers the rest.
         if fields.toolName == "Bash", let command = fields.input["command"]?.stringValue {
-            let clearance: ShellWriteClearance
-            if let conflictCoordinator {
-                clearance = await conflictCoordinator.arbitrateShellWrites(
-                    sessionID: sessionID ?? SessionID(rawValue: "unknown"), command: command,
-                    workdir: agentShellWorkdir, toolUseID: request.params["itemId"]?.stringValue)
+            let clearance: EditClearance
+            if let editGate {
+                clearance = await editGate.clearShellWrites(
+                    session: sessionID ?? SessionID(rawValue: "unknown"), command: command,
+                    workdir: agentShellWorkdir, toolCallID: request.params["itemId"]?.stringValue)
             } else if let reason = WorktreeMutationGuard.denialReason(command: command) {
-                clearance = .deny(reason)
+                clearance = .deny(reason: reason)
             } else {
                 clearance = .clear
             }
-            if case .deny(let reason) = clearance {
+            if let reason = clearance.denialReason {
                 try? await rpc.reply(to: request.id, result: reply(for: .deny(reason: reason)))
                 return
             }

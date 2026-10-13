@@ -68,6 +68,12 @@ public actor CodexExecBackend: AgentBackend {
     /// every `apply_patch`/`Bash` call before it runs. The interceptor shims cover the
     /// **observe/release** side (merges → release + autoship + the activity feed).
     private let conflictCoordinator: ConflictCoordinator?
+    /// The composed runtime host this backend was constructed with (platform plan A2); `nil` in
+    /// tests. The git/gh observations reach the lock system through its edit-gate port.
+    private let host: (any HydrangeaRuntimeHost)?
+    private var editGate: (any HydrangeaEditGatePort)? {
+        resolveBackendEditGate(host: host, coordinator: conflictCoordinator)
+    }
     private let approvalServerRegistry: ApprovalServerRegistry?
     /// Dedicated loopback server used only when a host Codex run has bridged user MCP servers.
     private let hostApprovalServer: MCPApprovalServer
@@ -95,7 +101,8 @@ public actor CodexExecBackend: AgentBackend {
         macVMManager: MacVMManager? = nil,
         conflictCoordinator: ConflictCoordinator? = nil,
         approvalServer: MCPApprovalServer = MCPApprovalServer(),
-        approvalServerRegistry: ApprovalServerRegistry? = nil
+        approvalServerRegistry: ApprovalServerRegistry? = nil,
+        host: (any HydrangeaRuntimeHost)? = nil
     ) {
         self.configuration = configuration
         self.processHost = processHost
@@ -105,8 +112,10 @@ public actor CodexExecBackend: AgentBackend {
             processHost: processHost, approvals: approvals,
             containerManager: containerManager, macVMManager: macVMManager,
             conflictCoordinator: conflictCoordinator,
-            approvalServerRegistry: approvalServerRegistry)
+            approvalServerRegistry: approvalServerRegistry,
+            host: host)
         self.conflictCoordinator = conflictCoordinator
+        self.host = host
         self.hostApprovalServer = approvalServer
         self.approvalServerRegistry = approvalServerRegistry
     }
@@ -648,15 +657,13 @@ public actor CodexExecBackend: AgentBackend {
     // MARK: - Interceptor reporting (Nucleic Control containers; observe/release)
 
     private func handleGitReport(_ call: MCPApprovalServer.GitReportCall) async {
-        guard let sessionID, let conflictCoordinator else { return }
-        await conflictCoordinator.observeGitOp(
-            sessionID: sessionID, argv: call.argv, exitCode: call.exitCode)
+        guard let sessionID, let editGate else { return }
+        await editGate.observe(.gitOp(argv: call.argv, exitCode: call.exitCode), session: sessionID)
     }
 
     private func handleGhReport(_ call: MCPApprovalServer.GhReportCall) async {
-        guard let sessionID, let conflictCoordinator else { return }
-        await conflictCoordinator.observeGhOp(
-            sessionID: sessionID, argv: call.argv, exitCode: call.exitCode)
+        guard let sessionID, let editGate else { return }
+        await editGate.observe(.ghOp(argv: call.argv, exitCode: call.exitCode), session: sessionID)
     }
 
     /// Decide whether the in-container `gh` shim may publish this command — the *blocking* seam

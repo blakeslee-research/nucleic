@@ -120,6 +120,13 @@ public enum NucleicHeadless {
             await claudeCredentialBroker.freshAccessToken()
         }
         #endif
+        // The SDK runtime host over these same services, built once on the shared approval-server
+        // registry and handed to the store and to every backend below (platform plan A2).
+        let runtimeHost = AppStore.makeRuntimeHost(
+            containerManager: containerManager,
+            claudeCredentialBroker: claudeCredentialBroker,
+            conflictCoordinator: conflictCoordinator,
+            approvalServers: approvalServerRegistry)
         let store = AppStore(
             database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
             storageLocations: locations,
@@ -133,7 +140,8 @@ public enum NucleicHeadless {
             codexCredentialBroker: CodexCredentialBroker(),
             grokCredentialBroker: GrokCredentialBroker(),
             macVMManager: macVMManager,
-            conflictCoordinator: conflictCoordinator
+            conflictCoordinator: conflictCoordinator,
+            runtimeHost: runtimeHost
         ) { session in
             switch session.backend {
             case .codex:
@@ -141,13 +149,15 @@ public enum NucleicHeadless {
                     containerManager: containerManager,
                     macVMManager: macVMManager,
                     conflictCoordinator: conflictCoordinator,
-                    approvalServerRegistry: approvalServerRegistry)
+                    approvalServerRegistry: approvalServerRegistry,
+                    host: runtimeHost)
             case .codexExec:
                 return CodexExecBackend(
                     containerManager: containerManager,
                     macVMManager: macVMManager,
                     conflictCoordinator: conflictCoordinator,
-                    approvalServerRegistry: approvalServerRegistry)
+                    approvalServerRegistry: approvalServerRegistry,
+                    host: runtimeHost)
             case .claudeCode:
                 return ClaudeCodeBackend(
                     configuration: .init(closeStdinAfterPrompt: true),
@@ -155,12 +165,14 @@ public enum NucleicHeadless {
                     macVMManager: macVMManager,
                     conflictCoordinator: conflictCoordinator,
                     approvalServerRegistry: approvalServerRegistry,
-                    oauthTokenProvider: claudeOAuthTokenProvider)
+                    oauthTokenProvider: claudeOAuthTokenProvider,
+                    host: runtimeHost)
             case .grok:
                 return GrokBuildBackend(
                     conflictCoordinator: conflictCoordinator,
                     containerManager: containerManager,
-                    approvalServerRegistry: approvalServerRegistry)
+                    approvalServerRegistry: approvalServerRegistry,
+                    host: runtimeHost)
             case .opencode, .openclaw, .hermes, .cursorAgent, .acp:
                 let agent = ACPAgent.forBackend(session.backend) ?? .opencode
                 return ACPBackend(
@@ -168,7 +180,8 @@ public enum NucleicHeadless {
                     conflictCoordinator: conflictCoordinator,
                     containerManager: containerManager,
                     macVMManager: macVMManager,
-                    approvalServerRegistry: approvalServerRegistry)
+                    approvalServerRegistry: approvalServerRegistry,
+                    host: runtimeHost)
             }
         }
         // Headless runners accumulate the same per-session build output as the cockpit. Start the

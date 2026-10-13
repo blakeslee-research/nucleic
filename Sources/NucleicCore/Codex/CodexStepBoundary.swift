@@ -85,6 +85,113 @@ enum CodexStepBoundary {
         }
     }
 
+    // MARK: - Resume (A5)
+
+    /// What `resume(at:spec:)` needs to continue a turn parked after a durable output
+    /// (F4_CODEX_RESUME §5.1, §9), derived and validated from the checkpoint:
+    ///
+    /// - the rollout shipped to `<CODEX_HOME>/<native.relativePath>` is the whole session state
+    ///   (the sqlite projection is rebuildable), so `thread/resume {threadId}` finds it there;
+    /// - `thread/resume` alone starts nothing, so a `turn/start` with `input: []` follows. It
+    ///   opens a **new turn id** (the interrupted one stays interrupted) and appends no user
+    ///   message, so the model sees the same input as an uninterrupted loop;
+    /// - `cwd` is passed to `thread/resume` only when the worktree moved: Codex then appends an
+    ///   `<environment_context>` for the new cwd and runs later calls there. Absolute paths the
+    ///   model already wrote into earlier calls are history and stay as recorded.
+    struct ResumePlan: Sendable, Equatable {
+        let threadID: String
+        /// The call whose output the pause landed after.
+        let callID: String
+        /// Steps already durable in the turn; the first resumed tool call is step `stepIndex`.
+        let stepIndex: Int
+        let sourceWorktree: String
+        let destinationWorktree: String
+        /// The rollout as this host sees it, when it could be located and checked.
+        let rolloutPath: String?
+
+        /// The `cwd` for `thread/resume`; nil keeps the thread's recorded one.
+        var resumeCWD: String? {
+            sourceWorktree == destinationWorktree ? nil : destinationWorktree
+        }
+    }
+
+    /// Validate `checkpoint` against `spec`. When `rolloutPath` is readable here, the shipped
+    /// rollout is checked against the checkpoint (length, SHA-256 of the first `byteLength`
+    /// bytes, and that the call's output record is inside that prefix) so a wrong or truncated
+    /// ship is a typed error rather than a Codex `no rollout found` or a silent "aborted" call.
+    /// Bytes past `byteLength` are tolerated; shipping exactly `byteLength` is the sender's job
+    /// (a call that started after the boundary would resume as `"aborted"`).
+    static func resumePlan(
+        checkpoint: AgentStepCheckpoint, spec: ResumeSpec, rolloutPath: String?
+    ) throws -> ResumePlan {
+        guard checkpoint.backend == .codex else {
+            throw StepResumeError.wrongBackend(checkpoint.backend)
+        }
+        guard case .codexFunctionCallOutput(let callID) = checkpoint.native.boundary else {
+            throw StepResumeError.wrongBoundary
+        }
+        guard spec.backendSessionID == checkpoint.native.backendSessionID else {
+            throw StepResumeError.sessionMismatch(
+                checkpoint: checkpoint.native.backendSessionID, spec: spec.backendSessionID)
+        }
+        guard spec.prompt == nil || spec.prompt?.parts.isEmpty == true else {
+            throw StepResumeError.promptNotAllowed
+        }
+        guard !spec.fork else { throw StepResumeError.forkNotAllowed }
+        var checked: String?
+        if let rolloutPath {
+            guard let data = FileManager.default.contents(atPath: rolloutPath) else {
+                throw StepResumeError.rolloutMissing(path: rolloutPath)
+            }
+            checked = rolloutPath
+            if let length = checkpoint.native.byteLength {
+                guard UInt64(data.count) >= length else {
+                    throw StepResumeError.rolloutMismatch(path: rolloutPath)
+                }
+                let prefix = data.prefix(Int(length))
+                if let expected = checkpoint.native.sha256 {
+                    let digest = SHA256.hash(data: prefix).map { String(format: "%02x", $0) }
+                        .joined()
+                    guard digest == expected else {
+                        throw StepResumeError.rolloutMismatch(path: rolloutPath)
+                    }
+                }
+                let found = String(decoding: prefix, as: UTF8.self).split(separator: "\n")
+                    .contains { outputCallID(inRolloutLine: String($0)) == callID }
+                guard found else { throw StepResumeError.boundaryMissing(callID: callID) }
+            }
+        }
+        return ResumePlan(
+            threadID: checkpoint.native.backendSessionID, callID: callID,
+            stepIndex: checkpoint.stepIndex, sourceWorktree: checkpoint.worktree.path,
+            destinationWorktree: spec.worktree, rolloutPath: checked)
+    }
+
+    /// Where the checkpoint's rollout is on this host: `<CODEX_HOME>/<relativePath>`, with
+    /// `CODEX_HOME` from the container's env, else this process's (host runs), else `~/.codex`.
+    /// Nil when the checkpoint has no relative path or a containerized run names no home.
+    static func localRolloutPath(
+        checkpoint: AgentStepCheckpoint, spec: ResumeSpec,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String? {
+        guard let relative = checkpoint.native.relativePath else { return nil }
+        let home: String
+        if let named = spec.container?.env["CODEX_HOME"], !named.isEmpty {
+            home = named
+        } else if spec.container == nil {
+            if let named = environment["CODEX_HOME"], !named.isEmpty {
+                home = named
+            } else {
+                home = NSHomeDirectory() + "/.codex"
+            }
+        } else if let containerHome = spec.container?.env["HOME"], !containerHome.isEmpty {
+            home = containerHome + "/.codex"
+        } else {
+            return nil
+        }
+        return home + "/" + relative
+    }
+
     /// The per-run step state machine. Pure: the backend feeds it notifications and rollout lines
     /// and emits what it returns.
     struct Tracker: Sendable {
@@ -102,6 +209,13 @@ enum CodexStepBoundary {
         private(set) var parkedAfter: (callID: String, rolloutLength: UInt64)?
 
         init() {}
+
+        /// A resumed turn (A5): `completedSteps` calls are already durable, so the next tool
+        /// item continues the numbering.
+        init(resumingAfter completedSteps: Int) {
+            self.completedSteps = completedSteps
+            self.nextIndex = completedSteps
+        }
 
         /// A JSON-RPC notification: `item/started` for a tool item opens a step.
         mutating func notification(method: String, params: JSONValue) -> [AgentEvent.Kind] {

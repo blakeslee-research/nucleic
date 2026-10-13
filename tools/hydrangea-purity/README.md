@@ -3,11 +3,33 @@
 This checker implements the Swift-source boundary in
 [`HYDRANGEA_SDK_DESIGN.md` §10.9](../../hydrangea/docs/HYDRANGEA_SDK_DESIGN.md):
 Nucleic product vocabulary may not quietly become part of the standalone Hydrangea SDK. It scans
-identifiers and string-literal contents in every `*.swift` file under `hydrangea/Sources`, except
-the test-only `HydrangeaTestSupport` fixtures target, which is scanned with `hydrangea/Tests` under
-`--include-tests`. Line comments, nested block comments, and documentation comments are excluded. Matching is
+identifiers and string-literal contents in every `*.swift` file under `hydrangea/Sources` and
+`hydrangea/Plugins`, except the test-only `HydrangeaTestSupport` fixtures target, which is scanned
+with `hydrangea/Tests` under `--include-tests` (plugin tests live there as `HydrangeaPlugin*Tests`).
+Line comments, nested block comments, and documentation comments are excluded. Matching is
 case-insensitive. When stems overlap, the longest match wins; the design's `autoship` and
 `autoShip` spellings therefore form one matcher.
+
+## Plugin root (`hydrangea/Plugins`)
+
+Agent plugins (Claude, Codex, Grok, ACP) and their shared `HydrangeaPluginKit` live under
+`hydrangea/Plugins`
+([`HYDRANGEA_PLUGINS_A2_PLAN.md`](../../hydrangea/docs/HYDRANGEA_PLUGINS_A2_PLAN.md) §3.3). That root
+is scanned with the design stems **plus the brand word `nucleic`**, which is a gated stem for this
+root only: a plugin must work in a host with no Nucleic process, so the MCP server name, the
+interceptor environment names, install paths and user-facing denials arrive as host-supplied data and
+are never spelled by a plugin. Elsewhere the word is not a stem (`HydrangeaMesh` legitimately reads
+`NUCLEIC_CHANNEL`). Comments are excluded as usual, so prose may still say "Nucleic".
+
+There is no baseline allowance under `hydrangea/Plugins`: `baseline.json` carries no row for it, so any
+hit there prints as `UNCLASSIFIED` and fails `--strict-baseline` and `--mode fail`. The production
+baseline is unchanged by the root (178 hits, 8 of them `UNCLASSIFIED`, as before the root was added).
+
+The scan's own behavior is covered by a stdlib self-test:
+
+```sh
+python3 -B tools/hydrangea-purity/test_check.py
+```
 
 Run the Phase 1 warning gate from anywhere in the checkout:
 

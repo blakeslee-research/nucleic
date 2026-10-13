@@ -1,6 +1,7 @@
 # Backends become plugins (platform plan A2)
 
-Status: PLAN, 2026-10-09. Not started. Item A2 of
+Status: IN PROGRESS, 2026-10-12. P0, P1 and the first half of P2 (threading the host) are done; see
+[§5.4](#54-progress) for the tracker and [§6](#6-risks-and-owner-decisions) for the owner decisions. Item A2 of
 [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md#track-a-agent-runtime-in-the-sdk-needs-f2-staffed-first-alongside-b).
 Builds on A1 ([HYDRANGEA_RUNTIME_PORT.md](HYDRANGEA_RUNTIME_PORT.md), commit `bdc8d7269`).
 
@@ -616,6 +617,59 @@ type reference is behind a port. Ordering constraints follow the table.
 Rough size: P3 and P4 are L (about 5,000 lines moved, most of them verbatim). P5 is L across five
 commits. P6 and P8 are M. Everything else is S.
 
+### 5.4 Progress
+
+- [x] **P0 Scaffold and gate.** `hydrangea/Plugins/HydrangeaPluginKit` is declared in
+  `hydrangea/Package.swift` as an ordinary `.target(name:path:)` with `path: "Plugins/HydrangeaPluginKit"`,
+  one `.library` product, and a `HydrangeaPluginKitTests` test target (`path: "Tests/HydrangeaPluginKitTests"`).
+  The kit depends on `HydrangeaRuntime`, `HydrangeaProtocol` and `NIOCore`/`NIOPosix`/`NIOHTTP1`.
+  Per-backend plugin targets are **not** declared yet: SwiftPM rejects a target with no sources and git
+  does not track empty directories, so each of `HydrangeaPlugin{Claude,Codex,Grok,ACP}` is declared in
+  the slice that lands its first file (P9a–d); `hydrangea/Plugins/README.md` records the layout. The
+  purity gate scans `hydrangea/Plugins` with `nucleic` as a plugins-only stem
+  ([tools/hydrangea-purity](../../tools/hydrangea-purity/README.md)); the production baseline is
+  unchanged (178 hits, 8 `UNCLASSIFIED`), the kit has zero hits, and `tools/hydrangea-purity/test_check.py`
+  pins that a planted `orchestra*` identifier or a `nucleic` string under a temp `Plugins/` is reported.
+- [x] **P1 Kit primitives move.** `JSONRPCConnection` and `ControlSocketServer` (with
+  `ControlSocketLimitPolicy`, `ControlSocketRejectionResponse`, `ControlSocketRequest`,
+  `ControlSocketRequestBody`, `ControlSocketResponseWriter`, `ControlSocketKeepalive` and the two error
+  enums) are `git mv`'d into `HydrangeaPluginKit/{JSONRPC,Endpoint}` and made `public` (the two value
+  structs gained explicit public initializers). `ProtocolExports.swift` re-exports the kit, and the root
+  `Package.swift` lists `HydrangeaPluginKit` on `NucleicCore` and `NucleicCoreTests`. Their unit tests moved
+  to `HydrangeaPluginKitTests` and run on Linux. The debug-only counters (`debugConnectionCount`,
+  `debugKeepaliveEmissions`, `debugIsOutputWritable`) stay internal and are reached with `@testable`.
+- [~] **P2 Thread the host in** (first half; the lease contract is unchanged). All five backends take
+  `host: (any HydrangeaRuntimeHost)? = nil`; the factories in `NucleicApp.swift` and `NucleicHeadless.swift`
+  build **one** `NucleicRuntimeHost` over the shared `ApprovalServerRegistry` (the A1 follow-up) and hand
+  it to `AppStore(runtimeHost:)` and to every backend, so the store and its backends share one set of
+  adapters. Backends reach the lock system through the host's `HydrangeaEditGatePort`
+  (`resolveBackendEditGate`) at the raw-shell write check, the edit arbitration (Claude and Grok build,
+  whose texts the port reproduces exactly) and the git/gh observations. Deliberately **not** routed
+  yet, each for a stated reason:
+  - *approvals*: `NucleicApprovalBrokers` hands out one coordinator per session, but the store builds a
+    new backend for the same session at a context switch or compaction and shuts the old one down, which
+    cancels its outstanding approvals. A shared broker would let that cancel the new backend's waiters.
+    Routing waits for A3's broker ownership;
+  - *project-misroute*: the port's `checkScope(session:paths:)` has no `command:workdir:` form, which
+    every backend's Bash check uses. It needs an SDK edit-gate addition first;
+  - *Codex app-server and ACP file-change arbitration*: they pass the arbiter's optional
+    `denialNotice` through (a bare deny when it is nil), which `clearEdit`'s generic text would change;
+  - *command and shell observations*: `WorkspaceObservation.command`/`.shell` are a lossy view of the
+    report DTOs the coordinator consumes.
+- **Gotcha (found in P1): product-dependency conditions are package-wide.** SwiftPM's swiftbuild backend
+  (Xcode 27 default) narrows a package product dependency to the platforms of the narrowest declaration
+  anywhere in the *same package*. `HydrangeaProtocol` declared NIOCore/NIOPosix/NIOHTTP1 as
+  `.when(platforms: [.linux, .windows])`, so `HydrangeaPluginKit`'s unconditional NIO dependency was
+  dropped on macOS and its `import NIOCore` failed with "unable to resolve module dependency" (a bare
+  repro package builds; the native backend also builds, which is what hid it from Linux). Fix:
+  `.macOS` joined those three conditions in `hydrangea/Package.swift` (with a comment so nobody
+  re-narrows them). `NIOFoundationCompat`/`NIOWebSocket`/`NIOSSL`/`Crypto` stay linux+windows, so
+  `NIOClientFrameChannel`'s `canImport(NIOFoundationCompat)` gate still excludes it on macOS. Any future
+  plugin target that needs another NIO product on macOS must widen that product's condition the same way.
+- [ ] P3–P12: not started. Neither `GRDBMetadataStore`'s unknown-backend fallback (P9e) nor
+  `SessionController` needed a change for this slice: `SessionController` receives its backend from the
+  factory and never constructs one.
+
 ## 6. Risks and owner decisions
 
 ### Risks
@@ -654,6 +708,21 @@ commits. P6 and P8 are M. Everything else is S.
   revert is cheap.
 
 ### Decisions for the owner
+
+**Resolved by the owner, 2026-10-12.** The numbered options below keep their original wording; this
+block records what was chosen.
+
+| # | Decision | Chosen |
+|---|---|---|
+| 1 | Tool endpoint ownership | The MCP approval server stays app-side behind `NucleicToolEndpoint` for all of A2; its generic core moves into the SDK in D1, after C1. The endpoint **lease** contract is designed so an SDK-owned server can implement it later with no plugin change. Today (A1) a plugin hands `HydrangeaToolEndpointPort.lease` a `ToolEndpointRequest` (session, backend, placement, `PlatformToolGrants`, the typed `RunExtensions` bag) plus `ToolEndpointCallbacks` (permission prompt, pre-tool-use, shell-observed, all closures over SDK DTOs) and gets back a `ToolEndpointLease` of plain values (`token`, `url`, `mcpConfigJSON`, `tools: [AdvertisedTool]`, `hookEnv`); `release` and `skipToolCall` complete the port. Every input and output is a `Sendable` value or an SDK DTO; no plugin-visible type names `MCPApprovalServer`, `ApprovalServerRegistry`, a route path or a socket, and which server a lease lands on (a shared control-container server multiplexed by token, or a server of its own that the lease owns and stops) is decided inside `lease`. An SDK server therefore needs only to register the same three callbacks under a fresh token and fill the same struct. The §2.3 additions (`NativeToolRole`, `serverName`, `servers`, `skipped`, `tokenEnvVar`, `emit`/`cancelRun`, `resolveProcessStall`/`interruptTools`/`stopMonitors`) are additive data and port methods in the same style. One app-side seam to carry over: `NucleicWorkspaceExec.prepare` reaches the lease's concrete server (`NucleicToolEndpoint.server(forToken:)`) to bind a container's relayed control socket; an SDK endpoint pairs with an SDK workspace adapter the same way. **Approvals are the only SDK-provided tool; every other tool is host-registered** and arrives as data in `lease.tools`. |
+| 2 | `BackendID` openness | A registry keyed by the closed `BackendID` enum, no wire change. An id with no linked plugin resolves to the `UnavailableBackend` stub, which reports `"<id> is not installed on this host"`. The `GRDBMetadataStore` unknown-id fallback (`BackendID(rawValue:) ?? .claudeCode`, ~`:2611`) is fixed when the registry slice (P9e) reaches it, so a session naming an unlinked backend is kept and surfaced as unavailable instead of silently retargeted. The open-ID conversion stays deferred (§4.2). |
+| 3 | Brand-word purity | `nucleic` is a gated stem for `hydrangea/Plugins` only (not for `hydrangea/Sources`, which legitimately reads `NUCLEIC_CHANNEL`). Landed in P0. |
+| 4 | Provider login split (P10) | Moves with D1; optional for A2. "A2 done" does not require P10. |
+| 6 | `ContainerSpec` renames | `claudeHome*` → `agentHome*` in P6 (typealias accessors in the app). |
+| 7 | ACP target identity | One `HydrangeaPluginACP` serves its five `BackendID`s; the `GrokACP*` files are renamed `ACP*`. |
+
+Decision 5 (long-term home of the platform tools) was not part of this round and stays at its
+recommendation: `NucleicPlatformTools` is app-side in A2.
 
 1. **Tool endpoint ownership in A2.** *Recommended:* the MCP server stays app-side as the engine
    of `NucleicToolEndpoint` for all of A2. Its generic core moves to an SDK

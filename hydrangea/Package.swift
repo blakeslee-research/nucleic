@@ -37,21 +37,32 @@ let protocolTarget: Target = .target(
         .product(
             name: "Crypto", package: "swift-crypto",
             condition: .when(platforms: [.linux, .windows])),
+        // SwiftPM/swiftbuild narrows a package product dependency to the platforms of the *narrowest*
+        // declaration anywhere in the package, so a condition here is package-wide. NIOCore,
+        // NIOPosix and NIOHTTP1 also back `HydrangeaPluginKit`'s control-socket listener, which the
+        // macOS app links; with only [.linux, .windows] here the kit loses all three on macOS
+        // ("unable to resolve module dependency 'NIOCore'"). Keep `.macOS` on these three, and do
+        // not narrow them again. NIOFoundationCompat gets `.macOS` too: with NIOCore resolvable on
+        // macOS, `NIOClientFrameChannel` (gated by `canImport(NIOCore/NIOFoundationCompat/NIOPosix)`,
+        // which SwiftPM's shared module directory can satisfy without a link dependency) compiles
+        // and calls `ByteBuffer.readData`, so an executable that links HydrangeaProtocol without
+        // NucleicCore (nucleic-smoke, nucleic-punch-harness) needs the library on its link line.
+        // iOS stays out: none of these conditions name it.
         .product(
             name: "NIOCore", package: "swift-nio",
-            condition: .when(platforms: [.linux, .windows])),
+            condition: .when(platforms: [.macOS, .linux, .windows])),
         .product(
             name: "NIOPosix", package: "swift-nio",
-            condition: .when(platforms: [.linux, .windows])),
+            condition: .when(platforms: [.macOS, .linux, .windows])),
         .product(
             name: "NIOHTTP1", package: "swift-nio",
-            condition: .when(platforms: [.linux, .windows])),
+            condition: .when(platforms: [.macOS, .linux, .windows])),
         .product(
             name: "NIOWebSocket", package: "swift-nio",
             condition: .when(platforms: [.linux, .windows])),
         .product(
             name: "NIOFoundationCompat", package: "swift-nio",
-            condition: .when(platforms: [.linux, .windows])),
+            condition: .when(platforms: [.macOS, .linux, .windows])),
         .product(
             name: "NIOSSL", package: "swift-nio-ssl",
             condition: .when(platforms: [.linux, .windows])),
@@ -137,6 +148,22 @@ let runtimeTarget: Target = .target(
     name: "HydrangeaRuntime",
     dependencies: ["HydrangeaProtocol"])
 
+// The code every agent plugin shares (docs/HYDRANGEA_PLUGINS_A2_PLAN.md, platform plan A2). Plugins and
+// the kit live under `hydrangea/Plugins`, which the monorepo root also uses for a SwiftPM build-tool
+// plugin, so these are ordinary `.target`s with an explicit `path:`; they must never be `.plugin`s.
+// A plugin depends on this kit, `HydrangeaRuntime` and `HydrangeaProtocol`, and on nothing else (no
+// mesh, no node, no Nucleic module); tools/hydrangea-purity scans the directory. Per-backend plugin
+// targets are declared when their first source file lands (P9a–d): SwiftPM rejects an empty target.
+let pluginKitTarget: Target = .target(
+    name: "HydrangeaPluginKit",
+    dependencies: [
+        "HydrangeaRuntime", "HydrangeaProtocol",
+        .product(name: "NIOCore", package: "swift-nio"),
+        .product(name: "NIOPosix", package: "swift-nio"),
+        .product(name: "NIOHTTP1", package: "swift-nio"),
+    ],
+    path: "Plugins/HydrangeaPluginKit")
+
 // Shared test fixtures — in-memory channels, listeners and dialers, a scriptable host bridge,
 // polling — for the SDK's own test targets and the embedding monorepo's app tests. Test-only: no
 // production target may depend on it.
@@ -146,6 +173,22 @@ let testSupportTarget: Target = .target(
         "HydrangeaProtocol", "HydrangeaCore", "HydrangeaMesh", "HydrangeaContinuity",
         "HydrangeaRuntime",
     ])
+
+// The platform sources behind HydrangeaHostConditionSource (docs/HYDRANGEA_EVACUATION_B1_PLAN.md
+// §1.3): IOKit and ProcessInfo on macOS, sysfs and procfs on Linux, and an adapter for the
+// Windows broker's pushes. It depends on HydrangeaProtocol only, and HydrangeaNode does not
+// depend on it: the host builds the source and hands it to the node, which never polls the OS.
+let hostSensingTarget: Target = .target(
+    name: "HydrangeaHostSensing",
+    dependencies: ["HydrangeaProtocol"],
+    linkerSettings: [.linkedFramework("IOKit", .when(platforms: [.macOS]))])
+
+let pluginKitTestsTarget: Target = .testTarget(
+    name: "HydrangeaPluginKitTests",
+    dependencies: [
+        "HydrangeaPluginKit", "HydrangeaRuntime", "HydrangeaProtocol", "HydrangeaTestSupport",
+    ],
+    path: "Tests/HydrangeaPluginKitTests")
 
 let protocolTestsTarget: Target = .testTarget(
     name: "HydrangeaProtocolTests",
@@ -182,6 +225,10 @@ let hydrangeaNodeTestsTarget: Target = .testTarget(
     ],
     exclude: ["Fixtures", "Drills/Scenarios"])
 
+let hostSensingTestsTarget: Target = .testTarget(
+    name: "HydrangeaHostSensingTests",
+    dependencies: ["HydrangeaHostSensing", "HydrangeaProtocol"])
+
 let hydrangeaMirrorTestsTarget: Target = .testTarget(
     name: "HydrangeaMirrorTests",
     dependencies: ["HydrangeaMirror", "HydrangeaProtocol", "HydrangeaCore"])
@@ -210,6 +257,8 @@ let allProducts: [Product] = [
     .library(name: "HydrangeaRemoteProjection", targets: ["HydrangeaRemoteProjection"]),
     .library(name: "HydrangeaProjectionStore", targets: ["HydrangeaProjectionStore"]),
     .library(name: "HydrangeaRuntime", targets: ["HydrangeaRuntime"]),
+    .library(name: "HydrangeaPluginKit", targets: ["HydrangeaPluginKit"]),
+    .library(name: "HydrangeaHostSensing", targets: ["HydrangeaHostSensing"]),
     // Test-only fixtures (see `testSupportTarget`); never linked by a production target.
     .library(name: "HydrangeaTestSupport", targets: ["HydrangeaTestSupport"]),
 ]
@@ -226,6 +275,8 @@ let allTargets: [Target] = [
     remoteProjectionTarget,
     projectionStoreTarget,
     runtimeTarget,
+    pluginKitTarget,
+    hostSensingTarget,
     testSupportTarget,
     protocolTestsTarget,
     hydrangeaTestsTarget,
@@ -237,6 +288,8 @@ let allTargets: [Target] = [
     remoteProjectionTestsTarget,
     projectionStoreTestsTarget,
     runtimeTestsTarget,
+    pluginKitTestsTarget,
+    hostSensingTestsTarget,
 ] + (tailscaleKitAvailable
     ? [.binaryTarget(
         name: "TailscaleKit",

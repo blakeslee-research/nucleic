@@ -7,8 +7,8 @@ import Foundation
 ///
 /// A struct of references, so copies share state: a lease taken through one read of `toolEndpoint` is
 /// released through another, and every read of `approvals(for:)` for a session reaches the same broker.
-/// `AppStore` builds one at init (``AppStore/makeRuntimeHost(containerManager:claudeCredentialBroker:codexSubscriptionPlanProvider:conflictCoordinator:)``);
-/// nothing passes it to the backends until A2.
+/// The app and the headless entry point build one (``AppStore/makeRuntimeHost(containerManager:claudeCredentialBroker:codexSubscriptionPlanProvider:conflictCoordinator:approvalServers:)``)
+/// over the factory's shared registry and hand it to both `AppStore` and each backend (platform plan A2).
 public struct NucleicRuntimeHost: HydrangeaRuntimeHost {
     /// The per-session brokers; `approvals(for:)` reads through it.
     public let approvalBrokers: NucleicApprovalBrokers

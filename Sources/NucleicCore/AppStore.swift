@@ -4054,6 +4054,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             CodexAuthFile.currentSubscriptionPlanType()
         },
         now: @escaping @Sendable () -> Date = { Date() },
+        // The host the backend factory also captures, so the store and its backends share one set of
+        // adapters (`makeRuntimeHost` with the factory's approval-server registry). Absent (tests),
+        // the store composes its own.
+        runtimeHost: NucleicRuntimeHost? = nil,
         backendFactory: @escaping BackendFactory
     ) {
         // SDK git (snapshots, transfer, materialization) finds `git` the way the app's own runner
@@ -4139,7 +4143,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         self.grokCredentialBroker = grokCredentialBroker
         self.macVMManager = macVMManager
         self.conflictCoordinator = conflictCoordinator
-        self.runtimeHost = Self.makeRuntimeHost(
+        self.runtimeHost = runtimeHost ?? Self.makeRuntimeHost(
             containerManager: containerManager, claudeCredentialBroker: claudeCredentialBroker,
             codexSubscriptionPlanProvider: codexSubscriptionPlanProvider,
             conflictCoordinator: conflictCoordinator)
@@ -29086,7 +29090,11 @@ extension AppStore: SyncHostBridge {
     /// The tier-independent half of `MeshDispatchScorer.rank`'s eligibility (§3.1), mirrored here
     /// only to *explain* an empty ranking. It is never a prefilter: `rank` sees every candidate and
     /// makes the decision; this reads the same fields afterwards to say which half failed.
-    private func meshDispatchCandidateIsEligible(
+    ///
+    /// The three evacuation gates (B1: departing, low battery, strained) repeat `commonMisses`
+    /// over the presence's public fields. A card that carries none of those fields, from a peer
+    /// older than B1, fails none of them, exactly as in the scorer.
+    func meshDispatchCandidateIsEligible(
         _ candidate: MeshDispatchScorer.Candidate
     ) -> Bool {
         guard candidate.hostID != castOriginID, candidate.live,
@@ -29098,6 +29106,12 @@ extension AppStore: SyncHostBridge {
         else { return false }
         if let cap = candidate.presence.maxConcurrent,
            candidate.presence.activeSessionCount >= cap { return false }
+        if candidate.presence.departing != nil { return false }
+        if candidate.presence.powerSource == .battery,
+           candidate.presence.batteryBucket?.isLow ?? false { return false }
+        if candidate.presence.hostStrain.contains(where: HydrangeaHostStrain.known.contains) {
+            return false
+        }
         return true
     }
 

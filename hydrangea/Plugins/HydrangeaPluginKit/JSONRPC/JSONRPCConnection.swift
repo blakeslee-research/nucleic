@@ -1,12 +1,14 @@
 import Foundation
+import HydrangeaProtocol
+import HydrangeaRuntime
 
 /// A small JSON-RPC 2.0 client layered over a `ProcessHandle`'s stdio (ADAPTERS §0.2), shared by
 /// the two duplex-stdio backends:
 ///
-///  - **`codex app-server`** ([`CodexAppServerBackend`](Codex/CodexAppServerBackend.swift)) —
+///  - **`codex app-server`** (`CodexAppServerBackend`) —
 ///    `includeVersionHeader: false`: codex omits the `"jsonrpc":"2.0"` header on the wire (its
 ///    source-confirmed dialect — it neither emits nor requires it), so we match that exactly.
-///  - generic ACP agents ([`ACPBackend`](Grok/GrokACPBackend.swift)) —
+///  - generic ACP agents (`ACPBackend`) —
 ///    `includeVersionHeader: true`: the Agent Client Protocol is *standards* JSON-RPC 2.0, so the
 ///    header is present on every message.
 ///

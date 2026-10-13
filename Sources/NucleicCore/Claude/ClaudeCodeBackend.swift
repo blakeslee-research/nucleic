@@ -751,6 +751,14 @@ public actor ClaudeCodeBackend: AgentBackend {
     private let macVMManager: MacVMManager?
     /// Optional conflict coordinator used by the edit gate (internal project management).
     private let conflictCoordinator: ConflictCoordinator?
+    /// The composed runtime host this backend was constructed with (platform plan A2). `nil` in
+    /// tests and the spike. The edit gate is reached through its port when present.
+    private let host: (any HydrangeaRuntimeHost)?
+    /// The lock system as the SDK port: the host's gate when a host is threaded, else the coordinator
+    /// wired at init (which conforms to the port itself).
+    private var editGate: (any HydrangeaEditGatePort)? {
+        resolveBackendEditGate(host: host, coordinator: conflictCoordinator)
+    }
     /// Optional provider for Nucleic's mediated Claude subscription access token, refreshed on
     /// demand. A HOST-run turn (no container) would otherwise let `claude` read its OWN credential
     /// store (the macOS Keychain / `~/.claude`), which is NOT the login the user signed into through
@@ -854,6 +862,8 @@ public actor ClaudeCodeBackend: AgentBackend {
     private var stepPauseWaiter: CheckedContinuation<AgentStepCheckpoint, Error>?
     /// The checkpoint of a run that ended parked on a `defer`; such a run emits no `runFinished`.
     private var stepCheckpoint: AgentStepCheckpoint?
+    /// A5: the deferred call a `resume(at:spec:)` run is continuing, consumed by the first hook.
+    private var stepResume: ClaudeStepBoundary.ResumePlan?
     /// The `0600` `--settings` file carrying the hook (it names the bearer token).
     private var stepHookSettingsFilePath: String?
     /// True once the agent's first stdout line reaches the decode loop. The containerized spawn
@@ -1073,7 +1083,8 @@ public actor ClaudeCodeBackend: AgentBackend {
         macVMManager: MacVMManager? = nil,
         conflictCoordinator: ConflictCoordinator? = nil,
         approvalServerRegistry: ApprovalServerRegistry? = nil,
-        oauthTokenProvider: (@Sendable () async -> String?)? = nil
+        oauthTokenProvider: (@Sendable () async -> String?)? = nil,
+        host: (any HydrangeaRuntimeHost)? = nil
     ) {
         self.configuration = configuration
         self.processHost = processHost
@@ -1082,6 +1093,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         self.containerManager = containerManager
         self.macVMManager = macVMManager
         self.conflictCoordinator = conflictCoordinator
+        self.host = host
         self.approvalServerRegistry = approvalServerRegistry
         self.oauthTokenProvider = oauthTokenProvider
     }
@@ -2779,11 +2791,58 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// One PreToolUse hook call: emit the step events it implies and answer proceed or `defer`.
     private func handleStepHook(_ call: ClaudeStepBoundary.HookCall) -> ClaudeStepBoundary.HookAnswer {
         guard var tracker = stepTracker else { return .proceed }
+        // A5: the first hook of a resumed run is the CLI re-firing the deferred call. Continue the
+        // step numbering from the checkpoint and, if the worktree moved, rewrite its paths.
+        var resumedAnswer: ClaudeStepBoundary.HookAnswer?
+        if let plan = stepResume {
+            stepResume = nil
+            tracker = ClaudeStepBoundary.Tracker(resumingAfter: plan.stepIndex)
+            resumedAnswer = plan.hookAnswer(for: call)
+        }
         let (events, answer) = tracker.preToolUse(
             call, transcriptLength: ClaudeStepBoundary.fileLength(call.transcriptPath))
         stepTracker = tracker
         for kind in events { emit(kind, nativeType: "PreToolUse") }
-        return answer
+        // A pause armed in the meantime still wins: it parks in front of this very call.
+        return answer == .deferCall ? answer : (resumedAnswer ?? answer)
+    }
+
+    // MARK: - A5 resume at a step checkpoint
+
+    /// Continue the turn a checkpoint paused: `claude -p --resume <id>` with no prompt. See
+    /// `ClaudeStepBoundary.ResumePlan` for how the checkpoint maps onto the CLI.
+    public nonisolated func resume(at checkpoint: AgentStepCheckpoint, spec: ResumeSpec)
+        -> AsyncThrowingStream<AgentEvent, Error>
+    {
+        guard configuration.stepBoundaries else {
+            return ClaudeStepBoundary.failedStream(
+                BackendError.unsupported("Claude step boundaries are off for this backend"))
+        }
+        let plan: ClaudeStepBoundary.ResumePlan
+        do {
+            plan = try ClaudeStepBoundary.resumePlan(
+                checkpoint: checkpoint, spec: spec,
+                transcriptPath: ClaudeStepBoundary.localTranscriptPath(
+                    checkpoint: checkpoint, spec: spec))
+        } catch {
+            return ClaudeStepBoundary.failedStream(error)
+        }
+        let run = Self.runSpec(forResume: spec)
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                await self.runStepResume(plan: plan, run: run, continuation: continuation)
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    private func runStepResume(
+        plan: ClaudeStepBoundary.ResumePlan, run: RunSpec,
+        continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation
+    ) async {
+        stepResume = plan
+        await runLoop(run: run, resumeArgs: plan.arguments, continuation: continuation)
+        stepResume = nil
     }
 
     /// The turn's `result` line: close the open step, and when the turn ended on our `defer`,
@@ -3147,17 +3206,17 @@ public actor ClaudeCodeBackend: AgentBackend {
             // Without a coordinator (tests / early startup) there is no lock to take, so the
             // unlockable-target refusal is all that's left — it is a rule about the command, not
             // about contention, and must not fail open with the arbitration.
-            let clearance: ShellWriteClearance
-            if let conflictCoordinator {
-                clearance = await conflictCoordinator.arbitrateShellWrites(
-                    sessionID: sessionID ?? SessionID(rawValue: "unknown"), command: command,
-                    workdir: agentShellWorkdir, toolUseID: call.toolUseID)
+            let clearance: EditClearance
+            if let editGate {
+                clearance = await editGate.clearShellWrites(
+                    session: sessionID ?? SessionID(rawValue: "unknown"), command: command,
+                    workdir: agentShellWorkdir, toolCallID: call.toolUseID)
             } else if let reason = WorktreeMutationGuard.denialReason(command: command) {
-                clearance = .deny(reason)
+                clearance = .deny(reason: reason)
             } else {
                 clearance = .clear
             }
-            if case .deny(let reason) = clearance { return .deny(message: reason) }
+            if let reason = clearance.denialReason { return .deny(message: reason) }
         }
 
         // Conflict pre-check (internal project management): edit-class tools are routed here
@@ -3165,48 +3224,27 @@ public actor ClaudeCodeBackend: AgentBackend {
         // overlaps another active agent's work. Runs ahead of the always-rule cache so an
         // "always allow" rule can't slip a conflicting edit past.
         let editPaths = RiskClassifier.editedPaths(toolName: call.toolName, input: call.input)
-        if let conflictCoordinator, !editPaths.isEmpty {
+        if let editGate, !editPaths.isEmpty {
             // Arbitrate EVERY edit-class call so each touched file acquires its own lock — not
             // just the first edit of the turn. (A prior per-turn `conflictOverridden` latch
             // suppressed arbitration after the first grant, leaving every later file unlocked
             // and free for a parallel session to edit, which surfaced as autoship merge
             // conflicts.) Re-arbitrating is cheap: a file this session already holds re-grants
             // instantly via the LockManager fast-path, and a contended file correctly blocks.
-            let outcome = await conflictCoordinator.arbitrate(
-                sessionID: sessionID ?? SessionID(rawValue: "unknown"), task: "", files: editPaths,
-                toolUseID: call.toolUseID)
-            switch outcome.resolution {
-            // A refusal that carries its own notice states a specific reason (an Orchestra worker
-            // reaching outside its assigned file scope, LOCKING §11.3; an update-on-grant merge
-            // conflict, §4.5) — prefer it over the generic contention text, which would send the
-            // agent looking for a conflict that isn't there.
             //
-            // Neither branch below tells the agent to *stop*: real contention never reaches here
-            // (`acquire` parks the call until the holder's work lands, which is the behavior we
-            // want), so these two only fire on a user's own decision. A "stop now" is a directive
-            // the agent obeys literally, ending a turn that could still do the rest of its work.
-            case .deferred:
-                if let notice = outcome.denialNotice { return .deny(message: notice) }
-                return .deny(message:
-                    "This edit was not applied: it overlaps work another active Nucleic agent has "
-                        + "in progress, and the user filed it on Nucleic's to-do list to be handled "
-                        + "later. Leave these files as they are and carry on with the rest of your "
-                        + "task, then tell the user this edit was deferred.")
-            case .cancelled:
-                if let notice = outcome.denialNotice { return .deny(message: notice) }
-                return .deny(message:
-                    "This edit was not applied: it overlaps work another active Nucleic agent has "
-                        + "in progress, and the user declined it. Leave these files as they are and "
-                        + "carry on with the rest of your task, then tell the user this edit was "
-                        + "declined.")
-            case .proceed, .noConflict:
-                // Lock granted (or nothing to lock). If update-on-grant pulled a parent change into a
-                // file this edit targets, block THIS edit once with the re-ground notice (the scoped
-                // diff) so the agent re-issues against fresh content; the lock is held, so the retry
-                // re-grants instantly (no merge) and proceeds (LOCKING §4.5). Otherwise let it through.
-                if let notice = outcome.refreshNotice { return .deny(message: notice) }
-                break
-            }
+            // The port maps the arbitration outcome to the agent-facing refusal. A refusal that
+            // carries its own notice states a specific reason (an Orchestra worker reaching outside
+            // its assigned file scope, LOCKING §11.3; an update-on-grant merge conflict, §4.5) and
+            // beats the generic contention text. Neither generic refusal tells the agent to *stop*:
+            // real contention never reaches here (`acquire` parks the call until the holder's work
+            // lands), so they fire only on a user's own decision, and a "stop now" is a directive the
+            // agent obeys literally. A granted lock whose update-on-grant pulled a parent change
+            // into a targeted file blocks THIS edit once with the re-ground notice (LOCKING §4.5);
+            // the lock is held, so the retry re-grants instantly and proceeds.
+            let clearance = await editGate.clearEdit(
+                session: sessionID ?? SessionID(rawValue: "unknown"), task: "", files: editPaths,
+                toolCallID: call.toolUseID)
+            if let reason = clearance.denialReason { return .deny(message: reason) }
         }
 
         // `AskUserQuestion` and `ExitPlanMode` collect deliberate user decisions rather than
@@ -6172,9 +6210,8 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// system) and recording an agent-performed merge as an autoship ship. Best-effort: dropped
     /// when there's no coordinator (pipeline tests).
     private func handleGitReport(_ call: MCPApprovalServer.GitReportCall) async {
-        guard let sessionID, let conflictCoordinator else { return }
-        await conflictCoordinator.observeGitOp(
-            sessionID: sessionID, argv: call.argv, exitCode: call.exitCode)
+        guard let sessionID, let editGate else { return }
+        await editGate.observe(.gitOp(argv: call.argv, exitCode: call.exitCode), session: sessionID)
     }
 
     /// Forward a ground-truth `gh` action reported by the in-container interceptor shim to the host
@@ -6182,9 +6219,8 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// the agentic GitHub action (open/merge a PR, cut a release, …) in the Control activity feed.
     /// Best-effort: dropped when there's no coordinator (pipeline tests).
     private func handleGhReport(_ call: MCPApprovalServer.GhReportCall) async {
-        guard let sessionID, let conflictCoordinator else { return }
-        await conflictCoordinator.observeGhOp(
-            sessionID: sessionID, argv: call.argv, exitCode: call.exitCode)
+        guard let sessionID, let editGate else { return }
+        await editGate.observe(.ghOp(argv: call.argv, exitCode: call.exitCode), session: sessionID)
     }
 
     /// Decide whether the in-container `gh` shim may publish this command — the *blocking* seam

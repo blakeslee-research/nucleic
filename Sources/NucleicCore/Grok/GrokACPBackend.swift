@@ -70,6 +70,13 @@ public actor ACPBackend: AgentBackend {
     /// Optional conflict coordinator. When set, edit-class permission requests are arbitrated so
     /// ACP sessions join the lock system + Nucleic Control autoship, exactly like Claude.
     private let conflictCoordinator: ConflictCoordinator?
+    /// The composed runtime host this backend was constructed with (platform plan A2); `nil` in
+    /// tests. The raw-shell lock check and the git/gh observations reach the lock system through its
+    /// edit-gate port.
+    private let host: (any HydrangeaRuntimeHost)?
+    private var editGate: (any HydrangeaEditGatePort)? {
+        resolveBackendEditGate(host: host, coordinator: conflictCoordinator)
+    }
     /// Optional sandbox orchestrator. When set and a run carries a vsock control container, the
     /// agent execs inside it (stdio over vsock) instead of on the host — the same per-family control
     /// container isolation Claude gets. `nil` → always host.
@@ -133,12 +140,14 @@ public actor ACPBackend: AgentBackend {
         containerManager: ContainerManager? = nil,
         macVMManager: MacVMManager? = nil,
         approvalServer: MCPApprovalServer = MCPApprovalServer(),
-        approvalServerRegistry: ApprovalServerRegistry? = nil
+        approvalServerRegistry: ApprovalServerRegistry? = nil,
+        host: (any HydrangeaRuntimeHost)? = nil
     ) {
         self.configuration = configuration
         self.processHost = processHost
         self.approvals = approvals
         self.conflictCoordinator = conflictCoordinator
+        self.host = host
         self.approvalServerRegistry = approvalServerRegistry
         self.containerManager = containerManager
         self.hostApprovalServer = approvalServer
@@ -146,7 +155,8 @@ public actor ACPBackend: AgentBackend {
             processHost: processHost, approvals: approvals,
             containerManager: containerManager, macVMManager: macVMManager,
             conflictCoordinator: conflictCoordinator,
-            approvalServerRegistry: approvalServerRegistry)
+            approvalServerRegistry: approvalServerRegistry,
+            host: host)
     }
 
     // MARK: - AgentBackend
@@ -760,16 +770,14 @@ public actor ACPBackend: AgentBackend {
     /// Forward a ground-truth git op reported by the in-container `git` shim to the conflict
     /// coordinator (locks + autoship), the same seam Claude's interceptor uses. Best-effort.
     private func handleGitReport(_ call: MCPApprovalServer.GitReportCall) async {
-        guard let sessionID, let conflictCoordinator else { return }
-        await conflictCoordinator.observeGitOp(
-            sessionID: sessionID, argv: call.argv, exitCode: call.exitCode)
+        guard let sessionID, let editGate else { return }
+        await editGate.observe(.gitOp(argv: call.argv, exitCode: call.exitCode), session: sessionID)
     }
 
     /// Forward a ground-truth `gh` action (PR/release/API) reported by the in-container `gh` shim.
     private func handleGhReport(_ call: MCPApprovalServer.GhReportCall) async {
-        guard let sessionID, let conflictCoordinator else { return }
-        await conflictCoordinator.observeGhOp(
-            sessionID: sessionID, argv: call.argv, exitCode: call.exitCode)
+        guard let sessionID, let editGate else { return }
+        await editGate.observe(.ghOp(argv: call.argv, exitCode: call.exitCode), session: sessionID)
     }
 
     /// Decide whether the in-container `gh` shim may publish this command — the *blocking* seam
@@ -921,17 +929,17 @@ public actor ACPBackend: AgentBackend {
         // trunk after; only a target too dynamic to name is still denied. The residue-capture
         // backstop covers anything that doesn't surface a permission request.
         if toolName == "Bash", let command = input["command"]?.stringValue {
-            let clearance: ShellWriteClearance
-            if let conflictCoordinator {
-                clearance = await conflictCoordinator.arbitrateShellWrites(
-                    sessionID: sessionID ?? SessionID(rawValue: "unknown"), command: command,
-                    workdir: agentShellWorkdir, toolUseID: toolCallID)
+            let clearance: EditClearance
+            if let editGate {
+                clearance = await editGate.clearShellWrites(
+                    session: sessionID ?? SessionID(rawValue: "unknown"), command: command,
+                    workdir: agentShellWorkdir, toolCallID: toolCallID)
             } else if let denial = WorktreeMutationGuard.denialReason(command: command) {
-                clearance = .deny(denial)
+                clearance = .deny(reason: denial)
             } else {
                 clearance = .clear
             }
-            if case .deny(let reason) = clearance {
+            if let reason = clearance.denialReason {
                 await reply(.deny(reason: reason))
                 return
             }
