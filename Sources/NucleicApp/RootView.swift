@@ -37,7 +37,6 @@ struct RootView: View {
     @State private var deletingProject: Project?
     /// The sidebar session row whose "Rename" alert is open (nil = none), plus its draft text.
     @State private var renamingSession: SessionSummary?
-    @State private var renameSessionDraft = ""
     /// The project whose "Convert to Nucleic Control…" sheet is open (nil = none).
     @State private var convertingProject: Project?
     /// Global panel-layout state (left/right/bottom panels around the chat), shared
@@ -462,18 +461,14 @@ struct RootView: View {
                 renamingProject = nil
             }
         }
-        .alert("Rename chat", isPresented: .init(
-            get: { renamingSession != nil },
-            set: { if !$0 { renamingSession = nil } })
-        ) {
-            TextField("Name", text: $renameSessionDraft)
-            Button("Cancel", role: .cancel) { renamingSession = nil }
-            Button("Rename") {
-                if let summary = renamingSession {
-                    Task { await store.renameSession(summary, to: renameSessionDraft) }
-                }
-                renamingSession = nil
-            }
+        .sheet(item: $renamingSession) { summary in
+            RenameChatSheet(
+                initialTitle: summary.title,
+                onRename: { title in
+                    Task { await store.renameSession(summary, to: title) }
+                    renamingSession = nil
+                },
+                onCancel: { renamingSession = nil })
         }
         .confirmationDialog(
             "Delete “\(deletingProject?.name ?? "")”?",
@@ -1530,7 +1525,6 @@ struct RootView: View {
                     }
                     Button("Rename…", systemImage: "pencil") {
                         afterContextMenuDismissal {
-                            renameSessionDraft = summary.title
                             renamingSession = summary
                         }
                     }

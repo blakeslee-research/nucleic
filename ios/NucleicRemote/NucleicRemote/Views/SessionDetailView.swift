@@ -35,7 +35,6 @@ struct SessionDetailView: View {
     @State private var attachments: [StagedAttachment] = []
     @State private var attachmentsOverflowed = false
     @State private var showRename = false
-    @State private var renameDraft = ""
     @State private var showIntegrate = false
     @State private var showDiscard = false
     // Bumped on send to jump the transcript to the bottom, even if the user had scrolled up to
@@ -174,10 +173,10 @@ struct SessionDetailView: View {
                         PullRequestSheet(pullRequest: pullRequest)
                     }
                 }
-                .alert("Rename chat", isPresented: $showRename) {
-                    TextField("Title", text: $renameDraft)
-                    Button("Cancel", role: .cancel) {}
-                    Button("Rename") { store.renameSession(sessionID, to: renameDraft) }
+                .sheet(isPresented: $showRename) {
+                    RenameChatSheet(initialTitle: summary?.title ?? "") { title in
+                        store.renameSession(sessionID, to: title)
+                    }
                 }
                 .confirmationDialog("Integrate this branch", isPresented: $showIntegrate, titleVisibility: .visible) {
                     Button("Merge") { store.integrate(sessionID, .merge) }
@@ -599,7 +598,7 @@ struct SessionDetailView: View {
                 Label("Mark Done", systemImage: "checkmark.circle")
             }
         }
-        Button { renameDraft = summary.title; showRename = true } label: {
+        Button { showRename = true } label: {
             Label("Rename", systemImage: "pencil")
         }
         Button { store.setFavorite(sessionID, !summary.favorite) } label: {
