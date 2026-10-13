@@ -9327,6 +9327,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                         await controller?.note(
                             "\(NoteEvent.autoshipPrefix) committed changes", icon: "checkmark.circle")
                     },
+                    onKeptOut: { [weak controller] paths in
+                        await controller?.note(Self.keptOutNote(paths), icon: "eye.slash")
+                    },
                     onStash: { [weak controller] in
                         await controller?.note(
                             "\(NoteEvent.autoshipPrefix) set aside local changes in \(target) before merging",
@@ -9399,6 +9402,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 onCommit: { [weak controller] in
                     await controller?.note(
                         "\(NoteEvent.autoshipPrefix) committed changes", icon: "checkmark.circle")
+                },
+                onKeptOut: { [weak controller] paths in
+                    await controller?.note(Self.keptOutNote(paths), icon: "eye.slash")
                 })
             switch outcome {
             case .pushed(let remote, let branch, let commit):
@@ -9414,6 +9420,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         } catch {
             return .failed("\(error)")
         }
+    }
+
+    /// The transcript note for files autoship left out of a ship (`ShipExclusion`): they stay in
+    /// the chat's checkout, uncommitted, and a manual Integrate still lands them if they're wanted.
+    nonisolated static func keptOutNote(_ paths: [String]) -> String {
+        let list = paths.prefix(5).joined(separator: ", ")
+        let more = paths.count > 5 ? " and \(paths.count - 5) more" : ""
+        return "\(NoteEvent.autoshipPrefix) kept \(paths.count == 1 ? "1 file" : "\(paths.count) files") "
+            + "out of the branch (build output or local-only files): \(list)\(more). "
+            + "They stay in this chat's checkout, uncommitted."
     }
 
     /// Land a finished worker's edits in the chat that spawned it, and report what happened in one
