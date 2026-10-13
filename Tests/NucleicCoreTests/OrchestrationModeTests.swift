@@ -243,6 +243,18 @@ struct OrchestrationModeTests {
         #expect(consent.contains("no workers remain running"))
     }
 
+    /// Re-binding a worker grows a chat that already holds its whole task, so even a same-task
+    /// re-bind needs a strong reason; a freshly briefed worker is the default follow-up.
+    @Test func consentDiscouragesRebindingWithoutStrongReason() {
+        let consent = OrchestrationMode.consentPrompt.lowercased()
+        #expect(consent.contains("only with a strong, specific reason"))
+        #expect(consent.contains("context limit"))
+        #expect(consent.contains("the default for any follow-up, including one on the same task, is a fresh worker"))
+        #expect(consent.contains("do not re-bind the same worker again and again"))
+        // The old wording offered routine follow-ups as a reason to re-bind.
+        #expect(!consent.contains("its patch broke the build"))
+    }
+
     // MARK: - Plan parsing (the orchestrator's structured output)
 
     /// The plan tool's input schema is the structured-output contract, so parsing must be forgiving
