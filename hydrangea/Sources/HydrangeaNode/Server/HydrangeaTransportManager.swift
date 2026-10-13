@@ -389,6 +389,10 @@ final class HydrangeaTransportManager: @unchecked Sendable {
     private let retirementLock = NSLock()
     private var retired = false
     private var rendezvousPublisher: HydrangeaRendezvousPublisher?
+    /// Per-path heartbeat samples (platform plan B4). `PeerClient.setPathHeartbeat` fills it from
+    /// live pong timing on LAN connections; the low-latency tier reads it through
+    /// `pathEvidence(localPower:peerPower:)`.
+    let pathHeartbeats = PathHeartbeatHub()
 
     private init(
         listener: any SyncListener,
@@ -607,6 +611,16 @@ final class HydrangeaTransportManager: @unchecked Sendable {
 
     func networkPathChanged() {
         relayListener?.networkPathChanged()
+    }
+
+    /// Drains the heartbeat samples into per-path evidence. AC status comes from the two ends'
+    /// presence `powerSource`; nil from either closure means that end is not known to be on AC.
+    func pathEvidence(
+        localPower: HydrangeaPowerSource?,
+        peerPower: (String) -> HydrangeaPowerSource?
+    ) -> [HydrangeaPathEvidence] {
+        HydrangeaPathEvidence.drain(
+            pathHeartbeats, localPower: localPower, peerPower: peerPower)
     }
 
     func healthRows(now: Date) -> [HydrangeaTransportHealthRow] {

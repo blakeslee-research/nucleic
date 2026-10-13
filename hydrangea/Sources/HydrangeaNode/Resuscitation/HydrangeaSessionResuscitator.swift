@@ -19,6 +19,10 @@ public enum HydrangeaResuscitationError: Error, Sendable, Equatable {
     case noCodeSource
     /// The shards exist on peers this Mac can only reach over a direct link.
     case needsDirectLink
+    /// The candidate's ownership was superseded while reconstruction was in progress.
+    case ownershipChanged
+    /// Automatic reconstruction refuses unsafe paths or a stale/non-owner candidate envelope.
+    case invalidCandidate
 }
 
 /// What a resuscitation reads and writes outside the node's ports: each a thin seam over an
@@ -112,8 +116,53 @@ public actor HydrangeaSessionResuscitator {
         return try await run(candidate)
     }
 
+    /// What convinced the monitor the owner is gone. The manual gate and the general tier need the
+    /// relay to confirm the host's absence at the start and again before activation. The
+    /// low-latency tier acts on a qualified direct path falling silent, which the relay cannot
+    /// confirm in time (it keeps a dead socket for its ping timeout), so it skips that check; the
+    /// monitor's final validation re-checks the heartbeat instead, and the owner fence settles
+    /// any false positive (decision 7).
+    public enum OwnerEvidence: Sendable, Equatable {
+        case relayAbsence
+        case heartbeatSilence
+    }
+
+    /// Automatic mode requires an atomic fence+activation port. The monitor's final validation
+    /// runs after reconstruction and before that transaction, never bypassing the manual gate.
+    /// Reconstruction ports acquire their own project-then-session leases. Do not wrap the whole
+    /// restore in a session lease: that inverts the order and nests non-reentrant writer claims.
+    /// The node's claim authority is held only across final validation and CAS activation.
+    public func resuscitateAutomatically(
+        _ candidate: HydrangeaResuscitationCandidate,
+        activation: any HydrangeaResuscitationActivationPersistence,
+        claimAuthority: HydrangeaTransferClaimAuthority? = nil,
+        ownerEvidence: OwnerEvidence = .relayAbsence,
+        validate: @escaping @Sendable () async throws -> Void
+    ) async throws -> TransferDestinationActivation {
+        let id = candidate.sessionID
+        let slug = candidate.summary.branch.hasPrefix("nucleic/")
+            ? String(candidate.summary.branch.dropFirst("nucleic/".count)) : id.rawValue
+        guard SessionTransferImporter.isSafePathComponent(id.rawValue),
+              SessionTransferImporter.isSafePathComponent(slug),
+              candidate.summary.ownership == candidate.ownership,
+              candidate.summary.movedTo == nil, !candidate.summary.archived else {
+            throw HydrangeaResuscitationError.invalidCandidate
+        }
+        guard !running.contains(id) else { throw HydrangeaResuscitationError.alreadyRunning }
+        running.insert(id)
+        defer { running.remove(id) }
+        try await validate()
+        return try await run(candidate, automaticActivation: activation,
+                             claimAuthority: claimAuthority, ownerEvidence: ownerEvidence,
+                             validate: validate)
+    }
+
     private func run(
-        _ candidate: HydrangeaResuscitationCandidate
+        _ candidate: HydrangeaResuscitationCandidate,
+        automaticActivation: (any HydrangeaResuscitationActivationPersistence)? = nil,
+        claimAuthority: HydrangeaTransferClaimAuthority? = nil,
+        ownerEvidence: OwnerEvidence = .relayAbsence,
+        validate: (@Sendable () async throws -> Void)? = nil
     ) async throws -> TransferDestinationActivation {
         let summary = candidate.summary
         let id = candidate.sessionID
@@ -124,8 +173,11 @@ public actor HydrangeaSessionResuscitator {
         if try await ownership.sessionOwnership(id: id)?.ownerDeviceID == localDeviceID {
             throw HydrangeaResuscitationError.alreadyHere
         }
-        try await requireOwnerGone(owner)
+        if ownerEvidence == .relayAbsence { try await requireOwnerGone(owner) }
         guard let mirror = await environment.mirroredTranscript(id) else {
+            throw HydrangeaResuscitationError.noMirroredTranscript
+        }
+        if automaticActivation != nil, mirror.heldSeq < summary.lastSeq {
             throw HydrangeaResuscitationError.noMirroredTranscript
         }
         let projectID = ProjectID(rawValue: summary.projectID)
@@ -146,6 +198,10 @@ public actor HydrangeaSessionResuscitator {
             .appendingPathComponent(id.rawValue, isDirectory: true)
         let transcriptURL = transcriptDir.appendingPathComponent("transcript.jsonl")
         let mirroredHeader = try TransferTranscriptHeader.read(from: mirror.url)
+        if automaticActivation != nil,
+           let epoch = summary.revertEpoch, epoch != (mirroredHeader.revertEpoch ?? 0) {
+            throw HydrangeaResuscitationError.noMirroredTranscript
+        }
 
         func staged(
             _ worktree: TransferStagedWorktree, _ native: NativeRestore = NativeRestore()
@@ -162,6 +218,22 @@ public actor HydrangeaSessionResuscitator {
             try await delegate.discardTransferredSession(TransferDestinationDiscard(
                 manifest: manifest, reason: .staleStaging, discardedAt: environment.now()))
         }
+        func discardUncommitted(_ manifest: TransferStagedSessionManifest, leaseHeld: Bool = false) async {
+            guard automaticActivation != nil else { try? await discard(manifest); return }
+            var cleanupLease: HydrangeaExclusiveSessionLease?
+            do {
+                if !leaseHeld {
+                    cleanupLease = try await claimAuthority?.acquireExclusiveSessionLease(
+                        sessionID: id, reason: "resuscitation-discard")
+                }
+                // Session-derived paths may now belong to a transfer that landed locally.
+                // A failed read is fail-closed too: the storage failure could be post-commit.
+                if try await ownership.sessionOwnership(id: id)?.ownerDeviceID != localDeviceID {
+                    try? await discard(manifest)
+                }
+            } catch { /* Keep files if a transfer holds the lane or ownership is unknown. */ }
+            if let cleanupLease { await claimAuthority?.releaseExclusiveSessionLease(cleanupLease) }
+        }
 
         // A crashed earlier attempt left files and no row; clear them the way a transfer does.
         let provisional = TransferStagedWorktree(
@@ -177,6 +249,11 @@ public actor HydrangeaSessionResuscitator {
             branch: summary.branch, at: worktreeURL)
         var native = NativeRestore()
         do {
+            if automaticActivation != nil,
+               let current = try await ownership.sessionOwnership(id: id),
+               current != candidate.ownership {
+                throw HydrangeaResuscitationError.ownershipChanged
+            }
             try FileManager.default.createDirectory(
                 at: transcriptDir, withIntermediateDirectories: true)
             try? FileManager.default.removeItem(at: transcriptURL)
@@ -191,10 +268,10 @@ public actor HydrangeaSessionResuscitator {
             ).rewriteFile(at: transcriptURL)
 
             // The restore can take minutes: the owner may have come back meanwhile.
-            try await requireOwnerGone(owner)
+            if automaticActivation == nil { try await requireOwnerGone(owner) }
         } catch {
             // Nothing is committed yet: leave no half-built session behind.
-            try? await discard(staged(worktree, native))
+            await discardUncommitted(staged(worktree, native))
             throw error
         }
 
@@ -202,7 +279,30 @@ public actor HydrangeaSessionResuscitator {
             manifest: staged(worktree, native),
             // Whatever turn the owner was in died with it; the session waits for the user.
             status: .awaitingInput, activatedAt: environment.now())
-        try await persistence.activateDestination(activation)
+        if let automaticActivation {
+            var lease: HydrangeaExclusiveSessionLease?
+            do {
+                lease = try await claimAuthority?.acquireExclusiveSessionLease(
+                    sessionID: id, reason: "resuscitation-activation")
+                try Task.checkCancellation()
+                if ownerEvidence == .relayAbsence { try await requireOwnerGone(owner) }
+                try await validate?()
+                guard candidate.ownership.generation < UInt64.max else {
+                    throw HydrangeaResuscitationError.ownershipChanged
+                }
+                let claim = SessionOwnership.claim(by: localDeviceID, over: candidate.ownership)
+                guard try await automaticActivation.activateResuscitation(
+                    activation, expectedOwner: candidate.ownership, claimingOwner: claim)
+                else { throw HydrangeaResuscitationError.ownershipChanged }
+            } catch {
+                await discardUncommitted(staged(worktree, native), leaseHeld: lease != nil)
+                if let lease { await claimAuthority?.releaseExclusiveSessionLease(lease) }
+                throw error
+            }
+            if let lease { await claimAuthority?.releaseExclusiveSessionLease(lease) }
+        } else {
+            try await persistence.activateDestination(activation)
+        }
         await delegate.activateTransferredSession(activation)
         return activation
     }

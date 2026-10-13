@@ -399,6 +399,8 @@ public actor PeerClient {
     /// One Relay pass consumes the suppression and proceeds directly to STUN.
     private var skipLANOptimization: Set<String> = []
     private var liveClients: [String: SyncClient] = [:]
+    /// Sub-second heartbeat sampling (platform plan B4); nil, the default, sends nothing extra.
+    private var pathHeartbeat: PathHeartbeatConfig?
     private var peerCapabilities: [String: WireCapabilities] = [:]
     private var presence: [String: PeerPresence] = [:]
     private var emit: AsyncStream<[PeerPresence]>.Continuation?
@@ -572,6 +574,35 @@ public actor PeerClient {
 
     /// Current presence list (pull companion to the `start()` stream).
     public func presences() -> [PeerPresence] { sortedPresence() }
+
+    public struct PathHeartbeatConfig: Sendable {
+        public var hub: PathHeartbeatHub
+        public var interval: Duration
+        /// Only peers this returns true for are probed (the node asks for owners it may fail over).
+        public var shouldProbe: @Sendable (String) -> Bool
+        public var now: @Sendable () -> Date
+        public var sleep: @Sendable (Duration) async throws -> Void
+
+        public init(
+            hub: PathHeartbeatHub, interval: Duration = .milliseconds(100),
+            shouldProbe: @escaping @Sendable (String) -> Bool = { _ in true },
+            now: @escaping @Sendable () -> Date = Date.init,
+            sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+        ) {
+            self.hub = hub
+            self.interval = interval
+            self.shouldProbe = shouldProbe
+            self.now = now
+            self.sleep = sleep
+        }
+    }
+
+    /// Probe LAN connections with the wire's existing ping at `interval` and feed `hub` with the
+    /// round trips and silences. Takes effect for connections that become ready afterwards. Relay
+    /// and tailnet connections are never probed; they only mark the peer as not direct.
+    public func setPathHeartbeat(_ config: PathHeartbeatConfig?) {
+        pathHeartbeat = config
+    }
 
     /// Route rosters gossiped by peer Macs into the app's single merge path (mesh "join").
     public func setMeshRosterHandler(_ handler: @escaping @Sendable (MeshRosterPush, String) async -> Void) {
@@ -1534,6 +1565,7 @@ public actor PeerClient {
         var directBox: DirectReplyBox?
         var directTask: Task<Void, Never>?
         var optimizationTask: Task<Void, Never>?
+        var heartbeatSampler: PathHeartbeatSampler?
         let events = await client.start()
         // `SyncClient` has no handshake/hello deadline — a connected-but-silent host would block
         // `for await` forever. Disconnect if no welcome lands in time; the stream then ends and
@@ -1580,6 +1612,19 @@ public actor PeerClient {
                     $0.lastError = nil
                 }
                 if transport == .lan { skipLANOptimization.remove(deviceID) }
+                if let heartbeat = pathHeartbeat {
+                    heartbeat.hub.setDirect(deviceID, transport == .lan)
+                    if transport == .lan, heartbeat.shouldProbe(deviceID) {
+                        heartbeatSampler?.stop()
+                        let sampler = PathHeartbeatSampler(
+                            deviceID: deviceID, interval: heartbeat.interval, hub: heartbeat.hub,
+                            now: heartbeat.now, sleep: heartbeat.sleep,
+                            sendPing: { [weak client] in await client?.sendHeartbeatPing() })
+                        await client.setPongObserver { [weak sampler] rtt in sampler?.pong(rtt: rtt) }
+                        sampler.start()
+                        heartbeatSampler = sampler
+                    }
+                }
                 // Re-advertise where *we* can be dialed now the session is live: our hello may
                 // have carried a stale snapshot (the LAN port binds after startup, so a just-
                 // relaunched Mac dials out before it knows its own new port). This is the peer's
@@ -1906,6 +1951,7 @@ public actor PeerClient {
         // The upgrade driver (if any) dies with the connection — its mux is closed below.
         directTask?.cancel()
         optimizationTask?.cancel()
+        heartbeatSampler?.stop()
         directBox?.finish()
         // The event stream ends on disconnect *or* on our own task's cancellation — make
         // sure the channel is really down in the second case.

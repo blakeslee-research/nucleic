@@ -15,7 +15,8 @@
       {
         "kind" : "stepsDown",
         "requires" : [
-          "automaticFailover"
+          "automaticFailover",
+          "subSecondDetection"
         ],
         "role" : "subject"
       }

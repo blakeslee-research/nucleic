@@ -7,7 +7,7 @@
         "note" : "The move starts and is cut at offering.",
         "requires" : [
           "hostConditions",
-          "evacuation"
+          "manualEvacuation"
         ],
         "role" : "subject"
       }

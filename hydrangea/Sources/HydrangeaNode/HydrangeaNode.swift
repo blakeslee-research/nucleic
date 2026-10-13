@@ -41,10 +41,17 @@ public actor HydrangeaNode {
         case lockLedgerAdvanced(HydrangeaHead)
         case transferClaimsChanged(HydrangeaTransferClaimSnapshot)
         case settingsChanged(HydrangeaSettingsSnapshot)
+        /// The host's condition changed in a way presence or the app cares about: the battery
+        /// bucket, a strain, the power source, the lid or a pending transition (AGENT_EVACUATION
+        /// R2). Emitted once for the first reading, never for a re-read of an unchanged one.
+        case hostConditionChanged(HydrangeaHostCondition)
         /// The node loaded this device's identity and installed it as the owner-device id — ahead
         /// of durability start-up, before any lease commits. The app memoises the host id from
         /// here instead of re-reading the keychain on every projection access.
         case identityResolved(hostID: String)
+        /// An explicit evacuation's progress (AGENT_EVACUATION R5, R11): the same values
+        /// `evacuationEvents` yields, for a consumer that already reads this stream.
+        case evacuation(HydrangeaEvacuationEvent)
     }
 
     public nonisolated let diagnostics: HydrangeaDiagnostics
@@ -70,6 +77,10 @@ public actor HydrangeaNode {
     /// with drills off is a nil check. It is built on the node's injected clock, so a drill's
     /// expiry and a blackout's end read the same time as every other node timer.
     public nonisolated let drills: HydrangeaDrillController?
+
+    /// Installed when the host has its identity and persistence ports. The monitor exposes its
+    /// own typed event stream for app consumers, without changing the facade event enum.
+    public private(set) var resuscitationMonitor: HydrangeaResuscitationMonitor?
 
     var desiredRunning = false
     var desiredRevision: UInt64 = 0
@@ -112,6 +123,11 @@ public actor HydrangeaNode {
     var rebalanceSweepInProgress = false
     var rebalanceLastAttempt: [SessionID: Date] = [:]
     var rebalancingSessions: Set<SessionID> = []
+
+    // The explicit evacuation sweep (AGENT_EVACUATION R5): at most one run, its cancel request,
+    // the ledger and the preferred refuges, plus the hub that fans its progress out.
+    var evacuation = HydrangeaNodeEvacuationState()
+    nonisolated let evacuationEventHub = HydrangeaEvacuationEventHub()
 
     var nextDurabilityProducerGenerationID: UInt64 = 0
     var activeDurabilityProducerGenerationID: UInt64?
@@ -328,6 +344,7 @@ public actor HydrangeaNode {
             desiredRevision &+= 1
         }
         startHostConditionSubscription()
+        await resuscitationMonitor?.start()
         guard committedServer == nil else { return }
         await reconcileServerIfNeeded()
         try? await persistenceCoordinator.synchronizeSettingsConsumer()
@@ -335,6 +352,7 @@ public actor HydrangeaNode {
 
     /// Invalidates the active generation, closes pairing fail-closed, and drains its resources.
     public func stop() async {
+        await resuscitationMonitor?.stop()
         cancelDispatchScheduling()
         stopHostConditionSubscription()
         desiredRunning = false
@@ -344,6 +362,40 @@ public actor HydrangeaNode {
         await closePairingState(reason: .serverStopped, cancelHostSecret: true)
         await tearDownCommittedServer(publishOff: true)
         if desiredRunning { await reconcileServerIfNeeded() }
+    }
+
+    /// Install after supplying ledger/mirror evidence and an atomic activation adapter.
+    /// Final activation shares the node's session writer lane with transfers and captures;
+    /// reconstruction ports retain their existing project-then-session lease ordering.
+    /// `pathSamples` switches on the low-latency detection tier (thresholds from
+    /// `configuration.subSecondDetection`); without it only the general tier runs.
+    public func installResuscitationMonitor(
+        localDeviceID: String, environment: HydrangeaResuscitationMonitorEnvironment,
+        resuscitator: HydrangeaSessionResuscitator,
+        activation: any HydrangeaResuscitationActivationPersistence,
+        pathSamples: (any HydrangeaPathSampleSource)? = nil
+    ) async {
+        await resuscitationMonitor?.stop()
+        let monitor = HydrangeaResuscitationMonitor(
+            localDeviceID: localDeviceID, clock: serverDependencies.clock,
+            policy: configuration.resuscitationPolicy, environment: environment,
+            subSecond: pathSamples.map {
+                HydrangeaSubSecondDetection(parameters: configuration.subSecondDetection, source: $0)
+            },
+            drills: drills,
+            restore: { [transferClaimAuthority] candidate, evidence, validate in
+                _ = try await resuscitator.resuscitateAutomatically(
+                    candidate, activation: activation, claimAuthority: transferClaimAuthority,
+                    ownerEvidence: evidence, validate: validate)
+                return SessionOwnership.claim(by: localDeviceID, over: candidate.ownership)
+            })
+        resuscitationMonitor = monitor
+        if desiredRunning { await monitor.start() }
+    }
+
+    public func setResuscitationPolicy(_ policy: HydrangeaResuscitationPolicy) async {
+        configuration.resuscitationPolicy = policy
+        await resuscitationMonitor?.setPolicy(policy)
     }
 
     /// Atomically replaces the desired transport value and reconciles to a fresh generation.

@@ -43,6 +43,16 @@
           "hostConditions"
         ],
         "role" : "subject"
+      },
+      {
+        "kind" : "evacuationOutcome",
+        "outcome" : "stranded",
+        "reason" : "pipelineBusy",
+        "requires" : [
+          "manualEvacuation"
+        ],
+        "role" : "subject",
+        "session" : "pipeline-1"
       }
     ],
     "safety" : [
@@ -347,6 +357,10 @@
     {
       "kind" : "lfsRepo",
       "name" : "lfs-1"
+    },
+    {
+      "kind" : "pipelineBusy",
+      "name" : "pipeline-1"
     }
   ]
 }

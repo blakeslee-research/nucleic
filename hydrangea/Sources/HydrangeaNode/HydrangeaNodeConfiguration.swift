@@ -88,6 +88,8 @@ public extension HydrangeaNode {
         public var inboundPairingPolicy: InboundPairingPolicy
         public var durabilityStoreRoot: URL
         public var profile: Profile
+        /// Automatic failover is opt-in per project; the default is omitted when encoded.
+        public var resuscitationPolicy: HydrangeaResuscitationPolicy
         /// Drills (docs/AGENT_EVACUATION.md R19, I6). Nil, the default, leaves the node with no
         /// drill seam at all; Nucleic sets it only in `dev`-channel builds.
         public var drills: DrillOptions?
@@ -98,6 +100,9 @@ public extension HydrangeaNode {
         /// The host does not go away on its own: the app sets it for a desktop Mac (no lid, no
         /// battery). A `.cloud` host is always on without it (AGENT_EVACUATION R8 `alwaysOn`).
         public var alwaysOnHint: Bool
+        /// Low-latency detection tier thresholds (platform plan B4). Proposed defaults pending
+        /// the F4 LAN measurements; omitted when encoded while they equal the defaults.
+        public var subSecondDetection: HydrangeaSubSecondParameters
 
         public init(
             hostName: String,
@@ -107,9 +112,11 @@ public extension HydrangeaNode {
             inboundPairingPolicy: InboundPairingPolicy,
             durabilityStoreRoot: URL,
             profile: Profile = .full,
+            resuscitationPolicy: HydrangeaResuscitationPolicy = .init(),
             drills: DrillOptions? = nil,
             failureDomainHint: String? = nil,
-            alwaysOnHint: Bool = false
+            alwaysOnHint: Bool = false,
+            subSecondDetection: HydrangeaSubSecondParameters = .init()
         ) {
             self.hostName = hostName
             self.selfKind = selfKind
@@ -118,15 +125,19 @@ public extension HydrangeaNode {
             self.inboundPairingPolicy = inboundPairingPolicy
             self.durabilityStoreRoot = durabilityStoreRoot
             self.profile = profile
+            self.resuscitationPolicy = resuscitationPolicy
             self.drills = drills
             self.failureDomainHint = failureDomainHint
             self.alwaysOnHint = alwaysOnHint
+            self.subSecondDetection = subSecondDetection
         }
 
         private enum CodingKeys: String, CodingKey {
             case hostName, selfKind, releaseChannel, transports, inboundPairingPolicy
             case durabilityStoreRoot, profile, drills
+            case resuscitationPolicy
             case failureDomainHint, alwaysOnHint
+            case subSecondDetection
         }
 
         /// Writes each field as the synthesized encoder did, then the two evacuation hints only
@@ -140,9 +151,15 @@ public extension HydrangeaNode {
             try container.encode(inboundPairingPolicy, forKey: .inboundPairingPolicy)
             try container.encode(durabilityStoreRoot, forKey: .durabilityStoreRoot)
             try container.encode(profile, forKey: .profile)
+            if resuscitationPolicy != .init() {
+                try container.encode(resuscitationPolicy, forKey: .resuscitationPolicy)
+            }
             try container.encodeIfPresent(drills, forKey: .drills)
             try container.encodeIfPresent(failureDomainHint, forKey: .failureDomainHint)
             if alwaysOnHint { try container.encode(true, forKey: .alwaysOnHint) }
+            if subSecondDetection != .init() {
+                try container.encode(subSecondDetection, forKey: .subSecondDetection)
+            }
         }
 
         /// Configurations persisted before profiles existed describe the only then-supported
@@ -161,10 +178,14 @@ public extension HydrangeaNode {
                 URL.self, forKey: .durabilityStoreRoot)
             self.profile = try container.decodeIfPresent(Profile.self, forKey: .profile) ?? .full
             self.drills = try container.decodeIfPresent(DrillOptions.self, forKey: .drills)
+            self.resuscitationPolicy = try container.decodeIfPresent(
+                HydrangeaResuscitationPolicy.self, forKey: .resuscitationPolicy) ?? .init()
             self.failureDomainHint = try container.decodeIfPresent(
                 String.self, forKey: .failureDomainHint)
             self.alwaysOnHint =
                 try container.decodeIfPresent(Bool.self, forKey: .alwaysOnHint) ?? false
+            self.subSecondDetection = try container.decodeIfPresent(
+                HydrangeaSubSecondParameters.self, forKey: .subSecondDetection) ?? .init()
         }
     }
 

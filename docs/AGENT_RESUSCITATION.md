@@ -38,7 +38,12 @@
 > - **Open:** decision 5 keeps automatic failover opt-in. The platform plan proposes turning it
 >   on for standby-covered sessions; that is not yet decided.
 
-> **Status (2026-07-13): design draft; nothing built.** This doc specifies automatic failover
+> **Status (2026-10-12): fence and manual reconstruction built; B4 general-tier node control
+> plane implemented.** `HydrangeaResuscitationMonitor` owns detection and election on the injected
+> clock and drives the resuscitator through an atomic activation port. Automatic failover stays
+> opt-in per project (decision 5); B6 revisits the default for standby-covered sessions. App
+> adoption of the new activation port, the item 2 native-resume shipping gate, and the live
+> wiring of the (built, drill-passing) sub-second tier remain follow-ups (§10). This doc specifies automatic failover
 > of live agent sessions across the Hydrangea mesh: when the host/runner that owns a running
 > session goes offline, another eligible host reconstructs and resumes that session from the
 > data already streamed over the mesh — the mirrored transcript, the agent's native `--resume`
@@ -810,9 +815,89 @@ to committed+pushed state.
    the descriptor (§5.3) and the resuscitation lock + `recoverInterruptedTransfers` extension (§6.3).
 3. **Detection + election (§6.1-6.2).** `ResuscitationMonitor` (relay-gated debounce) + deterministic
    election + the claim/`resuscitableSessions` verbs (§5.4). Still manual-confirm by default.
+   *Progress 2026-10-12:* `HydrangeaResuscitationMonitor` is node-owned and uses
+   `HydrangeaNodeClock` for its 250 ms polling, **3 s** standby-covered debounce, **45 s**
+   no-standby fallback, and stable **0–500 ms** election jitter. These are the general-tier
+   parameters to revisit with F4 measurements; relay socket expiry adds its own delay. Every
+   detection requires loss of all live owner paths plus relay `hostAbsent`; `hostPresent`, an
+   observer outage, a restored path or lost eligibility resets the debounce. Election accepts
+   only relay-reachable, project-holding, capable members with complete mirrors: an eligible
+   designated backup wins, otherwise newest-durable-snapshot replicas precede lowest host ID.
+   Typed observation/member ports provide those facts; states/events expose manual candidates,
+   election, reconstruction, success and failure. The node installs/starts/stops the monitor.
+   No new wire verbs were added: app adoption must supply authenticated member/coverage evidence
+   through the port; the fence remains authoritative when views differ. Current anchors were
+   re-derived before implementation: node `Resuscitation/{HydrangeaSessionFence,
+   HydrangeaResuscitationLedger,HydrangeaRelayPresenceProbe,HydrangeaSessionResuscitator}.swift`,
+   `HydrangeaTransferClaimAuthority`, app `SessionMetadataOwnershipPersistence`,
+   `GRDBMetadataStore.activateDestination`, and `AppStore.resuscitateSession` /
+   `confirmOwnerGone` / `observeSessionOwnership` replace the historical
+   §1–§10 line numbers; the shard/mirror restoration path is the existing resuscitator.
 4. **Automatic failover (§9).** Flip election to auto-claim behind the opt-in toggle + designated
    backup; jitter + thundering-herd hardening; the "Resuscitated from <host>" UX (Mac + iOS, the
    latter `xcodebuild`-only).
+   *Progress 2026-10-12:* `Configuration.resuscitationPolicy` defaults to manual-only and is
+   omitted when default. `automaticProjectIDs` opts projects in independently of the owner's
+   rescue permission. Reconstruction ports retain their project-then-session leases; final
+   activation takes the node's transfer/capture writer lane and rechecks policy, election,
+   connection and relay evidence before committing. `HydrangeaResuscitationActivationPersistence` is a new
+   required port: one transaction compares the resolved expected owner ID and generation and
+   installs generation+1 plus the destination row, including mirror-only row creation. A lost
+   race writes nothing; unowned staged files are discarded while a locally activated winner's
+   files are preserved. The app GRDB adapter is a follow-up, and
+   automatic installation fails closed without the port. Manual activation stays unchanged.
+   Returning originals still self-tombstone through the existing observation fence and discard
+   post-claim output (decision 7). The drill runner now uses the production monitor/resuscitator;
+   its general-tier reference policy is removed, and (below) so is the sub-second one.
+   Step-redo/standby promotion and the default-on question belong to B6. The item 2 live
+   native-resume test still gates shipping and is not claimed complete by these in-process drills.
+   *Validation 2026-10-13:* Linux scratch build passed; the resuscitation/drill/fence/presence
+   filter passed 126 tests, including 13 new monitor tests. `sudden-death`, `asleep-in-bag` and
+   `observer-partition` pass safety and liveness with the real monitor. `battery-lies` passes
+   safety and reactive promotion; evacuation remains pending. The full SDK run completed 2,160
+   tests with two environment failures (the hydrashell pipe premise and an SDK-only snapshot
+   missing the app source); both passed isolated reruns after repairing the scratch environment.
+   B4 production files have zero purity hits. Darwin `swift build --target NucleicCore -j 2`
+   remains blocked by sibling `HydrangeaPluginKit` NIO module resolution; integrated validation
+   must close that leg. The Mac VM was suspended.
+
+   **Detection tiers (2026-10-13): the low-latency tier is built in the same monitor.**
+   - *Heartbeat.* No new wire frame: the existing payload-free `.ping`/`.pong` is sent every
+     100 ms, and only over LAN connections (never relay, tailnet or hole-punched). `SyncClient`
+     pairs pongs with pings in order and reports the round trip; `PathHeartbeatSampler` turns
+     answers and silences into samples, `PathHeartbeatHub` buffers them for the monitor.
+   - *Qualification* (`HydrangeaPathQualifier`, on the node clock). A path qualifies when, over
+     a sustained 60 s window, p99 RTT ≤ 5 ms (a lost heartbeat counts as infinite, so loss above
+     1% fails it), mean jitter ≤ 1 ms, the heartbeat actually ran (≥ 90% of slots), and both ends'
+     presence `powerSource` is `ac` (absent or unknown is not qualified). It is disqualified when
+     p99 or jitter passes twice the bar, when either end leaves AC (at once, discarding the
+     window), when the path stops being direct, or after a gap in the stream. Requalifying needs a
+     full clean window again.
+   - *Detection.* An owner is suspect when a path that was qualified at its last answer has gone
+     3 heartbeat slots (300 ms) without one. Silence, not counted misses, so a connection that
+     died with the crashed peer raises it too; one or two lost heartbeats never do. The winner of
+     the usual deterministic election then reconstructs at once: no relay probe, standby
+     debounce or jitter, and an open relay connection does not veto (the relay keeps a dead
+     socket for its ping timeout). Final validation re-checks the heartbeat instead of the relay.
+     The fence settles a false positive (decision 7). Any other path takes the general tier.
+   - *Timing, drill virtual time.* Crash at 5.0 s, promotion at 5.3 s (detection 300 ms, handoff
+     300 ms, reconstruction 0 in-process). The monitor records `HydrangeaResuscitationHandoff` per
+     session (tier, last sign of the owner, detection, promotion) as the handoff figure; first
+     output from the new owner is a separate, later number (platform plan B6).
+   - *Thresholds are defaults, not measurements.* `HydrangeaNode.Configuration.subSecondDetection`
+     (omitted when default) carries them until the owner's F4 LAN runs give real distributions.
+   - *Drills.* `lan-blip-false-positive` (200 ms partition, two lost heartbeats: no takeover) and
+     `sub-second-path-takeover` pass with the real monitor; the node runner declares
+     `subSecondDetection` and starts each such drill with a full healthy window behind it. An
+     over-eager detector (`missTolerance` 1) fails `noTakeover` and `exactlyOneOwner`, and the fence
+     makes the original step down.
+   - *Still open.* No runtime calls `PeerClient.setPathHeartbeat` yet and no host passes a
+     `HydrangeaMeshPathSampleSource` to `installResuscitationMonitor`, so production runs only the
+     general tier until that wiring lands; the app activation port and the native-resume ship gate
+     are unchanged.
+   - *Validation 2026-10-13:* Linux scratch build passed; the resuscitation/drill/transport/ABI
+     filter passed 158 tests; the full SDK suite passed 2,209 tests. The Darwin `NucleicCore`
+     build could not run: the host's macOS VM limit was reached.
 5. **Native-memory pull (§5.5)** — lift the fresh-context fallback to true `--resume` where a peer
    can serve the native transcript. (Interim rung only — the Hydrangea `nativeTranscript` stream
    makes this durable rather than peer-luck; skip straight to 6 if sequencing allows.)

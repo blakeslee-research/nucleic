@@ -12,18 +12,23 @@ import HydrangeaContinuity
 // the network: which hosts are running, frozen or crashed, which links are cut, and what the
 // relay sees. Every timer reads one `HydrangeaDrillVirtualClock` (R19.4, one clock).
 //
-// The node has no detection, election or automatic failover yet (platform plan B4), so nothing
-// here claims a session unless a test injects a `DrillFailoverPolicy`. Without one the runner's
-// only capability is `hostConditions` (B1): each host's real condition, an AC desktop-class
+// The production monitor and resuscitator drive automaticFailover and the sub-second tier (B4).
+// Explicit test policies remain only for unsafe counterexamples. The runner also has
+// `hostConditions` (B1): each host's real condition, an AC desktop-class
 // reading, goes through the real `HydrangeaSimulatedConditionSource`, and the card it yields is
 // built with the real `RunnerPresence.overlaying` and judged with the real scorer. Explicit
-// evacuation (`manualEvacuation`) is not declared until the `.evacuate` step runs the planner and
-// sweep (plan item D1).
+// evacuation (`manualEvacuation`, B1 D1): the `.evacuate` step runs a real `HydrangeaNode`'s
+// planner and sweep for that host, over the fake mesh's presence and a fake 2PC that consults the
+// `cutAt`, `refugeRefuses` and `refugeDeparts` fault points and moves ownership at commit.
 
 /// One host's session rows, reduced to their stamps, with the compare-and-set a real store must
 /// provide (the contract `HydrangeaSessionOwnershipPersistence` documents).
 actor DrillOwnershipStore: HydrangeaSessionOwnershipPersistence {
     private var stamps: [SessionID: SessionOwnership] = [:]
+    private var movedTo: [SessionID: String] = [:]
+    private let localDeviceID: String?
+
+    init(localDeviceID: String? = nil) { self.localDeviceID = localDeviceID }
 
     func seed(_ id: SessionID, _ stamp: SessionOwnership) { stamps[id] = stamp }
 
@@ -33,11 +38,24 @@ actor DrillOwnershipStore: HydrangeaSessionOwnershipPersistence {
         id: SessionID, _ claim: SessionOwnership, at: Date
     ) async throws -> SessionOwnership? {
         guard let current = stamps[id] else { return nil }
-        if claim.outranks(current) { stamps[id] = claim }
+        if claim.outranks(current) {
+            stamps[id] = claim
+            if current.ownerDeviceID == localDeviceID, claim.ownerDeviceID != localDeviceID {
+                movedTo[id] = claim.ownerDeviceID
+            }
+        }
         return stamps[id]
     }
 
     func snapshot() -> [SessionID: SessionOwnership] { stamps }
+    func tombstone(_ id: SessionID) -> String? { movedTo[id] }
+
+    func activate(_ id: SessionID, expected: SessionOwnership, claim: SessionOwnership) -> Bool {
+        guard expected.generation < UInt64.max, claim.generation == expected.generation + 1,
+              stamps[id] == nil || stamps[id] == expected else { return false }
+        stamps[id] = claim
+        return true
+    }
 }
 
 /// The fake relay's room socket: one presence broadcast, then silence.
@@ -87,10 +105,14 @@ final class DrillFakeHost {
     let realCondition = HydrangeaPushedHostConditionSource(
         HydrangeaHostCondition(power: .ac, batteryPercent: 100, lid: .open))
     let conditions: HydrangeaSimulatedConditionSource
+    let resuscitation: DrillResuscitationPorts
+    let monitor: HydrangeaResuscitationMonitor
+    let resuscitationRoot: URL
     /// The presence card this host last published; peers keep it while the host is down.
     var presence: RunnerPresence?
 
-    init(role: String, isRefuge: Bool, clock: HydrangeaDrillVirtualClock) {
+    init(role: String, isRefuge: Bool, clock: HydrangeaDrillVirtualClock,
+         subSecond: HydrangeaSubSecondParameters = .init()) {
         self.role = role
         self.deviceID = "drill-host-\(role)"
         self.isRefuge = isRefuge
@@ -101,6 +123,16 @@ final class DrillFakeHost {
         self.conditions = HydrangeaSimulatedConditionSource(
             wrapping: realCondition, controller: drills, clock: clock.nodeClock)
         self.lastRelayContact = clock.now()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("drill-rescue-\(UUID().uuidString)")
+        self.resuscitationRoot = root
+        let ports = DrillResuscitationPorts(root: root, deviceID: deviceID, ownership: ownership)
+        self.resuscitation = ports
+        self.monitor = HydrangeaResuscitationMonitor(
+            localDeviceID: deviceID, clock: clock.nodeClock,
+            policy: .init(automaticProjectIDs: ["drill-project"]),
+            environment: .init(observations: { await ports.snapshot() }, probe: { await ports.probe($0) }),
+            resuscitator: ports.resuscitator(clock: clock.nodeClock), activation: ports,
+            subSecond: HydrangeaSubSecondDetection(parameters: subSecond, source: ports), drills: drills)
     }
 }
 
@@ -131,8 +163,7 @@ struct DrillHostView {
     let simulatedPower: [String: String]
 }
 
-/// Detection and election, injected. The node has none yet (B4); tests inject reference policies
-/// to prove the harness can see both a correct takeover and an unsafe one.
+/// Test overrides for unsafe counterexamples only.
 protocol DrillFailoverPolicy {
     var capabilities: Set<HydrangeaDrillCapability> { get }
     func claims(_ view: DrillHostView) -> [SessionID]
@@ -144,6 +175,9 @@ struct DrillRunOptions {
     /// Scenario time the runner keeps ticking after the drill ends, before judging.
     var settleSeconds: Double = 5
     var policy: (any DrillFailoverPolicy)?
+    /// Thresholds the production sub-second tier runs with; tests lower the miss tolerance to
+    /// build an over-eager detector out of the real code.
+    var subSecond = HydrangeaSubSecondParameters()
 }
 
 final class HydrangeaDrillNodeRunner {
@@ -185,6 +219,10 @@ final class HydrangeaDrillNodeRunner {
     private var dispatchableAt: [String: [Double]] = [:]
     private var lastDispatchable: [String: Bool] = [:]
     private var drillEndedAt: Double?
+    /// Session → the host whose evacuation covered it, and how it ended (`manualEvacuation`).
+    private var evacuationOutcomes: [SessionID: (role: String, outcome: HydrangeaEvacuationOutcome)] = [:]
+    /// Role → the real node that runs that host's evacuations, built on its first `.evacuate`.
+    private var evacuationNodes: [String: (node: HydrangeaNode, delegate: ScriptedEvacuationDelegate)] = [:]
 
     static let drillProject = ProjectDescriptor(
         projectID: ProjectID(rawValue: "drill-project"), name: "Drill",
@@ -202,7 +240,9 @@ final class HydrangeaDrillNodeRunner {
         self.expiryScenarioSeconds = (scenario.expirySeconds ?? 0) * scenario.timeScale
         let refuges = Set(scenario.roles.refuges)
         for role in scenario.roles.hosts {
-            let host = DrillFakeHost(role: role, isRefuge: refuges.contains(role), clock: clock)
+            let host = DrillFakeHost(
+                role: role, isRefuge: refuges.contains(role), clock: clock,
+                subSecond: options.subSecond)
             hosts.append(host)
             byRole[role] = host
             byDevice[host.deviceID] = host
@@ -219,7 +259,8 @@ final class HydrangeaDrillNodeRunner {
     }
 
     var capabilities: Set<HydrangeaDrillCapability> {
-        (options.policy?.capabilities ?? []).union([.hostConditions])
+        (options.policy?.capabilities ?? [.automaticFailover, .subSecondDetection])
+            .union([.hostConditions, .manualEvacuation])
     }
 
     private var elapsed: Double { clock.now().timeIntervalSince(Self.epoch) }
@@ -227,6 +268,9 @@ final class HydrangeaDrillNodeRunner {
     private var subject: DrillFakeHost { byRole[scenario.roles.subject]! }
 
     func run() async throws -> HydrangeaDrillReport {
+        defer {
+            for host in hosts { try? FileManager.default.removeItem(at: host.resuscitationRoot) }
+        }
         for host in hosts {
             try host.drills.start(
                 id: drillID, scenarioName: scenario.name, expirySeconds: expiryScenarioSeconds)
@@ -240,6 +284,7 @@ final class HydrangeaDrillNodeRunner {
             for host in hosts { await host.ownership.seed(session.id, baseline) }
         }
         record(subject.role, "workloadCreated", sessions.map(\.name).joined(separator: ","))
+        await seedQualifiedHistory()
         try await tick()
 
         let end = min(scenario.durationSeconds, expiryScenarioSeconds)
@@ -279,6 +324,56 @@ final class HydrangeaDrillNodeRunner {
             }
             scheduledCrashes.removeAll { $0.at <= elapsed + 1e-9 }
             try await tick()
+        }
+    }
+
+    // MARK: Heartbeats
+
+    private func isDirect(_ path: HydrangeaDrillScenario.DirectPath) -> Bool {
+        path.medium != .internet
+    }
+
+    /// A scenario that declares a direct path says its standby "holds a qualifying path": the
+    /// drill starts with a full qualification window of healthy heartbeats behind it, both ends
+    /// on AC (their real condition), so the tier is armed from t=0 without minutes of dead air.
+    private func seedQualifiedHistory() async {
+        let parameters = options.subSecond
+        let count = Int((parameters.qualificationWindowSeconds / parameters.interval).rounded())
+        for host in hosts {
+            var evidence: [HydrangeaPathEvidence] = []
+            for (deviceID, path) in directPaths(of: host).sorted(by: { $0.key < $1.key })
+            where isDirect(path) {
+                let samples = (1...max(count, 1)).map { step in
+                    HydrangeaHeartbeatSample(
+                        at: Self.epoch.addingTimeInterval(-Double(step) * parameters.interval),
+                        rttMilliseconds: Self.simulatedRTT(path, step: step))
+                }
+                evidence.append(HydrangeaPathEvidence(
+                    peerDeviceID: deviceID, samples: samples.reversed(),
+                    localPower: .ac, peerPower: .ac))
+            }
+            await host.resuscitation.enqueue(evidence)
+        }
+    }
+
+    /// The path's round trip, alternating around its mean by its jitter.
+    private static func simulatedRTT(
+        _ path: HydrangeaDrillScenario.DirectPath, step: Int
+    ) -> Double {
+        path.rttMilliseconds + (step.isMultiple(of: 2) ? 1 : -1) * path.jitterMilliseconds / 2
+    }
+
+    /// One heartbeat slot per tick on each direct path: answered while the two hosts are linked,
+    /// a miss otherwise. Power is each end's last published `powerSource`.
+    private func heartbeats(for host: DrillFakeHost, at now: Date) -> [HydrangeaPathEvidence] {
+        let step = Int((now.timeIntervalSince(Self.epoch) / options.subSecond.interval).rounded())
+        return directPaths(of: host).sorted(by: { $0.key < $1.key }).compactMap { deviceID, path in
+            guard isDirect(path), let peer = byDevice[deviceID] else { return nil }
+            let rtt = isLinked(host, peer) ? Self.simulatedRTT(path, step: step) : nil
+            return HydrangeaPathEvidence(
+                peerDeviceID: deviceID,
+                samples: [HydrangeaHeartbeatSample(at: now, rttMilliseconds: rtt)],
+                localPower: host.presence?.powerSource, peerPower: peer.presence?.powerSource)
         }
     }
 
@@ -415,7 +510,7 @@ final class HydrangeaDrillNodeRunner {
 
     /// The manual confirmation gate (AGENT_RESUSCITATION §6.1, as `AppStore.confirmOwnerGone`
     /// applies it): the relay reports the owner absent, and this host has no live connection to
-    /// it. Then the injected policy, if any, decides what to claim.
+    /// it. The production monitor drives election and reconstruction unless a test overrides it.
     private func gateAndPolicy(now: Date) async throws {
         let refugeIDs = hosts.filter(\.isRefuge).map(\.deviceID).sorted()
         for host in hosts where isActive(host) {
@@ -433,6 +528,41 @@ final class HydrangeaDrillNodeRunner {
             }
             host.confirmedGone = gone
 
+            if options.policy == nil {
+                let members = hosts.filter { $0.isRefuge && ($0 === host || isLinked(host, $0)) }.map {
+                    HydrangeaResuscitationMember(deviceID: $0.deviceID, canResuscitate: true,
+                        holdsProject: true, mirrorComplete: true, relayReachable: canReachRelay($0),
+                        newestDurableSnapshotReplica: true)
+                }
+                let observations = host.candidates.values.filter {
+                    stamps[$0.sessionID] == $0.ownership
+                }.map {
+                    HydrangeaResuscitationObservation(candidate: $0,
+                        ownerConnected: host.linkedPeers.contains($0.ownerDeviceID),
+                        standbyCovered: true, eligibility: host.isRefuge ? .eligible : .noCodeSource,
+                        members: members)
+                }
+                var presence: [String: HydrangeaRelayPresenceProbeResult] = [:]
+                for owner in Set(observations.map { $0.candidate.ownerDeviceID }) {
+                    if let peer = byDevice[owner] { presence[owner] = await probe(from: host, about: peer) }
+                }
+                await host.resuscitation.update(observations, presence: presence)
+                await host.resuscitation.enqueue(heartbeats(for: host, at: now))
+                await host.monitor.poll()
+                await host.monitor.drainReconstructions()
+                let after = await host.ownership.snapshot()
+                for id in after.keys.sorted(by: { $0.rawValue < $1.rawValue }) {
+                    guard let before = stamps[id], let stamp = after[id], stamp != before,
+                          stamp.ownerDeviceID == host.deviceID, let previous = byDevice[before.ownerDeviceID]
+                    else { continue }
+                    claims.append(Claim(at: elapsed, role: host.role, session: id, stamp: stamp,
+                        ownerWasRunning: isActive(previous),
+                        ownerSimulating: previous.drills.current?.overlay.simulatesDeparture ?? false))
+                    record(host.role, HydrangeaDrillEventKind.ownerChanged.rawValue,
+                        "claimed \(name(of: id)) from \(previous.role) at generation \(stamp.generation)")
+                }
+                continue
+            }
             guard let policy = options.policy else { continue }
             let view = DrillHostView(
                 role: host.role, deviceID: host.deviceID, isRefuge: host.isRefuge, now: now,
@@ -661,9 +791,7 @@ final class HydrangeaDrillNodeRunner {
                 try $0.announce(announcement.transition, deadlineIn: announcement.deadlineSeconds)
             }
         case .evacuate(let evacuation):
-            record(
-                host(evacuation.role).role, "evacuateRequested",
-                "not run: the runner has no evacuation sweep yet (capability manualEvacuation)")
+            try await evacuate(host(evacuation.role))
         case .wait(let wait):
             if let seconds = wait.seconds {
                 try await advance(to: elapsed + seconds)
@@ -852,7 +980,10 @@ final class HydrangeaDrillNodeRunner {
             }
             return .pass
         case .evacuationStarted:
-            return .fail("the node runner cannot observe an evacuation")
+            let started = events.contains { $0.role == role && $0.kind == "evacuationStarted" }
+            return started ? .pass : .fail("\(role) never started an evacuation")
+        case .evacuationOutcome:
+            return judgeEvacuationOutcome(expectation, role: role, scope: scope)
         case .presenceShows:
             guard let field = expectation.field, let value = expectation.value else {
                 return .fail("presenceShows needs a field and a value")
@@ -898,4 +1029,167 @@ final class HydrangeaDrillNodeRunner {
     }
 
     private func format(_ seconds: Double) -> String { String(format: "%.1f", seconds) }
+}
+
+// MARK: Explicit evacuation (B1 D1, `manualEvacuation`)
+
+extension HydrangeaDrillNodeRunner {
+    /// How long a `pipelineBusy` session's pipeline keeps running once an evacuation starts,
+    /// inside the sweep's 60 s wait, so it moves after the wait.
+    static let drillPipelineSeconds: TimeInterval = 10
+
+    /// The `.evacuate` step: `source`'s real node plans over the fake mesh's presence and runs
+    /// its sweep through the fake 2PC. It takes no drill time unless a hold makes it wait.
+    private func evacuate(_ source: DrillFakeHost) async throws {
+        guard isActive(source) else {
+            record(source.role, "evacuateRequested", "ignored: \(source.role) is not running")
+            return
+        }
+        let (node, delegate) = evacuationNode(for: source)
+        let owned = await source.ownership.snapshot()
+        let kinds = Dictionary(
+            scenario.workload.map { ($0.name, $0.kind) }, uniquingKeysWith: { first, _ in first })
+        delegate.prepare(
+            sessions.compactMap { session in
+                guard owned[session.id]?.ownerDeviceID == source.deviceID,
+                      let kind = kinds[session.name]
+                else { return nil }
+                return .workload(session.id, kind: kind, project: Self.drillProject)
+            },
+            pipelineFreeAt: clock.now() + Self.drillPipelineSeconds)
+        let refuges = hosts.compactMap { peer -> MeshDispatchScorer.Candidate? in
+            guard peer !== source, let card = peer.presence else { return nil }
+            return MeshDispatchScorer.Candidate(
+                hostID: peer.deviceID, presence: card, live: isLinked(source, peer),
+                canAcknowledgeDispatch: true, canReceiveSessionTransfer: true)
+        }
+        let side = { (host: DrillFakeHost) in
+            DrillEvacuation2PC.Side(
+                deviceID: host.deviceID, ownership: host.ownership, drills: host.drills)
+        }
+        let clock = self.clock
+        let moves = DrillEvacuation2PC(
+            source: side(source), peers: hosts.filter { $0 !== source }.map(side),
+            refuges: refuges, now: { clock.now() })
+
+        let progress = node.evacuationEvents
+        let completion = EvacuationCompletion()
+        let task = Task { () -> HydrangeaEvacuationRun? in
+            let run = await HydrangeaNode.$evacuationTransferOperation.withValue({ _, request in
+                try await moves.transfer(request)
+            }) {
+                await HydrangeaNode.$evacuationRefugeSource.withValue({ _ in moves.refuges() }) {
+                    try? await node.evacuate(HydrangeaEvacuationRequest())
+                }
+            }
+            await completion.finish()
+            return run
+        }
+        // The mesh holds still while the sweep runs, so no tick reads a move half-applied (the
+        // claim detector would take it for a takeover). Drill time moves only while the sweep
+        // itself waits on it, for a hold; the ticks it skips are not replayed.
+        let baseline = clock.pendingSleepers
+        while !(await completion.isFinished) {
+            if clock.pendingSleepers > baseline {
+                clock.advance(by: .milliseconds(Int64((tickSeconds * 1000).rounded())))
+            } else {
+                try await Task.sleep(for: .milliseconds(1))
+            }
+        }
+        guard let run = await task.value else {
+            record(source.role, "evacuateRequested", "refused by the node")
+            return
+        }
+        var iterator = progress.makeAsyncIterator()
+        while let event = await iterator.next() {
+            recordEvacuation(event, by: source)
+            if case .finished = event { break }
+        }
+        for (id, outcome) in run.outcomes { evacuationOutcomes[id] = (source.role, outcome) }
+        for deviceID in moves.departures.sorted() {
+            if let refuge = byDevice[deviceID] {
+                crashHost(refuge, detail: "departed mid-move (refugeDeparts)")
+            }
+        }
+        for (id, deviceID) in moves.awaitingActivation {
+            record(
+                role(of: deviceID), "flaggedForActivation",
+                "\(name(of: id)): tombstoned at \(source.role), staged here, not activated (R14)")
+        }
+    }
+
+    private func evacuationNode(
+        for host: DrillFakeHost
+    ) -> (node: HydrangeaNode, delegate: ScriptedEvacuationDelegate) {
+        if let built = evacuationNodes[host.role] { return built }
+        let clock = self.clock
+        let delegate = ScriptedEvacuationDelegate(now: { clock.now() })
+        let node = makeEvacuationTestNode(
+            hostID: host.deviceID, hostName: host.role, delegate: delegate,
+            clock: clock.nodeClock,
+            root: host.resuscitationRoot.appendingPathComponent("evacuation", isDirectory: true))
+        evacuationNodes[host.role] = (node, delegate)
+        return (node, delegate)
+    }
+
+    private func recordEvacuation(_ event: HydrangeaEvacuationEvent, by source: DrillFakeHost) {
+        switch event {
+        case .started(let plan):
+            record(
+                source.role, "evacuationStarted",
+                "\(plan.movable.count) to move, \(plan.stranded.count) stranded")
+        case .moving(let id, let refuge):
+            record(source.role, "evacuationMoving", "\(name(of: id)) -> \(role(of: refuge))")
+        case .moved(let id, let outcome):
+            switch outcome {
+            case .moved(let refuge):
+                record(source.role, "evacuationMoved", "\(name(of: id)) -> \(role(of: refuge))")
+            case .movedAckPending(let refuge):
+                record(
+                    source.role, "evacuationMoved",
+                    "\(name(of: id)) -> \(role(of: refuge)), acknowledgement pending")
+            case .refused, .stranded, .cancelled:
+                break
+            }
+        case .stranded(let id, let reason):
+            record(source.role, "evacuationStranded", "\(name(of: id)): \(reason.rawValue)")
+        case .cancelled:
+            record(source.role, "evacuationCancelled", "")
+        case .finished(let run):
+            record(
+                source.role, "evacuationFinished",
+                "\(run.movedCount) moved, \(run.strandedCount) stranded")
+        }
+    }
+
+    /// `evacuationOutcome`: every session in scope was covered by `role`'s evacuation and ended
+    /// with the wanted outcome, reason and refuge.
+    private func judgeEvacuationOutcome(
+        _ expectation: HydrangeaDrillScenario.Expectation, role: String, scope: Set<SessionID>
+    ) -> HydrangeaDrillReport.Outcome {
+        guard let wanted = expectation.outcome else {
+            return .fail("evacuationOutcome needs an outcome")
+        }
+        for id in scope.sorted(by: { $0.rawValue < $1.rawValue }) {
+            guard let ended = evacuationOutcomes[id], ended.role == role else {
+                return .fail("\(name(of: id)) was not evacuated by \(role)")
+            }
+            let (kind, reason, refuge): (String, String?, String?) = switch ended.outcome {
+            case .moved(let refuge): ("moved", nil, refuge)
+            case .movedAckPending(let refuge): ("movedAckPending", nil, refuge)
+            case .refused(let reason): ("refused", reason.rawValue, nil)
+            case .stranded(let reason): ("stranded", reason.rawValue, nil)
+            case .cancelled: ("cancelled", nil, nil)
+            }
+            let landed = refuge.map { self.role(of: $0) }
+            if kind != wanted || (expectation.reason.map { $0 != reason } ?? false)
+                || (expectation.refuge.map { $0 != landed } ?? false)
+            {
+                let detail = [kind, reason, landed.map { "on \($0)" }].compactMap { $0 }
+                    .joined(separator: " ")
+                return .fail("\(name(of: id)) ended \(detail)")
+            }
+        }
+        return .pass
+    }
 }

@@ -238,10 +238,49 @@ public actor SyncClient {
 
     public func send(_ msg: ClientMsg) {
         guard let session else { return }
+        if case .ping = msg { notePingSent() }
         if let frame = try? session.seal(msg, wireDialect: wireDialect) { channel.send(frame) }
     }
 
     public func disconnect() { keepaliveTask?.cancel(); keepaliveTask = nil; channel.close() }
+
+    // MARK: - Heartbeat sampling (platform plan B4 low-latency tier)
+
+    // The wire's existing payload-free `.ping`/`.pong` doubles as the sub-second heartbeat, so no
+    // new message kind exists. A reliable ordered channel answers pings in order, so a FIFO of
+    // send instants pairs each `.pong` with its ping; the keepalive's own pings take a slot too
+    // (flagged), which keeps the pairing exact while both run. Only heartbeat pongs reach the
+    // observer.
+    private var pendingPings: [(sentAt: ContinuousClock.Instant, heartbeat: Bool)] = []
+    private var sendingHeartbeat = false
+    private var pongObserver: (@Sendable (Duration) -> Void)?
+
+    /// Called with the round-trip time of each answered heartbeat ping. Pass nil to clear.
+    public func setPongObserver(_ observer: (@Sendable (Duration) -> Void)?) {
+        pongObserver = observer
+    }
+
+    /// Sends one heartbeat ping and returns its send instant. Before the session is up nothing is
+    /// sealed or queued, so no pong can ever pair with it.
+    @discardableResult
+    public func sendHeartbeatPing() -> ContinuousClock.Instant {
+        let sentAt = ContinuousClock.now
+        sendingHeartbeat = true
+        send(.ping)
+        sendingHeartbeat = false
+        return sentAt
+    }
+
+    private func notePingSent() {
+        pendingPings.append((ContinuousClock.now, sendingHeartbeat))
+        if pendingPings.count > 64 { pendingPings.removeFirst(pendingPings.count - 64) }
+    }
+
+    private func notePong() {
+        guard !pendingPings.isEmpty else { return }
+        let ping = pendingPings.removeFirst()
+        if ping.heartbeat { pongObserver?(ping.sentAt.duration(to: ContinuousClock.now)) }
+    }
 
     // MARK: - Run
 
@@ -452,7 +491,8 @@ public actor SyncClient {
             case .viewFrames(let batch): deliverLiveViewFrames(batch)
             case .viewClosed(let closed): liveViewClosed(closed)
             case .error(let e): emit?.yield(.wireError(e))
-            case .pong, .unknown: break
+            case .pong: notePong()
+            case .unknown: break
             }
         }
     }
