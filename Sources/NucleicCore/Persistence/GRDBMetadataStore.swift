@@ -1172,12 +1172,12 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
 
     /// `owner_device_id` for "this host, by a fence claim". It overrides a stale "Moved to" column
     /// when this host takes back a session it once moved away.
-    private static let localOwnerMarker = ""
+    static let localOwnerMarker = ""
 
     /// A row's stamp. An explicit owner is a fence claim (the local marker is this host). Without
     /// one, a "Moved to" tombstone belongs to the Mac it moved to (tombstoning clears the explicit
     /// owner), and any other row is this host's.
-    private static func storedOwnership(
+    static func storedOwnership(
         id: SessionID, localDeviceID: String, in db: Database
     ) throws -> SessionOwnership? {
         guard let row = try Row.fetchOne(
@@ -1256,7 +1256,7 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
     /// `carriedGeneration` is the source's fence generation. The arrival takes one above it (and
     /// never below what this row already held), so every stamp the source published is outranked.
     /// A re-delivered commit was already raised by its first delivery.
-    private static func writeArrivedSession(
+    static func writeArrivedSession(
         _ session: Session, carriedGeneration: UInt64? = nil, in db: Database
     ) throws {
         if let existing = try SessionRow.fetchOne(db, key: session.id.rawValue) {
@@ -1282,7 +1282,7 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
             in: db)
     }
 
-    private static func session(from activation: TransferDestinationActivation) -> Session {
+    static func session(from activation: TransferDestinationActivation) -> Session {
         let manifest = activation.manifest
         return Session(
             id: manifest.record.sessionID,

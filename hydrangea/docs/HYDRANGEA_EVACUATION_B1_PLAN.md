@@ -82,7 +82,7 @@ Ground rules, all already in force:
 (`hydrangea/Sources/HydrangeaTransfer/TransferClassifier.swift`) returns a `TransferRejectReason`,
 a raw-string struct (`TransferMessages.swift:57`).
 - A session mid-turn gets `.notQuiescent`, and a shared-trunk session gets `.nvrsion`. The other
-  session-level reasons are `.noWorktree` and `.nestedOrParent`.
+  session-level reasons are `.noWorktree` and `.nestedOrParent`. (Wave 6: mid-turn evacuation now requests a step handoff, so a step-capable backend's session is planned, not stranded as `.notQuiescent`.)
 - The repo-shape reasons come from the git probe.
 
 **Rebalance sweep.** `hydrangea/Sources/HydrangeaNode/Dispatch/HydrangeaNodeRebalance.swift`: a
@@ -1107,6 +1107,28 @@ the three scorer gates mirrored in `meshDispatchCandidateIsEligible`, and `Power
 Settings ▸ Mesh "Location group (optional)" field (A2's failure-domain item) is in
 `RemoteAccessView.swift`; A2's sheet, button and `HandoffSheet` deletion are open. Tests:
 `HydrangeaHostConditionWiringTests`.
+
+*Delegate, bulk hand-off and failover port done 2026-10-13* (macOS validation below).
+- [x] `AppStore: HydrangeaEvacuationDelegate` in `AppStore+Evacuation.swift`, passed as
+  `Delegates.evacuation`. The mapping is in the doc comment of `evacuationCandidates(scope:)`: the
+  eligibility facts are the transfer engine's, `repoShapeReject` is `TransferGitProbe.repoShape`
+  (once per project per call), `postTurnPipelineBusy` is "queued or merging in the merge queue",
+  `composerDraftActive` is the composer-typing cast, `startedLocally` is "did not arrive from
+  another Mac", `hasUnshippedWork` is a diff or commits ahead, `shardResidencyByHost` is left empty.
+- [x] `transferableSessions()` and `moveSessionsToPeer(_:to:label:)` rebuilt on `node.evacuationPlan`
+  / `node.evacuate` with the same signatures. `transferableSessions` keeps a row the plan strands for
+  `noRefuge` or `refusedEverywhere` (a fact about the mesh) and drops the source-side strands; before
+  the node starts it applies the planner's own `rejection(of:)` to the same candidates, because the
+  existing `bulkHandoffListsEligibleAndRollsUpFailures` test runs a store with no node.
+  `moveSessionsToPeer` keeps the `lastError` rollup wording.
+- [x] The `.evacuation` event arm writes a mesh-log line per event and a network-activity entry
+  for the start, each landed move and each stranded session; `evacuationDidFinish` writes the one
+  summary per run. The per-move "Moved to" feed rows still come from the transfer's own teardown.
+- [ ] Not done here: the `evacuation_reason` provenance column and the "Evacuated from <Mac>
+  (requested)" header (a migration; v57 is still free), and the mid-turn facts
+  `supportsStepBoundaries` / `stepHandoffRequested` (B2 adds the fields to
+  `TransferSourceEligibilityFacts`; the mapping in `evacuationCandidate(from:…)` is the one place to
+  set them).
 - Scope:
   - new `Sources/NucleicCore/AppStore+Evacuation.swift`;
   - `Sources/NucleicCore/AppStore.swift`: only `transferableSessions`, `moveSessionsToPeer` and
@@ -1119,7 +1141,17 @@ Settings ▸ Mesh "Location group (optional)" field (A2's failure-domain item) i
 - Accept when the bulk hand-off test in `AppStoreSyncBridgeTests` passes unchanged and the
   provenance round-trips.
 
-**A2. App UI.**
+**A2. App UI.** — *Sheet, entry points and `HandoffSheet` deletion done 2026-10-13.*
+- [x] `EvacuationSheet` (`Sources/NucleicApp/EvacuationSheet.swift`): plan preview from
+  `node.evacuationPlan` (each chat ticked with its refuge, changeable per row; "Send everything
+  to"; "Staying on this Mac" with each reason), **Evacuate N chats**, live per-row outcome from
+  `evacuationEvents`, **Cancel**, and the summary ("5 moved, 1 stranded").
+- [x] `HandoffSheet` deleted from `RemoteAccessView.swift`.
+- [x] Entry points: **Evacuate this Mac…** in Settings ▸ Hydrangea ▸ Peers (beside Add device… /
+  Join mesh…), and in the Window menu (`EvacuationWindowController`, since a menu has no sheet
+  presenter).
+- [ ] Open: the menu-bar extra's item, the multi-selection "Send to another Mac…" item in
+  `RootView.swift`, the `docs/MESH_TRANSFER.md` line, and the UI test against the fake mesh.
 - Scope:
   - new `Sources/NucleicApp/EvacuationSheet.swift`;
   - `Sources/NucleicApp/RemoteAccessView.swift`: delete `HandoffSheet`; add the Settings → Mesh

@@ -147,6 +147,8 @@ extension AppStore {
             liveViews: NucleicLiveViewService(store: self))
         // The node reads the host's condition through this and overlays it on every presence card.
         delegates.hostConditions = hostConditions
+        // The sessions this Mac would move away: "Evacuate this Mac…" and the bulk hand-off.
+        delegates.evacuation = self
         let durabilityRuntimeFactory = HydrangeaDurabilityRuntimeFactory.live
         // A runner has no Keychain to escrow to and mints nothing: the keys it can read arrived
         // over the credential mesh, so the recover half of its seam reads the vault and the escrow
@@ -323,9 +325,13 @@ extension AppStore {
                 // The memo is `@ObservationIgnored`, so no didSet sees this change of local id.
                 rememberLocalHostID()
                 projectionRebindLocalIfIdentityMoved()
-            case .evacuation:
-                // The evacuation sheet subscribes to `evacuationEvents` itself (B1 A1/A2).
-                break
+                // The activation port and the monitor need this Mac's device ID; install them
+                // when any project has opted in to automatic failover.
+                Task { [weak self] in await self?.applyHydrangeaAutomaticFailover() }
+            case .evacuation(let progress):
+                // The sheet subscribes to `evacuationEvents` itself; this is the feed and
+                // mesh-activity trail of the same run.
+                foldHydrangeaEvacuation(progress)
             }
         }
 

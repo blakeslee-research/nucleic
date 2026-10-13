@@ -437,6 +437,12 @@ struct NucleicApp: App {
                     HydrangeaMeshViewerWindowController.shared.open(store: store)
                 }
                 .keyboardShortcut("m", modifiers: [.command, .option])
+                // Move this Mac's chats to the other Macs in the mesh (AGENT_EVACUATION R11);
+                // the same plan-preview flow as Settings ▸ Hydrangea ▸ Peers.
+                Button("Evacuate this Mac…") {
+                    EvacuationWindowController.shared.open(store: store)
+                }
+                .disabled(!store.canEvacuate)
                 // The current project's knowledge graph (docs/KNOWLEDGE_GRAPH.md). Per-project,
                 // so it needs a current project — disabled on the home screen and for the
                 // ephemeral Scratch project, which has no graph.

@@ -512,6 +512,7 @@ private struct MeshMacsView: View {
     @Environment(AppStore.self) private var store
     @Binding var showPairing: Bool
     @State private var showPairMac = false
+    @State private var showEvacuate = false
     @State private var confirmLeave = false
 
     private var pairedMacs: [PairedDevice] {
@@ -602,6 +603,17 @@ private struct MeshMacsView: View {
                     }
                 }
 
+                // Move this Mac's chats to the other Macs while it is still here to hand them
+                // over (AGENT_EVACUATION R11). Only meaningful with a Mac to send them to.
+                if !pairedMacs.isEmpty {
+                    Button {
+                        showEvacuate = true
+                    } label: {
+                        Label("Evacuate this Mac…", systemImage: "arrow.up.right.square")
+                    }
+                    .disabled(!store.canEvacuate)
+                }
+
                 Spacer()
             }
 
@@ -624,97 +636,9 @@ private struct MeshMacsView: View {
         .sheet(isPresented: $showPairMac) {
             PairMacSheet()
         }
-    }
-}
-
-/// Bulk hand-off (mesh P5): pick which live chats to move to one connected peer Mac at once —
-/// the "take the laptop home, hand its sessions to the Mac that stays" flow. Each selected chat
-/// rides the same single-session transfer path, run in sequence.
-///
-/// Currently unwired from Settings — the per-peer "Hand off…" button was removed from the Mesh
-/// section; this sheet is retained for the relocated hand-off entry point.
-private struct HandoffSheet: View {
-    @Environment(AppStore.self) private var store
-    @Environment(\.dismiss) private var dismiss
-    let deviceID: String
-    let label: String
-
-    @State private var sessions: [NucleicCore.SessionSummary] = []
-    @State private var selected: Set<SessionID> = []
-    @State private var loaded = false
-    @State private var moving = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Hand off to \(label)").font(.title2).bold()
-
-            if !loaded {
-                ProgressView().frame(maxWidth: .infinity, minHeight: 120)
-            } else if sessions.isEmpty {
-                Text("No chats are ready to move. A chat must be idle, standalone (not part of a "
-                     + "stack), and have its own worktree.")
-                    .font(.callout).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                Text("Each chat is quiesced, bundled, and reopened on \(label). It leaves this Mac "
-                     + "as a “Moved to \(label)” tombstone.")
-                    .font(.caption).foregroundStyle(.secondary)
-                HStack {
-                    Button(selected.count == sessions.count ? "Deselect all" : "Select all") {
-                        selected = selected.count == sessions.count ? [] : Set(sessions.map(\.id))
-                    }
-                    .buttonStyle(.borderless).font(.caption)
-                    Spacer()
-                }
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 2) {
-                        ForEach(sessions) { summary in
-                            Toggle(isOn: Binding(
-                                get: { selected.contains(summary.id) },
-                                set: { on in
-                                    if on { selected.insert(summary.id) } else { selected.remove(summary.id) }
-                                }
-                            )) {
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(summary.title).lineLimit(1)
-                                    Text(store.project(summary.projectID)?.name ?? "")
-                                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                }
-                            }
-                        }
-                    }
-                    .padding(.vertical, 4)
-                }
-                .frame(minHeight: 160)
-            }
-
-            HStack {
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Spacer()
-                if !sessions.isEmpty {
-                    Button(moving ? "Moving…" : moveButtonTitle) {
-                        moving = true
-                        Task {
-                            await store.moveSessionsToPeer(Array(selected), to: deviceID, label: label)
-                            dismiss()
-                        }
-                    }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(selected.isEmpty || moving)
-                }
-            }
+        .sheet(isPresented: $showEvacuate) {
+            EvacuationSheet()
         }
-        .padding(20)
-        .frame(width: 440, height: 480)
-        .task {
-            sessions = await store.transferableSessions()
-            selected = Set(sessions.map(\.id))   // default: hand off everything
-            loaded = true
-        }
-    }
-
-    private var moveButtonTitle: String {
-        selected.count == 1 ? "Move 1 chat" : "Move \(selected.count) chats"
     }
 }
 

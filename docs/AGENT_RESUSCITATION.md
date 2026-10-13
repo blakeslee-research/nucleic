@@ -898,6 +898,23 @@ to committed+pushed state.
    - *Validation 2026-10-13:* Linux scratch build passed; the resuscitation/drill/transport/ABI
      filter passed 158 tests; the full SDK suite passed 2,209 tests. The Darwin `NucleicCore`
      build could not run: the host's macOS VM limit was reached.
+   - *App activation port and the per-project toggle (2026-10-13).* `GRDBMetadataStore`
+     implements `HydrangeaResuscitationActivationPersistence` (`GRDBMetadataStore+Resuscitation.swift`)
+     in one writer transaction over `owner_device_id` / `owner_generation` (v54; no new column): it
+     compares the resolved stamp with `expectedOwner`, and only on equality writes the arrival
+     through the transfer path's own `writeArrivedSession`, clears the "Moved to" columns and
+     stores `claimingOwner.generation`. A different owner or generation, a replay and a row this
+     Mac already runs return `false` with no writes; a claim that is not exactly `expected + 1`
+     (including overflow) throws `ResuscitationActivationError.invalidClaim`; no local row creates
+     one at `claimingOwner`. The app installs the node's monitor with that port the first time a
+     project opts in (`AppStore.applyHydrangeaAutomaticFailover`, from the identity-resolved event and
+     the toggle), so with no opt-in no monitor runs. The toggle is "Automatic failover" in the
+     project settings sheet beside the resuscitation opt-out; it edits
+     `resuscitationPolicy.automaticProjectIDs`, persisted per Mac in `UserDefaults`
+     (`nucleic.resuscitation.automaticProjectIDs`), default off. The election's only member is
+     this Mac, judged on what it can verify itself (mirror, project, relay), since peers do not yet
+     advertise mirror coverage: with three or more Macs, two survivors can both rebuild a session
+     and the fence settles it, the lower device ID keeping it. Peer evidence arrives with B6.
 5. **Native-memory pull (§5.5)** — lift the fresh-context fallback to true `--resume` where a peer
    can serve the native transcript. (Interim rung only — the Hydrangea `nativeTranscript` stream
    makes this durable rather than peer-luck; skip straight to 6 if sequencing allows.)
