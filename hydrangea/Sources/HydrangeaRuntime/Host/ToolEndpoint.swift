@@ -65,6 +65,34 @@ public struct ToolEndpointRequest: Sendable {
     }
 }
 
+/// Provider-neutral roles a host tool can supersede (platform plan A2 §2.3). A plugin maps a role
+/// to its provider's native spelling (Claude: `subagentSpawn` → `--disallowedTools Task,Agent`;
+/// Codex: `--disable multi_agent`; Grok: `--no-subagents`) and never names a host tool to do it.
+/// An open `RawRepresentable`, like ``CredentialKind``, so a host can add a role without an SDK edit.
+public struct NativeToolRole: RawRepresentable, Sendable, Hashable, Codable {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+
+    /// A plain JSON string, so a role a newer host adds still decodes on an older one.
+    public init(from decoder: Decoder) throws {
+        self.rawValue = try decoder.singleValueContainer().decode(String.self)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+
+    /// A native sub-agent / task spawn the host's managed worker tool replaces.
+    public static let subagentSpawn = NativeToolRole(rawValue: "subagent-spawn")
+    /// A native background-watch tool the host's monitor tool replaces.
+    public static let monitor = NativeToolRole(rawValue: "monitor")
+    /// A native "ask the user a question" tool the host's interaction tool replaces.
+    public static let askUser = NativeToolRole(rawValue: "ask-user")
+    /// A native "exit plan mode" tool the host's plan-review tool replaces.
+    public static let planExit = NativeToolRole(rawValue: "plan-exit")
+}
+
 /// One tool the host serves on a leased endpoint. Backends learn tool names only from here.
 public struct AdvertisedTool: Sendable, Equatable {
     /// The bare tool name (e.g. "host_exec").
@@ -73,14 +101,20 @@ public struct AdvertisedTool: Sendable, Equatable {
     public let qualifiedName: String
     /// Every call is surfaced for approval.
     public let approvalGated: Bool
-    /// Native provider tools this one supersedes, which the backend should block.
-    public let replacesNative: [String]
+    /// Native provider roles this tool supersedes, which the backend should block.
+    public let replacesNative: [NativeToolRole]
+    /// A call can run long enough that the user may Skip it or be alerted to a stall.
+    public let longRunning: Bool
 
-    public init(name: String, qualifiedName: String, approvalGated: Bool, replacesNative: [String] = []) {
+    public init(
+        name: String, qualifiedName: String, approvalGated: Bool,
+        replacesNative: [NativeToolRole] = [], longRunning: Bool = false
+    ) {
         self.name = name
         self.qualifiedName = qualifiedName
         self.approvalGated = approvalGated
         self.replacesNative = replacesNative
+        self.longRunning = longRunning
     }
 }
 
@@ -96,16 +130,23 @@ public struct ToolEndpointLease: Sendable, Equatable {
     public let tools: [AdvertisedTool]
     /// Env for hook/interceptor shims (same shape as `PreparedWorkspace.instrumentationEnv`).
     public let hookEnv: [String: String]
+    /// The MCP server name the host's tools live under. Data, never spelled by a plugin: it is
+    /// persisted in transcripts as the `mcp__<serverName>__<tool>` prefix.
+    public let serverName: String
+    /// The env var a plugin exports the lease's bearer token under for its hook shims.
+    public let tokenEnvVar: String
 
     public init(
         token: String, url: String, mcpConfigJSON: String, tools: [AdvertisedTool],
-        hookEnv: [String: String] = [:]
+        hookEnv: [String: String] = [:], serverName: String = "", tokenEnvVar: String = ""
     ) {
         self.token = token
         self.url = url
         self.mcpConfigJSON = mcpConfigJSON
         self.tools = tools
         self.hookEnv = hookEnv
+        self.serverName = serverName
+        self.tokenEnvVar = tokenEnvVar
     }
 }
 
@@ -121,15 +162,26 @@ public struct ToolEndpointCallbacks: Sendable {
     public var permissionPrompt: (@Sendable (PermissionPromptCall) async -> PermissionPromptReply)?
     public var preToolUse: (@Sendable (PreToolUseCall) async -> PreToolUseDecision)?
     public var shellObserved: (@Sendable ([ShellObservation]) async -> Void)?
+    /// Host tools report transcript activity (approval cards, activity lines, stall notes) through the
+    /// plugin's stream. The plugin owns sequence numbering, so the host never emits directly. It is a
+    /// synchronous hand-off so a tool's events reach the stream in the order the tool produced them.
+    public var emit: (@Sendable (AgentEvent.Kind, _ nativeType: String?) -> Void)?
+    /// A host tool decided the run must stop (the user picked "cancel the run" on one of its approval
+    /// cards). The plugin interrupts its agent process.
+    public var cancelRun: (@Sendable () async -> Void)?
 
     public init(
         permissionPrompt: (@Sendable (PermissionPromptCall) async -> PermissionPromptReply)? = nil,
         preToolUse: (@Sendable (PreToolUseCall) async -> PreToolUseDecision)? = nil,
-        shellObserved: (@Sendable ([ShellObservation]) async -> Void)? = nil
+        shellObserved: (@Sendable ([ShellObservation]) async -> Void)? = nil,
+        emit: (@Sendable (AgentEvent.Kind, _ nativeType: String?) -> Void)? = nil,
+        cancelRun: (@Sendable () async -> Void)? = nil
     ) {
         self.permissionPrompt = permissionPrompt
         self.preToolUse = preToolUse
         self.shellObserved = shellObserved
+        self.emit = emit
+        self.cancelRun = cancelRun
     }
 }
 
@@ -140,4 +192,17 @@ public protocol HydrangeaToolEndpointPort: Sendable {
     func release(_ lease: ToolEndpointLease) async
     /// The user tapped Skip on an in-flight long-running platform tool call.
     func skipToolCall(_ lease: ToolEndpointLease, call: ToolCall) async
+    /// The user resolved a "looks hung" alert a host tool raised: kill the command or dismiss it.
+    func resolveProcessStall(_ lease: ToolEndpointLease, stallID: String, kill: Bool) async
+    /// Stop reaps the commands the host's tools are running for this lease's session.
+    func interruptTools(_ lease: ToolEndpointLease) async
+    /// Stop the session's armed background watches, returning their descriptions.
+    func stopMonitors(_ lease: ToolEndpointLease) async -> [String]
+}
+
+/// A host with no long-running tools has nothing to resolve, interrupt or stop.
+extension HydrangeaToolEndpointPort {
+    public func resolveProcessStall(_ lease: ToolEndpointLease, stallID: String, kill: Bool) async {}
+    public func interruptTools(_ lease: ToolEndpointLease) async {}
+    public func stopMonitors(_ lease: ToolEndpointLease) async -> [String] { [] }
 }

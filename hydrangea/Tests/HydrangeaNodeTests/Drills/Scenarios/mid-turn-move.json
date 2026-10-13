@@ -1,0 +1,66 @@
+{
+  "durationSeconds" : 60,
+  "expectations" : {
+    "liveness" : [
+      {
+        "kind" : "evacuationStarted",
+        "requires" : [
+          "manualEvacuation"
+        ],
+        "role" : "subject"
+      },
+      {
+        "kind" : "evacuationOutcome",
+        "note" : "B2: a session in the middle of a long tool-using turn moves at its next step boundary instead of stranding as notQuiescent, and the refuge continues the same turn. Its remaining output must match the same turn left in place, with every tool call run exactly once.",
+        "outcome" : "moved",
+        "refuge" : "refuge-ac",
+        "requires" : [
+          "manualEvacuation",
+          "stepHandoff"
+        ],
+        "role" : "subject",
+        "session" : "long-turn-1"
+      }
+    ],
+    "safety" : [
+      {
+        "kind" : "exactlyOneOwner",
+        "note" : "R19.6: one owner throughout, and one host running the turn: the subject's agent is gone before the offer, and the refuge continues only after it activates the arrival."
+      },
+      {
+        "kind" : "nothingSeizedBy",
+        "note" : "A step handoff is a handover, never a takeover.",
+        "role" : "refuge-ac"
+      }
+    ]
+  },
+  "expirySeconds" : 600,
+  "format" : "hydrangea.drill-scenario",
+  "name" : "mid-turn-move",
+  "roles" : {
+    "observers" : [
+
+    ],
+    "refuges" : [
+      "refuge-ac"
+    ],
+    "subject" : "subject"
+  },
+  "summary" : "The user evacuates the subject while one session is three steps into an eight-step tool-using turn. The session pauses at its next step boundary, moves with its checkpoint, and the refuge continues the same turn to the same end (platform plan B2).",
+  "timeScale" : 1,
+  "timeline" : [
+    {
+      "at" : 10,
+      "evacuate" : {
+        "role" : "subject"
+      }
+    }
+  ],
+  "version" : 1,
+  "workload" : [
+    {
+      "kind" : "midTurn",
+      "name" : "long-turn-1"
+    }
+  ]
+}

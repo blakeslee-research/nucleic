@@ -2919,6 +2919,7 @@ public actor SessionController {
     /// coordinator; the resulting `approvalResolved` flows back through `ingest`. `responder`
     /// is the resolving device's `ResponderLabel`, recorded as `ApprovalResolved.decidedBy`.
     public func respondToApproval(_ id: ApprovalID, _ decision: Decision, by responder: String) async throws {
+        if try await answerCarriedApproval(id, decision, by: responder) { return }
         try await backend.respond(to: id, decision, by: responder)
     }
 
@@ -3568,6 +3569,268 @@ public actor SessionController {
         return (worktreeManager, worktree)
     }
 
+    // MARK: - Step-boundary handoff (platform plan B2)
+
+    /// Why this controller would not pause or continue a turn for a step handoff.
+    public enum StepHandoffError: Error, Equatable, Sendable {
+        /// A follow-up is queued behind the running turn; it would start a new turn here as soon
+        /// as the paused one closed, so the move waits instead.
+        case followUpQueued
+        /// A turn is being prepared or the engine is switching, so there is no run to pause yet.
+        case turnStarting
+        /// A run is already going, so there is nothing to continue.
+        case alreadyRunning
+        /// The session has no native session to continue.
+        case noBackendSession
+    }
+
+    /// Set while a turn is paused for a handoff, so `finishRun` keeps its pending approvals:
+    /// they travel in the checkpoint instead of being denied as orphans.
+    private var pausedForHandoff = false
+    /// Approvals carried in from a checkpoint and shown again, by their original IDs, until the
+    /// continued run raises the same call (B2: re-registered, never asked again).
+    private var carriedApprovals: [ApprovalID: ApprovalRequest] = [:]
+    /// Carried approval ID → the live request ID the continued run raised for the same call.
+    private var carriedApprovalAliases: [ApprovalID: ApprovalID] = [:]
+    /// Answers given on a carried card before the continued run raised its call; forwarded once
+    /// when it does.
+    private var heldCarriedDecisions: [ApprovalID: (decision: Decision, responder: String)] = [:]
+
+    /// Whether this session's backend can park a turn at a durable step boundary (A4).
+    public var supportsStepBoundaries: Bool { backend.supportsStepBoundaries }
+
+    /// Pause the running turn at its next durable step boundary for a handoff, and return its
+    /// checkpoint once the run has closed and every event is on disk. Nil when no turn is running,
+    /// or the turn ended before reaching a boundary: the session is quiescent. The checkpoint is
+    /// stamped with the turn index and the approvals still pending, which stay pending here.
+    public func pauseForHandoff() async throws -> AgentStepCheckpoint? {
+        guard !preparingTurn, !switchingEngine else { throw StepHandoffError.turnStarting }
+        guard runTask != nil, !currentRunFinished else {
+            await runTask?.value
+            await snapshotWorktreeForHandoff()
+            return nil
+        }
+        guard pendingQueue.isEmpty else { throw StepHandoffError.followUpQueued }
+        pausedForHandoff = true
+        let paused: AgentStepCheckpoint
+        do {
+            paused = try await backend.pauseAtNextStep()
+        } catch BackendError.notRunning {
+            // The turn ended before a boundary: it settles as an ordinary one.
+            pausedForHandoff = false
+            await runTask?.value
+            await snapshotWorktreeForHandoff()
+            return nil
+        } catch {
+            pausedForHandoff = false
+            throw error
+        }
+        // The stream ended without `runFinished`; let `finishRun` settle so the transcript is
+        // complete before the transfer copies it, then commit what the steps so far wrote (the
+        // lease's quiesce commit ran while the turn was still going).
+        await runTask?.value
+        let head = await snapshotWorktreeForHandoff()
+        let approvals = paused.pendingApprovals.isEmpty
+            ? pendingApprovals.values.sorted { $0.createdAt < $1.createdAt }
+                .map { AgentStepCheckpoint.PendingApproval($0) }
+            : paused.pendingApprovals
+        return AgentStepCheckpoint(
+            version: paused.version, sessionID: paused.sessionID, backend: paused.backend,
+            turn: .init(
+                turnIndex: paused.turn.turnIndex ?? userTurnCount,
+                nativeTurnID: paused.turn.nativeTurnID),
+            stepIndex: paused.stepIndex, native: paused.native,
+            pendingToolCall: paused.pendingToolCall, pendingApprovals: approvals,
+            worktree: .init(
+                path: paused.worktree.path, branch: paused.worktree.branch ?? worktree?.branch,
+                headCommit: paused.worktree.headCommit ?? head,
+                uncommittedDigest: paused.worktree.uncommittedDigest),
+            resume: paused.resume, createdAt: paused.createdAt)
+    }
+
+    /// Commit the worktree as the transfer's quiesce does (best effort, commit only, never
+    /// merged upward), and return `HEAD` afterwards.
+    @discardableResult
+    private func snapshotWorktreeForHandoff() async -> String? {
+        guard let worktreeManager, let worktree else { return nil }
+        try? await worktreeManager.finalize(
+            worktree, commit: .auto(message: "nucleic: step handoff snapshot"), onCommit: nil)
+        return (try? await GitRunner().checked(["rev-parse", "HEAD"], in: worktree.path))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Continue a turn a handoff paused, with no new user message: on the destination after the
+    /// move, or here after a move that failed before its tombstone. Carried approvals are shown
+    /// again under their own IDs rather than asked again. Returns the error the backend refused
+    /// the checkpoint with before running anything (`StepResumeError`, or `unsupported` when step
+    /// boundaries are off here); the session is then left waiting for the user, who re-prompts.
+    /// Nil once the continued run has started.
+    @discardableResult
+    public func resumeAfterHandoff(at checkpoint: AgentStepCheckpoint) async -> (any Error)? {
+        guard runTask == nil, !preparingTurn, !switchingEngine else {
+            return StepHandoffError.alreadyRunning
+        }
+        let nativeID = checkpoint.native.backendSessionID
+        guard let backendSessionID = session.backendSessionID ?? (nativeID.isEmpty ? nil : nativeID)
+        else { return StepHandoffError.noBackendSession }
+        pausedForHandoff = false
+        for carried in checkpoint.pendingApprovals {
+            let request = ApprovalRequest(
+                id: carried.approvalID, sessionID: session.id, toolCallID: carried.toolCallID,
+                toolName: carried.toolName, input: carried.input, title: carried.title,
+                risk: RiskClassifier.classify(toolName: carried.toolName, input: carried.input),
+                createdAt: carried.createdAt)
+            carriedApprovals[request.id] = request
+            pendingApprovals[request.id] = request
+        }
+
+        preparingTurn = true
+        await LockWaitRecoveryMonitor.shared.register(self, sessionID: session.id)
+        session.status = .running
+        session.lastTurnDisposition = nil
+        session.updatedAt = now()
+        let prepared = await prepareTurn(restartingAfterAutoship: false)
+        preparingTurn = false
+        guard runTask == nil, !session.status.isTerminal else {
+            return StepHandoffError.alreadyRunning
+        }
+        let spec = ResumeSpec(
+            sessionID: session.id,
+            backendSessionID: backendSessionID,
+            worktree: worktreePath,
+            model: session.model,
+            effort: resolvedEffort,
+            autoApprove: session.auto,
+            container: prepared.container,
+            allowHostExec: allowsHostExec,
+            allowMacVMExec: allowsMacVMExec,
+            allowMacVMComputer: allowsMacVMComputer,
+            allowLinuxVMExec: allowsLinuxVMExec,
+            allowLinuxVMComputer: allowsLinuxVMComputer,
+            allowAgentContainers: allowsAgentContainers,
+            vmShareRoots: vmShareRoots,
+            orchestraActive: orchestraActive,
+            orchestraWorkerSpawner: activeOrchestraWorkerSpawner,
+            blockingWorkerSpawner: activeBlockingWorkerSpawner,
+            orchestraPlanHandler: activeOrchestraPlanHandler,
+            orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
+            orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
+            orchestraArchiveSubsessionHandler: activeOrchestraArchiveSubsessionHandler,
+            orchestraUpdateWorkerHandler: activeOrchestraUpdateWorkerHandler,
+            orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
+            meshMessaging: meshMessagingHandlers,
+            knowledge: knowledgeHandlers,
+            obsidian: obsidianWiring,
+            obsidianEvents: obsidianEventSink,
+            pullRequestReview: activePullRequestReviewHandlers,
+            monitorEventSink: monitorEventSink,
+            mcp: prepared.mcp,
+            appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: prepared.knowledgeBriefing))
+        let stream = backend.resume(at: checkpoint, spec: spec)
+
+        // `consume`, with two differences: a refusal before the first event leaves the turn
+        // unstarted instead of errored, and carried approvals are matched to the live ones.
+        fanoutFinished = false
+        currentRunFinished = false
+        currentRunHistoryStart = history.count
+        lockWaitRecoveryActive = false
+        let (gate, opener) = AsyncStream<(any Error)?>.makeStream()
+        runTask = Task {
+            var opened = false
+            do {
+                for try await event in stream {
+                    if !opened { opened = true; opener.yield(nil) }
+                    for forwarded in await carriedApprovalEvents(for: event) {
+                        await ingest(forwarded)
+                    }
+                }
+                if !opened { opened = true; opener.yield(nil) }
+            } catch {
+                if !opened, Self.refusesCheckpoint(error) {
+                    opened = true
+                    opener.yield(error)
+                } else {
+                    if !opened { opened = true; opener.yield(nil) }
+                    await ingest(synthetic(.error(AgentError(recoverable: false, message: "\(error)"))))
+                    await ingest(synthetic(.runFinished(RunFinished(outcome: .errored))))
+                }
+            }
+            opener.finish()
+            carriedApprovals.removeAll()
+            carriedApprovalAliases.removeAll()
+            heldCarriedDecisions.removeAll()
+            await finishRun()
+        }
+        for await refusal in gate { return refusal }
+        return nil
+    }
+
+    /// The backend declined the checkpoint before running anything: the A5 pre-flight, or step
+    /// boundaries switched off on this host.
+    static func refusesCheckpoint(_ error: any Error) -> Bool {
+        if error is StepResumeError { return true }
+        if let backendError = error as? BackendError, case .unsupported = backendError {
+            return true
+        }
+        return false
+    }
+
+    /// One event of a continued run, with carried approvals folded in: the live request for a
+    /// carried call is not shown again (the carried card stands for it, and an answer held for it
+    /// goes to the backend now), and its resolution is recorded under the carried ID.
+    private func carriedApprovalEvents(for event: AgentEvent) async -> [AgentEvent] {
+        switch event.kind {
+        case .approvalRequested(let request):
+            guard let carried = carriedApprovals.values.first(where: {
+                Self.sameCall($0, request)
+            }) else { return [event] }
+            carriedApprovals[carried.id] = nil
+            carriedApprovalAliases[carried.id] = request.id
+            if let held = heldCarriedDecisions.removeValue(forKey: carried.id) {
+                try? await backend.respond(to: request.id, held.decision, by: held.responder)
+            }
+            return []
+        case .approvalResolved(let resolved):
+            guard let carriedID = carriedApprovalAliases.first(where: { $0.value == resolved.id })?.key
+            else { return [event] }
+            carriedApprovalAliases[carriedID] = nil
+            return [AgentEvent(
+                sessionID: event.sessionID, seq: event.seq, at: event.at, backend: event.backend,
+                nativeType: event.nativeType,
+                kind: .approvalResolved(ApprovalResolved(
+                    id: carriedID, decision: resolved.decision, decidedBy: resolved.decidedBy,
+                    decidedAt: resolved.decidedAt)))]
+        default:
+            return [event]
+        }
+    }
+
+    /// A carried approval and a live request are for the same call: the same tool call ID when
+    /// both have one, else the same tool and input.
+    static func sameCall(_ carried: ApprovalRequest, _ live: ApprovalRequest) -> Bool {
+        if let a = carried.toolCallID, let b = live.toolCallID { return a == b }
+        return carried.toolName == live.toolName
+            && carried.input.canonicalString() == live.input.canonicalString()
+    }
+
+    /// `respondToApproval`'s first step: an answer on a carried card. Forwarded to the live
+    /// request once the continued run has raised it, else held (first answer wins) and the card
+    /// dismissed until then. False for any other ID.
+    private func answerCarriedApproval(
+        _ id: ApprovalID, _ decision: Decision, by responder: String
+    ) async throws -> Bool {
+        if let live = carriedApprovalAliases[id] {
+            try await backend.respond(to: live, decision, by: responder)
+            return true
+        }
+        guard carriedApprovals[id] != nil else { return false }
+        if heldCarriedDecisions[id] == nil {
+            heldCarriedDecisions[id] = (decision, responder)
+            pendingApprovals[id] = nil
+        }
+        return true
+    }
+
     // MARK: - The single-writer ingest pipeline (RUNTIME §2)
 
     /// Event kinds that count as user-visible session activity — the ones that restamp
@@ -3865,7 +4128,7 @@ public actor SessionController {
         // every run passes through, so a lost/raced `approvalResolved` can never leave a
         // dead Allow/Deny card on screen. Runs before any conversational follow-up turn
         // starts, so a stale approval can't bleed into the next turn.
-        await resolveOrphanedApprovals(reason: "The run ended before this request was answered.")
+        if !pausedForHandoff || currentRunFinished { await resolveOrphanedApprovals(reason: "The run ended before this request was answered.") }
         // Preserve legacy credential write-back for homes created by older builds. Brokered Claude
         // turns have no refresh token and make the Claude half a no-op; Codex still rotates in-run.
         syncClaudeLoginBack()

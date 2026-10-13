@@ -2798,6 +2798,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let title: String
     }
     private var transferSourceLeaseContexts: [UUID: TransferSourceLeaseContext] = [:]
+    /// The controller a live source lease detached, for the step-handoff pause (B2,
+    /// `AppStore+Transfer.swift`); nil once the lease is released.
+    func transferLeaseController(_ leaseID: UUID) -> SessionController? {
+        transferSourceLeaseContexts[leaseID]?.controller
+    }
     /// The session fence generation of each local row, mirrored from the store so a summary can
     /// carry the stamp without a read. A row missing here is at the baseline (AGENT_RESUSCITATION
     /// §4.3: new rows start at 1).
@@ -2809,6 +2814,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public private(set) var resuscitationCandidates: [SessionID: HydrangeaResuscitationCandidate]?
     /// Asks the relay whether a peer still holds its own room. Replaceable for tests.
     var relayPresenceProbe = HydrangeaRelayPresenceProbe(clock: .continuous)
+    /// Whether the node's automatic failover monitor has been installed with the app's activation
+    /// port (`applyHydrangeaAutomaticFailover`); it installs the first time a project opts in.
+    @ObservationIgnored var hydrangeaAutomaticFailoverInstalled = false
     /// Synchronous main-actor projection of the selected claim authority. This is the safety read
     /// for app guards; node events are only a redundant observable mirror.
     private var transferClaimSnapshot = HydrangeaTransferClaimSnapshot(
@@ -26349,7 +26357,9 @@ extension AppStore: SyncHostBridge {
             hasBranch: session.branch != nil,
             hasBaseSHA: session.baseSHA != nil,
             isNested: session.parentSessionID != nil,
-            isParentOfLiveChild: isParent)
+            isParentOfLiveChild: isParent,
+            supportsStepBoundaries: await controller.supportsStepBoundaries,
+            stepHandoffRequested: request.stepHandoff)
         if let reason = TransferClassifier.sourceReject(facts) {
             return await rejected(reason)
         }
@@ -26678,6 +26688,25 @@ extension AppStore: SyncHostBridge {
         guard let localDeviceID = hydrangeaOwnerDeviceIDProvider.value(),
               let node = hydrangeaNode
         else { throw HydrangeaResuscitationError.noCodeSource }
+        let resuscitator = makeHydrangeaResuscitator(localDeviceID: localDeviceID, node: node)
+        meshDiag(.transfer,
+            "resuscitate: \"\(candidate.summary.title)\" from \(meshHostLabel(candidate.ownerDeviceID))")
+        _ = try await resuscitator.resuscitate(candidate)
+        // It runs here now, so it is no longer a peer session this Mac could rebuild.
+        var removal = HydrangeaResuscitationLedger.Changes()
+        removal.removals = [id]
+        if (try? await database.applyResuscitationCandidateChanges(removal)) != nil {
+            resuscitationCandidates?[id] = nil
+        }
+        meshDiag(.transfer,
+            "resuscitate: \"\(candidate.summary.title)\" is running here, generation \(candidate.ownership.generation + 1)")
+    }
+
+    /// The reconstruction ports a resuscitation runs on, shared by the manual Resuscitate and the
+    /// node's automatic failover monitor so both rebuild a session identically.
+    func makeHydrangeaResuscitator(
+        localDeviceID: String, node: HydrangeaNode
+    ) -> HydrangeaSessionResuscitator {
         let mirror = mirrorStore
         let defaultBranches = Dictionary(
             projects.map { ($0.rootPath, $0.defaultBranch.value) },
@@ -26726,17 +26755,7 @@ extension AppStore: SyncHostBridge {
                         sessionID: sessionID.rawValue, projectUUID: projectUUID, to: file)
                 },
                 now: now))
-        meshDiag(.transfer,
-            "resuscitate: \"\(candidate.summary.title)\" from \(meshHostLabel(candidate.ownerDeviceID))")
-        _ = try await resuscitator.resuscitate(candidate)
-        // It runs here now, so it is no longer a peer session this Mac could rebuild.
-        var removal = HydrangeaResuscitationLedger.Changes()
-        removal.removals = [id]
-        if (try? await database.applyResuscitationCandidateChanges(removal)) != nil {
-            resuscitationCandidates?[id] = nil
-        }
-        meshDiag(.transfer,
-            "resuscitate: \"\(candidate.summary.title)\" is running here, generation \(candidate.ownership.generation + 1)")
+        return resuscitator
     }
 
     /// Whether `deviceID` is gone (AGENT_RESUSCITATION §6.1): this Mac has no live connection to
@@ -26813,58 +26832,22 @@ extension AppStore: SyncHostBridge {
         }
     }
 
-    /// The sessions eligible to hand off to a peer Mac right now (mesh P5 bulk hand-off): live,
-    /// non-archived, quiescent, standalone (not a nested child or a parent of a live child), and not
-    /// already moving. Repo-shape rejects (shallow/LFS/…) are only known after a git probe, so a
-    /// listed session can still fail at move time — surfaced in the batch's rollup.
-    public func transferableSessions() async -> [SessionSummary] {
-        var out: [SessionSummary] = []
+    /// The live, non-archived sessions this Mac could evacuate (B1), each with its project and
+    /// whether a live child depends on it. Sessions already claimed by a transfer are left out.
+    /// `AppStore+Evacuation.swift` builds the node's candidates from these and rebuilds the bulk
+    /// hand-off (`transferableSessions`, `moveSessionsToPeer`) on the evacuation path; this
+    /// bridge exists only because the controller table and the claim check are private here.
+    func evacuationSessionFacts() async -> [EvacuationSessionFacts] {
+        var out: [EvacuationSessionFacts] = []
         for (id, controller) in controllers where !sessionIsTransferClaimed(id) {
             let session = await controller.snapshot.session
             guard !session.archived, let project = projectsByID[session.projectID] else { continue }
-            let isParent = await isParentOfLiveChild(id)
-            let facts = TransferSourceEligibilityFacts(
-                hasTurnInFlight: session.status.hasTurnInFlight,
-                nvrsionActive: project.nvrsionActive,
-                hasWorktree: session.worktreePath != nil,
-                hasBranch: session.branch != nil,
-                hasBaseSHA: session.baseSHA != nil,
-                isNested: session.parentSessionID != nil,
-                isParentOfLiveChild: isParent)
-            if TransferClassifier.sourceReject(facts) == nil {
-                out.append(SessionSummary(session, pendingApprovalCount: 0))
-            }
+            out.append(EvacuationSessionFacts(
+                session: session, project: project,
+                isParentOfLiveChild: await isParentOfLiveChild(id),
+                supportsStepBoundaries: await controller.supportsStepBoundaries))
         }
-        return out.sorted { $0.updatedAt > $1.updatedAt }
-    }
-
-    /// Hand several sessions off to one peer Mac in sequence (mesh P5). Each rides the single-session
-    /// path; failures are aggregated into one `lastError` rollup rather than a burst of alerts.
-    /// Sequential so the per-peer transfer channel is never opened concurrently. Returns the counts.
-    @discardableResult
-    public func moveSessionsToPeer(
-        _ ids: [SessionID], to peerDeviceID: String, label: String
-    ) async -> (moved: Int, failed: Int) {
-        var moved = 0, failed = 0
-        var firstFailure: String?
-        for id in ids {
-            do {
-                try await moveSession(id, to: peerDeviceID)
-                moved += 1
-            } catch SessionTransferError.committedButUnconfirmed {
-                moved += 1   // durably moved; only the ack is missing (recovery finishes it)
-            } catch {
-                failed += 1
-                if firstFailure == nil { firstFailure = Self.transferErrorMessage(error, label: label) }
-            }
-        }
-        if failed > 0 {
-            let total = moved + failed
-            lastError = moved == 0
-                ? "Couldn't hand off to \(label). \(firstFailure ?? "")"
-                : "Handed \(moved) of \(total) off to \(label). \(firstFailure ?? "")"
-        }
-        return (moved, failed)
+        return out
     }
 
     /// Whether any live session has `id` as its parent (a stack member can't move alone).

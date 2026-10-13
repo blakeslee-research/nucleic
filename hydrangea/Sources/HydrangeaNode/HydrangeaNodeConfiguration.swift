@@ -103,6 +103,10 @@ public extension HydrangeaNode {
         /// Low-latency detection tier thresholds (platform plan B4). Proposed defaults pending
         /// the F4 LAN measurements; omitted when encoded while they equal the defaults.
         public var subSecondDetection: HydrangeaSubSecondParameters
+        /// Automatic evacuation (docs/AGENT_EVACUATION.md R4, R10, R16): `auto` (off by default
+        /// until dogfooded) and the trigger thresholds. Omitted when encoded while it equals the
+        /// default.
+        public var evacuation: HydrangeaEvacuationPolicy
 
         public init(
             hostName: String,
@@ -116,7 +120,8 @@ public extension HydrangeaNode {
             drills: DrillOptions? = nil,
             failureDomainHint: String? = nil,
             alwaysOnHint: Bool = false,
-            subSecondDetection: HydrangeaSubSecondParameters = .init()
+            subSecondDetection: HydrangeaSubSecondParameters = .init(),
+            evacuation: HydrangeaEvacuationPolicy = .init()
         ) {
             self.hostName = hostName
             self.selfKind = selfKind
@@ -130,6 +135,7 @@ public extension HydrangeaNode {
             self.failureDomainHint = failureDomainHint
             self.alwaysOnHint = alwaysOnHint
             self.subSecondDetection = subSecondDetection
+            self.evacuation = evacuation
         }
 
         private enum CodingKeys: String, CodingKey {
@@ -138,6 +144,7 @@ public extension HydrangeaNode {
             case resuscitationPolicy
             case failureDomainHint, alwaysOnHint
             case subSecondDetection
+            case evacuation
         }
 
         /// Writes each field as the synthesized encoder did, then the two evacuation hints only
@@ -160,6 +167,7 @@ public extension HydrangeaNode {
             if subSecondDetection != .init() {
                 try container.encode(subSecondDetection, forKey: .subSecondDetection)
             }
+            if evacuation != .init() { try container.encode(evacuation, forKey: .evacuation) }
         }
 
         /// Configurations persisted before profiles existed describe the only then-supported
@@ -186,6 +194,8 @@ public extension HydrangeaNode {
                 try container.decodeIfPresent(Bool.self, forKey: .alwaysOnHint) ?? false
             self.subSecondDetection = try container.decodeIfPresent(
                 HydrangeaSubSecondParameters.self, forKey: .subSecondDetection) ?? .init()
+            self.evacuation = try container.decodeIfPresent(
+                HydrangeaEvacuationPolicy.self, forKey: .evacuation) ?? .init()
         }
     }
 
@@ -225,6 +235,11 @@ public extension HydrangeaNode {
         /// Supplies evacuation candidates and hears each run's result (R1, R5). Nil: no
         /// evacuation, and every plan is empty.
         public var evacuation: (any HydrangeaEvacuationDelegate)? = nil
+        /// Pauses a session's running turn at its next durable step and continues it again, for a
+        /// step-boundary handoff (platform plan B2). Nil: the node asks `transferPayloads` (a host
+        /// often implements both on one object), and with neither a step handoff moves only
+        /// quiescent sessions. See `effectiveStepHandoff`.
+        public var stepHandoff: (any HydrangeaStepHandoffDelegate)? = nil
 
         /// Full-scope construction: one witness of the composed `HydrangeaHostDelegate` populates
         /// observation and control alike. This is the pre-split signature, unchanged.

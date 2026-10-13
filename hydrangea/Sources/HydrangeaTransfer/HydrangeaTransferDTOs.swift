@@ -10,12 +10,38 @@ public struct TransferSourceLeaseRequest: Codable, Sendable, Equatable {
     public let sessionID: SessionID
     public let destinationDeviceID: String
     public let requestedAt: Date
+    /// The move is a step-boundary handoff (B2): the host fills
+    /// `TransferSourceEligibilityFacts.stepHandoffRequested` from it, so a mid-turn session whose
+    /// backend supports step boundaries is leased instead of rejected as not quiescent. Encoded
+    /// only when true.
+    public let stepHandoff: Bool
     private enum CodingKeys: String, CodingKey {
-        case transferID, sessionID, destinationDeviceID, requestedAt
+        case transferID, sessionID, destinationDeviceID, requestedAt, stepHandoff
     }
-    public init(transferID: String, sessionID: SessionID, destinationDeviceID: String, requestedAt: Date) {
+    public init(
+        transferID: String, sessionID: SessionID, destinationDeviceID: String, requestedAt: Date,
+        stepHandoff: Bool = false
+    ) {
         self.transferID = transferID; self.sessionID = sessionID
         self.destinationDeviceID = destinationDeviceID; self.requestedAt = requestedAt
+        self.stepHandoff = stepHandoff
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            transferID: try c.decode(String.self, forKey: .transferID),
+            sessionID: try c.decode(SessionID.self, forKey: .sessionID),
+            destinationDeviceID: try c.decode(String.self, forKey: .destinationDeviceID),
+            requestedAt: try c.decode(Date.self, forKey: .requestedAt),
+            stepHandoff: try c.decodeIfPresent(Bool.self, forKey: .stepHandoff) ?? false)
+    }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(transferID, forKey: .transferID)
+        try c.encode(sessionID, forKey: .sessionID)
+        try c.encode(destinationDeviceID, forKey: .destinationDeviceID)
+        try c.encode(requestedAt, forKey: .requestedAt)
+        if stepHandoff { try c.encode(true, forKey: .stepHandoff) }
     }
 }
 
@@ -60,6 +86,9 @@ public struct TransferTranscriptSource: Codable, Sendable, Equatable {
 
 public struct TransferBackendPayloadSource: Codable, Sendable, Equatable {
     public static let claudeNativeTranscriptItemID = "claude-native-transcript"
+    /// A step handoff's Codex rollout (B2), cut to the checkpoint's `byteLength`. Its metadata is
+    /// the checkpoint's `relativePath` under `CODEX_HOME`; only a step-handoff host places it.
+    public static let codexStepRolloutItemID = "codex-step-rollout"
     public let itemID: String
     public let backendID: BackendID
     public let payloadVersion: Int
@@ -467,16 +496,52 @@ public enum TransferImportedSessionStatus: String, Codable, Sendable, Equatable 
     case idle, awaitingInput
 }
 
+/// How an arrival came to be activated (B2). Only a live commit may continue a paused turn: an
+/// arrival the user activated by hand after its source went quiet may have a source that restored
+/// the session and resumed the turn itself.
+public enum TransferActivationOrigin: String, Codable, Sendable, Equatable {
+    case commit, recovery
+}
+
 public struct TransferDestinationActivation: Codable, Sendable, Equatable {
     public let manifest: TransferStagedSessionManifest
     public let status: TransferImportedSessionStatus
     public let activatedAt: Date
-    private enum CodingKeys: String, CodingKey { case manifest, status, activatedAt }
+    /// Encoded only when `.recovery`; a missing key decodes as `.commit`.
+    public let origin: TransferActivationOrigin
+    private enum CodingKeys: String, CodingKey { case manifest, status, activatedAt, origin }
     public init(
         manifest: TransferStagedSessionManifest, status: TransferImportedSessionStatus,
-        activatedAt: Date
+        activatedAt: Date, origin: TransferActivationOrigin = .commit
     ) {
         self.manifest = manifest; self.status = status; self.activatedAt = activatedAt
+        self.origin = origin
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            manifest: try c.decode(TransferStagedSessionManifest.self, forKey: .manifest),
+            status: try c.decode(TransferImportedSessionStatus.self, forKey: .status),
+            activatedAt: try c.decode(Date.self, forKey: .activatedAt),
+            origin: ((try? c.decodeIfPresent(
+                TransferActivationOrigin.self, forKey: .origin)) ?? nil) ?? .commit)
+    }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(manifest, forKey: .manifest)
+        try c.encode(status, forKey: .status)
+        try c.encode(activatedAt, forKey: .activatedAt)
+        if origin != .commit { try c.encode(origin, forKey: .origin) }
+    }
+    /// The checkpoint the destination should continue from: the step checkpoint of a live
+    /// commit, never of a recovered arrival (B2).
+    public var stepCheckpointToResume: AgentStepCheckpoint? {
+        origin == .commit ? stepCheckpoint : nil
+    }
+    /// The approvals that were outstanding when the source paused, carried in the checkpoint so
+    /// the destination re-registers them instead of asking again (B2).
+    public var carriedApprovals: [AgentStepCheckpoint.PendingApproval] {
+        stepCheckpoint?.pendingApprovals ?? []
     }
     /// Set when the arrival is part of an evacuation: the app records its reason beside the
     /// arrival's provenance (AGENT_EVACUATION R16).
@@ -526,25 +591,53 @@ public struct TransferRequest: Codable, Sendable, Equatable {
     /// Additive: set when the move is part of an evacuation; the engine copies it onto the offer.
     /// Encoded only when non-nil; a malformed value is dropped rather than failing the request.
     public let evacuation: HydrangeaEvacuationContext?
-    private enum CodingKeys: String, CodingKey { case sessionID, destinationDeviceID, evacuation }
+    /// Ask for a step-boundary handoff (B2): a mid-turn session whose backend supports step
+    /// boundaries is paused at its next durable step once the source lease holds it, and the
+    /// destination continues the same turn. A quiescent session moves as before. Defaults to true
+    /// for an evacuation (replacing E3's interrupt-and-prompt) and false otherwise; encoded only
+    /// when it differs from that default.
+    public let stepHandoff: Bool
+    private enum CodingKeys: String, CodingKey {
+        case sessionID, destinationDeviceID, evacuation, stepHandoff
+    }
     public init(
         sessionID: SessionID, destinationDeviceID: String,
-        evacuation: HydrangeaEvacuationContext? = nil
+        evacuation: HydrangeaEvacuationContext? = nil, stepHandoff: Bool? = nil
     ) {
         self.sessionID = sessionID; self.destinationDeviceID = destinationDeviceID
         self.evacuation = evacuation
+        self.stepHandoff = stepHandoff ?? (evacuation != nil)
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         sessionID = try c.decode(SessionID.self, forKey: .sessionID)
         destinationDeviceID = try c.decode(String.self, forKey: .destinationDeviceID)
         evacuation = (try? c.decodeIfPresent(HydrangeaEvacuationContext.self, forKey: .evacuation)) ?? nil
+        stepHandoff = ((try? c.decodeIfPresent(Bool.self, forKey: .stepHandoff)) ?? nil)
+            ?? (evacuation != nil)
     }
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(sessionID, forKey: .sessionID)
         try c.encode(destinationDeviceID, forKey: .destinationDeviceID)
         try c.encodeIfPresent(evacuation, forKey: .evacuation)
+        if stepHandoff != (evacuation != nil) { try c.encode(stepHandoff, forKey: .stepHandoff) }
+    }
+}
+
+/// What the source's step-handoff hook hands the offer (B2): the checkpoint the destination
+/// continues from, plus any backend files that position needs beyond the lease's inventory (a
+/// Codex rollout cut to the checkpoint's `byteLength`). The extra payloads follow the versioned
+/// opaque backend-payload rule: the destination host decides where each lands, or skips it.
+public struct TransferStepHandoff: Codable, Sendable, Equatable {
+    public let checkpoint: AgentStepCheckpoint
+    public let extraPayloads: [TransferBackendPayloadSource]
+    private enum CodingKeys: String, CodingKey { case checkpoint, extraPayloads }
+    public init(
+        checkpoint: AgentStepCheckpoint, extraPayloads: [TransferBackendPayloadSource] = []
+    ) {
+        self.checkpoint = checkpoint
+        self.extraPayloads = extraPayloads.sorted { $0.itemID < $1.itemID }
     }
 }
 

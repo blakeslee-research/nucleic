@@ -262,7 +262,8 @@ public actor HydrangeaNode {
         }
         self.drills = drills
         self.transferEngine = HydrangeaTransferEngine(dependencies: .init(
-            payloadDelegate: delegates.transferPayloads,
+            payloadDelegate: HydrangeaNodeStepHandoffPayloads.wrap(
+                delegates.transferPayloads, stepHandoff: delegates.effectiveStepHandoff),
             // The `cutAt` fault point sees each 2PC step as a write through this seam; with
             // drills off the engine keeps the persistence it was given.
             persistence: drills.map { (controller) -> any HydrangeaTransferPersistence in
@@ -344,6 +345,7 @@ public actor HydrangeaNode {
             desiredRevision &+= 1
         }
         startHostConditionSubscription()
+        startEvacuationTriggers()
         await resuscitationMonitor?.start()
         guard committedServer == nil else { return }
         await reconcileServerIfNeeded()
@@ -354,6 +356,7 @@ public actor HydrangeaNode {
     public func stop() async {
         await resuscitationMonitor?.stop()
         cancelDispatchScheduling()
+        await stopEvacuationTriggers()
         stopHostConditionSubscription()
         desiredRunning = false
         desiredRevision &+= 1
@@ -510,7 +513,7 @@ struct HydrangeaNodeEventContinuation: Sendable {
 
 public extension HydrangeaNode {
     func transferSession(_ request: TransferRequest) async throws -> TransferResult {
-        return try await transferEngine.transfer(request)
+        return try await transferSessionWithStepHandoff(request)
     }
 
     func recoverInterruptedTransfers() async -> [TransferRecoverableInboundTransfer] {

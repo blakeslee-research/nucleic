@@ -245,11 +245,14 @@ public actor HydrangeaTransferEngine {
 
     /// Moves one session. `request.evacuation` rides on the offer as is. `stepCheckpoint` is the
     /// source-side hook for a mid-turn move (B2): asked once the source lease is held, and its
-    /// answer rides on the offer too. Both reach the destination's activation.
+    /// answer rides on the offer too. Both reach the destination's activation. `stepHandoff` is the
+    /// same hook in its step-handoff form (it may throw, and may add backend payloads); when both
+    /// are given it wins.
     @discardableResult
     public func transfer(
         _ request: TransferRequest,
-        stepCheckpoint: TransferSourceStepCheckpointProvider? = nil
+        stepCheckpoint: TransferSourceStepCheckpointProvider? = nil,
+        stepHandoff: TransferSourceStepHandoffProvider? = nil
     ) async throws -> TransferResult {
         _ = try await start()
         guard dependencies.payloadDelegate != nil else {
@@ -307,7 +310,8 @@ public actor HydrangeaTransferEngine {
                 // `releaseAndPublish` of this claim is a harmless repeat.
                 if let projectLease { await fence?.releaseWriter(projectLease) }
             },
-            stepCheckpoint: stepCheckpoint)
+            stepCheckpoint: stepCheckpoint,
+            stepHandoff: stepHandoff)
         do {
             let result = try await coordinator.run(now: dependencies.now())
             await dependencies.transport.closeTransferChannel(to: request.destinationDeviceID)

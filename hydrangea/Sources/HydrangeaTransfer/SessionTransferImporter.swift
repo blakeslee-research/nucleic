@@ -441,10 +441,12 @@ public actor SessionTransferImporter {
         let legacyLock = try? await persistence.transfer(transferID: transferID)
         guard let manifest = staging[transferID]?.manifest
                 ?? loadManifest(at: dir, legacyLock: legacyLock) else { return nil }
+        // A hand-activated arrival never continues a paused turn: its source may have restored
+        // the session and resumed it (B2).
         let activation = TransferDestinationActivation(
             manifest: manifest,
             status: manifest.record.lastSeq > 0 ? .awaitingInput : .idle,
-            activatedAt: now())
+            activatedAt: now(), origin: .recovery)
         try await persistence.activateDestination(activation)
         await payloadDelegate.activateTransferredSession(activation)
         staging[transferID] = nil
