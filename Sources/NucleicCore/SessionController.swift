@@ -3843,6 +3843,17 @@ public actor SessionController {
         }
     }
 
+    /// Retire the approvals a controller was rebuilt with. A request's continuation lives only in
+    /// the process that raised it, so once Nucleic has relaunched (or the controller was dropped and
+    /// re-hydrated) the freshly built backend has no waiter for any of them: the agent process that
+    /// asked is gone, and every backend answers a response for such an id with "No outstanding
+    /// approval". Left pending, the card is a dead Allow/Deny that reappears after each click.
+    /// Goes through the same synthetic-deny `ingest` path as a run ending unanswered, so the
+    /// transcript, `approval.resolved_at`, the UI and any connected phone all converge.
+    public func retireApprovalsOrphanedByRelaunch() async {
+        await resolveOrphanedApprovals(reason: "Nucleic was closed before this request was answered.")
+    }
+
     private func finishRun() async {
         // Before `runTask` clears: a private turn whose stream died without a terminal event must
         // still stop diverting and release its caller, and `beginPrivateTurn` reads the two

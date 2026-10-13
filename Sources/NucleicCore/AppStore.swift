@@ -5330,8 +5330,21 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 tokens: Self.headerTokens(in: prepared.events))
         }
         await observe(controller, session.id)
-        if changed || !approvals.isEmpty {
-            upsertSummary(SessionSummary(session, pendingApprovals: approvals))
+        if !approvals.isEmpty {
+            // Persisted requests belong to a process that no longer exists, so the backend built
+            // for this controller has no waiter to answer; retire them (after `observe`, so the
+            // resolution reaches the UI and mesh) rather than present a card whose buttons only
+            // fail with "No outstanding approval".
+            await controller.retireApprovalsOrphanedByRelaunch()
+            let retired = await controller.snapshot
+            session = retired.session
+            persistedPendingApprovals[session.id] = retired.pendingApprovals
+            persistedSessionRecords[session.id] = session
+            changed = true
+        }
+        if changed {
+            upsertSummary(SessionSummary(
+                session, pendingApprovals: persistedPendingApprovals[session.id] ?? []))
         }
 
         // Put the selected transcript on screen before activity-cache or normalized-row writes.
