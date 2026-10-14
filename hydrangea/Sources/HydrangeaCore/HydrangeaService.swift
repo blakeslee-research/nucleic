@@ -850,6 +850,34 @@ public final class HydrangeaService {
         noteProjectActivity(projectUUID: session.project.uuid)
     }
 
+    /// Watcher-triggered capture (hydrangea/docs/HYDRANGEA_CONVERGENCE_B5_PLAN.md §3.1): the same
+    /// capture the cadence pass makes, run now rather than at the next tick, so admission, budget,
+    /// enrollment and two-head publication are exactly the cadence's. With a session, its worktree
+    /// (``tickSession(_:)``, which also notes the project); without one, the project's root
+    /// checkout and history (``tickProject(_:now:)``).
+    ///
+    /// The caller holds what the cadence pass holds for the same call: the session's durability
+    /// capture claim, or a reader lease on the project's fence. The rate limit (one in flight and
+    /// one per 2 s per stream) is the caller's too, on the node's clock. Returns whether capture
+    /// was admitted; a refused project captures nothing and keeps its cadence.
+    @discardableResult
+    public func captureNow(
+        projectUUID: UUID, sessionID: String?,
+        project: ProjectInput, session: SessionInput? = nil, now: Date = Date()
+    ) async -> Bool {
+        guard project.uuid == projectUUID,
+            await captureAdmission(projectUUID: projectUUID) == .admitted
+        else { return false }
+        if let sessionID {
+            guard let session, session.sessionID == sessionID else { return false }
+            await tickSession(session.with(project: project))
+            return true
+        }
+        noteProjectActivity(projectUUID: projectUUID)
+        await tickProject(project, now: now)
+        return true
+    }
+
     private func produce(for session: SessionInput, owner: String) async {
         // Retire baseline for the whole pass, taken here rather than inside `snapshotWorktree`.
         // Everything between this line and that call suspends — project-ref resolution, the

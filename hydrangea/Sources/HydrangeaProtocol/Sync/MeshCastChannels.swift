@@ -346,6 +346,9 @@ public struct RunnerPresence: CastPayload, Equatable {
     public let drill: HydrangeaDrillID?
     /// The departure notice (R8). Honoured only from the publishing host's own card.
     public let departing: HydrangeaDeparture?
+    /// The sessions this host stands by for (B5 §5.1), sorted by session ID and unique. Empty —
+    /// the default, and every pre-B5 host — means a standby for nothing.
+    public let standbyCoverage: [HydrangeaStandbyCoverage]
 
     public init(
         hostName: String, kind: PeerKind, canRunAgents: Bool, acceptsMeshDispatch: Bool,
@@ -361,7 +364,8 @@ public struct RunnerPresence: CastPayload, Equatable {
         hostStrain: [HydrangeaHostStrain] = [],
         failureDomain: String? = nil,
         drill: HydrangeaDrillID? = nil,
-        departing: HydrangeaDeparture? = nil
+        departing: HydrangeaDeparture? = nil,
+        standbyCoverage: [HydrangeaStandbyCoverage] = []
     ) {
         self.hostName = hostName
         self.kind = kind
@@ -383,6 +387,7 @@ public struct RunnerPresence: CastPayload, Equatable {
         self.failureDomain = HydrangeaFailureDomain.normalized(failureDomain)
         self.drill = drill
         self.departing = departing
+        self.standbyCoverage = HydrangeaStandbyCoverage.normalized(standbyCoverage)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -391,6 +396,7 @@ public struct RunnerPresence: CastPayload, Equatable {
         case canMaterializeProjects, decryptableProjectKeyGenerations
         case environmentProfile
         case powerSource, batteryBucket, alwaysOn, hostStrain, failureDomain, drill, departing
+        case standbyCoverage
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -433,6 +439,10 @@ public struct RunnerPresence: CastPayload, Equatable {
         self.drill = (try? c.decodeIfPresent(HydrangeaDrillID.self, forKey: .drill)) ?? nil
         self.departing =
             (try? c.decodeIfPresent(HydrangeaDeparture.self, forKey: .departing)) ?? nil
+        // Lenient per entry (B5 §5.1): a malformed entry is dropped alone, never the card.
+        self.standbyCoverage = ((try? c.decodeIfPresent(
+            HydrangeaLenientStandbyCoverageList.self, forKey: .standbyCoverage)) ?? nil)?
+            .entries ?? []
     }
 
     /// Writes every legacy field in the order and with the optionality the synthesized encoder
@@ -467,6 +477,23 @@ public struct RunnerPresence: CastPayload, Equatable {
         try c.encodeIfPresent(failureDomain, forKey: .failureDomain)
         try c.encodeIfPresent(drill, forKey: .drill)
         try c.encodeIfPresent(departing, forKey: .departing)
+        if !standbyCoverage.isEmpty { try c.encode(standbyCoverage, forKey: .standbyCoverage) }
+    }
+
+    /// This card with `standbyCoverage` replaced, every other field unchanged. The node applies it
+    /// last, after the evacuation overlay, so no other overlay can drop it.
+    public func withStandbyCoverage(_ coverage: [HydrangeaStandbyCoverage]) -> RunnerPresence {
+        RunnerPresence(
+            hostName: hostName, kind: kind, canRunAgents: canRunAgents,
+            acceptsMeshDispatch: acceptsMeshDispatch, activeSessionCount: activeSessionCount,
+            maxConcurrent: maxConcurrent, backends: backends, projects: projects,
+            canCreateProjects: canCreateProjects, updatedAt: updatedAt,
+            canMaterializeProjects: canMaterializeProjects,
+            decryptableProjectKeyGenerations: decryptableProjectKeyGenerations,
+            environmentProfile: environmentProfile, powerSource: powerSource,
+            batteryBucket: batteryBucket, alwaysOn: alwaysOn, hostStrain: hostStrain,
+            failureDomain: failureDomain, drill: drill, departing: departing,
+            standbyCoverage: coverage)
     }
 }
 

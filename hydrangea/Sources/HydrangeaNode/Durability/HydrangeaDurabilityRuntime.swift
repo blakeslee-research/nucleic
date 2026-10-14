@@ -829,6 +829,21 @@ public actor HydrangeaNodeDurabilityPort {
         } ?? nil
     }
 
+    /// Watcher-triggered capture (B5 phase 2): ``HydrangeaService/captureNow(projectUUID:sessionID:project:session:now:)``
+    /// on the producing runtime. `nil` means no producing runtime; `false`, capture not admitted.
+    /// The caller holds the session's capture claim or the project's reader lease.
+    public func captureNow(
+        project: HydrangeaService.ProjectInput, session: HydrangeaService.SessionInput?,
+        now: Date
+    ) async -> Bool? {
+        await runtimeBox.withProducingRuntime { runtime in
+            guard let service = await runtime.hydrangeaService else { return Bool?.none }
+            return await service.captureNow(
+                projectUUID: project.uuid, sessionID: session?.sessionID,
+                project: project, session: session, now: now)
+        } ?? nil
+    }
+
     public func fetchCopies(
         projectUUID: UUID, candidates: [String],
         progress: @escaping @Sendable (HydrangeaBackfillProgress) -> Void

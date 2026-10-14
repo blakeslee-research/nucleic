@@ -3,7 +3,7 @@ import Testing
 import HydrangeaProtocol
 import HydrangeaCore
 
-@testable import NucleicCore
+@testable import HydrangeaConvergence
 
 /// Live project convergence, phase 1: the follower's Git rules against real repositories.
 ///
@@ -199,5 +199,38 @@ struct ProjectConvergenceFollowerTests {
         #expect(report.refs["refs/heads/feature"] == .created)
         #expect(try await holder.revParse("feature") == featureTip)
         #expect(report.root == .notFollowed)
+    }
+
+    @Test("an integration waits only for writers it is strictly behind")
+    func writersAheadIsStrictlyBehindOnly() async throws {
+        let origin = try await GitTestRepo()
+        defer { origin.cleanup() }
+        let holder = try await holder(of: origin)
+        defer { holder.cleanup() }
+
+        let (same, _) = try await snapshot(of: origin, into: holder)
+        let follower = ProjectConvergenceFollower()
+        #expect(await follower.writersAhead(
+            of: "refs/heads/main", pins: [same], repoPath: holder.root).isEmpty)
+
+        // The writer moved on: the holder is strictly behind it.
+        try origin.write("ahead.txt", "ahead\n")
+        try await origin.run(["add", "-A"])
+        try await origin.run(["commit", "-m", "origin ahead"])
+        // The new carrier is not a descendant of the old one; let the fetch recreate it.
+        try await holder.run(["update-ref", "-d", "refs/test/carrier"])
+        let (ahead, _) = try await snapshot(of: origin, into: holder)
+        #expect(await follower.writersAhead(
+            of: "refs/heads/main", pins: [ahead], repoPath: holder.root) == [writer])
+        // A branch no writer's pin carries holds nothing up.
+        #expect(await follower.writersAhead(
+            of: "refs/heads/missing", pins: [ahead], repoPath: holder.root).isEmpty)
+
+        // A divergence is not "behind": the follower parked it, and it predates the lease.
+        try holder.write("holder.txt", "holder\n")
+        try await holder.run(["add", "-A"])
+        try await holder.run(["commit", "-m", "holder side"])
+        #expect(await follower.writersAhead(
+            of: "refs/heads/main", pins: [ahead], repoPath: holder.root).isEmpty)
     }
 }

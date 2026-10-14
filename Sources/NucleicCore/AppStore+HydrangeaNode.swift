@@ -70,6 +70,29 @@ extension AppStore {
         Task { await node.setFailureDomain(normalized) }
     }
 
+    /// Where the "Standby Mac" setting is persisted (B5 §5.4).
+    static let hydrangeaStandbyDeviceDefaultsKey = "nucleic.hydrangea.standbyDeviceID"
+
+    /// The "Standby Mac": the device that stands by for the sessions this Mac can see. Nil — the
+    /// default — designates none, so nothing changes at run time and no Mac publishes coverage.
+    public var hydrangeaStandbyDeviceID: String? {
+        let value = UserDefaults.standard.string(forKey: Self.hydrangeaStandbyDeviceDefaultsKey)
+        return value?.isEmpty == false ? value : nil
+    }
+
+    /// Stores the Standby Mac and tells the running node, which republishes coverage when this
+    /// Mac starts or stops being the standby.
+    public func setHydrangeaStandbyDevice(_ deviceID: String?) {
+        if let deviceID, !deviceID.isEmpty {
+            UserDefaults.standard.set(deviceID, forKey: Self.hydrangeaStandbyDeviceDefaultsKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Self.hydrangeaStandbyDeviceDefaultsKey)
+        }
+        guard let node = hydrangeaNode else { return }
+        let value = hydrangeaStandbyDeviceID
+        Task { await node.setStandbyDevice(value) }
+    }
+
     /// The platform source for this host's power, lid, heat and disk (R2, R3). Tests that fake the
     /// node's dependencies do not read the machine they run on, so they get no source unless they
     /// install one.
@@ -125,7 +148,7 @@ extension AppStore {
         if syncHostName == "Mac" { syncHostName = Host.current().localizedName ?? "Mac" }
 
         let hostConditions = hydrangeaHostConditionSource()
-        let configuration = HydrangeaNode.Configuration(
+        var configuration = HydrangeaNode.Configuration(
             hostName: syncHostName,
             selfKind: meshSelfKind,
             releaseChannel: releaseChannel,
@@ -135,6 +158,7 @@ extension AppStore {
             failureDomainHint: hydrangeaFailureDomain,
             alwaysOnHint: hydrangeaAlwaysOnHint(for: hostConditions),
             evacuation: Self.hydrangeaEvacuationPolicy())
+        configuration.standbyDeviceID = hydrangeaStandbyDeviceID
         // The credential/intelligence delegates the node routes every credential and intelligence
         // call to once its generation commits.
         var delegates = HydrangeaNode.Delegates(
@@ -150,6 +174,9 @@ extension AppStore {
         delegates.hostConditions = hostConditions
         // The sessions this Mac would move away: "Evacuate this Mac…" and the bulk hand-off.
         delegates.evacuation = self
+        // Live project convergence: the checkouts this Mac holds, its file watcher, and the peer
+        // sessions it could stand by for. The node runs the follow loop and capture itself.
+        delegates.convergence = self
         let durabilityRuntimeFactory = HydrangeaDurabilityRuntimeFactory.live
         // A runner has no Keychain to escrow to and mints nothing: the keys it can read arrived
         // over the credential mesh, so the recover half of its seam reads the vault and the escrow

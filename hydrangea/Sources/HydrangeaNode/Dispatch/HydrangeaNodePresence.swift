@@ -28,7 +28,11 @@ public extension HydrangeaNode {
         let overlaid = await presenceConditionFields().map { composed.overlaying($0) } ?? composed
         // The departure notice (R8, R15) rides every card while the host is leaving, even one
         // with no condition source behind it.
-        let card = applyingDepartureNotice(to: overlaid)
+        let departing = applyingDepartureNotice(to: overlaid)
+        // Standby coverage (B5 §5.1) goes on last, so no overlay before it can drop it. A host
+        // that stands by for nothing publishes the card exactly as composed.
+        let coverage = await convergenceService?.standbyCoverage ?? []
+        let card = coverage.isEmpty ? departing : departing.withStandbyCoverage(coverage)
         guard !Self.samePresenceContent(lastPublishedRunnerPresence, card) else { return }
         lastPublishedRunnerPresence = card
         await serverDependencies.clientDependencies.castMigrationPort.publishRunnerPresence(card)
@@ -204,5 +208,8 @@ extension HydrangeaNode {
             && lhs.failureDomain == rhs.failureDomain
             && lhs.drill == rhs.drill
             && lhs.departing == rhs.departing
+            // The election reads it on every peer: a standby taking or dropping a session has to
+            // republish.
+            && lhs.standbyCoverage == rhs.standbyCoverage
     }
 }

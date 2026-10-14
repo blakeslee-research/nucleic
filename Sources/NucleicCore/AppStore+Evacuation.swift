@@ -401,11 +401,13 @@ extension AppStore {
         await node.setResuscitationPolicy(HydrangeaResuscitationPolicy(automaticProjectIDs: ids))
     }
 
-    /// The monitor's view of every peer session this Mac could rebuild. The only election member
-    /// is this Mac, judged on what it can verify itself (the mirror, the project, the relay):
-    /// a peer's mirror coverage is not advertised yet (B6), so counting a peer would elect a
-    /// winner that cannot restore. Two surviving Macs can therefore both rebuild the same session;
-    /// the owner fence settles that, with the lower device ID keeping it.
+    /// The monitor's view of every peer session this Mac could rebuild. This Mac is a member,
+    /// judged on what it can verify itself (the mirror, the project, the relay); a peer is one
+    /// only when its presence advertises standby coverage of the session at the owner's
+    /// generation (`HydrangeaStandbyEvidence`, B5 §5.3). With no coverage anywhere — every mesh
+    /// without a Standby Mac — this Mac is the only member, as before, and two surviving Macs can
+    /// both rebuild a session; the owner fence settles that. When the Standby Mac covers it, the
+    /// monitor takes its 3 s standby debounce instead of the 45 s fallback.
     func automaticFailoverObservations(
         localDeviceID: String
     ) async throws -> [HydrangeaResuscitationObservation] {
@@ -421,13 +423,16 @@ extension AppStore {
             let ownerConnected = meshPeers.contains {
                 $0.deviceID == candidate.ownerDeviceID && $0.connected
             }
+            let local = HydrangeaResuscitationMember(
+                deviceID: localDeviceID, canResuscitate: true,
+                holdsProject: projectsHoldingForResuscitation(projectID),
+                mirrorComplete: eligibility == .eligible, relayReachable: relayReachable)
+            let evidence = await hydrangeaNode?.standbyEvidence(for: candidate, local: local)
             observations.append(HydrangeaResuscitationObservation(
-                candidate: candidate, ownerConnected: ownerConnected, standbyCovered: false,
+                candidate: candidate, ownerConnected: ownerConnected,
+                standbyCovered: evidence?.standbyCovered ?? false,
                 eligibility: eligibility,
-                members: [HydrangeaResuscitationMember(
-                    deviceID: localDeviceID, canResuscitate: true,
-                    holdsProject: projectsHoldingForResuscitation(projectID),
-                    mirrorComplete: eligibility == .eligible, relayReachable: relayReachable)]))
+                members: evidence?.members ?? [local]))
         }
         return observations
     }

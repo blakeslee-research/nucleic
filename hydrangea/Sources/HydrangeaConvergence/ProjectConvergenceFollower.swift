@@ -3,7 +3,10 @@ import HydrangeaProtocol
 import HydrangeaCore
 
 /// Live project convergence, phase 1 ("follow the lane"): the Git half that turns another
-/// writer's already-indexed project pin into this device's refs and root checkout.
+/// writer's already-indexed project pin into this device's refs and root checkout. The node's
+/// follow loop (`HydrangeaNodeConvergence`) drives it; it moved here from the app with B5
+/// (hydrangea/docs/HYDRANGEA_CONVERGENCE_B5_PLAN.md §2.1), and the ref prefixes are unchanged so
+/// markers and parked refs written by the app's copy keep their meaning.
 ///
 /// Materialization used to be the only path from a peer's shards to files: it replayed the origin's
 /// root checkout once, at dispatch, and nothing moved the copy again until the next dispatch. This
@@ -80,6 +83,29 @@ public struct ProjectConvergenceFollower: Sendable {
             report.root = try await replayRoot(pin, objects: objects, rootPath: rootPath)
         }
         return report
+    }
+
+    /// The writers among `pins` whose tip for `ref` this checkout's `ref` is strictly behind: a
+    /// missing local ref, or a local tip that is an ancestor of theirs. A divergence (neither
+    /// contains the other) is not "behind": the follower already parked it, and holding an
+    /// integration hostage to it would stop integrations altogether. Sorted, unique.
+    public func writersAhead(
+        of ref: String, pins: [HydrangeaMaterializationPin], repoPath: String
+    ) async -> [String] {
+        let local = try? await git.checked(["rev-parse", "--verify", "-q", ref], in: repoPath)
+        var behind: Set<String> = []
+        for pin in pins {
+            guard let tip = pin.branches.first(where: { $0.ref == ref })?.tipSHA else { continue }
+            guard let local, !local.isEmpty else {
+                behind.insert(pin.sourceDeviceID)
+                continue
+            }
+            if tip == local { continue }
+            let pending = try? await git.run(
+                ["merge-base", "--is-ancestor", local, tip], in: repoPath)
+            if pending?.ok == true { behind.insert(pin.sourceDeviceID) }
+        }
+        return behind.sorted()
     }
 
     // MARK: - Refs

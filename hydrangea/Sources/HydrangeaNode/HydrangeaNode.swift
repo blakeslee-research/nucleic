@@ -81,6 +81,8 @@ public actor HydrangeaNode {
     /// Installed when the host has its identity and persistence ports. The monitor exposes its
     /// own typed event stream for app consumers, without changing the facade event enum.
     public private(set) var resuscitationMonitor: HydrangeaResuscitationMonitor?
+    /// Live project convergence (B5), built on first start when `Delegates.convergence` is set.
+    var convergenceService: HydrangeaNodeConvergence?
 
     var desiredRunning = false
     var desiredRevision: UInt64 = 0
@@ -347,6 +349,7 @@ public actor HydrangeaNode {
         startHostConditionSubscription()
         startEvacuationTriggers()
         await resuscitationMonitor?.start()
+        await startConvergence()
         guard committedServer == nil else { return }
         await reconcileServerIfNeeded()
         try? await persistenceCoordinator.synchronizeSettingsConsumer()
@@ -355,6 +358,7 @@ public actor HydrangeaNode {
     /// Invalidates the active generation, closes pairing fail-closed, and drains its resources.
     public func stop() async {
         await resuscitationMonitor?.stop()
+        await convergenceService?.stop()
         cancelDispatchScheduling()
         await stopEvacuationTriggers()
         stopHostConditionSubscription()

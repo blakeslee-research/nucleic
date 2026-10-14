@@ -1,7 +1,8 @@
 # Hydrangea B5: Live state streaming (LiveProjectConvergence phases 2–5 in the SDK)
 
-Status: **plan, 2026-10-13.** Nothing in this document is built yet. It is the implementation
-plan for item B5 of [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md):
+Status: **wave 1 landed, uncommitted, 2026-10-14** (§7, "Wave 1 as built"); waves 2–4 are still
+plan. It is the implementation plan for item B5 of
+[HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md):
 
 > Live state streaming. Move LiveProjectConvergence into the SDK and finish its phases 2–5.
 > Phase 5's per-chat worktree lanes are the standby's live copy, and leases (C5) use them too.
@@ -900,6 +901,67 @@ Tasks in the same wave have **disjoint file scopes** and can run in parallel. "N
 file, and the whole of it is in scope. "Only X" means only that part of an existing file.
 
 ### Wave 1
+
+**Wave 1 as built (2026-10-14, uncommitted).** P1, C1, S1, W1 and R1 landed. Three pieces of
+later waves moved forward so the follower could leave the app in the same change: N1's delegate
+port and follow loop, D0's `captureNow`, and N3's evidence helper, together with their app halves
+from A1 and A2. The checklist below is ticked accordingly. Lane serving, capture of ops, and the
+standby stream (C2, C3, M1, N1's lane server and client, N2) are still to come.
+
+- [x] **P1.** `HydrangeaProtocol/Convergence/`:
+  - `LaneMessages.swift`: §4.1's DTOs and `NativeCut`. `opSeqRange` is on the wire as
+    `opSeqFirst`/`opSeqLast`.
+  - `HydrangeaStandbyCoverage.swift`.
+  - `HydrangeaTreeChange.swift`: the value, the source protocol, and a pushed source for tests.
+
+  Tests: `LaneMessagesTests`.
+- [x] **C1.** `HydrangeaConvergence` target and its test target.
+  - The follower and its real-git tests were moved with `git mv`, onto `HydrangeaCore.GitRunner`.
+    The `refs/nucleic/convergence/*` prefixes are unchanged, so markers written by the app's copy
+    keep their meaning.
+  - It gained `writersAhead(of:pins:repoPath:)`, the strictly-behind rule `convergeBeforeIntegration`
+    uses.
+  - `HydrangeaChunker` is unchanged: wave 2's capturer, its first SDK consumer, makes it `package`.
+- [x] **S1.** `DarwinFSEventsTreeChangeSource` and `LinuxInotifyTreeChangeSource` in
+  `HydrangeaHostSensing`.
+  - The inotify source watches recursively, adds a watch for each directory created later, and
+    turns an overflow or `ENOSPC` into `.rescan`.
+  - Both exclude `.git/` at the source.
+  - Their tests are `TreeChangeSourceTests` in `HydrangeaConvergenceTests`, which depends on
+    `HydrangeaHostSensing`.
+- [x] **W1** (owner-approved 2026-10-14, a reviewed exception to the v2 freeze):
+  - `ClientMsg.laneFollow`/`.laneAck`, `HostMsg.laneFrame`, `WireCapabilities.canFollowLanes` and
+    `SessionSummary.standbyDeviceID`.
+  - Each corpus tree went from 264 to 270 files; the six new files per tree are byte-identical
+    across v1 and v2, and no existing vector changed.
+  - Until M1, the arms in `SyncClient`, `ConnectionHandler` and iOS `RemoteStore` are inert, and no
+    host sets `canFollowLanes`.
+- [x] **R1.** `RunnerPresence.standbyCoverage` is lenient per entry and omitted when empty.
+  - It is applied by a new `withStandbyCoverage(_:)` rather than an `overlaying` parameter. The node
+    applies it last, after the evacuation overlay and the departure notice, so nothing drops it.
+  - Pinned by `standbyCoverageRunnerPresenceIsSeparatelyPinned`.
+- [x] **N1 (part).** `HydrangeaNode/Convergence/`. `HydrangeaConvergenceHostDelegate` is
+  `Delegates.convergence`. `HydrangeaNodeConvergence` runs:
+  - the 2 s follow loop (phase 1, moved from the app);
+  - watcher-triggered capture: 150 ms quiet, 1 s at most, one capture in flight and one per 2 s
+    per stream, gitignored paths dropped by `git check-ignore`, and a `git status` scan when the
+    host gives no watcher;
+  - the standby registry.
+
+  `convergeBeforeIntegration`, `noteSessionSettled` and `noteIntegrationLanded` are on the node.
+  There is no `hydrangeaHeadAdvanced` trigger yet; the 2 s poll is the floor.
+- [x] **D0 (part).** `HydrangeaService.captureNow(projectUUID:sessionID:project:session:now:)`
+  plus its port wrapper. It is the cadence's own capture, run under the cadence's own claim or
+  reader lease. `offerHeadEagerly` is still to come.
+- [x] **N3 (part).** `HydrangeaStandbyEvidence` covers a mirror and checkpoints only, until lanes
+  exist.
+  - It prefers the summary's `standbyDeviceID`, and falls back to the observer's "Standby Mac".
+  - `Configuration.standbyDeviceID` is the setting. Only the host it names publishes coverage.
+- [x] **A1/A2 (part).**
+  - `AppStore+ProjectConvergence.swift` is now only the delegate.
+  - `automaticFailoverObservations` uses the evidence, so a covered session takes the 3 s debounce.
+  - The "Standby Mac" setting (default none) is `setHydrangeaStandbyDevice(_:)`. Its picker UI is
+    A2's.
 
 **P1. Lane DTOs and the tree-change protocol (pure).**
 - Scope: new `hydrangea/Sources/HydrangeaProtocol/Convergence/LaneMessages.swift` (§4.1 types,

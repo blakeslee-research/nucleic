@@ -490,6 +490,8 @@ public actor SyncClient {
             case .directDecline(let reason): emit?.yield(.directDecline(reason))
             case .viewFrames(let batch): deliverLiveViewFrames(batch)
             case .viewClosed(let closed): liveViewClosed(closed)
+            // Inert until the lane client lands (HYDRANGEA_CONVERGENCE_B5_PLAN.md M1).
+            case .laneFrame: break
             case .error(let e): emit?.yield(.wireError(e))
             case .pong: notePong()
             case .unknown: break

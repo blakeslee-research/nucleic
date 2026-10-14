@@ -42,14 +42,15 @@ import Testing
             dependencyParentSessionID: SessionID(rawValue: "dep"),
             worktreePath: "/tmp/wt", createdAt: Date(timeIntervalSince1970: 1_699_000_000),
             parentRef: "dev", appFacets: ["com.example": .object(["k": .string("v")])],
-            ownership: SessionOwnership(ownerDeviceID: "d1", generation: 2))
+            ownership: SessionOwnership(ownerDeviceID: "d1", generation: 2),
+            standbyDeviceID: "standby")
 
         let restatused = full.withStatus(.running)
         #expect(restatused.status == .running)
 
         let source = Array(Mirror(reflecting: full).children)
         let copy = Array(Mirror(reflecting: restatused).children)
-        #expect(source.count == 39)
+        #expect(source.count == 40)
         #expect(copy.count == source.count)
         for (lhs, rhs) in zip(source, copy) {
             #expect(lhs.label == rhs.label)

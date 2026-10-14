@@ -379,6 +379,11 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// `view*` verb only when this is set and its own Hello advertised `canReceiveLiveViews`.
     /// Omitted ⇒ `false`.
     public let canServeLiveViews: Bool
+    /// Whether this host serves lane streams for what it writes and can hold lanes and standby
+    /// copies (hydrangea/docs/HYDRANGEA_CONVERGENCE_B5_PLAN.md §4.2). A client sends `laneFollow`
+    /// only to a host advertising it, and a host sends `laneFrame` only in answer to one, so no
+    /// client flag is needed. Implies `canReceiveStepEvents` on the same build. Omitted ⇒ `false`.
+    public let canFollowLanes: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
@@ -414,7 +419,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canRouteAppMessages: Bool = false,
         canServeUnifiedProjection: Bool = false,
         canMaterializeProjects: Bool = false,
-        canServeLiveViews: Bool = false
+        canServeLiveViews: Bool = false,
+        canFollowLanes: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
@@ -458,6 +464,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canServeUnifiedProjection = canServeUnifiedProjection
         self.canMaterializeProjects = canMaterializeProjects
         self.canServeLiveViews = canServeLiveViews
+        self.canFollowLanes = canFollowLanes
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -488,6 +495,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canSkipToolCall, canRevertSession, canStopBackgroundWatches, canReleaseLocks
         case canServeTreeApprovals, canRouteAppMessages, canServeUnifiedProjection
         case canMaterializeProjects, canServeLiveViews
+        case canFollowLanes
     }
 
     public init(from decoder: Decoder) throws {
@@ -570,6 +578,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canMaterializeProjects) ?? false
         self.canServeLiveViews =
             try c.decodeIfPresent(Bool.self, forKey: .canServeLiveViews) ?? false
+        self.canFollowLanes = try c.decodeIfPresent(Bool.self, forKey: .canFollowLanes) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -625,6 +634,9 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         }
         if canServeLiveViews {
             try c.encode(true, forKey: .canServeLiveViews)
+        }
+        if canFollowLanes {
+            try c.encode(true, forKey: .canFollowLanes)
         }
     }
 }
@@ -901,6 +913,10 @@ public struct SessionSummary: Sendable, Codable, Equatable {
     /// steps down when it sees a stamp that outranks its own, so only such a session may ever be
     /// resuscitated. `nil` from a pre-fence host, and on tombstones.
     public let ownership: SessionOwnership?
+    /// The owner's standby for this session (hydrangea/docs/HYDRANGEA_CONVERGENCE_B5_PLAN.md §5.2):
+    /// kept in the resuscitation ledger's last stamped summary, so after the owner dies every
+    /// observer reads the same designation. Encoded only when set.
+    public let standbyDeviceID: String?
 
     public init(
         sessionID: SessionID, projectID: String, projectName: String, backend: BackendID,
@@ -920,7 +936,8 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         workerParentSessionID: SessionID? = nil, workerRootSessionID: SessionID? = nil,
         dependencyParentSessionID: SessionID? = nil, worktreePath: String? = nil,
         createdAt: Date? = nil, parentRef: String? = nil,
-        appFacets: [String: JSONValue]? = nil, ownership: SessionOwnership? = nil
+        appFacets: [String: JSONValue]? = nil, ownership: SessionOwnership? = nil,
+        standbyDeviceID: String? = nil
     ) {
         self.sessionID = sessionID
         self.projectID = projectID
@@ -961,6 +978,7 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         self.parentRef = parentRef
         self.appFacets = appFacets
         self.ownership = ownership
+        self.standbyDeviceID = standbyDeviceID
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -975,6 +993,7 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         case workerParentSessionID, workerRootSessionID, dependencyParentSessionID
         case worktreePath, createdAt, parentRef, appFacets
         case ownership
+        case standbyDeviceID
     }
 
     public init(from decoder: Decoder) throws {
@@ -1022,6 +1041,7 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         self.parentRef = try c.decodeIfPresent(String.self, forKey: .parentRef)
         self.appFacets = try c.decodeIfPresent([String: JSONValue].self, forKey: .appFacets)
         self.ownership = try c.decodeIfPresent(SessionOwnership.self, forKey: .ownership)
+        self.standbyDeviceID = try c.decodeIfPresent(String.self, forKey: .standbyDeviceID)
     }
 }
 
@@ -1052,7 +1072,7 @@ extension SessionSummary {
             workerRootSessionID: workerRootSessionID,
             dependencyParentSessionID: dependencyParentSessionID,
             worktreePath: worktreePath, createdAt: createdAt, parentRef: parentRef,
-            appFacets: appFacets, ownership: ownership)
+            appFacets: appFacets, ownership: ownership, standbyDeviceID: standbyDeviceID)
     }
 
     /// Whether this session's turn *ended* — a completed/finished chat with nothing required from

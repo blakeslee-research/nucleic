@@ -107,6 +107,10 @@ public extension HydrangeaNode {
         /// until dogfooded) and the trigger thresholds. Omitted when encoded while it equals the
         /// default.
         public var evacuation: HydrangeaEvacuationPolicy
+        /// The "Standby Mac" (B5 §5.4): the device that stands by for the sessions this host can
+        /// see. Nil, the default, designates none and is omitted when encoded. The host it names
+        /// publishes `standbyCoverage`; every observer reads it as the designated standby.
+        public var standbyDeviceID: String? = nil
 
         public init(
             hostName: String,
@@ -145,6 +149,7 @@ public extension HydrangeaNode {
             case failureDomainHint, alwaysOnHint
             case subSecondDetection
             case evacuation
+            case standbyDeviceID
         }
 
         /// Writes each field as the synthesized encoder did, then the two evacuation hints only
@@ -168,6 +173,7 @@ public extension HydrangeaNode {
                 try container.encode(subSecondDetection, forKey: .subSecondDetection)
             }
             if evacuation != .init() { try container.encode(evacuation, forKey: .evacuation) }
+            try container.encodeIfPresent(standbyDeviceID, forKey: .standbyDeviceID)
         }
 
         /// Configurations persisted before profiles existed describe the only then-supported
@@ -196,6 +202,8 @@ public extension HydrangeaNode {
                 HydrangeaSubSecondParameters.self, forKey: .subSecondDetection) ?? .init()
             self.evacuation = try container.decodeIfPresent(
                 HydrangeaEvacuationPolicy.self, forKey: .evacuation) ?? .init()
+            self.standbyDeviceID = try container.decodeIfPresent(
+                String.self, forKey: .standbyDeviceID)
         }
     }
 
@@ -240,6 +248,10 @@ public extension HydrangeaNode {
         /// often implements both on one object), and with neither a step handoff moves only
         /// quiescent sessions. See `effectiveStepHandoff`.
         public var stepHandoff: (any HydrangeaStepHandoffDelegate)? = nil
+        /// Live project convergence (B5): the checkouts the host holds, its file watcher, and its
+        /// standby candidates. Nil: the node follows and watches nothing, and publishes no
+        /// standby coverage.
+        public var convergence: (any HydrangeaConvergenceHostDelegate)? = nil
 
         /// Full-scope construction: one witness of the composed `HydrangeaHostDelegate` populates
         /// observation and control alike. This is the pre-split signature, unchanged.

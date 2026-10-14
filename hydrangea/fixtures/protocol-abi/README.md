@@ -2,7 +2,7 @@
 
 The checked-in ABI has two full-parity corpora, `v1/` and `v2/`. Each corpus contains one paired
 vector (`.json` plus matching `.cbor.hex`) for every known `ClientMsg` and `HostMsg` wire
-discriminator: `client/` has 152 files (76 pairs), and `host/` has 112 files (56 pairs). The
+discriminator: `client/` has 156 files (78 pairs), and `host/` has 114 files (57 pairs). The
 `.json` file is the exact UTF-8 document exposed by `NucleicProtocolC.dll`; the matching
 `.cbor.hex` file is the exact CBOR wire payload.
 
@@ -33,6 +33,14 @@ holds 264 files, a `.json`/`.cbor.hex` pair for every `ClientMsg` and `HostMsg` 
 `hydrangea/` copies are byte-identical. `ProtocolABIFixtureTests` pins the per-directory file
 names, the tree shape and the 264 total, so any addition, removal or regeneration must be an
 intentional, reviewed change to that test.
+
+**Reviewed exception, 2026-10-14 (platform plan B5, owner-approved).** The live lane verbs
+`laneFollow` and `laneAck` (client) and `laneFrame` (host) are the first discriminators added
+after the freeze (hydrangea/docs/HYDRANGEA_CONVERGENCE_B5_PLAN.md §4.4). Each tree now holds
+270 files: `client/` 156 (78 pairs), `host/` 114 (57 pairs). The tags have no legacy `carbon*`
+spelling, so their `v1/` and `v2/` files are byte-identical, and no existing vector changed: v1's
+existing bytes stay frozen. They are gated by `WireCapabilities.canFollowLanes`, which no host sets
+yet. The pinned total in `ProtocolABIFixtureTests` is 270.
 
 The freeze rules match v1's: bytes change only for an intentional wire change, never to make a
 failing test pass; additive optional keys pin at their memberwise defaults and fixture builders are
