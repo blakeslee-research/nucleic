@@ -42,6 +42,16 @@ public struct GrokMCPConfig: Sendable {
         token: String,
         launchSpec: MCPLaunchSpec? = nil
     ) throws -> GrokMCPConfig {
+        try generate(
+            inWorktree: worktreePath,
+            sections: renderedSections(serverURL: serverURL, token: token, launchSpec: launchSpec))
+    }
+
+    /// Write the tables the plugin kit rendered from a leased endpoint
+    /// (``MCPClientConfig/grokSections(_:)``) into the project config, inside the sentinel markers.
+    public static func generate(
+        inWorktree worktreePath: String, sections: MCPClientConfig.GrokSections
+    ) throws -> GrokMCPConfig {
         let fm = FileManager.default
         let grokDirectory = URL(fileURLWithPath: worktreePath, isDirectory: true)
             .appendingPathComponent(".grok", isDirectory: true)
@@ -57,7 +67,7 @@ public struct GrokMCPConfig: Sendable {
         // exactly the case where a Nucleic-owned block is sitting in `git status`.
         GrokWorktreeExclude.add(worktreePath: worktreePath, pattern: ".grok/config.toml")
 
-        let rendered = block(serverURL: serverURL, token: token, launchSpec: launchSpec)
+        let rendered = block(sections: sections)
         var text = stripping(existing ?? "")
         if !text.isEmpty && !text.hasSuffix("\n") { text += "\n" }
         if !text.isEmpty { text += "\n" }
@@ -115,71 +125,43 @@ public struct GrokMCPConfig: Sendable {
         }
     }
 
-    /// The marker-delimited tables, and the harness environment they depend on. A `url` key selects
-    /// HTTP; `command` selects stdio. Grok has neither a `cwd` field nor any way to reference an
-    /// environment variable, so a server that needs a working directory or carries secrets is
-    /// launched through ``MCPContainerServer/shellLaunch(secretEnvPrefix:)``.
+    /// The tables for a launch spec as the app's tests state it, rendered by the plugin kit over the
+    /// servers the host would advertise for it: bridged servers at `serverURL`'s host, workspace
+    /// servers through the shared launch wrapper.
+    static func renderedSections(
+        serverURL: String, token: String, launchSpec: MCPLaunchSpec?
+    ) -> MCPClientConfig.GrokSections {
+        let servers = NucleicToolEndpoint.servers(for: launchSpec, port: 0).map { server in
+            guard case .http = server.transport else { return server }
+            return AdvertisedServer(
+                name: server.name,
+                transport: .http(
+                    url: bridgedServerURL(serverURL: serverURL, name: server.name), bearerEnv: nil),
+                autoApprove: server.autoApprove, workspace: server.workspace)
+        }
+        return MCPClientConfig.grokSections(
+            serverName: serverName, serverURL: serverURL, token: token, servers: servers)
+    }
+
+    /// The marker-delimited block around a set of rendered tables, and the harness environment they
+    /// depend on. A `url` key selects HTTP; `command` selects stdio. Grok has neither a `cwd` field nor
+    /// any way to reference an environment variable, so a server that needs a working directory or
+    /// carries secrets is launched through ``MCPContainerServer/shellLaunch(secretEnvPrefix:)``.
+    static func block(sections: MCPClientConfig.GrokSections) -> (text: String, harnessEnv: [String: String]) {
+        (([beginMarker] + sections.sections + [endMarker, ""]).joined(separator: "\n"),
+            sections.harnessEnv)
+    }
+
     static func block(
         serverURL: String, token: String, launchSpec: MCPLaunchSpec? = nil
     ) -> (text: String, harnessEnv: [String: String]) {
-        var sections = [httpSection(name: serverName, url: serverURL, token: token)]
-        var harnessEnv: [String: String] = [:]
-        var seen = Set([serverName])
-        if let launchSpec {
-            for server in launchSpec.bridged where seen.insert(server.name).inserted {
-                sections.append(httpSection(
-                    name: server.name,
-                    url: bridgedServerURL(serverURL: serverURL, name: server.name),
-                    token: token))
-            }
-            for server in launchSpec.containerLocal where seen.insert(server.name).inserted {
-                let section = stdioSection(server)
-                sections.append(section.text)
-                harnessEnv.merge(section.harnessEnv) { _, new in new }
-            }
-        }
-        let text = ([beginMarker] + sections + [endMarker, ""]).joined(separator: "\n")
-        return (text, harnessEnv)
+        block(sections: renderedSections(serverURL: serverURL, token: token, launchSpec: launchSpec))
     }
 
     static func bridgedServerURL(serverURL: String, name: String) -> String {
         let trimmed = serverURL.hasSuffix("/") ? String(serverURL.dropLast()) : serverURL
         let baseURL = trimmed.hasSuffix("/mcp") ? String(trimmed.dropLast(4)) : trimmed
         return baseURL + MCPLaunchSpec.bridgedPath(for: name)
-    }
-
-    private static func httpSection(name: String, url: String, token: String) -> String {
-        let key = tomlKey(name)
-        return """
-        [mcp_servers.\(key)]
-        url = \(tomlString(url))
-        enabled = true
-
-        [mcp_servers.\(key).headers]
-        Authorization = \(tomlString("Bearer \(token)"))
-        """
-    }
-
-    private static func stdioSection(
-        _ server: MCPContainerServer
-    ) -> (text: String, harnessEnv: [String: String]) {
-        let launch = server.harnessLaunch()
-        var lines = [
-            "[mcp_servers.\(tomlKey(server.name))]",
-            "command = \(tomlString(launch.command))",
-            "args = \(tomlArray(launch.args))",
-        ]
-        if !server.env.isEmpty {
-            // Literal env only. A resolved secret never enters a file in the worktree: its value
-            // rides in `launch.harnessEnv` — merged into `grok`'s own environment — and the
-            // wrapper re-exports it under the real name just before `exec`.
-            let entries = server.env.keys.sorted().map {
-                "\(tomlKey($0)) = \(tomlString(server.env[$0] ?? ""))"
-            }
-            lines.append("env = { \(entries.joined(separator: ", ")) }")
-        }
-        lines.append("enabled = true")
-        return (lines.joined(separator: "\n"), launch.harnessEnv)
     }
 
     /// Remove every Nucleic-owned block. An unterminated block (a turn killed mid-write) takes the
@@ -205,43 +187,13 @@ public struct GrokMCPConfig: Sendable {
         return result
     }
 
-    /// A TOML basic string. The values here are a loopback URL and a UUID bearer, but they are
-    /// escaped rather than trusted so a surprising one can never break out of the quotes.
-    static func tomlString(_ value: String) -> String {
-        var out = "\""
-        for scalar in value.unicodeScalars {
-            switch scalar {
-            case "\"": out += "\\\""
-            case "\\": out += "\\\\"
-            case "\n": out += "\\n"
-            case "\r": out += "\\r"
-            case "\t": out += "\\t"
-            default:
-                if scalar.value < 0x20 || scalar.value == 0x7F {
-                    out += String(format: "\\u%04X", scalar.value)
-                } else {
-                    out.unicodeScalars.append(scalar)
-                }
-            }
-        }
-        return out + "\""
-    }
+    /// Grok's TOML escapes live in the plugin kit, which renders the tables. Kept as the names this
+    /// file's tests and callers use.
+    static func tomlString(_ value: String) -> String { MCPClientConfig.grokString(value) }
 
-    static func tomlKey(_ value: String) -> String {
-        guard !value.isEmpty,
-            value.unicodeScalars.allSatisfy({ scalar in
-                (scalar.value >= 48 && scalar.value <= 57)
-                    || (scalar.value >= 65 && scalar.value <= 90)
-                    || (scalar.value >= 97 && scalar.value <= 122)
-                    || scalar == "_"
-            })
-        else { return tomlString(value) }
-        return value
-    }
+    static func tomlKey(_ value: String) -> String { MCPClientConfig.grokKey(value) }
 
-    static func tomlArray(_ values: [String]) -> String {
-        "[" + values.map(tomlString).joined(separator: ", ") + "]"
-    }
+    static func tomlArray(_ values: [String]) -> String { MCPClientConfig.grokArray(values) }
 }
 
 /// Keeps Nucleic's ephemeral `.grok` files out of `git status` for both the hook and the MCP

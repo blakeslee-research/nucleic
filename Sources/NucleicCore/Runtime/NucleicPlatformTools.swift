@@ -2523,8 +2523,8 @@ actor NucleicPlatformTools {
                 workdir: hostWorktree,
                 env: [:],
                 idleTimeout: TimeInterval(ProjectSandbox.defaultIdleTimeoutSeconds),
-                claudeHomeStaging: "",
-                claudeHomeWritable: "",
+                agentHomeStaging: "",
+                agentHomeWritable: "",
                 // Default hydrangeaOS scratch containers can reuse the session's live control socket.
                 // Custom images keep their existing no-control-plane degradation behavior.
                 controlSocketHostPath: image == ProjectSandbox.defaultImage

@@ -161,7 +161,7 @@ import Testing
         let host = FakeRuntimeHost()
         let spec = ContainerSpec(
             name: "c", image: "i", mounts: [], workdir: "/wt", env: [:], idleTimeout: 1,
-            claudeHomeStaging: "/s", claudeHomeWritable: "/w")
+            agentHomeStaging: "/s", agentHomeWritable: "/w")
         let workspace = try await host.workspaces.prepare(.container(spec), session: session, endpoint: nil)
         #expect(workspace.containerName == "c")
         let lost = ReportBox()

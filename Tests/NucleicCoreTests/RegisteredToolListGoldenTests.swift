@@ -83,18 +83,29 @@ import Testing
         var description: String { "\(name) schema=\(schema) entry=\(entry)" }
     }
 
-    /// Serve `scenario`'s run through the host-side registrar and list the tools one token sees.
-    /// This is the only function that names the registration entry point.
-    static func servedTools(_ scenario: Scenario) async throws -> [Served] {
-        let server = MCPApprovalServer()
-        let port = try await server.start()
-        defer { Task { await server.stop() } }
-
-        let backend = ClaudeCodeBackend(
-            containerManager: scenario.containerManager ? ContainerManager() : nil,
-            macVMManager: scenario.macVMManager ? MacVMManager() : nil)
-        await backend.registerNucleicTools(on: server, token: "golden", run: scenario.runSpec())
-        return try await listTools(port: port, token: "golden")
+    /// Serve `scenario`'s run through a lease on the host's tool endpoint and list the tools one token
+    /// sees. This is the only function that names the registration entry point. The tool list is the
+    /// same for every backend that leases, so `backend` only labels who asked.
+    static func servedTools(_ scenario: Scenario, backend: BackendID = .claudeCode) async throws -> [Served] {
+        let run = scenario.runSpec()
+        let endpoint = NucleicToolEndpoint(
+            registry: ApprovalServerRegistry(),
+            platform: NucleicToolEndpoint.PlatformServices(
+                processHost: ProcessHost(),
+                containerManager: scenario.containerManager ? ContainerManager() : nil,
+                macVMManager: scenario.macVMManager ? MacVMManager() : nil,
+                conflictCoordinator: nil, brokers: NucleicApprovalBrokers()))
+        let lease = try await endpoint.lease(
+            ToolEndpointRequest(
+                sessionID: run.sessionID, backend: backend, placement: .host,
+                grants: PlatformToolGrants(run),
+                extensions: run.extensions.withPlatformToolRunScope(PlatformToolRunScope(run))),
+            callbacks: ToolEndpointCallbacks())
+        let port = try #require(URL(string: lease.url)?.port.flatMap { UInt16(exactly: $0) })
+        let served = try await listTools(port: port, token: lease.token)
+        await endpoint.release(lease)
+        await endpoint.endSession(run.sessionID)
+        return served
     }
 
     static func listTools(port: UInt16, token: String) async throws -> [Served] {
@@ -158,6 +169,24 @@ import Testing
                 served == pinned,
                 "tool list changed for scenario \(scenario.label): \(Set(served).symmetricDifference(Set(pinned)).sorted())"
             )
+        }
+    }
+
+    /// Codex exec, Codex app-server, Grok build and every ACP agent lease the host's endpoint (platform
+    /// plan A2 P6) instead of nesting a Claude backend, so the list they see is the pinned list: the
+    /// tools are the host's, not the backend's.
+    @Test func everyLeasedBackendServesThePinnedToolList() async throws {
+        let backends: [BackendID] = [
+            .claudeCode, .codex, .codexExec, .grok, .opencode, .hermes, .cursorAgent, .openclaw, .acp,
+        ]
+        let labels = ["all-grants", "no-grants", "worker-all-grants"]
+        for backend in backends {
+            for label in labels {
+                let scenario = try #require(Self.scenarios.first { $0.label == label })
+                let pinned = try #require(Self.golden[label])
+                let served = try await Self.servedTools(scenario, backend: backend).map(\.description)
+                #expect(served == pinned, "tool list for \(backend) in scenario \(label)")
+            }
         }
     }
 
@@ -263,7 +292,7 @@ import Testing
         for run in [Self.supervisorRun(label: "supervisor"), Self.workerRun(label: "worker")] {
             let backendServer = MCPApprovalServer()
             let backendPort = try await backendServer.start()
-            let backend = ClaudeCodeBackend(containerManager: nil, macVMManager: nil)
+            let backend = ToolRuntimeHarness()
             await backend.registerNucleicTools(on: backendServer, token: "backend", run: run)
             let viaBackend = try await Self.listTools(port: backendPort, token: "backend")
             await backendServer.stop()
@@ -431,7 +460,7 @@ import Testing
         func spec(interceptor: Bool) -> ContainerSpec {
             ContainerSpec(
                 name: "c", image: "test", mounts: [], workdir: "/work", env: [:],
-                idleTimeout: 3_600, claudeHomeStaging: "/staging", claudeHomeWritable: "/home",
+                idleTimeout: 3_600, agentHomeStaging: "/staging", agentHomeWritable: "/home",
                 installGitInterceptor: interceptor)
         }
         #expect(NucleicReportRoutes.surface(forContainer: spec(interceptor: false)) == .shellOnly)

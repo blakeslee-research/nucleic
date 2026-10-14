@@ -273,7 +273,10 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
                 AdvertisedServer(
                     name: local.name,
                     transport: .stdio(
-                        command: launch.command, args: launch.args, env: launch.harnessEnv)))
+                        command: launch.command, args: launch.args, env: launch.harnessEnv),
+                    workspace: WorkspaceServerLaunch(
+                        command: local.command, args: local.args, cwd: local.cwd, env: local.env,
+                        secretsPresent: !local.secretEnv.isEmpty)))
         }
         return servers
     }

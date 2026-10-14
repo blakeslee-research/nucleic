@@ -48,12 +48,12 @@ struct ContainerSandboxTests {
     @Test func controlSocketRelayPlumbing() {
         let base = ContainerSpec(
             name: "nucleic-control", image: "img", mounts: [], workdir: "/w", env: [:],
-            idleTimeout: 60, claudeHomeStaging: "/s", claudeHomeWritable: "/h")
+            idleTimeout: 60, agentHomeStaging: "/s", agentHomeWritable: "/h")
         #expect(base.controlSocketHostPath == nil)  // struct default: no relay (no control plane)
 
         let wired = ContainerSpec(
             name: "nucleic-control", image: "img", mounts: [], workdir: "/w", env: [:],
-            idleTimeout: 60, claudeHomeStaging: "/s", claudeHomeWritable: "/h",
+            idleTimeout: 60, agentHomeStaging: "/s", agentHomeWritable: "/h",
             controlSocketHostPath: "/tmp/nuc-control.sock")
         #expect(wired.controlSocketHostPath == "/tmp/nuc-control.sock")
         // The randomized physical-name rename must carry the host socket path through unchanged.
@@ -74,12 +74,12 @@ struct ContainerSandboxTests {
     @Test func tokenProxyRelayPlumbing() {
         let base = ContainerSpec(
             name: "nucleic-control", image: "img", mounts: [], workdir: "/w", env: [:],
-            idleTimeout: 60, claudeHomeStaging: "/s", claudeHomeWritable: "/h")
+            idleTimeout: 60, agentHomeStaging: "/s", agentHomeWritable: "/h")
         #expect(base.proxySocketHostPath == nil)  // default: no proxy relay
 
         let wired = ContainerSpec(
             name: "nucleic-control", image: "img", mounts: [], workdir: "/w", env: [:],
-            idleTimeout: 60, claudeHomeStaging: "/s", claudeHomeWritable: "/h",
+            idleTimeout: 60, agentHomeStaging: "/s", agentHomeWritable: "/h",
             controlSocketHostPath: "/tmp/nuc-control.sock",
             proxySocketHostPath: "/tmp/nuc-proxy.sock")
         #expect(wired.proxySocketHostPath == "/tmp/nuc-proxy.sock")
@@ -539,20 +539,20 @@ struct ContainerSandboxTests {
         // VM configuration.
         let clamped = ContainerSpec(
             name: "n", image: "i", mounts: [], workdir: "/w", env: [:], idleTimeout: 1,
-            claudeHomeStaging: "/s", claudeHomeWritable: "/cw", cpus: 0, memoryGiB: -3)
+            agentHomeStaging: "/s", agentHomeWritable: "/cw", cpus: 0, memoryGiB: -3)
         #expect(clamped.cpus == 1)
         #expect(clamped.memoryGiB == 1)
 
         let configured = ContainerSpec(
             name: "n", image: "i", mounts: [], workdir: "/w", env: [:], idleTimeout: 1,
-            claudeHomeStaging: "/s", claudeHomeWritable: "/cw", cpus: 8, memoryGiB: 16)
+            agentHomeStaging: "/s", agentHomeWritable: "/cw", cpus: 8, memoryGiB: 16)
         #expect(configured.cpus == 8)
         #expect(configured.memoryGiB == 16)
 
         // Spec defaults track the app-wide defaults.
         let defaulted = ContainerSpec(
             name: "n", image: "i", mounts: [], workdir: "/w", env: [:], idleTimeout: 1,
-            claudeHomeStaging: "/s", claudeHomeWritable: "/cw")
+            agentHomeStaging: "/s", agentHomeWritable: "/cw")
         #expect(defaulted.cpus == ContainerServiceSettings.defaultContainerCPUs)
         #expect(defaulted.memoryGiB == ContainerServiceSettings.defaultContainerMemoryGiB)
         // runAsUID/runAsGID default to nil (root) and round-trip when set.
@@ -560,7 +560,7 @@ struct ContainerSandboxTests {
         #expect(defaulted.runAsGID == nil)
         let nonRoot = ContainerSpec(
             name: "n", image: "i", mounts: [], workdir: "/w", env: [:], idleTimeout: 1,
-            claudeHomeStaging: "/s", claudeHomeWritable: "/cw", runAsUID: 501, runAsGID: 20)
+            agentHomeStaging: "/s", agentHomeWritable: "/cw", runAsUID: 501, runAsGID: 20)
         #expect(nonRoot.runAsUID == 501)
         #expect(nonRoot.runAsGID == 20)
     }

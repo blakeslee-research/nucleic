@@ -624,7 +624,7 @@ Key mechanics that carry over unchanged (all guest-side / protocol-level, OS-agn
   onto the same NDJSON `AsyncThrowingStream` interface a host `ChildProcess` provides).
 - **ContainerSpec** (`Backend.swift:54`): `name`, `image`, `mounts: [Mount]`
   (host/container/readOnly), `workdir`, `env`, `idleTimeout`,
-  `claudeHomeStaging`/`claudeHomeWritable`, `installGitInterceptor`, `cpus`, `memoryGiB`,
+  `agentHomeStaging`/`agentHomeWritable`, `installGitInterceptor`, `cpus`, `memoryGiB`,
   `runAsUID`(=`hydrangeaosAgentUID` 501)/`runAsGID`, `controlSocketHostPath`,
   `proxySocketHostPath`. Constants: `controlSocketGuestPath = "/run/nucleic/control.sock"`,
   `controlBridgePort = 9099`, `proxyBridgePort = 9098`. Built by

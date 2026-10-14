@@ -47,6 +47,32 @@ import HydrangeaRuntime
         #expect(lease.unattended)
     }
 
+    /// A server without a `workspace` description is exactly the server every lease described before the
+    /// field existed: it defaults to nil and takes no part in equality when absent on both sides.
+    @Test func workspaceDescriptionDefaultsToNilAndLeavesOldServersUnchanged() {
+        let stdio = AdvertisedServer(
+            name: "fs", transport: .stdio(command: "/bin/fs", args: ["--root", "/w"], env: ["K": "v"]))
+        #expect(stdio.workspace == nil)
+        #expect(stdio == AdvertisedServer(
+            name: "fs", transport: .stdio(command: "/bin/fs", args: ["--root", "/w"], env: ["K": "v"]),
+            autoApprove: false, workspace: nil))
+        let described = AdvertisedServer(
+            name: "fs", transport: .stdio(command: "/bin/fs", args: ["--root", "/w"], env: ["K": "v"]),
+            workspace: WorkspaceServerLaunch(command: "/bin/fs", args: ["--root", "/w"], cwd: "/w"))
+        #expect(described != stdio)
+        #expect(described.workspace?.cwd == "/w")
+    }
+
+    @Test func workspaceLaunchCarriesOnlyLiteralEnvAndSaysWhetherSecretsExist() {
+        let bare = WorkspaceServerLaunch(command: "server")
+        #expect(bare.args.isEmpty && bare.cwd == nil && bare.env.isEmpty && !bare.secretsPresent)
+        let secretive = WorkspaceServerLaunch(
+            command: "server", args: ["--go"], cwd: "/w", env: ["PLAIN": "visible"], secretsPresent: true)
+        #expect(secretive.env == ["PLAIN": "visible"])
+        #expect(secretive.secretsPresent)
+        #expect(secretive != bare)
+    }
+
     @Test func toolRiskIsOptionalHostData() {
         let tool = AdvertisedTool(
             name: "host_exec", qualifiedName: "mcp__nucleic__host_exec", approvalGated: true,

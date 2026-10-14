@@ -29,7 +29,7 @@ import Testing
 
     /// An Orchestra supervisor whose spawner is missing this turn advertises no `nucleic_worker`, so
     /// no tool carries `.subagentSpawn`; the lease still says to block it, which is what
-    /// `NativeSubagentPolicy.applies` has always said.
+    /// the retired `NativeSubagentPolicy.applies` always said.
     @Test func supervisorWithoutSpawnerStillBlocksNativeSubagents() async throws {
         let endpoint = Self.endpoint()
         let run = RunSpec(
@@ -40,13 +40,16 @@ import Testing
         #expect(lease.tools.allSatisfy { !$0.replacesNative.contains(.subagentSpawn) })
         #expect(lease.blockedNatives.contains(.subagentSpawn))
         #expect(lease.nativeRolesToBlock.contains(.subagentSpawn))
-        #expect(NativeSubagentPolicy.applies(to: run))
+        #expect(run.orchestraActive)
+        #expect(NativeSubagentPolicy.codexLaunchArguments(blocking: lease.nativeRolesToBlock)
+            == ["--disable", "multi_agent", "--disable", "multi_agent_v2"])
         await endpoint.release(lease)
         await endpoint.endSession(run.sessionID)
     }
 
-    /// For every combination the lease's verdict equals `NativeSubagentPolicy.applies`, and the launch
-    /// switch the backend renders from it equals the policy's own spelling.
+    /// For every combination the lease's verdict is the fail-closed rule the retired
+    /// `NativeSubagentPolicy.applies` stated (an Orchestra supervisor, or a run with the blocking
+    /// spawner), and the launch switch rendered from it is the policy's own spelling.
     @Test func leaseVerdictMatchesTheNativeSubagentPolicy() async throws {
         let endpoint = Self.endpoint()
         let runs: [(String, RunSpec)] = [
@@ -63,11 +66,18 @@ import Testing
         for (label, run) in runs {
             let lease = try await Self.lease(run, on: endpoint)
             let blocks = lease.nativeRolesToBlock.contains(.subagentSpawn)
-            #expect(blocks == NativeSubagentPolicy.applies(to: run), "verdict for \(label)")
+            let expected = run.orchestraActive || run.blockingWorkerSpawner != nil
+            #expect(blocks == expected, "verdict for \(label)")
             #expect(
                 ClaudeCodeBackend.nativeLaunchArguments(blocking: lease.nativeRolesToBlock)
-                    == NativeSubagentPolicy.claudeLaunchArguments(for: run),
+                    == NativeSubagentPolicy.claudeLaunchArguments(blocking: lease.nativeRolesToBlock),
                 "launch arguments for \(label)")
+            #expect(
+                NativeSubagentPolicy.codexLaunchArguments(blocking: lease.nativeRolesToBlock).isEmpty
+                    == !expected, "codex launch arguments for \(label)")
+            #expect(
+                NativeSubagentPolicy.grokLaunchArguments(blocking: lease.nativeRolesToBlock).isEmpty
+                    == !expected, "grok launch arguments for \(label)")
             await endpoint.release(lease)
             await endpoint.endSession(run.sessionID)
         }

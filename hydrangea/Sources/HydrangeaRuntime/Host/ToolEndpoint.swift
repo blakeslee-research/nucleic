@@ -139,11 +139,44 @@ public struct AdvertisedServer: Sendable, Equatable {
     public let transport: Transport
     /// The host gates this server's calls itself, so the client should not prompt again.
     public let autoApprove: Bool
+    /// For a `.stdio` server: the server as the run defined it, before any launch wrapper. A client
+    /// that can set a working directory and environment itself renders this instead of the wrapped
+    /// `command`/`args` in `transport`. `nil` when the host did not describe it.
+    public let workspace: WorkspaceServerLaunch?
 
-    public init(name: String, transport: Transport, autoApprove: Bool = false) {
+    public init(
+        name: String, transport: Transport, autoApprove: Bool = false,
+        workspace: WorkspaceServerLaunch? = nil
+    ) {
         self.name = name
         self.transport = transport
         self.autoApprove = autoApprove
+        self.workspace = workspace
+    }
+}
+
+/// A workspace (stdio) MCP server as the run defined it. Secrets are never here: a server that has
+/// them is launched through `.stdio`'s wrapper, which reads each value from a holder variable in the
+/// agent's own environment, and `secretsPresent` tells a renderer that the wrapper is required.
+public struct WorkspaceServerLaunch: Sendable, Equatable {
+    public let command: String
+    public let args: [String]
+    public let cwd: String?
+    /// Literal, non-secret environment values. Safe to write into a client's config file.
+    public let env: [String: String]
+    /// The server carries secret values, so the client must launch it through the `.stdio` wrapper
+    /// (and the lease's holder variables must be in the agent's environment), never directly.
+    public let secretsPresent: Bool
+
+    public init(
+        command: String, args: [String] = [], cwd: String? = nil, env: [String: String] = [:],
+        secretsPresent: Bool = false
+    ) {
+        self.command = command
+        self.args = args
+        self.cwd = cwd
+        self.env = env
+        self.secretsPresent = secretsPresent
     }
 }
 

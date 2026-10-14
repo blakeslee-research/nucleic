@@ -793,8 +793,7 @@ public actor ClaudeCodeBackend: AgentBackend {
     private var containerTokenProxyLease: ContainerTokenProxyLease?
     /// The host tool endpoint this backend's own runs lease from (platform plan A2, P5): the host's when
     /// one was threaded in, else a private one over this backend's own services. Nil until the first
-    /// run, and always nil for the helper instance a Codex, Grok or ACP backend nests only for its
-    /// tool surface, which keeps using its own ``platformTools``.
+    /// run. Codex, Grok and ACP lease from the same endpoint through ``NucleicToolEndpoint/resolved``.
     private var leasedEndpoint: NucleicToolEndpoint?
     /// The lease the live run holds; released by `teardownRun()`.
     private var activeLease: ToolEndpointLease?
@@ -852,8 +851,6 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// spawner is temporarily unavailable, so the mode fails closed) and for a Control-project run
     /// with the blocking worker spawner.
     private var blockNativeSubagentSpawns = false
-    /// Event sink used when this actor services platform tools for another provider.
-    private var platformToolEventSink: (@Sendable (AgentEvent.Kind, String?) -> Void)?
     public private(set) var backendSessionID: String?
 
     /// The directory the agent's Bash tool runs in — the session container's workdir when
@@ -863,48 +860,6 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// Ordered hand-off from the platform tools into this run's event stream; see
     /// ``PlatformToolEventPort``. `continuation` and `sessionID` below keep it current.
     private let platformEventPort = PlatformToolEventPort(backend: .claudeCode)
-    /// The host-side platform tools (`host_exec`, the VM tools, `linux_container`, `copy_artifact`,
-    /// `nucleic_monitor`): registration, handlers, and the per-session state that used to live in this
-    /// actor. Platform plan A2 P3 moved them to ``NucleicPlatformTools``.
-    private lazy var platformTools: NucleicPlatformTools = {
-        let port = platformEventPort
-        let now = configuration.now
-        return NucleicPlatformTools(
-            configuration: NucleicPlatformToolConfiguration(configuration),
-            processHost: processHost, containerManager: containerManager,
-            macVMManager: macVMManager, conflictCoordinator: conflictCoordinator,
-            approvals: approvals,
-            emit: { kind, nativeType in port.emit(kind, nativeType: nativeType, at: now()) },
-            cancelRun: { [weak self] in await self?.interruptForBridgedCancel() },
-            shellReport: { [weak self] calls in await self?.reportRoutes.handleShellReport(calls) })
-    }()
-    /// The host-side product tools (Orchestra, mesh, knowledge, Obsidian, PR review, ask-user, plan
-    /// review, the bridged MCP servers): registration, handlers, and the Obsidian watch state that
-    /// used to live in this actor. Platform plan A2 P4 moved them to ``NucleicProductTools``.
-    private lazy var productTools: NucleicProductTools = {
-        let port = platformEventPort
-        let now = configuration.now
-        return NucleicProductTools(
-            approvals: approvals, now: now,
-            emit: { kind, nativeType in port.emit(kind, nativeType: nativeType, at: now()) },
-            cancelRun: { [weak self] in await self?.interruptForBridgedCancel() })
-    }()
-    /// The git/gh/command/shell report routes and the publish gates behind them
-    /// (``NucleicReportRoutes``). Their approval cards enter this run's own stream.
-    private var reportRoutesStorage: NucleicReportRoutes?
-    private var reportRoutes: NucleicReportRoutes {
-        if let reportRoutesStorage { return reportRoutesStorage }
-        let port = platformEventPort
-        let now = configuration.now
-        let routes = NucleicReportRoutes(
-            editGate: editGate, conflictCoordinator: conflictCoordinator, approvals: approvals,
-            sessionID: { [weak self] in await self?.sessionID },
-            now: now,
-            emit: { kind, nativeType in port.emit(kind, nativeType: nativeType, at: now()) },
-            isAlive: { [weak self] in self != nil })
-        reportRoutesStorage = routes
-        return routes
-    }
 
     public init(
         configuration: Configuration = Configuration(),
@@ -930,67 +885,31 @@ public actor ClaudeCodeBackend: AgentBackend {
         self.oauthTokenProvider = oauthTokenProvider
     }
 
-    /// Configure this actor as the provider-neutral Nucleic platform-tool runtime.
-    func configurePlatformToolRuntime(
-        for run: RunSpec,
-        eventSink: @escaping @Sendable (AgentEvent.Kind, String?) -> Void
-    ) async {
-        sessionID = run.sessionID
-        autoApprove = run.autoApprove
-        platformToolEventSink = eventSink
-        await platformTools.configure(
-            sessionID: run.sessionID, autoApprove: run.autoApprove, eventSink: eventSink)
-        await productTools.configure(
-            sessionID: run.sessionID, autoApprove: run.autoApprove, eventSink: eventSink)
-        // The agent's Bash tool runs inside the session container when sandboxed, else on the host
-        // worktree — the same `workdir` the host-exec bridge captures. The container's workdir is
-        // the canonicalized host worktree path, so resolving a shell write target against it yields
-        // a path the arbiter can strip back to repo-relative.
-        agentShellWorkdir = run.container?.workdir ?? run.worktree
-    }
-
-    /// Register the host, VM, computer-use, lifecycle, and disposable-container MCP tools. The
-    /// registration and its handlers live in ``NucleicPlatformTools``; this hands it the run and the
-    /// control endpoint this backend started (a nested runtime has none).
-    func registerPlatformTools(on server: MCPApprovalServer, token: String, run: RunSpec) async {
-        await platformTools.register(
-            on: server, token: token, run: NucleicPlatformToolRun(run),
-            link: NucleicPlatformToolRunLink())
-    }
-
     /// The user resolved a live stall alert from the transcript: `kill` tears down the command's whole
     /// process tree, otherwise the alert is just dismissed. See ``NucleicPlatformTools``.
     public func resolveProcessStall(stallID: String, kill: Bool) async {
-        if let endpoint = leasedEndpoint, let sessionID {
-            await endpoint.resolveProcessStall(session: sessionID, stallID: stallID, kill: kill)
-            return
-        }
-        await platformTools.resolveProcessStall(stallID: stallID, kill: kill)
+        guard let endpoint = leasedEndpoint, let sessionID else { return }
+        await endpoint.resolveProcessStall(session: sessionID, stallID: stallID, kill: kill)
     }
 
     /// Kill every armed `nucleic_monitor` watch because the *user* said so (``AgentBackend/stopArmedMonitors()``).
     /// Returns each stopped watch's description.
     public func stopArmedMonitors() async -> [String] {
-        if let endpoint = leasedEndpoint, let sessionID {
-            return await endpoint.stopArmedMonitors(session: sessionID)
-        }
-        return await platformTools.stopArmedMonitors()
+        guard let endpoint = leasedEndpoint, let sessionID else { return [] }
+        return await endpoint.stopArmedMonitors(session: sessionID)
     }
 
-    /// Whether a `nucleic_monitor` watch is armed for this session, wherever the tools live.
+    /// Whether a `nucleic_monitor` watch is armed for this session. The watches belong to the leased
+    /// tools, so a backend that has not leased any has none.
     private func monitorsArmed() async -> Bool {
-        if let endpoint = leasedEndpoint, let sessionID {
-            return await endpoint.hasArmedMonitors(session: sessionID)
-        }
-        return await platformTools.hasArmedMonitors
+        guard let endpoint = leasedEndpoint, let sessionID else { return false }
+        return await endpoint.hasArmedMonitors(session: sessionID)
     }
 
     /// Whether this session's `nucleic_monitor` tool has a sink, wherever the tools live.
     private func monitorSinkWired() async -> Bool {
-        if let endpoint = leasedEndpoint, let sessionID {
-            return await endpoint.hasMonitorSink(session: sessionID)
-        }
-        return await platformTools.hasMonitorSink
+        guard let endpoint = leasedEndpoint, let sessionID else { return false }
+        return await endpoint.hasMonitorSink(session: sessionID)
     }
 
     /// The endpoint this backend leases its runs' tools from. See ``leasedEndpoint``.
@@ -1017,36 +936,6 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
         leasedEndpoint = endpoint
         return endpoint
-    }
-
-    /// Register every agent-callable Nucleic tool whose semantics are provider-neutral.
-    ///
-    /// `bridgedApproval` lets a backend that nests this runtime own the bridged-tool gate: the
-    /// default routes to Claude's own handler, whose "cancel the run" interrupts *this* actor's
-    /// process, which is wrong for Codex and ACP (they run the agent themselves). Returns what
-    /// actually happened to the run's bridged servers so the caller can avoid advertising a server
-    /// that was never wired up.
-    @discardableResult
-    func registerNucleicTools(
-        on server: MCPApprovalServer,
-        token: String,
-        run: RunSpec,
-        bridge: (any MCPBridgeProviding)? = MCPBridgeLocator.current,
-        bridgedApproval: MCPBridgedToolApprovalHandler? = nil
-    ) async -> MCPBridgedRegistration {
-        await registerPlatformTools(on: server, token: token, run: run)
-        // The product tools (Orchestra, mesh, knowledge, Obsidian, PR review, ask-user, plan review,
-        // the bridged MCP servers) are registered by ``NucleicProductTools``.
-        let registration = await productTools.register(
-            on: server, token: token, run: NucleicProductToolRun(run), bridge: bridge,
-            bridgedApproval: bridgedApproval)
-        // Monitor bridge: `nucleic_monitor`, registered by ``NucleicPlatformTools`` whenever the host
-        // wired an event sink. `activeContainerName` is already resolved (the container was brought up
-        // before this).
-        await platformTools.registerMonitor(
-            on: server, token: token,
-            run: NucleicPlatformToolRun(run, activeContainerName: activeContainerName))
-        return registration
     }
 
     // MARK: - AgentBackend
@@ -1170,8 +1059,6 @@ public actor ClaudeCodeBackend: AgentBackend {
         interruptRequested = true
         if let endpoint = leasedEndpoint, let sessionID {
             await endpoint.noteStopRequested(session: sessionID)
-        } else {
-            await platformTools.noteStopRequested()
         }
         // SIGINT lets `claude` end the turn cleanly (it emits an interrupted result); the escalation
         // SIGKILLs the process group if it ignores the interrupt, so Stop always takes effect even
@@ -1179,21 +1066,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         handle?.interruptThenKill()
         if let endpoint = leasedEndpoint, let sessionID {
             await endpoint.interruptProcesses(session: sessionID)
-        } else {
-            await interruptPlatformToolProcesses()
         }
-    }
-
-    /// Stop the processes owned by this instance's provider-neutral platform-tool runtime.
-    ///
-    /// Claude uses those handlers directly, while Codex and every ACP agent own a helper
-    /// `ClaudeCodeBackend` solely to serve the same Nucleic tools. Keeping this operation separate
-    /// from ``interrupt`` is important for those helpers: setting their agent-level
-    /// `interruptRequested` flag would poison the next tool call even though no Claude run exists.
-    /// The concrete provider backends call this method from their own `interrupt()` implementations,
-    /// making the UI's Stop action reap `host_exec` process trees consistently for every agent type.
-    func interruptPlatformToolProcesses() async {
-        await platformTools.interruptProcesses()
     }
 
     public func skipToolCall(_ call: ToolCall) async {
@@ -1220,22 +1093,11 @@ public actor ClaudeCodeBackend: AgentBackend {
             // early for a session with no live CLI process: none of that may outlive the session.
             await endpoint.endSession(sessionID)
         } else {
-            await productTools.teardownObsidianWatches()
-            // Kill any armed `nucleic_monitor` watches (their processes are owned by this actor, not
-            // the CLI, so they'd otherwise outlive the session as orphans).
-            await platformTools.teardownMonitors()
-            // Stop the VM hydrashell-spool poller (docs/HYDRASHELL.md §6.2). Before the `handle` guard
-            // below, which returns early for a session with no live CLI process — the task must not
-            // outlive either.
-            await platformTools.stopVMShellDrain()
             // Release this backend's OWN approval server — its loopback TCP listener (host runs) or
             // its per-session control socket (per-session containers), which would otherwise linger
             // on disk after the session ends. Never the registry's shared server: other sessions in
             // that container are still using it.
             await approvalServer.stop()
-            // Reap in-flight host and scratch-container commands before returning. Done before the
-            // CLI-handle guard below so platform tools are cleaned up even between agent turns.
-            await platformTools.reapInFlightPlatformCommands()
         }
         // Tear down the token proxy (its loopback TCP listener, or the relayed unix socket) if this
         // session started one.
@@ -2879,32 +2741,10 @@ public actor ClaudeCodeBackend: AgentBackend {
 
     // MARK: - Host exec bridge (HOST_EXEC)
 
-    /// Gate a call to a user-configured host MCP server through Nucleic's shared approval surface,
-    /// cancelling *this* backend's own process when the user picks "cancel the run".
-    func handleBridgedToolApproval(
-        _ call: MCPBridgedToolCall
-    ) async -> MCPBridgedToolDecision {
-        await productTools.handleBridgedToolApproval(call)
-    }
-
     /// The interrupt half of the shared approval flow, as Claude itself performs it.
     private func interruptForBridgedCancel() {
         interruptRequested = true
         handle?.sendSignal(SIGINT)
-    }
-
-    /// Gate a call to a user-configured MCP server through Nucleic's shared approval surface, with an
-    /// `onCancel` of the caller's choosing.
-    ///
-    /// Shared by every backend. Codex and ACP nest this runtime for its Nucleic tool surface but run
-    /// the agent in a process of their own, so they pass this as `registerNucleicTools`'
-    /// `bridgedApproval` with an `onCancel` that interrupts *their* process — routing "cancel the
-    /// run" at a Claude that is not running the session would cancel nothing the user can see.
-    func handleBridgedToolApproval(
-        _ call: MCPBridgedToolCall,
-        onCancel: @Sendable () async -> Void
-    ) async -> MCPBridgedToolDecision {
-        await productTools.handleBridgedToolApproval(call, onCancel: onCancel)
     }
 
     /// Records the run's host `cwd` onto a `host_exec` tool call event, so the transcript's in-chat
@@ -2933,10 +2773,6 @@ public actor ClaudeCodeBackend: AgentBackend {
     // MARK: - Helpers
 
     private func emit(_ kind: AgentEvent.Kind, nativeType: String?) {
-        if let platformToolEventSink {
-            platformToolEventSink(kind, nativeType)
-            return
-        }
         platformEventPort.emit(kind, nativeType: nativeType, at: configuration.now())
     }
     /// NDJSON user-message envelope (ADAPTERS §1.3 — pinned by the M0 live capture).

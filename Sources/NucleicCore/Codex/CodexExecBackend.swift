@@ -50,11 +50,16 @@ public actor CodexExecBackend: AgentBackend {
     /// Optional sandbox orchestrator: execs `codex exec` inside a vsock control container when a run
     /// carries one (isolation for unattended/autoship runs). `nil` → always host.
     private let containerManager: ContainerManager?
-    /// Provider-neutral Nucleic platform-tool runtime (shared with Claude): serves the MCP platform
-    /// tools (`host_exec`, the VM tools, `linux_container`) plus Nucleic-owned tools for a
+    /// Kept for the private tool endpoint a backend with no composed host builds (tests).
+    private let macVMManager: MacVMManager?
+    /// The host tool endpoint this backend leases its runs' tools from (platform plan A2, P6): the
+    /// composed host's, or a private one over the services it was built with. It serves the MCP
+    /// platform tools (`host_exec`, the VM tools, `linux_container`) plus the product tools for a
     /// containerized run, at parity with the app-server backend. Nested containers aren't supported,
-    /// so `linux_container` is how a run gets a *fresh* sandbox.
-    private let platformToolRuntime: ClaudeCodeBackend
+    /// so `linux_container` is how a run gets a *fresh* sandbox. Resolved on first use.
+    private var leasedEndpoint: NucleicToolEndpoint?
+    /// The lease the live run holds; released by `teardownRunState()`.
+    private var activeLease: ToolEndpointLease?
     private var activeContainerName: String?
     #if os(macOS)
     /// Generation-scoped D4 attachment. The manager snapshots this callback before emergency stop.
@@ -75,11 +80,6 @@ public actor CodexExecBackend: AgentBackend {
         resolveBackendEditGate(host: host, coordinator: conflictCoordinator)
     }
     private let approvalServerRegistry: ApprovalServerRegistry?
-    /// Dedicated loopback server used only when a host Codex run has bridged user MCP servers.
-    private let hostApprovalServer: MCPApprovalServer
-    private var interceptorServer: MCPApprovalServer?
-    private var interceptorToken: String?
-    private var ownsInterceptorServer = false
     /// The directory the agent's shell + patches run in (the container workdir when sandboxed, else
     /// the host worktree) — the root the edit gate resolves a patch's relative paths against.
     private var agentShellWorkdir: String?
@@ -108,15 +108,10 @@ public actor CodexExecBackend: AgentBackend {
         self.processHost = processHost
         self.approvals = approvals
         self.containerManager = containerManager
-        self.platformToolRuntime = ClaudeCodeBackend(
-            processHost: processHost, approvals: approvals,
-            containerManager: containerManager, macVMManager: macVMManager,
-            conflictCoordinator: conflictCoordinator,
-            approvalServerRegistry: approvalServerRegistry,
-            host: host)
+        self.macVMManager = macVMManager
         self.conflictCoordinator = conflictCoordinator
         self.host = host
-        self.hostApprovalServer = approvalServer
+        _ = approvalServer  // the lease brings its own server; the parameter keeps callers compiling
         self.approvalServerRegistry = approvalServerRegistry
     }
 
@@ -185,29 +180,72 @@ public actor CodexExecBackend: AgentBackend {
         // `codex exec` is single-shot; SIGINT ends it, escalating to a group SIGKILL if it ignores
         // the interrupt so Stop always takes effect.
         handle?.interruptThenKill()
-        // Platform tools are served by a provider-neutral helper. Reap any host command it launched
-        // too, so Stop has the same whole-turn semantics as it does for Claude.
-        await platformToolRuntime.interruptPlatformToolProcesses()
-    }
-
-    /// Gate for a tool call arriving over a bridged user MCP server. The prompt itself is the shared
-    /// one the Claude-side runtime owns; only the cancel action is ours, because "cancel the run"
-    /// has to reach *this* backend's `codex exec` process rather than the nested runtime's.
-    private func gateBridgedTool(_ call: MCPBridgedToolCall) async -> MCPBridgedToolDecision {
-        await platformToolRuntime.handleBridgedToolApproval(call) { [weak self] in
-            await self?.cancelForBridgedTool()
+        // The leased tools are the host's. Reap the host commands the session's tools launched too, so
+        // Stop has the same whole-turn semantics as it does for Claude.
+        if let endpoint = leasedEndpoint, let sessionID {
+            await endpoint.noteStopRequested(session: sessionID)
+            await endpoint.interruptProcesses(session: sessionID)
         }
     }
 
+    /// "Cancel the run" on a bridged tool's approval card: it has to reach *this* backend's
+    /// `codex exec` process. The card itself is the shared one every backend presents, raised by the
+    /// leased tools.
     private func cancelForBridgedTool() async {
         interruptRequested = true
         handle?.interruptThenKill()
     }
 
-    /// Host commands run through the nested Nucleic tool runtime, so a hang alert (and its Kill) is
-    /// resolved there.
+    /// Host commands run through the host's tools, so a hang alert (and its Kill) is resolved there.
     public func resolveProcessStall(stallID: String, kill: Bool) async {
-        await platformToolRuntime.resolveProcessStall(stallID: stallID, kill: kill)
+        guard let endpoint = leasedEndpoint, let sessionID else { return }
+        await endpoint.resolveProcessStall(session: sessionID, stallID: stallID, kill: kill)
+    }
+
+    /// Kill every armed background watch because the user said so; the watches belong to the host's
+    /// tools, not to this agent.
+    public func stopArmedMonitors() async -> [String] {
+        guard let endpoint = leasedEndpoint, let sessionID else { return [] }
+        return await endpoint.stopArmedMonitors(session: sessionID)
+    }
+
+    /// The endpoint this backend leases its runs' tools from. See ``leasedEndpoint``.
+    private func resolveToolEndpoint() -> NucleicToolEndpoint {
+        if let leasedEndpoint { return leasedEndpoint }
+        let endpoint = NucleicToolEndpoint.resolved(
+            host: host, processHost: processHost, containerManager: containerManager,
+            macVMManager: macVMManager, conflictCoordinator: conflictCoordinator,
+            approvalServerRegistry: approvalServerRegistry, approvals: approvals,
+            now: configuration.now)
+        leasedEndpoint = endpoint
+        return endpoint
+    }
+
+    /// Lease this run's tools from the host and remember the lease. The backend contributes its native
+    /// gates only: the edit-gate hook for a containerized run (`preToolUse`), the transcript hand-off
+    /// and the run-cancel action.
+    private func leaseTools(
+        _ run: RunSpec, placement: WorkspacePlacement, on endpoint: NucleicToolEndpoint,
+        gatesEdits: Bool
+    ) async throws -> ToolEndpointLease {
+        var callbacks = ToolEndpointCallbacks(
+            emit: { [weak self] kind, nativeType in
+                Task { await self?.emit(kind, nativeType: nativeType) }
+            },
+            cancelRun: { [weak self] in await self?.cancelForBridgedTool() })
+        if gatesEdits {
+            callbacks.preToolUse = { [weak self] call in
+                guard let self else {
+                    return .deny(reason: "This Nucleic session has ended; stop editing.")
+                }
+                return await self.gatePreToolUse(call)
+            }
+        }
+        let lease = try await endpoint.leaseForRun(
+            run, backend: .codexExec, placement: placement, approvals: approvals,
+            now: configuration.now, callbacks: callbacks)
+        activeLease = lease
+        return lease
     }
 
     public func shutdown() async {
@@ -218,6 +256,9 @@ public actor CodexExecBackend: AgentBackend {
         }
         await teardownRunState()
         self.handle = nil
+        // The leased tools are the host's, held per session: end the session's armed watches, scratch
+        // containers and in-flight commands, which would otherwise outlive it.
+        if let endpoint = leasedEndpoint, let sessionID { await endpoint.endSession(sessionID) }
     }
 
     // MARK: - Run loop
@@ -266,7 +307,10 @@ public actor CodexExecBackend: AgentBackend {
             let externalMCPArgs = ExternalAgentIntegrationSettings.allows(.mcp, model: run.model)
                 ? [] : ["-c", "mcp_servers={}"]
             let contextWindowArgs = AgentContextWindowSettings.codexLaunchArguments(for: run.model)
-            let nativeSubagentArgs = NativeSubagentPolicy.codexLaunchArguments(for: run)
+            // The lease says which native roles to block; a run that takes no lease still blocks them
+            // under the same fail-closed rule.
+            var nativeSubagentArgs = NativeSubagentPolicy.codexLaunchArguments(
+                blocking: NucleicToolEndpoint.nativeRolesToBlock(for: run, backend: .codexExec))
             // The `exec` subcommand and its flags (everything after any global `-c` overrides).
             var execArgs: [String] = ["exec"]
             if let resumeSessionID { execArgs += ["resume", resumeSessionID] }
@@ -297,13 +341,16 @@ public actor CodexExecBackend: AgentBackend {
 
             let handle: any ProcessHandle
             if let containerManager, let cspec = run.container, cspec.controlSocketHostPath != nil {
-                // The shared control server is resolved BEFORE the container comes up:
-                // ContainerControlPlane binds it first on Windows (gateway TCP baked into the
-                // create env) and after create on macOS (the relayed socket) — see §5.
-                var controlServer: MCPApprovalServer?
-                if let registry = approvalServerRegistry {
-                    controlServer = await registry.server(for: cspec.name)
-                }
+                // The host's tool endpoint is leased BEFORE the container comes up: the lease picks
+                // the server (the shared Control container's, or one of its own), and
+                // ContainerControlPlane binds it first on Windows (gateway TCP baked into the create
+                // env) and after create on macOS (the relayed socket) — see §5.
+                let endpoint = resolveToolEndpoint()
+                let lease = try await leaseTools(
+                    run, placement: .container(cspec), on: endpoint, gatesEdits: true)
+                nativeSubagentArgs = NativeSubagentPolicy.codexLaunchArguments(
+                    blocking: lease.nativeRolesToBlock)
+                let controlServer = await endpoint.leasedServer(lease)
                 let ready = try await ContainerControlPlane.bringUp(
                     spec: cspec, manager: containerManager, server: controlServer)
                 let name = ready.containerName
@@ -323,85 +370,34 @@ public actor CodexExecBackend: AgentBackend {
                 }
                 #endif
                 var env = cspec.env.merging(run.extraEnv) { _, new in new }
-                // Extra global `codex` args that point it at Nucleic's per-container MCP endpoint (set
-                // once the control server is up), so `codex exec` reaches Nucleic's platform tools.
-                var mcpArgs: [String] = []
-                if let server = controlServer {
-                    let token = UUID().uuidString
-                    interceptorServer = server
-                    interceptorToken = token
-                    // Git/gh/command interceptor (observe/release only — no acquire seam): the
-                    // in-container shims POST observed ops to the shared per-container server →
-                    // conflict coordinator. Gated as before on the interceptor + coordinator.
-                    if cspec.installGitInterceptor, conflictCoordinator != nil {
-                        await makeReportRoutes().register(
-                            on: server, token: token, surface: .interceptors)
-                        env.merge(
-                            CommandInterceptor.hookEnv(
-                                host: "127.0.0.1", port: ContainerSpec.controlBridgePort,
-                                token: token, sessionID: run.sessionID,
-                                commandTracing: ContainerServiceSettings.commandTracingEnabled)
-                        ) { _, new in new }
-                    }
-                    // The edit gate (docs/LOCKING.md §4.6). This is what gives `codex exec` an
-                    // *acquire* seam at all: it runs `--ask-for-approval never`, so no approval ever
-                    // reaches Nucleic, and its internal `apply_patch` used to land edits with no lock
-                    // held. The container's root-owned managed config points every codex in the box
-                    // at this route. Registered whenever there's a control server (not only when a
-                    // coordinator is attached): the hook fails closed on a token it can't
-                    // authenticate, so an unregistered token would deny the run's tool calls.
-                    await server.registerPreToolUse(token: token) { [weak self] call in
-                        guard let self else {
-                            return .deny(reason: "This Nucleic session has ended; stop editing.")
-                        }
-                        return await self.gatePreToolUse(call)
-                    }
-                    // Nucleic platform + owned MCP tools (`host_exec`, the VM tools, `linux_container`,
-                    // …) at full parity with the app-server backend. Nested containers
-                    // are unsupported, so `linux_container` is how this run gets a *fresh* sandbox. The
-                    // tools are gated by Nucleic's approval system, which resolves through `respond`
-                    // even though codex exec has no native approval channel.
-                    await platformToolRuntime.configurePlatformToolRuntime(for: run) {
-                        [weak self] kind, nativeType in
-                        Task { await self?.emit(kind, nativeType: nativeType) }
-                    }
-                    let registration = await platformToolRuntime.registerNucleicTools(
-                        on: server, token: token, run: run
-                    ) { [weak self] call in
-                        guard let self else { return .deny(reason: "Session ended") }
-                        return await self.gateBridgedTool(call)
-                    }
-                    // Point Codex at our MCP server (streamable HTTP over the in-guest control
-                    // bridge, bearer token via env var so it stays off disk) with the server's tools
-                    // pre-approved, and strip Codex's own review layer: Nucleic owns these gates, and
-                    // `codex exec` has no channel that could answer Codex's — see CodexGateOwnership.
-                    env[CodexGateOwnership.tokenEnvVar] = token
-                    mcpArgs =
-                        CodexGateOwnership.launchArgs
-                        + CodexGateOwnership.nucleicMCPArgs(port: ContainerSpec.controlBridgePort)
-                    // Inside the binding on purpose: a bridged entry is a URL on *this* server
-                    // authenticated by *this* token, so without the server there is nothing for it to
-                    // point at and no token to name.
-                    if let mcp = registration.advertised(in: run.mcp) {
-                        let servers = CodexGateOwnership.mcpServerArgs(
-                            spec: mcp,
-                            port: ContainerSpec.controlBridgePort,
-                            tokenEnvVar: CodexGateOwnership.tokenEnvVar,
-                            exec: true)
-                        mcpArgs += servers.args
-                        env.merge(servers.harnessEnv) { _, new in new }
-                    }
-                } else if let mcp = run.mcp, !mcp.containerLocal.isEmpty {
-                    // No control server: no proxy endpoint and no bearer token, so only the stdio
-                    // servers Codex launches itself can be advertised.
-                    let servers = CodexGateOwnership.mcpServerArgs(
-                        spec: MCPLaunchSpec(containerLocal: mcp.containerLocal),
-                        port: ContainerSpec.controlBridgePort,
-                        tokenEnvVar: CodexGateOwnership.tokenEnvVar,
-                        exec: true)
-                    mcpArgs += servers.args
-                    env.merge(servers.harnessEnv) { _, new in new }
+                // Git/gh/command interceptor (observe/release only — no acquire seam): the
+                // in-container shims POST observed ops to the shared per-container server →
+                // conflict coordinator. Gated as before on the interceptor + coordinator.
+                if conflictCoordinator != nil {
+                    env.merge(lease.hookEnv) { _, new in new }
                 }
+                // The edit gate (docs/LOCKING.md §4.6) rides in the lease's `preToolUse`. This is what
+                // gives `codex exec` an *acquire* seam at all: it runs `--ask-for-approval never`, so no
+                // approval ever reaches Nucleic, and its internal `apply_patch` used to land edits with
+                // no lock held. The container's root-owned managed config points every codex in the box
+                // at this route. Registered for every leased container run (not only when a
+                // coordinator is attached): the hook fails closed on a token it can't authenticate, so
+                // an unregistered token would deny the run's tool calls.
+                //
+                // The host's tools (`host_exec`, the VM tools, `linux_container`, …) are served by the
+                // same lease at full parity with the app-server backend. Nested containers are
+                // unsupported, so `linux_container` is how this run gets a *fresh* sandbox. The tools
+                // are gated by Nucleic's approval system, which resolves through `respond` even though
+                // codex exec has no native approval channel.
+                //
+                // Point Codex at the leased MCP server (streamable HTTP over the in-guest control
+                // bridge, bearer token via env var so it stays off disk) with the server's tools
+                // pre-approved, and strip Codex's own review layer: Nucleic owns these gates, and
+                // `codex exec` has no channel that could answer Codex's — see CodexGateOwnership.
+                env[lease.tokenEnvVar] = lease.token
+                let rendered = MCPClientConfig.codexArgs(lease, hostServer: true, exec: true)
+                let mcpArgs = CodexGateOwnership.launchArgs + rendered.args
+                env.merge(rendered.harnessEnv) { _, new in new }
                 handle = try await containerManager.exec(
                     name: name, workdir: cspec.workdir, env: env,
                     // Isolation and cwd are global options so this shape is valid for both
@@ -416,30 +412,16 @@ public actor CodexExecBackend: AgentBackend {
                 var env = run.extraEnv.merging(hostManagedGitEnv) { _, new in new }
                 var mcpArgs: [String] = []
                 if let mcp = run.mcp, !mcp.bridged.isEmpty {
-                    let token = UUID().uuidString
-                    let port = try await hostApprovalServer.start(host: "127.0.0.1")
-                    interceptorServer = hostApprovalServer
-                    interceptorToken = token
-                    ownsInterceptorServer = true
-                    await platformToolRuntime.configurePlatformToolRuntime(for: run) {
-                        [weak self] kind, nativeType in
-                        Task { await self?.emit(kind, nativeType: nativeType) }
-                    }
-                    let registration = await platformToolRuntime.registerNucleicTools(
-                        on: hostApprovalServer, token: token, run: run
-                    ) { [weak self] call in
-                        guard let self else { return .deny(reason: "Session ended") }
-                        return await self.gateBridgedTool(call)
-                    }
-                    env[CodexGateOwnership.tokenEnvVar] = token
-                    let advertisedBridged = registration.advertised(in: mcp)?.bridged ?? []
-                    let servers = CodexGateOwnership.mcpServerArgs(
-                        spec: MCPLaunchSpec(bridged: advertisedBridged),
-                        port: port,
-                        tokenEnvVar: CodexGateOwnership.tokenEnvVar,
-                        exec: true)
-                    mcpArgs = CodexGateOwnership.launchArgs + servers.args
-                    env.merge(servers.harnessEnv) { _, new in new }
+                    let lease = try await leaseTools(
+                        run, placement: .host, on: resolveToolEndpoint(), gatesEdits: false)
+                    nativeSubagentArgs = NativeSubagentPolicy.codexLaunchArguments(
+                        blocking: lease.nativeRolesToBlock)
+                    // Only the host's proxied servers: a host run reaches the host's own tools natively.
+                    env[lease.tokenEnvVar] = lease.token
+                    let rendered = MCPClientConfig.codexArgs(
+                        lease, hostServer: false, workspaceServers: false, exec: true)
+                    mcpArgs = CodexGateOwnership.launchArgs + rendered.args
+                    env.merge(rendered.harnessEnv) { _, new in new }
                 }
                 let spec = ProcessSpec(
                     executable: configuration.executable,
@@ -576,13 +558,13 @@ public actor CodexExecBackend: AgentBackend {
             attachedContainerRunRegistration = nil
         }
         #endif
-        if let token = interceptorToken {
-            await interceptorServer?.unregister(token: token)
-            interceptorToken = nil
+        if let endpoint = leasedEndpoint, let lease = activeLease {
+            // Release only this run's lease: its token is unregistered, and a server the lease
+            // created is stopped, while a shared per-container server keeps serving the other
+            // sessions in the box.
+            await endpoint.release(lease)
+            activeLease = nil
         }
-        if ownsInterceptorServer { await interceptorServer?.stop() }
-        ownsInterceptorServer = false
-        interceptorServer = nil
         if let name = activeContainerName {
             await containerManager?.finished(name: name)
             activeContainerName = nil
@@ -624,22 +606,6 @@ public actor CodexExecBackend: AgentBackend {
         await CodexToolGate.arbitrate(
             call, sessionID: sessionID ?? SessionID(rawValue: "unknown"),
             worktreeRoot: agentShellWorkdir, coordinator: conflictCoordinator)
-    }
-
-    // MARK: - Interceptor reporting (Nucleic Control containers; observe/release)
-
-    /// The git/gh/command/shell report routes and publish gates, which ``NucleicReportRoutes``
-    /// registers and serves for every backend (platform plan A2 P4). A gate's approval card enters
-    /// this backend's stream through `emit`.
-    private func makeReportRoutes() -> NucleicReportRoutes {
-        NucleicReportRoutes(
-            editGate: editGate, conflictCoordinator: conflictCoordinator, approvals: approvals,
-            sessionID: { [weak self] in await self?.sessionID },
-            now: configuration.now,
-            emit: { [weak self] kind, nativeType in
-                Task { await self?.emit(kind, nativeType: nativeType) }
-            },
-            isAlive: { [weak self] in self != nil })
     }
 }
 

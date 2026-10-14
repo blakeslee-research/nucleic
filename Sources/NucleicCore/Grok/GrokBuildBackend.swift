@@ -36,7 +36,6 @@ public actor GrokBuildBackend: AgentBackend {
 
     private let configuration: Configuration
     private let processHost: ProcessHost
-    private let approvalServer: MCPApprovalServer
     public let approvals: ApprovalCoordinator
     private let conflictCoordinator: ConflictCoordinator?
     /// The composed runtime host this backend was constructed with (platform plan A2); `nil` in
@@ -47,10 +46,16 @@ public actor GrokBuildBackend: AgentBackend {
     }
     private let containerManager: ContainerManager?
     private let approvalServerRegistry: ApprovalServerRegistry?
-    /// Provider-neutral Nucleic MCP handlers, shared with every other backend. Grok's own approval
-    /// hook covers only *its* built-in tools; this is what puts `nucleic_*` — the knowledge graph,
+    /// Kept for the private tool endpoint a backend with no composed host builds (tests).
+    private let macVMManager: MacVMManager?
+    /// The host tool endpoint this backend leases its runs' tools from (platform plan A2, P6): the
+    /// composed host's, or a private one over the services it was built with. Grok's own approval hook
+    /// covers only *its* built-in tools; the lease is what puts the host's tools — the knowledge graph,
     /// ask-user, plan review, mesh, monitor, host/VM/container execution — on the table at all.
-    private let nucleicToolRuntime: ClaudeCodeBackend
+    /// Resolved on first use.
+    private var leasedEndpoint: NucleicToolEndpoint?
+    /// The lease the live run holds; released by `teardownTurn()`.
+    private var activeLease: ToolEndpointLease?
 
     private var handle: (any ProcessHandle)?
     private var continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation?
@@ -58,8 +63,6 @@ public actor GrokBuildBackend: AgentBackend {
     private var agentWorkdir: String?
     private var hookConfig: GrokHookConfig?
     private var mcpConfig: GrokMCPConfig?
-    private var activeServer: MCPApprovalServer?
-    private var serverToken: String?
     private var activeContainerName: String?
     #if os(macOS)
     /// Generation-scoped D4 attachment. The manager snapshots this callback before emergency stop.
@@ -88,18 +91,13 @@ public actor GrokBuildBackend: AgentBackend {
     ) {
         self.configuration = configuration
         self.processHost = processHost
-        self.approvalServer = approvalServer
         self.approvals = approvals
         self.conflictCoordinator = conflictCoordinator
         self.host = host
         self.containerManager = containerManager
         self.approvalServerRegistry = approvalServerRegistry
-        self.nucleicToolRuntime = ClaudeCodeBackend(
-            processHost: processHost, approvals: approvals,
-            containerManager: containerManager, macVMManager: macVMManager,
-            conflictCoordinator: conflictCoordinator,
-            approvalServerRegistry: approvalServerRegistry,
-            host: host)
+        self.macVMManager = macVMManager
+        _ = approvalServer  // the lease brings its own server; the parameter keeps callers compiling
     }
 
     public nonisolated func start(_ run: RunSpec) -> AsyncThrowingStream<AgentEvent, Error> {
@@ -153,16 +151,64 @@ public actor GrokBuildBackend: AgentBackend {
 
     public func interrupt() async {
         interruptRequested = true
-        // Host commands the run started through `nucleic_*` tools outlive the `grok` process,
+        // Host commands the run started through the host's tools outlive the `grok` process,
         // so reap them here just as Claude and the ACP backends do.
-        await nucleicToolRuntime.interruptPlatformToolProcesses()
+        if let endpoint = leasedEndpoint, let sessionID {
+            await endpoint.noteStopRequested(session: sessionID)
+            await endpoint.interruptProcesses(session: sessionID)
+        }
         handle?.interruptThenKill()
     }
 
-    /// Host commands run through the nested Nucleic tool runtime, so a hang alert (and its Kill)
-    /// is resolved there.
+    /// Host commands run through the host's tools, so a hang alert (and its Kill) is resolved there.
     public func resolveProcessStall(stallID: String, kill: Bool) async {
-        await nucleicToolRuntime.resolveProcessStall(stallID: stallID, kill: kill)
+        guard let endpoint = leasedEndpoint, let sessionID else { return }
+        await endpoint.resolveProcessStall(session: sessionID, stallID: stallID, kill: kill)
+    }
+
+    /// Kill every armed background watch because the user said so; the watches belong to the host's
+    /// tools, not to this agent.
+    public func stopArmedMonitors() async -> [String] {
+        guard let endpoint = leasedEndpoint, let sessionID else { return [] }
+        return await endpoint.stopArmedMonitors(session: sessionID)
+    }
+
+    /// The endpoint this backend leases its runs' tools from. See ``leasedEndpoint``.
+    private func resolveToolEndpoint() -> NucleicToolEndpoint {
+        if let leasedEndpoint { return leasedEndpoint }
+        let endpoint = NucleicToolEndpoint.resolved(
+            host: host, processHost: processHost, containerManager: containerManager,
+            macVMManager: macVMManager, conflictCoordinator: conflictCoordinator,
+            approvalServerRegistry: approvalServerRegistry, approvals: approvals,
+            now: configuration.now)
+        leasedEndpoint = endpoint
+        return endpoint
+    }
+
+    /// Lease this run's tools from the host and remember what the client must be told. The backend
+    /// contributes its native gates only: the `grok` hook's pre-tool-use arbitration, the transcript
+    /// hand-off and the run-cancel action ("cancel the run" has to interrupt this backend's `grok`).
+    private func leaseTools(
+        _ run: RunSpec, placement: WorkspacePlacement, on endpoint: NucleicToolEndpoint
+    ) async throws -> ToolEndpointLease {
+        let lease = try await endpoint.leaseForRun(
+            run, backend: .grok, placement: placement, approvals: approvals, now: configuration.now,
+            callbacks: ToolEndpointCallbacks(
+                preToolUse: { [weak self] call in
+                    guard let self else { return .deny(reason: "Session ended") }
+                    return await self.handlePreToolUse(call)
+                },
+                emit: { [weak self] kind, nativeType in
+                    Task { await self?.emit(kind, nativeType: nativeType) }
+                },
+                cancelRun: { [weak self] in await self?.cancelForBridgedTool() }))
+        activeLease = lease
+        return lease
+    }
+
+    private func cancelForBridgedTool() {
+        interruptRequested = true
+        handle?.interruptThenKill()
     }
 
     public func shutdown() async {
@@ -170,6 +216,9 @@ public actor GrokBuildBackend: AgentBackend {
         await approvals.cancelOutstanding(reason: "Session terminated")
         await handle?.terminate()
         await teardownTurn()
+        // The leased tools are the host's, held per session: end the session's armed watches, scratch
+        // containers and in-flight commands, which would otherwise outlive it.
+        if let endpoint = leasedEndpoint, let sessionID { await endpoint.endSession(sessionID) }
     }
 
     private nonisolated func makeStream(
@@ -216,21 +265,33 @@ public actor GrokBuildBackend: AgentBackend {
             leftover?.cleanup()
         }
         do {
-            let token = UUID().uuidString
-            serverToken = token
             let isContainerized = containerManager != nil
                 && run.container?.controlSocketHostPath != nil
-            let server: MCPApprovalServer
             let hookURL: String
-            let mcpURL: String
             var launchEnvironment = run.extraEnv
 
+            // Lease this run's tool endpoint from the host. The lease picks the server (the shared
+            // Control container's, or one of its own), mints the token, and registers the host's
+            // tools and report routes; this backend contributes its hook gate, the transcript
+            // hand-off and the run-cancel action. The provider-neutral tool surface is on both the
+            // container and host paths: without it a Grok turn is *told* about the knowledge graph by
+            // the environment briefing while having no tool to write it back with.
+            let endpoint = resolveToolEndpoint()
+            let placement: WorkspacePlacement
+            if isContainerized, let container = run.container {
+                placement = .container(container)
+            } else {
+                placement = .host
+            }
+            let lease = try await leaseTools(run, placement: placement, on: endpoint)
+            let token = lease.token
+            let blockedNatives = lease.nativeRolesToBlock
+            // The hook posts to the leased server, one path next to the MCP endpoint.
+            let baseURL = lease.url.hasSuffix("/mcp") ? String(lease.url.dropLast(4)) : lease.url
+            hookURL = baseURL + MCPApprovalServer.preToolUsePath
+
             if isContainerized, let containerManager, let container = run.container {
-                if let approvalServerRegistry {
-                    server = await approvalServerRegistry.server(for: container.name)
-                } else {
-                    server = approvalServer
-                }
+                let server = await endpoint.leasedServer(lease)
                 let ready = try await ContainerControlPlane.bringUp(
                     spec: container, manager: containerManager, server: server)
                 activeContainerName = ready.containerName
@@ -248,59 +309,25 @@ public actor GrokBuildBackend: AgentBackend {
                     publisher.start()
                 }
                 #endif
-                hookURL = "http://127.0.0.1:\(ContainerSpec.controlBridgePort)"
-                    + MCPApprovalServer.preToolUsePath
                 // In-guest the endpoint is the control bridge, which relays over the session's
                 // vsock control plane to the same server the hook posts to.
-                mcpURL = "http://127.0.0.1:\(ContainerSpec.controlBridgePort)/mcp"
                 launchEnvironment = container.env.merging(run.extraEnv) { _, new in new }
-                launchEnvironment.merge(CommandInterceptor.hookEnv(
-                    host: "127.0.0.1", port: ContainerSpec.controlBridgePort, token: token,
-                    sessionID: run.sessionID,
-                    commandTracing: ContainerServiceSettings.commandTracingEnabled
-                )) { _, new in new }
-            } else {
-                server = approvalServer
-                let port = try await server.start(host: "127.0.0.1")
-                hookURL = "http://127.0.0.1:\(port)" + MCPApprovalServer.preToolUsePath
-                mcpURL = "http://127.0.0.1:\(port)/mcp"
+                launchEnvironment.merge(lease.hookEnv) { _, new in new }
             }
-            activeServer = server
-            await server.registerPreToolUse(token: token) { [weak self] call in
-                guard let self else { return .deny(reason: "Session ended") }
-                return await self.handlePreToolUse(call)
-            }
-            // The provider-neutral tool surface, on both the container and host paths. Without
-            // this a Grok turn is *told* about the knowledge graph by the environment briefing
-            // while having no tool to write it back with.
-            await nucleicToolRuntime.configurePlatformToolRuntime(for: run) {
-                [weak self] kind, nativeType in
-                Task { await self?.emit(kind, nativeType: nativeType) }
-            }
-            // Grok owns the bridged-server approval presentation, so the shared runtime registers
-            // the bridge with *Grok's* handler rather than Claude's — one registration, one owner.
-            // Cancelling from an MCP prompt has to interrupt this backend's `grok`, not the nested
-            // runtime's (unused) Claude process.
-            let bridgedRegistration = await nucleicToolRuntime.registerNucleicTools(
-                on: server, token: token, run: run
-            ) { [weak self] call in
-                guard let self else { return .deny(reason: "Session ended") }
-                return await self.handleBridgedToolApproval(call)
-            }
-            // A server that could not be wired up is not advertised: writing it into the TOML would
-            // hand `grok` a URL that 404s on every call.
-            let advertisedMCP = bridgedRegistration.advertised(in: run.mcp)
-            bridgedMCPServerNames = Set(advertisedMCP?.bridged.map(\.name) ?? [])
+            // A server that could not be wired up is not in the lease, so it is not advertised:
+            // writing it into the TOML would hand `grok` a URL that 404s on every call.
+            bridgedMCPServerNames = Set(
+                lease.servers.filter { if case .http = $0.transport { return true } else { return false } }
+                    .map(\.name))
 
             let hook = try GrokHookConfig.generate(
                 inWorktree: run.worktree, serverURL: hookURL, token: token)
             hookConfig = hook
             launchEnvironment.merge(hook.environment) { _, new in new }
             // `grok` has no MCP command-line flag, so the server is advertised through the
-            // project config file it reads at startup (see `GrokMCPConfig`).
+            // project config file it reads at startup (see `GrokMCPConfig`), rendered from the lease.
             let generatedMCPConfig = try GrokMCPConfig.generate(
-                inWorktree: run.worktree, serverURL: mcpURL, token: token,
-                launchSpec: advertisedMCP)
+                inWorktree: run.worktree, sections: MCPClientConfig.grokSections(lease))
             mcpConfig = generatedMCPConfig
             // Container-local servers' resolved secrets are named by the config and carried here.
             launchEnvironment.merge(generatedMCPConfig.harnessEnvironment) { _, new in new }
@@ -309,7 +336,7 @@ public actor GrokBuildBackend: AgentBackend {
                 prompt: prompt, model: run.model, effort: run.effort,
                 permissionMode: configuration.permissionMode,
                 resumeSessionID: resumeSessionID, fork: fork, extraArgs: run.extraArgs,
-                nativeSubagentsDisabled: NativeSubagentPolicy.applies(to: run))
+                nativeSubagentsDisabled: blockedNatives.contains(.subagentSpawn))
 
             let isHostRun = !isContainerized
             var hostManagedGitEnvironment: [String: String] = [:]
@@ -590,13 +617,13 @@ public actor GrokBuildBackend: AgentBackend {
             attachedContainerRunRegistration = nil
         }
         #endif
-        if let token = serverToken {
-            // `unregister` already cascades into the bridged registrations for this token; the
-            // separate pre-call was a second owner for the same teardown.
-            await activeServer?.unregister(token: token)
+        if let endpoint = leasedEndpoint, let lease = activeLease {
+            // Releasing the lease unregisters its token, which already cascades into the bridged
+            // registrations for it, and stops a server the lease created. A shared per-container
+            // server keeps serving the other sessions in the box.
+            await endpoint.release(lease)
+            activeLease = nil
         }
-        serverToken = nil
-        activeServer = nil
         bridgedMCPServerNames.removeAll()
         hookConfig?.cleanup()
         hookConfig = nil

@@ -39,9 +39,9 @@ public struct ContainerSpec: Sendable, Equatable {
     /// Stop the container after this much inactivity.
     public let idleTimeout: TimeInterval
     /// Read-only staging path where the host `~/.claude` is mounted inside the container.
-    public let claudeHomeStaging: String
+    public let agentHomeStaging: String
     /// Writable path seeded from the staging copy and used as the container's `~/.claude`.
-    public let claudeHomeWritable: String
+    public let agentHomeWritable: String
     /// Install the host's `git` interceptor shim ahead of real git on PATH (host-controlled
     /// containers). The shim execs real git and reports each invocation back to the host so
     /// merges and other git ops are observed with certainty. The runtime callback URL + token
@@ -121,8 +121,8 @@ public struct ContainerSpec: Sendable, Equatable {
         workdir: String,
         env: [String: String],
         idleTimeout: TimeInterval,
-        claudeHomeStaging: String,
-        claudeHomeWritable: String,
+        agentHomeStaging: String,
+        agentHomeWritable: String,
         installGitInterceptor: Bool = false,
         installCloudflared: Bool = false,
         cpus: Int = ContainerSpec.defaultCPUs,
@@ -138,8 +138,8 @@ public struct ContainerSpec: Sendable, Equatable {
         self.workdir = workdir
         self.env = env
         self.idleTimeout = idleTimeout
-        self.claudeHomeStaging = claudeHomeStaging
-        self.claudeHomeWritable = claudeHomeWritable
+        self.agentHomeStaging = agentHomeStaging
+        self.agentHomeWritable = agentHomeWritable
         self.installGitInterceptor = installGitInterceptor
         self.installCloudflared = installCloudflared
         self.cpus = max(1, cpus)
@@ -156,8 +156,8 @@ public struct ContainerSpec: Sendable, Equatable {
         ContainerSpec(
             name: name, image: image, mounts: mounts, workdir: workdir,
             env: env.merging(additional) { _, new in new },
-            idleTimeout: idleTimeout, claudeHomeStaging: claudeHomeStaging,
-            claudeHomeWritable: claudeHomeWritable, installGitInterceptor: installGitInterceptor,
+            idleTimeout: idleTimeout, agentHomeStaging: agentHomeStaging,
+            agentHomeWritable: agentHomeWritable, installGitInterceptor: installGitInterceptor,
             installCloudflared: installCloudflared,
             cpus: cpus, memoryGiB: memoryGiB, runAsUID: runAsUID, runAsGID: runAsGID,
             controlSocketHostPath: controlSocketHostPath,
@@ -171,8 +171,8 @@ public struct ContainerSpec: Sendable, Equatable {
     public func renamed(_ newName: String) -> ContainerSpec {
         ContainerSpec(
             name: newName, image: image, mounts: mounts, workdir: workdir, env: env,
-            idleTimeout: idleTimeout, claudeHomeStaging: claudeHomeStaging,
-            claudeHomeWritable: claudeHomeWritable, installGitInterceptor: installGitInterceptor,
+            idleTimeout: idleTimeout, agentHomeStaging: agentHomeStaging,
+            agentHomeWritable: agentHomeWritable, installGitInterceptor: installGitInterceptor,
             installCloudflared: installCloudflared,
             cpus: cpus, memoryGiB: memoryGiB, runAsUID: runAsUID, runAsGID: runAsGID,
             controlSocketHostPath: controlSocketHostPath,
@@ -187,8 +187,8 @@ public struct ContainerSpec: Sendable, Equatable {
         ContainerSpec(
             name: name, image: image, mounts: mounts, workdir: workdir,
             env: env.merging(extra) { _, new in new },
-            idleTimeout: idleTimeout, claudeHomeStaging: claudeHomeStaging,
-            claudeHomeWritable: claudeHomeWritable, installGitInterceptor: installGitInterceptor,
+            idleTimeout: idleTimeout, agentHomeStaging: agentHomeStaging,
+            agentHomeWritable: agentHomeWritable, installGitInterceptor: installGitInterceptor,
             installCloudflared: installCloudflared,
             cpus: cpus, memoryGiB: memoryGiB, runAsUID: runAsUID, runAsGID: runAsGID,
             controlSocketHostPath: controlSocketHostPath,

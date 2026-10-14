@@ -751,7 +751,7 @@ import HydrangeaTestSupport
         let port = try await server.start()
         defer { Task { await server.stop() } }
         let rebound = LockedBox<SessionID?>(nil)
-        let runtime = ClaudeCodeBackend()
+        let runtime = ToolRuntimeHarness()
         let run = RunSpec(
             sessionID: SessionID(rawValue: "supervisor"), worktree: "/repo",
             prompt: AgentInput(parts: []), orchestraActive: true,
@@ -1066,7 +1066,7 @@ import HydrangeaTestSupport
         // One coordinator shared by the provider backend and the nested runtime — the seam that makes
         // this work on Codex/Grok, where `respond(to:)` resolves against exactly this instance.
         let approvals = ApprovalCoordinator()
-        let runtime = ClaudeCodeBackend(approvals: approvals)
+        let runtime = ToolRuntimeHarness(approvals: approvals)
         let requests = AskUserRequestLog()
         let run = RunSpec(
             sessionID: SessionID(rawValue: "codex-asks"), worktree: "/repo",
@@ -1126,7 +1126,7 @@ import HydrangeaTestSupport
         defer { Task { await server.stop() } }
 
         let approvals = ApprovalCoordinator()
-        let runtime = ClaudeCodeBackend(approvals: approvals)
+        let runtime = ToolRuntimeHarness(approvals: approvals)
         let requests = AskUserRequestLog()
         let run = RunSpec(
             sessionID: SessionID(rawValue: "codex-denies"), worktree: "/repo",
@@ -1166,7 +1166,7 @@ import HydrangeaTestSupport
         let port = try await server.start()
         defer { Task { await server.stop() } }
 
-        let runtime = ClaudeCodeBackend(
+        let runtime = ToolRuntimeHarness(
             containerManager: ContainerManager(), macVMManager: MacVMManager())
         let run = RunSpec(
             sessionID: SessionID(rawValue: "codex-platform-tools"), worktree: "/repo",
@@ -1234,7 +1234,7 @@ import HydrangeaTestSupport
         let port = try await server.start()
         defer { Task { await server.stop() } }
 
-        let runtime = ClaudeCodeBackend(
+        let runtime = ToolRuntimeHarness(
             containerManager: ContainerManager(), macVMManager: MacVMManager())
         let run = RunSpec(
             sessionID: SessionID(rawValue: "vm-idle-duty"), worktree: "/repo",

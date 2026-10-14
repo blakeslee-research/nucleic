@@ -164,7 +164,7 @@ struct ContainerNetworkRecoveryTests {
     private static func spec(_ name: String, idleTimeout: TimeInterval = 60) -> ContainerSpec {
         ContainerSpec(
             name: name, image: "test", mounts: [], workdir: "/work", env: [:],
-            idleTimeout: idleTimeout, claudeHomeStaging: "/staging", claudeHomeWritable: "/home")
+            idleTimeout: idleTimeout, agentHomeStaging: "/staging", agentHomeWritable: "/home")
     }
 }
 

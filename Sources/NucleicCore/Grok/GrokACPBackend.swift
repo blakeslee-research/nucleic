@@ -81,11 +81,13 @@ public actor ACPBackend: AgentBackend {
     /// agent execs inside it (stdio over vsock) instead of on the host — the same per-family control
     /// container isolation Claude gets. `nil` → always host.
     private let containerManager: ContainerManager?
-    /// Dedicated loopback server for host-run ACP agents. Containerized agents instead share the
-    /// token-multiplexed server vended by `approvalServerRegistry`.
-    private let hostApprovalServer: MCPApprovalServer
-    /// Provider-neutral Nucleic MCP handlers shared across every agent backend.
-    private let nucleicToolRuntime: ClaudeCodeBackend
+    /// Kept for the private tool endpoint a backend with no composed host builds (tests).
+    private let macVMManager: MacVMManager?
+    /// The host tool endpoint this backend leases its runs' tools from (platform plan A2, P6): the
+    /// composed host's, or a private one over the services it was built with. Resolved on first use.
+    private var leasedEndpoint: NucleicToolEndpoint?
+    /// The lease the live run holds; released by `teardownTurn()`.
+    private var activeLease: ToolEndpointLease?
     /// Name of the container the current run execs in (for the teardown `finished` callback).
     private var activeContainerName: String?
     #if os(macOS)
@@ -94,14 +96,9 @@ public actor ACPBackend: AgentBackend {
     /// D2 activity record + expected-activity lease for that exact attachment.
     private var containerTurnActivityPublisher: ContainerTurnActivityPublisher?
     #endif
-    /// Vends the shared, token-multiplexed Nucleic MCP server for a control container. Native ACP
-    /// approvals still use session/request_permission; Nucleic-owned tools use this MCP server.
+    /// Vends the shared, token-multiplexed MCP server for a control container to the leased endpoint.
+    /// Native ACP approvals still use session/request_permission; the host's tools use the MCP server.
     private let approvalServerRegistry: ApprovalServerRegistry?
-    /// The interceptor server + token for the current containerized run (for teardown unregister).
-    private var interceptorServer: MCPApprovalServer?
-    private var interceptorToken: String?
-    private var nucleicMCPURL: String?
-    private var ownsInterceptorServer = false
 
     private var handle: (any ProcessHandle)?
     private var rpc: JSONRPCConnection?
@@ -118,9 +115,11 @@ public actor ACPBackend: AgentBackend {
     private var sawRunFinished = false
     private var autoApprove = false
     private var bridgedMCPServerNames: Set<String> = []
-    /// The run's MCP spec minus any bridged server whose registration was skipped. A server that has
-    /// no virtual path must not reach `session/new`, or every call on it 404s.
-    private var advertisedMCPSpec: MCPLaunchSpec?
+    /// The servers the leased endpoint advertises: a bridged server the host could not wire up has no
+    /// virtual path and is already left out, so it never reaches `session/new` (every call would 404).
+    private var leasedServers: [AdvertisedServer] = []
+    /// The host's own MCP endpoint as this run's agent connects to it.
+    private var leasedMCPEndpoint: MCPClientConfig.Endpoint?
     /// The open ACP session's id (kept across turns so `resume` reattaches the same session).
     private var acpSessionID: String?
     /// Permission handlers run as detached tasks (the transport dispatches inbound requests off the
@@ -150,13 +149,8 @@ public actor ACPBackend: AgentBackend {
         self.host = host
         self.approvalServerRegistry = approvalServerRegistry
         self.containerManager = containerManager
-        self.hostApprovalServer = approvalServer
-        self.nucleicToolRuntime = ClaudeCodeBackend(
-            processHost: processHost, approvals: approvals,
-            containerManager: containerManager, macVMManager: macVMManager,
-            conflictCoordinator: conflictCoordinator,
-            approvalServerRegistry: approvalServerRegistry,
-            host: host)
+        self.macVMManager = macVMManager
+        _ = approvalServer  // the lease brings its own server; the parameter keeps callers compiling
     }
 
     // MARK: - AgentBackend
@@ -216,22 +210,47 @@ public actor ACPBackend: AgentBackend {
 
     public func interrupt() async {
         interruptRequested = true
-        // Every ACP profile (OpenCode, OpenClaw, Hermes, Cursor, and custom agents) shares
-        // this provider-neutral tool runtime. Reap host commands it launched just as Claude does.
-        await nucleicToolRuntime.interruptPlatformToolProcesses()
+        // Every ACP profile (OpenCode, OpenClaw, Hermes, Cursor, and custom agents) leases the host's
+        // tools. Reap the host commands the session's tools launched just as Claude does.
+        if let endpoint = leasedEndpoint, let sessionID {
+            await endpoint.noteStopRequested(session: sessionID)
+            await endpoint.interruptProcesses(session: sessionID)
+        }
         await cancelCurrentSession()
     }
 
-    /// Host commands run through the nested Nucleic tool runtime, so a hang alert (and its Kill) is
-    /// resolved there.
+    /// Host commands run through the host's tools, so a hang alert (and its Kill) is resolved there.
     public func resolveProcessStall(stallID: String, kill: Bool) async {
-        await nucleicToolRuntime.resolveProcessStall(stallID: stallID, kill: kill)
+        guard let endpoint = leasedEndpoint, let sessionID else { return }
+        await endpoint.resolveProcessStall(session: sessionID, stallID: stallID, kill: kill)
+    }
+
+    /// Kill every armed background watch because the user said so; the watches belong to the host's
+    /// tools, not to this agent.
+    public func stopArmedMonitors() async -> [String] {
+        guard let endpoint = leasedEndpoint, let sessionID else { return [] }
+        return await endpoint.stopArmedMonitors(session: sessionID)
+    }
+
+    /// The endpoint this backend leases its runs' tools from. See ``leasedEndpoint``.
+    private func resolveToolEndpoint() -> NucleicToolEndpoint {
+        if let leasedEndpoint { return leasedEndpoint }
+        let endpoint = NucleicToolEndpoint.resolved(
+            host: host, processHost: processHost, containerManager: containerManager,
+            macVMManager: macVMManager, conflictCoordinator: conflictCoordinator,
+            approvalServerRegistry: approvalServerRegistry, approvals: approvals,
+            now: configuration.now)
+        leasedEndpoint = endpoint
+        return endpoint
     }
 
     public func shutdown() async {
         terminating = true
         await approvals.cancelOutstanding(reason: "Session terminated")
         await teardownTurn()
+        // The leased tools are the host's, held per session: end the session's armed watches, scratch
+        // containers and in-flight commands, which would otherwise outlive it.
+        if let endpoint = leasedEndpoint, let sessionID { await endpoint.endSession(sessionID) }
     }
 
     // MARK: - Run loop
@@ -259,7 +278,8 @@ public actor ACPBackend: AgentBackend {
         self.interruptRequested = false
         self.autoApprove = run.autoApprove
         self.bridgedMCPServerNames = Set(run.mcp?.bridged.map(\.name) ?? [])
-        self.advertisedMCPSpec = run.mcp
+        self.leasedServers = []
+        self.leasedMCPEndpoint = nil
         self.decoder = GrokACPDecoder()
 
         // A re-attach-only resume (no prompt) needs no process: the session id we'd reattach is
@@ -299,13 +319,13 @@ public actor ACPBackend: AgentBackend {
             if configuration.agent.supportsContainerizedRuns, let containerManager,
                 let cspec = run.container, cspec.controlSocketHostPath != nil
             {
-                // The shared control server is resolved BEFORE the container comes up:
-                // ContainerControlPlane binds it first on Windows (gateway TCP baked into the
-                // create env) and after create on macOS (the relayed socket) — see §5.
-                var controlServer: MCPApprovalServer?
-                if let registry = approvalServerRegistry {
-                    controlServer = await registry.server(for: cspec.name)
-                }
+                // The host's tool endpoint is leased BEFORE the container comes up: the lease picks the
+                // server (the shared Control container's, or one of its own), and
+                // ContainerControlPlane binds it first on Windows (gateway TCP baked into the create
+                // env) and after create on macOS (the relayed socket) — see §5.
+                let endpoint = resolveToolEndpoint()
+                let lease = try await leaseTools(run, placement: .container(cspec), on: endpoint)
+                let controlServer = await endpoint.leasedServer(lease)
                 let ready = try await ContainerControlPlane.bringUp(
                     spec: cspec, manager: containerManager, server: controlServer)
                 let name = ready.containerName
@@ -329,61 +349,19 @@ public actor ACPBackend: AgentBackend {
                 // shared per-container approval server (over the relayed socket, via the in-guest
                 // bridge), which forwards them to the conflict coordinator (locks + autoship) — the
                 // same observation Claude gets. File/command approvals stay native ACP, while
-                // Nucleic-owned capability and human-decision tools use the MCP route below.
-                if let server = controlServer {
-                    let token = UUID().uuidString
-                    interceptorServer = server
-                    interceptorToken = token
-                    nucleicMCPURL = "http://127.0.0.1:\(ContainerSpec.controlBridgePort)/mcp"
-                    await makeReportRoutes().register(
-                        on: server, token: token, surface: .interceptors)
-                    await nucleicToolRuntime.configurePlatformToolRuntime(for: run) {
-                        [weak self] kind, nativeType in
-                        Task { await self?.emit(kind, nativeType: nativeType) }
-                    }
-                    let registration = await nucleicToolRuntime.registerNucleicTools(
-                        on: server, token: token, run: run
-                    ) { [weak self] call in
-                        guard let self else { return .deny(reason: "Session ended") }
-                        return await self.gateBridgedTool(call)
-                    }
-                    advertisedMCPSpec = registration.advertised(in: run.mcp)
-                    bridgedMCPServerNames = Set(advertisedMCPSpec?.bridged.map(\.name) ?? [])
-                    env.merge(
-                        CommandInterceptor.hookEnv(
-                            host: "127.0.0.1", port: ContainerSpec.controlBridgePort,
-                            token: token, sessionID: run.sessionID,
-                            commandTracing: ContainerServiceSettings.commandTracingEnabled)
-                    ) { _, new in new }
-                }
+                // Nucleic-owned capability and human-decision tools use the MCP route in the lease.
+                env.merge(lease.hookEnv) { _, new in new }
                 // Container-local servers are spawned by the ACP agent, which inherits this
                 // environment; the descriptors name the holders, never the secret values.
-                env.merge(Self.mcpHarnessEnvironment(for: advertisedMCPSpec)) { _, new in new }
+                env.merge(MCPClientConfig.harnessEnvironment(of: lease.servers).env) { _, new in new }
                 handle = try await containerManager.exec(
                     name: name, workdir: cspec.workdir, env: env,
                     argv: [configuration.executable] + configuration.agent.launchArgs,
                     uid: cspec.runAsUID, gid: cspec.runAsGID)
             } else {
-                let token = UUID().uuidString
-                let port = try await hostApprovalServer.start(host: "127.0.0.1")
-                interceptorServer = hostApprovalServer
-                interceptorToken = token
-                nucleicMCPURL = "http://127.0.0.1:\(port)/mcp"
-                ownsInterceptorServer = true
-                await nucleicToolRuntime.configurePlatformToolRuntime(for: run) {
-                    [weak self] kind, nativeType in
-                    Task { await self?.emit(kind, nativeType: nativeType) }
-                }
-                let registration = await nucleicToolRuntime.registerNucleicTools(
-                    on: hostApprovalServer, token: token, run: run
-                ) { [weak self] call in
-                    guard let self else { return .deny(reason: "Session ended") }
-                    return await self.gateBridgedTool(call)
-                }
-                advertisedMCPSpec = registration.advertised(in: run.mcp)
-                bridgedMCPServerNames = Set(advertisedMCPSpec?.bridged.map(\.name) ?? [])
+                let lease = try await leaseTools(run, placement: .host, on: resolveToolEndpoint())
                 var hostEnv = run.extraEnv.merging(hostManagedGitEnv) { _, new in new }
-                hostEnv.merge(Self.mcpHarnessEnvironment(for: advertisedMCPSpec)) { _, new in new }
+                hostEnv.merge(MCPClientConfig.harnessEnvironment(of: lease.servers).env) { _, new in new }
                 let spec = ProcessSpec(
                     executable: configuration.executable,
                     args: configuration.agent.launchArgs,
@@ -544,8 +522,8 @@ public actor ACPBackend: AgentBackend {
     private func openSession(
         rpc: JSONRPCConnection, run: RunSpec, resumeSessionID: String?, supportsLoad: Bool
     ) async throws -> String {
-        let mcpServers = Self.mcpServers(
-            serverURL: nucleicMCPURL, token: interceptorToken, launchSpec: advertisedMCPSpec)
+        let mcpServers = MCPClientConfig.acpServers(
+            endpoint: leasedMCPEndpoint, servers: leasedServers)
         if let resumeSessionID, supportsLoad {
             _ = try await rpc.request("session/load", params: .object([
                 "sessionId": .string(resumeSessionID),
@@ -561,78 +539,54 @@ public actor ACPBackend: AgentBackend {
         return result["sessionId"]?.stringValue ?? resumeSessionID ?? ""
     }
 
-    /// The harness variables the descriptors from ``mcpServers(serverURL:token:launchSpec:)`` depend
-    /// on. The ACP agent spawns each local stdio server itself, so these belong in *its* environment;
-    /// the descriptors only name them, which is what keeps a resolved secret out of the ACP wire.
-    ///
-    /// Collected through ``MCPHarnessEnvMerge`` rather than a last-write-wins `merge`: the harness
-    /// environment is flat, so two servers wanting the same holder means one of them hands its
-    /// credential to the other's command. The merge keeps the first claim and logs the collision on
-    /// `mcpHarnessLog` — ACP has nowhere to surface a warning here, so the log is the loudness.
-    static func mcpHarnessEnvironment(for launchSpec: MCPLaunchSpec?) -> [String: String] {
-        var merge = MCPHarnessEnvMerge()
-        for server in launchSpec?.containerLocal ?? [] where server.name != "nucleic" {
-            merge.add(server.harnessLaunch().harnessEnv, server: server.name)
-        }
-        return merge.env
+    /// Lease this run's tools from the host and remember what the agent's client must be told. The
+    /// backend contributes only its transcript hand-off and the run-cancel action: "cancel the run" has
+    /// to stop *this* agent's session, which is what the leased tools call back into.
+    private func leaseTools(
+        _ run: RunSpec, placement: WorkspacePlacement, on endpoint: NucleicToolEndpoint
+    ) async throws -> ToolEndpointLease {
+        let lease = try await endpoint.leaseForRun(
+            run, backend: configuration.agent.backend, placement: placement, approvals: approvals,
+            now: configuration.now,
+            callbacks: ToolEndpointCallbacks(
+                emit: { [weak self] kind, nativeType in
+                    Task { await self?.emit(kind, nativeType: nativeType) }
+                },
+                cancelRun: { [weak self] in await self?.cancelForBridgedTool() }))
+        activeLease = lease
+        leasedMCPEndpoint = MCPClientConfig.Endpoint(lease)
+        leasedServers = lease.servers
+        bridgedMCPServerNames = Set(
+            lease.servers.filter { if case .http = $0.transport { return true } else { return false } }
+                .map(\.name))
+        return lease
     }
 
-    /// Build ACP's session-scoped MCP descriptors. On a host run the HTTP URL is loopback; inside
-    /// a Control container it is the in-guest bridge that relays over the control plane. ACP has no
-    /// stdio `cwd` field and no way to reference a variable in an `env` value, so a local server that
-    /// needs a working directory or carries secrets goes through
-    /// ``MCPContainerServer/shellLaunch(secretEnvPrefix:)``.
+    /// The harness variables the descriptors from ``mcpServers(serverURL:token:launchSpec:)`` depend
+    /// on, for a launch spec as the app's tests state it. The run itself renders the leased servers
+    /// with `MCPClientConfig`, which owns the rules (a holder two servers claim keeps the first
+    /// claimant's value).
+    static func mcpHarnessEnvironment(for launchSpec: MCPLaunchSpec?) -> [String: String] {
+        MCPClientConfig.harnessEnvironment(
+            of: NucleicToolEndpoint.servers(for: launchSpec, port: 0)).env
+    }
+
+    /// ACP's session-scoped MCP descriptors for a launch spec as the app's tests state it: the same
+    /// `MCPClientConfig.acpServers` rendering the run uses, over the servers the host would advertise
+    /// for `launchSpec` at `serverURL`'s port.
     static func mcpServers(
         serverURL: String?, token: String?, launchSpec: MCPLaunchSpec?
     ) -> JSONValue {
-        var servers: [JSONValue] = []
-        var seen: Set<String> = []
-        if let token, let serverURL {
-            servers.append(.object([
-                "type": .string("http"),
-                "name": .string("nucleic"),
-                "url": .string(serverURL),
-                "headers": .array([
-                    .object([
-                        "name": .string("Authorization"),
-                        "value": .string("Bearer \(token)"),
-                    ])
-                ]),
-            ]))
-            seen.insert("nucleic")
-            for server in launchSpec?.bridged ?? [] where seen.insert(server.name).inserted {
-                servers.append(.object([
-                    "type": .string("http"),
-                    "name": .string(server.name),
-                    "url": .string(GrokMCPConfig.bridgedServerURL(
-                        serverURL: serverURL, name: server.name)),
-                    "headers": .array([
-                        .object([
-                            "name": .string("Authorization"),
-                            "value": .string("Bearer \(token)"),
-                        ])
-                    ]),
-                ]))
-            }
+        let port = serverURL.flatMap { URL(string: $0)?.port }.flatMap { UInt16(exactly: $0) } ?? 0
+        let endpoint: MCPClientConfig.Endpoint?
+        if let serverURL, let token {
+            endpoint = MCPClientConfig.Endpoint(
+                name: NucleicToolEndpoint.serverName, url: serverURL, token: token)
+        } else {
+            endpoint = nil
         }
-        for server in launchSpec?.containerLocal ?? [] where seen.insert(server.name).inserted {
-            let launch = server.harnessLaunch()
-            // Literal env only: a resolved secret rides in the agent's own environment (see
-            // ``mcpHarnessEnvironment(for:)``) and the wrapper re-exports it just before `exec`.
-            let env = server.env.keys.sorted().map { key in
-                JSONValue.object([
-                    "name": .string(key),
-                    "value": .string(server.env[key] ?? ""),
-                ])
-            }
-            servers.append(.object([
-                "name": .string(server.name),
-                "command": .string(launch.command),
-                "args": .array(launch.args.map(JSONValue.string)),
-                "env": .array(env),
-            ]))
-        }
-        return .array(servers)
+        return MCPClientConfig.acpServers(
+            endpoint: endpoint, servers: NucleicToolEndpoint.servers(for: launchSpec, port: port))
     }
 
     /// Decode + emit one drained notification (actor-isolated so the decoder never crosses an
@@ -695,18 +649,16 @@ public actor ACPBackend: AgentBackend {
             await handle.terminate()
         }
         self.handle = nil
-        if let token = interceptorToken {
-            // Unregister only this run's token; the shared per-container server keeps serving the
-            // other sessions in the box.
-            await interceptorServer?.unregister(token: token)
-            interceptorToken = nil
+        if let endpoint = leasedEndpoint, let lease = activeLease {
+            // Release only this run's lease: its token is unregistered, and a server the lease
+            // created is stopped, while a shared per-container server keeps serving the other
+            // sessions in the box.
+            await endpoint.release(lease)
+            activeLease = nil
         }
-        if ownsInterceptorServer { await interceptorServer?.stop() }
-        ownsInterceptorServer = false
-        interceptorServer = nil
-        nucleicMCPURL = nil
+        leasedMCPEndpoint = nil
         bridgedMCPServerNames.removeAll()
-        advertisedMCPSpec = nil
+        leasedServers = []
         if let name = activeContainerName {
             await containerManager?.finished(name: name)
             activeContainerName = nil
@@ -737,22 +689,6 @@ public actor ACPBackend: AgentBackend {
     }
     #endif
 
-    // MARK: - Interceptor reporting (Nucleic Control containers)
-
-    /// The git/gh/command/shell report routes and publish gates, which ``NucleicReportRoutes``
-    /// registers and serves for every backend (platform plan A2 P4). A gate's approval card enters
-    /// this backend's stream through `emit`.
-    private func makeReportRoutes() -> NucleicReportRoutes {
-        NucleicReportRoutes(
-            editGate: editGate, conflictCoordinator: conflictCoordinator, approvals: approvals,
-            sessionID: { [weak self] in await self?.sessionID },
-            now: configuration.now,
-            emit: { [weak self] kind, nativeType in
-                Task { await self?.emit(kind, nativeType: nativeType) }
-            },
-            isAlive: { [weak self] in self != nil })
-    }
-
     /// Cooperatively cancel the in-flight turn: ACP `session/cancel` (a notification); the agent
     /// halts and answers the outstanding `session/prompt` with `stopReason:"cancelled"`.
     private func cancelCurrentSession() async {
@@ -766,15 +702,8 @@ public actor ACPBackend: AgentBackend {
         handle?.killGroupAfter(graceNanos: 8 * 1_000_000_000)
     }
 
-    /// Gate a bridged MCP call. The prompt is the shared one every backend presents; only "cancel
-    /// the run" is ours, because the session that has to stop is the ACP agent's — the nested
-    /// runtime has no process of its own here, so its own cancel would stop nothing visible.
-    private func gateBridgedTool(_ call: MCPBridgedToolCall) async -> MCPBridgedToolDecision {
-        await nucleicToolRuntime.handleBridgedToolApproval(call) { [weak self] in
-            await self?.cancelForBridgedTool()
-        }
-    }
-
+    /// "Cancel the run" on a bridged tool's approval card: the session that has to stop is the ACP
+    /// agent's. The card itself is the shared one every backend presents, raised by the leased tools.
     private func cancelForBridgedTool() async {
         interruptRequested = true
         await cancelCurrentSession()

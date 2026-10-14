@@ -41,7 +41,7 @@ struct MCPBackendApprovalTests {
 
     @Test func claudeReadOnlyBridgedToolStillPrompts() async throws {
         let approvals = ApprovalCoordinator()
-        let backend = ClaudeCodeBackend(approvals: approvals)
+        let backend = ToolRuntimeHarness(approvals: approvals)
         let decision = Task { await backend.handleBridgedToolApproval(Self.readOnlyCall()) }
 
         let request = try #require(await Self.pendingRequest(approvals))
@@ -75,7 +75,7 @@ struct MCPBackendApprovalTests {
     /// `.autoAllow` would be a setting with no effect.
     @Test func autoAllowServerSkipsThePromptOnBothBackends() async {
         let claudeApprovals = ApprovalCoordinator()
-        let claude = ClaudeCodeBackend(approvals: claudeApprovals)
+        let claude = ToolRuntimeHarness(approvals: claudeApprovals)
         let claudeDecision = await claude.handleBridgedToolApproval(
             Self.readOnlyCall(approvalMode: .autoAllow))
         #expect(claudeDecision == .allow)
@@ -96,7 +96,7 @@ struct MCPBackendApprovalTests {
     /// shared prompt must call exactly that rather than interrupting the nested Claude actor.
     @Test func cancelRunInvokesTheCallersOwnCancelClosure() async throws {
         let approvals = ApprovalCoordinator()
-        let backend = ClaudeCodeBackend(approvals: approvals)
+        let backend = ToolRuntimeHarness(approvals: approvals)
         let recorder = CancelRecorder()
         let decision = Task {
             await backend.handleBridgedToolApproval(Self.readOnlyCall()) {

@@ -159,12 +159,13 @@ struct OrchestrationModeTests {
             sessionID: SessionID(rawValue: "orchestra-native-tools"), worktree: "/repo",
             prompt: AgentInput(parts: []), orchestraActive: true)
 
-        #expect(NativeSubagentPolicy.applies(to: run))
-        #expect(NativeSubagentPolicy.claudeLaunchArguments(for: run)
+        let roles = NucleicToolEndpoint.nativeRolesToBlock(for: run, backend: .claudeCode)
+        #expect(roles.contains(.subagentSpawn))
+        #expect(NativeSubagentPolicy.claudeLaunchArguments(blocking: roles)
             == ["--disallowedTools", "Task,Agent"])
-        #expect(NativeSubagentPolicy.codexLaunchArguments(for: run)
+        #expect(NativeSubagentPolicy.codexLaunchArguments(blocking: roles)
             == ["--disable", "multi_agent", "--disable", "multi_agent_v2"])
-        #expect(NativeSubagentPolicy.grokLaunchArguments(for: run) == ["--no-subagents"])
+        #expect(NativeSubagentPolicy.grokLaunchArguments(blocking: roles) == ["--no-subagents"])
     }
 
     @Test func ordinaryChatsDoNotLoseProviderNativeSubagents() {
@@ -172,10 +173,11 @@ struct OrchestrationModeTests {
             sessionID: SessionID(rawValue: "ordinary-native-tools"), worktree: "/repo",
             prompt: AgentInput(parts: []))
 
-        #expect(!NativeSubagentPolicy.applies(to: run))
-        #expect(NativeSubagentPolicy.claudeLaunchArguments(for: run).isEmpty)
-        #expect(NativeSubagentPolicy.codexLaunchArguments(for: run).isEmpty)
-        #expect(NativeSubagentPolicy.grokLaunchArguments(for: run).isEmpty)
+        let roles = NucleicToolEndpoint.nativeRolesToBlock(for: run, backend: .claudeCode)
+        #expect(!roles.contains(.subagentSpawn))
+        #expect(NativeSubagentPolicy.claudeLaunchArguments(blocking: roles).isEmpty)
+        #expect(NativeSubagentPolicy.codexLaunchArguments(blocking: roles).isEmpty)
+        #expect(NativeSubagentPolicy.grokLaunchArguments(blocking: roles).isEmpty)
     }
 
     // MARK: - Unattended hang policy

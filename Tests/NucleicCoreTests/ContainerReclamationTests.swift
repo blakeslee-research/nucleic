@@ -13,7 +13,7 @@ import Testing
     private static func spec(_ name: String) -> ContainerSpec {
         ContainerSpec(
             name: name, image: "test", mounts: [], workdir: "/work", env: [:],
-            idleTimeout: 3_600, claudeHomeStaging: "/staging", claudeHomeWritable: "/home")
+            idleTimeout: 3_600, agentHomeStaging: "/staging", agentHomeWritable: "/home")
     }
 
     /// Start `name` and immediately end its turn, leaving it idle-but-known — the state a scratch
