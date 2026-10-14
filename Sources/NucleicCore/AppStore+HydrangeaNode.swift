@@ -177,6 +177,12 @@ extension AppStore {
         // Live project convergence: the checkouts this Mac holds, its file watcher, and the peer
         // sessions it could stand by for. The node runs the follow loop and capture itself.
         delegates.convergence = self
+        // The trace (C3): off unless opted in; when on, the node imports `nash_event`'s session rows
+        // once through this read-only source, and the table keeps its dual-writes.
+        configuration.traceEnabled = Self.hydrangeaTraceEnabled()
+        delegates.traceLegacySource = (database as? GRDBMetadataStore).map {
+            HydrangeaGRDBTraceLegacySource(store: $0, launchID: hydrashellEvents.launchID)
+        }
         let durabilityRuntimeFactory = HydrangeaDurabilityRuntimeFactory.live
         // A runner has no Keychain to escrow to and mints nothing: the keys it can read arrived
         // over the credential mesh, so the recover half of its seam reads the vault and the escrow
@@ -237,6 +243,7 @@ extension AppStore {
             preconditionFailure("Hydrangea node configuration rejected: \(error)")
         }
         hydrangeaNode = node
+        installHydrangeaTraceShellFeed(node.trace)
         hydrangeaSettingsNodeStore = HydrangeaSettingsNodeStore(node: node)
         hydrangeaDurabilityPort = node.durabilityPort
         hydrangeaNodeEventsTask = Task { [weak self, events = node.events] in
@@ -1684,5 +1691,89 @@ struct HydrangeaAppStoreRevertMigrationPort: HydrangeaNodeRevertMigrationPort {
     ) async {
         await store?.applyPeerRevert(
             sessionID, throughSeq: throughSeq, revertEpoch: revertEpoch, from: deviceID)
+    }
+}
+
+// MARK: - Trace (C3, hydrangea/docs/HYDRANGEA_TRACE_C3_PLAN.md §3.7–3.8)
+
+extension AppStore {
+    /// Opt-in for the node trace (`defaults write … hydrangeaTraceEnabled -bool YES`). Off by default
+    /// until the trace has a viewer (A4) and its first consumer (B7).
+    static let hydrangeaTraceEnabledKey = "hydrangeaTraceEnabled"
+
+    static func hydrangeaTraceEnabled(_ defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: hydrangeaTraceEnabledKey)
+    }
+
+    /// Every session shell batch the log records also goes to the node's trace ingest, as the wire
+    /// events the runtime port carries. App-scoped origins (Build & Run) have no session trace.
+    func installHydrangeaTraceShellFeed(_ trace: HydrangeaNodeTrace) {
+        guard trace.configuration.enabled else { return }
+        hydrashellEvents.shellBatchObserver = { [trace] sessionID, calls, environment, at in
+            guard let observation = Self.hydrangeaTraceShellObservation(
+                sessionID: sessionID, calls: calls, environment: environment, at: at)
+            else { return }
+            trace.ingest([observation])
+        }
+    }
+
+    /// One shell batch as a trace observation; nil for an app-scoped origin or an empty batch.
+    nonisolated static func hydrangeaTraceShellObservation(
+        sessionID: SessionID, calls: [MCPApprovalServer.ShellReportCall],
+        environment: HydrashellEnvironment?, at: Date
+    ) -> HydrangeaTraceObservation? {
+        let batchEnvironment = environment ?? calls.first?.environment ?? .agent
+        guard batchEnvironment.kind != .app, !calls.isEmpty,
+            let reference = hydrangeaTraceEnvironment(batchEnvironment)
+        else { return nil }
+        let events = calls.map { call -> JSONValue in
+            var wire = call.wireEvent()
+            // The batch's environment is the one the ring files the call under; the decoder reads
+            // it from each event, so a call that did not carry its own gets the batch's.
+            if case .object(var fields) = wire, fields["environmentKind"] == nil {
+                let effective = call.environment ?? batchEnvironment
+                fields["environmentKind"] = .string(effective.kind.rawValue)
+                fields["environmentId"] = .string(effective.id)
+                fields["environmentLabel"] = .string(effective.label)
+                wire = .object(fields)
+            }
+            return wire
+        }
+        return .shell(
+            sessionID: sessionID, environment: reference, events: events,
+            atMs: hydrangeaTraceMs(at))
+    }
+
+    /// The shell's environment kinds as the trace spells them (the agent's own environment is its
+    /// container).
+    nonisolated static func hydrangeaTraceEnvironment(
+        _ environment: HydrashellEnvironment
+    ) -> HydrangeaTraceEnvironmentRef? {
+        switch environment.kind {
+        case .agent, .container: HydrangeaTraceEnvironmentRef(.container, id: environment.id)
+        case .linuxVM: HydrangeaTraceEnvironmentRef(.linuxVM, id: environment.id)
+        case .macVM: HydrangeaTraceEnvironmentRef(.macVM, id: environment.id)
+        case .host: HydrangeaTraceEnvironmentRef(.host, id: environment.id)
+        case .app: nil
+        }
+    }
+}
+
+/// `nash_event` as the trace import's legacy source: read-only, watermarked by row id.
+struct HydrangeaGRDBTraceLegacySource: HydrangeaTraceLegacyShellSource {
+    let store: GRDBMetadataStore
+    let launchID: String
+
+    func fingerprint() async throws -> String { store.hydrashellLegacyFingerprint() }
+
+    func maxRowID() async throws -> Int64 { try await store.hydrashellLegacyMaxRowID() }
+
+    func sessions() async throws -> [String] { try await store.hydrashellLegacySessionIDs() }
+
+    func rows(
+        session: String, afterRowID: Int64, limit: Int
+    ) async throws -> [HydrangeaTraceLegacyRow] {
+        try await store.hydrashellLegacyRows(
+            sessionID: session, afterRowID: afterRowID, limit: limit)
     }
 }

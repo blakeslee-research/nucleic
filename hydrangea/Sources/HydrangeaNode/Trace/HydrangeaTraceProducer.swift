@@ -61,6 +61,8 @@ public actor HydrangeaTraceProducer {
         case superseded(current: UInt64, producer: UInt64)
         case keyMissing(UUID)
         case sessionNotOpen(SessionID)
+        /// A seal is in flight for the session; retry.
+        case busy(SessionID)
     }
 
     private struct Session {
@@ -146,10 +148,13 @@ public actor HydrangeaTraceProducer {
                 }
             }
         } else if let head, head.ownerGeneration == generation {
-            // Same owner, state lost: continue from the head itself.
+            // Same owner, state lost: continue from the head itself. An imported segment's header
+            // names generation 0 and row ids, never this generation's journal sequence, so it
+            // proves nothing sealed: re-sealing duplicates rather than drops.
             let header = try? await header(of: head, project: project)
             state = .init(
-                generation: generation, sealedThroughSeq: header?.lastSeq ?? 0,
+                generation: generation,
+                sealedThroughSeq: header?.generation == generation ? header?.lastSeq ?? 0 : 0,
                 manifestID: head.manifestID, snapshotSeq: head.snapshotSeq,
                 chainBytes: 0, chainManifests: 0, truncated: false)
             (state.chainBytes, state.chainManifests) = await chainSize(from: head.manifestID, project: project)
@@ -275,6 +280,66 @@ public actor HydrangeaTraceProducer {
     /// Whether the session's fence moved past this producer (its tail stays local).
     public func isSuperseded(sessionID: SessionID) -> Bool {
         sessions[sessionID]?.superseded ?? false
+    }
+
+    /// Seals already-sequenced events (the legacy import's: generation 0, `seq` = row id) as the
+    /// chain's next segment, verbatim: no journal, no re-sequencing, no coalescing. The segment's
+    /// header names generation 0 so it is never read as this generation's journal position. Fenced
+    /// like every seal; throws ``ProducerError/busy(_:)`` while another seal is in flight.
+    @discardableResult
+    public func sealImported(
+        _ events: [HydrangeaTraceEvent], sessionID: SessionID
+    ) async throws -> HydrangeaHead? {
+        guard let session = sessions[sessionID] else { throw ProducerError.sessionNotOpen(sessionID) }
+        guard !session.sealing else { throw ProducerError.busy(sessionID) }
+        guard !events.isEmpty else { return nil }
+        sessions[sessionID]?.sealing = true
+        defer { sessions[sessionID]?.sealing = false }
+
+        if let current = await currentGeneration(sessionID), current > session.generation {
+            sessions[sessionID]?.superseded = true
+            throw ProducerError.superseded(current: current, producer: session.generation)
+        }
+        guard let key = keyProvider(session.project.uuid) else {
+            throw ProducerError.keyMissing(session.project.uuid)
+        }
+        let segment = HydrangeaTraceSegment(
+            header: .describing(events, sessionID: sessionID, generation: 0, producer: ownerDeviceID),
+            events: events)
+        let head = try await persist(
+            segment, sessionID: sessionID, crypto: HydrangeaCrypto(projectKey: key),
+            parent: sessions[sessionID]?.state.manifestID ?? session.state.manifestID,
+            rebase: false, sealedThroughSeq: 0)
+        await onHeadAdvanced(head)
+        return head
+    }
+
+    /// The events of the session's sealed chain, oldest first: what a reader (the import's count
+    /// check, a dual-read) sees. Stops at a manifest or shard this host does not hold.
+    public func sealedEvents(
+        sessionID: SessionID, project: HydrangeaManifest.ProjectRef
+    ) async throws -> [HydrangeaTraceEvent] {
+        guard let head = await store.head(projectUUID: project.uuid, sessionID: sessionID) else {
+            return []
+        }
+        guard let key = keyProvider(project.uuid) else { throw ProducerError.keyMissing(project.uuid) }
+        let crypto = HydrangeaCrypto(projectKey: key)
+        var segments: [[HydrangeaTraceEvent]] = []
+        var cursor: String? = head.manifestID
+        while let id = cursor,
+            let manifest = try await store.shards.manifest(id: id, projectUUID: project.uuid)
+        {
+            let payload = try await HydrangeaSegmentSealing.payload(
+                of: manifest, crypto: crypto, store: store.shards)
+            segments.append(try HydrangeaTraceSegment.decode(payload).events)
+            cursor = manifest.parentManifest
+        }
+        return segments.reversed().flatMap { $0 }
+    }
+
+    /// The sessions open here, with their generations.
+    public func openSessions() -> [SessionID: UInt64] {
+        sessions.mapValues(\.generation)
     }
 
     // MARK: Sealing

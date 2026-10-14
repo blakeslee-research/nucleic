@@ -111,6 +111,10 @@ public extension HydrangeaNode {
         /// see. Nil, the default, designates none and is omitted when encoded. The host it names
         /// publishes `standbyCoverage`; every observer reads it as the designated standby.
         public var standbyDeviceID: String? = nil
+        /// The trace (C3, hydrangea/docs/HYDRANGEA_TRACE_C3_PLAN.md §3.7–3.8): ingest, production
+        /// and the legacy import. Off by default, and omitted when encoded while off. Replicating
+        /// other hosts' trace chains does not depend on it.
+        public var traceEnabled: Bool = false
 
         public init(
             hostName: String,
@@ -150,6 +154,7 @@ public extension HydrangeaNode {
             case subSecondDetection
             case evacuation
             case standbyDeviceID
+            case traceEnabled
         }
 
         /// Writes each field as the synthesized encoder did, then the two evacuation hints only
@@ -174,6 +179,7 @@ public extension HydrangeaNode {
             }
             if evacuation != .init() { try container.encode(evacuation, forKey: .evacuation) }
             try container.encodeIfPresent(standbyDeviceID, forKey: .standbyDeviceID)
+            if traceEnabled { try container.encode(true, forKey: .traceEnabled) }
         }
 
         /// Configurations persisted before profiles existed describe the only then-supported
@@ -204,6 +210,8 @@ public extension HydrangeaNode {
                 HydrangeaEvacuationPolicy.self, forKey: .evacuation) ?? .init()
             self.standbyDeviceID = try container.decodeIfPresent(
                 String.self, forKey: .standbyDeviceID)
+            self.traceEnabled =
+                try container.decodeIfPresent(Bool.self, forKey: .traceEnabled) ?? false
         }
     }
 
@@ -252,6 +260,9 @@ public extension HydrangeaNode {
         /// standby candidates. Nil: the node follows and watches nothing, and publishes no
         /// standby coverage.
         public var convergence: (any HydrangeaConvergenceHostDelegate)? = nil
+        /// The host's legacy shell-event rows, for the trace's one-time import (C3 §3.8). Nil: no
+        /// import (a host with no legacy table, `hydrangead`).
+        public var traceLegacySource: (any HydrangeaTraceLegacyShellSource)? = nil
 
         /// Full-scope construction: one witness of the composed `HydrangeaHostDelegate` populates
         /// observation and control alike. This is the pre-split signature, unchanged.

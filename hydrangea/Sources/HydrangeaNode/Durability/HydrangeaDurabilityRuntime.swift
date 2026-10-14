@@ -468,6 +468,12 @@ public actor HydrangeaDurabilityRuntimeBox {
     private var evictionRecovery: (recovered: Int, unresolved: Int) = (0, 0)
     private var producingOperations = 0
     private var drainWaiters: [CheckedContinuation<Void, Never>] = []
+    /// The trace root's replication (C3 §3.2), installed by the node at construction: every
+    /// replication seam already holds this box, so this is how they route `trace` heads.
+    public nonisolated let traceReplication = HydrangeaTraceReplicationSlot()
+
+    /// The newest storage policy, for the trace root's admission against the one disk cap.
+    public func currentPolicy() -> HydrangeaDurabilityPolicy? { cachedPolicy }
 
     public func installIfNeeded(
         factory: HydrangeaDurabilityRuntimeFactory,
@@ -905,13 +911,18 @@ public actor HydrangeaNodeDurabilityPort {
         now: Date,
         inspectAll: Bool
     ) async -> HydrangeaEvictionPassReport? {
-        await runtimeBox.withProducingRuntime { runtime in
+        let report = await runtimeBox.withProducingRuntime { runtime in
             await runtime.runStorageEvictionPass(
                 inventory: inventory,
                 connectedPeers: connectedPeers,
                 now: now,
                 inspectAll: inspectAll)
         } ?? nil
+        // Eviction drops the project from both roots (C3 §3.2).
+        if let evicted = report?.evicted {
+            await runtimeBox.traceReplication.current?.evict(projects: [evicted.projectUUID])
+        }
+        return report
     }
 
     /// Drop every store directory whose project this Mac no longer has — a deleted project's

@@ -496,6 +496,14 @@ public final class HydrashellEventLog {
     /// invalidate the local panel.
     @ObservationIgnored private var observers: [SessionID: [UUID: @MainActor (Change) -> Void]] = [:]
 
+    /// Hears every shell batch as recorded — the session (or app-scoped origin), the calls in
+    /// emission order, the batch's environment and time — for the Hydrangea node's trace ingest
+    /// (hydrangea/docs/HYDRANGEA_TRACE_C3_PLAN.md §3.7). Called synchronously after the batch lands;
+    /// it must not block. The ring and the durable feed are unchanged by it: `nash_event` keeps its
+    /// writes through the rollback window (§3.8 dual-write).
+    @ObservationIgnored public var shellBatchObserver:
+        (@MainActor (SessionID, [MCPApprovalServer.ShellReportCall], HydrashellEnvironment?, Date) -> Void)?
+
     public init(
         capacity: Int = 1000, pipelineCapacity: Int = 256,
         store: (any HydrashellEventPersisting)? = nil, retention: HydrashellRetention = HydrashellRetention(),
@@ -618,6 +626,7 @@ public final class HydrashellEventLog {
         }
         if let trimmedFrom { pruneRunningRows(sessionID: sessionID, below: trimmedFrom) }
         notify(sessionID, .upserted(landed))
+        shellBatchObserver?(sessionID, calls, environment, at)
         return landed
     }
 

@@ -212,7 +212,11 @@ public actor PeerClient {
                 canReceiveLiveViews: true,
                 // A4 step markers: this build's `AgentEvent.Kind` decodes `stepStarted` /
                 // `stepCompleted`, so the host need not downconvert them to `raw` for us.
-                canReceiveStepEvents: true)
+                canReceiveStepEvents: true,
+                // C3 §3.3: this build decodes the `trace` stream kind, and the node that dials
+                // through this client routes every `trace` head into its `hydrangea-trace/` root
+                // (never the main root's `heads.json`), so peers may send us trace heads.
+                canServeHydrangeaTrace: true)
         }
     }
 
@@ -447,13 +451,13 @@ public actor PeerClient {
     /// Where a peer's `hydrangeaHeadAdvanced` push lands (HYDRANGEA_SHARDING §8.2 step 1) — set by
     /// the app to route into its `HydrangeaSyncCoordinator`. Nil in tests/minimal hosts → dropped.
     private var hydrangeaHeadObserver: (@Sendable (HydrangeaHead, String) async -> Void)?
+    /// Where a peer's `laneFrame`s land, with the peer's device ID (B5 M1): the node's lane
+    /// follower. Nil in tests/minimal hosts → dropped.
+    private var laneFrameHandler: (@Sendable (LaneFrame, String) async -> Void)?
     /// Where a roster a peer Mac gossips is merged (mesh "join"). Set by the app to route into its
     /// single merge path (`AppStore.mergeMeshRoster`), which mutates the shared store, reconciles,
     /// and re-gossips. Nil in tests/minimal hosts → a received roster is dropped.
     private var mergeRoster: (@Sendable (MeshRosterPush, String) async -> Void)?
-    /// Where a peer's `laneFrame`s land, with the peer's device ID (B5 M1): the node's lane
-    /// follower. Nil in tests/minimal hosts → dropped.
-    private var laneFrameHandler: (@Sendable (LaneFrame, String) async -> Void)?
     /// Where a runner-pool credential a peer shares lands (HYDRANGEA_RUNNER item 4). Set by the
     /// app to route into `AppStore.mergeRunnerPoolCredential` (newest `updatedAt` wins). Nil in
     /// tests/minimal hosts → dropped.
@@ -1170,10 +1174,6 @@ public actor PeerClient {
         return true
     }
 
-    /// Re-read the store and start/stop per-peer dial loops to match it. Call after anything
-    /// that changes the peer table (pairing, revoking, an inbound mac pairing to our host).
-    public func reconcile() async {
-        guard running else { return }
     // MARK: - Live lanes (HYDRANGEA_CONVERGENCE_B5_PLAN.md §4.1, M1)
 
     /// Route every peer's `laneFrame`s, in order per peer, to `handler`. Replaces any earlier one.
@@ -1211,6 +1211,10 @@ public actor PeerClient {
         await laneFrameHandler?(frame, deviceID)
     }
 
+    /// Re-read the store and start/stop per-peer dial loops to match it. Call after anything
+    /// that changes the peer table (pairing, revoking, an inbound mac pairing to our host).
+    public func reconcile() async {
+        guard running else { return }
         let records = await store.all()
         var dialable: Set<String> = []
         for record in records where record.kind.canOwnSessions && record.capabilities.canHost {
@@ -1626,16 +1630,16 @@ public actor PeerClient {
                 becameReady = true
                 liveClients[deviceID] = client
                 peerCapabilities[deviceID] = welcome.capabilities
-                setPresence(deviceID) {
-                    $0.label = welcome.host.hostName
-                    $0.connected = true
-                    $0.transport = transport
                 if welcome.capabilities.canFollowLanes {
                     await client.setLaneFrameSink { [weak self, weak client] frame in
                         guard let client else { return }
                         await self?.routeLaneFrame(frame, from: deviceID, client: client)
                     }
                 }
+                setPresence(deviceID) {
+                    $0.label = welcome.host.hostName
+                    $0.connected = true
+                    $0.transport = transport
                     $0.grantedScope = welcome.grantedScope
                     $0.appFacets = welcome.host.appFacets
                     $0.canReceiveSessionTransfer = welcome.capabilities.canReceiveSessionTransfer

@@ -1031,6 +1031,34 @@ observable at any moment.
   - compaction keeps every never-dropped kind, and re-encodes unknown kinds verbatim;
   - a `heads.json` written by this build in the **main** root is byte-identical to one written before
     N2.
+- **[x] Landed 2026-10-14 (uncommitted).** The store, journal and producer came with N1. The rest:
+  - **The node owns it.** `HydrangeaNodeTrace` (`HydrangeaNode.trace`) holds the ingest queue, the
+    correlator and the producer. The queue is a nonisolated `yield` into a bounded buffer of 1,024
+    batches. Batches past that are counted, and the next batch records `gap(ingestOverflow)` in every
+    open session.
+  - **Sessions.** A session opens on its first observation, under the fence generation the host's
+    capturable sessions report. Observations for an unowned session are counted and dropped.
+    Contexts are re-read every 10 s: a raised generation re-opens the chain through the takeover
+    path, and a session no longer owned is sealed and closed. The fence is the higher of this host's
+    generation and any trace head that replicated in, so a superseded producer keeps its tail
+    local. Journals left by a crash are sealed on the next start.
+  - **Correlation.** Agent signals drive the step clock. Shell and kernel events are placed against
+    it. Writes are classified against the session's worktree, plus the roots from its latest
+    `environment` observation. Kernel records are deduplicated by source identity (VM generation,
+    `seq`, pid, type, path). A jump in `dropped` becomes `gap(kernelRing)` for every member session.
+    A shared subject marks `gap(sharedSubject)` in the other members whose step it would have
+    charged.
+  - **Not done.** Resolver and binding observations are accepted and ignored until G1/A5.
+  - **Construction.** `HydrangeaNode.init` builds the trace store (`hydrangea-trace/`, beside
+    `durabilityStoreRoot`), the keyring, the replication, and the trace. Trace heads are pushed
+    straight to peers, not as `headAdvanced` events, because the app's head observers serve the main
+    root.
+  - **The flag.** `Configuration.traceEnabled`, off by default and encoded only when on. The app
+    reads it from `hydrangeaTraceEnabled`.
+  - **Queries.** Not part of N2. N5 still owns `query`/`steps`/`stepSlice`/`stepSummary`/`coverage`.
+    N2 exposes only `tail`, `storedEvents` (the chain plus the unsealed tail), `quiesce` and
+    `legacyImportComplete` (the dual-read switch).
+  - **Tests.** `HydrangeaNodeTraceTests`.
 
 **N3. Replication routing, eviction and accounting.**
 - Depends on N2.
@@ -1046,6 +1074,28 @@ observable at any moment.
   - a third node without the capability receives no trace head, and keeps its `history` exchange;
   - evicting a project removes both directories;
   - the disk cap counts trace bytes.
+- **[x] Landed 2026-10-14 (uncommitted), routed in the node rather than in
+  `HydrangeaSyncCoordinator`.**
+  - **The routing.** `HydrangeaNodeTraceReplication` is a second `HydrangeaSyncCoordinator` over the
+    trace root. `HydrangeaReplicationGeneration` gives the main coordinator a transport whose heads
+    replies have lost their trace heads (`HydrangeaTraceRouting.split`), and routes pushed trace heads
+    to the trace coordinator. That covers every seam a peer head enters by: reconcile, push,
+    backfill and holder confirmation. A reconcile reuses the main pass's heads reply, so there is no
+    second round trip.
+  - **Placement and accounting.** Placement is the main storage policy's hold decision, so the trace
+    rides the project's R=2 set. Admission counts both roots against the one cap. The holding ledger
+    stays in the main root.
+  - **Serving.** `durabilityHeads` returns main heads then trace heads, which `ConnectionHandler`
+    filters per peer. Manifest and shard fetches look in the main store first, then the trace store.
+  - **Retention.** The eviction pass and `evictOrphanProjectStores` drop the trace root's project
+    directory too. The GC pass runs the trace root's orphan collection over its own heads.
+  - **The capability.** `PeerClient.Config` advertises `canServeHydrangeaTrace` from this slice on.
+  - **Open.** The main runtime's own cap admission and storage snapshot still count only the main
+    root. That needs a `HydrangeaService` change.
+  - **Tests.** `HydrangeaTraceReplicationTests`: R=2 replication and pushes, trace heads landing only
+    in `hydrangea-trace/`, the replica set, the shared cap, eviction, and head reuse.
+    `HydrangeaTraceCapabilityTests` covers the flag. A peer without the capability is
+    `HydrangeaTraceHeadsFilterTests` (N1).
 
 **N4. The legacy import.**
 - Depends on T3 and N2.
@@ -1060,6 +1110,22 @@ observable at any moment.
   - rows written by a downgraded build are imported on the next start;
   - the eight-row `settings/import-markers.json` is untouched;
   - an upgrade→downgrade→upgrade round trip on a fake source loses nothing.
+- **Landed with N3, 2026-10-14 (uncommitted).**
+  - **The port and marker.** `HydrangeaTraceLegacyShellSource` and `HydrangeaTraceImportMarkerStore`
+    live in `HydrangeaNode/Persistence/HydrangeaTraceImportMarkers.swift`. The importer is
+    `Trace/HydrangeaTraceLegacyImport.swift`.
+  - **Behaviour.** The marker has the §6.2 envelope plus the watermark, `traceLaunchIDs` and
+    per-session progress. An imported page is sealed verbatim (generation 0, `seq` = row id) as the
+    chain's next segment, under the current generation. Before sealing, the importer reads the chain
+    back once, so a run interrupted between seal and marker never imports a row twice. A marker from
+    another database (fingerprint) is never continued.
+  - **Not imported yet.** Only sessions this host owns are imported. Others stay pending and fall back
+    to `nash_event`.
+  - **Tests.** All six acceptance points, plus refused completion on a count mismatch, in
+    `HydrangeaTraceLegacyImportTests`.
+  - **App side.** The app's GRDB reader came with this slice: `hydrashellLegacyRows` and
+    `HydrangeaGRDBTraceLegacySource`, round-tripped in `TraceIngestWiringTests`. A2's dual-read in
+    `HydrashellEventLog.hydrate` is still open.
 
 **N5. The query surface.**
 - Depends on N2.

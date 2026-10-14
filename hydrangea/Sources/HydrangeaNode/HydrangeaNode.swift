@@ -77,12 +77,22 @@ public actor HydrangeaNode {
     /// with drills off is a nil check. It is built on the node's injected clock, so a drill's
     /// expiry and a blackout's end read the same time as every other node timer.
     public nonisolated let drills: HydrangeaDrillController?
+    /// The trace (C3, hydrangea/docs/HYDRANGEA_TRACE_C3_PLAN.md §3.7): the ingest queue, the
+    /// correlator and the producer for the sessions this host owns, plus the legacy import. Its
+    /// `ingest` is a no-op unless `configuration.traceEnabled`.
+    public nonisolated let trace: HydrangeaNodeTrace
+    /// Replication of the `hydrangea-trace/` root's chains (§3.2–3.3), routed by every replication
+    /// seam through the durability box, whatever `traceEnabled` says.
+    public nonisolated let traceReplication: HydrangeaNodeTraceReplication
+    let traceAnnouncer: HydrangeaNodeTraceAnnouncer
 
     /// Installed when the host has its identity and persistence ports. The monitor exposes its
     /// own typed event stream for app consumers, without changing the facade event enum.
     public private(set) var resuscitationMonitor: HydrangeaResuscitationMonitor?
     /// Live project convergence (B5), built on first start when `Delegates.convergence` is set.
     var convergenceService: HydrangeaNodeConvergence?
+    /// Live lanes (B5 wave 2): the lane server and the standby's follower, built with it.
+    var laneService: HydrangeaNodeLanes?
 
     var desiredRunning = false
     var desiredRevision: UInt64 = 0
@@ -91,8 +101,6 @@ public actor HydrangeaNode {
     var serverReconcileInFlight = false
     var serverTeardownInFlight = false
     var serverResetInFlight = false
-    /// Live lanes (B5 wave 2): the lane server and the standby's follower, built with it.
-    var laneService: HydrangeaNodeLanes?
     var committedServer: HydrangeaCommittedServer?
     var prefetchedIdentity: DeviceIdentity?
 
@@ -308,6 +316,42 @@ public actor HydrangeaNode {
             now: dependencies.clock.now))
         self.durabilityPort = HydrangeaNodeDurabilityPort(
             runtimeBox: durabilityRuntimeBox)
+        // C3: one trace store (the `hydrangea-trace/` sibling root), shared by the producer and the
+        // replication, whose keys resolve from the durability runtime's custody once installed.
+        let traceKeyring = HydrangeaTraceKeyring()
+        let traceAnnouncer = HydrangeaNodeTraceAnnouncer()
+        self.traceAnnouncer = traceAnnouncer
+        let traceStore = HydrangeaTraceStore(
+            shardStoreRoot: configuration.durabilityStoreRoot,
+            keyProvider: traceKeyring.keyProvider)
+        let traceReplication = HydrangeaNodeTraceReplication(
+            store: traceStore, keyring: traceKeyring, now: dependencies.clock.now)
+        durabilityRuntimeBox.traceReplication.install(traceReplication)
+        self.traceReplication = traceReplication
+        self.trace = HydrangeaNodeTrace(
+            configuration: .init(
+                enabled: configuration.traceEnabled,
+                durabilityStoreRoot: configuration.durabilityStoreRoot),
+            store: traceStore, keyring: traceKeyring,
+            dependencies: .init(
+                resolveSession: { [durability = delegates.durability] sessionID in
+                    await Self.traceSessionContext(sessionID, durability: durability)
+                },
+                resolveKeys: { [durabilityRuntimeBox] in
+                    guard let custody = await durabilityRuntimeBox.withRuntime({
+                        await $0.hydrangeaService?.custody
+                    }) ?? nil else { return nil }
+                    return { custody.key(for: $0) }
+                },
+                ownerDeviceID: { [provider = dependencies.ownerDeviceIDProvider] in
+                    provider.value()
+                },
+                legacySource: delegates.traceLegacySource,
+                onHeadAdvanced: { [traceAnnouncer] head in await traceAnnouncer.announce(head) },
+                nowMs: { [clock = dependencies.clock] in
+                    UInt64((clock.now().timeIntervalSince1970 * 1_000).rounded(.down))
+                },
+                sleep: dependencies.clock.sleep))
         self.diagnostics.installNodeProvider(
             projectName: { [durability = delegates.durability] projectUUID in
                 let projects = await durability.projectInputs()
@@ -332,6 +376,10 @@ public actor HydrangeaNode {
                     updatedAt: lock.updatedAt)
             }
         }
+        // The trace announces through the node once it exists, and starts now so a crash's journals
+        // seal and the legacy import runs at launch (both no-ops while the trace is off).
+        traceAnnouncer.bind(self)
+        trace.startIfNeeded()
     }
 
     nonisolated static var transferDiagnosticDirectionSourceRawValues: Set<String> {
@@ -352,6 +400,7 @@ public actor HydrangeaNode {
         startEvacuationTriggers()
         await resuscitationMonitor?.start()
         await startConvergence()
+        await startLanes()
         guard committedServer == nil else { return }
         await reconcileServerIfNeeded()
         try? await persistenceCoordinator.synchronizeSettingsConsumer()
@@ -361,6 +410,7 @@ public actor HydrangeaNode {
     public func stop() async {
         await resuscitationMonitor?.stop()
         await convergenceService?.stop()
+        await laneService?.stop()
         cancelDispatchScheduling()
         await stopEvacuationTriggers()
         stopHostConditionSubscription()
@@ -400,7 +450,6 @@ public actor HydrangeaNode {
                 return SessionOwnership.claim(by: localDeviceID, over: candidate.ownership)
             })
         resuscitationMonitor = monitor
-        await startLanes()
         if desiredRunning { await monitor.start() }
     }
 
@@ -410,7 +459,6 @@ public actor HydrangeaNode {
     }
 
     /// Atomically replaces the desired transport value and reconciles to a fresh generation.
-        await laneService?.stop()
     public func restartTransports(_ selection: TransportSelection) async {
         guard configuration.transports != selection else {
             if desiredRunning, committedServer == nil { await reconcileServerIfNeeded() }

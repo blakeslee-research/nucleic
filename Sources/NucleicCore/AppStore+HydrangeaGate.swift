@@ -1,10 +1,23 @@
 import Foundation
 import HydrangeaCore
+import HydrangeaNode
 
 // os.Logger on Darwin; the stderr shim (PortableLogging.swift) elsewhere.
 #if canImport(os)
 import os
 #endif
+
+/// The gate sink's cumulative shed count as of the last batch fed to the trace, so each batch
+/// reports only what was shed since.
+@MainActor
+enum HydrangeaGateTraceFeed {
+    private static var lastShed: UInt64 = 0
+
+    static func takeShed(total: UInt64) -> UInt64 {
+        defer { lastShed = total }
+        return total > lastShed ? total - lastShed : 0
+    }
+}
 
 /// Kernel gate G3 (docs/HYDRANGEAOS_KERNEL_GATE.md): the app's side of `HydrangeaGateCoordinator`.
 /// Lock events flow in through ``hydrangeaGateLockStateChanged(_:_:)`` (chained off the lock
@@ -66,6 +79,65 @@ extension AppStore {
             }
         }
         surfaceHydrangeaGateEventsInFeed(events)
+        feedHydrangeaTrace(gateEvents: events)
+    }
+
+    /// Hand a gate batch to the node's trace ingest (C3 §3.7) as `kernel` observations, one per
+    /// container, plus a `deliverySink` loss for any batches the bounded sink shed since the last
+    /// one. A nonisolated yield: nothing here waits on the node, and it is a no-op while the trace
+    /// is off.
+    ///
+    /// Until the event carries the container's VM generation and cgroup (task A1), the generation is
+    /// empty and the record's cumulative `dropped` is unknown (0); the node's dedup keys on more than
+    /// the guest `seq` so a VM restart is not read as a redelivery.
+    func feedHydrangeaTrace(gateEvents events: [HydrangeaGateEvent]) {
+        guard let trace = hydrangeaNode?.trace, trace.configuration.enabled else { return }
+        var observations: [HydrangeaTraceObservation] = []
+        let shed = HydrangeaGateTraceFeed.takeShed(total: hydrangeaGateDroppedEventCount)
+        if shed > 0 {
+            observations.append(.loss(
+                sessionIDs: [], source: .kernel, reason: .deliverySink, count: shed,
+                atMs: Self.hydrangeaTraceMs(now())))
+        }
+        var byContainer: [String: [HydrangeaGateEvent]] = [:]
+        var order: [String] = []
+        for event in events {
+            if byContainer[event.containerID] == nil { order.append(event.containerID) }
+            byContainer[event.containerID, default: []].append(event)
+        }
+        for container in order {
+            let batch = byContainer[container] ?? []
+            let records = batch.map { event in
+                HydrangeaTraceKernelRecord(
+                    seq: event.seq, subjectID: 0, cgroupID: nil, dropped: 0, pid: event.pid,
+                    type: Self.hydrangeaTraceRecordType(event.kind),
+                    action: event.verdict.rawValue,
+                    aux: event.writeOperation?.rawValue ?? event.port ?? 0,
+                    comm: event.command, path: event.target,
+                    sessions: event.sessionID.map { [$0] } ?? [])
+            }
+            observations.append(.kernel(
+                container: container, generation: "", records: records,
+                atMs: Self.hydrangeaTraceMs(batch.last?.timestamp ?? now())))
+        }
+        trace.ingest(observations)
+    }
+
+    nonisolated static func hydrangeaTraceRecordType(
+        _ kind: HydrangeaGateEvent.Kind
+    ) -> HydrangeaTraceOpen<HydrangeaTraceKernelRecord.RecordType> {
+        switch kind {
+        case .exec: .known(.exec)
+        case .write: .known(.write)
+        case .credentialRead: .known(.read)
+        case .connect: .known(.connect)
+        case .mount: .known(.mount)
+        case .unknown: .unknown("unknown")
+        }
+    }
+
+    nonisolated static func hydrangeaTraceMs(_ date: Date) -> UInt64 {
+        UInt64(max(0, (date.timeIntervalSince1970 * 1_000).rounded(.down)))
     }
 
     /// Surface gate events in the shell-viewer feed as `kernel` rows, beside what the shell
