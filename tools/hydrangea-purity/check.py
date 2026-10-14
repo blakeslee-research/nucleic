@@ -55,9 +55,28 @@ MATCH_STEMS = _unique_stems()
 PLUGIN_ROOT = "hydrangea/Plugins"
 PLUGIN_BRAND_STEMS = ("nucleic",)
 
+# hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md §1.9 (owner decision, 2026-10-14). The workspace
+# engines move into the SDK as targets named HydrangeaWorkspace* (HydrangeaWorkspaces, its
+# Darwin/Linux/Windows/MDM siblings, HydrangeaWorkspaceRuntime) and must serve a host with no Nucleic
+# process, so the brand word is gated there too: names, guest paths, environment keys and image pins
+# arrive as host-supplied values. Matched on the directory name, so targets added by later slices are
+# gated from their first file, in both hydrangea/Sources and hydrangea/Tests.
+WORKSPACE_PARENT_ROOTS = ("hydrangea/Sources", "hydrangea/Tests")
+WORKSPACE_TARGET_PREFIX = "HydrangeaWorkspace"
+
+
+def _is_brand_gated(relative_path: str) -> bool:
+    if relative_path == PLUGIN_ROOT or relative_path.startswith(PLUGIN_ROOT + "/"):
+        return True
+    for parent in WORKSPACE_PARENT_ROOTS:
+        if relative_path.startswith(parent + "/"):
+            target = relative_path[len(parent) + 1 :].split("/", 1)[0]
+            return target.startswith(WORKSPACE_TARGET_PREFIX)
+    return False
+
 
 def _stems_for(relative_path: str) -> tuple[str, ...]:
-    if relative_path == PLUGIN_ROOT or relative_path.startswith(PLUGIN_ROOT + "/"):
+    if _is_brand_gated(relative_path):
         by_folded = {stem.casefold(): stem for stem in MATCH_STEMS}
         for stem in PLUGIN_BRAND_STEMS:
             by_folded.setdefault(stem.casefold(), stem)

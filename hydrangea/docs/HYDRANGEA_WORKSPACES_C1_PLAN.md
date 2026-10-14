@@ -1,9 +1,12 @@
 # Hydrangea C1: workspace engines into the SDK
 
-Status: PROPOSED, 2026-10-14. Item C1 of
+Status: APPROVED, 2026-10-14 (proposed and decided the same day). Item C1 of
 [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md#track-c-workspaces-and-tracing-second-priority-c2-can-start-now).
-Nothing here is built yet. D1 (`hydrangead`) waits for this item (owner decision 2026-10-09), so
-the order of §8 is chosen to unblock D1 as early as possible without breaking the app between slices.
+The owner decided all eight §9 items on 2026-10-14. Six follow the recommendation. Two widen C1:
+the macOS base-image (MDM) pipeline moves into the SDK (§2.3, slices M1–M3), and the hydrangeaOS
+host-OS gate writer rule ships in C1 rather than C4 (§4.3, slices K1–K2). W1 and W2 are built
+(§8.2). D1 (`hydrangead`) waits for this item (owner decision 2026-10-09), so the order of §8 is
+chosen to unblock D1 as early as possible without breaking the app between slices.
 
 Inputs:
 
@@ -121,6 +124,31 @@ HydrangeaProtocol ─┬─ HydrangeaWorkspaces ──────────�
 | `HydrangeaWorkspacesLinux` | `HydrangeaWorkspaces`, `Containerization`, `ContainerizationOCI`, `NIOPosix` | Linux | `#if os(Linux)`; no Darwin frameworks |
 | `HydrangeaWorkspacesWindows` | `HydrangeaWorkspaces`, `HydrangeaProtocol` | Windows | the broker client; no Containerization (it does not build on Windows) |
 | `HydrangeaWorkspaceRuntime` | `HydrangeaRuntime`, `HydrangeaWorkspaces` | all | implements `HydrangeaWorkspaceExecPort` over a `WorkspaceHost` |
+| `HydrangeaWorkspacesMDM` | `Foundation`, the crypto it uses today; `Network` behind `#if canImport(Network)` | all (server: macOS) | today's `NucleicMDM` module, renamed and de-branded (§2.3, M1) |
+
+`HydrangeaWorkspacesDarwin` also gains `MacOSBase/`, the macOS base-image pipeline (§2.3, M3).
+
+**As built (W1, 2026-10-14).** `HydrangeaWorkspaces` depends on `HydrangeaProtocol` only, and
+`HydrangeaRuntime` depends on it and re-exports it (`@_exported import HydrangeaWorkspaces` in
+`HydrangeaRuntime/Workspace/ContainerSpec.swift`). `ContainerSpec`, `ProcessHandle`, `StdinMode`
+and the four workspace values `WorkspaceUser`, `WorkspaceResourceSample`, `WorkspaceExitDiagnosis`
+and `WorkspaceRunAttachment` moved down verbatim, so no importer of `HydrangeaRuntime` changed. It
+does not depend on `HydrangeaCore` yet: the portable logging shim arrives with the first actor that
+logs (W3/W5).
+
+**Name rule while the app keeps its types.** A module that imports both `NucleicCore` and
+`HydrangeaRuntime` must never see two public types with one name, so until the slice that moves an
+app type, the SDK's version carries a `Workspace` prefix and the moving slice turns the app type into
+a typealias of it:
+
+| App type today | SDK type (W1) | Aliased in |
+|---|---|---|
+| `GuestOS` | `WorkspaceGuestOS` (same raw values) | D4 |
+| `SandboxDNSProbe` | `WorkspaceDNSProbe` | W5 |
+| `HydrangeaGateMode` | `WorkspaceGateMode` (same raw values, so the setting's stored strings do not change) | W3 |
+| `ContainerResourceSample`, `MacVMResourceSample` | `WorkspaceUsageSample` (`WorkspaceResourceSample` is the moved memory-only exit sample) | D2, D4 |
+| `ContainerDownloadProgress`, `ImageUpdateStatus` | `WorkspaceDownloadProgress`, `WorkspaceImageUpdateStatus` | D2 |
+| `ContainerEngine.ControlPlaneProbe` | `WorkspaceControlPlaneProbe` | D2 |
 
 `hydrangea/Package.swift` gains `.package(path: "third_party/containerization")`. The app already
 reaches the same path (`Package.swift:263`), so SwiftPM sees one package identity. The app's direct
@@ -199,8 +227,10 @@ public enum WorkspaceSpec: Sendable, Equatable {
 ```
 
 **`ContainerSpec` moves** from `HydrangeaRuntime/Workspace/ContainerSpec.swift` into
-`HydrangeaWorkspaces` with these changes, all source-compatible for the app through deprecated
-accessors in an app extension:
+`HydrangeaWorkspaces`. W1 moved it verbatim; A2 P6 had already done the `agentHome*` rename. The
+other changes below land with the slice whose engine first reads them (D1 for `relayedSockets`,
+`extensions` and `role`; D2 for the guest-contract statics), all source-compatible for the app
+through deprecated accessors in an app extension:
 
 | Today | After C1 | Why |
 |---|---|---|
@@ -215,7 +245,10 @@ accessors in an app extension:
 **`VMSpec`** is `MacVMSpec` renamed and generalized: `guestOS` (`macOS`/`linux`), `mounts`
 (the existing `Mount` with `recreateHostPath`/`guestPath`), `cpus`, `memoryGiB`, `diskGiB`,
 `baseImage: VMBaseImageRef`, `display: VMDisplay?`, `idleTimeout`. `MacVMSpec` stays as an app
-typealias until the last caller is renamed. `GuestOS` moves with it.
+typealias until the last caller is renamed. `GuestOS` moves with it as `WorkspaceGuestOS` (§1.1 name
+rule). As built in W1, `VMSpec` also carries `workdir`, `env` and `guestUser` because today's
+`MacVMSpec` has them, and `display` is `VMDisplay?` with `nil` meaning an exec-only guest (today's
+`computerUse == false`).
 
 ### 1.5 Exec
 
@@ -288,7 +321,7 @@ public struct WorkspacePolicy: Sendable, Equatable {
 }
 
 public struct WorkspaceGatePolicy: Sendable, Equatable {
-    public var mode: HydrangeaGateMode     // off | observe | enforce (moves from the app)
+    public var mode: WorkspaceGateMode     // off | observe | enforce (the app's HydrangeaGateMode aliases it in W3)
     public var observeScratchSharedMounts: Bool  // owner-approved: scratch boxes are observed and lock-enforced on worktree/git mounts
     public var execPushBudget: Duration    // 1.5 s today, fail-open
     public var lockDebounce: Duration      // 50 ms today
@@ -339,10 +372,13 @@ not in C1.
 
 ### 1.9 Purity and portability gates
 
-- **Words.** Extend `tools/hydrangea-purity/check.py` so the brand stem `nucleic`, today applied to
-  `hydrangea/Plugins` only (`PLUGIN_BRAND_STEMS`), also applies to
-  `hydrangea/Sources/HydrangeaWorkspaces*` and `HydrangeaWorkspaceRuntime`. These are new roots with
-  a zero baseline, so every hit is a new hit and fails. The design stems (`orchestra`, `nvrsion`, …)
+- **Words** (owner decision 2026-10-14, §9 item 3). `tools/hydrangea-purity/check.py` applies the
+  brand stem `nucleic`, until now applied only to `hydrangea/Plugins` (`PLUGIN_BRAND_STEMS`), to
+  every directory under `hydrangea/Sources` and `hydrangea/Tests` whose name starts with
+  `HydrangeaWorkspace`. That prefix covers `HydrangeaWorkspaces*`, `HydrangeaWorkspaceRuntime`,
+  `HydrangeaWorkspacesMDM` and their test targets. The check runs on the path, so the rule also covers
+  workspace targets that do not exist yet. These are new roots with a zero baseline, so every hit is
+  a new hit and fails. Built in W2. The design stems (`orchestra`, `nvrsion`, …)
   apply everywhere as today. One consequence is designed in: the gate projection's
   `orchestraLockOwner` provider becomes `lockIdentity(of:)` (it is only a comment mention today, which
   the lint ignores, but the provider name must stay neutral).
@@ -350,9 +386,14 @@ not in C1.
   `HydrangeaWorkspaceRuntime/` may import only `Foundation`, `HydrangeaProtocol`, `HydrangeaCore`,
   `HydrangeaRuntime` (runtime adapter only) and `HydrangeaWorkspaces`. `import os` is replaced by the
   `#if canImport(os)` + `PortableLogging.swift` shim pattern already used by `HydrangeaLockFence`.
+  Not built yet: W1's files import only `Foundation` and `HydrangeaProtocol`, and the rule is its own
+  slice (W2b) with tests in `test_check.py`.
 - **Platform targets** (`…Darwin`, `…Linux`, `…Windows`) are word-gated too, but import-free.
 - **Not a word hit:** `ghcr.io/blakeslee-research/…` pins and `hydrangeaos` names. **Is a word hit:**
-  `nucleic-kernel`, which is why §7.1 renames the gate kernel package.
+  `nucleic-kernel`, which is why §7.1 renames the gate kernel package. So is the deployed initfs tag
+  `vminit:0.34.0-nucleic5` (and `-nucleic6`/`-nucleic7`). The SDK therefore cannot hold today's pins:
+  `HydrangeaOSPins` lands only with neutral references (§7.1), and until then the host supplies every
+  pin through `WorkspaceArtifacts`.
 
 ### 1.10 The engine protocols
 
@@ -425,6 +466,25 @@ public protocol VMWorkspaceEngine: WorkspaceEngine {
 `ContainerEngine.ControlPlaneProbe`, `ContainerResourceSample`/`MacVMResourceSample` and
 `ContainerKillDiagnosis`. The app keeps typealiases, so the Control panel does not change.
 
+**As built (W1).** The three protocols are in `HydrangeaWorkspaces/Engine/`, with the signatures
+above, apart from these changes:
+- `probe()` returns a whole `WorkspaceHostProfile`, so an engine can report its `unavailable`
+  reasons. `WorkspaceHostProfile.merging(_:)` combines several engines' profiles.
+- The full CPU/memory/IO reading is `WorkspaceUsageSample`, because the moved
+  `WorkspaceResourceSample` is the memory-only exit sample and could not change.
+- The DNS probe is `WorkspaceDNSProbe`.
+- `WorkspaceExitDiagnosis` is the moved value (`running` rather than `containerRunning`). D2 maps
+  `ContainerKillDiagnosis` onto it.
+- `ContainerWorkspaceEngine.probeDNS` keeps `SandboxEngine`'s default (a `node` `dns.lookup` over
+  `runCapturing`).
+- `gateTransport(name:)` is not declared yet, because `HydrangeaGateTransport` arrives with W3. W3
+  adds the requirement with a nil default, so engines written before it still conform.
+- `controlChannelOrder` defaults to `.relayAfterStart`, `sessionHostGateway()` to nil and
+  `setObservationSink` to a no-op. `surface` is `VMWorkspaceSurface`, a marker protocol for now that
+  D4 fills in.
+- `WorkspaceKeepSet` carries `SandboxEngine.reconcileDisk`'s two sets (`names`, `prefixes`)
+  unchanged.
+
 **The portable managers.** `ContainerManager`'s policy (ref-counts → leases, idle timers, randomized
 physical names for shared containers, `pendingLifecycle`/`pendingGlobalLifecycle` barriers,
 recovery, reconcile, clone reclamation) moves into `HydrangeaWorkspaces` as
@@ -457,7 +517,8 @@ name Virtualization.
 | `MacVM/MacVMEngine.swift`, `+Base`, `+Readiness`, `+HostPaths`, `+ShellDrain`, `+Linux{Base,Config,Provision,ArtifactCache}`, `MacVMExecChannel`, `MacVMAgentClient`, `MacVMSpec`, `MacVMBackgroundLog` | `HydrangeaWorkspacesDarwin/VM/` as `VZWorkspaceEngine` | the generic VM mechanism |
 | `MacVM/MacVMManager.swift` | split: VM policy → `HydrangeaWorkspaces/VM/VMWorkspaceManager.swift`; base-image controls stay | §2.3 |
 | `MacVM/MacVMSurface.swift` | protocol + key map → `HydrangeaWorkspaces/VM/`; `Notification.Name` and the AppKit side stay | |
-| `MacVM/MacVMEngine+{MDM,MDMDiagnostics,MDMPolicyPass,ConsentGrant,PolicyGrants,QuietNotifications,InstallApps,InstallPackages,Computer,ComputerAgent,GitCredentials,Provision,Provision27,Reprovision}`, `MacVMPackage` | **stay in the app**, as `NucleicMacOSBaseProvisioner` | product pipeline (§2.3) |
+| `MacVM/MacVMEngine+{MDM,MDMDiagnostics,MDMPolicyPass,ConsentGrant,PolicyGrants,QuietNotifications,InstallApps,InstallPackages,Computer,ComputerAgent,GitCredentials,Provision,Provision27,Reprovision}`, `MacVMPackage` | `HydrangeaWorkspacesDarwin/MacOSBase/` as `MacOSBaseImageBuilder` | **moves** (owner decision 2026-10-14). Its product inputs come through `MacOSBaseImageBranding` and `MacOSBaseImageHostPort` (§2.3, slices M2–M3) |
+| `Sources/NucleicMDM/**` (module) | `HydrangeaWorkspacesMDM` | moved and de-branded (M1); the app keeps a `NucleicMDM` shim module until X1 |
 | `Runtime/NucleicWorkspaceExec.swift` | `HydrangeaWorkspaceRuntime/WorkspaceExecAdapter.swift` | §5.1 |
 | `LinuxSupport.swift` (container and VM stubs) | **deleted** | the real portable managers compile on Linux with an `UnavailableWorkspaceEngine` |
 
@@ -499,24 +560,88 @@ surface) is generic and moves with the engine; the exact split line is drawn in 
 | `maxConcurrentVMs`, `maxConcurrentTotalVMs`, `vmQueueTimeoutSeconds`, `doneReapGraceSeconds`, `defaultIdleTimeoutSeconds` | `WorkspacePolicy.capacity` / `.lifecycle` |
 | `sshUser`, `defaultSSHUser`, `agentPassword` | `VMGuestCredentials` (a host-supplied value; the password stays where the app keeps it and is passed in) |
 | `basePrebuiltPath`, `linuxBasePrebuiltPath`, `linuxKernelURL`, `linuxInitrdURL`, `linuxRootfsURL/Image`, `linuxModulesManifestURL`, `restoreImageURL/Path`, `defaultLinuxOSVersion` | `VMBaseImageRef` / `WorkspaceArtifacts` |
-| `selectedPackageIDs`, `bundledAppPaths`, `pendingBaseCarry*`, `policyLane`, `holdBaseOnMDMFailure*` | app-only, inside `NucleicMacOSBaseProvisioner` |
+| `selectedPackageIDs`, `bundledAppPaths` | `MacOSBaseImageHostPort.packageSelection()` / `.bundledApps()` |
+| `pendingBaseCarry*`, `policyLane`, `holdBaseOnMDMFailure*` | `MacOSBaseBuildOptions`, a value the host passes with each build |
 | `linuxBaseBuildDebug*` | a `VMBaseImageRef` build option |
 | `MacVMManager.setEvictionPolicy` (`AppStore.swift:4661`) | `WorkspaceHostDelegate.rankEvictableVMs(_:)` |
 | `MacVMManager.setSurfaceHost` (`AppStore.swift:7031`) | `WorkspaceHost.setSurface(_:)`, app implementation unchanged |
 | `setBaseProvisionObserver`, `presentOperatorAssist` (`AppStore.swift:7205,7287`) | `WorkspaceHostDelegate.presentVM(_:visible:reason:)` |
 | `MacVMManager.vmName`, `linuxVMName` (read `ContainerManager.channelSuffix`) | `WorkspaceNaming.vm(for:os:)` |
 | `MacVMEngine.defaultStorageRoot` → `Nucleic/macvms` | `WorkspaceArtifacts.vmStorageRoot` |
-| `buildBaseImage`, `deleteBaseImage`, `revalidateBaseMDMPolicy`, `forceCancelBaseWork`, `installAppsIntoBase`, `installPackagesIntoBase`, `reprovisionStaleBaseImagesIfNeeded`, `baseMaintenanceVM` | `VMBaseImageProvisioner` port, implemented by the app |
+| `buildBaseImage`, `deleteBaseImage`, `revalidateBaseMDMPolicy`, `forceCancelBaseWork`, `installAppsIntoBase`, `installPackagesIntoBase`, `reprovisionStaleBaseImagesIfNeeded`, `baseMaintenanceVM` | `VMBaseImageProvisioner` port; the SDK's `MacOSBaseImageBuilder` implements it for macOS guests (M3) |
 
-**Decision: the macOS base-image build stays in Nucleic for C1.** The engine needs only a ready
-bundle (`VMBaseImageProvisioner.readyBase(for: .macOS) -> VMBundleRef?`). The pipeline behind it
-(MDM through `NucleicMDM`, Vision-driven consent grants, notification quieting, app installs) is
-large, product-shaped and macOS-only, and nothing in D1 needs it: `hydrangead` on Linux never boots a
-macOS guest, and M5 (a laptop leasing the desktop's macOS VM) has the Nucleic app on the serving Mac.
-A `hydrangead` on a Mac can boot VMs from an already-built base. Moving the builder is a later,
-separate item. The **Linux** guest base build (`+LinuxBase`, `+LinuxProvision`,
-`+LinuxArtifactCache`) moves with the engine, because it is driven by hydrangeaOS artifacts and is
-what a `hydrangead` Mac needs to serve `linuxVM`.
+**Decision (owner, 2026-10-14): the macOS base-image (MDM) pipeline moves into the SDK in C1.**
+The plan had recommended keeping it in Nucleic. The owner chose to move it so that a `hydrangead` Mac
+can build its own macOS base rather than only boot one an app built. The engine still needs only a
+ready bundle (`VMBaseImageProvisioner.readyBase(for: .macOS) -> VMBundleRef?`); what changes is
+that the provisioner behind it is SDK code. The **Linux** guest base build (`+LinuxBase`,
+`+LinuxProvision`, `+LinuxArtifactCache`) moves with the engine as before.
+
+#### 2.3.1 The port surface for what the host supplies
+
+The pipeline reads three kinds of product input today: brand strings baked into what it writes, the
+user's choices and secrets, and UI hand-offs. Each becomes host-supplied:
+
+```swift
+/// Every string the pipeline writes into a guest or a profile that names the product. Nucleic's
+/// value reproduces today's literals byte for byte (§2.3.2); hydrangead uses neutral ones.
+public struct MacOSBaseImageBranding: Sendable, Equatable, Codable {
+    public var mdmServerDNSName: String           // app: "mdm.nucleic.internal"
+    public var mdmPort: Int                       // 8443
+    public var organization: String               // "Nucleic" (CA subject, profile org, UAMDM prompt)
+    public var deviceName: String                 // "Nucleic macOS Guest"
+    public var rootCACommonName: String           // "Nucleic MDM Root CA"
+    public var signingCommonName: String          // "Nucleic Profile Signing"
+    public var deviceIdentityCommonName: String   // "Nucleic Managed Device"
+    public var enrollmentProfileIdentifier: String  // "xyz.blakeslee.nucleic.mdm.enroll"
+    public var payloadDisplayNames: [String: String]  // keyed by payload role
+    public var artifactFileNames: [String: String]    // "nucleic-mdm-ca.cer", "nucleic-mdm-enroll.mobileconfig", ...
+    public var generatedFileHeader: String          // "# Nucleic common-package installer ..."
+}
+
+/// The user's choices, secrets and UI. Implemented by the app (NucleicMacOSBaseHost) or hydrangead.
+public protocol MacOSBaseImageHostPort: Sendable {
+    func guestCredentials() async throws -> VMGuestCredentials       // agent user + password (keychain)
+    func authorizedKeys() async -> [String]                         // host SSH public key(s)
+    func packageSelection() async -> [MacOSBasePackage]             // Settings → Common packages
+    func bundledApps() async -> [URL]                               // apps copied into the base
+    func gitCredentials() async -> WorkspaceGitCredentials?         // GitHubCredentialStore today
+    func identityStore() -> any MDMIdentityStore                     // persisted CA + topic per base, under vmStorageRoot
+    func presentVM(_ name: String, visible: Bool, reason: String) async  // UAMDM approval, operator assist
+}
+```
+
+- **Apple-account and MDM specifics.** No step signs in to an Apple account today. UAMDM approval,
+  and any future step that needs the user's Apple account, is an operator-assist hand-off through
+  `presentVM`. The MDM identity (CA, topic, device identity) is persisted per base by the
+  `identityStore`, under the host's `vmStorageRoot` as today. It is never regenerated by the move.
+- **Per-build options** (`policyLane`, `holdBaseOnMDMFailure*`, `pendingBaseCarry*`,
+  `linuxBaseBuildDebug*`) are a `MacOSBaseBuildOptions` value passed with each build, not a port
+  call.
+- **Vision OCR** (consent and policy grants) and the semantic AX agent stay in the moved code. They
+  are Darwin frameworks inside `HydrangeaWorkspacesDarwin`, behind `#if os(macOS)` like the rest.
+
+#### 2.3.2 Nucleic keeps producing the same image
+
+A macOS base image is not bit-reproducible: the installer stamps dates and UUIDs, so two builds of
+unchanged code already differ. The guarantee is therefore on **every byte the pipeline chooses**:
+the provisioner scripts, the enrollment and policy profiles (before signing), the CA and device
+subjects, the package installer script, the quiet-notification plist, the consent-grant targets
+and the artifact file names.
+
+- **Before anything moves**, M1 captures a golden corpus from today's app code,
+  `hydrangea/fixtures/macos-base/v1/`. Each file is generated with a fixed clock, fixed UUIDs and a
+  fixed test CA, so signing is deterministic.
+- **After each of M1–M3**, a test renders the same inputs through the SDK with
+  `MacOSBaseImageBranding.nucleic` (an app-side constant) and the app's host port fakes, and
+  compares byte for byte. Any difference fails the slice.
+- **The base stamp is unchanged.** `reprovisionStaleBaseImagesIfNeeded` keys staleness on the
+  provisioner recipe version, and that string moves verbatim. No existing base is rebuilt or
+  re-enrolled because of the move, and a live clone's Mode B pushes still match the topic and
+  `Mdm-Signature` baked into its profile.
+- **`hydrangead`** uses neutral branding. Its bases differ from the app's only in the strings above.
+  It cannot share a base with an app on the same Mac: the identity stores differ, as the storage
+  roots already do.
 
 ### 2.4 `AppStore` entanglements, by symbol
 
@@ -571,7 +696,7 @@ this is a separate compute system with its own name (`hydrangea-uvm<channel>`).
 unavailable there (WINDOWS_PORT §1.4: the kernel artifact and patched vminitd initfs "are microVM
 concepts — NOT needed on WSL"). The kernel-gate decision needs our kernel.
 
-**The broker boundary.** HCS is a C/COM API; `vminitd` speaks gRPC over vsock, which on Hyper-V is
+**The broker boundary** (owner decision 2026-10-14, §9 item 5: the broker owns HCS). HCS is a C/COM API; `vminitd` speaks gRPC over vsock, which on Hyper-V is
 hvsocket (`AF_HYPERV` on the host, the `hv_sock` transport in the guest). Swift on Windows has neither
 a usable HCS binding nor a gRPC-over-hvsocket transport today, and the C# broker already owns every
 OS-mechanism call on Windows (WINDOWS_PORT §2.2, decision D3). So:
@@ -614,7 +739,7 @@ selects the wslc engine explicitly for diagnosis.
 
 ### 4.1 cloud-hypervisor, not Firecracker
 
-**Recommendation: cloud-hypervisor.**
+**Decision (owner, 2026-10-14): cloud-hypervisor.** It was the recommendation.
 
 | Need | cloud-hypervisor | Firecracker |
 |---|---|---|
@@ -668,8 +793,9 @@ outer hypervisor (C3 §6, "Cloud runner (Firecracker)"), which is not ours to ch
 - **The Linux VM class on a Linux host** is a cloud-hypervisor VM booting the hydrangeaOS VM-tier
   rootfs (HYDRANGEAOS §7.4) with `nucleic-linux-agent` on vsock 2035, served by
   `CloudHypervisorVMEngine: VMWorkspaceEngine`. Its computer-use surface (virtio-gpu over VNC or a
-  framebuffer socket) is **not** in C1: C1 ships `linuxVM` exec-only on Linux hosts and reports the
-  computer-use tool as unsupported there, which the RUNNER §4.1 broker then serves from another member.
+  framebuffer socket) is **not** in C1: C1 ships `linuxVM` exec-only on Linux hosts (owner decision
+  2026-10-14, §9 item 7) and reports the computer-use tool as unsupported there. The RUNNER §4.1
+  broker then serves it from another member.
 
 ### 4.3 No KVM: the fallback ladder
 
@@ -678,11 +804,11 @@ outer hypervisor (C3 §6, "Cloud runner (Firecracker)"), which is not ours to ch
 1. **`/dev/kvm` usable** → `MicroVMContainerEngine`; coverage `full`.
 2. **No KVM, but the host kernel is hydrangeaOS with the gate built in** → the host-OS fallback. The
    gate LSM is in the host kernel, so containers can run as namespaces and cgroups on the host. This
-   needs one change C1 cannot make alone: `hydrangeaos_gate` accepts policy writes only from the
-   init-namespace PID 1 (KG observation 3522), which on a host OS is systemd, not `hydrangead`.
-   **C1 defines the engine slot (`HostKernelContainerEngine`, `kernelGate: .hostKernel`) and the
-   probe, and leaves the engine unimplemented.** C4 decides the writer rule (for example a
-   boot-sealed writer identity handed over by PID 1). Until then this rung is skipped.
+   needs a kernel change: `hydrangeaos_gate` accepts policy writes only from the init-namespace PID 1
+   (`hg_caller_is_init`, KG observation 3522), which on a host OS is systemd, not `hydrangead`.
+   **Owner decision 2026-10-14 (§9 item 6): the writer-rule change ships in C1, not C4.** The plan
+   had recommended deferring it. C1 therefore builds this rung (§4.3.1, slices K1–K2) instead of
+   leaving an empty slot.
 3. **Neither** → **shell-only.** Sessions run in place (`WorkspaceSpec.host`, the cloud runner's
    tier 0 today) with hydrashell as the shell; coverage `shellOnly`, shown as a lower level in the UI
    and recorded on every trace event (C3 §6). The scratch-container tool is unavailable and falls
@@ -690,6 +816,55 @@ outer hypervisor (C3 §6, "Cloud runner (Firecracker)"), which is not ours to ch
 
 The UI and `EnvironmentProfile` show which rung a host is on, with the actionable reason ("no
 `/dev/kvm`: enable nested virtualization on this instance, or install hydrangeaOS").
+
+### 4.3.1 Rung 2: the host-OS gate writer rule (K1–K2)
+
+**The rule (K1, kernel).** The writer is sealed at boot, and the default is unchanged:
+
+- A new boot parameter, `hydrangeaos_gate.writer=<cgroup path>`, names one init-namespace cgroup v2
+  path, for example `/system.slice/hydrangead.service`.
+- `hg_caller_is_init()` becomes `hg_caller_may_write()`. A caller may write when it is the
+  init-namespace tgid 1, as today, **or** when both of these hold:
+  - its task's cgroup in the init cgroup namespace is the named path or below it;
+  - it holds `CAP_MAC_ADMIN` in the initial user namespace.
+- With the parameter absent, the behaviour is exactly today's PID-1-only rule. Every microVM guest
+  (where `vminitd` is PID 1) and every published kernel keep their current semantics.
+- The cmdline is fixed for the boot, and `lockdown=integrity` stays on. Only the host's root can
+  change the parameter, and only by rebooting; host root is trusted on this rung, as it is for the
+  daemon. An agent cannot widen the writer set: it runs in a container with no capabilities and
+  `no_new_privs`, so it can neither gain `CAP_MAC_ADMIN` nor move itself into the daemon's cgroup.
+- `README.md`'s ABI section records the new predicate. The securityfs record layouts do not change,
+  so the G2 host decoders do not either.
+
+QEMU tests are added to `os/kernel/test/gate_test.c`:
+- a non-PID-1 writer in the named cgroup with `CAP_MAC_ADMIN` succeeds;
+- the same writer without the capability is rejected with EPERM;
+- a writer outside the cgroup is rejected with EPERM;
+- with the parameter unset, every non-PID-1 writer is rejected, as today.
+
+This replaces the earlier idea of a writer identity handed over by PID 1. On a host OS, PID 1 is
+systemd, which cannot write securityfs on the daemon's behalf, and a hand-over at runtime would be a
+race that a boot parameter does not have.
+
+**The engine (K2, SDK).** `HostKernelContainerEngine: ContainerWorkspaceEngine` in
+`HydrangeaWorkspacesLinux/HostKernel/` and the `HostKernelGateTransport` beside it:
+
+- The engine runs session containers as OCI bundles under `crun`, from the same rootfs cache, clone
+  and seed path as L2. **UNVERIFIED:** `crun` packaging in the hydrangeaOS apt repo.
+- `hydrangead` itself creates each exec's cgroup (`exec-<execID>`) and registers it as a subject,
+  which is what `vminitd` does in a guest.
+- The transport writes the same `rules`/`subjects`/`roots`/`mode` records and reads `events`
+  directly from `/sys/kernel/security/hydrangeaos_gate/` on the host, so the portable coordinator
+  (§5.3) drives it unchanged.
+- The probe (L3) reports rung 2 only when the running kernel has the gate, the cmdline carries
+  `hydrangeaos_gate.writer`, and the daemon's own cgroup matches it. Otherwise it falls to rung 3
+  with the reason.
+
+**Ordering against W3.** K1 is kernel-only and touches no file that W3 or C3 A1 edits, so it can
+start now. K2 needs the `HydrangeaGateTransport` protocol in the SDK (W3, which waits for C3 A1),
+the probe slot (L3) and the rootfs helpers L2 extracts. So K2 is scheduled after W3, L2 and L3
+(§8.3). Until K2 lands, a Linux host without KVM takes rung 3, as before. `hydrangead`'s start
+(after D5 + L3) does not wait for K2.
 
 ### 4.4 `hydrangead` on a rented VM
 
@@ -801,8 +976,9 @@ way".
 - **Settings storage:** `ContainerServiceSettings` and `MacVMSettings` stay as UserDefaults-backed
   enums; they now produce `WorkspacePolicy`, `WorkspaceArtifacts` and `WorkspaceNaming` values.
 - **Product provisioning:** `NucleicWorkspaceProvisioner` (git/gh shims, the command tracer,
-  hydrashell policy, agent lockdown, cloudflared), `updateAgentCLIs`, and
-  `NucleicMacOSBaseProvisioner` (the macOS base build with MDM).
+  hydrashell policy, agent lockdown, cloudflared), `updateAgentCLIs`, and `NucleicMacOSBaseHost`
+  (the macOS base build's branding, settings, keychain and UI, §2.3.1; the pipeline itself is SDK
+  code).
 - **The MCP approval server** until D1, behind `WorkspaceEndpointBinder`.
 
 ---
@@ -864,13 +1040,21 @@ public protocol WorkspaceObservationSink: Sendable {
 - **Current state is carried over unchanged.** Deployed: `vminit:0.34.0-nucleic5`, kernel
   `nucleic-kernel:6.18.15-186` (stock, no gate). Built, not published: `-nucleic6` (G2, patch #21).
   Proposed by C3: `-nucleic7` (patch #22). C1 changes none of these by itself.
-- **Rename the gate kernel package.** The hydrangeaOS kernel with the gate LSM is a different
-  artifact from the stock `nucleic-kernel`, and its name would trip the brand stem in the SDK
-  (§1.9). Recommendation: publish it as
-  `ghcr.io/blakeslee-research/hydrangeaos-kernel:6.18.15-hydrangeaos26.07` (per-arch tags or a
-  multi-arch index), and keep the old reference only as an app-side rollback constant. This is the
-  same owner action C2 already lists ("publish `nucleic-kernel` (hydrangeaOS build)"), under a
-  different name. Owner decision (§9).
+- **Rename the gate kernel package** (owner decision 2026-10-14, §9 item 4). The hydrangeaOS kernel
+  with the gate LSM is a different artifact from the stock `nucleic-kernel`, and its name would trip
+  the brand stem in the SDK (§1.9).
+  - It publishes as `ghcr.io/blakeslee-research/hydrangeaos-kernel:6.18.15-hydrangeaos26.07`
+    (per-arch tags or a multi-arch index).
+  - `nucleic-kernel` stays published as an **alias** of the same content until the pins bump. App
+    builds pinned to the old name keep pulling, and the app's rollback constant keeps the old
+    reference.
+  - This is the owner action C2 already lists ("publish `nucleic-kernel` (hydrangeaOS build)"),
+    under the new name plus the alias.
+- **The initfs tag is a word hit too.** `vminit:0.34.0-nucleicN` contains the stem, so
+  `HydrangeaOSPins` (and any SDK default for `WorkspaceArtifacts.initfs`) waits for an initfs
+  published under a neutral tag. **Open for the owner:** the suffix scheme (for example
+  `-hydrangeaosN`) at the next initfs publish (`-nucleic6`/`-nucleic7` are built, not published).
+  Until then the app supplies its pins through `WorkspaceArtifacts`, as W1 already requires.
 - **Multi-arch.** The `vminit` image and the kernel package each gain an x86_64 variant for the
   Linux and Windows engines. arm64 content stays byte-identical, so existing Macs re-pull nothing
   beyond what a pin bump would already cause.
@@ -933,7 +1117,9 @@ uses them. The `LinuxSupport.swift` stubs are deleted, not aliased.
   Linux guest. Never a bare `swift test` at the repo root.
 - **Gate (Linux scratch, QEMU).** `hydrangea/os/kernel/test/run-qemu.sh` for kernel builds.
 - **Owner steps.** Windows (the wslc move on hardware; every Hyper-V step), KVM (a host with
-  `/dev/kvm`), and the macOS-VM e2e on a physical Mac when the VM leg cannot boot nested VMs.
+  `/dev/kvm`), and the macOS-VM e2e on a physical Mac when the VM leg cannot boot nested VMs. Also
+  publishing the gate kernel as `hydrangeaos-kernel` with `nucleic-kernel` kept as an alias (§7.1),
+  and an M2/M3 macOS base build with UAMDM approval when the VM leg cannot nest a macOS guest.
   **UNVERIFIED:** whether this environment's Linux VM (`linux_vm_exec`) exposes nested `/dev/kvm`;
   if it does, the KVM leg becomes agent-runnable.
 
@@ -944,14 +1130,18 @@ touch one file, the row names the region, and §8.3 orders them.
 
 | # | Slice | Scope | Validation | Size |
 |---|---|---|---|---|
-| **W1** | **The model.** `HydrangeaWorkspaces` target: the §1.2–§1.8 types, the §1.10 protocols, `ProcessHandle` moved down with re-export, `ContainerSpec` moved (with the `agentHome*` rename if A2 P6 has not done it), fakes in `HydrangeaTestSupport`. App: deprecated `claudeHome*` accessors only | `hydrangea/Sources/HydrangeaWorkspaces/**` (new); `hydrangea/Package.swift` (target and product entries only); `HydrangeaRuntime/Workspace/ContainerSpec.swift` (removed) and `HydrangeaRuntime/Process/ProcessHandle.swift` (moved); `HydrangeaRuntime/HydrangeaRuntime.swift` (re-export line); `hydrangea/Sources/HydrangeaTestSupport/Workspaces/**` (new); `Sources/NucleicCore/Runtime/ContainerSpec+Compat.swift` (new) | SDK leg; macOS VM app build | M |
-| **W2** | **The gates.** Brand-stem roots and the import allowlist in the purity tool | `tools/hydrangea-purity/{check.py,test_check.py,README.md}` | `python3 -m pytest tools/hydrangea-purity`; SDK leg | S |
+| **W1** ✅ | **The model** (built 2026-10-14; 28 tests in 5 suites in `HydrangeaWorkspacesTests`; the existing runtime and plugin-kit suites pass unchanged through the re-export). The four guest-ABI statics (`controlSocketGuestPath`, `controlBridgePort`, `proxySocketGuestPath`, `proxyBridgePort`) did not move with `ContainerSpec`. They stay in an extension in `HydrangeaRuntime/Workspace/ContainerSpec.swift` because their bytes spell the product (the brand gate). D2 replaces them with `WorkspaceGuestContract`. `HydrangeaWorkspaces` target: the §1.2–§1.8 types and the §1.10 protocols, under the §1.1 name rule. `ContainerSpec`, `ProcessHandle`, `StdinMode` and the four workspace values moved down verbatim. `HydrangeaRuntime` depends on the target and re-exports it. Fakes live in the test target. No app change was needed: A2 P6 had already renamed `agentHome*`, and every name resolves through the re-export | `hydrangea/Sources/HydrangeaWorkspaces/**` (new); `hydrangea/Tests/HydrangeaWorkspacesTests/**` (new); `hydrangea/Package.swift` (the new target, test target and product, plus `runtimeTarget`'s dependency line); `HydrangeaRuntime/Workspace/ContainerSpec.swift` (now the re-export); `HydrangeaRuntime/Process/ProcessHandle.swift` (removed); `HydrangeaRuntime/Process/ProcessSpec.swift` (`StdinMode` only); `HydrangeaRuntime/Host/WorkspaceExec.swift` (the four values only); `HydrangeaRuntime/HydrangeaRuntime.swift` (header comment) | SDK leg (Linux); macOS VM: `swift build --target NucleicCore` green on macOS 27 / Swift 6.4, with no warnings from the new module or the re-export (2026-10-14) | M |
+| **W2** ✅ | **The word gate** (built 2026-10-14). The brand stem covers every `hydrangea/{Sources,Tests}/HydrangeaWorkspace*` directory | `tools/hydrangea-purity/check.py` (`_stems_for` and the root list only) | purity tool: zero new hits; `python3 -m pytest tools/hydrangea-purity` | S |
+| **W2b** | **The import allowlist** (§1.9) | `tools/hydrangea-purity/{check.py,test_check.py,README.md}` | `python3 -m pytest tools/hydrangea-purity`; SDK leg | S |
+| **M1** | **MDM module into the SDK.** Capture the golden corpus first (`hydrangea/fixtures/macos-base/v1/`, the MDM half: CA subjects, enrollment profile, file names, at a fixed clock with a fixed CA). Then `NucleicMDM` → `HydrangeaWorkspacesMDM`: its literals become `MacOSBaseImageBranding` fields and the defaults are removed. `MacOSBaseImageBranding`, `MacOSBaseImageHostPort` and `MacOSBaseBuildOptions` land in `HydrangeaWorkspaces/VM/MacOSBase/`. The app's `NucleicMDM` becomes a shim that re-exports the module and holds `MacOSBaseImageBranding.nucleic` | `hydrangea/Sources/HydrangeaWorkspacesMDM/**`, `hydrangea/Sources/HydrangeaWorkspaces/VM/MacOSBase/**`, `hydrangea/Tests/HydrangeaWorkspacesMDMTests/**`, `hydrangea/fixtures/macos-base/**` (new); `hydrangea/Package.swift` (target only); `Sources/NucleicMDM/**` (reduced to the shim); root `Package.swift` (the `NucleicMDM` target lines only) | SDK leg (the portable MDM tests, golden corpus); macOS VM: `NucleicMDMTests`, `mdm-spike` build | M |
 | **W3** | **Gate core into the SDK.** Projection and coordinator move; the app keeps a `static let` coordinator it constructs until D6 removes it. Mode via policy. Waits for C3 A1 (which edits these files) | `HydrangeaWorkspaces/Gate/**` (new); `Sources/NucleicCore/Container/HydrangeaGate{Projection,Coordinator}.swift` (become typealiases plus the app's instance) | SDK leg (the pure projection tests ported); macOS VM: the 19 `HydrangeaGate*` tests | M |
 | **W4** | **Container policy seams in place.** In the app, without moving: `ContainerManager` takes `WorkspaceNaming`, `WorkspacePolicy` and a delegate; cloudflared and `updateAgentCLIs` move into an app extension; `os.Logger` → the portable logging pattern | `Sources/NucleicCore/Container/ContainerManager.swift`; `…/ContainerManager+Product.swift` (new); `Sources/NucleicCore/Project.swift` (only `ContainerServiceSettings`: a policy builder) | macOS VM: container suites, real-container e2e | M |
 | **W5** | **Move the container manager.** `ContainerManager` → `ContainerWorkspaceManager` (move and rename); `ContainerControlPlane` → `WorkspaceControlPlane` over the binder; the app conforms `NucleicToolEndpoint` to `WorkspaceEndpointBinder`; `LinuxSupport.swift`'s container stub deleted | `HydrangeaWorkspaces/Container/**`; `Sources/NucleicCore/Container/{ContainerManager,ContainerControlPlane}.swift` (removed/aliased); `Sources/NucleicCore/LinuxSupport.swift` (container half only); `Sources/NucleicCore/Runtime/NucleicToolEndpoint*.swift` (binder conformance only) | SDK leg: fake-engine manager suites ported; macOS VM full; Linux app build (`nucleicd`) | L |
 | **D1** | **Container engine seams in place.** `ContainerEngine(configuration:)` with artifacts, registry credentials, provisioner, guest contract, gate injection, exec attribution and `onPhase`. The app's provisioner holds today's scripts | `Sources/NucleicCore/Container/ContainerEngine{,+Rootfs}.swift`; `…/NucleicWorkspaceProvisioner.swift` (new); `Sources/NucleicCore/Claude/ClaudeCodeBackend.swift` (only `ContainerSpawnPhaseHooks` → `onPhase`); `NucleicApp.swift`/`NucleicHeadless.swift` (engine construction lines only) | macOS VM: container suites; e2e; the seed-recipe pin test | L |
 | **D2** | **Move the container engine.** `HydrangeaWorkspacesDarwin` target; engine, process handle, balloon, OCI helper and gate transport move; the SDK path-depends on `third_party/containerization` | `HydrangeaWorkspacesDarwin/Container/**`, `/Gate/**` (new); `hydrangea/Package.swift` (dependency and target); app `Container/*` (removed/aliased) | macOS VM: `swift build` in `hydrangea/` and the app; container suites; e2e. SDK Linux leg still green | M |
-| **D3** | **VM seams in place.** `MacVMEngine`/`MacVMManager` take `WorkspacePolicy`, `WorkspaceArtifacts`, `VMGuestCredentials` and a `VMBaseImageProvisioner`; MDM, consent, policy grants, installs and the macOS base build go behind `NucleicMacOSBaseProvisioner` | `Sources/NucleicCore/MacVM/**` (no file leaves the app yet); `Sources/NucleicCore/Project.swift` (only `MacVMSettings`: value builders) | macOS VM: `MacVM*` suites; `mac_vm_exec` and `linux_vm_exec` e2e; a Linux guest base rebuild | L |
+| **D3** | **VM seams in place.** `MacVMEngine`/`MacVMManager` take `WorkspacePolicy`, `WorkspaceArtifacts`, `VMGuestCredentials` and a `VMBaseImageProvisioner`. The engine exposes the narrow `VMBaseMaintenance` surface the base pipeline needs (boot a maintenance instance, exec into it, capture and drive its surface), so M2 can turn the pipeline's `extension MacVMEngine` files into a separate type | `Sources/NucleicCore/MacVM/{MacVMEngine,MacVMEngine+Base,+Readiness,+HostPaths,+ShellDrain,+LinuxBase,+LinuxConfig,+LinuxProvision,+LinuxArtifactCache,MacVMManager,MacVMSpec,MacVMExecChannel,MacVMAgentClient,MacVMBackgroundLog,MacVMSurface}.swift` (no file leaves the app yet); `Sources/NucleicCore/Project.swift` (only `MacVMSettings`: value builders) | macOS VM: `MacVM*` suites; `mac_vm_exec` and `linux_vm_exec` e2e; a Linux guest base rebuild | L |
+| **M2** | **Base pipeline seams in place.** Capture the rest of the golden corpus first (provisioner scripts, the package installer, the quiet-notification plist, consent-grant targets). The pipeline files become `MacOSBaseImageBuilder` (implements `VMBaseImageProvisioner` for `.macOS`) over `VMBaseMaintenance`, and read only `MacOSBaseImageBranding`, `MacOSBaseImageHostPort` and `MacOSBaseBuildOptions`. The app gains `NucleicMacOSBaseHost` | `Sources/NucleicCore/MacVM/{MacVMEngine+MDM,+MDMDiagnostics,+MDMPolicyPass,+ConsentGrant,+PolicyGrants,+QuietNotifications,+InstallApps,+InstallPackages,+Computer,+ComputerAgent,+GitCredentials,+Provision,+Provision27,+Reprovision,MacVMPackage}.swift`; `Sources/NucleicCore/MacVM/NucleicMacOSBaseHost.swift` (new) | macOS VM: `MacVM*` suites, golden corpus byte-equal, a full macOS base build and re-enrol on the VM leg or the owner's Mac | L |
+| **M3** | **Move the base pipeline.** M2's files → `HydrangeaWorkspacesDarwin/MacOSBase/`; the app keeps `NucleicMacOSBaseHost` and the branding constant | `hydrangea/Sources/HydrangeaWorkspacesDarwin/MacOSBase/**` (new); M2's app files (removed) | macOS VM full; golden corpus; a base build; `mac_vm_computer` screenshot of a clone | M |
 | **D4** | **Move the VM engine.** Generic VM files → `HydrangeaWorkspacesDarwin/VM/` as `VZWorkspaceEngine`; the VM half of `MacVMManager` → `VMWorkspaceManager`; the surface protocol to the SDK; the app drops its direct Containerization dependency | `HydrangeaWorkspacesDarwin/VM/**`, `HydrangeaWorkspaces/VM/**` (new); `Sources/NucleicCore/MacVM/**` (the moved files removed/aliased); root `Package.swift` (dependency lines only); `LinuxSupport.swift` (VM half) | macOS VM full; e2e including a `mac_vm_computer` screenshot | L |
 | **D5** | **The `WorkspaceHost` and the exec adapter.** One builder for the app, headless and hostd; `WorkspaceExecAdapter` with the `.vm` placement and leases; `NucleicPlatformTools` switched to the host | `HydrangeaWorkspaces/Host/**`, `HydrangeaWorkspaceRuntime/**` (new); `Sources/NucleicCore/Runtime/{NucleicWorkspaceExec,NucleicPlatformTools,NucleicRuntimeHost}.swift`; `NucleicApp.swift`/`NucleicHeadless.swift`/`nucleic-hostd/Hostd.swift` (construction only) | SDK leg: `RuntimePortContract` over fakes; macOS VM full; golden tool lists unchanged | L |
 | **D6** | **Untangle `AppStore`.** Every §2.4 site goes through `WorkspaceHost`; gate providers and lock-event wiring move to the builder; the app's coordinator instance is deleted | `Sources/NucleicCore/AppStore.swift` (only the §2.4 sites); `AppStore+HydrangeaGate.swift`; `AppStore+EnvironmentProfile.swift`; `AppStore+Runtime.swift` (host construction) | macOS VM full; e2e; the Control panel and VM settings checked by hand in the VM | L |
@@ -961,26 +1151,39 @@ touch one file, the row names the region, and §8.3 orders them.
 | **N3** | **Windows: the Hyper-V utility VM.** Broker `hcs.*`/`vm.*`/`gate.*` RPCs and the C# vminitd client; `HcsWorkspaceEngine` | `windows/NucleicBroker/**` (new files); `HydrangeaWorkspacesWindows/Hcs/**` (new) | **Owner, on hardware:** HCS privilege and SKU, Plan 9 vs virtiofs, a session turn in the VM, gate `observe` events | XL |
 | **L1** | **Linux: the cloud-hypervisor VMM.** `CloudHypervisorVirtualMachineManager`/`Instance` (hybrid vsock, `virtiofsd`, API client) | `HydrangeaWorkspacesLinux/CloudHypervisor/**` (new); `hydrangea/Package.swift` (target only) | Linux scratch: API payload and vsock-handshake tests against a fake socket. **Owner or a nested-KVM VM:** boot | L |
 | **L2** | **Linux: the microVM engine.** `MicroVMContainerEngine` sharing the rootfs, seed and exec helpers extracted from the Darwin engine; TAP and bridge setup | `HydrangeaWorkspacesLinux/Container/**` (new); `HydrangeaWorkspaces/Container/RootfsSupport/**` (helpers extracted from D2's files, which change only by calling them) | Linux scratch: the helpers; **KVM leg:** a session turn, gate events in `observe` | L |
-| **L3** | **Linux: probe and fallbacks.** The §4.3 ladder; the `HostKernelContainerEngine` slot (unimplemented, reports `.unavailable`); shell-only reporting into the profile | `HydrangeaWorkspacesLinux/Probe/**` (new) | Linux scratch: probe tests with a fake `/dev/kvm` and a fake kernel identity | S |
+| **L3** | **Linux: probe and fallbacks.** The §4.3 ladder; the `HostKernelContainerEngine` slot (reports `.unavailable` until K2); shell-only reporting into the profile | `HydrangeaWorkspacesLinux/Probe/**` (new) | Linux scratch: probe tests with a fake `/dev/kvm` and a fake kernel identity | S |
+| **K1** | **Gate writer rule** (§4.3.1). The `hydrangeaos_gate.writer=` boot parameter and `hg_caller_may_write()`; the ABI README; four QEMU cases | `hydrangea/os/kernel/hydrangeaos_gate/{hydrangeaos_gate.c,README.md}`; `hydrangea/os/kernel/test/gate_test.c` (new cases); `docs/HYDRANGEAOS_KERNEL_GATE.md` (a dated note) | Linux scratch: kernel build, `run-qemu.sh` (existing 21 cases plus the new 4) | M |
+| **K2** | **Rung 2: host-kernel engine.** `HostKernelContainerEngine` over `crun` and `HostKernelGateTransport` over the host's securityfs; the probe's rung-2 branch | `HydrangeaWorkspacesLinux/HostKernel/**` (new); `HydrangeaWorkspacesLinux/Probe/**` (the rung-2 branch only) | Linux scratch: transport against a fake securityfs directory. QEMU: the K1 kernel booted as a host with `hydrangead` in the named cgroup runs a session turn with gate events in `observe` | L |
 | **X1** | **Cleanup.** Remove typealiases and deprecated accessors with no callers | the app's compat files only | macOS VM full; SDK leg | S |
 
 ### 8.3 Ordering
 
 ```
-W1 ─┬─ W2
+W1 ─┬─ W2 ── W2b
     ├─ W3 (after C3 A1) ───────────────────┐
     ├─ W4 ── W5 ──┐                         │
     ├─ D1 ── D2 ──┼─ D5 ── D6 ── E1 (after C3 N2) ── X1
-    └─ D3 ── D4 ──┘
-    N2 ── L1 ── L2 (after D2) ── L3
+    ├─ D3 ── D4 ──┘                                   │
+    │    └── M2 ── M3 (after D4) ─────────────────────┘
+    └─ M1 ── M2
+    N2 ── L1 ── L2 (after D2) ── L3 ── K2 (after K1 and W3)
+    K1 (kernel only; can start now)
     N1 ── N3 (after D5 and N2)
 ```
 
-- **`hydrangead` (D1 of the platform plan) can start after D5 plus L3.** At that point every engine
-  a Linux host needs is behind `WorkspaceHost`, and the daemon runs on the shell-only rung until L2
-  lands; L1–L2 then turn coverage to `full` on hosts with KVM. D6, E1, N1, N3 and X1 do not block it.
-  This meets the owner's "D1 waits for C1" in substance; if the owner wants D1 to wait for L2 as
-  well, the only change is the start date.
+- **The MDM column (M1–M3).** M1 needs only W1, and M2 needs D3 (for `VMBaseMaintenance`) and M1.
+  M2 and D4 touch disjoint files, so they can run in parallel; M3 waits for D4 because it moves its
+  files into `HydrangeaWorkspacesDarwin`. X1 waits for M3. None of these block `hydrangead`'s start.
+- **The writer-rule column (K1–K2).** K1 edits only the kernel tree and its tests, which neither W3
+  nor C3 A1 touches, so it can run now in parallel with everything. K2 implements the
+  `HydrangeaGateTransport` protocol that W3 brings into the SDK (W3 waits for C3 A1), fills the slot
+  L3 defines, and reuses L2's rootfs helpers. Shipping K1 before C3 A1 lands is safe: with the boot
+  parameter absent, the kernel behaves exactly as today.
+
+- **`hydrangead` (D1 of the platform plan) may start after D5 plus L3** (owner decision 2026-10-14,
+  §9 item 8). At that point every engine a Linux host needs is behind `WorkspaceHost`, and the daemon
+  runs shell-only until L2 lands; L1–L2 then turn coverage to `full` on hosts with KVM, and K2 to
+  `full` on hydrangeaOS hosts without KVM. D6, E1, K2, M1–M3, N1, N3 and X1 do not block it.
 - W4 and D1 touch different files and run in parallel; so do D3 and W5.
 - N1 is a pure move, validated only by the owner on Windows, so it is scheduled whenever the owner
   has a Windows session; nothing depends on it except N3.
@@ -1029,25 +1232,41 @@ W1 ─┬─ W2
   three to five mounts. Acceptable; measured in L2.
 - **Nested virtualization on rented VMs is uneven.** The ladder handles it; the UI must make the
   coverage level obvious so users do not assume `full`.
+- **The MDM pipeline is the least testable code that moves** (owner decision 2026-10-14). It needs
+  a live macOS guest and a UAMDM approval, and has a history of 30-minute builds broken by one
+  quoting change. Mitigations:
+  - the golden corpus pins every chosen byte before anything moves;
+  - M2 restructures in place, and M3 is a pure move;
+  - M2 and M3 each need a real base build and enrolment before they merge.
+- **A second writer for the gate** (K1) widens the kernel's trust boundary on hydrangeaOS hosts. It
+  is off unless the boot parameter is present, needs both the named cgroup and `CAP_MAC_ADMIN`, and
+  has the four QEMU cases; the microVM guests never set it.
 
-### Decisions for the owner
+### Decisions (owner, 2026-10-14)
 
-1. **Pick cloud-hypervisor** over Firecracker for Linux hosts (§4.1). Recommended.
-2. **Keep the macOS base-image build (the MDM pipeline) in Nucleic for C1** behind
-   `VMBaseImageProvisioner`; move only the generic VM engine and the Linux guest base (§2.3).
-   Recommended.
-3. **Extend the `nucleic` brand stem to `hydrangea/Sources/HydrangeaWorkspaces*`** and add the
-   import allowlist (§1.9). Recommended.
-4. **Publish the gate kernel as `hydrangeaos-kernel`** (arm64 and x86_64), retiring the
-   `nucleic-kernel` name for new builds (§7.1).
-5. **The Windows broker owns HCS and speaks `vminitd` gRPC over hvsocket** (§3.2), rather than a
-   Swift HCS binding in hostd. Recommended.
-6. **The host-OS fallback's gate writer rule** (§4.3, rung 2) is deferred to C4; C1 ships the slot
-   and the probe only.
-7. **`linuxVM` on Linux hosts is exec-only in C1** (no computer-use surface); computer use there is
-   served remotely by the RUNNER §4.1 broker until a later item.
-8. **`hydrangead` may start after D5 and L3** (shell-only on Linux until L2), rather than after the
-   whole of C1 (§8.3).
+All eight were decided on 2026-10-14. Items 2 and 6 went against the recommendation and widen C1.
+
+1. **Linux hosts use cloud-hypervisor**, not Firecracker (§4.1). *Decided 2026-10-14, as
+   recommended.*
+2. **The macOS base-image (MDM) pipeline moves into the SDK in C1** (§2.3, §2.3.1, §2.3.2; slices
+   M1–M3). *Decided 2026-10-14, against the recommendation to keep it in Nucleic behind
+   `VMBaseImageProvisioner`.* The brand strings and the user's inputs become host-supplied, and a
+   golden corpus keeps Nucleic's generated inputs byte-identical.
+3. **The `nucleic` brand stem extends to the new SDK workspace roots** (§1.9). *Decided 2026-10-14,
+   as recommended.* Built in W2 for every `hydrangea/{Sources,Tests}/HydrangeaWorkspace*` directory;
+   the import allowlist is W2b.
+4. **The gate kernel publishes as `hydrangeaos-kernel`** (arm64 and x86_64), with `nucleic-kernel`
+   kept as an alias until the pins bump (§7.1). *Decided 2026-10-14.*
+5. **The Windows C# broker owns HCS**: `hcs.*`, `vm.*` and `gate.*` RPCs, with `vminitd` gRPC over
+   hvsocket (§3.2), rather than a Swift HCS binding in hostd. *Decided 2026-10-14, as recommended.*
+6. **The hydrangeaOS-as-host-OS gate writer rule ships in C1, not C4** (§4.3, §4.3.1; slices K1–K2).
+   *Decided 2026-10-14, against the recommendation to defer it to C4.* K1 (kernel) can start now. K2
+   (engine and transport) follows W3's gate-core move, which itself waits for C3 A1.
+7. **`linuxVM` on Linux hosts is exec-only in C1** (no computer-use surface; §4.2). Computer use
+   there is served remotely by the RUNNER §4.1 broker until a later item. *Decided 2026-10-14, as
+   recommended.*
+8. **`hydrangead` may start after D5 and L3** and runs shell-only on Linux until L2 (§8.3). *Decided
+   2026-10-14, as recommended.*
 
 ### Open points
 
@@ -1056,5 +1275,6 @@ W1 ─┬─ W2
   agent-runnable).
 - Which rented-VM providers the owner targets, and whether they expose `/dev/kvm` (§4.4).
 - `passt` vhost-user compatibility with cloud-hypervisor for a rootless network mode (§4.2).
-- Whether A2 P6 or C1 W1 performs the `agentHome*` rename; whichever lands first does it, and the
-  other only moves the file.
+- ~~Whether A2 P6 or C1 W1 performs the `agentHome*` rename.~~ A2 P6 did it; W1 only moved the file.
+- The neutral tag scheme for the next `vminit` initfs publish (§7.1); `HydrangeaOSPins` waits for it.
+- `crun` packaging in the hydrangeaOS apt repo for K2 (§4.3.1).

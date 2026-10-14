@@ -162,7 +162,21 @@ let projectionStoreTarget: Target = .target(
 // a headless daemon and a test can each host it.
 let runtimeTarget: Target = .target(
     name: "HydrangeaRuntime",
+    dependencies: ["HydrangeaProtocol", "HydrangeaWorkspaces"])
+
+// The portable workspace model (hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md §1, platform plan C1):
+// workspace classes, the host profile, specs, exec attribution, local leases, policy, the
+// host-supplied naming/artifacts/guest contract, and the engine protocols. Foundation +
+// HydrangeaProtocol only, so it builds and tests on every platform; HydrangeaRuntime re-exports it.
+// The platform engines (HydrangeaWorkspacesDarwin/Linux/Windows) are separate targets added by their
+// slices. tools/hydrangea-purity gates the brand stem in every HydrangeaWorkspace* directory.
+let workspacesTarget: Target = .target(
+    name: "HydrangeaWorkspaces",
     dependencies: ["HydrangeaProtocol"])
+
+let workspacesTestsTarget: Target = .testTarget(
+    name: "HydrangeaWorkspacesTests",
+    dependencies: ["HydrangeaWorkspaces", "HydrangeaProtocol"])
 
 // The code every agent plugin shares (docs/HYDRANGEA_PLUGINS_A2_PLAN.md, platform plan A2). Plugins and
 // the kit live under `hydrangea/Plugins`, which the monorepo root also uses for a SwiftPM build-tool
@@ -287,6 +301,7 @@ let allProducts: [Product] = [
     .library(name: "HydrangeaRemoteProjection", targets: ["HydrangeaRemoteProjection"]),
     .library(name: "HydrangeaProjectionStore", targets: ["HydrangeaProjectionStore"]),
     .library(name: "HydrangeaRuntime", targets: ["HydrangeaRuntime"]),
+    .library(name: "HydrangeaWorkspaces", targets: ["HydrangeaWorkspaces"]),
     .library(name: "HydrangeaPluginKit", targets: ["HydrangeaPluginKit"]),
     .library(name: "HydrangeaHostSensing", targets: ["HydrangeaHostSensing"]),
     // Test-only fixtures (see `testSupportTarget`); never linked by a production target.
@@ -307,6 +322,7 @@ let allTargets: [Target] = [
     remoteProjectionTarget,
     projectionStoreTarget,
     runtimeTarget,
+    workspacesTarget,
     pluginKitTarget,
     hostSensingTarget,
     testSupportTarget,
@@ -322,6 +338,7 @@ let allTargets: [Target] = [
     remoteProjectionTestsTarget,
     projectionStoreTestsTarget,
     runtimeTestsTarget,
+    workspacesTestsTarget,
     pluginKitTestsTarget,
     hostSensingTestsTarget,
 ] + (tailscaleKitAvailable

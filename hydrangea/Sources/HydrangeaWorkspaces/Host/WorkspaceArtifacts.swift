@@ -1,0 +1,35 @@
+import Foundation
+
+/// Where a host's engines get their artifacts and keep their state (C1 plan §1.8, §7.1). Every
+/// reference is host-supplied: the SDK carries no default pins until neutral ones are published
+/// (the deployed initfs and kernel names still spell the embedding product), and the app's values
+/// equal today's bytes exactly, so no published image changes.
+public struct WorkspaceArtifacts: Sendable, Equatable {
+    /// The default agent image for containers ("ghcr.io/…/hydrangeaos-agent:26.07").
+    public var defaultImage: String
+    /// The guest kernel package (the hydrangeaOS kernel, §7.1).
+    public var kernel: String
+    /// The `vminitd` init filesystem image.
+    public var initfs: String
+    /// Container state: the image store, rootfs clones, per-instance directories.
+    public var storageRoot: URL
+    /// VM state: bases and clones.
+    public var vmStorageRoot: URL
+    /// A local kernel file to boot instead of pulling ``kernel`` (a developer override).
+    public var kernelOverride: URL?
+    /// Reuse a cached kernel even when its provenance does not match ``kernel``.
+    public var reuseLocalKernel: Bool
+
+    public init(
+        defaultImage: String, kernel: String, initfs: String, storageRoot: URL, vmStorageRoot: URL,
+        kernelOverride: URL? = nil, reuseLocalKernel: Bool = false
+    ) {
+        self.defaultImage = defaultImage
+        self.kernel = kernel
+        self.initfs = initfs
+        self.storageRoot = storageRoot
+        self.vmStorageRoot = vmStorageRoot
+        self.kernelOverride = kernelOverride
+        self.reuseLocalKernel = reuseLocalKernel
+    }
+}
