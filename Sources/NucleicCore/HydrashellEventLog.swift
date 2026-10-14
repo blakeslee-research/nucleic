@@ -504,6 +504,12 @@ public final class HydrashellEventLog {
     @ObservationIgnored public var shellBatchObserver:
         (@MainActor (SessionID, [MCPApprovalServer.ShellReportCall], HydrashellEnvironment?, Date) -> Void)?
 
+    /// Where ``hydrate(sessionID:)`` reads previous runs from, when not the durable store the log
+    /// writes to: the Hydrangea node's trace, falling back to that store for a session whose legacy
+    /// rows are not imported yet (hydrangea/docs/HYDRANGEA_TRACE_C3_PLAN.md §3.8 dual-read). Nil
+    /// reads the store, as before. Writes are unaffected: `nash_event` keeps its dual-writes.
+    @ObservationIgnored public var hydrationSource: (any HydrashellEventPersisting)?
+
     public init(
         capacity: Int = 1000, pipelineCapacity: Int = 256,
         store: (any HydrashellEventPersisting)? = nil, retention: HydrashellRetention = HydrashellRetention(),
@@ -834,11 +840,12 @@ public final class HydrashellEventLog {
         hydrated.insert(sessionID)
         // Totals first, and unconditionally: the header counts restored emissions even when the
         // ring is already full of live ones and no row can be loaded.
+        let source = hydrationSource ?? store
         priorTotalsBySession[sessionID] =
-            (try? await store.hydrashellEventTotals(sessionID: sessionID, excludingLaunch: launchID)) ?? [:]
+            (try? await source.hydrashellEventTotals(sessionID: sessionID, excludingLaunch: launchID)) ?? [:]
         let room = capacity - (eventsBySession[sessionID]?.count ?? 0)
         guard room > 0,
-            let records = try? await store.loadHydrashellEvents(
+            let records = try? await source.loadHydrashellEvents(
                 sessionID: sessionID, excludingLaunch: launchID, limit: room),
             !records.isEmpty
         else {

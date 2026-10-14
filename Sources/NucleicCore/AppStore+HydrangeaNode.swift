@@ -244,6 +244,8 @@ extension AppStore {
         }
         hydrangeaNode = node
         installHydrangeaTraceShellFeed(node.trace)
+        installHydrangeaTraceAgentFeed(node.trace)
+        installHydrangeaTraceHydration(node.trace)
         hydrangeaSettingsNodeStore = HydrangeaSettingsNodeStore(node: node)
         hydrangeaDurabilityPort = node.durabilityPort
         hydrangeaNodeEventsTask = Task { [weak self, events = node.events] in
@@ -1775,5 +1777,274 @@ struct HydrangeaGRDBTraceLegacySource: HydrangeaTraceLegacyShellSource {
     ) async throws -> [HydrangeaTraceLegacyRow] {
         try await store.hydrashellLegacyRows(
             sessionID: session, afterRowID: afterRowID, limit: limit)
+    }
+}
+
+// MARK: - Trace: agent events and the viewer's dual-read (C3 A1, A2)
+
+extension AppStore {
+    /// Every session controller's step-relevant agent events go to the node's trace ingest, through
+    /// the process-wide ``SessionTraceTap``. A nonisolated yield: nothing here waits on the node.
+    func installHydrangeaTraceAgentFeed(_ trace: HydrangeaNodeTrace) {
+        guard trace.configuration.enabled else { return }
+        SessionTraceTap.install { [trace] sessionID, signal, at in
+            trace.ingest([.agent(
+                sessionID: sessionID, signal: signal, atMs: Self.hydrangeaTraceMs(at))])
+        }
+    }
+
+    /// The Hydrashell Viewer reads the trace first and `nash_event` for what is not imported yet
+    /// (§3.8 dual-read). Installed only while the trace is on; with it off, `hydrate` reads the
+    /// durable store exactly as before.
+    func installHydrangeaTraceHydration(_ trace: HydrangeaNodeTrace) {
+        guard trace.configuration.enabled,
+            let fallback = database as? any HydrashellEventPersisting
+        else { return }
+        hydrashellEvents.hydrationSource = HydrangeaTraceHydrationStore(
+            fallback: fallback, trace: trace, launchStartMs: Self.hydrangeaTraceMs(now()))
+    }
+}
+
+/// Serves `hydrate(sessionID:)` from the node's trace for a session whose legacy rows are imported
+/// and verified (`legacyImportComplete`), and from the durable store otherwise. Writes and deletes
+/// pass through to the store, which keeps its dual-writes through the rollback window.
+///
+/// "Previous runs only": the trace holds this launch's rows too (they were ingested live), and the
+/// viewer's ring already has those, so only events observed before the app launched are served. A
+/// trace that cannot be read (no project key here) falls back to the store, whose rows are still
+/// there.
+struct HydrangeaTraceHydrationStore: HydrashellEventPersisting {
+    let fallback: any HydrashellEventPersisting
+    let trace: HydrangeaNodeTrace
+    /// Events at or after this time belong to the running launch.
+    let launchStartMs: UInt64
+
+    func saveHydrashellEvents(
+        _ records: [HydrashellEventRecord], retention: HydrashellRetention
+    ) async throws {
+        try await fallback.saveHydrashellEvents(records, retention: retention)
+    }
+
+    func deleteHydrashellEvents(sessionID: SessionID) async throws {
+        try await fallback.deleteHydrashellEvents(sessionID: sessionID)
+    }
+
+    func loadHydrashellEvents(
+        sessionID: SessionID, excludingLaunch: String, limit: Int
+    ) async throws -> [HydrashellEventRecord] {
+        guard let records = await traceRecords(sessionID: sessionID, limit: limit) else {
+            return try await fallback.loadHydrashellEvents(
+                sessionID: sessionID, excludingLaunch: excludingLaunch, limit: limit)
+        }
+        return records
+    }
+
+    func hydrashellEventTotals(
+        sessionID: SessionID, excludingLaunch: String
+    ) async throws -> [HydrashellEvent.Kind: Int] {
+        guard let records = await traceRecords(sessionID: sessionID, limit: .max) else {
+            return try await fallback.hydrashellEventTotals(
+                sessionID: sessionID, excludingLaunch: excludingLaunch)
+        }
+        return records.reduce(into: [:]) { totals, record in totals[record.kind, default: 0] += 1 }
+    }
+
+    /// The newest `limit` viewer rows before this launch, oldest first; nil when the trace is not
+    /// the source of truth for the session or cannot be read.
+    private func traceRecords(sessionID: SessionID, limit: Int) async -> [HydrashellEventRecord]? {
+        guard limit > 0, await trace.legacyImportComplete(sessionID: sessionID),
+            launchStartMs > 0
+        else { return limit > 0 ? nil : [] }
+        var rows: [HydrashellEventRecord] = []
+        var after: HydrangeaTraceCursor?
+        do {
+            while rows.count < limit {
+                let page = try await trace.query(HydrangeaTraceQuery(
+                    sessionID: sessionID, kinds: HydrangeaTraceHydration.viewerKinds,
+                    after: after, limit: HydrangeaTraceQuery.maxLimit, order: .descending,
+                    toMs: launchStartMs - 1))
+                rows += page.events.compactMap { HydrangeaTraceHydration.record(from: $0) }
+                guard let next = page.nextCursor else { break }
+                after = next
+            }
+        } catch {
+            return nil
+        }
+        return Array(rows.prefix(limit).reversed())
+    }
+}
+
+/// A trace event as the Hydrashell Viewer's row (the inverse of the legacy import): the same
+/// projection a live row goes through, so a restored row renders exactly as the live one did.
+/// Events the viewer has no row for (agent steps, environment changes, resolver answers, gaps other
+/// than a shell's dropped batch) are skipped.
+enum HydrangeaTraceHydration {
+    /// The body types a viewer row can come from, for the query's `kinds` filter.
+    static let viewerKinds: Set<String> = [
+        "shellCommand", "shellActivity", "processExec", "fileWrite", "networkConnect",
+        "credentialRead", "gap", "legacyKernel",
+    ]
+
+    static func record(from event: HydrangeaTraceEvent) -> HydrashellEventRecord? {
+        let environment = hydrashellEnvironment(event.attribution.environment)
+        let at = Date(timeIntervalSince1970: Double(event.atMs) / 1_000)
+        func row(_ kind: MCPApprovalServer.ShellReportCall.Kind, shellID: String) -> HydrashellEventRecord {
+            HydrashellEventRecord(
+                event: HydrashellEventLog.project(
+                    seq: 0, at: at, sessionID: event.sessionID, environment: environment,
+                    shellID: shellID, kind: kind),
+                launchID: "trace")
+        }
+        func gate(_ built: HydrangeaGateEvent) -> HydrashellEventRecord {
+            HydrashellEventRecord(
+                event: HydrashellEventLog.projectKernelGate(
+                    seq: 0, sessionID: event.sessionID, gate: built),
+                launchID: "trace")
+        }
+        func preview(_ payload: HydrangeaTracePayload?) -> (bytes: Int, truncated: Bool, hash: String, b64: String) {
+            (payload?.bytes ?? 0, payload?.truncated ?? false, payload?.hash ?? "",
+             payload?.preview.map { Data($0.utf8).base64EncodedString() } ?? "")
+        }
+
+        switch event.body {
+        case .shellCommand(let command):
+            return row(
+                .exec(
+                    argv: command.argv, cwd: command.cwd, exitCode: command.exitCode ?? 0,
+                    durationMs: command.durationMs,
+                    pipeline: command.pipeline.map {
+                        HydrashellPipelineSlot(id: $0.id, index: $0.index, length: $0.length)
+                    }),
+                shellID: command.shellID)
+        case .shellActivity(let activity):
+            guard let known = activity.activity.known else { return nil }
+            let p = preview(activity.payload)
+            switch known {
+            case .cd:
+                guard let from = activity.from, let to = activity.to else { return nil }
+                return row(.cd(from: from, to: to), shellID: activity.shellID)
+            case .export:
+                guard let op = activity.op, let names = activity.names else { return nil }
+                return row(.export(op: op, names: names), shellID: activity.shellID)
+            case .redirect:
+                guard let op = activity.op, let fd = activity.fd else { return nil }
+                return row(
+                    .redirect(
+                        op: op, fd: fd, target: activity.target, bytes: p.bytes,
+                        truncated: p.truncated, hash: p.hash, previewB64: p.b64),
+                    shellID: activity.shellID)
+            case .substitution:
+                return row(
+                    .cmdsub(bytes: p.bytes, truncated: p.truncated, hash: p.hash, previewB64: p.b64),
+                    shellID: activity.shellID)
+            case .pipe:
+                guard let id = activity.pipelineID, let from = activity.fromIndex,
+                    let to = activity.toIndex
+                else { return nil }
+                return row(
+                    .pipe(
+                        pipelineID: id, fromIndex: from, toIndex: to,
+                        fromText: activity.fromText ?? "", toText: activity.toText ?? "",
+                        bytes: p.bytes, truncated: p.truncated, hash: p.hash, previewB64: p.b64),
+                    shellID: activity.shellID)
+            case .fallback:
+                guard let reason = activity.reason, let input = activity.input else { return nil }
+                return row(.fallback(reason: reason, input: input), shellID: activity.shellID)
+            case .policy:
+                guard let lever = activity.lever, let value = activity.value,
+                    let action = activity.action, let note = activity.note
+                else { return nil }
+                return row(
+                    .policy(lever: lever, value: value, action: action, note: note),
+                    shellID: activity.shellID)
+            }
+        case .gap(let gap):
+            guard gap.reason == .shellDropped else { return nil }
+            return row(.dropped(count: Int(gap.count ?? 0)), shellID: "")
+        case .processExec(let exec):
+            return gate(gateEvent(
+                event, kind: .exec, target: exec.path, command: exec.comm, pid: exec.pid))
+        case .fileWrite(let write):
+            guard write.op.known != .redirect else { return nil }  // a shell redirect, not a kernel write
+            return gate(gateEvent(
+                event, kind: .write, target: write.path, writeOperation: writeOperation(write.op)))
+        case .networkConnect(let connect):
+            return gate(gateEvent(
+                event, kind: .connect, target: connectTarget(connect),
+                port: connect.port.map { UInt32($0) }))
+        case .credentialRead(let read):
+            return gate(gateEvent(event, kind: .credentialRead, target: read.path ?? read.label ?? ""))
+        case .unknown(let type, let raw) where type == "legacyKernel":
+            guard let kindText = raw["gate"]?.stringValue,
+                let target = raw["target"]?.stringValue
+            else { return nil }
+            return gate(gateEvent(
+                event, kind: HydrangeaGateEvent.Kind(rawValue: kindText) ?? .unknown, target: target,
+                command: raw["command"]?.stringValue))
+        default:
+            return nil
+        }
+    }
+
+    private static func gateEvent(
+        _ event: HydrangeaTraceEvent, kind: HydrangeaGateEvent.Kind, target: String,
+        command: String? = nil, pid: UInt32? = nil,
+        writeOperation: HydrangeaGateEvent.WriteOperation? = nil, port: UInt32? = nil
+    ) -> HydrangeaGateEvent {
+        let container = event.attribution.environment.id
+        let verdict = event.attribution.verdict.flatMap { HydrangeaGateEvent.Verdict(rawValue: $0.rawValue) }
+            ?? .observed
+        return HydrangeaGateEvent(
+            containerID: container.hasPrefix("container:") ? String(container.dropFirst(10)) : container,
+            sessionID: event.sessionID, kind: kind, target: target, verdict: verdict,
+            timestamp: Date(timeIntervalSince1970: Double(event.atMs) / 1_000),
+            seq: event.attribution.sourceSeq ?? event.seq,
+            pid: pid ?? event.attribution.process?.pid ?? 0,
+            command: command ?? event.attribution.process?.comm ?? "",
+            writeOperation: writeOperation, port: port)
+    }
+
+    private static func writeOperation(
+        _ op: HydrangeaTraceOpen<HydrangeaTraceFileWrite.Op>
+    ) -> HydrangeaGateEvent.WriteOperation? {
+        switch op.known {
+        case .openForWrite?: .openForWrite
+        case .truncate?: .truncate
+        case .create?: .create
+        case .unlink?: .unlink
+        case .rmdir?: .rmdir
+        case .symlink?: .symlink
+        case .link?: .link
+        case .rename?: .rename
+        default: nil
+        }
+    }
+
+    /// The gate's own spelling of a connect target (`tcp4 1.2.3.4:443`, `tcp6 [::1]:80`, `unix`).
+    private static func connectTarget(_ connect: HydrangeaTraceNetworkConnect) -> String {
+        let family = connect.family.rawValue
+        guard let address = connect.address else { return family }
+        let host = connect.family.known == .tcp6 ? "[\(address)]" : address
+        return connect.port.map { "\(family) \(host):\($0)" } ?? "\(family) \(host)"
+    }
+
+    /// The viewer's environment for a trace one: the ids the live feed files rows under.
+    static func hydrashellEnvironment(_ ref: HydrangeaTraceEnvironmentRef) -> HydrashellEnvironment {
+        let id = ref.id
+        if id == HydrashellEnvironment.agent.id { return .agent }
+        if id == HydrashellEnvironment.host.id { return .host }
+        for (prefix, make) in [
+            ("mac-vm:", HydrashellEnvironment.macVM(name:)),
+            ("linux-vm:", HydrashellEnvironment.linuxVM(name:)),
+            ("container:", HydrashellEnvironment.container(name:)),
+        ] where id.hasPrefix(prefix) {
+            return make(String(id.dropFirst(prefix.count)))
+        }
+        switch ref.kind.known {
+        case .linuxVM?: return .linuxVM(name: id)
+        case .macVM?: return .macVM(name: id)
+        case .host?: return .host
+        default: return .container(name: id)
+        }
     }
 }

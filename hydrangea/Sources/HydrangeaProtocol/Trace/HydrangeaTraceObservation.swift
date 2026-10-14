@@ -6,8 +6,13 @@ import Foundation
 /// The agent signals the step clock runs on (§2.1): the step-relevant subset of the agent event
 /// stream, so a producer need not decode every `AgentEvent.Kind`.
 public enum HydrangeaTraceAgentSignal: Sendable, Equatable {
-    /// The host's run start: a new turn.
+    /// The host's run start: a new turn, numbered one past the clock's last.
     case runStarted
+    /// The host's run start, naming the turn by the host's own index (what
+    /// `AgentStepCheckpoint.TurnPosition.turnIndex` is stamped with). Prefer it to `runStarted`: the
+    /// number survives an app restart and a move, where a counter local to the clock would restart
+    /// at 0 and collide with the turns already in the chain.
+    case turnStarted(turnIndex: Int)
     case toolCallStarted(toolCallID: String, toolName: String?)
     case toolResult(toolCallID: String, isError: Bool)
     case stepStarted(StepStarted)

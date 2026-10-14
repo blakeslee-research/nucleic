@@ -25,6 +25,13 @@ public typealias TransferSourceStepCheckpointProvider =
 public typealias TransferSourceStepHandoffProvider =
     @Sendable (TransferSourceLease) async throws -> TransferStepHandoff?
 
+/// Source-side hook for the session's trace (C3 N6): asked once the lease is held and any step
+/// handoff has paused the agent, it seals the open trace segment and returns the chain's head, which
+/// rides on the offer. It never throws and answers nil when it cannot (no trace, or past its own
+/// bound), so a move never waits on the trace: the destination then starts a new chain.
+public typealias TransferSourceTraceHandoffProvider =
+    @Sendable (TransferSourceLease) async -> HydrangeaHead?
+
 /// The source-side transfer engine. App-owned state crosses this actor only as an acquired DTO
 /// lease; persistence and git operations use DTO-only ports.
 public actor SessionTransferCoordinator {
@@ -69,6 +76,7 @@ public actor SessionTransferCoordinator {
     /// other Mac, so the engine stops holding the project's transfer lane here.
     private let onTombstoned: (@Sendable () async -> Void)?
     private let stepHandoff: TransferSourceStepHandoffProvider?
+    private let traceHandoff: TransferSourceTraceHandoffProvider?
     private var package: SessionHydrangeaCopy?
     private var lease: TransferSourceLease?
     private var tombstonedAt: Date?
@@ -88,12 +96,14 @@ public actor SessionTransferCoordinator {
         repository: any HydrangeaTransferRepository, config: Config = Config(),
         onTombstoned: (@Sendable () async -> Void)? = nil,
         stepCheckpoint: TransferSourceStepCheckpointProvider? = nil,
-        stepHandoff: TransferSourceStepHandoffProvider? = nil
+        stepHandoff: TransferSourceStepHandoffProvider? = nil,
+        traceHandoff: TransferSourceTraceHandoffProvider? = nil
     ) {
         self.request = request; self.transferID = transferID; self.payloadDelegate = payloadDelegate
         self.channel = channel; self.persistence = persistence; self.repository = repository
         self.config = config; self.onTombstoned = onTombstoned
         self.stepHandoff = Self.handoffProvider(stepHandoff, stepCheckpoint)
+        self.traceHandoff = traceHandoff
     }
 
     /// One hook from either form: the step-handoff provider wins, and a checkpoint-only provider
@@ -156,10 +166,12 @@ public actor SessionTransferCoordinator {
             // pauses the agent here (B2), so the copy below reads the transcripts and the branch
             // the pause left behind, and a hook that throws restores the session unmoved.
             let handoff = try await stepHandoff?(acquired)
+            // The trace is sealed after the pause, so its head covers everything the move carries.
+            let traceHead = await traceHandoff?(acquired)
             package = try SessionHydrangeaCopy.prepare(
                 lease: acquired, repository: repository, evacuation: request.evacuation,
                 stepCheckpoint: handoff?.checkpoint,
-                extraPayloads: handoff?.extraPayloads ?? [])
+                extraPayloads: handoff?.extraPayloads ?? [], traceHead: traceHead)
             let completion = try await drive(now: now)
             await payloadDelegate.releaseTransferSourceLease(TransferSourceLeaseRelease(
                 leaseID: acquired.leaseID, transferID: transferID, sessionID: request.sessionID,

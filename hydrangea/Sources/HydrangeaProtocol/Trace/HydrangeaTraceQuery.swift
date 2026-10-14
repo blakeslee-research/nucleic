@@ -11,6 +11,10 @@ public struct HydrangeaTraceQuery: Sendable, Hashable, Codable {
 
     public let sessionID: SessionID
     public let turns: ClosedRange<Int>?
+    /// Host-observed time window, in `atMs` (inclusive on both ends). Display time, not order: a
+    /// viewer pages by cursor and filters by time.
+    public let fromMs: UInt64?
+    public let toMs: UInt64?
     /// Also matches events whose `overlaps` contains the step.
     public let step: HydrangeaTraceStepKey?
     public let kinds: Set<String>?
@@ -34,10 +38,13 @@ public struct HydrangeaTraceQuery: Sendable, Hashable, Codable {
         kinds: Set<String>? = nil, verdicts: Set<String>? = nil, pathPrefix: String? = nil,
         fileScopes: Set<String>? = nil, networkScopes: Set<String>? = nil,
         environments: Set<String>? = nil, roles: Set<String>? = nil, text: String? = nil,
-        after: HydrangeaTraceCursor? = nil, limit: Int = 200, order: Order = .ascending
+        after: HydrangeaTraceCursor? = nil, limit: Int = 200, order: Order = .ascending,
+        fromMs: UInt64? = nil, toMs: UInt64? = nil
     ) {
         self.sessionID = sessionID
         self.turns = turns
+        self.fromMs = fromMs
+        self.toMs = toMs
         self.step = step
         self.kinds = kinds
         self.verdicts = verdicts

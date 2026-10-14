@@ -396,14 +396,31 @@ public struct HydrangeaGateEvent: Sendable, Hashable, Identifiable {
     public let writeOperation: WriteOperation?
     /// `.connect` destination port.
     public let port: UInt32?
+    /// The kernel subject the record named (per lock identity, not per session).
+    public let subjectID: UInt64
+    /// The acting task's cgroup, which is per exec; nil when the kernel did not name one. The trace
+    /// (C3 §2.3) uses it to tell sessions that share a subject apart.
+    public let cgroupID: UInt64?
+    /// The container VM generation `seq` belongs to; empty when not known. A restart resets `seq`,
+    /// so the trace keys its dedup on this too.
+    public let generationID: String
+    /// The kernel ring's cumulative drop counter as of this record: a jump between records means
+    /// events were lost in the guest.
+    public let guestDropped: UInt64
 
     public var id: String { "\(containerID)#\(seq)" }
 
     public init(
         containerID: String, sessionID: SessionID?, kind: Kind, target: String, verdict: Verdict,
         timestamp: Date, seq: UInt64, pid: UInt32, command: String,
-        writeOperation: WriteOperation? = nil, port: UInt32? = nil
+        writeOperation: WriteOperation? = nil, port: UInt32? = nil,
+        subjectID: UInt64 = 0, cgroupID: UInt64? = nil, generationID: String = "",
+        guestDropped: UInt64 = 0
     ) {
+        self.subjectID = subjectID
+        self.cgroupID = cgroupID
+        self.generationID = generationID
+        self.guestDropped = guestDropped
         self.containerID = containerID
         self.sessionID = sessionID
         self.kind = kind
@@ -419,7 +436,8 @@ public struct HydrangeaGateEvent: Sendable, Hashable, Identifiable {
 
     /// Attribute and type one raw guest event.
     public init(
-        raw: HydrangeaGateRawEvent, containerID: String, session: SessionID?, at timestamp: Date
+        raw: HydrangeaGateRawEvent, containerID: String, session: SessionID?, at timestamp: Date,
+        generationID: String = ""
     ) {
         let kind: Kind
         switch raw.kind {
@@ -440,7 +458,9 @@ public struct HydrangeaGateEvent: Sendable, Hashable, Identifiable {
             containerID: containerID, sessionID: session, kind: kind, target: raw.path,
             verdict: verdict, timestamp: timestamp, seq: raw.seq, pid: raw.pid, command: raw.comm,
             writeOperation: kind == .write ? WriteOperation(rawValue: raw.aux) : nil,
-            port: kind == .connect ? raw.aux : nil)
+            port: kind == .connect ? raw.aux : nil,
+            subjectID: raw.subjectID, cgroupID: raw.cgroupID == 0 ? nil : raw.cgroupID,
+            generationID: generationID, guestDropped: raw.dropped)
     }
 }
 

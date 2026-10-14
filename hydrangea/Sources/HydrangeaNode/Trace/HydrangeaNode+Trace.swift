@@ -16,6 +16,26 @@ final class HydrangeaNodeTraceAnnouncer: @unchecked Sendable {
     }
 }
 
+/// The transfer engine's hooks into the trace (N6). The engine is built before the trace, so its
+/// closures hold this bridge, which is pointed at the trace once the node has built it.
+final class HydrangeaNodeTraceTransferBridge: @unchecked Sendable {
+    private let lock = NSLock()
+    private var trace: HydrangeaNodeTrace?
+
+    func bind(_ trace: HydrangeaNodeTrace) { lock.withLock { self.trace = trace } }
+
+    /// The head to put on a transfer offer: nil when unbound or the seal failed or ran long.
+    func handoff(sessionID: SessionID) async -> HydrangeaHead? {
+        guard let trace = lock.withLock({ self.trace }) else { return nil }
+        return await trace.handoffHead(sessionID: sessionID)
+    }
+
+    func adopt(_ head: HydrangeaHead, sessionID: SessionID) async {
+        guard let trace = lock.withLock({ self.trace }) else { return }
+        await trace.adoptTransferredHead(head, sessionID: sessionID)
+    }
+}
+
 extension HydrangeaNode {
     /// Pushes a trace head this host sealed to connected peers (every connection drops it for a peer
     /// without `canServeHydrangeaTrace`). Deliberately not a `headAdvanced` event: trace heads move

@@ -1,6 +1,6 @@
 # Hydrangea C3: the trace model
 
-Status: **plan, 2026-10-13; T1–T3 and N1 landed 2026-10-14 (uncommitted).** Implementation plan for item C3 of
+Status: **plan, 2026-10-13; T1–T3, N1–N6, A1 and A2 landed 2026-10-14 (N2–N4 are committed as 4c017d583; the rest is uncommitted). Open: A3 (gate projection for evidence), A4 (the viewer), A5, A6 and G1.** Implementation plan for item C3 of
 [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md):
 
 > `HydrangeaTrace` events: agent step, shell command (`hydrashell-observe`), process exec, file
@@ -661,6 +661,62 @@ cheap.
 - counts by kind;
 - flags: `refusal`, `network`, `outsideWorktreeWrite`, `credentialRead`, `gap`.
 
+**As built (N5, 2026-10-14).** Everything below is `public`, `Sendable`, and plain value types, so a
+SwiftUI model can hold the results directly. Every method is `async` on the actor and `throws`
+only `HydrangeaTraceQueryError.keyMissing(projectUUID)` (this host holds the chain but not the
+project key). A session this host has no chain for answers empty, not an error.
+
+```swift
+extension HydrangeaNodeTrace {                       // node.trace
+    func query(_: HydrangeaTraceQuery) async throws -> HydrangeaTracePage
+    func steps(sessionID:, turn: Int? = nil) async throws -> [HydrangeaTraceStepIndexEntry]
+    func stepSlice(sessionID:, turn:, step:) async throws -> HydrangeaTraceStepSlice
+    func stepSummary(sessionID:, turn:, step:) async throws -> HydrangeaTraceStepSummary
+    func coverage(sessionID:) async throws -> [HydrangeaTraceEnvironmentCoverage]
+    func overview(sessionID:) async throws -> HydrangeaTraceOverview      // one call for a whole screen
+    func liveEvents(sessionID:) -> AsyncStream<[HydrangeaTraceEvent]>     // newest 64 batches buffered
+    func legacyImportComplete(sessionID:) async -> Bool                   // the dual-read switch
+}
+```
+
+- **Paging.** `HydrangeaTraceQuery(sessionID:…, after: cursor, limit:, order:)` returns up to `limit`
+  (clamped 1…1,000, default 200) events and a `nextCursor` (the last event returned) only when more
+  match. Pass it back as `after`. A cursor is an event's `(generation, seq)`, so paging is stable
+  across seals, compaction and new events; a descending query is the "newest first" view.
+- **Time window.** `fromMs`/`toMs` (inclusive, on `atMs`) were added to the query for this slice. The
+  query is not in the trace corpus, so the fixtures are unchanged.
+- **Filters** (all nil/empty = match everything; the rest must all hold): `turns`, `step` (also matches
+  `overlaps`), `kinds` (body `type` strings), `verdicts`, `environments`, `roles` (an event with no
+  process counts as `unknown`), `pathPrefix` (componentwise over `fileWrite.path`,
+  `credentialRead.path`, `processExec.path` and `shellCommand.cwd`), `text` (case-insensitive
+  substring of argv, a path, a hostname or an address). `fileScopes`/`networkScopes` *select*: when
+  either is set only `fileWrite`/`networkConnect` events whose scope is listed match, so
+  `fileScopes: ["sharedMount","host","unknown"]` is "writes outside the worktree".
+- **`gaps` on a page** are the `gap` events whose cursor falls inside the page's span, or whose
+  stated time range overlaps the page's time span, whether or not the filter matched them. A viewer
+  draws gaps from this list, not from `events`.
+- **Order.** The reader sorts by cursor, so a legacy import (generation 0, sealed after the live
+  events it predates) sorts first. A segment this build cannot read (a newer `traceFormat`) shows as
+  one `gap(newerFormat)` event, `seq` 0, in its manifest's generation; `overview.unreadableSegments`
+  counts them.
+- **Completeness** (`overview.completeness`, and what `stepSummary` judges by). A host that is
+  producing the session holds everything it received: `liveThrough(now)`. A replica holds what was
+  sealed: `sealedThrough(cursor)`, so an interrupted step reads `unknown` there (§4.3).
+  `overview.live` says which. A replica reads the segments replication delivered to its own trace
+  root, decrypting with the project key.
+- **Dual-read.** Read the trace when `legacyImportComplete(sessionID:)` (or
+  `overview.legacyImportComplete`) is true; otherwise read `nash_event`. `AppStore` does this inside
+  `HydrashellEventLog.hydrate` through `hydrationSource` (A2), so a viewer that goes through the log
+  needs nothing.
+- **Live tail.** Take `liveEvents` *first*, then `query` for the history, and drop any streamed event
+  at or below the query's newest cursor. It yields only for a session this host produces, in the
+  order recorded, and ends when the consumer stops iterating. The older one-shot
+  `tail(sessionID:) -> HydrangeaTraceTail?` (unsealed events plus `liveThroughMs`) is unchanged.
+- **Cost.** Decoded segments are cached by manifest ID and the merged chain by head manifest ID, so a
+  seal costs one segment decode on the next read. The `index.json` sidecar of the original design is
+  **not built**: `steps()` and `overview()` fold the cached events, which is cheap enough for a
+  64 MiB cap. Build the sidecar only if profiling on a real long session says otherwise.
+
 **No new mesh verb in v1.**
 - The owner's viewer reads locally.
 - A remote viewer of a live session uses the existing live view (`ShellViewProducer`). The app
@@ -1090,8 +1146,14 @@ observable at any moment.
   - **Retention.** The eviction pass and `evictOrphanProjectStores` drop the trace root's project
     directory too. The GC pass runs the trace root's orphan collection over its own heads.
   - **The capability.** `PeerClient.Config` advertises `canServeHydrangeaTrace` from this slice on.
-  - **Open.** The main runtime's own cap admission and storage snapshot still count only the main
-    root. That needs a `HydrangeaService` change.
+  - **Open (closed 2026-10-14).** The main runtime's own cap admission and storage snapshot counted
+    only the main root. `HydrangeaService.setAuxiliaryUsage` now registers the trace root's strict
+    usage (installed by the durability box when the service is created), and the budget, the cap
+    admission and the storage snapshot all read `strictCombinedUsage()`: the two roots' bytes
+    summed per project, so the main root's holding-ledger allow-list decides what counts (an
+    owner's trace bytes are exempt like its other bytes; a mirrored project's count). The trace
+    root is best-effort: an unreadable root adds nothing and never fails the main store's strict
+    read. Tests: `HydrangeaServiceAccountingTests`.
   - **Tests.** `HydrangeaTraceReplicationTests`: R=2 replication and pushes, trace heads landing only
     in `hydrangea-trace/`, the replica set, the shared cap, eviction, and head reuse.
     `HydrangeaTraceCapabilityTests` covers the flag. A peer without the capability is
@@ -1138,6 +1200,19 @@ observable at any moment.
   - paging is stable across seals;
   - a replica with the key answers from fetched segments, and one without it answers `keyMissing`;
   - `stepSummary` matches the summarizer on the same events.
+- **[x] Landed 2026-10-14 (uncommitted).** The API is under §4.1, "As built". Where it differs from
+  the plan:
+  - **Files.** The pure half is `HydrangeaTrace/HydrangeaTraceQueryEngine.swift` (filters, paging,
+    gaps, the coverage fold); the node half is `HydrangeaNode/Trace/HydrangeaNodeTraceQuery.swift`
+    and `HydrangeaTraceChainReader.swift` (the LRU), not one `HydrangeaNodeTraceQuery.swift`.
+  - **Additive DTO field.** `HydrangeaTraceQuery.fromMs`/`toMs` (the by-time-window query).
+  - **`tail` stays as N2 left it** (a one-shot `HydrangeaTraceTail`); the stream is `liveEvents`.
+  - **No `index.json` sidecar** (see "Cost" in §4.1).
+  - **`overview(sessionID:)`** is new: one call for the step index, coverage, completeness, counts,
+    `legacyImportComplete` and `live`.
+  - **Tests.** `HydrangeaTraceQueryEngineTests` (12, the pure half) and `HydrangeaNodeTraceQueryTests`
+    (10): every filter, paging across a seal, a replica with and without the key, a newer-format
+    segment, `stepSummary` equal to the summarizer, and the live stream.
 
 **N6. Moves carry the trace head.**
 - Depends on N2.
@@ -1150,6 +1225,39 @@ observable at any moment.
   - an older offer decodes;
   - the destination's first trace manifest names the source's head as its parent;
   - a destination without the capability starts a new chain with `gap(ownerChange)`.
+- **[x] Landed 2026-10-14 (uncommitted).**
+  - **Wire.** `TransferOffer.traceHead: HydrangeaHead?` follows the `stepCheckpoint` pattern: default
+    nil, encoded only when present, a malformed value drops only itself. An offer without it
+    encodes to the bytes it always did; both `protocol-abi` corpora are untouched.
+  - **Source.** `SessionTransferCoordinator` takes an optional `traceHandoff` (a
+    `TransferSourceTraceHandoffProvider`). It runs once the lease is held and any step handoff has
+    paused the agent, and before the copy is prepared, so the head covers everything the move
+    carries. The node's closure is `HydrangeaNodeTrace.handoffHead`: it seals what is open
+    (retrying while another seal is in flight) and answers the head, bounded to 3 s on the node's
+    clock; on a timeout or any failure it answers nil and the move goes ahead with no head. A
+    session with no open producer answers the head already held, if any.
+  - **Destination.** The engine remembers the head of each accepted offer and calls `traceAdopt`
+    only when the move **commits** (a cancelled or repeated one adopts nothing). The node records
+    it; the next time the producer opens the session under the raised generation, the first
+    manifest names that head as its parent. The parent need not be held yet (the chain reads as far
+    as it goes until replication delivers the rest). No `ownerChange` gap in that case: the source
+    sealed the head after the agent paused, so nothing after it is missing.
+  - **No head.** The new chain opens with `gap(ownerChange)` when the session's generation is above
+    the baseline (1) and nothing of its chain is held or offered. With an older head held (replicated
+    ahead) it keeps N2's takeover gap, which records the time the held chain reaches.
+  - **Turn numbers (found while doing A1).** The step clock numbered turns from 0 per process, so a
+    restart, or a move, would have restarted at 0 and collided with turns already in the chain.
+    `HydrangeaTraceAgentSignal.turnStarted(turnIndex:)` (additive) carries the host's own index (what
+    `AgentStepCheckpoint.TurnPosition.turnIndex` is stamped with), and the app uses it, including on
+    a mid-turn resume, so a continued turn keeps its number.
+  - **Files.** `TransferMessages.swift` (the field only), `SessionCopy.swift`,
+    `SessionTransferCoordinator.swift` (the provider type, one init parameter and one call),
+    `HydrangeaTransferEngine.swift` (two optional dependencies, two call sites),
+    `HydrangeaTransferDTOs.swift` was not needed. `HydrangeaNode.swift` builds the engine before the
+    trace, so its closures go through a small bridge bound to the trace beside
+    `traceAnnouncer.bind(self)`.
+  - **Tests.** `TraceHeadTransferTests` (6), `HydrangeaNodeTraceTransferTests` (7), an appended
+    `HydrangeaTransferDTOCodingTests` case, and a correlator test for `turnStarted(turnIndex:)`.
 
 ### Wave 3: the app (pre-C1, macOS VM)
 
@@ -1169,6 +1277,30 @@ observable at any moment.
   - a fake-gate container session produces a trace with correct step placement;
   - sink drops become gaps;
   - nothing on the main actor waits on the node.
+- **[x] Landed 2026-10-14 (uncommitted); the gate and shell halves came with N2–N3.** The rest:
+  - **Gate fields.** `HydrangeaGateEvent` now carries `subjectID`, `cgroupID` (nil when the kernel
+    named none), `generationID` (the container VM generation its `seq` belongs to) and
+    `guestDropped` (the ring's cumulative drop counter), all defaulted so every existing
+    construction compiles unchanged and `id` is unchanged. `HydrangeaGateCoordinator.deliver` passes
+    the generation it already had. The kernel observation is now one per (container, generation),
+    so a VM restart, which reuses `seq`, is not read as a redelivery, and a jump in the counter
+    becomes `gap(kernelRing)`.
+  - **Agent events.** `SessionController.ingest` hands each canonical `toolCallStarted`,
+    `toolResult`, `stepStarted`, `stepCompleted` and `runFinished` to `SessionTraceTap`, a
+    process-wide listener the app installs only while the trace is on (a private turn's events are
+    never forwarded). `turnCompleted` is deliberately not forwarded: the clock ends the turn on
+    either, and forwarding both would record the turn's end twice. A run's start (`consume`, and a
+    mid-turn resume) emits `turnStarted(turnIndex:)` with the host's own index. A4's step marks
+    reach the correlator the moment a backend emits them behind `Configuration.stepBoundaries`;
+    until then the tool-call clock runs.
+  - **Owner decision, 2026-10-14.** `Configuration.traceEnabled` stays **off by default** until the
+    query surface and the trace viewer land. Replication of other hosts' chains runs regardless of
+    it. The `hydrangeaTraceEnabled` user default turns recording on for dogfood; every app tap
+    (shell, gate, agent) and the viewer's dual-read install only while it is on.
+  - **Tests.** `TraceIngestWiringTests` (now 16, Darwin, passing): the gate fields from a raw event,
+    the kernel observation split by generation, the signal mapping, the tap.
+  - **Not in the app yet:** the status-change feed (`environment` observations) and `agentPid`
+    belong to A3.
 
 **A2. The legacy source and dual-read.**
 - Depends on N4.
@@ -1179,6 +1311,30 @@ observable at any moment.
   - real-GRDB round-trip tests (Darwin) import a seeded `nash_event` and read it back through the
     node;
   - `buildrun:` rows stay in GRDB only.
+- **[x] Landed 2026-10-14 (uncommitted); the GRDB reader and its round trip came with N4.** The
+  dual-read:
+  - **Seam.** `HydrashellEventLog.hydrationSource` (nil by default) is where `hydrate` reads
+    previous runs; with it nil `hydrate` is byte-for-byte what it was. Writes and deletes are
+    unchanged: `nash_event` keeps its dual-writes.
+  - **Decorator.** `HydrangeaTraceHydrationStore` (installed by `AppStore` only while the trace is
+    on) serves a session from the trace once `legacyImportComplete` is true, and from the durable
+    store until then or when the trace cannot be read (no project key here). It serves only events
+    observed before this launch, because the trace also holds this launch's rows (they were
+    ingested live) and the viewer's ring already has those.
+  - **Rows.** A trace event becomes a viewer row through the live projection
+    (`HydrashellEventLog.project` / `projectKernelGate`), so a restored row renders exactly as the
+    live one did. Agent steps, environment changes, resolver answers and gaps other than a shell's
+    dropped batch have no row and are skipped. A kernel `mount` row (kept by the import as an
+    unknown `legacyKernel` body) comes back as a `mount` row.
+  - **Not exact:** the viewer's environment label is rebuilt from the environment id, not stored in
+    the trace, and a preview is the trace's 4 KiB cut, not the table's 64 KB.
+  - **Tests.** `TraceIngestWiringTests` (Darwin, passing): hydrate unchanged with no source,
+    fallback while the import is incomplete, trace-first after it, and the event→row mapping.
+  - **Darwin status (verified 2026-10-14).** The whole shared tree, copied to the macOS VM's local
+    disk, built with `swift build --build-tests`, and
+    `swift test --filter 'TraceIngestWiring|HydrashellEventLog|HydrangeaGate|AppStoreHydrangea|Hydrate'`
+    passed: 113 tests in 10 suites, including all 8 new `TraceIngestWiringTests` cases. (An earlier
+    attempt that day found the VM at its concurrent-VM cap on seven tries.)
 
 **A3. Gate projection for evidence.**
 - Depends on A1.

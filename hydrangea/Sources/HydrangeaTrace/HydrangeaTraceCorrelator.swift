@@ -65,6 +65,11 @@ public struct HydrangeaTraceStepClock: Sendable, Equatable {
             return (turn, Self.ref(phase: .beforeFirstStep, basis: .none),
                     HydrangeaTraceAgentStep(phase: .known(.turnStarted)))
 
+        case .turnStarted(let turnIndex):
+            startTurn(index: turnIndex)
+            return (turn, Self.ref(phase: .beforeFirstStep, basis: .none),
+                    HydrangeaTraceAgentStep(phase: .known(.turnStarted)))
+
         case .stepStarted(let marker):
             ensureTurn()
             a4 = true
@@ -216,9 +221,9 @@ public struct HydrangeaTraceStepClock: Sendable, Equatable {
 
     // MARK: Internals
 
-    private mutating func startTurn() {
+    private mutating func startTurn(index: Int? = nil) {
         for index in open.keys { open[index] = nil }
-        turn = (turn ?? -1) + 1
+        turn = index ?? (turn ?? -1) + 1
         inTurn = true
         turnEndedAtMs = nil
         callSteps = [:]

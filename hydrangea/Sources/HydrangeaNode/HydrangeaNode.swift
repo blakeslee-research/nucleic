@@ -85,6 +85,7 @@ public actor HydrangeaNode {
     /// seam through the durability box, whatever `traceEnabled` says.
     public nonisolated let traceReplication: HydrangeaNodeTraceReplication
     let traceAnnouncer: HydrangeaNodeTraceAnnouncer
+    let traceTransferBridge: HydrangeaNodeTraceTransferBridge
 
     /// Installed when the host has its identity and persistence ports. The monitor exposes its
     /// own typed event stream for app consumers, without changing the facade event enum.
@@ -273,6 +274,10 @@ public actor HydrangeaNode {
             HydrangeaDrillController(options: $0, clock: dependencies.clock)
         }
         self.drills = drills
+        // C3 N6: the engine is built before the trace, so its trace hooks go through a bridge that
+        // is bound to the trace once it exists (beside `traceAnnouncer.bind(self)` below).
+        let traceTransfer = HydrangeaNodeTraceTransferBridge()
+        self.traceTransferBridge = traceTransfer
         self.transferEngine = HydrangeaTransferEngine(dependencies: .init(
             payloadDelegate: HydrangeaNodeStepHandoffPayloads.wrap(
                 delegates.transferPayloads, stepHandoff: delegates.effectiveStepHandoff),
@@ -313,7 +318,13 @@ public actor HydrangeaNode {
                 return nil
             },
             stagingRoot: dependencies.transferStagingRoot,
-            now: dependencies.clock.now))
+            now: dependencies.clock.now,
+            traceHandoff: { [traceTransfer] lease in
+                await traceTransfer.handoff(sessionID: lease.record.sessionID)
+            },
+            traceAdopt: { [traceTransfer] sessionID, head in
+                await traceTransfer.adopt(head, sessionID: sessionID)
+            }))
         self.durabilityPort = HydrangeaNodeDurabilityPort(
             runtimeBox: durabilityRuntimeBox)
         // C3: one trace store (the `hydrangea-trace/` sibling root), shared by the producer and the
@@ -379,6 +390,7 @@ public actor HydrangeaNode {
         // The trace announces through the node once it exists, and starts now so a crash's journals
         // seal and the legacy import runs at launch (both no-ops while the trace is off).
         traceAnnouncer.bind(self)
+        traceTransferBridge.bind(trace)
         trace.startIfNeeded()
     }
 

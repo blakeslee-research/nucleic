@@ -254,6 +254,12 @@ public actor HydrangeaNodeTraceReplication {
             project: projectUUID, mode: mode == .full ? .orphanOnly : mode, now: now)
     }
 
+    /// The trace root's strict usage by project, for the service to count with its own store's;
+    /// nil when it cannot be read.
+    public func strictUsage() async -> HydrangeaStoreTotalUsage? {
+        try? await store.shards.strictTotalUsage()
+    }
+
     /// Bytes the trace root holds (accounting counts both roots).
     public func usageBytes() async -> UInt64 {
         (try? await store.shards.strictTotalUsage().bytesTotal) ?? 0

@@ -73,4 +73,25 @@ import HydrangeaCore
                 TransferSourceReleaseOutcome.self, from: Data(json.utf8)) == outcome)
         }
     }
+
+    @Test func offerTraceHeadIsAdditiveAndOmittedWhenNil() throws {
+        let offer = TransferOffer(
+            transferID: "t", record: SessionTransferRecord(
+                sessionID: SessionID(rawValue: "s"), backend: .claudeCode, backendSessionID: nil,
+                title: "Old", branch: "nucleic/old", baseSHA: "base", model: nil, effort: nil,
+                lastSeq: 0, createdAt: now),
+            project: ProjectDescriptor(
+                projectID: ProjectID(rawValue: "p"), name: "p", rootCommitSHA: nil,
+                normalizedRemote: nil, defaultBranch: "main"),
+            transcriptHeaderVersion: 1, availableBaseSHAs: [], knownItems: [])
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
+        let bytes = try encoder.encode(offer)
+        #expect(!String(decoding: bytes, as: UTF8.self).contains("traceHead"))
+        // An offer from a build that predates the field decodes, and re-encodes to the same bytes.
+        let decoded = try decoder.decode(TransferOffer.self, from: bytes)
+        #expect(decoded == offer && decoded.traceHead == nil)
+        #expect(try encoder.encode(decoded) == bytes)
+    }
 }

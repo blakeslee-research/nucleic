@@ -119,8 +119,15 @@ public actor HydrangeaTraceProducer {
     /// Starts producing for a session this host owns under `generation`. Recovers the journal (and
     /// seals what it held), repairs a head advance a crash interrupted, and on a takeover records
     /// the `ownerChange` gap. Idempotent for a session already open under the same generation.
+    ///
+    /// `adopting` is the trace head a move carried (C3 N6): the source sealed it inside its lease, so
+    /// when it is newer than any head held here the first manifest names it as its parent, without
+    /// `ownerChange` (nothing after it is missing) and without the parent being held yet; it is
+    /// fetched lazily. A head for another stream or session, or from this generation or a later one,
+    /// is ignored.
     public func open(
-        sessionID: SessionID, project: HydrangeaManifest.ProjectRef, generation: UInt64
+        sessionID: SessionID, project: HydrangeaManifest.ProjectRef, generation: UInt64,
+        adopting adopted: HydrangeaHead? = nil
     ) async throws {
         if let open = sessions[sessionID], open.generation == generation { return }
         let journal = try HydrangeaTraceJournal(
@@ -133,6 +140,10 @@ public actor HydrangeaTraceProducer {
 
         var state: HydrangeaTraceJournal.State
         var ownerChangeFromMs: UInt64?
+        /// Nothing of the session's earlier chain is held or was offered, though it has moved: the
+        /// new chain opens with `gap(ownerChange)` and no start time (N6, a destination that did
+        /// not get the source's head).
+        var predecessorUnknown = false
         if let saved = journal.readState(), saved.generation == generation {
             state = saved
             // A crash between writing the state and advancing the head: the manifest is stored.
@@ -159,14 +170,35 @@ public actor HydrangeaTraceProducer {
                 chainBytes: 0, chainManifests: 0, truncated: false)
             (state.chainBytes, state.chainManifests) = await chainSize(from: head.manifestID, project: project)
         } else {
+            let handedOver = adopted.flatMap { carried -> HydrangeaHead? in
+                guard carried.key == HydrangeaTraceStore.streamKey(
+                    projectUUID: project.uuid, sessionID: sessionID),
+                    carried.ownerGeneration < generation
+                else { return nil }
+                guard let head else { return carried }
+                return (carried.ownerGeneration, carried.snapshotSeq)
+                    >= (head.ownerGeneration, head.snapshotSeq) ? carried : nil
+            }
             state = .init(
-                generation: generation, sealedThroughSeq: 0, manifestID: head?.manifestID,
+                generation: generation, sealedThroughSeq: 0,
+                manifestID: (handedOver ?? head)?.manifestID,
                 snapshotSeq: 0, chainBytes: 0, chainManifests: 0, truncated: false)
-            if let head {
+            if let handedOver {
+                if head?.manifestID == handedOver.manifestID {
+                    (state.chainBytes, state.chainManifests) = await chainSize(
+                        from: handedOver.manifestID, project: project)
+                } else {
+                    // The parent is not held yet: count it as the chain's one known manifest.
+                    state.chainManifests = 1
+                }
+            } else if let head {
                 // Takeover: continue the held chain under the new generation.
                 ownerChangeFromMs = (try? await header(of: head, project: project))?.throughMs ?? 0
                 (state.chainBytes, state.chainManifests) = await chainSize(
                     from: head.manifestID, project: project)
+            } else if generation > 1 {
+                // The baseline owner generation is 1: a later one means the session has moved.
+                predecessorUnknown = true
             }
             try journal.writeState(state)
         }
@@ -182,7 +214,10 @@ public actor HydrangeaTraceProducer {
         session.lastEventMs = nowMs()
         sessions[sessionID] = session
 
-        if let fromMs = ownerChangeFromMs {
+        if predecessorUnknown {
+            _ = try await record([gapEvent(
+                sessionID: sessionID, reason: .ownerChange, fromMs: nil)], sessionID: sessionID)
+        } else if let fromMs = ownerChangeFromMs {
             _ = try await record([gapEvent(
                 sessionID: sessionID, reason: .ownerChange, fromMs: fromMs)], sessionID: sessionID)
         }

@@ -87,9 +87,10 @@ extension AppStore {
     /// one. A nonisolated yield: nothing here waits on the node, and it is a no-op while the trace
     /// is off.
     ///
-    /// Until the event carries the container's VM generation and cgroup (task A1), the generation is
-    /// empty and the record's cumulative `dropped` is unknown (0); the node's dedup keys on more than
-    /// the guest `seq` so a VM restart is not read as a redelivery.
+    /// Each record carries the kernel subject, the exec's cgroup, the container VM generation its
+    /// `seq` belongs to, and the ring's cumulative drop counter (C3 A1), so the node can tell a VM
+    /// restart from a redelivery, separate sessions that share a subject, and turn a jump in the
+    /// counter into a `kernelRing` gap. A batch that spans two generations is two observations.
     func feedHydrangeaTrace(gateEvents events: [HydrangeaGateEvent]) {
         guard let trace = hydrangeaNode?.trace, trace.configuration.enabled else { return }
         var observations: [HydrangeaTraceObservation] = []
@@ -99,28 +100,38 @@ extension AppStore {
                 sessionIDs: [], source: .kernel, reason: .deliverySink, count: shed,
                 atMs: Self.hydrangeaTraceMs(now())))
         }
-        var byContainer: [String: [HydrangeaGateEvent]] = [:]
-        var order: [String] = []
+        observations += Self.hydrangeaTraceKernelObservations(events, fallbackNow: now())
+        trace.ingest(observations)
+    }
+
+    /// One `kernel` observation per (container, VM generation), in first-seen order.
+    nonisolated static func hydrangeaTraceKernelObservations(
+        _ events: [HydrangeaGateEvent], fallbackNow: Date
+    ) -> [HydrangeaTraceObservation] {
+        struct Key: Hashable { let container: String; let generation: String }
+        var grouped: [Key: [HydrangeaGateEvent]] = [:]
+        var order: [Key] = []
         for event in events {
-            if byContainer[event.containerID] == nil { order.append(event.containerID) }
-            byContainer[event.containerID, default: []].append(event)
+            let key = Key(container: event.containerID, generation: event.generationID)
+            if grouped[key] == nil { order.append(key) }
+            grouped[key, default: []].append(event)
         }
-        for container in order {
-            let batch = byContainer[container] ?? []
+        return order.map { key -> HydrangeaTraceObservation in
+            let batch = grouped[key] ?? []
             let records = batch.map { event in
                 HydrangeaTraceKernelRecord(
-                    seq: event.seq, subjectID: 0, cgroupID: nil, dropped: 0, pid: event.pid,
-                    type: Self.hydrangeaTraceRecordType(event.kind),
+                    seq: event.seq, subjectID: event.subjectID, cgroupID: event.cgroupID,
+                    dropped: event.guestDropped, pid: event.pid,
+                    type: hydrangeaTraceRecordType(event.kind),
                     action: event.verdict.rawValue,
                     aux: event.writeOperation?.rawValue ?? event.port ?? 0,
                     comm: event.command, path: event.target,
                     sessions: event.sessionID.map { [$0] } ?? [])
             }
-            observations.append(.kernel(
-                container: container, generation: "", records: records,
-                atMs: Self.hydrangeaTraceMs(batch.last?.timestamp ?? now())))
+            return .kernel(
+                container: key.container, generation: key.generation, records: records,
+                atMs: hydrangeaTraceMs(batch.last?.timestamp ?? fallbackNow))
         }
-        trace.ingest(observations)
     }
 
     nonisolated static func hydrangeaTraceRecordType(

@@ -399,7 +399,9 @@ public actor HydrangeaGateCoordinator {
             containers[name]?.guestDropped = maxDropped
         }
         sink.yield(raw.map {
-            HydrangeaGateEvent(raw: $0, containerID: logical, session: subjects[$0.subjectID], at: now)
+            HydrangeaGateEvent(
+                raw: $0, containerID: logical, session: subjects[$0.subjectID], at: now,
+                generationID: generation)
         })
     }
 

@@ -727,6 +727,11 @@ public struct TransferOffer: Sendable, Codable, Equatable {
     /// continue the same turn (platform plan B2). Encoded only when non-nil; a malformed value
     /// drops only this field and the destination does a quiescent import.
     public let stepCheckpoint: AgentStepCheckpoint?
+    /// Additive (C3 N6): the session's trace head, sealed inside the source lease. The destination
+    /// continues the trace chain from it and fetches the parent lazily. Encoded only when non-nil;
+    /// a malformed value drops only this field, and an older (or trace-less) destination starts a
+    /// new chain that opens with `gap(ownerChange)`.
+    public let traceHead: HydrangeaHead?
 
     public init(
         transferID: String, formatVersion: Int = SessionTransferFormat.version,
@@ -735,7 +740,8 @@ public struct TransferOffer: Sendable, Codable, Equatable {
         knownItems: [TransferItemDescriptor],
         backendPayloadItems: [TransferBackendPayloadDescriptor] = [],
         evacuation: HydrangeaEvacuationContext? = nil,
-        stepCheckpoint: AgentStepCheckpoint? = nil
+        stepCheckpoint: AgentStepCheckpoint? = nil,
+        traceHead: HydrangeaHead? = nil
     ) {
         self.transferID = transferID
         self.formatVersion = formatVersion
@@ -747,11 +753,13 @@ public struct TransferOffer: Sendable, Codable, Equatable {
         self.backendPayloadItems = backendPayloadItems
         self.evacuation = evacuation
         self.stepCheckpoint = stepCheckpoint
+        self.traceHead = traceHead
     }
 
     private enum CodingKeys: String, CodingKey {
         case transferID, formatVersion, record, project, transcriptHeaderVersion
         case availableBaseSHAs, knownItems, backendPayloadItems, evacuation, stepCheckpoint
+        case traceHead
     }
 
     public init(from decoder: Decoder) throws {
@@ -767,6 +775,7 @@ public struct TransferOffer: Sendable, Codable, Equatable {
             try c.decodeIfPresent([TransferBackendPayloadDescriptor].self, forKey: .backendPayloadItems) ?? []
         evacuation = (try? c.decodeIfPresent(HydrangeaEvacuationContext.self, forKey: .evacuation)) ?? nil
         stepCheckpoint = (try? c.decodeIfPresent(AgentStepCheckpoint.self, forKey: .stepCheckpoint)) ?? nil
+        traceHead = (try? c.decodeIfPresent(HydrangeaHead.self, forKey: .traceHead)) ?? nil
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -783,6 +792,7 @@ public struct TransferOffer: Sendable, Codable, Equatable {
         }
         try c.encodeIfPresent(evacuation, forKey: .evacuation)
         try c.encodeIfPresent(stepCheckpoint, forKey: .stepCheckpoint)
+        try c.encodeIfPresent(traceHead, forKey: .traceHead)
     }
 }
 

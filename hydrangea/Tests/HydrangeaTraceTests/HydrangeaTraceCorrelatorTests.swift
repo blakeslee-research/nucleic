@@ -44,6 +44,22 @@ import Testing
         #expect(clock.openSteps.isEmpty)
     }
 
+    /// The host names the turn: the number survives a restart (a clock that starts afresh would
+    /// restart at 0 and collide with the turns already in the chain) and a mid-turn move.
+    @Test func aTurnNamedByTheHostKeepsThatIndex() {
+        var clock = HydrangeaTraceStepClock()
+        let first = clock.apply(.turnStarted(turnIndex: 7), atMs: 0)
+        #expect(first.turn == 7 && first.body.phase == .turnStarted)
+        _ = clock.apply(Self.started(0), atMs: 10)
+        #expect(clock.place(atMs: 20).turn == 7)
+        _ = clock.apply(.turnCompleted, atMs: 30)
+        // A relative start counts on from the host's number; a named one replaces it.
+        #expect(clock.apply(.runStarted, atMs: 5_000).turn == 8)
+        #expect(clock.apply(.turnStarted(turnIndex: 12), atMs: 6_000).turn == 12)
+        // Steps restart with the turn.
+        #expect(clock.openSteps.isEmpty)
+    }
+
     @Test func toolCallsNumberStepsFromZeroWhenNoA4Markers() {
         var clock = HydrangeaTraceStepClock()
         _ = clock.apply(.runStarted, atMs: 0)

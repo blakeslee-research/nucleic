@@ -27,8 +27,10 @@ import HydrangeaTrace
 /// a `kernelRing` gap in every member session of the container, and a record from a shared subject
 /// marks a `sharedSubject` gap in the other members whose step it would have charged.
 ///
-/// **Not yet.** Resolver answers and exec bindings (G1/A5) are accepted and ignored, and the query
-/// surface (`query`, `steps`, `stepSlice`, `stepSummary`, `coverage`) is N5's.
+/// **Queries.** `query`, `steps`, `stepSlice`, `stepSummary`, `coverage`, `overview` and
+/// `liveEvents` (HydrangeaNodeTraceQuery.swift) read the sealed chain, cached, plus the open tail.
+///
+/// **Not yet.** Resolver answers and exec bindings (G1/A5) are accepted and ignored.
 public actor HydrangeaNodeTrace {
     public struct Configuration: Sendable {
         /// Off: ingest is a no-op and nothing is produced or imported. Replication of other hosts'
@@ -128,12 +130,18 @@ public actor HydrangeaNodeTrace {
     public nonisolated let configuration: Configuration
     public nonisolated let store: HydrangeaTraceStore
     public nonisolated let keyring: HydrangeaTraceKeyring
-    private nonisolated let dependencies: Dependencies
+    nonisolated let dependencies: Dependencies
     private nonisolated let stream: AsyncStream<[HydrangeaTraceObservation]>
     private nonisolated let continuation: AsyncStream<[HydrangeaTraceObservation]>.Continuation
     private nonisolated let gate = IngestGate()
+    /// The query surface's read path (``query(_:)`` and friends): the sealed chain, cached.
+    nonisolated let reader: HydrangeaTraceChainReader
+    /// Live subscribers (``liveEvents(sessionID:)``), by session.
+    var subscribers: [SessionID: [UUID: AsyncStream<[HydrangeaTraceEvent]>.Continuation]] = [:]
+    /// Heads a committed move carried, until the session opens on top of them (N6).
+    var adoptedHeads: [SessionID: HydrangeaHead] = [:]
 
-    private var producer: HydrangeaTraceProducer?
+    private(set) var producer: HydrangeaTraceProducer?
     private var correlator = HydrangeaTraceCorrelator()
     private var contexts: [SessionID: SessionContext] = [:]
     /// Sessions whose open was refused as superseded, by the generation it was refused at.
@@ -165,6 +173,7 @@ public actor HydrangeaNodeTrace {
         self.store = store
         self.keyring = keyring
         self.dependencies = dependencies
+        reader = HydrangeaTraceChainReader(store: store, keyProvider: keyring.keyProvider)
         (stream, continuation) = AsyncStream.makeStream(
             of: [HydrangeaTraceObservation].self,
             bufferingPolicy: .bufferingOldest(configuration.ingestCapacity))
@@ -260,7 +269,8 @@ public actor HydrangeaNodeTrace {
                 continue
             }
             do {
-                try await producer.record(events, sessionID: sessionID)
+                let recorded = try await producer.record(events, sessionID: sessionID)
+                publish(recorded, sessionID: sessionID)
             } catch {
                 diagnostics.lastError = String(describing: error)
             }
@@ -530,7 +540,7 @@ public actor HydrangeaNodeTrace {
 
     // MARK: Sessions
 
-    private func currentProducer() async -> HydrangeaTraceProducer? {
+    func currentProducer() async -> HydrangeaTraceProducer? {
         if let producer { return producer }
         if !keyring.isInstalled, let keys = await dependencies.resolveKeys() {
             keyring.install(keys)
@@ -571,7 +581,8 @@ public actor HydrangeaNodeTrace {
             try await producer.open(
                 sessionID: sessionID,
                 project: HydrangeaManifest.ProjectRef(uuid: context.projectUUID),
-                generation: context.generation)
+                generation: context.generation, adopting: adoptedHeads[sessionID])
+            adoptedHeads[sessionID] = nil
             contexts[sessionID] = context
             refused[sessionID] = nil
             return producer
@@ -584,7 +595,7 @@ public actor HydrangeaNodeTrace {
         }
     }
 
-    private func projectHolding(_ sessionID: SessionID) async -> UUID? {
+    func projectHolding(_ sessionID: SessionID) async -> UUID? {
         if let context = contexts[sessionID] { return context.projectUUID }
         if let context = await dependencies.resolveSession(sessionID) { return context.projectUUID }
         for project in await store.shards.knownProjects()

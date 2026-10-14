@@ -271,6 +271,10 @@ public final class HydrangeaService {
     /// Test seam only. Production leaves this nil and the service measures its own store — see
     /// ``currentUsage()``.
     private let usageProvider: (@Sendable () async -> (total: UInt64, counted: UInt64)?)?
+    /// Bytes held outside the service's own store that count against the same cap: the node's
+    /// `hydrangea-trace/` root (C3 §3.2). Per project, so the same holding-ledger allow-list
+    /// decides what counts. Nil, or an answer of nil, adds nothing.
+    private var auxiliaryUsage: (@Sendable () async -> HydrangeaStoreTotalUsage?)?
     private let volumeFreeProvider: @Sendable () -> UInt64?
     private var placementRoster: HydrangeaPlacementRosterSnapshot?
     /// The local inputs to this member's hold and admission decisions as last applied. A change
@@ -554,8 +558,32 @@ public final class HydrangeaService {
     /// honest unknown it is. It never means "nothing stored".
     private func currentUsage() async -> (total: UInt64, counted: UInt64)? {
         if let usageProvider { return await usageProvider() }
-        guard let usage = try? await store.strictTotalUsage() else { return nil }
+        guard let usage = try? await strictCombinedUsage() else { return nil }
         return (total: usage.bytesTotal, counted: await bytesCountedAgainstCap(from: usage))
+    }
+
+    /// Registers the bytes a sibling store holds, to be counted with this store's against the one
+    /// cap: admission, the budget and the storage snapshot all read the sum.
+    public func setAuxiliaryUsage(_ provider: (@Sendable () async -> HydrangeaStoreTotalUsage?)?) {
+        auxiliaryUsage = provider
+    }
+
+    /// The store's strict usage plus the auxiliary root's, project by project. The main store's
+    /// read stays strict (a failure is unknown usage); the auxiliary root is best-effort, because
+    /// an absent or unreadable trace root is not a reason to stall the main store's admissions.
+    func strictCombinedUsage() async throws -> HydrangeaStoreTotalUsage {
+        let main = try await store.strictTotalUsage()
+        guard let provider = auxiliaryUsage, let extra = await provider() else { return main }
+        func add(_ lhs: UInt64, _ rhs: UInt64) -> UInt64 {
+            let sum = lhs.addingReportingOverflow(rhs)
+            return sum.overflow ? UInt64.max : sum.partialValue
+        }
+        var byProject = main.bytesByProject
+        for (project, bytes) in extra.bytesByProject {
+            byProject[project] = add(byProject[project] ?? 0, bytes)
+        }
+        return HydrangeaStoreTotalUsage(
+            bytesTotal: add(main.bytesTotal, extra.bytesTotal), bytesByProject: byProject)
     }
 
     public func reevaluateBudget() async {
@@ -3476,7 +3504,7 @@ public final class HydrangeaService {
                 }
                 let activePolicy = await self.policy
                 do {
-                    let usage = try await store.strictTotalUsage()
+                    let usage = try await self.strictCombinedUsage()
                     let countedBytes = await self.bytesCountedAgainstCap(from: usage)
                     switch await store.reserve(
                         bytes: plan.additionalBytes, capBytes: activePolicy?.capBytes,
@@ -3803,7 +3831,7 @@ public final class HydrangeaService {
                 behind: localHeads.count - caughtUp)
         }
 
-        let strictUsage = try? await store.strictTotalUsage()
+        let strictUsage = try? await strictCombinedUsage()
         let bytesUsed = strictUsage?.bytesTotal ?? lastBudget?.bytesUsedTotal ?? 0
         let countedAgainstCap: UInt64
         if let strictUsage {

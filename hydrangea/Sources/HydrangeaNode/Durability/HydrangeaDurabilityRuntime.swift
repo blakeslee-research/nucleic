@@ -493,6 +493,12 @@ public actor HydrangeaDurabilityRuntimeBox {
         {
             await MainActor.run { service.projectMutationFence = fence }
         }
+        // C3: the trace root's bytes count against the same cap as the service's own store.
+        if let service = await installed.hydrangeaService {
+            await service.setAuxiliaryUsage { [slot = traceReplication] in
+                await slot.current?.strictUsage()
+            }
+        }
         // The recovery outcome is not discarded any more: a project recovery could neither restore
         // nor finalize still has its serving gate on, and that has to reach diagnostics.
         _ = await installed.recoverPendingEvictions()

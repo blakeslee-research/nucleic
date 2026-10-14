@@ -2,6 +2,49 @@ import Foundation
 import HydrangeaCore
 import HydrangeaContinuity
 import HydrangeaTransfer
+import HydrangeaProtocol
+
+/// The agent half of the Hydrangea trace's ingest (hydrangea/docs/HYDRANGEA_TRACE_C3_PLAN.md §3.7):
+/// the step-relevant agent events every session controller records, handed to one process-wide
+/// listener as `HydrangeaTraceAgentSignal`s. The node's trace installs the listener (AppStore) when
+/// it is enabled; with none installed `emit` costs one lock and returns. The handler runs on the
+/// controller's executor and must not block (the trace's ingest is a nonisolated yield).
+public enum SessionTraceTap {
+    public typealias Handler = @Sendable (SessionID, HydrangeaTraceAgentSignal, Date) -> Void
+
+    private final class Box: @unchecked Sendable {
+        private let lock = NSLock()
+        private var handler: Handler?
+        func set(_ handler: Handler?) { lock.withLock { self.handler = handler } }
+        func get() -> Handler? { lock.withLock { handler } }
+    }
+
+    private static let box = Box()
+
+    public static func install(_ handler: Handler?) { box.set(handler) }
+
+    static var isInstalled: Bool { box.get() != nil }
+
+    static func emit(_ sessionID: SessionID, _ signal: HydrangeaTraceAgentSignal, at: Date) {
+        box.get()?(sessionID, signal, at)
+    }
+
+    /// The signal an event contributes to the step clock, if any. `turnCompleted` is not one: the
+    /// run's `runFinished` is the lifecycle boundary and the clock ends the turn on either, so
+    /// forwarding both would record the turn's end twice.
+    static func signal(for kind: AgentEvent.Kind) -> HydrangeaTraceAgentSignal? {
+        switch kind {
+        case .toolCallStarted(let call):
+            .toolCallStarted(toolCallID: call.toolCallID, toolName: call.name)
+        case .toolResult(let result):
+            .toolResult(toolCallID: result.toolCallID, isError: result.isError)
+        case .stepStarted(let started): .stepStarted(started)
+        case .stepCompleted(let completed): .stepCompleted(completed)
+        case .runFinished: .runFinished
+        default: nil
+        }
+    }
+}
 
 /// Reads the project knowledge graph's digest, already rendered as briefing text. `nil` means the
 /// digest could not be read this turn — the caller simply omits the section rather than blocking
@@ -2294,6 +2337,10 @@ public actor SessionController {
         currentRunFinished = false
         currentRunHistoryStart = history.count
         lockWaitRecoveryActive = false
+        // The trace's turn is the host's own turn index (what a step checkpoint is stamped with).
+        if !privateRun {
+            SessionTraceTap.emit(session.id, .turnStarted(turnIndex: userTurnCount), at: now())
+        }
         runTask = Task {
             if let userChunk {
                 await ingest(synthetic(.userText(userChunk)))
@@ -3760,6 +3807,11 @@ public actor SessionController {
         currentRunFinished = false
         currentRunHistoryStart = history.count
         lockWaitRecoveryActive = false
+        // A continued turn keeps the index it was paused in, so the destination's trace carries on
+        // the source's turn rather than starting one.
+        SessionTraceTap.emit(
+            session.id, .turnStarted(turnIndex: checkpoint.turn.turnIndex ?? userTurnCount),
+            at: now())
         let (gate, opener) = AsyncStream<(any Error)?>.makeStream()
         runTask = Task {
             var opened = false
@@ -3900,6 +3952,8 @@ public actor SessionController {
             await ingest(synthetic(.error(AgentError(
                 recoverable: true, message: "The subagent was interrupted before it completed."))))
         }
+        // Read before the terminal event can end a private turn: the trace skips the whole of one.
+        let tracesThisEvent = !privateRun
         let queuedEvent = eventMarkingQueuedInterruption(incoming)
         var event = await eventMarkingLockWait(queuedEvent)
         // A private turn's non-diverted events (lifecycle, usage, errors) are recorded normally,
@@ -4040,6 +4094,10 @@ public actor SessionController {
         }
         for continuation in subscribers.values {
             continuation.yield(canonical)
+        }
+        // The trace follows the same canonical stream (a private turn's prose never gets here).
+        if tracesThisEvent, let signal = SessionTraceTap.signal(for: canonical.kind) {
+            SessionTraceTap.emit(session.id, signal, at: canonical.at)
         }
     }
 
