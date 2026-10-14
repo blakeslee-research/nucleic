@@ -605,10 +605,29 @@ actor ConnectionHandler {
             requireLiveViews()?.ack(ack)
         case .viewClose(let close):
             requireLiveViews()?.close(close)
-        // Inert until lane serving lands (HYDRANGEA_CONVERGENCE_B5_PLAN.md M1); no host advertises
-        // `canFollowLanes` yet, so no client sends these.
-        case .laneFollow, .laneAck:
-            break
+        // Live lanes (HYDRANGEA_CONVERGENCE_B5_PLAN.md §4.1). A relay connection never carries
+        // lane frames, the proactive-mirror rule: the verb is dropped without an answer. A session
+        // lane needs control scope; who may follow which subject is the bridge's call.
+        case .laneFollow(let request):
+            guard transport != .relay else { return }
+            if case .session = request.subject, grantedScope < .control {
+                if !request.stop {
+                    send(.laneFrame(LaneFrame(
+                        subject: request.subject, epoch: 0, frameSeq: 0,
+                        end: LaneEnd(reason: .notDesignated))))
+                }
+                return
+            }
+            let peer = SyncLanePeer(deviceID: deviceID, grantedScope: grantedScope)
+            await bridge.laneFollow(request, from: peer) { [weak self] frame in
+                guard let self, !(await self.closed) else { return false }
+                await self.sendIfLive(.laneFrame(frame))
+                return true
+            }
+        case .laneAck(let ack):
+            guard transport != .relay else { return }
+            await bridge.laneAck(
+                ack, from: SyncLanePeer(deviceID: deviceID, grantedScope: grantedScope))
         case .resolveProcessStall(let id, let stallID, let kill):
             // A remote surface resolved a "host command looks hung" alert — Kill (tear down the
             // command's process tree) or Keep-waiting (dismiss). Control scope, matching the Mac's

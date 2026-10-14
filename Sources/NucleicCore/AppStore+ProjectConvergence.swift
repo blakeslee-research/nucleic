@@ -40,12 +40,28 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
         var result: [HydrangeaStandbyCandidate] = []
         for candidate in (resuscitationCandidates ?? [:]).values {
             let eligibility = await resuscitationEligibility(candidate)
+            // The owner's project ID names the namespace its lane is sealed under.
+            let projectID = candidate.summary.projectID
             result.append(HydrangeaStandbyCandidate(
                 sessionID: candidate.sessionID, ownerDeviceID: candidate.ownerDeviceID,
                 ownerGeneration: candidate.ownership.generation,
-                complete: eligibility == .eligible))
+                complete: eligibility == .eligible,
+                projectUUID: UUID(uuidString: projectID)
+                    ?? HydrangeaService.derivedUUID(fromLegacyID: projectID)))
         }
         return result
+    }
+
+    /// A live chat worktree this Mac owns, as its lane serves it to the standby (B5 §4.1): the same
+    /// sessions durability captures, so a moving, archived or finished chat streams nothing. The
+    /// standby is this Mac's "Standby Mac" until the summary names one per session (B6).
+    public func sessionWorktree(_ id: SessionID) async -> HydrangeaSessionWorktree? {
+        guard let input = await hydrangeaCapturableSessionInputs()
+            .first(where: { $0.sessionID == id.rawValue })
+        else { return nil }
+        return HydrangeaSessionWorktree(
+            sessionID: id, path: input.worktreePath, branch: input.branch,
+            projectUUID: input.project.uuid, ownerGeneration: input.ownerGeneration)
     }
 
     public func convergenceDidLog(_ line: String) async {

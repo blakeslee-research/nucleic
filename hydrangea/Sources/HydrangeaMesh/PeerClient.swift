@@ -451,6 +451,9 @@ public actor PeerClient {
     /// single merge path (`AppStore.mergeMeshRoster`), which mutates the shared store, reconciles,
     /// and re-gossips. Nil in tests/minimal hosts → a received roster is dropped.
     private var mergeRoster: (@Sendable (MeshRosterPush, String) async -> Void)?
+    /// Where a peer's `laneFrame`s land, with the peer's device ID (B5 M1): the node's lane
+    /// follower. Nil in tests/minimal hosts → dropped.
+    private var laneFrameHandler: (@Sendable (LaneFrame, String) async -> Void)?
     /// Where a runner-pool credential a peer shares lands (HYDRANGEA_RUNNER item 4). Set by the
     /// app to route into `AppStore.mergeRunnerPoolCredential` (newest `updatedAt` wins). Nil in
     /// tests/minimal hosts → dropped.
@@ -1171,6 +1174,43 @@ public actor PeerClient {
     /// that changes the peer table (pairing, revoking, an inbound mac pairing to our host).
     public func reconcile() async {
         guard running else { return }
+    // MARK: - Live lanes (HYDRANGEA_CONVERGENCE_B5_PLAN.md §4.1, M1)
+
+    /// Route every peer's `laneFrame`s, in order per peer, to `handler`. Replaces any earlier one.
+    public func setLaneFrameHandler(_ handler: (@Sendable (LaneFrame, String) async -> Void)?) {
+        laneFrameHandler = handler
+    }
+
+    /// Whether `deviceID` can serve this device a lane now: connected, it advertised
+    /// `canFollowLanes`, and the path is not the relay (lanes never ride it, the mirror rule).
+    public func canFollowLanes(on deviceID: String) -> Bool {
+        liveClients[deviceID] != nil && peerCapabilities[deviceID]?.canFollowLanes == true
+            && presence[deviceID]?.transport != .relay
+    }
+
+    /// Attach to, re-attach to, or stop a lane `deviceID` writes. False when the peer cannot serve
+    /// lanes now (`canFollowLanes(on:)`), so nothing was sent.
+    @discardableResult
+    public func sendLaneFollow(_ request: LaneFollowRequest, to deviceID: String) async -> Bool {
+        guard canFollowLanes(on: deviceID), let client = liveClients[deviceID] else { return false }
+        await client.send(.laneFollow(request))
+        return true
+    }
+
+    /// Ack a lane `deviceID` streams to this device.
+    @discardableResult
+    public func sendLaneAck(_ ack: LaneAck, to deviceID: String) async -> Bool {
+        guard canFollowLanes(on: deviceID), let client = liveClients[deviceID] else { return false }
+        await client.send(.laneAck(ack))
+        return true
+    }
+
+    private func routeLaneFrame(_ frame: LaneFrame, from deviceID: String, client: SyncClient) async {
+        // A frame still draining from a connection this peer already replaced is stale.
+        guard liveClients[deviceID] === client else { return }
+        await laneFrameHandler?(frame, deviceID)
+    }
+
         let records = await store.all()
         var dialable: Set<String> = []
         for record in records where record.kind.canOwnSessions && record.capabilities.canHost {
@@ -1590,6 +1630,12 @@ public actor PeerClient {
                     $0.label = welcome.host.hostName
                     $0.connected = true
                     $0.transport = transport
+                if welcome.capabilities.canFollowLanes {
+                    await client.setLaneFrameSink { [weak self, weak client] frame in
+                        guard let client else { return }
+                        await self?.routeLaneFrame(frame, from: deviceID, client: client)
+                    }
+                }
                     $0.grantedScope = welcome.grantedScope
                     $0.appFacets = welcome.host.appFacets
                     $0.canReceiveSessionTransfer = welcome.capabilities.canReceiveSessionTransfer

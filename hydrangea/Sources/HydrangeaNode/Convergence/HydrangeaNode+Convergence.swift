@@ -28,9 +28,12 @@ public extension HydrangeaNode {
     }
 
     /// A session reached a turn end, Done or archive: capture its worktree now rather than after
-    /// the watcher's quiet period.
+    /// the watcher's quiet period. A followed lane gets a step fence with no checkpoint: the cut
+    /// is the turn boundary (B5 §3.5).
     func noteSessionSettled(_ sessionID: SessionID) async {
         await ensureConvergenceService()?.noteSessionSettled(sessionID.rawValue)
+        await laneService?.noteStepCheckpoint(
+            sessionID, stepIndex: nil, transcriptSeq: nil, checkpoint: nil, nativeCut: nil)
     }
 
     /// An integration landed in `projectUUID` on this host: capture its root now.

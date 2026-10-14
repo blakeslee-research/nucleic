@@ -289,6 +289,18 @@ protocol HydrangeaPeerClientRuntime: Sendable {
         from deviceID: String
     ) async -> Bool
     func refreshAfterWake(reconnectStaleTransports: Bool) async
+
+    /// Live lanes (B5 M1): where peers' `laneFrame`s land, and the two follower verbs. Both sends
+    /// answer false when the peer cannot serve lanes now (offline, no `canFollowLanes`, relay).
+    func setLaneFrameHandler(_ handler: (@Sendable (LaneFrame, String) async -> Void)?) async
+    func sendLaneFollow(_ request: LaneFollowRequest, to deviceID: String) async -> Bool
+    func sendLaneAck(_ ack: LaneAck, to deviceID: String) async -> Bool
+}
+
+extension HydrangeaPeerClientRuntime {
+    func setLaneFrameHandler(_ handler: (@Sendable (LaneFrame, String) async -> Void)?) async {}
+    func sendLaneFollow(_ request: LaneFollowRequest, to deviceID: String) async -> Bool { false }
+    func sendLaneAck(_ ack: LaneAck, to deviceID: String) async -> Bool { false }
 }
 
 extension HydrangeaPeerClientRuntime {
@@ -429,6 +441,15 @@ private struct HydrangeaLivePeerClientRuntime: HydrangeaPeerClientRuntime {
     ) async { await client.respondRemoteApproval(id, decision, on: deviceID) }
     func sendCommand(_ message: ClientMsg, to deviceID: String) async -> Bool {
         await client.sendCommand(message, to: deviceID)
+    }
+    func setLaneFrameHandler(_ handler: (@Sendable (LaneFrame, String) async -> Void)?) async {
+        await client.setLaneFrameHandler(handler)
+    }
+    func sendLaneFollow(_ request: LaneFollowRequest, to deviceID: String) async -> Bool {
+        await client.sendLaneFollow(request, to: deviceID)
+    }
+    func sendLaneAck(_ ack: LaneAck, to deviceID: String) async -> Bool {
+        await client.sendLaneAck(ack, to: deviceID)
     }
     func fetchTranscript(
         _ sessionID: SessionID,

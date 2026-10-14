@@ -260,6 +260,26 @@ public actor SyncClient {
         pongObserver = observer
     }
 
+    // MARK: - Lane frames (HYDRANGEA_CONVERGENCE_B5_PLAN.md M1)
+
+    // `laneFrame` is not an `Event`: every exhaustive `Event` switch (iOS, the C bridge, the smoke
+    // client) would have to learn it, and only a lane follower reads one. Frames instead go, in
+    // arrival order, through one bounded stream to the sink a follower installs. Without a sink a
+    // frame is dropped; a follower notices the gap in `opSeq` and attaches again.
+    private var laneFrameSink: AsyncStream<LaneFrame>.Continuation?
+
+    /// Delivers every `laneFrame` on this connection to `sink`, in order, until the connection
+    /// ends. Replaces any earlier sink; nil removes it.
+    public func setLaneFrameSink(_ sink: (@Sendable (LaneFrame) async -> Void)?) {
+        laneFrameSink?.finish()
+        laneFrameSink = nil
+        guard let sink else { return }
+        let (stream, continuation) = AsyncStream<LaneFrame>.makeStream(
+            bufferingPolicy: .bufferingOldest(1024))
+        laneFrameSink = continuation
+        Task { for await frame in stream { await sink(frame) } }
+    }
+
     /// Sends one heartbeat ping and returns its send instant. Before the session is up nothing is
     /// sealed or queued, so no pong can ever pair with it.
     @discardableResult
@@ -302,6 +322,9 @@ public actor SyncClient {
         }
         keepaliveTask?.cancel(); keepaliveTask = nil
         finishLiveViews()
+        // A sink outlives no connection: a later session installs its own.
+        laneFrameSink?.finish()
+        laneFrameSink = nil
         emit?.yield(.closed)
         emit?.finish()
         channel.close()
@@ -490,8 +513,7 @@ public actor SyncClient {
             case .directDecline(let reason): emit?.yield(.directDecline(reason))
             case .viewFrames(let batch): deliverLiveViewFrames(batch)
             case .viewClosed(let closed): liveViewClosed(closed)
-            // Inert until the lane client lands (HYDRANGEA_CONVERGENCE_B5_PLAN.md M1).
-            case .laneFrame: break
+            case .laneFrame(let frame): laneFrameSink?.yield(frame)
             case .error(let e): emit?.yield(.wireError(e))
             case .pong: notePong()
             case .unknown: break

@@ -1,7 +1,7 @@
 # Hydrangea B5: Live state streaming (LiveProjectConvergence phases 2–5 in the SDK)
 
-Status: **wave 1 landed, uncommitted, 2026-10-14** (§7, "Wave 1 as built"); waves 2–4 are still
-plan. It is the implementation plan for item B5 of
+Status: **waves 1 and 2 landed, uncommitted, 2026-10-14** (§7, "Wave 1 as built" and "Wave 2 as
+built"); waves 3–4 are still plan. It is the implementation plan for item B5 of
 [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md):
 
 > Live state streaming. Move LiveProjectConvergence into the SDK and finish its phases 2–5.
@@ -1021,6 +1021,73 @@ standby stream (C2, C3, M1, N1's lane server and client, N2) are still to come.
 - Accept when: default card bytes are unchanged; a malformed entry is dropped alone.
 
 ### Wave 2
+
+**Wave 2 as built (2026-10-14, uncommitted).** C2, M1, and the parts of C3 the op stream needs
+landed, with the node's lane server and standby follower brought forward from N1/N2 so a standby
+ends the wave holding a consistent op-stream replica of the followed chat's files. Lanes are plain
+directories (phase 5's git worktrees, adoption and promotion are wave 3), and D0's
+`laneCheckpointHead`/`offerHeadEagerly` were not needed: resets are in-band.
+
+- [x] **C2.** `HydrangeaConvergence/{LaneOp, LaneSealing, LaneCapturer, LaneOpLog, LanePublisher}`.
+  - **Op stream format.** A batch is `u32 header length ‖ header JSON ‖ chunk bytes`: the header
+    holds the `opSeq`-ordered ops (`write`, `symlink`, `delete`, `rename`, `base`, `nativeAppend`,
+    `nativeReset`), a chunk table, an optional reset-listing part, and an optional fence tree ID.
+    It is sealed whole in the sealed-v2 envelope (`HydrangeaLaneKey`, new in `HydrangeaCore`) and
+    opens only under the same key generation; batches split under the 4 MiB cap, chunks never
+    later than the op that needs them. Being sealed plaintext, none of it is a wire DTO.
+  - **Chunking.** Files ≤ 64 KiB are one chunk; larger ones are cut by `HydrangeaChunker` (now
+    `package`, golden vectors untouched). Chunk IDs are HMAC-SHA256 under an HKDF lane subkey.
+    Measured: an 8 MiB file edited at one offset re-sends at most 2 chunks.
+  - **Capture.** A shadow (size, mtime, digest, chunks) per path. Watcher paths are always hashed;
+    a whole-tree scan trusts size+mtime except for "racily clean" files (mtime within 1 s of when
+    the shadow read them). Same-content remove+add is a `rename`; an apply echo is dropped.
+  - **Ring.** 4,096 ops or 64 MiB of new chunk bytes, oldest evicted; the epoch moves only on a
+    new stream or an explicit reset.
+  - **Publisher.** Per follower: frame numbering, the acked cursor, and a bounded (65,536) "sent,
+    not evicted" chunk ledger, so only missing chunks travel; `missingChunks` are resent from the
+    ring or re-read from the tree, and a chunk that exists nowhere resets the follower.
+- [x] **C3 (part).** `LaneReplica` and `LaneChunkCache`. Per-path temp-file-and-rename apply in
+  `opSeq` order; lane paths that could escape the root are refused.
+  - **Cursor/reset rules.** A follower whose cursor is in the owner's epoch and still in the ring
+    is replayed. No cursor, another epoch, a cursor that fell out of the ring, a frame from an
+    unknown epoch, an unopenable frame, or a fence whose tree ID differs from the lane (§8's drift
+    check) is reset. A reset is an in-band listing at the ring's tip (`LaneReset.manifestID` is
+    the listing's `lane-tree:` ID): paths whose content already matches are left alone, only
+    chunks the cache lacks are requested, and the lane resumes from the listing's `opSeq`.
+  - **Step fence.** A `checkpointLaneOpSeq` is accepted only once every op through it applied.
+  - Not yet: the undo journal, `HydrangeaLaneAdoption`, the lane registry and the git worktree.
+- [x] **M1.** `ConnectionHandler` serves `laneFollow`/`laneAck` through new defaulted
+  `SyncHostBridge` hooks (`SyncLanePeer`): relay connections are dropped silently, and a session
+  lane below control scope is answered `end: notDesignated` without reaching the bridge.
+  `SyncClient` delivers `laneFrame`s in order to an installed sink (no new `Event` case);
+  `PeerClient` gained `setLaneFrameHandler`, `sendLaneFollow`, `sendLaneAck` and
+  `canFollowLanes(on:)`, all refusing the relay. The node overlay forces `canFollowLanes` from
+  whether the host supplied a convergence delegate (`lanesServed`), like `canOpenSealedV2`.
+- [x] **N1/N2 (lane part).** `HydrangeaNodeLanes`, built beside the convergence service.
+  - **Authorization.** A session subject is served only to the session's designated standby
+    (`HydrangeaSessionWorktree.standbyDeviceID`, else the "Standby Mac") asking as `.standby`, or a
+    `laneLeaseHolders` device asking as `.lease`, over a direct path with control scope; others get
+    `notDesignated`, a stale generation `ownerChanged`, an unknown session `sessionGone`. Root
+    subjects go to any paired direct peer for a root this host writes.
+  - **Cadence.** A frame per watcher batch (150 ms quiet, 1 s at most) or 2 s scan; a step fence
+    (flush, then one frame with the checkpoint or native cut, `checkpointLaneOpSeq`, the transcript
+    seq and the tree ID) at every `noteStepCheckpoint`, and a bare fence at `noteSessionSettled`; a
+    keepalive after 5 s with nothing sent. A stream outlives its last follower by 30 s, still
+    capturing, so a short partition resumes by cursor.
+  - **Following.** The configured standby follows every peer session `standbyCandidates` offers
+    (now with `projectUUID`), re-attaching from its cursor when the owner's connection returns or
+    after 15 s of silence, and discards the lane when unassigned or when owner or generation move.
+  - Coverage still comes from the wave-1 registry (mirror completeness), not from a completed
+    reset; transcript events and native bytes are not on the stream yet (N2, wave 3).
+- [x] **Delegate.** `sessionWorktree(_:)`, `laneCheckoutPath(project:session:)` and
+  `laneLeaseHolders(_:)`, defaulted; the app implements `sessionWorktree` from its capturable
+  sessions. Lane state lives under `<durabilityStoreRoot>/convergence/`, so the app's worktree
+  sweeper needs no `.lanes/` rule until wave 3 moves lanes beside the worktrees.
+- [x] **Drill `standby-has-live-lane`** (scenario file, judged by `HydrangeaDrillStandbyLaneTests`).
+  The vocabulary has no `standbyLive`/`standbyCoverage` yet (D1), so safety runs on the node runner
+  and the lane liveness on the lane fake mesh over the same timeline. The scenario drops §6.1's
+  wired path: on a qualifying wired path B4's sub-second tier correctly reads a 2 s cut as a death
+  and refuge-1 takes over, which contradicts `noTakeover`. D1 should pick between the two.
 
 **C2. Capturer, op codec, sealing, op log.**
 - Depends on C1 and P1.

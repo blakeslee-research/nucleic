@@ -91,6 +91,8 @@ public actor HydrangeaNode {
     var serverReconcileInFlight = false
     var serverTeardownInFlight = false
     var serverResetInFlight = false
+    /// Live lanes (B5 wave 2): the lane server and the standby's follower, built with it.
+    var laneService: HydrangeaNodeLanes?
     var committedServer: HydrangeaCommittedServer?
     var prefetchedIdentity: DeviceIdentity?
 
@@ -398,6 +400,7 @@ public actor HydrangeaNode {
                 return SessionOwnership.claim(by: localDeviceID, over: candidate.ownership)
             })
         resuscitationMonitor = monitor
+        await startLanes()
         if desiredRunning { await monitor.start() }
     }
 
@@ -407,6 +410,7 @@ public actor HydrangeaNode {
     }
 
     /// Atomically replaces the desired transport value and reconciles to a fresh generation.
+        await laneService?.stop()
     public func restartTransports(_ selection: TransportSelection) async {
         guard configuration.transports != selection else {
             if desiredRunning, committedServer == nil { await reconcileServerIfNeeded() }
