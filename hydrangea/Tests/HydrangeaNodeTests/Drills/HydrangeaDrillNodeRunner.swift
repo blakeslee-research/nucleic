@@ -1013,6 +1013,10 @@ final class HydrangeaDrillNodeRunner {
             return started ? .pass : .fail("\(role) never started an evacuation")
         case .evacuationOutcome:
             return judgeEvacuationOutcome(expectation, role: role, scope: scope)
+        case .standbyLive, .standbyCoverage:
+            // Judged by the lane runner (HydrangeaDrillStandbyLaneTests): this runner moves no
+            // lane frames, so it reports them pending even if a scenario forgot `requires`.
+            return .pending(missing: [.liveLanes])
         case .presenceShows:
             guard let field = expectation.field, let value = expectation.value else {
                 return .fail("presenceShows needs a field and a value")

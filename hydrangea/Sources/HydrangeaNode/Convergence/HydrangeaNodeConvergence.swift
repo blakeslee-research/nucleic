@@ -24,6 +24,10 @@ struct HydrangeaNodeConvergenceEnvironment: Sendable {
     var connectedPeerIDs: @Sendable () async -> Set<String>
     var coverageChanged: @Sendable () async -> Void
     var log: @Sendable (String) async -> Void
+    /// This host's session lanes, for coverage (a finished lane reset, B5 §5.1).
+    var laneCoverage: @Sendable () async -> HydrangeaLaneCoverageState = { .init() }
+    /// Whether a root lane from `writer` in `namespace` is attached and past its first reset.
+    var rootLaneLive: @Sendable (UUID, String) async -> Bool = { _, _ in false }
 }
 
 /// One tree capture watches, and what a settled batch under it captures.
@@ -53,8 +57,11 @@ struct HydrangeaCaptureTarget: Sendable, Equatable {
 ///   cadence's own capture at once, at most one in flight and one per 2 s per stream. The 20 s
 ///   cadence stays as the floor.
 /// - **Standby** (B5 §5.1). While this host is the configured standby, the registry turns the
-///   host's complete peer-session copies into `standbyCoverage` and asks for a presence
-///   republish when the set changes.
+///   peer sessions whose lane finished its first reset into `standbyCoverage` and asks for a
+///   presence republish when the set changes.
+///
+/// A root a live root lane already follows (B5 §3.2) is not replayed from pins: phase 1 still
+/// follows its refs, and replays the root again once the lane is gone.
 ///
 /// Every timer reads the injected node clock.
 actor HydrangeaNodeConvergence {
@@ -150,9 +157,10 @@ actor HydrangeaNodeConvergence {
                 let key = "\(project.projectID)|\(namespace.uuidString)|\(pin.sourceDeviceID)"
                 let identity = pin.history.manifestID + "/" + pin.rootCheckout.manifestID
                 guard applied[key] != identity else { continue }
+                let laneLive = await environment.rootLaneLive(namespace, pin.sourceDeviceID)
                 if await follow(
                     pin, project: project,
-                    followRoot: pin.sourceDeviceID == project.rootSourceDeviceID)
+                    followRoot: pin.sourceDeviceID == project.rootSourceDeviceID && !laneLive)
                 {
                     applied[key] = identity
                 }
@@ -439,7 +447,9 @@ actor HydrangeaNodeConvergence {
         let standby = await environment.standbyDeviceID()
         let isStandby = local != nil && standby == local
         let candidates = isStandby ? await environment.delegate.standbyCandidates() : []
-        guard registry.update(isStandby: isStandby, localDeviceID: local, candidates: candidates)
+        let lanes = isStandby ? await environment.laneCoverage() : HydrangeaLaneCoverageState()
+        guard registry.update(
+            isStandby: isStandby, localDeviceID: local, candidates: candidates, lanes: lanes)
         else { return }
         await environment.coverageChanged()
     }

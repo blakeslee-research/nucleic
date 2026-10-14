@@ -1,10 +1,12 @@
 import Foundation
+import HydrangeaConvergence
 import HydrangeaCore
 import HydrangeaMesh
 import HydrangeaProtocol
 
-/// The node facade's live lanes (hydrangea/docs/HYDRANGEA_CONVERGENCE_B5_PLAN.md, wave 2):
-/// `HydrangeaNodeLanes` wired to the node's key custody, client runtime and configuration.
+/// The node facade's live lanes (hydrangea/docs/HYDRANGEA_CONVERGENCE_B5_PLAN.md, waves 2–3):
+/// `HydrangeaNodeLanes` wired to the node's key custody, client runtime, transcript source,
+/// mirror store and configuration.
 public extension HydrangeaNode {
     /// A durable step (or, with no checkpoint and no cut, a turn boundary) on a session this host
     /// owns: its lane's pending changes go out, then a step fence to every follower (B5 §3.5).
@@ -15,6 +17,43 @@ public extension HydrangeaNode {
         await laneService?.noteStepCheckpoint(
             sessionID, stepIndex: stepIndex, transcriptSeq: transcriptSeq,
             checkpoint: checkpoint, nativeCut: nativeCut)
+    }
+
+    /// The B4/B6 promotion hook (B5 §3.6): adopts this host's standby lane of `sessionID` as the
+    /// session's worktree at `worktree`, in place of a shard restore. Call it from the
+    /// resuscitation's worktree restore, before `rebuildDurabilitySession`; nil means there is no
+    /// usable lane (none held, another generation, a partial path, a base not here, a lane mid
+    /// reset), and the caller restores from shards as before.
+    ///
+    /// The lane is frozen first, so nothing applies to it afterwards. It is rolled back to its
+    /// accepted checkpoint when that cut carries a backend checkpoint (a Codex step) and
+    /// `rollBackToCheckpoint`; otherwise it keeps its tip (the turn boundary). The session's
+    /// branch is attached at the lane's base, a diverged tip parked as phase 1 parks one.
+    func promoteSessionLane(
+        _ sessionID: SessionID, projectRoot: URL, worktree: URL, branch: String? = nil,
+        ownerGeneration: UInt64? = nil, rollBackToCheckpoint: Bool = true,
+        nativePlacement: URL? = nil
+    ) async -> HydrangeaRestoreOutcome? {
+        guard let service = ensureLaneService() else { return nil }
+        let result = await service.promote(
+            sessionID, ownerGeneration: ownerGeneration, repoPath: projectRoot.path,
+            destination: worktree, branch: branch, rollBackToCheckpoint: rollBackToCheckpoint,
+            nativePlacement: nativePlacement)
+        guard case .success(let promotion) = result else { return nil }
+        let adopted = promotion.adopted
+        return .restored(HydrangeaRestore.RestoredSession(
+            branch: adopted.branch, branchTipSHA: adopted.base, baseSHA: nil,
+            worktreePath: adopted.worktree.path,
+            // The index is not streamed (B5 §3.2): everything arrives unstaged.
+            indexUnavailable: true))
+    }
+
+    /// Ends a promotion `promoteSessionLane` started: `committed` once the session activated
+    /// here, or false to put the lane back exactly as it was and follow it again. A promotion
+    /// never finished is committed by the next pass that sees the session owned here, or dropped
+    /// (and the lane rebuilt by a reset) once its adopted worktree is gone.
+    func finishSessionLanePromotion(_ sessionID: SessionID, committed: Bool) async {
+        await laneService?.finishPromotion(sessionID, committed: committed)
     }
 }
 
@@ -79,25 +118,37 @@ extension HydrangeaNode {
         return await client.runtime.sendLaneAck(ack, to: deviceID)
     }
 
+    /// Tells this generation's mirror policy which sessions the lane stream writes.
+    func setLaneStreamedSessions(_ sessions: Set<SessionID>) async {
+        await currentCommittedClient()?.mirrorPolicy?.excluding(streamed: sessions)
+    }
+
     private func makeLanesEnvironment(
         _ delegate: any HydrangeaConvergenceHostDelegate
     ) -> HydrangeaNodeLanesEnvironment {
         let runtimeBox = durabilityRuntimeBox
         let clock = serverDependencies.clock
         let owner = serverDependencies.ownerDeviceIDProvider
+        let bridge = serverDependencies.hostBridge
+        let mirrorStore = serverDependencies.clientDependencies.mirrorStore
         let log = diagnosticsLog
-        return HydrangeaNodeLanesEnvironment(
+        var environment = HydrangeaNodeLanesEnvironment(
             clock: clock,
             delegate: delegate,
             localDeviceID: { owner.value() },
             standbyDeviceID: { [weak self] in await self?.configuration.standbyDeviceID },
-            laneKey: { projectUUID in
-                // Generation 1, as every capture seals today; a rotated generation joins with
-                // the key-rotation work, and a follower without the key simply cannot follow.
-                let key = await runtimeBox.withRuntime { runtime in
-                    await runtime.hydrangeaService?.custody.key(for: projectUUID)
+            laneKey: { projectUUID, generation in
+                // The owner seals under its newest held generation; a follower opens each frame
+                // under the generation it names, when it holds that key.
+                await runtimeBox.withRuntime { runtime -> HydrangeaLaneKey? in
+                    guard let custody = await runtime.hydrangeaService?.custody else { return nil }
+                    let wanted = generation ?? ((try? custody.heldKeySlots()) ?? [])
+                        .filter { $0.projectUUID == projectUUID }.map(\.generation).max() ?? 1
+                    guard let key = custody.key(for: projectUUID, generation: wanted) else {
+                        return nil
+                    }
+                    return HydrangeaLaneKey(projectKey: key, generation: wanted)
                 } ?? nil
-                return key.map { HydrangeaLaneKey(projectKey: $0, generation: 1) }
             },
             root: configuration.durabilityStoreRoot.appendingPathComponent(
                 "convergence", isDirectory: true),
@@ -115,5 +166,29 @@ extension HydrangeaNode {
                 log.append(subsystem: .durability, message: line, at: clock.now())
                 await delegate.convergenceDidLog(line)
             })
+        environment.transcriptEvents = { id, afterSeq in
+            guard let served = await bridge.transcriptEvents(id, afterSeq: afterSeq) else {
+                return nil
+            }
+            return (served.revertEpoch, served.events)
+        }
+        if let mirrorStore {
+            environment.mirror = HydrangeaLaneMirrorPort(
+                held: { id in
+                    guard await mirrorStore.has(id) else { return nil }
+                    return (await mirrorStore.heldSeq(id), await mirrorStore.heldEpoch(id))
+                },
+                append: { id, events in try? await mirrorStore.append(id, events: events) },
+                truncate: { id, through, epoch in
+                    try? await mirrorStore.truncate(id, throughSeq: through, revertEpoch: epoch)
+                })
+        }
+        environment.setStreamedSessions = { [weak self] sessions in
+            await self?.setLaneStreamedSessions(sessions)
+        }
+        environment.readinessChanged = { [weak self] in
+            await self?.convergenceService?.refreshStandby()
+        }
+        return environment
     }
 }

@@ -63,8 +63,14 @@ public struct LanePublisher: Sendable {
         public var lastFrameAt: Date
         /// Set while a reset listing is out and not yet acked as applied.
         public var resetOpSeq: UInt64?
+        /// A standby's transcript position: the last event seq it holds, at the revert epoch it
+        /// holds it at. Nil for a follower that asked for no transcript.
+        public var transcript: LaneTranscriptCursor?
         var sent = LaneChunkLedger()
     }
+
+    /// Events per frame: bounds a frame however many events a busy turn appends at once.
+    public static let maxEventsPerFrame = 256
 
     public let subject: LaneSubject
     public let writerDeviceID: String
@@ -96,6 +102,15 @@ public struct LanePublisher: Sendable {
         capturer.seed(listing)
     }
 
+    /// Paths this host's own lane follower just wrote (digest) or removed (nil) in the tree this
+    /// publisher captures: apply echoes, never streamed back (B5 §3.2).
+    public mutating func noteApplied(_ touched: [String: String?]) {
+        for (path, digest) in touched {
+            if let digest { capturer.noteApplied(path: path, digest: digest) }
+            else { capturer.noteAppliedRemoval(path: path) }
+        }
+    }
+
     // MARK: - Attach
 
     /// A follower attached, or attached again. A cursor the ring still reaches is replayed;
@@ -108,6 +123,7 @@ public struct LanePublisher: Sendable {
             lastFrameAt: now)
         // Frame numbering continues across re-attaches, so a follower can tell old from new.
         follower.frameSeq = followers[peer]?.frameSeq ?? 0
+        if follower.role == .standby { follower.transcript = request.transcript }
         followers[peer] = follower
         if let cursor = request.cursor, log.canReplay(from: cursor),
             let records = log.records(after: cursor.opSeq)
@@ -183,6 +199,57 @@ public struct LanePublisher: Sendable {
             out[peer] = frames(for: peer, records: records, chunks: capture.chunks, now: now)
         }
         return out
+    }
+
+    /// Ops that are not a tree diff (the native resume file's appends and resets): logged in the
+    /// ring like any capture, so a cursor replay carries them, and fanned out to every follower.
+    public mutating func publish(
+        ops: [LaneOp], now: Date
+    ) -> [String: [LaneFrame]] {
+        guard !ops.isEmpty else { return [:] }
+        let records = log.append(ops)
+        var out: [String: [LaneFrame]] = [:]
+        for peer in followers.keys.sorted() {
+            out[peer] = frames(for: peer, records: records, chunks: [:], now: now)
+        }
+        return out
+    }
+
+    // MARK: - Transcript
+
+    /// Every follower that streams the transcript, with the position it holds.
+    public var transcriptCursors: [String: LaneTranscriptCursor] {
+        followers.compactMapValues(\.transcript)
+    }
+
+    /// Transcript frames for `peer`: a revert first when the owner's revert epoch is not the one
+    /// the follower holds (it truncates to `revert.throughSeq`, then takes the events after it),
+    /// then `events` in frames of at most `maxEventsPerFrame`. Moves the follower's position to
+    /// the last event sent.
+    public mutating func transcriptFrames(
+        for peer: String, events: [AgentEvent], revert: LaneTranscriptRevert?, now: Date
+    ) -> [LaneFrame] {
+        guard let cursor = followers[peer]?.transcript else { return [] }
+        var frames: [LaneFrame] = []
+        var held = cursor.afterSeq
+        var epoch = cursor.revertEpoch
+        if let revert {
+            guard let frame = frame(for: peer, batch: nil, revert: revert, now: now) else { return [] }
+            frames.append(frame)
+            held = min(held, revert.throughSeq)
+            epoch = revert.revertEpoch
+        }
+        let fresh = events.filter { $0.seq > held }.sorted { $0.seq < $1.seq }
+        var start = 0
+        while start < fresh.count {
+            let slice = Array(fresh[start..<min(start + Self.maxEventsPerFrame, fresh.count)])
+            start += slice.count
+            guard let frame = frame(for: peer, batch: nil, events: slice, now: now) else { break }
+            frames.append(frame)
+            held = slice.last?.seq ?? held
+        }
+        followers[peer]?.transcript = LaneTranscriptCursor(afterSeq: held, revertEpoch: epoch)
+        return frames
     }
 
     /// A step fence (B5 §3.5): call after a `publish` that flushed the tree, so every op up to the
@@ -285,6 +352,7 @@ public struct LanePublisher: Sendable {
 
     private mutating func frame(
         for peer: String, batch: LaneBatch?, reset: LaneReset? = nil,
+        events: [AgentEvent]? = nil, revert: LaneTranscriptRevert? = nil,
         checkpoint: AgentStepCheckpoint? = nil, nativeCut: NativeCut? = nil,
         checkpointLaneOpSeq: UInt64? = nil, checkpointTranscriptSeq: UInt64? = nil, now: Date
     ) -> LaneFrame? {
@@ -302,7 +370,8 @@ public struct LanePublisher: Sendable {
             subject: subject, epoch: log.epoch, frameSeq: follower.frameSeq,
             ownerGeneration: ownerGeneration, sealedOps: sealed,
             keyGeneration: sealed == nil ? nil : sealer.wireKeyGeneration,
-            opSeqRange: batch?.opSeqRange, checkpoint: checkpoint, nativeCut: nativeCut,
+            opSeqRange: batch?.opSeqRange, events: events, revert: revert,
+            checkpoint: checkpoint, nativeCut: nativeCut,
             checkpointLaneOpSeq: checkpointLaneOpSeq,
             checkpointTranscriptSeq: checkpointTranscriptSeq, reset: reset)
     }

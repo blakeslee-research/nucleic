@@ -387,6 +387,16 @@ public extension HydrangeaDrillScenario {
             /// `reason`, the strand or refusal reason must match; with `refuge`, the session must
             /// have landed on that role (AGENT_EVACUATION R5, R13).
             case evacuationOutcome
+            /// For every step `session` (or every session) completes while `role` is connected to
+            /// its owner, `role` accepts that step's fence within `withinSeconds`, its lane tree
+            /// then equals the owner's worktree, and its mirror holds the step's transcript seq.
+            /// After a heal it is live again within `withinSeconds` of the next step
+            /// (hydrangea/docs/HYDRANGEA_CONVERGENCE_B5_PLAN.md §6).
+            case standbyLive
+            /// `role`'s presence card lists `standbyCoverage` for `session` (or every session) at
+            /// its owner's generation, within `withinSeconds` of the drill's start when set: its
+            /// lane of the session finished a reset (B5 §5.1).
+            case standbyCoverage
         }
 
         public var kind: Kind
@@ -468,6 +478,8 @@ public struct HydrangeaDrillCapability: RawRepresentable, Codable, Sendable, Has
     public static let automaticFailover = Self(rawValue: "automaticFailover")
     /// The sub-second detection tier on qualifying direct paths (platform plan B4).
     public static let subSecondDetection = Self(rawValue: "subSecondDetection")
+    /// Live session lanes between an owner and its standby (platform plan B5).
+    public static let liveLanes = Self(rawValue: "liveLanes")
 }
 
 /// The `HydrangeaHostCondition` fields (AGENT_EVACUATION R2) a drill can override.

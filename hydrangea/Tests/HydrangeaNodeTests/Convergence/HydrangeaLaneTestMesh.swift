@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaConvergence
 import HydrangeaCore
 import HydrangeaMesh
 import HydrangeaProtocol
@@ -6,12 +7,15 @@ import HydrangeaProtocol
 @testable import HydrangeaNode
 
 /// A host delegate for lane tests: the worktrees this host owns, the peer sessions it could
-/// rebuild, lease holders, and an optional watcher.
+/// rebuild, its checkouts, lease holders, native files, and an optional watcher.
 final class LaneTestDelegate: HydrangeaConvergenceHostDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private var worktrees: [SessionID: HydrangeaSessionWorktree] = [:]
     private var candidates: [HydrangeaStandbyCandidate] = []
     private var leaseHolders: [SessionID: Set<String>] = [:]
+    private var projects: [HydrangeaConvergenceProject] = []
+    private var natives: [SessionID: HydrangeaNativeTranscriptLocation] = [:]
+    private var rootLanes = false
     private let source: (any HydrangeaTreeChangeSource)?
 
     init(source: (any HydrangeaTreeChangeSource)? = nil) { self.source = source }
@@ -23,8 +27,13 @@ final class LaneTestDelegate: HydrangeaConvergenceHostDelegate, @unchecked Senda
     func setLeaseHolders(_ holders: Set<String>, for id: SessionID) {
         lock.withLock { leaseHolders[id] = holders }
     }
+    func setProjects(_ list: [HydrangeaConvergenceProject]) { lock.withLock { projects = list } }
+    func setNative(_ location: HydrangeaNativeTranscriptLocation?, for id: SessionID) {
+        lock.withLock { natives[id] = location }
+    }
+    func setFollowsRootLanes(_ value: Bool) { lock.withLock { rootLanes = value } }
 
-    func convergenceProjects() async -> [HydrangeaConvergenceProject] { [] }
+    func convergenceProjects() async -> [HydrangeaConvergenceProject] { lock.withLock { projects } }
     func treeChangeSource() async -> (any HydrangeaTreeChangeSource)? { source }
     func standbyCandidates() async -> [HydrangeaStandbyCandidate] { lock.withLock { candidates } }
     func sessionWorktree(_ id: SessionID) async -> HydrangeaSessionWorktree? {
@@ -33,6 +42,88 @@ final class LaneTestDelegate: HydrangeaConvergenceHostDelegate, @unchecked Senda
     func laneLeaseHolders(_ id: SessionID) async -> Set<String> {
         lock.withLock { leaseHolders[id] ?? [] }
     }
+    func nativeTranscript(_ id: SessionID) async -> HydrangeaNativeTranscriptLocation? {
+        lock.withLock { natives[id] }
+    }
+    func followsRootLanes() async -> Bool { lock.withLock { rootLanes } }
+}
+
+/// The owner's transcript, as its host bridge would serve it to `fetchTranscript`.
+actor LaneTestTranscript {
+    private(set) var events: [AgentEvent] = []
+    private(set) var revertEpoch: UInt64 = 0
+
+    func append(_ count: Int) {
+        let start = events.last?.seq ?? 0
+        for offset in 1...max(1, count) {
+            let seq = start + UInt64(offset)
+            events.append(AgentEvent(
+                sessionID: LaneTestMesh.session, seq: seq,
+                at: Date(timeIntervalSince1970: 1_800_000_000), backend: .codex, nativeType: nil,
+                kind: .assistantText(TextChunk(messageID: "m\(seq)", text: "event \(seq)", isPartial: false))))
+        }
+    }
+
+    func revert(through seq: UInt64) {
+        events.removeAll { $0.seq > seq }
+        revertEpoch += 1
+    }
+
+    var lastSeq: UInt64 { events.last?.seq ?? 0 }
+
+    func after(_ seq: UInt64) -> (revertEpoch: UInt64?, events: [AgentEvent]) {
+        (revertEpoch, events.filter { $0.seq > seq })
+    }
+}
+
+/// The standby's transcript mirror, in memory, with `TranscriptMirrorStore`'s append rule (only
+/// the contiguous run after the held seq) and truncate.
+actor LaneTestMirror {
+    private(set) var events: [AgentEvent]?
+    private(set) var epoch: UInt64?
+    private(set) var appends = 0
+
+    /// What the 90 s coordinator does first: a full copy.
+    func writeFull(_ events: [AgentEvent], epoch: UInt64?) {
+        self.events = events
+        self.epoch = epoch
+    }
+
+    var held: (seq: UInt64, epoch: UInt64?)? {
+        events.map { ($0.last?.seq ?? 0, epoch) }
+    }
+
+    func append(_ batch: [AgentEvent]) -> UInt64? {
+        guard var current = events else { return nil }
+        appends += 1
+        for event in batch.sorted(by: { $0.seq < $1.seq })
+        where event.seq == (current.last?.seq ?? 0) + 1 {
+            current.append(event)
+        }
+        events = current
+        return current.last?.seq ?? 0
+    }
+
+    func truncate(_ through: UInt64, _ epoch: UInt64) -> UInt64? {
+        guard let current = events else { return nil }
+        events = current.filter { $0.seq <= through }
+        self.epoch = epoch
+        return events?.last?.seq ?? 0
+    }
+
+    nonisolated var port: HydrangeaLaneMirrorPort {
+        HydrangeaLaneMirrorPort(
+            held: { _ in await self.held },
+            append: { _, events in await self.append(events) },
+            truncate: { _, through, epoch in await self.truncate(through, epoch) })
+    }
+}
+
+/// What the lane service told the mirror policy to skip, in order.
+actor LaneTestStreamed {
+    private(set) var history: [Set<SessionID>] = []
+    func record(_ set: Set<SessionID>) { history.append(set) }
+    var current: Set<SessionID> { history.last ?? [] }
 }
 
 /// The wire between two lane services: frames, follows and acks cross it unless it is
@@ -76,7 +167,8 @@ actor LaneTestLink {
 }
 
 /// Two in-memory nodes' lane services on one virtual clock: the owner of one session whose
-/// worktree is a real git repository, and its designated standby.
+/// worktree is a real git repository, and its designated standby. With `committed`, the owner's
+/// files are committed and the standby holds a clone, so its lane becomes a git worktree.
 struct LaneTestMesh {
     static let ownerID = "owner-mac"
     static let standbyID = "standby-mac"
@@ -94,6 +186,11 @@ struct LaneTestMesh {
     let worktree: String
     let container: String
     let installs: InstallCounter
+    let transcript: LaneTestTranscript
+    let mirror: LaneTestMirror
+    let streamed: LaneTestStreamed
+    /// The standby's own checkout of the project, when `committed`.
+    let standbyRepo: String?
 
     final class InstallCounter: @unchecked Sendable {
         private let lock = NSLock()
@@ -114,42 +211,67 @@ struct LaneTestMesh {
 
     static func make(
         ringOps: Int = 4_096, source: HydrangeaPushedTreeChangeSource? = nil,
-        files: [String: Data] = ["README.md": Data("# lane\n".utf8)]
+        files: [String: Data] = ["README.md": Data("# lane\n".utf8)],
+        committed: Bool = false, branch: String = "nucleic/lane-chat",
+        keys: [UInt64: HydrangeaLaneKey] = [1: key],
+        standbyKeys: [UInt64: HydrangeaLaneKey]? = nil
     ) async throws -> LaneTestMesh {
         let container = (NSTemporaryDirectory() as NSString)
             .appendingPathComponent("lanes-\(UUID().uuidString)")
         let worktree = (container as NSString).appendingPathComponent("worktree")
         try FileManager.default.createDirectory(atPath: worktree, withIntermediateDirectories: true)
         let git = GitRunner()
-        try await git.checked(["init", "-q", "-b", "main"], in: worktree)
+        try await git.checked(["init", "-q", "-b", branch], in: worktree)
         for (path, data) in files {
             let url = URL(fileURLWithPath: worktree).appendingPathComponent(path)
             try FileManager.default.createDirectory(
                 at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try data.write(to: url)
         }
+        var standbyRepo: String?
+        if committed {
+            try await git.checked(["add", "-A"], in: worktree)
+            try await git.checked(
+                ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base"],
+                in: worktree)
+            let clone = (container as NSString).appendingPathComponent("standby-repo")
+            try await git.checked(["clone", "-q", worktree, clone], in: container)
+            // The standby's checkout sits on its own branch, as a materialized copy would.
+            try await git.checked(["checkout", "-q", "-b", "standby-main"], in: clone)
+            standbyRepo = clone
+        }
         let clock = HydrangeaDrillVirtualClock(start: Date(timeIntervalSince1970: 1_800_000_000))
         let link = LaneTestLink()
         let ownerDelegate = LaneTestDelegate(source: source)
         ownerDelegate.setWorktree(
             HydrangeaSessionWorktree(
-                sessionID: session, path: worktree, branch: "lane-chat", projectUUID: projectUUID,
+                sessionID: session, path: worktree, branch: branch, projectUUID: projectUUID,
                 ownerGeneration: 1),
             for: session)
         let standbyDelegate = LaneTestDelegate()
         standbyDelegate.setCandidates([HydrangeaStandbyCandidate(
             sessionID: session, ownerDeviceID: ownerID, ownerGeneration: 1, complete: true,
-            projectUUID: projectUUID)])
+            projectUUID: projectUUID, branch: branch)])
+        if let standbyRepo {
+            standbyDelegate.setProjects([HydrangeaConvergenceProject(
+                projectID: "p", name: "Project", projectUUID: projectUUID, rootPath: standbyRepo)])
+        }
         let installs = InstallCounter()
+        let transcript = LaneTestTranscript()
+        let mirror = LaneTestMirror()
+        let streamed = LaneTestStreamed()
 
         func environment(
             local: String, delegate: LaneTestDelegate, root: String
         ) -> HydrangeaNodeLanesEnvironment {
-            HydrangeaNodeLanesEnvironment(
+            let held = local == ownerID ? keys : (standbyKeys ?? keys)
+            var environment = HydrangeaNodeLanesEnvironment(
                 clock: clock.nodeClock, delegate: delegate,
                 localDeviceID: { local },
                 standbyDeviceID: { standbyID },
-                laneKey: { _ in key },
+                laneKey: { _, generation in
+                    generation.map { held[$0] } ?? held[held.keys.max() ?? 1]
+                },
                 root: URL(fileURLWithPath: (container as NSString).appendingPathComponent(root)),
                 connectedPeerIDs: {
                     await link.partitioned ? [] : [local == ownerID ? standbyID : ownerID]
@@ -159,6 +281,13 @@ struct LaneTestMesh {
                 installFrameHandler: { installs.install(ifNot: $0) },
                 log: { _ in },
                 ringOps: ringOps)
+            if local == ownerID {
+                environment.transcriptEvents = { _, seq in await transcript.after(seq) }
+            } else {
+                environment.mirror = mirror.port
+                environment.setStreamedSessions = { await streamed.record($0) }
+            }
+            return environment
         }
         let owner = HydrangeaNodeLanes(environment: environment(
             local: ownerID, delegate: ownerDelegate, root: "owner-convergence"))
@@ -168,7 +297,8 @@ struct LaneTestMesh {
         return LaneTestMesh(
             clock: clock, link: link, ownerDelegate: ownerDelegate,
             standbyDelegate: standbyDelegate, owner: owner, standby: standby,
-            worktree: worktree, container: container, installs: installs)
+            worktree: worktree, container: container, installs: installs,
+            transcript: transcript, mirror: mirror, streamed: streamed, standbyRepo: standbyRepo)
     }
 
     func write(_ path: String, _ data: Data) throws {
@@ -179,6 +309,11 @@ struct LaneTestMesh {
     }
 
     func write(_ path: String, _ text: String) throws { try write(path, Data(text.utf8)) }
+
+    func remove(_ path: String) throws {
+        try FileManager.default.removeItem(
+            at: URL(fileURLWithPath: worktree).appendingPathComponent(path))
+    }
 
     /// Advances virtual time, ticks both services, and lets in-flight frames land.
     func advance(_ seconds: Double) async {
@@ -220,6 +355,26 @@ struct LaneTestMesh {
             if ownerBytes != laneBytes { return false }
         }
         return true
+    }
+
+    /// Every regular file under `root` except `.git`, relative, with its bytes.
+    static func files(under root: String) -> [String: Data] {
+        var result: [String: Data] = [:]
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(atPath: root) else { return result }
+        while let next = enumerator.nextObject() as? String {
+            if next == ".git" || next.hasPrefix(".git/") {
+                enumerator.skipDescendants()
+                continue
+            }
+            let full = (root as NSString).appendingPathComponent(next)
+            var directory: ObjCBool = false
+            guard fm.fileExists(atPath: full, isDirectory: &directory), !directory.boolValue,
+                let data = fm.contents(atPath: full)
+            else { continue }
+            result[next] = data
+        }
+        return result
     }
 
     func cleanup() {

@@ -171,6 +171,11 @@ public struct LaneCapturer: Sendable {
             else {
                 if let previous {
                     shadow[path] = nil
+                    if applied[path] == Self.appliedRemoval {
+                        // This host removed it (an apply): not a change to stream back.
+                        applied[path] = nil
+                        continue
+                    }
                     removed[path] = previous.entry
                 }
                 continue
@@ -221,6 +226,13 @@ public struct LaneCapturer: Sendable {
     public mutating func noteApplied(path: String, digest: String) {
         applied[path] = digest
     }
+
+    /// Records that this host itself removed `path` (a lane apply).
+    public mutating func noteAppliedRemoval(path: String) {
+        applied[path] = Self.appliedRemoval
+    }
+
+    private static let appliedRemoval = ""
 
     /// The bytes of a chunk the shadow names, re-read from the file that holds it; nil when no
     /// current file does (the publisher then resets the follower).

@@ -48,7 +48,8 @@ actor DrillResuscitationPorts: HydrangeaTransferPersistence, HydrangeaTransferPa
 
     nonisolated func resuscitator(
         clock: HydrangeaNodeClock,
-        onRestore: @escaping @Sendable () async -> Void = {}
+        onRestore: @escaping @Sendable () async -> Void = {},
+        promoteLane: (@Sendable (URL, SessionID, URL) async -> HydrangeaRestoreOutcome?)? = nil
     ) -> HydrangeaSessionResuscitator {
         HydrangeaSessionResuscitator(
             localDeviceID: deviceID, persistence: self, ownership: ownership, delegate: self,
@@ -56,7 +57,12 @@ actor DrillResuscitationPorts: HydrangeaTransferPersistence, HydrangeaTransferPa
                 confirmOwnerGone: { await self.probe($0) },
                 mirroredTranscript: { try? await self.mirror($0) },
                 projectUUID: { _ in UUID(uuidString: "11111111-2222-3333-4444-555555555555")! },
-                restoreWorktree: { _, _, _, worktree in
+                restoreWorktree: { root, _, sessionID, worktree in
+                    // The standby's lane first (B5 §3.6), as the app's restore does; shards after.
+                    if let promoteLane, let promoted = await promoteLane(root, sessionID, worktree) {
+                        await onRestore()
+                        return promoted
+                    }
                     try FileManager.default.createDirectory(at: worktree, withIntermediateDirectories: true)
                     try Data("restored shard contents".utf8).write(to: worktree.appendingPathComponent("dirty.txt"))
                     await onRestore()

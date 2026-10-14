@@ -2,6 +2,7 @@ import Foundation
 import Testing
 import HydrangeaProtocol
 import HydrangeaContinuity
+import HydrangeaCore
 @testable import HydrangeaNode
 
 /// B5 §5.1–5.3: standby coverage on presence becomes B4's election members, and a covering
@@ -117,29 +118,47 @@ import HydrangeaContinuity
 
     // MARK: - The registry: membership, not freshness
 
-    @Test func coverageSurvivesFallingBehindAndGoesOnAGenerationChange() {
+    /// Coverage is a finished lane reset (B5 wave 3), not a complete mirror: a candidate whose
+    /// mirror is complete but whose lane has not reset yet is not covered.
+    @Test func coverageStartsAtAFinishedLaneResetAndSurvivesFallingBehind() {
         var registry = HydrangeaStandbyRegistry()
-        func candidate(_ generation: UInt64, complete: Bool) -> HydrangeaStandbyCandidate {
+        func candidate(_ generation: UInt64) -> HydrangeaStandbyCandidate {
             .init(sessionID: Self.id, ownerDeviceID: "owner", ownerGeneration: generation,
-                  complete: complete)
+                  complete: true)
         }
-        func step(_ isStandby: Bool, _ candidate: HydrangeaStandbyCandidate) -> Bool {
-            registry.update(isStandby: isStandby, localDeviceID: "standby", candidates: [candidate])
+        func lanes(ready: UInt64?, held: Bool = true) -> HydrangeaLaneCoverageState {
+            HydrangeaLaneCoverageState(
+                covered: ready.map { [Self.coverage(generation: $0)] } ?? [],
+                held: held ? [Self.id] : [])
         }
-        #expect(!step(true, candidate(1, complete: false)))
+        func step(
+            _ isStandby: Bool, _ candidate: HydrangeaStandbyCandidate,
+            _ lanes: HydrangeaLaneCoverageState
+        ) -> Bool {
+            registry.update(
+                isStandby: isStandby, localDeviceID: "standby", candidates: [candidate],
+                lanes: lanes)
+        }
+        // A complete mirror and a lane still resetting: not yet.
+        #expect(!step(true, candidate(1), lanes(ready: nil)))
         #expect(registry.coverage.isEmpty)
-        #expect(step(true, candidate(1, complete: true)))
+        #expect(step(true, candidate(1), lanes(ready: 1)))
         #expect(registry.coverage == [Self.coverage()])
-        // A busy turn or a detached stream: the copy is behind, the entry stays.
-        #expect(!step(true, candidate(1, complete: false)))
+        // A drift reset in progress or a detached stream: the lane is held, the entry stays.
+        #expect(!step(true, candidate(1), lanes(ready: nil)))
         #expect(registry.coverage == [Self.coverage()])
-        // Another host took the session over: the entry goes until the new generation is complete.
-        #expect(step(true, candidate(2, complete: false)))
+        // Another host took the session over: the entry goes until the new generation's lane
+        // has reset.
+        #expect(step(true, candidate(2), lanes(ready: 1)))
         #expect(registry.coverage.isEmpty)
-        #expect(step(true, candidate(2, complete: true)))
+        #expect(step(true, candidate(2), lanes(ready: 2)))
         #expect(registry.coverage == [Self.coverage(generation: 2)])
+        // The lane was discarded.
+        #expect(step(true, candidate(2), lanes(ready: nil, held: false)))
+        #expect(registry.coverage.isEmpty)
+        #expect(step(true, candidate(2), lanes(ready: 2)))
         // Unassigned.
-        #expect(step(false, candidate(2, complete: true)))
+        #expect(step(false, candidate(2), lanes(ready: 2)))
         #expect(registry.coverage.isEmpty)
     }
 
@@ -147,7 +166,10 @@ import HydrangeaContinuity
         var registry = HydrangeaStandbyRegistry()
         _ = registry.update(isStandby: true, localDeviceID: "owner", candidates: [
             .init(sessionID: Self.id, ownerDeviceID: "owner", ownerGeneration: 1, complete: true),
-        ])
+        ], lanes: HydrangeaLaneCoverageState(
+            covered: [HydrangeaStandbyCoverage(
+                sessionID: Self.id, ownerDeviceID: "owner", ownerGeneration: 1)],
+            held: [Self.id]))
         #expect(registry.coverage.isEmpty)
     }
 
@@ -163,8 +185,22 @@ import HydrangeaContinuity
         await standby.ensureConvergenceService()
         await standby.convergenceService?.refreshStandby()
         #expect(await standby.standbyCoverage.isEmpty)
+        // The standby, with a complete mirror but no lane of the session yet: still nothing.
         await standby.setStandbyDevice("standby")
-        #expect(await standby.standbyCoverage == [Self.coverage()])
+        #expect(await standby.standbyCoverage.isEmpty)
+
+        // Its lane finished a reset: the convergence service publishes it.
+        let laneReady = HydrangeaNodeConvergence(environment: HydrangeaNodeConvergenceEnvironment(
+            clock: clock.nodeClock, delegate: delegate, fence: HydrangeaProjectMutationFence(),
+            followablePins: { _ in nil }, applyFollowedPinObjects: { _, _ in nil },
+            captureTargets: { [] }, capture: { _ in false }, localDeviceID: { "standby" },
+            standbyDeviceID: { "standby" }, connectedPeerIDs: { [] }, coverageChanged: {},
+            log: { _ in },
+            laneCoverage: {
+                HydrangeaLaneCoverageState(covered: [Self.coverage()], held: [Self.id])
+            }))
+        await laneReady.refreshStandby()
+        #expect(await laneReady.standbyCoverage == [Self.coverage()])
 
         // An observer that sees the standby's card elects it, and knows the session is covered.
         let observer = makeConvergenceTestNode(
@@ -173,7 +209,7 @@ import HydrangeaContinuity
         await observer.setStandbyDevice("standby")
         await observer.seedRunnerPresence([
             "owner": Self.card("owner"),
-            "standby": Self.card("standby", covering: await standby.standbyCoverage),
+            "standby": Self.card("standby", covering: await laneReady.standbyCoverage),
         ])
         let evidence = await observer.standbyEvidence(for: Self.candidate(), local: Self.local)
         #expect(evidence.members.map(\.deviceID) == ["observer", "standby"])

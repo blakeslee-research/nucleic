@@ -107,7 +107,7 @@ extension HydrangeaNode {
         let clock = serverDependencies.clock
         let owner = serverDependencies.ownerDeviceIDProvider
         let log = diagnosticsLog
-        return HydrangeaNodeConvergenceEnvironment(
+        var environment = HydrangeaNodeConvergenceEnvironment(
             clock: clock,
             delegate: delegate,
             fence: fence,
@@ -168,5 +168,12 @@ extension HydrangeaNode {
                 log.append(subsystem: .durability, message: line, at: clock.now())
                 await delegate.convergenceDidLog(line)
             })
+        environment.laneCoverage = { [weak self] in
+            await self?.laneService?.coverageState ?? HydrangeaLaneCoverageState()
+        }
+        environment.rootLaneLive = { [weak self] namespace, writer in
+            await self?.laneService?.rootLaneLive(namespace, writer: writer) ?? false
+        }
+        return environment
     }
 }

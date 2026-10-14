@@ -213,6 +213,14 @@ public extension HydrangeaDrillScenario {
             if let refuge = expectation.refuge, !hosts.contains(refuge) {
                 throw HydrangeaDrillScenarioError.unknownRole(refuge)
             }
+        case .standbyLive:
+            guard expectation.role != nil, let within = expectation.withinSeconds, within > 0
+            else { throw invalid("standbyLive needs a role and withinSeconds") }
+        case .standbyCoverage:
+            guard expectation.role != nil else { throw invalid("needs a role") }
+            if let within = expectation.withinSeconds, within <= 0 {
+                throw invalid("standbyCoverage needs a positive withinSeconds")
+            }
         }
     }
 }

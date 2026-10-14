@@ -1,7 +1,8 @@
 # Hydrangea B5: Live state streaming (LiveProjectConvergence phases 2–5 in the SDK)
 
-Status: **waves 1 and 2 landed, uncommitted, 2026-10-14** (§7, "Wave 1 as built" and "Wave 2 as
-built"); waves 3–4 are still plan. It is the implementation plan for item B5 of
+Status: **waves 1–3 landed, uncommitted, 2026-10-14** (§7, "Wave 1 as built", "Wave 2 as built"
+and "Wave 3 as built"); wave 4 (the app) is still plan, apart from the pieces wave 3 brought
+forward. It is the implementation plan for item B5 of
 [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md):
 
 > Live state streaming. Move LiveProjectConvergence into the SDK and finish its phases 2–5.
@@ -1087,7 +1088,8 @@ directories (phase 5's git worktrees, adoption and promotion are wave 3), and D0
   The vocabulary has no `standbyLive`/`standbyCoverage` yet (D1), so safety runs on the node runner
   and the lane liveness on the lane fake mesh over the same timeline. The scenario drops §6.1's
   wired path: on a qualifying wired path B4's sub-second tier correctly reads a 2 s cut as a death
-  and refuge-1 takes over, which contradicts `noTakeover`. D1 should pick between the two.
+  and refuge-1 takes over, which contradicts `noTakeover`. The owner decided it in wave 3 (§8):
+  the wired path stays out.
 
 **C2. Capturer, op codec, sealing, op log.**
 - Depends on C1 and P1.
@@ -1131,6 +1133,97 @@ directories (phase 5's git worktrees, adoption and promotion are wave 3), and D0
   clients get `end` or nothing.
 
 ### Wave 3
+
+**Wave 3 as built (2026-10-14, uncommitted).** N1's root lanes, N2, N3's lane code source (as a
+node hook rather than a resuscitator code source) and D1 for `standby-has-live-lane` landed, with
+C3's remaining pieces. L1 (phase 4) did not. Two app pieces of wave 4 were brought forward because
+they are one line each: the owner's `standbyDeviceID` stamp and the lane-first worktree restore.
+
+- [x] **C3 (rest).** In `HydrangeaConvergence`:
+  - `LaneUndoJournal`: the pre-image of every path a replica writes, in segments opened by each
+    arriving fence. Accepting a fence drops the segments before it; rolling back restores every
+    segment from the fence's own, so a fence accepted late (its transcript arrived after later
+    ops) still rolls back exactly the ops after it. On disk under `<lane state>/undo/`.
+  - `LaneReplica` gained the journal (`LaneReplicaOptions.journal`), `rollBack()`/`undo(_:)`, a
+    seed from the files already in its tree (so a reset into an existing tree rewrites only what
+    differs and removes what the owner lacks), fence gating on native bytes (the cut's length and
+    digest) and on a caller `ready` check (the node's transcript test), and a protected mode
+    (`backupRoot`) that moves a local version aside before replacing or removing it. Each receipt
+    lists the paths it touched, for echo suppression.
+  - `LaneWorktree`: attaches a lane directory that already holds files as a linked worktree
+    (`worktree add --no-checkout --detach` into a scratch directory, its `.git` link moved into the
+    lane, the admin `gitdir` rewritten), moves HEAD with `reset --mixed` (files untouched), moves a
+    worktree across filesystems, and removes it.
+  - `HydrangeaLaneAdoption`: §3.6 steps 3–6. Rollback to the accepted checkpoint when it carries a
+    backend checkpoint or native cut and the caller asks; refusal on partial paths, no base, a base
+    not in the repository, or a branch checked out elsewhere; attach if still plain; move; branch
+    attach with phase 1's parking of a diverged tip; index = HEAD's tree; the native copy placed and
+    verified. `abort` undoes every step, the rollback included.
+  - `LaneNativeTail` (owner) turns the native file into `nativeAppend` ops (1 MiB each), and a
+    shrink, a changed prefix or a new backend session into `nativeReset` plus the whole file.
+  - `LanePublisher` carries transcript frames per standby (its own cursor, a revert first when the
+    epochs differ, at most 256 events a frame), logs non-tree ops in the ring, and records apply
+    echoes; `LaneCapturer` suppresses removal echoes too. `LaneSealer` holds several key generations
+    and opens each frame under the one it names.
+- [x] **N2.** `HydrangeaNodeLanes` (one actor, as in wave 2; no separate `StandbyStream.swift`):
+  - **Lanes are git worktrees.** A followed session lane opens with an undo journal and becomes a
+    worktree of the standby's checkout of the project (the `convergenceProjects()` entry whose
+    namespaces hold the candidate's project) once its first reset is done and its base is in that
+    checkout; HEAD follows each `base` op, retried until history arrives. A host with no checkout
+    keeps a plain directory. Lanes still live under `<durabilityStoreRoot>/convergence/lanes/` by
+    default: `laneCheckoutPath` can place them beside the worktrees, but the app does not implement
+    it until A1 teaches the sweeper `.lanes/`. Discarding a lane is `git worktree remove --force`.
+  - **Transcript.** The owner pumps events from `SyncHostBridge.transcriptEvents` (the
+    `fetchTranscript` source) every tick and before every fence; a fence with no `transcriptSeq`
+    names the last event sent. The follower appends to `TranscriptMirrorStore` (truncating on a
+    revert) only once the coordinator wrote the first full copy; a lane attached before that
+    re-attaches by cursor when it appears. The live 50 ms tap on the `HostMsg.events` fan-out is
+    not built: transcript latency is the 1 s tick, or the fence.
+  - **Mirror exclusion.** `HydrangeaMirrorPolicy.excluding(streamed:)`: sessions whose stream is
+    attached with the transcript are skipped by the presence and ticked reconciles. The set is
+    pushed on every change and every client generation, and cleared when the stream ends.
+  - **Native file.** `HydrangeaConvergenceHostDelegate.nativeTranscript(_:)` names the file; the
+    owner streams it every tick and before every fence, and from scratch after any follower reset.
+    The app does not implement it yet (its controllers are private to `AppStore.swift`): A2.
+  - **Coverage = a finished lane reset.** `HydrangeaStandbyRegistry` adds an entry once the lane's
+    first reset completed at the owner's generation, keeps it while the lane is held (detached,
+    resetting after drift), and drops it when unassigned, at a generation change, or when the lane
+    is discarded. A candidate with no project UUID covers nothing.
+  - **Key generations.** The owner seals under its newest held generation (`heldKeySlots`); a
+    follower adds the generation a frame names when it holds it, and backs off 30 s when it does
+    not. Reset-requiring re-attaches are at least 1 s apart, so a frame that keeps failing cannot
+    loop.
+- [x] **N1 (root lanes).** With `followsRootLanes()` (a delegate opt-in, default off; the app
+  leaves it off), a materialized checkout follows `.projectRoot(namespace, rootSource)` for each
+  bound namespace over a direct path. Ops apply straight to the root checkout in protected mode:
+  a local version is copied to `<convergence>/roots/<…>/backup/<ms>/` before it is replaced, and
+  every path the lane writes is an apply echo for the host's own root lane. While a root lane is
+  attached and past its first reset, phase 1 follows that writer's refs but not its root files.
+  Not built: the `hydrangeaHeadAdvanced` trigger on the follow loop, and D0's `offerHeadEagerly`.
+- [x] **N3 (lane source).** `HydrangeaNode.promoteSessionLane(_:projectRoot:worktree:branch:
+  ownerGeneration:rollBackToCheckpoint:nativePlacement:)` returns a `HydrangeaRestoreOutcome`, so
+  it plugs into the resuscitator's existing `restoreWorktree` seam rather than a new `.lane` code
+  source in `HydrangeaSessionResuscitator`. It freezes the lane, adopts it, and reports nil (the
+  caller restores from shards) on any refusal. `finishSessionLanePromotion(_:committed:)` commits
+  or aborts; an unfinished promotion is committed when the session stops being a candidate, and
+  dropped (the lane rebuilt by a reset) if its adopted worktree disappears. `HydrangeaRestore.
+  RestoredSession` gained a public init for it.
+  - App: `AppStore.makeHydrangeaResuscitator`'s `restoreWorktree` calls
+    `restoreResuscitatedWorktree` (in `AppStore+ProjectConvergence.swift`): lane first, shards
+    after, logging which. The drill ports (`DrillResuscitationPorts.resuscitator(promoteLane:)`)
+    take the same shape.
+  - App: `wireSummary` stamps `standbyDeviceID` from the Standby Mac (nil when unset, this Mac,
+    or the session moved away); `sessionWorktree` passes the same value, and `standbyCandidates`
+    the summary's branch.
+- [ ] **L1.** Phase 4's implicit locks and applied gate: not started.
+- [x] **D1 (part).** `HydrangeaDrillScenario.Expectation.Kind` gained `standbyLive` and
+  `standbyCoverage`, and `HydrangeaDrillCapability.liveLanes`; the codec validates them, and the
+  node runner reports them pending (it moves no lane frames). `standby-has-live-lane.json` now
+  states its lane liveness in those terms (regenerated deliberately; the codec fixture
+  `every-kind.json` gained the two entries), and `HydrangeaDrillStandbyLaneTests` judges them on a
+  committed repository with a cloned standby, a streamed mirror, the 1-op ring and the scenario's
+  partitions. `withinMilliseconds`, the workload `standby` field and the three promotion scenarios
+  are still to come.
 
 **N1. Node convergence service (phases 2–3, root lanes).**
 - Depends on C1–C3, D0 and M1.
@@ -1184,6 +1277,21 @@ directories (phase 5's git worktrees, adoption and promotion are wave 3), and D0
 - Accept when: all four pass under `swift test` on virtual time.
 
 ### Wave 4: the app (macOS VM)
+
+**Left after wave 3**, besides A1–A3 and DOC below:
+- the app's `nativeTranscript(_:)` (it needs the controller locator in `AppStore.swift`), with A2's
+  rolling checkpoints;
+- `laneCheckoutPath` beside the worktrees, together with A1's sweeper exclusion;
+- opting the app into root lanes once phase 1's applied marker moves with the lane (§8);
+- the live transcript tap on the `HostMsg.events` fan-out (50 ms rather than the 1 s tick);
+- the `hydrangeaHeadAdvanced` trigger on the follow loop and D0's `offerHeadEagerly`;
+- L1 (phase 4);
+- D1's `withinMilliseconds`, workload `standby`, and the three `promotion-from-lane*` scenarios
+  (they need the lane transport and git roles in `HydrangeaDrillNodeRunner`).
+
+B6 then takes over promotion: the `.lane` code source in the resuscitator, the native file from the
+lane's verified copy, the second-path confirmation before promoting on a sub-second path, and the
+per-session standby choice that replaces the Standby Mac.
 
 **A1. Adopt the node service.**
 - Scope:
@@ -1303,6 +1411,25 @@ mesh, and check that the peer's presence row shows coverage for a running chat.
      mid-turn. Codex is unaffected.
 
 **Other risks and open points:**
+
+- **Decided (owner, 2026-10-14): a wired path in `standby-has-live-lane`.** §6.1 put a qualifying
+  wired path between the subject and refuge-1 and cut it for 2 s while expecting `noTakeover`. On
+  such a path B4's sub-second tier reads a 2 s cut as a death and refuge-1 takes over.
+  - A 2 s cut on a qualifying sub-second path **is** a failover.
+  - The scenario keeps the wired direct path out (as wave 2 did), and B4's miss tolerance is not
+    raised.
+  - B6 adds a second-path confirmation before promotion.
+- **Root lanes and phase 1 share the root (N1).** While a root lane is live, phase 1 leaves that
+  writer's root files to it. When the lane goes away, phase 1's next replay compares against its
+  last applied marker, which the lane's edits have moved past, so it backs the lane's state up and
+  replays the pin (which may be older). Nothing is lost, but the root can step back until the next
+  pin. That is one reason the app does not opt in to root lanes yet; wave 4 should move the applied
+  marker along with the lane before it does.
+- **Promotion is a hook, not a code source (N3).** The resuscitator still names the restore
+  `.shards`; a lane-promoted session is indistinguishable from a shard restore in its staging
+  record, and the native transcript still comes from shards (`restoreNativeTranscript`), not from
+  the lane's verified copy. B6 should add the `.lane` source and the native placement when it
+  takes over promotion.
 
 - **First post-freeze discriminators (§4.4).**
   - The v2 corpus was "finalized" on 2026-10-08. Adding three tags is allowed by its README, but

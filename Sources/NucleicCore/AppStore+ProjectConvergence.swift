@@ -47,21 +47,68 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
                 ownerGeneration: candidate.ownership.generation,
                 complete: eligibility == .eligible,
                 projectUUID: UUID(uuidString: projectID)
-                    ?? HydrangeaService.derivedUUID(fromLegacyID: projectID)))
+                    ?? HydrangeaService.derivedUUID(fromLegacyID: projectID),
+                branch: candidate.summary.branch.isEmpty ? nil : candidate.summary.branch))
         }
         return result
     }
 
     /// A live chat worktree this Mac owns, as its lane serves it to the standby (B5 §4.1): the same
     /// sessions durability captures, so a moving, archived or finished chat streams nothing. The
-    /// standby is this Mac's "Standby Mac" until the summary names one per session (B6).
+    /// standby is the one this Mac stamps on the session's summary.
     public func sessionWorktree(_ id: SessionID) async -> HydrangeaSessionWorktree? {
         guard let input = await hydrangeaCapturableSessionInputs()
             .first(where: { $0.sessionID == id.rawValue })
         else { return nil }
         return HydrangeaSessionWorktree(
             sessionID: id, path: input.worktreePath, branch: input.branch,
-            projectUUID: input.project.uuid, ownerGeneration: input.ownerGeneration)
+            projectUUID: input.project.uuid, ownerGeneration: input.ownerGeneration,
+            standbyDeviceID: Self.publishedStandbyDeviceID(
+                configured: hydrangeaStandbyDeviceID,
+                localDeviceID: hydrangeaOwnerDeviceIDProvider.value(), movedAway: false))
+    }
+
+    /// `SessionSummary.standbyDeviceID` (B5 §5.2): the owner's own statement of its standby, so
+    /// every observer, and the resuscitation ledger after the owner dies, reads one designation.
+    /// It is this Mac's "Standby Mac", and nil whenever that is unset, is this Mac itself, or the
+    /// session has moved away: a nil key is not encoded, so every summary without a standby is
+    /// byte-identical to before.
+    static func publishedStandbyDeviceID(
+        configured: String?, localDeviceID: String?, movedAway: Bool
+    ) -> String? {
+        guard !movedAway, let configured, !configured.isEmpty, configured != localDeviceID
+        else { return nil }
+        return configured
+    }
+
+    func publishedStandbyDeviceID(for session: Session) -> String? {
+        Self.publishedStandbyDeviceID(
+            configured: hydrangeaStandbyDeviceID,
+            localDeviceID: hydrangeaOwnerDeviceIDProvider.value(),
+            movedAway: session.movedToDeviceID != nil)
+    }
+
+    /// The worktree restore a resuscitation runs (AGENT_RESUSCITATION §6.3 item 2): this Mac's
+    /// standby lane of the session first, adopted as the worktree in place (B5 §3.6), and the
+    /// shard rebuild when there is no usable lane. Logs which one restored it.
+    func restoreResuscitatedWorktree(
+        node: HydrangeaNode, root: URL, projectUUID: UUID, sessionID: SessionID, worktree: URL
+    ) async throws -> HydrangeaRestoreOutcome {
+        let candidate = resuscitationCandidates?[sessionID]
+        let branch = candidate?.summary.branch
+        if let promoted = await node.promoteSessionLane(
+            sessionID, projectRoot: root, worktree: worktree,
+            branch: branch?.isEmpty == false ? branch : nil,
+            ownerGeneration: candidate?.ownership.generation)
+        {
+            meshDiag(.transfer, "resuscitate: \(sessionID.short) restored from its standby lane")
+            return promoted
+        }
+        let outcome = try await node.rebuildDurabilitySession(
+            sessionID: sessionID.rawValue, projectUUID: projectUUID,
+            repoPath: root.path, worktreePath: worktree.path, progress: { _ in })
+        meshDiag(.transfer, "resuscitate: \(sessionID.short) restored from shards")
+        return outcome
     }
 
     public func convergenceDidLog(_ line: String) async {

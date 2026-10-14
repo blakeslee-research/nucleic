@@ -15,16 +15,24 @@ public struct LaneAcceptedCheckpoint: Codable, Sendable, Equatable {
     public var stepIndex: Int?
     public var checkpoint: AgentStepCheckpoint?
     public var nativeCut: NativeCut?
+    /// The undo journal's segment the fence opened: rolling back to this cut restores every
+    /// segment from it onwards (B5 §3.6). Nil when the replica keeps no journal.
+    public var journalSegment: UInt64?
+    /// The lane's base when the fence was accepted: where HEAD returns on a rollback.
+    public var base: String?
 
     public init(
         laneOpSeq: UInt64, transcriptSeq: UInt64? = nil, stepIndex: Int? = nil,
-        checkpoint: AgentStepCheckpoint? = nil, nativeCut: NativeCut? = nil
+        checkpoint: AgentStepCheckpoint? = nil, nativeCut: NativeCut? = nil,
+        journalSegment: UInt64? = nil, base: String? = nil
     ) {
         self.laneOpSeq = laneOpSeq
         self.transcriptSeq = transcriptSeq
         self.stepIndex = stepIndex
         self.checkpoint = checkpoint
         self.nativeCut = nativeCut
+        self.journalSegment = journalSegment
+        self.base = base
     }
 }
 
@@ -40,6 +48,10 @@ public struct LaneReplicaState: Codable, Sendable, Equatable {
     public var partialPaths: [String]
     public var entries: [String: LaneEntry]
     public var checkpoint: LaneAcceptedCheckpoint?
+    /// Paths read from disk when the lane opened over files already there (a root checkout, or
+    /// a lane directory left by an earlier run) and not yet confirmed by a reset: a protected
+    /// replica backs any of them up before the first reset changes it.
+    public var seededPaths: [String]?
 
     public init(subject: LaneSubject) {
         self.subject = subject
@@ -68,6 +80,34 @@ public struct LaneReceipt: Sendable, Equatable {
     public var completedReset = false
     /// A frame with nothing past its header: the 5 s keepalive.
     public var keepalive = false
+    /// Every path this frame wrote, with the digest now there (nil: removed). A host that also
+    /// captures the same tree records these as apply echoes.
+    public var touched: [String: String?] = [:]
+    /// Local edits a protected replica moved aside before overwriting them.
+    public var backedUp: [String] = []
+}
+
+/// How a replica treats the tree it writes into.
+public struct LaneReplicaOptions: Sendable, Equatable {
+    /// Keep an undo journal (session lanes on a standby): promotion can then roll back to the
+    /// last accepted checkpoint.
+    public var journal: Bool
+    /// Where a replica writing into a tree someone edits (a root checkout) moves a local version
+    /// before replacing or removing it: "the host wins, keeping a backup of the local version".
+    /// Nil: the tree is the replica's own and is simply overwritten.
+    public var backupRoot: URL?
+
+    public init(journal: Bool = false, backupRoot: URL? = nil) {
+        self.journal = journal
+        self.backupRoot = backupRoot
+    }
+}
+
+/// What `LaneReplica.rollBack()` replaced, so an aborted adoption can put the tip back.
+public struct LaneRollback: Sendable, Equatable {
+    public var restored: [String]
+    fileprivate var redo: URL
+    fileprivate var state: LaneReplicaState
 }
 
 /// The follower side of a lane (B5 §3.2): applies a sealed op stream to a directory, in `opSeq`
@@ -82,13 +122,21 @@ public struct LaneReceipt: Sendable, Equatable {
 /// - **Step fence.** A frame carrying `checkpointLaneOpSeq` is accepted only once every op through
 ///   it has applied, and, when the owner sent its tree ID, only when this lane's tree matches it.
 ///   A mismatch is drift: the follower resets rather than hold a lane that looks live and is wrong.
+///   A fence also waits for its native bytes (the cut's length and digest) and for whatever the
+///   caller's `ready` check says about the transcript, so an accepted cut is always consistent.
+/// - **Undo journal** (session lanes): the pre-image of every path written since the last
+///   accepted fence, so promotion can roll back to that cut (`rollBack()`), and undo the rollback
+///   again (`undo(_:)`) if adoption is aborted.
 ///
-/// Wave 2 writes the lane into a plain directory; phase 5 (wave 3) makes it a git worktree.
+/// The tree may be a plain directory or a git worktree (`LaneWorktree`): the replica never
+/// touches `.git`, and the node moves the worktree's HEAD to the lane's base.
 public final class LaneReplica: @unchecked Sendable {
     public let treeRoot: URL
     public let stateRoot: URL
     public let cache: LaneChunkCache
+    public let options: LaneReplicaOptions
     public private(set) var state: LaneReplicaState
+    public let journal: LaneUndoJournal?
 
     private struct PendingReset {
         var epoch: UInt64
@@ -102,6 +150,7 @@ public final class LaneReplica: @unchecked Sendable {
     private struct PendingFence {
         var accepted: LaneAcceptedCheckpoint
         var treeID: String?
+        var treeChecked = false
     }
 
     private var pendingReset: PendingReset?
@@ -112,11 +161,18 @@ public final class LaneReplica: @unchecked Sendable {
     public private(set) var resetsCompleted = 0
     /// Every chunk this replica received in a frame, counted once per frame it rode in.
     public private(set) var chunksReceived = 0
+    private var touched: [String: String?] = [:]
+    private var backedUp: [String] = []
+    private var backupStamp: String?
 
-    public init(subject: LaneSubject, treeRoot: URL, stateRoot: URL, cache: LaneChunkCache) {
+    public init(
+        subject: LaneSubject, treeRoot: URL, stateRoot: URL, cache: LaneChunkCache,
+        options: LaneReplicaOptions = LaneReplicaOptions()
+    ) {
         self.treeRoot = treeRoot
         self.stateRoot = stateRoot
         self.cache = cache
+        self.options = options
         let fm = FileManager.default
         try? fm.createDirectory(at: treeRoot, withIntermediateDirectories: true)
         try? fm.createDirectory(at: stateRoot, withIntermediateDirectories: true)
@@ -128,11 +184,15 @@ public final class LaneReplica: @unchecked Sendable {
         } else {
             state = LaneReplicaState(subject: subject)
         }
+        journal = options.journal
+            ? LaneUndoJournal(directory: stateRoot.appendingPathComponent("undo")) : nil
     }
 
     public var cursor: LaneCursor? { state.cursor }
     public var treeID: String { state.treeID }
     public var isResetting: Bool { pendingReset != nil }
+    /// Whether the lane needs its tree read from disk before the first reset (`seed(_:)`).
+    public var needsSeed: Bool { state.epoch == nil && state.entries.isEmpty }
 
     /// Forgets the epoch so the next attach asks for a reset (the files stay: a reset into an
     /// equal tree rewrites nothing).
@@ -150,9 +210,45 @@ public final class LaneReplica: @unchecked Sendable {
         persist()
     }
 
+    /// Takes the files already in the tree as the lane's starting point, so the first reset
+    /// rewrites only what differs and removes what the owner does not have. Call only while
+    /// `needsSeed`; the entries come from `LaneCapturer.seed` over the tree with the lane's key.
+    public func seed(_ entries: [String: LaneEntry]) {
+        guard needsSeed, !entries.isEmpty else { return }
+        state.entries = entries
+        state.seededPaths = entries.keys.sorted()
+        persist()
+    }
+
+    /// The lane's copy of a native resume file, when it is held.
+    public func nativeFile(_ relativePath: String) -> URL? {
+        guard let url = nativeURL(relativePath),
+            FileManager.default.fileExists(atPath: url.path)
+        else { return nil }
+        return url
+    }
+
     // MARK: - Frames
 
-    public func receive(_ frame: LaneFrame, sealer: LaneSealer) -> LaneReceipt {
+    /// Handles one frame. `ready` is asked about each fence whose ops have all applied, after the
+    /// replica's own checks (tree ID, native bytes): the node answers whether its transcript
+    /// mirror holds through the fence's `transcriptSeq`. A fence it refuses stays pending and is
+    /// asked again with the next frame.
+    public func receive(
+        _ frame: LaneFrame, sealer: LaneSealer,
+        ready: ((LaneAcceptedCheckpoint) -> Bool)? = nil
+    ) -> LaneReceipt {
+        touched.removeAll()
+        backedUp.removeAll()
+        var receipt = handle(frame, sealer: sealer, ready: ready)
+        receipt.touched = touched
+        receipt.backedUp = backedUp
+        return receipt
+    }
+
+    private func handle(
+        _ frame: LaneFrame, sealer: LaneSealer, ready: ((LaneAcceptedCheckpoint) -> Bool)?
+    ) -> LaneReceipt {
         var receipt = LaneReceipt()
         if let end = frame.end {
             receipt.ended = end.reason.effective
@@ -205,21 +301,27 @@ public final class LaneReplica: @unchecked Sendable {
             progressed = progressed || !batch.ops.isEmpty || !batch.chunks.isEmpty
         }
         if let laneOpSeq = frame.checkpointLaneOpSeq {
+            // Ops after the fence belong to the next journal segment.
+            let segment = journal?.boundary()
             pendingFences.append(PendingFence(
                 accepted: LaneAcceptedCheckpoint(
                     laneOpSeq: laneOpSeq, transcriptSeq: frame.checkpointTranscriptSeq,
                     stepIndex: frame.checkpoint?.stepIndex ?? frame.nativeCut?.stepIndex,
-                    checkpoint: frame.checkpoint, nativeCut: frame.nativeCut),
+                    checkpoint: frame.checkpoint, nativeCut: frame.nativeCut,
+                    journalSegment: segment),
                 treeID: batch?.treeID))
             progressed = true
         }
         if !progressed && batch == nil {
             receipt.keepalive = true
+            // A fence waiting on the transcript may be ready now.
+            drainFences(&receipt, ready: ready)
+            if receipt.accepted != nil { persist() }
             return receipt
         }
 
         var missing = Set<String>()
-        drain(&receipt, missing: &missing)
+        drain(&receipt, missing: &missing, ready: ready)
         if receipt.reattach { return receipt }
         persist()
         if let pending = pendingReset {
@@ -231,13 +333,27 @@ public final class LaneReplica: @unchecked Sendable {
             receipt.ack = LaneAck(
                 subject: state.subject, epoch: epoch, frameSeq: frame.frameSeq,
                 appliedOpSeq: state.appliedOpSeq,
+                transcriptSeq: state.checkpoint?.transcriptSeq,
                 checkpointStepIndex: state.checkpoint?.stepIndex,
                 missingChunks: missing.sorted())
         }
         return receipt
     }
 
-    private func drain(_ receipt: inout LaneReceipt, missing: inout Set<String>) {
+    /// Asks pending fences again outside a frame (the transcript caught up on its own).
+    public func retryFences(ready: ((LaneAcceptedCheckpoint) -> Bool)? = nil)
+        -> LaneAcceptedCheckpoint?
+    {
+        var receipt = LaneReceipt()
+        drainFences(&receipt, ready: ready)
+        if receipt.accepted != nil { persist() }
+        return receipt.accepted
+    }
+
+    private func drain(
+        _ receipt: inout LaneReceipt, missing: inout Set<String>,
+        ready: ((LaneAcceptedCheckpoint) -> Bool)?
+    ) {
         if let pending = pendingReset {
             guard pending.complete else { return }
             let needed = pending.entries.compactMap { path, entry -> [String]? in
@@ -271,19 +387,56 @@ public final class LaneReplica: @unchecked Sendable {
             receipt.reattach = true
             return
         }
-        // Fences whose ops have all applied.
-        while let fence = pendingFences.first, fence.accepted.laneOpSeq <= state.appliedOpSeq {
-            pendingFences.removeFirst()
-            if let expected = fence.treeID, fence.accepted.laneOpSeq == state.appliedOpSeq,
-                expected != state.treeID
-            {
-                receipt.reattach = true
-                receipt.resetRequired = true
-                return
+        drainFences(&receipt, ready: ready)
+    }
+
+    /// Fences whose ops have all applied, oldest first. A fence whose native bytes or transcript
+    /// are not there yet waits; a later fence that is ready is accepted past it (it is the newer
+    /// cut), and the older one is dropped.
+    private func drainFences(
+        _ receipt: inout LaneReceipt, ready: ((LaneAcceptedCheckpoint) -> Bool)?
+    ) {
+        var index = 0
+        while index < pendingFences.count,
+            pendingFences[index].accepted.laneOpSeq <= state.appliedOpSeq
+        {
+            let fence = pendingFences[index]
+            if !fence.treeChecked {
+                pendingFences[index].treeChecked = true
+                if let expected = fence.treeID, fence.accepted.laneOpSeq == state.appliedOpSeq,
+                    expected != state.treeID
+                {
+                    receipt.reattach = true
+                    receipt.resetRequired = true
+                    return
+                }
             }
-            state.checkpoint = fence.accepted
-            receipt.accepted = fence.accepted
+            guard nativeReady(fence.accepted.nativeCut), ready?(fence.accepted) ?? true else {
+                index += 1
+                continue
+            }
+            pendingFences.removeFirst(index + 1)
+            index = 0
+            var accepted = fence.accepted
+            accepted.base = state.base
+            state.checkpoint = accepted
+            receipt.accepted = accepted
+            if let segment = fence.accepted.journalSegment { journal?.accept(segment: segment) }
         }
+    }
+
+    /// Whether the lane's native copy holds the cut: at least `byteLength` bytes whose prefix of
+    /// that length has the cut's digest. A cut with no digest asks only for the length.
+    private func nativeReady(_ cut: NativeCut?) -> Bool {
+        guard let cut, cut.byteLength > 0 else { return true }
+        guard let url = nativeURL(cut.relativePath),
+            let handle = try? FileHandle(forReadingFrom: url)
+        else { return false }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: Int(cut.byteLength)),
+            UInt64(data.count) == cut.byteLength
+        else { return false }
+        return cut.sha256.isEmpty || HydrangeaLaneKey.digest(data) == cut.sha256.lowercased()
     }
 
     private func finishReset(_ pending: PendingReset, _ receipt: inout LaneReceipt) {
@@ -315,11 +468,78 @@ public final class LaneReplica: @unchecked Sendable {
         state.epoch = pending.epoch
         state.appliedOpSeq = pending.reset.opSeq
         state.base = pending.base
+        state.seededPaths = nil
         pendingReset = nil
         resetsCompleted += 1
         receipt.filesWritten += written
         receipt.completedReset = true
         pendingOps = pendingOps.filter { $0.key > state.appliedOpSeq }
+    }
+
+    // MARK: - Rollback (B5 §3.6)
+
+    /// Rolls the lane back to its accepted checkpoint by replaying the undo journal, and returns
+    /// what it replaced so `undo(_:)` can put the tip back. Nil when there is no checkpoint, no
+    /// journal, or a reset is half-applied. The replica must not receive frames meanwhile.
+    public func rollBack() -> LaneRollback? {
+        guard let journal, pendingReset == nil, let checkpoint = state.checkpoint,
+            let segment = checkpoint.journalSegment
+        else { return nil }
+        let plan = journal.restorePlan(to: segment)
+        let redo = stateRoot.appendingPathComponent("redo-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: redo, withIntermediateDirectories: true)
+        let saved = state
+        let tipJournal = LaneUndoJournal(directory: redo)
+        for record in plan {
+            tipJournal.preserve(record.path, entry: state.entries[record.path], root: treeRoot)
+            restore(record, from: journal)
+        }
+        state.partialPaths = state.entries.filter { $0.value.kind == .file && $0.value.chunks == nil }
+            .keys.sorted()
+        state.appliedOpSeq = checkpoint.laneOpSeq
+        if let base = checkpoint.base { state.base = base }
+        pendingOps.removeAll()
+        pendingFences.removeAll()
+        persist()
+        return LaneRollback(restored: plan.map(\.path), redo: redo, state: saved)
+    }
+
+    /// Puts back the tip a `rollBack()` replaced: an aborted adoption leaves the lane as it was.
+    public func undo(_ rollback: LaneRollback) {
+        let tipJournal = LaneUndoJournal(directory: rollback.redo)
+        for record in tipJournal.restorePlan(to: 0) { restore(record, from: tipJournal) }
+        state = rollback.state
+        persist()
+        try? FileManager.default.removeItem(at: rollback.redo)
+    }
+
+    /// Forgets a rollback's saved tip once the adoption it served committed.
+    public func commit(_ rollback: LaneRollback) {
+        try? FileManager.default.removeItem(at: rollback.redo)
+    }
+
+    private func restore(_ record: LaneUndoJournal.Record, from journal: LaneUndoJournal) {
+        guard let url = safeURL(record.path) else { return }
+        let fm = FileManager.default
+        guard let entry = record.entry else {
+            try? fm.removeItem(at: url)
+            prune(url.deletingLastPathComponent())
+            state.entries[record.path] = nil
+            return
+        }
+        switch entry.kind {
+        case .symlink:
+            try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? fm.removeItem(at: url)
+            try? fm.createSymbolicLink(atPath: url.path, withDestinationPath: entry.target ?? "")
+        case .file:
+            if let data = journal.bytes(of: record) {
+                _ = write(data, to: record.path, executable: entry.executable)
+            } else {
+                try? fm.removeItem(at: url)
+            }
+        }
+        state.entries[record.path] = entry
     }
 
     // MARK: - Apply
@@ -332,7 +552,8 @@ public final class LaneReplica: @unchecked Sendable {
             let entry = LaneEntry(
                 kind: .file, executable: executable, size: size, digest: digest, chunks: chunks)
             guard let chunks else {
-                remove(path)
+                prepare(path)
+                remove(path, prepared: true)
                 state.entries[path] = entry
                 if !state.partialPaths.contains(path) {
                     state.partialPaths.append(path)
@@ -349,12 +570,15 @@ public final class LaneReplica: @unchecked Sendable {
                 for id in chunks { cache.remove(id) }
                 return .missing(chunks)
             }
+            prepare(path)
             guard write(data, to: path, executable: executable) else { return .applied(0) }
             state.entries[path] = entry
             state.partialPaths.removeAll { $0 == path }
+            touched[path] = digest
             return .applied(1)
         case .symlink(let path, let target):
             guard let url = safeURL(path) else { return .applied(0) }
+            prepare(path)
             let temp = url.deletingLastPathComponent()
                 .appendingPathComponent(".lane-\(UUID().uuidString)")
             let fm = FileManager.default
@@ -366,9 +590,10 @@ public final class LaneReplica: @unchecked Sendable {
                 try? fm.removeItem(at: temp)
                 return .applied(0)
             }
+            let digest = HydrangeaLaneKey.digest(Data(target.utf8))
             state.entries[path] = LaneEntry(
-                kind: .symlink, size: UInt64(target.utf8.count),
-                digest: HydrangeaLaneKey.digest(Data(target.utf8)), target: target)
+                kind: .symlink, size: UInt64(target.utf8.count), digest: digest, target: target)
+            touched[path] = digest
             return .applied(1)
         case .delete(let path):
             remove(path)
@@ -377,11 +602,15 @@ public final class LaneReplica: @unchecked Sendable {
             guard let source = safeURL(from), let destination = safeURL(to),
                 let entry = state.entries[from]
             else { return .applied(0) }
+            prepare(from)
+            prepare(to)
             try? FileManager.default.createDirectory(
                 at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
             guard posixRename(source.path, destination.path) == 0 else { return .applied(0) }
             state.entries[from] = nil
             state.entries[to] = entry
+            touched[from] = .some(nil)
+            touched[to] = entry.digest
             prune(source.deletingLastPathComponent())
             return .applied(1)
         case .base(let commit):
@@ -405,6 +634,34 @@ public final class LaneReplica: @unchecked Sendable {
         }
     }
 
+    /// Before a path changes: its pre-image into the journal, and, in a protected tree, a local
+    /// version that is not what this replica last put there moved aside.
+    private func prepare(_ path: String) {
+        journal?.preserve(path, entry: state.entries[path], root: treeRoot)
+        guard let backupRoot = options.backupRoot, let url = safeURL(path) else { return }
+        let fm = FileManager.default
+        guard let attributes = try? fm.attributesOfItem(atPath: url.path) else { return }
+        let seeded = state.seededPaths?.contains(path) == true
+        let known = state.entries[path]
+        var differs = seeded || known == nil
+        if !differs, let known {
+            if attributes[.type] as? FileAttributeType == .typeSymbolicLink {
+                differs = (try? fm.destinationOfSymbolicLink(atPath: url.path)) != known.target
+            } else if let data = fm.contents(atPath: url.path) {
+                differs = HydrangeaLaneKey.digest(data) != known.digest
+            }
+        }
+        guard differs else { return }
+        let stamp = backupStamp ?? {
+            let value = String(Int(Date().timeIntervalSince1970 * 1000))
+            backupStamp = value
+            return value
+        }()
+        let target = backupRoot.appendingPathComponent(stamp).appendingPathComponent(path)
+        try? fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if (try? fm.copyItem(at: url, to: target)) != nil { backedUp.append(path) }
+    }
+
     private func write(_ data: Data, to path: String, executable: Bool) -> Bool {
         guard let url = safeURL(path) else { return false }
         let fm = FileManager.default
@@ -424,10 +681,16 @@ public final class LaneReplica: @unchecked Sendable {
         return true
     }
 
-    private func remove(_ path: String) {
+    private func remove(_ path: String, prepared: Bool = false) {
+        if !prepared { prepare(path) }
         state.entries[path] = nil
         state.partialPaths.removeAll { $0 == path }
         guard let url = safeURL(path) else { return }
+        if FileManager.default.fileExists(atPath: url.path)
+            || (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil
+        {
+            touched[path] = .some(nil)
+        }
         try? FileManager.default.removeItem(at: url)
         prune(url.deletingLastPathComponent())
     }

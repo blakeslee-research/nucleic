@@ -3,11 +3,24 @@
   "expectations" : {
     "liveness" : [
       {
-        "kind" : "noTakeover",
-        "note" : "B5 wave 2: with refuge-1 following the session's lane, nothing moves. The scenario vocabulary has no standbyLive or standbyCoverage key yet (D1), so the lane runner asserts them: refuge-1 publishes coverage for lane-1 within 3 s; for every step outside a partition it accepts that step's fence within 1 s with its lane tree equal to the subject's worktree; each heal resumes the lane within 3 s; the first heal resumes by cursor and the second (beyond a 1-op ring) resets; and the step-6 in-place rewrite of the 8 MiB file sends at most 2 of its chunks.",
+        "kind" : "standbyCoverage",
+        "note" : "refuge-1's lane of lane-1 finishes its first reset, so its presence lists coverage for the session at the subject's generation.",
         "requires" : [
           "liveLanes"
-        ]
+        ],
+        "role" : "refuge-1",
+        "session" : "lane-1",
+        "withinSeconds" : 3
+      },
+      {
+        "kind" : "standbyLive",
+        "note" : "Every step outside a partition is fenced and accepted by refuge-1 within 1 s, with its lane tree equal to the subject's worktree; after each heal the lane is live again within 3 s; the first heal resumes by cursor and the second (beyond a 1-op ring) resets; and the step-6 in-place rewrite of the 8 MiB file sends at most 2 of its chunks.",
+        "requires" : [
+          "liveLanes"
+        ],
+        "role" : "refuge-1",
+        "session" : "lane-1",
+        "withinSeconds" : 1
       }
     ],
     "safety" : [
@@ -36,7 +49,7 @@
     ],
     "subject" : "subject"
   },
-  "summary" : "The subject runs a 12-step turn while refuge-1, its designated standby, follows the session's lane over a direct link (not a qualifying wired path, so B4's sub-second tier does not read a 2 s cut as a death): steps at t=1, 2, 3, 5, 7, 8, 10, 12, 14, 16, 41 and 42, each writing one file, and step 6 also rewriting an 8 MiB file in place. The path is cut twice: briefly at t=4-6 (one step inside, so the standby resumes from its cursor) and for 31 s at t=9-40 (four steps inside, beyond the subject's 1-op ring, so the standby resets). Platform plan B5 wave 2.",
+  "summary" : "The subject runs a 12-step turn while refuge-1, its designated standby, follows the session's lane over a direct link: steps at t=1, 2, 3, 5, 7, 8, 10, 12, 14, 16, 41 and 42, each writing one file, and step 6 also rewriting an 8 MiB file in place. The path is cut twice: briefly at t=4-6 (one step inside, so the standby resumes from its cursor) and for 31 s at t=9-40 (four steps inside, beyond the subject's 1-op ring, so the standby resets). The link is deliberately not a qualifying wired path: on one, a 2 s cut is a failover (owner decision 2026-10-14), which this scenario is not about. Platform plan B5 waves 2-3.",
   "timeScale" : 1,
   "timeline" : [
     {

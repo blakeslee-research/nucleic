@@ -25078,7 +25078,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             parentRef: session.parentRef,
             appFacets: NucleicFacetCodec.setting(
                 nucleicSessionFacet(for: session), namespace: NucleicFacetNamespace.session),
-            ownership: publishedOwnership(for: session))
+            ownership: publishedOwnership(for: session),
+            // B5 §5.2: the owner names its standby; nil (not encoded) without one.
+            standbyDeviceID: publishedStandbyDeviceID(for: session))
     }
 
     /// The status a *published* summary carries. A worker parked on Orchestra's concurrency slot
@@ -26758,10 +26760,16 @@ extension AppStore: SyncHostBridge {
                     UUID(uuidString: projectID.rawValue)
                         ?? HydrangeaService.derivedUUID(fromLegacyID: projectID.rawValue)
                 },
-                restoreWorktree: { root, projectUUID, sessionID, worktree in
-                    try await node.rebuildDurabilitySession(
-                        sessionID: sessionID.rawValue, projectUUID: projectUUID,
-                        repoPath: root.path, worktreePath: worktree.path, progress: { _ in })
+                restoreWorktree: { [weak self] root, projectUUID, sessionID, worktree in
+                    // The standby lane first, then shards (B5 §3.6).
+                    guard let self else {
+                        return try await node.rebuildDurabilitySession(
+                            sessionID: sessionID.rawValue, projectUUID: projectUUID,
+                            repoPath: root.path, worktreePath: worktree.path, progress: { _ in })
+                    }
+                    return try await self.restoreResuscitatedWorktree(
+                        node: node, root: root, projectUUID: projectUUID, sessionID: sessionID,
+                        worktree: worktree)
                 },
                 restoreFromRemote: { root, branch, worktree in
                     // Decision 3's fallback: committed and pushed work only. `-b` refuses rather

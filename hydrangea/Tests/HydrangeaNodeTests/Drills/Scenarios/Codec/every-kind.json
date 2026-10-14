@@ -53,6 +53,23 @@
         ],
         "role" : "subject",
         "session" : "pipeline-1"
+      },
+      {
+        "kind" : "standbyLive",
+        "requires" : [
+          "liveLanes"
+        ],
+        "role" : "refuge-1",
+        "session" : "mid-turn-1",
+        "withinSeconds" : 1
+      },
+      {
+        "kind" : "standbyCoverage",
+        "requires" : [
+          "liveLanes"
+        ],
+        "role" : "refuge-1",
+        "session" : "mid-turn-1"
       }
     ],
     "safety" : [

@@ -1,24 +1,32 @@
 import Foundation
 import Testing
+import HydrangeaConvergence
 import HydrangeaCore
 import HydrangeaProtocol
 
 @testable import HydrangeaNode
 
-/// The `standby-has-live-lane` drill (B5 §6.1, wave 2). Safety runs on the node runner with the
-/// real resuscitation parts, where the lane liveness stays pending (`liveLanes` is not a
+/// The `standby-has-live-lane` drill (B5 §6.1, waves 2–3). Safety runs on the node runner with
+/// the real resuscitation parts, where the lane liveness stays pending (`liveLanes` is not a
 /// capability that runner declares). The lane itself runs on the same scenario timeline over the
-/// lane fake mesh: the subject's real lane server and refuge-1's real follower, a real git
-/// worktree, a 1-op ring, and the scenario's partitions cutting the link between them.
+/// lane fake mesh: the subject's real lane server and refuge-1's real follower, a committed git
+/// worktree with refuge-1's own clone (so the lane is a git worktree), the transcript streamed
+/// into refuge-1's mirror, a 1-op ring, and the scenario's partitions cutting the link.
 ///
-/// The scenario vocabulary has no `standbyLive` kind yet (D1, wave 3), so this runner judges it
-/// directly: every step outside a partition is fenced and accepted with equal trees within 1 s;
-/// each heal resumes the lane within 3 s; the first heal resumes by cursor and the second resets;
-/// and the step-6 rewrite of the 8 MiB file sends at most 2 of its chunks.
+/// This runner judges the scenario's own vocabulary:
+/// - `standbyCoverage`: refuge-1's lane finished a reset, and its registry publishes coverage for
+///   the session, within `withinSeconds` of the start;
+/// - `standbyLive`: every step outside a partition is fenced and accepted within `withinSeconds`
+///   with equal trees and the mirror at the step's transcript seq; each heal is live again within
+///   3 s; the first heal resumes by cursor and the second resets; the step-6 rewrite of the 8 MiB
+///   file sends at most 2 of its chunks.
+///
+/// The link is not a qualifying wired path (owner decision 2026-10-14: a 2 s cut on one is a
+/// failover, so `noTakeover` could not hold; B6 adds a second-path confirmation).
 @Suite(.serialized) struct HydrangeaDrillStandbyLaneTests {
-    static let liveLanes = HydrangeaDrillCapability(rawValue: "liveLanes")
     static let stepTimes: [Double] = [1, 2, 3, 5, 7, 8, 10, 12, 14, 16, 41, 42]
     static let rewriteStep = 6
+    static let healWindow = 3.0
 
     @Test func theScenarioFileIsPinned() throws {
         let url = HydrangeaDrillScenarioLibrary.url("standby-has-live-lane")
@@ -26,6 +34,7 @@ import HydrangeaProtocol
         #expect(canonical == file)
         #expect(scenario.name == "standby-has-live-lane")
         #expect(scenario.workload.map(\.kind) == [.midTurn])
+        #expect(scenario.expectations.liveness.map(\.kind) == [.standbyCoverage, .standbyLive])
     }
 
     @Test func safetyHoldsOnTheNodeRunnerAndLaneLivenessIsPendingThere() async throws {
@@ -34,7 +43,7 @@ import HydrangeaProtocol
         #expect(report.safetyHolds)
         #expect(report.results(.safety).allSatisfy { $0.outcome.isPass })
         for result in report.results(.liveness) {
-            #expect(result.outcome == .pending(missing: [Self.liveLanes]))
+            #expect(result.outcome == .pending(missing: [.liveLanes]))
         }
     }
 
@@ -42,7 +51,15 @@ import HydrangeaProtocol
         let scenario = try HydrangeaDrillScenarioLibrary.load("standby-has-live-lane")
         let standbyRole = try #require(scenario.roles.refuges.first)
         let workload = try #require(scenario.workload.first)
-        #expect(scenario.expectations.liveness.allSatisfy { $0.requires == [Self.liveLanes] })
+        let liveness = scenario.expectations.liveness
+        #expect(liveness.allSatisfy { $0.requires == [.liveLanes] })
+        let coverage = try #require(liveness.first { $0.kind == .standbyCoverage })
+        let live = try #require(liveness.first { $0.kind == .standbyLive })
+        #expect(coverage.role == standbyRole && live.role == standbyRole)
+        #expect(coverage.session == workload.name && live.session == workload.name)
+        let coverageWithin = try #require(coverage.withinSeconds)
+        let liveWithin = try #require(live.withinSeconds)
+
         var faults: [(at: Double, partitioned: Bool)] = []
         for step in scenario.timeline {
             guard case .fault(let fault) = step.action, fault.from == [standbyRole] else { continue }
@@ -56,24 +73,31 @@ import HydrangeaProtocol
 
         let big = Self.noise(8 * 1024 * 1024)
         let mesh = try await LaneTestMesh.make(
-            ringOps: 1, files: ["README.md": Data("# lane\n".utf8), "big.bin": big])
+            ringOps: 1, files: ["README.md": Data("# lane\n".utf8), "big.bin": big],
+            committed: true)
         defer { mesh.cleanup() }
         let subject = LaneTestMesh.subject
-
-        // Coverage (§5.1): the standby's real registry, fed its complete candidate at t=0.
+        await mesh.mirror.writeFull([], epoch: 0)
         var registry = HydrangeaStandbyRegistry()
-        _ = registry.update(
-            isStandby: true, localDeviceID: LaneTestMesh.standbyID,
-            candidates: await mesh.standbyDelegate.standbyCandidates())
-        let coverageShown = registry.coverage.contains { $0.sessionID == LaneTestMesh.session }
-        #expect(coverageShown, "\(standbyRole) never published coverage for \(workload.name)")
-
-        await mesh.advance(0)
-        #expect(await mesh.standbyMatchesOwner())
 
         var now = 0.0
+        var coveredAt: Double?
+        func sampleCoverage() async {
+            guard coveredAt == nil else { return }
+            _ = registry.update(
+                isStandby: true, localDeviceID: LaneTestMesh.standbyID,
+                candidates: await mesh.standbyDelegate.standbyCandidates(),
+                lanes: await mesh.standby.coverageState)
+            if registry.coverage.contains(where: { $0.sessionID == LaneTestMesh.session }) {
+                coveredAt = now
+            }
+        }
+        await mesh.advance(0)
+        await sampleCoverage()
+        #expect(await mesh.standbyMatchesOwner())
+
         var partitioned = false
-        var live: [Int] = []
+        var liveSteps: [Int] = []
         var heals: [(at: Double, resumedAt: Double?)] = []
         var rewrite: (sent: Int, newChunks: Int)?
         var bigContent = big
@@ -88,27 +112,34 @@ import HydrangeaProtocol
             await mesh.owner.tick()
             await mesh.standby.tick()
             await mesh.settle()
+            await sampleCoverage()
 
             if let step = Self.stepTimes.firstIndex(of: now).map({ $0 + 1 }) {
                 let replica = await mesh.standby.replica(subject)
                 let sentBefore = await mesh.owner.servedStats(subject)?.chunksSent ?? 0
                 let bigBefore = Set(replica?.state.entries["big.bin"]?.chunks ?? [])
                 try mesh.write("steps/step-\(step).txt", "step \(step) at \(now)\n")
+                await mesh.transcript.append(2)
                 if step == Self.rewriteStep {
                     bigContent.replaceSubrange(
                         5_000_000..<5_000_016, with: Data(repeating: 0xAB, count: 16))
                     try mesh.write("big.bin", bigContent)
                 }
+                let fencedAt = now
                 await mesh.owner.noteStepCheckpoint(
-                    LaneTestMesh.session, stepIndex: step, transcriptSeq: UInt64(step * 2),
-                    checkpoint: nil,
+                    LaneTestMesh.session, stepIndex: step, transcriptSeq: nil, checkpoint: nil,
                     nativeCut: NativeCut(
-                        backend: .claudeCode, backendSessionID: "drill", relativePath: "lane-1.jsonl",
-                        byteLength: 0, sha256: "", stepIndex: step))
+                        backend: .claudeCode, backendSessionID: "drill",
+                        relativePath: "lane-1.jsonl", byteLength: 0, sha256: "", stepIndex: step))
                 await mesh.settle()
+                // No virtual time passes between the fence and this check.
                 let accepted = replica?.state.checkpoint
-                if accepted?.stepIndex == step, await mesh.standbyMatchesOwner() {
-                    live.append(step)
+                let mirrored = await mesh.mirror.held?.seq ?? 0
+                if accepted?.stepIndex == step, now - fencedAt <= liveWithin,
+                    await mesh.standbyMatchesOwner(), mirrored >= (accepted?.transcriptSeq ?? .max),
+                    mirrored == (await mesh.transcript.lastSeq)
+                {
+                    liveSteps.append(step)
                 }
                 if step == Self.rewriteStep {
                     let bigAfter = Set(replica?.state.entries["big.bin"]?.chunks ?? [])
@@ -118,18 +149,20 @@ import HydrangeaProtocol
                 }
             }
             if let open = heals.lastIndex(where: { $0.resumedAt == nil }),
-                now - heals[open].at <= 3, await mesh.standbyMatchesOwner()
+                now - heals[open].at <= Self.healWindow, await mesh.standbyMatchesOwner()
             {
                 heals[open].resumedAt = now
             }
         }
 
-        // standbyLive within 1 s for every step outside a partition (no virtual time passes
-        // between a step's fence and its check).
+        // standbyCoverage, within its window.
+        let shown = try #require(coveredAt, "\(standbyRole) never published coverage")
+        #expect(shown <= coverageWithin)
+        // standbyLive for every step outside a partition.
         let outside = Self.stepTimes.enumerated().filter { _, at in
             !(at >= 4 && at < 6) && !(at >= 9 && at < 40)
         }.map { $0.offset + 1 }
-        #expect(live == outside, "live \(live), expected \(outside)")
+        #expect(liveSteps == outside, "live \(liveSteps), expected \(outside)")
         // After each heal the lane is live again within 3 s.
         #expect(heals.count == 2)
         for heal in heals {
@@ -144,9 +177,13 @@ import HydrangeaProtocol
         let measured = try #require(rewrite)
         #expect(measured.newChunks <= 2, "\(measured)")
         #expect(measured.sent <= 3, "\(measured)")
-        #expect(FileManager.default.contents(atPath: try #require(
-            await mesh.standby.replica(subject)).treeRoot.appendingPathComponent("big.bin").path)
+        let lane = try #require(await mesh.standby.replica(subject)).treeRoot
+        #expect(FileManager.default.contents(atPath: lane.appendingPathComponent("big.bin").path)
             == bigContent)
+        // The lane is a git worktree of refuge-1's own checkout, and the mirror was the
+        // stream's alone (the coordinator was told to skip the session).
+        #expect(LaneWorktree.isAttached(lane))
+        #expect(await mesh.streamed.history.contains([LaneTestMesh.session]))
     }
 
     static func noise(_ count: Int) -> Data {

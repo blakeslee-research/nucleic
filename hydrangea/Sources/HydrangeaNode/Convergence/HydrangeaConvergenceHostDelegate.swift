@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaConvergence
 import HydrangeaProtocol
 
 /// A project checkout this host holds, as live convergence follows it
@@ -51,18 +52,21 @@ public struct HydrangeaStandbyCandidate: Sendable, Equatable {
     public var ownerGeneration: UInt64
     public var complete: Bool
     /// The session's project, whose key its lane is sealed under. Nil: the host cannot name it,
-    /// and the standby follows no lane for the session (its coverage is the mirror only).
+    /// and the standby follows no lane for the session, so it covers nothing.
     public var projectUUID: UUID?
+    /// The session's branch, as its owner's summary names it: what a promoted lane attaches to.
+    public var branch: String?
 
     public init(
         sessionID: SessionID, ownerDeviceID: String, ownerGeneration: UInt64, complete: Bool,
-        projectUUID: UUID? = nil
+        projectUUID: UUID? = nil, branch: String? = nil
     ) {
         self.sessionID = sessionID
         self.ownerDeviceID = ownerDeviceID
         self.ownerGeneration = ownerGeneration
         self.complete = complete
         self.projectUUID = projectUUID
+        self.branch = branch
     }
 }
 
@@ -96,8 +100,8 @@ public struct HydrangeaSessionWorktree: Sendable, Equatable {
 /// the standby registry; the host only says what it holds. Git runs in the node, through
 /// `HydrangeaCore.GitRunner`, in the paths this returns.
 ///
-/// The lane methods of §2.2 that wave 2's op stream needs are here (session worktrees, lane
-/// paths); native transcripts and adoption paths arrive with promotion in a later wave.
+/// Every lane method is defaulted, so a host that implements none of them serves no session
+/// lane, follows no root lane, and streams no native file.
 public protocol HydrangeaConvergenceHostDelegate: Sendable {
     /// Every project this host holds as a checkout.
     func convergenceProjects() async -> [HydrangeaConvergenceProject]
@@ -117,6 +121,13 @@ public protocol HydrangeaConvergenceHostDelegate: Sendable {
     func laneCheckoutPath(project: UUID, session: SessionID) async -> String?
     /// Devices holding a workspace lease on `id` (C5), which may follow its lane as `.lease`.
     func laneLeaseHolders(_ id: SessionID) async -> Set<String>
+    /// Where the backend keeps the native resume file of a session this host owns, which its
+    /// lane streams to the standby as `nativeAppend` (B5 §3.5). Nil: nothing is streamed.
+    func nativeTranscript(_ id: SessionID) async -> HydrangeaNativeTranscriptLocation?
+    /// Whether a materialized checkout follows its root source's root lane (B5 §3.2): ops apply
+    /// to the root checkout as they happen, a local version they replace backed up first. Off
+    /// by default; phase 1's pin follow is the root's only follower then.
+    func followsRootLanes() async -> Bool
 }
 
 public extension HydrangeaConvergenceHostDelegate {
@@ -126,4 +137,6 @@ public extension HydrangeaConvergenceHostDelegate {
     func sessionWorktree(_ id: SessionID) async -> HydrangeaSessionWorktree? { nil }
     func laneCheckoutPath(project: UUID, session: SessionID) async -> String? { nil }
     func laneLeaseHolders(_ id: SessionID) async -> Set<String> { [] }
+    func nativeTranscript(_ id: SessionID) async -> HydrangeaNativeTranscriptLocation? { nil }
+    func followsRootLanes() async -> Bool { false }
 }
