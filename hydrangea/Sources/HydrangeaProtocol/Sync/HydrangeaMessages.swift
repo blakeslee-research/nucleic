@@ -42,6 +42,11 @@ public enum HydrangeaStreamKind: String, Sendable, Codable, CaseIterable {
     /// The per-domain lock ledger (spec §3.4, §17) — carries lock events, not project content.
     /// Defined from day one so the manifest schema is frozen; produced only from phase 7.
     case lock
+    /// A session's recorded trace (C3, `HydrangeaTraceEvent` segments), kept in its own store root
+    /// (`hydrangea-trace/`). Heads and `heads.json` decode all-or-nothing, so a `trace` head must
+    /// never reach a peer that did not advertise `WireClientCapabilities.canServeHydrangeaTrace`:
+    /// one leaked head fails that peer's whole heads exchange for the project.
+    case trace
 }
 
 /// What a manifest's shard payload concatenates to (spec §6.3).
@@ -49,6 +54,8 @@ public enum HydrangeaPayloadKind: String, Sendable, Codable {
     case gitPack
     case jsonlSegment
     case lockEvent
+    /// A `trace` segment: a `HydrangeaTraceSegmentHeader` line, then one event per line.
+    case traceSegment
 }
 
 /// Identifies one manifest chain: a project's stream, optionally scoped to a session

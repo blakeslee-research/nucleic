@@ -1,6 +1,6 @@
 # Hydrangea C3: the trace model
 
-Status: **plan, 2026-10-13.** Nothing here is built yet. Implementation plan for item C3 of
+Status: **plan, 2026-10-13; T1–T3 and N1 landed 2026-10-14 (uncommitted).** Implementation plan for item C3 of
 [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md):
 
 > `HydrangeaTrace` events: agent step, shell command (`hydrashell-observe`), process exec, file
@@ -891,6 +891,21 @@ observable at any moment.
   - a higher `traceFormat` is refused;
   - the corpus file set is pinned;
   - `git diff --stat fixtures/protocol-abi hydrangea/fixtures/protocol-abi` prints nothing.
+- **[x] Landed 2026-10-14 (uncommitted).** As planned, plus these additive choices:
+  - `HydrangeaTraceOpen<Known>` is the open enum: each value is `.known(_)` or `.unknown(raw)`
+    and encodes as the bare string.
+  - Unknown bodies keep their raw JSON in `HydrangeaTraceRawJSON`, which keeps integers exact, so
+    `UInt64.max` survives the round trip.
+  - The step ref carries `clock` (`a4` or `toolCall`) beside the placement `basis`
+    (`shellLineage`, `window`, `late`, `none`, `legacy`). Both appear in §2, and B7 reads `clock`.
+  - The gap reason `sharedSubject` is §2.4's mark.
+  - `durability` is `HydrangeaTraceDurability`, with the same keys as `StepDurabilityMarker` and an
+    open source.
+  - `processExec.count` exists for compaction.
+  - The observations take a slim `HydrangeaTraceAgentSignal` rather than the whole
+    `AgentEvent.Kind`.
+  - The corpus is 33 files: one `.jsonl` per body type with two events (full and minimal
+    attribution), two segments, `unknown-kinds.jsonl`, and 10 legacy pairs.
 
 **T2. The `HydrangeaTrace` target: correlator, classifiers, coalescer, summarizer.**
 - Depends on T1. Merge T1 first, or stub its types.
@@ -911,6 +926,20 @@ observable at any moment.
   - scope tables cover every row of §3.6;
   - evidence is `notObserved` only under the three §4.3 conditions;
   - the decoder agrees with the app's `wireEvent()` keys on a shared vector set.
+- **[x] Landed 2026-10-14 (uncommitted).** These rules are stricter than the text above:
+  - A pinned shell's event also charges every other step of its turn that is open when the event
+    arrives (`overlaps`). A long-lived shell reused by a later step therefore never leaves that step
+    clean.
+  - A shell first seen outside any step is never pinned.
+  - A slice is closed only once both the next step has started and the step itself has closed
+    (its A4 completion, its tool result, or the turn's end). Completeness is measured against the
+    later of the two.
+  - A connect whose scope is `unknown` counts as network reach.
+  - A `denied` effect counts as a refusal, not as evidence.
+  - The most specific root wins, so a `.git` nested in the worktree classifies as `gitDir`.
+  - The decoder resolves a relative redirect target against the shell's last known cwd.
+  - B7's mapping is `HydrangeaTraceRedoPolicy`, which takes the pure-tool and in-process-network
+    tool lists as inputs.
 
 **T3. The DNS join and the legacy-row converter (pure).**
 - Depends on T2's target entry.
@@ -924,6 +953,10 @@ observable at any moment.
     4,096, and answer-before-connect ordering;
   - every frozen `details` case converts;
   - an undecodable row is skipped and counted.
+- **[x] Landed 2026-10-14 (uncommitted).**
+  - A kernel row whose gate has no body (`mount`, or a gate added later) is kept as an unknown
+    `legacyKernel` body with its fields.
+  - App-scoped rows (environment `app`) are skipped and counted.
 
 **G1. vminitd patch #22: the resolver shim and the binding report.**
 - Runs in parallel with the other wave-1 tasks. The owner's publish follows.
@@ -961,6 +994,23 @@ observable at any moment.
   - a decoder built from the pre-C3 enum (a test-local copy) decodes every reply and push this build
     sends to a peer without the capability;
   - a capable peer receives trace heads.
+- **[x] Landed 2026-10-14 (uncommitted).** This also took in N2's store, journal and producer, as
+  new files that are not yet wired into `HydrangeaNode.swift`.
+  - **Store.** `HydrangeaTraceStore` opens the second root `hydrangea-trace/`.
+    `HydrangeaSegmentSealing` (HydrangeaCore, new) is the public chunk-seal-store seam it uses.
+  - **Journal.** `HydrangeaTraceJournal` keeps `open-g<generation>.jsonl` plus a `state.json`. The
+    state is written before the head moves, so a crash between the two is repaired on the next
+    open.
+  - **Producer.** `HydrangeaTraceProducer` does the seal triggers, coalescing at seal time, the
+    fence, the takeover gap and compaction at the cap.
+  - **Capability.** The flag lives on `WireClientCapabilities` (the `Hello`), which is all the
+    filter reads. `WireCapabilities` was not changed.
+  - **Filter.** `ConnectionHandler` filters through `HydrangeaTraceHeads.visible`/`mayPush`.
+  - **Not advertised yet.** No build sets the capability. N3 flips it in `PeerClient.Config`
+    together with the routing, because until then a trace head received into the main store
+    would land in its `heads.json`.
+  - **Switch sites.** These are the only two: `PeerClient.isWriterBearingProjectContentHead` and
+    the Store Viewer's stream label.
 
 **N2. Trace store, journal, producer and fence.**
 - Depends on T1, T2 and N1.

@@ -1086,7 +1086,7 @@ public actor PeerClient {
         guard head.ownerDeviceID != nil, head.key.sessionID == nil else { return false }
         switch head.key.stream {
         case .history, .worktreeSnapshot: return true
-        case .nativeTranscript, .lock: return false
+        case .nativeTranscript, .lock, .trace: return false
         }
     }
 

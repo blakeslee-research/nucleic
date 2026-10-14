@@ -52,6 +52,10 @@ actor ConnectionHandler {
     /// Whether the client's decoder knows the A4 step markers (`canReceiveStepEvents`). False ⇒
     /// every outbound transcript event of those kinds is downconverted to `raw` (`outboundMessage`).
     private var clientReceivesStepEvents = false
+    /// Whether the client's stream decoder knows `trace` (`canServeHydrangeaTrace`, C3 §3.3). False
+    /// ⇒ every `trace` head is removed from heads replies and head-advanced pushes, because the
+    /// client decodes heads all-or-nothing and one unknown stream would fail its whole exchange.
+    private var clientServesHydrangeaTrace = false
     private var appEventTask: Task<Void, Never>?
     /// This connection's live-view scheduler (docs/REMOTE_LIVE_VIEWS.md §4). Created at hello only
     /// when we advertise `canServeLiveViews` and the client advertised `canReceiveLiveViews`; nil
@@ -308,6 +312,7 @@ actor ConnectionHandler {
         self.clientReadsHydrangeaWriterHeads =
             hello.clientCaps?.canReadHydrangeaWriterHeads ?? false
         self.clientReceivesStepEvents = hello.clientCaps?.canReceiveStepEvents ?? false
+        self.clientServesHydrangeaTrace = hello.clientCaps?.canServeHydrangeaTrace ?? false
         // Offered AFM execution (HYDRANGEA_RUNNER §5): remember the worker profile so
         // `SyncHost.register` can enroll this device in the mesh intelligence queue.
         if hello.clientCaps?.canProvideIntelligence == true {
@@ -600,6 +605,10 @@ actor ConnectionHandler {
             requireLiveViews()?.ack(ack)
         case .viewClose(let close):
             requireLiveViews()?.close(close)
+        // Inert until lane serving lands (HYDRANGEA_CONVERGENCE_B5_PLAN.md M1); no host advertises
+        // `canFollowLanes` yet, so no client sends these.
+        case .laneFollow, .laneAck:
+            break
         case .resolveProcessStall(let id, let stallID, let kill):
             // A remote surface resolved a "host command looks hung" alert — Kill (tear down the
             // command's process tree) or Keep-waiting (dismiss). Control scope, matching the Mac's
@@ -1046,6 +1055,10 @@ actor ConnectionHandler {
     }
 
     private func hydrangeaHeadsForClient(_ heads: [HydrangeaHead]) -> [HydrangeaHead] {
+        // C3 §3.3: the one seam every heads reply and push goes through drops `trace` heads for a
+        // client that cannot decode them, before any other projection.
+        let heads = HydrangeaTraceHeads.visible(
+            heads, peerServesTrace: clientServesHydrangeaTrace)
         guard !clientReadsHydrangeaWriterHeads else { return heads }
         return heads.compactMap { head in
             if isWriterDiscriminated(head.key) {
@@ -1296,6 +1309,8 @@ actor ConnectionHandler {
             // clients (Macs/runners that advertised `canMirrorHydrangea`) — a phone holds no
             // store and would drop it anyway; skipping saves the metered relay bytes.
             guard clientMirrorsHydrangea else { return }
+            guard HydrangeaTraceHeads.mayPush(head, peerServesTrace: clientServesHydrangeaTrace)
+            else { return }
             if clientReadsHydrangeaWriterHeads {
                 send(.hydrangeaHeadAdvanced(head))
             } else if isWriterDiscriminated(head.key) {
