@@ -1,7 +1,9 @@
 # Backends become plugins (platform plan A2)
 
-Status: IN PROGRESS, 2026-10-13. P0, P1, the first half of P2 (threading the host), P3 (the platform
-tools behind `NucleicPlatformTools`) and P4 (the product tools and report routes) are done; see
+Status: IN PROGRESS, 2026-10-14. P0, P1, the first half of P2 (threading the host), P3 (the platform
+tools behind `NucleicPlatformTools`), P4 (the product tools and report routes), P5 (every backend leases)
+and its follow-ups (one resolution path, backends hold only the port) are done; P6's launch wiring waits
+for C1's workspace model; see
 [§5.4](#54-progress) for the tracker and [§6](#6-risks-and-owner-decisions) for the owner decisions. Item A2 of
 [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md#track-a-agent-runtime-in-the-sdk-needs-f2-staffed-first-alongside-b).
 Builds on A1 ([HYDRANGEA_RUNTIME_PORT.md](HYDRANGEA_RUNTIME_PORT.md), commit `bdc8d7269`).
@@ -876,16 +878,15 @@ commits. P6 and P8 are M. Everything else is S.
     the SDK and app tests, `docs/WINDOWS_PORT.md`). No fixture pins the field name (`ContainerSpec` is not
     `Codable`), so no corpus changed.
   - **Behavior notes.** (1) Grok build's bridged-tool gate is now the shared `NucleicProductTools` one (the
-    lease has no per-backend bridged-approval hook); its own `handleBridgedToolApproval` stays only for
-    `MCPBackendApprovalTests`. (2) A container run leases a server of its own for a non-Control container
+    lease has no per-backend bridged-approval hook); its own `handleBridgedToolApproval` was deleted in the
+    follow-up slice below. (2) A container run leases a server of its own for a non-Control container
     (the registry's shared server only for Control containers), as Claude's does. (3) The lease's
     `hookEnv` is merged for container runs only; a host run keeps no interceptor env, as before.
     (4) Nested runs do not call `noteHostShellSocket`; host shells they spawn post no hydrashell events, as
     before (the workspace port slice owns it).
-  - **Still open for the workspace-port slice (A2 P6 in this table) and later.** The backends still reach the
-    endpoint by its concrete type for `server(forToken:)`/`leasedServer`, the session-keyed controls and
-    `ContainerControlPlane.bringUp`; `ClaudeCodeBackend.resolveToolEndpoint` should collapse onto
-    `NucleicToolEndpoint.resolved`; `.askUser`/`.planExit` natives are advertised but no plugin blocks them.
+  - **Left open by P5.** The backends reached the endpoint by its concrete type, and
+    `ClaudeCodeBackend.resolveToolEndpoint` kept a copy of the resolution (both closed by the follow-up slice
+    below); `.askUser`/`.planExit` natives are advertised but no plugin blocks them (still open).
   - **Validation (tracker slice "P6").** macOS VM, local-disk copy incl `.git`, `GIT_CONFIG_COUNT=0`, `-j 2`:
     root `swift build --build-tests` and `NUCLEIC_CHANNEL=dev swift build --product nucleic-local` build; the
     filtered `swift test` (564 tests in 59 suites) passes except
@@ -906,7 +907,74 @@ commits. P6 and P8 are M. Everything else is S.
     `AppStore+ProjectConvergence.swift` (a sibling's unfinished convergence move; not in this slice's tree).
     Linux: `swift test --no-parallel --filter HydrangeaRuntime` passes (45 tests, including
     `ToolEndpointLeaseTests`). Purity is unchanged (178 hits, 8 UNCLASSIFIED).
-- [ ] P6–P12: not started (the table's P6, wiring backends to the workspace and supervision adapters, is still open; the tracker's "P6" above finished P5). Neither `GRDBMetadataStore`'s unknown-backend fallback (P9e) nor
+- [x] **P5 follow-ups: one resolution path, backends hold only the port** (2026-10-14).
+  - **One resolution path.** `ClaudeCodeBackend.resolveToolEndpoint` is now `NucleicToolEndpoint.resolved(...)`
+    (`Runtime/NucleicBackendLease.swift`) and its run loop leases through `leaseForRun(...)`, like the other
+    four. Both gained a `configuration: NucleicPlatformToolConfiguration` overload so Claude's private
+    endpoint and the adopted session settings keep its command timeouts and stall thresholds (the `now:`
+    overloads the others call are unchanged). `resolved` returns the port and uses any threaded host's
+    endpoint (it used to fall back to a private one for a host whose endpoint was not Nucleic's; no app or
+    test host hit that); `leaseForRun` is a `HydrangeaToolEndpointPort` extension that adopts the backend's
+    coordinator only when the endpoint is Nucleic's (the one remaining cast, retired by A3's broker
+    ownership). The step-boundary hook is untouched; it still registers on the lease's server.
+  - **Backends hold only the port.** `HydrangeaToolEndpointPort` gained, additive and defaulted (so
+    `FakeToolEndpoint` and `RuntimePortContract` are unchanged): `leasedServer(_:) -> (any
+    ToolEndpointServerHandle)?` (a new opaque `AnyObject & Sendable` marker; `MCPApprovalServer` conforms
+    app-side), `noteHostShellSocket(_:path:)`, and the session-keyed controls `noteStopRequested(session:)`,
+    `interruptProcesses(session:)`, `resolveProcessStall(session:stallID:kill:)`,
+    `stopArmedMonitors(session:)`, `hasArmedMonitors(session:)`, `hasMonitorSink(session:)` and
+    `endSession(_:)`. Claude keeps `noteStopRequested` and `interruptProcesses` separate because it sends
+    SIGINT between them. All five backends type `leasedEndpoint` as `(any HydrangeaToolEndpointPort)?`; none
+    names `NucleicToolEndpoint` as a type (they still call its static helpers `nativeRolesToBlock`,
+    `servers(for:port:)` and `serverName`, which are app data, not the endpoint). The handle's one cast back
+    lives in `controlPlaneServer(_:)` (`NucleicBackendLease.swift`), which feeds
+    `ContainerControlPlane.bringUp` and Claude's step hook.
+  - **Grok build's gate deleted.** `GrokBuildBackend.handleBridgedToolApproval` (dead since P5) is gone.
+    `MCPBackendApprovalTests` drives the shared `NucleicProductTools` gate through `ToolRuntimeHarness` (new
+    `configureProductTools(sessionID:autoApprove:cancelRun:)`, which does what a lease does) and keeps every
+    assertion: a server-claimed `readOnlyHint` still prompts (title, risk, qualified name, the session on the
+    card, the user's deny reason), `.autoAllow` skips the prompt in both gate shapes, a caller's `onCancel`
+    is what "cancel the run" calls, and a leased gate cancels through the bound `cancelRun` (which replaced
+    Grok's direct interrupt of its own process).
+  - **Tests added.** SDK: `controlRequirementsDispatchThroughTheExistential` (the new requirements reach a
+    host's own versions through `any HydrangeaToolEndpointPort`), `sessionControlsDefaultToNothingHeld`
+    (the fake host's defaults). App: `resolvedEndpointIsTheHostsWhenThreadedElseAPrivateOne` and
+    `thePortCarriesTheServerAndTheSessionControls` (`LeasedClaudeRunTests`).
+  - **Validation.** Linux (scratch container, HEAD plus this slice only, because a sibling's C1 move was
+    half-landed in the shared tree): `swift build --build-tests` and `swift test --no-parallel --filter
+    'PluginKit|HydrangeaRuntime'` pass (81 tests in 16 suites). Purity unchanged (178 hits, 8
+    UNCLASSIFIED, none under `hydrangea/Plugins`). macOS VM (local-disk clone of HEAD plus this slice's
+    files, `GIT_CONFIG_COUNT=0`, `-j 2`): root `swift build --build-tests` and `NUCLEIC_CHANNEL=dev swift
+    build --product nucleic-local` build, and the filtered `swift test`
+    (`RegisteredToolListGolden|PlanReview|MCPApprovalServer|ClaudeMCPLaunch|MCPBackendApproval|CodexMCPArgs|GrokMCPConfig|LeasedClaudeRun|OrchestrationMode|NucleicRuntimeHostContract`)
+    passes, 178 tests in 13 suites. `RegisteredToolListGoldenTests` (13 scenarios, 104 entries),
+    `CodexMCPArgsTests` and `GrokMCPConfigTests` were not edited and pass unchanged.
+- [ ] **P6 Wire backends to the workspace and supervision adapters: waits for C1.** Not started, by
+  decision: C1 (`HYDRANGEA_WORKSPACES_C1_PLAN.md`) replaces the workspace model this wave (`WorkspaceLeasing`
+  `attach`/`release` replace `attachRun`/`release`, `relayedSockets` replaces the socket-path fields), so
+  a rewire against today's `HydrangeaWorkspaceExecPort` would be redone. What the rewire touches, so its
+  scope can be cut once C1's W1 and engine seams land:
+  - the five launch regions: `ClaudeCodeBackend` run loop step 0b (`ContainerControlPlane.bringUp` inside the
+    `SpawnAttempt` boundary watchdog, `registerContainerAttachedRun`, `ContainerTurnActivityPublisher`,
+    `noteHostShellSocket`), and the container branches of `CodexAppServerBackend`, `CodexExecBackend`,
+    `GrokBuildBackend` and `ACPBackend` (`bringUp`, the attached-run registration and the publisher), plus
+    each backend's `teardownTurn`/`teardownRun` (`unregisterContainerAttachedRun`, `finished(name:)`);
+  - `Sources/NucleicCore/Runtime/NucleicWorkspaceExec.swift`: `attachRun` must absorb
+    `ContainerTurnActivityPublisher` and take the restart-outcome callback the backends pass today, and
+    `prepare` must cover Claude's spawn-phase watchdog (C1's `onPhase`);
+  - the seam this slice leaves for it: `controlPlaneServer(_:)` in `NucleicBackendLease.swift` and
+    `NucleicWorkspaceExec.prepare`'s `server(forToken:)` both bind the lease's `MCPApprovalServer`; once
+    backends call `host.workspaces.prepare(placement, session:, endpoint: lease)` the backend-side cast goes
+    away, and an SDK endpoint pairs with an SDK workspace adapter through `leasedServer`'s handle.
+  `BackendDiagnostics` → kit is independent of C1 and can run with P7.
+- [ ] **P7 Policy split: independent of C1, not started.** Assessed 2026-10-14: `ShellLexer.swift` (341
+  lines) and `ShellCommandSummary.swift` (138) import only Foundation and can move verbatim;
+  `RiskClassifier.swift` (453) is called from the four backend files (15 sites), `ApprovalCoordinator`,
+  `SessionController`, `TranscriptProjection` and `NucleicRuntimeAdapters`, and only the backend sites
+  switch to `host.approvalPolicy.risk` (the app keeps `RiskClassifier` as the composition). Its write scope
+  (the three files, new `HydrangeaRuntime/Policy/*`, the backend `RiskClassifier.classify` sites,
+  `NucleicRuntimeAdapters.swift`, the moved tests) did not overlap this slice's, so it was not done here.
+- [ ] P8–P12: not started. Neither `GRDBMetadataStore`'s unknown-backend fallback (P9e) nor
   `SessionController` needed a change for this slice: `SessionController` receives its backend from the
   factory and never constructs one.
 

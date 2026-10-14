@@ -283,6 +283,11 @@ public struct ToolEndpointCallbacks: Sendable {
     }
 }
 
+/// The server a lease is registered on, as an opaque handle. Only host-side code that shares the
+/// lease's transport (a workspace adapter binding a container's relayed control socket to it) looks
+/// inside; a plugin passes it through and never inspects it.
+public protocol ToolEndpointServerHandle: AnyObject, Sendable {}
+
 /// The host-owned endpoint agents reach the host's tools and gates through.
 public protocol HydrangeaToolEndpointPort: Sendable {
     func lease(_ request: ToolEndpointRequest, callbacks: ToolEndpointCallbacks) async throws
@@ -296,11 +301,49 @@ public protocol HydrangeaToolEndpointPort: Sendable {
     func interruptTools(_ lease: ToolEndpointLease) async
     /// Stop the session's armed background watches, returning their descriptions.
     func stopMonitors(_ lease: ToolEndpointLease) async -> [String]
+
+    /// The server `lease` is registered on, for the host's own workspace step; `nil` once released or
+    /// when the host hands out no handle.
+    func leasedServer(_ lease: ToolEndpointLease) async -> (any ToolEndpointServerHandle)?
+    /// The workspace bound `lease`'s relayed control socket at `path` (`nil` when it has none), so
+    /// host shells the session's tools spawn can report there.
+    func noteHostShellSocket(_ lease: ToolEndpointLease, path: String?) async
+
+    // Session-keyed control. A lease ends with its run, but the host's tools for a session (armed
+    // watches, in-flight commands) outlive it, so Stop, a stall alert's Kill and "is a watch still
+    // armed" reach them by session, including between turns.
+
+    /// The user asked to stop: a command the stop kills is then not reported as a failure. Call it
+    /// before interrupting the agent, so its own exit cannot race the note.
+    func noteStopRequested(session: SessionID) async
+    /// Reap the commands the host's tools are running for the session.
+    func interruptProcesses(session: SessionID) async
+    func resolveProcessStall(session: SessionID, stallID: String, kill: Bool) async
+    /// Stop the session's armed background watches, returning their descriptions.
+    func stopArmedMonitors(session: SessionID) async -> [String]
+    func hasArmedMonitors(session: SessionID) async -> Bool
+    /// Whether the session's monitor tool has an event sink wired.
+    func hasMonitorSink(session: SessionID) async -> Bool
+    /// The session ended: end every host tool held for it (watches, scratch containers, in-flight
+    /// commands, subscriptions).
+    func endSession(_ session: SessionID) async
 }
 
-/// A host with no long-running tools has nothing to resolve, interrupt or stop.
+/// A host with no long-running tools has nothing to resolve, interrupt or stop, and a host whose
+/// tools are all per-lease holds nothing for a session.
 extension HydrangeaToolEndpointPort {
     public func resolveProcessStall(_ lease: ToolEndpointLease, stallID: String, kill: Bool) async {}
     public func interruptTools(_ lease: ToolEndpointLease) async {}
     public func stopMonitors(_ lease: ToolEndpointLease) async -> [String] { [] }
+    public func leasedServer(_ lease: ToolEndpointLease) async -> (any ToolEndpointServerHandle)? {
+        nil
+    }
+    public func noteHostShellSocket(_ lease: ToolEndpointLease, path: String?) async {}
+    public func noteStopRequested(session: SessionID) async {}
+    public func interruptProcesses(session: SessionID) async {}
+    public func resolveProcessStall(session: SessionID, stallID: String, kill: Bool) async {}
+    public func stopArmedMonitors(session: SessionID) async -> [String] { [] }
+    public func hasArmedMonitors(session: SessionID) async -> Bool { false }
+    public func hasMonitorSink(session: SessionID) async -> Bool { false }
+    public func endSession(_ session: SessionID) async {}
 }

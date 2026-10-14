@@ -117,36 +117,37 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
     //
     // The port's control calls take a lease, which ends with the run. The tools outlive it (armed
     // monitors, in-flight commands), so a backend that must act between turns (Stop, a stall alert's
-    // Kill button, "is a watch still armed") reaches them by session.
+    // Kill button, "is a watch still armed") reaches them by session, through the port's
+    // session-keyed requirements.
 
     /// Whether any `nucleic_monitor` watch is armed for the session.
-    func hasArmedMonitors(session: SessionID) async -> Bool {
+    public func hasArmedMonitors(session: SessionID) async -> Bool {
         guard let tools = platformTools[session] else { return false }
         return await tools.hasArmedMonitors
     }
 
     /// Whether the session's `nucleic_monitor` tool has an event sink wired.
-    func hasMonitorSink(session: SessionID) async -> Bool {
+    public func hasMonitorSink(session: SessionID) async -> Bool {
         guard let tools = platformTools[session] else { return false }
         return await tools.hasMonitorSink
     }
 
     /// The user asked to stop: mark it, so a command killed by the stop is not reported as a failure.
-    func noteStopRequested(session: SessionID) async {
+    public func noteStopRequested(session: SessionID) async {
         await platformTools[session]?.noteStopRequested()
     }
 
     /// Reap the commands the session's tools are running.
-    func interruptProcesses(session: SessionID) async {
+    public func interruptProcesses(session: SessionID) async {
         await platformTools[session]?.interruptProcesses()
     }
 
-    func stopArmedMonitors(session: SessionID) async -> [String] {
+    public func stopArmedMonitors(session: SessionID) async -> [String] {
         guard let tools = platformTools[session] else { return [] }
         return await tools.stopArmedMonitors()
     }
 
-    func resolveProcessStall(session: SessionID, stallID: String, kill: Bool) async {
+    public func resolveProcessStall(session: SessionID, stallID: String, kill: Bool) async {
         await platformTools[session]?.resolveProcessStall(stallID: stallID, kill: kill)
     }
 
@@ -157,12 +158,22 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
         await tools.setHostShellSocketPath(path)
     }
 
+    public func noteHostShellSocket(_ lease: ToolEndpointLease, path: String?) async {
+        await noteHostShellSocket(forToken: lease.token, path: path)
+    }
+
     /// Leases currently held.
     public var activeLeaseCount: Int { entries.count }
 
     /// The server a lease is registered on, for the workspace port to bind a container's control
     /// socket to it.
     func server(forToken token: String) -> MCPApprovalServer? { entries[token]?.server }
+
+    /// The lease's ``MCPApprovalServer`` as the port's opaque handle. Host-side code that binds a
+    /// container's control plane to it, or registers a host-owned route on it, casts it back.
+    public func leasedServer(_ lease: ToolEndpointLease) -> (any ToolEndpointServerHandle)? {
+        server(forToken: lease.token)
+    }
 
     public func lease(_ request: ToolEndpointRequest, callbacks: ToolEndpointCallbacks) async throws
         -> ToolEndpointLease
@@ -446,6 +457,9 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
         }
     }
 }
+
+/// A lease's server travels through the port as an opaque handle (``HydrangeaToolEndpointPort/leasedServer(_:)``).
+extension MCPApprovalServer: ToolEndpointServerHandle {}
 
 private extension ToolEndpointRequest {
     /// The container the run executes in, or nil for a host run.

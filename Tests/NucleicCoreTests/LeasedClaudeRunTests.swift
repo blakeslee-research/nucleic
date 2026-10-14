@@ -196,4 +196,58 @@ import Testing
         await endpoint.endSession(run.sessionID)
         #expect(!(await endpoint.hasMonitorSink(session: run.sessionID)))
     }
+
+    // MARK: One resolution path (A2 P6 follow-up)
+
+    /// Every backend, Claude included, resolves its endpoint through `NucleicToolEndpoint.resolved`: a
+    /// threaded host's endpoint is used as is, and without a host each backend gets a private one.
+    @MainActor @Test func resolvedEndpointIsTheHostsWhenThreadedElseAPrivateOne() {
+        let host = AppStore.makeRuntimeHost(
+            containerManager: nil, claudeCredentialBroker: nil, conflictCoordinator: nil)
+        let approvals = ApprovalCoordinator()
+        let shared = NucleicToolEndpoint.resolved(
+            host: host, processHost: ProcessHost(), containerManager: nil, macVMManager: nil,
+            conflictCoordinator: nil, approvalServerRegistry: nil, approvals: approvals,
+            configuration: NucleicPlatformToolConfiguration())
+        #expect((shared as? NucleicToolEndpoint) === host.toolEndpointAdapter)
+
+        let first = NucleicToolEndpoint.resolved(
+            host: nil, processHost: ProcessHost(), containerManager: nil, macVMManager: nil,
+            conflictCoordinator: nil, approvalServerRegistry: nil, approvals: approvals)
+        let second = NucleicToolEndpoint.resolved(
+            host: nil, processHost: ProcessHost(), containerManager: nil, macVMManager: nil,
+            conflictCoordinator: nil, approvalServerRegistry: nil, approvals: approvals)
+        let firstEndpoint = first as? NucleicToolEndpoint
+        #expect(firstEndpoint != nil)
+        #expect(firstEndpoint !== host.toolEndpointAdapter)
+        #expect(firstEndpoint !== (second as? NucleicToolEndpoint))
+    }
+
+    /// A backend holding only the port reaches what it used to reach by the concrete type: the lease's
+    /// server (for the container control plane and Claude's step hook), the cards on its own
+    /// coordinator, and the session-keyed controls after the lease ends.
+    @Test func thePortCarriesTheServerAndTheSessionControls() async throws {
+        let approvals = ApprovalCoordinator()
+        let port = NucleicToolEndpoint.resolved(
+            host: nil, processHost: ProcessHost(), containerManager: nil, macVMManager: nil,
+            conflictCoordinator: nil, approvalServerRegistry: nil, approvals: approvals,
+            configuration: NucleicPlatformToolConfiguration())
+        let endpoint = try #require(port as? NucleicToolEndpoint)
+        let run = RegisteredToolListGoldenTests.Scenario(label: "p6-port").runSpec()
+        let lease = try await port.leaseForRun(
+            run, backend: .claudeCode, placement: .host, approvals: approvals,
+            configuration: NucleicPlatformToolConfiguration(), callbacks: ToolEndpointCallbacks())
+
+        let server = try #require(await port.controlPlaneServer(lease))
+        #expect(server === (await endpoint.server(forToken: lease.token)))
+        #expect(await port.hasMonitorSink(session: run.sessionID))
+        #expect(!(await port.hasArmedMonitors(session: run.sessionID)))
+
+        await port.release(lease)
+        #expect(await port.controlPlaneServer(lease) == nil)
+        #expect(await port.hasMonitorSink(session: run.sessionID))
+        #expect(await port.stopArmedMonitors(session: run.sessionID).isEmpty)
+        await port.endSession(run.sessionID)
+        #expect(!(await port.hasMonitorSink(session: run.sessionID)))
+    }
 }

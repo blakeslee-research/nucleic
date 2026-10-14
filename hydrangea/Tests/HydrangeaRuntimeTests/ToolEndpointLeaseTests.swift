@@ -79,4 +79,66 @@ import HydrangeaRuntime
             risk: .hostExec)
         #expect(tool.risk == .hostExec)
     }
+
+    /// The server handle and the session-keyed controls are protocol requirements, not extension-only
+    /// helpers, so a backend holding `any HydrangeaToolEndpointPort` reaches the host's own versions.
+    @Test func controlRequirementsDispatchThroughTheExistential() async throws {
+        let recording = RecordingEndpoint()
+        let port: any HydrangeaToolEndpointPort = recording
+        let session = SessionID(rawValue: "s1")
+        let lease = try await port.lease(
+            ToolEndpointRequest(
+                sessionID: session, backend: .grok, placement: .host, grants: PlatformToolGrants(),
+                extensions: RunExtensions()),
+            callbacks: ToolEndpointCallbacks())
+
+        let handle = try #require(await port.leasedServer(lease))
+        #expect(handle === recording.server)
+        await port.noteHostShellSocket(lease, path: "/relay/shell.sock")
+        await port.noteStopRequested(session: session)
+        await port.interruptProcesses(session: session)
+        await port.resolveProcessStall(session: session, stallID: "stall-1", kill: true)
+        #expect(await port.stopArmedMonitors(session: session) == ["watch"])
+        #expect(await port.hasArmedMonitors(session: session))
+        #expect(await port.hasMonitorSink(session: session))
+        await port.endSession(session)
+
+        #expect(await recording.calls == [
+            "socket lease-1 /relay/shell.sock", "stop s1", "interrupt s1", "stall s1 stall-1 kill",
+            "monitors s1", "end s1",
+        ])
+    }
+}
+
+private final class RecordedServer: ToolEndpointServerHandle {}
+
+/// An endpoint that implements every A2 control requirement and records what reached it.
+private actor RecordingEndpoint: HydrangeaToolEndpointPort {
+    nonisolated let server = RecordedServer()
+    private(set) var calls: [String] = []
+
+    func lease(_ request: ToolEndpointRequest, callbacks: ToolEndpointCallbacks) async throws
+        -> ToolEndpointLease
+    {
+        ToolEndpointLease(token: "lease-1", url: "http://127.0.0.1:1/mcp", mcpConfigJSON: "{}", tools: [])
+    }
+    func release(_ lease: ToolEndpointLease) async {}
+    func skipToolCall(_ lease: ToolEndpointLease, call: ToolCall) async {}
+
+    func leasedServer(_ lease: ToolEndpointLease) async -> (any ToolEndpointServerHandle)? { server }
+    func noteHostShellSocket(_ lease: ToolEndpointLease, path: String?) async {
+        calls.append("socket \(lease.token) \(path ?? "-")")
+    }
+    func noteStopRequested(session: SessionID) async { calls.append("stop \(session.rawValue)") }
+    func interruptProcesses(session: SessionID) async { calls.append("interrupt \(session.rawValue)") }
+    func resolveProcessStall(session: SessionID, stallID: String, kill: Bool) async {
+        calls.append("stall \(session.rawValue) \(stallID) \(kill ? "kill" : "dismiss")")
+    }
+    func stopArmedMonitors(session: SessionID) async -> [String] {
+        calls.append("monitors \(session.rawValue)")
+        return ["watch"]
+    }
+    func hasArmedMonitors(session: SessionID) async -> Bool { true }
+    func hasMonitorSink(session: SessionID) async -> Bool { true }
+    func endSession(_ session: SessionID) async { calls.append("end \(session.rawValue)") }
 }

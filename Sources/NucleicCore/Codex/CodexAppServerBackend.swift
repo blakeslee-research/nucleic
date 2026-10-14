@@ -98,7 +98,7 @@ public actor CodexAppServerBackend: AgentBackend {
     private let macVMManager: MacVMManager?
     /// The host tool endpoint this backend leases its runs' tools from (platform plan A2, P6): the
     /// composed host's, or a private one over the services it was built with. Resolved on first use.
-    private var leasedEndpoint: NucleicToolEndpoint?
+    private var leasedEndpoint: (any HydrangeaToolEndpointPort)?
     /// The lease the live run holds; released by `teardownTurn()`.
     private var activeLease: ToolEndpointLease?
     /// Edited paths announced by each `fileChange` item (id → paths), captured from the item
@@ -278,7 +278,7 @@ public actor CodexAppServerBackend: AgentBackend {
     }
 
     /// The endpoint this backend leases its runs' tools from. See ``leasedEndpoint``.
-    private func resolveToolEndpoint() -> NucleicToolEndpoint {
+    private func resolveToolEndpoint() -> any HydrangeaToolEndpointPort {
         if let leasedEndpoint { return leasedEndpoint }
         let endpoint = NucleicToolEndpoint.resolved(
             host: host, processHost: processHost, containerManager: containerManager,
@@ -293,7 +293,7 @@ public actor CodexAppServerBackend: AgentBackend {
     /// contributes its native gates only: the edit-gate hook for a containerized run (`preToolUse`),
     /// the transcript hand-off and the run-cancel action.
     private func leaseTools(
-        _ run: RunSpec, placement: WorkspacePlacement, on endpoint: NucleicToolEndpoint,
+        _ run: RunSpec, placement: WorkspacePlacement, on endpoint: any HydrangeaToolEndpointPort,
         gatesEdits: Bool
     ) async throws -> ToolEndpointLease {
         var callbacks = ToolEndpointCallbacks(
@@ -391,7 +391,7 @@ public actor CodexAppServerBackend: AgentBackend {
                     run, placement: .container(cspec), on: endpoint, gatesEdits: true)
                 nativeSubagentArgs = NativeSubagentPolicy.codexLaunchArguments(
                     blocking: lease.nativeRolesToBlock)
-                let controlServer = await endpoint.leasedServer(lease)
+                let controlServer = await endpoint.controlPlaneServer(lease)
                 let ready = try await ContainerControlPlane.bringUp(
                     spec: cspec, manager: containerManager, server: controlServer)
                 let name = ready.containerName

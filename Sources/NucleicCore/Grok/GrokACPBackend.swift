@@ -85,7 +85,7 @@ public actor ACPBackend: AgentBackend {
     private let macVMManager: MacVMManager?
     /// The host tool endpoint this backend leases its runs' tools from (platform plan A2, P6): the
     /// composed host's, or a private one over the services it was built with. Resolved on first use.
-    private var leasedEndpoint: NucleicToolEndpoint?
+    private var leasedEndpoint: (any HydrangeaToolEndpointPort)?
     /// The lease the live run holds; released by `teardownTurn()`.
     private var activeLease: ToolEndpointLease?
     /// Name of the container the current run execs in (for the teardown `finished` callback).
@@ -233,7 +233,7 @@ public actor ACPBackend: AgentBackend {
     }
 
     /// The endpoint this backend leases its runs' tools from. See ``leasedEndpoint``.
-    private func resolveToolEndpoint() -> NucleicToolEndpoint {
+    private func resolveToolEndpoint() -> any HydrangeaToolEndpointPort {
         if let leasedEndpoint { return leasedEndpoint }
         let endpoint = NucleicToolEndpoint.resolved(
             host: host, processHost: processHost, containerManager: containerManager,
@@ -325,7 +325,7 @@ public actor ACPBackend: AgentBackend {
                 // env) and after create on macOS (the relayed socket) — see §5.
                 let endpoint = resolveToolEndpoint()
                 let lease = try await leaseTools(run, placement: .container(cspec), on: endpoint)
-                let controlServer = await endpoint.leasedServer(lease)
+                let controlServer = await endpoint.controlPlaneServer(lease)
                 let ready = try await ContainerControlPlane.bringUp(
                     spec: cspec, manager: containerManager, server: controlServer)
                 let name = ready.containerName
@@ -543,7 +543,7 @@ public actor ACPBackend: AgentBackend {
     /// backend contributes only its transcript hand-off and the run-cancel action: "cancel the run" has
     /// to stop *this* agent's session, which is what the leased tools call back into.
     private func leaseTools(
-        _ run: RunSpec, placement: WorkspacePlacement, on endpoint: NucleicToolEndpoint
+        _ run: RunSpec, placement: WorkspacePlacement, on endpoint: any HydrangeaToolEndpointPort
     ) async throws -> ToolEndpointLease {
         let lease = try await endpoint.leaseForRun(
             run, backend: configuration.agent.backend, placement: placement, approvals: approvals,

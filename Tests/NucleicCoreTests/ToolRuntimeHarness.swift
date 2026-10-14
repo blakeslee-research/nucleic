@@ -64,6 +64,16 @@ actor ToolRuntimeHarness {
         return registration
     }
 
+    /// Configure the product tools for one session the way a lease does (`configure`, then `bind`):
+    /// the bridged gate's cards carry `sessionID`, and "cancel the run" calls `cancelRun`.
+    func configureProductTools(
+        sessionID: SessionID, autoApprove: Bool = false,
+        cancelRun: @escaping @Sendable () async -> Void = {}
+    ) async {
+        await productTools.configure(sessionID: sessionID, autoApprove: autoApprove, eventSink: nil)
+        await productTools.bind(cancelRun: cancelRun)
+    }
+
     func handleBridgedToolApproval(_ call: MCPBridgedToolCall) async -> MCPBridgedToolDecision {
         await productTools.handleBridgedToolApproval(call)
     }

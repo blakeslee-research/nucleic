@@ -793,8 +793,8 @@ public actor ClaudeCodeBackend: AgentBackend {
     private var containerTokenProxyLease: ContainerTokenProxyLease?
     /// The host tool endpoint this backend's own runs lease from (platform plan A2, P5): the host's when
     /// one was threaded in, else a private one over this backend's own services. Nil until the first
-    /// run. Codex, Grok and ACP lease from the same endpoint through ``NucleicToolEndpoint/resolved``.
-    private var leasedEndpoint: NucleicToolEndpoint?
+    /// run. Every backend resolves it through ``NucleicToolEndpoint/resolved`` and holds only the port.
+    private var leasedEndpoint: (any HydrangeaToolEndpointPort)?
     /// The lease the live run holds; released by `teardownRun()`.
     private var activeLease: ToolEndpointLease?
     /// Name of the container the current run executes in (for the `finished` callback).
@@ -914,26 +914,15 @@ public actor ClaudeCodeBackend: AgentBackend {
 
     /// The endpoint this backend leases its runs' tools from. See ``leasedEndpoint``.
     ///
-    /// The host's endpoint is reached by its concrete type because the workspace step still binds a
-    /// container's relayed control socket to the lease's server and the monitor and stall controls are
-    /// keyed by session (A2 P6 replaces the first with the workspace port). A backend without a host
-    /// (tests, the spike) gets an endpoint of its own over the same services it was built with, whose
-    /// brokers hand back this backend's coordinator.
-    private func resolveToolEndpoint() -> NucleicToolEndpoint {
+    /// A backend without a host (tests, the spike) gets an endpoint of its own over the same services
+    /// and tool limits it was built with, whose brokers hand back this backend's coordinator.
+    private func resolveToolEndpoint() -> any HydrangeaToolEndpointPort {
         if let leasedEndpoint { return leasedEndpoint }
-        let endpoint: NucleicToolEndpoint
-        if let shared = host?.toolEndpoint as? NucleicToolEndpoint {
-            endpoint = shared
-        } else {
-            let coordinator = approvals
-            endpoint = NucleicToolEndpoint(
-                registry: approvalServerRegistry ?? ApprovalServerRegistry(),
-                platform: NucleicToolEndpoint.PlatformServices(
-                    processHost: processHost, containerManager: containerManager,
-                    macVMManager: macVMManager, conflictCoordinator: conflictCoordinator,
-                    brokers: NucleicApprovalBrokers(make: { coordinator }),
-                    configuration: NucleicPlatformToolConfiguration(configuration)))
-        }
+        let endpoint = NucleicToolEndpoint.resolved(
+            host: host, processHost: processHost, containerManager: containerManager,
+            macVMManager: macVMManager, conflictCoordinator: conflictCoordinator,
+            approvalServerRegistry: approvalServerRegistry, approvals: approvals,
+            configuration: NucleicPlatformToolConfiguration(configuration))
         leasedEndpoint = endpoint
         return endpoint
     }
@@ -1268,17 +1257,13 @@ public actor ClaudeCodeBackend: AgentBackend {
             } else {
                 placement = .host
             }
-            // The cards the leased tools raise are the ones this backend's `respond` resolves.
-            await endpoint.adopt(
-                approvals: approvals, configuration: NucleicPlatformToolConfiguration(configuration),
-                for: run.sessionID)
+            // The cards the leased tools raise are the ones this backend's `respond` resolves
+            // (`leaseForRun` adopts this backend's coordinator and tool limits first).
             let eventPort = platformEventPort
             let now = configuration.now
-            let lease = try await endpoint.lease(
-                ToolEndpointRequest(
-                    sessionID: run.sessionID, backend: .claudeCode, placement: placement,
-                    grants: PlatformToolGrants(run),
-                    extensions: run.extensions.withPlatformToolRunScope(PlatformToolRunScope(run))),
+            let lease = try await endpoint.leaseForRun(
+                run, backend: .claudeCode, placement: placement, approvals: approvals,
+                configuration: NucleicPlatformToolConfiguration(configuration),
                 callbacks: ToolEndpointCallbacks(
                     permissionPrompt: { [weak self] call in
                         guard let self else { return .deny(message: "Session terminated") }
@@ -1291,7 +1276,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             activeLease = lease
             let token = lease.token
             serverToken = token
-            guard let server = await endpoint.server(forToken: token),
+            guard let server = await endpoint.controlPlaneServer(lease),
                 let leasedPort = URL(string: lease.url)?.port.flatMap({ UInt16(exactly: $0) })
             else {
                 throw BackendError.spawnFailed("leased tool endpoint is not addressable")
@@ -1386,7 +1371,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                 // Host spawns (host_exec) under hydrashell post shell events straight to the relayed
                 // socket from the host filesystem (HYDRASHELL.md §7.7.3); nil on Windows (§9.4).
                 await endpoint.noteHostShellSocket(
-                    forToken: token, path: containerControl.hostShellSocketPath)
+                    lease, path: containerControl.hostShellSocketPath)
             }
             if configuration.stepBoundaries {
                 stepTracker = ClaudeStepBoundary.Tracker()

@@ -131,6 +131,30 @@ import Testing
         #expect(await endpoint.skipped.count == 1)
     }
 
+    /// A host that holds nothing per session (the fake) takes the port's defaults for the A2 control
+    /// requirements: no server handle, nothing armed, nothing to stop, and the calls are harmless.
+    @Test func sessionControlsDefaultToNothingHeld() async throws {
+        let host = FakeRuntimeHost()
+        let port = host.toolEndpoint
+        let lease = try await port.lease(
+            ToolEndpointRequest(
+                sessionID: session, backend: .codex, placement: .host, grants: PlatformToolGrants(),
+                extensions: RunExtensions()),
+            callbacks: ToolEndpointCallbacks())
+        #expect(await port.leasedServer(lease) == nil)
+        await port.noteHostShellSocket(lease, path: "/tmp/shell.sock")
+        await port.noteStopRequested(session: session)
+        await port.interruptProcesses(session: session)
+        await port.resolveProcessStall(session: session, stallID: "s", kill: true)
+        #expect(await port.stopArmedMonitors(session: session).isEmpty)
+        #expect(await !port.hasArmedMonitors(session: session))
+        #expect(await !port.hasMonitorSink(session: session))
+        await port.endSession(session)
+        // The lease is untouched by the session calls; only `release` ends it.
+        #expect(await host.endpoint.active.count == 1)
+        await port.release(lease)
+    }
+
     @Test func grantsMirrorTheSpec() {
         let run = RunSpec(
             sessionID: session, worktree: "/wt", prompt: AgentInput(text: "x"),

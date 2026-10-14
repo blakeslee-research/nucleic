@@ -510,10 +510,10 @@ actor NucleicProductTools {
 
     /// Gate a call to a user-configured MCP server through Nucleic's shared approval surface.
     ///
-    /// Shared by every backend. Codex and ACP nest this runtime for its Nucleic tool surface but run
-    /// the agent in a process of their own, so they pass this as `register`'s `bridgedApproval` with
-    /// an `onCancel` that interrupts *their* process — routing "cancel the run" at a Claude that is not
-    /// running the session would cancel nothing the user can see.
+    /// The one bridged-tool gate: every backend leases its tools, and a lease registers the
+    /// single-argument shape above, whose "cancel the run" is the lease's `cancelRun` (the plugin
+    /// stopping its own agent). This shape takes the cancel action explicitly, for a caller that passes
+    /// `register` a `bridgedApproval` of its own.
     func handleBridgedToolApproval(
         _ call: MCPBridgedToolCall,
         onCancel: @Sendable () async -> Void

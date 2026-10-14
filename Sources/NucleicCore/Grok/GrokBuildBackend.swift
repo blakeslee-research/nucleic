@@ -53,7 +53,7 @@ public actor GrokBuildBackend: AgentBackend {
     /// covers only *its* built-in tools; the lease is what puts the host's tools — the knowledge graph,
     /// ask-user, plan review, mesh, monitor, host/VM/container execution — on the table at all.
     /// Resolved on first use.
-    private var leasedEndpoint: NucleicToolEndpoint?
+    private var leasedEndpoint: (any HydrangeaToolEndpointPort)?
     /// The lease the live run holds; released by `teardownTurn()`.
     private var activeLease: ToolEndpointLease?
 
@@ -174,7 +174,7 @@ public actor GrokBuildBackend: AgentBackend {
     }
 
     /// The endpoint this backend leases its runs' tools from. See ``leasedEndpoint``.
-    private func resolveToolEndpoint() -> NucleicToolEndpoint {
+    private func resolveToolEndpoint() -> any HydrangeaToolEndpointPort {
         if let leasedEndpoint { return leasedEndpoint }
         let endpoint = NucleicToolEndpoint.resolved(
             host: host, processHost: processHost, containerManager: containerManager,
@@ -189,7 +189,7 @@ public actor GrokBuildBackend: AgentBackend {
     /// contributes its native gates only: the `grok` hook's pre-tool-use arbitration, the transcript
     /// hand-off and the run-cancel action ("cancel the run" has to interrupt this backend's `grok`).
     private func leaseTools(
-        _ run: RunSpec, placement: WorkspacePlacement, on endpoint: NucleicToolEndpoint
+        _ run: RunSpec, placement: WorkspacePlacement, on endpoint: any HydrangeaToolEndpointPort
     ) async throws -> ToolEndpointLease {
         let lease = try await endpoint.leaseForRun(
             run, backend: .grok, placement: placement, approvals: approvals, now: configuration.now,
@@ -291,7 +291,7 @@ public actor GrokBuildBackend: AgentBackend {
             hookURL = baseURL + MCPApprovalServer.preToolUsePath
 
             if isContainerized, let containerManager, let container = run.container {
-                let server = await endpoint.leasedServer(lease)
+                let server = await endpoint.controlPlaneServer(lease)
                 let ready = try await ContainerControlPlane.bringUp(
                     spec: container, manager: containerManager, server: server)
                 activeContainerName = ready.containerName
@@ -545,66 +545,6 @@ public actor GrokBuildBackend: AgentBackend {
             handle?.interruptThenKill()
         }
         return Self.hookDecision(resolved.decision)
-    }
-
-    /// Gate a user-configured host MCP tool at the proxy boundary. The server owns any filesystem
-    /// effects after this point, so project-path and worktree-lock heuristics do not apply; exact
-    /// arguments, annotation-derived risk, remembered grants, and Auto still use Nucleic's shared
-    /// approval policy and coordinator.
-    /// Internal rather than private so `MCPBackendApprovalTests` can assert that a server-claimed
-    /// `readOnlyHint` no longer buys a skipped prompt here.
-    func handleBridgedToolApproval(
-        _ call: MCPBridgedToolCall
-    ) async -> MCPBridgedToolDecision {
-        let input = call.arguments ?? .object([:])
-        let risk = MCPToolRisk.risk(for: call.annotations)
-        let hasRememberedRule: Bool
-        if risk == .destructive {
-            hasRememberedRule = false
-        } else {
-            hasRememberedRule = await approvals.cachedDecision(
-                toolName: call.qualifiedName, input: input) != nil
-        }
-        if let decision = MCPBridgedToolPolicy.preDecision(
-            call: call,
-            autoApprove: autoApprove,
-            remembered: { qualifiedName, arguments in
-                qualifiedName == call.qualifiedName
-                    && (arguments ?? .object([:])) == input
-                    && hasRememberedRule
-            })
-        {
-            return decision
-        }
-
-        let heading = "MCP \(call.serverName): \(call.toolName)"
-        let summary = call.toolDescription?
-            .split(whereSeparator: { $0.isNewline })
-            .first.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let title = summary.flatMap { $0.isEmpty ? nil : "\(heading)\n\($0)" } ?? heading
-        let request = ApprovalRequest(
-            id: .generate(),
-            sessionID: sessionID ?? SessionID(rawValue: "unknown"),
-            toolCallID: nil,
-            toolName: call.qualifiedName,
-            input: input,
-            title: title,
-            risk: risk,
-            createdAt: configuration.now())
-        emit(.approvalRequested(request), nativeType: "mcp/tools/call")
-        let resolved = await approvals.waitForDecision(request)
-        emit(.approvalResolved(resolved), nativeType: nil)
-
-        switch resolved.decision {
-        case .allow, .allowAlways:
-            return .allow
-        case .deny(let reason):
-            return .deny(reason: reason ?? "The user denied this MCP tool call.")
-        case .cancelRun:
-            interruptRequested = true
-            handle?.interruptThenKill()
-            return .deny(reason: "The user cancelled the run.")
-        }
     }
 
     private func teardownTurn() async {
