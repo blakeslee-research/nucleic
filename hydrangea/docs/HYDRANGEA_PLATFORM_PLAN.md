@@ -207,7 +207,7 @@ test and the sudden-death drill on a real drill mesh remain.
 | Item | Size | Status |
 |---|---|---|
 | A1 `HydrangeaRuntime` port | M | done 2026-10-09 |
-| A2 Backends become plugins | XL | todo |
+| A2 Backends become plugins | XL | in progress (P0–P5 done; P6 launch wiring waits for C1) |
 | A3 Approvals and session control in the SDK | M | todo |
 | A4 Step boundaries | M | landed 2026-10-09 (adapters behind default-off flags) |
 | A5 Resume from a step | M (XL with fallback) | landed (behind flags; B2 turns on after a real-CLI e2e) |
@@ -285,6 +285,16 @@ endpoint. The lease gained `WorkspaceServerLaunch` (a workspace server's own com
 defaulted nil). `ContainerSpec.claudeHome*` became `agentHome*`. The registered tool list is unchanged
 byte-for-byte for every leasing backend. Still open: the workspace/supervision port wiring (the plan's P6).
 
+*2026-10-14 (P5 follow-ups, uncommitted).* Every backend, Claude included, now resolves its tool endpoint
+through the one `NucleicToolEndpoint.resolved(...)`/`leaseForRun(...)` path and holds it only as the SDK
+port. `HydrangeaToolEndpointPort` gained, additive and defaulted, an opaque `leasedServer` handle
+(`ToolEndpointServerHandle`), `noteHostShellSocket(lease:path:)` and the session-keyed controls (Stop,
+stall Kill, monitor queries and stop, `endSession`), so no backend names `NucleicToolEndpoint` as a type.
+Grok build's private bridged-tool gate is deleted; every backend uses the host's. The plan's P6 launch
+wiring (backends launching through `host.workspaces`) waits for C1's workspace model, and P7 (the policy
+split) is independent but not yet scheduled
+([HYDRANGEA_PLUGINS_A2_PLAN.md §5.4](HYDRANGEA_PLUGINS_A2_PLAN.md#54-progress)).
+
 **A3 Approvals and session control in the SDK.** Move the approval pipeline and
 interrupt/skip/monitor controls behind the port, so a headless host runs complete sessions.
 
@@ -333,7 +343,7 @@ the flags on after a real-CLI Darwin end-to-end.
 | B2 Live moves v1: step-boundary handoff | L | landed (behind the step-boundary flags; real-CLI e2e pending) |
 | B3 Evacuation E4 | M | landed in the SDK behind `auto` (off by default); inbound refusal by a departing host and the app's "Automatic evacuation" toggle landed 2026-10-13; open: host feeds (shutdown, logout), the Darwin bridge adapter in the app, the cooperative handover verb, hardware and drill-mesh runs |
 | B4 Failover control plane and detection tiers | L | in progress (both tiers pass their drills 2026-10-13; sub-second tier wired live 2026-10-13; open: app activation port, F4 thresholds, native-resume gate) |
-| B5 Live state streaming | L | wave 1 landed (uncommitted); waves 2–4 todo |
+| B5 Live state streaming | L | waves 1–3 landed (uncommitted); wave 4 (app) todo |
 | B6 Warm standby | L | todo |
 | B7 Redo policy | M | todo |
 | B8 Phone copy cache | M | blocked (D3 Phase 12) |
@@ -558,6 +568,29 @@ stream and lane serving are live in the node.
   fake mesh every step outside a partition is live within 1 s, each heal resumes within 3 s (the
   first by cursor, the second by reset), and the 8 MiB rewrite sends at most 2 chunks.
 
+*2026-10-14 (wave 3 landed, uncommitted;
+[HYDRANGEA_CONVERGENCE_B5_PLAN.md §7](HYDRANGEA_CONVERGENCE_B5_PLAN.md#wave-3)).* A standby's lane
+is now a promotable copy of the session.
+- A followed session lane becomes a real git worktree of the standby's own checkout once its base is
+  there: attached with `--no-checkout` (git never writes a lane file), HEAD detached and following
+  the lane's base. An undo journal holds every path's pre-image since the last accepted checkpoint.
+- The standby stream carries the transcript (into the mirror, which the 90 s coordinator now skips
+  for streamed sessions) and the native resume file's bytes. A fence is accepted only once its ops,
+  native bytes and transcript seq are all held. Lanes seal under the newest key generation, and a
+  follower opens each frame under the generation it names.
+- Coverage now means the lane finished a reset. The owner stamps `SessionSummary.standbyDeviceID`
+  (its Standby Mac, nil otherwise, so summaries without one are byte-identical).
+- Promotion: `node.promoteSessionLane` freezes the lane, rolls it back to the checkpoint when the
+  backend resumes from one, moves it to the session's worktree path, and attaches the branch (a
+  diverged tip parked as phase 1 parks one); an abort puts everything back. The app's resuscitation
+  tries it before the shard restore.
+- A materialized checkout can follow its root source's root lane, backing up local versions it
+  replaces; it is behind a delegate opt-in that the app leaves off. Phase 4's implicit locks (L1)
+  are not built.
+- Owner decision: a 2 s cut on a qualifying sub-second path is a failover. The drill keeps the wired
+  path out, B4's miss tolerance is unchanged, and B6 adds a second-path confirmation before
+  promotion. `standby-has-live-lane` is judged by the new `standbyLive` and `standbyCoverage` terms.
+
 **B6 Warm standby.** A standby is chosen per session by the scorer: an always-on or AC host that
 holds the project, preferring a different failure domain and lower RTT. It holds the worktree lane,
 transcript, latest checkpoint and a prepared workspace image, and keeps a pre-spawned backend
@@ -581,9 +614,9 @@ last-resort source. Needs SDK Phase 12 (iOS consuming the SDK) and an iOS `xcode
 
 | Item | Size | Status |
 |---|---|---|
-| C1 Workspace engines into the SDK | XL | todo |
+| C1 Workspace engines into the SDK | XL | in progress (plan APPROVED 2026-10-14; W1 model and W2 word gate landed, uncommitted; next W4/D1/D3 seams in the app, M1, K1) |
 | C2 Kernel gate G3 | M | in progress |
-| C3 Trace model | L | in progress (T1–T3 and N1 landed 2026-10-14, uncommitted; open: N2–N6 SDK wiring, app taps A1–A6, G1 vminitd patch #22) |
+| C3 Trace model | L | in progress (T1–T3, N1–N6, A1, A2 landed 2026-10-14, N2–N4 committed; open: A3 gate roots/credential rules, A4 viewer, A5 DNS wiring, A6 broker reads, G1 vminitd patch #22; recording stays off by default until the viewer lands) |
 | C4 Coverage of every host type | L | todo |
 | C5 Cross-host workspace leases | L, then XL | blocked (B5 lanes for worktree visibility) |
 | C6 Research: bespoke process checkpoints | research | todo |
@@ -597,6 +630,43 @@ last-resort source. Needs SDK Phase 12 (iOS consuming the SDK) and an iOS `xcode
 - `HydrangeaWorkspacesLinux`: new KVM microVMs (cloud-hypervisor or Firecracker) booting the
   hydrangeaOS kernel and `vminitd`.
 - Untangle all of them from `AppStore`.
+
+*2026-10-14 (plan APPROVED; W1 and W2 landed, uncommitted).* Plan:
+[HYDRANGEA_WORKSPACES_C1_PLAN.md](HYDRANGEA_WORKSPACES_C1_PLAN.md).
+
+The owner decided all eight §9 items:
+- Linux microVMs use cloud-hypervisor.
+- The gate kernel publishes as `hydrangeaos-kernel`, with `nucleic-kernel` kept as an alias until
+  the pins bump.
+- The C# broker owns HCS (`hcs.*`/`vm.*`/`gate.*`, `vminitd` gRPC over hvsocket).
+- The `nucleic` brand stem covers the new SDK workspace roots.
+- `linuxVM` is exec-only on Linux hosts.
+- `hydrangead` may start after D5 + L3, shell-only until L2.
+
+Two decisions widen C1:
+- The macOS base-image (MDM) pipeline moves into the SDK. It is built from host-supplied
+  `MacOSBaseImageBranding` and a `MacOSBaseImageHostPort`, and a golden corpus keeps Nucleic's
+  generated inputs byte-identical (slices M1–M3).
+- The hydrangeaOS host-OS gate writer rule ships in C1: a boot-sealed `hydrangeaos_gate.writer=`
+  cgroup plus `CAP_MAC_ADMIN` (slices K1–K2). K1 is kernel-only and can start now; K2 follows W3.
+
+What landed:
+- **W1.** The new `HydrangeaWorkspaces` target (Foundation + HydrangeaProtocol) holds the model:
+  - workspace classes, the host profile and `WorkspaceSpec`/`VMSpec`;
+  - `WorkspaceExec` with typed session attribution;
+  - Codable local leases with the owner fence;
+  - `WorkspacePolicy`, including gate policy;
+  - `WorkspaceNaming`/`WorkspaceArtifacts`/`WorkspaceGuestContract`;
+  - the `ContainerWorkspaceEngine`/`VMWorkspaceEngine` protocols that generalize `SandboxEngine`.
+
+  `ContainerSpec`, `ProcessHandle`, `StdinMode` and the four exec-port values moved down verbatim.
+  `HydrangeaRuntime` depends on the new target and re-exports it, so no importer changed. 28 new
+  tests; the runtime and plugin-kit suites pass unchanged.
+- **W2.** The purity tool applies the brand stem to every `hydrangea/{Sources,Tests}/HydrangeaWorkspace*`
+  directory (still 178 hits, 0 new).
+
+Found: the deployed initfs tag `vminit:…-nucleicN` also trips the stem, so SDK pins wait for a neutral
+initfs tag (owner, §7.1).
 
 **C2 Kernel gate G3** ([HYDRANGEAOS_KERNEL_GATE](../../docs/HYDRANGEAOS_KERNEL_GATE.md)). Host
 subscription to `GateEvents`; lock projection from `HydrangeaLockManager.setLockEventHandler` into
@@ -650,6 +720,23 @@ row-id watermark, `traceLaunchIDs`, per-session count checks, and dual-write. Th
 batches and shell batches. The trace is off by default (`hydrangeaTraceEnabled`). Open: the query
 surface (N5), moves carrying the trace head (N6), the agent-event tap and the gate fields (A1),
 dual-read in the viewer (A2), A3–A6, and G1.
+
+*2026-10-14 (N5, N6, A1, A2 and the accounting gap landed, uncommitted).* The query surface is on
+`HydrangeaNode.trace`: `query` (every filter, by session, time window and step, stable cursor
+paging), `steps`, `stepSlice`, `stepSummary` (the B7 evidence, judged against what this host can
+vouch for), `coverage`, `overview` and a `liveEvents` stream, all `Sendable` value types for the
+viewer; a replica reads the segments it was sent and answers `keyMissing` without the project
+key. A move carries the trace head: the source seals inside its lease (bounded, never holding the
+commit) and the destination's first manifest names it as the parent. `HydrangeaService`'s own cap
+admission, budget and storage snapshot now count the `hydrangea-trace/` root. The app taps the
+session controllers' tool-call, step and run events (with the host's own turn index, so turn
+numbers survive restarts and moves), the gate events carry their subject, cgroup, VM generation
+and ring-drop counter, and the Hydrashell Viewer reads the trace first and `nash_event` for
+sessions not imported yet. **Owner decision 2026-10-14:** `Configuration.traceEnabled` stays off by
+default until the query surface and the trace viewer land; replication of other hosts' chains runs
+regardless; the `hydrangeaTraceEnabled` default turns recording on for dogfood. The SDK side is
+green on Linux and the `NucleicCore` side (A1, A2) builds and passes its tests on macOS. Open: A3 (gate projection for evidence), A4 (the viewer), A5, A6, and
+G1.
 
 **C4 Coverage of every host type.**
 - **Linux:** KVM microVMs. Without KVM, offer to install hydrangeaOS as the host OS; otherwise run
