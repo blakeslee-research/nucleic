@@ -789,7 +789,74 @@ commits. P6 and P8 are M. Everything else is S.
     `.askUser` and `.planExit` are advertised but no plugin blocks the natives yet (Claude's `AskUserQuestion`
     and `ExitPlanMode` still arrive through the permission prompt); `reportHostStall`'s auto-kill still
     keys off `isUnattendedOrchestraRun`.
-- [ ] P5–P12: not started. Neither `GRDBMetadataStore`'s unknown-backend fallback (P9e) nor
+- [~] **P5 Backends lease instead of nesting** (Claude leg landed; nested legs open).
+  - **How a leased Claude run acquires its endpoint.** `runLoop` builds a `ToolEndpointRequest`
+    (`.container(spec)` when the run is sandboxed and a container manager exists, else `.host`;
+    `PlatformToolGrants(run)`; `run.extensions.withPlatformToolRunScope(PlatformToolRunScope(run))`) and
+    calls `lease` on the host's `NucleicToolEndpoint` (`host.toolEndpoint`; a backend built without a host
+    gets a private endpoint over the services it was built with, whose brokers hand back its own
+    coordinator). Its callbacks are the backend's own gate (`permissionPrompt` → `handleApprovalCall`), the
+    ordered `emit` hand-off into the run's stream, and `cancelRun`. The lease picks the server (a shared
+    Control container's registry server, or one of its own), mints the token, registers the platform tools,
+    product tools, report routes and publish gates, and the backend consumes `token`, `mcpConfigJSON`,
+    `hookEnv` (the interceptor env, empty unless the placement installs it), `tools` and `servers`. A
+    container's control plane is brought up after the lease, bound to the leased server, and the relayed
+    socket path goes back through `noteHostShellSocket`. `teardownRun` releases the lease; `shutdown` ends
+    the session's tools (`endSession`). The step-boundary hook still registers on the leased server
+    (`registerClaudePreToolUse`), untouched.
+  - **Consumed from `tools`.** The `--allowedTools` pre-allow entries for host tools are filtered to what
+    the lease advertises (`leasedAllowedTools`), so they no longer depend on the backend's own
+    `macVMManager`/`containerManager` (a host with a VM manager advertises and pre-allows the VM tools even
+    when the backend was built without one). The caller's own `allowedTools` pass through. The tool list was
+    not turned into the pre-allow list itself: the pre-allow set is not derivable from `approvalGated`
+    (Obsidian mutations are advertised but deliberately not pre-allowed; the legacy worker spelling is not
+    advertised).
+  - **Lease fields added** (`ToolEndpoint.swift`, additive, all defaulted so `FakeRuntimeHost` is
+    unchanged): `AdvertisedServer` (`.http(url:bearerEnv:)` / `.stdio(command:args:env:)`, `autoApprove`),
+    `SkippedServer`, `ToolEndpointLease.servers`, `.skipped`, `.unattended`, `.blockedNatives` (plus the
+    computed `nativeRolesToBlock`, which unions it with what advertised tools replace), and
+    `AdvertisedTool.risk` (optional; the host does not fill it yet, P7). Claude's bridged-server pre-allow
+    and container-local harness env now come from `lease.servers`.
+  - **Fail-closed rule.** `blockedNatives` holds `.subagentSpawn` whenever the request is an Orchestra
+    supervisor (`orchestraActive`) or carries the blocking worker spawner, which is exactly
+    `NativeSubagentPolicy.applies`, even when no `nucleic_worker` is advertised (spawner missing this
+    turn). Claude renders `--disallowedTools Task,Agent` and the permission-time Task/Agent deny from it.
+    `LeasedClaudeRunTests` pins the verdict and the launch arguments equal to the policy's for plain,
+    supervisor, supervisor-without-spawner and worker runs.
+  - **Unattended.** `PlatformToolRunScope.unattended` (filled from `RunSpec.isUnattendedOrchestraRun`)
+    reaches `NucleicPlatformToolRun.unattended`, which is what `reportHostStall`'s auto-kill reads; the
+    endpoint no longer reads Orchestra keys for it. `lease.unattended` carries the same value to plugins.
+  - **Session-keyed control.** The port's control calls take a lease, which ends with the run, but armed
+    monitors and in-flight commands outlive it. `NucleicToolEndpoint` gained session-keyed counterparts
+    (`hasArmedMonitors`, `hasMonitorSink`, `noteStopRequested`, `interruptProcesses`, `stopArmedMonitors`,
+    `resolveProcessStall`), which Stop, the stall alert's Kill, `stopArmedMonitors` and the
+    `waitingOnBackground` check use; the port methods delegate to them. `adopt(approvals:configuration:for:)`
+    lets a backend that owns its approval coordinator and tool limits hand them over before it leases, so
+    the leased tools' cards are the ones `respond` resolves. A leased scratch container's hydrashell events
+    fall back to the report route when the plugin passes no `shellObserved`.
+  - **`macVMManager`.** `AppStore.makeRuntimeHost` takes it; the app and `AppStore.init`'s fallback pass it
+    (headless has none, as before), so a lease on the real host advertises the VM tools.
+  - **Open.** (1) Codex exec, Codex app-server, Grok build and ACP still nest a `ClaudeCodeBackend` for
+    `registerNucleicTools`/`configurePlatformToolRuntime`; they switch one commit each with the kit's
+    `MCPClientConfig` (`hydrangea/Plugins/HydrangeaPluginKit/MCPClientConfig/*`, outside this slice's
+    scope), after which `registerNucleicTools`, `configurePlatformToolRuntime` and the helper's lazy tools
+    are deleted. (2) `NativeSubagentPolicy.applies` stays until they move; Claude no longer calls it.
+    (3) The backend reaches the host endpoint by its concrete type for the workspace-step socket bind
+    (`server(forToken:)`, `noteHostShellSocket`) and the session-keyed controls; P6 replaces the bind with
+    the workspace port. (4) `.askUser`/`.planExit` natives are advertised but not blocked by any plugin.
+    (5) A sandboxed run with no container manager now leases a `.host` endpoint (it used to take the
+    registry-less path and spawn on the host as well).
+  - **Validation.** macOS VM, local-disk copy, `-j 2`: root `swift build --build-tests` and
+    `NUCLEIC_CHANNEL=dev swift build --product nucleic-local` build. The filtered `swift test`
+    (`RegisteredToolList|LeasedClaudeRun|ClaudeCodeBackend|MCPApprovalServer|NucleicRuntimeHost|NucleicBackendHostThreading|Orchestra|Codex|Grok|ACP|LinuxContainerExec|ProcessHost|FakeClaude|MCPBackendApproval|ClaudeMCPLaunch|PlanReview|ClaudeStepBoundary`,
+    497 tests) passes; the one failure on the first run was this slice's own new test expecting a bridged
+    server with no bridge wired, since corrected, and `LeasedClaudeRun|RegisteredToolList` (17 tests, the
+    golden's 13 scenarios and 104 entries unchanged byte-for-byte, plus the lease-parity tests) passes
+    after it. The VM copy needed a one-line `import HydrangeaConvergence` in
+    `AppStore+ProjectConvergence.swift` (a sibling's unfinished convergence move; not in this slice's tree).
+    Linux: `swift test --no-parallel --filter HydrangeaRuntime` passes (45 tests, including
+    `ToolEndpointLeaseTests`). Purity is unchanged (178 hits, 8 UNCLASSIFIED).
+- [ ] P6–P12: not started. Neither `GRDBMetadataStore`'s unknown-backend fallback (P9e) nor
   `SessionController` needed a change for this slice: `SessionController` receives its backend from the
   factory and never constructs one.
 

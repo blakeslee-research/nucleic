@@ -113,6 +113,13 @@ let hydrangeaContinuityTarget: Target = .target(
     name: "HydrangeaContinuity",
     dependencies: ["HydrangeaProtocol"])
 
+// Live project convergence (docs/HYDRANGEA_CONVERGENCE_B5_PLAN.md §2.1): the follower's git rules
+// and, from wave 2, the lane capturer and applier. Its own target rather than Continuity because
+// it needs HydrangeaCore (git, the chunker, sealing), which must not reach under the mesh.
+let hydrangeaConvergenceTarget: Target = .target(
+    name: "HydrangeaConvergence",
+    dependencies: ["HydrangeaProtocol", "HydrangeaCore"])
+
 let hydrangeaNodeTarget: Target = .target(
     name: "HydrangeaNode",
     dependencies: [
@@ -123,7 +130,16 @@ let hydrangeaNodeTarget: Target = .target(
         "HydrangeaContinuity",
         "HydrangeaTransfer",
         "HydrangeaMirror",
+        "HydrangeaConvergence",
+        "HydrangeaTrace",
     ])
+
+// The trace model's pure logic (hydrangea/docs/HYDRANGEA_TRACE_C3_PLAN.md §1.1): step matching,
+// scopes, coalescing, summaries and the legacy-row converter. Foundation-only by choice, so it
+// tests without a node and is reusable by a headless daemon and by drills.
+let hydrangeaTraceTarget: Target = .target(
+    name: "HydrangeaTrace",
+    dependencies: ["HydrangeaProtocol"])
 
 // The remote transcript projection and its flat render-diff ABI: pure Foundation +
 // HydrangeaProtocol model folding, with no UI framework and no conditional compilation.
@@ -206,6 +222,13 @@ let hydrangeaContinuityTestsTarget: Target = .testTarget(
     name: "HydrangeaContinuityTests",
     dependencies: ["HydrangeaContinuity", "HydrangeaProtocol", "HydrangeaTestSupport"])
 
+let hydrangeaConvergenceTestsTarget: Target = .testTarget(
+    name: "HydrangeaConvergenceTests",
+    // HostSensing too: its tree-change sources are this target's watchers (B5 S1).
+    dependencies: [
+        "HydrangeaConvergence", "HydrangeaProtocol", "HydrangeaCore", "HydrangeaHostSensing",
+    ])
+
 let hydrangeaMeshTestsTarget: Target = .testTarget(
     name: "HydrangeaMeshTests",
     dependencies: [
@@ -222,8 +245,13 @@ let hydrangeaNodeTestsTarget: Target = .testTarget(
     dependencies: [
         "HydrangeaNode", "HydrangeaProtocol", "HydrangeaCore", "HydrangeaTransfer",
         "HydrangeaMirror",
+        "HydrangeaTrace",
     ],
     exclude: ["Fixtures", "Drills/Scenarios"])
+
+let hydrangeaTraceTestsTarget: Target = .testTarget(
+    name: "HydrangeaTraceTests",
+    dependencies: ["HydrangeaTrace", "HydrangeaProtocol"])
 
 let hostSensingTestsTarget: Target = .testTarget(
     name: "HydrangeaHostSensingTests",
@@ -252,8 +280,10 @@ let allProducts: [Product] = [
     .library(name: "HydrangeaCore", targets: ["HydrangeaCore"]),
     .library(name: "HydrangeaMirror", targets: ["HydrangeaMirror"]),
     .library(name: "HydrangeaContinuity", targets: ["HydrangeaContinuity"]),
+    .library(name: "HydrangeaConvergence", targets: ["HydrangeaConvergence"]),
     .library(name: "HydrangeaTransfer", targets: ["HydrangeaTransfer"]),
     .library(name: "HydrangeaNode", targets: ["HydrangeaNode"]),
+    .library(name: "HydrangeaTrace", targets: ["HydrangeaTrace"]),
     .library(name: "HydrangeaRemoteProjection", targets: ["HydrangeaRemoteProjection"]),
     .library(name: "HydrangeaProjectionStore", targets: ["HydrangeaProjectionStore"]),
     .library(name: "HydrangeaRuntime", targets: ["HydrangeaRuntime"]),
@@ -271,7 +301,9 @@ let allTargets: [Target] = [
     hydrangeaCoreTarget,
     hydrangeaMirrorTarget,
     hydrangeaContinuityTarget,
+    hydrangeaConvergenceTarget,
     hydrangeaNodeTarget,
+    hydrangeaTraceTarget,
     remoteProjectionTarget,
     projectionStoreTarget,
     runtimeTarget,
@@ -281,8 +313,10 @@ let allTargets: [Target] = [
     protocolTestsTarget,
     hydrangeaTestsTarget,
     hydrangeaContinuityTestsTarget,
+    hydrangeaConvergenceTestsTarget,
     hydrangeaMeshTestsTarget,
     hydrangeaNodeTestsTarget,
+    hydrangeaTraceTestsTarget,
     hydrangeaMirrorTestsTarget,
     hydrangeaTransferTestsTarget,
     remoteProjectionTestsTarget,

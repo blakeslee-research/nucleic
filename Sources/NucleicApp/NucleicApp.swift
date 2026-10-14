@@ -150,7 +150,8 @@ struct NucleicApp: App {
                 containerManager: containerManager,
                 claudeCredentialBroker: claudeCredentialBroker,
                 conflictCoordinator: conflictCoordinator,
-                approvalServers: approvalServerRegistry)
+                approvalServers: approvalServerRegistry,
+                macVMManager: macVMManager)
             let store = AppStore(
                 database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
                 storageLocations: locations,

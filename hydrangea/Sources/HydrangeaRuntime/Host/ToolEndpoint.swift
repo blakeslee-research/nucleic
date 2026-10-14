@@ -105,16 +105,57 @@ public struct AdvertisedTool: Sendable, Equatable {
     public let replacesNative: [NativeToolRole]
     /// A call can run long enough that the user may Skip it or be alerted to a stall.
     public let longRunning: Bool
+    /// The host's default card risk for a call to this tool, when it has one. `nil` leaves the choice
+    /// to `HydrangeaApprovalPolicy.risk` at call time.
+    public let risk: Risk?
 
     public init(
         name: String, qualifiedName: String, approvalGated: Bool,
-        replacesNative: [NativeToolRole] = [], longRunning: Bool = false
+        replacesNative: [NativeToolRole] = [], longRunning: Bool = false, risk: Risk? = nil
     ) {
         self.name = name
         self.qualifiedName = qualifiedName
         self.approvalGated = approvalGated
         self.replacesNative = replacesNative
         self.longRunning = longRunning
+        self.risk = risk
+    }
+}
+
+/// An MCP server the agent's client must connect to, beyond the host endpoint itself (the user's
+/// bridged servers, and servers that run inside the workspace).
+public struct AdvertisedServer: Sendable, Equatable {
+    public enum Transport: Sendable, Equatable {
+        /// A server the host serves on the lease's endpoint, reached with the lease's bearer token.
+        /// `bearerEnv` names an env var the client reads the token from, when it takes one.
+        case http(url: String, bearerEnv: String?)
+        /// A server the agent launches itself, inside its workspace. `env` is what the agent's own
+        /// process environment must carry for the server's launch wrapper to read (secrets travel
+        /// there, never in argv or in a file); the server's literal env is in `mcpConfigJSON`.
+        case stdio(command: String, args: [String], env: [String: String])
+    }
+
+    public let name: String
+    public let transport: Transport
+    /// The host gates this server's calls itself, so the client should not prompt again.
+    public let autoApprove: Bool
+
+    public init(name: String, transport: Transport, autoApprove: Bool = false) {
+        self.name = name
+        self.transport = transport
+        self.autoApprove = autoApprove
+    }
+}
+
+/// A server the run asked for that the host could not wire up, with the host's reason.
+public struct SkippedServer: Sendable, Equatable {
+    public let name: String
+    /// A fragment that reads inside a parenthetical, e.g. "the host bridge is not running".
+    public let reason: String?
+
+    public init(name: String, reason: String? = nil) {
+        self.name = name
+        self.reason = reason
     }
 }
 
@@ -135,10 +176,25 @@ public struct ToolEndpointLease: Sendable, Equatable {
     public let serverName: String
     /// The env var a plugin exports the lease's bearer token under for its hook shims.
     public let tokenEnvVar: String
+    /// The other MCP servers the client must connect to, already limited to the ones the host wired up.
+    public let servers: [AdvertisedServer]
+    /// The servers the run asked for that the host left out, so the plugin can say why.
+    public let skipped: [SkippedServer]
+    /// Nobody is watching this run's transcript (an Orchestra supervisor or worker), so a plugin
+    /// must not wait on a person: no "looks hung" alert, no question that only a user can answer.
+    public let unattended: Bool
+    /// The native tool roles the plugin must block for this run. It names a role whose replacement is
+    /// missing when the mode demands the block anyway: an Orchestra supervisor whose spawner is
+    /// unavailable still has `subagentSpawn` here, so the run fails closed instead of falling back to
+    /// the provider's own sub-agents. Roles that advertised tools replace are included as well; see
+    /// ``nativeRolesToBlock``.
+    public let blockedNatives: [NativeToolRole]
 
     public init(
         token: String, url: String, mcpConfigJSON: String, tools: [AdvertisedTool],
-        hookEnv: [String: String] = [:], serverName: String = "", tokenEnvVar: String = ""
+        hookEnv: [String: String] = [:], serverName: String = "", tokenEnvVar: String = "",
+        servers: [AdvertisedServer] = [], skipped: [SkippedServer] = [], unattended: Bool = false,
+        blockedNatives: [NativeToolRole] = []
     ) {
         self.token = token
         self.url = url
@@ -147,6 +203,15 @@ public struct ToolEndpointLease: Sendable, Equatable {
         self.hookEnv = hookEnv
         self.serverName = serverName
         self.tokenEnvVar = tokenEnvVar
+        self.servers = servers
+        self.skipped = skipped
+        self.unattended = unattended
+        self.blockedNatives = blockedNatives
+    }
+
+    /// Every role the plugin blocks: the explicit list plus whatever the advertised tools replace.
+    public var nativeRolesToBlock: Set<NativeToolRole> {
+        Set(blockedNatives).union(tools.flatMap(\.replacesNative))
     }
 }
 

@@ -1,0 +1,189 @@
+import Foundation
+import Testing
+
+@testable import NucleicCore
+
+/// Platform plan A2, slice P5: the Claude backend leases its run's tool endpoint from the host
+/// instead of registering on a server of its own. These pin what a leased run consumes from the lease:
+/// the additive lease fields, the fail-closed native-subagent rule, the pre-allow filter, and the
+/// RunSpec-keyed unattended flag.
+@Suite struct LeasedClaudeRunTests {
+    static func endpoint() -> NucleicToolEndpoint {
+        RegisteredToolListGoldenTests.leaseEndpoint()
+    }
+
+    static func lease(
+        _ run: RunSpec, on endpoint: NucleicToolEndpoint
+    ) async throws -> ToolEndpointLease {
+        try await endpoint.lease(
+            RegisteredToolListGoldenTests.hostRequest(run), callbacks: ToolEndpointCallbacks())
+    }
+
+    static func plainRun(_ label: String, mcp: MCPLaunchSpec? = nil) -> RunSpec {
+        RunSpec(
+            sessionID: SessionID(rawValue: "p5-\(label)"), worktree: "/repo",
+            prompt: AgentInput(parts: []), mcp: mcp)
+    }
+
+    // MARK: Fail-closed native sub-agent rule
+
+    /// An Orchestra supervisor whose spawner is missing this turn advertises no `nucleic_worker`, so
+    /// no tool carries `.subagentSpawn`; the lease still says to block it, which is what
+    /// `NativeSubagentPolicy.applies` has always said.
+    @Test func supervisorWithoutSpawnerStillBlocksNativeSubagents() async throws {
+        let endpoint = Self.endpoint()
+        let run = RunSpec(
+            sessionID: SessionID(rawValue: "p5-nospawner"), worktree: "/repo",
+            prompt: AgentInput(parts: []), orchestraActive: true)
+        let lease = try await Self.lease(run, on: endpoint)
+        #expect(!lease.tools.contains { $0.name == MCPApprovalServer.orchestraWorkerToolName })
+        #expect(lease.tools.allSatisfy { !$0.replacesNative.contains(.subagentSpawn) })
+        #expect(lease.blockedNatives.contains(.subagentSpawn))
+        #expect(lease.nativeRolesToBlock.contains(.subagentSpawn))
+        #expect(NativeSubagentPolicy.applies(to: run))
+        await endpoint.release(lease)
+        await endpoint.endSession(run.sessionID)
+    }
+
+    /// For every combination the lease's verdict equals `NativeSubagentPolicy.applies`, and the launch
+    /// switch the backend renders from it equals the policy's own spelling.
+    @Test func leaseVerdictMatchesTheNativeSubagentPolicy() async throws {
+        let endpoint = Self.endpoint()
+        let runs: [(String, RunSpec)] = [
+            ("plain", Self.plainRun("plain")),
+            ("supervisor", RegisteredToolListGoldenTests.supervisorRun(label: "verdict-sup")),
+            ("worker", RegisteredToolListGoldenTests.workerRun(label: "verdict-worker")),
+            (
+                "supervisor-no-spawner",
+                RunSpec(
+                    sessionID: SessionID(rawValue: "p5-verdict-nospawn"), worktree: "/repo",
+                    prompt: AgentInput(parts: []), orchestraActive: true)
+            ),
+        ]
+        for (label, run) in runs {
+            let lease = try await Self.lease(run, on: endpoint)
+            let blocks = lease.nativeRolesToBlock.contains(.subagentSpawn)
+            #expect(blocks == NativeSubagentPolicy.applies(to: run), "verdict for \(label)")
+            #expect(
+                ClaudeCodeBackend.nativeLaunchArguments(blocking: lease.nativeRolesToBlock)
+                    == NativeSubagentPolicy.claudeLaunchArguments(for: run),
+                "launch arguments for \(label)")
+            await endpoint.release(lease)
+            await endpoint.endSession(run.sessionID)
+        }
+    }
+
+    // MARK: servers / skipped / unattended
+
+    @Test func bridgedAndWorkspaceServersArriveAsLeaseData() async throws {
+        let bridged = MCPBridgedServer(
+            config: MCPServerConfig(
+                id: "linear-id", name: "linear", source: .nucleic,
+                transport: .http(url: URL(string: "https://example.com/linear")!, headers: [:])))
+        let local = MCPContainerServer(
+            id: "fs-id", name: "fs", command: "/usr/bin/fs-server", args: ["--root", "/work"])
+        let spec = MCPLaunchSpec(bridged: [bridged], containerLocal: [local])
+        let servers = NucleicToolEndpoint.servers(for: spec, port: 4242)
+        #expect(servers.map(\.name) == ["linear", "fs"])
+        #expect(
+            servers[0].transport
+                == .http(url: "http://127.0.0.1:4242/mcp/servers/linear", bearerEnv: nil))
+        #expect(servers[0].autoApprove)
+        #expect(servers[1].transport == .stdio(command: "/usr/bin/fs-server", args: ["--root", "/work"], env: [:]))
+        #expect(!servers[1].autoApprove)
+        #expect(NucleicToolEndpoint.servers(for: nil, port: 1).isEmpty)
+
+        // Through a real lease. No bridge is wired in a test, so the bridged server cannot be
+        // registered: it is reported as skipped and left out of both the document and `servers`, while
+        // the workspace server stays.
+        let endpoint = Self.endpoint()
+        let lease = try await Self.lease(Self.plainRun("servers", mcp: spec), on: endpoint)
+        #expect(lease.servers.map(\.name) == ["fs"])
+        #expect(lease.skipped.map(\.name) == ["linear"])
+        let document = try JSONValue(parsing: Data(lease.mcpConfigJSON.utf8))
+        #expect(document["mcpServers"]?["nucleic"] != nil)
+        #expect(document["mcpServers"]?["fs"] != nil)
+        #expect(document["mcpServers"]?["linear"] == nil)
+        await endpoint.release(lease)
+        await endpoint.endSession(SessionID(rawValue: "p5-servers"))
+    }
+
+    @Test func unattendedComesFromTheRunScope() async throws {
+        let endpoint = Self.endpoint()
+        let supervisor = RunSpec(
+            sessionID: SessionID(rawValue: "p5-unattended"), worktree: "/repo",
+            prompt: AgentInput(parts: []), orchestraActive: true)
+        let unattended = try await Self.lease(supervisor, on: endpoint)
+        #expect(unattended.unattended)
+        #expect(PlatformToolRunScope(supervisor).unattended)
+        await endpoint.release(unattended)
+        await endpoint.endSession(supervisor.sessionID)
+
+        let chat = Self.plainRun("attended")
+        let attended = try await Self.lease(chat, on: endpoint)
+        #expect(!attended.unattended)
+        #expect(!PlatformToolRunScope(chat).unattended)
+        await endpoint.release(attended)
+        await endpoint.endSession(chat.sessionID)
+
+        // The platform tools read the scope, not the Orchestra keys: a scope-less request is attended.
+        let bare = ToolEndpointRequest(
+            sessionID: SessionID(rawValue: "p5-bare"), backend: .claudeCode, placement: .host,
+            grants: PlatformToolGrants(),
+            extensions: RunExtensions().withPlatformToolRunScope(
+                PlatformToolRunScope(worktree: "/repo", autoApprove: false, unattended: true)))
+        #expect(NucleicPlatformToolRun(bare).unattended)
+        #expect(!NucleicPlatformToolRun(RegisteredToolListGoldenTests.hostRequest(chat)).unattended)
+    }
+
+    // MARK: Pre-allow filter
+
+    @Test func preAllowListIsLimitedToWhatTheLeaseAdvertises() {
+        let advertised = [
+            AdvertisedTool(
+                name: "host_exec", qualifiedName: MCPApprovalServer.qualifiedHostExecToolName,
+                approvalGated: true),
+            AdvertisedTool(
+                name: "nucleic_worker",
+                qualifiedName: MCPApprovalServer.qualifiedOrchestraWorkerToolName,
+                approvalGated: false, replacesNative: [.subagentSpawn]),
+        ]
+        let candidates = [
+            "Read", "mcp__linear",
+            MCPApprovalServer.qualifiedHostExecToolName,
+            MCPApprovalServer.qualifiedMacVMExecToolName,
+            MCPApprovalServer.qualifiedOrchestraWorkerToolName,
+            MCPApprovalServer.qualifiedLegacyOrchestraWorkerToolName,
+            MCPApprovalServer.qualifiedLinuxContainerToolName,
+        ]
+        #expect(
+            ClaudeCodeBackend.leasedAllowedTools(
+                candidates, advertised: advertised, serverName: "nucleic")
+                == [
+                    "Read", "mcp__linear", MCPApprovalServer.qualifiedHostExecToolName,
+                    MCPApprovalServer.qualifiedOrchestraWorkerToolName,
+                    MCPApprovalServer.qualifiedLegacyOrchestraWorkerToolName,
+                ])
+        // Without the current worker tool the legacy spelling goes too.
+        #expect(
+            ClaudeCodeBackend.leasedAllowedTools(
+                [MCPApprovalServer.qualifiedLegacyOrchestraWorkerToolName],
+                advertised: [], serverName: "nucleic").isEmpty)
+    }
+
+    // MARK: Session-keyed control
+
+    @Test func monitorStateIsReachableBySessionAfterTheLeaseEnds() async throws {
+        let endpoint = Self.endpoint()
+        let run = RegisteredToolListGoldenTests.Scenario(label: "p5-monitor").runSpec()
+        let lease = try await Self.lease(run, on: endpoint)
+        #expect(await endpoint.hasMonitorSink(session: run.sessionID))
+        #expect(!(await endpoint.hasArmedMonitors(session: run.sessionID)))
+        await endpoint.release(lease)
+        // The tools outlive the lease, like the actor they used to live on.
+        #expect(await endpoint.hasMonitorSink(session: run.sessionID))
+        #expect(await endpoint.stopArmedMonitors(session: run.sessionID).isEmpty)
+        await endpoint.endSession(run.sessionID)
+        #expect(!(await endpoint.hasMonitorSink(session: run.sessionID)))
+    }
+}

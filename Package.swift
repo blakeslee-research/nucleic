@@ -517,6 +517,7 @@ let crossPlatformTargets: [Target] = [
                 hydrangea("HydrangeaContinuity"),
                 hydrangea("HydrangeaTransfer"),
                 hydrangea("HydrangeaMirror"),
+                hydrangea("HydrangeaConvergence"),
                 hydrangea("HydrangeaNode"),
                 // The platform sources behind the node's host-condition delegate (power, lid,
                 // thermal, disk): IOKit on the Mac, sysfs on a Linux runner.

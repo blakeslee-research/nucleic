@@ -4154,7 +4154,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         self.runtimeHost = runtimeHost ?? Self.makeRuntimeHost(
             containerManager: containerManager, claudeCredentialBroker: claudeCredentialBroker,
             codexSubscriptionPlanProvider: codexSubscriptionPlanProvider,
-            conflictCoordinator: conflictCoordinator)
+            conflictCoordinator: conflictCoordinator, macVMManager: macVMManager)
         self.githubService = githubService
         self.obsidianManager = obsidianManager
         self.obsidianProjectOverrides = obsidianProjectOverrides

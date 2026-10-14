@@ -30,14 +30,21 @@ public struct PlatformToolRunScope: Sendable, Equatable {
     public var worktree: WorktreePath
     /// The chat is in auto-approve mode (`host_exec` consults it only when the user extended Auto).
     public var autoApprove: Bool
+    /// Nobody watches this run's transcript (an Orchestra supervisor or a machine-spawned worker), so a
+    /// confirmed-wedged host command is reaped without an alert. Resolved by the caller from its
+    /// run, the way `RunSpec.isUnattendedOrchestraRun` does for a `RunSpec`.
+    public var unattended: Bool
 
-    public init(worktree: WorktreePath, autoApprove: Bool) {
+    public init(worktree: WorktreePath, autoApprove: Bool, unattended: Bool = false) {
         self.worktree = worktree
         self.autoApprove = autoApprove
+        self.unattended = unattended
     }
 
     public init(_ run: RunSpec) {
-        self.init(worktree: run.worktree, autoApprove: run.autoApprove)
+        self.init(
+            worktree: run.worktree, autoApprove: run.autoApprove,
+            unattended: run.isUnattendedOrchestraRun)
     }
 }
 
@@ -62,7 +69,9 @@ struct NucleicPlatformToolRun: Sendable {
     var worktree: WorktreePath
     var container: ContainerSpec?
     var autoApprove: Bool
-    var isUnattendedOrchestraRun: Bool
+    /// No one is watching the run's transcript: a confirmed-wedged host command is reaped without an
+    /// alert (``NucleicPlatformTools/reportHostStall``).
+    var unattended: Bool
     var allowHostExec: Bool
     var allowMacVMExec: Bool
     var allowMacVMComputer: Bool
@@ -79,7 +88,7 @@ struct NucleicPlatformToolRun: Sendable {
         self.worktree = run.worktree
         self.container = run.container
         self.autoApprove = run.autoApprove
-        self.isUnattendedOrchestraRun = run.isUnattendedOrchestraRun
+        self.unattended = run.isUnattendedOrchestraRun
         self.allowHostExec = run.allowHostExec
         self.allowMacVMExec = run.allowMacVMExec
         self.allowMacVMComputer = run.allowMacVMComputer
@@ -102,11 +111,9 @@ struct NucleicPlatformToolRun: Sendable {
         case .host: self.container = nil
         }
         self.autoApprove = scope?.autoApprove ?? false
-        // The same marker `isUnattendedOrchestraRun` reads: an active supervisor, or a worker (the
-        // ask-supervisor handler is injected only for one).
-        self.isUnattendedOrchestraRun =
-            request.extensions[OrchestraActiveKey.self]
-            || request.extensions[OrchestraAskSupervisorHandlerKey.self] != nil
+        // Resolved by the caller into the scope (a `RunSpec` fills it from `isUnattendedOrchestraRun`),
+        // so the endpoint never reads Orchestra keys to decide how a hang is handled.
+        self.unattended = scope?.unattended ?? false
         self.allowHostExec = request.grants.hostExec
         self.allowMacVMExec = request.grants.macVMExec
         self.allowMacVMComputer = request.grants.macVMComputer
@@ -230,8 +237,8 @@ actor NucleicPlatformTools {
     /// Container counterpart to ``stalledHostHandles``. The shared stall-resolution UI routes by
     /// UUID; keeping the maps separate preserves the correct termination primitive for each kind.
     private var stalledContainerHandles: [String: any ProcessHandle] = [:]
-    /// Whether a confirmed hang should be reaped without asking. Set per run from
-    /// ``RunSpec/isUnattendedOrchestraRun``: an Orchestra supervisor and its machine-spawned workers
+    /// Whether a confirmed hang should be reaped without asking. Set per run from the run's
+    /// `unattended` value (``PlatformToolRunScope/unattended``): an Orchestra supervisor and its machine-spawned workers
     /// have no one watching their transcript, so the Kill button would go unanswered and the wedged
     /// command would hold the fan-out until the wall-clock ceiling. Ordinary chats keep the
     /// interactive alert (Kill / keep waiting) — a human is right there to judge it.
@@ -552,7 +559,7 @@ actor NucleicPlatformTools {
         // machine-spawned worker) reaps a confirmed-wedged command itself rather than raising an
         // alert no one is there to answer. Refreshed every run, so a chat that leaves Orchestra
         // mode goes back to the interactive alert on its next turn.
-        autoKillStalledPlatformCommands = run.isUnattendedOrchestraRun
+        autoKillStalledPlatformCommands = run.unattended
         // Purpose-built host-file import. The handler is a one-off user gate and can only write
         // below this run's worktree; it never grants the agent a host shell.
         await server.registerCopyArtifact(token: token) { [weak self] call in
