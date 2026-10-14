@@ -275,6 +275,16 @@ run's `unattended` value rather than `isUnattendedOrchestraRun`. The nested Code
 still register through `registerNucleicTools`; they switch with the kit's `MCPClientConfig`
 ([HYDRANGEA_PLUGINS_A2_PLAN.md §5.4](HYDRANGEA_PLUGINS_A2_PLAN.md#54-progress)).
 
+*2026-10-14 (P5, nested legs, uncommitted).* Codex exec, Codex app-server, Grok build and ACP no longer nest
+a `ClaudeCodeBackend`: each leases from the host's tool endpoint and renders the lease into its client's MCP
+configuration with the plugin kit's `MCPClientConfig` (Codex `-c` overrides, Grok's project-file tables, ACP's
+`mcpServers`), contributing only its native gates. `registerNucleicTools`, `configurePlatformToolRuntime`
+and the helper's lazy tools are deleted, `NativeSubagentPolicy.applies` is replaced by the lease's
+`nativeRolesToBlock`, and all four backends now forward Stop, stall Kill and `stopArmedMonitors` to the
+endpoint. The lease gained `WorkspaceServerLaunch` (a workspace server's own command, `cwd` and literal env,
+defaulted nil). `ContainerSpec.claudeHome*` became `agentHome*`. The registered tool list is unchanged
+byte-for-byte for every leasing backend. Still open: the workspace/supervision port wiring (the plan's P6).
+
 **A3 Approvals and session control in the SDK.** Move the approval pipeline and
 interrupt/skip/monitor controls behind the port, so a headless host runs complete sessions.
 
@@ -529,6 +539,25 @@ convergence now runs in the node.
 - Until lanes exist, coverage means a complete mirror and checkpoints. The lane stream itself
   (C2, C3, M1, N1, N2) is waves 2–3.
 
+*2026-10-14 (wave 2 landed, uncommitted;
+[HYDRANGEA_CONVERGENCE_B5_PLAN.md §7](HYDRANGEA_CONVERGENCE_B5_PLAN.md#wave-2)).* The phase-3 op
+stream and lane serving are live in the node.
+- `HydrangeaConvergence` gained the sealed per-file op stream: a capturer with a shadow and D24
+  chunking (an 8 MiB file edited at one offset re-sends at most 2 chunks), a 4,096-op / 64 MiB ring,
+  a publisher that sends each follower only the chunks it lacks, and a follower replica with an LRU
+  chunk cache. Short gaps resume from the cursor; long ones, a new epoch or drift at a fence reset
+  from an in-band listing that rewrites only differing paths. No shard-store stream kind was added.
+- M1: the node serves `laneFollow` only to the session's designated standby or a C5 lease holder,
+  over a direct path with control scope. Frames go out on each watcher batch (or 2 s scan), a step
+  fence at every `noteStepCheckpoint`/`noteSessionSettled`, and a keepalive after 5 s idle. The
+  standby follows every peer session its ledger offers. The node's Welcome now advertises
+  `canFollowLanes` whenever the host supplies a convergence delegate; no vector changed.
+- Wave 2 lanes are plain directories under `<durabilityStoreRoot>/convergence/lanes/`; making them
+  git worktrees, transcript and native-file streaming, and promotion from a lane are wave 3.
+- Drill `standby-has-live-lane` passes on virtual time: safety on the node runner, and on the lane
+  fake mesh every step outside a partition is live within 1 s, each heal resumes within 3 s (the
+  first by cursor, the second by reset), and the 8 MiB rewrite sends at most 2 chunks.
+
 **B6 Warm standby.** A standby is chosen per session by the scorer: an always-on or AC host that
 holds the project, preferring a different failure domain and lower RTT. It holds the worktree lane,
 transcript, latest checkpoint and a prepared workspace image, and keeps a pre-spawned backend
@@ -608,6 +637,19 @@ boundaries, the owner-generation fence, takeover with an `ownerChange` gap, and 
 to every peer without `canServeHydrangeaTrace`, which is encoded only when true. No build advertises
 the capability yet: it is flipped with N3's replication routing. Open: N2's node wiring and query
 surface, N3–N6, the app taps (A1–A6), and G1.
+
+*2026-10-14 (N2, N3 and the legacy import landed, uncommitted).* The node owns the trace:
+`HydrangeaNode.trace` is the ordered, bounded ingest queue, the correlator (A4 step marks, else
+tool-call boundaries) and the producer, opened per owned session under its fence generation.
+`traceReplication` is a second sync coordinator over `hydrangea-trace/`. Every replication seam
+splits peer heads by stream, so trace heads never reach the main root's `heads.json`. Placement
+is the project's R=2 replica set, both roots count against the one disk cap, and eviction and GC
+cover both. Peer clients now advertise `canServeHydrangeaTrace`. The `nash_event` import runs
+under its own marker (`hydrangea/trace/import-markers.json`, outside the eight-source gate) with a
+row-id watermark, `traceLaunchIDs`, per-session count checks, and dual-write. The app feeds gate
+batches and shell batches. The trace is off by default (`hydrangeaTraceEnabled`). Open: the query
+surface (N5), moves carrying the trace head (N6), the agent-event tap and the gate fields (A1),
+dual-read in the viewer (A2), A3–A6, and G1.
 
 **C4 Coverage of every host type.**
 - **Linux:** KVM microVMs. Without KVM, offer to install hydrangeaOS as the host OS; otherwise run
