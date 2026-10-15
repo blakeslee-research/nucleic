@@ -5,7 +5,7 @@ import Foundation
 /// a subcommand/flags/operands, and pulling heredoc bodies out of the way. Shared by
 /// ``GitCommandSummary`` (git ops) and ``ShellCommandSummary`` (the general `rm`/`git`
 /// pipeline view) so there's one tokenizer, not two that drift.
-enum ShellLexer {
+public enum ShellLexer {
     /// Removes heredoc bodies from a command, returning the command with each heredoc region
     /// (the `<<'EOF'` operator through its closing delimiter) elided, plus the captured body
     /// text of each heredoc in order. This both keeps a heredoc body from being parsed as
@@ -13,7 +13,7 @@ enum ShellLexer {
     ///
     /// Handles the common forms: `<<EOF`, `<<'EOF'`, `<<"EOF"`, and the indented `<<-EOF`
     /// (whose closing delimiter may be tab-indented).
-    static func stripHeredocs(_ command: String) -> (flattened: String, bodies: [String]) {
+    public static func stripHeredocs(_ command: String) -> (flattened: String, bodies: [String]) {
         let lines = command.components(separatedBy: "\n")
         var kept: [String] = []
         var bodies: [String] = []
@@ -141,7 +141,7 @@ enum ShellLexer {
     /// invocation in a pipeline is parsed on its own. Separators inside quotes, or escaped with
     /// a backslash, are left alone; a trailing `\` continues the line rather than ending it.
     /// Backslashes are passed through to ``tokenize(_:)``, which resolves them.
-    static func splitSegments(_ command: String) -> [String] {
+    public static func splitSegments(_ command: String) -> [String] {
         var segments: [String] = []
         var current = ""
         var quote: Character? = nil
@@ -192,7 +192,7 @@ enum ShellLexer {
     /// themselves are dropped) and backslash escapes (`git commit -m Fix\ the\ crash` is one
     /// message, not three tokens). Enough shell-awareness to read a subcommand, flags, and a
     /// quoted commit message without a full parser.
-    static func tokenize(_ segment: String) -> [String] {
+    public static func tokenize(_ segment: String) -> [String] {
         var tokens: [String] = []
         var current = ""
         var quote: Character? = nil
@@ -245,7 +245,7 @@ enum ShellLexer {
     ///
     /// Text with a substitution merely embedded in it (`"Release $(cat VERSION)"`) is not
     /// wholly a substitution — its literal part is still worth showing — so this returns false.
-    static func isWhollyCommandSubstitution(_ value: String) -> Bool {
+    public static func isWhollyCommandSubstitution(_ value: String) -> Bool {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.count >= 2, trimmed.hasPrefix("`"), trimmed.hasSuffix("`") { return true }
         guard trimmed.hasPrefix("$("), trimmed.hasSuffix(")") else { return false }
@@ -265,23 +265,23 @@ enum ShellLexer {
     /// The shell keywords that merely *introduce* a command body — `do`/`then`/`else` and the
     /// `{` group opener. They prefix the command that actually runs, so dropping them lets that
     /// command parse on its own: `then cat x` reads as `cat x`, `do rm -rf y` as `rm -rf y`.
-    static let bodyIntroducerKeywords: Set<String> = ["do", "then", "else", "{"]
+    public static let bodyIntroducerKeywords: Set<String> = ["do", "then", "else", "{"]
 
     /// The pure structural keywords that carry no operation of their own — a loop/conditional
     /// terminator (`done`/`fi`/`esac`/`}`), the `for … in` connective, and the loop-control
     /// words `break`/`continue`. Skipped like `cd`, so they never render as a bogus program step.
-    static let structuralKeywords: Set<String> = ["done", "fi", "esac", "}", "in", "break", "continue"]
+    public static let structuralKeywords: Set<String> = ["done", "fi", "esac", "}", "in", "break", "continue"]
 
     /// The keywords that open a *loop* header — `for`/`while`/`until`/`select`.
-    static let loopKeywords: Set<String> = ["for", "while", "until", "select"]
+    public static let loopKeywords: Set<String> = ["for", "while", "until", "select"]
 
     /// The keywords that open a *conditional* header — `if`/`elif`/`case`.
-    static let conditionalKeywords: Set<String> = ["if", "elif", "case"]
+    public static let conditionalKeywords: Set<String> = ["if", "elif", "case"]
 
     /// Drops any leading body-introducer keywords (`do`/`then`/`else`/`{`) from a tokenized
     /// segment, so the command they precede lands at the front. `then rm -rf x` → `rm -rf x`;
     /// a bare `do`/`then`/`else` peels to nothing (an empty result the caller skips).
-    static func stripBodyIntroducers(_ tokens: [String]) -> [String] {
+    public static func stripBodyIntroducers(_ tokens: [String]) -> [String] {
         var rest = tokens[...]
         while let first = rest.first, bodyIntroducerKeywords.contains(first) {
             rest = rest.dropFirst()
@@ -292,7 +292,7 @@ enum ShellLexer {
     /// Drops a leading `sudo` and any `VAR=value` environment assignments from a tokenized
     /// segment, so the real command (`git`, `rm`, …) lands at the front. `sudo foo=1 git …`
     /// → `git …`.
-    static func stripLeadingPrefixes(_ tokens: [String]) -> [String] {
+    public static func stripLeadingPrefixes(_ tokens: [String]) -> [String] {
         var rest = tokens[...]
         while let first = rest.first, first == "sudo" || isEnvAssignment(first) {
             rest = rest.dropFirst()
@@ -302,13 +302,13 @@ enum ShellLexer {
 
     /// Whether a token is a `NAME=value` shell environment assignment (so it can be skipped
     /// when looking for the command word).
-    static func isEnvAssignment(_ token: String) -> Bool {
+    public static func isEnvAssignment(_ token: String) -> Bool {
         guard let eq = token.firstIndex(of: "="), eq != token.startIndex else { return false }
         return token[..<eq].allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" }
     }
 
     /// The value of a flag given either as `--flag value` / `-f value` or `--flag=value`.
-    static func flagValue(_ args: [String], short: String, long: String) -> String? {
+    public static func flagValue(_ args: [String], short: String, long: String) -> String? {
         for (i, a) in args.enumerated() {
             if a == short || a == long, i + 1 < args.count { return args[i + 1] }
             for prefix in ["\(long)=", "\(short)="] where a.hasPrefix(prefix) {
@@ -322,7 +322,7 @@ enum ShellLexer {
     /// consumed by a value-taking flag (`valueFlags`). A bare `--` ends option parsing, so
     /// everything after it counts as a positional even when it starts with `-`. Good enough to
     /// recover a branch, remote, or path operand.
-    static func positionals(_ args: [String], valueFlags: Set<String>) -> [String] {
+    public static func positionals(_ args: [String], valueFlags: Set<String>) -> [String] {
         var out: [String] = []
         var skipNext = false
         var endOfOptions = false

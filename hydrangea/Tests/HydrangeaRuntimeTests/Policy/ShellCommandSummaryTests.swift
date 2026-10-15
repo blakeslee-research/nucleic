@@ -1,6 +1,8 @@
 import Testing
 
-@testable import NucleicCore
+import HydrangeaProtocol
+
+@testable import HydrangeaRuntime
 
 @Suite struct ShellCommandSummaryTests {
     /// The motivating case: a worktree-setup pipeline surfaces its notable `rm`/`git` ops in
@@ -8,7 +10,7 @@ import Testing
     /// git ops. The `cd`, env assignment, `echo`, and `tail` plumbing are dropped.
     @Test func worktreeSetupPipelineSteps() {
         let command = """
-            cd "/repo" && WT=/tmp/nucleic-control-migrate && rm -rf "$WT" \
+            cd "/repo" && WT=/tmp/control-migrate && rm -rf "$WT" \
             && git worktree add --detach "$WT" HEAD 2>&1 | tail -3 && cd "$WT" \
             && git switch -c work/control-migrate 2>&1 | tail -2 && echo "READY at $WT" \
             && git rev-parse HEAD
@@ -107,10 +109,10 @@ import Testing
     /// The approval title routes general commands through the summary, surfacing the `rm`.
     @Test func riskClassifierTitleSurfacesRemove() {
         #expect(
-            RiskClassifier.title(toolName: "Bash", input: ["command": "rm -rf build/"])
+            GenericRiskClassifier.title(toolName: "Bash", input: ["command": "rm -rf build/"])
                 == "Delete build/ (recursive, forced)")
         #expect(
-            RiskClassifier.title(toolName: "Bash", input: ["command": "ls -la"])
+            GenericRiskClassifier.title(toolName: "Bash", input: ["command": "ls -la"])
                 == "Run: ls -la")
     }
 }

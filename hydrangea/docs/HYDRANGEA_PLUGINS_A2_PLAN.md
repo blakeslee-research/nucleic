@@ -431,7 +431,7 @@ it stays app-side and is unseen by plugins.
 | `LoginShellPATH`, `LoginShellEnv` | **Port.** These are inside the launcher: a plugin asks to launch `claude`/`codex`/`grok` and the host resolves PATH. They move with `ProcessHost` in P11. Other app users (`GitRunner`, `GhCLITokenBridge`, `MCPConfigImporter`, `AppStore`) keep using them through the SDK module. | process launcher | — | P6, P11 |
 | `ProcessStallMonitor` | **Port** (`NucleicProcessSupervision`). Its main users move host-side with `NucleicPlatformTools`. The plugin keeps only agent-CLI spawn supervision. | `HydrangeaProcessSupervisionPort` | — | P3, P11 |
 | `RiskClassifier` (453 lines) | **Split.** The generic shell/file/tool classification (Bash via `ShellLexer`, Read/Edit/Write/WebFetch, `ToolSearchOutput`) moves to `HydrangeaRuntime/Policy/GenericRiskClassifier`. The Obsidian tool table (`RiskClassifier.swift:28-37`, 111 hits) and the host-tool risks become host data: `AdvertisedTool.risk` plus a `ToolRiskTable` that `NucleicApprovalPolicyAdapter` composes. Plugins call `host.approvalPolicy.risk(toolName:input:)` and never the classifier directly. | `HydrangeaApprovalPolicy` (A1, already landed as an adapter) | `obsidian` ×111 stays app-side in the table | P7 |
-| `ShellLexer` (341 lines) + `ShellCommandSummary` | **Move** verbatim. They are pure. | `HydrangeaRuntime/Policy/` | — | P7 |
+| `ShellLexer` (341 lines) + `ShellCommandSummary` + `GitCommandSummary` | **Move** verbatim. They are pure. `ShellCommandSummary` calls `GitCommandSummary.classify`, so the git summary moves with it (as built, P7). | `HydrangeaRuntime/Policy/` | `autoship` ×2 (comments only) | P7 |
 | `NucleicApprovalPolicy`, `GitPublishGate`, `GitHubPublishGate`, `HostExecPolicy` | **Stay** behind the policy port and host tools. The publish gates fire from host-side instrumentation (git/gh gate routes), not from plugins. | `HydrangeaApprovalPolicy`, host tools | — | P4, P7 |
 | `ApprovalCoordinator` | **Port** (A1 conformance landed). A3 moves it into the SDK. | `HydrangeaApprovalBroker` | — | P2 |
 | `NativeSubagentPolicy` | **Split.** The `applies(to:)` predicate (which reads `orchestraActive`) is replaced by "the lease advertises a tool with `replacesNative ∋ .subagentSpawn`". The per-provider argument spellings move into each plugin. | `ToolEndpointLease.tools` | `orchestra` (via `run.orchestraActive`) | P5 |
@@ -967,13 +967,59 @@ commits. P6 and P8 are M. Everything else is S.
     backends call `host.workspaces.prepare(placement, session:, endpoint: lease)` the backend-side cast goes
     away, and an SDK endpoint pairs with an SDK workspace adapter through `leasedServer`'s handle.
   `BackendDiagnostics` → kit is independent of C1 and can run with P7.
-- [ ] **P7 Policy split: independent of C1, not started.** Assessed 2026-10-14: `ShellLexer.swift` (341
-  lines) and `ShellCommandSummary.swift` (138) import only Foundation and can move verbatim;
-  `RiskClassifier.swift` (453) is called from the four backend files (15 sites), `ApprovalCoordinator`,
-  `SessionController`, `TranscriptProjection` and `NucleicRuntimeAdapters`, and only the backend sites
-  switch to `host.approvalPolicy.risk` (the app keeps `RiskClassifier` as the composition). Its write scope
-  (the three files, new `HydrangeaRuntime/Policy/*`, the backend `RiskClassifier.classify` sites,
-  `NucleicRuntimeAdapters.swift`, the moved tests) did not overlap this slice's, so it was not done here.
+- [x] **P7 Policy split: landed 2026-10-14, uncommitted.** As built:
+  - `ShellLexer`, `ShellCommandSummary` and `GitCommandSummary` moved by `git mv` to
+    `hydrangea/Sources/HydrangeaRuntime/Policy/`. `GitCommandSummary` had to move as well, because
+    `ShellCommandSummary.summary` calls `GitCommandSummary.classify`. The changes are: `ShellLexer`'s
+    access raised to `public` (the app's `CommandSummary`, `GhCommandSummary`, `HostCommandSummary`,
+    `GitPublishGate`, `GitHubPublishGate` and `WorktreeMutationGuard` reach it through NucleicCore's
+    `@_exported import HydrangeaRuntime`, with no edits); three brand comments in `GitCommandSummary`
+    reworded; and a private copy of the word-boundary `clip` (12 lines) in place of the app's
+    `HeuristicTitle.clip`.
+  - New `GenericRiskClassifier` (`Policy/GenericRiskClassifier.swift`) holds the verbatim command
+    classifier, the shared tools' risk (`risk(...) -> Risk?`), `editedPaths`/`referencedPaths`, and
+    `title`/`detail` returning nil for tools it does not recognize, plus `fallbackDetail`. New
+    `ToolRiskTable` (`Policy/ToolRiskTable.swift`) maps a host's tool names to risk rules.
+    `classify(toolName:input:table:)` consults the built-in rows first, so a host table cannot relabel
+    `Bash`. The discovery tool's name is `GenericRiskClassifier.toolSearchToolName`, pinned equal to
+    `ToolSearchOutput.toolName` app-side.
+  - The app's `RiskClassifier` keeps its public API. It is now `hostToolRisks` (the 26 Obsidian names as
+    a `ToolRiskTable`) and the Obsidian titles and details, composed over the generic classifier.
+    `NucleicApprovalPolicyAdapter` composes `GenericRiskClassifier` with `toolRisks`, which defaults to
+    `hostToolRisks`, and gains `resolved(_ host:)`: the host's `approvalPolicy`, or Nucleic's own when a
+    backend has no host.
+  - Backend sites (the 15 are 5 `classify`, 6 path and 4 `title` calls): four `classify` calls
+    (Claude ×2, Grok build, ACP) now call `NucleicApprovalPolicyAdapter.resolved(host).risk(...)`. The
+    fifth, in Codex app-server's `static reviewApprovalFields`, has no `host` and stays on
+    `RiskClassifier.classify`. The six `editedPaths`/`referencedPaths` calls go to
+    `GenericRiskClassifier`. The four `title` calls stay on `RiskClassifier.title`, because the policy
+    port has no title (P9 item, below). `CodexExecBackend` had no call site. `ApprovalCoordinator`,
+    `SessionController`, `TranscriptProjection` and `SessionDetailView` keep calling `RiskClassifier`
+    (the composition).
+  - Verdict golden: a scratch generator ran the pre-move sources (from `HEAD`) and the post-move sources
+    over a 1,178-row corpus. The corpus is every string literal in the classifier, lexer, both summary,
+    worktree-guard and publish-gate tests run as `Bash`, the shared tools with and without their key
+    arguments, and the 13 Obsidian tools by bare and qualified name against 24 inputs each. The output
+    covers risk, title, detail, edited and referenced paths. Both runs gave byte-identical output
+    (sha256 `465a0497…`), so zero verdicts changed. The 554 generic rows are pinned SDK-side in
+    `hydrangea/Tests/HydrangeaRuntimeTests/Policy/RiskVerdictGolden.swift`
+    (`GenericRiskClassifierTests`). The 624 Obsidian rows are pinned app-side in `RiskClassifierTests`,
+    against both `RiskClassifier` and the composed `NucleicApprovalPolicyAdapter`, alongside a parity test
+    (`adapter.risk == resolved(nil).risk == RiskClassifier.classify`).
+  - The moved `ShellLexerTests`, `ShellCommandSummaryTests` and `GitCommandSummaryTests` run on Linux
+    under `HydrangeaRuntimeTests`. Two literals were rewritten to drop brand words (a commit subject and a
+    temp path); expectations are unchanged.
+  - Validation: Linux `swift build --build-tests` passes, and the filter
+    `PluginKit|HydrangeaRuntime|Policy|Risk|Shell` passes 193 tests in 38 suites. Purity is 178 hits /
+    8 UNCLASSIFIED, with zero hits under `HydrangeaRuntime/Policy` including tests. Convergence is
+    549/0, and the protocol-abi corpora are byte-identical. Darwin (root build, `nucleic-local`,
+    `RiskClassifierTests`) is **unverified**: all six macOS VM attempts hit the host's VM cap.
+  - Left for P9: titles and details still need a host seam before the backends move. Either add
+    defaulted `title`/`detail` requirements to `HydrangeaApprovalPolicy`, or put them on `AdvertisedTool`
+    next to `risk`. Codex app-server's `static reviewApprovalFields` should take the policy as a
+    parameter. The host should fill `AdvertisedTool.risk` from `hostToolRisks` so a plugin can classify
+    leased tools without the app type. `HeuristicTitle.clip` can forward to the SDK copy once a public
+    home exists.
 - [ ] P8–P12: not started. Neither `GRDBMetadataStore`'s unknown-backend fallback (P9e) nor
   `SessionController` needed a change for this slice: `SessionController` receives its backend from the
   factory and never constructs one.

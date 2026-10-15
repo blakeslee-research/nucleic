@@ -482,7 +482,7 @@ public actor GrokBuildBackend: AgentBackend {
             } else {
                 match = await conflictCoordinator.checkProjectScope(
                     sessionID: sessionID,
-                    paths: RiskClassifier.referencedPaths(toolName: toolName, input: input))
+                    paths: GenericRiskClassifier.referencedPaths(toolName: toolName, input: input))
             }
             if let match {
                 return .deny(reason: ProjectMisroutePrompt.denial(match: match))
@@ -503,7 +503,7 @@ public actor GrokBuildBackend: AgentBackend {
             if let reason = clearance.denialReason { return .deny(reason: reason) }
         }
 
-        let paths = RiskClassifier.editedPaths(toolName: toolName, input: input)
+        let paths = GenericRiskClassifier.editedPaths(toolName: toolName, input: input)
         if let editGate, !paths.isEmpty {
             // The port maps the arbitration outcome to the refusal text: a refusal with its own
             // notice (an Orchestra worker outside its file scope, LOCKING §11.3; an update-on-grant
@@ -521,7 +521,8 @@ public actor GrokBuildBackend: AgentBackend {
         {
             return Self.hookDecision(cached.decision)
         }
-        let risk = RiskClassifier.classify(toolName: toolName, input: input)
+        let risk = NucleicApprovalPolicyAdapter.resolved(host).risk(
+            toolName: toolName, input: input)
         if risk == .readOnly, !requiresExplicitUserDecision {
             return .allow
         }

@@ -1,6 +1,8 @@
 import Testing
 
-@testable import NucleicCore
+import HydrangeaProtocol
+
+@testable import HydrangeaRuntime
 
 /// The shared lexer behind every command summary. Its failures are silent: a `<<` mistaken for
 /// a heredoc swallows the rest of the pipeline, so ops simply vanish from the approval card

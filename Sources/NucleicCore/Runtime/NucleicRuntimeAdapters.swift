@@ -17,14 +17,26 @@ import Foundation
 /// The coordinator already has the broker's exact shape; its `ResolveOutcome` is the SDK type.
 extension ApprovalCoordinator: HydrangeaApprovalBroker {}
 
-/// Nucleic's approval policy behind the SDK port: risk from `RiskClassifier`, explicit-decision
+/// Nucleic's approval policy behind the SDK port: risk from the SDK's `GenericRiskClassifier`
+/// composed with Nucleic's host-tool table (`RiskClassifier.hostToolRisks`), explicit-decision
 /// calls from `NucleicApprovalPolicy`. The port's `shouldAutoApprove` then agrees with
 /// `NucleicApprovalPolicy.shouldAutoApprove` call for call.
 public struct NucleicApprovalPolicyAdapter: HydrangeaApprovalPolicy {
-    public init() {}
+    /// The host tools' risks this policy adds to the generic classifier.
+    public let toolRisks: ToolRiskTable
+
+    public init(toolRisks: ToolRiskTable = RiskClassifier.hostToolRisks) {
+        self.toolRisks = toolRisks
+    }
+
+    /// The policy a backend consults: its threaded host's when it has one, else Nucleic's own, so
+    /// a backend built without a host classifies exactly as before.
+    public static func resolved(_ host: (any HydrangeaRuntimeHost)?) -> any HydrangeaApprovalPolicy {
+        host?.approvalPolicy ?? NucleicApprovalPolicyAdapter()
+    }
 
     public func risk(toolName: String, input: JSONValue) -> Risk {
-        RiskClassifier.classify(toolName: toolName, input: input)
+        GenericRiskClassifier.classify(toolName: toolName, input: input, table: toolRisks)
     }
 
     public func requiresExplicitUserDecision(toolName: String, input: JSONValue) -> Bool {

@@ -1022,7 +1022,7 @@ public actor CodexAppServerBackend: AgentBackend {
             } else {
                 match = await conflictCoordinator.checkProjectScope(
                     sessionID: sessionID,
-                    paths: RiskClassifier.referencedPaths(
+                    paths: GenericRiskClassifier.referencedPaths(
                         toolName: fields.toolName, input: fields.input))
             }
             if let match {

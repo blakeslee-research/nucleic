@@ -2631,7 +2631,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         // even in auto mode. Before the edit lands, ask Nucleic whether the target file
         // overlaps another active agent's work. Runs ahead of the always-rule cache so an
         // "always allow" rule can't slip a conflicting edit past.
-        let editPaths = RiskClassifier.editedPaths(toolName: call.toolName, input: call.input)
+        let editPaths = GenericRiskClassifier.editedPaths(toolName: call.toolName, input: call.input)
         if let editGate, !editPaths.isEmpty {
             // Arbitrate EVERY edit-class call so each touched file acquires its own lock — not
             // just the first edit of the turn. (A prior per-turn `conflictOverridden` latch
@@ -2675,7 +2675,8 @@ public actor ClaudeCodeBackend: AgentBackend {
         // unknown, and user-input-collection calls still surface explicitly.
         if NucleicApprovalPolicy.shouldAutoApprove(
             autoApprove: autoApprove,
-            risk: RiskClassifier.classify(toolName: call.toolName, input: call.input),
+            risk: NucleicApprovalPolicyAdapter.resolved(host).risk(
+                toolName: call.toolName, input: call.input),
             requiresExplicitUserDecision: requiresExplicitUserDecision)
         {
             return ClaudeDecisionMapping.reply(for: .allow(), originalInput: call.input)
@@ -2688,7 +2689,8 @@ public actor ClaudeCodeBackend: AgentBackend {
             toolName: call.toolName,
             input: call.input,
             title: RiskClassifier.title(toolName: call.toolName, input: call.input),
-            risk: RiskClassifier.classify(toolName: call.toolName, input: call.input),
+            risk: NucleicApprovalPolicyAdapter.resolved(host).risk(
+                toolName: call.toolName, input: call.input),
             createdAt: configuration.now())
 
         emit(.approvalRequested(request), nativeType: "mcp/tools/call")
@@ -2714,7 +2716,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             return await conflictCoordinator.checkProjectScope(
                 sessionID: sessionID, command: command, workdir: agentShellWorkdir)
         }
-        let paths = RiskClassifier.referencedPaths(toolName: call.toolName, input: call.input)
+        let paths = GenericRiskClassifier.referencedPaths(toolName: call.toolName, input: call.input)
         return await conflictCoordinator.checkProjectScope(sessionID: sessionID, paths: paths)
     }
 

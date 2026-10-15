@@ -777,7 +777,7 @@ public actor ACPBackend: AgentBackend {
             } else {
                 match = await conflictCoordinator.checkProjectScope(
                     sessionID: sessionID,
-                    paths: RiskClassifier.referencedPaths(toolName: toolName, input: input))
+                    paths: GenericRiskClassifier.referencedPaths(toolName: toolName, input: input))
             }
             if let match {
                 await reply(.deny(reason: ProjectMisroutePrompt.denial(match: match)))
@@ -851,7 +851,8 @@ public actor ACPBackend: AgentBackend {
             return
         }
 
-        var risk = RiskClassifier.classify(toolName: toolName, input: input)
+        var risk = NucleicApprovalPolicyAdapter.resolved(host).risk(
+            toolName: toolName, input: input)
         // A native `delete` kind maps to the `Edit` tool name (a write) for the UI, but deleting a
         // file is destructive — force the destructive gate so it always surfaces and is never
         // swept up by the auto-approve blanket below.

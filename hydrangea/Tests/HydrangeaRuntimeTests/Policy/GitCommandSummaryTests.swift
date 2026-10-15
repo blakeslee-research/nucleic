@@ -1,9 +1,11 @@
 import Testing
 
-@testable import NucleicCore
+import HydrangeaProtocol
+
+@testable import HydrangeaRuntime
 
 @Suite struct GitCommandSummaryTests {
-    /// The motivating case: an autoship-style commit pipeline collapses to the commit's
+    /// The motivating case: an automated commit pipeline collapses to the commit's
     /// subject, ignoring the `cd`, `git add`, and trailing `git log`.
     @Test func commitPipelineUsesHeredocSubject() {
         let command = """
@@ -195,7 +197,7 @@ import Testing
     @Test func blockParsesCommitSubjectAndBody() {
         let command = """
             cd "/Users/me/proj" && git add -A && git commit -q -F - <<'EOF'
-            Nucleic: Unify sidebar panes + fix queue-pane height
+            App: Unify sidebar panes + fix queue-pane height
 
             Extract a shared design pattern for the three swappable sidebar panes
             into SidebarPane.swift.
@@ -208,7 +210,7 @@ import Testing
         let block = GitCommandSummary.block(for: command)
         #expect(block != nil)
         #expect(block?.isCommit == true)
-        #expect(block?.commit?.subject == "Nucleic: Unify sidebar panes + fix queue-pane height")
+        #expect(block?.commit?.subject == "App: Unify sidebar panes + fix queue-pane height")
         #expect(block?.commit?.amend == false)
         // The body keeps its paragraphs and bullet list for the Markdown renderer.
         #expect(block?.commit?.body.contains("Extract a shared design pattern") == true)
@@ -246,10 +248,10 @@ import Testing
     /// on the "Run: …" path.
     @Test func riskClassifierTitleUsesGitSummary() {
         #expect(
-            RiskClassifier.title(toolName: "Bash", input: ["command": "git status"])
+            GenericRiskClassifier.title(toolName: "Bash", input: ["command": "git status"])
                 == "Check git status")
         #expect(
-            RiskClassifier.title(toolName: "Bash", input: ["command": "ls -la"])
+            GenericRiskClassifier.title(toolName: "Bash", input: ["command": "ls -la"])
                 == "Run: ls -la")
     }
 }

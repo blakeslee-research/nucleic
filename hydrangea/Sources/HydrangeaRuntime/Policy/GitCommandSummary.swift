@@ -1,7 +1,7 @@
 import Foundation
 
 /// Turns a shell command that's really a git operation into a short, human phrase for the
-/// approval UI — so a permission request for an autoship-style pipeline reads "Commit:
+/// approval UI — so a permission request for an automated commit pipeline reads "Commit:
 /// Render bash summary lines …" instead of the raw
 ///
 ///     cd "/path" && git add -A && git commit -q -F - <<'EOF'
@@ -80,7 +80,7 @@ public enum GitCommandSummary {
 
     /// A git op observed with certainty from a raw argv — the ground-truth counterpart to
     /// `summary(for:)` (which heuristically parses a Bash command string). Reported by the
-    /// in-container `git` interceptor shim and classified here so Nucleic detects merges and
+    /// in-container `git` interceptor shim and classified here so the host detects merges and
     /// other state changes without guessing.
     public struct ObservedGitOp: Equatable, Sendable {
         /// The recognized git subcommand, normalized (`merge`, `commit`, `switchBranch`, …).
@@ -92,7 +92,7 @@ public enum GitCommandSummary {
         /// How strongly this op defines a command's purpose (see `Kind.salience`) — lets a
         /// mixed-command pipeline pick the op that matters most across git and non-git ops.
         public let salience: Int
-        /// True for `git merge` specifically — the op autoship/lock-release care about most.
+        /// True for `git merge` specifically — the op shipping and lock release care about most.
         public let isMerge: Bool
         /// True for ops that change repo/worktree/ref state (vs read-only status/log/diff).
         public let isMutating: Bool
@@ -489,6 +489,20 @@ public enum GitCommandSummary {
     /// A commit subject trimmed to a glanceable length without splitting a word.
     private static func clipSubject(_ subject: String?) -> String? {
         guard let subject, !subject.isEmpty else { return nil }
-        return HeuristicTitle.clip(subject, max: 60)
+        return clip(subject, max: 60)
+    }
+
+    /// Truncate to `max` characters without splitting a word: drops the trailing partial word
+    /// rather than leaving a mangled fragment, and hard-cuts a single over-long word. The same
+    /// rule as the host's title heuristic, kept here so the SDK carries no host type.
+    private static func clip(_ raw: String, max: Int) -> String {
+        let s = raw.trimmingCharacters(in: .whitespaces)
+        guard s.count > max else { return s }
+        let hard = String(s.prefix(max))
+        if let lastSpace = hard.lastIndex(of: " ") {
+            let onWordBoundary = hard[..<lastSpace].trimmingCharacters(in: .whitespaces)
+            if !onWordBoundary.isEmpty { return String(onWordBoundary) }
+        }
+        return hard.trimmingCharacters(in: .whitespaces)
     }
 }
