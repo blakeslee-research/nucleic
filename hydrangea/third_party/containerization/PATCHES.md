@@ -377,6 +377,66 @@ rebuild whenever a guest patch changes. Built locally, not in CI: the host frame
    - **Tests:** `os/kernel/test/vminitd-gate/` compiles the guest file with the production toolchain
      (Swift 6.3 + static-linux SDK) and runs it as PID 1 under QEMU on the locally built kernel.
 
+22. **Resolver shim and binding report on the `GateEvents` stream (guest + host; ships in
+   `-nucleic7`, NOT built into any published image yet).** The trace (C3, `docs/HYDRANGEA_TRACE_C3_PLAN.md`
+   §5, §2.3) needs two things the kernel gate cannot see: the DNS answer behind a `connect`, and which
+   exec a cgroup belongs to. Both ride the existing stream as additive messages; nothing changes
+   unless the host asks.
+   - **Network namespace (resolved):** session containers share vminitd's network namespace (their
+     OCI namespaces are cgroup, ipc, mount, pid and uts — no network), so the shim binds directly;
+     there is no `setns`.
+   - **Proto** (`SandboxContext.proto`, additive, new field numbers only): `ConfigureDnsRequest.capture`
+     (`optional bool = 6`), messages `GateResolverRecord` and `GateBindingRecord`, and
+     `GateEventsResponse.resolvers = 2` / `bindings = 3`. Stubs regenerated with protoc 26.1 and
+     swift-protobuf 1.38.1 (rev `55d7a1c`, the `Package.resolved` pin); the same tooling reproduces the
+     committed pre-patch file byte for byte, so the diff is additive only. `.grpc.swift` is unchanged
+     (no new RPC).
+   - **Guest resolver shim** (`vminitd/…/HydrangeaResolverShim.swift`, new; Foundation + libc only so
+     the QEMU suite compiles it standalone): a stub resolver on `127.0.0.53:53`, UDP plus TCP for
+     truncated answers, forwarding to the nameservers the host passed (the vmnet gateway today). It
+     parses the question and the A, AAAA and CNAME answers (compression pointers, loop guard,
+     cut-off messages) and calls `emit` BEFORE writing the reply to the client. When no upstream
+     answers it returns SERVFAIL and records that too (rcode 2). A truncated reply with no usable
+     answers is not recorded (the client's TCP retry is). At most 64 queries are in flight; excess UDP
+     queries are dropped (clients retry).
+   - **`configureDns` capture path** (`Server+GRPC.swift`): with `capture` set AND a gate-capable
+     kernel, starts the shim, makes `nameserver 127.0.0.53` the only nameserver (domain, search and
+     options are kept), and the host's nameservers become its upstreams. Any failure (no usable
+     upstream, bind error, no gate) logs a warning and writes the plain config. One shim serves the
+     VM; a later `capture` call only replaces the upstreams. With `capture` unset nothing changes:
+     the shim is never started and `resolv.conf` is byte-identical to before.
+   - **Record fan-out** (`vminitd/…/HydrangeaGate.swift`): a second, ordered subscriber stream
+     (`records()`: kernel batches, resolver records and binding records in production order;
+     `events()` is unchanged). `emitResolver` stamps each record with `afterSeq`, the highest kernel
+     event seq already handed to the stream, under a lock shared with the pump, so a kernel event
+     with a larger seq can have used the answer and one with a smaller-or-equal seq cannot (the host
+     joins on `afterSeq < connect.seq`). A binding record is emitted when `reconcileLocked`
+     registers a cgroup — i.e. between the cgroup's `create()` and the exec's `addProcess(pid)`, so it
+     precedes the exec's first event — and a new subscriber is first replayed every subject already
+     registered (a host that subscribes late never misses a binding). Subscriber ids are a counter,
+     not `UUID()` (a bare initramfs has no entropy and `UUID()` repeats). The record stream buffers
+     4,096 messages per subscriber (newest kept); kernel loss is still reported by `dropped`.
+   - **`GateEvents` handler** (`Server+GRPC.swift`): maps each record to its own
+     `GateEventsResponse` message (events, or one resolver, or one binding).
+   - **Host** (`HydrangeaGate.swift`, `Vminitd.swift`, `VirtualMachineAgent.swift`,
+     `LinuxContainer.swift`, `DNSConfiguration.swift`): public `GateResolverRecord`,
+     `GateBindingRecord` and `GateStreamRecord`; `DNS.capture` (default false; sent only when set);
+     one new method each in `Vminitd` and `LinuxContainer`, `gateRecords(onRecord:)`, delivering the
+     whole ordered stream; the `VirtualMachineAgent` requirement has a default that throws
+     `.unsupported`. `gateEvents(onBatch:)` keeps its signature and sees exactly the kernel batches
+     it saw before: a message that carries only resolver or binding records is skipped there, never
+     delivered as an empty batch.
+   - **Tests:** `os/kernel/test/vminitd-gate/run-resolver-qemu.sh` (also run at the end of
+     `run-qemu.sh`; `RESOLVER=0` skips it) builds `resolver_main.swift` with the shim and the gate
+     (production toolchain) and runs it as PID 1 under QEMU on the locally built kernel, with a fake
+     upstream and a `getent hosts` stand-in in a registered cgroup: 32 checks — answer emitted before its
+     connect on one stream with `afterSeq` below the connect's seq, CNAME chain and minimum TTL, TCP
+     fallback, NXDOMAIN and SERVFAIL recorded, binding record at registration and before the exec's
+     first event, late-subscriber replay, and capture-off (nothing listening, shim refuses its own
+     address, a refused start binds nothing). Run it in a scratch container with root.
+   - **Not published.** `ContainerEngine.vminitReference` still points at `-nucleic5`/`-nucleic6`;
+     `-nucleic7` needs the owner's publish and a brand-neutral tag.
+
 ## Re-vendoring a newer upstream commit
 
 1. `git clone` upstream (or copy `.build/checkouts/containerization` after bumping the URL pin

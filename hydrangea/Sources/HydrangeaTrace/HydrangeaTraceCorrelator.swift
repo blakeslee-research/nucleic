@@ -290,6 +290,20 @@ public struct HydrangeaTraceCorrelator: Sendable {
         memberCount == 1 ? .exact : .lockIdentity
     }
 
+    /// Where each of `members` with an open step (or one within the late grace) puts an event at
+    /// `atMs`: §5.2's open-step rule for filing a resolver answer as a `nameResolution`. A lookup
+    /// nobody's step covers yields no placement and is not stored.
+    public func openStepPlacements(
+        members: [SessionID], atMs: UInt64
+    ) -> [HydrangeaTraceResolverJoin.Placement] {
+        members.sorted { $0.rawValue < $1.rawValue }.compactMap { member in
+            guard let clock = clocks[member], clock.chargesAStep(atMs: atMs) else { return nil }
+            let placed = clock.window(atMs: atMs)
+            return HydrangeaTraceResolverJoin.Placement(
+                sessionID: member, turn: placed.turn, step: placed.step)
+        }
+    }
+
     /// The other members of a shared subject whose step window covers an event filed under
     /// `filedUnder` (§2.4): each gets a `gap(reason: sharedSubject)` so its kernel coverage for
     /// the window reads unknown, never clean.

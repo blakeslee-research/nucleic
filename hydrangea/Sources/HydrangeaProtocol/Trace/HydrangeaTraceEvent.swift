@@ -233,11 +233,18 @@ public struct HydrangeaTraceSubject: Sendable, Hashable, Codable {
     public let id: UInt64
     public let cgroup: UInt64?
     public let precision: HydrangeaTraceOpen<Precision>
+    /// The exec the cgroup belongs to, from vminitd's binding report (G1, §2.3). Absent for a
+    /// whole-container binding and when no report preceded the event. Additive: encoded only when set.
+    public let execID: String?
 
-    public init(id: UInt64, cgroup: UInt64? = nil, precision: HydrangeaTraceOpen<Precision>) {
+    public init(
+        id: UInt64, cgroup: UInt64? = nil, precision: HydrangeaTraceOpen<Precision>,
+        execID: String? = nil
+    ) {
         self.id = id
         self.cgroup = cgroup
         self.precision = precision
+        self.execID = execID
     }
 }
 

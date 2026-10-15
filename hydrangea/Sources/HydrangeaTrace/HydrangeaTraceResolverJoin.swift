@@ -39,6 +39,29 @@ public struct HydrangeaTraceResolverJoin: Sendable {
         let answer: HydrangeaTraceResolverAnswer
         let atMs: UInt64
         var used: Bool
+        var placements: [Placement] = []
+    }
+
+    /// Where a session's clock put an answer when it arrived (§5.2: the sessions with an open
+    /// step in the container). Kept with the answer because the `nameResolution` it may become is
+    /// reported 30 s later, when that step is no longer on the clock.
+    public struct Placement: Sendable, Equatable {
+        public let sessionID: SessionID
+        public let turn: Int?
+        public let step: HydrangeaTraceStepRef
+
+        public init(sessionID: SessionID, turn: Int?, step: HydrangeaTraceStepRef) {
+            self.sessionID = sessionID
+            self.turn = turn
+            self.step = step
+        }
+    }
+
+    /// An answer no connect used, ready to be recorded as a `nameResolution`.
+    public struct UnusedAnswer: Sendable, Equatable {
+        public let atMs: UInt64
+        public let body: HydrangeaTraceNameResolution
+        public let placements: [Placement]
     }
 
     private var byAddress: [String: [Entry]] = [:]
@@ -53,11 +76,12 @@ public struct HydrangeaTraceResolverJoin: Sendable {
     public var addressCount: Int { byAddress.count }
 
     public mutating func record(
-        _ answer: HydrangeaTraceResolverAnswer, sourceSeq: UInt64, atMs: UInt64
+        _ answer: HydrangeaTraceResolverAnswer, sourceSeq: UInt64, atMs: UInt64,
+        placements: [Placement] = []
     ) {
         let id = nextAnswerID
         nextAnswerID += 1
-        pending[id] = Pending(answer: answer, atMs: atMs, used: false)
+        pending[id] = Pending(answer: answer, atMs: atMs, used: false, placements: placements)
         let entry = Entry(
             qname: Self.normalized(answer.qname),
             canonical: Self.normalized(answer.cnameChain.last ?? answer.qname),
@@ -97,15 +121,25 @@ public struct HydrangeaTraceResolverJoin: Sendable {
     /// Answers older than ``unusedAfterMs`` that no connect used, as `nameResolution` bodies, and
     /// forgets every answer that old.
     public mutating func drainUnused(nowMs: UInt64) -> [HydrangeaTraceNameResolution] {
+        drainUnusedAnswers(nowMs: nowMs).map(\.body)
+    }
+
+    /// ``drainUnused(nowMs:)`` with the time and placements each answer was received with, so the
+    /// caller files the lookup in the step that was open when it happened, not when it is reported.
+    public mutating func drainUnusedAnswers(nowMs: UInt64) -> [UnusedAnswer] {
         let due = pending.filter { nowMs >= $0.value.atMs + Self.unusedAfterMs }
             .sorted { $0.key < $1.key }
-        var out: [HydrangeaTraceNameResolution] = []
+        var out: [UnusedAnswer] = []
         for (id, item) in due {
             pending[id] = nil
             guard !item.used else { continue }
-            out.append(HydrangeaTraceNameResolution(
-                qname: item.answer.qname, answers: item.answer.cnameChain + item.answer.addresses,
-                rcode: item.answer.rcode))
+            out.append(UnusedAnswer(
+                atMs: item.atMs,
+                body: HydrangeaTraceNameResolution(
+                    qname: item.answer.qname,
+                    answers: item.answer.cnameChain + item.answer.addresses,
+                    rcode: item.answer.rcode),
+                placements: item.placements))
         }
         return out
     }

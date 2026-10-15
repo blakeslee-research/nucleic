@@ -30,7 +30,12 @@ import HydrangeaTrace
 /// **Queries.** `query`, `steps`, `stepSlice`, `stepSummary`, `coverage`, `overview` and
 /// `liveEvents` (HydrangeaNodeTraceQuery.swift) read the sealed chain, cached, plus the open tail.
 ///
-/// **Not yet.** Resolver answers and exec bindings (G1/A5) are accepted and ignored.
+/// **Resolver answers and bindings (G1).** A `resolver` observation lands in a per-container,
+/// per-VM-generation ``HydrangeaTraceResolverJoin``; a later kernel connect to an answered address
+/// names its host (`exactAnswer`, `ambiguous` or `stale`) by stream order, and an answer no connect
+/// used within 30 s is recorded by the timer as a `nameResolution` in the sessions that had an open
+/// step in the container when it arrived. A `binding` observation stamps the exec onto the subject
+/// of the cgroup's later events. Neither is recorded as an event of its own.
 public actor HydrangeaNodeTrace {
     public struct Configuration: Sendable {
         /// Off: ingest is a no-op and nothing is produced or imported. Replication of other hosts'
@@ -121,8 +126,13 @@ public actor HydrangeaNodeTrace {
         /// Observations for a session this host does not own (or cannot open yet).
         public var unattributedObservations = 0
         public var duplicateKernelRecords = 0
-        /// Observations accepted but not recorded in v1 (resolver, binding, mount).
+        /// Observations accepted but not recorded (a kernel `mount`, or a gate added later).
         public var ignoredObservations = 0
+        /// Resolver answers taken into the join, and bindings into the cgroup table (G1).
+        public var resolverAnswers = 0
+        public var bindingsRecorded = 0
+        /// `nameResolution` events produced for answers no connect used.
+        public var nameResolutions = 0
         public var lastError: String?
         public var lastImport: HydrangeaTraceImportSummary?
     }
@@ -168,6 +178,32 @@ public actor HydrangeaNodeTrace {
     private var kernelDropped: [String: UInt64] = [:]
     /// Per container: the sessions its records have mapped to.
     private var containerSessions: [String: Set<SessionID>] = [:]
+    /// G1. Per container and VM generation (``tableKey(_:_:)``): the resolver join, and the exec each
+    /// bound cgroup belongs to. Only the container's latest generation is kept.
+    private var resolverJoins: [String: HydrangeaTraceResolverJoin] = [:]
+    private var bindingTables: [String: BindingTable] = [:]
+    private var tableGenerations: [String: String] = [:]
+    /// Per container: the sessions that reported attaching it, for placing resolver answers before
+    /// any kernel record has mapped a session to it.
+    private var environmentMembers: [String: Set<SessionID>] = [:]
+    static let maxBindings = 4_096
+
+    /// The cgroups a VM generation has registered, and the exec each belongs to ("" = the whole
+    /// container). Bounded: past ``maxBindings`` the oldest registration goes.
+    struct BindingTable {
+        var execs: [UInt64: (execID: String, order: UInt64)] = [:]
+        var counter: UInt64 = 0
+
+        mutating func bind(cgroupID: UInt64, execID: String) {
+            if execs[cgroupID] == nil, execs.count >= HydrangeaNodeTrace.maxBindings,
+                let oldest = execs.min(by: { $0.value.order < $1.value.order })?.key
+            {
+                execs[oldest] = nil
+            }
+            counter += 1
+            execs[cgroupID] = (execID, counter)
+        }
+    }
     private var lastContextRefreshMs: UInt64 = 0
     private var lastImportMs: UInt64?
     private var importNeedsRetry = true
@@ -267,6 +303,11 @@ public actor HydrangeaNodeTrace {
         for observation in batch {
             ordered += await events(for: observation)
         }
+        await recordOrdered(ordered)
+    }
+
+    /// Records `ordered` per session, in each session's order.
+    private func recordOrdered(_ ordered: [(SessionID, HydrangeaTraceEvent)]) async {
         var bySession: [SessionID: [HydrangeaTraceEvent]] = [:]
         var order: [SessionID] = []
         for (sessionID, event) in ordered {
@@ -342,6 +383,9 @@ public actor HydrangeaNodeTrace {
             }
             reportedLayouts[ReportedLayoutKey(
                 sessionID: sessionID, environment: environment.environment.id)] = environment
+            if environment.environment.kind.known == .container {
+                environmentMembers[environment.environment.id, default: []].insert(sessionID)
+            }
             let placed = correlator.place(sessionID: sessionID, atMs: atMs)
             return [(sessionID, HydrangeaTraceEvent(
                 seq: 0, generation: 0, atMs: atMs, sessionID: sessionID,
@@ -372,10 +416,38 @@ public actor HydrangeaNodeTrace {
                     atMs: atMs))
             }
 
-        case .binding, .resolver:
-            diagnostics.ignoredObservations += 1
+        case .binding(let container, let generation, let execID, let cgroupID, _):
+            noteGeneration(container: container, generation: generation)
+            bindingTables[Self.tableKey(container, generation), default: BindingTable()]
+                .bind(cgroupID: cgroupID, execID: execID)
+            diagnostics.bindingsRecorded += 1
+            return []
+
+        case .resolver(let container, let generation, let sourceSeq, let answer, let atMs):
+            noteGeneration(container: container, generation: generation)
+            // §5.2: the sessions with an open step in the container when the answer arrived get it
+            // as a nameResolution if no connect uses it.
+            let members = (containerSessions[container] ?? []).union(environmentMembers[container] ?? [])
+            resolverJoins[Self.tableKey(container, generation), default: HydrangeaTraceResolverJoin()]
+                .record(
+                    answer, sourceSeq: sourceSeq, atMs: atMs,
+                    placements: correlator.openStepPlacements(members: Array(members), atMs: atMs))
+            diagnostics.resolverAnswers += 1
             return []
         }
+    }
+
+    static func tableKey(_ container: String, _ generation: String) -> String {
+        container + "\u{1F}" + generation
+    }
+
+    /// A newer VM generation of `container` retires the previous one's resolver and binding tables.
+    private func noteGeneration(container: String, generation: String) {
+        if let previous = tableGenerations[container], previous != generation {
+            resolverJoins[Self.tableKey(container, previous)] = nil
+            bindingTables[Self.tableKey(container, previous)] = nil
+        }
+        tableGenerations[container] = generation
     }
 
     /// The sessions an observation files events under.
@@ -441,8 +513,19 @@ public actor HydrangeaNodeTrace {
             case .connect?:
                 let parsed = HydrangeaTraceScopes.parseConnect(record.path)
                 let port = record.aux != 0 ? Int(record.aux) : parsed.port
+                // G1: name the address from the resolver answers that preceded this record on the
+                // stream. Only IP families can have been resolved.
+                var named: HydrangeaTraceResolverJoin.Join?
+                if let address = parsed.address, parsed.family == .tcp4 || parsed.family == .tcp6 {
+                    named = resolverJoins[droppedKey]?.join(
+                        address: address, sourceSeq: record.seq, atMs: atMs)
+                }
                 body = .networkConnect(HydrangeaTraceNetworkConnect(
                     family: .known(parsed.family), address: parsed.address, port: port,
+                    hostname: named?.hostname,
+                    hostnameBasis: .known(
+                        named?.basis ?? HydrangeaTraceNetworkConnect.HostnameBasis.none),
+                    candidates: named?.candidates,
                     scope: .known(HydrangeaTraceScopes.networkScope(
                         family: parsed.family, address: parsed.address, port: port,
                         layout: layout))))
@@ -460,7 +543,10 @@ public actor HydrangeaNodeTrace {
                     subject: HydrangeaTraceSubject(
                         id: record.subjectID, cgroup: record.cgroupID,
                         precision: .known(HydrangeaTraceCorrelator.precision(
-                            memberCount: record.sessions.count))),
+                            memberCount: record.sessions.count)),
+                        execID: record.cgroupID
+                            .flatMap { bindingTables[droppedKey]?.execs[$0]?.execID }
+                            .flatMap { $0.isEmpty ? nil : $0 }),
                     process: HydrangeaTraceProcess(
                         pid: record.pid, comm: record.comm, role: .known(role)),
                     source: .known(.kernel), sourceSeq: record.seq,
@@ -644,8 +730,38 @@ public actor HydrangeaNodeTrace {
             lastContextRefreshMs = now
             await refreshContexts(producer)
         }
+        await recordOrdered(unusedNameResolutions(nowMs: now))
         await producer.tick()
         scheduleImportIfDue(now: now)
+    }
+
+    /// §5.2: resolver answers no connect used within 30 s, as `nameResolution` events in the
+    /// sessions that had an open step in the container when the answer arrived. A lookup nobody's
+    /// step covered is not stored. This is what records a lookup that is itself the side effect.
+    func unusedNameResolutions(nowMs: UInt64) -> [(SessionID, HydrangeaTraceEvent)] {
+        let host = dependencies.ownerDeviceID() ?? ""
+        var out: [(SessionID, HydrangeaTraceEvent)] = []
+        for key in resolverJoins.keys.sorted() {
+            let parts = key.split(separator: "\u{1F}", maxSplits: 1, omittingEmptySubsequences: false)
+            let container = String(parts[0])
+            let generation = parts.count > 1 ? String(parts[1]) : ""
+            guard let unused = resolverJoins[key]?.drainUnusedAnswers(nowMs: nowMs) else { continue }
+            for answer in unused {
+                for placement in answer.placements {
+                    diagnostics.nameResolutions += 1
+                    out.append((placement.sessionID, HydrangeaTraceEvent(
+                        seq: 0, generation: 0, atMs: answer.atMs, sessionID: placement.sessionID,
+                        attribution: HydrangeaTraceAttribution(
+                            turn: placement.turn, step: placement.step, host: host,
+                            environment: HydrangeaTraceEnvironmentRef(.container, id: container),
+                            source: .known(.resolver),
+                            sourceGeneration: generation.isEmpty ? nil : generation,
+                            coverage: coverage[container] ?? .unknown),
+                        body: .nameResolution(answer.body))))
+                }
+            }
+        }
+        return out
     }
 
     private func refreshContexts(_ producer: HydrangeaTraceProducer) async {

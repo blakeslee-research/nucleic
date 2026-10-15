@@ -1138,6 +1138,17 @@ extension LinuxContainer {
         }
     }
 
+    // [Nucleic vendored patch #22] The same stream with the guest's resolver and binding
+    // records in order beside the kernel batches (see `gateEvents(onBatch:)`).
+    public func gateRecords(onRecord: @Sendable @escaping ([GateStreamRecord]) async -> Void) async throws {
+        let vm = try await self.state.withLock { state in
+            try state.startedState("gateRecords").vm
+        }
+        try await vm.withAgent { agent in
+            try await agent.gateRecords(onRecord: onRecord)
+        }
+    }
+
     // Perform filesystem operations in the container.
     public func filesystemOperation(operation: FilesystemOperation, path: String) async throws {
         try await self.state.withLock {

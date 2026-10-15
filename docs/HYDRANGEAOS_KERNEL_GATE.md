@@ -40,6 +40,17 @@ boots twice: the original 21 cases plus the unset case, then the writer cases wi
 `hydrangeaos_gate.writer=/hgw`. 30/30 checks pass under QEMU TCG. The kernel publishes as
 `hydrangeaos-kernel` (`nucleic-kernel` kept as an alias) at the next owner-approved publish. The
 engine that uses the rule is C1 K2.
+
+**C3 G1 (2026-10-15): vminitd patch #22 widens the `GateEvents` stream, not the kernel contract.**
+The kernel module, its securityfs ABI and the record layouts are unchanged. The stream between
+vminitd and the host gains two additive message kinds, each written as its own `GateEventsResponse`
+so stream order is production order: a **resolver record** from the new guest DNS shim, and a
+**binding record** when vminitd registers a cgroup as a subject. The binding record precedes the
+exec's first kernel event; a resolver record precedes the reply it describes, and carries `afterSeq`
+(the highest kernel seq already delivered) so a `connect` joins its answer by stream order. The
+shim is off unless the host sets `capture` on `ConfigureDns`. Everything is in the unpublished
+`vminit:0.34.0-nucleic7`; see `hydrangea/third_party/containerization/PATCHES.md` #22 and
+`hydrangea/docs/HYDRANGEA_TRACE_C3_PLAN.md` §5.
 The approved plan merged the old K0/K1/K2 milestones; where this doc says "K0/K1/K2"
 read "G0/G1/G2". This doc originally mapped the design space for
 enforcing harness file locks (LOCKING.md) *below* user space, proposes a concrete
