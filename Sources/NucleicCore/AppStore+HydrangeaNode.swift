@@ -1780,6 +1780,47 @@ struct HydrangeaGRDBTraceLegacySource: HydrangeaTraceLegacyShellSource {
     }
 }
 
+// MARK: - Trace: the viewer's read-only source (C3 A4)
+
+extension AppStore {
+    /// The node's trace as the trace viewer reads it; nil until the node has started.
+    public var traceViewerSource: (any TraceViewerSource)? {
+        hydrangeaNode.map { HydrangeaNodeTraceViewerSource(trace: $0.trace) }
+    }
+}
+
+/// ``TraceViewerSource`` over `node.trace`: read-only (N5), nothing here writes to the node.
+struct HydrangeaNodeTraceViewerSource: TraceViewerSource {
+    let trace: HydrangeaNodeTrace
+
+    var traceEnabled: Bool { trace.configuration.enabled }
+
+    func overview(sessionID: SessionID) async throws -> TraceViewerOverview {
+        do {
+            let overview = try await trace.overview(sessionID: sessionID)
+            return TraceViewerOverview(
+                steps: overview.steps, coverage: overview.coverage,
+                completeness: overview.completeness, eventCount: overview.eventCount,
+                gapCount: overview.gapCount, unreadableSegments: overview.unreadableSegments,
+                legacyImportComplete: overview.legacyImportComplete, live: overview.live)
+        } catch let HydrangeaTraceQueryError.keyMissing(project) {
+            throw TraceViewerSourceError.keyMissing(projectUUID: project.uuidString)
+        }
+    }
+
+    func query(_ query: HydrangeaTraceQuery) async throws -> HydrangeaTracePage {
+        do {
+            return try await trace.query(query)
+        } catch let HydrangeaTraceQueryError.keyMissing(project) {
+            throw TraceViewerSourceError.keyMissing(projectUUID: project.uuidString)
+        }
+    }
+
+    func liveEvents(sessionID: SessionID) async -> AsyncStream<[HydrangeaTraceEvent]> {
+        await trace.liveEvents(sessionID: sessionID)
+    }
+}
+
 // MARK: - Trace: agent events and the viewer's dual-read (C3 A1, A2)
 
 extension AppStore {

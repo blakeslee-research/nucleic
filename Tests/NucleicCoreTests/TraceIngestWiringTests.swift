@@ -418,3 +418,66 @@ private final class HeardSignals: @unchecked Sendable {
         lock.withLock { heard.append((sessionID, signal, date)) }
     }
 }
+
+/// C3 A3: the gate's status feed reaches the trace as `environment` observations, once per change.
+@Suite struct TraceIngestEnvironmentTests {
+    private let a = SessionID(rawValue: "AAAAAAAA-2222-0000-0000-000000000001")
+
+    private struct Transport: HydrangeaGateTransport {
+        let generationID = "g1"
+        let result: HydrangeaGateApplyResult
+        func apply(_ plan: HydrangeaGatePlan) async throws -> HydrangeaGateApplyResult { result }
+        func events(onBatch: @Sendable @escaping ([HydrangeaGateRawEvent]) async -> Void) async throws {}
+    }
+
+    private final class Heard: @unchecked Sendable {
+        private let lock = NSLock()
+        private var all: [HydrangeaGateEnvironmentChange] = []
+        var changes: [HydrangeaGateEnvironmentChange] { lock.withLock { all } }
+        func add(_ change: HydrangeaGateEnvironmentChange) { lock.withLock { all.append(change) } }
+    }
+
+    @Test func aStatusChangeIsReportedWithRootsAndCredentialRulesAndNotRepeated() async {
+        let a = self.a
+        let heard = Heard()
+        let gate = HydrangeaGateCoordinator(lockDebounce: .milliseconds(5), mode: { .observe })
+        await gate.install(HydrangeaGateProviders(
+            lockState: { [] },
+            session: { sid in
+                .init(sessionID: sid, lockIdentity: sid, worktree: "/ctl/wt/a", gitDir: nil, domain: nil)
+            },
+            scratchOwner: { _ in nil },
+            credentialPaths: { _ in ["/home/agent/.netrc"] },
+            sharedRoots: { $0.writableMounts },
+            environmentChanged: { heard.add($0) }))
+        let descriptor = HydrangeaGateContainerDescriptor(
+            containerID: "phys", logicalName: "nucleic-control", kind: .session,
+            writableMounts: ["/home/agent"])
+        let transport = Transport(
+            result: .init(supported: true, registeredSubjects: 1, mode: "observe"))
+        await gate.containerRunning(descriptor, transport: transport)
+        await gate.willStartExec(container: "phys", execID: "e1", session: a)
+        await gate.repushAll()
+        let changes = heard.changes
+        // Start (no members yet) and the first exec (one member); the re-push changes nothing.
+        #expect(changes.count == 2)
+        #expect(changes.last?.members.map(\.sessionID) == [a])
+        #expect(changes.last?.roots == ["/ctl/wt/a", "/home/agent"])
+        #expect(changes.last?.credentialRules == 1)
+        #expect(changes.last?.mode == "observe")
+    }
+
+    @Test func anUnavailableGateIsReportedAsSuch() async {
+        let heard = Heard()
+        let gate = HydrangeaGateCoordinator(lockDebounce: .milliseconds(5), mode: { .observe })
+        await gate.install(HydrangeaGateProviders(
+            lockState: { [] }, session: { _ in nil }, scratchOwner: { _ in nil },
+            environmentChanged: { heard.add($0) }))
+        await gate.containerRunning(
+            .init(containerID: "p", logicalName: "n", kind: .session, writableMounts: []),
+            transport: Transport(result: .init(supported: false, registeredSubjects: 0, mode: "unsupported")))
+        #expect(heard.changes.count == 1)
+        #expect(heard.changes.first?.status.isUnavailable == true)
+        #expect(heard.changes.first?.roots.isEmpty == true)
+    }
+}
