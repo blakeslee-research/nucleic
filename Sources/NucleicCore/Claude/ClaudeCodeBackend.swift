@@ -243,8 +243,10 @@ final class ContainerTurnActivityPublisher: @unchecked Sendable {
 }
 #endif
 
-/// Env-carried reporting seam through the existing ContainerManager/SandboxEngine signature.
-/// ContainerEngine consumes and strips this key before constructing the child's environment.
+/// Env-carried reporting seam through the existing ContainerManager/SandboxEngine signature. The
+/// app's `SandboxEngine.exec` boundary (`NucleicExecConventions`) strips this key from the child's
+/// environment and subscribes the attempt through ``phaseObserver(attemptID:)`` to the engine's
+/// `WorkspaceExec.onPhaseReport` (C1 D1), so the engine itself never reads the key.
 final class ContainerSpawnPhaseHooks: @unchecked Sendable {
     static let shared = ContainerSpawnPhaseHooks()
     static let environmentKey = "NUCLEIC_INTERNAL_SPAWN_ATTEMPT_ID"
@@ -263,6 +265,26 @@ final class ContainerSpawnPhaseHooks: @unchecked Sendable {
         guard let id else { return }
         lock.lock(); let observer = observers[id]; lock.unlock()
         observer?(phase, generation)
+    }
+
+    /// The engine-side observer for one spawn attempt's exec, or `nil` when the exec carries no
+    /// attempt. Engine phases map onto the attempt's phases one for one; `.started` has no spawn
+    /// phase of its own (the attempt advances on its own evidence from there) and is dropped.
+    func phaseObserver(attemptID: String?) -> (@Sendable (WorkspaceExecPhaseReport) -> Void)? {
+        guard let attemptID else { return nil }
+        return { [self] report in
+            guard let phase = Self.spawnPhase(for: report.phase) else { return }
+            self.report(id: attemptID, phase: phase, generation: report.generation)
+        }
+    }
+
+    static func spawnPhase(for phase: WorkspaceExecPhase) -> SpawnAttemptPhase? {
+        switch phase {
+        case .reserving: return .reserving
+        case .dialing: return .dialing
+        case .starting: return .starting
+        case .started: return nil
+        }
     }
 }
 

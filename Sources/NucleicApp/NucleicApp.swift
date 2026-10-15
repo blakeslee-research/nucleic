@@ -102,7 +102,7 @@ struct NucleicApp: App {
             // container is permanently removed, drop its approval server + control socket so the next
             // session in a freshly-created container binds a clean one.
             let containerManager = ContainerManager(
-                engine: ContainerEngine(storageRoot: locations.containers),
+                engine: ContainerEngine(configuration: .nucleic(storageRoot: locations.containers)),
                 onSharedContainerRemoved: { name in
                     await approvalServerRegistry.teardown(containerName: name)
                 })

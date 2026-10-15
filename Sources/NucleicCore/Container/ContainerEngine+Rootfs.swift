@@ -60,40 +60,12 @@ extension ContainerEngine {
         try? FileManager.default.removeItem(at: instanceSeedRecipeURL(for: name))
     }
 
-    /// Host-side sidecar recording the ``seedRecipe`` a reused clone was last seeded under, so a
-    /// relaunch after an app update that changed the seed instrumentation (the `git`/`gh` interceptor
-    /// shims, the command interceptor) can re-seed the clone in place — the container analogue of the
-    /// VM base recipe check. Kept next to the clone; cleaned up with it in ``reconcileDisk``.
+    /// Host-side sidecar recording the seed recipe (``WorkspaceSeed/recipe``) a reused clone was last
+    /// seeded under, so a relaunch after an update that changed the host's seed can re-seed the clone
+    /// in place — the container analogue of the VM base recipe check. Kept next to the clone;
+    /// cleaned up with it in ``reconcileDisk``.
     private func instanceSeedRecipeURL(for name: String) -> URL {
         instancesDir.appendingPathComponent(name + ".seed")
-    }
-
-    /// The **seed-recipe version** the app currently installs into a fresh container. Bump this
-    /// whenever the seed instrumentation changes in a way an already-cloned container must pick up: the
-    /// `git`/`gh` interceptor shim sources (``gitInterceptorSource`` / ``ghInterceptorSource``) or the
-    /// command interceptor (``CommandInterceptor/installScript()``). A relaunch then re-seeds reused
-    /// clones so they get the new shims instead of keeping the old ones. (The image toolchain itself is
-    /// versioned separately by the image tag — see `ProjectSandbox.defaultImage`.)
-    ///
-    /// `2` adds hydrashell's trusted policy file (docs/HYDRASHELL.md §4.3).
-    /// `3` adds the Codex edit gate — its `PreToolUse` hook program plus the root-owned managed
-    /// config that declares it (``CodexToolGate``, docs/LOCKING.md §4.6).
-    /// `4` makes the `gh` shim ask the host before it publishes (``GitHubPublishGate``) — a reused
-    /// clone keeping the old shim would keep posting to GitHub ungated, which is the whole point.
-    /// `5` does the same for the `git` shim's `commit`/`push` (``GitPublishGate``); a reused clone
-    /// keeping the old run-then-report shim would keep committing under the user's name unasked.
-    /// `6` locks down agent containers (``CommandInterceptor/agentLockdownScript()``): a reused clone
-    /// keeping its sudoers grant and real shells would keep both holes open.
-    static let seedRecipe = 6
-
-    /// The recipe *as recorded*, which is the version plus any seeded content that follows a live
-    /// setting rather than the app build. Today that is the ``ContainerServiceSettings/legacyShell``
-    /// rollback lever, which the hydrashell policy file carries: since the lever no longer travels as an
-    /// (agent-writable) env var, flipping it has to invalidate a reused clone's seed so the next
-    /// start rewrites the file. Without this, the emergency lever would only reach containers
-    /// created after the flip.
-    static var seedRecipeStamp: String {
-        "\(seedRecipe)" + (ContainerServiceSettings.legacyShell ? "+legacyShell" : "")
     }
 
     /// Read the recipe stamp a reused clone was seeded under, or `nil` if never recorded
@@ -104,9 +76,9 @@ extension ContainerEngine {
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Record the current ``seedRecipeStamp`` for `name` after a (re)seed. Best-effort.
-    func recordSeedRecipe(for name: String) {
-        try? Self.seedRecipeStamp.write(
+    /// Record `recipe` for `name` after a (re)seed. Best-effort.
+    func recordSeedRecipe(_ recipe: String, for name: String) {
+        try? recipe.write(
             to: instanceSeedRecipeURL(for: name), atomically: true, encoding: .utf8)
     }
 
@@ -114,18 +86,18 @@ extension ContainerEngine {
 
     /// Produce the writable rootfs `Mount` for a container: ensure the image's rootfs is built and
     /// cached, then return a per-container clone of it. `needsSeed` is true for a fresh clone and also
-    /// when a reused clone was seeded under an older ``seedRecipe`` (an app update changed the
-    /// interceptor shims) — so the caller re-installs the instrumentation in place either way.
+    /// when a reused clone was seeded under a recipe other than `seedRecipe` (an update changed the
+    /// host's seed) — so the caller re-installs the instrumentation in place either way.
     /// `freshlyCloned` distinguishes the two: a reused clone keeps the agent's working files, so
     /// heavier one-time checks (`verifyControlBridge`) that only depend on the unchanged image stay
     /// gated to a genuine fresh clone.
-    func instanceRootfs(for spec: ContainerSpec) async throws
+    func instanceRootfs(for spec: ContainerSpec, seedRecipe: String) async throws
         -> (rootfs: Containerization.Mount, freshlyCloned: Bool, needsSeed: Bool)
     {
         try FileManager.default.createDirectory(at: instancesDir, withIntermediateDirectories: true)
         let instanceURL = instanceRootfsURL(for: spec.name)
         func reuse() -> (Containerization.Mount, Bool, Bool) {
-            let staleSeed = recordedSeedRecipe(for: spec.name) != Self.seedRecipeStamp
+            let staleSeed = recordedSeedRecipe(for: spec.name) != seedRecipe
             return (
                 Containerization.Mount.block(format: "ext4", source: instanceURL.path, destination: "/"),
                 false, staleSeed)
@@ -184,7 +156,7 @@ extension ContainerEngine {
     /// concurrent session-driven pull of the same ref, and reports through the same
     /// ``currentDownloadProgress`` the Control panel renders.
     public func prefetchDefaultImage() async {
-        let imageRef = ProjectSandbox.defaultImage
+        let imageRef = configuration.artifacts.defaultImage
         guard !FileManager.default.fileExists(atPath: rootfsCacheURL(for: imageRef).path) else {
             return
         }
@@ -200,7 +172,7 @@ extension ContainerEngine {
             // discard the stale cache and fall through to re-pull the current image. Any check
             // failure (offline, auth, no recorded digest) leaves the cache in place — a sandbox that
             // could otherwise start must never be blocked on an update check.
-            if ContainerServiceSettings.autoCheckImageUpdates,
+            if configuration.policy().images.autoCheckUpdates,
                 await cachedRootfsIsStale(imageRef: imageRef)
             {
                 await discardCachedRootfs(imageRef: imageRef)
@@ -252,51 +224,11 @@ extension ContainerEngine {
 
     // MARK: - Seeding (per fresh container)
 
-    /// One-time per-container setup, run as root via `exec` (replaces the old `container exec sh -c`
-    /// seed). Marks the bind-mounted repos as a git "safe directory" (the agent runs as the host
-    /// uid against root-owned mounts, which trips git's dubious-ownership guard), gives the agent's
-    /// uid a passwd entry, and — for Nucleic Control containers — installs the `git`/`gh` interceptor
-    /// shims and the command interceptor ahead of the real binaries on PATH. Best-effort.
-    func seed(_ spec: ContainerSpec, in container: LinuxContainer) async {
-        var script = "git config --system --add safe.directory '*' 2>/dev/null || true"
-        // hydrashell's trusted operator policy (docs/HYDRASHELL.md §4.3), written from the one place in the
-        // container's life that runs as root. Unconditional: every image Nucleic starts may end up
-        // running hydrashell (hydrangeaOS bakes it; older images get it seeded), and the file is inert where it
-        // doesn't. hydrangeaOS also bakes a copy, so a container started outside this seed path is still
-        // covered; this write refreshes it with the current lever state.
-        script += "; " + CommandInterceptor.hydrashellPolicyInstallScript() + " || true"
-        if spec.runAsUID != nil {
-            // The agent lives in this container (it runs non-root here, unlike in the scratch
-            // containers it creates): no sudo, no unobserved real shell (docs/CONTAINER_ISOLATION.md
-            // §Agent privilege). The exec side drops its capabilities (``exec``).
-            script += "; { " + CommandInterceptor.agentLockdownScript() + "; } || true"
-        }
-        if let uid = spec.runAsUID {
-            // hydrangeaOS images bake the `agent` user (uid `ContainerSpec.hydrangeaosAgentUID` — the default
-            // single-user-Mac host uid), so on the default path getent hits and nothing is
-            // appended. A different host uid (second macOS user) or a legacy/custom image still
-            // gets an entry, with hydrashell as the login shell where the image has it (HYDRASHELL.md §7.2)
-            // and bash elsewhere.
-            let gid = spec.runAsGID ?? 0
-            script += "; getent passwd \(uid) >/dev/null 2>&1"
-                + " || { s=/bin/bash; [ -x \(CommandInterceptor.hydrashellPath) ] && s=\(CommandInterceptor.hydrashellPath);"
-                + " echo \"nucleic:x:\(uid):\(gid):Nucleic Agent:/tmp:$s\" >> /etc/passwd 2>/dev/null; } || true"
-        }
-        if spec.installGitInterceptor {
-            script += "; mkdir -p /usr/local/bin"
-            script += installShimSnippet(Self.gitInterceptorSource, at: "/usr/local/bin/git")
-            script += installShimSnippet(Self.ghInterceptorSource, at: "/usr/local/bin/gh")
-            script += "; " + CommandInterceptor.installScript()
-            // The Codex edit gate (docs/LOCKING.md §4.6): a root-owned managed config declaring a
-            // `PreToolUse` hook, so EVERY codex in this box — the app-server backend, `codex exec`,
-            // a nested `codex` the agent runs itself — acquires its file locks before an
-            // `apply_patch` lands, the way Claude's tool bridge does. Installed alongside the
-            // interceptor shims and scoped identically (Nucleic Control containers, which is
-            // locking's scope), and root-owned for the same reason hydrashell's policy is: a gate the
-            // gated party can rewrite is not a gate.
-            script += "; " + CodexToolGate.installScript() + " || true"
-        }
-        _ = try? await runToCompletion(container, ["sh", "-c", script])
+    /// One-time per-container setup: run the host's seed script (``WorkspaceProvisioner/seed(for:)``)
+    /// as root via `exec`. The engine only runs it; what it installs is the host's business.
+    /// Best-effort.
+    func seed(_ seed: WorkspaceSeed, in container: LinuxContainer) async {
+        _ = try? await runToCompletion(container, ["sh", "-c", seed.script])
     }
 
     /// Preflight for the mandatory vsock control plane: the guest must be able to run the
@@ -313,13 +245,13 @@ extension ContainerEngine {
     func verifyControlBridge(_ spec: ContainerSpec, in container: LinuxContainer) async throws {
         let probe = "{ grep -qs '^ID=hydrangeaos$' /etc/os-release"
             + " && grep -Eqs '^VARIANT_ID=(agent|runner)$' /etc/os-release; }"
-            + " || { command -v node >/dev/null 2>&1 && test -f \(Self.controlBridgeGuestPath); }"
+            + " || { command -v node >/dev/null 2>&1 && test -f \(configuration.guestContract.controlBridgeGuestPath); }"
         let exitCode = (try? await runToCompletion(container, ["sh", "-c", probe])) ?? -1
         guard exitCode != 0 else { return }
         throw ContainerError.startFailed(
             "image \(spec.image) can't run the mandatory vsock control plane: it must provide "
-                + "`node` and \(Self.controlBridgeGuestPath). Base custom images on "
-                + "\(ProjectSandbox.defaultImage) (or convert a Debian-family image with "
+                + "`node` and \(configuration.guestContract.controlBridgeGuestPath). Base custom images on "
+                + "\(configuration.artifacts.defaultImage) (or convert a Debian-family image with "
                 + "`apt install hydrangeaos-keyring hydrangeaos-tier-agent`).")
     }
 
@@ -338,7 +270,7 @@ extension ContainerEngine {
     /// Keeping the guard here rather than in the policy layer means no future caller can lose it.
     ///
     /// GC is scoped to THIS build channel: several installed builds (release + beta + local dev)
-    /// share this store, each owning only its `ContainerManager.channelSuffix`-tagged clones, so a
+    /// share this store, each owning only the clones its `WorkspaceNaming` channel suffix tags, so a
     /// beta launch must not reap a release's per-session clones (and vice-versa).
     public func reconcileDisk(keepNames: Set<String>, keepPrefixes: Set<String> = []) async {
         // `starting` covers the window between staging a clone and publishing it in `live`.
@@ -362,7 +294,7 @@ extension ContainerEngine {
                     // `remove(name:)` deleted only the clone before this pairing existed) — the
                     // `.ext4` branch below never revisits it, so sweep it here directly.
                     let name = clone.deletingPathExtension().lastPathComponent
-                    guard ContainerManager.ownsContainer(named: name) else { continue }
+                    guard configuration.naming.owns(name) else { continue }
                     if !isKept(name),
                         !FileManager.default.fileExists(atPath: instanceRootfsURL(for: name).path)
                     {
@@ -372,7 +304,7 @@ extension ContainerEngine {
                 }
                 guard clone.pathExtension == "ext4" else { continue }
                 let name = clone.deletingPathExtension().lastPathComponent
-                guard ContainerManager.ownsContainer(named: name) else { continue }  // not our channel
+                guard configuration.naming.owns(name) else { continue }  // not our channel
                 if !isKept(name) {
                     removeInstanceClone(named: name)
                 }
@@ -399,7 +331,7 @@ extension ContainerEngine {
     /// layers, but the superseded blobs would linger on disk; evicting reclaims that space and makes
     /// "fresh pull" unambiguous. Mirrors the old `removeDefaultImage` used by "Force re-creation".
     public func removeDefaultRootfs() async {
-        await discardCachedRootfs(imageRef: ProjectSandbox.defaultImage)
+        await discardCachedRootfs(imageRef: configuration.artifacts.defaultImage)
     }
 
     /// Delete the cached ext4 rootfs and its digest sidecar for `imageRef`, and evict the image from
@@ -431,7 +363,7 @@ extension ContainerEngine {
     /// Matches by the default ref's family (everything before its tag), so a custom bring-your-own
     /// cache is never touched. Best-effort.
     public func pruneObsoleteRootfs() async {
-        let defaultRef = ProjectSandbox.defaultImage
+        let defaultRef = configuration.artifacts.defaultImage
         // The family is the ref without its tag; a ':' that sits after the last '/' is a tag
         // separator (not a registry host:port), so strip from there.
         let familyRef: String = {
@@ -504,7 +436,7 @@ extension ContainerEngine {
         }
         if let store = try? sharedImageStore(), let images = try? await store.list() {
             let protected = Set(
-                keep.union([Self.vminitReference]).flatMap { Self.referenceSpellings($0) })
+                keep.union([configuration.artifacts.initfs]).flatMap { Self.referenceSpellings($0) })
             let liveCaches = Set(files.map(\.lastPathComponent)).subtracting(doomed)
             for image in images {
                 let spellings = Self.referenceSpellings(image.reference)
@@ -555,7 +487,7 @@ extension ContainerEngine {
     /// session pulls the latest anyway), `.unknown` when the registry can't be reached, and never
     /// re-pulls — applying an available update is the caller's explicit action (Force re-creation).
     public func checkDefaultImageUpdate() async -> ImageUpdateStatus {
-        let imageRef = ProjectSandbox.defaultImage
+        let imageRef = configuration.artifacts.defaultImage
         guard FileManager.default.fileExists(atPath: rootfsCacheURL(for: imageRef).path) else {
             return .notInstalled
         }
@@ -589,502 +521,7 @@ extension ContainerEngine {
         return try await process.wait().exitCode
     }
 
-    /// A `&& …` shell fragment that decodes a base64'd shim source to `path` and makes it
-    /// executable. Centralized so the `git` and `gh` shims install identically.
-    private func installShimSnippet(_ source: String, at path: String) -> String {
-        let b64 = Data(source.utf8).base64EncodedString()
-        return " && printf %s \(shellQuote(b64)) | base64 -d > \(path)"
-            + " && chmod 0755 \(path)"
-    }
-
-    private func shellQuote(_ s: String) -> String {
-        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
-
-    // The sandbox image's toolchain (git, gh, build-essential, python3, Claude Code, …) is now
-    // baked into the published `nucleic-sandbox` image at build time — see
-    // containers/nucleic-sandbox/Dockerfile and the CI workflow that pushes it. Nothing is
-    // provisioned on-device; the engine only pulls + unpacks.
-
-    // MARK: - In-guest interceptor shim sources
-
-    /// Source of the `git` interceptor shim installed at `/usr/local/bin/git` (which precedes
-    /// `/usr/bin` on the container's default PATH) in Nucleic Control containers. Two layers, in
-    /// order — the same shape as ``ghInterceptorSource``:
-    ///
-    /// 1. **Gate (blocking).** For `commit` and `push` — ``GitPublishGate/gatedSubcommands``, the
-    ///    two ops that put something under the user's name where colleagues read it — it asks the
-    ///    host first, over `NUCLEIC_GIT_GATE_URL` (`POST /git-gate`), and does not spawn real git
-    ///    until the answer comes back. Deny — or a timeout, transport error, or unreadable reply —
-    ///    prints the reason and exits non-zero **without running git**: this layer fails closed. It
-    ///    also resolves what the write would contain (the commit message from `-m`, a `-F` file, or
-    ///    stdin; the staged-file stat; the outgoing commit list for a push) so the card shows the
-    ///    user what they are approving. A message read from stdin is handed to real git explicitly,
-    ///    since stdin is consumed to get it.
-    /// 2. **Report (best-effort).** Then, exactly as before, it runs real git transparently (stdio
-    ///    inherited, exit status preserved) and reports mutating ops to `NUCLEIC_GIT_HOOK_URL`
-    ///    (`POST /git-event`) for the conflict coordinator and activity feed — never blocking.
-    ///
-    /// With no gate env set the shim behaves exactly as it did before the gate existed.
-    /// Implemented in Node (always present in the image) so JSON encoding and the HTTP POST are
-    /// robust.
-    nonisolated static let gitInterceptorSource = #"""
-        #!/usr/bin/env node
-        'use strict';
-        // Nucleic git interceptor. See ContainerEngine.gitInterceptorSource.
-        const { spawnSync } = require('child_process');
-        const fs = require('fs');
-        const http = require('http');
-
-        const REAL_GIT = process.env.NUCLEIC_REAL_GIT || '/usr/bin/git';
-        const args = process.argv.slice(2);
-        const MESSAGE_CAP = 8192;
-        const CONTEXT_CAP = 4096;
-
-        function firstSubcommand(a) {
-          for (let i = 0; i < a.length; i++) {
-            const t = a[i];
-            if (t === '-C' || t === '-c') { i++; continue; }
-            if (t.charAt(0) === '-') continue;
-            return t;
-          }
-          return null;
-        }
-        const sub = firstSubcommand(args);
-
-        // The directory git itself would act in, so the context we gather describes the repo the
-        // write lands in rather than wherever the shim was invoked from.
-        function repoDir() {
-          for (let i = 0; i < args.length; i++) {
-            if (args[i] === '-C' && i + 1 < args.length) return args[i + 1];
-            if (args[i] === '-c') { i++; continue; }
-          }
-          return process.cwd();
-        }
-
-        function parseTarget(url) {
-          if (!url) return null;
-          try { return new URL(url); } catch (e) { return null; }
-        }
-
-        function clip(s, cap) {
-          if (typeof s !== 'string') return '';
-          return s.length > cap ? s.slice(0, cap) + '\n… (truncated)' : s;
-        }
-
-        // A short-option bundle (`-am`, `-F-`) rather than a long flag or an operand.
-        function isShortBundle(a) {
-          return a.length > 1 && a.charAt(0) === '-' && a.charAt(1) !== '-';
-        }
-
-        // Values of `long` (as `--flag value` or `--flag=value`) and of the value-taking short
-        // option `short` — including inside a bundle, which is how agents actually write it:
-        // `git commit -am "msg"` is `-a -m "msg"`, and `-mfix` carries its value attached.
-        // Stops at `--`, past which everything is an operand.
-        function flagValues(long, short) {
-          const out = [];
-          for (let i = 0; i < args.length; i++) {
-            const a = args[i];
-            if (a === '--') break;
-            let matched = false;
-            for (const n of long) {
-              if (a === n) { if (i + 1 < args.length) out.push(args[i + 1]); matched = true; }
-              else if (a.startsWith(n + '=')) { out.push(a.slice(n.length + 1)); matched = true; }
-            }
-            if (matched || !short || !isShortBundle(a)) continue;
-            const at = a.indexOf(short, 1);
-            if (at < 0) continue;
-            const attached = a.slice(at + 1);
-            if (attached.length) out.push(attached);
-            else if (i + 1 < args.length) out.push(args[i + 1]);
-          }
-          return out;
-        }
-
-        // Whether `long` or the boolean short option `short` is set, bundles included (`-a` in `-am`).
-        function hasFlag(long, short) {
-          for (const a of args) {
-            if (a === '--') break;
-            for (const n of long) { if (a === n || a.startsWith(n + '=')) return true; }
-            if (short && isShortBundle(a) && a.indexOf(short, 1) >= 0) return true;
-          }
-          return false;
-        }
-
-        // Run real git read-only to describe what is about to be written. Never through this shim
-        // (REAL_GIT directly), so a context query can't recurse into the gate.
-        function readGit(argv) {
-          try {
-            const r = spawnSync(REAL_GIT, ['-C', repoDir()].concat(argv), { encoding: 'utf8' });
-            if (r.status !== 0) return null;
-            const out = (r.stdout || '').trim();
-            return out.length ? out : null;
-          } catch (e) { return null; }
-        }
-
-        // The literal commit message this command would write. `stdinBuf` is non-null only when
-        // the message came from stdin, which then has to be handed to real git explicitly (we
-        // consumed it).
-        function resolveCommit() {
-          let stdinBuf = null;
-          const parts = flagValues(['--message'], 'm');
-          for (const path of flagValues(['--file'], 'F')) {
-            if (!path) continue;
-            if (path === '-') {
-              if (stdinBuf === null) {
-                try { stdinBuf = fs.readFileSync(0); } catch (e) { stdinBuf = Buffer.alloc(0); }
-              }
-              parts.push(stdinBuf.toString('utf8'));
-            } else {
-              try { parts.push(fs.readFileSync(path, 'utf8')); } catch (e) { /* git will complain */ }
-            }
-          }
-          let message = parts.length ? parts.join('\n\n') : null;
-          // `git commit --amend` with no new message reuses the old one — which is what would land
-          // in history, so it is what the user must see.
-          if (!message && hasFlag(['--amend'], null)) message = readGit(['log', '-1', '--pretty=%B']);
-          // `-a`/`--all` also commits unstaged tracked edits, so the staged-only stat would
-          // understate it.
-          const stat = hasFlag(['--all'], 'a')
-            ? readGit(['diff', '--stat', 'HEAD'])
-            : readGit(['diff', '--cached', '--stat']);
-          return {
-            message: message === null ? null : clip(message, MESSAGE_CAP),
-            context: stat === null ? null : clip(stat, CONTEXT_CAP),
-            stdinBuf: stdinBuf,
-          };
-        }
-
-        // The commits this push would send. `@{u}..HEAD` is the honest answer when the branch
-        // tracks something; without an upstream we say so rather than quietly showing history the
-        // remote may already have.
-        function resolvePush() {
-          let out = readGit(['log', '--oneline', '--no-decorate', '-50', '@{u}..HEAD']);
-          if (out === null) {
-            const recent = readGit(['log', '--oneline', '--no-decorate', '-10', 'HEAD']);
-            out = recent === null ? null
-              : 'No upstream to compare against — the branch tip, most recent first:\n' + recent;
-          }
-          return { message: null, context: out === null ? null : clip(out, CONTEXT_CAP), stdinBuf: null };
-        }
-
-        // Run real git, then report (best-effort) and exit with its status.
-        function runAndReport(stdinBuf) {
-          const options = stdinBuf === null
-            ? { stdio: 'inherit' }
-            : { stdio: ['pipe', 'inherit', 'inherit'], input: stdinBuf };
-          const result = spawnSync(REAL_GIT, args, options);
-          const code = (result.status != null) ? result.status : (result.error ? 127 : (result.signal ? 1 : 0));
-
-          let done = false;
-          function finish() { if (done) return; done = true; process.exit(code); }
-
-          // Report only mutating / state-changing ops; reads are skipped to avoid spamming the
-          // host. The host re-classifies the argv authoritatively.
-          const REPORTABLE = new Set([
-            'merge','commit','rebase','cherry-pick','revert','reset','push','pull','fetch','clone',
-            'switch','checkout','branch','tag','stash','init','am','restore','mv','rm','apply','format-patch',
-          ]);
-
-          const token = process.env.NUCLEIC_GIT_HOOK_TOKEN;
-          const target = parseTarget(process.env.NUCLEIC_GIT_HOOK_URL);
-          if (!token || !target || !sub || !REPORTABLE.has(sub)) {
-            finish();
-            return;
-          }
-          const body = JSON.stringify({
-            argv: args, cwd: process.cwd(), exitCode: code,
-            subcommand: sub, sessionId: process.env.NUCLEIC_SESSION_ID || null,
-          });
-          const req = http.request({
-            hostname: target.hostname,
-            port: target.port,
-            path: target.pathname || '/git-event',
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'Authorization': 'Bearer ' + token,
-              'Content-Length': Buffer.byteLength(body),
-            },
-            timeout: 1500,
-          }, function (res) { res.resume(); res.on('end', finish); res.on('error', finish); });
-          req.on('error', finish);
-          req.on('timeout', function () { req.destroy(); finish(); });
-          req.end(body);
-        }
-
-        // Refuse the command without running it. The message goes to stderr, which is where the
-        // agent reads git's own failures.
-        function blocked(reason) {
-          process.stderr.write(reason.replace(/\s*$/, '') + '\n');
-          process.exit(1);
-        }
-
-        // The subcommands that write something under the user's name (GitPublishGate.gatedSubcommands).
-        // A coarse pre-filter only: the host allows a `--dry-run` silently.
-        const GATED = new Set(['commit','push']);
-        const gateToken = process.env.NUCLEIC_GIT_HOOK_TOKEN;
-        const gateTarget = parseTarget(process.env.NUCLEIC_GIT_GATE_URL);
-
-        if (!sub || !GATED.has(sub) || !gateToken || !gateTarget) {
-          runAndReport(null);
-        } else {
-          const resolved = sub === 'commit' ? resolveCommit() : resolvePush();
-          const payload = JSON.stringify({
-            argv: args, cwd: process.cwd(),
-            message: resolved.message, context: resolved.context,
-            sessionId: process.env.NUCLEIC_SESSION_ID || null,
-          });
-          const req = http.request({
-            hostname: gateTarget.hostname,
-            port: gateTarget.port,
-            path: gateTarget.pathname || '/git-gate',
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'Authorization': 'Bearer ' + gateToken,
-              'Content-Length': Buffer.byteLength(payload),
-            },
-            // A person has to read the approval card; give them time. On expiry we deny.
-            timeout: 900000,
-          }, function (res) {
-            let raw = '';
-            res.setEncoding('utf8');
-            res.on('data', function (chunk) { raw += chunk; });
-            res.on('end', function () {
-              let decision = null;
-              try { decision = JSON.parse(raw); } catch (e) { decision = null; }
-              if (res.statusCode === 200 && decision && decision.decision === 'allow') {
-                runAndReport(resolved.stdinBuf);
-              } else if (res.statusCode === 200 && decision && decision.decision === 'deny') {
-                blocked(decision.reason || 'Blocked by Nucleic: the user did not approve this write.');
-              } else {
-                blocked(
-                  'Blocked by Nucleic: the commit/push gate did not approve this command '
-                  + '(HTTP ' + res.statusCode + '), so it was not run. Tell the user what you '
-                  + 'wanted to commit or push instead of retrying.');
-              }
-            });
-            res.on('error', function () {
-              blocked('Blocked by Nucleic: the commit/push gate reply was lost, so the command was not run.');
-            });
-          });
-          req.on('error', function () {
-            blocked('Blocked by Nucleic: the commit/push gate is unreachable, so the command was not run.');
-          });
-          req.on('timeout', function () {
-            req.destroy();
-            blocked('Blocked by Nucleic: the commit/push gate timed out waiting for the user, so the command was not run.');
-          });
-          req.end(payload);
-        }
-        """#
-
-    /// Source of the `gh` interceptor shim installed at `/usr/local/bin/gh` (ahead of `/usr/bin/gh`
-    /// on PATH) in Nucleic Control containers. Two layers, in order:
-    ///
-    /// 1. **Gate (blocking).** For the nouns that can publish something other people read
-    ///    (`pr`, `issue`, `release`, `gist`, `api` — ``GitHubPublishGate/gatedNouns``) it asks the
-    ///    host first, over `NUCLEIC_GH_GATE_URL` (`POST /gh-gate`), and does not spawn real gh until
-    ///    the answer comes back. The host classifies authoritatively and allows reads silently; a
-    ///    real publish surfaces an approval card, so the reply can take as long as the user does.
-    ///    Deny — or a timeout, transport error, or unreadable reply — prints the reason and exits
-    ///    non-zero **without running gh**: this layer fails closed, because its whole job is to keep
-    ///    a half-formed comment away from the user's colleagues. It also resolves the text that
-    ///    would be published (`--body`, a `--body-file`, stdin) so the card can show it; a body read
-    ///    from stdin is handed to real gh explicitly, since stdin is consumed to get it.
-    /// 2. **Report (best-effort).** Then, exactly as before, it runs real gh transparently (stdio
-    ///    inherited, exit status preserved) and reports the invocation to `NUCLEIC_GH_HOOK_URL`
-    ///    (`POST /gh-event`) for the activity feed — never blocking or altering the call.
-    ///
-    /// With no gate env set the shim behaves exactly as it did before the gate existed. If real
-    /// `gh` is missing it exits 127 rather than masking the failure with the shim's own 0.
-    nonisolated static let ghInterceptorSource = #"""
-        #!/usr/bin/env node
-        'use strict';
-        // Nucleic gh interceptor. See ContainerEngine.ghInterceptorSource.
-        const { spawnSync } = require('child_process');
-        const fs = require('fs');
-        const http = require('http');
-
-        const REAL_GH = process.env.NUCLEIC_REAL_GH || '/usr/bin/gh';
-        const args = process.argv.slice(2);
-        const BODY_CAP = 8192;
-
-        // The first non-flag token is gh's noun (`pr`, `issue`, …); gh has no value-taking global
-        // flags before it. The host decides verb-level mutating-vs-read.
-        function firstNoun(a) {
-          for (let i = 0; i < a.length; i++) {
-            if (a[i].charAt(0) === '-') continue;
-            return a[i];
-          }
-          return null;
-        }
-        const noun = firstNoun(args);
-
-        function parseTarget(url) {
-          if (!url) return null;
-          try { return new URL(url); } catch (e) { return null; }
-        }
-
-        // Values of the given flags, handling both `--flag value` and `--flag=value`.
-        function flagValues(names) {
-          const out = [];
-          for (let i = 0; i < args.length; i++) {
-            const a = args[i];
-            for (const n of names) {
-              if (a === n) { if (i + 1 < args.length) out.push(args[i + 1]); }
-              else if (a.startsWith(n + '=')) { out.push(a.slice(n.length + 1)); }
-            }
-          }
-          return out;
-        }
-
-        function clip(s) {
-          if (typeof s !== 'string') return '';
-          return s.length > BODY_CAP ? s.slice(0, BODY_CAP) + '\n… (truncated)' : s;
-        }
-
-        // The text this command would publish, so the approval card shows what would actually
-        // appear on GitHub rather than a file name. `stdinBuf` is non-null only when a body came
-        // from stdin, which then has to be handed to real gh explicitly (we consumed it).
-        function resolveBodies() {
-          const bodies = [];
-          let stdinBuf = null;
-          const inline = flagValues(['--body', '-b', '--notes', '--title', '-t']);
-          for (const v of inline) { if (v) bodies.push(clip(v)); }
-          // `-F` is `--body-file` everywhere except `gh api`, where it means `--field`.
-          const fileFlags = noun === 'api' ? ['--body-file', '--input'] : ['--body-file', '-F', '--notes-file'];
-          for (const path of flagValues(fileFlags)) {
-            if (!path) continue;
-            if (path === '-') {
-              if (stdinBuf === null) {
-                try { stdinBuf = fs.readFileSync(0); } catch (e) { stdinBuf = Buffer.alloc(0); }
-              }
-              bodies.push(clip(stdinBuf.toString('utf8')));
-            } else {
-              try { bodies.push(clip(fs.readFileSync(path, 'utf8'))); } catch (e) { /* gh will complain */ }
-            }
-          }
-          // `gh api -f body=…` / `--raw-field body=…` — the raw-HTTP way to post a comment.
-          for (const field of flagValues(['-f', '--field', '--raw-field'])) {
-            const eq = field ? field.indexOf('=') : -1;
-            if (eq > 0 && ['body', 'title'].indexOf(field.slice(0, eq)) >= 0) {
-              bodies.push(clip(field.slice(eq + 1)));
-            }
-          }
-          return { bodies: bodies, stdinBuf: stdinBuf };
-        }
-
-        // Run real gh, then report (best-effort) and exit with its status.
-        function runAndReport(stdinBuf) {
-          const options = stdinBuf === null
-            ? { stdio: 'inherit' }
-            : { stdio: ['pipe', 'inherit', 'inherit'], input: stdinBuf };
-          const result = spawnSync(REAL_GH, args, options);
-          // A spawn error (e.g. real gh absent) must not be reported as success.
-          const code = (result.status != null) ? result.status : (result.error ? 127 : (result.signal ? 1 : 0));
-
-          let done = false;
-          function finish() { if (done) return; done = true; process.exit(code); }
-
-          // Report only the nouns that can carry an agentic action; the host (GhCommandSummary)
-          // drops the read verbs (list/view/status) within them.
-          const REPORTABLE = new Set([
-            'pr','issue','release','repo','gist','workflow','run','secret','variable','label',
-            'cache','ssh-key','gpg-key','api',
-          ]);
-
-          const token = process.env.NUCLEIC_GH_HOOK_TOKEN;
-          const target = parseTarget(process.env.NUCLEIC_GH_HOOK_URL);
-          if (!token || !target || !noun || !REPORTABLE.has(noun)) {
-            finish();
-            return;
-          }
-          const body = JSON.stringify({
-            argv: args, cwd: process.cwd(), exitCode: code,
-            subcommand: noun, sessionId: process.env.NUCLEIC_SESSION_ID || null,
-          });
-          const req = http.request({
-            hostname: target.hostname,
-            port: target.port,
-            path: target.pathname || '/gh-event',
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'Authorization': 'Bearer ' + token,
-              'Content-Length': Buffer.byteLength(body),
-            },
-            timeout: 1500,
-          }, function (res) { res.resume(); res.on('end', finish); res.on('error', finish); });
-          req.on('error', finish);
-          req.on('timeout', function () { req.destroy(); finish(); });
-          req.end(body);
-        }
-
-        // Refuse the command without running it. The message goes to stderr, which is where the
-        // agent reads gh's own failures.
-        function blocked(reason) {
-          process.stderr.write(reason.replace(/\s*$/, '') + '\n');
-          process.exit(1);
-        }
-
-        // Nouns that can put something on GitHub other people read (GitHubPublishGate.gatedNouns).
-        // A coarse pre-filter only: the host allows `gh pr view` and friends silently.
-        const GATED = new Set(['pr','issue','release','gist','api']);
-        const gateToken = process.env.NUCLEIC_GH_HOOK_TOKEN;
-        const gateTarget = parseTarget(process.env.NUCLEIC_GH_GATE_URL);
-
-        if (!noun || !GATED.has(noun) || !gateToken || !gateTarget) {
-          runAndReport(null);
-        } else {
-          const resolved = resolveBodies();
-          const payload = JSON.stringify({
-            argv: args, cwd: process.cwd(), bodies: resolved.bodies,
-            sessionId: process.env.NUCLEIC_SESSION_ID || null,
-          });
-          const req = http.request({
-            hostname: gateTarget.hostname,
-            port: gateTarget.port,
-            path: gateTarget.pathname || '/gh-gate',
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'Authorization': 'Bearer ' + gateToken,
-              'Content-Length': Buffer.byteLength(payload),
-            },
-            // A person has to read the approval card; give them time. On expiry we deny.
-            timeout: 900000,
-          }, function (res) {
-            let raw = '';
-            res.setEncoding('utf8');
-            res.on('data', function (chunk) { raw += chunk; });
-            res.on('end', function () {
-              let decision = null;
-              try { decision = JSON.parse(raw); } catch (e) { decision = null; }
-              if (res.statusCode === 200 && decision && decision.decision === 'allow') {
-                runAndReport(resolved.stdinBuf);
-              } else if (res.statusCode === 200 && decision && decision.decision === 'deny') {
-                blocked(decision.reason || 'Blocked by Nucleic: the user did not approve this publish.');
-              } else {
-                blocked(
-                  'Blocked by Nucleic: the GitHub publish gate did not approve this command '
-                  + '(HTTP ' + res.statusCode + '), so it was not run. Tell the user what you '
-                  + 'wanted to post instead of retrying.');
-              }
-            });
-            res.on('error', function () {
-              blocked('Blocked by Nucleic: the GitHub publish gate reply was lost, so the command was not run.');
-            });
-          });
-          req.on('error', function () {
-            blocked('Blocked by Nucleic: the GitHub publish gate is unreachable, so the command was not run.');
-          });
-          req.on('timeout', function () {
-            req.destroy();
-            blocked('Blocked by Nucleic: the GitHub publish gate timed out waiting for the user, so the command was not run.');
-          });
-          req.end(payload);
-        }
-        """#
+    // The sandbox image's toolchain is baked into the published image at build time. Nothing is
+    // provisioned on-device beyond the host's seed (`WorkspaceProvisioner`); the engine only
+    // pulls + unpacks.
 }

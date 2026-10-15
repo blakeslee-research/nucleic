@@ -592,7 +592,7 @@ struct ContainerSandboxTests {
     /// on history nobody approved, so the gate branch must sit ahead of every spawn of the user's
     /// command, and every uncertain path must refuse rather than fall through to git.
     @Test func gitInterceptorGatesCommitAndPushBeforeSpawningGit() throws {
-        let source = ContainerEngine.gitInterceptorSource
+        let source = NucleicWorkspaceProvisioner.gitInterceptorSource
 
         // The shim's coarse pre-filter is the host's gated set, spelled the same way — a subcommand
         // that drifts out of here is never asked about at all.
@@ -624,7 +624,7 @@ struct ContainerSandboxTests {
 
         // A reused container clone must be re-seeded with this shim rather than keeping the old
         // report-only one, which would commit ungated forever.
-        #expect(ContainerEngine.seedRecipe >= 5)
+        #expect(NucleicWorkspaceProvisioner.seedRecipe >= 5)
     }
 
     /// The git/gh interceptor env is always wired (the conflict/merge system depends on it), but the
@@ -727,7 +727,7 @@ struct ContainerSandboxTests {
         }
         #expect(script.contains("chmod 1777 /var/spool/nucleic-hydrashell"))
         #expect(script.contains("/var/spool/nucleic-hydrashell/journal"))
-        #expect(ContainerEngine.seedRecipe >= 6)
+        #expect(NucleicWorkspaceProvisioner.seedRecipe >= 6)
     }
 
     /// Flipping `legacyShell` has to reach containers that already exist. The lever used to be an
@@ -736,13 +736,13 @@ struct ContainerSandboxTests {
     @Test func seedRecipeStampTracksTheLegacyShellLever() {
         ContainerServiceSettings.defaults.removeObject(
             forKey: ContainerServiceSettings.legacyShellKey)
-        let plain = ContainerEngine.seedRecipeStamp
+        let plain = NucleicWorkspaceProvisioner.seedRecipeStamp
         ContainerServiceSettings.defaults.set(true, forKey: ContainerServiceSettings.legacyShellKey)
         defer {
             ContainerServiceSettings.defaults.removeObject(
                 forKey: ContainerServiceSettings.legacyShellKey)
         }
-        #expect(ContainerEngine.seedRecipeStamp != plain)
+        #expect(NucleicWorkspaceProvisioner.seedRecipeStamp != plain)
     }
 
     /// Nucleic's own containerized exec argv (docs/HYDRASHELL.md §7.2): prefer hydrashell when the image has

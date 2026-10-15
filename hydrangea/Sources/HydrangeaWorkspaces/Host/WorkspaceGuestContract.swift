@@ -14,17 +14,33 @@ public struct WorkspaceGuestContract: Sendable, Equatable {
         public let guestPath: String
         /// The in-guest loopback port the bridge forwards to ``guestPath``.
         public let bridgePort: UInt16
+        /// Environment the bridge reads at start to open this socket's forwarder, in the image's
+        /// own names; empty for a socket the bridge opens unprompted (the control socket). Engines
+        /// render it sorted by key, so the bytes the guest sees are stable.
+        public let bridgeEnv: [String: String]
 
-        public init(name: String, guestPath: String, bridgePort: UInt16) {
+        public init(
+            name: String, guestPath: String, bridgePort: UInt16, bridgeEnv: [String: String] = [:]
+        ) {
             self.name = name
             self.guestPath = guestPath
             self.bridgePort = bridgePort
+            self.bridgeEnv = bridgeEnv
+        }
+
+        /// ``bridgeEnv`` as `KEY=value ` assignments, sorted by key, each followed by a space, ready
+        /// to prefix a shell command.
+        public var bridgeEnvPrefix: String {
+            bridgeEnv.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value) " }.joined()
         }
     }
 
     /// The well-known key of the control socket every session container relays (tool endpoint and
     /// interceptors). The control plane is mandatory for session containers.
     public static let controlSocketName = "control"
+    /// The well-known key of the optional second socket a host relays beside the control socket
+    /// (a credential proxy for the agent's model traffic).
+    public static let proxySocketName = "proxy"
 
     public var relayedSockets: [RelayedSocket]
     /// Where the in-guest bridge program lives.
@@ -51,4 +67,7 @@ public struct WorkspaceGuestContract: Sendable, Equatable {
 
     /// The control socket; `nil` only for a contract with no control plane (agent scratch boxes).
     public var control: RelayedSocket? { socket(named: Self.controlSocketName) }
+
+    /// The proxy socket, when the contract has one.
+    public var proxy: RelayedSocket? { socket(named: Self.proxySocketName) }
 }

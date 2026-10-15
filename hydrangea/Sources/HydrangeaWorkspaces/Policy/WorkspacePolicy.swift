@@ -159,6 +159,33 @@ public struct WorkspacePolicy: Sendable, Equatable {
             self.hysteresisBytes = hysteresisBytes
         }
 
+        /// The balloon target for a live guest: the larger of `headroom` times the working set and
+        /// the working set plus ``reserveBytes``, but never below ``floorBytes`` nor above the guest's
+        /// configured `ceilingBytes`. Saturating, so a huge product clamps to the ceiling.
+        public func target(workingSetBytes: UInt64, ceilingBytes: UInt64) -> UInt64 {
+            let scaledDouble = Double(workingSetBytes) * headroom
+            let scaled = scaledDouble >= Double(UInt64.max) ? UInt64.max : UInt64(scaledDouble)
+            let reserved = workingSetBytes.addingReportingOverflow(reserveBytes)
+            let withReserve = reserved.overflow ? UInt64.max : reserved.partialValue
+            return min(max(max(scaled, withReserve), floorBytes), ceilingBytes)
+        }
+
+        /// The live working set behind a cgroup usage reading: usage minus reclaimable page cache
+        /// (`inactive_file`), saturating at zero so a skewed sample never underflows.
+        public func workingSet(usageBytes: UInt64, reclaimableBytes: UInt64) -> UInt64 {
+            usageBytes > reclaimableBytes ? usageBytes - reclaimableBytes : 0
+        }
+
+        /// The balloon target straight from a cgroup usage reading, discounting reclaimable cache
+        /// first; ``floorBytes`` still bounds it from below.
+        public func target(usageBytes: UInt64, reclaimableBytes: UInt64, ceilingBytes: UInt64)
+            -> UInt64
+        {
+            target(
+                workingSetBytes: workingSet(usageBytes: usageBytes, reclaimableBytes: reclaimableBytes),
+                ceilingBytes: ceilingBytes)
+        }
+
         private static let gibibyte: UInt64 = 1_073_741_824
         private static let mebibyte: UInt64 = 1_048_576
 

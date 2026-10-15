@@ -289,49 +289,57 @@ public actor ContainerEngine {
     private var downloadReceived: Int64 = 0
     private var downloadTotal: Int64 = 0
 
-    public init(storageRoot: URL? = nil) {
-        self.storageRoot = storageRoot ?? Self.defaultStorageRoot()
+    /// Everything the host supplies to the engine (C1 D1, hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md
+    /// §2.2). The engine reads no product state: the pins and storage root, the channel-scoped names
+    /// disk GC keeps to, the guest ABI, the seed, registry credentials, the policy (read at each
+    /// decision, so the host can change it live), the kernel gate's exec hooks, and two strings the
+    /// engine shows the system. The app's value is `.nucleic(storageRoot:)`
+    /// (NucleicWorkspaceProvisioner.swift).
+    public struct Configuration: Sendable {
+        public var artifacts: WorkspaceArtifacts
+        /// Disk GC reaps only the names this naming `owns`, since several hosts' builds may share
+        /// one store.
+        public var naming: WorkspaceNaming
+        public var guestContract: WorkspaceGuestContract
+        public var provisioner: any WorkspaceProvisioner
+        /// `nil` pulls everything anonymously.
+        public var registryCredentials: (any WorkspaceRegistryCredentials)?
+        public var policy: @Sendable () -> WorkspacePolicy
+        /// `nil` for a host without a kernel gate.
+        public var gate: (any WorkspaceExecGate)?
+        /// The reason given for the process-activity assertion held while a VM is live.
+        public var activityReason: String
+        /// The `Host` header the in-guest control-plane probe sends.
+        public var probeHostName: String
+
+        public init(
+            artifacts: WorkspaceArtifacts, naming: WorkspaceNaming,
+            guestContract: WorkspaceGuestContract, provisioner: any WorkspaceProvisioner,
+            registryCredentials: (any WorkspaceRegistryCredentials)? = nil,
+            policy: @escaping @Sendable () -> WorkspacePolicy,
+            gate: (any WorkspaceExecGate)? = nil,
+            activityReason: String, probeHostName: String
+        ) {
+            self.artifacts = artifacts
+            self.naming = naming
+            self.guestContract = guestContract
+            self.provisioner = provisioner
+            self.registryCredentials = registryCredentials
+            self.policy = policy
+            self.gate = gate
+            self.activityReason = activityReason
+            self.probeHostName = probeHostName
+        }
     }
 
-    /// The vminitd initial-filesystem OCI image — the guest init (PID 1, gRPC over vsock). Pulled
-    /// at runtime and materialized to an ext4, rather than bundled or cross-compiled.
-    ///
-    /// This is Nucleic's **custom** build (not Apple's stock `ghcr.io/apple/containerization/vminit`),
-    /// because we carry guest-side patches in `hydrangea/third_party/containerization/vminitd` — see
-    /// `hydrangea/third_party/containerization/PATCHES.md`. It is built locally with `make vminit-image` (root
-    /// Makefile) FROM the vendored source, so the guest vminitd and the host `Containerization`
-    /// framework compile from the same pinned commit and speak the same vsock protocol. (Built locally
-    /// rather than in CI because the host framework needs the macOS 26+ Virtualization SDK that
-    /// GitHub-hosted runners lack.)
-    ///
-    /// This is the **currently-deployed** tag. The workflow for a new guest patch: bump the
-    /// Makefile's `NUCLEIC_VMINIT_REF` (the *next* tag to build), `make vminit-image` + `make
-    /// vminit-image-push`, validate it in a real container, THEN bump this to match — so
-    /// `NUCLEIC_VMINIT_REF` may be one revision ahead of this while a new image is being validated.
-    ///
-    /// `-nucleic4` = everything in `-nucleic3` (guest patches #1–#10, #12) plus patch #14 — the
-    /// non-blocking, non-spinning guest I/O plane: `IOPair` gains real backpressure (non-blocking
-    /// write fd + pending backlog + EPOLLOUT flush), `OSFile.splice` returns instead of busy-spinning
-    /// when the destination is full, and `VsockProxy` non-blocks both connection fds before
-    /// registration. Together these stop one slow peer from freezing the shared ProcessSupervisor
-    /// poller thread — the root cause of the "control plane accepts but never answers / every
-    /// session stalls at once" wedge. Deployed ahead of full runtime validation by explicit
-    /// decision — if a container misbehaves on it, revert this constant to `…-nucleic3`;
-    /// the reference-keyed initfs cache re-pulls on next launch either way.
-    /// (`0.34.0` = the upstream vminit version this replaces; `-nucleicN` = our guest-patch revision.)
-    ///
-    /// `-nucleic5` (2026-07-29, PATCHES.md #15–#17): the fix for the wedge `-nucleic4`'s
-    /// backpressure patch left reachable — the shared-offset splice conflation that spun the
-    /// poller thread into the persistent "accepts connections but never answers" dead control
-    /// plane (4 of the 5 stalls in the 36h before this deploy carried that exact probe verdict) —
-    /// plus loss-free stdio teardown (no more truncated final output lines), epoll registration
-    /// generations (recycled-fd stale events), and the TerminalIO shared-fd collision fix.
-    public static let vminitReference = "ghcr.io/blakeslee-research/vminit:0.34.0-nucleic5"
+    /// The host's configuration. Immutable for the engine's life; the policy inside it is a
+    /// provider, so policy changes still reach the engine.
+    nonisolated let configuration: Configuration
 
-    /// In-guest path of the control bridge the init launches when a control socket is relayed in
-    /// (loopback TCP → the relayed socket). Shipped by `containers/nucleic-sandbox/Dockerfile`; its
-    /// port + socket defaults match `ContainerSpec.controlBridgePort` / `controlSocketGuestPath`.
-    static let controlBridgeGuestPath = "/opt/nucleic/control-bridge.js"
+    public init(configuration: Configuration) {
+        self.configuration = configuration
+        self.storageRoot = configuration.artifacts.storageRoot
+    }
 
     // MARK: - Capability
 
@@ -352,14 +360,6 @@ public actor ContainerEngine {
         #else
         return "It requires Apple silicon."
         #endif
-    }
-
-    private static func defaultStorageRoot() -> URL {
-        let base = (try? FileManager.default.url(
-            for: .applicationSupportDirectory, in: .userDomainMask,
-            appropriateFor: nil, create: true))
-            ?? URL(fileURLWithPath: NSTemporaryDirectory())
-        return base.appendingPathComponent("Nucleic/containers", isDirectory: true)
     }
 
     // MARK: - Download progress
@@ -480,21 +480,24 @@ public actor ContainerEngine {
 
     /// Resolve the Linux kernel, acquiring it automatically the first time so users run no setup
     /// step. Resolution order (first hit wins, cached after):
-    ///   1. `NUCLEIC_KERNEL_PATH` env (dev override).
+    ///   1. ``WorkspaceArtifacts/kernelOverride``, when the file exists (the app's
+    ///      `NUCLEIC_KERNEL_PATH` dev override).
     ///   2. The engine's on-disk cache — only when its recorded provenance says it was pulled from
     ///      `image` (``kernelCacheIsCurrent``).
-    ///   3. Pull the kernel from `image` (the `ProjectSandbox.kernelImage` GHCR package) —
-    ///      anonymously when the package is public, else authenticated with the app's GitHub token
-    ///      (as the sandbox image).
+    ///   3. Pull the kernel from `image` (default ``WorkspaceArtifacts/kernel``, a GHCR package) —
+    ///      anonymously when the package is public, else authenticated with the host's registry
+    ///      credentials (as the sandbox image).
     ///   4. Offline fallback when the pull fails: the previously cached kernel (whatever its
     ///      origin), else one bundled in the app's Resources, else Apple `container` CLI's installed
-    ///      kernel (both skipped under `NUCLEIC_KERNEL_NO_REUSE`). The provenance keeps naming the
-    ///      stand-in, so the next launch retries the pull.
-    func ensureKernel(image: String = ProjectSandbox.kernelImage) async throws -> URL {
-        if let p = ProcessInfo.processInfo.environment["NUCLEIC_KERNEL_PATH"],
-            FileManager.default.fileExists(atPath: p)
+    ///      kernel (both only with ``WorkspaceArtifacts/reuseLocalKernel``; the app turns it off with
+    ///      `NUCLEIC_KERNEL_NO_REUSE`). The provenance keeps naming the stand-in, so the next launch
+    ///      retries the pull.
+    func ensureKernel(image: String? = nil) async throws -> URL {
+        let image = image ?? configuration.artifacts.kernel
+        if let p = configuration.artifacts.kernelOverride,
+            FileManager.default.fileExists(atPath: p.path)
         {
-            return URL(fileURLWithPath: p)
+            return p
         }
         let dir = storageRoot.appendingPathComponent("kernel", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -524,9 +527,9 @@ public actor ContainerEngine {
         }
 
         if haveCache { return cacheURL }
-        // `NUCLEIC_KERNEL_NO_REUSE` skips the local stand-ins — for testing the download, or when a
+        // `reuseLocalKernel` off skips the local stand-ins — for testing the download, or when a
         // local/CLI kernel is present but incompatible.
-        if ProcessInfo.processInfo.environment["NUCLEIC_KERNEL_NO_REUSE"] == nil {
+        if configuration.artifacts.reuseLocalKernel {
             // Bundled (optional) — copy into the cache so the path is stable.
             if let bundled = Bundle.main.url(forResource: "vmlinux-arm64", withExtension: nil),
                 (try? FileManager.default.copyItem(at: bundled, to: cacheURL)) != nil
@@ -590,13 +593,13 @@ public actor ContainerEngine {
         return (host, remainder, "latest")
     }
 
-    /// The vminitd initial filesystem, pulled (once per `vminitReference`) and materialized to a
+    /// The vminitd initial filesystem, pulled (once per ``WorkspaceArtifacts/initfs``) and materialized to a
     /// cached ext4. Mirrors the framework `ContainerManager`'s own caching: materialize via
     /// `InitImage.initBlock` when the cache is absent, otherwise reconstruct the read-only block
     /// mount over the cached file. No bundling, no cross-compile — just a registry pull.
     ///
     /// The cache is keyed on the image reference via a sidecar file: a bare `vminit.ext4` used to be
-    /// trusted forever, so repointing `vminitReference` at a new guest revision silently kept booting
+    /// trusted forever, so repointing the initfs pin at a new guest revision silently kept booting
     /// whatever initfs was materialized first — a guest-patch rollout that never actually deployed.
     /// A reference mismatch (or missing sidecar, the pre-sidecar installs) re-pulls; if that pull
     /// fails (offline, unpublished tag) an existing cache is still used — a stale guest beats no
@@ -612,7 +615,7 @@ public actor ContainerEngine {
         if haveCache {
             let cachedRef = (try? String(contentsOf: refURL, encoding: .utf8))?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            if cachedRef == Self.vminitReference {
+            if cachedRef == configuration.artifacts.initfs {
                 return cachedMount
             }
         }
@@ -622,16 +625,16 @@ public actor ContainerEngine {
         let initImage: InitImage
         do {
             initImage = try await store.getInitImage(
-                reference: Self.vminitReference,
-                auth: registryAuth(for: Self.vminitReference),
+                reference: configuration.artifacts.initfs,
+                auth: registryAuth(for: configuration.artifacts.initfs),
                 progress: { [self] events in await advanceDownload(events, phase: .initfs) })
         } catch {
             if haveCache { return cachedMount }
-            throw ContainerError.imagePullFailed("vminit (\(Self.vminitReference)): \(error)")
+            throw ContainerError.imagePullFailed("vminit (\(configuration.artifacts.initfs)): \(error)")
         }
         try? FileManager.default.removeItem(at: cacheURL)
         let mount = try await initImage.initBlock(at: cacheURL, for: .linuxArm)
-        try? Self.vminitReference.write(to: refURL, atomically: true, encoding: .utf8)
+        try? configuration.artifacts.initfs.write(to: refURL, atomically: true, encoding: .utf8)
         return mount
     }
 
@@ -645,41 +648,14 @@ public actor ContainerEngine {
         return store
     }
 
-    /// HTTP Basic credentials for pulling `reference`, or `nil` for an anonymous pull. Credentials
-    /// are scoped to the **registry that hosts the sandbox image** (the host of
-    /// `ProjectSandbox.defaultImage`) — so they're never attached to a *different* registry such as
-    /// `docker.io`, which pulls public bases anonymously and rejects unrelated credentials (401).
-    /// This lets the `nucleic-sandbox` package stay private without breaking public base-image pulls.
-    ///
-    /// Token precedence (for that host): the `NUCLEIC_REGISTRY_TOKEN` env, else — when the private
-    /// host is `ghcr.io` — the app's GitHub token (`GitHubCredentialStore`, needs `read:packages`).
-    /// Username: `NUCLEIC_REGISTRY_USER` env, else the configured `registryUsername`, else the
-    /// reference's owner segment (GHCR ignores the username when the token is valid).
+    /// HTTP Basic credentials for pulling `reference`, or `nil` for an anonymous pull. Which
+    /// registry gets which credentials is the host's call (``WorkspaceRegistryCredentials``); the
+    /// app scopes its credentials to the registry hosting its sandbox image, so public bases stay
+    /// anonymous.
     func registryAuth(for reference: String) -> (any ContainerizationOCI.Authentication)? {
-        let env = ProcessInfo.processInfo.environment
-        let segments = reference.split(separator: "/").map(String.init)
-        let host = segments.first ?? ""
-
-        // Only authenticate against the registry our private sandbox image lives on.
-        let privateHost = ProjectSandbox.defaultImage.split(separator: "/").first.map(String.init) ?? "ghcr.io"
-        guard host == privateHost else { return nil }
-
-        let token: String?
-        if let t = env["NUCLEIC_REGISTRY_TOKEN"], !t.isEmpty {
-            token = t
-        } else if privateHost == "ghcr.io", let t = GitHubCredentialStore.loadToken(), !t.isEmpty {
-            token = t
-        } else {
-            token = nil
-        }
-        guard let token else { return nil }
-
-        let owner = segments.count >= 2 ? segments[1] : nil
-        let username = env["NUCLEIC_REGISTRY_USER"].flatMap { $0.isEmpty ? nil : $0 }
-            ?? ContainerServiceSettings.registryUsername
-            ?? owner
-            ?? "x-access-token"
-        return BasicAuthentication(username: username, password: token)
+        guard let credential = configuration.registryCredentials?.credential(for: reference)
+        else { return nil }
+        return BasicAuthentication(username: credential.username, password: credential.token)
     }
 
     /// Allocate a NAT-mode network interface for a container, returning the interface and the host
@@ -734,14 +710,19 @@ public actor ContainerEngine {
         -> (name: String, hostGateway: String)
     {
         let vmm = try await sharedVMM()
-        let (rootfs, freshlyCloned, needsSeed) = try await instanceRootfs(for: spec)
+        // The host's seed, computed once per start: its recipe keys the clone's reuse check and is
+        // recorded after the script runs, so both see the same recipe.
+        let seed = configuration.provisioner.seed(for: spec)
+        let (rootfs, freshlyCloned, needsSeed) = try await instanceRootfs(
+            for: spec, seedRecipe: seed.recipe)
         let (iface, gateway) = try makeInterface(for: spec.name)
+        let contract = configuration.guestContract
 
         let memoryBytes = UInt64(spec.memoryGiB) * 1024 * 1024 * 1024
         // Attach a memory balloon unless the policy is disabled, so the autoballoon loop can return
-        // idle guest memory to the host (see MemoryBalloon / ContainerServiceSettings.memoryManagement).
+        // idle guest memory to the host (see MemoryBalloon / `WorkspacePolicy.memory`).
         let balloon: MemoryBalloon? =
-            ContainerServiceSettings.memoryManagement.policy.enabled ? MemoryBalloon() : nil
+            configuration.policy().memory.enabled ? MemoryBalloon() : nil
         let container: LinuxContainer
         do {
             container = try LinuxContainer(spec.name, rootfs: rootfs, vmm: vmm) { config in
@@ -761,20 +742,20 @@ public actor ContainerEngine {
                 let hydrangeaosInit = "/usr/sbin/hydrangeaos-init"
                 if spec.controlSocketHostPath != nil {
                     // When the token-proxy socket is relayed (opt-in), pass its bridge port + guest
-                    // socket to the SAME `control-bridge.js` via env — it opens a second forwarder
-                    // (loopback `proxyBridgePort` → the relayed proxy socket) alongside the control
-                    // one. The env is set inline before both the `hydrangeaos-init` exec (whose supervised
-                    // `node` inherits it) and the non-hydrangeaOS fallback `node`, so no init change is
-                    // needed. Absent when the proxy isn't relayed → the bridge opens only the control
-                    // forwarder, exactly as before.
+                    // socket to the SAME bridge program via env (the guest contract's per-socket
+                    // `bridgeEnv`) — it opens a second forwarder (loopback proxy port → the relayed
+                    // proxy socket) alongside the control one. The env is set inline before both the
+                    // `hydrangeaos-init` exec (whose supervised `node` inherits it) and the
+                    // non-hydrangeaOS fallback `node`, so no init change is needed. Absent when the
+                    // proxy isn't relayed → the bridge opens only the control forwarder, exactly as
+                    // before.
                     let proxyBridgeEnv = spec.proxySocketHostPath != nil
-                        ? "NUCLEIC_PROXY_BRIDGE_PORT=\(ContainerSpec.proxyBridgePort) "
-                            + "NUCLEIC_PROXY_BRIDGE_SOCKET=\(ContainerSpec.proxySocketGuestPath) "
+                        ? contract.proxy?.bridgeEnvPrefix ?? ""
                         : ""
                     config.process.arguments = [
                         "/bin/sh", "-c",
                         "if [ -x \(hydrangeaosInit) ]; then \(proxyBridgeEnv)HYDRANGEAOS_BRIDGE=1 exec \(hydrangeaosInit); fi; "
-                            + "(while true; do \(proxyBridgeEnv)node \(Self.controlBridgeGuestPath); sleep 1; done) & "
+                            + "(while true; do \(proxyBridgeEnv)node \(contract.controlBridgeGuestPath); sleep 1; done) & "
                             + "exec /bin/sleep infinity",
                     ]
                 } else {
@@ -798,26 +779,28 @@ public actor ContainerEngine {
                             options: mount.readOnly ? ["ro"] : []))
                 }
                 // Relay the per-container control socket in over vsock when set: the host approval
-                // server + interceptor endpoint appears in the guest at `controlSocketGuestPath`,
-                // so the agent reaches the host with no IP listener (no macOS network prompts). The
-                // host side is dialed lazily per guest connection, so the server need only be
-                // listening before the agent execs. `permissions` is left default here; the guest
-                // socket's access for the non-root agent uid is set when the bridge lands.
-                if let controlSocket = spec.controlSocketHostPath {
+                // server + interceptor endpoint appears in the guest at the contract's control
+                // guest path, so the agent reaches the host with no IP listener (no macOS network
+                // prompts). The host side is dialed lazily per guest connection, so the server need
+                // only be listening before the agent execs. `permissions` is left default here; the
+                // guest socket's access for the non-root agent uid is set when the bridge lands.
+                if let controlSocket = spec.controlSocketHostPath,
+                    let controlGuest = contract.control
+                {
                     var sockets = [
                         UnixSocketConfiguration(
                             source: URL(fileURLWithPath: controlSocket),
-                            destination: URL(fileURLWithPath: ContainerSpec.controlSocketGuestPath),
+                            destination: URL(fileURLWithPath: controlGuest.guestPath),
                             direction: .into)
                     ]
                     // Second relayed socket for the opt-in Claude token proxy (the in-guest bridge
-                    // forwards `proxyBridgePort` to it). Only when the host started a proxy for this
-                    // container; otherwise the session stays on the static token, unrelayed.
-                    if let proxySocket = spec.proxySocketHostPath {
+                    // forwards the proxy's bridge port to it). Only when the host started a proxy
+                    // for this container; otherwise the session stays on the static token, unrelayed.
+                    if let proxySocket = spec.proxySocketHostPath, let proxyGuest = contract.proxy {
                         sockets.append(
                             UnixSocketConfiguration(
                                 source: URL(fileURLWithPath: proxySocket),
-                                destination: URL(fileURLWithPath: ContainerSpec.proxySocketGuestPath),
+                                destination: URL(fileURLWithPath: proxyGuest.guestPath),
                                 direction: .into))
                     }
                     config.sockets = sockets
@@ -860,13 +843,13 @@ public actor ContainerEngine {
         syncBackgroundActivity()
         if balloon != nil { startBalloonLoopIfNeeded() }
 
-        // Seed a fresh clone, and also re-seed a reused clone whose interceptor shims an app update has
-        // superseded (`needsSeed` — see `instanceRootfs`). Seeding is idempotent (it reinstalls the
-        // shims + git safe.directory), so re-running it in place safely refreshes the instrumentation
-        // without discarding the container's accumulated working files.
+        // Seed a fresh clone, and also re-seed a reused clone whose seed an update has superseded
+        // (`needsSeed` — see `instanceRootfs`). The host's seed is idempotent (the app's reinstalls
+        // its shims + git safe.directory), so re-running it in place safely refreshes the
+        // instrumentation without discarding the container's accumulated working files.
         if needsSeed {
-            await seed(spec, in: container)
-            recordSeedRecipe(for: spec.name)
+            await self.seed(seed, in: container)
+            recordSeedRecipe(seed.recipe, for: spec.name)
         }
         if freshlyCloned {
             // The vsock control plane is mandatory for agent containers, and its in-guest half —
@@ -881,21 +864,23 @@ public actor ContainerEngine {
         return (spec.name, gateway)
     }
 
-    /// Run `argv` inside the named container as a fresh `exec`, returning a ``ProcessHandle`` whose
-    /// stdio is the guest process's stdio (over vsock). The agent process flows through this — the
-    /// backend treats it identically to a host spawn. A unique exec id is generated per call.
-    public func exec(
-        name: String, workdir: String, env: [String: String], argv: [String],
-        uid: Int? = nil, gid: Int? = nil, memoryLimitBytes: UInt64? = nil
-    ) async throws -> any ProcessHandle {
+    /// Run `exec.argv` inside the named container as a fresh `exec`, returning a ``ProcessHandle``
+    /// whose stdio is the guest process's stdio (over vsock). The agent process flows through this —
+    /// the backend treats it identically to a host spawn. A unique exec id is generated per call.
+    /// Phases are reported through ``WorkspaceExec/report(_:generation:)`` with this VM's generation;
+    /// an attributed exec is bound to its session's gate subject first. `exec.user` nil runs as root.
+    /// The engine always pipes stdin (`exec.stdin` is not consulted).
+    public func exec(_ name: String, _ exec: WorkspaceExec) async throws -> any ProcessHandle {
         guard let live = live[name] else { throw ContainerError.notRunning(name) }
 
-        var childEnv = env
-        let spawnAttemptID = childEnv.removeValue(forKey: ContainerSpawnPhaseHooks.environmentKey)
-        let childEnvironment = childEnv
+        let childEnvironment = exec.env
+        let argv = exec.argv
+        let workdir = exec.workdir
+        let uid = exec.user?.uid ?? 0
+        let gid = exec.user?.gid ?? 0
+        let memoryLimitBytes = exec.memoryLimitBytes
         let generation = live.container.generation
-        ContainerSpawnPhaseHooks.shared.report(
-            id: spawnAttemptID, phase: .reserving, generation: generation)
+        exec.report(.reserving, generation: generation)
 
         let (outStream, outCont) = AsyncThrowingStream<Data, Error>.makeStream()
         let (errStream, errCont) = AsyncThrowingStream<Data, Error>.makeStream()
@@ -909,19 +894,18 @@ public actor ContainerEngine {
             // Kernel gate (docs/HYDRANGEAOS_KERNEL_GATE.md G3): bind this exec's cgroup to its
             // session's subject before the guest creates it, so nothing the session runs goes
             // unattributed. Bounded and fail-open; a no-op on a VM that can't gate. Only session
-            // execs carry `NUCLEIC_SESSION_ID` (the hook env); Nucleic's own maintenance execs stay
-            // unbound, which the gate never checks.
-            if let sid = childEnvironment["NUCLEIC_SESSION_ID"], !sid.isEmpty {
-                await HydrangeaGateCoordinator.shared.willStartExec(
-                    container: name, execID: execID, session: SessionID(rawValue: sid))
+            // execs carry an attribution; maintenance execs stay unbound, which the gate never
+            // checks.
+            if let attribution = exec.attribution {
+                await configuration.gate?.willStartExec(
+                    container: name, execID: execID, session: attribution.sessionID)
             }
-            ContainerSpawnPhaseHooks.shared.report(
-                id: spawnAttemptID, phase: .dialing, generation: generation)
+            exec.report(.dialing, generation: generation)
             let process = try await live.container.exec(execID) { p in
                 p.arguments = argv  // argv[0] is the executable
                 p.environmentVariables = childEnvironment.map { "\($0)=\($1)" }
                 p.workingDirectory = workdir
-                p.user = ContainerizationOCI.User(uid: UInt32(uid ?? 0), gid: UInt32(gid ?? 0))
+                p.user = ContainerizationOCI.User(uid: UInt32(uid), gid: UInt32(gid))
                 // A non-root exec is the agent in its own container, and it must not hold or regain
                 // root there (docs/CONTAINER_ISOLATION.md §Agent privilege). The framework's default
                 // grants every capability — effective AND ambient, so they survive the uid drop and
@@ -930,7 +914,7 @@ public actor ContainerEngine {
                 // Drop them all, and set no_new_privs so the kernel ignores setuid bits for the
                 // whole tree: sudo/su stay inert even if a sudoers grant reappears. Root execs
                 // (seeding, scratch containers) keep the framework default.
-                if (uid ?? 0) != 0 {
+                if uid != 0 {
                     p.capabilities = Containerization.LinuxCapabilities()
                     p.noNewPrivileges = true
                 }
@@ -946,8 +930,7 @@ public actor ContainerEngine {
             try Task.checkCancellation()
             // LinuxProcess.start currently combines createProcess, three stdio connections, and
             // startProcess. Report that limitation explicitly as the coarse `starting` phase.
-            ContainerSpawnPhaseHooks.shared.report(
-                id: spawnAttemptID, phase: .starting, generation: generation)
+            exec.report(.starting, generation: generation)
             try await process.start()
             try Task.checkCancellation()
             return ContainerizedProcessHandle(
@@ -972,7 +955,12 @@ public actor ContainerEngine {
         guard live[name] != nil else { return nil }
         let handle: any ProcessHandle
         do {
-            handle = try await exec(name: name, workdir: "/", env: env, argv: argv, uid: uid, gid: gid)
+            // A maintenance exec: no attribution (never gate-bound) and no phase observers. The
+            // stdin mode `maintenance` sets is not consulted (see ``exec(_:_:)``).
+            handle = try await exec(
+                name,
+                .maintenance(
+                    argv: argv, env: env, workdir: "/", user: WorkspaceUser(uid: uid, gid: gid)))
         } catch {
             return (exitCode: -1, output: "\(error)")
         }
@@ -1015,12 +1003,12 @@ public actor ContainerEngine {
         // into a container that can't be brought back up (e.g. sending a chat after an idle stop).
         try? network?.releaseInterface(name)
         syncBackgroundActivity()
-        await HydrangeaGateCoordinator.shared.containerStopped(name)
+        await configuration.gate?.containerStopped(name)
     }
 
     /// The kernel gate transport for `name`'s current VM generation (vendored patch #21), or nil
     /// when it isn't running. Read off the lock-backed emergency registry, so it never queues on
-    /// this actor. `ContainerManager` attaches it to ``HydrangeaGateCoordinator`` on every start.
+    /// this actor. `ContainerManager` attaches it to the gate coordinator on every start.
     nonisolated func gateTransport(name: String) -> (any HydrangeaGateTransport)? {
         guard let entry = emergencyVMs.entry(name: name) else { return nil }
         return LinuxContainerGateTransport(
@@ -1040,7 +1028,7 @@ public actor ContainerEngine {
                     .userInitiatedAllowingIdleSystemSleep, .suddenTerminationDisabled,
                     .automaticTerminationDisabled,
                 ],
-                reason: "Nucleic sandbox container running")
+                reason: configuration.activityReason)
         } else if live.isEmpty, let activity = backgroundActivity {
             ProcessInfo.processInfo.endActivity(activity)
             backgroundActivity = nil
@@ -1059,7 +1047,8 @@ public actor ContainerEngine {
             return false
         }
         await stop(name: name)
-        return (try? await ensureRunning(spec)) != nil
+        let restarted: (name: String, hostGateway: String)? = try? await ensureRunning(spec)
+        return restarted != nil
     }
 
     // MARK: - Independent emergency recovery lane
@@ -1251,7 +1240,7 @@ public actor ContainerEngine {
             balloonLoop = nil
             return 0
         }
-        let policy = ContainerServiceSettings.memoryManagement.policy
+        let policy = configuration.policy().memory
         // Policy is read each pass, so it can change live. A disabled policy idle-polls so a later
         // change resumes without needing a container restart.
         guard policy.enabled else { return 30 }
@@ -1277,7 +1266,7 @@ public actor ContainerEngine {
                 usageBytes: used, reclaimableBytes: reclaimable, ceilingBytes: ceiling)
             balloon.setTarget(target, hysteresis: policy.hysteresisBytes)
         }
-        return max(1, policy.cadenceSeconds)
+        return UInt64(max(1, policy.cadenceSeconds.rounded(.up)))
     }
 
     /// Force an immediate balloon pass (the "Reclaim memory now" action), so reclamation doesn't
@@ -1308,12 +1297,15 @@ public actor ContainerEngine {
     /// control plane, so the probe works precisely when the control plane doesn't. Used by the
     /// spawn-stall watchdog to say WHICH hop is dead instead of guessing.
     public func probeControlPlane(name: String) async -> ControlPlaneProbe {
+        guard let controlPort = configuration.guestContract.control?.bridgePort else {
+            return .probeFailed("the guest contract has no control socket")
+        }
         let script = """
             const net = require('net');
             let done = false;
             const finish = (code, msg) => { if (done) return; done = true; console.log(msg); process.exit(code); };
-            const s = net.connect(\(ContainerSpec.controlBridgePort), '127.0.0.1');
-            s.on('connect', () => { s.write('GET /mcp HTTP/1.1\\r\\nHost: nucleic\\r\\nConnection: close\\r\\n\\r\\n'); });
+            const s = net.connect(\(controlPort), '127.0.0.1');
+            s.on('connect', () => { s.write('GET /mcp HTTP/1.1\\r\\nHost: \(configuration.probeHostName)\\r\\nConnection: close\\r\\n\\r\\n'); });
             s.on('data', () => finish(0, 'RESPONSIVE'));
             s.on('error', (e) => finish(2, 'REFUSED:' + (e && e.code)));
             setTimeout(() => finish(3, 'SILENT'), 3000);
@@ -1362,7 +1354,116 @@ public actor ContainerEngine {
     }
 }
 
-/// The Apple-containerization engine IS the macOS `SandboxEngine` (docs/WINDOWS_PORT.md §3.1):
-/// every requirement is an existing method above (or in the Rootfs extension) with its
-/// signature lifted verbatim into the protocol, so the conformance is empty by construction.
-extension ContainerEngine: SandboxEngine {}
+// The app's `SandboxEngine` conformance (its env-convention `exec` form) is in
+// NucleicWorkspaceProvisioner.swift.
+
+/// The engine behind the SDK's container engine protocol (C1 D1). The members here map the engine's
+/// readouts onto the SDK's twins of the app types it still returns (`ContainerResourceSample` →
+/// `WorkspaceUsageSample`, …); D2 turns the app types into typealiases of the SDK ones, and these
+/// overloads collapse into the methods above.
+extension ContainerEngine: ContainerWorkspaceEngine {
+    public nonisolated var kind: WorkspaceEngineKind { .darwinContainerization }
+
+    /// Session, control and scratch containers on Apple silicon, unbounded by policy. The kernel
+    /// gate is per container (it needs the gate kernel and a gate-capable initfs), so the engine
+    /// reports it as unavailable here and each running container reports its own status.
+    public func probe() async -> WorkspaceHostProfile {
+        let classes: [WorkspaceClass] = [.sessionContainer, .controlContainer, .scratchContainer]
+        if let reason = Self.unsupportedReason {
+            return WorkspaceHostProfile(
+                offers: [], unavailable: Dictionary(uniqueKeysWithValues: classes.map { ($0, reason) }))
+        }
+        return WorkspaceHostProfile(
+            offers: classes.map {
+                WorkspaceHostProfile.ClassOffer(
+                    workspaceClass: $0, engine: kind, nativeArchitectures: ["arm64"], capacity: nil,
+                    inUse: live.count, coverage: .containerWithShell,
+                    kernelGate: .unavailable("reported per container once it runs"))
+            })
+    }
+
+    public func reconcileDisk(keep: WorkspaceKeepSet) async {
+        await reconcileDisk(keepNames: keep.names, keepPrefixes: keep.prefixes)
+    }
+
+    /// Stop every live container, keeping each clone on disk.
+    public func stopAllForRelocation() async {
+        for name in Array(live.keys).sorted() {
+            await stop(name: name)
+        }
+    }
+
+    /// No pre-container gateway: vmnet allocates one per container. (Implemented here because
+    /// both container engine protocols default it.)
+    public func sessionHostGateway() async throws -> String? { nil }
+
+    public func ensureRunning(_ spec: ContainerSpec) async throws -> WorkspaceStarted {
+        let started: (name: String, hostGateway: String) = try await ensureRunning(spec)
+        return WorkspaceStarted(
+            name: started.name, hostGateway: started.hostGateway,
+            generation: emergencyGeneration(name: started.name)?.generation ?? 0)
+    }
+
+    public func runCapturing(
+        name: String, argv: [String], env: [String: String], user: WorkspaceUser
+    ) async -> (exitCode: Int32, output: String)? {
+        await runCapturing(name: name, argv: argv, env: env, uid: user.uid, gid: user.gid)
+    }
+
+    public func sampleResourceUsage(name: String) async -> WorkspaceUsageSample? {
+        let sample: ContainerResourceSample? = await sampleResourceUsage(name: name)
+        return sample.map {
+            WorkspaceUsageSample(
+                cpuPercent: $0.cpuPercent, memoryUsedBytes: $0.memoryUsedBytes,
+                memoryTotalBytes: $0.memoryTotalBytes, ioBytes: $0.ioBytes)
+        }
+    }
+
+    public func currentDownloadProgress() async -> WorkspaceDownloadProgress? {
+        let progress: ContainerDownloadProgress? = currentDownloadProgress()
+        return progress.map {
+            let phase: WorkspaceDownloadProgress.Phase
+            switch $0.phase {
+            case .kernel: phase = .kernel
+            case .initfs: phase = .initfs
+            case .image: phase = .image
+            case .unpack: phase = .unpack
+            }
+            return WorkspaceDownloadProgress(
+                phase: phase, receivedBytes: $0.receivedBytes, totalBytes: $0.totalBytes)
+        }
+    }
+
+    public func probeControlPlane(name: String) async -> WorkspaceControlPlaneProbe {
+        let probe: ControlPlaneProbe = await probeControlPlane(name: name)
+        switch probe {
+        case .responsive: return .responsive
+        case .bridgeUnreachable(let detail): return .bridgeUnreachable(detail)
+        case .unresponsive: return .unresponsive
+        case .probeFailed(let detail): return .probeFailed(detail)
+        }
+    }
+
+    public func diagnoseKill(name: String) async -> WorkspaceExitDiagnosis {
+        let diagnosis: ContainerKillDiagnosis = await diagnoseKill(name: name)
+        return WorkspaceExitDiagnosis(
+            running: diagnosis.containerRunning, probeUnanswered: diagnosis.probeUnanswered,
+            oomKills: diagnosis.oomKills,
+            sample: diagnosis.sample.map {
+                WorkspaceResourceSample(
+                    memoryUsedBytes: $0.memoryUsedBytes, memoryTotalBytes: $0.memoryTotalBytes)
+            })
+    }
+
+    public func checkDefaultImageUpdate() async -> WorkspaceImageUpdateStatus {
+        let status: ImageUpdateStatus = await checkDefaultImageUpdate()
+        switch status {
+        case .idle: return .idle
+        case .checking: return .checking
+        case .upToDate: return .upToDate
+        case .updateAvailable: return .updateAvailable
+        case .notInstalled: return .notInstalled
+        case .unknown(let reason): return .unknown(reason)
+        }
+    }
+}

@@ -776,6 +776,41 @@ public enum ContainerServiceSettings {
     public static var hostExecAutoApprove: Bool {
         hostExecEnabled && defaults.bool(forKey: hostExecAutoApproveKey)
     }
+
+    // MARK: - Workspace policy (C1 W4)
+
+    /// These settings as the SDK's `WorkspacePolicy`, the value the container manager and engine
+    /// read instead of this store (hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md §1.7). Built
+    /// fresh on every call from the live store, so a settings change reaches the next decision
+    /// exactly as the direct reads it replaces did. Fields these settings don't own (VM capacity and
+    /// lifecycle, scratch retention) keep the SDK defaults until their slice maps them (D3).
+    public static func workspacePolicy() -> WorkspacePolicy {
+        var policy = WorkspacePolicy()
+        policy.lifecycle.defaultIdleTimeout = TimeInterval(ProjectSandbox.defaultIdleTimeoutSeconds)
+        policy.resources.sizes[.sessionContainer] = WorkspacePolicy.Resources.Size(
+            cpus: sessionContainerCPUs, memoryGiB: sessionContainerMemoryGiB)
+        policy.resources.sizes[.controlContainer] = WorkspacePolicy.Resources.Size(
+            cpus: controlContainerCPUs, memoryGiB: controlContainerMemoryGiB)
+        let perSessionGiB = controlPerSessionMemoryGiB
+        policy.resources.perExecMemoryCapBytes =
+            perSessionGiB > 0 ? UInt64(perSessionGiB) * 1024 * 1024 * 1024 : nil
+        policy.memory = workspaceMemoryReclaim(memoryManagement)
+        policy.images.autoCheckUpdates = autoCheckImageUpdates
+        policy.gate.mode = WorkspaceGateMode(rawValue: kernelGateMode.rawValue) ?? .observe
+        return policy
+    }
+
+    /// A memory-management level's balloon parameters as the policy's `MemoryReclaim`, field for
+    /// field from ``MemoryManagementLevel/policy``, so the engine's target math is unchanged.
+    public static func workspaceMemoryReclaim(_ level: MemoryManagementLevel)
+        -> WorkspacePolicy.MemoryReclaim
+    {
+        let balloon = level.policy
+        return WorkspacePolicy.MemoryReclaim(
+            enabled: balloon.enabled, headroom: balloon.headroom, reserveBytes: balloon.reserveBytes,
+            floorBytes: balloon.floorBytes, cadenceSeconds: TimeInterval(balloon.cadenceSeconds),
+            hysteresisBytes: balloon.hysteresisBytes)
+    }
 }
 
 /// Which guest a *general* (OS-agnostic) computer-use task should default to when both the Linux and

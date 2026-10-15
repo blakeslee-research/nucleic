@@ -17,7 +17,9 @@ public struct WorkspaceArtifacts: Sendable, Equatable {
     public var vmStorageRoot: URL
     /// A local kernel file to boot instead of pulling ``kernel`` (a developer override).
     public var kernelOverride: URL?
-    /// Reuse a cached kernel even when its provenance does not match ``kernel``.
+    /// When the kernel pull fails and nothing is cached, fall back to a kernel already on this
+    /// machine (one bundled with the host, or another local container runtime's). The fallback is
+    /// recorded as a stand-in, so the next start retries the pull.
     public var reuseLocalKernel: Bool
 
     public init(
