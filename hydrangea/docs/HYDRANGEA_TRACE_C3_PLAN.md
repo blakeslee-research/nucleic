@@ -322,8 +322,15 @@ side effects, so they must be told apart.
 
 - **Recording the pid.** The host records the exec's guest pid when the CLI starts, in an
   `environment` event (`agentPid`), using `LinuxProcess.pid`.
-  - **UNVERIFIED:** whether that pid is the init-ns tgid the kernel reports. Task A3 checks this
-    first.
+  - **Verified (A3, 2026-10-14, by reading the vendored source):** `LinuxProcess.pid` is the
+    init-namespace tgid the kernel reports. A session exec runs under vminitd's `ManagedProcess`:
+    `vmexec` writes its own pid back over the sync pipe, vminitd (which runs in the VM's init pid
+    namespace) adds that pid to the exec's cgroup and returns it from `StartProcess`, which is what
+    `LinuxProcess.start()` stores. The gate record's `pid` is `task_tgid_nr(current)` in the same
+    namespace. Two caveats: `vmexec` then `exec`s the target, so the pid is the CLI's only when
+    the CLI is the exec's own argv (a wrapper shell would make it the wrapper's, and the CLI a
+    child that carries `unknown`); and pids are per VM generation, so the node drops a session's
+    pid when its run finishes. **Not yet checked on a real container** (A3's accept test).
 - **Marking events.** Events from that pid get `process.role = agentRuntime`. They stay in the
   trace but are excluded from the network and outside-worktree evidence in §4.3.
 - **The blind spot.** Tools that run inside the CLI process (Claude's `WebFetch` and `WebSearch`)
@@ -1349,6 +1356,42 @@ observable at any moment.
   - a write to the agent home is reported in observe mode, on a real container in the macOS VM with
     `-nucleic6` pinned locally;
   - the agent's own connects carry `agentRuntime`.
+- **[~] Landed 2026-10-14 (uncommitted), except the real-container acceptance and the exec call.**
+  As built:
+  - **Roots.** `plan(…, sharedRoots:)`: a session container's roots are the members' worktrees and
+    git dirs plus the provider's `sharedRoots` (the app passes the descriptor's writable mounts,
+    only while the trace records). A mount a kept root already covers is skipped. Members' roots are
+    never displaced; past the 64-root cap the broadest mounts go first and are named in
+    `HydrangeaGatePlan.droppedRoots` (not pushed). Scratch boxes are unchanged. With no
+    `sharedRoots` the plan is identical to before (existing goldens untouched).
+  - **Credential rules.** `plan(…, credentialPaths:)` adds `HydrangeaGateRule.report(path:)`
+    (subject 0, read, `enforce: false`) in every mode including `enforce`, never in `off`; a
+    scratch box keeps only paths under its mounts; locks are capped first so report rules are
+    never truncated. The app lists the agent home's credential files (`.credentials.json`,
+    `.codex/auth.json`, `.nucleic-git-credentials`, `.netrc`, `.aws/credentials`,
+    `.config/gh/hosts.yml`, private key names under `.ssh`, …) per session.
+  - **Providers.** `HydrangeaGateProviders` gains defaulted `credentialPaths`, `sharedRoots` and
+    `environmentChanged`. The coordinator calls the last after a push when the gate state, mode,
+    roots, dropped roots, credential-rule count or member set changed (not for a changed subject
+    count), as `HydrangeaGateEnvironmentChange`.
+  - **Environment observations.** `AppStore.feedHydrangeaTrace(environmentChange:)` sends one
+    `environment` per member session: coverage `shellCommands`+kernel facets (+`credentialReads`
+    when rules exist; `fileWrites` removed when roots were dropped; shell-only when the gate is
+    unavailable, off or failing; no shell facet in a scratch box), roots classified as
+    worktree/gitDir/sharedMount against that member. No DTO changed, so the trace fixtures are
+    untouched. `hostServices` is still empty (host-service connects read as private-network).
+  - **agentPid.** `AppStore.feedHydrangeaTrace(agentExec:container:pid:)` records the CLI's pid
+    (see §2.5; **the C1 exec site must call it with `LinuxProcess.pid` after the process starts**).
+    The node keeps pids per container and session (a shared container serves several CLIs), keys
+    layouts per session and environment (a host shell no longer replaces a container's roots), and
+    forgets a session's pid at `runFinished`. Summaries and step flags now leave `agentRuntime`
+    events out of `outsideWorktreeWrite` and `credentialRead` as well as `networkReach`, since the
+    CLI's transcript writes and own login read would otherwise flag every step.
+  - **Open.** Until the exec call lands the CLI's own writes/reads flag (a conservative false
+    positive). A write to the agent home on a real container with `-nucleic6`, and the agent's
+    own connects carrying `agentRuntime`, are unchecked.
+  - **Tests.** Projection (`HydrangeaGateEvidenceProjectionTests`, 7), environment feed
+    (`TraceIngestEnvironmentTests`, 2), summarizer (1), node (2).
 
 **A4. The trace timeline viewer.**
 - Depends on N5 and A1.
@@ -1360,6 +1403,58 @@ observable at any moment.
   - checked through `mac_vm_computer` on a seeded session, the timeline shows steps, flags, gaps and
     coverage;
   - `nashViewer` panel layouts persisted before the change still load.
+- **[~] Built 2026-10-14 (uncommitted); not yet accepted on a seeded session.** Darwin: root
+  `swift build --build-tests` and `NUCLEIC_CHANNEL=dev swift build --product nucleic-local` clean;
+  `TraceViewerModelTests` (26) and `TraceIngestWiring` (16) pass, 42 tests in 2 suites. In the macOS
+  VM (no Claude login, so no agent steps) the Trace tab was checked off (the empty state with the
+  `defaults write … hydrangeaTraceEnabled -bool YES` command) and on (header "Complete — this Mac is
+  recording the session", coverage line, the dual-read banner, a Turn with no steps yet). Steps,
+  flags, gaps and coverage chips were **not** seen on screen: that needs a session with real
+  steps, which the VM could not produce. Where it differs from the scope above:
+  - **Files.** The pure model is `NucleicCore/Trace/TraceViewerModel.swift`; the SwiftUI is
+    `NucleicApp/Panels/Trace/` (`TraceTimelineView`, `TraceTimelineRows`, `TraceTimelineController`),
+    not one `Panels/TraceTimelineView.swift`. `AppStore.traceViewerSource` (a read-only
+    `TraceViewerSource` over `node.trace`) is added in `AppStore+HydrangeaNode.swift`.
+  - **Entry point.** The Hydrashell Viewer panel (`HydrashellViewerPanel`) gets an Events | Trace
+    switch above its controls. It is shown only when the panel is not pinned to one environment
+    (the VM Monitor's copies stay Events) and defaults to Events. Nothing in `PanelKind`,
+    `PanelLayout` or `PanelChrome` changed, so the persisted `"nashViewer"` kind and every saved
+    layout load unchanged. The switch itself is `@State`, not persisted.
+  - **`ShellViewProducer` is untouched.** The remote live view still reads the ring; sourcing it from
+    `tail` waits for B5's `HydrangeaTraceTail` frame. The viewer reads this Mac's trace only.
+  - **Shape.** Header (completeness line, per-environment coverage chips, counts), then per turn a
+    spine of steps (`step N · tool`, flags as badges, the index's per-kind counts, open or closed)
+    with bands between them: before the first step, between step N and the next, outside any turn,
+    and imported history with no step clock. Events show as rows under their step with kind, verdict,
+    environment and attribution badges (`late`, `overlaps 1, 2`, `shared identity`, `lineage`,
+    `runtime`, `imported`). Gaps are drawn from `page.gaps` and the events together (deduplicated by
+    cursor), as dashed orange rows that no filter hides. Steps stay in the spine under any filter and
+    count the rows the filter hid and the indexed events older than what is loaded. Step numbers are
+    A4's 0-based indices, shown verbatim, as B7 reads them.
+  - **Loading.** `liveEvents` is taken first, then the newest 1,000 events (`order: .descending`),
+    then live batches are merged by cursor in `TraceEventLedger`, which also drops the oldest past
+    5,000 events and pages older ones on demand ("Load older events"). The overview is refreshed at
+    most every 2 s while batches arrive.
+  - **States.** Off (`Configuration.traceEnabled` false): says the trace is off by default while in
+    development and shows `defaults write <bundle id> hydrangeaTraceEnabled -bool YES` (dev builds),
+    with a copy button. Also: no chat open, node not started, project key missing on this Mac
+    (`keyMissing`), read failed, and "nothing recorded yet".
+  - **Dual-read.** While `overview.legacyImportComplete` is false the timeline adds a banner and a
+    "From the shell log" band of the Shell Viewer's own rows (the `nash_event`-backed ring) beneath
+    the trace's. Once true the band disappears.
+  - **API gaps found (SDK untouched; worked around in the model).**
+    - `HydrangeaTraceOverview` has no public initializer, so tests cannot build one; the model copies
+      its fields into `TraceViewerOverview`.
+    - `liveEvents` is actor-isolated, so a source seam must be `async` to subscribe.
+    - No per-step event query for a viewer that wants one step's slice cheaply across a long session:
+      the viewer filters the loaded ledger instead (`stepSlice` would re-fold the whole session per
+      call). A step older than the loaded window shows its indexed count as "n more in older
+      history".
+    - `steps()`/`overview` give `counts` but not the `agentStep` `isError` flag; the model reads it
+      from the loaded `toolResult` marker, so a failed tool in an unloaded window is not marked.
+  - **For A5/A6.** Nothing to change in the viewer. A DNS-joined connect renders its hostname as the
+    row title and `name exactAnswer` in the detail; a broker `credentialRead` shows `via broker`. Both
+    already render from the existing bodies once they are ingested.
 
 **A5. DNS wiring.**
 - Depends on G1, A1, and the owner's `-nucleic7` publish.

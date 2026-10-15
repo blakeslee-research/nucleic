@@ -207,7 +207,7 @@ test and the sudden-death drill on a real drill mesh remain.
 | Item | Size | Status |
 |---|---|---|
 | A1 `HydrangeaRuntime` port | M | done 2026-10-09 |
-| A2 Backends become plugins | XL | in progress (P0–P5 done; P6 launch wiring waits for C1) |
+| A2 Backends become plugins | XL | in progress (P0–P5 and P7 done; P6 launch wiring waits for C1) |
 | A3 Approvals and session control in the SDK | M | todo |
 | A4 Step boundaries | M | landed 2026-10-09 (adapters behind default-off flags) |
 | A5 Resume from a step | M (XL with fallback) | landed (behind flags; B2 turns on after a real-CLI e2e) |
@@ -295,6 +295,17 @@ wiring (backends launching through `host.workspaces`) waits for C1's workspace m
 split) is independent but not yet scheduled
 ([HYDRANGEA_PLUGINS_A2_PLAN.md §5.4](HYDRANGEA_PLUGINS_A2_PLAN.md#54-progress)).
 
+*2026-10-14 (P7, the policy split, uncommitted).* `ShellLexer`, `ShellCommandSummary` and
+`GitCommandSummary` moved verbatim into `HydrangeaRuntime/Policy`. The SDK gained `GenericRiskClassifier`
+(the shared tools and the `Bash` command classifier) and `ToolRiskTable` (a host's tool risks as data). The
+app's `RiskClassifier` keeps its API as a thin composition: the Obsidian rows and their approval text stay
+app-side. `NucleicApprovalPolicyAdapter` composes the two behind `host.approvalPolicy`. The backends'
+`classify` sites ask the host's policy, and their path lookups use the SDK classifier. A golden of the
+pre-move verdicts (risk, title, detail and paths over 1,178 tool calls, Obsidian included) is unchanged
+after the move. Purity stays at 178/8 with no hits in the moved code. Titles and details still have no
+port; P9 needs one before the backends move
+([HYDRANGEA_PLUGINS_A2_PLAN.md §5.4](HYDRANGEA_PLUGINS_A2_PLAN.md#54-progress)).
+
 **A3 Approvals and session control in the SDK.** Move the approval pipeline and
 interrupt/skip/monitor controls behind the port, so a headless host runs complete sessions.
 
@@ -343,7 +354,7 @@ the flags on after a real-CLI Darwin end-to-end.
 | B2 Live moves v1: step-boundary handoff | L | landed (behind the step-boundary flags; real-CLI e2e pending) |
 | B3 Evacuation E4 | M | landed in the SDK behind `auto` (off by default); inbound refusal by a departing host and the app's "Automatic evacuation" toggle landed 2026-10-13; open: host feeds (shutdown, logout), the Darwin bridge adapter in the app, the cooperative handover verb, hardware and drill-mesh runs |
 | B4 Failover control plane and detection tiers | L | in progress (both tiers pass their drills 2026-10-13; sub-second tier wired live 2026-10-13; open: app activation port, F4 thresholds, native-resume gate) |
-| B5 Live state streaming | L | waves 1–3 landed (uncommitted); wave 4 (app) todo |
+| B5 Live state streaming | L | waves 1–3 and wave 4's B6 slice landed (uncommitted); L1, app root lanes, rolling checkpoints, picker, iOS, doc todo |
 | B6 Warm standby | L | todo |
 | B7 Redo policy | M | todo |
 | B8 Phone copy cache | M | blocked (D3 Phase 12) |
@@ -591,6 +602,24 @@ is now a promotable copy of the session.
   path out, B4's miss tolerance is unchanged, and B6 adds a second-path confirmation before
   promotion. `standby-has-live-lane` is judged by the new `standbyLive` and `standbyCoverage` terms.
 
+*2026-10-14 (wave 4's B6-facing slice landed, uncommitted;
+[HYDRANGEA_CONVERGENCE_B5_PLAN.md §7](HYDRANGEA_CONVERGENCE_B5_PLAN.md#wave-4-the-app-macos-vm)).*
+What B6 promotes from is now in place.
+- Lanes live beside the worktrees, at `<worktreeBase>/.lanes/<session>`, so promotion is a rename.
+  No app sweeper deletes unknown worktree directories; `WorktreeManager.reconcile` skips `.lanes/`.
+- Transcripts reach the standby within a 50 ms window of an append: a synchronous tap on the
+  server's event fan-out, which costs a set lookup for any session no standby streams.
+- A head another writer pushes follows its project at once; the 2 s poll is the floor. The eager
+  head offer needed no code: a local head is already broadcast at once to every connected client.
+- The app streams Claude's native JSONL. A Codex checkpoint's rollout length now gates its fence
+  and cuts the placed copy.
+- Drills: `promotion-from-lane`, `-claude` and `-subsecond`, with `promotedFromLane`,
+  `withinMilliseconds` and the workload `standby`. The designated standby is promoted (34 s after
+  the crash, the relay's 30 s ping linger plus the 3 s standby debounce; 0.3 s on the wired path),
+  and adopts its lane rolled back to step 4 (Codex) or at its tip (Claude).
+- Still open: L1, root lanes in the app, rolling checkpoints from the controller, the picker UI,
+  iOS/smoke, and the phase-6 document.
+
 **B6 Warm standby.** A standby is chosen per session by the scorer: an always-on or AC host that
 holds the project, preferring a different failure domain and lower RTT. It holds the worktree lane,
 transcript, latest checkpoint and a prepared workspace image, and keeps a pre-spawned backend
@@ -614,9 +643,9 @@ last-resort source. Needs SDK Phase 12 (iOS consuming the SDK) and an iOS `xcode
 
 | Item | Size | Status |
 |---|---|---|
-| C1 Workspace engines into the SDK | XL | in progress (plan APPROVED 2026-10-14; W1 model and W2 word gate landed, uncommitted; next W4/D1/D3 seams in the app, M1, K1) |
+| C1 Workspace engines into the SDK | XL | in progress (plan APPROVED 2026-10-14; W1 model and W2 word gate landed; W4 and D1 container seams built, uncommitted, Darwin green, real-container e2e an owner step; next W5/D2 moves, D3 VM seams, M1, K1) |
 | C2 Kernel gate G3 | M | in progress |
-| C3 Trace model | L | in progress (T1–T3, N1–N6, A1, A2 landed 2026-10-14, N2–N4 committed; open: A3 gate roots/credential rules, A4 viewer, A5 DNS wiring, A6 broker reads, G1 vminitd patch #22; recording stays off by default until the viewer lands) |
+| C3 Trace model | L | in progress (T1–T3, N1–N6, A1, A2 landed 2026-10-14, N2–N4 committed; A4 viewer built 2026-10-14, awaiting acceptance on a seeded session; open: A3 gate roots/credential rules, A5 DNS wiring, A6 broker reads, G1 vminitd patch #22; recording stays off by default, now gated on the viewer's acceptance) |
 | C4 Coverage of every host type | L | todo |
 | C5 Cross-host workspace leases | L, then XL | blocked (B5 lanes for worktree visibility) |
 | C6 Research: bespoke process checkpoints | research | todo |
@@ -667,6 +696,25 @@ What landed:
 
 Found: the deployed initfs tag `vminit:…-nucleicN` also trips the stem, so SDK pins wait for a neutral
 initfs tag (owner, §7.1).
+
+*2026-10-14 (W4 and D1 built, uncommitted).* The container seams are in place in the app, with no
+file moved and no intended behaviour change:
+- **W4.** `ContainerManager` takes a `WorkspaceNaming`, a policy provider, a `WorkspaceHostDelegate`
+  and a `WorkspaceProvisioner`. Every product value moved to `ContainerManager+Product.swift`, and
+  `ContainerServiceSettings.workspacePolicy()` builds the policy. A NucleicCore golden pins every
+  container and VM name byte for byte, for every build channel.
+- **D1.** `ContainerEngine(configuration:)` reads no product state and conforms to
+  `ContainerWorkspaceEngine`. `NucleicWorkspaceProvisioner` holds the seed, the git/gh shims and
+  cloudflared; the seed recipe string is unchanged, so no clone is reseeded. Exec attribution and
+  phase reports are typed fields; the env conventions are mapped at the app's `SandboxEngine`
+  boundary.
+
+The SDK leg is green (HydrangeaWorkspacesTests 32, with HydrangeaRuntimeTests 131; purity unchanged
+at 178/8; convergence 549/0). On Darwin the root `--build-tests` build and `nucleic-local` are green,
+and the container suites ran 193 tests: the 7 golden tests pass, and the one failure is the known
+pre-existing `sandboxBuildGuidanceSaysSwiftUnavailableWithoutHostExec`. The real-container e2e
+(`container-spike`) got through the kernel, initfs and image pulls and the rootfs clone, then
+stopped at VM boot: the macOS VM has no nested virtualization. That leg is still an owner step.
 
 **C2 Kernel gate G3** ([HYDRANGEAOS_KERNEL_GATE](../../docs/HYDRANGEAOS_KERNEL_GATE.md)). Host
 subscription to `GateEvents`; lock projection from `HydrangeaLockManager.setLockEventHandler` into
@@ -737,6 +785,19 @@ default until the query surface and the trace viewer land; replication of other 
 regardless; the `hydrangeaTraceEnabled` default turns recording on for dogfood. The SDK side is
 green on Linux and the `NucleicCore` side (A1, A2) builds and passes its tests on macOS. Open: A3 (gate projection for evidence), A4 (the viewer), A5, A6, and
 G1.
+
+*2026-10-14 (A4, the trace viewer, built, uncommitted).* The Hydrashell Viewer panel has an
+Events | Trace switch (Events by default, hidden on the VM Monitor's pinned copies; the saved
+`nashViewer` panel kind and layouts are untouched). Trace reads `node.trace` through a read-only
+`AppStore.traceViewerSource` and draws, per turn, a spine of steps with their tool, flags and
+per-kind counts, the events under each step with kind, verdict, environment and attribution badges,
+the bands before the first step, between steps and outside any turn, gaps as gaps, and
+completeness and per-environment coverage at the top. It takes the live stream first, then the
+newest history, and merges them by cursor. While the `nash_event` import is incomplete it adds the
+Shell Viewer's own rows; with the trace off it says so and names the `hydrangeaTraceEnabled`
+default. The presentation model is pure (`NucleicCore/Trace/TraceViewerModel.swift`, 26 tests); the
+root build, `nucleic-local` and the model and wiring tests pass on macOS. Open: acceptance on a
+seeded session with real steps (the VM had no agent login), A3, A5, A6, G1.
 
 **C4 Coverage of every host type.**
 - **Linux:** KVM microVMs. Without KVM, offer to install hydrangeaOS as the host OS; otherwise run

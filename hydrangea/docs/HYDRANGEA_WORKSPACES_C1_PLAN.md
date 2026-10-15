@@ -552,6 +552,76 @@ surface) is generic and moves with the engine; the exact split line is drawn in 
 | `ControlContainerEntry`, `AgentCLIUpdateResult` (`ControlPanel.swift`) | Control panel rows | stay app-side, built from `WorkspaceInventoryEntry` |
 | `containerHealthLog` (`os.Logger`) | logging | the portable logging pattern |
 
+**As built (W4 and D1, 2026-10-14, uncommitted).** Seams in place, no file moved, no behaviour
+change intended; the 1,749-line manager was wrapped, not restructured.
+
+Validation:
+- SDK leg (Linux): HydrangeaWorkspacesTests 32 (4 new in `WorkspaceSeamTests`), 131 with
+  HydrangeaRuntimeTests; purity 178/8 with zero workspace hits; convergence 549/0.
+- macOS VM: the root `swift build --build-tests` and `NUCLEIC_CHANNEL=dev … nucleic-local` are
+  green. The container suites (`Container|Sandbox|Reclamation|NetworkRecovery|Naming|Provision|
+  HydrangeaGateKernelCache`) ran 193 tests with one failure, the known pre-existing
+  `sandboxBuildGuidanceSaysSwiftUnavailableWithoutHostExec`. `ContainerNamingGoldenTests` passed
+  7/7.
+- Real-container e2e (`container-spike`, signed): it got through the kernel and initfs pulls from
+  the configured pins, the image pull, the unpack and the clone, then failed at VM boot with
+  `VZErrorDomain 2` because the VM leg has no nested virtualization (`kern.hv_support = 0`). The
+  e2e is an owner step on a physical Mac (§8.1).
+
+- **Manager (W4).** `ContainerManager.init(engine:naming:policy:delegate:provisioner:)`. Every name
+  the actor derives comes from `naming` (`WorkspaceNaming`); `policy` is a provider,
+  `@Sendable () -> WorkspacePolicy`, read at each decision (the per-exec cap in shared containers,
+  the fallback idle timeout), because the app's settings are read live today; `WorkspaceHost` (D5)
+  supplies its current value the same way. `onSharedContainerRemoved` became
+  `WorkspaceHostDelegate.sharedWorkspaceRemoved(_:)`. The cloudflared memo became a generic
+  per-logical-name set of settled `WorkspaceProvisioner.onReady` steps, cleared where the old memo
+  was. Two internal primitives replace private-state access from the product file:
+  `sharedControlInventory()` and `beginMaintenance(_:)`/`endMaintenance(_:)`.
+- **Product file (W4).** `ContainerManager+Product.swift` holds `WorkspaceNaming.nucleic`, the
+  channel suffix, every name static as a shim over it, `controlTypeLabel`, the logger declaration
+  (subsystem `com.nucleic`), the app's `init(engine:onSharedContainerRemoved:)` (unchanged call
+  sites; tests untouched), `controlContainers()`, `pruneUnusedImages(projectImages:)` and
+  `updateAgentCLIs()`. It is `#if !os(Linux)`, matching where `ContainerManager.swift` compiles.
+- **Policy builder (W4).** `ContainerServiceSettings.workspacePolicy()` maps the session and control
+  sizes, `controlPerSessionMemoryGiB` (0 → `nil`), the memory level (field for field from
+  `BalloonPolicy`), `autoCheckImageUpdates` and `kernelGateMode`. VM fields keep SDK defaults until D3.
+- **Engine (D1).** `ContainerEngine(configuration:)`, with `Configuration` nested in the engine (it
+  moves with it in D2): artifacts, naming (disk GC's `owns`), guest contract, provisioner, registry
+  credentials, policy provider, gate, `activityReason`, `probeHostName`. The app's value is
+  `.nucleic(storageRoot:)`; `ContainerEngine(storageRoot:)` stays as an app shim, so
+  `NucleicHeadless`, tests and `container-spike` are unchanged. The engine conforms to
+  `ContainerWorkspaceEngine` through overloads that map its app-typed readouts onto the SDK twins;
+  D2's typealiases collapse them. Its native exec is `exec(_:_: WorkspaceExec)`; the app's
+  env-convention `exec(name:workdir:env:argv:uid:gid:memoryLimitBytes:)` and the `SandboxEngine`
+  conformance moved to `NucleicWorkspaceProvisioner.swift`, where `NucleicExecConventions` turns
+  `NUCLEIC_SESSION_ID` into `attribution` and the spawn-attempt key into `onPhaseReport`.
+- **Provisioner (D1).** `NucleicWorkspaceProvisioner` holds the seed script and the git/gh shim
+  sources (moved verbatim), `seedRecipe` (6) and `seedRecipeStamp` (`6`, `6+legacyShell`), and the
+  cloudflared ready step. The engine computes the seed once per start, keys clone reuse on its
+  recipe and records it after seeding, so the recipe string is unchanged and no clone is reseeded.
+- **Port shapes that differ from the table above.** `WorkspaceRegistryCredentials` is
+  `credential(for reference:) -> WorkspaceRegistryCredential?`, synchronous and by reference (the
+  owner-segment username fallback needs the reference, and pulls ask synchronously). The gate is
+  injected as `WorkspaceExecGate` (`willStartExec`, `containerStopped`); the app's coordinator
+  conforms and `.nucleic` passes `.shared` until D6. `WorkspaceExec` gained `onPhaseReport`
+  (`WorkspaceExecPhaseReport`: phase plus engine generation, which the emergency-replacement quorum
+  matches on) and the phase `.starting`; `ContainerSpawnPhaseHooks.phaseObserver(attemptID:)`
+  subscribes to it. `RelayedSocket` gained `bridgeEnv` (rendered sorted, so the init command's bytes
+  are today's). `WorkspacePolicy.MemoryReclaim` gained the balloon target math.
+- **Deferred to D2 (found in D1).** The `ContainerSpec` reshape (`relayedSockets`, `extensions`,
+  `role`) touches every spec builder outside D1's scope; the engine maps the two host-path fields
+  onto the contract's `control`/`proxy` sockets meanwhile. Product strings still in the engine
+  file: the kernel-pull error hints (`NUCLEIC_KERNEL_PATH`, "Settings → Git access") and doc
+  comments; D2 makes the hints host-supplied before the purity lint sees the file.
+- **What W5 inherits.** `ContainerManager.swift` names no product literal, setting or label, but
+  still names app types: `HydrangeaGateCoordinator.shared` (attach and status; W3/D6),
+  `engine as? ContainerEngine` for the emergency lane and gate transport, `ContainerResourceSample`,
+  `ContainerKillDiagnosis`, `ContainerDownloadProgress`, `ImageUpdateStatus`,
+  `MaterializedContainerEntry`, the D2/D4 recovery types (`ContainerRestartOutcome`,
+  `ContainerTurnActivityRecord`, `SpawnAttemptPhaseTimeoutEvents`, …) and `withCancellingTimeout`.
+  W5 moves or aliases them, and switches the manager from `SandboxEngine` to
+  `ContainerWorkspaceEngine` calls.
+
 ### 2.3 VM entanglements, by symbol
 
 | Symbol | Port after C1 |
@@ -842,6 +912,24 @@ QEMU tests are added to `os/kernel/test/gate_test.c`:
 - a writer outside the cgroup is rejected with EPERM;
 - with the parameter unset, every non-PID-1 writer is rejected, as today.
 
+**As built (K1, 2026-10-14; uncommitted, not published).** `hg_caller_may_write()` in
+`hydrangeaos_gate.c` replaces `hg_caller_is_init()` at all seven gated sites (events open, rules and
+subjects read/write, roots write, mode write; `roots` read stays any-root as before). The cgroup
+test builds the caller's default-hierarchy path with `cgroup_path_ns(…, &init_cgroup_ns)` and
+matches it componentwise (`/hgw/sub` is under `/hgw`, `/hgwx` is not). It runs before `capable()`,
+so callers outside the cgroup leave no capability audit record. The parameter is stored
+`__ro_after_init`. A value that is not absolute, is `/` itself, is 256 bytes or longer, or has an
+empty, `.` or `..` component is ignored with a warning, and the gate stays PID-1-only. Trailing
+`/` are trimmed. Without the parameter the code path is the old one plus one `hg_writer_len`
+test, and the boot log is unchanged; with it, one extra `writer cgroup … may drive the control
+plane` line. `run-qemu.sh` now boots twice: the original cmdline (the 21 cases plus the unset case,
+23 checks), then `hydrangeaos_gate.writer=/hgw` (the three set cases plus "PID 1 still writes", 7
+checks). `BOOTS=default` keeps the old single boot. Each case drives every gated node from a forked
+uid-0 child, and the result must be all-succeed or all-`EPERM`. The no-capability child drops only
+`CAP_MAC_ADMIN` with `capset`, so the capability is the only thing that differs. 30/30 passed
+under QEMU TCG (no `/dev/kvm` in the scratch container or the Linux VM) on 6.18.15-hydrangeaos26.07
+built by `build.sh`.
+
 This replaces the earlier idea of a writer identity handed over by PID 1. On a host OS, PID 1 is
 systemd, which cannot write securityfs on the daemon's behalf, and a hand-over at runtime would be a
 race that a boot parameter does not have.
@@ -978,7 +1066,10 @@ way".
 - **Product provisioning:** `NucleicWorkspaceProvisioner` (git/gh shims, the command tracer,
   hydrashell policy, agent lockdown, cloudflared), `updateAgentCLIs`, and `NucleicMacOSBaseHost`
   (the macOS base build's branding, settings, keychain and UI, §2.3.1; the pipeline itself is SDK
-  code).
+  code). As built (W4, D1): `Container/NucleicWorkspaceProvisioner.swift` (with the registry
+  credentials, the exec conventions, the guest contract and `ContainerEngine.Configuration.nucleic`)
+  and `Container/ContainerManager+Product.swift` (names, labels, `updateAgentCLIs`,
+  `pruneUnusedImages`).
 - **The MCP approval server** until D1, behind `WorkspaceEndpointBinder`.
 
 ---
@@ -1135,9 +1226,9 @@ touch one file, the row names the region, and §8.3 orders them.
 | **W2b** | **The import allowlist** (§1.9) | `tools/hydrangea-purity/{check.py,test_check.py,README.md}` | `python3 -m pytest tools/hydrangea-purity`; SDK leg | S |
 | **M1** | **MDM module into the SDK.** Capture the golden corpus first (`hydrangea/fixtures/macos-base/v1/`, the MDM half: CA subjects, enrollment profile, file names, at a fixed clock with a fixed CA). Then `NucleicMDM` → `HydrangeaWorkspacesMDM`: its literals become `MacOSBaseImageBranding` fields and the defaults are removed. `MacOSBaseImageBranding`, `MacOSBaseImageHostPort` and `MacOSBaseBuildOptions` land in `HydrangeaWorkspaces/VM/MacOSBase/`. The app's `NucleicMDM` becomes a shim that re-exports the module and holds `MacOSBaseImageBranding.nucleic` | `hydrangea/Sources/HydrangeaWorkspacesMDM/**`, `hydrangea/Sources/HydrangeaWorkspaces/VM/MacOSBase/**`, `hydrangea/Tests/HydrangeaWorkspacesMDMTests/**`, `hydrangea/fixtures/macos-base/**` (new); `hydrangea/Package.swift` (target only); `Sources/NucleicMDM/**` (reduced to the shim); root `Package.swift` (the `NucleicMDM` target lines only) | SDK leg (the portable MDM tests, golden corpus); macOS VM: `NucleicMDMTests`, `mdm-spike` build | M |
 | **W3** | **Gate core into the SDK.** Projection and coordinator move; the app keeps a `static let` coordinator it constructs until D6 removes it. Mode via policy. Waits for C3 A1 (which edits these files) | `HydrangeaWorkspaces/Gate/**` (new); `Sources/NucleicCore/Container/HydrangeaGate{Projection,Coordinator}.swift` (become typealiases plus the app's instance) | SDK leg (the pure projection tests ported); macOS VM: the 19 `HydrangeaGate*` tests | M |
-| **W4** | **Container policy seams in place.** In the app, without moving: `ContainerManager` takes `WorkspaceNaming`, `WorkspacePolicy` and a delegate; cloudflared and `updateAgentCLIs` move into an app extension; `os.Logger` → the portable logging pattern | `Sources/NucleicCore/Container/ContainerManager.swift`; `…/ContainerManager+Product.swift` (new); `Sources/NucleicCore/Project.swift` (only `ContainerServiceSettings`: a policy builder) | macOS VM: container suites, real-container e2e | M |
+| **W4** ✅ | **Container policy seams in place** (built 2026-10-14, uncommitted; as built in §2.2). In the app, without moving: `ContainerManager` takes `WorkspaceNaming`, `WorkspacePolicy` and a delegate; cloudflared and `updateAgentCLIs` move into an app extension; `os.Logger` → the portable logging pattern | `Sources/NucleicCore/Container/ContainerManager.swift`; `…/ContainerManager+Product.swift` (new); `Sources/NucleicCore/Project.swift` (only `ContainerServiceSettings`: a policy builder); `Tests/NucleicCoreTests/ContainerNamingGoldenTests.swift` (new) | macOS VM: container suites, the naming golden, real-container e2e | M |
 | **W5** | **Move the container manager.** `ContainerManager` → `ContainerWorkspaceManager` (move and rename); `ContainerControlPlane` → `WorkspaceControlPlane` over the binder; the app conforms `NucleicToolEndpoint` to `WorkspaceEndpointBinder`; `LinuxSupport.swift`'s container stub deleted | `HydrangeaWorkspaces/Container/**`; `Sources/NucleicCore/Container/{ContainerManager,ContainerControlPlane}.swift` (removed/aliased); `Sources/NucleicCore/LinuxSupport.swift` (container half only); `Sources/NucleicCore/Runtime/NucleicToolEndpoint*.swift` (binder conformance only) | SDK leg: fake-engine manager suites ported; macOS VM full; Linux app build (`nucleicd`) | L |
-| **D1** | **Container engine seams in place.** `ContainerEngine(configuration:)` with artifacts, registry credentials, provisioner, guest contract, gate injection, exec attribution and `onPhase`. The app's provisioner holds today's scripts | `Sources/NucleicCore/Container/ContainerEngine{,+Rootfs}.swift`; `…/NucleicWorkspaceProvisioner.swift` (new); `Sources/NucleicCore/Claude/ClaudeCodeBackend.swift` (only `ContainerSpawnPhaseHooks` → `onPhase`); `NucleicApp.swift`/`NucleicHeadless.swift` (engine construction lines only) | macOS VM: container suites; e2e; the seed-recipe pin test | L |
+| **D1** ✅ | **Container engine seams in place** (built 2026-10-14, uncommitted; as built in §2.2). `ContainerEngine(configuration:)` with artifacts, registry credentials, provisioner, guest contract, gate injection, exec attribution and `onPhase`. The app's provisioner holds today's scripts | `Sources/NucleicCore/Container/ContainerEngine{,+Rootfs}.swift`; `…/NucleicWorkspaceProvisioner.swift` (new); `Sources/NucleicCore/Claude/ClaudeCodeBackend.swift` (only `ContainerSpawnPhaseHooks` → `onPhase`); `NucleicApp.swift`/`NucleicHeadless.swift` (engine construction lines only; headless unchanged, it keeps the `ContainerEngine(storageRoot:)` app shim) | macOS VM: container suites; e2e; the seed-recipe pin test (in the naming golden) | L |
 | **D2** | **Move the container engine.** `HydrangeaWorkspacesDarwin` target; engine, process handle, balloon, OCI helper and gate transport move; the SDK path-depends on `third_party/containerization` | `HydrangeaWorkspacesDarwin/Container/**`, `/Gate/**` (new); `hydrangea/Package.swift` (dependency and target); app `Container/*` (removed/aliased) | macOS VM: `swift build` in `hydrangea/` and the app; container suites; e2e. SDK Linux leg still green | M |
 | **D3** | **VM seams in place.** `MacVMEngine`/`MacVMManager` take `WorkspacePolicy`, `WorkspaceArtifacts`, `VMGuestCredentials` and a `VMBaseImageProvisioner`. The engine exposes the narrow `VMBaseMaintenance` surface the base pipeline needs (boot a maintenance instance, exec into it, capture and drive its surface), so M2 can turn the pipeline's `extension MacVMEngine` files into a separate type | `Sources/NucleicCore/MacVM/{MacVMEngine,MacVMEngine+Base,+Readiness,+HostPaths,+ShellDrain,+LinuxBase,+LinuxConfig,+LinuxProvision,+LinuxArtifactCache,MacVMManager,MacVMSpec,MacVMExecChannel,MacVMAgentClient,MacVMBackgroundLog,MacVMSurface}.swift` (no file leaves the app yet); `Sources/NucleicCore/Project.swift` (only `MacVMSettings`: value builders) | macOS VM: `MacVM*` suites; `mac_vm_exec` and `linux_vm_exec` e2e; a Linux guest base rebuild | L |
 | **M2** | **Base pipeline seams in place.** Capture the rest of the golden corpus first (provisioner scripts, the package installer, the quiet-notification plist, consent-grant targets). The pipeline files become `MacOSBaseImageBuilder` (implements `VMBaseImageProvisioner` for `.macOS`) over `VMBaseMaintenance`, and read only `MacOSBaseImageBranding`, `MacOSBaseImageHostPort` and `MacOSBaseBuildOptions`. The app gains `NucleicMacOSBaseHost` | `Sources/NucleicCore/MacVM/{MacVMEngine+MDM,+MDMDiagnostics,+MDMPolicyPass,+ConsentGrant,+PolicyGrants,+QuietNotifications,+InstallApps,+InstallPackages,+Computer,+ComputerAgent,+GitCredentials,+Provision,+Provision27,+Reprovision,MacVMPackage}.swift`; `Sources/NucleicCore/MacVM/NucleicMacOSBaseHost.swift` (new) | macOS VM: `MacVM*` suites, golden corpus byte-equal, a full macOS base build and re-enrol on the VM leg or the owner's Mac | L |
@@ -1152,7 +1243,7 @@ touch one file, the row names the region, and §8.3 orders them.
 | **L1** | **Linux: the cloud-hypervisor VMM.** `CloudHypervisorVirtualMachineManager`/`Instance` (hybrid vsock, `virtiofsd`, API client) | `HydrangeaWorkspacesLinux/CloudHypervisor/**` (new); `hydrangea/Package.swift` (target only) | Linux scratch: API payload and vsock-handshake tests against a fake socket. **Owner or a nested-KVM VM:** boot | L |
 | **L2** | **Linux: the microVM engine.** `MicroVMContainerEngine` sharing the rootfs, seed and exec helpers extracted from the Darwin engine; TAP and bridge setup | `HydrangeaWorkspacesLinux/Container/**` (new); `HydrangeaWorkspaces/Container/RootfsSupport/**` (helpers extracted from D2's files, which change only by calling them) | Linux scratch: the helpers; **KVM leg:** a session turn, gate events in `observe` | L |
 | **L3** | **Linux: probe and fallbacks.** The §4.3 ladder; the `HostKernelContainerEngine` slot (reports `.unavailable` until K2); shell-only reporting into the profile | `HydrangeaWorkspacesLinux/Probe/**` (new) | Linux scratch: probe tests with a fake `/dev/kvm` and a fake kernel identity | S |
-| **K1** | **Gate writer rule** (§4.3.1). The `hydrangeaos_gate.writer=` boot parameter and `hg_caller_may_write()`; the ABI README; four QEMU cases | `hydrangea/os/kernel/hydrangeaos_gate/{hydrangeaos_gate.c,README.md}`; `hydrangea/os/kernel/test/gate_test.c` (new cases); `docs/HYDRANGEAOS_KERNEL_GATE.md` (a dated note) | Linux scratch: kernel build, `run-qemu.sh` (existing 21 cases plus the new 4) | M |
+| **K1** | **Gate writer rule** (§4.3.1). The `hydrangeaos_gate.writer=` boot parameter and `hg_caller_may_write()`; the ABI README; four QEMU cases | `hydrangea/os/kernel/hydrangeaos_gate/{hydrangeaos_gate.c,README.md}`; `hydrangea/os/kernel/test/gate_test.c` (new cases); `docs/HYDRANGEAOS_KERNEL_GATE.md` (a dated note); `hydrangea/os/kernel/test/run-qemu.sh` (two boots) | Linux scratch: kernel build, `run-qemu.sh` (existing 21 cases plus the new 4). **Built 2026-10-14, uncommitted:** 30/30 checks (23 on the default boot, 7 on the `writer=/hgw` boot) pass under QEMU TCG; no publish and no pin bump (§4.3.1 as built) | M |
 | **K2** | **Rung 2: host-kernel engine.** `HostKernelContainerEngine` over `crun` and `HostKernelGateTransport` over the host's securityfs; the probe's rung-2 branch | `HydrangeaWorkspacesLinux/HostKernel/**` (new); `HydrangeaWorkspacesLinux/Probe/**` (the rung-2 branch only) | Linux scratch: transport against a fake securityfs directory. QEMU: the K1 kernel booted as a host with `hydrangead` in the named cgroup runs a session turn with gate events in `observe` | L |
 | **X1** | **Cleanup.** Remove typealiases and deprecated accessors with no callers | the app's compat files only | macOS VM full; SDK leg | S |
 
