@@ -38,6 +38,28 @@
 > - **Open:** decision 5 keeps automatic failover opt-in. The platform plan proposes turning it
 >   on for standby-covered sessions; that is not yet decided.
 
+> **B6 note (2026-10-15, uncommitted): warm standby built; automatic failover still opt-in.**
+> Plan and as-built record:
+> [HYDRANGEA_WARM_STANDBY_B6_PLAN.md](../hydrangea/docs/HYDRANGEA_WARM_STANDBY_B6_PLAN.md).
+> - **Election.** Each owner elects a standby per live session (`HydrangeaStandbyElection`): a
+>   peer on a live direct path, on AC or always on, holding the project and its lane key, not
+>   strained or departing. The "Standby Mac" pins it when it qualifies; then the incumbent; then
+>   another failure domain, lower RTT, always on, lower load, device ID. The owner stamps it on
+>   `SessionSummary.standbyDeviceID`, and a host follows a lane when that names it. A project
+>   that opts out of resuscitation gets no standby.
+> - **Second-path confirmation** (owner decision 2026-10-14). A silent qualified path no longer
+>   promotes by itself. Within 1 s the winner asks the relay every 250 ms; an absence promotes at
+>   once. Otherwise the silence must outlast the general tier's debounce (3 s with a standby, 45 s
+>   without) before promotion. A dead host's relay socket lingers until the relay's ping timeout,
+>   so a power-loss death on a wired path now promotes in about 3.3 s rather than 0.3 s.
+> - **`.lane` code source.** §6.3's worktree restore tries the standby's lane first. Claude keeps
+>   the tip (no rollback until the F4 follow-up spike passes); Codex rolls back to its last
+>   checkpoint. The native file is placed from the lane's verified copy. The adoption is committed
+>   on activation and put back on any failure. `HydrangeaSessionResuscitator.codeSource(of:)`
+>   records lane, shards or remote.
+> - **Still open:** B7's redo policy (re-run unless the trace shows network or outside-worktree
+>   writes); pre-spawned backends and the prepared workspace image; the default for decision 5.
+
 > **Status (2026-10-12): fence and manual reconstruction built; B4 general-tier node control
 > plane implemented.** `HydrangeaResuscitationMonitor` owns detection and election on the injected
 > clock and drives the resuscitator through an atomic activation port. Automatic failover stays

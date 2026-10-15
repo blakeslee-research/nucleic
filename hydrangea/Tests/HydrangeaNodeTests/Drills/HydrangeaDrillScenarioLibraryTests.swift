@@ -74,7 +74,9 @@ import HydrangeaProtocol
         }
     }
 
-    @Test(arguments: ["lan-blip-false-positive", "sub-second-path-takeover"])
+    @Test(arguments: [
+        "lan-blip-false-positive", "sub-second-path-takeover", "wired-cut-needs-confirmation",
+    ])
     func theSubSecondTierPassesThePathScenarios(name: String) async throws {
         let report = try await HydrangeaDrillNodeRunner.run(
             Library.load(name), options: DrillRunOptions())
@@ -82,15 +84,17 @@ import HydrangeaProtocol
         #expect(report.results.allSatisfy { $0.outcome.isPass })
     }
 
-    @Test func theSubSecondTakeoverLandsWellInsideItsBudget() async throws {
+    @Test func theSubSecondTakeoverWaitsForConfirmationThenLandsInsideItsBudget() async throws {
         let report = try await HydrangeaDrillNodeRunner.run(
             Library.load("sub-second-path-takeover"), options: DrillRunOptions())
         let crash = try #require(report.events.first { $0.kind == "crash" })
         let claim = try #require(report.events.first {
             $0.kind == HydrangeaDrillEventKind.ownerChanged.rawValue
         })
-        // Three silent 100 ms heartbeat slots after the crash, no jitter, no relay probe.
-        #expect(abs((claim.at - crash.at) - 0.3) < 0.01, "\(claim.at - crash.at)")
+        // Three silent 100 ms heartbeat slots make the subject suspect; the relay keeps the dead
+        // host's socket, so no second path confirms it inside the 1 s window, and the claim lands
+        // when the 3 s standby debounce from the suspicion runs out (B6).
+        #expect(abs((claim.at - crash.at) - 3.3) < 0.01, "\(claim.at - crash.at)")
         #expect(claim.role == "refuge-1")
     }
 
@@ -169,20 +173,38 @@ import HydrangeaProtocol
         #expect(!report.safetyHolds)
     }
 
-    @Test func aDetectorThatTripsOnTheLANBlipFailsAndTheFenceSettlesIt() async throws {
+    /// Before B6 a detector that trips on one missed slot took the session on this blip (the
+    /// fence then settled the double owner). The second-path confirmation stops it: the relay
+    /// still sees the subject, so the eager suspicion waits out the debounce and the path heals.
+    @Test func anEagerDetectorNoLongerTakesTheLANBlipBecauseNothingConfirmsIt() async throws {
         var eager = DrillRunOptions()
         eager.subSecond.missTolerance = 1
         let report = try await HydrangeaDrillNodeRunner.run(
             Library.load("lan-blip-false-positive"), options: eager)
+        #expect(report.passed, "\(failures(report, .safety) + failures(report, .liveness))")
+        #expect(!report.events.contains { $0.kind == HydrangeaDrillEventKind.ownerChanged.rawValue })
+    }
+
+    /// A cut longer than the debounce, with the subject alive in its relay room, still fails over
+    /// (owner decision 2026-10-14: a cut on a qualifying path is a failover once confirmation has
+    /// had its chance); the fence then settles the double owner (decision 7).
+    @Test func aCutOutlastingTheDebounceStillFailsOverAndTheFenceSettlesIt() async throws {
+        var scenario = try Library.load("wired-cut-needs-confirmation")
+        scenario.timeline = scenario.timeline.map { step in
+            guard case .fault(let fault) = step.action, fault.kind == .heal else { return step }
+            var healed = step
+            healed.at = 9
+            return healed
+        }
+        let report = try await HydrangeaDrillNodeRunner.run(scenario)
         let noTakeover = try #require(report.results(.liveness).first {
             $0.expectation.kind == .noTakeover
         })
         #expect(noTakeover.outcome.isFailure)
-        // The subject was still running, so two hosts held the session until the path healed;
-        // then the fence made the original step down (decision 7).
-        #expect(report.results(.safety).contains {
-            $0.expectation.kind == .exactlyOneOwner && $0.outcome.isFailure
+        let claim = try #require(report.events.first {
+            $0.kind == HydrangeaDrillEventKind.ownerChanged.rawValue
         })
+        #expect(abs(claim.at - 8.3) < 0.01, "\(claim.at)")
         #expect(report.events.contains { $0.role == "subject" && $0.kind == "steppedDown" })
     }
 

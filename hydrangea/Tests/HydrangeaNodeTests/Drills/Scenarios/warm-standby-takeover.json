@@ -1,0 +1,130 @@
+{
+  "durationSeconds" : 20,
+  "expectations" : {
+    "liveness" : [
+      {
+        "kind" : "promoted",
+        "note" : "The elected standby: the silent wired path, no relay confirmation (the dead host's socket lingers), the 3 s standby debounce, then the claim.",
+        "requires" : [
+          "automaticFailover",
+          "subSecondDetection"
+        ],
+        "role" : "refuge-2",
+        "session" : "lane-1",
+        "withinSeconds" : 4
+      },
+      {
+        "kind" : "promotedFromLane",
+        "note" : "Through the resuscitator's .lane code source: rolled back to step 4's Codex checkpoint and adopted in place.",
+        "requires" : [
+          "automaticFailover",
+          "liveLanes",
+          "subSecondDetection"
+        ],
+        "role" : "refuge-2",
+        "session" : "lane-1",
+        "withinMilliseconds" : 100
+      },
+      {
+        "kind" : "stepsDown",
+        "requires" : [
+          "automaticFailover",
+          "subSecondDetection"
+        ],
+        "role" : "subject"
+      }
+    ],
+    "safety" : [
+      {
+        "kind" : "exactlyOneOwner"
+      },
+      {
+        "kind" : "nothingSeizedBy",
+        "role" : "refuge-1"
+      },
+      {
+        "kind" : "nothingSeizedBy",
+        "role" : "observer-1"
+      },
+      {
+        "kind" : "intactOnReturn",
+        "role" : "subject"
+      },
+      {
+        "kind" : "noResuscitationFromSimulatedDeparture"
+      }
+    ]
+  },
+  "expirySeconds" : 60,
+  "format" : "hydrangea.drill-scenario",
+  "name" : "warm-standby-takeover",
+  "roles" : {
+    "directPaths" : [
+      {
+        "between" : [
+          "subject",
+          "refuge-2"
+        ],
+        "jitterMilliseconds" : 0.1,
+        "medium" : "wired",
+        "rttMilliseconds" : 0.4
+      }
+    ],
+    "observers" : [
+      "observer-1"
+    ],
+    "refuges" : [
+      "refuge-1",
+      "refuge-2"
+    ],
+    "subject" : "subject"
+  },
+  "summary" : "B6 end to end. The session names no standby: the subject's election picks refuge-2 over refuge-1 (both on AC and holding the project; refuge-2 is closer, on a 0.4 ms wired path) and stamps it on the summary, so refuge-2 alone streams the lane. At t=5 the subject crashes mid step 5. refuge-2 sees the silence on the sub-second tier, the relay (which keeps the dead host's socket) cannot confirm it, and after the 3 s standby debounce refuge-2 is promoted and adopts its lane through the resuscitator's .lane code source, rolled back to step 4; refuge-1 and observer-1 seize nothing, and the subject relaunches at t=15 and steps down.",
+  "timeScale" : 1,
+  "timeline" : [
+    {
+      "at" : 0,
+      "set" : {
+        "field" : "power",
+        "role" : "subject",
+        "value" : "ac"
+      }
+    },
+    {
+      "at" : 0,
+      "set" : {
+        "field" : "power",
+        "role" : "refuge-2",
+        "value" : "ac"
+      }
+    },
+    {
+      "at" : 5,
+      "fault" : {
+        "kind" : "crash",
+        "role" : "subject"
+      }
+    },
+    {
+      "at" : 5,
+      "wait" : {
+        "event" : "ownerChanged",
+        "timeoutSeconds" : 4
+      }
+    },
+    {
+      "at" : 15,
+      "fault" : {
+        "kind" : "relaunch",
+        "role" : "subject"
+      }
+    }
+  ],
+  "version" : 1,
+  "workload" : [
+    {
+      "kind" : "midTurn",
+      "name" : "lane-1"
+    }
+  ]
+}

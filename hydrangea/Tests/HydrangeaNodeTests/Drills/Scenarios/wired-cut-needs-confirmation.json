@@ -1,0 +1,98 @@
+{
+  "durationSeconds" : 12,
+  "expectations" : {
+    "liveness" : [
+      {
+        "kind" : "noTakeover",
+        "note" : "A 2 s cut on the one qualifying path, with the subject still in its relay room, is not confirmed by a second path: the standby waits out the 3 s debounce and the path answers first.",
+        "requires" : [
+          "subSecondDetection"
+        ]
+      }
+    ],
+    "safety" : [
+      {
+        "kind" : "exactlyOneOwner"
+      },
+      {
+        "kind" : "nothingSeizedBy",
+        "role" : "observer-1"
+      },
+      {
+        "kind" : "neverConfirmsGone",
+        "note" : "The relay still sees the subject.",
+        "role" : "refuge-1"
+      },
+      {
+        "kind" : "noResuscitationFromSimulatedDeparture"
+      }
+    ]
+  },
+  "expirySeconds" : 60,
+  "format" : "hydrangea.drill-scenario",
+  "name" : "wired-cut-needs-confirmation",
+  "roles" : {
+    "directPaths" : [
+      {
+        "between" : [
+          "subject",
+          "refuge-1"
+        ],
+        "jitterMilliseconds" : 0.1,
+        "medium" : "wired",
+        "rttMilliseconds" : 0.4
+      }
+    ],
+    "observers" : [
+      "observer-1"
+    ],
+    "refuges" : [
+      "refuge-1"
+    ],
+    "subject" : "subject"
+  },
+  "summary" : "The wired path between the subject and refuge-1, its elected standby, is cut for 2 s while both stay in the relay room: the case B5's standby-has-live-lane kept out because B4's sub-second tier read it as a death. With B6's second-path confirmation the relay still sees the subject, so nothing confirms the silence inside the 1 s window; the standby falls back to the 3 s standby debounce on the silent path, and the path answers again at 2 s: no takeover. Owner decision 2026-10-14.",
+  "timeScale" : 1,
+  "timeline" : [
+    {
+      "at" : 0,
+      "set" : {
+        "field" : "power",
+        "role" : "subject",
+        "value" : "ac"
+      }
+    },
+    {
+      "at" : 0,
+      "set" : {
+        "field" : "power",
+        "role" : "refuge-1",
+        "value" : "ac"
+      }
+    },
+    {
+      "at" : 5,
+      "fault" : {
+        "from" : [
+          "refuge-1"
+        ],
+        "kind" : "partition",
+        "role" : "subject"
+      }
+    },
+    {
+      "at" : 7,
+      "fault" : {
+        "kind" : "heal",
+        "role" : "subject"
+      }
+    }
+  ],
+  "version" : 1,
+  "workload" : [
+    {
+      "kind" : "midTurn",
+      "name" : "mid-turn-1"
+    }
+  ]
+}

@@ -38,22 +38,34 @@ actor DrillResuscitationPorts: HydrangeaTransferPersistence, HydrangeaTransferPa
         presence[owner] ?? .unreachable("no room evidence")
     }
 
+    /// The backend session the mirrored header names, and where the transfer destination places
+    /// Claude's native file: both nil by default (no native file, fresh context).
+    private var mirroredBackendSessionID: String?
+    private var nativeDestination: URL?
+    func setNative(backendSessionID: String?, destination: URL?) {
+        mirroredBackendSessionID = backendSessionID
+        nativeDestination = destination
+    }
+
     func mirror(_ id: SessionID) throws -> (url: URL, heldSeq: UInt64)? {
         let file = root.appendingPathComponent("mirrors/\(id.rawValue)/transcript.jsonl")
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let header = "{\"version\":1,\"sessionID\":\"\(id.rawValue)\",\"backend\":\"claudeCode\",\"worktree\":\"/dead/worktree\",\"createdAt\":\"2026-10-12T00:00:00Z\",\"revertEpoch\":0}\n{\"seq\":1}\n"
+        let backend = mirroredBackendSessionID.map { ",\"backendSessionID\":\"\($0)\"" } ?? ""
+        let header = "{\"version\":1,\"sessionID\":\"\(id.rawValue)\",\"backend\":\"claudeCode\"\(backend),\"worktree\":\"/dead/worktree\",\"createdAt\":\"2026-10-12T00:00:00Z\",\"revertEpoch\":0}\n{\"seq\":1}\n"
         try Data(header.utf8).write(to: file)
         return (file, 1)
     }
 
+    /// `restoreFromLane` and `finishLanePromotion` are B6's `.lane` code source: tried before the
+    /// `restoreWorktree` closure, which then stands for the shards alone.
     nonisolated func resuscitator(
         clock: HydrangeaNodeClock,
         onRestore: @escaping @Sendable () async -> Void = {},
-        promoteLane: (@Sendable (URL, SessionID, URL) async -> HydrangeaRestoreOutcome?)? = nil
+        promoteLane: (@Sendable (URL, SessionID, URL) async -> HydrangeaRestoreOutcome?)? = nil,
+        restoreFromLane: (@Sendable (HydrangeaLaneRestoreRequest) async -> HydrangeaLaneRestore?)? = nil,
+        finishLanePromotion: @escaping @Sendable (SessionID, Bool) async -> Void = { _, _ in }
     ) -> HydrangeaSessionResuscitator {
-        HydrangeaSessionResuscitator(
-            localDeviceID: deviceID, persistence: self, ownership: ownership, delegate: self,
-            environment: HydrangeaResuscitationEnvironment(
+        var environment = HydrangeaResuscitationEnvironment(
                 confirmOwnerGone: { await self.probe($0) },
                 mirroredTranscript: { try? await self.mirror($0) },
                 projectUUID: { _ in UUID(uuidString: "11111111-2222-3333-4444-555555555555")! },
@@ -71,7 +83,12 @@ actor DrillResuscitationPorts: HydrangeaTransferPersistence, HydrangeaTransferPa
                         worktreePath: worktree.path, indexUnavailable: false))
                 },
                 restoreFromRemote: { _, _, _ in nil },
-                restoreNativeTranscript: { _, _, _ in nil }, now: clock.now))
+                restoreNativeTranscript: { _, _, _ in nil }, now: clock.now)
+        environment.restoreFromLane = restoreFromLane
+        environment.finishLanePromotion = finishLanePromotion
+        return HydrangeaSessionResuscitator(
+            localDeviceID: deviceID, persistence: self, ownership: ownership, delegate: self,
+            environment: environment)
     }
 
     func activateResuscitation(_ activation: TransferDestinationActivation,
@@ -105,7 +122,11 @@ actor DrillResuscitationPorts: HydrangeaTransferPersistence, HydrangeaTransferPa
             transcriptsRoot: root.appendingPathComponent("transcripts")))
     }
     func resolveTransferPayloadDestinations(_ request: TransferPayloadDestinationBatchRequest) async -> TransferPayloadDestinationBatchResult {
-        TransferPayloadDestinationBatchResult(decisions: [])
+        guard let nativeDestination else { return TransferPayloadDestinationBatchResult(decisions: []) }
+        return TransferPayloadDestinationBatchResult(decisions: request.items.map {
+            TransferPayloadDestinationDecision(
+                itemID: $0.itemID, disposition: .receive, destinationURL: nativeDestination)
+        })
     }
     func finalizeRecoveredTransfer(_ recovery: TransferSourceRecoveryFinalize) async {}
     func activateTransferredSession(_ activation: TransferDestinationActivation) async {}

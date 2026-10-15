@@ -221,8 +221,11 @@ struct LaneTestMesh {
         committed: Bool = false, branch: String = "nucleic/lane-chat",
         keys: [UInt64: HydrangeaLaneKey] = [1: key],
         standbyKeys: [UInt64: HydrangeaLaneKey]? = nil,
-        transcriptTap: HydrangeaLaneTranscriptTap? = nil
+        transcriptTap: HydrangeaLaneTranscriptTap? = nil,
+        pin: String? = standbyID, elected: String? = nil
     ) async throws -> LaneTestMesh {
+        // `pin` is both hosts' "Standby Mac" (B5); `elected` is the standby the owner's election
+        // stamped on the session (B6), which its worktree and the standby's ledger then name.
         let container = (NSTemporaryDirectory() as NSString)
             .appendingPathComponent("lanes-\(UUID().uuidString)")
         let worktree = (container as NSString).appendingPathComponent("worktree")
@@ -253,12 +256,12 @@ struct LaneTestMesh {
         ownerDelegate.setWorktree(
             HydrangeaSessionWorktree(
                 sessionID: session, path: worktree, branch: branch, projectUUID: projectUUID,
-                ownerGeneration: 1),
+                ownerGeneration: 1, standbyDeviceID: elected),
             for: session)
         let standbyDelegate = LaneTestDelegate()
         standbyDelegate.setCandidates([HydrangeaStandbyCandidate(
             sessionID: session, ownerDeviceID: ownerID, ownerGeneration: 1, complete: true,
-            projectUUID: projectUUID, branch: branch)])
+            projectUUID: projectUUID, branch: branch, standbyDeviceID: elected)])
         if let standbyRepo {
             standbyDelegate.setProjects([HydrangeaConvergenceProject(
                 projectID: "p", name: "Project", projectUUID: projectUUID, rootPath: standbyRepo)])
@@ -275,7 +278,7 @@ struct LaneTestMesh {
             var environment = HydrangeaNodeLanesEnvironment(
                 clock: clock.nodeClock, delegate: delegate,
                 localDeviceID: { local },
-                standbyDeviceID: { standbyID },
+                standbyDeviceID: { pin },
                 laneKey: { _, generation in
                     generation.map { held[$0] } ?? held[held.keys.max() ?? 1]
                 },

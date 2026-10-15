@@ -108,9 +108,13 @@ public extension HydrangeaNode {
         /// default.
         public var evacuation: HydrangeaEvacuationPolicy
         /// The "Standby Mac" (B5 §5.4): the device that stands by for the sessions this host can
-        /// see. Nil, the default, designates none and is omitted when encoded. The host it names
-        /// publishes `standbyCoverage`; every observer reads it as the designated standby.
+        /// see. Nil, the default, designates none and is omitted when encoded. Since B6 it pins the
+        /// owner's per-session election (`standbyElection`) whenever it qualifies, and stands in
+        /// for a session the election has not run for.
         public var standbyDeviceID: String? = nil
+        /// The owner's per-session warm standby election (B6). On by default; omitted when encoded
+        /// while it equals the default.
+        public var standbyElection = HydrangeaStandbyElectionPolicy()
         /// The trace (C3, hydrangea/docs/HYDRANGEA_TRACE_C3_PLAN.md §3.7–3.8): ingest, production
         /// and the legacy import. Off by default, and omitted when encoded while off. Replicating
         /// other hosts' trace chains does not depend on it.
@@ -154,6 +158,7 @@ public extension HydrangeaNode {
             case subSecondDetection
             case evacuation
             case standbyDeviceID
+            case standbyElection
             case traceEnabled
         }
 
@@ -179,6 +184,9 @@ public extension HydrangeaNode {
             }
             if evacuation != .init() { try container.encode(evacuation, forKey: .evacuation) }
             try container.encodeIfPresent(standbyDeviceID, forKey: .standbyDeviceID)
+            if standbyElection != .init() {
+                try container.encode(standbyElection, forKey: .standbyElection)
+            }
             if traceEnabled { try container.encode(true, forKey: .traceEnabled) }
         }
 
@@ -210,6 +218,8 @@ public extension HydrangeaNode {
                 HydrangeaEvacuationPolicy.self, forKey: .evacuation) ?? .init()
             self.standbyDeviceID = try container.decodeIfPresent(
                 String.self, forKey: .standbyDeviceID)
+            self.standbyElection = try container.decodeIfPresent(
+                HydrangeaStandbyElectionPolicy.self, forKey: .standbyElection) ?? .init()
             self.traceEnabled =
                 try container.decodeIfPresent(Bool.self, forKey: .traceEnabled) ?? false
         }

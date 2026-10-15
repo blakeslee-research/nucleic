@@ -34,8 +34,9 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
         #endif
     }
 
-    /// Every peer session this Mac's ledger could rebuild, and whether its copy is complete now
-    /// (the same eligibility a manual Resuscitate checks).
+    /// Every peer session this Mac's ledger could rebuild, whether its copy is complete now (the
+    /// same eligibility a manual Resuscitate checks), and the standby its owner last named, which
+    /// is what tells this Mac to follow its lane (B6).
     public func standbyCandidates() async -> [HydrangeaStandbyCandidate] {
         var result: [HydrangeaStandbyCandidate] = []
         for candidate in (resuscitationCandidates ?? [:]).values {
@@ -48,9 +49,37 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
                 complete: eligibility == .eligible,
                 projectUUID: UUID(uuidString: projectID)
                     ?? HydrangeaService.derivedUUID(fromLegacyID: projectID),
-                branch: candidate.summary.branch.isEmpty ? nil : candidate.summary.branch))
+                branch: candidate.summary.branch.isEmpty ? nil : candidate.summary.branch,
+                standbyDeviceID: candidate.summary.standbyDeviceID))
         }
         return result
+    }
+
+    /// The chats this Mac owns that get a warm standby (B6): every live one durability captures,
+    /// except in a project that opts out of resuscitation (decision 5's per-project opt-out).
+    public func standbySessions() async -> [HydrangeaStandbySession] {
+        let local = localProjectIDsByUUID()
+        return await hydrangeaCapturableSessionInputs().compactMap { input in
+            guard let projectID = local[input.project.uuid],
+                !projectOptsOutOfResuscitation(projectID)
+            else { return nil }
+            return HydrangeaStandbySession(
+                sessionID: SessionID(rawValue: input.sessionID), projectID: projectID.rawValue,
+                projectUUID: input.project.uuid, ownerGeneration: input.ownerGeneration)
+        }
+    }
+
+    /// The node's election moved these chats' standbys: republish their rows, so the new standby
+    /// reads its name on the summary and starts following, and the old one lets go.
+    public func standbyAssignmentsChanged(_ sessions: [SessionID]) async {
+        for id in sessions { broadcastSessionFacetChange(id) }
+    }
+
+    /// Each local project's Hydrangea namespace, to the project.
+    private func localProjectIDsByUUID() -> [UUID: ProjectID] {
+        Dictionary(
+            projects.map { (convergenceProject($0, bindings: []).projectUUID, $0.id) },
+            uniquingKeysWith: { first, _ in first })
     }
 
     /// A live chat worktree this Mac owns, as its lane serves it to the standby (B5 §4.1): the same
@@ -60,12 +89,15 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
         guard let input = await hydrangeaCapturableSessionInputs()
             .first(where: { $0.sessionID == id.rawValue })
         else { return nil }
+        let optedOut = localProjectIDsByUUID()[input.project.uuid]
+            .map(projectOptsOutOfResuscitation) ?? false
         return HydrangeaSessionWorktree(
             sessionID: id, path: input.worktreePath, branch: input.branch,
             projectUUID: input.project.uuid, ownerGeneration: input.ownerGeneration,
             standbyDeviceID: Self.publishedStandbyDeviceID(
-                configured: hydrangeaStandbyDeviceID,
-                localDeviceID: hydrangeaOwnerDeviceIDProvider.value(), movedAway: false))
+                elected: hydrangeaNode.map { $0.electedStandby(for: id) } ?? hydrangeaStandbyDeviceID,
+                localDeviceID: hydrangeaOwnerDeviceIDProvider.value(), movedAway: false,
+                optedOut: optedOut))
     }
 
     /// Where this Mac keeps its standby lane of a peer's chat (B5 §3.4): `<worktree base>/.lanes/
@@ -99,40 +131,54 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
 
     /// `SessionSummary.standbyDeviceID` (B5 §5.2): the owner's own statement of its standby, so
     /// every observer, and the resuscitation ledger after the owner dies, reads one designation.
-    /// It is this Mac's "Standby Mac", and nil whenever that is unset, is this Mac itself, or the
-    /// session has moved away: a nil key is not encoded, so every summary without a standby is
-    /// byte-identical to before.
+    /// Since B6 it is the node's per-session election (`HydrangeaNode.electedStandby(for:)`,
+    /// the "Standby Mac" pinning it), and nil whenever no peer qualifies, it names this Mac, the
+    /// session has moved away, or its project opts out of resuscitation: a nil key is not
+    /// encoded, so every summary without a standby is byte-identical to before.
     static func publishedStandbyDeviceID(
-        configured: String?, localDeviceID: String?, movedAway: Bool
+        elected: String?, localDeviceID: String?, movedAway: Bool, optedOut: Bool = false
     ) -> String? {
-        guard !movedAway, let configured, !configured.isEmpty, configured != localDeviceID
+        guard !movedAway, !optedOut, let elected, !elected.isEmpty, elected != localDeviceID
         else { return nil }
-        return configured
+        return elected
     }
 
     func publishedStandbyDeviceID(for session: Session) -> String? {
         Self.publishedStandbyDeviceID(
-            configured: hydrangeaStandbyDeviceID,
+            // The node's answer, pin included; without a node, the pin alone (B5).
+            elected: hydrangeaNode.map { $0.electedStandby(for: session.id) }
+                ?? hydrangeaStandbyDeviceID,
             localDeviceID: hydrangeaOwnerDeviceIDProvider.value(),
-            movedAway: session.movedToDeviceID != nil)
+            movedAway: session.movedToDeviceID != nil,
+            optedOut: projectOptsOutOfResuscitation(session.projectID))
     }
 
-    /// The worktree restore a resuscitation runs (AGENT_RESUSCITATION §6.3 item 2): this Mac's
-    /// standby lane of the session first, adopted as the worktree in place (B5 §3.6), and the
-    /// shard rebuild when there is no usable lane. Logs which one restored it.
+    /// The `.lane` code source of a resuscitation (B6): this Mac's standby lane of the session,
+    /// adopted as the worktree in place (B5 §3.6), with the native resume file placed from the
+    /// lane's verified copy where the resuscitator names a placement. Nil when there is no usable
+    /// lane; the resuscitator then restores from shards (`restoreResuscitatedWorktree`). The
+    /// resuscitator commits or puts back the adoption (`finishSessionLanePromotion`).
+    func restoreResuscitatedLane(
+        node: HydrangeaNode, request: HydrangeaLaneRestoreRequest
+    ) async -> HydrangeaLaneRestore? {
+        guard let restored = await node.promoteSessionLaneRestore(
+            request.sessionID, projectRoot: request.projectRoot, worktree: request.worktree,
+            branch: request.branch, ownerGeneration: request.ownerGeneration,
+            rollBackToCheckpoint: request.rollBackToCheckpoint,
+            nativePlacement: request.nativePlacement)
+        else { return nil }
+        let at = restored.rolledBackToStep.map { "step \($0)" } ?? "its tip"
+        let native = restored.nativeTranscript == nil ? "native file from shards" : "native file from the lane"
+        meshDiag(.transfer,
+            "resuscitate: \(request.sessionID.short) restored from its standby lane at \(at), \(native)")
+        return restored
+    }
+
+    /// The shard half of a resuscitation's worktree restore (AGENT_RESUSCITATION §6.3 item 2),
+    /// once the resuscitator found no usable standby lane.
     func restoreResuscitatedWorktree(
         node: HydrangeaNode, root: URL, projectUUID: UUID, sessionID: SessionID, worktree: URL
     ) async throws -> HydrangeaRestoreOutcome {
-        let candidate = resuscitationCandidates?[sessionID]
-        let branch = candidate?.summary.branch
-        if let promoted = await node.promoteSessionLane(
-            sessionID, projectRoot: root, worktree: worktree,
-            branch: branch?.isEmpty == false ? branch : nil,
-            ownerGeneration: candidate?.ownership.generation)
-        {
-            meshDiag(.transfer, "resuscitate: \(sessionID.short) restored from its standby lane")
-            return promoted
-        }
         let outcome = try await node.rebuildDurabilitySession(
             sessionID: sessionID.rawValue, projectUUID: projectUUID,
             repoPath: root.path, worktreePath: worktree.path, progress: { _ in })

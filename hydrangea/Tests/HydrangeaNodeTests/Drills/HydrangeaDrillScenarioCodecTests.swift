@@ -16,6 +16,7 @@ enum HydrangeaDrillScenarioLibrary {
         "battery-lies",
         "lan-blip-false-positive",
         "sub-second-path-takeover",
+        "wired-cut-needs-confirmation",
         "blackout-reconnect",
         "cut-at-offering",
         "cut-at-tombstoned",

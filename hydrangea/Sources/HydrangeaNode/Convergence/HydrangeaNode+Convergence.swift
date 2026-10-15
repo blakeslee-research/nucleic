@@ -46,12 +46,30 @@ public extension HydrangeaNode {
         get async { await convergenceService?.standbyCoverage ?? [] }
     }
 
-    /// Replaces the "Standby Mac" setting (B5 §5.4). The host it names starts or stops publishing
-    /// coverage at the next pass; the presence card follows through the normal debounce.
+    /// Replaces the "Standby Mac" setting (B5 §5.4). Since B6 it pins the owner's election: the
+    /// Mac it names is every session's standby whenever it qualifies. The host it names starts or
+    /// stops publishing coverage at the next pass; the presence card follows through the normal
+    /// debounce.
     func setStandbyDevice(_ deviceID: String?) async {
         let normalized = deviceID.flatMap { $0.isEmpty ? nil : $0 }
         guard configuration.standbyDeviceID != normalized else { return }
         configuration.standbyDeviceID = normalized
+        standbyAssignments.setPin(normalized)
+        await convergenceService?.refreshStandby()
+    }
+
+    /// The standby this host, as the owner, names for `sessionID` (B6): the one its election
+    /// chose (nil when no peer qualifies), or the "Standby Mac" for a session the election has not
+    /// run for (a project left out, or before the first pass). Never awaits, so the host can stamp
+    /// it on a summary it builds synchronously.
+    nonisolated func electedStandby(for sessionID: SessionID) -> String? {
+        standbyAssignments.standby(for: sessionID)
+    }
+
+    /// Replaces the election's policy (B6). Off: the owner names only the "Standby Mac".
+    func setStandbyElectionPolicy(_ policy: HydrangeaStandbyElectionPolicy) async {
+        guard configuration.standbyElection != policy else { return }
+        configuration.standbyElection = policy
         await convergenceService?.refreshStandby()
     }
 
@@ -174,6 +192,34 @@ extension HydrangeaNode {
         environment.rootLaneLive = { [weak self] namespace, writer in
             await self?.laneService?.rootLaneLive(namespace, writer: writer) ?? false
         }
+        standbyAssignments.setPin(configuration.standbyDeviceID)
+        environment.assignments = standbyAssignments
+        environment.electionInputs = { [weak self] in await self?.standbyElectionInputs() }
         return environment
+    }
+
+    /// One pass of the owner's election (B6): this host's card, the pin, and every other host's
+    /// card with its path. A peer is on a direct path while it has a live connection that is not
+    /// the relay; its round trip is the low-latency tier's median heartbeat, where it measures one.
+    func standbyElectionInputs() async -> HydrangeaStandbyElectionInputs? {
+        guard let local = serverDependencies.ownerDeviceIDProvider.value() else { return nil }
+        let mesh = Dictionary(
+            (peerSnapshot?.peers ?? []).map { ($0.deviceID, $0) }, uniquingKeysWith: { a, _ in a })
+        var peers: [HydrangeaStandbyElection.Peer] = []
+        for (hostID, presence) in runnerPresenceByHost.sorted(by: { $0.key < $1.key })
+        where hostID != local {
+            let peer = mesh[hostID]
+            let direct = peer.map {
+                $0.connected && $0.transport != nil && $0.transport != .relay
+            } ?? false
+            let rtt = await resuscitationMonitor?.pathQualification(for: hostID)?
+                .medianRTTMilliseconds
+            peers.append(.init(
+                deviceID: hostID, presence: presence, directPath: direct, rttMilliseconds: rtt))
+        }
+        return HydrangeaStandbyElectionInputs(
+            policy: configuration.standbyElection, localDeviceID: local,
+            ownerPresence: runnerPresenceByHost[local], pin: configuration.standbyDeviceID,
+            peers: peers)
     }
 }

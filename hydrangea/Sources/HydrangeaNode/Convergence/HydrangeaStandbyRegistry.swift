@@ -12,9 +12,11 @@ struct HydrangeaLaneCoverageState: Sendable, Equatable {
 /// What this host publishes as `RunnerPresence.standbyCoverage` (B5 §5.1): membership, not
 /// freshness.
 ///
-/// - An entry is added once this host is the configured standby and its lane of the session has
+/// - An entry is added once this host is the session's standby (its owner elected it, B6, or
+///   names none and this host's "Standby Mac" is itself) and its lane of the session has
 ///   finished its first reset at the owner's current generation: it then holds the session's
 ///   files, a journal back to the last checkpoint, and a slot for its native file and transcript.
+///   The caller passes only the candidates that designate this host.
 /// - It stays while the lane falls behind (a busy turn, a detached stream, a drift reset in
 ///   progress): the owner dying is exactly when every lane stops advancing, and the election must
 ///   still count this host.

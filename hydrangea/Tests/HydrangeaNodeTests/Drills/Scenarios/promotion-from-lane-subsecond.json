@@ -1,17 +1,17 @@
 {
-  "durationSeconds" : 10,
+  "durationSeconds" : 15,
   "expectations" : {
     "liveness" : [
       {
         "kind" : "promoted",
-        "note" : "Sub-second detection on the wired path, then the claim.",
+        "note" : "Sub-second detection on the wired path; with the relay still holding the crashed host's socket the confirmation falls back to the 3 s standby debounce (B6), then the claim.",
         "requires" : [
           "automaticFailover",
           "subSecondDetection"
         ],
         "role" : "refuge-1",
         "session" : "lane-1",
-        "withinSeconds" : 1
+        "withinSeconds" : 4
       },
       {
         "kind" : "promotedFromLane",
@@ -79,7 +79,7 @@
     ],
     "subject" : "subject"
   },
-  "summary" : "promotion-from-lane with a qualifying wired path between the subject and refuge-1, its designated standby: the subject crashes at t=5 mid step 5, refuge-1 detects it on the sub-second tier, is promoted within 1 s and adopts its lane rolled back to step 4; the subject relaunches at t=8 and steps down. B6 adds a second-path confirmation before promoting on such a path (owner decision 2026-10-14). Platform plan B5 §6.2.",
+  "summary" : "promotion-from-lane with a qualifying wired path between the subject and refuge-1, its designated standby: the subject crashes at t=5 mid step 5, refuge-1 sees the silence on the sub-second tier within 300 ms, but the relay keeps the dead host's socket, so B6's second-path confirmation falls back to the 3 s standby debounce on the silent path; refuge-1 is promoted about 3.3 s after the crash and adopts its lane rolled back to step 4; the subject relaunches at t=12 and steps down. Platform plan B5 §6.2; B6 (owner decision 2026-10-14).",
   "timeScale" : 1,
   "timeline" : [
     {
@@ -109,11 +109,11 @@
       "at" : 5,
       "wait" : {
         "event" : "ownerChanged",
-        "timeoutSeconds" : 1
+        "timeoutSeconds" : 4
       }
     },
     {
-      "at" : 8,
+      "at" : 12,
       "fault" : {
         "kind" : "relaunch",
         "role" : "subject"

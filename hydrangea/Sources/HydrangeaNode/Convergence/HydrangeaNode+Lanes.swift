@@ -4,6 +4,36 @@ import HydrangeaCore
 import HydrangeaMesh
 import HydrangeaProtocol
 
+/// A standby lane adopted as a resuscitated session's worktree (B6's `.lane` code source).
+public struct HydrangeaLaneRestore: Sendable {
+    public var restored: HydrangeaRestore.RestoredSession
+    /// The native resume file placed from the lane's verified copy; nil when it is not, and the
+    /// caller restores it from shards.
+    public var nativeTranscript: URL?
+    /// The step the lane was rolled back to; nil when it kept its tip (a turn boundary).
+    public var rolledBackToStep: Int?
+
+    public init(
+        restored: HydrangeaRestore.RestoredSession, nativeTranscript: URL? = nil,
+        rolledBackToStep: Int? = nil
+    ) {
+        self.restored = restored
+        self.nativeTranscript = nativeTranscript
+        self.rolledBackToStep = rolledBackToStep
+    }
+
+    init(_ adopted: HydrangeaLaneAdoption.Adopted) {
+        self.init(
+            restored: HydrangeaRestore.RestoredSession(
+                branch: adopted.branch, branchTipSHA: adopted.base, baseSHA: nil,
+                worktreePath: adopted.worktree.path,
+                // The index is not streamed (B5 §3.2): everything arrives unstaged.
+                indexUnavailable: true),
+            nativeTranscript: adopted.nativeTranscript,
+            rolledBackToStep: adopted.rolledBack ? adopted.cut?.stepIndex : nil)
+    }
+}
+
 /// The node facade's live lanes (hydrangea/docs/HYDRANGEA_CONVERGENCE_B5_PLAN.md, waves 2–3):
 /// `HydrangeaNodeLanes` wired to the node's key custody, client runtime, transcript source,
 /// mirror store and configuration.
@@ -34,18 +64,29 @@ public extension HydrangeaNode {
         ownerGeneration: UInt64? = nil, rollBackToCheckpoint: Bool = true,
         nativePlacement: URL? = nil
     ) async -> HydrangeaRestoreOutcome? {
+        await promoteSessionLaneRestore(
+            sessionID, projectRoot: projectRoot, worktree: worktree, branch: branch,
+            ownerGeneration: ownerGeneration, rollBackToCheckpoint: rollBackToCheckpoint,
+            nativePlacement: nativePlacement
+        ).map { .restored($0.restored) }
+    }
+
+    /// `promoteSessionLane` with what the resuscitator's `.lane` code source needs besides the
+    /// worktree (B6): the native resume file the adoption placed at `nativePlacement`, cut at the
+    /// cut and verified (nil when the caller must restore it from shards), and the step it rolled
+    /// back to (nil: the tip).
+    func promoteSessionLaneRestore(
+        _ sessionID: SessionID, projectRoot: URL, worktree: URL, branch: String? = nil,
+        ownerGeneration: UInt64? = nil, rollBackToCheckpoint: Bool = true,
+        nativePlacement: URL? = nil
+    ) async -> HydrangeaLaneRestore? {
         guard let service = ensureLaneService() else { return nil }
         let result = await service.promote(
             sessionID, ownerGeneration: ownerGeneration, repoPath: projectRoot.path,
             destination: worktree, branch: branch, rollBackToCheckpoint: rollBackToCheckpoint,
             nativePlacement: nativePlacement)
         guard case .success(let promotion) = result else { return nil }
-        let adopted = promotion.adopted
-        return .restored(HydrangeaRestore.RestoredSession(
-            branch: adopted.branch, branchTipSHA: adopted.base, baseSHA: nil,
-            worktreePath: adopted.worktree.path,
-            // The index is not streamed (B5 §3.2): everything arrives unstaged.
-            indexUnavailable: true))
+        return HydrangeaLaneRestore(promotion.adopted)
     }
 
     /// Ends a promotion `promoteSessionLane` started: `committed` once the session activated

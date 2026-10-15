@@ -234,13 +234,14 @@ private actor Claims {
     /// including the relay; `relay` is what the relay probe answers.
     private func rig(
         ownerConnected: Bool = false, relay: HydrangeaRelayPresenceProbeResult = .hostPresent,
-        members: [String] = ["backup"], parameters: HydrangeaSubSecondParameters = .init()
+        members: [String] = ["backup"], parameters: HydrangeaSubSecondParameters = .init(),
+        standbyCovered: Bool = true
     ) -> Rig {
         let clock = HydrangeaDrillVirtualClock(start: epoch)
         let source = ScriptedSource()
         let claims = Claims()
         let observation = HydrangeaResuscitationObservation(
-            candidate: candidate(), ownerConnected: ownerConnected, standbyCovered: true,
+            candidate: candidate(), ownerConnected: ownerConnected, standbyCovered: standbyCovered,
             eligibility: .eligible, members: members.map(member))
         let monitor = HydrangeaResuscitationMonitor(
             localDeviceID: "backup", clock: clock.nodeClock, policy: .init(automaticProjectIDs: ["p"]),
@@ -262,8 +263,22 @@ private actor Claims {
         await rig.monitor.drainReconstructions()
     }
 
-    @Test func aQualifiedPathPromotesThreeSilentSlotsAfterTheLastReplyWithNoJitterOrProbe() async {
-        let rig = rig()
+    /// Polls every 100 ms, as the monitor does while a path is qualified, until `seconds` after
+    /// the epoch. `answering` adds the slot's sample: an answer, a miss, or (nil) none at all.
+    private func run(_ rig: Rig, until seconds: Double, answering: Bool? = nil) async {
+        while rig.clock.now().timeIntervalSince(epoch) < seconds - 1e-6 {
+            rig.clock.advance(by: .milliseconds(100))
+            if let answering {
+                await rig.source.push(evidence([HydrangeaHeartbeatSample(
+                    at: rig.clock.now(), rttMilliseconds: answering ? 0.4 : nil)]))
+            }
+            await rig.monitor.poll()
+            await rig.monitor.drainReconstructions()
+        }
+    }
+
+    @Test func aQualifiedPathPromotesThreeSilentSlotsAfterTheLastReplyOnceTheRelayConfirms() async {
+        let rig = rig(relay: .hostAbsent)
         await qualify(rig)
         #expect(await rig.monitor.pathQualification(for: "owner")?.isQualified == true)
         rig.clock.advance(by: .milliseconds(200))
@@ -280,18 +295,86 @@ private actor Claims {
         }
         let handoff = await rig.monitor.handoffs[id]
         #expect(handoff?.tier == .subSecond)
+        #expect(handoff?.confirmation == .relayAbsent)
         #expect(abs((handoff?.detection ?? 9) - 0.3) < 1e-3)
         #expect(abs((handoff?.handoff ?? 9) - 0.3) < 1e-3)
         #expect(abs(handoff?.reconstruction ?? 9) < 1e-3)
+        #expect(await rig.monitor.confirmationProbes == 1)
     }
 
     @Test func aLiveRelayConnectionDoesNotVetoASilentQualifiedPath() async {
-        let rig = rig(ownerConnected: true, relay: .hostPresent)
+        // `ownerConnected` (any path, the relay included) is not consulted on a suspect owner;
+        // the relay's own answer about the room is.
+        let rig = rig(ownerConnected: true, relay: .hostAbsent)
         await qualify(rig)
         rig.clock.advance(by: .milliseconds(300))
         await rig.monitor.poll()
         await rig.monitor.drainReconstructions()
         #expect(await rig.claims.count == 1)
+    }
+
+    /// B6: a relay that still sees the owner (alive, or a dead socket lingering) confirms nothing.
+    /// The relay is asked every 250 ms inside the 1 s window, then the standby debounce (3 s from
+    /// the suspicion) runs out on the still-silent path.
+    @Test func withoutConfirmationTheSilenceWaitsOutTheStandbyDebounce() async {
+        let rig = rig(relay: .hostPresent)
+        await qualify(rig)
+        await run(rig, until: 3.2)
+        #expect(await rig.claims.count == 0)
+        guard case .debouncing(let since)? = await rig.monitor.states[id] else {
+            Issue.record("expected debouncing, got \(String(describing: await rig.monitor.states[id]))")
+            return
+        }
+        #expect(abs(since.timeIntervalSince(epoch) - 0.3) < 1e-3)
+        #expect(await rig.monitor.confirmationProbes == 4)
+        await run(rig, until: 3.3)
+        #expect(await rig.claims.count == 1)
+        let handoff = await rig.monitor.handoffs[id]
+        #expect(handoff?.tier == .subSecond)
+        #expect(handoff?.confirmation == .debounce)
+        #expect(abs((handoff?.handoff ?? 9) - 3.3) < 1e-3)
+        #expect(await rig.monitor.confirmationProbes == 4)
+    }
+
+    @Test func aRelayThatCannotBeAskedIsNoSecondPathEither() async {
+        let rig = rig(relay: .unreachable("no membership"))
+        await qualify(rig)
+        await run(rig, until: 3.2)
+        #expect(await rig.claims.count == 0)
+        await run(rig, until: 3.3)
+        #expect(await rig.claims.count == 1)
+        #expect(await rig.monitor.handoffs[id]?.confirmation == .debounce)
+    }
+
+    @Test func anUncoveredSessionWaitsTheFallbackDebounce() async {
+        let rig = rig(relay: .hostPresent, standbyCovered: false)
+        await qualify(rig)
+        await run(rig, until: 45.2)
+        #expect(await rig.claims.count == 0)
+        await run(rig, until: 45.3)
+        #expect(await rig.claims.count == 1)
+    }
+
+    @Test func thePathAnsweringDuringTheDebounceCallsItOff() async {
+        let rig = rig(relay: .hostPresent)
+        await qualify(rig)
+        // A 2 s cut, sampled as the mesh's sampler records it (a miss per slot), then the path
+        // answers again.
+        await run(rig, until: 2, answering: false)
+        await run(rig, until: 6, answering: true)
+        #expect(await rig.claims.count == 0)
+        #expect(await rig.monitor.confirmationProbes == 4)
+        #expect(await rig.monitor.states[id] == .watching)
+    }
+
+    @Test func theConfirmationWindowAndCadenceAreConfiguration() async {
+        let rig = rig(
+            relay: .hostPresent,
+            parameters: .init(
+                confirmationWindowMilliseconds: 500, relayConfirmationIntervalMilliseconds: 100))
+        await qualify(rig)
+        await run(rig, until: 1.5)
+        #expect(await rig.monitor.confirmationProbes == 5)
     }
 
     @Test func aBlipBelowTheToleranceIsNotADeath() async {
@@ -353,7 +436,7 @@ private actor Claims {
     }
 
     @Test func aLowerToleranceMakesAnEagerDetector() async {
-        let rig = rig(parameters: .init(missTolerance: 1))
+        let rig = rig(relay: .hostAbsent, parameters: .init(missTolerance: 1))
         await qualify(rig)
         rig.clock.advance(by: .milliseconds(100))
         await rig.monitor.poll()

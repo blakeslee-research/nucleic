@@ -56,10 +56,14 @@ public struct HydrangeaStandbyCandidate: Sendable, Equatable {
     public var projectUUID: UUID?
     /// The session's branch, as its owner's summary names it: what a promoted lane attaches to.
     public var branch: String?
+    /// The standby the owner's last summary names (`SessionSummary.standbyDeviceID`, B6's elected
+    /// standby). This host follows the session's lane when it names this host; when it names none,
+    /// when this host's own "Standby Mac" names this host (B5's rule, for a pre-B6 owner).
+    public var standbyDeviceID: String?
 
     public init(
         sessionID: SessionID, ownerDeviceID: String, ownerGeneration: UInt64, complete: Bool,
-        projectUUID: UUID? = nil, branch: String? = nil
+        projectUUID: UUID? = nil, branch: String? = nil, standbyDeviceID: String? = nil
     ) {
         self.sessionID = sessionID
         self.ownerDeviceID = ownerDeviceID
@@ -67,6 +71,36 @@ public struct HydrangeaStandbyCandidate: Sendable, Equatable {
         self.complete = complete
         self.projectUUID = projectUUID
         self.branch = branch
+        self.standbyDeviceID = standbyDeviceID
+    }
+
+    /// Whether this host stands by for the session: the owner named it, or named nobody and this
+    /// host's "Standby Mac" names it.
+    func designates(_ localDeviceID: String?, pin: String?) -> Bool {
+        guard let localDeviceID, ownerDeviceID != localDeviceID else { return false }
+        if let standbyDeviceID { return standbyDeviceID == localDeviceID }
+        return pin == localDeviceID
+    }
+}
+
+/// A live session this host owns that wants a warm standby (B6): what the owner's election scores
+/// peers for. The host leaves out sessions whose project opts out of resuscitation.
+public struct HydrangeaStandbySession: Sendable, Equatable {
+    public var sessionID: SessionID
+    /// The host's project ID, as its presence card and the session's summary name it.
+    public var projectID: String
+    /// The namespace the session's lane is sealed under: a standby must hold its key.
+    public var projectUUID: UUID
+    public var ownerGeneration: UInt64
+
+    public init(
+        sessionID: SessionID, projectID: String, projectUUID: UUID,
+        ownerGeneration: UInt64 = SessionOwnership.baselineGeneration
+    ) {
+        self.sessionID = sessionID
+        self.projectID = projectID
+        self.projectUUID = projectUUID
+        self.ownerGeneration = ownerGeneration
     }
 }
 
@@ -78,7 +112,8 @@ public struct HydrangeaSessionWorktree: Sendable, Equatable {
     public var projectUUID: UUID
     /// The session's owner generation here; a follower expecting another is ended `ownerChanged`.
     public var ownerGeneration: UInt64?
-    /// The owner's own statement of its standby (`SessionSummary.standbyDeviceID`). Nil falls back
+    /// The owner's own statement of its standby (`SessionSummary.standbyDeviceID`): the node's
+    /// election (`HydrangeaNode.electedStandby(for:)`), the "Standby Mac" pinning it. Nil falls back
     /// to this host's "Standby Mac" setting.
     public var standbyDeviceID: String?
 
@@ -108,9 +143,16 @@ public protocol HydrangeaConvergenceHostDelegate: Sendable {
     /// The host's file watcher (the FSEvents source on a Mac, inotify on Linux). Nil: the node
     /// scans each watched tree with `git status` every 2 s instead.
     func treeChangeSource() async -> (any HydrangeaTreeChangeSource)?
-    /// Peer sessions this host could rebuild, for the standby registry. Read only while this host
-    /// is the configured standby.
+    /// Peer sessions this host could rebuild, for the standby registry and the lanes it follows:
+    /// each names the standby its owner elected.
     func standbyCandidates() async -> [HydrangeaStandbyCandidate]
+    /// The live sessions this host owns that want a warm standby (B6), for the owner's election.
+    /// Empty: this host elects no standby, and names only its "Standby Mac".
+    func standbySessions() async -> [HydrangeaStandbySession]
+    /// The owner's election moved: these sessions' standbys changed (`HydrangeaNode.electedStandby`
+    /// reads the new ones). The host republishes their summaries, which is how a newly elected
+    /// standby learns to follow.
+    func standbyAssignmentsChanged(_ sessions: [SessionID]) async
     /// A convergence log line, emitted on change only.
     func convergenceDidLog(_ line: String) async
     /// The live worktree of a session this host owns, or nil (no worktree, archived, moving):
@@ -133,6 +175,8 @@ public protocol HydrangeaConvergenceHostDelegate: Sendable {
 public extension HydrangeaConvergenceHostDelegate {
     func treeChangeSource() async -> (any HydrangeaTreeChangeSource)? { nil }
     func standbyCandidates() async -> [HydrangeaStandbyCandidate] { [] }
+    func standbySessions() async -> [HydrangeaStandbySession] { [] }
+    func standbyAssignmentsChanged(_ sessions: [SessionID]) async {}
     func convergenceDidLog(_ line: String) async {}
     func sessionWorktree(_ id: SessionID) async -> HydrangeaSessionWorktree? { nil }
     func laneCheckoutPath(project: UUID, session: SessionID) async -> String? { nil }

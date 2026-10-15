@@ -17,22 +17,33 @@ public struct HydrangeaSubSecondParameters: Codable, Sendable, Equatable {
     public var maxJitterMilliseconds: Double
     /// Sustained measurement a path needs before it qualifies.
     public var qualificationWindowSeconds: Double
+    /// B6's second-path confirmation: how long after the owner turns suspect the winner asks the
+    /// relay whether the owner still holds its room. An absence inside it promotes at once; with
+    /// none, the session waits out the general tier's debounce on the silent path instead.
+    public var confirmationWindowMilliseconds: Int
+    /// How often the winner asks the relay inside that window.
+    public var relayConfirmationIntervalMilliseconds: Int
 
     public init(
         heartbeatMilliseconds: Int = 100, missTolerance: Int = 3,
         maxP99RTTMilliseconds: Double = 5, maxJitterMilliseconds: Double = 1,
-        qualificationWindowSeconds: Double = 60
+        qualificationWindowSeconds: Double = 60,
+        confirmationWindowMilliseconds: Int = 1000,
+        relayConfirmationIntervalMilliseconds: Int = 250
     ) {
         self.heartbeatMilliseconds = max(heartbeatMilliseconds, 1)
         self.missTolerance = max(missTolerance, 1)
         self.maxP99RTTMilliseconds = maxP99RTTMilliseconds
         self.maxJitterMilliseconds = maxJitterMilliseconds
         self.qualificationWindowSeconds = qualificationWindowSeconds
+        self.confirmationWindowMilliseconds = max(confirmationWindowMilliseconds, 0)
+        self.relayConfirmationIntervalMilliseconds = max(relayConfirmationIntervalMilliseconds, 1)
     }
 
     private enum CodingKeys: String, CodingKey {
         case heartbeatMilliseconds, missTolerance, maxP99RTTMilliseconds
         case maxJitterMilliseconds, qualificationWindowSeconds
+        case confirmationWindowMilliseconds, relayConfirmationIntervalMilliseconds
     }
 
     public init(from decoder: any Decoder) throws {
@@ -47,7 +58,13 @@ public struct HydrangeaSubSecondParameters: Codable, Sendable, Equatable {
             maxJitterMilliseconds: try c.decodeIfPresent(Double.self, forKey: .maxJitterMilliseconds)
                 ?? d.maxJitterMilliseconds,
             qualificationWindowSeconds: try c.decodeIfPresent(
-                Double.self, forKey: .qualificationWindowSeconds) ?? d.qualificationWindowSeconds)
+                Double.self, forKey: .qualificationWindowSeconds) ?? d.qualificationWindowSeconds,
+            confirmationWindowMilliseconds: try c.decodeIfPresent(
+                Int.self, forKey: .confirmationWindowMilliseconds)
+                ?? d.confirmationWindowMilliseconds,
+            relayConfirmationIntervalMilliseconds: try c.decodeIfPresent(
+                Int.self, forKey: .relayConfirmationIntervalMilliseconds)
+                ?? d.relayConfirmationIntervalMilliseconds)
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -66,11 +83,23 @@ public struct HydrangeaSubSecondParameters: Codable, Sendable, Equatable {
         if qualificationWindowSeconds != d.qualificationWindowSeconds {
             try c.encode(qualificationWindowSeconds, forKey: .qualificationWindowSeconds)
         }
+        if confirmationWindowMilliseconds != d.confirmationWindowMilliseconds {
+            try c.encode(confirmationWindowMilliseconds, forKey: .confirmationWindowMilliseconds)
+        }
+        if relayConfirmationIntervalMilliseconds != d.relayConfirmationIntervalMilliseconds {
+            try c.encode(
+                relayConfirmationIntervalMilliseconds,
+                forKey: .relayConfirmationIntervalMilliseconds)
+        }
     }
 
     var interval: TimeInterval { Double(heartbeatMilliseconds) / 1000 }
     /// Silence that equals `missTolerance` heartbeat slots without an answer.
     var silenceBudget: TimeInterval { interval * Double(missTolerance) }
+    var confirmationWindow: TimeInterval { Double(confirmationWindowMilliseconds) / 1000 }
+    var relayConfirmationInterval: TimeInterval {
+        Double(relayConfirmationIntervalMilliseconds) / 1000
+    }
 }
 
 /// One heartbeat slot on a direct path, stamped on the node clock.
@@ -143,6 +172,14 @@ public struct HydrangeaPathQualifier: Sendable, Equatable {
     public init(parameters: HydrangeaSubSecondParameters) { self.parameters = parameters }
 
     public var isQualified: Bool { status == .qualified }
+
+    /// The median answered round trip over the window, or nil with no answers in it. B6's standby
+    /// election ranks a closer peer first.
+    public var medianRTTMilliseconds: Double? {
+        let answered = window.compactMap(\.rttMilliseconds).sorted()
+        guard !answered.isEmpty else { return nil }
+        return answered[answered.count / 2]
+    }
 
     /// The owner is suspect when a path that was qualified at its last answer has gone
     /// `missTolerance` heartbeat slots without one. Judged on silence, not on counted misses,
@@ -236,10 +273,26 @@ public struct HydrangeaPathQualifier: Sendable, Equatable {
 /// later figure (platform plan B6).
 public struct HydrangeaResuscitationHandoff: Sendable, Equatable {
     public enum Tier: String, Sendable, Equatable { case general, subSecond }
+    /// How the low-latency tier made sure a silent owner was gone before promoting (B6): the relay
+    /// reported it absent inside the confirmation window, or nothing did and the silence outlasted
+    /// the general tier's debounce. Nil for the general tier, whose relay check is its own.
+    public enum Confirmation: String, Sendable, Equatable { case relayAbsent, debounce }
     public var tier: Tier
+    public var confirmation: Confirmation?
     public var ownerLastSeenAt: Date?
     public var detectedAt: Date
     public var promotedAt: Date
+
+    public init(
+        tier: Tier, confirmation: Confirmation? = nil, ownerLastSeenAt: Date?, detectedAt: Date,
+        promotedAt: Date
+    ) {
+        self.tier = tier
+        self.confirmation = confirmation
+        self.ownerLastSeenAt = ownerLastSeenAt
+        self.detectedAt = detectedAt
+        self.promotedAt = promotedAt
+    }
 
     public var detection: TimeInterval? { ownerLastSeenAt.map { detectedAt.timeIntervalSince($0) } }
     public var handoff: TimeInterval? { ownerLastSeenAt.map { promotedAt.timeIntervalSince($0) } }

@@ -79,8 +79,9 @@ public struct HydrangeaLanePromotion: Sendable {
 ///   transcript, then send a step fence;
 /// - a follower nothing reached for 5 s gets a keepalive.
 ///
-/// **Following sessions.** While this host is the configured standby, it follows the lane of
-/// every peer session its ledger offers (`standbyCandidates`), from its cursor when it has one.
+/// **Following sessions.** It follows the lane of every peer session its ledger offers
+/// (`standbyCandidates`) whose owner elected this host its standby (B6), or names none while this
+/// host's "Standby Mac" is itself (B5), from its cursor when it has one.
 /// The lane is a git worktree of this host's checkout of the project once the lane's base is
 /// here (`LaneWorktree`), with an undo journal; the transcript goes into the mirror, which the
 /// 90 s coordinator then skips. Three missed keepalives (15 s) re-attach from the cursor; an
@@ -711,12 +712,14 @@ actor HydrangeaNodeLanes {
 
     private func desiredFollows() async -> [LaneSubject: Desired] {
         let local = environment.localDeviceID()
-        let standby = await environment.standbyDeviceID()
+        let pin = await environment.standbyDeviceID()
         var desired: [LaneSubject: Desired] = [:]
         let projects = await environment.delegate.convergenceProjects()
-        if let local, standby == local {
+        if local != nil {
+            // B6: the owner's summary names the session's elected standby; a summary naming none
+            // falls back to this host's "Standby Mac" (B5).
             for candidate in await environment.delegate.standbyCandidates()
-            where candidate.ownerDeviceID != local {
+            where candidate.designates(local, pin: pin) {
                 guard let projectUUID = candidate.projectUUID else { continue }
                 let repo = projects.first { $0.namespaces.contains(projectUUID) }?.rootPath
                 desired[.session(sessionID: candidate.sessionID)] = Desired(

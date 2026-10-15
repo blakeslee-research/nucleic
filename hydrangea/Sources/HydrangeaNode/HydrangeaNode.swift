@@ -97,6 +97,8 @@ public actor HydrangeaNode {
     /// The live transcript tap (B5 wave 4): the server bridge notes every `HostMsg.events`
     /// fan-out here without awaiting, and the lane service pumps the streamed ones every 50 ms.
     nonisolated let laneTranscriptTap = HydrangeaLaneTranscriptTap()
+    /// The owner's elected standbys (B6), read synchronously by the host when it stamps a summary.
+    nonisolated let standbyAssignments = HydrangeaStandbyAssignments()
 
     var desiredRunning = false
     var desiredRevision: UInt64 = 0

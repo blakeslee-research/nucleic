@@ -93,10 +93,18 @@ public enum HydrangeaStandbyEvidence {
     static func covers(
         _ coverage: [HydrangeaStandbyCoverage], _ candidate: HydrangeaResuscitationCandidate
     ) -> Bool {
+        covers(
+            coverage, sessionID: candidate.sessionID, ownerDeviceID: candidate.ownerDeviceID,
+            generation: candidate.ownership.generation)
+    }
+
+    static func covers(
+        _ coverage: [HydrangeaStandbyCoverage], sessionID: SessionID, ownerDeviceID: String,
+        generation: UInt64
+    ) -> Bool {
         coverage.contains {
-            $0.sessionID == candidate.sessionID
-                && $0.ownerDeviceID == candidate.ownerDeviceID
-                && $0.ownerGeneration == candidate.ownership.generation
+            $0.sessionID == sessionID && $0.ownerDeviceID == ownerDeviceID
+                && $0.ownerGeneration == generation
         }
     }
 }

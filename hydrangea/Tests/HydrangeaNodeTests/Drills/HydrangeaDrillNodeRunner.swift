@@ -228,6 +228,8 @@ final class HydrangeaDrillNodeRunner {
     private var lastTriggerCondition: [String: HydrangeaHostCondition] = [:]
     private var lastTriggerLevel: [String: HydrangeaEvacuationTriggerLevel] = [:]
     private var recordedBridges: Set<HydrangeaEvacuationID> = []
+    /// Each owner's standby election (B6), kept across ticks so an incumbent stays.
+    private var electors: [String: HydrangeaStandbyElector] = [:]
 
     static let drillProject = ProjectDescriptor(
         projectID: ProjectID(rawValue: "drill-project"), name: "Drill",
@@ -515,14 +517,50 @@ final class HydrangeaDrillNodeRunner {
         }
     }
 
-    /// The workload's designated standby for `id` (B5 §5.4), as its owner stamps it on the
-    /// summary: nil when the session names none, or when the owner is that standby itself.
+    /// The standby the owner stamps on `id`'s summary: the workload's designated `standby` (B5
+    /// §5.4, standing in for the "Standby Mac" pin), nil when that is the owner itself; otherwise
+    /// B6's election, run from the owner's side with the real `HydrangeaStandbyElector`.
     private func standbyDeviceID(of id: SessionID, ownedBy owner: DrillFakeHost) -> String? {
-        guard let name = sessions.first(where: { $0.id == id })?.name,
-            let role = scenario.workload.first(where: { $0.name == name })?.standby,
-            let standby = byRole[role], standby !== owner
-        else { return nil }
-        return standby.deviceID
+        guard let name = sessions.first(where: { $0.id == id })?.name else { return nil }
+        if let role = scenario.workload.first(where: { $0.name == name })?.standby {
+            guard let standby = byRole[role], standby !== owner else { return nil }
+            return standby.deviceID
+        }
+        return electedStandby(of: id, ownedBy: owner)
+    }
+
+    /// The drill project's lane namespace, whose key every refuge holds.
+    static let drillProjectUUID = UUID(uuidString: "D0D0D0D0-0000-4000-8000-00000000B6B6")!
+
+    /// B6's election as the owner runs it, over the refuges it is linked to. Observers stand for
+    /// hosts that do not hold the project, so they are never peers here. A refuge's card gains the
+    /// drill project's key (the runner publishes none), and a direct path its scenario round trip.
+    private func electedStandby(of id: SessionID, ownedBy owner: DrillFakeHost) -> String? {
+        let paths = directPaths(of: owner)
+        let peers = hosts.filter { $0.isRefuge && $0 !== owner }.compactMap {
+            peer -> HydrangeaStandbyElection.Peer? in
+            guard let card = peer.presence else { return nil }
+            let rtt = paths[peer.deviceID].flatMap { isDirect($0) ? $0.rttMilliseconds : nil }
+            return HydrangeaStandbyElection.Peer(
+                deviceID: peer.deviceID,
+                presence: card.withDecryptableKey(Self.drillProjectUUID),
+                directPath: isLinked(owner, peer), rttMilliseconds: rtt)
+        }
+        let session = HydrangeaStandbySession(
+            sessionID: id, projectID: Self.drillProject.projectID.rawValue,
+            projectUUID: Self.drillProjectUUID)
+        var elector = electors[owner.deviceID] ?? HydrangeaStandbyElector()
+        let elected = elector.run(
+            sessions: [session],
+            inputs: HydrangeaStandbyElectionInputs(
+                // The runner moves no lane frames, so no refuge ever publishes coverage: the
+                // grace that would set a silent standby aside never runs out here.
+                policy: .init(coverageGraceSeconds: .greatestFiniteMagnitude),
+                localDeviceID: owner.deviceID, ownerPresence: owner.presence,
+                pin: nil, peers: peers),
+            now: clock.now())
+        electors[owner.deviceID] = elector
+        return elected[id]
     }
 
     /// The manual confirmation gate (AGENT_RESUSCITATION §6.1, as `AppStore.confirmOwnerGone`
@@ -1394,5 +1432,24 @@ extension HydrangeaDrillNodeRunner {
                 role(of: deviceID), "flaggedForActivation",
                 "\(name(of: id)): tombstoned at \(source.role), staged here, not activated (R14)")
         }
+    }
+}
+
+extension RunnerPresence {
+    /// The card with one more decryptable project key (generation 1): the drill runner's refuges
+    /// hold the drill project's key without publishing it.
+    func withDecryptableKey(_ projectUUID: UUID) -> RunnerPresence {
+        RunnerPresence(
+            hostName: hostName, kind: kind, canRunAgents: canRunAgents,
+            acceptsMeshDispatch: acceptsMeshDispatch, activeSessionCount: activeSessionCount,
+            maxConcurrent: maxConcurrent, backends: backends, projects: projects,
+            canCreateProjects: canCreateProjects, updatedAt: updatedAt,
+            canMaterializeProjects: canMaterializeProjects,
+            decryptableProjectKeyGenerations: decryptableProjectKeyGenerations
+                + [HydrangeaDecryptableProjectKey(projectUUID: projectUUID, generation: 1)],
+            environmentProfile: environmentProfile, powerSource: powerSource,
+            batteryBucket: batteryBucket, alwaysOn: alwaysOn, hostStrain: hostStrain,
+            failureDomain: failureDomain, drill: drill, departing: departing,
+            standbyCoverage: standbyCoverage)
     }
 }

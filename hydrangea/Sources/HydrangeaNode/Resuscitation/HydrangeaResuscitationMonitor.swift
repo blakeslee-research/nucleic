@@ -1,8 +1,9 @@
 import Foundation
 import HydrangeaProtocol
 
-/// Automatic failover is separately opt-in (decision 5). Empty means manual-only. B6 revisits
-/// the default for standby-covered sessions; enabling rescue on the source is not this opt-in.
+/// Automatic failover is separately opt-in (decision 5). Empty means manual-only. B6 kept that
+/// default: a warm standby is elected and streamed for every session regardless, but it promotes
+/// on its own only for these projects. Enabling rescue on the source is not this opt-in.
 public struct HydrangeaResuscitationPolicy: Codable, Sendable, Equatable {
     public var automaticProjectIDs: Set<String>
     public var designatedBackupDeviceID: String?
@@ -54,15 +55,20 @@ public struct HydrangeaResuscitationObservation: Sendable {
     public var standbyCovered: Bool
     public var eligibility: HydrangeaResuscitationEligibility
     public var members: [HydrangeaResuscitationMember]
+    /// The session's own standby, as `HydrangeaStandbyEvidence` resolved it from the owner's last
+    /// summary (B6's elected standby). It is preferred over the policy's `designatedBackupDeviceID`;
+    /// nil falls back to that.
+    public var designatedBackup: String?
 
     public init(candidate: HydrangeaResuscitationCandidate, ownerConnected: Bool,
                 standbyCovered: Bool, eligibility: HydrangeaResuscitationEligibility,
-                members: [HydrangeaResuscitationMember]) {
+                members: [HydrangeaResuscitationMember], designatedBackup: String? = nil) {
         self.candidate = candidate
         self.ownerConnected = ownerConnected
         self.standbyCovered = standbyCovered
         self.eligibility = eligibility
         self.members = members
+        self.designatedBackup = designatedBackup
     }
 }
 
@@ -99,9 +105,18 @@ public struct HydrangeaSubSecondDetection: Sendable {
 ///
 /// With a heartbeat source installed, a qualified direct path adds the low-latency tier: when the
 /// owner has gone `missTolerance` heartbeat slots without answering on a path that was qualified
-/// at its last answer, the owner is suspect and the election runs at once, with no relay probe,
-/// debounce or jitter (only the deterministic winner acts, and the owner fence decides any race).
-/// Any other path, and any session the tier does not cover, takes the general tier unchanged.
+/// at its last answer, the owner is suspect and the election runs at once, with no jitter (only
+/// the deterministic winner acts, and the owner fence decides any race). Any other path, and any
+/// session the tier does not cover, takes the general tier unchanged.
+///
+/// A silent path alone does not promote (B6, owner decision 2026-10-14): a cut cable looks the
+/// same as a dead owner from one end. The winner confirms over a second path first. Inside the
+/// confirmation window (1 s) it asks the relay every 250 ms whether the owner still holds its room;
+/// an absence promotes at once. A relay that still sees the owner (a live owner, or a dead one's
+/// socket lingering until the relay's ping timeout) or cannot be asked is no confirmation: the
+/// session then waits out the general tier's debounce on the silent path (3 s when a standby
+/// covers it, else 45 s, from the suspicion) and promotes if the path is still silent. An answer
+/// on the path at any point resets it.
 public actor HydrangeaResuscitationMonitor {
     public enum State: Sendable, Equatable {
         case watching
@@ -137,7 +152,13 @@ public actor HydrangeaResuscitationMonitor {
     private let subSecond: HydrangeaSubSecondDetection?
     private var qualifiers: [String: HydrangeaPathQualifier] = [:]
     private var fastRetryAfter: [SessionID: Date] = [:]
-    private var detections: [SessionID: (tier: HydrangeaResuscitationHandoff.Tier, lastSeen: Date?, detectedAt: Date)] = [:]
+    /// The low-latency tier's second-path confirmation (B6): when the owner turned suspect, and
+    /// when the relay was last asked about it.
+    private var suspectSince: [SessionID: Date] = [:]
+    private var lastRelayConfirmation: [SessionID: Date] = [:]
+    private var detections: [SessionID: (tier: HydrangeaResuscitationHandoff.Tier, confirmation: HydrangeaResuscitationHandoff.Confirmation?, lastSeen: Date?, detectedAt: Date)] = [:]
+    /// Relay probes the low-latency tier sent to confirm a silent owner. Read by tests.
+    public private(set) var confirmationProbes = 0
     /// Per promoted session: which tier fired and how long the handoff took.
     public private(set) var handoffs: [SessionID: HydrangeaResuscitationHandoff] = [:]
     public private(set) var states: [SessionID: State] = [:]
@@ -203,6 +224,8 @@ public actor HydrangeaResuscitationMonitor {
         stamps.removeAll()
         qualifiers.removeAll()
         fastRetryAfter.removeAll()
+        suspectSince.removeAll()
+        lastRelayConfirmation.removeAll()
         detections.removeAll()
     }
 
@@ -291,6 +314,11 @@ public actor HydrangeaResuscitationMonitor {
         guard reconstructions[id] == nil else { return }
         if case .promoted = states[id] { return }
         let suspect = subSecondSuspect(of: candidate.ownerDeviceID, retryKey: id)
+        if !suspect {
+            // The path answered (or was never qualified): any confirmation starts over.
+            suspectSince[id] = nil
+            lastRelayConfirmation[id] = nil
+        }
         // A suspect owner is judged on the direct heartbeat alone: a relay connection that is
         // still open says nothing about a peer that stopped answering on the wire.
         guard candidate.ownerDeviceID != localDeviceID, suspect || !observation.ownerConnected,
@@ -313,7 +341,7 @@ public actor HydrangeaResuscitationMonitor {
             emit(id, .candidate); return
         }
         guard let winner = Self.electedMember(observation.members,
-            designatedBackup: policy.designatedBackupDeviceID) else {
+            designatedBackup: designatedBackup(observation)) else {
             election[id] = nil
             emit(id, .candidate); return
         }
@@ -323,7 +351,7 @@ public actor HydrangeaResuscitationMonitor {
         let deadline = election[id]!.deadline
         emit(id, .electing(winner: winner, notBefore: deadline))
         guard winner == localDeviceID, now >= deadline else { return }
-        detections[id] = (.general, since, now)
+        detections[id] = (.general, nil, since, now)
         emit(id, .reconstructing)
         reconstructions[id] = Task { [weak self] in
             await self?.reconstruct(candidate, revision: pass)
@@ -337,26 +365,67 @@ public actor HydrangeaResuscitationMonitor {
         return qualifier.isSuspect(at: now)
     }
 
-    /// The low-latency tier's election: only the deterministic winner acts, immediately.
+    /// The low-latency tier's election: only the deterministic winner acts, without jitter, once a
+    /// second path confirms the silence (B6) or the general tier's debounce has run out on it.
     private func electSubSecond(_ observation: HydrangeaResuscitationObservation,
                                 revision pass: UInt64) async throws {
         let candidate = observation.candidate
         let id = candidate.sessionID
         guard policy.automaticProjectIDs.contains(candidate.summary.projectID),
               let winner = Self.electedMember(observation.members,
-                  designatedBackup: policy.designatedBackupDeviceID) else {
+                  designatedBackup: designatedBackup(observation)) else {
             election[id] = nil
             emit(id, .candidate); return
         }
         let now = clock.now()
+        let since = suspectSince[id] ?? now
+        suspectSince[id] = since
         election[id] = (winner, now)
-        emit(id, .electing(winner: winner, notBefore: now))
-        guard winner == localDeviceID else { return }
-        detections[id] = (.subSecond, qualifiers[candidate.ownerDeviceID]?.lastReplyAt, now)
+        guard winner == localDeviceID else {
+            emit(id, .electing(winner: winner, notBefore: now)); return
+        }
+        guard let confirmation = await confirmSilence(
+            observation, since: since, revision: pass)
+        else { return }
+        detections[id] = (
+            .subSecond, confirmation, qualifiers[candidate.ownerDeviceID]?.lastReplyAt, clock.now())
         emit(id, .reconstructing)
         reconstructions[id] = Task { [weak self] in
             await self?.reconstruct(candidate, revision: pass, tier: .subSecond)
         }
+    }
+
+    /// The second-path confirmation for a winner whose owner fell silent on a qualified path. Nil
+    /// until it may promote, with `.debouncing(since:)` emitted meanwhile.
+    private func confirmSilence(
+        _ observation: HydrangeaResuscitationObservation, since: Date, revision pass: UInt64
+    ) async -> HydrangeaResuscitationHandoff.Confirmation? {
+        guard let parameters = subSecond?.parameters else { return .debounce }
+        let id = observation.candidate.sessionID
+        let now = clock.now()
+        if now.timeIntervalSince(since) < parameters.confirmationWindow - HydrangeaPathQualifier.clockSlack {
+            let due = lastRelayConfirmation[id].map {
+                now.timeIntervalSince($0)
+                    >= parameters.relayConfirmationInterval - HydrangeaPathQualifier.clockSlack
+            } ?? true
+            if due {
+                lastRelayConfirmation[id] = now
+                confirmationProbes += 1
+                let relay = await environment.probe(observation.candidate.ownerDeviceID)
+                guard pass == revision, !Task.isCancelled else { return nil }
+                if relay == .hostAbsent { return .relayAbsent }
+            }
+        }
+        let debounce: TimeInterval = observation.standbyCovered ? 3 : 45
+        if clock.now().timeIntervalSince(since) >= debounce - HydrangeaPathQualifier.clockSlack {
+            return .debounce
+        }
+        emit(id, .debouncing(since: since))
+        return nil
+    }
+
+    private func designatedBackup(_ observation: HydrangeaResuscitationObservation) -> String? {
+        observation.designatedBackup ?? policy.designatedBackupDeviceID
     }
 
     private func reconstruct(_ candidate: HydrangeaResuscitationCandidate, revision pass: UInt64,
@@ -373,7 +442,8 @@ public actor HydrangeaResuscitationMonitor {
             if pass == revision {
                 if let detected = detections[id] {
                     handoffs[id] = HydrangeaResuscitationHandoff(
-                        tier: detected.tier, ownerLastSeenAt: detected.lastSeen,
+                        tier: detected.tier, confirmation: detected.confirmation,
+                        ownerLastSeenAt: detected.lastSeen,
                         detectedAt: detected.detectedAt, promotedAt: clock.now())
                 }
                 emit(id, .promoted(stamp))
@@ -383,6 +453,8 @@ public actor HydrangeaResuscitationMonitor {
                 absentSince[id] = nil
                 election[id] = nil
                 detections[id] = nil
+                suspectSince[id] = nil
+                lastRelayConfirmation[id] = nil
                 if tier == .subSecond { fastRetryAfter[id] = clock.now() + 3 }
                 emit(id, .failed(String(describing: error)))
             }
@@ -401,7 +473,7 @@ public actor HydrangeaResuscitationMonitor {
                       $0.candidate.sessionID == candidate.sessionID
                   }), current.candidate.ownership == candidate.ownership,
                   current.eligibility == .eligible,
-                  Self.electedMember(current.members, designatedBackup: policy.designatedBackupDeviceID) == localDeviceID,
+                  Self.electedMember(current.members, designatedBackup: designatedBackup(current)) == localDeviceID,
                   qualifiers[candidate.ownerDeviceID]?.isSuspect(at: clock.now()) == true,
                   pass == revision, drills?.isBlackedOut != true else {
                 throw CancellationError()
@@ -419,7 +491,7 @@ public actor HydrangeaResuscitationMonitor {
                   $0.candidate.sessionID == candidate.sessionID
               }), current.candidate.ownership == candidate.ownership,
               current.eligibility == .eligible, !current.ownerConnected,
-              Self.electedMember(current.members, designatedBackup: policy.designatedBackupDeviceID) == localDeviceID,
+              Self.electedMember(current.members, designatedBackup: designatedBackup(current)) == localDeviceID,
               await environment.probe(candidate.ownerDeviceID) == .hostAbsent,
               pass == revision, drills?.isBlackedOut != true else {
             throw CancellationError()
@@ -429,6 +501,8 @@ public actor HydrangeaResuscitationMonitor {
     private func reset(_ id: SessionID) {
         absentSince[id] = nil
         election[id] = nil
+        suspectSince[id] = nil
+        lastRelayConfirmation[id] = nil
         emit(id, .watching)
     }
     private func emit(_ id: SessionID, _ state: State) {

@@ -28,6 +28,11 @@ struct HydrangeaNodeConvergenceEnvironment: Sendable {
     var laneCoverage: @Sendable () async -> HydrangeaLaneCoverageState = { .init() }
     /// Whether a root lane from `writer` in `namespace` is attached and past its first reset.
     var rootLaneLive: @Sendable (UUID, String) async -> Bool = { _, _ in false }
+    /// The owner's standby election (B6): what one pass reads, or nil when it cannot run (no
+    /// identity yet). Nil by default: no election runs.
+    var electionInputs: @Sendable () async -> HydrangeaStandbyElectionInputs? = { nil }
+    /// Where the election's answers go, for the host to read synchronously.
+    var assignments: HydrangeaStandbyAssignments?
 }
 
 /// One tree capture watches, and what a settled batch under it captures.
@@ -57,9 +62,13 @@ struct HydrangeaCaptureTarget: Sendable, Equatable {
 ///   Gitignored paths are dropped; a batch settles after 150 ms quiet or 1 s at most, then runs the
 ///   cadence's own capture at once, at most one in flight and one per 2 s per stream. The 20 s
 ///   cadence stays as the floor.
-/// - **Standby** (B5 §5.1). While this host is the configured standby, the registry turns the
-///   peer sessions whose lane finished its first reset into `standbyCoverage` and asks for a
-///   presence republish when the set changes.
+/// - **Standby** (B5 §5.1). For every peer session whose owner names this host its standby (or,
+///   with no name, whose standby this host's "Standby Mac" says it is), the registry turns the
+///   lane that finished its first reset into `standbyCoverage` and asks for a presence republish
+///   when the set changes.
+/// - **Election** (B6). As an owner, each pass elects every live session's standby
+///   (`HydrangeaStandbyElector`) and tells the host which sessions' standbys moved, so it
+///   republishes their summaries.
 ///
 /// A root a live root lane already follows (B5 §3.2) is not replayed from pins: phase 1 still
 /// follows its refs, and replays the root again once the lane is gone.
@@ -101,6 +110,9 @@ actor HydrangeaNodeConvergence {
 
     // Standby.
     private var registry = HydrangeaStandbyRegistry()
+    private var elector = HydrangeaStandbyElector()
+    /// Peers the election set aside so far. Read by tests.
+    var standbySetAsideCount: Int { elector.setAsideCount }
     /// When each peer was last seen on a live path, for the evidence's 60 s freshness.
     private var peerSeenAt: [String: Date] = [:]
 
@@ -495,15 +507,36 @@ actor HydrangeaNodeConvergence {
     func refreshStandby() async {
         let now = environment.clock.now()
         for deviceID in await environment.connectedPeerIDs() { peerSeenAt[deviceID] = now }
+        await elect(now: now)
         let local = environment.localDeviceID()
-        let standby = await environment.standbyDeviceID()
-        let isStandby = local != nil && standby == local
-        let candidates = isStandby ? await environment.delegate.standbyCandidates() : []
+        let pin = await environment.standbyDeviceID()
+        let candidates = await environment.delegate.standbyCandidates()
+            .filter { $0.designates(local, pin: pin) }
+        let isStandby = !candidates.isEmpty
         let lanes = isStandby ? await environment.laneCoverage() : HydrangeaLaneCoverageState()
         guard registry.update(
             isStandby: isStandby, localDeviceID: local, candidates: candidates, lanes: lanes)
         else { return }
         await environment.coverageChanged()
+    }
+
+    /// The owner's half (B6): elect every live session's standby and hand the host the sessions
+    /// whose answer moved.
+    private func elect(now: Date) async {
+        guard let box = environment.assignments,
+            let inputs = await environment.electionInputs()
+        else { return }
+        box.setPin(inputs.pin)
+        let sessions = inputs.policy.enabled ? await environment.delegate.standbySessions() : []
+        let next = elector.run(sessions: sessions, inputs: inputs, now: now)
+        let changed = box.replace(next, elected: Set(sessions.map(\.sessionID)))
+        guard !changed.isEmpty else { return }
+        for id in changed {
+            let named = box.standby(for: id)
+            await environment.log(
+                "standby: session \(id.rawValue) now stands by on \(named ?? "no host")")
+        }
+        await environment.delegate.standbyAssignmentsChanged(changed)
     }
 }
 

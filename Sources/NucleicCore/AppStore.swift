@@ -25094,7 +25094,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             appFacets: NucleicFacetCodec.setting(
                 nucleicSessionFacet(for: session), namespace: NucleicFacetNamespace.session),
             ownership: publishedOwnership(for: session),
-            // B5 §5.2: the owner names its standby; nil (not encoded) without one.
+            // B5 §5.2: the owner names its standby, B6's per-session election (the Standby Mac
+            // pinning it); nil (not encoded) without one.
             standbyDeviceID: publishedStandbyDeviceID(for: session))
     }
 
@@ -26757,12 +26758,7 @@ extension AppStore: SyncHostBridge {
         let defaultBranches = Dictionary(
             projects.map { ($0.rootPath, $0.defaultBranch.value) },
             uniquingKeysWith: { first, _ in first })
-        let resuscitator = HydrangeaSessionResuscitator(
-            localDeviceID: localDeviceID,
-            persistence: SessionMetadataTransferPersistence(database),
-            ownership: SessionMetadataOwnershipPersistence(database, localDeviceID: localDeviceID),
-            delegate: self,
-            environment: HydrangeaResuscitationEnvironment(
+        var environment = HydrangeaResuscitationEnvironment(
                 confirmOwnerGone: { [weak self] deviceID in
                     await self?.confirmOwnerGone(deviceID)
                         ?? .unreachable("this Mac's store is gone")
@@ -26776,7 +26772,7 @@ extension AppStore: SyncHostBridge {
                         ?? HydrangeaService.derivedUUID(fromLegacyID: projectID.rawValue)
                 },
                 restoreWorktree: { [weak self] root, projectUUID, sessionID, worktree in
-                    // The standby lane first, then shards (B5 §3.6).
+                    // Shards; the resuscitator tried the standby lane first (B6).
                     guard let self else {
                         return try await node.rebuildDurabilitySession(
                             sessionID: sessionID.rawValue, projectUUID: projectUUID,
@@ -26806,7 +26802,21 @@ extension AppStore: SyncHostBridge {
                     try await node.restoreDurabilityNativeTranscript(
                         sessionID: sessionID.rawValue, projectUUID: projectUUID, to: file)
                 },
-                now: now))
+                now: now)
+        // B6's `.lane` code source: this Mac's standby lane, adopted in place, with the native
+        // file from its verified copy; the resuscitator commits or puts back the adoption.
+        environment.restoreFromLane = { [weak self] request in
+            await self?.restoreResuscitatedLane(node: node, request: request)
+        }
+        environment.finishLanePromotion = { sessionID, committed in
+            await node.finishSessionLanePromotion(sessionID, committed: committed)
+        }
+        let resuscitator = HydrangeaSessionResuscitator(
+            localDeviceID: localDeviceID,
+            persistence: SessionMetadataTransferPersistence(database),
+            ownership: SessionMetadataOwnershipPersistence(database, localDeviceID: localDeviceID),
+            delegate: self,
+            environment: environment)
         return resuscitator
     }
 

@@ -73,8 +73,9 @@ extension AppStore {
     /// Where the "Standby Mac" setting is persisted (B5 §5.4).
     static let hydrangeaStandbyDeviceDefaultsKey = "nucleic.hydrangea.standbyDeviceID"
 
-    /// The "Standby Mac": the device that stands by for the sessions this Mac can see. Nil — the
-    /// default — designates none, so nothing changes at run time and no Mac publishes coverage.
+    /// The "Standby Mac": since B6 a pin on the node's per-session standby election — the device
+    /// it names stands by for this Mac's chats whenever it qualifies, else the election picks one.
+    /// Nil — the default — pins nothing, and the election alone decides.
     public var hydrangeaStandbyDeviceID: String? {
         let value = UserDefaults.standard.string(forKey: Self.hydrangeaStandbyDeviceDefaultsKey)
         return value?.isEmpty == false ? value : nil
