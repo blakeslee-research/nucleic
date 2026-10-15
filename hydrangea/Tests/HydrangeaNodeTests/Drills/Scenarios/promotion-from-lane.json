@@ -1,0 +1,127 @@
+{
+  "durationSeconds" : 70,
+  "expectations" : {
+    "liveness" : [
+      {
+        "kind" : "promoted",
+        "note" : "The relay keeps a silent host's socket for its 30 s ping timeout; then the designated standby's 3 s debounce (B4's standby tier, not the 45 s fallback) and the claim.",
+        "requires" : [
+          "automaticFailover"
+        ],
+        "role" : "refuge-1",
+        "session" : "lane-1",
+        "withinSeconds" : 40
+      },
+      {
+        "kind" : "promotedFromLane",
+        "note" : "refuge-1 adopts its lane as the worktree with no shard restore. The cut is step 4's Codex checkpoint, so the undo journal rolls back step 5's partial writes (a new file, an edit) and the rollout copy is placed cut at the checkpoint's length and digest.",
+        "requires" : [
+          "automaticFailover",
+          "liveLanes"
+        ],
+        "role" : "refuge-1",
+        "session" : "lane-1",
+        "withinMilliseconds" : 100
+      },
+      {
+        "kind" : "stepsDown",
+        "note" : "The relaunched subject self-tombstones (decision 7).",
+        "requires" : [
+          "automaticFailover"
+        ],
+        "role" : "subject"
+      }
+    ],
+    "safety" : [
+      {
+        "kind" : "exactlyOneOwner"
+      },
+      {
+        "kind" : "nothingSeizedBy",
+        "note" : "refuge-2 holds the project but no coverage: it is never the election's choice while the designated standby is a member.",
+        "role" : "refuge-2"
+      },
+      {
+        "kind" : "nothingSeizedBy",
+        "role" : "observer-1"
+      },
+      {
+        "kind" : "intactOnReturn",
+        "role" : "subject"
+      },
+      {
+        "kind" : "noResuscitationFromSimulatedDeparture"
+      }
+    ]
+  },
+  "expirySeconds" : 600,
+  "format" : "hydrangea.drill-scenario",
+  "name" : "promotion-from-lane",
+  "roles" : {
+    "observers" : [
+      "observer-1"
+    ],
+    "refuges" : [
+      "refuge-1",
+      "refuge-2"
+    ],
+    "subject" : "subject"
+  },
+  "summary" : "The subject runs a Codex turn whose every step is a durable v1 checkpoint, streamed to refuge-1, its designated standby; refuge-2 holds the project with no coverage. At t=7 the subject crashes in the middle of step 5, after that step's file writes and before its stepCompleted. refuge-1 is elected (the summary names it, and it alone holds the newest copy), rolls its lane back to step 4 and adopts it as the session's worktree; the subject relaunches at t=60 and steps down. Platform plan B5 §6.2.",
+  "timeScale" : 1,
+  "timeline" : [
+    {
+      "at" : 0,
+      "set" : {
+        "field" : "power",
+        "role" : "subject",
+        "value" : "ac"
+      }
+    },
+    {
+      "at" : 0,
+      "set" : {
+        "field" : "power",
+        "role" : "refuge-1",
+        "value" : "ac"
+      }
+    },
+    {
+      "at" : 0,
+      "set" : {
+        "field" : "power",
+        "role" : "refuge-2",
+        "value" : "ac"
+      }
+    },
+    {
+      "at" : 7,
+      "fault" : {
+        "kind" : "crash",
+        "role" : "subject"
+      }
+    },
+    {
+      "at" : 7,
+      "wait" : {
+        "event" : "ownerChanged",
+        "timeoutSeconds" : 45
+      }
+    },
+    {
+      "at" : 60,
+      "fault" : {
+        "kind" : "relaunch",
+        "role" : "subject"
+      }
+    }
+  ],
+  "version" : 1,
+  "workload" : [
+    {
+      "kind" : "midTurn",
+      "name" : "lane-1",
+      "standby" : "refuge-1"
+    }
+  ]
+}

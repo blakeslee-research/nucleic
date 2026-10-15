@@ -327,6 +327,10 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     private func yieldBroadcast(_ broadcast: HostBroadcast) {
         let active = broadcastLock.nodeWithLock { !broadcastsRetired }
         if active { broadcastContinuation.yield(broadcast) }
+        // B5's live transcript tap: a synchronous note, never awaited on the broadcast path.
+        if active, case .events(let sessionID, _) = broadcast {
+            node?.noteLaneTranscriptActivity(sessionID)
+        }
     }
     func peerSummaries() async -> [PeerSummary] {
         await node?.peerSummaries(generationID: generationID) ?? []

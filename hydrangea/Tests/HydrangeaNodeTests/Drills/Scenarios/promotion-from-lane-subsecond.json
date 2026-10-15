@@ -1,0 +1,131 @@
+{
+  "durationSeconds" : 10,
+  "expectations" : {
+    "liveness" : [
+      {
+        "kind" : "promoted",
+        "note" : "Sub-second detection on the wired path, then the claim.",
+        "requires" : [
+          "automaticFailover",
+          "subSecondDetection"
+        ],
+        "role" : "refuge-1",
+        "session" : "lane-1",
+        "withinSeconds" : 1
+      },
+      {
+        "kind" : "promotedFromLane",
+        "note" : "As promotion-from-lane: rolled back to step 4's Codex checkpoint and adopted in place.",
+        "requires" : [
+          "automaticFailover",
+          "liveLanes",
+          "subSecondDetection"
+        ],
+        "role" : "refuge-1",
+        "session" : "lane-1",
+        "withinMilliseconds" : 100
+      },
+      {
+        "kind" : "stepsDown",
+        "requires" : [
+          "automaticFailover",
+          "subSecondDetection"
+        ],
+        "role" : "subject"
+      }
+    ],
+    "safety" : [
+      {
+        "kind" : "exactlyOneOwner"
+      },
+      {
+        "kind" : "nothingSeizedBy",
+        "role" : "refuge-2"
+      },
+      {
+        "kind" : "nothingSeizedBy",
+        "role" : "observer-1"
+      },
+      {
+        "kind" : "intactOnReturn",
+        "role" : "subject"
+      },
+      {
+        "kind" : "noResuscitationFromSimulatedDeparture"
+      }
+    ]
+  },
+  "expirySeconds" : 60,
+  "format" : "hydrangea.drill-scenario",
+  "name" : "promotion-from-lane-subsecond",
+  "roles" : {
+    "directPaths" : [
+      {
+        "between" : [
+          "subject",
+          "refuge-1"
+        ],
+        "jitterMilliseconds" : 0.1,
+        "medium" : "wired",
+        "rttMilliseconds" : 0.4
+      }
+    ],
+    "observers" : [
+      "observer-1"
+    ],
+    "refuges" : [
+      "refuge-1",
+      "refuge-2"
+    ],
+    "subject" : "subject"
+  },
+  "summary" : "promotion-from-lane with a qualifying wired path between the subject and refuge-1, its designated standby: the subject crashes at t=5 mid step 5, refuge-1 detects it on the sub-second tier, is promoted within 1 s and adopts its lane rolled back to step 4; the subject relaunches at t=8 and steps down. B6 adds a second-path confirmation before promoting on such a path (owner decision 2026-10-14). Platform plan B5 §6.2.",
+  "timeScale" : 1,
+  "timeline" : [
+    {
+      "at" : 0,
+      "set" : {
+        "field" : "power",
+        "role" : "subject",
+        "value" : "ac"
+      }
+    },
+    {
+      "at" : 0,
+      "set" : {
+        "field" : "power",
+        "role" : "refuge-1",
+        "value" : "ac"
+      }
+    },
+    {
+      "at" : 5,
+      "fault" : {
+        "kind" : "crash",
+        "role" : "subject"
+      }
+    },
+    {
+      "at" : 5,
+      "wait" : {
+        "event" : "ownerChanged",
+        "timeoutSeconds" : 1
+      }
+    },
+    {
+      "at" : 8,
+      "fault" : {
+        "kind" : "relaunch",
+        "role" : "subject"
+      }
+    }
+  ],
+  "version" : 1,
+  "workload" : [
+    {
+      "kind" : "midTurn",
+      "name" : "lane-1",
+      "standby" : "refuge-1"
+    }
+  ]
+}

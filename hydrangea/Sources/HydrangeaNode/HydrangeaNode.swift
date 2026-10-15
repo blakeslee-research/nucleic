@@ -94,6 +94,9 @@ public actor HydrangeaNode {
     var convergenceService: HydrangeaNodeConvergence?
     /// Live lanes (B5 wave 2): the lane server and the standby's follower, built with it.
     var laneService: HydrangeaNodeLanes?
+    /// The live transcript tap (B5 wave 4): the server bridge notes every `HostMsg.events`
+    /// fan-out here without awaiting, and the lane service pumps the streamed ones every 50 ms.
+    nonisolated let laneTranscriptTap = HydrangeaLaneTranscriptTap()
 
     var desiredRunning = false
     var desiredRevision: UInt64 = 0

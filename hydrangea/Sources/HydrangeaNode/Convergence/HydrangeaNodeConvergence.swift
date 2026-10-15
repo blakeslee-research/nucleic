@@ -50,7 +50,8 @@ struct HydrangeaCaptureTarget: Sendable, Equatable {
 ///   namespace it reads, every other writer's validated pin is indexed and handed to
 ///   `ProjectConvergenceFollower` under the project's integration writer lease, so a merge or a
 ///   capture never sees a half-moved checkout. A pin already applied is skipped until the writer's
-///   lanes move.
+///   lanes move. A project-level head another writer pushes (`noteHeadAdvanced`) follows its
+///   project at once, so the 2 s poll is only the floor.
 /// - **Capture** (phase 2). Each project root and live session worktree is watched through the
 ///   host's `HydrangeaTreeChangeSource`, or scanned with `git status` every 2 s without one.
 ///   Gitignored paths are dropped; a batch settles after 150 ms quiet or 1 s at most, then runs the
@@ -77,6 +78,14 @@ actor HydrangeaNodeConvergence {
     // Follow.
     private var applied: [String: String] = [:]
     private var lastNote: [String: String] = [:]
+    /// Project-level heads other writers pushed here (B5 §3.1's follower trigger), by namespace.
+    private let headSignals = HydrangeaSignalBox<UUID>()
+    private var headTask: Task<Void, Never>?
+    /// Projects a follow pass is running for now, and those a head reached meanwhile.
+    private var following: Set<String> = []
+    private var followAgain: Set<String> = []
+    /// Follow passes a pushed head started, outside the 2 s loop. Read by tests.
+    private(set) var headTriggeredFollows = 0
 
     // Capture.
     private var targets: [String: HydrangeaCaptureTarget] = [:]
@@ -110,12 +119,21 @@ actor HydrangeaNodeConvergence {
                 do { try await clock.sleep(Self.followInterval) } catch { return }
             }
         }
+        let heads = headSignals.signals(bufferingPolicy: .bufferingNewest(64))
+        headTask = Task { [weak self] in
+            for await namespace in heads {
+                await self?.followHeadAdvance(namespace)
+            }
+        }
     }
 
     func stop() {
         stopped = true
         loopTask?.cancel()
         loopTask = nil
+        headTask?.cancel()
+        headTask = nil
+        headSignals.finish()
         wakeTask?.cancel()
         wakeTask = nil
         for watch in watches.values { watch.cancel() }
@@ -139,8 +157,42 @@ actor HydrangeaNodeConvergence {
     func followPass() async {
         for project in await environment.delegate.convergenceProjects() {
             guard !Task.isCancelled else { return }
-            _ = await converge(project)
+            await followOnce(project)
         }
+    }
+
+    /// A peer pushed a head (`hydrangeaHeadAdvanced`) and its chain sync has run. A project-level
+    /// history or root head of a namespace a checkout here reads follows that project at once,
+    /// on this service's own task; the 2 s loop stays the floor. Never awaits, so the client's
+    /// head path is not held up.
+    nonisolated func noteHeadAdvanced(_ head: HydrangeaHead, from deviceID: String) {
+        guard head.key.sessionID == nil,
+            head.key.stream == .history || head.key.stream == .worktreeSnapshot
+        else { return }
+        headSignals.yield(head.key.projectUUID)
+    }
+
+    func followHeadAdvance(_ namespace: UUID) async {
+        guard !stopped else { return }
+        for project in await environment.delegate.convergenceProjects()
+        where project.namespaces.contains(namespace) {
+            headTriggeredFollows += 1
+            await followOnce(project)
+        }
+    }
+
+    /// One follow pass for `project`, unless one is running: then that pass runs once more when
+    /// it ends, so a head that arrived mid-pass is never left for the next tick.
+    private func followOnce(_ project: HydrangeaConvergenceProject) async {
+        guard following.insert(project.projectID).inserted else {
+            followAgain.insert(project.projectID)
+            return
+        }
+        defer { following.remove(project.projectID) }
+        repeat {
+            followAgain.remove(project.projectID)
+            _ = await converge(project)
+        } while followAgain.contains(project.projectID) && !stopped
     }
 
     /// Follow every other writer's lanes for one checkout, returning the pins that were current

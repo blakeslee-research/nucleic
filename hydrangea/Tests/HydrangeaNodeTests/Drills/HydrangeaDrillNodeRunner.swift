@@ -510,8 +510,19 @@ final class HydrangeaDrillNodeRunner {
                 sessionID: session.id, projectID: "drill-project", projectName: "Drill",
                 backend: .claudeCode, status: .awaitingInput, title: session.name,
                 branch: "nucleic/\(session.name)", lastSeq: 1, revertEpoch: nil, diffStat: nil,
-                archived: false, updatedAt: Self.epoch, movedTo: nil, ownership: stamp)
+                archived: false, updatedAt: Self.epoch, movedTo: nil, ownership: stamp,
+                standbyDeviceID: standbyDeviceID(of: session.id, ownedBy: host))
         }
+    }
+
+    /// The workload's designated standby for `id` (B5 §5.4), as its owner stamps it on the
+    /// summary: nil when the session names none, or when the owner is that standby itself.
+    private func standbyDeviceID(of id: SessionID, ownedBy owner: DrillFakeHost) -> String? {
+        guard let name = sessions.first(where: { $0.id == id })?.name,
+            let role = scenario.workload.first(where: { $0.name == name })?.standby,
+            let standby = byRole[role], standby !== owner
+        else { return nil }
+        return standby.deviceID
     }
 
     /// The manual confirmation gate (AGENT_RESUSCITATION §6.1, as `AppStore.confirmOwnerGone`
@@ -535,17 +546,27 @@ final class HydrangeaDrillNodeRunner {
             host.confirmedGone = gone
 
             if options.policy == nil {
-                let members = hosts.filter { $0.isRefuge && ($0 === host || isLinked(host, $0)) }.map {
-                    HydrangeaResuscitationMember(deviceID: $0.deviceID, canResuscitate: true,
-                        holdsProject: true, mirrorComplete: true, relayReachable: canReachRelay($0),
-                        newestDurableSnapshotReplica: true)
-                }
+                let refuges = hosts.filter { $0.isRefuge && ($0 === host || isLinked(host, $0)) }
                 let observations = host.candidates.values.filter {
                     stamps[$0.sessionID] == $0.ownership
-                }.map {
-                    HydrangeaResuscitationObservation(candidate: $0,
-                        ownerConnected: host.linkedPeers.contains($0.ownerDeviceID),
-                        standbyCovered: true, eligibility: host.isRefuge ? .eligible : .noCodeSource,
+                }.map { candidate in
+                    // A session with a designated standby (B5 §5.3): the standby is the one peer
+                    // member, holding the newest copy (its live lane); a refuge with no coverage
+                    // counts only for itself, and an older snapshot than the standby's lane.
+                    let standby = candidate.summary.standbyDeviceID
+                    let members = refuges.filter {
+                        standby == nil || $0 === host || $0.deviceID == standby
+                    }.map {
+                        HydrangeaResuscitationMember(deviceID: $0.deviceID, canResuscitate: true,
+                            holdsProject: true, mirrorComplete: true,
+                            relayReachable: canReachRelay($0),
+                            newestDurableSnapshotReplica: standby == nil || $0.deviceID == standby)
+                    }
+                    return HydrangeaResuscitationObservation(candidate: candidate,
+                        ownerConnected: host.linkedPeers.contains(candidate.ownerDeviceID),
+                        standbyCovered: standby == nil
+                            || members.contains { $0.deviceID == standby },
+                        eligibility: host.isRefuge ? .eligible : .noCodeSource,
                         members: members)
                 }
                 var presence: [String: HydrangeaRelayPresenceProbeResult] = [:]
@@ -1013,9 +1034,10 @@ final class HydrangeaDrillNodeRunner {
             return started ? .pass : .fail("\(role) never started an evacuation")
         case .evacuationOutcome:
             return judgeEvacuationOutcome(expectation, role: role, scope: scope)
-        case .standbyLive, .standbyCoverage:
-            // Judged by the lane runner (HydrangeaDrillStandbyLaneTests): this runner moves no
-            // lane frames, so it reports them pending even if a scenario forgot `requires`.
+        case .standbyLive, .standbyCoverage, .promotedFromLane:
+            // Judged by the lane runners (HydrangeaDrillStandbyLaneTests,
+            // HydrangeaDrillPromotionFromLaneTests): this runner moves no lane frames, so it
+            // reports them pending even if a scenario forgot `requires`.
             return .pending(missing: [.liveLanes])
         case .presenceShows:
             guard let field = expectation.field, let value = expectation.value else {

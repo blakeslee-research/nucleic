@@ -46,6 +46,9 @@ struct HydrangeaNodeLanesEnvironment: Sendable {
     var setStreamedSessions: @Sendable (Set<SessionID>) async -> Void = { _ in }
     /// A followed lane finished its first reset, or lost it: coverage may have changed.
     var readinessChanged: @Sendable () async -> Void = {}
+    /// The host's `HostMsg.events` fan-out (B5 §3.5's live tap). Nil: transcripts go out on the
+    /// tick and before every fence only.
+    var transcriptTap: HydrangeaLaneTranscriptTap?
     /// The op ring's length; the drills shrink it to force a reset.
     var ringOps: Int = LaneOpLog.defaultMaxOps
     var tickInterval: Duration = .seconds(1)
@@ -70,7 +73,8 @@ public struct HydrangeaLanePromotion: Sendable {
 /// - every watcher batch settles after 150 ms quiet (1 s at most) and goes out as one capture;
 ///   without a watcher the tree is scanned every 2 s;
 /// - a standby also receives the transcript (from where it holds it) and the native resume
-///   file's bytes, every tick and before every fence;
+///   file's bytes, within one 50 ms window of an append the host's event fan-out reports (the
+///   live tap), and in any case every tick and before every fence;
 /// - `noteStepCheckpoint` and `noteSessionSettled` flush the tree, the native file and the
 ///   transcript, then send a step fence;
 /// - a follower nothing reached for 5 s gets a keepalive.
@@ -112,12 +116,18 @@ actor HydrangeaNodeLanes {
         var promotions = 0
         var promotionFailures: [String] = []
         var localBackups = 0
+        /// 50 ms windows the live transcript tap pumped.
+        var tappedPumps = 0
+        /// Lanes found under the old default directory after the host placed lanes elsewhere,
+        /// and dropped so they are rebuilt where they now belong.
+        var relocatedLanes = 0
     }
 
     private let environment: HydrangeaNodeLanesEnvironment
     private let worktrees = LaneWorktree()
     private var loopTask: Task<Void, Never>?
     private var wakeTask: Task<Void, Never>?
+    private var tapTask: Task<Void, Never>?
     private var stopped = false
     private var source: (any HydrangeaTreeChangeSource)?
     private var sourceResolved = false
@@ -199,6 +209,16 @@ actor HydrangeaNodeLanes {
                 do { try await clock.sleep(interval) } catch { return }
             }
         }
+        if let tap = environment.transcriptTap {
+            let windows = tap.windows()
+            tapTask = Task { [weak self, clock = environment.clock] in
+                for await _ in windows {
+                    // Gather every append in the window, then pump them in one pass.
+                    do { try await clock.sleep(HydrangeaLaneTranscriptTap.window) } catch { return }
+                    await self?.pumpTapped()
+                }
+            }
+        }
     }
 
     func stop() async {
@@ -207,6 +227,10 @@ actor HydrangeaNodeLanes {
         loopTask = nil
         wakeTask?.cancel()
         wakeTask = nil
+        tapTask?.cancel()
+        tapTask = nil
+        environment.transcriptTap?.setWatched([])
+        environment.transcriptTap?.finish()
         for (_, stream) in served {
             stream.watch?.cancel()
             stream.flush?.cancel()
@@ -232,6 +256,7 @@ actor HydrangeaNodeLanes {
         await followTick()
         await publishStreamed()
         await publishReadiness()
+        refreshTapWatch()
     }
 
     private func resolveSource() async {
@@ -309,6 +334,7 @@ actor HydrangeaNodeLanes {
             noteResets(subject)
             await pumpSession(sessionID)
         }
+        refreshTapWatch()
     }
 
     private func resolve(_ request: LaneFollowRequest, peer: SyncLanePeer) async -> Resolution {
@@ -609,6 +635,7 @@ actor HydrangeaNodeLanes {
         if served[subject]?.publisher.isEmpty == true, served[subject]?.idleSince == nil {
             served[subject]?.idleSince = environment.clock.now()
         }
+        refreshTapWatch()
     }
 
     /// Tells every follower the stream is over, then drops it.
@@ -628,6 +655,31 @@ actor HydrangeaNodeLanes {
         stream.flush?.cancel()
         for key in outboxes.keys where key.subject == subject {
             outboxes.removeValue(forKey: key)?.continuation.finish()
+        }
+        refreshTapWatch()
+    }
+
+    // MARK: - The live transcript tap (B5 §3.5)
+
+    /// Served sessions with a standby that takes the transcript: the ones the tap watches.
+    private func refreshTapWatch() {
+        guard let tap = environment.transcriptTap else { return }
+        var sessions = Set<SessionID>()
+        for (subject, stream) in served where !stream.publisher.transcriptCursors.isEmpty {
+            if case .session(let id) = subject { sessions.insert(id) }
+        }
+        if sessions != tap.watchedSessions { tap.setWatched(sessions) }
+    }
+
+    /// One closed window: every session that appended events in it sends them (and its native
+    /// file's new bytes) to its standbys now.
+    func pumpTapped() async {
+        guard let tap = environment.transcriptTap, !stopped else { return }
+        let sessions = tap.take()
+        guard !sessions.isEmpty else { return }
+        stats.tappedPumps += 1
+        for id in sessions.sorted(by: { $0.rawValue < $1.rawValue }) {
+            await pumpSession(id)
         }
     }
 
@@ -757,7 +809,7 @@ actor HydrangeaNodeLanes {
         switch subject {
         case .session(let sessionID):
             let (treeRoot, stateRoot) = await laneDirectories(
-                project: wanted.projectUUID, session: sessionID)
+                project: wanted.projectUUID, session: sessionID, repo: wanted.repo)
             replica = LaneReplica(
                 subject: subject, treeRoot: treeRoot, stateRoot: stateRoot, cache: chunkCache(),
                 options: LaneReplicaOptions(journal: true))
@@ -1044,7 +1096,8 @@ actor HydrangeaNodeLanes {
             ownerDeviceID: follow.owner, rollBackToCheckpoint: rollBackToCheckpoint,
             nativePlacement: nativePlacement,
             nativeRelativePath: location?.relativePath
-                ?? follow.replica.state.checkpoint?.nativeCut?.relativePath,
+                ?? follow.replica.state.checkpoint?.nativeBoundary?.relativePath
+                ?? Self.single(follow.replica.nativeRelativePaths),
             worktreeName: Self.directoryName(sessionID.rawValue))
         do {
             let adopted = try await HydrangeaLaneAdoption().adopt(request)
@@ -1092,13 +1145,36 @@ actor HydrangeaNodeLanes {
         return made
     }
 
-    private func laneDirectories(project: UUID, session: SessionID) async -> (URL, URL) {
+    /// A session lane's tree and state. The tree goes where the host places it (beside its
+    /// worktrees, on their filesystem, so adoption is a rename), else under the state directory.
+    /// A lane left in the default directory by a run before the host placed lanes is dropped
+    /// (worktree, state and all), so a reset rebuilds it where it now belongs instead of its
+    /// state being trusted against an empty tree.
+    private func laneDirectories(
+        project: UUID, session: SessionID, repo: String?
+    ) async -> (URL, URL) {
         let state = environment.root.appendingPathComponent("lanes")
             .appendingPathComponent(Self.directoryName(session.rawValue))
-        if let path = await environment.delegate.laneCheckoutPath(project: project, session: session) {
-            return (URL(fileURLWithPath: path), state)
+        let defaultTree = state.appendingPathComponent("tree")
+        guard let path = await environment.delegate.laneCheckoutPath(
+            project: project, session: session)
+        else { return (defaultTree, state) }
+        let placed = URL(fileURLWithPath: path)
+        if placed.standardizedFileURL != defaultTree.standardizedFileURL,
+            FileManager.default.fileExists(atPath: defaultTree.path)
+        {
+            await worktrees.remove(defaultTree, repo: repo)
+            try? FileManager.default.removeItem(at: state)
+            stats.relocatedLanes += 1
+            await environment.log(
+                "lanes: session \(session.rawValue)'s lane moved to \(placed.path); rebuilding it")
         }
-        return (state.appendingPathComponent("tree"), state)
+        return (placed, state)
+    }
+
+    /// The one element, or nil when there are none or several (no guessing between them).
+    private static func single(_ paths: [String]) -> String? {
+        paths.count == 1 ? paths[0] : nil
     }
 
     private static func role(_ subject: LaneSubject) -> LaneFollowRole {
@@ -1108,10 +1184,7 @@ actor HydrangeaNodeLanes {
 
     /// A session ID as one path component: kept when it is plain, hex-encoded when it is not.
     static func directoryName(_ raw: String) -> String {
-        let plain = !raw.isEmpty && raw != "." && raw != ".."
-            && raw.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == "." }
-            && raw.allSatisfy(\.isASCII)
-        return plain ? raw : "x" + Data(raw.utf8).map { String(format: "%02x", $0) }.joined()
+        HydrangeaLanePlacement.directoryName(raw)
     }
 
     static func describe(_ subject: LaneSubject) -> String {

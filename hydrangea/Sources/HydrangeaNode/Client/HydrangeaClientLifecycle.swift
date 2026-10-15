@@ -752,6 +752,7 @@ extension HydrangeaNode {
               currentCommittedClient(expectedGenerationID: generationID) != nil
         else { return }
         eventsContinuation.yield(.headAdvanced(head))
+        convergenceService?.noteHeadAdvanced(head, from: deviceID)
     }
 }
 

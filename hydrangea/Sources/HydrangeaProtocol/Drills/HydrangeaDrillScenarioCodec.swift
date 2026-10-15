@@ -89,6 +89,13 @@ public extension HydrangeaDrillScenario {
             }
             for role in path.between { try requireHost(role) }
         }
+        for session in workload {
+            // A standby is another host: the subject cannot stand by for its own session.
+            try requireHost(session.standby)
+            if let standby = session.standby, standby == roles.subject {
+                throw HydrangeaDrillScenarioError.unknownRole(standby)
+            }
+        }
 
         var previous = 0.0
         for (index, step) in timeline.enumerated() {
@@ -184,6 +191,9 @@ public extension HydrangeaDrillScenario {
         if let role = expectation.role, !hosts.contains(role) {
             throw HydrangeaDrillScenarioError.unknownRole(role)
         }
+        if let within = expectation.withinMilliseconds, !(within.isFinite && within > 0) {
+            throw invalid("withinMilliseconds must be positive")
+        }
         switch expectation.kind {
         case .exactlyOneOwner, .noResuscitationFromSimulatedDeparture, .noTakeover:
             break
@@ -220,6 +230,10 @@ public extension HydrangeaDrillScenario {
             guard expectation.role != nil else { throw invalid("needs a role") }
             if let within = expectation.withinSeconds, within <= 0 {
                 throw invalid("standbyCoverage needs a positive withinSeconds")
+            }
+        case .promotedFromLane:
+            guard expectation.role != nil, expectation.withinMilliseconds != nil else {
+                throw invalid("promotedFromLane needs a role and withinMilliseconds")
             }
         }
     }

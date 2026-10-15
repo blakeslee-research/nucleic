@@ -1,8 +1,9 @@
 # Hydrangea B5: Live state streaming (LiveProjectConvergence phases 2–5 in the SDK)
 
-Status: **waves 1–3 landed, uncommitted, 2026-10-14** (§7, "Wave 1 as built", "Wave 2 as built"
-and "Wave 3 as built"); wave 4 (the app) is still plan, apart from the pieces wave 3 brought
-forward. It is the implementation plan for item B5 of
+Status: **waves 1–3 landed; wave 4's B6-facing slice landed, uncommitted, 2026-10-14** (§7, "Wave
+1 as built" through "Wave 4 as built"). Still open: L1 (phase 4), root lanes in the app, A2's
+rolling checkpoints and picker, A3 and DOC (§7, "Still open after wave 4"). It is the
+implementation plan for item B5 of
 [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md):
 
 > Live state streaming. Move LiveProjectConvergence into the SDK and finish its phases 2–5.
@@ -1278,7 +1279,112 @@ they are one line each: the owner's `standbyDeviceID` stamp and the lane-first w
 
 ### Wave 4: the app (macOS VM)
 
-**Left after wave 3**, besides A1–A3 and DOC below:
+**Wave 4 as built (2026-10-14, uncommitted).** The slice B6 needs landed: lanes beside the
+worktrees, the live transcript tap, the head-advanced trigger, the app's native file, and the three
+promotion drills. No wire message kind or ABI change: both corpora byte-identical (156/114 ×4),
+convergence 549/0, purity unchanged (178 hits, 8 unclassified).
+
+- [x] **Lanes beside the worktrees** (A1's sweeper half included).
+  - `HydrangeaLanePlacement` (new, `HydrangeaConvergence`) names `<worktreeBase>/.lanes/<session>`;
+    the node's `directoryName` now delegates to it, so app and node agree on the component.
+  - App: `laneCheckoutPath(project:session:)` returns it for the local, unarchived project whose
+    namespaces hold the chat's project. The base is under the git-excluded `.nucleic/`, and
+    `Slug.sanitize` never yields `.lanes`, so a lane cannot collide with a chat worktree.
+  - Node: a lane found under the old default `<durability>/convergence/lanes/<id>/tree` once the
+    host places lanes elsewhere is removed (worktree and state) and rebuilt by a reset where it
+    now belongs (`Stats.relocatedLanes`); lane state stays under the durability root.
+  - **The sweeper.** No app code deletes unknown directories under a worktree base:
+    `sweepArchivedWorktrees` and `InactiveWorktreeArtifactSweeper` walk only known sessions'
+    worktree paths. The one place a lane could be classed an orphan is
+    `GitWorktreeManager.reconcile` (`inGitNotDB`, no caller today); it now skips
+    `isLaneWorktreePath` (under `<base>/.lanes/`) and is otherwise unchanged. Test:
+    `WorktreeManagerLaneTests.reconcileNeverCallsALaneAnOrphan`.
+- [x] **The live transcript tap** (§3.5's 50 ms). `HydrangeaLaneTranscriptTap` (node,
+  `nonisolated let laneTranscriptTap`): the server bridge's `yieldBroadcast` notes every `.events`
+  broadcast synchronously (`noteLaneTranscriptActivity`); a session no standby streams costs one
+  set lookup under a lock. The lane service watches exactly the served sessions with a transcript
+  cursor, and pumps the noted ones (transcript and native bytes) at the end of a 50 ms window on
+  the node clock. The 1 s tick and the fence pump stay. Transcript RPO for a covered session is now
+  one window plus RTT.
+- [x] **The head-advanced trigger** (§3.1). `HydrangeaClientLifecycle.receiveNodeOwnedHydrangeaHead`
+  calls `convergenceService?.noteHeadAdvanced(head, from:)` after the chain sync ran and the
+  `.headAdvanced` event went out. It is `nonisolated` and only yields into a signal box; the
+  service's own task follows every checkout reading that namespace at once, for project-level
+  `history` and `worktreeSnapshot` heads only. A follow pass already running for the project runs
+  once more when it ends (`followOnce`), so the 2 s loop is only the floor.
+- [x] **D0's eager head offer: already satisfied, no code.** A local head goes out at once to
+  every connected client: `HydrangeaService.announceHead` → `onHeadAdvanced` → the announcement
+  ingress → `receiveDurabilityAnnouncement` → `yieldNodeBroadcast(.hydrangeaHeadAdvanced)`. There is
+  no 90 s wait on the producer side; the 90 s reconcile is only the floor for missed pushes.
+- [x] **The app's native file** (A2's half). `nativeTranscript(_:)` in
+  `AppStore+ProjectConvergence.swift`, from a new controller lookup `hydrangeaLaneNativeTranscript`
+  in `AppStore.swift` (the live controller's `nativeTranscriptURL()`, the same locator undo and
+  transfer use). Its relative path is the one under the CLI's home (`projects/<dir>/<id>.jsonl`).
+  Codex rollouts are not located yet (the controller's locator is Claude's), so a Codex lane
+  carries no native file until the controller can name one.
+- [x] **A Codex checkpoint's native cut.** `LaneAcceptedCheckpoint.nativeBoundary` is the Claude
+  `NativeCut`, else the v1 checkpoint's own native position (rollout length and digest). The step
+  fence now waits for those bytes, and adoption places the copy cut at them; before, a Codex fence
+  did not gate on its rollout and promotion placed the whole copy. A turn-boundary promotion with
+  no checkpoint naming a file places the one native copy the lane holds
+  (`LaneReplica.nativeRelativePaths`).
+- [x] **D1 (rest).** `Expectation.withinMilliseconds`, `WorkloadSession.standby` (a host other
+  than the subject; validated) and the kind `promotedFromLane` (role and `withinMilliseconds`
+  required). `Codec/every-kind.json` gained `promotedFromLane` and a `standby`; the new
+  `promotion-from-lane.json`, `promotion-from-lane-claude.json` and
+  `promotion-from-lane-subsecond.json` are pinned by their own suite,
+  `HydrangeaDrillPromotionFromLaneTests`. Those four files are the only regenerated scenarios.
+  - **The node runner** stamps the workload's standby on the owner's summary and, for such a
+    session, makes the standby the one peer member with the newest copy (`standbyCovered` follows
+    it); sessions without a standby keep today's inputs. Measured: refuge-1 claims at t=41 s (34 s
+    after the crash at t=7: the relay's 30 s ping linger plus the 3 s standby debounce); refuge-2
+    and observer-1 seize nothing; the subject steps down. The sub-second variant claims at
+    t=5.3 s. §6.2's "`promoted withinSeconds 4`" ignored the relay linger, so the scenario budgets
+    40 s; the 1 s figure belongs to the wired variant.
+  - **The lane half** runs on the lane fake mesh: steps 1–4, step 5 half written, the subject
+    cut off, refuge-1's real `promote`. Codex rolls back to step 4 (tree and rollout copy equal
+    step 4's); Claude keeps the tip and places the whole JSONL. The handoff reads 0 ms on the node
+    clock (no virtual time passes); the adoption's git work took 19–33 ms of wall time in a
+    2-core Linux container. `promotedFromLane` stays pending on the node runner.
+- Tests: `HydrangeaNodeLanesWave4Tests` (6) and `HydrangeaDrillPromotionFromLaneTests` (3 tests,
+  9 cases). Linux: HydrangeaNode 641, Mesh 263, Convergence 33, Mirror 28; the B5 filtered set
+  337, all with `--no-parallel` (LaneTestParallelHang). **The app half (NucleicCore:
+  `laneCheckoutPath`, `nativeTranscript`, `hydrangeaLaneNativeTranscript`, the `reconcile`
+  exclusion and `WorktreeManagerLaneTests`) is not yet built or run on Darwin**: the macOS VM was at
+  the host's VM cap for six attempts.
+
+**Still open after wave 4:**
+- **L1** (phase 4's implicit locks and applied gate): not started. It is off B6's path (session
+  lanes have one writer) and should ship behind `nucleic.convergence.implicitLocks`, off.
+- **Root lanes in the app.** Still off: phase 1's applied marker does not move with the lane
+  (§8). Moving it means writing `refs/nucleic/convergence/applied/<writer>` from the lane's last
+  fenced tree when the root lane detaches, and teaching phase 1 to skip a pin older than that
+  marker, rather than replaying it.
+- **A2's rolling checkpoints** (`SessionController`'s `stepCompleted` hook calling
+  `noteStepCheckpoint`): needs `SessionController.swift`, which another task owns now. The
+  Standby Mac picker UI and A3 (iOS, smoke) are also open.
+- **DOC**: `docs/LIVE_PROJECT_CONVERGENCE.md` and AGENT_RESUSCITATION §10's note.
+- **Codex native location**: the controller names only Claude's JSONL.
+
+**What B6 picks up (entry points):**
+- `HydrangeaNode.promoteSessionLane(_:projectRoot:worktree:branch:ownerGeneration:
+  rollBackToCheckpoint:nativePlacement:)` and `finishSessionLanePromotion(_:committed:)`. Pass
+  `nativePlacement` (today the app passes nil, so the native file still comes from shards), and
+  `rollBackToCheckpoint: false` for Claude until the F4 follow-up spike passes.
+- `AppStore.restoreResuscitatedWorktree` (lane first, shards after) is where B6 adds the `.lane`
+  code source in `HydrangeaSessionResuscitator` and the verified native placement
+  (`HydrangeaLaneAdoption.Adopted.nativeTranscript`).
+- `HydrangeaNodeLanes.laneCoverage`, `coverageState` and `HydrangeaStandbyEvidence.members`: the
+  election inputs. B6's per-session scorer replaces the Standby Mac behind
+  `HydrangeaSessionWorktree.standbyDeviceID` and `Configuration.standbyDeviceID`.
+- The drill runner's standby handling (`standbyDeviceID(of:ownedBy:)`, the members in
+  `gateAndPolicy`) and the `promotion-from-lane*` scenarios. B6's second-path confirmation
+  changes `promotion-from-lane-subsecond`'s expected timing.
+- Lane placement: `HydrangeaLanePlacement.path(worktreeBase:session:)`; the adoption destination
+  is on the same filesystem, so `git worktree move` is a rename.
+
+**Left after wave 3** (kept as the record; the "as built" list above says which landed),
+besides A1–A3 and DOC below:
 - the app's `nativeTranscript(_:)` (it needs the controller locator in `AppStore.swift`), with A2's
   rolling checkpoints;
 - `laneCheckoutPath` beside the worktrees, together with A1's sweeper exclusion;
@@ -1447,7 +1553,10 @@ mesh, and check that the peer's presence row shows coverage for a running chat.
   already a strain gate). E1's "pinned runners hold every project" makes this worse on runners.
 - **The worktree sweeper and `.lanes/`.** If the app's orphan-worktree cleanup does not learn the
   exclusion (A1), it will delete lanes. The drills cannot catch this, because it is app code.
-  A1's acceptance includes a sweeper test.
+  A1's acceptance includes a sweeper test. *Wave 4:* no app sweeper deletes unknown directories
+  under a worktree base today; `GitWorktreeManager.reconcile`, the one orphan classifier, skips
+  `.lanes/` and is pinned by `WorktreeManagerLaneTests`. A future orphan sweep must reuse
+  `isLaneWorktreePath`.
 - **Phase 4's implicit locks change user-visible behaviour.** A device user's edit to a file another
   Mac's user is editing is now parked rather than silently replayed over. It needs the status
   surface (phase 6 UI, not in B5), or it will read as lost work. Ship L1 behind a node setting,

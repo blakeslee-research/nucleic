@@ -68,6 +68,35 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
                 localDeviceID: hydrangeaOwnerDeviceIDProvider.value(), movedAway: false))
     }
 
+    /// Where this Mac keeps its standby lane of a peer's chat (B5 §3.4): `<worktree base>/.lanes/
+    /// <session>` of the local project whose namespaces hold the chat's project, so the lane sits
+    /// on the worktrees' filesystem and promotion is a rename. The worktree base is under the
+    /// git-excluded `.nucleic/`, and `Slug.sanitize` never yields `.lanes`, so a lane never
+    /// collides with a chat's own worktree. `WorktreeManager.reconcile` never reports a lane as
+    /// an orphan. Nil (the node's own directory) when no local project holds the namespace.
+    public func laneCheckoutPath(project: UUID, session: SessionID) async -> String? {
+        let bindings = (try? await database.hydrangeaNamespaceBindings()) ?? []
+        guard let local = projects.first(where: {
+            $0.archivedAt == nil
+                && convergenceProject($0, bindings: bindings).namespaces.contains(project)
+        }) else { return nil }
+        return HydrangeaLanePlacement.path(
+            worktreeBase: local.resolvedWorktreeBase, session: session)
+    }
+
+    /// The native resume file of a chat this Mac owns, which its standby lane streams as
+    /// `nativeAppend` (B5 §3.5): Claude Code's JSONL, found by the same rule undo and transfer
+    /// use. Its relative path is the one under the CLI's home (`projects/<dir>/<id>.jsonl`), which
+    /// is what a standby's promotion places it under. Nil while no file can be located.
+    public func nativeTranscript(_ id: SessionID) async -> HydrangeaNativeTranscriptLocation? {
+        guard let native = await hydrangeaLaneNativeTranscript(id) else { return nil }
+        let components = native.url.pathComponents
+        let relative = components.count >= 3
+            ? components.suffix(3).joined(separator: "/") : native.url.lastPathComponent
+        return HydrangeaNativeTranscriptLocation(
+            url: native.url, backendSessionID: native.backendSessionID, relativePath: relative)
+    }
+
     /// `SessionSummary.standbyDeviceID` (B5 §5.2): the owner's own statement of its standby, so
     /// every observer, and the resuscitation ledger after the owner dies, reads one designation.
     /// It is this Mac's "Standby Mac", and nil whenever that is unset, is this Mac itself, or the

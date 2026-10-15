@@ -1291,3 +1291,38 @@ struct WorktreeManagerPinnedBaseTests {
                 atPath: (wt.path as NSString).appendingPathComponent("incoming.txt")))
     }
 }
+
+@Suite("WorktreeManager — standby lanes")
+struct WorktreeManagerLaneTests {
+    /// A standby's lane (B5 §3.4) is a linked worktree under `<worktree base>/.lanes/` that no
+    /// session row names: reconcile must never report it as an orphan, while a real orphan beside
+    /// it is still reported.
+    @Test func reconcileNeverCallsALaneAnOrphan() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let project = repo.project()
+        let lane = ((project.resolvedWorktreeBase as NSString)
+            .appendingPathComponent(".lanes") as NSString).appendingPathComponent("peer-chat")
+        try FileManager.default.createDirectory(
+            atPath: (lane as NSString).deletingLastPathComponent,
+            withIntermediateDirectories: true)
+        try await repo.run(["worktree", "add", "--detach", lane, "HEAD"])
+        let real = try await manager.create(
+            for: .generate(), in: project, base: "main", slug: "real")
+
+        let orphans = try await manager.reconcile(project, expected: [])
+
+        #expect(GitWorktreeManager.isLaneWorktreePath(
+            lane, worktreeBase: project.resolvedWorktreeBase))
+        #expect(!GitWorktreeManager.isLaneWorktreePath(
+            real.path, worktreeBase: project.resolvedWorktreeBase))
+        let paths = orphans.compactMap(\.path).map(GitWorktreeManager.canonical)
+        #expect(!paths.contains(GitWorktreeManager.canonical(lane)))
+        #expect(paths.contains(GitWorktreeManager.canonical(real.path)))
+        // `worktree prune` keeps the lane's registration while its directory exists.
+        let listing = try await GitRunner().checked(
+            ["worktree", "list", "--porcelain"], in: repo.root)
+        #expect(listing.contains(".lanes/peer-chat"))
+    }
+}

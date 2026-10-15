@@ -34,6 +34,21 @@ public struct LaneAcceptedCheckpoint: Codable, Sendable, Equatable {
         self.journalSegment = journalSegment
         self.base = base
     }
+
+    /// Where the backend's native resume file is cut for this checkpoint: the Claude `NativeCut`
+    /// when there is one, else the Codex checkpoint's own native position (its rollout length and
+    /// digest at the step). Nil when neither names a length. The fence waits for the lane's
+    /// native copy to hold it, and a promotion places the copy cut at it.
+    public var nativeBoundary: NativeCut? {
+        if let nativeCut { return nativeCut }
+        guard let checkpoint, let relativePath = checkpoint.native.relativePath,
+            let byteLength = checkpoint.native.byteLength
+        else { return nil }
+        return NativeCut(
+            backend: checkpoint.backend, backendSessionID: checkpoint.native.backendSessionID,
+            relativePath: relativePath, byteLength: byteLength,
+            sha256: checkpoint.native.sha256 ?? "", stepIndex: checkpoint.stepIndex)
+    }
 }
 
 /// What a follower keeps about its lane between frames and across relaunches (`lane.json`).
@@ -228,6 +243,25 @@ public final class LaneReplica: @unchecked Sendable {
         return url
     }
 
+    /// Every native resume file the lane holds a copy of, by its path relative to the backend's
+    /// home, sorted. A promotion with no checkpoint naming the file (a turn-boundary cut) places
+    /// the one the lane holds.
+    public var nativeRelativePaths: [String] {
+        let root = stateRoot.appendingPathComponent("native").standardizedFileURL
+        guard let enumerator = FileManager.default.enumerator(
+            at: root, includingPropertiesForKeys: [.isRegularFileKey])
+        else { return [] }
+        var paths: [String] = []
+        let prefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
+        for case let url as URL in enumerator {
+            guard (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true
+            else { continue }
+            let full = url.standardizedFileURL.path
+            if full.hasPrefix(prefix) { paths.append(String(full.dropFirst(prefix.count))) }
+        }
+        return paths.sorted()
+    }
+
     // MARK: - Frames
 
     /// Handles one frame. `ready` is asked about each fence whose ops have all applied, after the
@@ -411,7 +445,7 @@ public final class LaneReplica: @unchecked Sendable {
                     return
                 }
             }
-            guard nativeReady(fence.accepted.nativeCut), ready?(fence.accepted) ?? true else {
+            guard nativeReady(fence.accepted.nativeBoundary), ready?(fence.accepted) ?? true else {
                 index += 1
                 continue
             }

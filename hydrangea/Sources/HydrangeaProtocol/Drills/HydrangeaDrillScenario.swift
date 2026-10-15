@@ -126,11 +126,16 @@ public extension HydrangeaDrillScenario {
         /// Never valid in a scenario (I1): a scenario creates its own sessions and cannot opt a
         /// real one in. It is decoded so that a file which tries is refused by name.
         public var sessionID: String?
+        /// The host role the session's owner designates as its standby at drill start (B5
+        /// §5.4's `setStandby`): it follows the session's lane and is the election's designated
+        /// backup. Absent: the session has no standby.
+        public var standby: String?
 
-        public init(name: String, kind: Kind, sessionID: String? = nil) {
+        public init(name: String, kind: Kind, sessionID: String? = nil, standby: String? = nil) {
             self.name = name
             self.kind = kind
             self.sessionID = sessionID
+            self.standby = standby
         }
     }
 
@@ -397,6 +402,12 @@ public extension HydrangeaDrillScenario {
             /// its owner's generation, within `withinSeconds` of the drill's start when set: its
             /// lane of the session finished a reset (B5 §5.1).
             case standbyCoverage
+            /// `role` took `session` (or every session) over by adopting its standby lane, with no
+            /// worktree shards: its adopted tree equals the owner's tree at the last checkpoint
+            /// `role` accepted (or at the lane's tip, for a turn-boundary cut), and the handoff,
+            /// from the lane's freeze to the adoption's end, took at most `withinMilliseconds` on
+            /// the node clock (B5 §3.6, §6.2).
+            case promotedFromLane
         }
 
         public var kind: Kind
@@ -404,6 +415,9 @@ public extension HydrangeaDrillScenario {
         /// A workload session name; absent means every drill session.
         public var session: String?
         public var withinSeconds: Double?
+        /// A budget in milliseconds, for an expectation that times a handoff
+        /// (`promotedFromLane`).
+        public var withinMilliseconds: Double?
         public var requires: [HydrangeaDrillCapability]?
         /// Why the expectation exists, for the report.
         public var note: String?
@@ -422,12 +436,14 @@ public extension HydrangeaDrillScenario {
             _ kind: Kind, role: String? = nil, session: String? = nil,
             withinSeconds: Double? = nil, requires: [HydrangeaDrillCapability]? = nil,
             note: String? = nil, field: String? = nil, value: HydrangeaDrillConditionValue? = nil,
-            outcome: String? = nil, reason: String? = nil, refuge: String? = nil
+            outcome: String? = nil, reason: String? = nil, refuge: String? = nil,
+            withinMilliseconds: Double? = nil
         ) {
             self.kind = kind
             self.role = role
             self.session = session
             self.withinSeconds = withinSeconds
+            self.withinMilliseconds = withinMilliseconds
             self.requires = requires
             self.note = note
             self.field = field

@@ -24389,6 +24389,21 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         return inputs
     }
 
+    /// The live controller's native resume file and backend session for `id`, for the standby
+    /// lane that streams it (B5 §3.5; `nativeTranscript(_:)` in AppStore+ProjectConvergence).
+    /// Nil for a session with no live controller, one mid-transfer, or one whose backend has no
+    /// file this Mac can locate.
+    func hydrangeaLaneNativeTranscript(
+        _ id: SessionID
+    ) async -> (url: URL, backendSessionID: String)? {
+        guard let controller = controllers[id], !sessionIsTransferClaimed(id),
+            let url = await controller.nativeTranscriptURL(),
+            let backendSessionID = await controller.session.backendSessionID,
+            !backendSessionID.isEmpty, controllers[id] === controller
+        else { return nil }
+        return (url, backendSessionID)
+    }
+
     func hydrangeaDurabilityProjectInputs() -> [HydrangeaService.ProjectInput] {
         projects
             .filter { $0.archivedAt == nil }

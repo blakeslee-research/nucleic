@@ -180,8 +180,8 @@ public struct HydrangeaLaneAdoption: Sendable {
         var native: URL?
         if let placement = request.nativePlacement, let relativePath = request.nativeRelativePath {
             native = placeNative(
-                replica: replica, relativePath: relativePath, cut: cut?.nativeCut
-                    ?? replica.state.checkpoint?.nativeCut,
+                replica: replica, relativePath: relativePath, cut: cut?.nativeBoundary
+                    ?? replica.state.checkpoint?.nativeBoundary,
                 placement: placement, atTip: cut == nil)
         }
         return Adopted(

@@ -16,6 +16,7 @@ final class LaneTestDelegate: HydrangeaConvergenceHostDelegate, @unchecked Senda
     private var projects: [HydrangeaConvergenceProject] = []
     private var natives: [SessionID: HydrangeaNativeTranscriptLocation] = [:]
     private var rootLanes = false
+    private var lanePath: String?
     private let source: (any HydrangeaTreeChangeSource)?
 
     init(source: (any HydrangeaTreeChangeSource)? = nil) { self.source = source }
@@ -32,6 +33,11 @@ final class LaneTestDelegate: HydrangeaConvergenceHostDelegate, @unchecked Senda
         lock.withLock { natives[id] = location }
     }
     func setFollowsRootLanes(_ value: Bool) { lock.withLock { rootLanes = value } }
+    /// Where a followed session's lane goes (the host's `laneCheckoutPath`); nil: the default.
+    func setLanePath(_ path: String?) { lock.withLock { lanePath = path } }
+    func laneCheckoutPath(project: UUID, session: SessionID) async -> String? {
+        lock.withLock { lanePath }
+    }
 
     func convergenceProjects() async -> [HydrangeaConvergenceProject] { lock.withLock { projects } }
     func treeChangeSource() async -> (any HydrangeaTreeChangeSource)? { source }
@@ -214,7 +220,8 @@ struct LaneTestMesh {
         files: [String: Data] = ["README.md": Data("# lane\n".utf8)],
         committed: Bool = false, branch: String = "nucleic/lane-chat",
         keys: [UInt64: HydrangeaLaneKey] = [1: key],
-        standbyKeys: [UInt64: HydrangeaLaneKey]? = nil
+        standbyKeys: [UInt64: HydrangeaLaneKey]? = nil,
+        transcriptTap: HydrangeaLaneTranscriptTap? = nil
     ) async throws -> LaneTestMesh {
         let container = (NSTemporaryDirectory() as NSString)
             .appendingPathComponent("lanes-\(UUID().uuidString)")
@@ -283,6 +290,7 @@ struct LaneTestMesh {
                 ringOps: ringOps)
             if local == ownerID {
                 environment.transcriptEvents = { _, seq in await transcript.after(seq) }
+                environment.transcriptTap = transcriptTap
             } else {
                 environment.mirror = mirror.port
                 environment.setStreamedSessions = { await streamed.record($0) }

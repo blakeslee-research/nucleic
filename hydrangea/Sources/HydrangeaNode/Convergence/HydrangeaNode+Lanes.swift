@@ -76,6 +76,12 @@ extension HydrangeaNode {
         return service
     }
 
+    /// Events were appended to `id`'s transcript and fanned out to clients (the server bridge's
+    /// broadcast path). Never awaits: a session no standby streams costs one set lookup.
+    nonisolated func noteLaneTranscriptActivity(_ id: SessionID) {
+        laneTranscriptTap.note(id)
+    }
+
     /// `ClientMsg.laneFollow`, from the server bridge.
     func serveLaneFollow(
         _ request: LaneFollowRequest, from peer: SyncLanePeer,
@@ -166,6 +172,7 @@ extension HydrangeaNode {
                 log.append(subsystem: .durability, message: line, at: clock.now())
                 await delegate.convergenceDidLog(line)
             })
+        environment.transcriptTap = laneTranscriptTap
         environment.transcriptEvents = { id, afterSeq in
             guard let served = await bridge.transcriptEvents(id, afterSeq: afterSeq) else {
                 return nil
