@@ -76,15 +76,64 @@ public struct HydrangeaGateProviders: Sendable {
     public let session: @Sendable (SessionID) async -> HydrangeaGateSessionInfo?
     /// The session whose lowercased short id names a scratch box.
     public let scratchOwner: @Sendable (String) async -> SessionID?
+    /// Paths whose reads are credential reads for a session (C3 A3), reported by the kernel as
+    /// report-only rules. Empty by default: nothing is reported.
+    public let credentialPaths: @Sendable (SessionID) async -> [String]
+    /// The writable shared mounts of a session container to report ordinary writes under (C3
+    /// A3). Empty by default, so a plan's roots stay the members' worktrees and git dirs.
+    public let sharedRoots: @Sendable (HydrangeaGateContainerDescriptor) async -> [String]
+    /// A container's gate status or projected roots changed (C3 A3): the trace's `environment`
+    /// observation. Not called for an unchanged plan.
+    public let environmentChanged: @Sendable (HydrangeaGateEnvironmentChange) async -> Void
 
     public init(
         lockState: @escaping @Sendable () async -> [HydrangeaGateLockHold],
         session: @escaping @Sendable (SessionID) async -> HydrangeaGateSessionInfo?,
-        scratchOwner: @escaping @Sendable (String) async -> SessionID?
+        scratchOwner: @escaping @Sendable (String) async -> SessionID?,
+        credentialPaths: @escaping @Sendable (SessionID) async -> [String] = { _ in [] },
+        sharedRoots: @escaping @Sendable (HydrangeaGateContainerDescriptor) async -> [String] = { _ in [] },
+        environmentChanged: @escaping @Sendable (HydrangeaGateEnvironmentChange) async -> Void = { _ in }
     ) {
         self.lockState = lockState
         self.session = session
         self.scratchOwner = scratchOwner
+        self.credentialPaths = credentialPaths
+        self.sharedRoots = sharedRoots
+        self.environmentChanged = environmentChanged
+    }
+}
+
+/// What one container's gate can observe after a push, for the trace's `environment` event (C3
+/// A3). Equatable, so an unchanged environment is not reported twice.
+public struct HydrangeaGateEnvironmentChange: Sendable, Hashable {
+    /// The container's stable logical name (what gate events carry as `containerID`).
+    public let logicalName: String
+    public let status: HydrangeaGateStatus
+    /// The mode the guest runs, when the gate is active.
+    public let mode: String?
+    public let isScratch: Bool
+    /// The roots the kernel reports ordinary writes under.
+    public let roots: [String]
+    /// Roots the kernel's cap left out: writes under them are not reported.
+    public let droppedRoots: [String]
+    /// How many credential report rules the kernel holds.
+    public let credentialRules: Int
+    /// The sessions living in the container, with the worktree and git dir each sees.
+    public let members: [HydrangeaGateSessionInfo]
+
+    public init(
+        logicalName: String, status: HydrangeaGateStatus, mode: String?, isScratch: Bool,
+        roots: [String], droppedRoots: [String], credentialRules: Int,
+        members: [HydrangeaGateSessionInfo]
+    ) {
+        self.logicalName = logicalName
+        self.status = status
+        self.mode = mode
+        self.isScratch = isScratch
+        self.roots = roots
+        self.droppedRoots = droppedRoots
+        self.credentialRules = credentialRules
+        self.members = members
     }
 }
 
@@ -129,6 +178,10 @@ public actor HydrangeaGateCoordinator {
     /// Keyed by the guest container id (the engine's name).
     private var containers: [String: Attached] = [:]
     private var sessionInfo: [SessionID: HydrangeaGateSessionInfo] = [:]
+    /// A3: each session's credential paths (resolved with its info) and the last environment
+    /// reported per container, so an unchanged one is not reported again.
+    private var sessionCredentialPaths: [SessionID: [String]] = [:]
+    private var reportedEnvironments: [String: HydrangeaGateEnvironmentChange] = [:]
     /// subject id → the session it was bound for (events carry only the subject).
     private var subjects: [UInt64: SessionID] = [:]
     private var lockDebounceTask: Task<Void, Never>?
@@ -272,6 +325,7 @@ public actor HydrangeaGateCoordinator {
         guard refresh || sessionInfo[session] == nil, let providers else { return }
         guard let info = await providers.session(session) else { return }
         sessionInfo[session] = info
+        sessionCredentialPaths[session] = await providers.credentialPaths(session)
         subjects[HydrangeaGateSubject.id(for: info.lockIdentity)] = info.lockIdentity
     }
 
@@ -312,9 +366,17 @@ public actor HydrangeaGateCoordinator {
         guard let current = containers[name], current.transport.generationID == generation else {
             return
         }
+        var sharedRoots: [String] = []
+        if mode != .off, let providers, case .session = current.descriptor.kind {
+            sharedRoots = await providers.sharedRoots(current.descriptor)
+        }
+        var memberIDs = current.execBindings.map(\.session)
+        if case .scratch(let owner) = current.descriptor.kind { memberIDs.append(owner) }
+        let credentialPaths = mode == .off ? [] : memberIDs.flatMap { sessionCredentialPaths[$0] ?? [] }
         let plan = HydrangeaGateProjection.plan(
             container: current.descriptor, execBindings: current.execBindings,
-            members: sessionInfo, holds: holds, mode: mode)
+            members: sessionInfo, holds: holds, mode: mode, sharedRoots: sharedRoots,
+            credentialPaths: credentialPaths)
         if plan == current.lastPushed { return }
 
         let status: HydrangeaGateStatus
@@ -336,6 +398,26 @@ public actor HydrangeaGateCoordinator {
         guard containers[name]?.transport.generationID == generation else { return }
         containers[name]?.status = status
         if let pushed { containers[name]?.lastPushed = pushed }
+        if let providers {
+            var activeMode: String?
+            if case .active(let m, _) = status { activeMode = m }
+            var isScratch = false
+            if case .scratch = current.descriptor.kind { isScratch = true }
+            let change = HydrangeaGateEnvironmentChange(
+                logicalName: current.descriptor.logicalName, status: status, mode: activeMode,
+                isScratch: isScratch, roots: pushed?.roots ?? [],
+                droppedRoots: pushed?.droppedRoots ?? [],
+                credentialRules: pushed?.rules.filter { $0.read && !$0.write }.count ?? 0,
+                members: memberIDs.reduce(into: []) { members, sid in
+                    if let info = sessionInfo[sid], !members.contains(info) { members.append(info) }
+                })
+            // The subject count in `.active` moves with every exec; only what changes coverage,
+            // roots or members is worth an `environment` event.
+            if Self.environmentDiffers(change, reportedEnvironments[name]) {
+                reportedEnvironments[name] = change
+                await providers.environmentChanged(change)
+            }
+        }
         switch status {
         case .unavailable(let why):
             if loggedUnavailable.insert(current.descriptor.logicalName).inserted {
@@ -403,6 +485,21 @@ public actor HydrangeaGateCoordinator {
                 raw: $0, containerID: logical, session: subjects[$0.subjectID], at: now,
                 generationID: generation)
         })
+    }
+
+    /// Whether `change` differs from what was last reported in a way the trace records.
+    static func environmentDiffers(
+        _ change: HydrangeaGateEnvironmentChange, _ last: HydrangeaGateEnvironmentChange?
+    ) -> Bool {
+        guard let last else { return true }
+        func kind(_ status: HydrangeaGateStatus) -> String {
+            if case .active = status { return "active" }
+            return status.description
+        }
+        return kind(change.status) != kind(last.status) || change.mode != last.mode
+            || change.roots != last.roots || change.droppedRoots != last.droppedRoots
+            || change.credentialRules != last.credentialRules
+            || Set(change.members.map(\.sessionID)) != Set(last.members.map(\.sessionID))
     }
 
     /// `operation`'s value, or nil once `seconds` pass (the operation keeps running).

@@ -192,3 +192,97 @@ import HydrangeaCore
         #expect(denied.kind == .unknown && denied.verdict == .denied)
     }
 }
+
+/// C3 A3: the roots and credential report rules the trace's evidence needs.
+@Suite struct HydrangeaGateEvidenceProjectionTests {
+    private let a = SessionID(rawValue: "AAAAAAAA-0000-0000-0000-000000000001")
+    private let shared = HydrangeaGateContainerDescriptor(
+        containerID: "phys-1", logicalName: "nucleic-control", kind: .session,
+        writableMounts: ["/ctl", "/sessions"])
+
+    private func members() -> [SessionID: HydrangeaGateSessionInfo] {
+        [a: .init(sessionID: a, lockIdentity: a, worktree: "/ctl/wt/a", gitDir: "/ctl/repo/.git", domain: "dev")]
+    }
+
+    private func plan(
+        _ descriptor: HydrangeaGateContainerDescriptor? = nil, mode: HydrangeaGateMode = .observe,
+        sharedRoots: [String] = [], credentialPaths: [String] = []
+    ) -> HydrangeaGatePlan {
+        HydrangeaGateProjection.plan(
+            container: descriptor ?? shared, execBindings: [("e", a)], members: members(), holds: [],
+            mode: mode, sharedRoots: sharedRoots, credentialPaths: credentialPaths)
+    }
+
+    @Test func noExtrasLeavesTheSessionPlanUnchanged() {
+        let p = plan()
+        #expect(p.roots == ["/ctl/repo/.git", "/ctl/wt/a"])
+        #expect(p.rules.isEmpty && p.droppedRoots.isEmpty)
+    }
+
+    @Test func sharedMountsBecomeRootsUnlessAlreadyCovered() {
+        let p = plan(sharedRoots: ["/sessions/s1/claude-home", "/ctl/wt/a/sub", "/ctl/repo/.git"])
+        #expect(p.roots == ["/ctl/repo/.git", "/ctl/wt/a", "/sessions/s1/claude-home"])
+        #expect(p.droppedRoots.isEmpty)
+    }
+
+    @Test func overTheCapTheBroadestMountsAreDroppedAndNamed() {
+        let mounts = (0..<70).map { "/m/deep/\($0)" } + ["/m"]
+        let p = plan(sharedRoots: mounts)
+        #expect(p.roots.count == 64)
+        #expect(p.roots.contains("/ctl/wt/a") && p.roots.contains("/ctl/repo/.git"))
+        #expect(!p.roots.contains("/m"))
+        #expect(p.droppedRoots.contains("/m"))
+        #expect(p.roots.count + p.droppedRoots.count == 2 + 71)
+    }
+
+    @Test func credentialPathsAreReportOnlyReadRulesEvenInEnforceMode() {
+        for mode in [HydrangeaGateMode.observe, .enforce] {
+            let p = plan(mode: mode, credentialPaths: ["/sessions/s1/claude-home/.netrc"])
+            let rule = p.rules.first { $0.path == "/sessions/s1/claude-home/.netrc" }
+            #expect(rule == HydrangeaGateRule.report(path: "/sessions/s1/claude-home/.netrc"))
+            #expect(rule?.read == true && rule?.write == false && rule?.enforce == false)
+            #expect(rule?.subjectID == 0)
+        }
+        #expect(plan(mode: .off, credentialPaths: ["/x/.netrc"]).rules.isEmpty)
+    }
+
+    @Test func aScratchBoxKeepsOnlyCredentialPathsUnderItsMounts() {
+        let scratch = HydrangeaGateContainerDescriptor(
+            containerID: "phys-2", logicalName: "nucleic-agent-aaaaaaaa-box", kind: .scratch(owner: a),
+            writableMounts: ["/ctl/wt/a"])
+        let p = plan(scratch, credentialPaths: ["/ctl/wt/a/.env", "/sessions/s1/claude-home/.netrc"])
+        #expect(p.rules.map(\.path) == ["/ctl/wt/a/.env"])
+    }
+
+    @Test func environmentChangeBecomesPerMemberCoverageAndRoots() {
+        let change = HydrangeaGateEnvironmentChange(
+            logicalName: "nucleic-control", status: .active(mode: "observe", subjects: 2),
+            mode: "observe", isScratch: false,
+            roots: ["/ctl/repo/.git", "/ctl/wt/a", "/sessions/s1/claude-home"], droppedRoots: [],
+            credentialRules: 3, members: [members()[a]!])
+        let env = AppStore.hydrangeaTraceEnvironment(change, member: members()[a]!, agentPid: 9)
+        #expect(env.agentPid == 9 && env.gate == "gate: observe")
+        #expect(env.coverage.has(.credentialReads) && env.coverage.has(.fileWrites))
+        #expect(env.roots.map(\.scope.known) == [.gitDir, .worktree, .sharedMount])
+
+        let capped = HydrangeaGateEnvironmentChange(
+            logicalName: "nucleic-control", status: .active(mode: "observe", subjects: 1),
+            mode: "observe", isScratch: false, roots: [], droppedRoots: ["/m"], credentialRules: 0,
+            members: [members()[a]!])
+        let cappedEnv = AppStore.hydrangeaTraceEnvironment(capped, member: members()[a]!, agentPid: nil)
+        #expect(!cappedEnv.coverage.has(.fileWrites) && !cappedEnv.coverage.has(.credentialReads))
+
+        let down = HydrangeaGateEnvironmentChange(
+            logicalName: "nucleic-control", status: .unavailable("stock"), mode: nil, isScratch: false,
+            roots: [], droppedRoots: [], credentialRules: 0, members: [])
+        #expect(AppStore.hydrangeaTraceEnvironment(down, member: members()[a]!, agentPid: nil)
+            .coverage == .shellOnly)
+    }
+
+    @Test func credentialPathsAreRootedInTheAgentHome() {
+        let paths = AppStore.hydrangeaGateCredentialPaths(home: "/sessions/s1/claude-home")
+        #expect(paths.contains("/sessions/s1/claude-home/.codex/auth.json"))
+        #expect(paths.contains("/sessions/s1/claude-home/.nucleic-git-credentials"))
+        #expect(!paths.contains { $0.hasSuffix("/.ssh") || $0.hasSuffix(".ssh/config") })
+    }
+}

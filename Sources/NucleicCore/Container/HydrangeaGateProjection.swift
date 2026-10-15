@@ -147,6 +147,13 @@ public struct HydrangeaGateRule: Sendable, Hashable, Comparable {
         .init(subjectID: holder, read: false, write: true, enforce: true, path: path)
     }
 
+    /// A credential report rule (C3 A3): any subject's read under `path` is reported, never denied.
+    /// `enforce` is false in every mode, `enforce` included — a report rule must not turn the
+    /// gate's kernel mode into a way to break a tool that legitimately reads its own token.
+    public static func report(path: String) -> HydrangeaGateRule {
+        .init(subjectID: 0, read: true, write: false, enforce: false, path: path)
+    }
+
     public static func < (a: Self, b: Self) -> Bool {
         (a.path, a.subjectID) < (b.path, b.subjectID)
     }
@@ -170,15 +177,19 @@ public struct HydrangeaGatePlan: Sendable, Hashable {
     public let roots: [String]
     public let rules: [HydrangeaGateRule]
     public let bindings: [HydrangeaGateBinding]
+    /// Roots the plan wanted but the kernel's cap left out (C3 A3). Not pushed: the trace reads it
+    /// as "writes under these were never reported", so it cannot claim a clean file-write window.
+    public let droppedRoots: [String]
 
     public init(
         mode: HydrangeaGateMode, roots: [String] = [], rules: [HydrangeaGateRule] = [],
-        bindings: [HydrangeaGateBinding] = []
+        bindings: [HydrangeaGateBinding] = [], droppedRoots: [String] = []
     ) {
         self.mode = mode
         self.roots = roots
         self.rules = rules
         self.bindings = bindings
+        self.droppedRoots = droppedRoots
     }
 }
 
@@ -220,12 +231,20 @@ public enum HydrangeaGateProjection {
     /// - Roots (the volume bound on ordinary-write reports): the members' worktrees and git dirs
     ///   for a session container; the writable mounts (shared worktree + git dir) for a scratch box.
     /// - `off` projects to an empty table: the kernel is a no-op and nothing is attributed.
+    /// - `sharedRoots` (C3 A3, session containers): writable shared mounts to report ordinary
+    ///   writes under, beyond the members' worktrees and git dirs. A mount a kept root already
+    ///   covers adds nothing. The members' own roots are never displaced; when the rest would pass
+    ///   the kernel's cap the broadest mounts go first and are named in `droppedRoots`.
+    /// - `credentialPaths` (C3 A3): paths whose reads the kernel reports, as report-only rules
+    ///   (`enforce: false` in every mode). A scratch box keeps only those under its mounts.
     public static func plan(
         container: HydrangeaGateContainerDescriptor,
         execBindings: [(execID: String, session: SessionID)],
         members: [SessionID: HydrangeaGateSessionInfo],
         holds: [HydrangeaGateLockHold],
-        mode: HydrangeaGateMode
+        mode: HydrangeaGateMode,
+        sharedRoots: [String] = [],
+        credentialPaths: [String] = []
     ) -> HydrangeaGatePlan {
         guard mode != .off else { return HydrangeaGatePlan(mode: .off) }
 
@@ -272,12 +291,45 @@ public enum HydrangeaGateProjection {
             }
         }
 
-        let cleanRoots = Set(roots.compactMap(normalizedAbsolute)).sorted()
+        var cleanRoots = Set(roots.compactMap(normalizedAbsolute)).sorted()
+        var droppedRoots: [String] = []
+        if cleanRoots.count > maxRoots {
+            droppedRoots = Array(cleanRoots.dropFirst(maxRoots))
+            cleanRoots = Array(cleanRoots.prefix(maxRoots))
+        }
+        if case .session = container.kind {
+            // Most specific first (deepest, then by path), so the cap drops the broadest mounts.
+            let extras = Set(sharedRoots.compactMap(normalizedAbsolute)).sorted {
+                let (l, r) = (depth($0), depth($1))
+                return l != r ? l > r : $0 < $1
+            }
+            var kept = cleanRoots
+            for extra in extras where !kept.contains(where: { covers($0, extra) }) {
+                if kept.count < maxRoots { kept.append(extra) } else { droppedRoots.append(extra) }
+            }
+            cleanRoots = kept.sorted()
+            droppedRoots.sort()
+        }
+
+        let reportRules: [HydrangeaGateRule] = Set(credentialPaths.compactMap(normalizedAbsolute))
+            .filter { path in
+                if case .scratch = container.kind {
+                    return container.writableMounts.contains { covers($0, path) }
+                }
+                return true
+            }
+            .sorted().map { .report(path: $0) }
+        let lockRules = rules.sorted().prefix(max(0, maxRules - reportRules.count))
         return HydrangeaGatePlan(
             mode: mode,
-            roots: Array(cleanRoots.prefix(maxRoots)),
-            rules: Array(rules.sorted().prefix(maxRules)),
-            bindings: bindings)
+            roots: cleanRoots,
+            rules: Array(lockRules) + reportRules,
+            bindings: bindings,
+            droppedRoots: droppedRoots)
+    }
+
+    private static func depth(_ path: String) -> Int {
+        path.split(separator: "/", omittingEmptySubsequences: true).count
     }
 
     /// `worktree/relative`, or nil when `relative` is empty, absolute, escapes with `..`, or the

@@ -312,6 +312,63 @@ struct HydrangeaNodeTraceTests {
         #expect(write.attribution.process?.role == .agentRuntime)
     }
 
+    @Test func eachSessionsAgentPidInASharedContainerMarksItsRecordsUntilTheRunFinishes() async throws {
+        let rig = try HydrangeaNodeTraceRig()
+        rig.own(Self.session)
+        rig.own(Self.other)
+        let trace = rig.trace()
+        let t0 = rig.nowMs
+        func env(_ pid: UInt32) -> HydrangeaTraceEnvironment {
+            HydrangeaTraceEnvironment(
+                environment: .init(.container, id: "ctr"), coverage: .containerWithShell,
+                gate: "gate: observe", agentPid: pid)
+        }
+        func record(_ seq: UInt64, pid: UInt32, session: SessionID) -> HydrangeaTraceKernelRecord {
+            HydrangeaTraceKernelRecord(
+                seq: seq, subjectID: 7, cgroupID: 70, dropped: 0, pid: pid, type: .known(.read),
+                action: "observed", aux: 0, comm: "cat", path: "/home/agent/.netrc", sessions: [session])
+        }
+        await trace.process([
+            .environment(sessionID: Self.session, environment: env(100), atMs: t0),
+            .environment(sessionID: Self.other, environment: env(200), atMs: t0),
+            .kernel(container: "ctr", generation: "g", records: [
+                record(1, pid: 100, session: Self.session), record(2, pid: 200, session: Self.other),
+                record(3, pid: 300, session: Self.session),
+            ], atMs: t0 + 1),
+            .agent(sessionID: Self.session, signal: .runFinished, atMs: t0 + 2),
+            .kernel(container: "ctr", generation: "g", records: [
+                record(4, pid: 100, session: Self.session), record(5, pid: 200, session: Self.other),
+            ], atMs: t0 + 3),
+        ])
+        _ = try await trace.quiesce(sessionID: Self.session)
+        _ = try await trace.quiesce(sessionID: Self.other)
+        let mine = try await Self.stored(trace).filter { $0.body.kind == .credentialRead }
+        #expect(mine.map(\.attribution.process?.role) == [.known(.agentRuntime), .known(.unknown), .known(.unknown)])
+        let theirs = try await Self.stored(trace, Self.other).filter { $0.body.kind == .credentialRead }
+        #expect(theirs.map(\.attribution.process?.role) == [.known(.agentRuntime), .known(.agentRuntime)])
+    }
+
+    @Test func aHostEnvironmentObservationKeepsTheContainersRoots() async throws {
+        let rig = try HydrangeaNodeTraceRig()
+        rig.own(Self.session)
+        let trace = rig.trace()
+        let t0 = rig.nowMs
+        await trace.process([
+            .environment(sessionID: Self.session, environment: HydrangeaTraceEnvironment(
+                environment: .init(.container, id: "ctr"), coverage: .containerWithShell, gate: "g",
+                roots: [.init(path: "/home/agent", scope: .known(.sharedMount))]), atMs: t0),
+            .environment(sessionID: Self.session, environment: HydrangeaTraceEnvironment(
+                environment: .init(.host, id: "mac"), coverage: .shellOnly, gate: ""), atMs: t0 + 1),
+            .kernel(
+                container: "ctr", generation: "g",
+                records: [Self.kernel(seq: 1, type: .write, path: "/home/agent/notes")], atMs: t0 + 2),
+        ])
+        _ = try await trace.quiesce(sessionID: Self.session)
+        let write = try #require(try await Self.stored(trace).first { $0.body.kind == .fileWrite })
+        guard case .fileWrite(let body) = write.body else { return }
+        #expect(body.scope == .sharedMount)
+    }
+
     // MARK: Sessions, the fence, recovery
 
     @Test func aRaisedGenerationReopensTheChainWithAnOwnerChangeGap() async throws {

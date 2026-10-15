@@ -186,7 +186,11 @@ public struct HydrangeaTraceSummarizer: Sendable {
             }
         }
         let outsideWorktreeWrite = evidence(facet: .fileWrites) { event in
-            guard case .fileWrite(let write) = event.body else { return false }
+            // The backend CLI's own transcript and settings writes land in the agent home, a
+            // shared mount: they are not a tool's side effect (§2.5).
+            guard case .fileWrite(let write) = event.body,
+                event.attribution.process?.role != .agentRuntime
+            else { return false }
             switch write.scope {
             case .known(.sharedMount), .known(.host), .known(.unknown), .unknown: return true
             case .known(.worktree), .known(.gitDir), .known(.containerLocal): return false
@@ -197,8 +201,11 @@ public struct HydrangeaTraceSummarizer: Sendable {
             return write.scope == .gitDir
         }
         let credentialRead = evidence(facet: .credentialReads) { event in
-            if case .credentialRead = event.body { return true }
-            return false
+            // The CLI reading its own login is not a tool reading a credential (§2.5).
+            guard case .credentialRead = event.body,
+                event.attribution.process?.role != .agentRuntime
+            else { return false }
+            return true
         }
         let refusals = slice.filter {
             $0.attribution.verdict == .wouldDeny || $0.attribution.verdict == .denied
@@ -254,6 +261,8 @@ public struct HydrangeaTraceSummarizer: Sendable {
             var toolName: String?
             var toolCallID: String?
             for event in slice {
+                // The backend CLI's own traffic and writes stay in the counts but raise no flag.
+                let runtime = event.attribution.process?.role == .agentRuntime
                 counts[event.body.type, default: 0] += 1
                 if let verdict = event.attribution.verdict, verdict != .observed {
                     flags.refusal = true
@@ -263,14 +272,14 @@ public struct HydrangeaTraceSummarizer: Sendable {
                     toolName = toolName ?? agent.toolName
                     toolCallID = toolCallID ?? agent.toolCallID
                 case .networkConnect(let connect):
-                    if connect.scope == .privateNetwork || connect.scope == .internet {
+                    if !runtime, connect.scope == .privateNetwork || connect.scope == .internet {
                         flags.network = true
                     }
                 case .fileWrite(let write):
-                    if write.scope != .worktree && write.scope != .containerLocal {
+                    if !runtime, write.scope != .worktree && write.scope != .containerLocal {
                         flags.outsideWorktreeWrite = true
                     }
-                case .credentialRead: flags.credentialRead = true
+                case .credentialRead: if !runtime { flags.credentialRead = true }
                 case .gap: flags.gap = true
                 default: break
                 }

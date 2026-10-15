@@ -147,11 +147,21 @@ public actor HydrangeaNodeTrace {
     /// Sessions whose open was refused as superseded, by the generation it was refused at.
     private var refused: [SessionID: UInt64] = [:]
     private var decoders: [SessionID: HydrangeaTraceShellDecoder] = [:]
-    /// Per session: roots and host services from its latest `environment` observation.
-    private var reportedLayouts: [SessionID: HydrangeaTraceEnvironment] = [:]
-    /// Per environment id: its latest coverage and agent pid.
+    /// Per session and environment: roots and host services from its latest `environment`
+    /// observation. Keyed by both because a session can attach a container and a host shell, and
+    /// the host shell's observation must not replace the container's writable mounts.
+    private var reportedLayouts: [ReportedLayoutKey: HydrangeaTraceEnvironment] = [:]
+    private struct ReportedLayoutKey: Hashable {
+        let sessionID: SessionID
+        let environment: String
+    }
+    /// Per environment id: its latest coverage.
     private var coverage: [String: HydrangeaTraceCoverage] = [:]
-    private var agentPids: [String: UInt32] = [:]
+    /// Per environment id: the backend CLI's init-namespace tgid of each session running in it. A
+    /// shared container serves several sessions, each with its own CLI, so a bare per-container
+    /// pid would let the last session's CLI replace the others'. A session's entry is replaced by
+    /// its next run's report and dropped when the run finishes (the pid may be reused after).
+    private var agentPids: [String: [SessionID: UInt32]] = [:]
     /// Kernel record identities recently recorded, per container, bounded.
     private var recentKernel: [String: KernelRecent] = [:]
     /// Per container and VM generation: the highest cumulative `dropped` seen.
@@ -289,6 +299,7 @@ public actor HydrangeaNodeTrace {
         }
         switch observation {
         case .agent(let sessionID, let signal, let atMs):
+            if signal == .runFinished { forgetAgentPid(sessionID) }
             let placed = correlator.apply(signal, sessionID: sessionID, atMs: atMs)
             return [(sessionID, HydrangeaTraceEvent(
                 seq: 0, generation: 0, atMs: atMs, sessionID: sessionID,
@@ -326,8 +337,11 @@ public actor HydrangeaNodeTrace {
 
         case .environment(let sessionID, let environment, let atMs):
             coverage[environment.environment.id] = environment.coverage
-            if let pid = environment.agentPid { agentPids[environment.environment.id] = pid }
-            reportedLayouts[sessionID] = environment
+            if let pid = environment.agentPid {
+                agentPids[environment.environment.id, default: [:]][sessionID] = pid
+            }
+            reportedLayouts[ReportedLayoutKey(
+                sessionID: sessionID, environment: environment.environment.id)] = environment
             let placed = correlator.place(sessionID: sessionID, atMs: atMs)
             return [(sessionID, HydrangeaTraceEvent(
                 seq: 0, generation: 0, atMs: atMs, sessionID: sessionID,
@@ -438,7 +452,7 @@ public actor HydrangeaNodeTrace {
             }
             let placed = correlator.place(sessionID: filedUnder, atMs: atMs)
             let role: HydrangeaTraceProcess.Role =
-                agentPids[container] == record.pid ? .agentRuntime : .unknown
+                agentPids[container]?.values.contains(record.pid) == true ? .agentRuntime : .unknown
             out.append((filedUnder, HydrangeaTraceEvent(
                 seq: 0, generation: 0, atMs: atMs, sessionID: filedUnder,
                 attribution: HydrangeaTraceAttribution(
@@ -503,7 +517,8 @@ public actor HydrangeaNodeTrace {
         for sessionID: SessionID, environment: HydrangeaTraceEnvironmentRef
     ) -> HydrangeaTraceLayout? {
         let context = contexts[sessionID]
-        let reported = reportedLayouts[sessionID]
+        let reported = reportedLayouts[ReportedLayoutKey(
+            sessionID: sessionID, environment: environment.id)]
         guard context != nil || reported != nil else { return nil }
         var layout = HydrangeaTraceLayout(
             environmentKind: environment.kind.known ?? .container,
@@ -518,6 +533,14 @@ public actor HydrangeaNodeTrace {
         }
         layout.hostServices = reported?.hostServices ?? []
         return layout
+    }
+
+    /// The session's CLI is gone: its pid no longer marks anything as the agent runtime.
+    private func forgetAgentPid(_ sessionID: SessionID) {
+        for environment in Array(agentPids.keys) {
+            agentPids[environment]?[sessionID] = nil
+            if agentPids[environment]?.isEmpty == true { agentPids[environment] = nil }
+        }
     }
 
     private func gap(

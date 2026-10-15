@@ -190,6 +190,34 @@ import Testing
         #expect(index[2].end == nil)
     }
 
+    @Test func theAgentRuntimeOwnWritesAndCredentialReadsRaiseNoEvidenceOrFlag() {
+        var t = a4Session(closeStep1: false)
+        t.observe(TraceTestEvents.write("/home/agent/transcript", .sharedMount), at: 10_001, role: .agentRuntime)
+        t.observe(
+            .credentialRead(HydrangeaTraceCredentialRead(
+                path: "/home/agent/.credentials.json", via: .known(.kernel))),
+            at: 10_002, role: .agentRuntime)
+        let summarizer = HydrangeaTraceSummarizer()
+        let s = summarizer.summary(t.events, turn: 0, step: 1, completeness: .liveThrough(ms: 20_000))
+        #expect(s.outsideWorktreeWrite == .notObserved)
+        #expect(s.credentialRead == .notObserved)
+        let flags = summarizer.stepIndex(t.events).first { $0.index == 1 }?.flags
+        #expect(flags?.outsideWorktreeWrite == false && flags?.credentialRead == false)
+
+        // The same events from a tool process are evidence.
+        var u = a4Session(closeStep1: false)
+        let write = u.observe(TraceTestEvents.write("/home/agent/x", .sharedMount), at: 10_001, role: .tool)
+        let read = u.observe(
+            .credentialRead(HydrangeaTraceCredentialRead(
+                path: "/home/agent/.netrc", via: .known(.kernel))),
+            at: 10_002, role: .tool)
+        let v = summarizer.summary(u.events, turn: 0, step: 1, completeness: .liveThrough(ms: 20_000))
+        #expect(v.outsideWorktreeWrite == .observed([write.id]))
+        #expect(v.credentialRead == .observed([read.id]))
+        let toolFlags = summarizer.stepIndex(u.events).first { $0.index == 1 }?.flags
+        #expect(toolFlags?.outsideWorktreeWrite == true && toolFlags?.credentialRead == true)
+    }
+
     @Test func theRecommendationTable() {
         func summary(_ network: HydrangeaTraceEvidence, tools: [String]) -> HydrangeaTraceStepSummary {
             HydrangeaTraceStepSummary(

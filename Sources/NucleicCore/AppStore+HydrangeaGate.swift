@@ -13,6 +13,14 @@ import os
 enum HydrangeaGateTraceFeed {
     private static var lastShed: UInt64 = 0
 
+    /// The last `environment` observation per (container, session), so the CLI's exec start can
+    /// add its pid to what the gate last said about the container (C3 A3).
+    struct Key: Hashable {
+        let container: String
+        let session: SessionID
+    }
+    static var environments: [Key: HydrangeaTraceEnvironment] = [:]
+
     static func takeShed(total: UInt64) -> UInt64 {
         defer { lastShed = total }
         return total > lastShed ? total - lastShed : 0
@@ -37,7 +45,14 @@ extension AppStore {
                 }
             },
             session: { [weak self] sid in await self?.hydrangeaGateSessionInfo(sid) },
-            scratchOwner: { [weak self] short in await self?.hydrangeaGateScratchOwner(short: short) }))
+            scratchOwner: { [weak self] short in await self?.hydrangeaGateScratchOwner(short: short) },
+            credentialPaths: { [weak self] sid in await self?.hydrangeaGateCredentialPaths(sid) ?? [] },
+            sharedRoots: { [weak self] descriptor in
+                await self?.hydrangeaGateSharedRoots(descriptor) ?? []
+            },
+            environmentChanged: { [weak self] change in
+                await self?.feedHydrangeaTrace(environmentChange: change)
+            }))
         guard await coordinator.claimEventConsumer() else { return }
         let stream = coordinator.sink.stream
         Task { [weak self] in
@@ -102,6 +117,118 @@ extension AppStore {
         }
         observations += Self.hydrangeaTraceKernelObservations(events, fallbackNow: now())
         trace.ingest(observations)
+    }
+
+    // MARK: Trace evidence (C3 A3)
+
+    /// Whether the trace is recording, so the gate projects the extra roots and credential rules
+    /// only then (they add ring traffic nothing else reads).
+    private var hydrangeaTraceRecording: Bool { hydrangeaNode?.trace.configuration.enabled == true }
+
+    /// Credential paths of a session's agent home, which the kernel reports reads of.
+    func hydrangeaGateCredentialPaths(_ id: SessionID) async -> [String] {
+        guard hydrangeaTraceRecording, let controller = await remoteController(for: id) else {
+            return []
+        }
+        let transcript = await controller.snapshot.session.transcriptPath
+        let sessionDir = (transcript as NSString).deletingLastPathComponent
+        let home = GitWorktreeManager.canonical(
+            (sessionDir as NSString).appendingPathComponent("claude-home"))
+        return Self.hydrangeaGateCredentialPaths(home: home)
+    }
+
+    /// The credential files a session's agent home can hold, as guest paths. A private key's name
+    /// is listed rather than `.ssh` whole, since the ssh client reads `.ssh/config` on every
+    /// connection. The backend CLI's own login is listed too: its reads are the agent runtime's,
+    /// which the trace's summaries leave out (C3 §2.5), while a tool's read of it is the point.
+    nonisolated static func hydrangeaGateCredentialPaths(home: String) -> [String] {
+        let relative = [
+            ".credentials.json", ".claude/.credentials.json", ".codex/auth.json",
+            GitHubCredentialProvisioner.credentialsFile, GitHubCredentialProvisioner.sshKeyFile,
+            ".git-credentials", ".netrc", ".npmrc",
+            ".aws/credentials", ".config/gh/hosts.yml", ".docker/config.json",
+            ".ssh/id_rsa", ".ssh/id_ecdsa", ".ssh/id_ed25519",
+        ]
+        return relative.map { (home as NSString).appendingPathComponent($0) }
+    }
+
+    /// Writable shared mounts of a session container the kernel reports ordinary writes under.
+    func hydrangeaGateSharedRoots(_ descriptor: HydrangeaGateContainerDescriptor) -> [String] {
+        hydrangeaTraceRecording ? descriptor.writableMounts : []
+    }
+
+    /// The container's gate status or roots changed: one `environment` observation per member
+    /// session. Remembered per (container, session), so the CLI's exec start can add its pid.
+    func feedHydrangeaTrace(environmentChange change: HydrangeaGateEnvironmentChange) {
+        guard let trace = hydrangeaNode?.trace, trace.configuration.enabled else { return }
+        let atMs = Self.hydrangeaTraceMs(now())
+        var observations: [HydrangeaTraceObservation] = []
+        for member in change.members {
+            let key = HydrangeaGateTraceFeed.Key(container: change.logicalName, session: member.sessionID)
+            let environment = Self.hydrangeaTraceEnvironment(
+                change, member: member, agentPid: HydrangeaGateTraceFeed.environments[key]?.agentPid)
+            HydrangeaGateTraceFeed.environments[key] = environment
+            observations.append(.environment(
+                sessionID: member.sessionID, environment: environment, atMs: atMs))
+        }
+        trace.ingest(observations)
+    }
+
+    /// The backend CLI of `sessionID` started as an exec in `container` (the logical name) with
+    /// the guest pid `pid` (`LinuxProcess.pid`, the init-namespace tgid the kernel reports; C3 plan
+    /// §2.5). Records it in an `environment` observation, so the node marks that process's kernel
+    /// records `agentRuntime`. A no-op for a non-positive pid or while the trace is off. Called by
+    /// the engine's session exec once the process has started.
+    func feedHydrangeaTrace(agentExec sessionID: SessionID, container: String, pid: Int32) {
+        guard pid > 0, let trace = hydrangeaNode?.trace, trace.configuration.enabled else { return }
+        let key = HydrangeaGateTraceFeed.Key(container: container, session: sessionID)
+        // A session the gate has not reported yet borrows what it last said about the container,
+        // since the node keeps coverage per environment and `.unknown` would overwrite it.
+        let last = HydrangeaGateTraceFeed.environments[key]
+            ?? HydrangeaGateTraceFeed.environments.first { $0.key.container == container }?.value
+        let environment = HydrangeaTraceEnvironment(
+            environment: last?.environment ?? HydrangeaTraceEnvironmentRef(.container, id: container),
+            coverage: last?.coverage ?? .unknown, gate: last?.gate ?? "",
+            // Roots are per session (its own worktree), never borrowed from a neighbour.
+            roots: HydrangeaGateTraceFeed.environments[key]?.roots ?? [],
+            hostServices: last?.hostServices ?? [], agentPid: UInt32(pid))
+        HydrangeaGateTraceFeed.environments[key] = environment
+        trace.ingest([.environment(
+            sessionID: sessionID, environment: environment, atMs: Self.hydrangeaTraceMs(now()))])
+    }
+
+    /// One member's view of a container's environment: the gate text, the coverage that gate
+    /// state supports, and the roots classified for this member (its own worktree and git dir by
+    /// name, everything else a shared mount).
+    nonisolated static func hydrangeaTraceEnvironment(
+        _ change: HydrangeaGateEnvironmentChange, member: HydrangeaGateSessionInfo, agentPid: UInt32?
+    ) -> HydrangeaTraceEnvironment {
+        var facets: Set<HydrangeaTraceCoverage.Facet> = []
+        let gate: String
+        if case .active = change.status {
+            facets = [.processExec, .fileWrites, .network]
+            // A scratch box has no hydrashell of its own.
+            if !change.isScratch { facets.insert(.shellCommands) }
+            if change.credentialRules > 0 { facets.insert(.credentialReads) }
+            // Writes under a root the kernel cap left out were never reported.
+            if !change.droppedRoots.isEmpty { facets.remove(.fileWrites) }
+            gate = "gate: \(change.mode ?? "active")"
+                + (change.droppedRoots.isEmpty ? "" : " (\(change.droppedRoots.count) roots over cap)")
+        } else {
+            if !change.isScratch { facets.insert(.shellCommands) }
+            gate = change.status.description
+        }
+        let worktree = member.worktree.flatMap(HydrangeaGateProjection.normalizedAbsolute)
+        let gitDir = member.gitDir.flatMap(HydrangeaGateProjection.normalizedAbsolute)
+        let roots = change.roots.map { path -> HydrangeaTraceEnvironment.Root in
+            if path == worktree { return .init(path: path, scope: .known(.worktree)) }
+            if path == gitDir { return .init(path: path, scope: .known(.gitDir)) }
+            return .init(path: path, scope: .known(.sharedMount))
+        }
+        return HydrangeaTraceEnvironment(
+            environment: HydrangeaTraceEnvironmentRef(.container, id: change.logicalName),
+            coverage: HydrangeaTraceCoverage(facets), gate: gate, roots: roots,
+            agentPid: agentPid)
     }
 
     /// One `kernel` observation per (container, VM generation), in first-seen order.
