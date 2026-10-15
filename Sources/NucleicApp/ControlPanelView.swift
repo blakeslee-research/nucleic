@@ -32,6 +32,10 @@ struct SidebarControlPanel: View {
     @Environment(\.appPalette) private var palette
 
     @State private var confirmingReleaseAll = false
+    /// Lock holders (`LockParticipant.id`) whose Release was clicked and hasn't finished yet. The
+    /// release is routed to the chat's owner and the snapshot re-read afterwards, so the row would
+    /// otherwise look untouched for that whole stretch; this is what it shows instead.
+    @State private var releasingHolderIDs: Set<String> = []
     /// Containers whose resource meters the user has tapped open, keyed by `ControlContainerEntry.id`.
     @State private var expandedContainerIDs: Set<String> = []
 
@@ -116,11 +120,15 @@ struct SidebarControlPanel: View {
     @ViewBuilder
     private var releaseAllButton: some View {
         if let snapshot = store.systemsControlSnapshot, !holderIDs(snapshot).isEmpty {
-            Button("Release All", systemImage: "lock.open") {
-                confirmingReleaseAll = true
+            if holderIDs(snapshot).allSatisfy({ releasingHolderIDs.contains($0.id) }) {
+                ReleasingIndicator()
+            } else {
+                Button("Release All", systemImage: "lock.open") {
+                    confirmingReleaseAll = true
+                }
+                .buttonStyle(.borderless).font(.caption).controlSize(.small)
+                .help("Force-release every session's file locks so all queued agents can proceed")
             }
-            .buttonStyle(.borderless).font(.caption).controlSize(.small)
-            .help("Force-release every session's file locks so all queued agents can proceed")
         }
     }
 
@@ -550,7 +558,8 @@ struct SidebarControlPanel: View {
             ForEach(queued + quiet) { lock in
                 row("lock.\(lock.id)") {
                     FileLockCard(
-                        lock: lock, onOpen: open, canRelease: canRelease, onRelease: release)
+                        lock: lock, onOpen: open, canRelease: canRelease,
+                        isReleasing: { releasingHolderIDs.contains($0.id) }, onRelease: release)
                 }
             }
         }
@@ -733,24 +742,30 @@ struct SidebarControlPanel: View {
 
     /// Release one holder's locks on the Mac that owns its chat.
     private func release(_ holder: LockParticipant) {
+        // The flag goes up synchronously, on the click's own frame, and doubles as a guard against
+        // a second click re-sending the release while the first is in flight.
+        guard releasingHolderIDs.insert(holder.id).inserted else { return }
         Task {
             await store.ownerRouter.releaseLocks(
                 holder.sessionID, on: holder.hostID, about: holder.title)
             // Refresh the store-owned snapshot rather than a local copy, so the released lock
             // disappears on this frame instead of on the polling loop's next tick.
             await store.refreshSystemsSnapshots()
+            releasingHolderIDs.remove(holder.id)
         }
     }
 
     private func releaseAll() {
         guard let snapshot = store.systemsControlSnapshot else { return }
-        let holders = holderIDs(snapshot)
+        let holders = holderIDs(snapshot).filter { releasingHolderIDs.insert($0.id).inserted }
+        guard !holders.isEmpty else { return }
         Task {
             for holder in holders {
                 await store.ownerRouter.releaseLocks(
                     holder.sessionID, on: holder.hostID, about: holder.title)
             }
             await store.refreshSystemsSnapshots()
+            releasingHolderIDs.subtract(holders.map(\.id))
         }
     }
 }
@@ -1074,6 +1089,7 @@ private struct FileLockCard: View {
     let lock: FileLock
     let onOpen: (LockParticipant) -> Void
     let canRelease: (LockParticipant) -> Bool
+    let isReleasing: (LockParticipant) -> Bool
     let onRelease: (LockParticipant) -> Void
 
     private var filename: String { (lock.path as NSString).lastPathComponent }
@@ -1088,6 +1104,7 @@ private struct FileLockCard: View {
                     fullPath: lock.path,
                     icon: "lock.fill", tint: palette.success,
                     onOpen: { onOpen(holder) },
+                    isReleasing: isReleasing(holder),
                     onRelease: canRelease(holder) ? { onRelease(holder) } : nil)
             }
             ForEach(lock.waiters) { waiter in
@@ -1123,6 +1140,9 @@ private struct LockEntryRow: View {
     /// Leading indent, used to nest waiting rows under the file their holder locked.
     var indent: CGFloat = 0
     let onOpen: () -> Void
+    /// A Release for this holder is in flight: the button is replaced by a spinner and
+    /// "Releasing…", and the row dims, until the lock leaves the snapshot.
+    var isReleasing: Bool = false
     /// Holders only — drives the trailing "Release" button.
     var onRelease: (() -> Void)?
 
@@ -1143,13 +1163,17 @@ private struct LockEntryRow: View {
                 }
             }
             Spacer(minLength: 8)
-            if let onRelease {
+            if isReleasing {
+                ReleasingIndicator()
+            } else if let onRelease {
                 Button("Release") { onRelease() }
                     .buttonStyle(.borderless).font(.caption)
                     .help("Force-release this session's lock so queued agents can proceed. "
                         + "It re-arms once the session merges or edits again.")
             }
         }
+        .opacity(isReleasing ? 0.55 : 1)
+        .animation(.easeOut(duration: 0.15), value: isReleasing)
         // No outer horizontal padding — the panel's card chunk already insets by 8, lining
         // these rows up with the section title and the session rows below. `indent` nudges
         // waiting rows to the right so they read as queued under their file.
@@ -1163,6 +1187,18 @@ private struct LockEntryRow: View {
         .contextMenu {
             Button("Open Chat") { onOpen() }
         }
+    }
+}
+
+/// What a Release button turns into the moment it is clicked.
+private struct ReleasingIndicator: View {
+    var body: some View {
+        HStack(spacing: 4) {
+            ProgressView().controlSize(.mini)
+            Text("Releasing…").font(.caption).foregroundStyle(.secondary)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Releasing lock")
     }
 }
 

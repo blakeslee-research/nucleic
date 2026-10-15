@@ -318,7 +318,7 @@ public actor HydrangeaLockManager {
             signalActivity()
             await resolveFences(for: Array(dropped))
         }
-        for d in Set(dropped.map(\.domain)) { await poll(d) }
+        for d in Set(dropped.map(\.domain)) { await pollDetachingCompletion(d) }
     }
 
     /// Release everything `session` holds and drop it from any queue (resuming `.cancelled` if it
@@ -380,7 +380,7 @@ public actor HydrangeaLockManager {
             signalActivity()  // a parked fence keeps the table non-idle — keep the driver watching
             await resolveFences(for: droppedKeys)
         }
-        for d in domains { await poll(d) }
+        for d in domains { await pollDetachingCompletion(d) }
     }
 
     // MARK: Release fence (HYDRANGEA_SHARDING §17.4)
@@ -494,9 +494,48 @@ public actor HydrangeaLockManager {
     /// the same file. A still-blocked head is demoted one place. Runs on every release and may be
     /// called on a timer backstop.
     public func poll(_ domain: LockDomain) async {
+        await complete(await schedule(domain))
+    }
+
+    /// The scheduling half of `poll` — reap, then decide and record every grant in the table and
+    /// ledger. Nothing in it waits on a granted session's worktree.
+    private func schedule(_ domain: LockDomain) async -> [GrantedWaiter] {
         await reapDeadWaiters(in: domain)
-        let granted = grantReadyWaiters(in: domain)
+        return grantReadyWaiters(in: domain)
+    }
+
+    /// `poll` for a *releaser*: the table and ledger are settled before this returns, but the
+    /// granted waiters' update-on-grant and wake-up finish in a task of their own. A release has
+    /// no stake in the next agent's worktree merge — `git merge <parent>` per granted waiter, up
+    /// to two refs each — yet awaiting it inline made the Release button wait on that git work.
+    /// The grant is already in the table either way, so the only thing that moved is who waits.
+    private func pollDetachingCompletion(_ domain: LockDomain) async {
+        let granted = await schedule(domain)
+        guard !granted.isEmpty else { return }
+        Task { await self.complete(granted) }
+    }
+
+    /// The completion half of `poll`: run update-on-grant for each granted waiter, then wake it.
+    /// Different sessions' worktrees are independent, so their merges overlap; one session's own
+    /// grants stay in order, since two merges into one worktree would fight over git's index lock.
+    private func complete(_ granted: [GrantedWaiter]) async {
+        guard !granted.isEmpty else { return }
+        var bySession: [SessionID: [GrantedWaiter]] = [:]
+        var order: [SessionID] = []
         for item in granted {
+            if bySession[item.waiter.session] == nil { order.append(item.waiter.session) }
+            bySession[item.waiter.session, default: []].append(item)
+        }
+        await withTaskGroup(of: Void.self) { group in
+            for session in order {
+                let items = bySession[session] ?? []
+                group.addTask { await self.finishGrants(items) }
+            }
+        }
+    }
+
+    private func finishGrants(_ items: [GrantedWaiter]) async {
+        for item in items {
             let w = item.waiter
             // A sibling request from the same session may have acquired part (or all) of this
             // waiter's original delta while it was parked. Update only the paths this scheduling
@@ -532,9 +571,16 @@ public actor HydrangeaLockManager {
         // and resume by id: a waiter that expired or was cancelled during an `await` here is gone
         // from the live queue, so it can neither be double-resumed nor resurrected by a stale
         // survivors write.
-        var reaped: Set<UInt64> = []
-        for w in snapshot {
-            if await reapCheck(w.session) { reaped.insert(w.id) }
+        // The checks are independent reads of other actors (a busy chat's controller can be slow to
+        // answer), so they overlap instead of costing one hop per queued waiter, in series.
+        let reaped = await withTaskGroup(of: UInt64?.self, returning: Set<UInt64>.self) { group in
+            for w in snapshot {
+                let id = w.id, session = w.session
+                group.addTask { await reapCheck(session) ? id : nil }
+            }
+            var ids: Set<UInt64> = []
+            for await id in group { if let id { ids.insert(id) } }
+            return ids
         }
         guard !reaped.isEmpty, let live = queues[domain] else { return }
         var survivors: [Waiter] = []
