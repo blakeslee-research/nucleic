@@ -88,7 +88,8 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     /// worker of a top-level chat, the parent's id). For a direct worker it equals
     /// `spawnedBySessionID`; for a deeper worker the two diverge. `nil` iff `spawnedBySessionID` is
     /// (a user-started chat is its own root, not a worker). Never `nil` while `spawnedBySessionID`
-    /// is set. Like `spawnedBySessionID`, not carried on the wire (a remote summary reads `nil`).
+    /// is set. Both ride the wire as `workerParentSessionID`/`workerRootSessionID`, so a peer-owned
+    /// worker's mirrored `Session` carries them too (`AppStore.remoteSession(from:)`).
     public var rootSpawnedBySessionID: SessionID?
     /// Placement inside an Orchestra delegation-plan sequence. Nil for ordinary workers and chats.
     /// Kept on the worker session (rather than only in the supervisor's tool result) so the

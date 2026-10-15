@@ -1874,11 +1874,16 @@ struct SessionDetailView: View {
 
     /// The chat that spawned this one, when the open session is an Orchestra worker
     /// (`spawnedBySessionID`). Nil for a user-started chat — which is what hides the back button
-    /// and the badge everywhere else. Worker lineage isn't carried on the wire, so this only
-    /// ever resolves for a local worker, exactly the one you can navigate to.
+    /// and the badge everywhere else. A worker always runs on its supervisor's Mac, so the parent
+    /// is looked up on the open chat's own host — the same path for a local or a peer's worker.
     private var spawningParent: SessionSummary? {
         guard let parent = session?.spawnedBySessionID else { return nil }
-        return store.summaries.first { $0.id == parent }
+        let local = store.projectionLocalHostID
+        if let row = store.projection.sessionRow(
+            NucleicProjectionSessionKey(hostID: store.openHostID ?? local, sessionID: parent)) {
+            return SessionSummary(row: row, localHostID: local)
+        }
+        return store.openHostID == nil ? store.summaries.first { $0.id == parent } : nil
     }
 
     /// Names what this chat is, since a worker session otherwise looks like any other chat while

@@ -63,6 +63,11 @@ struct SessionDetailView: View {
         store.sessions.first { $0.sessionID == sessionID }
     }
 
+    /// Orchestra workers are owned by their supervising chat, so — exactly as on the Mac — a
+    /// worker's transcript is read-only: the composer, controls and approval cards give way to
+    /// `workerReadOnlyCard`, and the ⋯ menu drops the per-chat settings.
+    private var isWorkerChat: Bool { summary?.workerParentSessionID != nil }
+
     /// This chat's shared composer draft as another device left it (mesh composer streaming) —
     /// being edited there right now, or settled and waiting to be picked up here.
     private var sharedComposerDraft: ComposerTypingState? {
@@ -404,7 +409,7 @@ struct SessionDetailView: View {
                     Label("Pull Request #\(pullRequest.number)", systemImage: "arrow.triangle.pull")
                 }
             }
-            if let summary, store.canControl {
+            if let summary, store.canControl, !isWorkerChat {
                 Divider()
                 modelEffortMenu(summary)
                 Divider()
@@ -698,7 +703,9 @@ struct SessionDetailView: View {
     @ViewBuilder
     private var actionContent: some View {
         Group {
-            if let approval = store.openApprovals.first {
+            if isWorkerChat {
+                workerReadOnlyCard
+            } else if let approval = store.openApprovals.first {
                 // AskUserQuestion isn't a permission gate — it collects the user's answers and
                 // needs them folded back into `updatedInput`. Render the picker (matching the
                 // Mac's `AskUserQuestionBar`) instead of a plain allow/deny card, which would
@@ -840,6 +847,31 @@ struct SessionDetailView: View {
                 }
             }
         }
+    }
+
+    /// Stands in for the composer on an Orchestra worker — the Mac's `WorkerChatReadOnlyBar`,
+    /// same copy and orchestra-gold treatment, on the chat bar's glass.
+    private var workerReadOnlyCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Subagent chat is read-only", systemImage: "lock.fill")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(Palette.orchestra)
+            Text(
+                "This subagent is controlled by the primary Orchestra chat. You can follow its "
+                    + "progress here, but you can’t interact with it or change its chat settings.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Palette.orchestra.opacity(0.16), in: .rect(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(Palette.orchestra.opacity(0.5), lineWidth: 1))
+        .accessibilityElement(children: .combine)
+        .padding(8)
+        .glassSurface(cornerRadius: 26)
     }
 
     /// The placeholder shown while an approval's details are still loading — mirrors the approval
