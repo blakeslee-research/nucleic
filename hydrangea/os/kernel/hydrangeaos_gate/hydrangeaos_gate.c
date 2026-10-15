@@ -15,12 +15,18 @@
  * no rules loaded, every hook is a fast no-op and everything is allowed.
  *
  * Only PID 1 in the initial pid namespace may read events or write the rule and
- * subject tables (the securityfs nodes are also root-owned 0600).
+ * subject tables (the securityfs nodes are also root-owned 0600). On a host OS,
+ * where PID 1 is systemd rather than the gate's client, the boot parameter
+ * hydrangeaos_gate.writer=<cgroup> admits one more writer: a task in that
+ * init-namespace cgroup v2 subtree that also holds CAP_MAC_ADMIN in the initial
+ * user namespace (hg_caller_may_write). Without the parameter the rule is
+ * PID-1-only.
  */
 
 #define pr_fmt(fmt) "hydrangeaos_gate: " fmt
 
 #include <linux/binfmts.h>
+#include <linux/capability.h>
 #include <linux/cgroup.h>
 #include <linux/dcache.h>
 #include <linux/fs.h>
@@ -634,10 +640,69 @@ static bool hg_caller_is_init(void)
 	       task_tgid_nr(current) == 1;
 }
 
+/*
+ * The host-OS writer (hydrangeaos_gate.writer=<cgroup path>). Parsed once at
+ * boot and read-only after init, so only a reboot with a new cmdline changes
+ * it. hg_writer_len == 0 means the parameter was absent (or rejected) and the
+ * control plane is PID-1-only.
+ */
+#define HG_WRITER_MAX 256
+static char hg_writer[HG_WRITER_MAX] __ro_after_init;
+static size_t hg_writer_len __ro_after_init;
+
+/* True when current's default-hierarchy cgroup, as a path in the *initial*
+ * cgroup namespace, is the writer cgroup or below it (componentwise, so
+ * "/a/bc" is not under "/a/b"). The init namespace, not the caller's, so a
+ * task in a nested cgroup namespace cannot spell its way in. Fail-closed on
+ * any error: the control plane is not a hot path. */
+static bool hg_current_in_writer_cgroup(void)
+{
+	struct cgroup *cgrp;
+	bool in = false;
+	char *buf;
+	int n;
+
+	buf = kmalloc(PATH_MAX, GFP_KERNEL);
+	if (!buf)
+		return false;
+	rcu_read_lock();
+	cgrp = task_dfl_cgroup(current);
+	if (!cgroup_tryget(cgrp))
+		cgrp = NULL;
+	rcu_read_unlock();
+	if (!cgrp)
+		goto out;
+	n = cgroup_path_ns(cgrp, buf, PATH_MAX, &init_cgroup_ns);
+	cgroup_put(cgrp);
+	if (n > 0 && n < PATH_MAX && (size_t)n >= hg_writer_len &&
+	    !memcmp(buf, hg_writer, hg_writer_len) &&
+	    (buf[hg_writer_len] == '\0' || buf[hg_writer_len] == '/'))
+		in = true;
+out:
+	kfree(buf);
+	return in;
+}
+
+/*
+ * Who may drive the control plane: the init-namespace PID 1, as always, or —
+ * only when hydrangeaos_gate.writer= was given — a task in that cgroup subtree
+ * that holds CAP_MAC_ADMIN in the initial user namespace. The cgroup is tested
+ * first so a caller outside it never reaches the capability check (and its
+ * audit record).
+ */
+static bool hg_caller_may_write(void)
+{
+	if (hg_caller_is_init())
+		return true;
+	if (!hg_writer_len)
+		return false;
+	return hg_current_in_writer_cgroup() && capable(CAP_MAC_ADMIN);
+}
+
 /* events: PID 1 reads whole hg_event_rec records out of the ring. */
 static int hg_events_open(struct inode *inode, struct file *file)
 {
-	if (!hg_caller_is_init())
+	if (!hg_caller_may_write())
 		return -EPERM;
 	return 0;
 }
@@ -713,7 +778,7 @@ static ssize_t hg_rules_write(struct file *file, const char __user *ubuf,
 	const u8 *p, *end;
 	int ret = -EINVAL;
 
-	if (!hg_caller_is_init())
+	if (!hg_caller_may_write())
 		return -EPERM;
 	if (len < 16 || len > (8u << 20))
 		return -EINVAL;
@@ -779,7 +844,7 @@ static ssize_t hg_rules_read(struct file *file, char __user *ubuf, size_t len,
 	char tmp[32];
 	int n;
 
-	if (!hg_caller_is_init())
+	if (!hg_caller_may_write())
 		return -EPERM;
 	n = scnprintf(tmp, sizeof(tmp), "%u\n", READ_ONCE(hg_nr_rules));
 	return simple_read_from_buffer(ubuf, len, ppos, tmp, n);
@@ -800,7 +865,7 @@ static ssize_t hg_subjects_write(struct file *file, const char __user *ubuf,
 	u32 magic, version;
 	int ret = -EINVAL;
 
-	if (!hg_caller_is_init())
+	if (!hg_caller_may_write())
 		return -EPERM;
 	if (len < 8 || len > (1u << 20))
 		return -EINVAL;
@@ -891,7 +956,7 @@ static ssize_t hg_subjects_read(struct file *file, char __user *ubuf,
 	char tmp[32];
 	int n;
 
-	if (!hg_caller_is_init())
+	if (!hg_caller_may_write())
 		return -EPERM;
 	n = scnprintf(tmp, sizeof(tmp), "%d\n", atomic_read(&hg_nr_subjects));
 	return simple_read_from_buffer(ubuf, len, ppos, tmp, n);
@@ -913,7 +978,7 @@ static ssize_t hg_roots_write(struct file *file, const char __user *ubuf,
 	u32 n = 0;
 	int ret = -EINVAL;
 
-	if (!hg_caller_is_init())
+	if (!hg_caller_may_write())
 		return -EPERM;
 	if (len > (64u << 10))
 		return -EINVAL;
@@ -1001,7 +1066,7 @@ static ssize_t hg_mode_write(struct file *file, const char __user *ubuf,
 	char tmp[16] = {};
 	size_t n = min(len, sizeof(tmp) - 1);
 
-	if (!hg_caller_is_init())
+	if (!hg_caller_may_write())
 		return -EPERM;
 	if (copy_from_user(tmp, ubuf, n))
 		return -EFAULT;
@@ -1058,6 +1123,47 @@ static int __init hg_setup_mode(char *str)
 }
 __setup("hydrangeaos_gate.mode=", hg_setup_mode);
 
+/* A writer path must be absolute, name something below the root, and contain
+ * no empty, "." or ".." component — the forms cgroup_path_ns() never produces,
+ * so a value that could not match is rejected loudly instead of silently. */
+static bool __init hg_writer_path_valid(const char *s, size_t len)
+{
+	size_t i = 1, start;
+
+	if (len < 2 || len >= HG_WRITER_MAX || s[0] != '/')
+		return false;
+	while (i <= len) {
+		start = i;
+		while (i < len && s[i] != '/')
+			i++;
+		if (i == start)
+			return false;
+		if ((i - start == 1 && s[start] == '.') ||
+		    (i - start == 2 && s[start] == '.' && s[start + 1] == '.'))
+			return false;
+		i++;
+	}
+	return true;
+}
+
+static int __init hg_setup_writer(char *str)
+{
+	size_t len = str ? strlen(str) : 0;
+
+	while (len > 1 && str[len - 1] == '/')
+		len--;
+	if (!hg_writer_path_valid(str, len)) {
+		pr_warn("ignoring invalid hydrangeaos_gate.writer=%s; control plane stays PID-1-only\n",
+			str ? str : "");
+		return 1;
+	}
+	memcpy(hg_writer, str, len);
+	hg_writer[len] = '\0';
+	hg_writer_len = len;
+	return 1;
+}
+__setup("hydrangeaos_gate.writer=", hg_setup_writer);
+
 static const struct lsm_id hg_lsmid = {
 	.name = "hydrangeaos_gate",
 	.id = LSM_ID_HYDRANGEAOS_GATE,
@@ -1073,6 +1179,9 @@ static int __init hg_init(void)
 	}
 	security_add_hooks(hg_hooks, ARRAY_SIZE(hg_hooks), &hg_lsmid);
 	pr_info("initialized (mode=%s)\n", hg_mode_name(atomic_read(&hg_mode)));
+	if (hg_writer_len)
+		pr_info("writer cgroup %s (with CAP_MAC_ADMIN) may drive the control plane\n",
+			hg_writer);
 	return 0;
 }
 

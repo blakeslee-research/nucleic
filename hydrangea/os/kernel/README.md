@@ -36,11 +36,19 @@ deps are in `.config` and that `hydrangeaos_gate` is first in `CONFIG_LSM`.
 KERNEL=/build/vmlinux-arm64 os/kernel/test/run-qemu.sh      # needs qemu-system-arm
 ```
 
-Boots the kernel with `gate_test` as init. The suite registers two session
-cgroups and asserts the specified behaviors: PID-1-only control plane, activity
-attribution (write/cred-read/connect/exec), lock enforcement (non-holder `EPERM`
-+ one event, holder allowed, rename-over denied, release re-allows), and that
-`off` mode and unregistered processes produce nothing.
+Boots the kernel with `gate_test` as init, twice. The first boot (the original
+cmdline) registers two session cgroups and asserts the specified behaviors:
+PID-1-only control plane, activity attribution (write/cred-read/connect/exec),
+lock enforcement (non-holder `EPERM` + one event, holder allowed, rename-over
+denied, release re-allows), that `off` mode and unregistered processes produce
+nothing, and that without `hydrangeaos_gate.writer=` every non-PID-1 caller is
+still rejected. The second boot adds `hydrangeaos_gate.writer=/hgw` and checks
+the writer rule: a task in `/hgw` (or below) with `CAP_MAC_ADMIN` drives every
+control-plane node, the same task without the capability gets `EPERM`, and a
+task outside the cgroup (the root cgroup, or the prefix twin `/hgwx`) gets
+`EPERM`. Either boot failing fails the run. `BOOTS=default` runs only the first
+boot (the single-boot run from before the writer rule), `BOOTS=writer` only the
+second; `WRITER=` changes the writer cgroup.
 
 ```sh
 KERNEL=/build/vmlinux-arm64 os/kernel/test/vminitd-gate/run-qemu.sh

@@ -26,6 +26,20 @@ publish `nucleic-kernel` (hydrangeaOS build) and `vminit:0.34.0-nucleic6` to GHC
 `ProjectSandbox.kernelImage` and `ContainerEngine.vminitReference`; a week of observe-mode
 dogfooding (read the `GATEEVENT … WOULD_DENY` lines); then default the mode to `enforce`. The
 shell-viewer feed kind for gate events is the next app step (`surfaceHydrangeaGateEventsInFeed`).
+
+**C1 K1 (2026-10-14): the host-OS writer rule landed in the kernel tree, inert by default and not
+published.** This is a new boot parameter, `hydrangeaos_gate.writer=<cgroup v2 path>`, for a
+hydrangeaOS *host*. There PID 1 is systemd, and the gate's client is `hydrangead`. With the
+parameter, `hg_caller_may_write()` also admits a caller that is in that cgroup or below it, as seen
+from the init cgroup namespace, **and** holds `CAP_MAC_ADMIN` in the initial user namespace.
+Without it, the rule is exactly the PID-1-only one. microVM guests never set the parameter. The
+value is sealed at boot (`__ro_after_init`); an invalid one is ignored with a warning. Record
+layouts are unchanged. The ABI is in `hydrangea/os/kernel/hydrangeaos_gate/README.md`, and the
+design is in `hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md` §4.3.1. `test/run-qemu.sh` now
+boots twice: the original 21 cases plus the unset case, then the writer cases with
+`hydrangeaos_gate.writer=/hgw`. 30/30 checks pass under QEMU TCG. The kernel publishes as
+`hydrangeaos-kernel` (`nucleic-kernel` kept as an alias) at the next owner-approved publish. The
+engine that uses the rule is C1 K2.
 The approved plan merged the old K0/K1/K2 milestones; where this doc says "K0/K1/K2"
 read "G0/G1/G2". This doc originally mapped the design space for
 enforcing harness file locks (LOCKING.md) *below* user space, proposes a concrete
