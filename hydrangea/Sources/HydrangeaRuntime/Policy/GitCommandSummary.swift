@@ -489,20 +489,6 @@ public enum GitCommandSummary {
     /// A commit subject trimmed to a glanceable length without splitting a word.
     private static func clipSubject(_ subject: String?) -> String? {
         guard let subject, !subject.isEmpty else { return nil }
-        return clip(subject, max: 60)
-    }
-
-    /// Truncate to `max` characters without splitting a word: drops the trailing partial word
-    /// rather than leaving a mangled fragment, and hard-cuts a single over-long word. The same
-    /// rule as the host's title heuristic, kept here so the SDK carries no host type.
-    private static func clip(_ raw: String, max: Int) -> String {
-        let s = raw.trimmingCharacters(in: .whitespaces)
-        guard s.count > max else { return s }
-        let hard = String(s.prefix(max))
-        if let lastSpace = hard.lastIndex(of: " ") {
-            let onWordBoundary = hard[..<lastSpace].trimmingCharacters(in: .whitespaces)
-            if !onWordBoundary.isEmpty { return String(onWordBoundary) }
-        }
-        return hard.trimmingCharacters(in: .whitespaces)
+        return WordBoundaryClip.clip(subject, max: 60)
     }
 }

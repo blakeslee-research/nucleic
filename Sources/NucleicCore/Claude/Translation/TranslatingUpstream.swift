@@ -21,6 +21,18 @@ public enum TranslatingUpstream {
             upstream: liveProviderUpstream)
     }
 
+    /// A host translating upstream whose provider credentials come from a host's credential port
+    /// (its Grok access token and stored OpenAI/xAI keys), not the app's own stores.
+    public static func make(
+        target: TranslationTarget, credentialPort: any HydrangeaCredentialPort
+    ) -> ClaudeTokenProxy.Upstream {
+        let sources = TranslationCredentials.Sources.port(credentialPort)
+        return make(
+            target: target,
+            credentials: { await TranslationCredentials.resolve(provider: $0, sources: sources) },
+            upstream: liveProviderUpstream)
+    }
+
     /// Injectable form used by integration tests and alternate credential stores.
     public static func make(
         target: TranslationTarget,

@@ -1689,9 +1689,10 @@ public actor SessionController {
         // session happens to create it first; sockets cannot be added to an already-running VM, and
         // a later Claude session may reuse that same box. Per-session sandboxes need it only for
         // Claude. API-key Claude sessions retain the relay but never start/use the proxy.
-        let proxySocketHostPath: String? =
-            ((translationTarget != nil || ContainerServiceSettings.claudeTokenProxyEnabled)
-                && (session.backend == .claudeCode || shared))
+        let proxySocketHostPath: String? = NucleicCredentialPort.requiresModelProxyRelay(
+            backend: session.backend, isSharedContainer: shared,
+            translated: translationTarget != nil,
+            proxyEnabled: ContainerServiceSettings.claudeTokenProxyEnabled)
             ? ApprovalServerRegistry.proxySocketPath(for: name) : nil
 
         return ContainerSpec(
@@ -1713,34 +1714,22 @@ public actor SessionController {
             proxySocketHostPath: proxySocketHostPath)
     }
 
-    /// Build the turn's container spec, then let the shared Claude broker refresh and re-export
-    /// subscription OAuth before the backend starts. Host runs and non-Claude backends are unchanged.
+    /// Build the turn's container spec, then merge the credential port's Claude env into it: the
+    /// shared Claude broker refreshes and re-exports subscription OAuth before the backend starts
+    /// (the access token only; the refresh token stays broker-only so session CLIs cannot fork its
+    /// lineage), or a translated SKU gets only the placeholder key. Host runs and non-Claude
+    /// backends are unchanged. A signed-out or unavailable login merges nothing, so Claude emits its
+    /// own authentication diagnostic, which the transcript turns into Nucleic's native Log in row.
     private func preparedContainerSpec() async -> ContainerSpec? {
         let spec = containerSpec(cloudflaredSSHHost: await cloudflaredSSHHost())
-        if session.backend == .claudeCode,
-           TranslationTarget.forSKU(session.model) != nil,
-           let spec {
-            // Translation never needs Anthropic OAuth. The dummy satisfies Claude Code's startup
-            // precondition and is replaced by the proxy's provider credential on every request.
-            return spec.mergingEnvironment(["ANTHROPIC_API_KEY": "nucleic-translated"])
-        }
-        guard session.backend == .claudeCode, let spec, let claudeCredentialBroker else {
-            return spec
-        }
-        let preparation = await claudeCredentialBroker.prepare(container: spec)
-        switch preparation {
-        case .ready(let token):
-            // Keep the rotating refresh token broker-only. Session CLIs receive the current access
-            // token explicitly, so they cannot independently fork the refresh lineage.
-            guard let token else { return spec }
-            return spec.mergingEnvironment(["CLAUDE_CODE_OAUTH_TOKEN": token])
-        case .refreshed(let token):
-            return spec.mergingEnvironment(["CLAUDE_CODE_OAUTH_TOKEN": token])
-        case .loginRequired, .unavailable:
-            // Let Claude emit its normal authentication diagnostic; the transcript turns it into
-            // Nucleic's native Log in row.
-            return spec
-        }
+        guard session.backend == .claudeCode, let spec else { return spec }
+        let credentials = NucleicCredentialPort(sources: .init(claude: claudeCredentialBroker))
+        guard
+            let environment = try? await credentials.agentEnvironment(
+                for: session.backend, placement: .container(spec), model: session.model),
+            !environment.isEmpty
+        else { return spec }
+        return spec.mergingEnvironment(environment)
     }
 
     /// Resolve user MCP configuration for this turn and, when the run is sandboxed, verify that

@@ -34,9 +34,25 @@ public protocol HydrangeaApprovalPolicy: Sendable {
     /// Calls that bypass remembered allows and auto mode: deliberate user decisions (a question,
     /// a plan review) and calls whose content must be seen individually (publishing).
     func requiresExplicitUserDecision(toolName: String, input: JSONValue) -> Bool
+    /// The one-line summary on the approval card ("Run: rm -rf build/"). It depends on the call's
+    /// input, not just the tool, so it lives here beside ``risk(toolName:input:)`` rather than on
+    /// ``AdvertisedTool``. Defaulted: the shared tools' text, else the tool's name.
+    func title(toolName: String, input: JSONValue) -> String
+    /// The full, untruncated content the user is allowing, for the card's detail body. Defaulted:
+    /// the shared tools' text, else the pretty-printed input, so nothing about a host tool is hidden.
+    func detail(toolName: String, input: JSONValue) -> String
 }
 
 extension HydrangeaApprovalPolicy {
+    public func title(toolName: String, input: JSONValue) -> String {
+        GenericRiskClassifier.title(toolName: toolName, input: input) ?? toolName
+    }
+
+    public func detail(toolName: String, input: JSONValue) -> String {
+        GenericRiskClassifier.detail(toolName: toolName, input: input)
+            ?? GenericRiskClassifier.fallbackDetail(input)
+    }
+
     /// Whether auto mode may answer this call itself: only when auto mode is on, the call needs no
     /// explicit decision, and its risk is neither destructive nor unknown.
     public func shouldAutoApprove(autoApprove: Bool, toolName: String, input: JSONValue) -> Bool {

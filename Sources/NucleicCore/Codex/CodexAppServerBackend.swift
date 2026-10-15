@@ -1004,7 +1004,8 @@ public actor CodexAppServerBackend: AgentBackend {
     private func handleReviewApproval(
         _ request: JSONRPCConnection.InboundRequest, rpc: JSONRPCConnection, legacy: Bool
     ) async {
-        let fields = Self.reviewApprovalFields(request)
+        let fields = Self.reviewApprovalFields(
+            request, policy: NucleicApprovalPolicyAdapter.resolved(host))
         func reply(for decision: Decision) -> JSONValue {
             legacy
                 ? CodexDecisionMapping.reviewReplyV1(for: decision)
@@ -1266,9 +1267,9 @@ public actor CodexAppServerBackend: AgentBackend {
     /// approval becomes a `Bash{command}` call (shared risk classifier + command-summary UI);
     /// a file-change approval carries no path in its params (it references the already-announced
     /// `fileChange` item by id), so it surfaces as a `.write` with an explanatory title.
-    static func reviewApprovalFields(_ request: JSONRPCConnection.InboundRequest)
-        -> (toolName: String, input: JSONValue, title: String, risk: Risk)
-    {
+    static func reviewApprovalFields(
+        _ request: JSONRPCConnection.InboundRequest, policy: any HydrangeaApprovalPolicy
+    ) -> (toolName: String, input: JSONValue, title: String, risk: Risk) {
         let p = request.params
         let isFileChange =
             request.method == "item/fileChange/requestApproval"
@@ -1282,8 +1283,8 @@ public actor CodexAppServerBackend: AgentBackend {
         let input = JSONValue.object(["command": .string(command)])
         return (
             "Bash", input,
-            RiskClassifier.title(toolName: "Bash", input: input),
-            RiskClassifier.classify(toolName: "Bash", input: input)
+            policy.title(toolName: "Bash", input: input),
+            policy.risk(toolName: "Bash", input: input)
         )
     }
 

@@ -159,6 +159,45 @@ import Testing
         #expect(
             NucleicApprovalPolicyAdapter.resolved(nil).risk(toolName: toolName, input: input)
                 == expected)
+        // The card's title and detail go through the same policy.
+        for policy in [NucleicApprovalPolicyAdapter(), NucleicApprovalPolicyAdapter.resolved(nil)] {
+            #expect(
+                policy.title(toolName: toolName, input: input)
+                    == RiskClassifier.title(toolName: toolName, input: input))
+            #expect(
+                policy.detail(toolName: toolName, input: input)
+                    == RiskClassifier.detail(toolName: toolName, input: input))
+        }
+    }
+
+    /// The host fills each advertised tool's default card risk from its table, by the bare or the
+    /// qualified spelling; tools the table does not name keep `nil`.
+    @Test func hostFillsAdvertisedToolRisks() {
+        let tools = [
+            AdvertisedTool(
+                name: MCPApprovalServer.obsidianReadToolName,
+                qualifiedName: MCPApprovalServer.qualifiedObsidianReadToolName, approvalGated: false),
+            AdvertisedTool(
+                name: "renamed", qualifiedName: MCPApprovalServer.qualifiedObsidianWriteToolName,
+                approvalGated: true, longRunning: true),
+            AdvertisedTool(
+                name: MCPApprovalServer.obsidianDeleteToolName,
+                qualifiedName: MCPApprovalServer.qualifiedObsidianDeleteToolName,
+                approvalGated: true),
+            AdvertisedTool(
+                name: MCPApprovalServer.obsidianOpenToolName,
+                qualifiedName: MCPApprovalServer.qualifiedObsidianOpenToolName,
+                approvalGated: true, risk: .network),
+            AdvertisedTool(
+                name: MCPApprovalServer.hostExecToolName,
+                qualifiedName: MCPApprovalServer.qualifiedHostExecToolName, approvalGated: true),
+        ]
+        let filled = NucleicToolEndpoint.withHostRisks(tools)
+        #expect(filled.map(\.name) == tools.map(\.name))
+        #expect(filled.map(\.risk) == [.readOnly, .write, .write, .network, nil])
+        // Nothing but the risk changed.
+        #expect(filled[1].longRunning && filled[1].approvalGated)
+        #expect(filled.map(\.qualifiedName) == tools.map(\.qualifiedName))
     }
 
     /// The SDK's discovery-tool name is the app's.
@@ -195,6 +234,8 @@ import Testing
             if risk.rawValue != row.risk
                 || policy.risk(toolName: row.tool, input: input).rawValue != row.risk
                 || RiskClassifier.title(toolName: row.tool, input: input) != row.title
+                || policy.title(toolName: row.tool, input: input) != row.title
+                || policy.detail(toolName: row.tool, input: input) != row.detail
                 || RiskClassifier.detail(toolName: row.tool, input: input) != row.detail
                 || RiskClassifier.editedPaths(toolName: row.tool, input: input) != row.edited
                 || RiskClassifier.referencedPaths(toolName: row.tool, input: input) != row.referenced

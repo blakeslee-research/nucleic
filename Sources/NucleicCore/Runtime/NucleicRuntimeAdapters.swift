@@ -42,6 +42,16 @@ public struct NucleicApprovalPolicyAdapter: HydrangeaApprovalPolicy {
     public func requiresExplicitUserDecision(toolName: String, input: JSONValue) -> Bool {
         NucleicApprovalPolicy.requiresExplicitUserDecision(toolName: toolName, input: input)
     }
+
+    /// The shared tools' text, else the Obsidian text, else the tool's name
+    /// (``RiskClassifier/title(toolName:input:)``).
+    public func title(toolName: String, input: JSONValue) -> String {
+        RiskClassifier.title(toolName: toolName, input: input)
+    }
+
+    public func detail(toolName: String, input: JSONValue) -> String {
+        RiskClassifier.detail(toolName: toolName, input: input)
+    }
 }
 
 /// The per-session approval brokers behind `HydrangeaRuntimeHost.approvals(for:)`: one fresh

@@ -25,24 +25,26 @@ public enum TranslationCredentials {
             self.environment = environment
         }
 
-        public static let live = Sources(
-            grokSubscriptionToken: {
-                // LOGIN SYNC's kill switch also forbids this read. GrokAuthFile performs a
-                // read-only snapshot of the CLI-owned file; writers publish atomically under the
-                // CLI's auth.json.lock, so readers never participate in the write flock.
-                guard !GrokAuthFile.disabled,
-                    let json = GrokAuthFile.hostLoginJSON(),
-                    let entry = GrokCredentialFormat.reconciledEntry(json)
-                else { return nil }
-                return (entry["key"] as? String) ?? (entry["access_token"] as? String)
-            },
-            // CodexAuthFile intentionally exposes only ChatGPT subscription metadata and refresh
-            // lineage. It has no read-only API for a Codex CLI API-key login, so this tier remains
-            // unavailable rather than parsing or returning OAuth access/refresh tokens here.
-            codexAuthFileAPIKey: { nil },
-            xAIControlAPIKey: { XAIControlAPIKeyStore.load() },
-            openAIControlAPIKey: { CodexControlAPIKeyStore.load() },
-            environment: { ProcessInfo.processInfo.environment[$0] })
+        /// Sources that read through a credential port: the Grok subscription's access token as
+        /// `.grokAuth` and the user's stored API keys as `.xaiAPIKey` / `.openAIAPIKey`. No refresh
+        /// token and no ChatGPT OAuth token is reachable through a port, so none can be returned.
+        /// A Codex CLI API-key login has no read-only API either, so that tier stays unavailable.
+        public static func port(
+            _ credentials: any HydrangeaCredentialPort,
+            environment: @escaping @Sendable (_ name: String) -> String? = {
+                ProcessInfo.processInfo.environment[$0]
+            }
+        ) -> Sources {
+            Sources(
+                grokSubscriptionToken: { await credentials.freshAccessToken(.grokAuth) },
+                codexAuthFileAPIKey: { nil },
+                xAIControlAPIKey: { await credentials.secret(.xaiAPIKey) },
+                openAIControlAPIKey: { await credentials.secret(.openAIAPIKey) },
+                environment: environment)
+        }
+
+        /// The app's stores, through the app's own credential port.
+        public static let live = port(NucleicCredentialPort.live)
     }
 
     /// Returns non-empty, de-duplicated credentials in provider precedence order.

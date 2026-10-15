@@ -250,4 +250,57 @@ import Testing
         await port.endSession(run.sessionID)
         #expect(!(await port.hasMonitorSink(session: run.sessionID)))
     }
+
+    // MARK: Approval policy through the host (A2 P7 follow-ups)
+
+    /// The host fills each leased tool's default card risk from its table: the Obsidian tools carry
+    /// theirs, every other tool keeps `nil` for the policy to decide at call time.
+    @Test func leasedObsidianToolsCarryTheHostsDefaultRisk() async throws {
+        let endpoint = Self.endpoint()
+        let run = RegisteredToolListGoldenTests.supervisorRun(label: "risk-fill")
+        let lease = try await Self.lease(run, on: endpoint)
+        let risks = Dictionary(uniqueKeysWithValues: lease.tools.map { ($0.name, $0.risk) })
+        #expect(risks[MCPApprovalServer.obsidianReadToolName] == .readOnly)
+        #expect(risks[MCPApprovalServer.obsidianWriteToolName] == .write)
+        #expect(risks[MCPApprovalServer.obsidianDeleteToolName] == .write)
+        #expect(risks[MCPApprovalServer.obsidianPluginsToolName] == .execute)
+        // Not in the table: left to the policy.
+        for tool in lease.tools {
+            #expect(
+                (tool.risk != nil) == tool.name.hasPrefix("obsidian_"),
+                "\(tool.name) risk \(String(describing: tool.risk))")
+        }
+        await endpoint.release(lease)
+        await endpoint.endSession(run.sessionID)
+    }
+
+    /// Codex's review approval classifies and titles through the policy it is handed, so a host's
+    /// own policy decides the card, not the app classifier.
+    @Test func codexReviewApprovalGoesThroughThePolicy() {
+        struct StubPolicy: HydrangeaApprovalPolicy {
+            func risk(toolName: String, input: JSONValue) -> Risk { .network }
+            func requiresExplicitUserDecision(toolName: String, input: JSONValue) -> Bool { false }
+            func title(toolName: String, input: JSONValue) -> String { "host: \(toolName)" }
+        }
+        let request = JSONRPCConnection.InboundRequest(
+            id: .string("1"), method: "item/commandExecution/requestApproval",
+            params: .object(["command": .string("rm -rf build/")]))
+        let viaHost = CodexAppServerBackend.reviewApprovalFields(request, policy: StubPolicy())
+        #expect(viaHost.toolName == "Bash")
+        #expect(viaHost.title == "host: Bash")
+        #expect(viaHost.risk == .network)
+
+        let viaApp = CodexAppServerBackend.reviewApprovalFields(
+            request, policy: NucleicApprovalPolicyAdapter.resolved(nil))
+        #expect(viaApp.title == RiskClassifier.title(toolName: "Bash", input: viaApp.input))
+        #expect(viaApp.risk == RiskClassifier.classify(toolName: "Bash", input: viaApp.input))
+        #expect(viaApp.risk == .destructive)
+
+        // A file-change approval is not classified at all.
+        let patch = JSONRPCConnection.InboundRequest(
+            id: .string("2"), method: "item/fileChange/requestApproval",
+            params: .object(["reason": .string("tidy")]))
+        let fields = CodexAppServerBackend.reviewApprovalFields(patch, policy: StubPolicy())
+        #expect(fields.toolName == "Edit" && fields.title == "tidy" && fields.risk == .write)
+    }
 }

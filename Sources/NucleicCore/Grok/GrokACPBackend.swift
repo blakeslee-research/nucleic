@@ -882,7 +882,8 @@ public actor ACPBackend: AgentBackend {
             toolCallID: toolCallID,
             toolName: toolName,
             input: input,
-            title: RiskClassifier.title(toolName: toolName, input: input),
+            title: NucleicApprovalPolicyAdapter.resolved(host).title(
+                toolName: toolName, input: input),
             risk: risk,
             createdAt: configuration.now())
 

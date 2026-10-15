@@ -536,7 +536,8 @@ public actor GrokBuildBackend: AgentBackend {
         let request = ApprovalRequest(
             id: .generate(), sessionID: sessionID ?? SessionID(rawValue: "unknown"),
             toolCallID: call.toolUseID, toolName: toolName, input: input,
-            title: RiskClassifier.title(toolName: toolName, input: input), risk: risk,
+            title: NucleicApprovalPolicyAdapter.resolved(host).title(
+                toolName: toolName, input: input), risk: risk,
             createdAt: configuration.now())
         emit(.approvalRequested(request), nativeType: "grok/pre_tool_use")
         let resolved = await approvals.waitForDecision(request)

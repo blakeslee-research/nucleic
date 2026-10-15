@@ -1170,7 +1170,10 @@ public actor ClaudeCodeBackend: AgentBackend {
         #if canImport(Network) || os(Linux)
         if let base = hostTranslationTokenProxyBaseURLs[target] { return base }
         let proxy = ClaudeTokenProxy(
-            tokenProvider: { nil }, upstream: TranslatingUpstream.make(target: target))
+            tokenProvider: { nil },
+            upstream: host.map {
+                TranslatingUpstream.make(target: target, credentialPort: $0.credentials)
+            } ?? TranslatingUpstream.make(target: target))
         do {
             let port = try await proxy.start(host: "127.0.0.1")
             let base = "http://127.0.0.1:\(port)"
@@ -1191,7 +1194,7 @@ public actor ClaudeCodeBackend: AgentBackend {
     private static func applyTranslationEnvironment(
         target: TranslationTarget, to environment: inout [String: String]
     ) {
-        environment["ANTHROPIC_API_KEY"] = "nucleic-translated"
+        environment["ANTHROPIC_API_KEY"] = NucleicCredentialPort.translatedAPIKeyPlaceholder
         environment.removeValue(forKey: "CLAUDE_CODE_OAUTH_TOKEN")
         environment["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = target.backgroundModelID
         environment["ANTHROPIC_DEFAULT_OPUS_MODEL"] = target.upstreamModelID
@@ -2688,7 +2691,8 @@ public actor ClaudeCodeBackend: AgentBackend {
             toolCallID: call.toolUseID,
             toolName: call.toolName,
             input: call.input,
-            title: RiskClassifier.title(toolName: call.toolName, input: call.input),
+            title: NucleicApprovalPolicyAdapter.resolved(host).title(
+                toolName: call.toolName, input: call.input),
             risk: NucleicApprovalPolicyAdapter.resolved(host).risk(
                 toolName: call.toolName, input: call.input),
             createdAt: configuration.now())

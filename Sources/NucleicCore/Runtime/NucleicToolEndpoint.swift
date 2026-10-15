@@ -251,6 +251,7 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
             }
         }
         entries[token] = Entry(server: server, ownsServer: ownsServer, session: request.sessionID)
+        tools = Self.withHostRisks(tools)
 
         return ToolEndpointLease(
             token: token, url: "http://127.0.0.1:\(port)/mcp",
@@ -290,6 +291,27 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
                         secretsPresent: !local.secretEnv.isEmpty)))
         }
         return servers
+    }
+
+    /// `tools` with the host's default card risk filled in for every tool `table` names (by its
+    /// bare or qualified spelling), so a plugin can classify a leased tool without the app's
+    /// classifier. The default is the table's verdict for a call with no arguments: a tool whose
+    /// rule reads its input (Obsidian delete, destructive only when `permanent`) reports its
+    /// ordinary case here, and `HydrangeaApprovalPolicy.risk` still decides each call.
+    static func withHostRisks(
+        _ tools: [AdvertisedTool], table: ToolRiskTable = RiskClassifier.hostToolRisks
+    ) -> [AdvertisedTool] {
+        tools.map { tool in
+            let empty = JSONValue.object([:])
+            guard tool.risk == nil,
+                let risk = table.risk(toolName: tool.name, input: empty)
+                    ?? table.risk(toolName: tool.qualifiedName, input: empty)
+            else { return tool }
+            return AdvertisedTool(
+                name: tool.name, qualifiedName: tool.qualifiedName,
+                approvalGated: tool.approvalGated, replacesNative: tool.replacesNative,
+                longRunning: tool.longRunning, risk: risk)
+        }
     }
 
     /// The native roles the plugin must block. It is every role an advertised tool replaces, plus

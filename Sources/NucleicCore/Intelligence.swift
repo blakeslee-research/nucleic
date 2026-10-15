@@ -393,14 +393,7 @@ public enum HeuristicTitle {
     /// partial word ("Fix The Authentication Middlewar" → "Fix The Authentication")
     /// rather than leaving a mangled fragment. Hard-cuts a single over-long word.
     public static func clip(_ raw: String, max: Int = 48) -> String {
-        let s = raw.trimmingCharacters(in: .whitespaces)
-        guard s.count > max else { return s }
-        let hard = String(s.prefix(max))
-        if let lastSpace = hard.lastIndex(of: " ") {
-            let onWordBoundary = hard[..<lastSpace].trimmingCharacters(in: .whitespaces)
-            if !onWordBoundary.isEmpty { return String(onWordBoundary) }
-        }
-        return hard.trimmingCharacters(in: .whitespaces)
+        WordBoundaryClip.clip(raw, max: max)
     }
 
     /// Clean up a small model's raw title output: keep only the first line, strip the
