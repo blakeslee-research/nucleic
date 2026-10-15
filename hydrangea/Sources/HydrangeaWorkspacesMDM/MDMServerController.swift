@@ -1,21 +1,28 @@
 import Foundation
+import HydrangeaWorkspaces
 import X509
 
 /// The one object the host (provisioning / spike / Mode B) talks to. It owns the CA, the deployment
 /// config, the baked device identity, and the command queue, and it produces the three artifacts the
-/// guest needs staged over virtiofs (docs/MACOS_VM_MDM.md §5):
+/// guest needs staged over virtiofs (docs/MACOS_VM_MDM.md §5), named by the host's
+/// ``MacOSBaseImageBranding/artifactFileNames``:
 ///
-///   1. the **CA root** (`nucleic-mdm-ca.cer`) — trusted before enrollment so TLS/enrollment validate;
-///   2. the **enrollment profile** (`nucleic-mdm-enroll.mobileconfig`) — the PKCS#12 identity + MDM;
-///   3. the **enroll script** (`mdm-enroll.sh`) — pins `/etc/hosts`, trusts the CA, opens the profile.
+///   1. the **CA root** (`caCertificate`) — trusted before enrollment so TLS/enrollment validate;
+///   2. the **enrollment profile** (`enrollmentProfile`) — the PKCS#12 identity + MDM;
+///   3. the **enroll script** (`enrollScript`) — pins `/etc/hosts` so the profile's URLs resolve.
 ///
-/// The Darwin HTTPS server (`NucleicMDMServer`) is created via ``makeServer()`` behind
+/// The Darwin HTTPS server (``MDMServer``) is created via ``makeServer()`` behind
 /// `#if canImport(Network)`; everything else is cross-platform so the artifact generation + the queue
 /// are unit-testable on Linux CI.
+///
+/// The branding is the host's, supplied on every construction and never persisted: the per-base
+/// state keeps only what a live clone must keep matching (``MDMConfiguration`` and the identities).
 public struct MDMServerController: Sendable {
     public let ca: MDMCertificateAuthority
     public let config: MDMConfiguration
     public let deviceIdentity: MDMDeviceIdentity
+    /// The host's strings this controller writes into profiles, file names and scripts.
+    public let branding: MacOSBaseImageBranding
     /// Top-level policy identifiers last verified in the enrolled base. Empty before first success.
     public let profileIdentifiers: [String]
     public let queue: MDMCommandQueue
@@ -26,31 +33,36 @@ public struct MDMServerController: Sendable {
     /// the guest trust the CA — a manually installed profile's root has not been auto-trusted for TLS
     /// since macOS Ventura — so it was removed along with the flow that opened it. Trust is written to
     /// the admin domain during the minimal-agent boot instead.
-    public enum Artifact {
-        public static let caCert = "nucleic-mdm-ca.cer"
-        public static let profile = "nucleic-mdm-enroll.mobileconfig"
-        public static let enrollScript = "mdm-enroll.sh"
+    public var artifactFileNames: MacOSBaseImageBranding.ArtifactFileNames {
+        branding.artifactFileNames
     }
 
     /// Create a controller with a fresh CA + identity (base build). Reuse ``init(ca:config:…)`` with a
-    /// persisted CA for Mode B so a live clone's baked identity still verifies.
+    /// persisted CA for Mode B so a live clone's baked identity still verifies. `config` defaults to a
+    /// fresh one generated from `branding`.
     public static func makeFresh(
-        config: MDMConfiguration = .generate(), now: Date = Date()
+        branding: MacOSBaseImageBranding, config: MDMConfiguration? = nil, now: Date = Date()
     ) throws -> MDMServerController {
-        let ca = try MDMCertificateAuthority.generate(now: now)
-        let identity = try MDMDeviceIdentity.issue(from: ca, deviceName: config.deviceName, now: now)
+        let config = config ?? .generate(branding: branding)
+        let ca = try MDMCertificateAuthority.generate(branding: branding, now: now)
+        let identity = try MDMDeviceIdentity.issue(
+            from: ca, deviceName: config.deviceName,
+            fallbackCommonName: branding.deviceIdentityCommonName, now: now)
         return MDMServerController(
-            ca: ca, config: config, deviceIdentity: identity, queue: MDMCommandQueue())
+            ca: ca, config: config, deviceIdentity: identity, branding: branding,
+            queue: MDMCommandQueue())
     }
 
     public init(
         ca: MDMCertificateAuthority, config: MDMConfiguration,
-        deviceIdentity: MDMDeviceIdentity, profileIdentifiers: [String] = [],
+        deviceIdentity: MDMDeviceIdentity, branding: MacOSBaseImageBranding,
+        profileIdentifiers: [String] = [],
         queue: MDMCommandQueue = MDMCommandQueue()
     ) {
         self.ca = ca
         self.config = config
         self.deviceIdentity = deviceIdentity
+        self.branding = branding
         self.profileIdentifiers = profileIdentifiers
         self.queue = queue
     }
@@ -99,18 +111,24 @@ public struct MDMServerController: Sendable {
     /// Return the same cryptographic identity and live queue with a newly verified policy inventory.
     public func withProfileIdentifiers(_ identifiers: [String]) -> MDMServerController {
         MDMServerController(
-            ca: ca, config: config, deviceIdentity: deviceIdentity,
+            ca: ca, config: config, deviceIdentity: deviceIdentity, branding: branding,
             profileIdentifiers: identifiers, queue: queue)
     }
 
-    public init(persisted state: Persisted, queue: MDMCommandQueue = MDMCommandQueue()) throws {
+    /// Restore a persisted controller. The state's own configuration (server name, port, topic,
+    /// organization, device name) wins over `branding`, so an enrolled base keeps matching its
+    /// profile whatever the host's branding says today.
+    public init(
+        persisted state: Persisted, branding: MacOSBaseImageBranding,
+        queue: MDMCommandQueue = MDMCommandQueue()
+    ) throws {
         guard state.version == 1 else {
             throw PersistenceError.unsupportedVersion(state.version)
         }
         self.init(
             ca: try MDMCertificateAuthority(persisted: state.ca), config: state.config,
             deviceIdentity: try MDMDeviceIdentity(persisted: state.deviceIdentity),
-            profileIdentifiers: state.profileIdentifiers, queue: queue)
+            branding: branding, profileIdentifiers: state.profileIdentifiers, queue: queue)
     }
 
     /// Atomically write the controller state and restrict it to the current host user. This file
@@ -125,10 +143,11 @@ public struct MDMServerController: Sendable {
     }
 
     public static func loadPersistedState(
-        from url: URL, queue: MDMCommandQueue = MDMCommandQueue()
+        from url: URL, branding: MacOSBaseImageBranding,
+        queue: MDMCommandQueue = MDMCommandQueue()
     ) throws -> MDMServerController {
         let state = try JSONDecoder().decode(Persisted.self, from: Data(contentsOf: url))
-        return try MDMServerController(persisted: state, queue: queue)
+        return try MDMServerController(persisted: state, branding: branding, queue: queue)
     }
 
     // MARK: - Artifacts
@@ -139,7 +158,7 @@ public struct MDMServerController: Sendable {
     ) throws -> Data {
         try MDMEnrollmentProfile.make(
             config: config, identity: deviceIdentity,
-            caCertificateDER: caCertificateDER(), uuids: uuids)
+            caCertificateDER: caCertificateDER(), branding: branding, uuids: uuids)
     }
 
     /// The enrollment `.mobileconfig` to stage — **unsigned**, deliberately.
@@ -195,7 +214,7 @@ public struct MDMServerController: Sendable {
     public func enrollScript() -> String {
         """
         #!/bin/bash
-        # Nucleic MDM enroll — staged + run by provisioning (docs/MACOS_VM_MDM.md §4). Console user,
+        \(branding.enrollScriptHeader)
         # SIP-on; only the /etc/hosts pin uses passwordless sudo. Deliberately not one `sudo bash`.
         set -uo pipefail
         SHARE="$(cd "$(dirname "$0")" && pwd)"
@@ -235,7 +254,7 @@ public struct MDMServerController: Sendable {
     /// The guest command that queues the **enrollment** profile, run only once the CA root profile is
     /// installed and trusted. Kept beside the enroll script so the staged path is defined in one place.
     public func openEnrollmentProfileCommand(guestShareDirectory: String) -> String {
-        let path = "\(guestShareDirectory)/\(Artifact.profile)"
+        let path = "\(guestShareDirectory)/\(artifactFileNames.enrollmentProfile)"
         return "open '\(path)' && echo MDM_ENROLL_PROFILE_OPENED"
     }
 
@@ -250,10 +269,11 @@ public struct MDMServerController: Sendable {
         // not for installation — the guest was made to trust it during the minimal-agent boot. The
         // standalone root PROFILE is deliberately NOT staged: installing it manually cannot establish
         // TLS trust on macOS Ventura or later, so staging it would only invite that dead end again.
-        try caCertificateDER().write(to: directory.appendingPathComponent(Artifact.caCert))
+        let files = artifactFileNames
+        try caCertificateDER().write(to: directory.appendingPathComponent(files.caCertificate))
         try enrollmentProfile(uuids: uuids).write(
-            to: directory.appendingPathComponent(Artifact.profile))
-        let scriptURL = directory.appendingPathComponent(Artifact.enrollScript)
+            to: directory.appendingPathComponent(files.enrollmentProfile))
+        let scriptURL = directory.appendingPathComponent(files.enrollScript)
         try enrollScript().write(to: scriptURL, atomically: true, encoding: .utf8)
         return scriptURL
     }
@@ -275,10 +295,11 @@ public struct MDMServerController: Sendable {
     public func makeServer(
         requireValidSignature: Bool = false,
         debug: MDMDebugLog? = nil,
-        log: @escaping NucleicMDMServer.LogSink = { _ in }
-    ) -> NucleicMDMServer {
-        NucleicMDMServer(
-            config: config, ca: ca, deviceIdentity: deviceIdentity, queue: queue,
+        log: @escaping MDMServer.LogSink = { _ in }
+    ) -> MDMServer {
+        MDMServer(
+            config: config, ca: ca, deviceIdentity: deviceIdentity,
+            identityLabel: branding.pkcs12FriendlyName, queue: queue,
             requireValidSignature: requireValidSignature, debug: debug, log: log)
     }
     #endif

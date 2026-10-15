@@ -1,8 +1,13 @@
+#if canImport(CryptoKit)
+import CryptoKit
+#else
 import Crypto
+#endif
 import Foundation
 import SwiftASN1
 import X509
 import _CryptoExtras
+import HydrangeaWorkspaces
 
 /// The device identity baked into the enrollment profile (docs/MACOS_VM_MDM.md §4). The host
 /// generates the keypair, the CA issues a `clientAuth` leaf, and the pair is exported as a
@@ -31,9 +36,20 @@ public struct MDMDeviceIdentity: Sendable {
         self.password = password
     }
 
-    /// Issue a fresh device identity from the CA.
+    /// Issue a fresh device identity from the CA, named by the branding's device name.
     public static func issue(
-        from ca: MDMCertificateAuthority, deviceName: String = "Nucleic macOS Guest", now: Date = Date()
+        from ca: MDMCertificateAuthority, branding: MacOSBaseImageBranding, now: Date = Date()
+    ) throws -> MDMDeviceIdentity {
+        try issue(
+            from: ca, deviceName: branding.deviceName,
+            fallbackCommonName: branding.deviceIdentityCommonName, now: now)
+    }
+
+    /// Issue a fresh device identity from the CA. `deviceName` is its subject; an empty one falls
+    /// back to `fallbackCommonName`.
+    public static func issue(
+        from ca: MDMCertificateAuthority, deviceName: String, fallbackCommonName: String,
+        now: Date = Date()
     ) throws -> MDMDeviceIdentity {
         let key = try _RSA.Signing.PrivateKey(keySize: .bits2048)
         let subject = try DistinguishedName { CommonName(deviceName) }
@@ -41,7 +57,8 @@ public struct MDMDeviceIdentity: Sendable {
             version: .v1, subject: subject, privateKey: Certificate.PrivateKey(key),
             attributes: CertificateSigningRequest.Attributes(),
             signatureAlgorithm: .sha256WithRSAEncryption)
-        let cert = try ca.issueDeviceCertificate(fromCSR: csr, now: now)
+        let cert = try ca.issueDeviceCertificate(
+            fromCSR: csr, fallbackCommonName: fallbackCommonName, now: now)
         return MDMDeviceIdentity(
             certificate: cert, privateKey: key, password: randomPassword())
     }
@@ -76,9 +93,11 @@ public struct MDMDeviceIdentity: Sendable {
         self.init(certificate: certificate, privateKey: privateKey, password: p.password)
     }
 
-    /// The identity as a PKCS#12 blob for the profile payload.
-    public func pkcs12() throws -> Data {
-        try PKCS12.export(certificate: certificate, privateKey: privateKey, password: password)
+    /// The identity as a PKCS#12 blob for the profile payload, its bags labelled `friendlyName`.
+    public func pkcs12(friendlyName: String) throws -> Data {
+        try PKCS12.export(
+            certificate: certificate, privateKey: privateKey, password: password,
+            friendlyName: friendlyName)
     }
 
     /// A URL-safe random import password.

@@ -178,6 +178,38 @@ let workspacesTestsTarget: Target = .testTarget(
     name: "HydrangeaWorkspacesTests",
     dependencies: ["HydrangeaWorkspaces", "HydrangeaProtocol"])
 
+// The host-side MDM plane for macOS guests (C1 plan §2.3, slice M1; docs/MACOS_VM_MDM.md in the
+// monorepo): the local CA, the device identity and its hand-rolled PKCS#12, the enrollment profile,
+// the command queue and the check-in protocol. Every product string arrives in a
+// MacOSBaseImageBranding value. Pure Swift + crypto/ASN.1, so it builds and tests on Linux; the one
+// Darwin-only surface (the NWListener + TLS server, MDMServer) is behind `#if canImport(Network)`.
+// Its golden corpus is hydrangea/fixtures/macos-base/v1. `Crypto` is Linux/Windows-only like
+// everywhere else in this package (a product condition is package-wide; Darwin uses CryptoKit).
+let workspacesMDMTarget: Target = .target(
+    name: "HydrangeaWorkspacesMDM",
+    dependencies: [
+        "HydrangeaWorkspaces",
+        .product(name: "X509", package: "swift-certificates"),
+        .product(name: "SwiftASN1", package: "swift-asn1"),
+        .product(
+            name: "Crypto", package: "swift-crypto",
+            condition: .when(platforms: [.linux, .windows])),
+        .product(name: "_CryptoExtras", package: "swift-crypto"),
+    ])
+
+let workspacesMDMTestsTarget: Target = .testTarget(
+    name: "HydrangeaWorkspacesMDMTests",
+    dependencies: [
+        "HydrangeaWorkspacesMDM",
+        "HydrangeaWorkspaces",
+        .product(name: "X509", package: "swift-certificates"),
+        .product(name: "SwiftASN1", package: "swift-asn1"),
+        .product(
+            name: "Crypto", package: "swift-crypto",
+            condition: .when(platforms: [.linux, .windows])),
+        .product(name: "_CryptoExtras", package: "swift-crypto"),
+    ])
+
 // The code every agent plugin shares (docs/HYDRANGEA_PLUGINS_A2_PLAN.md, platform plan A2). Plugins and
 // the kit live under `hydrangea/Plugins`, which the monorepo root also uses for a SwiftPM build-tool
 // plugin, so these are ordinary `.target`s with an explicit `path:`; they must never be `.plugin`s.
@@ -302,6 +334,7 @@ let allProducts: [Product] = [
     .library(name: "HydrangeaProjectionStore", targets: ["HydrangeaProjectionStore"]),
     .library(name: "HydrangeaRuntime", targets: ["HydrangeaRuntime"]),
     .library(name: "HydrangeaWorkspaces", targets: ["HydrangeaWorkspaces"]),
+    .library(name: "HydrangeaWorkspacesMDM", targets: ["HydrangeaWorkspacesMDM"]),
     .library(name: "HydrangeaPluginKit", targets: ["HydrangeaPluginKit"]),
     .library(name: "HydrangeaHostSensing", targets: ["HydrangeaHostSensing"]),
     // Test-only fixtures (see `testSupportTarget`); never linked by a production target.
@@ -323,6 +356,7 @@ let allTargets: [Target] = [
     projectionStoreTarget,
     runtimeTarget,
     workspacesTarget,
+    workspacesMDMTarget,
     pluginKitTarget,
     hostSensingTarget,
     testSupportTarget,
@@ -339,6 +373,7 @@ let allTargets: [Target] = [
     projectionStoreTestsTarget,
     runtimeTestsTarget,
     workspacesTestsTarget,
+    workspacesMDMTestsTarget,
     pluginKitTestsTarget,
     hostSensingTestsTarget,
 ] + (tailscaleKitAvailable
@@ -355,6 +390,9 @@ let package = Package(
         : allProducts,
     dependencies: [
         .package(url: "https://github.com/apple/swift-crypto.git", from: "3.0.0"),
+        // X.509 issuance and the DER layer under HydrangeaWorkspacesMDM; the monorepo pins the same.
+        .package(url: "https://github.com/apple/swift-certificates.git", from: "1.19.0"),
+        .package(url: "https://github.com/apple/swift-asn1.git", from: "1.7.0"),
         .package(url: "https://github.com/apple/swift-nio.git", from: "2.101.3"),
         .package(
             url: "https://github.com/Joannis/swift-nio-ssl.git",

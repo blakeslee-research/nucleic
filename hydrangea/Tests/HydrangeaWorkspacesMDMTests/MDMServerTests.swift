@@ -4,18 +4,20 @@ import Security
 import X509
 import XCTest
 
-@testable import NucleicMDM
+@testable import HydrangeaWorkspacesMDM
+import HydrangeaWorkspaces
 
 /// End-to-end over the real TLS server: stand it up on loopback, then drive the exact request
 /// sequence `mdmclient` performs — TokenUpdate check-in, then poll `/server` draining an
 /// `InstallProfile` — with a `URLSession` that pins the local CA as its trust anchor. This exercises
 /// TLS identity import, HTTP parsing, routing, and the command-queue drain together.
-final class NucleicMDMServerTests: XCTestCase {
+final class MDMServerTests: XCTestCase {
     func testEnrollmentDrainsQueuedProfileWithNoAPNs() async throws {
-        let ca = try MDMCertificateAuthority.generate()
-        let identity = try MDMDeviceIdentity.issue(from: ca)
+        let ca = try MDMCertificateAuthority.generate(branding: .testFixture)
+        let identity = try MDMDeviceIdentity.issue(from: ca, branding: .testFixture)
         let controller = MDMServerController(
-            ca: ca, config: .generate(port: 0), deviceIdentity: identity, queue: MDMCommandQueue())
+            ca: ca, config: .generate(branding: .testFixture, port: 0), deviceIdentity: identity,
+            branding: .testFixture, queue: MDMCommandQueue())
 
         let fda = Data("<plist>FDA</plist>".utf8)
         await controller.queueInstallProfiles([fda])
@@ -57,10 +59,11 @@ final class NucleicMDMServerTests: XCTestCase {
     }
 
     func testUnknownPathIs404() async throws {
-        let ca = try MDMCertificateAuthority.generate()
-        let identity = try MDMDeviceIdentity.issue(from: ca)
+        let ca = try MDMCertificateAuthority.generate(branding: .testFixture)
+        let identity = try MDMDeviceIdentity.issue(from: ca, branding: .testFixture)
         let controller = MDMServerController(
-            ca: ca, config: .generate(port: 0), deviceIdentity: identity)
+            ca: ca, config: .generate(branding: .testFixture, port: 0), deviceIdentity: identity,
+            branding: .testFixture)
         let server = controller.makeServer()
         let port = try await server.start(host: "127.0.0.1")
         defer { Task { await server.stop() } }
@@ -83,25 +86,25 @@ final class NucleicMDMServerTests: XCTestCase {
               <key>MessageType</key><string>SetBootstrapToken</string>
             </dict></plist>
             """.utf8)
-        let preview = NucleicMDMServer.bodyPreview(body)
+        let preview = MDMServer.bodyPreview(body)
         XCTAssertTrue(preview.contains("SetBootstrapToken"), preview)
         XCTAssertFalse(preview.contains("\n"), "the preview must stay on one transcript line")
     }
 
     func testBodyPreviewIsBoundedAndReportsTheFullSize() {
         let body = Data(String(repeating: "a", count: 5_000).utf8)
-        let preview = NucleicMDMServer.bodyPreview(body, limit: 100)
+        let preview = MDMServer.bodyPreview(body, limit: 100)
         XCTAssertLessThan(preview.count, 200)
         XCTAssertTrue(preview.contains("(5000 bytes)"), preview)
     }
 
     func testBodyPreviewFallsBackToHexForNonTextBodies() {
-        let preview = NucleicMDMServer.bodyPreview(Data([0xFF, 0xFE, 0x00, 0x01]))
+        let preview = MDMServer.bodyPreview(Data([0xFF, 0xFE, 0x00, 0x01]))
         XCTAssertEqual(preview, "fffe0001")
     }
 
     func testBodyPreviewNamesAnEmptyBody() {
-        XCTAssertEqual(NucleicMDMServer.bodyPreview(Data()), "<empty>")
+        XCTAssertEqual(MDMServer.bodyPreview(Data()), "<empty>")
     }
 }
 
@@ -147,7 +150,7 @@ private final class MDMTestClient: NSObject, URLSessionDelegate, @unchecked Send
             completionHandler(.performDefaultHandling, nil)
             return
         }
-        // Anchor evaluation to our CA only; the leaf's SAN is mdm.nucleic.internal, so also relax the
+        // Anchor evaluation to our CA only; the leaf's SAN is mdm.example.internal, so also relax the
         // hostname policy by evaluating with an SSL policy for that name (we connected by IP).
         let caCertDER = (try? ca.rootCertificateDER()).flatMap { Data($0) }
         if let caCertDER, let caCert = SecCertificateCreateWithData(nil, caCertDER as CFData) {

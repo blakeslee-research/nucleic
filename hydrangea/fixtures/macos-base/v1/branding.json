@@ -1,0 +1,26 @@
+{
+  "artifactFileNames" : {
+    "caCertificate" : "nucleic-mdm-ca.cer",
+    "deviceIdentityPKCS12" : "nucleic-device.p12",
+    "enrollScript" : "mdm-enroll.sh",
+    "enrollmentProfile" : "nucleic-mdm-enroll.mobileconfig"
+  },
+  "deviceIdentityCommonName" : "Nucleic Managed Device",
+  "deviceName" : "Nucleic macOS Guest",
+  "enrollScriptHeader" : "# Nucleic MDM enroll — staged + run by provisioning (docs/MACOS_VM_MDM.md §4). Console user,",
+  "enrollmentProfileDescription" : "Enrolls this macOS guest in the local Nucleic MDM so it can receive privacy (PPPC/FDA) and notification-policy profiles with SIP enabled.",
+  "enrollmentProfileIdentifier" : "xyz.blakeslee.nucleic.mdm.enroll",
+  "mdmPort" : 8443,
+  "mdmServerDNSName" : "mdm.nucleic.internal",
+  "organization" : "Nucleic",
+  "packageInstallerHeader" : "# Nucleic common-package installer (generated from Settings → Common packages)",
+  "payloadDisplayNames" : {
+    "deviceIdentity" : "Nucleic Device Identity",
+    "management" : "Nucleic Device Management",
+    "profile" : "Nucleic MDM Enrollment",
+    "rootCertificate" : "Nucleic MDM Root CA"
+  },
+  "pkcs12FriendlyName" : "Nucleic Device Identity",
+  "rootCACommonName" : "Nucleic MDM Root CA",
+  "signingCommonName" : "Nucleic Profile Signing"
+}

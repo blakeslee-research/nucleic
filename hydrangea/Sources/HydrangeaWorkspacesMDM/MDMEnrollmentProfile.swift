@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaWorkspaces
 
 /// Builds the enrollment `.mobileconfig` `mdmclient` installs to become User-Approved MDM
 /// (docs/MACOS_VM_MDM.md §4). Two payloads:
@@ -45,23 +46,28 @@ public enum MDMEnrollmentProfile {
     ///     consecutive live runs; docs/MACOS_VM_MDM.md §8.0). A profile-delivered root installed at
     ///     System scope with admin approval is trusted, and the profile install is the single approval
     ///     UAMDM already requires — so this removes a whole prompt rather than adding one.
+    ///   - branding: the host's strings — the top-level `PayloadIdentifier` (payload identifiers
+    ///     append to it), the payload display names, the description, the certificate file names
+    ///     and the PKCS#12 friendly name.
     ///   - uuids: payload UUIDs (defaulted random; pass fixed ones in tests).
-    ///   - profileIdentifier: the top-level `PayloadIdentifier`.
     public static func make(
         config: MDMConfiguration,
         identity: MDMDeviceIdentity,
         caCertificateDER: Data,
-        uuids: UUIDs = UUIDs(),
-        profileIdentifier: String = "xyz.blakeslee.nucleic.mdm.enroll"
+        branding: MacOSBaseImageBranding,
+        uuids: UUIDs = UUIDs()
     ) throws -> Data {
+        let profileIdentifier = branding.enrollmentProfileIdentifier
+        let names = branding.payloadDisplayNames
+        let files = branding.artifactFileNames
         // Delivered first so the root is present before the MDM payload's check-in TLS runs.
         let rootPayload: [String: Any] = [
             "PayloadType": "com.apple.security.root",
             "PayloadVersion": 1,
             "PayloadIdentifier": "\(profileIdentifier).root",
             "PayloadUUID": uuids.root.uuidString,
-            "PayloadDisplayName": "Nucleic MDM Root CA",
-            "PayloadCertificateFileName": "nucleic-mdm-ca.cer",
+            "PayloadDisplayName": names.rootCertificate,
+            "PayloadCertificateFileName": files.caCertificate,
             "PayloadContent": caCertificateDER,
         ]
 
@@ -70,10 +76,10 @@ public enum MDMEnrollmentProfile {
             "PayloadVersion": 1,
             "PayloadIdentifier": "\(profileIdentifier).identity",
             "PayloadUUID": uuids.identity.uuidString,
-            "PayloadDisplayName": "Nucleic Device Identity",
-            "PayloadCertificateFileName": "nucleic-device.p12",
+            "PayloadDisplayName": names.deviceIdentity,
+            "PayloadCertificateFileName": files.deviceIdentityPKCS12,
             "Password": identity.password,
-            "PayloadContent": try identity.pkcs12(),
+            "PayloadContent": try identity.pkcs12(friendlyName: branding.pkcs12FriendlyName),
         ]
 
         let mdmPayload: [String: Any] = [
@@ -81,7 +87,7 @@ public enum MDMEnrollmentProfile {
             "PayloadVersion": 1,
             "PayloadIdentifier": "\(profileIdentifier).mdm",
             "PayloadUUID": uuids.mdm.uuidString,
-            "PayloadDisplayName": "Nucleic Device Management",
+            "PayloadDisplayName": names.management,
             "AccessRights": 8191,  // all rights
             "CheckInURL": config.checkInURL,
             "CheckOutWhenRemoved": true,
@@ -128,10 +134,8 @@ public enum MDMEnrollmentProfile {
             "PayloadVersion": 1,
             "PayloadIdentifier": profileIdentifier,
             "PayloadUUID": uuids.profile.uuidString,
-            "PayloadDisplayName": "Nucleic MDM Enrollment",
-            "PayloadDescription":
-                "Enrolls this macOS guest in the local Nucleic MDM so it can receive privacy "
-                + "(PPPC/FDA) and notification-policy profiles with SIP enabled.",
+            "PayloadDisplayName": names.profile,
+            "PayloadDescription": branding.enrollmentProfileDescription,
             "PayloadOrganization": config.organization,
             "PayloadScope": "System",
             "PayloadRemovalDisallowed": false,

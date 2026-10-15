@@ -22,13 +22,15 @@ public enum MDMTLSIdentity {
     }
 
     /// Build a `sec_identity_t` for the server leaf. `password` is a throwaway used only to move the
-    /// identity through the PKCS#12 import (never leaves this process).
+    /// identity through the PKCS#12 import (never leaves this process); `friendlyName` labels its
+    /// bags.
     public static func serverIdentity(
-        certificate: Certificate, privateKey: _RSA.Signing.PrivateKey,
+        certificate: Certificate, privateKey: _RSA.Signing.PrivateKey, friendlyName: String,
         password: String = MDMDeviceIdentity.randomPassword()
     ) throws -> sec_identity_t {
         let p12 = try PKCS12.export(
-            certificate: certificate, privateKey: privateKey, password: password)
+            certificate: certificate, privateKey: privateKey, password: password,
+            friendlyName: friendlyName)
         let options = [kSecImportExportPassphrase as String: password] as CFDictionary
         var items: CFArray?
         let status = SecPKCS12Import(p12 as CFData, options, &items)

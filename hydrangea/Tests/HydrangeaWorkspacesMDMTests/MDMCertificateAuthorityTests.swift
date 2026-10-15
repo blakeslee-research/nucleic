@@ -1,14 +1,19 @@
+#if canImport(CryptoKit)
+import CryptoKit
+#else
 import Crypto
+#endif
 import Foundation
 import X509
 import XCTest
 import _CryptoExtras
 
-@testable import NucleicMDM
+@testable import HydrangeaWorkspacesMDM
+import HydrangeaWorkspaces
 
 final class MDMCertificateAuthorityTests: XCTestCase {
     func testGenerateRootIsSelfSignedCA() throws {
-        let ca = try MDMCertificateAuthority.generate()
+        let ca = try MDMCertificateAuthority.generate(branding: .testFixture)
         XCTAssertEqual(ca.rootCertificate.issuer, ca.rootCertificate.subject)
         let bc = try XCTUnwrap(
             ca.rootCertificate.extensions.first { $0.oid == .X509ExtensionID.basicConstraints })
@@ -19,19 +24,19 @@ final class MDMCertificateAuthorityTests: XCTestCase {
     }
 
     func testPersistRoundTrip() throws {
-        let ca = try MDMCertificateAuthority.generate()
+        let ca = try MDMCertificateAuthority.generate(branding: .testFixture)
         let reloaded = try MDMCertificateAuthority(persisted: ca.persisted())
         XCTAssertEqual(
             try ca.rootCertificate.serializeAsPEM().pemString,
             try reloaded.rootCertificate.serializeAsPEM().pemString)
         // The reloaded CA still issues (its key survived the PEM round-trip).
-        _ = try reloaded.issueServerCertificate(dnsName: "mdm.nucleic.internal")
+        _ = try reloaded.issueServerCertificate(dnsName: "mdm.example.internal")
     }
 
     func testServerCertificateHasDNSSANAndServerAuth() throws {
-        let ca = try MDMCertificateAuthority.generate()
+        let ca = try MDMCertificateAuthority.generate(branding: .testFixture)
         let issued = try ca.issueServerCertificate(
-            dnsName: "mdm.nucleic.internal", ipSANs: ["192.168.66.1"])
+            dnsName: "mdm.example.internal", ipSANs: ["192.168.66.1"])
         // Chains to the root: issuer DN matches, and the signature verifies.
         XCTAssertEqual(issued.certificate.issuer, ca.rootCertificate.subject)
         let san = try SubjectAlternativeNames(
@@ -43,7 +48,7 @@ final class MDMCertificateAuthorityTests: XCTestCase {
             if case .dnsName(let n) = name { return n }
             return nil
         }
-        XCTAssertTrue(dnsNames.contains("mdm.nucleic.internal"))
+        XCTAssertTrue(dnsNames.contains("mdm.example.internal"))
         let eku = try ExtendedKeyUsage(
             XCTUnwrap(
                 issued.certificate.extensions.first {
@@ -53,16 +58,17 @@ final class MDMCertificateAuthorityTests: XCTestCase {
     }
 
     func testDeviceCertificateFromCSR() throws {
-        let ca = try MDMCertificateAuthority.generate()
+        let ca = try MDMCertificateAuthority.generate(branding: .testFixture)
         // A device-side keypair + CSR (mimics what mdmclient's SCEP client produces).
         let deviceKey = try _RSA.Signing.PrivateKey(keySize: .bits2048)
         let deviceCertKey = Certificate.PrivateKey(deviceKey)
-        let subject = try DistinguishedName { CommonName("Nucleic macOS Guest") }
+        let subject = try DistinguishedName { CommonName("Example macOS Guest") }
         let csr = try CertificateSigningRequest(
             version: .v1, subject: subject, privateKey: deviceCertKey,
             attributes: CertificateSigningRequest.Attributes(),
             signatureAlgorithm: .sha256WithRSAEncryption)
-        let deviceCert = try ca.issueDeviceCertificate(fromCSR: csr)
+        let deviceCert = try ca.issueDeviceCertificate(
+            fromCSR: csr, fallbackCommonName: "Managed Device")
         XCTAssertEqual(deviceCert.issuer, ca.rootCertificate.subject)
         XCTAssertEqual(deviceCert.subject, subject)
         let eku = try ExtendedKeyUsage(
@@ -76,7 +82,7 @@ final class MDMCertificateAuthorityTests: XCTestCase {
     /// identity and the TLS server cert collided — a live macOS 27 run failed profile installation
     /// with "The certificate could not be verified (authentication error)".
     func testEveryIssuedLeafGetsADistinctSerial() throws {
-        let ca = try MDMCertificateAuthority.generate()
+        let ca = try MDMCertificateAuthority.generate(branding: .testFixture)
         var serials: Set<[UInt8]> = []
         for i in 0..<8 {
             serials.insert(Array(try ca.issueServerCertificate(dnsName: "s\(i).host")
@@ -88,7 +94,8 @@ final class MDMCertificateAuthorityTests: XCTestCase {
             privateKey: Certificate.PrivateKey(deviceKey),
             attributes: CertificateSigningRequest.Attributes(),
             signatureAlgorithm: .sha256WithRSAEncryption)
-        serials.insert(Array(try ca.issueDeviceCertificate(fromCSR: csr).serialNumber.bytes))
+        serials.insert(Array(try ca.issueDeviceCertificate(
+            fromCSR: csr, fallbackCommonName: "Managed Device").serialNumber.bytes))
 
         XCTAssertEqual(serials.count, 9, "every issued leaf must carry a distinct serial")
         // The root keeps serial 1, and no leaf may collide with it.
@@ -107,12 +114,13 @@ final class MDMEnrollmentProfileTests: XCTestCase {
     private func makeProfile(uuids: MDMEnrollmentProfile.UUIDs = MDMEnrollmentProfile.UUIDs())
         throws -> (MDMConfiguration, MDMDeviceIdentity, MDMCertificateAuthority, [String: Any])
     {
-        let ca = try MDMCertificateAuthority.generate()
-        let config = MDMConfiguration.generate()
-        let identity = try MDMDeviceIdentity.issue(from: ca)
+        let ca = try MDMCertificateAuthority.generate(branding: .testFixture)
+        let config = MDMConfiguration.generate(branding: .testFixture)
+        let identity = try MDMDeviceIdentity.issue(from: ca, branding: .testFixture)
         let data = try MDMEnrollmentProfile.make(
             config: config, identity: identity,
-            caCertificateDER: Data(try ca.rootCertificateDER()), uuids: uuids)
+            caCertificateDER: Data(try ca.rootCertificateDER()), branding: .testFixture,
+            uuids: uuids)
         return (config, identity, ca, try MDMPlist.parse(data))
     }
 

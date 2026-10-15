@@ -1,4 +1,8 @@
+#if canImport(CryptoKit)
+import CryptoKit
+#else
 import Crypto
+#endif
 import Foundation
 import X509
 import XCTest
@@ -8,7 +12,8 @@ import _CryptoExtras
     import Security
 #endif
 
-@testable import NucleicMDM
+@testable import HydrangeaWorkspacesMDM
+import HydrangeaWorkspaces
 
 final class PKCS12Tests: XCTestCase {
     /// Known answers for the PKCS#12 v1 KDF (SHA-1). These are not self-generated: the same inputs
@@ -69,9 +74,9 @@ final class PKCS12Tests: XCTestCase {
     }
 
     func testExportProducesDERSequence() throws {
-        let ca = try MDMCertificateAuthority.generate()
-        let identity = try MDMDeviceIdentity.issue(from: ca)
-        let blob = try identity.pkcs12()
+        let ca = try MDMCertificateAuthority.generate(branding: .testFixture)
+        let identity = try MDMDeviceIdentity.issue(from: ca, branding: .testFixture)
+        let blob = try identity.pkcs12(friendlyName: MacOSBaseImageBranding.testFixture.pkcs12FriendlyName)
         XCTAssertEqual(blob.first, 0x30)  // SEQUENCE
         XCTAssertGreaterThan(blob.count, 500)
     }
@@ -83,9 +88,9 @@ final class PKCS12Tests: XCTestCase {
     /// error)."` — the bug that blocked MDM enrollment for eleven runs. Assert the wire algorithms
     /// directly so the requirement cannot be undone by accident on a machine with no guest to test on.
     func testExportedPKCS12UsesTheAlgorithmsSecItemImportRequires() throws {
-        let ca = try MDMCertificateAuthority.generate()
-        let identity = try MDMDeviceIdentity.issue(from: ca)
-        let blob = [UInt8](try identity.pkcs12())
+        let ca = try MDMCertificateAuthority.generate(branding: .testFixture)
+        let identity = try MDMDeviceIdentity.issue(from: ca, branding: .testFixture)
+        let blob = [UInt8](try identity.pkcs12(friendlyName: MacOSBaseImageBranding.testFixture.pkcs12FriendlyName))
 
         func contains(_ oidDER: [UInt8]) -> Bool {
             guard oidDER.count <= blob.count else { return false }
@@ -115,12 +120,12 @@ final class PKCS12Tests: XCTestCase {
         guard FileManager.default.isExecutableFile(atPath: openssl) else {
             throw XCTSkip("openssl not available at \(openssl)")
         }
-        let ca = try MDMCertificateAuthority.generate()
-        let identity = try MDMDeviceIdentity.issue(from: ca)
-        let blob = try identity.pkcs12()
+        let ca = try MDMCertificateAuthority.generate(branding: .testFixture)
+        let identity = try MDMDeviceIdentity.issue(from: ca, branding: .testFixture)
+        let blob = try identity.pkcs12(friendlyName: MacOSBaseImageBranding.testFixture.pkcs12FriendlyName)
 
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("nucleic-mdm-p12-\(UUID().uuidString)")
+            .appendingPathComponent("mdm-p12-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let p12Path = dir.appendingPathComponent("device.p12")
@@ -167,9 +172,9 @@ final class PKCS12Tests: XCTestCase {
         /// never install. Assert the importer the guest actually uses, and keep asserting the modern
         /// one because the server TLS identity still goes through it.
         func testBothAppleImportersAcceptExportedPKCS12() throws {
-            let ca = try MDMCertificateAuthority.generate()
-            let identity = try MDMDeviceIdentity.issue(from: ca)
-            let blob = try identity.pkcs12()
+            let ca = try MDMCertificateAuthority.generate(branding: .testFixture)
+            let identity = try MDMDeviceIdentity.issue(from: ca, branding: .testFixture)
+            let blob = try identity.pkcs12(friendlyName: MacOSBaseImageBranding.testFixture.pkcs12FriendlyName)
 
             // Modern API — used by MDMTLSIdentity.serverIdentity() for the server leaf.
             var modernItems: CFArray?
@@ -183,7 +188,7 @@ final class PKCS12Tests: XCTestCase {
             // Legacy CDSA API — the one /usr/libexec/mdmclient and ManagedClient link, and therefore
             // the one that decides whether the enrollment profile installs.
             let keychainPath = FileManager.default.temporaryDirectory
-                .appendingPathComponent("nucleic-p12-probe-\(UUID().uuidString).keychain").path
+                .appendingPathComponent("p12-probe-\(UUID().uuidString).keychain").path
             var keychain: SecKeychain?
             let created = SecKeychainCreate(
                 keychainPath, UInt32("probe".utf8.count), "probe", false, nil, &keychain)

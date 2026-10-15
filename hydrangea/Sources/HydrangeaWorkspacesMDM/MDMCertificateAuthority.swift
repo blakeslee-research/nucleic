@@ -1,10 +1,15 @@
+#if canImport(CryptoKit)
+import CryptoKit
+#else
 import Crypto
+#endif
 import Foundation
 import SwiftASN1
 import X509
 import _CryptoExtras
+import HydrangeaWorkspaces
 
-/// The local certificate authority behind the Nucleic MDM plane (docs/MACOS_VM_MDM.md §4).
+/// The local certificate authority behind the host MDM plane (docs/MACOS_VM_MDM.md §4).
 ///
 /// It issues three kinds of certificate, all chaining to one self-signed root:
 ///   • the **root** itself — staged into the guest and marked `trustRoot` before enrollment so the
@@ -52,12 +57,22 @@ public struct MDMCertificateAuthority: Sendable {
         }
     }
 
-    /// Generate a brand-new CA (fresh RSA-2048 root). `commonName` names both the root and the org
-    /// the enrollment profile advertises. `validityYears` bounds the root (leaves are bounded
-    /// separately and always within the root's window).
+    /// Generate a brand-new CA named by the host's branding (its root CA common name and
+    /// organization).
     public static func generate(
-        commonName: String = "Nucleic MDM Root CA",
-        organization: String = "Nucleic",
+        branding: MacOSBaseImageBranding, validityYears: Int = 10, now: Date = Date()
+    ) throws -> MDMCertificateAuthority {
+        try generate(
+            commonName: branding.rootCACommonName, organization: branding.organization,
+            validityYears: validityYears, now: now)
+    }
+
+    /// Generate a brand-new CA (fresh RSA-2048 root). `commonName` names the root and
+    /// `organization` its subject's organization. `validityYears` bounds the root (leaves are
+    /// bounded separately and always within the root's window).
+    public static func generate(
+        commonName: String,
+        organization: String,
         validityYears: Int = 10,
         now: Date = Date()
     ) throws -> MDMCertificateAuthority {
@@ -182,7 +197,7 @@ public struct MDMCertificateAuthority: Sendable {
     /// already trusts (`add-trusted-cert`), which turns the profile from "Not Signed" into a verified
     /// one whose certificate payloads macOS is willing to trust.
     public func issueProfileSigningCertificate(
-        commonName: String = "Nucleic Profile Signing", validityDays: Int = 1825, now: Date = Date()
+        commonName: String, validityDays: Int = 1825, now: Date = Date()
     ) throws -> (certificate: Certificate, privateKey: _RSA.Signing.PrivateKey) {
         let leafKey = try _RSA.Signing.PrivateKey(keySize: .bits2048)
         let leafCertKey = Certificate.PrivateKey(leafKey)
@@ -204,11 +219,14 @@ public struct MDMCertificateAuthority: Sendable {
     /// honored; we stamp `digitalSignature`/`keyEncipherment` KeyUsage and `clientAuth` EKU so the cert
     /// can sign `Mdm-Signature`. One shared logical device (§2.5), so the subject need not be unique.
     /// The device cert is a client cert (not TLS server), so the 398-day cap does not apply — 5 years.
+    /// A CSR with an empty subject is named `fallbackCommonName` (the branding's
+    /// ``MacOSBaseImageBranding/deviceIdentityCommonName``).
     public func issueDeviceCertificate(
-        fromCSR csr: CertificateSigningRequest, validityDays: Int = 1825, now: Date = Date()
+        fromCSR csr: CertificateSigningRequest, fallbackCommonName: String,
+        validityDays: Int = 1825, now: Date = Date()
     ) throws -> Certificate {
         let subject = csr.subject.isEmpty
-            ? (try DistinguishedName { CommonName("Nucleic Managed Device") })
+            ? (try DistinguishedName { CommonName(fallbackCommonName) })
             : csr.subject
         let extensions = try Certificate.Extensions {
             Critical(BasicConstraints.notCertificateAuthority)

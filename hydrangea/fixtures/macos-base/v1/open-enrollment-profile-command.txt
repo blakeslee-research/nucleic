@@ -1,0 +1,1 @@
+open '/Volumes/My Shared Files/mdm/nucleic-mdm-enroll.mobileconfig' && echo MDM_ENROLL_PROFILE_OPENED

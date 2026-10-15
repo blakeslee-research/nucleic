@@ -2,7 +2,7 @@ import Foundation
 
 /// The per-device command queue that drives the `/server` poll loop (docs/MACOS_VM_MDM.md §4).
 ///
-/// Because Nucleic treats all clones as **one shared logical device** (§2.5), there is a single
+/// Because the host treats all clones as **one shared logical device** (§2.5), there is a single
 /// queue. The protocol is strictly serial: the server hands out one command, the device works it and
 /// reports back, then asks for the next. So the queue tracks exactly one **in-flight** command at a
 /// time and does not hand out the next until the current one is acknowledged (or errored) — matching

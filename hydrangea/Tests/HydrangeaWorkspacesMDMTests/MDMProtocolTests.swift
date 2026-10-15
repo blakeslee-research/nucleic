@@ -1,7 +1,8 @@
 import Foundation
 import XCTest
 
-@testable import NucleicMDM
+@testable import HydrangeaWorkspacesMDM
+import HydrangeaWorkspaces
 
 final class MDMProtocolTests: XCTestCase {
     private func plist(_ dict: [String: Any]) throws -> Data {
@@ -54,10 +55,10 @@ final class MDMProtocolTests: XCTestCase {
     }
 
     func testRemoveProfileCommandPlistShape() throws {
-        let cmd = MDMCommand.removeProfile(identifier: "xyz.nucleic.fda", uuid: "CMD-2")
+        let cmd = MDMCommand.removeProfile(identifier: "com.example.fda", uuid: "CMD-2")
         let command = try XCTUnwrap(try MDMPlist.parse(try cmd.plist())["Command"] as? [String: Any])
         XCTAssertEqual(command["RequestType"] as? String, "RemoveProfile")
-        XCTAssertEqual(command["Identifier"] as? String, "xyz.nucleic.fda")
+        XCTAssertEqual(command["Identifier"] as? String, "com.example.fda")
     }
 }
 

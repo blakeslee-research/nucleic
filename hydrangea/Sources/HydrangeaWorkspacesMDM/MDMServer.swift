@@ -8,17 +8,20 @@ import _CryptoExtras
 /// needs — `/checkin` (Authenticate / TokenUpdate / CheckOut) and `/server` (the Idle → command →
 /// Acknowledged poll loop) — over TLS terminated with the CA-issued server identity. **No APNs:**
 /// commands are drained by the device's own poll after `TokenUpdate` (Mode A) or after a vsock nudge
-/// (Mode B). This whole file is Darwin-only (Network.framework); the rest of `NucleicMDM` compiles on
-/// Linux without it.
+/// (Mode B). This whole file is Darwin-only (Network.framework); the rest of
+/// `HydrangeaWorkspacesMDM` compiles on Linux without it.
 ///
 /// The server is deliberately tiny and single-device (§2.5): one `MDMCommandQueue`, one issued device
 /// identity, connection-per-request HTTP/1.1. It is reachable only over loopback + the vmnet gateway
 /// address, and authenticates the device by the `Mdm-Signature` header chained to the local CA.
-public actor NucleicMDMServer {
+public actor MDMServer {
     public let config: MDMConfiguration
     private let ca: MDMCertificateAuthority
     private let deviceIdentity: MDMDeviceIdentity
     public let queue: MDMCommandQueue
+    /// The friendly name the server's TLS identity carries through its in-process PKCS#12 import
+    /// (the branding's ``MacOSBaseImageBranding/pkcs12FriendlyName``).
+    private let identityLabel: String
 
     /// When true, a request whose `Mdm-Signature` fails CMS verification is rejected (403). Default
     /// false while the signature path is validated on hardware (§8): mdmclient always *sends* the
@@ -44,6 +47,7 @@ public actor NucleicMDMServer {
         config: MDMConfiguration,
         ca: MDMCertificateAuthority,
         deviceIdentity: MDMDeviceIdentity,
+        identityLabel: String,
         queue: MDMCommandQueue = MDMCommandQueue(),
         requireValidSignature: Bool = false,
         debug: MDMDebugLog? = nil,
@@ -52,6 +56,7 @@ public actor NucleicMDMServer {
         self.config = config
         self.ca = ca
         self.deviceIdentity = deviceIdentity
+        self.identityLabel = identityLabel
         self.queue = queue
         self.requireValidSignature = requireValidSignature
         self.debug = debug
@@ -108,7 +113,8 @@ public actor NucleicMDMServer {
         let identity: sec_identity_t
         do {
             identity = try MDMTLSIdentity.serverIdentity(
-                certificate: server.certificate, privateKey: server.privateKey)
+                certificate: server.certificate, privateKey: server.privateKey,
+                friendlyName: identityLabel)
             debug?.log("tls", "sec_identity_t created (PKCS#12 round-trip through SecPKCS12Import ok)")
         } catch {
             debug?.log("tls", "FAILED to build sec_identity_t: \(error)")

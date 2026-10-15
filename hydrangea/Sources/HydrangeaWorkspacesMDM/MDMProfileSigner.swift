@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaWorkspaces
 import X509
 
 @_spi(CMS) import X509
@@ -27,9 +28,12 @@ public enum MDMProfileSigner {
     }
 
     /// Wrap `profile` (an XML-plist `.mobileconfig`) in an attached CMS `SignedData` signed by a leaf
-    /// issued from `ca`. Returns the DER bytes that become the staged `.mobileconfig`.
-    public static func sign(profile: Data, using ca: MDMCertificateAuthority) throws -> Data {
-        let signer = try ca.issueProfileSigningCertificate()
+    /// issued from `ca` and named by the branding's signing common name. Returns the DER bytes that
+    /// become the staged `.mobileconfig`.
+    public static func sign(
+        profile: Data, using ca: MDMCertificateAuthority, branding: MacOSBaseImageBranding
+    ) throws -> Data {
+        let signer = try ca.issueProfileSigningCertificate(commonName: branding.signingCommonName)
         do {
             let der = try CMS.sign(
                 profile,

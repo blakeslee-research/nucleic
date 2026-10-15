@@ -1,8 +1,12 @@
 import Foundation
+import HydrangeaWorkspaces
 
-/// The stable identifiers and endpoints that define one Nucleic MDM deployment (docs/MACOS_VM_MDM.md
+/// The stable identifiers and endpoints that define one local MDM deployment (docs/MACOS_VM_MDM.md
 /// §4). Generated once per base build alongside the CA, persisted, and reused for Mode B so a live
-/// clone's `Mdm-Signature`/topic still match what was baked into its enrollment profile.
+/// clone's `Mdm-Signature`/topic still match what was baked into its enrollment profile. Its
+/// server name, port, organization and device name come from the host's
+/// ``MacOSBaseImageBranding`` at generation and are persisted from then on, so a later branding
+/// change never re-points an enrolled base.
 ///
 /// Everything here is host-chosen and public (no secrets — the SCEP challenge lives separately):
 /// the topic is an arbitrary `com.apple.mgmt.External.<uuid>` string the device does not validate,
@@ -37,11 +41,11 @@ public struct MDMConfiguration: Codable, Sendable, Equatable {
     public var checkInURL: String { "\(baseURL)/checkin" }
 
     public init(
-        serverDNSName: String = "mdm.nucleic.internal",
-        port: Int = 8443,
+        serverDNSName: String,
+        port: Int,
         topic: String,
-        organization: String = "Nucleic",
-        deviceName: String = "Nucleic macOS Guest"
+        organization: String,
+        deviceName: String
     ) {
         self.serverDNSName = serverDNSName
         self.port = port
@@ -50,15 +54,19 @@ public struct MDMConfiguration: Codable, Sendable, Equatable {
         self.deviceName = deviceName
     }
 
-    /// Build a fresh configuration with a random topic (used at base-build time).
+    /// The APNs-shaped topic string for `uuid`.
+    public static func topic(for uuid: UUID) -> String {
+        "com.apple.mgmt.External.\(uuid.uuidString.lowercased())"
+    }
+
+    /// Build a fresh configuration from the host's branding with a random topic (used at base-build
+    /// time).
     public static func generate(
-        serverDNSName: String = "mdm.nucleic.internal", port: Int = 8443,
-        organization: String = "Nucleic", deviceName: String = "Nucleic macOS Guest",
-        topicUUID: UUID = UUID()
+        branding: MacOSBaseImageBranding, port: Int? = nil, topicUUID: UUID = UUID()
     ) -> MDMConfiguration {
         MDMConfiguration(
-            serverDNSName: serverDNSName, port: port,
-            topic: "com.apple.mgmt.External.\(topicUUID.uuidString.lowercased())",
-            organization: organization, deviceName: deviceName)
+            serverDNSName: branding.mdmServerDNSName, port: port ?? branding.mdmPort,
+            topic: topic(for: topicUUID),
+            organization: branding.organization, deviceName: branding.deviceName)
     }
 }

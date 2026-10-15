@@ -1,0 +1,167 @@
+{
+  "deviceIdentity" : {
+    "extensions" : [
+      {
+        "critical" : true,
+        "oid" : "2.5.29.19",
+        "value" : "CA=FALSE"
+      },
+      {
+        "critical" : false,
+        "oid" : "2.5.29.15",
+        "value" : "digitalSignature, keyEncipherment"
+      },
+      {
+        "critical" : false,
+        "oid" : "2.5.29.37",
+        "value" : "clientAuth"
+      },
+      {
+        "critical" : false,
+        "oid" : "2.5.29.14"
+      },
+      {
+        "critical" : false,
+        "oid" : "2.5.29.35"
+      }
+    ],
+    "issuer" : "O=Nucleic,CN=Nucleic MDM Root CA",
+    "notAfterOffsetSeconds" : 157680000,
+    "notBeforeOffsetSeconds" : -3600,
+    "serialNumberLength" : 16,
+    "signatureAlgorithm" : "SignatureAlgorithm.sha256WithRSAEncryption",
+    "subject" : "CN=Nucleic macOS Guest",
+    "subjectDER" : "MB4xHDAaBgNVBAMME051Y2xlaWMgbWFjT1MgR3Vlc3Q="
+  },
+  "deviceIdentityFromEmptyCSR" : {
+    "extensions" : [
+      {
+        "critical" : true,
+        "oid" : "2.5.29.19",
+        "value" : "CA=FALSE"
+      },
+      {
+        "critical" : false,
+        "oid" : "2.5.29.15",
+        "value" : "digitalSignature, keyEncipherment"
+      },
+      {
+        "critical" : false,
+        "oid" : "2.5.29.37",
+        "value" : "clientAuth"
+      },
+      {
+        "critical" : false,
+        "oid" : "2.5.29.14"
+      },
+      {
+        "critical" : false,
+        "oid" : "2.5.29.35"
+      }
+    ],
+    "issuer" : "O=Nucleic,CN=Nucleic MDM Root CA",
+    "notAfterOffsetSeconds" : 157680000,
+    "notBeforeOffsetSeconds" : -3600,
+    "serialNumberLength" : 16,
+    "signatureAlgorithm" : "SignatureAlgorithm.sha256WithRSAEncryption",
+    "subject" : "CN=Nucleic Managed Device",
+    "subjectDER" : "MCExHzAdBgNVBAMMFk51Y2xlaWMgTWFuYWdlZCBEZXZpY2U="
+  },
+  "deviceIdentityPKCS12FriendlyNames" : [
+    "Nucleic Device Identity",
+    "Nucleic Device Identity"
+  ],
+  "profileSigning" : {
+    "extensions" : [
+      {
+        "critical" : true,
+        "oid" : "2.5.29.19",
+        "value" : "CA=FALSE"
+      },
+      {
+        "critical" : false,
+        "oid" : "2.5.29.15",
+        "value" : "digitalSignature"
+      },
+      {
+        "critical" : false,
+        "oid" : "2.5.29.14"
+      },
+      {
+        "critical" : false,
+        "oid" : "2.5.29.35"
+      }
+    ],
+    "issuer" : "O=Nucleic,CN=Nucleic MDM Root CA",
+    "notAfterOffsetSeconds" : 157680000,
+    "notBeforeOffsetSeconds" : -3600,
+    "serialNumberLength" : 16,
+    "signatureAlgorithm" : "SignatureAlgorithm.sha256WithRSAEncryption",
+    "subject" : "CN=Nucleic Profile Signing",
+    "subjectDER" : "MCIxIDAeBgNVBAMMF051Y2xlaWMgUHJvZmlsZSBTaWduaW5n"
+  },
+  "rootCA" : {
+    "extensions" : [
+      {
+        "critical" : true,
+        "oid" : "2.5.29.19",
+        "value" : "CA=TRUE, maxPathLength=1"
+      },
+      {
+        "critical" : true,
+        "oid" : "2.5.29.15",
+        "value" : "keyCertSign, cRLSign"
+      },
+      {
+        "critical" : false,
+        "oid" : "2.5.29.14"
+      }
+    ],
+    "issuer" : "O=Nucleic,CN=Nucleic MDM Root CA",
+    "notAfterOffsetSeconds" : 315360000,
+    "notBeforeOffsetSeconds" : -3600,
+    "serialNumberLength" : 1,
+    "signatureAlgorithm" : "SignatureAlgorithm.sha256WithRSAEncryption",
+    "subject" : "O=Nucleic,CN=Nucleic MDM Root CA",
+    "subjectDER" : "MDAxHDAaBgNVBAMME051Y2xlaWMgTURNIFJvb3QgQ0ExEDAOBgNVBAoMB051Y2xlaWM="
+  },
+  "serverTLS" : {
+    "extensions" : [
+      {
+        "critical" : true,
+        "oid" : "2.5.29.19",
+        "value" : "CA=FALSE"
+      },
+      {
+        "critical" : false,
+        "oid" : "2.5.29.15",
+        "value" : "digitalSignature, keyEncipherment"
+      },
+      {
+        "critical" : false,
+        "oid" : "2.5.29.37",
+        "value" : "serverAuth"
+      },
+      {
+        "critical" : false,
+        "oid" : "2.5.29.17",
+        "value" : "DNSName(\"mdm.nucleic.internal\"), IPAddress([192, 168, 64, 1])"
+      },
+      {
+        "critical" : false,
+        "oid" : "2.5.29.14"
+      },
+      {
+        "critical" : false,
+        "oid" : "2.5.29.35"
+      }
+    ],
+    "issuer" : "O=Nucleic,CN=Nucleic MDM Root CA",
+    "notAfterOffsetSeconds" : 34300800,
+    "notBeforeOffsetSeconds" : -3600,
+    "serialNumberLength" : 16,
+    "signatureAlgorithm" : "SignatureAlgorithm.sha256WithRSAEncryption",
+    "subject" : "CN=mdm.nucleic.internal",
+    "subjectDER" : "MB8xHTAbBgNVBAMMFG1kbS5udWNsZWljLmludGVybmFs"
+  }
+}

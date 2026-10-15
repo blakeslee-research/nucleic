@@ -1,13 +1,18 @@
+#if canImport(CryptoKit)
+import CryptoKit
+#else
 import Crypto
+#endif
 import Foundation
 import XCTest
 
-@testable import NucleicMDM
+@testable import HydrangeaWorkspacesMDM
+import HydrangeaWorkspaces
 
 final class MDMSignatureVerifierTests: XCTestCase {
     func testValidSignatureVerifies() async throws {
-        let ca = try MDMCertificateAuthority.generate()
-        let identity = try MDMDeviceIdentity.issue(from: ca)
+        let ca = try MDMCertificateAuthority.generate(branding: .testFixture)
+        let identity = try MDMDeviceIdentity.issue(from: ca, branding: .testFixture)
         let body = Data("<plist>checkin</plist>".utf8)
         let sig = try MDMSignatureVerifier.sign(body: body, identity: identity)
         let ok = await MDMSignatureVerifier.verify(body: body, detachedCMS: sig, ca: ca)
@@ -15,8 +20,8 @@ final class MDMSignatureVerifierTests: XCTestCase {
     }
 
     func testTamperedBodyFailsVerification() async throws {
-        let ca = try MDMCertificateAuthority.generate()
-        let identity = try MDMDeviceIdentity.issue(from: ca)
+        let ca = try MDMCertificateAuthority.generate(branding: .testFixture)
+        let identity = try MDMDeviceIdentity.issue(from: ca, branding: .testFixture)
         let sig = try MDMSignatureVerifier.sign(body: Data("original".utf8), identity: identity)
         let ok = await MDMSignatureVerifier.verify(
             body: Data("tampered".utf8), detachedCMS: sig, ca: ca)
@@ -24,9 +29,9 @@ final class MDMSignatureVerifierTests: XCTestCase {
     }
 
     func testSignatureFromForeignCAFails() async throws {
-        let ca = try MDMCertificateAuthority.generate()
-        let otherCA = try MDMCertificateAuthority.generate()
-        let foreign = try MDMDeviceIdentity.issue(from: otherCA)
+        let ca = try MDMCertificateAuthority.generate(branding: .testFixture)
+        let otherCA = try MDMCertificateAuthority.generate(branding: .testFixture)
+        let foreign = try MDMDeviceIdentity.issue(from: otherCA, branding: .testFixture)
         let body = Data("body".utf8)
         let sig = try MDMSignatureVerifier.sign(body: body, identity: foreign)
         // Signature is cryptographically valid but does not chain to our CA.
@@ -37,22 +42,22 @@ final class MDMSignatureVerifierTests: XCTestCase {
 
 final class MDMServerControllerTests: XCTestCase {
     func testStageArtifactsWritesAllThree() throws {
-        let controller = try MDMServerController.makeFresh()
+        let controller = try MDMServerController.makeFresh(branding: .testFixture)
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("nucleic-mdm-artifacts-\(UUID().uuidString)")
+            .appendingPathComponent("mdm-artifacts-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
         let script = try controller.stageArtifacts(into: dir)
 
         XCTAssertTrue(
             FileManager.default.fileExists(
-                atPath: dir.appendingPathComponent(MDMServerController.Artifact.caCert).path))
+                atPath: dir.appendingPathComponent(MacOSBaseImageBranding.testFixture.artifactFileNames.caCertificate).path))
         // The STAGED profile is an UNSIGNED plist. It was CMS-signed until a live run failed the
         // install with "The certificate could not be verified (authentication error)" while the
         // server trace showed mdmclient had never connected — so the rejection was the profile's own
         // signing chain, which ends at a CA the guest cannot be made to trust, not the check-in TLS.
         // macOS installs an unsigned profile after flagging it "Not Signed"; that is the working case.
         let staged = try Data(
-            contentsOf: dir.appendingPathComponent(MDMServerController.Artifact.profile))
+            contentsOf: dir.appendingPathComponent(MacOSBaseImageBranding.testFixture.artifactFileNames.enrollmentProfile))
         let dict = try MDMPlist.parse(staged)
         XCTAssertEqual(dict["PayloadType"] as? String, "Configuration")
         XCTAssertNotEqual(
@@ -67,7 +72,7 @@ final class MDMServerControllerTests: XCTestCase {
             let lint = Process()
             lint.executableURL = URL(fileURLWithPath: "/usr/bin/plutil")
             lint.arguments = [
-                "-lint", dir.appendingPathComponent(MDMServerController.Artifact.profile).path,
+                "-lint", dir.appendingPathComponent(MacOSBaseImageBranding.testFixture.artifactFileNames.enrollmentProfile).path,
             ]
             lint.standardOutput = Pipe()
             lint.standardError = Pipe()
@@ -90,7 +95,7 @@ final class MDMServerControllerTests: XCTestCase {
     /// Trust is written to the admin domain during the preceding minimal-agent boot, so all this
     /// script does is make the server's DNS name resolve.
     func testEnrollScriptOnlyPinsTheHostAndTrustsNothing() throws {
-        let controller = try MDMServerController.makeFresh()
+        let controller = try MDMServerController.makeFresh(branding: .testFixture)
         let script = controller.enrollScript()
 
         // Checked against the script's EXECUTABLE lines only. The script carries a comment recording
@@ -108,7 +113,7 @@ final class MDMServerControllerTests: XCTestCase {
             "add-trusted-cert",
             "the CLI trust sheet is un-driveable; trust comes from the minimal-agent boot")
         assertNeverInvoked(
-            MDMServerController.Artifact.profile,
+            MacOSBaseImageBranding.testFixture.artifactFileNames.enrollmentProfile,
             "the enrollment profile is opened by the host, after the pre-flight passes")
         // Synchronous: nothing prompts, so no backgrounding or sentinel.
         XCTAssertFalse(script.contains("disown"))
@@ -130,7 +135,7 @@ final class MDMServerControllerTests: XCTestCase {
     /// (trustd just ignores the entry) rather than erroring. Pinned against the layout Security itself
     /// writes for `add-trusted-cert -r trustRoot`.
     func testAdminTrustSettingsMatchesTheSecurityFrameworkLayout() throws {
-        let controller = try MDMServerController.makeFresh()
+        let controller = try MDMServerController.makeFresh(branding: .testFixture)
         let plist = try controller.adminTrustSettingsPlist(now: Date(timeIntervalSince1970: 1_700_000))
         let root = try XCTUnwrap(
             try PropertyListSerialization.propertyList(from: plist, format: nil) as? [String: Any])
@@ -167,14 +172,14 @@ final class MDMServerControllerTests: XCTestCase {
     }
 
     func testCACertificateDERIsAValidCertificate() throws {
-        let controller = try MDMServerController.makeFresh()
+        let controller = try MDMServerController.makeFresh(branding: .testFixture)
         let der = try controller.caCertificateDER()
         XCTAssertEqual(der.first, 0x30)  // SEQUENCE
         XCTAssertGreaterThan(der.count, 300)
     }
 
     func testQueueInstallProfilesEnqueuesAndReturnsBatchIDs() async throws {
-        let controller = try MDMServerController.makeFresh()
+        let controller = try MDMServerController.makeFresh(branding: .testFixture)
         let ids = await controller.queueInstallProfiles([Data("a".utf8), Data("b".utf8)])
         let count = await controller.queue.pendingCount
         XCTAssertEqual(count, 2)
@@ -183,19 +188,21 @@ final class MDMServerControllerTests: XCTestCase {
 
     func testPersistedControllerRoundTripsIdentityAndRestrictsFilePermissions() async throws {
         let controller = try MDMServerController.makeFresh(
-            config: .generate(port: 9443, topicUUID: UUID(
+            branding: .testFixture,
+            config: .generate(branding: .testFixture, port: 9443, topicUUID: UUID(
                 uuidString: "11111111-2222-3333-4444-555555555555")!))
             .withProfileIdentifiers([
-                "xyz.blakeslee.nucleic.pppc.vmagent",
-                "xyz.blakeslee.nucleic.notifications.suppress",
+                "com.example.pppc.vmagent",
+                "com.example.notifications.suppress",
             ])
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("nucleic-mdm-state-\(UUID().uuidString)")
+            .appendingPathComponent("mdm-state-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
         let stateURL = dir.appendingPathComponent("mdm-state.json")
 
         try controller.writePersistedState(to: stateURL)
-        let restored = try MDMServerController.loadPersistedState(from: stateURL)
+        let restored = try MDMServerController.loadPersistedState(
+            from: stateURL, branding: .testFixture)
 
         XCTAssertEqual(restored.config, controller.config)
         XCTAssertEqual(try restored.caCertificateDER(), try controller.caCertificateDER())
@@ -218,10 +225,10 @@ final class MDMServerControllerTests: XCTestCase {
     }
 
     func testPersistedControllerRejectsUnknownVersion() throws {
-        let controller = try MDMServerController.makeFresh()
+        let controller = try MDMServerController.makeFresh(branding: .testFixture)
         var state = try controller.persisted()
         state.version = 999
-        XCTAssertThrowsError(try MDMServerController(persisted: state)) { error in
+        XCTAssertThrowsError(try MDMServerController(persisted: state, branding: .testFixture)) { error in
             XCTAssertTrue(String(describing: error).contains("version 999"))
         }
     }

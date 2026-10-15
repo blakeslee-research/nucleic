@@ -1,4 +1,8 @@
+#if canImport(CryptoKit)
+import CryptoKit
+#else
 import Crypto
+#endif
 import Foundation
 import SwiftASN1
 import X509
@@ -71,6 +75,9 @@ public enum PKCS12 {
     ///   - certificate: the device leaf cert.
     ///   - privateKey: its RSA private key (PKCS#8 DER is shrouded).
     ///   - password: the import password (also placed in the profile's `Password` key).
+    ///   - friendlyName: the `friendlyName` attribute on both bags; the keychain item an import
+    ///     creates carries it as its label (the branding's
+    ///     ``MacOSBaseImageBranding/pkcs12FriendlyName``).
     ///   - iterations: KDF/MAC iteration count.
     ///   - randomBytes: injectable RNG for the two salts (tests pass a deterministic source). The
     ///     cipher IV is *derived* from the key-bag salt, not random — that is what the v1 PBE spec says.
@@ -78,6 +85,7 @@ public enum PKCS12 {
         certificate: Certificate,
         privateKey: _RSA.Signing.PrivateKey,
         password: String,
+        friendlyName: String,
         iterations: Int = 2048,
         randomBytes: (Int) -> [UInt8] = PKCS12.secureRandom
     ) throws -> Data {
@@ -93,7 +101,7 @@ public enum PKCS12 {
         ])
         let certBag = safeBag(
             bagID: OID.certBag, bagValue: certBagValue, localKeyID: localKeyID,
-            friendlyName: "Nucleic Device Identity")
+            friendlyName: friendlyName)
         let certSafeContents = DERBuilder.sequence([certBag])
         let certContentInfo = dataContentInfo(certSafeContents)
 
@@ -105,7 +113,7 @@ public enum PKCS12 {
             pkcs8, password: password, iterations: iterations, randomBytes: randomBytes)
         let keyBag = safeBag(
             bagID: OID.pkcs8ShroudedKeyBag, bagValue: epki, localKeyID: localKeyID,
-            friendlyName: "Nucleic Device Identity")
+            friendlyName: friendlyName)
         let keySafeContents = DERBuilder.sequence([keyBag])
         let keyContentInfo = dataContentInfo(keySafeContents)
 
