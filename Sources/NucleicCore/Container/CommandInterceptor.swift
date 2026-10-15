@@ -15,7 +15,7 @@ import os
 let commandLog = Logger(subsystem: "com.nucleic", category: "commands")
 
 /// The non-git half of the in-container interceptor (the git/gh shims live in
-/// ``ContainerEngine/gitInterceptorSource`` / ``ContainerEngine/ghInterceptorSource`` and are
+/// ``NucleicWorkspaceProvisioner/gitInterceptorSource`` / ``NucleicWorkspaceProvisioner/ghInterceptorSource`` and are
 /// installed separately, always on). A single, **opt-in** capture layer, reporting to the host's
 /// `POST /command-event` route (bearer-token gated, best-effort):
 ///
@@ -101,7 +101,7 @@ public enum CommandInterceptor {
         // environment is the agent's to write, so the same variable was a one-word, silent opt-out
         // of the layer whose whole job is to observe that agent. hydrashell now reads the lever only
         // from the trusted, root-owned policy file (``hydrashellPolicyPath``), which
-        // ``ContainerEngine/seed(_:in:)`` writes from this same setting; setting the variable is
+        // ``NucleicWorkspaceProvisioner/seed(for:)`` writes from this same setting; setting the variable is
         // reported as an ignored `policy` event instead of honored. `agentShellArgv` still honors
         // the lever directly for Nucleic's own exec argv.
         // The `BASH_ENV` bash tracer is superseded by hydrashell (docs/HYDRASHELL.md §1, §7.2) and retired once
@@ -268,7 +268,7 @@ public enum CommandInterceptor {
     /// that finds its transport env stripped or `NUCLEIC_SHELL_CAPTURE=off` still observes, spooling
     /// to `/var/spool/nucleic-hydrashell` for the drain rather than running silently.
     /// `disable` carries the ``ContainerServiceSettings/legacyShell`` rollback lever, which is why
-    /// the seed recipe (``ContainerEngine/seedRecipe``) includes the lever: flipping it re-seeds
+    /// the seed recipe (``NucleicWorkspaceProvisioner/seedRecipeStamp``) includes the lever: flipping it re-seeds
     /// reused containers so the file, not an agent-settable variable, moves the whole session.
     public static func hydrashellPolicySource(legacyShell: Bool = ContainerServiceSettings.legacyShell)
         -> String

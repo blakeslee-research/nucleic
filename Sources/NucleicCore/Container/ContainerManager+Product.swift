@@ -15,15 +15,8 @@ import os
 
 let containerHealthLog = Logger(subsystem: "com.nucleic", category: "container.health")
 
-extension WorkspaceNaming {
-    /// Nucleic's container and VM names: `nucleic-<short>`, `nucleic-scr-…`, `nucleic-control*`,
-    /// `nucleic-mac-`/`nucleic-lin-`, each carrying this build's channel suffix. Equal byte for byte
-    /// to every name earlier builds produced, so the launch GC still recognizes and keeps existing
-    /// containers (pinned by ContainerNamingGoldenTests).
-    public static let nucleic = WorkspaceNaming(
-        prefix: "nucleic", channelSuffix: ContainerManager.channelSuffix,
-        nonReleaseSuffixes: ContainerManager.nonReleaseSuffixes)
-}
+// `WorkspaceNaming.nucleic` is in ContainerSpecBuilders.swift, which every platform compiles (the
+// legacy spec builder derives a spec's role from it).
 
 /// The app's host delegate for the container manager: a permanently removed shared control
 /// container releases its container-scoped approval server and control socket.
@@ -44,9 +37,12 @@ extension ContainerManager {
         onSharedContainerRemoved: (@Sendable (String) async -> Void)? = nil
     ) {
         self.init(
-            engine: engine, naming: .nucleic, policy: { ContainerServiceSettings.workspacePolicy() },
+            engine: Self.workspaceEngine(engine), naming: .nucleic,
+            policy: { ContainerServiceSettings.workspacePolicy() },
             delegate: onSharedContainerRemoved.map { SharedContainerRemovalDelegate(onRemoved: $0) },
-            provisioner: NucleicWorkspaceProvisioner())
+            provisioner: NucleicWorkspaceProvisioner(),
+            gate: (engine as? ContainerEngine).map { NucleicKernelGateAttachment(engine: $0) },
+            spawnTimeouts: NucleicSpawnTimeoutSource())
     }
     #else
     // Windows has no defaultable engine yet: hostd injects the wslc broker engine explicitly
@@ -56,11 +52,55 @@ extension ContainerManager {
         onSharedContainerRemoved: (@Sendable (String) async -> Void)? = nil
     ) {
         self.init(
-            engine: engine, naming: .nucleic, policy: { ContainerServiceSettings.workspacePolicy() },
+            engine: Self.workspaceEngine(engine), naming: .nucleic,
+            policy: { ContainerServiceSettings.workspacePolicy() },
             delegate: onSharedContainerRemoved.map { SharedContainerRemovalDelegate(onRemoved: $0) },
-            provisioner: NucleicWorkspaceProvisioner())
+            provisioner: NucleicWorkspaceProvisioner(),
+            spawnTimeouts: NucleicSpawnTimeoutSource())
     }
     #endif
+
+    /// The SDK engine the manager drives for an app `SandboxEngine`: the Apple-containerization engine
+    /// conforms natively; any other (the wslc broker engine, test fakes) is adapted.
+    static func workspaceEngine(_ engine: any SandboxEngine) -> any ContainerWorkspaceEngine {
+        (engine as? any ContainerWorkspaceEngine) ?? SandboxEngineWorkspaceAdapter(base: engine)
+    }
+
+    // MARK: - App-shaped calls over the SDK-shaped manager
+
+    /// Run `argv` inside the named container, returning a process handle (the app's env-convention
+    /// form; no lifecycle effect). The session id and spawn-attempt key in `env` become the exec's
+    /// attribution and phase observer (``NucleicExecConventions``), exactly as at the engine before.
+    public func exec(
+        name: String, workdir: String, env: [String: String], argv: [String],
+        uid: Int? = nil, gid: Int? = nil
+    ) async throws -> any ProcessHandle {
+        try await exec(
+            name,
+            NucleicExecConventions.workspaceExec(
+                workdir: workdir, env: env, argv: argv, uid: uid, gid: gid, memoryLimitBytes: nil))
+    }
+
+    /// Post-mortem for an agent that exited 137/SIGKILL in container `name`, in the app's shape
+    /// (``ContainerKillDiagnosis``, whose memory sample carries no CPU reading, as the engine always
+    /// reported it). Pure lookup, no lifecycle effect. Best-effort.
+    public func diagnoseContainerKill(name: String) async -> ContainerKillDiagnosis {
+        let diagnosis = await diagnoseExit(name: name)
+        return ContainerKillDiagnosis(
+            containerRunning: diagnosis.running, probeUnanswered: diagnosis.probeUnanswered,
+            oomKills: diagnosis.oomKills,
+            sample: diagnosis.sample.map {
+                ContainerResourceSample(
+                    cpuPercent: 0, memoryUsedBytes: $0.memoryUsedBytes,
+                    memoryTotalBytes: $0.memoryTotalBytes)
+            })
+    }
+
+    /// The container's kernel-gate diagnostic (`gate: observe (2 subjects)`, `gate: unavailable
+    /// (…)`), keyed by logical name; nil when the gate never attached (not running, non-Darwin).
+    public func kernelGateStatus(name: String) async -> HydrangeaGateStatus? {
+        await HydrangeaGateCoordinator.shared.status(container: physicalName(of: name))
+    }
 
     // MARK: - Names (app shims over `WorkspaceNaming.nucleic`)
 
@@ -230,13 +270,13 @@ extension ContainerManager {
             let install = await engine.runCapturing(
                 name: phys,
                 argv: ["npm", "install", "-g", "@openai/codex@latest", "@anthropic-ai/claude-code@latest"],
-                env: env, uid: 0, gid: 0)
+                env: env, user: WorkspaceUser(uid: 0, gid: 0))
             if let install, install.exitCode == 0 {
                 // Report the resulting versions (best-effort — a missing `--version` doesn't fail it).
                 let ver = await engine.runCapturing(
                     name: phys,
                     argv: ["sh", "-c", "codex --version 2>/dev/null; claude --version 2>/dev/null"],
-                    env: env, uid: 0, gid: 0)
+                    env: env, user: WorkspaceUser(uid: 0, gid: 0))
                 let detail = ver?.output.trimmingCharacters(in: .whitespacesAndNewlines)
                 results.append(AgentCLIUpdateResult(
                     container: label, success: true,
@@ -251,5 +291,132 @@ extension ContainerManager {
         }
         return results
     }
+}
+
+// MARK: - The app's ports into the manager
+
+#if canImport(Containerization)
+/// Hands each started container's current VM generation to the app's kernel gate
+/// (docs/HYDRANGEAOS_KERNEL_GATE.md G3), which pushes its lock-projected policy and subscribes to its
+/// events. Idempotent per generation, so the every-turn call costs one actor hop; a replaced VM
+/// (restart, emergency replacement) is a new generation and re-attaches. Darwin engine only: the wslc
+/// engine has no guest gate. Until the gate core moves into the SDK (W3), the transport comes from
+/// the engine here.
+struct NucleicKernelGateAttachment: ContainerGateAttachment {
+    let engine: ContainerEngine
+
+    func containerStarted(_ spec: ContainerSpec, physicalName: String) async {
+        guard let transport = engine.gateTransport(name: physicalName) else { return }
+        await HydrangeaGateCoordinator.shared.containerRunning(
+            HydrangeaGateContainerDescriptor(
+                containerID: physicalName, logicalName: spec.name, kind: .session,
+                writableMounts: spec.mounts.filter { !$0.readOnly }.map(\.container)),
+            transport: transport)
+    }
+}
+#endif
+
+/// The spawn watchdog's phase timeouts (``SpawnAttemptPhaseTimeoutEvents``), as the manager's
+/// quorum evidence.
+struct NucleicSpawnTimeoutSource: ContainerSpawnTimeoutSource {
+    func spawnTimeouts() async -> AsyncStream<ContainerSpawnTimeoutEvent> {
+        let events = await SpawnAttemptPhaseTimeoutEvents.shared.stream()
+        let (stream, continuation) = AsyncStream<ContainerSpawnTimeoutEvent>.makeStream(
+            bufferingPolicy: .bufferingNewest(64))
+        let relay = Task {
+            for await event in events {
+                continuation.yield(
+                    ContainerSpawnTimeoutEvent(
+                        attemptID: event.attemptID, containerName: event.containerName,
+                        generation: event.generation, phase: event.phase.rawValue,
+                        occurredAt: event.occurredAt))
+            }
+            continuation.finish()
+        }
+        continuation.onTermination = { _ in relay.cancel() }
+        return stream
+    }
+}
+
+/// An app `SandboxEngine` that is not itself a `ContainerWorkspaceEngine` (the Windows wslc broker
+/// engine, the test fakes), seen through the SDK protocol the manager drives. Every call forwards;
+/// the exec's typed attribution goes back into the env conventions the engine reads
+/// (``NucleicExecConventions/sandboxArguments(for:)``).
+struct SandboxEngineWorkspaceAdapter: ContainerWorkspaceEngine {
+    let base: any SandboxEngine
+
+    var kind: WorkspaceEngineKind { "sandboxEngine" }
+    var localStorageRoot: URL? { base.localStorageRoot }
+
+    func probe() async -> WorkspaceHostProfile { WorkspaceHostProfile(offers: []) }
+
+    func reconcileDisk(keep: WorkspaceKeepSet) async {
+        await base.reconcileDisk(keepNames: keep.names, keepPrefixes: keep.prefixes)
+    }
+
+    func reclaimMemoryNow() async { await base.reclaimMemoryNow() }
+
+    func stopAllForRelocation() async {
+        for name in await base.list().sorted() { await base.stop(name: name) }
+    }
+
+    func ensureRunning(_ spec: ContainerSpec) async throws -> WorkspaceStarted {
+        let started = try await base.ensureRunning(spec)
+        return WorkspaceStarted(name: started.name, hostGateway: started.hostGateway, generation: 0)
+    }
+
+    func exec(_ name: String, _ exec: WorkspaceExec) async throws -> any ProcessHandle {
+        let legacy = NucleicExecConventions.sandboxArguments(for: exec)
+        return try await base.exec(
+            name: name, workdir: exec.workdir, env: legacy.env, argv: exec.argv, uid: legacy.uid,
+            gid: legacy.gid, memoryLimitBytes: exec.memoryLimitBytes)
+    }
+
+    func runCapturing(name: String, argv: [String], env: [String: String], user: WorkspaceUser)
+        async -> (exitCode: Int32, output: String)?
+    {
+        await base.runCapturing(name: name, argv: argv, env: env, uid: user.uid, gid: user.gid)
+    }
+
+    func stop(name: String) async { await base.stop(name: name) }
+    func restart(name: String) async -> Bool { await base.restart(name: name) }
+    func remove(name: String) async -> Bool { await base.remove(name: name) }
+    func isRunning(_ name: String) async -> Bool { await base.isRunning(name) }
+    func containerExists(_ name: String) async -> Bool { await base.containerExists(name) }
+    func list() async -> [String] { await base.list() }
+
+    func sampleResourceUsage(name: String) async -> WorkspaceUsageSample? {
+        await base.sampleResourceUsage(name: name)
+    }
+
+    func currentDownloadProgress() async -> WorkspaceDownloadProgress? {
+        await base.currentDownloadProgress()
+    }
+
+    func probeControlPlane(name: String) async -> WorkspaceControlPlaneProbe {
+        await base.probeControlPlane(name: name)
+    }
+
+    func probeDNS(name: String, hostname: String) async -> WorkspaceDNSProbe {
+        await base.probeDNS(name: name, hostname: hostname)
+    }
+
+    func resetNetwork() async { await base.resetNetwork() }
+
+    func diagnoseKill(name: String) async -> WorkspaceExitDiagnosis {
+        let diagnosis = await base.diagnoseKill(name: name)
+        return WorkspaceExitDiagnosis(
+            running: diagnosis.containerRunning, probeUnanswered: diagnosis.probeUnanswered,
+            oomKills: diagnosis.oomKills, sample: diagnosis.sample?.resourceSample)
+    }
+
+    func removeDefaultRootfs() async { await base.removeDefaultRootfs() }
+    func prefetchDefaultImage() async { await base.prefetchDefaultImage() }
+
+    func checkDefaultImageUpdate() async -> WorkspaceImageUpdateStatus {
+        await base.checkDefaultImageUpdate()
+    }
+
+    func sessionHostGateway() async throws -> String? { try await base.sessionHostGateway() }
 }
 #endif

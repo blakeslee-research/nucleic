@@ -74,29 +74,82 @@ struct WorkspaceModelTests {
         #expect(WorkspaceSpec.vm(vm).logicalName == "v1")
     }
 
-    /// `ContainerSpec` moved verbatim from HydrangeaRuntime (W1): its clamps and copy helpers keep
-    /// every field.
-    @Test("the moved container spec keeps its clamps and copies every field")
+    /// `ContainerSpec` moved from HydrangeaRuntime (W1) and was reshaped in D2: its clamps and copy
+    /// helpers keep every field, the relayed sockets, role and extensions included.
+    @Test("the container spec keeps its clamps and copies every field")
     func containerSpecMovedVerbatim() {
+        var extensions = WorkspaceExtensions()
+        extensions[ProbeFlag.self] = true
         let spec = ContainerSpec(
             name: "a", image: "img", mounts: [.init(host: "/r", container: "/r", readOnly: false)],
             workdir: "/r", env: ["A": "1"], idleTimeout: 30, agentHomeStaging: "/stage",
-            agentHomeWritable: "/home", installGitInterceptor: true, installCloudflared: true,
-            cpus: 0, memoryGiB: 0, runAsUID: 501, runAsGID: 20, controlSocketHostPath: "/c.sock",
-            proxySocketHostPath: "/p.sock")
+            agentHomeWritable: "/home", cpus: 0, memoryGiB: 0, runAsUID: 501, runAsGID: 20,
+            role: .controlContainer,
+            relayedSockets: [
+                .init(name: WorkspaceGuestContract.controlSocketName, hostPath: "/c.sock"),
+                .init(name: WorkspaceGuestContract.proxySocketName, hostPath: "/p.sock"),
+            ],
+            extensions: extensions)
         #expect(spec.cpus == 1 && spec.memoryGiB == 1)
         #expect(ContainerSpec.defaultCPUs == 4 && ContainerSpec.defaultMemoryGiB == 4)
         #expect(ContainerSpec.hydrangeaosAgentUID == 501)
+        #expect(spec.relayedSocket(named: WorkspaceGuestContract.controlSocketName)?.hostPath == "/c.sock")
+        #expect(spec.relayedSocket(named: "absent") == nil)
 
         let renamed = spec.renamed("b")
         #expect(renamed.name == "b")
         #expect(renamed == ContainerSpec(
             name: "b", image: "img", mounts: spec.mounts, workdir: "/r", env: ["A": "1"],
-            idleTimeout: 30, agentHomeStaging: "/stage", agentHomeWritable: "/home",
-            installGitInterceptor: true, installCloudflared: true, cpus: 1, memoryGiB: 1,
-            runAsUID: 501, runAsGID: 20, controlSocketHostPath: "/c.sock",
-            proxySocketHostPath: "/p.sock"))
+            idleTimeout: 30, agentHomeStaging: "/stage", agentHomeWritable: "/home", cpus: 1,
+            memoryGiB: 1, runAsUID: 501, runAsGID: 20, role: .controlContainer,
+            relayedSockets: spec.relayedSockets, extensions: extensions))
         #expect(spec.mergingEnvironment(["A": "2", "B": "3"]).env == ["A": "2", "B": "3"])
         #expect(spec.withEnvironment(merging: ["C": "4"]).env == ["A": "1", "C": "4"])
+        #expect(spec.mergingEnvironment([:]) == spec)
+        #expect(spec.withEnvironment(merging: [:]) == spec)
     }
+
+    @Test("a bare container spec is a session container with no relays and no extensions")
+    func containerSpecDefaults() {
+        let spec = ContainerSpec(
+            name: "c", image: "img", mounts: [], workdir: "/w", env: [:], idleTimeout: 1,
+            agentHomeStaging: "/s", agentHomeWritable: "/h")
+        #expect(spec.role == .sessionContainer)
+        #expect(spec.relayedSockets.isEmpty)
+        #expect(spec.extensions.isEmpty)
+    }
+
+    @Test("extensions: typed keys, defaults are not stored, equality by value")
+    func workspaceExtensions() {
+        var bag = WorkspaceExtensions()
+        #expect(bag[ProbeFlag.self] == false)
+        #expect(bag[ProbeLabel.self] == "none")
+        bag[ProbeFlag.self] = true
+        bag[ProbeLabel.self] = "x"
+        #expect(bag[ProbeFlag.self] && bag[ProbeLabel.self] == "x")
+        #expect(bag.count == 2 && bag.contains(ProbeFlag.self))
+        #expect(bag == WorkspaceExtensions().setting(ProbeLabel.self, to: "x").setting(ProbeFlag.self, to: true))
+        #expect(bag != WorkspaceExtensions().setting(ProbeLabel.self, to: "y").setting(ProbeFlag.self, to: true))
+        bag[ProbeFlag.self] = false
+        #expect(!bag.contains(ProbeFlag.self) && bag.count == 1)
+        bag[ProbeLabel.self] = "none"
+        #expect(bag.isEmpty && bag == WorkspaceExtensions())
+    }
+
+    @Test("naming classifies a logical container name into its role")
+    func namingContainerRole() {
+        let naming = WorkspaceNaming(prefix: "acme", channelSuffix: "-dev", nonReleaseSuffixes: ["-dev"])
+        #expect(naming.containerRole(ofLogicalName: naming.sharedControl) == .controlContainer)
+        #expect(naming.containerRole(ofLogicalName: naming.sharedControl(family: .codex)) == .controlContainer)
+        #expect(naming.containerRole(ofLogicalName: "acme-scr-1234abcd-build-dev") == .scratchContainer)
+        #expect(naming.containerRole(ofLogicalName: "acme-1234abcd-dev") == .sessionContainer)
+    }
+}
+
+private enum ProbeFlag: WorkspaceExtensionKey {
+    static let defaultValue = false
+}
+
+private enum ProbeLabel: WorkspaceExtensionKey {
+    static let defaultValue = "none"
 }

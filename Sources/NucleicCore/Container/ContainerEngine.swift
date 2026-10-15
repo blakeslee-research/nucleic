@@ -38,44 +38,10 @@ public enum ContainerError: Error, Sendable, CustomStringConvertible {
     }
 }
 
-/// A point-in-time CPU/memory reading for a running container, for the Control panel's resource
-/// monitor. CPU is the container's aggregate utilization across its cores (0…100); memory is the
-/// in-VM view — `total` is the configured memory ceiling the OOM-killer enforces, so `used / total`
-/// is exactly "how close to the status-137 OOM kill." Sampled in-process via the framework's typed
-/// `statistics()` (two reads around a short sleep for the CPU delta); absent when the container
-/// isn't running.
-public struct ContainerResourceSample: Sendable, Equatable {
-    /// Aggregate CPU utilization over the sample window, clamped to 0…100.
-    public let cpuPercent: Double
-    /// Resident memory in use inside the container, bytes.
-    public let memoryUsedBytes: UInt64
-    /// Total memory visible inside the container (≈ the configured limit), bytes.
-    public let memoryTotalBytes: UInt64
-    /// Cumulative block-I/O bytes read and written by the container. `nil` when the mechanism does
-    /// not expose the counter. Used with CPU/output activity to avoid calling a quiet build stalled.
-    public let ioBytes: UInt64?
-
-    public init(
-        cpuPercent: Double, memoryUsedBytes: UInt64, memoryTotalBytes: UInt64,
-        ioBytes: UInt64? = nil
-    ) {
-        self.cpuPercent = min(100, max(0, cpuPercent))
-        self.memoryUsedBytes = memoryUsedBytes
-        self.memoryTotalBytes = memoryTotalBytes
-        self.ioBytes = ioBytes
-    }
-
-    /// Memory utilization 0…100. Zero when the total is unknown (avoids a divide-by-zero).
-    public var memoryPercent: Double {
-        memoryTotalBytes == 0 ? 0 : min(100, Double(memoryUsedBytes) / Double(memoryTotalBytes) * 100)
-    }
-}
-
-enum FreshChannelPingResult: Sendable {
-    case responsive
-    case failed(String)
-    case staleGeneration
-}
+// The engine reports the SDK's readouts (C1 D2): `WorkspaceUsageSample` for CPU/memory (the app
+// aliases it as `ContainerResourceSample`), `WorkspaceDownloadProgress`, `WorkspaceImageUpdateStatus`,
+// `WorkspaceControlPlaneProbe` and `WorkspaceExitDiagnosis`. The app's kill-diagnosis shape and its
+// `SandboxEngine` conformance are in NucleicWorkspaceProvisioner.swift.
 
 /// Lock-backed references for the health/stop escape lane. Reads and hard-stop requests do not
 /// queue on `ContainerEngine` actor work, which may itself be suspended in a failed lifecycle call.
@@ -142,40 +108,6 @@ private final class ContainerExecCancellation: @unchecked Sendable {
             try? await process.kill(Signal(rawValue: SIGKILL))
             try? await process.delete()
         }
-    }
-}
-
-/// Post-mortem of an abnormal (137 / SIGKILL) agent exit, gathered by probing the container the
-/// instant it happens. Distinguishes the three things that all surface as "status 137" but want
-/// opposite responses: the whole container went down (→ every session in it dies at once, not an
-/// OOM), a genuine kernel OOM kill (the persistent `oom_kill` counter proves it even after memory
-/// reads low again), or a SIGKILL while the container is healthy and memory is low (something else
-/// killed the process — not memory).
-public struct ContainerKillDiagnosis: Sendable, Equatable {
-    /// False when the engine no longer tracks the container — the app's own runtime stopped,
-    /// restarted, or removed it (idle stop, recovery restart, teardown). Deliberate lifecycle, not
-    /// a VM crash: a crashed VM stays registered (see ``probeUnanswered``).
-    public let containerRunning: Bool
-    /// True when the container is still registered but its status probe got no answer even after a
-    /// retry — the VM itself crashed (e.g. a guest kernel panic) or is too wedged to respond.
-    /// Distinguished from ``containerRunning`` `== false` so a transient probe failure is never
-    /// misreported as "the app stopped the container" (or vice versa).
-    public let probeUnanswered: Bool
-    /// cgroup `oom_kill` counter (cumulative over the container's life). `> 0` is hard proof the
-    /// kernel OOM-killed something here. `nil` when the counter is unavailable.
-    public let oomKills: Int?
-    /// Memory (and a zeroed CPU) at probe time, if the container answered. Memory can read low even
-    /// for a real OOM, because the kill already freed it — hence `oomKills` is the OOM authority.
-    public let sample: ContainerResourceSample?
-
-    public init(
-        containerRunning: Bool, probeUnanswered: Bool = false, oomKills: Int?,
-        sample: ContainerResourceSample?
-    ) {
-        self.containerRunning = containerRunning
-        self.probeUnanswered = probeUnanswered
-        self.oomKills = oomKills
-        self.sample = sample
     }
 }
 
@@ -280,7 +212,7 @@ public actor ContainerEngine {
     /// to the Control panel's progress bar and the chat's delay hint. `nil` whenever everything is
     /// cached and nothing is downloading — the steady state. Mutated only on the actor; read via
     /// ``currentDownloadProgress()``.
-    private var downloadProgress: ContainerDownloadProgress?
+    private var downloadProgress: WorkspaceDownloadProgress?
     /// Nesting depth of in-flight acquisitions, so the *last* one to finish clears the indicator even
     /// when two containers provision concurrently against the shared on-disk cache.
     private var downloadDepth = 0
@@ -293,7 +225,7 @@ public actor ContainerEngine {
     /// §2.2). The engine reads no product state: the pins and storage root, the channel-scoped names
     /// disk GC keeps to, the guest ABI, the seed, registry credentials, the policy (read at each
     /// decision, so the host can change it live), the kernel gate's exec hooks, and two strings the
-    /// engine shows the system. The app's value is `.nucleic(storageRoot:)`
+    /// engine shows the system. The app supplies its own value
     /// (NucleicWorkspaceProvisioner.swift).
     public struct Configuration: Sendable {
         public var artifacts: WorkspaceArtifacts
@@ -311,6 +243,8 @@ public actor ContainerEngine {
         public var activityReason: String
         /// The `Host` header the in-guest control-plane probe sends.
         public var probeHostName: String
+        /// What a failed kernel pull tells the user to do, in the host's words.
+        public var kernelPullHints: KernelPullHints
 
         public init(
             artifacts: WorkspaceArtifacts, naming: WorkspaceNaming,
@@ -318,7 +252,8 @@ public actor ContainerEngine {
             registryCredentials: (any WorkspaceRegistryCredentials)? = nil,
             policy: @escaping @Sendable () -> WorkspacePolicy,
             gate: (any WorkspaceExecGate)? = nil,
-            activityReason: String, probeHostName: String
+            activityReason: String, probeHostName: String,
+            kernelPullHints: KernelPullHints = .generic
         ) {
             self.artifacts = artifacts
             self.naming = naming
@@ -329,7 +264,38 @@ public actor ContainerEngine {
             self.gate = gate
             self.activityReason = activityReason
             self.probeHostName = probeHostName
+            self.kernelPullHints = kernelPullHints
         }
+    }
+
+    /// The messages a failed kernel pull raises (C1 D2): where the host keeps the registry token and
+    /// how a user points the engine at a local kernel are the host's to say, so the engine carries no
+    /// settings path or environment name. Each closure receives the kernel reference.
+    public struct KernelPullHints: Sendable {
+        /// The registry rejected the credential the pull carried.
+        public var credentialRejected: @Sendable (_ reference: String) -> String
+        /// The package looks private and the pull carried no credential.
+        public var privateWithoutCredential: @Sendable (_ reference: String) -> String
+
+        public init(
+            credentialRejected: @escaping @Sendable (_ reference: String) -> String,
+            privateWithoutCredential: @escaping @Sendable (_ reference: String) -> String
+        ) {
+            self.credentialRejected = credentialRejected
+            self.privateWithoutCredential = privateWithoutCredential
+        }
+
+        /// Host-neutral wording, for a host that supplies none.
+        public static let generic = KernelPullHints(
+            credentialRejected: { reference in
+                "could not authenticate to \(reference) for the sandbox kernel — check the registry "
+                    + "credential, or configure a local kernel override."
+            },
+            privateWithoutCredential: { reference in
+                "the sandbox kernel package \(reference) appears private and no registry credential "
+                    + "is configured. Make the package public, configure a credential, or configure "
+                    + "a local kernel override."
+            })
     }
 
     /// The host's configuration. Immutable for the engine's life; the policy inside it is a
@@ -367,29 +333,29 @@ public actor ContainerEngine {
     /// The artifact acquisition currently in flight, for the Control panel's progress bar and the
     /// chat's "why is this slow" hint. `nil` once every artifact is cached. A trivial property read
     /// (no I/O), so callers can poll it on the snapshot's critical path without risk of a stall.
-    public func currentDownloadProgress() -> ContainerDownloadProgress? { downloadProgress }
+    public func currentDownloadProgress() -> WorkspaceDownloadProgress? { downloadProgress }
 
     /// Mark the start of acquiring `phase`'s artifact and reset its byte accumulators. Paired with
     /// ``endDownload()`` (use `defer`) so the indicator clears even on a thrown pull. Internal (not
     /// private) so the rootfs builder in the extension file can drive the image-pull phase.
-    func beginDownload(_ phase: ContainerDownloadProgress.Phase) {
+    func beginDownload(_ phase: WorkspaceDownloadProgress.Phase) {
         downloadDepth += 1
         downloadReceived = 0
         downloadTotal = 0
-        downloadProgress = ContainerDownloadProgress(phase: phase)
+        downloadProgress = WorkspaceDownloadProgress(phase: phase)
     }
 
     /// Move the active acquisition to a later stage *under the same* begin/end (e.g. image-pull →
     /// unpack), resetting the byte accumulators so the new stage starts from zero.
-    func setDownloadPhase(_ phase: ContainerDownloadProgress.Phase) {
+    func setDownloadPhase(_ phase: WorkspaceDownloadProgress.Phase) {
         downloadReceived = 0
         downloadTotal = 0
-        downloadProgress = ContainerDownloadProgress(phase: phase)
+        downloadProgress = WorkspaceDownloadProgress(phase: phase)
     }
 
     /// Fold incremental registry progress events into the current phase's running byte totals and
     /// republish. Called from the `ProgressHandler` the pull APIs invoke as layers stream in.
-    func advanceDownload(_ events: [ProgressEvent], phase: ContainerDownloadProgress.Phase) {
+    func advanceDownload(_ events: [ProgressEvent], phase: WorkspaceDownloadProgress.Phase) {
         for event in events {
             switch event {
             case .addSize(let v): downloadReceived += v
@@ -397,7 +363,7 @@ public actor ContainerEngine {
             case .addItems, .addTotalItems: break  // item counts aren't surfaced; bytes drive the bar
             }
         }
-        downloadProgress = ContainerDownloadProgress(
+        downloadProgress = WorkspaceDownloadProgress(
             phase: phase, receivedBytes: downloadReceived, totalBytes: downloadTotal)
     }
 
@@ -480,8 +446,8 @@ public actor ContainerEngine {
 
     /// Resolve the Linux kernel, acquiring it automatically the first time so users run no setup
     /// step. Resolution order (first hit wins, cached after):
-    ///   1. ``WorkspaceArtifacts/kernelOverride``, when the file exists (the app's
-    ///      `NUCLEIC_KERNEL_PATH` dev override).
+    ///   1. ``WorkspaceArtifacts/kernelOverride``, when the file exists (a host's developer
+    ///      override).
     ///   2. The engine's on-disk cache — only when its recorded provenance says it was pulled from
     ///      `image` (``kernelCacheIsCurrent``).
     ///   3. Pull the kernel from `image` (default ``WorkspaceArtifacts/kernel``, a GHCR package) —
@@ -489,8 +455,8 @@ public actor ContainerEngine {
     ///      credentials (as the sandbox image).
     ///   4. Offline fallback when the pull fails: the previously cached kernel (whatever its
     ///      origin), else one bundled in the app's Resources, else Apple `container` CLI's installed
-    ///      kernel (both only with ``WorkspaceArtifacts/reuseLocalKernel``; the app turns it off with
-    ///      `NUCLEIC_KERNEL_NO_REUSE`). The provenance keeps naming the stand-in, so the next launch
+    ///      kernel (both only with ``WorkspaceArtifacts/reuseLocalKernel``; a host turns it off to
+    ///      test the download). The provenance keeps naming the stand-in, so the next launch
     ///      retries the pull.
     func ensureKernel(image: String? = nil) async throws -> URL {
         let image = image ?? configuration.artifacts.kernel
@@ -562,15 +528,13 @@ public actor ContainerEngine {
         do {
             return try await OCIArtifact.fetchSingleBlob(imageRef: image, to: dest)
         } catch let e as OCIArtifact.FetchError {
-            // Re-wrap with the kernel-specific recovery hint (a local `NUCLEIC_KERNEL_PATH`).
+            // Re-wrap with the host's kernel-specific recovery hint (where its token lives, how to
+            // point at a local kernel): ``Configuration/kernelPullHints``.
             switch e {
             case let .authFailed(ref, hadToken):
-                throw ContainerError.unavailable(hadToken
-                    ? "could not authenticate to \(ref) for the sandbox kernel — check the token's "
-                        + "`read:packages` scope, or set NUCLEIC_KERNEL_PATH to a local kernel."
-                    : "the sandbox kernel package \(ref) appears private and no GitHub token is "
-                        + "configured. Make the package public, add a token (Settings → Git access, "
-                        + "`read:packages`), or set NUCLEIC_KERNEL_PATH to a local kernel.")
+                let hints = configuration.kernelPullHints
+                throw ContainerError.unavailable(
+                    hadToken ? hints.credentialRejected(ref) : hints.privateWithoutCredential(ref))
             default:
                 throw ContainerError.imagePullFailed("sandbox kernel: \(e)")
             }
@@ -717,6 +681,13 @@ public actor ContainerEngine {
             for: spec, seedRecipe: seed.recipe)
         let (iface, gateway) = try makeInterface(for: spec.name)
         let contract = configuration.guestContract
+        // The host sockets this spec relays, each paired with where the guest contract puts it, in
+        // the contract's order (control first). A socket the contract does not name is not relayed.
+        let relays = contract.relayedSockets.compactMap { guest in
+            spec.relayedSocket(named: guest.name).map { (host: $0, guest: guest) }
+        }
+        let relaysControl =
+            spec.relayedSocket(named: WorkspaceGuestContract.controlSocketName) != nil
 
         let memoryBytes = UInt64(spec.memoryGiB) * 1024 * 1024 * 1024
         // Attach a memory balloon unless the policy is disabled, so the autoballoon loop can return
@@ -740,22 +711,20 @@ public actor ContainerEngine {
                 // would sever the whole container's control plane until the container is
                 // recreated.
                 let hydrangeaosInit = "/usr/sbin/hydrangeaos-init"
-                if spec.controlSocketHostPath != nil {
-                    // When the token-proxy socket is relayed (opt-in), pass its bridge port + guest
-                    // socket to the SAME bridge program via env (the guest contract's per-socket
-                    // `bridgeEnv`) — it opens a second forwarder (loopback proxy port → the relayed
-                    // proxy socket) alongside the control one. The env is set inline before both the
-                    // `hydrangeaos-init` exec (whose supervised `node` inherits it) and the
-                    // non-hydrangeaOS fallback `node`, so no init change is needed. Absent when the
-                    // proxy isn't relayed → the bridge opens only the control forwarder, exactly as
-                    // before.
-                    let proxyBridgeEnv = spec.proxySocketHostPath != nil
-                        ? contract.proxy?.bridgeEnvPrefix ?? ""
-                        : ""
+                if relaysControl {
+                    // Each relayed socket the bridge must be told about (the opt-in token proxy:
+                    // its bridge port + guest socket) reaches the SAME bridge program via env (the
+                    // guest contract's per-socket `bridgeEnv`) — it opens a forwarder per socket
+                    // (loopback port → the relayed socket) alongside the control one, which needs
+                    // none. The env is set inline before both the `hydrangeaos-init` exec (whose
+                    // supervised `node` inherits it) and the non-hydrangeaOS fallback `node`, so no
+                    // init change is needed. Absent when only the control socket is relayed → the
+                    // bridge opens only the control forwarder, exactly as before.
+                    let bridgeEnv = relays.map(\.guest.bridgeEnvPrefix).joined()
                     config.process.arguments = [
                         "/bin/sh", "-c",
-                        "if [ -x \(hydrangeaosInit) ]; then \(proxyBridgeEnv)HYDRANGEAOS_BRIDGE=1 exec \(hydrangeaosInit); fi; "
-                            + "(while true; do \(proxyBridgeEnv)node \(contract.controlBridgeGuestPath); sleep 1; done) & "
+                        "if [ -x \(hydrangeaosInit) ]; then \(bridgeEnv)HYDRANGEAOS_BRIDGE=1 exec \(hydrangeaosInit); fi; "
+                            + "(while true; do \(bridgeEnv)node \(contract.controlBridgeGuestPath); sleep 1; done) & "
                             + "exec /bin/sleep infinity",
                     ]
                 } else {
@@ -784,26 +753,16 @@ public actor ContainerEngine {
                 // prompts). The host side is dialed lazily per guest connection, so the server need
                 // only be listening before the agent execs. `permissions` is left default here; the
                 // guest socket's access for the non-root agent uid is set when the bridge lands.
-                if let controlSocket = spec.controlSocketHostPath,
-                    let controlGuest = contract.control
-                {
-                    var sockets = [
+                // Every other socket the spec relays (the opt-in Claude token proxy, which the
+                // in-guest bridge forwards its port to) rides beside it; a container without a
+                // proxy stays on the static token, unrelayed.
+                if relaysControl, contract.control != nil {
+                    config.sockets = relays.map { relay in
                         UnixSocketConfiguration(
-                            source: URL(fileURLWithPath: controlSocket),
-                            destination: URL(fileURLWithPath: controlGuest.guestPath),
+                            source: URL(fileURLWithPath: relay.host.hostPath),
+                            destination: URL(fileURLWithPath: relay.guest.guestPath),
                             direction: .into)
-                    ]
-                    // Second relayed socket for the opt-in Claude token proxy (the in-guest bridge
-                    // forwards the proxy's bridge port to it). Only when the host started a proxy
-                    // for this container; otherwise the session stays on the static token, unrelayed.
-                    if let proxySocket = spec.proxySocketHostPath, let proxyGuest = contract.proxy {
-                        sockets.append(
-                            UnixSocketConfiguration(
-                                source: URL(fileURLWithPath: proxySocket),
-                                destination: URL(fileURLWithPath: proxyGuest.guestPath),
-                                direction: .into))
                     }
-                    config.sockets = sockets
                 }
                 if let balloon { config.vmExtensions = [balloon] }  // [vendored patch] attach balloon
             }
@@ -857,7 +816,7 @@ public actor ContainerEngine {
             // image missing either would otherwise surface only as the agent CLI's opaque
             // "Available MCP tools: none" once the agent can't reach the host; probe once per
             // fresh clone and fail the start loudly and actionably instead.
-            if spec.controlSocketHostPath != nil {
+            if relaysControl {
                 try await verifyControlBridge(spec, in: container)
             }
         }
@@ -1054,14 +1013,14 @@ public actor ContainerEngine {
     // MARK: - Independent emergency recovery lane
 
     /// Current retained emergency identity for `name`; no guest RPC or container state lookup.
-    nonisolated func emergencyGeneration(name: String) -> ContainerEmergencyGeneration? {
+    public nonisolated func emergencyGeneration(name: String) -> ContainerEmergencyGeneration? {
         guard let handle = emergencyVMs.entry(name: name)?.handle else { return nil }
         return ContainerEmergencyGeneration(generation: handle.generation, handleID: handle.id)
     }
 
     /// Issue one liveness RPC on a newly dialed agent/vsock channel. The retained direct VM
     /// reference means this never enters `LinuxContainer.state` or adopts an existing gRPC channel.
-    nonisolated func freshChannelPing(
+    public nonisolated func freshChannelPing(
         name: String, generation: ContainerEmergencyGeneration, deadline: Duration
     ) async -> FreshChannelPingResult {
         guard let entry = emergencyVMs.entry(name: name, generation: generation) else {
@@ -1093,7 +1052,7 @@ public actor ContainerEngine {
 
     /// Request the retained hard-stop lane without entering this actor. This bypasses
     /// `LinuxContainer.stop`, its state gate, guest RPCs, statistics, and normal lifecycle actors.
-    nonisolated func requestEmergencyStop(
+    public nonisolated func requestEmergencyStop(
         name: String, generation: ContainerEmergencyGeneration
     ) -> Bool {
         guard let entry = emergencyVMs.entry(name: name, generation: generation) else { return false }
@@ -1105,7 +1064,7 @@ public actor ContainerEngine {
 
     /// Await the retained handle's bounded Virtualization stop-completion signal without entering
     /// the engine actor, container state gate, or VM instance lifecycle lock.
-    nonisolated func waitForEmergencyStop(
+    public nonisolated func waitForEmergencyStop(
         name: String, generation: ContainerEmergencyGeneration,
         deadline: ContinuousClock.Instant
     ) async -> Bool {
@@ -1115,7 +1074,7 @@ public actor ContainerEngine {
 
     /// Actor-isolated registry/network cleanup after the nonisolated stop request is already on VZ's
     /// queue. It intentionally does not call `LinuxContainer.stop` or wait on its state gate.
-    func retireEmergencyGeneration(
+    public func retireEmergencyGeneration(
         name: String, generation: ContainerEmergencyGeneration, force: Bool
     ) -> Bool {
         guard let entry = live[name], entry.emergencyHandle.id == generation.handleID,
@@ -1177,7 +1136,7 @@ public actor ContainerEngine {
     /// Sample the container's live CPU and memory for the Control panel's resource monitor. CPU is a
     /// real delta: two `statistics()` reads around a ~200 ms sleep, normalized across the container's
     /// cores to 0…100. Best-effort: `nil` when the container isn't running or the probe fails.
-    public func sampleResourceUsage(name: String) async -> ContainerResourceSample? {
+    public func sampleResourceUsage(name: String) async -> WorkspaceUsageSample? {
         guard let entry = live[name] else { return nil }
         let container = entry.container
         let generation = container.generation
@@ -1206,7 +1165,7 @@ public actor ContainerEngine {
         let cores = Double(max(1, container.cpus))
         let deltaUsec = max(0, Double(s2.cpu?.usageUsec ?? 0) - Double(s1.cpu?.usageUsec ?? 0))
         let cpuPercent = deltaUsec / (windowUsec * cores) * 100
-        return ContainerResourceSample(
+        return WorkspaceUsageSample(
             cpuPercent: cpuPercent,
             memoryUsedBytes: s2.memory?.usageBytes ?? 0,
             memoryTotalBytes: s2.memory?.limitBytes ?? 0,
@@ -1276,19 +1235,10 @@ public actor ContainerEngine {
     }
 
     /// End-to-end health of a container's control plane — the loopback-TCP → control-bridge →
-    /// relayed-unix-socket → host-approval-server path every agent's MCP traffic crosses.
-    public enum ControlPlaneProbe: Sendable, Equatable {
-        /// A probe request got response bytes back: bridge, relay, and approval server all work.
-        case responsive
-        /// TCP connect to the bridge failed — the in-guest bridge is down (crashed / not started).
-        case bridgeUnreachable(String)
-        /// TCP connect succeeded but no bytes came back within the deadline: something past the
-        /// bridge (the guest relay listener, the vsock hop, or the host server's accept path) is
-        /// accepting connections it never services — the black-hole wedge.
-        case unresponsive
-        /// The probe itself couldn't run (exec failed / container gone); no verdict.
-        case probeFailed(String)
-    }
+    /// relayed-unix-socket → host-endpoint path every agent's MCP traffic crosses: responsive,
+    /// bridge unreachable (the in-guest bridge is down), unresponsive (connected, but nothing past
+    /// the bridge answers — the black-hole wedge), or the probe could not run.
+    public typealias ControlPlaneProbe = WorkspaceControlPlaneProbe
 
     /// Probe the named container's control plane from INSIDE the guest, exactly the way an agent
     /// reaches it: TCP to the loopback bridge port, one plain HTTP request, then wait briefly for
@@ -1324,14 +1274,14 @@ public actor ContainerEngine {
     /// Post-mortem probe the moment an agent exits 137/SIGKILL, to tell apart the causes that all
     /// look like "status 137". One typed `statistics()` read: the cgroup `oom_kill` counter is the
     /// persistent, authoritative count of kernel OOM kills (it survives the kill). Three distinct
-    /// findings: not registered (`containerRunning: false` — the app's own runtime stopped/restarted
-    /// it), registered but silent even after a retried probe (`probeUnanswered` — the VM crashed or
-    /// is wedged), or an answered probe with the OOM evidence. The retry matters: the balloon loop
+    /// findings: not registered (`running: false` — the host's own lifecycle stopped/restarted it),
+    /// registered but silent even after a retried probe (`probeUnanswered` — the VM crashed or is
+    /// wedged), or an answered probe with the OOM evidence. The retry matters: the balloon loop
     /// shows single `statistics()` reads DO fail transiently, and a one-off failure must not be
     /// reported as "the container went down".
-    public func diagnoseKill(name: String) async -> ContainerKillDiagnosis {
+    public func diagnoseKill(name: String) async -> WorkspaceExitDiagnosis {
         guard let entry = live[name] else {
-            return ContainerKillDiagnosis(containerRunning: false, oomKills: nil, sample: nil)
+            return WorkspaceExitDiagnosis(running: false, oomKills: nil, sample: nil)
         }
         var probed = try? await entry.container.statistics()
         if probed == nil {
@@ -1339,28 +1289,28 @@ public actor ContainerEngine {
             probed = try? await entry.container.statistics()
         }
         guard let stats = probed else {
-            return ContainerKillDiagnosis(
-                containerRunning: true, probeUnanswered: true, oomKills: nil, sample: nil)
+            return WorkspaceExitDiagnosis(
+                running: true, probeUnanswered: true, oomKills: nil, sample: nil)
         }
-        var sample: ContainerResourceSample?
+        var sample: WorkspaceResourceSample?
         if let mem = stats.memory {
-            sample = ContainerResourceSample(
-                cpuPercent: 0, memoryUsedBytes: mem.usageBytes, memoryTotalBytes: mem.limitBytes)
+            sample = WorkspaceResourceSample(
+                memoryUsedBytes: mem.usageBytes, memoryTotalBytes: mem.limitBytes)
         }
-        return ContainerKillDiagnosis(
-            containerRunning: true,
+        return WorkspaceExitDiagnosis(
+            running: true,
             oomKills: stats.memoryEvents.map { Int($0.oomKill) },
             sample: sample)
     }
 }
 
-// The app's `SandboxEngine` conformance (its env-convention `exec` form) is in
-// NucleicWorkspaceProvisioner.swift.
+// The app's `SandboxEngine` conformance (its env-convention `exec` form and its kill-diagnosis
+// shape) is in NucleicWorkspaceProvisioner.swift.
 
-/// The engine behind the SDK's container engine protocol (C1 D1). The members here map the engine's
-/// readouts onto the SDK's twins of the app types it still returns (`ContainerResourceSample` →
-/// `WorkspaceUsageSample`, …); D2 turns the app types into typealiases of the SDK ones, and these
-/// overloads collapse into the methods above.
+/// The engine behind the SDK's container engine protocol (C1 D1, D2). The readouts above are the
+/// SDK's types, so they satisfy both this protocol and the app's `SandboxEngine` directly; the
+/// members here are the requirements whose shape differs from the engine's own calls (a started
+/// value rather than a tuple, a typed user, a keep set) and the ones both protocols default.
 extension ContainerEngine: ContainerWorkspaceEngine {
     public nonisolated var kind: WorkspaceEngineKind { .darwinContainerization }
 
@@ -1397,6 +1347,38 @@ extension ContainerEngine: ContainerWorkspaceEngine {
     /// both container engine protocols default it.)
     public func sessionHostGateway() async throws -> String? { nil }
 
+    /// Resolve `hostname` from inside the guest with libc's resolver through Node's `dns.lookup`
+    /// (every current agent image carries Node), with a hard deadline so a dead DNS proxy cannot
+    /// wedge recovery. The same script as both protocols' default, implemented here because both
+    /// default it.
+    public func probeDNS(name: String, hostname: String) async -> WorkspaceDNSProbe {
+        let script = """
+            const dns = require('dns');
+            let done = false;
+            const finish = (code, msg) => {
+              if (done) return;
+              done = true;
+              console.log(msg);
+              process.exit(code);
+            };
+            dns.lookup(process.argv[1], (error, address) => {
+              if (error) finish(2, `${error.code || 'DNS'}:${error.message}`);
+              else finish(0, address || 'RESOLVED');
+            });
+            setTimeout(() => finish(3, 'DNS_TIMEOUT'), 4000);
+            """
+        guard let result = await runCapturing(
+            name: name, argv: ["node", "-e", script, hostname], env: [:], uid: 0, gid: 0)
+        else {
+            return .probeFailed("container isn't running")
+        }
+        switch result.exitCode {
+        case 0: return .responsive
+        case 2, 3: return .lookupFailed(result.output)
+        default: return .probeFailed("exit \(result.exitCode): \(result.output)")
+        }
+    }
+
     public func ensureRunning(_ spec: ContainerSpec) async throws -> WorkspaceStarted {
         let started: (name: String, hostGateway: String) = try await ensureRunning(spec)
         return WorkspaceStarted(
@@ -1409,61 +1391,9 @@ extension ContainerEngine: ContainerWorkspaceEngine {
     ) async -> (exitCode: Int32, output: String)? {
         await runCapturing(name: name, argv: argv, env: env, uid: user.uid, gid: user.gid)
     }
-
-    public func sampleResourceUsage(name: String) async -> WorkspaceUsageSample? {
-        let sample: ContainerResourceSample? = await sampleResourceUsage(name: name)
-        return sample.map {
-            WorkspaceUsageSample(
-                cpuPercent: $0.cpuPercent, memoryUsedBytes: $0.memoryUsedBytes,
-                memoryTotalBytes: $0.memoryTotalBytes, ioBytes: $0.ioBytes)
-        }
-    }
-
-    public func currentDownloadProgress() async -> WorkspaceDownloadProgress? {
-        let progress: ContainerDownloadProgress? = currentDownloadProgress()
-        return progress.map {
-            let phase: WorkspaceDownloadProgress.Phase
-            switch $0.phase {
-            case .kernel: phase = .kernel
-            case .initfs: phase = .initfs
-            case .image: phase = .image
-            case .unpack: phase = .unpack
-            }
-            return WorkspaceDownloadProgress(
-                phase: phase, receivedBytes: $0.receivedBytes, totalBytes: $0.totalBytes)
-        }
-    }
-
-    public func probeControlPlane(name: String) async -> WorkspaceControlPlaneProbe {
-        let probe: ControlPlaneProbe = await probeControlPlane(name: name)
-        switch probe {
-        case .responsive: return .responsive
-        case .bridgeUnreachable(let detail): return .bridgeUnreachable(detail)
-        case .unresponsive: return .unresponsive
-        case .probeFailed(let detail): return .probeFailed(detail)
-        }
-    }
-
-    public func diagnoseKill(name: String) async -> WorkspaceExitDiagnosis {
-        let diagnosis: ContainerKillDiagnosis = await diagnoseKill(name: name)
-        return WorkspaceExitDiagnosis(
-            running: diagnosis.containerRunning, probeUnanswered: diagnosis.probeUnanswered,
-            oomKills: diagnosis.oomKills,
-            sample: diagnosis.sample.map {
-                WorkspaceResourceSample(
-                    memoryUsedBytes: $0.memoryUsedBytes, memoryTotalBytes: $0.memoryTotalBytes)
-            })
-    }
-
-    public func checkDefaultImageUpdate() async -> WorkspaceImageUpdateStatus {
-        let status: ImageUpdateStatus = await checkDefaultImageUpdate()
-        switch status {
-        case .idle: return .idle
-        case .checking: return .checking
-        case .upToDate: return .upToDate
-        case .updateAvailable: return .updateAvailable
-        case .notInstalled: return .notInstalled
-        case .unknown(let reason): return .unknown(reason)
-        }
-    }
 }
+
+/// The engine's independent recovery lane (the lock-backed registry and the retained VZ stop
+/// handle above) is the SDK's `ContainerEmergencyLane`, which the manager's emergency-replacement
+/// quorum drives.
+extension ContainerEngine: ContainerEmergencyLane {}

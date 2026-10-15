@@ -17,6 +17,19 @@ public struct ContainerSpec: Sendable, Equatable {
         }
     }
 
+    /// One host socket relayed into the guest. The guest side (path, bridge port, bridge env) is
+    /// the host's `WorkspaceGuestContract` socket of the same ``name``.
+    public struct RelayedSocket: Sendable, Equatable {
+        /// The contract's key for the socket (`WorkspaceGuestContract.controlSocketName`, ...).
+        public let name: String
+        /// Where the socket is bound on the host.
+        public let hostPath: String
+        public init(name: String, hostPath: String) {
+            self.name = name
+            self.hostPath = hostPath
+        }
+    }
+
     /// Default CPU count for a session container VM when the host passes none. The embedding app's
     /// settings default must stay equal to this (the app pins the pair in a test).
     public static let defaultCPUs = 4
@@ -42,18 +55,6 @@ public struct ContainerSpec: Sendable, Equatable {
     public let agentHomeStaging: String
     /// Writable path seeded from the staging copy and used as the container's `~/.claude`.
     public let agentHomeWritable: String
-    /// Install the host's `git` interceptor shim ahead of real git on PATH (host-controlled
-    /// containers). The shim execs real git and reports each invocation back to the host so
-    /// merges and other git ops are observed with certainty. The runtime callback URL + token
-    /// are injected into the exec env by the backend (gateway/port/token aren't known until the
-    /// container and approval server are up), so the spec only carries the flag.
-    public let installGitInterceptor: Bool
-    /// Install the `cloudflared` client into the container before the turn runs — set when the
-    /// project has "SSH over cloudflared" on, so the `ProxyCommand` written into the session's ssh
-    /// configs has a binary to run. Installed at start rather than baked into the image so flipping
-    /// the checkbox works on the already-built shared control container; idempotent, and a no-op
-    /// for every project that leaves it off.
-    public let installCloudflared: Bool
     /// CPU count for the container VM (`container run --cpus`).
     public let cpus: Int
     /// Memory for the container VM in GiB (`container run --memory Ng`).
@@ -68,29 +69,27 @@ public struct ContainerSpec: Sendable, Equatable {
     public let runAsUID: Int?
     /// GID paired with `runAsUID` (the host gid). `nil` → root's group.
     public let runAsGID: Int?
-    /// Host path of the per-**container** control socket — the token-multiplexed approval server +
-    /// interceptor endpoint. When set, the container engine relays it into the guest over vsock,
-    /// where it appears at ``controlSocketGuestPath``, so the agent's MCP bridge and the git/gh/
-    /// command shims reach the host with **no IP listener** (hence no incoming-connection / local-
-    /// network prompts). The vsock control plane is MANDATORY for session containers — the host sets
-    /// this on every session spec (shared and per-session), and backends refuse a containerized run
-    /// without it. `nil` only for agent-created throwaway containers, which run no control plane.
-    /// MUST be short: AF_UNIX `sun_path` caps at ~104 bytes, so it lives under a short dir, never a
+    /// What kind of container this is (C1 plan §1.4): a session's own sandbox, a shared control
+    /// container, or an agent's scratch box. Privilege and gate policy are to derive from it rather
+    /// than from `runAsUID != nil`; until a consumer reads it, hosts state it for their builders.
+    public let role: WorkspaceClass
+    /// Host sockets the engine relays into the guest (C1 plan §1.4, A2 §3.2). Each is matched by
+    /// ``RelayedSocket/name`` to a socket of the host's `WorkspaceGuestContract`, which says where it
+    /// appears inside the guest and which loopback port the in-guest bridge forwards to it. The
+    /// control socket (`WorkspaceGuestContract.controlSocketName`: the tool endpoint and the
+    /// interceptors) is MANDATORY for session containers, so the agent reaches the host with **no IP
+    /// listener**; agent scratch boxes run no control plane and relay nothing. Host paths MUST be
+    /// short: AF_UNIX `sun_path` caps at ~104 bytes, so they live under a short directory, never a
     /// long per-session application-support path.
-    public let controlSocketHostPath: String?
+    public let relayedSockets: [RelayedSocket]
+    /// The host's provisioning flags for this container, keyed by types the host defines (C1 plan
+    /// §1.4, §2.2). Read by the host's `WorkspaceProvisioner`; engines never interpret them.
+    public let extensions: WorkspaceExtensions
 
     // The guest-ABI statics `controlSocketGuestPath`, `controlBridgePort`, `proxySocketGuestPath`
-    // and `proxyBridgePort` stay in HydrangeaRuntime as an extension until D2 replaces them with
-    // `WorkspaceGuestContract` values (C1 plan §1.4, §1.8): their bytes are the embedding product's
-    // guest contract, not SDK vocabulary.
-
-    /// Host path of the per-container **Claude token proxy** socket. When set, the container engine
-    /// relays it into the guest at ``proxySocketGuestPath`` and the in-guest bridge forwards
-    /// ``proxyBridgePort`` to it, so `claude` — pointed at `http://127.0.0.1:<proxyBridgePort>` via
-    /// `ANTHROPIC_BASE_URL` — reaches the host proxy, which rewrites `Authorization` with a fresh
-    /// token per request. A `nil` field leaves that container spec without a proxy relay. Same
-    /// short-path constraint as ``controlSocketHostPath`` (AF_UNIX `sun_path` cap).
-    public let proxySocketHostPath: String?
+    // and `proxyBridgePort` stay in HydrangeaRuntime as an extension until a later slice replaces
+    // their last readers with `WorkspaceGuestContract` values (C1 plan §1.4, §1.8): their bytes are
+    // the embedding product's guest contract, not SDK vocabulary.
 
     /// The uid the hydrangeaOS agent image bakes for its `agent` user (HYDRANGEAOS.md §6.1) — chosen to equal
     /// `getuid()` on a default single-user Mac, the value the host passes as `runAsUID`,
@@ -109,14 +108,13 @@ public struct ContainerSpec: Sendable, Equatable {
         idleTimeout: TimeInterval,
         agentHomeStaging: String,
         agentHomeWritable: String,
-        installGitInterceptor: Bool = false,
-        installCloudflared: Bool = false,
         cpus: Int = ContainerSpec.defaultCPUs,
         memoryGiB: Int = ContainerSpec.defaultMemoryGiB,
         runAsUID: Int? = nil,
         runAsGID: Int? = nil,
-        controlSocketHostPath: String? = nil,
-        proxySocketHostPath: String? = nil
+        role: WorkspaceClass = .sessionContainer,
+        relayedSockets: [RelayedSocket] = [],
+        extensions: WorkspaceExtensions = WorkspaceExtensions()
     ) {
         self.name = name
         self.image = image
@@ -126,28 +124,24 @@ public struct ContainerSpec: Sendable, Equatable {
         self.idleTimeout = idleTimeout
         self.agentHomeStaging = agentHomeStaging
         self.agentHomeWritable = agentHomeWritable
-        self.installGitInterceptor = installGitInterceptor
-        self.installCloudflared = installCloudflared
         self.cpus = max(1, cpus)
         self.memoryGiB = max(1, memoryGiB)
         self.runAsUID = runAsUID
         self.runAsGID = runAsGID
-        self.controlSocketHostPath = controlSocketHostPath
-        self.proxySocketHostPath = proxySocketHostPath
+        self.role = role
+        self.relayedSockets = relayedSockets
+        self.extensions = extensions
+    }
+
+    /// The relayed socket with `name`, if this spec relays one.
+    public func relayedSocket(named name: String) -> RelayedSocket? {
+        relayedSockets.first { $0.name == name }
     }
 
     /// A copy with additional environment values. Used by the credential broker after the base
     /// spec has already established mounts and the per-session home.
     public func mergingEnvironment(_ additional: [String: String]) -> ContainerSpec {
-        ContainerSpec(
-            name: name, image: image, mounts: mounts, workdir: workdir,
-            env: env.merging(additional) { _, new in new },
-            idleTimeout: idleTimeout, agentHomeStaging: agentHomeStaging,
-            agentHomeWritable: agentHomeWritable, installGitInterceptor: installGitInterceptor,
-            installCloudflared: installCloudflared,
-            cpus: cpus, memoryGiB: memoryGiB, runAsUID: runAsUID, runAsGID: runAsGID,
-            controlSocketHostPath: controlSocketHostPath,
-            proxySocketHostPath: proxySocketHostPath)
+        copy(name: name, env: env.merging(additional) { _, new in new })
     }
 
     /// A copy of this spec under a different container `name`. The host's container manager runs
@@ -155,14 +149,7 @@ public struct ContainerSpec: Sendable, Equatable {
     /// target a sibling sandbox) while keeping the stable logical name as its public key — this
     /// renames the spec at the engine boundary.
     public func renamed(_ newName: String) -> ContainerSpec {
-        ContainerSpec(
-            name: newName, image: image, mounts: mounts, workdir: workdir, env: env,
-            idleTimeout: idleTimeout, agentHomeStaging: agentHomeStaging,
-            agentHomeWritable: agentHomeWritable, installGitInterceptor: installGitInterceptor,
-            installCloudflared: installCloudflared,
-            cpus: cpus, memoryGiB: memoryGiB, runAsUID: runAsUID, runAsGID: runAsGID,
-            controlSocketHostPath: controlSocketHostPath,
-            proxySocketHostPath: proxySocketHostPath)
+        copy(name: newName, env: env)
     }
 
     /// A copy with `extra` merged over `env` (new keys win). The Windows control plane uses
@@ -170,14 +157,17 @@ public struct ContainerSpec: Sendable, Equatable {
     /// into the spec BEFORE `ensureRunning` — the in-guest bridge reads it at container
     /// create, where macOS relays a unix socket instead (docs/WINDOWS_PORT.md §5).
     public func withEnvironment(merging extra: [String: String]) -> ContainerSpec {
+        copy(name: name, env: env.merging(extra) { _, new in new })
+    }
+
+    /// The one memberwise copy the helpers above share: `name` and `env` replaced, every other
+    /// field (role, relayed sockets, extensions included) carried over.
+    private func copy(name: String, env: [String: String]) -> ContainerSpec {
         ContainerSpec(
-            name: name, image: image, mounts: mounts, workdir: workdir,
-            env: env.merging(extra) { _, new in new },
+            name: name, image: image, mounts: mounts, workdir: workdir, env: env,
             idleTimeout: idleTimeout, agentHomeStaging: agentHomeStaging,
-            agentHomeWritable: agentHomeWritable, installGitInterceptor: installGitInterceptor,
-            installCloudflared: installCloudflared,
-            cpus: cpus, memoryGiB: memoryGiB, runAsUID: runAsUID, runAsGID: runAsGID,
-            controlSocketHostPath: controlSocketHostPath,
-            proxySocketHostPath: proxySocketHostPath)
+            agentHomeWritable: agentHomeWritable, cpus: cpus, memoryGiB: memoryGiB,
+            runAsUID: runAsUID, runAsGID: runAsGID, role: role, relayedSockets: relayedSockets,
+            extensions: extensions)
     }
 }

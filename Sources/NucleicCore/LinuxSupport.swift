@@ -14,28 +14,10 @@ import Foundation
 
 #if !canImport(Containerization)
 /// The two container-probe value types the engine defines on Darwin
-/// (`Container/ContainerEngine.swift`); mirrored here so the shared surface compiles.
-public struct ContainerResourceSample: Sendable, Equatable {
-    public let cpuPercent: Double
-    public let memoryUsedBytes: UInt64
-    public let memoryTotalBytes: UInt64
-    public let ioBytes: UInt64?
-
-    public init(
-        cpuPercent: Double, memoryUsedBytes: UInt64, memoryTotalBytes: UInt64,
-        ioBytes: UInt64? = nil
-    ) {
-        self.cpuPercent = cpuPercent
-        self.memoryUsedBytes = memoryUsedBytes
-        self.memoryTotalBytes = memoryTotalBytes
-        self.ioBytes = ioBytes
-    }
-
-    /// Memory utilization 0…100. Zero when the total is unknown (avoids a divide-by-zero).
-    public var memoryPercent: Double {
-        memoryTotalBytes == 0 ? 0 : min(100, Double(memoryUsedBytes) / Double(memoryTotalBytes) * 100)
-    }
-}
+/// (`Container/ContainerEngine.swift`); mirrored here so the shared surface compiles. The CPU/memory
+/// reading is the SDK's on every platform (C1 D2), as on Darwin, so the real ContainerManager.swift
+/// that Windows compiles sees one type.
+public typealias ContainerResourceSample = WorkspaceUsageSample
 
 public struct ContainerKillDiagnosis: Sendable, Equatable {
     public let containerRunning: Bool
@@ -59,12 +41,7 @@ public struct ContainerKillDiagnosis: Sendable, Equatable {
 /// `Container/ContainerEngine.swift`. Windows uses this mirror too: the real engine file is
 /// excluded there and the wslc engine is its own type (docs/WINDOWS_PORT.md §3.2).
 public enum ContainerEngine {
-    public enum ControlPlaneProbe: Sendable, Equatable {
-        case responsive
-        case bridgeUnreachable(String)
-        case unresponsive
-        case probeFailed(String)
-    }
+    public typealias ControlPlaneProbe = WorkspaceControlPlaneProbe
 }
 
 /// Mirror of the Darwin engine's error surface (same file), shared by the Windows wslc

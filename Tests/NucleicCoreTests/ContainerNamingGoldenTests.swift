@@ -240,6 +240,85 @@ struct ContainerNamingGoldenTests {
         #expect(configuration.probeHostName == "nucleic")
         #expect(ContainerEngine(storageRoot: root).localStorageRoot == root)
     }
+
+    /// D2: the kernel-pull failure messages are host-supplied now, and Nucleic's are the bytes the
+    /// engine used to hold.
+    @Test func kernelPullHintsArePinned() {
+        let root = URL(fileURLWithPath: "/tmp/containers-golden", isDirectory: true)
+        let hints = ContainerEngine.Configuration.nucleic(storageRoot: root).kernelPullHints
+        let ref = "ghcr.io/blakeslee-research/nucleic-kernel:6.18.15-186"
+        #expect(hints.credentialRejected(ref)
+            == "could not authenticate to \(ref) for the sandbox kernel — check the token's "
+                + "`read:packages` scope, or set NUCLEIC_KERNEL_PATH to a local kernel.")
+        #expect(hints.privateWithoutCredential(ref)
+            == "the sandbox kernel package \(ref) appears private and no GitHub token is "
+                + "configured. Make the package public, add a token (Settings → Git access, "
+                + "`read:packages`), or set NUCLEIC_KERNEL_PATH to a local kernel.")
+    }
     #endif
+
+    /// D2: the legacy spec builder every app builder calls maps today's four fields onto the
+    /// reshaped spec (relayed sockets, extensions) and derives the role from Nucleic's naming, for
+    /// each of the three name shapes; the role survives the manager's physical rename.
+    @Test func legacySpecBuilderDerivesRoleAndRelays() {
+        func legacy(
+            _ name: String, control: String? = nil, proxy: String? = nil, git: Bool = false,
+            cloudflared: Bool = false
+        ) -> ContainerSpec {
+            ContainerSpec(
+                name: name, image: "img", mounts: [], workdir: "/w", env: [:], idleTimeout: 60,
+                agentHomeStaging: "/s", agentHomeWritable: "/h", installGitInterceptor: git,
+                installCloudflared: cloudflared, controlSocketHostPath: control,
+                proxySocketHostPath: proxy)
+        }
+        let s = ContainerManager.channelSuffix
+        #expect(legacy("nucleic-abcdef12" + s).role == .sessionContainer)
+        for name in ContainerManager.allSharedControlContainerNames {
+            #expect(legacy(name).role == .controlContainer)
+        }
+        #expect(legacy("nucleic-scr-abcdef12-build" + s).role == .scratchContainer)
+
+        let wired = legacy(
+            ContainerManager.codexControlContainerName, control: "/tmp/c.sock", proxy: "/tmp/p.sock",
+            git: true, cloudflared: true)
+        #expect(wired.relayedSockets == [
+            ContainerSpec.RelayedSocket(name: "control", hostPath: "/tmp/c.sock"),
+            ContainerSpec.RelayedSocket(name: "proxy", hostPath: "/tmp/p.sock"),
+        ])
+        #expect(wired.controlSocketHostPath == "/tmp/c.sock")
+        #expect(wired.proxySocketHostPath == "/tmp/p.sock")
+        #expect(wired.installGitInterceptor && wired.installCloudflared)
+        #expect(wired.extensions[InstallGitInterceptor.self] && wired.extensions[InstallCloudflared.self])
+        let physical = wired.renamed(ContainerManager.physicalControlName(word: "wobble"))
+        #expect(physical.role == .controlContainer)
+        #expect(physical.relayedSockets == wired.relayedSockets && physical.extensions == wired.extensions)
+
+        let bare = legacy("nucleic-abcdef12" + s)
+        #expect(bare.relayedSockets.isEmpty && bare.extensions.isEmpty)
+        #expect(bare.controlSocketHostPath == nil && bare.proxySocketHostPath == nil)
+        #expect(!bare.installGitInterceptor && !bare.installCloudflared)
+        // A builder naming none of the legacy fields resolves to the SDK initializer, whose role
+        // defaults to a session container whatever the name.
+        let sdk = ContainerSpec(
+            name: ContainerManager.sharedControlContainerName, image: "img", mounts: [], workdir: "/w",
+            env: [:], idleTimeout: 60, agentHomeStaging: "/s", agentHomeWritable: "/h")
+        #expect(sdk.role == .sessionContainer)
+    }
+
+    /// W5: an app `SandboxEngine` driven through the SDK protocol (the wslc engine, test fakes) gets
+    /// back exactly the env conventions it read before.
+    @Test func adaptedEnginesSeeTheEnvConventionsBack() {
+        let env = ["NUCLEIC_SESSION_ID": "S1", ContainerSpawnPhaseHooks.environmentKey: "A1", "K": "v"]
+        let exec = NucleicExecConventions.workspaceExec(
+            workdir: "/w", env: env, argv: ["claude"], uid: 501, gid: 20, memoryLimitBytes: nil)
+        let back = NucleicExecConventions.sandboxArguments(for: exec)
+        #expect(back.env == env && back.uid == 501 && back.gid == 20)
+
+        let maintenance = NucleicExecConventions.sandboxArguments(
+            for: NucleicExecConventions.workspaceExec(
+                workdir: "/", env: ["K": "v"], argv: ["true"], uid: nil, gid: nil,
+                memoryLimitBytes: nil))
+        #expect(maintenance.env == ["K": "v"] && maintenance.uid == nil && maintenance.gid == nil)
+    }
 }
 #endif

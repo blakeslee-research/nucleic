@@ -191,12 +191,8 @@ public struct ControlContainerEntry: Sendable, Equatable, Identifiable {
 /// One container the manager has materialized during this app run. The manager deliberately keeps
 /// the logical name as its public identity while exposing the physical runtime name for trusted UI.
 /// AppStore uses this narrow read model to attach per-session containers (including Orchestra
-/// workers) to their owning chats in the Systems sidebar.
-struct MaterializedContainerEntry: Sendable, Equatable {
-    let logicalName: String
-    let physicalName: String
-    let running: Bool
-}
+/// workers) to their owning chats in the Systems sidebar. The SDK's inventory row (C1 W5).
+typealias MaterializedContainerEntry = WorkspaceInventoryEntry
 
 /// Outcome of an in-place agent-CLI update (Settings ▸ Control ▸ "Check for updates") for a single
 /// running shared control container. Reports the container's friendly type label, whether the
@@ -220,22 +216,10 @@ public struct AgentCLIUpdateResult: Sendable, Equatable, Identifiable {
 /// request, no layer download). Lets a refreshed image (e.g. a rebuilt toolchain re-pushed to the
 /// pinned tag) reach installed apps **without** an app release; the app surfaces `.updateAvailable`
 /// and applies it by re-pulling (Force re-creation). `.checking`/`.idle` are UI-transient states the
-/// engine never returns.
-public enum ImageUpdateStatus: Sendable, Equatable {
-    /// Not yet checked this run.
-    case idle
-    /// A check is in flight.
-    case checking
-    /// The unpacked image matches the registry's current digest.
-    case upToDate
-    /// The registry serves a newer digest than the unpacked image — an update is available.
-    case updateAvailable
-    /// No image is cached yet (never pulled on this machine); the first session pulls the latest.
-    case notInstalled
-    /// The check couldn't complete (offline, registry error, auth) — treated as "unknown", never as
-    /// up to date. Carries a short reason for the settings surface.
-    case unknown(String)
-}
+/// engine never returns; `.notInstalled` means no image is cached yet (the first session pulls the
+/// latest); `.unknown` carries a short reason and is never treated as up to date. The SDK's status
+/// (C1 D2), so the engine's readout needs no mapping.
+public typealias ImageUpdateStatus = WorkspaceImageUpdateStatus
 
 /// Progress of acquiring the sandbox container's on-disk artifacts — the one-time downloads that
 /// gate a Control session's first turn and are the usual cause of a slow first response: the Linux
@@ -243,34 +227,11 @@ public enum ImageUpdateStatus: Sendable, Equatable {
 /// then the image's unpack to the cached ext4 rootfs. `ContainerEngine` publishes this while a
 /// pull/download is in flight so the Control panel can show a progress bar and the chat can explain
 /// the delay; it's `nil` once every artifact is cached (the steady state on every later launch).
-public struct ContainerDownloadProgress: Sendable, Equatable {
-    /// Which artifact the engine is acquiring right now.
-    public enum Phase: String, Sendable, Equatable {
-        case kernel   // the Linux kernel blob
-        case initfs   // the vminitd init filesystem image
-        case image    // the sandbox base image — the large, dominant download
-        case unpack   // unpacking the pulled image into the cached ext4 rootfs
-    }
+/// The SDK's progress value (C1 D2: phase, received and total bytes, `fraction`); the app's labels
+/// are below.
+public typealias ContainerDownloadProgress = WorkspaceDownloadProgress
 
-    public let phase: Phase
-    /// Bytes pulled so far for the current phase (best-effort; 0 when the source reports no size,
-    /// e.g. an indeterminate kernel blob or the unpack step).
-    public let receivedBytes: Int64
-    /// Total bytes expected for the current phase, or 0 when unknown (→ an indeterminate bar).
-    public let totalBytes: Int64
-
-    public init(phase: Phase, receivedBytes: Int64 = 0, totalBytes: Int64 = 0) {
-        self.phase = phase
-        self.receivedBytes = max(0, receivedBytes)
-        self.totalBytes = max(0, totalBytes)
-    }
-
-    /// A 0…1 completion fraction when the total is known, else `nil` — the caller then shows an
-    /// indeterminate (sweeping) bar rather than a misleading 0%.
-    public var fraction: Double? {
-        totalBytes > 0 ? min(1, max(0, Double(receivedBytes) / Double(totalBytes))) : nil
-    }
-
+extension WorkspaceDownloadProgress {
     /// Short human label for the active phase, for the panel bar and the chat delay line.
     public var label: String {
         switch phase {

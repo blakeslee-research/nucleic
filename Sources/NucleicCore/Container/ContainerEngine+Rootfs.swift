@@ -486,7 +486,7 @@ extension ContainerEngine {
     /// app without an app release. Returns `.notInstalled` when nothing is cached yet (the first
     /// session pulls the latest anyway), `.unknown` when the registry can't be reached, and never
     /// re-pulls — applying an available update is the caller's explicit action (Force re-creation).
-    public func checkDefaultImageUpdate() async -> ImageUpdateStatus {
+    public func checkDefaultImageUpdate() async -> WorkspaceImageUpdateStatus {
         let imageRef = configuration.artifacts.defaultImage
         guard FileManager.default.fileExists(atPath: rootfsCacheURL(for: imageRef).path) else {
             return .notInstalled

@@ -99,6 +99,14 @@ public struct WorkspaceNaming: Sendable, Equatable {
         "\(prefix)-control-\(word)\(channelSuffix)"
     }
 
+    /// The container class a logical name of this naming denotes: a shared control container, an
+    /// agent's scratch box, or (any other name) a session's own container.
+    public func containerRole(ofLogicalName name: String) -> WorkspaceClass {
+        if allSharedControls.contains(name) { return .controlContainer }
+        if name.hasPrefix(scratchNamePrefix) { return .scratchContainer }
+        return .sessionContainer
+    }
+
     /// A session's VM: `<prefix>-mac-<short>` or `<prefix>-lin-<short>`, plus the channel suffix.
     /// Distinct heads so a session's macOS and Linux clones never collide on the clone store.
     public func vm(for session: SessionID, os: WorkspaceGuestOS) -> String {

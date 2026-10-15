@@ -8,94 +8,10 @@ import os
 // cloudflared step, the agent-CLI updater) live in ContainerManager+Product.swift (C1 W4), so this
 // file carries only the policy actor and moves into the SDK by rename (W5).
 
-/// Identity of one live VM generation's retained emergency lane. `handleID` keeps identities
-/// unique even when a newly allocated `LinuxContainer` restarts its public counter at zero.
-struct ContainerEmergencyGeneration: Sendable, Hashable {
-    let generation: UInt64
-    let handleID: UUID
-}
-
-/// Opaque token for one run attached to an exact retained VM generation.
-struct ContainerAttachedRunRegistration: Sendable, Hashable {
-    let id: UUID
-    let containerName: String
-    let generation: ContainerEmergencyGeneration
-}
-
-/// Generation-scoped, retryable outcome delivered before an automatic emergency replacement.
-struct ContainerRestartOutcome: Sendable {
-    let containerName: String
-    let generation: UInt64
-    let handleID: UUID
-    let registrationID: UUID
-    let activityEpoch: UInt64?
-    let message: String
-}
-
-/// The four transport/control milestones published by an attached container turn. Timestamps use
-/// `DispatchTime` uptime nanoseconds so wall-clock changes cannot manufacture or hide silence.
-enum ContainerTurnActivityKind: String, Sendable {
-    case rawOutput
-    case decodedEvent
-    case pendingControl
-    case modelStreamOpen
-}
-
-/// Diagnostic snapshot captured when one expected-activity lease expires. `expectedActivity`
-/// identifies what should have progressed; `lastEvent` identifies what actually progressed last.
-struct ContainerTurnActivityRecord: Sendable {
-    let activityEpoch: UInt64
-    let rawOutputAtNanos: UInt64?
-    let decodedEventAtNanos: UInt64?
-    let pendingControlAtNanos: UInt64?
-    let modelStreamOpenAtNanos: UInt64?
-    let lastEvent: ContainerTurnActivityKind
-    let expectedActivity: ContainerTurnActivityKind
-    let silenceOnsetNanos: UInt64
-    let leaseExhaustedAtNanos: UInt64
-}
-
-/// Evidence sources which may request independent probes but cannot directly satisfy D4's quorum.
-/// The Phase-1 cross-session correlator calls ``ContainerManager/generationEvidence(_:)``.
-enum ContainerGenerationEvidence: Sendable {
-    case crossSessionSilence(containerName: String, generation: UInt64?)
-}
-
-private enum CancellingTimeoutResult<Value: Sendable>: Sendable {
-    case value(Value?)
-    case timedOut
-}
-
-/// Structured timeout for cancellable boundary work. Unlike the AFM timeout helper, this cancels
-/// the losing child and does not return until cancellation/deadline handling has ended that child.
-func withCancellingTimeout<Value: Sendable>(
-    until deadline: ContinuousClock.Instant,
-    operation: @escaping @Sendable () async -> Value?
-) async -> Value? {
-    await withTaskGroup(of: CancellingTimeoutResult<Value>.self) { group in
-        group.addTask { .value(await operation()) }
-        group.addTask {
-            try? await ContinuousClock().sleep(until: deadline)
-            return .timedOut
-        }
-        let first = await group.next() ?? .timedOut
-        group.cancelAll()
-        switch first {
-        case .value(let value): return value
-        case .timedOut: return nil
-        }
-    }
-}
-
-func withCancellingTimeout<Value: Sendable>(
-    _ seconds: TimeInterval,
-    operation: @escaping @Sendable () async -> Value?
-) async -> Value? {
-    guard seconds > 0 else { return await operation() }
-    let nanos = Int64(min(seconds * 1_000_000_000, Double(Int64.max)))
-    return await withCancellingTimeout(
-        until: ContinuousClock.now.advanced(by: .nanoseconds(nanos)), operation: operation)
-}
+// The recovery vocabulary this actor speaks (attached-run registrations, restart outcomes, turn
+// activity records, generation evidence, the emergency lane and its fresh-channel ping) and
+// `withCancellingTimeout` live in the SDK (HydrangeaWorkspaces/Container/ContainerRecovery.swift,
+// C1 W5), so the manager names no app type.
 
 /// Deadline-bound acknowledgment gate for provider outcome deliveries. Delivery callbacks are
 /// deliberately unstructured: a non-cooperative provider cannot hold emergency stop past the
@@ -215,10 +131,11 @@ public actor ContainerManager {
     private var automaticReplacementHistory: [String: [Date]] = [:]
     private var observingSpawnTimeouts = false
 
-    /// The sandbox **mechanism** this policy actor drives: the Apple-containerization
-    /// `ContainerEngine` on macOS, the wslc broker engine on Windows (docs/WINDOWS_PORT.md §3.1).
-    /// Internal (not private) so the product extension can reach it for its maintenance actions.
-    let engine: any SandboxEngine
+    /// The sandbox **mechanism** this policy actor drives, through the SDK's container engine
+    /// protocol (C1 W5): the Apple-containerization `ContainerEngine` on macOS, the wslc broker engine
+    /// on Windows (docs/WINDOWS_PORT.md §3.1). Internal (not private) so the product extension can
+    /// reach it for its maintenance actions.
+    let engine: any ContainerWorkspaceEngine
 
     /// How this host names its containers (C1 W4). Every name this actor derives — per-session,
     /// scratch, shared control, randomized physical — comes from here, never from a literal.
@@ -234,6 +151,13 @@ public actor ContainerManager {
 
     /// Product steps run each time a container is ready (``WorkspaceProvisioner/onReady``).
     private let provisioner: (any WorkspaceProvisioner)?
+
+    /// The kernel gate's attach on every successful start; nil for a host without a gate.
+    private let gate: (any ContainerGateAttachment)?
+
+    /// Where spawn-timeout evidence for the emergency-replacement quorum comes from; nil disables
+    /// that half of the quorum (as it does for an engine without an emergency lane).
+    private let spawnTimeouts: (any ContainerSpawnTimeoutSource)?
 
     /// Where the engine keeps its clones, caches and image store — nil for an engine with no local
     /// store. Exposed so the manual reclamation pass can report the bytes it actually freed.
@@ -332,21 +256,26 @@ public actor ContainerManager {
     /// timeout); `delegate` hears when a shared control container is *permanently* removed
     /// (``teardownShared()`` / ``recreateShared()``) — idle-stop / restart deliberately do NOT fire
     /// it, since the state scoped to the container (the app's approval server and control socket)
-    /// is meant to survive those; `provisioner` runs its ready steps on every start. The app's
+    /// is meant to survive those; `provisioner` runs its ready steps on every start; `gate` hears
+    /// every start; `spawnTimeouts` feeds the emergency-replacement quorum. The app's
     /// settings-backed construction, `init(engine:onSharedContainerRemoved:)`, is in
     /// ContainerManager+Product.swift.
     public init(
-        engine: any SandboxEngine,
+        engine: any ContainerWorkspaceEngine,
         naming: WorkspaceNaming,
         policy: @escaping @Sendable () -> WorkspacePolicy,
         delegate: (any WorkspaceHostDelegate)? = nil,
-        provisioner: (any WorkspaceProvisioner)? = nil
+        provisioner: (any WorkspaceProvisioner)? = nil,
+        gate: (any ContainerGateAttachment)? = nil,
+        spawnTimeouts: (any ContainerSpawnTimeoutSource)? = nil
     ) {
         self.engine = engine
         self.naming = naming
         self.policySource = policy
         self.delegate = delegate
         self.provisioner = provisioner
+        self.gate = gate
+        self.spawnTimeouts = spawnTimeouts
     }
 
     // MARK: - Randomized physical names
@@ -382,6 +311,10 @@ public actor ContainerManager {
 
     /// The physical name a logical name currently maps to (identity until materialized).
     private func physical(_ logical: String) -> String { physicalNames[logical] ?? logical }
+
+    /// ``physical(_:)`` for the product extension (the kernel gate's status is keyed on the name
+    /// the engine runs a container under).
+    func physicalName(of logical: String) -> String { physical(logical) }
 
     /// Resolve (allocating on first use) the physical name for `logical`. Randomized control names
     /// get a fresh fun-word physical name — distinct from every other live sandbox's, so the three
@@ -431,13 +364,15 @@ public actor ContainerManager {
             // time, no in-container `ip route` probe needed. The engine runs it under the randomized
             // physical name; callers keep using the stable logical name (returned here).
             let phys = materializePhysical(spec.name)
-            let (_, gateway) = try await engine.ensureRunning(spec.renamed(phys))
-            await attachKernelGate(spec, physical: phys)
+            let started = try await engine.ensureRunning(spec.renamed(phys))
+            await gate?.containerStarted(spec, physicalName: phys)
             await runReadySteps(spec, physical: phys)
             if spec.name.hasPrefix(naming.scratchNamePrefix) {
                 agentContainerSpecs[spec.name] = spec
             }
-            return (spec.name, gateway)
+            // Every engine today reports a gateway; one without (none yet) reaches the host only
+            // through the relayed control socket, which needs no address.
+            return (spec.name, started.hostGateway ?? "")
         } catch {
             // Roll back the activity bump so a failed start doesn't pin the container busy.
             finishBookkeeping(spec.name)
@@ -445,29 +380,10 @@ public actor ContainerManager {
         }
     }
 
-    /// Hand the container's current VM generation to the kernel gate (docs/HYDRANGEAOS_KERNEL_GATE.md
-    /// G3), which pushes its lock-projected policy and subscribes to its events. Idempotent per
-    /// generation, so the every-turn call costs one actor hop; a replaced VM (restart, emergency
-    /// replacement) is a new generation and re-attaches. Darwin engine only — the wslc engine has no
-    /// guest gate.
-    private func attachKernelGate(_ spec: ContainerSpec, physical phys: String) async {
-        #if canImport(Containerization)
-        guard let engine = engine as? ContainerEngine,
-            let transport = engine.gateTransport(name: phys)
-        else { return }
-        await HydrangeaGateCoordinator.shared.containerRunning(
-            HydrangeaGateContainerDescriptor(
-                containerID: phys, logicalName: spec.name, kind: .session,
-                writableMounts: spec.mounts.filter { !$0.readOnly }.map(\.container)),
-            transport: transport)
-        #endif
-    }
-
-    /// The container's kernel-gate diagnostic (`gate: observe (2 subjects)`, `gate: unavailable
-    /// (…)`), keyed by logical name; nil when the gate never attached (not running, non-Darwin).
-    public func kernelGateStatus(name: String) async -> HydrangeaGateStatus? {
-        await HydrangeaGateCoordinator.shared.status(container: physical(name))
-    }
+    // The kernel gate (docs/HYDRANGEAOS_KERNEL_GATE.md G3) hears every start through ``gate``, which
+    // hands the container's current VM generation to the host's coordinator; its status readout,
+    // `kernelGateStatus(name:)`, is the app's (ContainerManager+Product.swift) until the gate core
+    // moves into the SDK (W3).
 
     /// Run the provisioner's ready steps (the app's on-demand `cloudflared` install) before the
     /// turn's first command. Runs on the start path, rather than in the image or the fresh-clone
@@ -481,19 +397,16 @@ public actor ContainerManager {
         let settled = await provisioner.onReady(
             spec.renamed(phys), done: readySteps[spec.name] ?? []
         ) { argv, env, user in
-            await engine.runCapturing(
-                name: phys, argv: argv, env: env, uid: user.uid, gid: user.gid)
+            await engine.runCapturing(name: phys, argv: argv, env: env, user: user)
         }
         if !settled.isEmpty { readySteps[spec.name, default: []].formUnion(settled) }
     }
 
-    /// Run `argv` inside the named container, returning a process handle (forwards to the engine;
+    /// Run `exec` inside the named container, returning a process handle (forwards to the engine;
     /// no lifecycle effect). The handle streams the guest process's stdio over vsock and satisfies
-    /// the same `ProcessHandle` contract a host spawn does.
-    public func exec(
-        name: String, workdir: String, env: [String: String], argv: [String],
-        uid: Int? = nil, gid: Int? = nil
-    ) async throws -> any ProcessHandle {
+    /// the same `ProcessHandle` contract a host spawn does. The manager owns the exec's memory cap
+    /// (below); the app's env-convention form is in ContainerManager+Product.swift.
+    public func exec(_ name: String, _ exec: WorkspaceExec) async throws -> any ProcessHandle {
         // A turn which passed `ensureRunning` just before quorum must still join the replacement
         // barrier rather than enter the confirmed-dead generation.
         if admissionFrozen[name] != nil, let pending = pendingLifecycle[name] {
@@ -504,13 +417,12 @@ public actor ContainerManager {
         // session). When set, each control-session exec gets its own cgroup `memory.max` so one session
         // can't consume the whole shared box before its own OOM. nil = off (the policy's
         // `perExecMemoryCapBytes`; the app maps `controlPerSessionMemoryGiB`, 0 → nil).
-        var memoryLimitBytes: UInt64? = nil
+        var exec = exec
+        exec.memoryLimitBytes = nil
         if naming.allSharedControls.contains(name) {
-            memoryLimitBytes = policySource().resources.perExecMemoryCapBytes
+            exec.memoryLimitBytes = policySource().resources.perExecMemoryCapBytes
         }
-        return try await engine.exec(
-            name: physical(name), workdir: workdir, env: env, argv: argv, uid: uid, gid: gid,
-            memoryLimitBytes: memoryLimitBytes)
+        return try await engine.exec(physical(name), exec)
     }
 
     /// Mark a turn finished. When the last in-flight turn ends, arm the idle timer.
@@ -755,7 +667,7 @@ public actor ContainerManager {
     /// Point-in-time CPU/memory/I/O activity for one managed container, translated through the
     /// logical→physical name boundary. Scratch-exec stall detection uses this instead of trying to
     /// interpret the guest pid as a host process.
-    public func sampleResourceUsage(name: String) async -> ContainerResourceSample? {
+    public func sampleResourceUsage(name: String) async -> WorkspaceUsageSample? {
         await engine.sampleResourceUsage(name: physical(name))
     }
 
@@ -925,12 +837,12 @@ public actor ContainerManager {
     /// session-owned `linux_container` scratch boxes all pass through `ensureRunning` and therefore
     /// have an entry here. Runtime checks fan out because one unresponsive guest must not serialize
     /// the whole sidebar.
-    func materializedContainers() async -> [MaterializedContainerEntry] {
+    func materializedContainers() async -> [WorkspaceInventoryEntry] {
         let candidates = physicalNames.map {
             (logicalName: $0.key, physicalName: $0.value)
         }
         let engine = self.engine
-        return await withTaskGroup(of: MaterializedContainerEntry?.self) { group in
+        return await withTaskGroup(of: WorkspaceInventoryEntry?.self) { group in
             for candidate in candidates {
                 group.addTask {
                     let running = await engine.isRunning(candidate.physicalName)
@@ -941,14 +853,14 @@ public actor ContainerManager {
                         exists = await engine.containerExists(candidate.physicalName)
                     }
                     guard exists else { return nil }
-                    return MaterializedContainerEntry(
+                    return WorkspaceInventoryEntry(
                         logicalName: candidate.logicalName,
                         physicalName: candidate.physicalName,
                         running: running)
                 }
             }
 
-            var entries: [MaterializedContainerEntry] = []
+            var entries: [WorkspaceInventoryEntry] = []
             for await entry in group {
                 if let entry { entries.append(entry) }
             }
@@ -970,11 +882,11 @@ public actor ContainerManager {
     /// distinction in UI state.
     public func controlContainerUsages(
         of logicalNames: Set<String>? = nil
-    ) async -> [String: ContainerResourceSample] {
+    ) async -> [String: WorkspaceUsageSample] {
         let engine = self.engine
         let names = logicalNames.map { Array($0).sorted() } ?? naming.allSharedControls
         let targets = names.map { ($0, physical($0)) }
-        return await withTaskGroup(of: (String, ContainerResourceSample?).self) { group in
+        return await withTaskGroup(of: (String, WorkspaceUsageSample?).self) { group in
             for (logicalName, physicalName) in targets {
                 group.addTask {
                     let sample = await withCancellingTimeout(Self.controlUsagePerContainerDeadlineSeconds) {
@@ -984,7 +896,7 @@ public actor ContainerManager {
                 }
             }
 
-            var out: [String: ContainerResourceSample] = [:]
+            var out: [String: WorkspaceUsageSample] = [:]
             for await (name, sample) in group {
                 if let sample { out[name] = sample }
             }
@@ -996,21 +908,22 @@ public actor ContainerManager {
     /// the Control panel's progress bar and the chat's delay hint. One engine backs every container,
     /// so this is a single, cheap read (no I/O); `nil` whenever everything is cached and nothing is
     /// downloading.
-    public func controlDownloadProgress() async -> ContainerDownloadProgress? {
+    public func controlDownloadProgress() async -> WorkspaceDownloadProgress? {
         await engine.currentDownloadProgress()
     }
 
     /// Post-mortem for an agent that exited 137/SIGKILL in container `name`: was the container
     /// itself taken down, did the kernel OOM-kill, or was it killed while healthy? Forwards to the
-    /// runtime; pure lookup, no lifecycle effect. Best-effort.
-    public func diagnoseContainerKill(name: String) async -> ContainerKillDiagnosis {
+    /// runtime; pure lookup, no lifecycle effect. Best-effort. (The app reads it in its own shape
+    /// through `diagnoseContainerKill(name:)`, ContainerManager+Product.swift.)
+    public func diagnoseExit(name: String) async -> WorkspaceExitDiagnosis {
         await engine.diagnoseKill(name: physical(name))
     }
 
     /// End-to-end probe of the container's control plane (loopback bridge → relayed socket → host
     /// approval server), run from inside the guest. Pure lookup, no lifecycle effect. Used by the
     /// spawn-stall watchdog to identify which hop is dead instead of guessing.
-    public func probeControlPlane(name: String) async -> ContainerEngine.ControlPlaneProbe {
+    public func probeControlPlane(name: String) async -> WorkspaceControlPlaneProbe {
         await engine.probeControlPlane(name: physical(name))
     }
 
@@ -1035,7 +948,8 @@ public actor ContainerManager {
     private func startSpawnTimeoutObservationIfNeeded() async {
         guard !observingSpawnTimeouts else { return }
         observingSpawnTimeouts = true
-        let stream = await SpawnAttemptPhaseTimeoutEvents.shared.stream()
+        guard let spawnTimeouts else { return }
+        let stream = await spawnTimeouts.spawnTimeouts()
         Task { [weak self] in
             for await event in stream {
                 await self?.recordSpawnTimeout(event)
@@ -1043,16 +957,16 @@ public actor ContainerManager {
         }
     }
 
+    /// The engine's independent recovery lane, when it has one (the Apple-containerization engine
+    /// does; the wslc engine does not, and the quorum never fires for it).
+    private var emergencyLane: (any ContainerEmergencyLane)? { engine as? any ContainerEmergencyLane }
+
     private func emergencyGeneration(for logicalName: String) async -> ContainerEmergencyGeneration? {
-        #if canImport(Containerization)
-        guard let engine = engine as? ContainerEngine else { return nil }
+        guard let engine = emergencyLane else { return nil }
         return engine.emergencyGeneration(name: physical(logicalName))
-        #else
-        return nil
-        #endif
     }
 
-    private func recordSpawnTimeout(_ event: SpawnAttemptPhaseTimeoutEvent) async {
+    private func recordSpawnTimeout(_ event: ContainerSpawnTimeoutEvent) async {
         guard let reportedGeneration = event.generation,
               let generation = await emergencyGeneration(for: event.containerName),
               generation.generation == reportedGeneration
@@ -1069,7 +983,7 @@ public actor ContainerManager {
         state.spawnTimeouts[event.attemptID] = event.occurredAt
         interimQuorum[key] = state
         containerHealthLog.error(
-            "quorum spawn_timeout container=\(event.containerName, privacy: .public) generation=\(reportedGeneration, privacy: .public) attempt=\(event.attemptID.uuidString, privacy: .public) phase=\(event.phase.rawValue, privacy: .public) distinct_attempts=\(state.spawnTimeouts.count, privacy: .public)")
+            "quorum spawn_timeout container=\(event.containerName, privacy: .public) generation=\(reportedGeneration, privacy: .public) attempt=\(event.attemptID.uuidString, privacy: .public) phase=\(event.phase, privacy: .public) distinct_attempts=\(state.spawnTimeouts.count, privacy: .public)")
         await evaluateInterimQuorum(for: key, quorumObservedAt: event.occurredAt)
         startFreshChannelProbe(for: key)
     }
@@ -1078,8 +992,7 @@ public actor ContainerManager {
         guard !retiringGenerations.contains(key), freshProbeInFlight.insert(key).inserted else {
             return
         }
-        #if canImport(Containerization)
-        guard let engine = engine as? ContainerEngine else {
+        guard let engine = emergencyLane else {
             freshProbeInFlight.remove(key)
             return
         }
@@ -1110,9 +1023,6 @@ public actor ContainerManager {
             }
             await self?.finishFreshChannelProbe(for: key)
         }
-        #else
-        freshProbeInFlight.remove(key)
-        #endif
     }
 
     private func recordFreshChannelPingSuccess(for key: GenerationKey, attempt: Int) {
@@ -1182,8 +1092,7 @@ public actor ContainerManager {
             "quorum replacement decided container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) attached_sessions=\(runs.count, privacy: .public) ping_failures=\(refreshed.consecutivePingFailures, privacy: .public) spawn_timeouts=\(refreshed.spawnTimeouts.count, privacy: .public)")
 
         let physicalName = physical(key.containerName)
-        #if canImport(Containerization)
-        guard let containerEngine = engine as? ContainerEngine else {
+        guard let containerEngine = emergencyLane else {
             replacementInFlight.remove(key)
             admissionFrozen[key.containerName] = nil
             return
@@ -1243,10 +1152,6 @@ public actor ContainerManager {
             await self?.finishEmergencyReplacement(for: key, requested: requested, restarted: restarted)
         }
         pendingLifecycle[key.containerName] = task
-        #else
-        replacementInFlight.remove(key)
-        admissionFrozen[key.containerName] = nil
-        #endif
     }
 
     private func finishEmergencyReplacement(
@@ -1403,7 +1308,7 @@ public actor ContainerManager {
         // No `keepPrefixes` here on purpose: a fresh process has no live guests, so the scratch
         // boxes are pure disk and their owners can recreate them on demand. Launch is the one moment
         // we can reclaim them without risking a box a running agent still expects.
-        await engine.reconcileDisk(keepNames: keep, keepPrefixes: [])
+        await engine.reconcileDisk(keep: WorkspaceKeepSet(names: keep))
         agentContainerSpecs.removeAll()
     }
 
@@ -1419,7 +1324,7 @@ public actor ContainerManager {
     /// the Settings "Never" choice and keeps every scratch box its chat still owns.
     ///
     /// Busy and background-wait-pinned containers are kept regardless of their chat's state, and the
-    /// engine independently refuses to delete anything live (``SandboxEngine/reconcileDisk``), so a
+    /// engine independently refuses to delete anything live (``WorkspaceEngine/reconcileDisk(keep:)``), so a
     /// wrong keep-list here can waste a rebuild but can never corrupt a running guest.
     public func reclaimIdleClones(
         keepSessions: [SessionID], scratchIdleRetention: TimeInterval?
@@ -1444,10 +1349,12 @@ public actor ContainerManager {
         keepNames.formUnion(active.filter { $0.value > 0 }.keys.map { physical($0) })
         keepNames.formUnion(pinned.map { physical($0) })
         await engine.reconcileDisk(
-            keepNames: keepNames,
-            // Scratch clones a *kept* chat owns but this process has no record of — created before
-            // the last restart. They're not in `physicalNames`, so nothing above can name them.
-            keepPrefixes: keepPrefixes)
+            keep: WorkspaceKeepSet(
+                names: keepNames,
+                // Scratch clones a *kept* chat owns but this process has no record of — created
+                // before the last restart. They're not in `physicalNames`, so nothing above can
+                // name them.
+                prefixes: keepPrefixes))
     }
 
     /// Force a fresh shared Nucleic Control sandbox: stop and remove the shared container and
@@ -1510,7 +1417,7 @@ public actor ContainerManager {
     /// asset auto-update check), compared cheaply by manifest digest. Forwards to the engine; no
     /// lifecycle effect and never re-pulls — the caller applies an available update via
     /// ``recreateShared``.
-    public func checkImageUpdate() async -> ImageUpdateStatus {
+    public func checkImageUpdate() async -> WorkspaceImageUpdateStatus {
         await engine.checkDefaultImageUpdate()
     }
 

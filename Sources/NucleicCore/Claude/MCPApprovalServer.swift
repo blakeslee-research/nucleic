@@ -635,7 +635,7 @@ public actor MCPApprovalServer {
         case allow
         case deny(reason: String)
 
-        /// The JSON body the shim parses (``ContainerEngine/gitInterceptorSource``).
+        /// The JSON body the shim parses (``NucleicWorkspaceProvisioner/gitInterceptorSource``).
         public func wireJSON() -> String {
             switch self {
             case .allow:
@@ -692,7 +692,7 @@ public actor MCPApprovalServer {
         case allow
         case deny(reason: String)
 
-        /// The JSON body the shim parses (``ContainerEngine/ghInterceptorSource``).
+        /// The JSON body the shim parses (``NucleicWorkspaceProvisioner/ghInterceptorSource``).
         public func wireJSON() -> String {
             switch self {
             case .allow:

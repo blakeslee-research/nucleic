@@ -11,7 +11,10 @@
 // - `NucleicExecConventions`: the session id and spawn-attempt key the backends put in a child's
 //   env, turned into `WorkspaceExec.attribution` and `onPhaseReport` at the app's `SandboxEngine`
 //   boundary.
-// - Nucleic's guest contract, engine configuration and the deployed vminit pin.
+// - Nucleic's guest contract, engine configuration (with its kernel-pull hints) and the deployed
+//   vminit pin.
+// - The app's readout names over the engine (C1 D2): `ContainerResourceSample` as an alias of the
+//   SDK reading, and `ContainerKillDiagnosis`, the app's shape of the engine's exit diagnosis.
 import Foundation
 import HydrangeaCore
 #if canImport(os)
@@ -89,7 +92,7 @@ public struct NucleicWorkspaceProvisioner: WorkspaceProvisioner {
                 + " || { s=/bin/bash; [ -x \(CommandInterceptor.hydrashellPath) ] && s=\(CommandInterceptor.hydrashellPath);"
                 + " echo \"nucleic:x:\(uid):\(gid):Nucleic Agent:/tmp:$s\" >> /etc/passwd 2>/dev/null; } || true"
         }
-        if spec.installGitInterceptor {
+        if spec.extensions[InstallGitInterceptor.self] {
             script += "; mkdir -p /usr/local/bin"
             script += installShimSnippet(gitInterceptorSource, at: "/usr/local/bin/git")
             script += installShimSnippet(ghInterceptorSource, at: "/usr/local/bin/gh")
@@ -136,7 +139,9 @@ public struct NucleicWorkspaceProvisioner: WorkspaceProvisioner {
     public func onReady(_ spec: ContainerSpec, done: Set<String>, run: WorkspaceCapturingRun) async
         -> Set<String>
     {
-        guard spec.installCloudflared, !done.contains(Self.cloudflaredStep) else { return [] }
+        guard spec.extensions[InstallCloudflared.self], !done.contains(Self.cloudflaredStep) else {
+            return []
+        }
         let result = await run(
             ["sh", "-c", CloudflaredSSH.installScript()],
             [
@@ -691,6 +696,20 @@ enum NucleicExecConventions {
             memoryLimitBytes: memoryLimitBytes, stdin: .pipe, attribution: attribution,
             onPhaseReport: ContainerSpawnPhaseHooks.shared.phaseObserver(attemptID: spawnAttemptID))
     }
+
+    /// The inverse of ``workspaceExec(workdir:env:argv:uid:gid:memoryLimitBytes:)``, for an app
+    /// `SandboxEngine` the manager drives through an adapter: the env the engine reads (the
+    /// spawn-attempt key put back beside the session id) and the uid/gid (`nil` both when the exec
+    /// names no user).
+    static func sandboxArguments(for exec: WorkspaceExec)
+        -> (env: [String: String], uid: Int?, gid: Int?)
+    {
+        var env = exec.env
+        if let spawnAttemptID = exec.attribution?.spawnAttemptID {
+            env[ContainerSpawnPhaseHooks.environmentKey] = spawnAttemptID
+        }
+        return (env, exec.user?.uid, exec.user?.gid)
+    }
 }
 
 #if canImport(Containerization)
@@ -762,7 +781,62 @@ extension ContainerEngine.Configuration {
             policy: { ContainerServiceSettings.workspacePolicy() },
             gate: HydrangeaGateCoordinator.shared,
             activityReason: "Nucleic sandbox container running",
-            probeHostName: "nucleic")
+            probeHostName: "nucleic",
+            kernelPullHints: .nucleic)
+    }
+}
+
+extension ContainerEngine.KernelPullHints {
+    /// Nucleic's kernel-pull failure messages, byte for byte what the engine said before D2: the
+    /// token lives under Settings → Git access, and `NUCLEIC_KERNEL_PATH` points at a local kernel.
+    public static let nucleic = ContainerEngine.KernelPullHints(
+        credentialRejected: { reference in
+            "could not authenticate to \(reference) for the sandbox kernel — check the token's "
+                + "`read:packages` scope, or set NUCLEIC_KERNEL_PATH to a local kernel."
+        },
+        privateWithoutCredential: { reference in
+            "the sandbox kernel package \(reference) appears private and no GitHub token is "
+                + "configured. Make the package public, add a token (Settings → Git access, "
+                + "`read:packages`), or set NUCLEIC_KERNEL_PATH to a local kernel."
+        })
+}
+
+/// The app's name for the engine's CPU/memory reading (C1 D2: one type, so the engine's readout
+/// overloads collapsed). Linux and Windows alias the same SDK type in LinuxSupport.swift.
+public typealias ContainerResourceSample = WorkspaceUsageSample
+
+/// Post-mortem of an abnormal (137 / SIGKILL) agent exit, gathered by probing the container the
+/// instant it happens, in the app's shape (the engine reports `WorkspaceExitDiagnosis`; this keeps
+/// the app's field names and its full-reading `sample`). Distinguishes the three things that all
+/// surface as "status 137" but want opposite responses: the whole container went down (→ every
+/// session in it dies at once, not an OOM), a genuine kernel OOM kill (the persistent `oom_kill`
+/// counter proves it even after memory reads low again), or a SIGKILL while the container is healthy
+/// and memory is low (something else killed the process — not memory).
+public struct ContainerKillDiagnosis: Sendable, Equatable {
+    /// False when the engine no longer tracks the container — the app's own runtime stopped,
+    /// restarted, or removed it (idle stop, recovery restart, teardown). Deliberate lifecycle, not
+    /// a VM crash: a crashed VM stays registered (see ``probeUnanswered``).
+    public let containerRunning: Bool
+    /// True when the container is still registered but its status probe got no answer even after a
+    /// retry — the VM itself crashed (e.g. a guest kernel panic) or is too wedged to respond.
+    /// Distinguished from ``containerRunning`` `== false` so a transient probe failure is never
+    /// misreported as "the app stopped the container" (or vice versa).
+    public let probeUnanswered: Bool
+    /// cgroup `oom_kill` counter (cumulative over the container's life). `> 0` is hard proof the
+    /// kernel OOM-killed something here. `nil` when the counter is unavailable.
+    public let oomKills: Int?
+    /// Memory (and a zeroed CPU) at probe time, if the container answered. Memory can read low even
+    /// for a real OOM, because the kill already freed it — hence `oomKills` is the OOM authority.
+    public let sample: ContainerResourceSample?
+
+    public init(
+        containerRunning: Bool, probeUnanswered: Bool = false, oomKills: Int?,
+        sample: ContainerResourceSample?
+    ) {
+        self.containerRunning = containerRunning
+        self.probeUnanswered = probeUnanswered
+        self.oomKills = oomKills
+        self.sample = sample
     }
 }
 
@@ -835,6 +909,20 @@ extension ContainerEngine: SandboxEngine {
             NucleicExecConventions.workspaceExec(
                 workdir: workdir, env: env, argv: argv, uid: uid, gid: gid,
                 memoryLimitBytes: memoryLimitBytes))
+    }
+
+    /// The engine's kill post-mortem in the app's shape (its memory sample with a zeroed CPU
+    /// reading, as the engine has always reported it).
+    public func diagnoseKill(name: String) async -> ContainerKillDiagnosis {
+        let diagnosis: WorkspaceExitDiagnosis = await diagnoseKill(name: name)
+        return ContainerKillDiagnosis(
+            containerRunning: diagnosis.running, probeUnanswered: diagnosis.probeUnanswered,
+            oomKills: diagnosis.oomKills,
+            sample: diagnosis.sample.map {
+                ContainerResourceSample(
+                    cpuPercent: 0, memoryUsedBytes: $0.memoryUsedBytes,
+                    memoryTotalBytes: $0.memoryTotalBytes)
+            })
     }
 }
 #endif
