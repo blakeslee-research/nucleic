@@ -207,7 +207,7 @@ test and the sudden-death drill on a real drill mesh remain.
 | Item | Size | Status |
 |---|---|---|
 | A1 `HydrangeaRuntime` port | M | done 2026-10-09 |
-| A2 Backends become plugins | XL | in progress (P0–P5 and P7 done; P6 launch wiring waits for C1) |
+| A2 Backends become plugins | XL | in progress (P0–P5, P7 and P8's credential half done; P6 launch wiring and P8's proxy move wait for C1) |
 | A3 Approvals and session control in the SDK | M | todo |
 | A4 Step boundaries | M | landed 2026-10-09 (adapters behind default-off flags) |
 | A5 Resume from a step | M (XL with fallback) | landed (behind flags; B2 turns on after a real-CLI e2e) |
@@ -302,8 +302,19 @@ app's `RiskClassifier` keeps its API as a thin composition: the Obsidian rows an
 app-side. `NucleicApprovalPolicyAdapter` composes the two behind `host.approvalPolicy`. The backends'
 `classify` sites ask the host's policy, and their path lookups use the SDK classifier. A golden of the
 pre-move verdicts (risk, title, detail and paths over 1,178 tool calls, Obsidian included) is unchanged
-after the move. Purity stays at 178/8 with no hits in the moved code. Titles and details still have no
-port; P9 needs one before the backends move
+after the move. Purity stays at 178/8 with no hits in the moved code
+([HYDRANGEA_PLUGINS_A2_PLAN.md §5.4](HYDRANGEA_PLUGINS_A2_PLAN.md#54-progress)).
+
+*2026-10-15 (P7 follow-ups and P8, uncommitted).* `HydrangeaApprovalPolicy` gained defaulted `title` and
+`detail` (they depend on a call's input, so they sit beside `risk`, not on `AdvertisedTool`); all four
+backend title sites and Codex app-server's `reviewApprovalFields` now go through the host's policy, and the
+host fills `AdvertisedTool.risk` from its tool table. `HeuristicTitle.clip` forwards to a public SDK copy.
+P8, credential half: `HydrangeaCredentialPort` gained a defaulted `secret(_:)`; `NucleicCredentialPort` is
+authoritative for the Claude env merge (`SessionController.preparedContainerSpec` now asks it, including the
+translated-session placeholder key), serves the stored OpenAI/xAI keys and the Grok access token, and the
+translating proxy reads its provider credentials through the port. The proxy itself, its per-container
+registry and the relayed-socket binding stay put: they wait for C1's `relayedSockets` wiring and the Claude
+plugin target (P9d). Registered tool list, Codex/Grok goldens and verdicts unchanged
 ([HYDRANGEA_PLUGINS_A2_PLAN.md §5.4](HYDRANGEA_PLUGINS_A2_PLAN.md#54-progress)).
 
 **A3 Approvals and session control in the SDK.** Move the approval pipeline and
@@ -355,7 +366,7 @@ the flags on after a real-CLI Darwin end-to-end.
 | B3 Evacuation E4 | M | landed in the SDK behind `auto` (off by default); inbound refusal by a departing host and the app's "Automatic evacuation" toggle landed 2026-10-13; open: host feeds (shutdown, logout), the Darwin bridge adapter in the app, the cooperative handover verb, hardware and drill-mesh runs |
 | B4 Failover control plane and detection tiers | L | in progress (both tiers pass their drills 2026-10-13; sub-second tier wired live 2026-10-13; open: app activation port, F4 thresholds, native-resume gate) |
 | B5 Live state streaming | L | waves 1–3 and wave 4's B6 slice landed (uncommitted); L1, app root lanes, rolling checkpoints, picker, iOS, doc todo |
-| B6 Warm standby | L | todo |
+| B6 Warm standby | L | in progress (per-session election, second-path confirmation, `.lane` code source and the warm-standby drill landed 2026-10-15, uncommitted; failover stays opt-in; open: pre-spawned backend, workspace image, Standby Mac picker UI, real-hardware run) |
 | B7 Redo policy | M | todo |
 | B8 Phone copy cache | M | blocked (D3 Phase 12) |
 | B9 Drills for B2–B8 | M | todo (continuous) |
@@ -627,6 +638,32 @@ process where the adapter allows it. Promotion: compare-and-set claim of generat
 `resume(at:)`. "Milliseconds" is measured and reported as the handoff time; time to first output
 is bounded by the backend resume latency measured in F4.
 
+*2026-10-15 (election, confirmation and lane promotion landed, uncommitted;
+[HYDRANGEA_WARM_STANDBY_B6_PLAN.md](HYDRANGEA_WARM_STANDBY_B6_PLAN.md)).*
+- **Election.** Every live session gets a standby whenever an always-on or AC peer can hold its
+  project (per-project opt-out through the resuscitation opt-out). The owner's
+  `HydrangeaStandbyElector` runs on each 2 s convergence pass. A peer qualifies on a live direct
+  path, on steady power, holding the project and its lane key, and neither strained nor departing.
+  The order is: the Standby Mac pin, then the incumbent, then another failure domain, lower RTT,
+  always on, lower load, device ID. A standby that has published no coverage after 120 s is set
+  aside for 10 min. The owner stamps the result on the summary, and the standby follows because
+  the summary names it.
+- **Second-path confirmation.** On a qualified path the winner asks the relay every 250 ms for
+  1 s, and a relay absence promotes at once. Otherwise the silence must outlast the 3 s standby
+  debounce. A 2 s wired cut no longer fails over (`wired-cut-needs-confirmation`). A crash whose
+  relay socket lingers (the drill's power-loss model) now promotes about 3.3 s after the crash,
+  not 0.3 s (`sub-second-path-takeover`, `promotion-from-lane-subsecond`). A process crash that
+  closes its relay socket stays sub-second.
+- **Promotion.** The resuscitator's `.lane` code source adopts the lane in place. It places the
+  native file from the lane's verified copy, commits on activation and puts the lane back on
+  failure. Claude keeps its tip until the F4 follow-up passes.
+- **Drill.** `warm-standby-takeover` passes: the election picks refuge-2 (closer) over refuge-1,
+  refuge-2 is promoted 3.3 s after the crash, the lane is adopted at step 4 through the
+  resuscitator (0 ms on the node clock, about 27 ms wall), and safety holds.
+- Automatic failover stays opt-in (`resuscitationPolicy.automaticProjectIDs`).
+- **Open:** pre-spawned backend and prepared workspace image, the Standby Mac picker UI, a
+  `processCrash` drill fault, B7's redo policy, and the real-hardware run.
+
 **B7 Redo policy.** Classify the interrupted step from its trace slice (C3): network access or
 writes outside the worktree mean ask; anything else is re-run. Before C3 lands, any step whose tool
 can reach the network is treated as "ask".
@@ -643,9 +680,9 @@ last-resort source. Needs SDK Phase 12 (iOS consuming the SDK) and an iOS `xcode
 
 | Item | Size | Status |
 |---|---|---|
-| C1 Workspace engines into the SDK | XL | in progress (plan APPROVED 2026-10-14; W1 model and W2 word gate landed; W4 and D1 container seams built, uncommitted, Darwin green, real-container e2e an owner step; next W5/D2 moves, D3 VM seams, M1, K1) |
+| C1 Workspace engines into the SDK | XL | in progress (plan APPROVED 2026-10-14; W1 model and W2 word gate landed; W4 and D1 container seams landed; W5/D2 shed and reshape steps built 2026-10-15, uncommitted, SDK leg green, Darwin unverified (VM cap); the manager and engine now name no app type, so the W5/D2 moves are renames; real-container e2e an owner step; D3 VM seams and M1 in progress) |
 | C2 Kernel gate G3 | M | in progress |
-| C3 Trace model | L | in progress (T1–T3, N1–N6, A1, A2 landed 2026-10-14, N2–N4 committed; A4 viewer built 2026-10-14, awaiting acceptance on a seeded session; open: A3 gate roots/credential rules, A5 DNS wiring, A6 broker reads, G1 vminitd patch #22; recording stays off by default, now gated on the viewer's acceptance) |
+| C3 Trace model | L | in progress (T1–T3, N1–N6, A1, A2 landed 2026-10-14, N2–N4 committed; A4 viewer built 2026-10-14, awaiting acceptance on a seeded session; G1 vminitd patch #22 built 2026-10-15, unpublished; open: A3 gate roots/credential rules, A5 DNS wiring (waits on the `-nucleic7` publish), A6 broker reads; recording stays off by default, now gated on the viewer's acceptance) |
 | C4 Coverage of every host type | L | todo |
 | C5 Cross-host workspace leases | L, then XL | blocked (B5 lanes for worktree visibility) |
 | C6 Research: bespoke process checkpoints | research | todo |
@@ -715,6 +752,27 @@ and the container suites ran 193 tests: the 7 golden tests pass, and the one fai
 pre-existing `sandboxBuildGuidanceSaysSwiftUnavailableWithoutHostExec`. The real-container e2e
 (`container-spike`) got through the kernel, initfs and image pulls and the rootfs clone, then
 stopped at VM boot: the macOS VM has no nested virtualization. That leg is still an owner step.
+
+*2026-10-15 (W5 and D2 shed steps built, uncommitted).* Still no file moved and no behaviour change
+intended. What W4 and D1 left app-typed is now SDK-typed, so both moves are renames:
+- **W5.** `ContainerManager` drives only `ContainerWorkspaceEngine`. It names no app type: the
+  emergency lane, the kernel-gate attach and the spawn-timeout evidence arrive through three new SDK
+  ports (`ContainerEmergencyLane`, `ContainerGateAttachment`, `ContainerSpawnTimeoutSource`). The
+  recovery vocabulary and `withCancellingTimeout` moved into `HydrangeaWorkspaces` unchanged. The
+  app's `SandboxEngine`s (wslc, the test fakes) are adapted, so no construction site changed.
+- **D2.** `ContainerSpec` carries `relayedSockets`, `extensions` and `role`, and every app builder
+  compiles unchanged through a legacy initializer. The kernel-pull error hints are host-supplied, so
+  the engine files hold no brand-stem token outside comments. Typealiases collapsed D1's readout
+  overloads, and the stale doc links point at the provisioner.
+
+The SDK leg is green, run against HEAD plus these slices because siblings had test targets mid-edit:
+HydrangeaWorkspacesTests 38, and 141 with HydrangeaRuntimeTests. Purity is unchanged at 178/8 with
+zero workspace hits, and convergence is 549/0 with the corpora byte-identical. A Linux build of the
+app's `NucleicCore` type-checks every changed cross-platform file. It needed temporary stubs for two
+HEAD Linux breaks that predate these slices: `MacVMEngine+QuietNotifications` and `MCPHTTPTransport`.
+**Darwin is unverified:** the macOS VM sat at the host's VM cap for 45 minutes. The root
+`--build-tests`, `nucleic-local` and the container suites (whose bar is W4/D1's 193 tests) still
+have to run, and the real-container e2e is still an owner step. Windows is unverified (owner).
 
 **C2 Kernel gate G3** ([HYDRANGEAOS_KERNEL_GATE](../../docs/HYDRANGEAOS_KERNEL_GATE.md)). Host
 subscription to `GateEvents`; lock projection from `HydrangeaLockManager.setLockEventHandler` into
@@ -798,6 +856,20 @@ Shell Viewer's own rows; with the trace off it says so and names the `hydrangeaT
 default. The presentation model is pure (`NucleicCore/Trace/TraceViewerModel.swift`, 26 tests); the
 root build, `nucleic-local` and the model and wiring tests pass on macOS. Open: acceptance on a
 seeded session with real steps (the VM had no agent login), A3, A5, A6, G1.
+
+*2026-10-15 (G1, vminitd patch #22, built, uncommitted, not published).* The guest now has a DNS
+shim and a binding report, both additive on the `GateEvents` stream and off unless the host asks.
+`ConfigureDns` with `capture` starts a stub resolver on `127.0.0.53` (UDP and TCP, forwarding to the
+host's nameservers) that records each answer before returning it; session containers share
+vminitd's network namespace, so no `setns` was needed. A resolver record carries `afterSeq`, the
+highest kernel seq already delivered, which makes the connect-to-answer join exact by stream order.
+vminitd also emits a binding record (`execID`, `cgroupID`, `subjectID`) when it registers a cgroup,
+before the exec's first event. The node decodes both: a connect names its host
+(`exactAnswer`/`ambiguous`/`stale`), an answer no connect used within 30 s becomes a
+`nameResolution` in the sessions that had an open step, and events from a bound cgroup carry
+`subject.execID` (additive). Linux-only validation: vminitd builds for aarch64-musl, 17 gate and 32
+resolver/binding checks pass under QEMU, and the Trace suites pass. Open: the owner's `-nucleic7`
+publish (needs a brand-neutral tag), then A5 (set `capture`, read the records) and A6.
 
 **C4 Coverage of every host type.**
 - **Linux:** KVM microVMs. Without KVM, offer to install hydrangeaOS as the host OS; otherwise run

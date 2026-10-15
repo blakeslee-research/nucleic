@@ -2,8 +2,9 @@
 
 Status: IN PROGRESS, 2026-10-14. P0, P1, the first half of P2 (threading the host), P3 (the platform
 tools behind `NucleicPlatformTools`), P4 (the product tools and report routes), P5 (every backend leases)
-and its follow-ups (one resolution path, backends hold only the port) are done; P6's launch wiring waits
-for C1's workspace model; see
+and its follow-ups (one resolution path, backends hold only the port), P7 (the policy split) with its
+follow-ups (approval title/detail on the policy, host-filled tool risk) and the credential half of P8 are done;
+P6's launch wiring and P8's token-proxy move wait for C1's workspace model; see
 [§5.4](#54-progress) for the tracker and [§6](#6-risks-and-owner-decisions) for the owner decisions. Item A2 of
 [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md#track-a-agent-runtime-in-the-sdk-needs-f2-staffed-first-alongside-b).
 Builds on A1 ([HYDRANGEA_RUNTIME_PORT.md](HYDRANGEA_RUNTIME_PORT.md), commit `bdc8d7269`).
@@ -1014,13 +1015,99 @@ commits. P6 and P8 are M. Everything else is S.
     8 UNCLASSIFIED, with zero hits under `HydrangeaRuntime/Policy` including tests. Convergence is
     549/0, and the protocol-abi corpora are byte-identical. Darwin (root build, `nucleic-local`,
     `RiskClassifierTests`) is **unverified**: all six macOS VM attempts hit the host's VM cap.
-  - Left for P9: titles and details still need a host seam before the backends move. Either add
-    defaulted `title`/`detail` requirements to `HydrangeaApprovalPolicy`, or put them on `AdvertisedTool`
-    next to `risk`. Codex app-server's `static reviewApprovalFields` should take the policy as a
-    parameter. The host should fill `AdvertisedTool.risk` from `hostToolRisks` so a plugin can classify
-    leased tools without the app type. `HeuristicTitle.clip` can forward to the SDK copy once a public
-    home exists.
-- [ ] P8–P12: not started. Neither `GRDBMetadataStore`'s unknown-backend fallback (P9e) nor
+  - Left for P9 at the time (closed by the follow-ups below): titles and details needed a host seam,
+    Codex app-server's `static reviewApprovalFields` needed the policy, the host needed to fill
+    `AdvertisedTool.risk`, and `HeuristicTitle.clip` needed a public SDK home.
+- [x] **P7 follow-ups: titles, details and risk through the host** (2026-10-15, uncommitted).
+  - **Hook shape: the policy, not `AdvertisedTool`.** `HydrangeaApprovalPolicy` (declared in
+    `HydrangeaRuntime/Host/Approvals.swift`) gained `title(toolName:input:) -> String` and
+    `detail(toolName:input:) -> String`, both defaulted in a protocol extension (the shared tools' text from
+    `GenericRiskClassifier`, else the tool name or the pretty-printed input), so every existing conformer
+    and `FakeApprovalPolicy` compile unchanged. They sit beside `risk` because a card's title and detail
+    are functions of the call's input (a `Bash` command, a note path), which a per-tool `AdvertisedTool`
+    cannot carry; `AdvertisedTool.risk` stays the static default for the tool as a whole. A requirement
+    must be in the protocol body to dispatch through `any HydrangeaApprovalPolicy`, which is why
+    `Approvals.swift` and not `ToolEndpoint.swift` changed.
+  - `NucleicApprovalPolicyAdapter` overrides both with `RiskClassifier.title/detail` (the generic text,
+    then the Obsidian text, then the fallback), so the composed policy agrees with the app classifier on
+    every call: `composedPolicyMatchesClassifier` now checks title and detail too, and the 624-row
+    Obsidian golden checks the adapter's title and detail.
+  - **Call sites.** The four title calls (Claude's permission prompt, Grok build, ACP, Codex app-server's
+    review fields) go through `NucleicApprovalPolicyAdapter.resolved(host)`. Codex app-server's
+    `static reviewApprovalFields` takes `policy:` as a parameter, so the fifth classify call is the host's
+    too. `CodexExecBackend` has no approval call site.
+  - **`AdvertisedTool.risk` is filled by the host.** `NucleicToolEndpoint.withHostRisks` maps the lease's
+    combined tool list through `RiskClassifier.hostToolRisks` (bare or qualified name). The default is the
+    table's verdict for a call with no arguments, so Obsidian delete reports `.write` and the policy still
+    escalates a `permanent` call. Only the 13 Obsidian tools carry one; platform, product and `approve`
+    tools keep `nil` for the policy to decide at call time. `RegisteredToolListGoldenTests` compares names
+    and schemas, so it is unaffected.
+  - **`HeuristicTitle.clip`** forwards to the new public `WordBoundaryClip.clip(_:max:)` in
+    `HydrangeaRuntime/Policy`, which also replaces `GitCommandSummary`'s private copy (one rule, one home).
+    The clip lives in `Intelligence.swift`; there is no `HeuristicTitle.swift`.
+  - Tests: SDK `ApprovalPolicyTextTests` (defaults, an override through the existential, the clip); app
+    `RiskClassifierTests.hostFillsAdvertisedToolRisks`,
+    `LeasedClaudeRunTests.leasedObsidianToolsCarryTheHostsDefaultRisk` and
+    `codexReviewApprovalGoesThroughThePolicy`.
+- [~] **P8 Credentials and the token proxy: the credential half landed 2026-10-15, uncommitted.**
+  - **Port.** `HydrangeaCredentialPort` gained `secret(_ kind: CredentialKind) async -> String?`, defaulted
+    to nil (short-lived reads of static API keys; never a refresh token, never placed in a lease, log or
+    fixture). `NucleicCredentialPort` serves `.openAIAPIKey` (`CodexControlAPIKeyStore`) and `.xaiAPIKey`
+    (`XAIControlAPIKeyStore`) through new injectable `Sources`, and `freshAccessToken(.grokAuth)` returns the
+    Grok subscription's access token (the logic that was in `TranslationCredentials.live`, kill switch
+    included). Blank values are nil.
+  - **`agentEnvironment` is authoritative for Claude.** A model-aware overload,
+    `agentEnvironment(for:placement:model:)` (app-side, not on the SDK protocol, so `Credentials.swift` only
+    gained `secret`), absorbs `SessionController.preparedContainerSpec`'s merge: a translated SKU yields
+    only `ANTHROPIC_API_KEY = NucleicCredentialPort.translatedAPIKeyPlaceholder` (`"nucleic-translated"`)
+    without consulting the broker; any other Claude model yields the broker's access token as
+    `CLAUDE_CODE_OAUTH_TOKEN`; other backends yield nothing. `preparedContainerSpec` now builds a port over
+    `claudeCredentialBroker` and merges its result. One nuance: a blank access token is no longer merged as
+    an empty `CLAUDE_CODE_OAUTH_TOKEN` (the port already dropped blanks on the host path); the broker never
+    produces one. The host launch's `applyTranslationEnvironment` spells the placeholder through the same
+    constant, so the string has one home.
+  - **Relay decision.** `NucleicCredentialPort.requiresModelProxyRelay(backend:isSharedContainer:translated:proxyEnabled:)`
+    is the old `proxySocketHostPath` condition as a pure function (the host's answer to the plugin's future
+    `WorkspaceRequirements.relayedSockets = ["model-proxy"]`); `SessionController.containerSpec` calls it.
+  - **Translation reads through the port.** `TranslationCredentials.Sources.port(_:)` builds the sources from
+    a credential port (Grok access token, stored xAI and OpenAI keys; the Codex-CLI tier stays unavailable)
+    and `.live` is that over `NucleicCredentialPort.live`, so precedence and de-duplication are unchanged.
+    `TranslatingUpstream.make(target:credentialPort:)` is the host-supplied form; Claude's host translation
+    proxy uses the threaded host's credentials and falls back to the app's. The container-side proxy (built
+    by `ApprovalServerRegistry`) still uses `.live`, which reads the same stores.
+  - **The dummy key never reaches an upstream** (`CredentialPortContractTests`): driving
+    `TranslatingUpstream` with the placeholder in both `x-api-key` and `Authorization`, no outbound header
+    or body contains it, the single `Authorization` is `Bearer <provider key>`, no `x-api-key` or
+    `anthropic-*` header survives, and with no provider key the request stops at the proxy (401) with the
+    upstream never called. Both providers (OpenAI and xAI) are covered. Test keys are inert literals.
+  - **Not done, and why (P9 prerequisites; none is D1-only, all are P6/P9d sequencing).**
+    (1) Moving `ClaudeTokenProxy` and `Translation/` into `HydrangeaPluginClaude` is P9d: it needs the
+    plugin target, and `ClaudeTokenProxy` still logs through the app's `claudeAuthLog`.
+    (2) The per-container proxy lease half of `ApprovalServerRegistry`
+    (`acquireTokenProxy`/`releaseTokenProxy`/`tokenProxyIsActive`) moving to a plugin-side
+    `ClaudeProxyRegistry`, and the plugin binding the proxy's listener at
+    `PreparedWorkspace.relayedSockets`, both wait for the backends to launch through `host.workspaces` (P6,
+    blocked on C1 W5/D5; C1's `HydrangeaWorkspaces` guest contract already carries `relayedSockets`).
+    (3) The Codex and Grok env merges in `SessionController` (API keys, `CODEX_HOME`/`GROK_HOME`) still come
+    from the controller, not `agentEnvironment`. (4) `ClaudeTokenProxy.swift` and the kit needed no change:
+    the plan places the proxy in the Claude plugin, not the kit, so this slice has no kit credential piece.
+  - Tests: SDK `CredentialSecretDefaultTests`; app `CredentialPortContractTests` (secret, blank and missing
+    keys, the Grok bearer, container-env parity with the old merge over every `Preparation`, a translated SKU
+    never consulting the broker, no login secret in any env value, the relay decision over every
+    backend/shared/translated/enabled combination, and the placeholder-never-upstream proofs).
+  - Validation: Linux (scratch container, `--scratch-path hydrangea/.build/a2p8`, `-j 2`) `swift build
+    --build-tests` and `swift test --no-parallel --filter 'PluginKit|HydrangeaRuntime|Policy|Risk|Shell'`
+    pass (204 tests in 41 suites, which includes a sibling's workspace-VM policy suite). Purity 178 hits /
+    8 UNCLASSIFIED with zero under `hydrangea/Plugins` and `HydrangeaRuntime/Policy`; convergence 549 PASS /
+    0 DRIFT, with the protocol-abi fixtures (541 files) byte-identical. macOS VM (a local-disk clone of HEAD
+    with this slice's 20 files overlaid, because a sibling's in-progress `HydrangeaNode` trace edit broke the
+    shared tree; `GIT_CONFIG_COUNT=0`, `-j 2`): root `swift build --build-tests` and
+    `NUCLEIC_CHANNEL=dev swift build --product nucleic-local` build; the filtered `swift test`
+    (`Risk|Shell|RegisteredToolListGolden|CodexMCPArgs|GrokMCPConfig|LeasedClaudeRun|MCPBackendApproval|TokenProxy|Credential|TranslationProxy|NucleicRuntimeHost|IntelligenceTests|ToolSearchOutput`)
+    passes 431 tests in 48 suites, and the targeted run of the touched suites passes 127 tests in 9 suites.
+    `RegisteredToolListGoldenTests` (104 entries, SHA prefix `625b4866bb83f2f9`), `CodexMCPArgsTests`,
+    `GrokMCPConfigTests` and the verdict goldens were not edited and pass byte-for-byte.
+- [ ] P9–P12: not started. Neither `GRDBMetadataStore`'s unknown-backend fallback (P9e) nor
   `SessionController` needed a change for this slice: `SessionController` receives its backend from the
   factory and never constructs one.
 

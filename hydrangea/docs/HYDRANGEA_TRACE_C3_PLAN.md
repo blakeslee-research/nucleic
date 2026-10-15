@@ -1037,6 +1037,67 @@ observable at any moment.
   - TCP fallback works;
   - the binding record precedes the exec's first event;
   - with `capture` off, `resolv.conf` and behavior are unchanged.
+- **[x] Landed 2026-10-15 (uncommitted). Not published: `-nucleic7` waits for the owner.**
+  - **Where a patch lives.** There is no patch file: vminitd is vendored in
+    `hydrangea/third_party/containerization`, and a patch is a numbered entry in `PATCHES.md` plus
+    in-place `[Nucleic vendored patch #22]` edits. #22 lists every file it touches, including
+    `Vminitd.swift`, `LinuxContainer.swift`, `VirtualMachineAgent.swift` and `DNSConfiguration.swift`,
+    which the scope above did not name but the host client needs.
+  - **The UNVERIFIED point in §5.1 is resolved: no `setns`.** Session containers share vminitd's
+    network namespace (the OCI namespaces `LinuxContainer` and `LinuxPod` request are cgroup, ipc,
+    mount, pid and uts), so the shim binds `127.0.0.53:53` directly.
+  - **Wire (additive).** `ConfigureDnsRequest.capture` (`optional bool = 6`) and
+    `GateEventsResponse.resolvers = 2` / `.bindings = 3`. Each record is its own message on the
+    existing `GateEvents` stream, so stream order is production order. A resolver record is
+    `{afterSeq, qname, qtype, cnameChain, addresses, ttlSeconds, rcode}`; a binding record is
+    `{containerID, execID, cgroupID, subjectID}`. No new RPC, so the `.grpc.swift` is untouched. The
+    `.pb.swift` was regenerated with protoc 26.1 and swift-protobuf 1.38.1; the same tooling
+    reproduces the pre-patch file exactly.
+  - **The choice that makes the join exact: `afterSeq`.** The resolver's records and the kernel's
+    use different sequence spaces, and the join compares `answer.sourceSeq < connect.seq`. The guest
+    stamps each resolver record with the highest kernel seq it had already put on the stream, under
+    the lock the pump holds while it forwards a batch. A1's `sourceSeq` for the `resolver`
+    observation is therefore this `afterSeq`, passed through unchanged. A connect that used the
+    answer has a larger seq; one delivered earlier cannot. The residual: an event still in the
+    kernel ring when the answer is emitted is delivered after it and so can join, although it
+    happened first. That is a connect to the same address racing the lookup, and it is bounded by
+    the TTL and `ambiguous`.
+  - **The shim.** `HydrangeaResolverShim.swift`: UDP and TCP on `127.0.0.53:53`, upstreams are the
+    nameservers the host passed. It parses A, AAAA and CNAME answers (compression, loops, cut-off
+    messages) and emits before replying. No upstream answer gives SERVFAIL, recorded as rcode 2. A
+    truncated reply with no usable answers is not recorded; the TCP retry is. `capture` needs a
+    gate-capable kernel and any failure falls back to the plain config; with `capture` unset the
+    shim never starts and `resolv.conf` is byte-identical.
+  - **Bindings.** Emitted when vminitd registers a cgroup, which is between the cgroup's `create()`
+    and the exec's `addProcess(pid)`, so before the exec's first event. A subscriber that connects
+    later is first replayed every registered subject.
+  - **Host client.** Public `GateResolverRecord`, `GateBindingRecord`, `GateStreamRecord`, `DNS.capture`
+    and one new `gateRecords(onRecord:)` on `Vminitd` and `LinuxContainer`. `gateEvents(onBatch:)`
+    is unchanged and never sees a record-only message.
+  - **Node decoder (this task).**
+    - A `resolver` observation feeds a per-container, per-VM-generation `HydrangeaTraceResolverJoin`;
+      a kernel connect then carries `hostname`, `hostnameBasis` and `candidates`. A newer generation
+      retires the previous tables.
+    - An answer remembers the sessions whose step was open when it arrived (`openStepPlacements`);
+      one no connect used within 30 s becomes a `nameResolution` on the timer, filed there. Nothing
+      is stored if no step was open.
+    - A `binding` observation fills a bounded (4,096) cgroup table; events from a bound cgroup carry
+      the additive `subject.execID`, omitted from the encoding when unset, so the frozen fixtures do
+      not change.
+    - Neither observation records an event of its own, and neither counts as ignored any more.
+  - **Tests.** `run-resolver-qemu.sh` (also run by `run-qemu.sh`): 32 checks under QEMU TCG, 17 for
+    the unchanged gate suite. Full `vminitd` builds for aarch64-musl with the patch. Host-side
+    counts are in the report that closed this task.
+  - **What A5 needs beyond the publish.**
+    - Set `capture` on the engine's `DNS` and call `container.gateRecords` instead of
+      `gateEvents`.
+    - Pass a resolver record's `afterSeq` as the observation's `sourceSeq`, and `atMs` from the
+      host's clock when it arrives.
+    - Use each binding to narrow a kernel record's `sessions` to the exec's session (the node does
+      not know the session behind an `execID`); that is what makes `precision: exact` for a shared
+      lock identity.
+    - Feed observations in stream order, and keep a resolver observation ahead of the kernel
+      batch that follows it in the same ingest batch or an earlier one.
 
 ### Wave 2: storage, replication, import, query (pre-C1, SDK, Linux)
 

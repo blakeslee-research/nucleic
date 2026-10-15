@@ -622,6 +622,130 @@ Validation:
   W5 moves or aliases them, and switches the manager from `SandboxEngine` to
   `ContainerWorkspaceEngine` calls.
 
+**As built (W5 and D2 shed steps, 2026-10-15, uncommitted).** Still no file moved and no behaviour
+change intended; the manager was wrapped, not restructured. What W4 and D1 left behind is now an SDK
+type, an SDK port or an app-side alias, so the two moves in the §8.2 rows are renames.
+
+- **Manager (W5).** `ContainerManager` stores `any ContainerWorkspaceEngine` and calls only that
+  protocol. The designated init is `init(engine:naming:policy:delegate:provisioner:gate:spawnTimeouts:)`.
+  The app's `init(engine: any SandboxEngine, onSharedContainerRemoved:)` is unchanged at every call
+  site: it passes `ContainerEngine` natively and wraps any other `SandboxEngine` (the wslc engine,
+  the test fakes) in `SandboxEngineWorkspaceAdapter` (ContainerManager+Product.swift). What each
+  inherited item became:
+  - `HydrangeaGateCoordinator.shared` and the `as? ContainerEngine` gate-transport cast became the
+    SDK port `ContainerGateAttachment.containerStarted(_:physicalName:)`. The app implements it as
+    `NucleicKernelGateAttachment` over its engine (still `kind: .session`). `kernelGateStatus(name:)`
+    moved to the product file over an internal `physicalName(of:)`. Both wait for W3 to become
+    `gateTransport(name:)` plus an injected coordinator.
+  - The `as? ContainerEngine` emergency-lane casts became `as? any ContainerEmergencyLane`, an SDK
+    protocol refining `ContainerWorkspaceEngine` (`emergencyGeneration`, `freshChannelPing`,
+    `requestEmergencyStop`, `waitForEmergencyStop`, `retireEmergencyGeneration`). `ContainerEngine`
+    conforms, and the `#if canImport(Containerization)` legs in the manager are gone. An engine
+    without a lane falls into the old non-Darwin branch.
+  - `SpawnAttemptPhaseTimeoutEvents.shared` became the SDK port `ContainerSpawnTimeoutSource`
+    (`ContainerSpawnTimeoutEvent`, with the phase as a string). The app's `NucleicSpawnTimeoutSource`
+    relays the backend's stream.
+  - The recovery vocabulary (`ContainerEmergencyGeneration`, `ContainerAttachedRunRegistration`,
+    `ContainerRestartOutcome`, `ContainerTurnActivityKind`/`Record`, `ContainerGenerationEvidence`,
+    `FreshChannelPingResult`) and `withCancellingTimeout` moved to
+    `HydrangeaWorkspaces/Container/ContainerRecovery.swift` with their names and fields unchanged.
+    No app twin remains, so the §1.1 name rule needed no prefix.
+  - `MaterializedContainerEntry` is the SDK's `WorkspaceInventoryEntry`, aliased in the app.
+  - The readouts: the manager returns `WorkspaceUsageSample`, `WorkspaceDownloadProgress`,
+    `WorkspaceImageUpdateStatus` and `WorkspaceControlPlaneProbe`, all identical to the app names
+    through D2's aliases. The exit post-mortem is `diagnoseExit(name:) -> WorkspaceExitDiagnosis`.
+    The app's `diagnoseContainerKill(name:)` maps it back in the product file, and the mapping is
+    lossless because both engines report a memory-only sample with CPU 0.
+  - The env-convention `exec(name:workdir:env:argv:uid:gid:)` moved to the product file over the
+    manager's `exec(_:_: WorkspaceExec)`, which owns the shared-container memory cap.
+    `NucleicExecConventions.sandboxArguments(for:)` inverts the conventions for adapted engines,
+    putting the spawn-attempt key back in their env.
+  - `WorkspaceNaming.nucleic` moved to the new ContainerSpecBuilders.swift, which compiles on
+    every platform.
+
+  Still app-named in the manager: `containerHealthLog`, the `os` logger declared in the product
+  file. It waits for the portable logging shim.
+- **Spec reshape (D2).** The SDK `ContainerSpec` stores three new fields in place of
+  `installGitInterceptor`, `installCloudflared`, `controlSocketHostPath` and `proxySocketHostPath`:
+  - `role: WorkspaceClass`, default `.sessionContainer`;
+  - `relayedSockets: [RelayedSocket]`, each a `name` and a `hostPath`;
+  - `extensions: WorkspaceExtensions`, a typed bag whose default values are not stored.
+
+  A relayed socket carries no guest path. The engine pairs each one by name with the guest
+  contract's socket, so the image ABI has one source. One private copy helper replaces the three
+  hand-written copies. Every app builder (SessionController, NucleicPlatformTools, container-spike,
+  the tests) compiles unchanged through ContainerSpecBuilders.swift, whose pieces are:
+  - the legacy init, with a frozen signature (A2's SessionController edits target it);
+  - the four accessors;
+  - the keys `InstallGitInterceptor` and `InstallCloudflared`.
+
+  The legacy init derives `role` from `WorkspaceNaming.containerRole(ofLogicalName:)` (new, SDK):
+  shared control, scratch, else session. Swift resolves a builder that names none of the legacy labels
+  to the SDK init (the overload with fewer defaulted parameters), which gives `.sessionContainer`
+  whatever the name; nothing reads `role` yet. The engine builds the init command's bridge env and
+  `config.sockets` from the relays in contract order, so the bytes are the same.
+- **Engine (D2).** The kernel-pull failure messages are `Configuration.kernelPullHints`
+  (`KernelPullHints`, two closures over the reference): `.generic` is the default and `.nucleic`
+  holds today's bytes, pinned. ContainerEngine.swift and +Rootfs.swift now hold no brand-stem token
+  outside comments. The doc comments that named `NUCLEIC_KERNEL_*` and `.nucleic(...)` are neutral
+  too.
+- **Readout typealiases (D2).** These overloads collapsed: `ContainerResourceSample` =
+  `WorkspaceUsageSample`, `ContainerDownloadProgress` = `WorkspaceDownloadProgress` (the app keeps
+  `label`/`byteDetail` in an extension), `ImageUpdateStatus` = `WorkspaceImageUpdateStatus`,
+  `ContainerEngine.ControlPlaneProbe` = `WorkspaceControlPlaneProbe`, and `SandboxDNSProbe` =
+  `WorkspaceDNSProbe` (the §1.1 table put that one in W5). The LinuxSupport mirrors alias the same
+  types, so Windows (which compiles the real manager) sees one type. One side effect: on Linux and
+  Windows, `ContainerResourceSample` now clamps CPU to 0…100, as Darwin always did.
+  `ContainerKillDiagnosis` stays an app struct, because its full-reading `sample` feeds the app's
+  kill messages; it moved to NucleicWorkspaceProvisioner.swift. The engine's native `diagnoseKill`
+  returns `WorkspaceExitDiagnosis`, and the `SandboxEngine` conformance maps it.
+  `ContainerEngine` now implements `probeDNS` itself, because both protocols default it.
+- **Doc links (D2).** MCPApprovalServer.swift and CommandInterceptor.swift link to
+  `NucleicWorkspaceProvisioner`'s shim sources, `seed(for:)` and `seedRecipeStamp`.
+- **Left for the moves.**
+  - The four guest-ABI statics stay in `HydrangeaRuntime/Workspace/ContainerSpec.swift`. They are
+    still read by `WorkspaceGuestContract.nucleic` and by the backend, control-plane, tool-endpoint
+    and wslc code.
+  - The `SandboxEngine` protocol itself stays, for the wslc engine and the fakes, until N1 and the
+    fake migration.
+  - D5 builds `WorkspaceHost` over these ports.
+
+Validation (W5 and D2):
+- **SDK leg (Linux scratch).** Run against HEAD plus only this slice's files, because sibling slices
+  had test targets mid-edit in the shared tree. HydrangeaWorkspacesTests ran 38 tests in 7 suites:
+  the new `Container recovery ports (C1 W5)` suite, the reshaped spec test, and the extensions and
+  role tests. With HydrangeaRuntimeTests the total is 141 in 23 suites, all passing. Purity is
+  unchanged at 178 / 8 UNCLASSIFIED, with zero hits under the workspace roots. Convergence is 549/0
+  and the protocol-abi corpora are byte-identical.
+- **NucleicCoreTests additions.** `ContainerNamingGoldenTests` gains three tests, with every existing
+  pin left unchanged:
+  - `kernelPullHintsArePinned`;
+  - `legacySpecBuilderDerivesRoleAndRelays`, covering the three naming shapes, the relays, the
+    flags, the physical rename and SDK-init resolution;
+  - `adaptedEnginesSeeTheEnvConventionsBack`.
+- **Darwin: unverified.** The macOS VM was at the host's VM cap for 45 minutes (12 attempts,
+  `VZErrorDomain 6`). The commands to run, from a VM-local copy with `GIT_CONFIG_COUNT=0`,
+  `GIT_SSH_COMMAND` unset and `-j 2`:
+  - the root `swift build --build-tests`;
+  - `NUCLEIC_CHANNEL=dev swift build --product nucleic-local`;
+  - `swift test --skip-build --filter 'Container|Sandbox|Reclamation|NetworkRecovery|Naming|Provision|HydrangeaGateKernelCache|Seam'`.
+
+  The bar is W4/D1's: 193 tests, and only the known
+  `sandboxBuildGuidanceSaysSwiftUnavailableWithoutHostExec` failure. The real-container e2e stays
+  an owner step.
+- **Windows: unverified** (owner hardware). The LinuxSupport aliases keep the real manager's readout
+  types identical there.
+- **Linux app type-check (the `nucleicd` leg, as a stand-in until Darwin runs).**
+  `NUCLEIC_CHANNEL=dev swift build --target NucleicCore` completes, run against HEAD plus this slice.
+  It covers the legacy builder, the LinuxSupport/ControlPanel/SandboxEngine aliases, the provisioner,
+  and SessionController and NucleicPlatformTools through the legacy init. It printed no warnings
+  from these files. HEAD itself does not build NucleicCore on Linux:
+  - `MacVM/MacVMEngine+QuietNotifications.swift` imports `os` unguarded;
+  - `MCP/Client/MCPHTTPTransport.swift` uses `URLSession.bytes`.
+
+  Both were stubbed in the temporary copy only. They are not this slice's, but D5's Linux app leg
+  needs them fixed.
+
 ### 2.3 VM entanglements, by symbol
 
 | Symbol | Port after C1 |
@@ -691,6 +815,45 @@ public protocol MacOSBaseImageHostPort: Sendable {
 - **Vision OCR** (consent and policy grants) and the semantic AX agent stay in the moved code. They
   are Darwin frameworks inside `HydrangeaWorkspacesDarwin`, behind `#if os(macOS)` like the rest.
 
+**As built (M1, 2026-10-15, uncommitted).** The three types live in
+`HydrangeaWorkspaces/VM/MacOSBase/` with these differences from the sketch above:
+
+- `MacOSBaseImageBranding` uses typed nested values instead of dictionaries:
+  `payloadDisplayNames` is `PayloadDisplayNames { profile, rootCertificate, deviceIdentity,
+  management }` and `artifactFileNames` is `ArtifactFileNames { caCertificate, enrollmentProfile,
+  enrollScript, deviceIdentityPKCS12 }`. The capture found four more chosen strings, which became
+  fields: `enrollmentProfileDescription`, `pkcs12FriendlyName` (both PKCS#12 bags, and the label of
+  the keychain item an import creates), `enrollScriptHeader` (the comment line after the shebang),
+  and `packageInstallerHeader` (the plan's `generatedFileHeader`; unused until M2). There are no
+  defaults and no SDK-side value; the app's `MacOSBaseImageBranding.nucleic` lives in the
+  `NucleicMDM` shim.
+- `MacOSBaseImageHostPort` is as sketched, except `guestCredentials()` returns
+  `MacOSBaseGuestCredentials { user, password }` (password required). D3 added
+  `VMGuestCredentials { user, password? }` for the engine at the same time; a later slice (M2 at the
+  latest) unifies the two. `WorkspaceGitCredentials { guestDirectory, files, environment }` carries
+  what `MacVMEngine+GitCredentials` stages today. `MacOSBasePackage { id, name, installScript }` is
+  the installable projection of the app's `MacVMPackage`. `MDMIdentityStore` stores the controller's
+  opaque persisted state (`Data`) keyed by base bundle URL.
+- `MacOSBaseBuildOptions { policyLane (.datastore | .mdm), holdBaseOnMDMFailure,
+  carryForwardAppPaths, carryForwardPackageIDs }`. `linuxBaseBuildDebug*` is not in it: it belongs
+  to the Linux base build, which moves with the engine.
+- The MDM module takes the branding explicitly: `MDMServerController` stores it
+  (`makeFresh(branding:config:now:)`, `init(…, branding:, …)`, `init(persisted:branding:)`,
+  `loadPersistedState(from:branding:)`, `artifactFileNames` instead of the static `Artifact`
+  enum); `MDMConfiguration.generate(branding:port:topicUUID:)`;
+  `MDMCertificateAuthority.generate(branding:)`; `issueDeviceCertificate(fromCSR:fallbackCommonName:)`;
+  `MDMDeviceIdentity.issue(from:branding:)` and `pkcs12(friendlyName:)`;
+  `MDMEnrollmentProfile.make(…, branding:, uuids:)`; `PKCS12.export(…, friendlyName:)`;
+  `MDMProfileSigner.sign(profile:using:branding:)`. `NucleicMDMServer` is `MDMServer`, which takes
+  an `identityLabel` for its TLS identity's import. The persisted `mdm-state.json` format is
+  unchanged, and a loaded base keeps its own persisted server name, port, topic, organization and
+  device name whatever the branding says.
+- The app gains `NucleicMacOSBaseImageHost` (`Sources/NucleicCore/MacVM/`, macOS only): package
+  selection and bundled apps from `MacVMSettings`, `BundleMDMIdentityStore` over each bundle's
+  `mdm-state.json`, `MacOSBaseBuildOptions.nucleicCurrent()`, and closures for the three answers the
+  engine owns today (agent password, host SSH key, managed-git staging) and for `presentVM`. Nothing
+  calls it yet; M2 wires it.
+
 #### 2.3.2 Nucleic keeps producing the same image
 
 A macOS base image is not bit-reproducible: the installer stamps dates and UUIDs, so two builds of
@@ -712,6 +875,35 @@ and the artifact file names.
 - **`hydrangead`** uses neutral branding. Its bases differ from the app's only in the strings above.
   It cannot share a base with an app on the same Mac: the identity stores differ, as the storage
   roots already do.
+
+**As built (M1, 2026-10-15, uncommitted).** The corpus was captured from the unmodified
+`NucleicMDM` sources (a scratch package over them, before the `git mv`) and holds 11 files, about
+16 KB (`README.md` lists them). It differs from the plan in one deliberate way, approved by the
+supervisor:
+
+- **No fixed test CA, and no key material at all.** `hydrangea/` is subtree-synced through gitleaks
+  and trufflehog (`.gitea/workflows/subtree-sync.yml`), so a committed CA private key would trip the
+  scanners on the public repository. The CA is generated fresh at the fixed clock instead, and the
+  outputs that carry key-dependent bytes are normalized before comparison: the CA certificate, the
+  device PKCS#12 and its password become `PLACEHOLDER:` values in the enrollment profile and the
+  persisted-state shape; the trust-settings fingerprint key is replaced; certificates are pinned by
+  subject (text and DER), issuer, validity offsets from the clock, serial length, signature
+  algorithm and extension shape rather than by their DER; the PKCS#12's friendly names are
+  extracted. Every chosen byte is still pinned. Signing needs no determinism today because the
+  enrollment profile is staged unsigned.
+- **Two tests split the check.** The SDK's `MacOSBaseGoldenCorpusTests` (gated directory, so it
+  holds no brand string) renders all MDM files from the corpus's own `branding.json` and compares
+  byte for byte; a second case renders with a neutral branding and finds none of the corpus's brand
+  strings in any output, so no literal survives in the module. The app's `MacOSBaseImageGoldenTests`
+  pins that `MacOSBaseImageBranding.nucleic` encodes to exactly `branding.json`, that the pre-move
+  entry points the app still calls (`MDMServerController.makeFresh()`, `.Artifact.*`,
+  `MDMConfiguration.generate(port:)`) render the corpus bytes, the base stamp
+  (`macOSProvisioningRecipe` 20, `linuxProvisioningRecipe` 3, unchanged) and the common-package
+  catalog. Regeneration is opt-in: `HYDRANGEA_UPDATE_MACOS_BASE_FIXTURES=1` for the SDK files,
+  `NUCLEIC_UPDATE_MACOS_BASE_FIXTURES=1` for the app's (`branding.json`, `base-stamp.json`,
+  `common-packages.json`, and the shared files it checks).
+- **The SDK pins swift-certificates 1.19.3**, the root's version, in `hydrangea/Package.resolved`;
+  the certificate descriptions in `certificates.json` come from that version.
 
 ### 2.4 `AppStore` entanglements, by symbol
 
@@ -1224,13 +1416,13 @@ touch one file, the row names the region, and §8.3 orders them.
 | **W1** ✅ | **The model** (built 2026-10-14; 28 tests in 5 suites in `HydrangeaWorkspacesTests`; the existing runtime and plugin-kit suites pass unchanged through the re-export). The four guest-ABI statics (`controlSocketGuestPath`, `controlBridgePort`, `proxySocketGuestPath`, `proxyBridgePort`) did not move with `ContainerSpec`. They stay in an extension in `HydrangeaRuntime/Workspace/ContainerSpec.swift` because their bytes spell the product (the brand gate). D2 replaces them with `WorkspaceGuestContract`. `HydrangeaWorkspaces` target: the §1.2–§1.8 types and the §1.10 protocols, under the §1.1 name rule. `ContainerSpec`, `ProcessHandle`, `StdinMode` and the four workspace values moved down verbatim. `HydrangeaRuntime` depends on the target and re-exports it. Fakes live in the test target. No app change was needed: A2 P6 had already renamed `agentHome*`, and every name resolves through the re-export | `hydrangea/Sources/HydrangeaWorkspaces/**` (new); `hydrangea/Tests/HydrangeaWorkspacesTests/**` (new); `hydrangea/Package.swift` (the new target, test target and product, plus `runtimeTarget`'s dependency line); `HydrangeaRuntime/Workspace/ContainerSpec.swift` (now the re-export); `HydrangeaRuntime/Process/ProcessHandle.swift` (removed); `HydrangeaRuntime/Process/ProcessSpec.swift` (`StdinMode` only); `HydrangeaRuntime/Host/WorkspaceExec.swift` (the four values only); `HydrangeaRuntime/HydrangeaRuntime.swift` (header comment) | SDK leg (Linux); macOS VM: `swift build --target NucleicCore` green on macOS 27 / Swift 6.4, with no warnings from the new module or the re-export (2026-10-14) | M |
 | **W2** ✅ | **The word gate** (built 2026-10-14). The brand stem covers every `hydrangea/{Sources,Tests}/HydrangeaWorkspace*` directory | `tools/hydrangea-purity/check.py` (`_stems_for` and the root list only) | purity tool: zero new hits; `python3 -m pytest tools/hydrangea-purity` | S |
 | **W2b** | **The import allowlist** (§1.9) | `tools/hydrangea-purity/{check.py,test_check.py,README.md}` | `python3 -m pytest tools/hydrangea-purity`; SDK leg | S |
-| **M1** | **MDM module into the SDK.** Capture the golden corpus first (`hydrangea/fixtures/macos-base/v1/`, the MDM half: CA subjects, enrollment profile, file names, at a fixed clock with a fixed CA). Then `NucleicMDM` → `HydrangeaWorkspacesMDM`: its literals become `MacOSBaseImageBranding` fields and the defaults are removed. `MacOSBaseImageBranding`, `MacOSBaseImageHostPort` and `MacOSBaseBuildOptions` land in `HydrangeaWorkspaces/VM/MacOSBase/`. The app's `NucleicMDM` becomes a shim that re-exports the module and holds `MacOSBaseImageBranding.nucleic` | `hydrangea/Sources/HydrangeaWorkspacesMDM/**`, `hydrangea/Sources/HydrangeaWorkspaces/VM/MacOSBase/**`, `hydrangea/Tests/HydrangeaWorkspacesMDMTests/**`, `hydrangea/fixtures/macos-base/**` (new); `hydrangea/Package.swift` (target only); `Sources/NucleicMDM/**` (reduced to the shim); root `Package.swift` (the `NucleicMDM` target lines only) | SDK leg (the portable MDM tests, golden corpus); macOS VM: `NucleicMDMTests`, `mdm-spike` build | M |
+| **M1** ✅ | **MDM module into the SDK** (built 2026-10-15, uncommitted; as built in §2.3.1 and §2.3.2). The golden corpus (`hydrangea/fixtures/macos-base/v1/`, 11 files and a README, ~16 KB) was captured from the unmodified sources first, with key material normalized rather than a committed test CA. `NucleicMDM` → `HydrangeaWorkspacesMDM` by `git mv` (17 sources, `NucleicMDMServer` → `MDMServer`), every literal now a `MacOSBaseImageBranding` field, defaults removed; its 5 test files moved to `HydrangeaWorkspacesMDMTests` with a neutral test branding, plus `MacOSBaseGoldenCorpusTests`. `MacOSBaseImageBranding`, `MacOSBaseImageHostPort`, `MacOSBaseBuildOptions`, `MacOSBaseGuestCredentials` (unify with D3's `VMGuestCredentials` later), `WorkspaceGitCredentials`, `MacOSBasePackage` and `MDMIdentityStore` are in `HydrangeaWorkspaces/VM/MacOSBase/`. The app's `NucleicMDM` is a one-file shim: it re-exports the module, holds `MacOSBaseImageBranding.nucleic`, keeps the pre-move entry points (`makeFresh()`, `loadPersistedState(from:)`, `.Artifact`, `generate(port:)`, `NucleicMDMServer`), so no app or `mdm-spike` file changed. `NucleicMacOSBaseImageHost` landed ahead of M2. Base stamp unchanged (macOS recipe 20, Linux 3). The root `NucleicMDMTests` target is gone | `hydrangea/Sources/HydrangeaWorkspacesMDM/**`, `hydrangea/Sources/HydrangeaWorkspaces/VM/MacOSBase/**`, `hydrangea/Tests/HydrangeaWorkspacesMDMTests/**`, `hydrangea/fixtures/macos-base/**` (new); `hydrangea/Package.swift` (target, test target, product, `allTargets`, the swift-certificates and swift-asn1 packages); `hydrangea/Package.resolved` (the swift-certificates 1.19.3 pin); `Sources/NucleicMDM/**` (reduced to the shim); `Tests/NucleicMDMTests/**` (moved); `Sources/NucleicCore/MacVM/NucleicMacOSBaseImageHost.swift`, `Tests/NucleicCoreTests/MacOSBaseImageGoldenTests.swift` (new); root `Package.swift` (the `NucleicMDM` target lines only) | SDK leg (Linux, a subset package because a sibling's HydrangeaNode edits break the full bundle): 36 XCTest cases in 7 suites plus 2 golden cases, all pass; purity zero hits in the new directories (already covered by the W2 rule; `check.py` unchanged); convergence 549/0. macOS VM (macOS 27, Swift 6.4, 2026-10-15): root `swift build --build-tests` green; `--filter 'MDM\|BaseImage\|MacOSBase'` 11 tests in 2 suites pass (the 4 `MacOSBaseImageGoldenTests` and 7 MDM cases in `MacVMTests`); `nucleic-local` and `mdm-spike` build; the SDK target builds from the real `hydrangea/Package.swift` (`Crypto` declared Linux/Windows-only like the rest of the package, CryptoKit on Darwin); the MDM tests in a subset package: 43 XCTest cases in 8 suites (including the Darwin-only TLS server and `SecItemImport` PKCS#12 cases) and the 2 golden cases pass. New root warnings: swift-crypto, swift-certificates and swift-asn1 are "not used by any target" (kept to pin the corpus versions). A base build with UAMDM is an owner step: the VM leg cannot nest a macOS guest | M |
 | **W3** | **Gate core into the SDK.** Projection and coordinator move; the app keeps a `static let` coordinator it constructs until D6 removes it. Mode via policy. Waits for C3 A1 (which edits these files) | `HydrangeaWorkspaces/Gate/**` (new); `Sources/NucleicCore/Container/HydrangeaGate{Projection,Coordinator}.swift` (become typealiases plus the app's instance) | SDK leg (the pure projection tests ported); macOS VM: the 19 `HydrangeaGate*` tests | M |
 | **W4** ✅ | **Container policy seams in place** (built 2026-10-14, uncommitted; as built in §2.2). In the app, without moving: `ContainerManager` takes `WorkspaceNaming`, `WorkspacePolicy` and a delegate; cloudflared and `updateAgentCLIs` move into an app extension; `os.Logger` → the portable logging pattern | `Sources/NucleicCore/Container/ContainerManager.swift`; `…/ContainerManager+Product.swift` (new); `Sources/NucleicCore/Project.swift` (only `ContainerServiceSettings`: a policy builder); `Tests/NucleicCoreTests/ContainerNamingGoldenTests.swift` (new) | macOS VM: container suites, the naming golden, real-container e2e | M |
-| **W5** | **Move the container manager.** `ContainerManager` → `ContainerWorkspaceManager` (move and rename); `ContainerControlPlane` → `WorkspaceControlPlane` over the binder; the app conforms `NucleicToolEndpoint` to `WorkspaceEndpointBinder`; `LinuxSupport.swift`'s container stub deleted | `HydrangeaWorkspaces/Container/**`; `Sources/NucleicCore/Container/{ContainerManager,ContainerControlPlane}.swift` (removed/aliased); `Sources/NucleicCore/LinuxSupport.swift` (container half only); `Sources/NucleicCore/Runtime/NucleicToolEndpoint*.swift` (binder conformance only) | SDK leg: fake-engine manager suites ported; macOS VM full; Linux app build (`nucleicd`) | L |
+| **W5** | **Move the container manager.** Shed step built 2026-10-15, uncommitted (as built in §2.2): the manager calls only `ContainerWorkspaceEngine`, and names no app type behind the SDK ports `ContainerEmergencyLane`, `ContainerGateAttachment` and `ContainerSpawnTimeoutSource`, the recovery vocabulary moved to `HydrangeaWorkspaces/Container/ContainerRecovery.swift`, and an app adapter for other `SandboxEngine`s; the move below remains. `ContainerManager` → `ContainerWorkspaceManager` (move and rename); `ContainerControlPlane` → `WorkspaceControlPlane` over the binder; the app conforms `NucleicToolEndpoint` to `WorkspaceEndpointBinder`; `LinuxSupport.swift`'s container stub deleted | `HydrangeaWorkspaces/Container/**`; `Sources/NucleicCore/Container/{ContainerManager,ContainerControlPlane}.swift` (removed/aliased); `Sources/NucleicCore/LinuxSupport.swift` (container half only); `Sources/NucleicCore/Runtime/NucleicToolEndpoint*.swift` (binder conformance only) | SDK leg: fake-engine manager suites ported; macOS VM full; Linux app build (`nucleicd`) | L |
 | **D1** ✅ | **Container engine seams in place** (built 2026-10-14, uncommitted; as built in §2.2). `ContainerEngine(configuration:)` with artifacts, registry credentials, provisioner, guest contract, gate injection, exec attribution and `onPhase`. The app's provisioner holds today's scripts | `Sources/NucleicCore/Container/ContainerEngine{,+Rootfs}.swift`; `…/NucleicWorkspaceProvisioner.swift` (new); `Sources/NucleicCore/Claude/ClaudeCodeBackend.swift` (only `ContainerSpawnPhaseHooks` → `onPhase`); `NucleicApp.swift`/`NucleicHeadless.swift` (engine construction lines only; headless unchanged, it keeps the `ContainerEngine(storageRoot:)` app shim) | macOS VM: container suites; e2e; the seed-recipe pin test (in the naming golden) | L |
-| **D2** | **Move the container engine.** `HydrangeaWorkspacesDarwin` target; engine, process handle, balloon, OCI helper and gate transport move; the SDK path-depends on `third_party/containerization` | `HydrangeaWorkspacesDarwin/Container/**`, `/Gate/**` (new); `hydrangea/Package.swift` (dependency and target); app `Container/*` (removed/aliased) | macOS VM: `swift build` in `hydrangea/` and the app; container suites; e2e. SDK Linux leg still green | M |
-| **D3** | **VM seams in place.** `MacVMEngine`/`MacVMManager` take `WorkspacePolicy`, `WorkspaceArtifacts`, `VMGuestCredentials` and a `VMBaseImageProvisioner`. The engine exposes the narrow `VMBaseMaintenance` surface the base pipeline needs (boot a maintenance instance, exec into it, capture and drive its surface), so M2 can turn the pipeline's `extension MacVMEngine` files into a separate type | `Sources/NucleicCore/MacVM/{MacVMEngine,MacVMEngine+Base,+Readiness,+HostPaths,+ShellDrain,+LinuxBase,+LinuxConfig,+LinuxProvision,+LinuxArtifactCache,MacVMManager,MacVMSpec,MacVMExecChannel,MacVMAgentClient,MacVMBackgroundLog,MacVMSurface}.swift` (no file leaves the app yet); `Sources/NucleicCore/Project.swift` (only `MacVMSettings`: value builders) | macOS VM: `MacVM*` suites; `mac_vm_exec` and `linux_vm_exec` e2e; a Linux guest base rebuild | L |
+| **D2** | **Move the container engine.** Reshape step built 2026-10-15, uncommitted (as built in §2.2): `ContainerSpec` carries `relayedSockets`, `extensions` and `role` (the app's builders unchanged through a legacy init in `Container/ContainerSpecBuilders.swift`), the kernel-pull hints are host-supplied, the readout typealiases collapsed D1's overloads, and the stale doc links are fixed; the engine files hold no brand-stem token outside comments; the move below remains. `HydrangeaWorkspacesDarwin` target; engine, process handle, balloon, OCI helper and gate transport move; the SDK path-depends on `third_party/containerization` | `HydrangeaWorkspacesDarwin/Container/**`, `/Gate/**` (new); `hydrangea/Package.swift` (dependency and target); app `Container/*` (removed/aliased) | macOS VM: `swift build` in `hydrangea/` and the app; container suites; e2e. SDK Linux leg still green | M |
+| **D3** ✅ | **VM seams in place** (built 2026-10-15, uncommitted; narrowed so it shares no file with M1/M2). `MacVMEngine`/`MacVMManager` take `WorkspacePolicy`, `WorkspaceNaming`, `VMGuestCredentials` and a VM delegate; the engine exposes the narrow `VMBaseMaintenance` surface so M2 can turn the pipeline's `extension MacVMEngine` files into a separate type. **As built:** *SDK (additive, `HydrangeaWorkspaces/VM/`):* `VMGuestCredentials` (user, optional password); `VMWorkspaceHostDelegate: WorkspaceHostDelegate` with `rankEvictableVMs(_:)` (a separate protocol so W5 and D3 never edit one file; D5 folds it into `WorkspaceHostDelegate`); `WorkspacePolicy.Capacity.limit(for:)`; `VMBaseMaintenance` (`bootMaintenance`, `awaitMaintenanceReady`, `runMaintenance`, `shutdownMaintenance`, `stopMaintenance`, defaulted `setMaintenanceActivity`) over an opaque `VMMaintenanceHandle`, with `VMMaintenanceBoot` and `VMMaintenanceActivity`. Surface capture and input for the HID bootstrap are not in the protocol yet: M2 adds them with defaults. *Engine (generic half of `MacVMEngine.swift`):* `MacVMEngine(configuration:)`; the nested `Configuration` carries `storageRoot`, a policy provider (read per decision: admission ceilings and queue timeout now come from `policy().capacity`), a guest-credentials provider (unused by the generic half; there for M2) and `activityReason`. `MacVMEngine: VMBaseMaintenance` forwards to `makeConfiguration`, `awaitAgentReady(onInstance:)`, `openExecChannel(instance:)` + `drainLines`, `shutdownBaseGuest` and `MacVMInstance.stop`; maintenance instances are held by handle id. No pipeline file was edited. *Manager:* `MacVMManager(engine:naming:policy:delegate:)`; every per-session name comes from `naming.vm(for:os:)`, the Done-reap grace and fallback idle timeout from the policy; a delegate's ranking is installed on the engine before the first boot or resume (the app passes none and keeps `setEvictionPolicy`). *Product (`MacVM/MacVMManager+Product.swift`, `#if os(macOS)`):* the `macvmLog` logger, `Configuration.nucleic(storageRoot:)` (reason "Nucleic macOS VM running"), `MacVMEngine.init(storageRoot:)` and `defaultStorageRoot()` (`Nucleic/macvms`), `MacVMManager.init(engine:)` and the `vmName`/`linuxVMName` statics as shims over `WorkspaceNaming.nucleic`; no call site changed. *Settings:* `MacVMSettings.workspacePolicy()` = `applyingVMPolicy(to: ContainerServiceSettings.workspacePolicy())`, mapping both VM classes' idle timeout (900 s), `doneReapGraceSeconds`, `[.macOS: maxConcurrentVMs]`, `maxConcurrentTotalVMs`, `vmQueueTimeoutSeconds` and one size (`vmCPUs`, `vmMemoryGiB`, `baseDiskGiB`) for both VM classes; `guestCredentials()`. *Left for D4/M2:* `VMWorkspaceEngine` conformance (needs `VMSpec`→`MacVMSpec` and `WorkspaceExec` mapping), `WorkspaceArtifacts`/`VMBaseImageProvisioner` wiring (the Linux base URLs and prebuilt paths are read by `+LinuxBase`/`+LinuxProvision`, M1's files this wave), the `xyz.blakeslee.nucleic.macvm.` VZ queue label in `MacVMInstance`, and the pipeline's own `MacVMSettings` reads. **Validated:** SDK Linux leg 38 tests in 7 suites (6 new in `WorkspaceVMPolicyTests`); purity 178 hits / 8 unclassified, zero under the workspace roots. macOS VM (macOS 27, Swift 6.4), HEAD plus only the D3 files (the live tree had sibling work in flight: `mdm-spike` vs the M1 move, `HydrangeaNode` vs B6): root `swift build --build-tests` and `NUCLEIC_CHANNEL=dev … nucleic-local` green; `MacVM|VMManager|Naming|QuietNotifications|Seam` 242 tests in 13 suites pass, including `MacVMNamingGoldenTests` 6/6 and `ContainerNamingGoldenTests` | `Sources/NucleicCore/MacVM/{MacVMEngine,MacVMManager}.swift`, `…/MacVMManager+Product.swift` (new); `Sources/NucleicCore/Project.swift` (only `MacVMSettings`); `Tests/NucleicCoreTests/MacVMNamingGoldenTests.swift` (new); `hydrangea/Sources/HydrangeaWorkspaces/VM/{VMHostPorts,VMBaseMaintenance}.swift` (new); `hydrangea/Tests/HydrangeaWorkspacesTests/WorkspaceVMPolicyTests.swift` (new) | macOS VM: `MacVM*` suites, the VM naming golden; `mac_vm_exec`/`linux_vm_exec` e2e and a Linux guest base rebuild are owner steps on a physical Mac (no nested virtualization on the VM leg) | L |
 | **M2** | **Base pipeline seams in place.** Capture the rest of the golden corpus first (provisioner scripts, the package installer, the quiet-notification plist, consent-grant targets). The pipeline files become `MacOSBaseImageBuilder` (implements `VMBaseImageProvisioner` for `.macOS`) over `VMBaseMaintenance`, and read only `MacOSBaseImageBranding`, `MacOSBaseImageHostPort` and `MacOSBaseBuildOptions`. The app gains `NucleicMacOSBaseHost` | `Sources/NucleicCore/MacVM/{MacVMEngine+MDM,+MDMDiagnostics,+MDMPolicyPass,+ConsentGrant,+PolicyGrants,+QuietNotifications,+InstallApps,+InstallPackages,+Computer,+ComputerAgent,+GitCredentials,+Provision,+Provision27,+Reprovision,MacVMPackage}.swift`; `Sources/NucleicCore/MacVM/NucleicMacOSBaseHost.swift` (new) | macOS VM: `MacVM*` suites, golden corpus byte-equal, a full macOS base build and re-enrol on the VM leg or the owner's Mac | L |
 | **M3** | **Move the base pipeline.** M2's files → `HydrangeaWorkspacesDarwin/MacOSBase/`; the app keeps `NucleicMacOSBaseHost` and the branding constant | `hydrangea/Sources/HydrangeaWorkspacesDarwin/MacOSBase/**` (new); M2's app files (removed) | macOS VM full; golden corpus; a base build; `mac_vm_computer` screenshot of a clone | M |
 | **D4** | **Move the VM engine.** Generic VM files → `HydrangeaWorkspacesDarwin/VM/` as `VZWorkspaceEngine`; the VM half of `MacVMManager` → `VMWorkspaceManager`; the surface protocol to the SDK; the app drops its direct Containerization dependency | `HydrangeaWorkspacesDarwin/VM/**`, `HydrangeaWorkspaces/VM/**` (new); `Sources/NucleicCore/MacVM/**` (the moved files removed/aliased); root `Package.swift` (dependency lines only); `LinuxSupport.swift` (VM half) | macOS VM full; e2e including a `mac_vm_computer` screenshot | L |

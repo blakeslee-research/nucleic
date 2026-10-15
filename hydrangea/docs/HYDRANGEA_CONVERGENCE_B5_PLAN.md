@@ -1566,3 +1566,22 @@ mesh, and check that the peer's presence row shows coverage for a running chat.
 - **The index is not streamed (§3.2).** A promoted session's staging area is rebuilt from the last
   snapshot or reset to HEAD. Document this as a known loss in AGENT_RESUSCITATION decision 7's
   list.
+
+---
+
+## 9. B6 (2026-10-15)
+
+B6 took over at the entry points listed in §7's "What B6 picks up". Its plan and as-built record
+is [HYDRANGEA_WARM_STANDBY_B6_PLAN.md](HYDRANGEA_WARM_STANDBY_B6_PLAN.md). What changed in B5's
+surfaces:
+- **Who follows.** §5.4's two sources are now three. The owner's per-session election
+  (`HydrangeaStandbyElector`) names each live session's standby, and the "Standby Mac" pins it.
+  A host follows a lane, and publishes coverage, when the owner's summary names it. B5's
+  "this host is the configured standby" rule remains only for a summary naming nobody.
+- **Relay-only pairs.** §8's "B6 should filter on a direct path" is the election's hard filter.
+  Free disk is covered by the strain gate (`diskCriticallyLow`).
+- **N3 is closed.** Promotion is now a code source: the resuscitator records `.lane` and places
+  the native file from the lane's verified copy.
+- **The wired-path decision** (§8, 2026-10-14) is built as the second-path confirmation.
+  `promotion-from-lane-subsecond` now promotes about 3.3 s after the crash: the relay keeps the
+  dead host's socket, so the 3 s standby debounce decides. Its budget is 4 s.
