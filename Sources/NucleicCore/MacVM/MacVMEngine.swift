@@ -1,15 +1,10 @@
 import Foundation
 import CoreGraphics
+import HydrangeaCore
 import os
 #if arch(arm64)
 import Virtualization
 #endif
-
-/// Engine diagnostics (`log stream --predicate 'subsystem == "com.nucleic" && category == "macvm"'`).
-/// Suspend-to-disk save/restore failures MUST land here: both degrade silently by design (save falls
-/// back to a RAM-pause, restore falls back to a cold boot), so without a log record a discarded
-/// saved state is indistinguishable from a resume that never ran.
-private let macvmLog = Logger(subsystem: "com.nucleic", category: "macvm")
 
 /// In-process **macOS-guest VM runtime** built directly on Apple's `Virtualization` framework — the
 /// Mac-native counterpart to ``ContainerEngine``. Where the container engine boots Linux guests via
@@ -184,6 +179,11 @@ public actor MacVMEngine {
     /// boot failed), or `false` when its own wait deadline elapses. Keyed so a timeout resumes exactly
     /// its own waiter and a normal wake can drain them all. See ``awaitSlotOrTimeout(_:os:)``.
     private var slotWaiters: [UUID: SlotWaiter] = [:]
+    /// Guests booted through ``VMBaseMaintenance`` (outside ``live``), by handle id. A pass owns its
+    /// guest only through the handle, so this map is what keeps the instance alive between calls.
+    #if arch(arm64)
+    private var maintenanceInstances: [UUID: MacVMInstance] = [:]
+    #endif
     /// One parked boot: the OS it is waiting to boot, and how to wake it.
     private struct SlotWaiter {
         let os: GuestOS
@@ -333,8 +333,37 @@ public actor MacVMEngine {
         evictionRanker = ranker
     }
 
-    public init(storageRoot: URL? = nil) {
-        self.storageRoot = storageRoot ?? Self.defaultStorageRoot()
+    /// Everything product-specific the engine reads (C1 D3, hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md
+    /// §2.3). Nested in the engine because it moves with it (D4). The app's value is
+    /// `.nucleic(storageRoot:)` in `MacVMManager+Product.swift`.
+    public struct Configuration: Sendable {
+        /// Clones, bases, restore images and credentials (`WorkspaceArtifacts.vmStorageRoot`).
+        public var storageRoot: URL
+        /// The workspace policy, read at each decision (the admission ceilings, the queue timeout),
+        /// because a host's settings may change while the engine runs.
+        public var policy: @Sendable () -> WorkspacePolicy
+        /// The in-guest account, for the base pipeline (read when a pass needs it).
+        public var guestCredentials: @Sendable () -> VMGuestCredentials
+        /// The App Nap assertion's reason while any guest runs.
+        public var activityReason: String
+
+        public init(
+            storageRoot: URL, policy: @escaping @Sendable () -> WorkspacePolicy,
+            guestCredentials: @escaping @Sendable () -> VMGuestCredentials,
+            activityReason: String
+        ) {
+            self.storageRoot = storageRoot
+            self.policy = policy
+            self.guestCredentials = guestCredentials
+            self.activityReason = activityReason
+        }
+    }
+
+    let configuration: Configuration
+
+    public init(configuration: Configuration) {
+        self.configuration = configuration
+        self.storageRoot = configuration.storageRoot
     }
 
     // MARK: - Capability
@@ -354,14 +383,6 @@ public actor MacVMEngine {
         #else
         return "Running macOS guests requires Apple silicon."
         #endif
-    }
-
-    static func defaultStorageRoot() -> URL {
-        let base = (try? FileManager.default.url(
-            for: .applicationSupportDirectory, in: .userDomainMask,
-            appropriateFor: nil, create: true))
-            ?? URL(fileURLWithPath: NSTemporaryDirectory())
-        return base.appendingPathComponent("Nucleic/macvms", isDirectory: true)
     }
 
     // MARK: - On-disk layout
@@ -444,7 +465,7 @@ public actor MacVMEngine {
             throw MacVMError.concurrencyLimit(admission().bindingLimit(for: spec.os))
         }
         var waited = false
-        let deadline = Date().addingTimeInterval(TimeInterval(MacVMSettings.vmQueueTimeoutSeconds))
+        let deadline = Date().addingTimeInterval(configuration.policy().capacity.queueTimeout)
         while !admission().hasSlot(for: spec.os) {
             // Another call may have booted or joined this exact VM while we were parked — re-honor the
             // dedup/reuse fast paths before consuming a slot for a duplicate of a VM that now exists.
@@ -1245,9 +1266,10 @@ public actor MacVMEngine {
         }
         var waiting: [GuestOS: Int] = [:]
         for waiter in slotWaiters.values { waiting[waiter.os, default: 0] += 1 }
+        let capacity = configuration.policy().capacity
         return MacVMAdmission(
-            totalLimit: MacVMSettings.maxConcurrentTotalVMs,
-            macOSLimit: MacVMSettings.maxConcurrentVMs, occupied: occupied, waiting: waiting)
+            totalLimit: capacity.maxConcurrentVMs,
+            macOSLimit: capacity.limit(for: .macOS), occupied: occupied, waiting: waiting)
     }
 
     /// Guests whose most recent admission had to wait for a slot or was refused one, with the OS
@@ -1501,7 +1523,7 @@ public actor MacVMEngine {
                     .userInitiatedAllowingIdleSystemSleep, .suddenTerminationDisabled,
                     .automaticTerminationDisabled,
                 ],
-                reason: "Nucleic macOS VM running")
+                reason: configuration.activityReason)
         } else if !needed, let activity = backgroundActivity {
             ProcessInfo.processInfo.endActivity(activity)
             backgroundActivity = nil
@@ -1776,6 +1798,87 @@ public actor MacVMEngine {
         octets[0] = (octets[0] & 0xFE) | 0x02
         return octets.map { String(format: "%02x", $0) }.joined(separator: ":")
         #endif
+    }
+}
+
+// MARK: - Base maintenance (C1 D3)
+
+/// The narrow surface the base-image pipeline drives (hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md
+/// §2.3, slice D3). Each method forwards to the primitive the pipeline's `extension MacVMEngine` files
+/// call directly today (`makeConfiguration`, `awaitAgentReady(onInstance:)`, `openExecChannel(instance:)`,
+/// `shutdownBaseGuest`, the instance's own `stop`), so M2 can turn those files into a separate type
+/// over this protocol without a behaviour change.
+extension MacVMEngine: VMBaseMaintenance {
+    public func bootMaintenance(_ request: VMMaintenanceBoot) async throws -> VMMaintenanceHandle {
+        #if arch(arm64)
+        let config = try Self.makeConfiguration(
+            bundle: MacVMBundle(root: request.bundle),
+            os: GuestOS(rawValue: request.guestOS.rawValue) ?? .macOS,
+            cpus: request.cpus, memoryGiB: request.memoryGiB, mac: Self.randomMAC(), mounts: [])
+        let instance = MacVMInstance(configuration: config, label: request.label)
+        try await instance.start()
+        let handle = VMMaintenanceHandle(label: request.label, guestOS: request.guestOS)
+        maintenanceInstances[handle.id] = instance
+        return handle
+        #else
+        throw MacVMError.unavailable(Self.unsupportedReason ?? "requires Apple silicon")
+        #endif
+    }
+
+    public func awaitMaintenanceReady(_ handle: VMMaintenanceHandle, timeout: TimeInterval)
+        async throws
+    {
+        #if arch(arm64)
+        guard let instance = maintenanceInstances[handle.id] else {
+            throw MacVMError.notRunning(handle.label)
+        }
+        try await awaitAgentReady(onInstance: instance, label: handle.label, timeout: timeout)
+        #else
+        throw MacVMError.unavailable(Self.unsupportedReason ?? "requires Apple silicon")
+        #endif
+    }
+
+    /// Stdout and stderr are each capped at 64 KiB (``drainLines(_:cap:)``), as the pipeline's own
+    /// installers read them.
+    public func runMaintenance(
+        _ handle: VMMaintenanceHandle, command: String, workdir: String?, env: [String: String]
+    ) async throws -> (exitCode: Int32, stdout: String, stderr: String) {
+        #if arch(arm64)
+        guard let instance = maintenanceInstances[handle.id] else {
+            throw MacVMError.notRunning(handle.label)
+        }
+        let channel = try await openExecChannel(
+            instance: instance, label: handle.label, workdir: workdir, env: env, remoteBody: command)
+        channel.closeStdin()
+        async let stderrText = Self.drainLines(channel.stderrLines)
+        let stdoutText = await Self.drainLines(channel.stdoutLines)
+        let code = await channel.wait()
+        return (code, stdoutText, await stderrText)
+        #else
+        throw MacVMError.unavailable(Self.unsupportedReason ?? "requires Apple silicon")
+        #endif
+    }
+
+    public func shutdownMaintenance(_ handle: VMMaintenanceHandle) async {
+        #if arch(arm64)
+        guard let instance = maintenanceInstances.removeValue(forKey: handle.id) else { return }
+        await shutdownBaseGuest(instance)
+        #endif
+    }
+
+    public func stopMaintenance(_ handle: VMMaintenanceHandle) async {
+        #if arch(arm64)
+        guard let instance = maintenanceInstances.removeValue(forKey: handle.id) else { return }
+        await instance.stop()
+        #endif
+    }
+
+    public func setMaintenanceActivity(_ activity: VMMaintenanceActivity?) async {
+        baseMaintenance = activity.map {
+            MacVMMaintenanceInfo(
+                name: $0.name, os: GuestOS(rawValue: $0.guestOS.rawValue) ?? .macOS,
+                activity: $0.activity, booting: $0.booting)
+        }
     }
 }
 

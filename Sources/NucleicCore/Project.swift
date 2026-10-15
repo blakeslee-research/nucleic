@@ -1371,6 +1371,42 @@ public enum MacVMSettings {
         ComputerUseVMType(rawValue: defaults.string(forKey: defaultComputerUseVMTypeKey) ?? "")
             ?? .linux
     }
+
+    // MARK: - Workspace policy (C1 D3)
+
+    /// The app's whole `WorkspacePolicy`: ``ContainerServiceSettings/workspacePolicy()`` with the VM
+    /// fields these settings own filled in (hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md §2.3). The
+    /// VM manager and engine read this instead of the store. Built fresh on every call, so a settings
+    /// change reaches the next decision exactly as the direct reads it replaces did.
+    public static func workspacePolicy() -> WorkspacePolicy {
+        applyingVMPolicy(to: ContainerServiceSettings.workspacePolicy())
+    }
+
+    /// `policy` with its VM fields replaced by these settings: the idle timeout of both VM classes,
+    /// the Done reap grace, the concurrent-guest ceilings (the macOS cap per OS, the all-guests cap
+    /// total) and the queue timeout, and one size for both VM classes (macOS and Linux guests read the
+    /// same CPU, memory and disk settings). Container fields are left as they are.
+    public static func applyingVMPolicy(to policy: WorkspacePolicy) -> WorkspacePolicy {
+        var policy = policy
+        let idle = TimeInterval(defaultIdleTimeoutSeconds)
+        policy.lifecycle.idleTimeouts[.macOSVM] = idle
+        policy.lifecycle.idleTimeouts[.linuxVM] = idle
+        policy.lifecycle.doneReapGrace = TimeInterval(doneReapGraceSeconds)
+        policy.capacity = WorkspacePolicy.Capacity(
+            maxConcurrentVMsByOS: [.macOS: maxConcurrentVMs], maxConcurrentVMs: maxConcurrentTotalVMs,
+            queueTimeout: TimeInterval(vmQueueTimeoutSeconds))
+        let size = WorkspacePolicy.Resources.Size(
+            cpus: vmCPUs, memoryGiB: vmMemoryGiB, diskGiB: baseDiskGiB)
+        policy.resources.sizes[.macOSVM] = size
+        policy.resources.sizes[.linuxVM] = size
+        return policy
+    }
+
+    /// The guest account as the SDK's `VMGuestCredentials`: ``sshUser`` and the configured
+    /// ``agentPassword`` (`nil` when unset, in which case the base build generates and keeps one).
+    public static func guestCredentials() -> VMGuestCredentials {
+        VMGuestCredentials(user: sshUser, password: agentPassword)
+    }
 }
 
 /// Hydrangea runner settings (docs/HYDRANGEA_RUNNER.md §7): the **max runners** cap the user sets

@@ -1,0 +1,72 @@
+// Nucleic's values for the VM policy actor and the generic VM engine (C1 D3,
+// hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md §2.3): the session VM names, the settings-backed
+// construction, the storage root, the App Nap reason and the logger. MacVMManager.swift and the
+// generic half of MacVMEngine.swift read none of these directly — they take a `WorkspaceNaming`, a
+// policy, a delegate and an engine configuration — so moving them into the SDK (D4) is a rename, and
+// this file stays in the app. The base-image pipeline's product inputs are M2's.
+//
+// Compiled only where MacVMManager.swift and MacVMEngine.swift are (Package.swift excludes both on
+// Linux and Windows, where LinuxSupport.swift's stub keeps its own statics).
+#if os(macOS)
+import Foundation
+import HydrangeaCore
+import os
+
+/// Engine diagnostics (`log stream --predicate 'subsystem == "com.nucleic" && category == "macvm"'`).
+/// Suspend-to-disk save/restore failures MUST land here: both degrade silently by design (save falls
+/// back to a RAM-pause, restore falls back to a cold boot), so without a log record a discarded
+/// saved state is indistinguishable from a resume that never ran.
+let macvmLog = Logger(subsystem: "com.nucleic", category: "macvm")
+
+extension MacVMEngine.Configuration {
+    /// The app's engine configuration: clones under `storageRoot`, the settings-backed policy and
+    /// guest account (both read live), and the App Nap reason the app has always used.
+    public static func nucleic(storageRoot: URL) -> MacVMEngine.Configuration {
+        MacVMEngine.Configuration(
+            storageRoot: storageRoot, policy: { MacVMSettings.workspacePolicy() },
+            guestCredentials: { MacVMSettings.guestCredentials() },
+            activityReason: "Nucleic macOS VM running")
+    }
+}
+
+extension MacVMEngine {
+    /// The app's engine (unchanged call sites: the app entry, headless, `macvm-spike`, tests). A
+    /// `nil` root uses ``defaultStorageRoot()``.
+    public init(storageRoot: URL? = nil) {
+        self.init(configuration: .nucleic(storageRoot: storageRoot ?? Self.defaultStorageRoot()))
+    }
+
+    /// `~/Library/Application Support/Nucleic/macvms`, the store every earlier build used.
+    static func defaultStorageRoot() -> URL {
+        let base = (try? FileManager.default.url(
+            for: .applicationSupportDirectory, in: .userDomainMask,
+            appropriateFor: nil, create: true))
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        return base.appendingPathComponent("Nucleic/macvms", isDirectory: true)
+    }
+}
+
+extension MacVMManager {
+    /// The app's manager: Nucleic's naming and the settings-backed policy, read live. No delegate:
+    /// `AppStore` wires the eviction ranking with ``setEvictionPolicy(_:)`` once it exists.
+    public init(engine: MacVMEngine = MacVMEngine()) {
+        self.init(engine: engine, naming: .nucleic, policy: { MacVMSettings.workspacePolicy() })
+    }
+
+    // MARK: - Names (app shims over `WorkspaceNaming.nucleic`)
+
+    /// Stable macOS-VM name for a session — the `nucleic-mac-<short>` sibling of a container's
+    /// `nucleic-<short>`. Lowercased (matches the container/disk-GC convention) and carrying the same
+    /// per-channel suffix as containers so several installed Nucleic builds don't collide on the shared
+    /// on-disk clone store.
+    public nonisolated static func vmName(for session: SessionID) -> String {
+        WorkspaceNaming.nucleic.vm(for: session, os: .macOS)
+    }
+
+    /// Stable **Linux**-VM name for a session — the `nucleic-lin-<short>` sibling of ``vmName(for:)``.
+    /// A distinct prefix so a session's Linux and macOS clones never collide on the shared clone store.
+    public nonisolated static func linuxVMName(for session: SessionID) -> String {
+        WorkspaceNaming.nucleic.vm(for: session, os: .linux)
+    }
+}
+#endif
