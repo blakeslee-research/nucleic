@@ -144,20 +144,27 @@ public enum NucleicHeadless {
             runtimeHost: runtimeHost
         ) { session in
             switch session.backend {
-            case .codex:
-                return CodexAppServerBackend(
-                    containerManager: containerManager,
-                    macVMManager: macVMManager,
-                    conflictCoordinator: conflictCoordinator,
-                    approvalServerRegistry: approvalServerRegistry,
-                    host: runtimeHost)
-            case .codexExec:
-                return CodexExecBackend(
-                    containerManager: containerManager,
-                    macVMManager: macVMManager,
-                    conflictCoordinator: conflictCoordinator,
-                    approvalServerRegistry: approvalServerRegistry,
-                    host: runtimeHost)
+            case .codex, .codexExec:
+                // Resolved through the backend registry under the Codex plugin (A2 P9a). The
+                // backends still construct here; a miss falls back to the same constructors.
+                let codex: NucleicBackendRegistry.Factory = { id in
+                    if id == .codexExec {
+                        return CodexExecBackend(
+                            containerManager: containerManager,
+                            macVMManager: macVMManager,
+                            conflictCoordinator: conflictCoordinator,
+                            approvalServerRegistry: approvalServerRegistry,
+                            host: runtimeHost)
+                    }
+                    return CodexAppServerBackend(
+                        containerManager: containerManager,
+                        macVMManager: macVMManager,
+                        conflictCoordinator: conflictCoordinator,
+                        approvalServerRegistry: approvalServerRegistry,
+                        host: runtimeHost)
+                }
+                return NucleicBackendRegistry.linked(codex: codex)
+                    .makeBackend(session.backend, fallback: codex)
             case .claudeCode:
                 return ClaudeCodeBackend(
                     configuration: .init(closeStdinAfterPrompt: true),

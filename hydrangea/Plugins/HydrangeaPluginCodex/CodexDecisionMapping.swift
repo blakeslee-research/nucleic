@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaProtocol
 
 /// `Decision` → Codex app-server approval reply mapping (ADAPTERS §2.4,
 /// BACKEND_PROTOCOL §4.1). Codex answers approvals as JSON-RPC server→client

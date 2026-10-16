@@ -167,27 +167,36 @@ struct NucleicApp: App {
                 runtimeHost: runtimeHost
             ) { session in
                 switch session.backend {
-                case .codex:
-                    // Codex app-server backend: interactive approvals over JSON-RPC (ADAPTERS §2).
-                    // Joins the lock/arbitration system via the conflict coordinator (file-change
-                    // approvals acquire locks; the interceptor releases on merge); execs in its
-                    // control container and receives the same platform MCP tools as Claude.
-                    return CodexAppServerBackend(
-                        containerManager: containerManager,
-                        macVMManager: macVMManager,
-                        conflictCoordinator: conflictCoordinator,
-                        approvalServerRegistry: approvalServerRegistry,
-                        host: runtimeHost)
-                case .codexExec:
-                    // Unattended Codex (codex exec --json), fail-closed (ADAPTERS §3). Execs in its
-                    // control container on the vsock control-plane path; `--ask-for-approval never`
-                    // means no acquire seam, so it joins the lock system on observe/release only.
-                    return CodexExecBackend(
-                        containerManager: containerManager,
-                        macVMManager: macVMManager,
-                        conflictCoordinator: conflictCoordinator,
-                        approvalServerRegistry: approvalServerRegistry,
-                        host: runtimeHost)
+                case .codex, .codexExec:
+                    // Resolved through the backend registry under the Codex plugin (A2 P9a). The
+                    // backends still construct here; a miss falls back to the same constructors.
+                    let codex: NucleicBackendRegistry.Factory = { id in
+                        if id == .codexExec {
+                            // Unattended Codex (codex exec --json), fail-closed (ADAPTERS §3). Execs
+                            // in its control container on the vsock control-plane path;
+                            // `--ask-for-approval never` means no acquire seam, so it joins the lock
+                            // system on observe/release only.
+                            return CodexExecBackend(
+                                containerManager: containerManager,
+                                macVMManager: macVMManager,
+                                conflictCoordinator: conflictCoordinator,
+                                approvalServerRegistry: approvalServerRegistry,
+                                host: runtimeHost)
+                        }
+                        // Codex app-server backend: interactive approvals over JSON-RPC (ADAPTERS
+                        // §2). Joins the lock/arbitration system via the conflict coordinator
+                        // (file-change approvals acquire locks; the interceptor releases on merge);
+                        // execs in its control container and receives the same platform MCP tools
+                        // as Claude.
+                        return CodexAppServerBackend(
+                            containerManager: containerManager,
+                            macVMManager: macVMManager,
+                            conflictCoordinator: conflictCoordinator,
+                            approvalServerRegistry: approvalServerRegistry,
+                            host: runtimeHost)
+                    }
+                    return NucleicBackendRegistry.linked(codex: codex)
+                        .makeBackend(session.backend, fallback: codex)
                 case .claudeCode:
                     // Each chat turn is a single-shot run (stdin closed), with follow-ups
                     // resumed via --resume. This is the only reliable way to use the

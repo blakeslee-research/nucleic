@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaProtocol
 
 /// Translates `codex app-server` JSON-RPC notifications into normalized event kinds
 /// (ADAPTERS §2.5). Lenient by contract: anything unrecognized becomes `.raw`, never a
@@ -205,7 +206,7 @@ public final class CodexAppServerDecoder {
     /// (only the item id), and `decodeFileChange` surfaces paths only at `completed` (after apply),
     /// so the backend captures them here from the item lifecycle (`item/started`·`updated`·
     /// `completed`, each carrying `changes[].path`). Returns nil for non-fileChange notifications.
-    static func fileChangeItemPaths(method: String, params: JSONValue) -> (id: String, paths: [String])? {
+    public static func fileChangeItemPaths(method: String, params: JSONValue) -> (id: String, paths: [String])? {
         guard method == "item/started" || method == "item/updated" || method == "item/completed"
         else { return nil }
         let item = params["item"] ?? .null

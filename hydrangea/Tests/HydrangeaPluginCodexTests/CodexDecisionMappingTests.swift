@@ -1,6 +1,9 @@
 import Testing
 
-@testable import NucleicCore
+import HydrangeaProtocol
+import HydrangeaRuntime
+
+@testable import HydrangeaPluginCodex
 
 /// `Decision` → Codex app-server approval reply (ADAPTERS §2.4). The review-decision
 /// enum (`accept`/`acceptForSession`/`decline`/`cancel`) is source-confirmed.

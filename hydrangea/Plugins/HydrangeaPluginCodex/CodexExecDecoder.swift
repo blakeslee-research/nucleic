@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaProtocol
 
 /// Translates `codex exec --json` stdout lines into normalized event kinds (ADAPTERS §3).
 /// This is the **unattended** surface and is a *distinct schema* from the app-server

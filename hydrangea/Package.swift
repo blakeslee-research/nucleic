@@ -254,6 +254,20 @@ let pluginKitTarget: Target = .target(
     ],
     path: "Plugins/HydrangeaPluginKit")
 
+// The Codex agent plugin (A2 P9a): the app-server and `codex exec` decoders, decision mapping, step
+// boundary and gate-ownership overrides; the two backends follow once their host types leave. Its
+// one dependency beyond the plugin trio is swift-crypto off Apple platforms, for the step boundary's
+// rollout SHA-256 (CryptoKit on Apple), declared with the same condition as the SDK targets above.
+let pluginCodexTarget: Target = .target(
+    name: "HydrangeaPluginCodex",
+    dependencies: [
+        "HydrangeaPluginKit", "HydrangeaRuntime", "HydrangeaProtocol",
+        .product(
+            name: "Crypto", package: "swift-crypto",
+            condition: .when(platforms: [.linux, .windows])),
+    ],
+    path: "Plugins/HydrangeaPluginCodex")
+
 // Shared test fixtures — in-memory channels, listeners and dialers, a scriptable host bridge,
 // polling — for the SDK's own test targets and the embedding monorepo's app tests. Test-only: no
 // production target may depend on it.
@@ -279,6 +293,18 @@ let pluginKitTestsTarget: Target = .testTarget(
         "HydrangeaPluginKit", "HydrangeaRuntime", "HydrangeaProtocol", "HydrangeaTestSupport",
     ],
     path: "Tests/HydrangeaPluginKitTests")
+
+let pluginCodexTestsTarget: Target = .testTarget(
+    name: "HydrangeaPluginCodexTests",
+    dependencies: [
+        "HydrangeaPluginCodex", "HydrangeaPluginKit", "HydrangeaRuntime", "HydrangeaProtocol",
+        .product(
+            name: "Crypto", package: "swift-crypto",
+            condition: .when(platforms: [.linux, .windows])),
+    ],
+    path: "Tests/HydrangeaPluginCodexTests",
+    // The captured wire transcripts the decoder tests replay, read through #filePath.
+    exclude: ["Fixtures"])
 
 let protocolTestsTarget: Target = .testTarget(
     name: "HydrangeaProtocolTests",
@@ -420,9 +446,11 @@ let allProducts: [Product] = [
     .library(name: "HydrangeaWorkspacesMDM", targets: ["HydrangeaWorkspacesMDM"]),
     .library(name: "HydrangeaWorkspacesLinux", targets: ["HydrangeaWorkspacesLinux"]),
     .library(name: "HydrangeaPluginKit", targets: ["HydrangeaPluginKit"]),
+    .library(name: "HydrangeaPluginCodex", targets: ["HydrangeaPluginCodex"]),
     .library(name: "HydrangeaHostSensing", targets: ["HydrangeaHostSensing"]),
     .library(name: "HydrangeaToolServer", targets: ["HydrangeaToolServer"]),
     .library(name: "HydrangeadCore", targets: ["HydrangeadCore"]),
+    .library(name: "HydrangeadControl", targets: ["HydrangeadControl"]),
     .executable(name: "hydrangead", targets: ["hydrangead"]),
     // Test-only fixtures (see `testSupportTarget`); never linked by a production target.
     .library(name: "HydrangeaTestSupport", targets: ["HydrangeaTestSupport"]),
@@ -447,6 +475,7 @@ let allTargets: [Target] = [
     workspacesMDMTarget,
     workspacesLinuxTarget,
     pluginKitTarget,
+    pluginCodexTarget,
     hostSensingTarget,
     testSupportTarget,
     protocolTestsTarget,
@@ -466,12 +495,15 @@ let allTargets: [Target] = [
     workspacesMDMTestsTarget,
     workspacesLinuxTestsTarget,
     pluginKitTestsTarget,
+    pluginCodexTestsTarget,
     hostSensingTestsTarget,
     toolServerTarget,
     toolServerTestsTarget,
     hydrangeadCoreTarget,
     hydrangeadCoreTestsTarget,
     hydrangeadTarget,
+    hydrangeadControlTarget,
+    hydrangeadControlTestsTarget,
 ] + (tailscaleKitAvailable
     ? [.binaryTarget(
         name: "TailscaleKit",

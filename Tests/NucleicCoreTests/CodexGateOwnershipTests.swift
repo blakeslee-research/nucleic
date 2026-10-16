@@ -6,11 +6,9 @@ import Testing
 /// gates Nucleic already owns. Codex's guardian is stable and ON by default and assesses
 /// `mcp_tool_call`, so a containerized run's `host_exec`/VM/`linux_container` calls came back as a
 /// bare failed item — no result, no reason — which the model reported as not being "authorized".
+/// The plugin's own overrides are pinned in HydrangeaPluginCodexTests; these pin Nucleic's spellings
+/// (the app-side adapters in CodexGateOwnership+Nucleic.swift).
 @Suite struct CodexGateOwnershipTests {
-    @Test func launchArgsDisableCodexReviewLayer() {
-        #expect(CodexGateOwnership.launchArgs == ["-c", "features.guardian_approval=false"])
-    }
-
     /// The `nucleic` server must be pre-approved and effectively unbounded: approval waits and
     /// host/VM/container calls may legitimately run beyond Codex's default MCP tool timeout.
     @Test func nucleicServerIsPreApprovedUnboundedAndPointedAtTheControlBridge() {

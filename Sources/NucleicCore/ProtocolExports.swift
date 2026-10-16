@@ -13,3 +13,6 @@
 // connection and the control-socket listener moved there. Re-exported so NucleicCore's backends, the
 // token proxy and the approval server compile unchanged; dropped in P9e with the plugin re-exports.
 @_exported import HydrangeaPluginKit
+// The Codex plugin (A2 P9a): its decoders, decision mapping, step boundary and gate overrides moved
+// there while the two backends stay here. Temporary, like the kit's; dropped in P9e.
+@_exported import HydrangeaPluginCodex

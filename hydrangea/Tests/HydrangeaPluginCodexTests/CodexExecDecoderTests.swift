@@ -1,7 +1,10 @@
 import Foundation
 import Testing
 
-@testable import NucleicCore
+import HydrangeaProtocol
+import HydrangeaRuntime
+
+@testable import HydrangeaPluginCodex
 
 /// `CodexExecDecoder`: the `codex exec --json` snake_case/dotted surface (ADAPTERS §3), a
 /// distinct schema from the app-server. The simple-turn case replays a real codex-cli 0.141.0
@@ -14,9 +17,9 @@ import Testing
     private func tags(_ d: [CodexExecDecoder.Decoded]) -> [String] { d.map(\.kind.tag) }
 
     @Test func realSimpleTurnCapture() throws {
-        let repoRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let fixture = repoRoot.appendingPathComponent("fixtures/codex-exec/0.141.0/01-simple-turn.jsonl")
+        // A copy of the monorepo's fixtures/codex-exec capture, kept beside the test (Fixtures/).
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/codex-exec/0.141.0/01-simple-turn.jsonl")
         let out = decodeLines(try String(contentsOf: fixture, encoding: .utf8))
 
         #expect(tags(out) == ["sessionStarted", "assistantText", "usage", "turnCompleted"])
@@ -49,7 +52,7 @@ import Testing
     /// the model had nothing to report but that it wasn't "authorized". Keep the reason legible.
     @Test func rejectedMCPToolCallSurfacesCodexsReasonNotAnEmptyError() {
         let out = decodeLines("""
-            {"type":"item.completed","item":{"id":"m1","type":"mcp_tool_call","server":"nucleic","tool":"mac_vm_exec","status":"failed","error":"MCP tool call blocked by app configuration"}}
+            {"type":"item.completed","item":{"id":"m1","type":"mcp_tool_call","server":"host","tool":"mac_vm_exec","status":"failed","error":"MCP tool call blocked by app configuration"}}
             """)
         #expect(tags(out) == ["toolCallStarted", "toolCallCompleted", "toolResult"])
         guard case .toolResult(let result) = out[2].kind else {
@@ -63,7 +66,7 @@ import Testing
     /// A successful call still prefers `result` — the error fallback must not shadow it.
     @Test func succeededMCPToolCallKeepsItsResult() {
         let out = decodeLines("""
-            {"type":"item.completed","item":{"id":"m2","type":"mcp_tool_call","server":"nucleic","tool":"mac_vm_exec","status":"completed","result":"ok"}}
+            {"type":"item.completed","item":{"id":"m2","type":"mcp_tool_call","server":"host","tool":"mac_vm_exec","status":"completed","result":"ok"}}
             """)
         guard case .toolResult(let result) = out[2].kind else {
             Issue.record("not toolResult")

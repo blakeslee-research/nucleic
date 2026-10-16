@@ -1,4 +1,7 @@
 import Foundation
+import HydrangeaPluginKit
+import HydrangeaProtocol
+import HydrangeaRuntime
 
 #if canImport(CryptoKit)
 import CryptoKit
@@ -27,19 +30,19 @@ import Crypto
 /// is shared with the host); otherwise no `stepCompleted` is ever durable here and a pause never
 /// lands. Behind `CodexAppServerBackend.Configuration.stepBoundaries` (default off) until B2's
 /// real-CLI end-to-end. Verified against `verifiedCLIVersion` with a scripted model (F4 §0).
-enum CodexStepBoundary {
+public enum CodexStepBoundary {
     /// The codex-cli build the F4 spike verified the rollout ordering against.
-    static let verifiedCLIVersion = "0.161.0"
+    public static let verifiedCLIVersion = "0.161.0"
     /// How often the rollout tail is polled. The record lands a few ms after `item/completed`.
-    static let pollInterval: Duration = .milliseconds(20)
+    public static let pollInterval: Duration = .milliseconds(20)
 
     /// The item types that are tool calls (and so steps).
-    static let toolItemTypes: Set<String> = ["commandExecution", "fileChange", "mcpToolCall"]
+    public static let toolItemTypes: Set<String> = ["commandExecution", "fileChange", "mcpToolCall"]
     /// Rollout `response_item` payload types that are a call's durable output.
-    static let outputPayloadTypes: Set<String> = ["function_call_output", "custom_tool_call_output"]
+    public static let outputPayloadTypes: Set<String> = ["function_call_output", "custom_tool_call_output"]
 
     /// The `call_id` of a rollout line that is a tool call's output record; nil otherwise.
-    static func outputCallID(inRolloutLine line: String) -> String? {
+    public static func outputCallID(inRolloutLine line: String) -> String? {
         guard line.contains("_output"), let root = try? JSONValue(parsing: line),
             root["type"]?.stringValue == "response_item",
             let payload = root["payload"],
@@ -49,14 +52,14 @@ enum CodexStepBoundary {
     }
 
     /// `sessions/YYYY/MM/DD/rollout-….jsonl`: the part of the rollout path under `CODEX_HOME`.
-    static func relativeRolloutPath(_ absolute: String?) -> String? {
+    public static func relativeRolloutPath(_ absolute: String?) -> String? {
         guard let absolute, let range = absolute.range(of: "/sessions/", options: .backwards)
         else { return nil }
         return "sessions/" + absolute[range.upperBound...]
     }
 
     /// The SHA-256 of a file's first `length` bytes, if this process can read that many.
-    static func prefixSHA256(path: String, length: UInt64) -> String? {
+    public static func prefixSHA256(path: String, length: UInt64) -> String? {
         guard let data = FileManager.default.contents(atPath: path), UInt64(data.count) >= length
         else { return nil }
         return SHA256.hash(data: data.prefix(Int(length))).map { String(format: "%02x", $0) }
@@ -66,13 +69,13 @@ enum CodexStepBoundary {
     /// Splits appended rollout bytes into complete lines, each with the file offset just past it.
     /// A trailing partial line is held until its newline arrives (a torn last line is never a
     /// boundary).
-    struct LineReader: Sendable {
-        private(set) var offset: UInt64
+    public struct LineReader: Sendable {
+        public private(set) var offset: UInt64
         private var pending = Data()
 
-        init(startingAt offset: UInt64) { self.offset = offset }
+        public init(startingAt offset: UInt64) { self.offset = offset }
 
-        mutating func consume(_ chunk: Data) -> [(line: String, endOffset: UInt64)] {
+        public mutating func consume(_ chunk: Data) -> [(line: String, endOffset: UInt64)] {
             pending.append(chunk)
             var out: [(String, UInt64)] = []
             while let newline = pending.firstIndex(of: 0x0A) {
@@ -98,19 +101,19 @@ enum CodexStepBoundary {
     /// - `cwd` is passed to `thread/resume` only when the worktree moved: Codex then appends an
     ///   `<environment_context>` for the new cwd and runs later calls there. Absolute paths the
     ///   model already wrote into earlier calls are history and stay as recorded.
-    struct ResumePlan: Sendable, Equatable {
-        let threadID: String
+    public struct ResumePlan: Sendable, Equatable {
+        public let threadID: String
         /// The call whose output the pause landed after.
-        let callID: String
+        public let callID: String
         /// Steps already durable in the turn; the first resumed tool call is step `stepIndex`.
-        let stepIndex: Int
-        let sourceWorktree: String
-        let destinationWorktree: String
+        public let stepIndex: Int
+        public let sourceWorktree: String
+        public let destinationWorktree: String
         /// The rollout as this host sees it, when it could be located and checked.
-        let rolloutPath: String?
+        public let rolloutPath: String?
 
         /// The `cwd` for `thread/resume`; nil keeps the thread's recorded one.
-        var resumeCWD: String? {
+        public var resumeCWD: String? {
             sourceWorktree == destinationWorktree ? nil : destinationWorktree
         }
     }
@@ -121,7 +124,7 @@ enum CodexStepBoundary {
     /// ship is a typed error rather than a Codex `no rollout found` or a silent "aborted" call.
     /// Bytes past `byteLength` are tolerated; shipping exactly `byteLength` is the sender's job
     /// (a call that started after the boundary would resume as `"aborted"`).
-    static func resumePlan(
+    public static func resumePlan(
         checkpoint: AgentStepCheckpoint, spec: ResumeSpec, rolloutPath: String?
     ) throws -> ResumePlan {
         guard checkpoint.backend == .codex else {
@@ -170,7 +173,7 @@ enum CodexStepBoundary {
     /// Where the checkpoint's rollout is on this host: `<CODEX_HOME>/<relativePath>`, with
     /// `CODEX_HOME` from the container's env, else this process's (host runs), else `~/.codex`.
     /// Nil when the checkpoint has no relative path or a containerized run names no home.
-    static func localRolloutPath(
+    public static func localRolloutPath(
         checkpoint: AgentStepCheckpoint, spec: ResumeSpec,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> String? {
@@ -194,31 +197,31 @@ enum CodexStepBoundary {
 
     /// The per-run step state machine. Pure: the backend feeds it notifications and rollout lines
     /// and emits what it returns.
-    struct Tracker: Sendable {
+    public struct Tracker: Sendable {
         private struct Step: Sendable {
             let index: Int
             let itemID: String
             let name: String
         }
-        private(set) var completedSteps = 0
+        public private(set) var completedSteps = 0
         private var nextIndex = 0
         private var open: [Step] = []
         /// Set by `pauseAtNextStep()`; the next durable output is where the run parks.
-        var pauseArmed = false
+        public var pauseArmed = false
         /// The call whose durable output the run parked after, with the rollout length then.
-        private(set) var parkedAfter: (callID: String, rolloutLength: UInt64)?
+        public private(set) var parkedAfter: (callID: String, rolloutLength: UInt64)?
 
-        init() {}
+        public init() {}
 
         /// A resumed turn (A5): `completedSteps` calls are already durable, so the next tool
         /// item continues the numbering.
-        init(resumingAfter completedSteps: Int) {
+        public init(resumingAfter completedSteps: Int) {
             self.completedSteps = completedSteps
             self.nextIndex = completedSteps
         }
 
         /// A JSON-RPC notification: `item/started` for a tool item opens a step.
-        mutating func notification(method: String, params: JSONValue) -> [AgentEvent.Kind] {
+        public mutating func notification(method: String, params: JSONValue) -> [AgentEvent.Kind] {
             guard method == "item/started", let item = params["item"],
                 let type = item["type"]?.stringValue, CodexStepBoundary.toolItemTypes.contains(type)
             else { return [] }
@@ -235,7 +238,7 @@ enum CodexStepBoundary {
         /// One complete rollout line ending at `endOffset`. An output record closes the step with
         /// the same id (codex uses the call id as the item id), else the oldest open one. Returns
         /// `parked == true` when a pause was armed and this record is where it lands.
-        mutating func rolloutLine(_ line: String, endOffset: UInt64)
+        public mutating func rolloutLine(_ line: String, endOffset: UInt64)
             -> (events: [AgentEvent.Kind], parked: Bool)
         {
             guard let callID = CodexStepBoundary.outputCallID(inRolloutLine: line),
@@ -255,7 +258,7 @@ enum CodexStepBoundary {
         }
 
         /// The checkpoint for a run parked after a durable output. Nil until one has landed.
-        func checkpoint(
+        public func checkpoint(
             sessionID: SessionID, threadID: String, turnID: String?, rolloutPath: String?,
             run: RunSpec, createdAt: Date
         ) -> AgentStepCheckpoint? {

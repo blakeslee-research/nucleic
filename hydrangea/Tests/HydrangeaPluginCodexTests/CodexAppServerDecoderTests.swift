@@ -1,7 +1,10 @@
 import Foundation
 import Testing
 
-@testable import NucleicCore
+import HydrangeaProtocol
+import HydrangeaRuntime
+
+@testable import HydrangeaPluginCodex
 
 /// `CodexAppServerDecoder`: app-server notifications → normalized `AgentEvent` kinds
 /// (ADAPTERS §2.5). Inputs here are **source-shaped synthetic** payloads built from the
@@ -173,12 +176,11 @@ import Testing
     /// Locks the byte-level wire layout against drift (ADAPTERS §4); the fixture was captured
     /// live, so this is golden, not synthetic.
     @Test func realCaptureDecodesToExpectedEvents() throws {
-        let repoRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()  // NucleicCoreTests
-            .deletingLastPathComponent()  // Tests
-            .deletingLastPathComponent()  // repo root
-        let fixture = repoRoot
-            .appendingPathComponent("fixtures/codex-appserver/0.141.0/01-simple-turn.jsonl")
+        // A copy of the monorepo's fixtures/codex-appserver capture, kept beside the test so the SDK
+        // package runs it on its own (the target excludes Fixtures/ from its sources).
+        let fixture = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()  // HydrangeaPluginCodexTests
+            .appendingPathComponent("Fixtures/codex-appserver/0.141.0/01-simple-turn.jsonl")
         let content = try String(contentsOf: fixture, encoding: .utf8)
 
         let decoder = CodexAppServerDecoder()
