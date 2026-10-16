@@ -1,8 +1,8 @@
 # Hydrangea B5: Live state streaming (LiveProjectConvergence phases 2–5 in the SDK)
 
-Status: **waves 1–3 landed; wave 4's B6-facing slice landed, uncommitted, 2026-10-14** (§7, "Wave
-1 as built" through "Wave 4 as built"). Still open: L1 (phase 4), root lanes in the app, A2's
-rolling checkpoints and picker, A3 and DOC (§7, "Still open after wave 4"). It is the
+Status: **waves 1–5 landed, uncommitted, 2026-10-16** (§7, "Wave 1 as built" through "Wave 5 as
+built": L1, root lanes in the app and rolling checkpoints closed in wave 5). Still open: the
+Standby Mac picker, A3 and DOC (§7, "Still open after wave 5"). It is the
 implementation plan for item B5 of
 [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md):
 
@@ -1216,7 +1216,8 @@ they are one line each: the owner's `standbyDeviceID` stamp and the lane-first w
   - App: `wireSummary` stamps `standbyDeviceID` from the Standby Mac (nil when unset, this Mac,
     or the session moved away); `sessionWorktree` passes the same value, and `standbyCandidates`
     the summary's branch.
-- [ ] **L1.** Phase 4's implicit locks and applied gate: not started.
+- [x] **L1.** Phase 4's implicit locks and applied gate: built in wave 5 (below), behind a host
+  setting that is off.
 - [x] **D1 (part).** `HydrangeaDrillScenario.Expectation.Kind` gained `standbyLive` and
   `standbyCoverage`, and `HydrangeaDrillCapability.liveLanes`; the codec validates them, and the
   node runner reports them pending (it moves no lane frames). `standby-has-live-lane.json` now
@@ -1353,16 +1354,95 @@ convergence 549/0, purity unchanged (178 hits, 8 unclassified).
   exclusion and `WorktreeManagerLaneTests`) is not yet built or run on Darwin**: the macOS VM was at
   the host's VM cap for six attempts.
 
-**Still open after wave 4:**
-- **L1** (phase 4's implicit locks and applied gate): not started. It is off B6's path (session
-  lanes have one writer) and should ship behind `nucleic.convergence.implicitLocks`, off.
-- **Root lanes in the app.** Still off: phase 1's applied marker does not move with the lane
-  (§8). Moving it means writing `refs/nucleic/convergence/applied/<writer>` from the lane's last
-  fenced tree when the root lane detaches, and teaching phase 1 to skip a pin older than that
-  marker, rather than replaying it.
-- **A2's rolling checkpoints** (`SessionController`'s `stepCompleted` hook calling
-  `noteStepCheckpoint`): needs `SessionController.swift`, which another task owns now. The
-  Standby Mac picker UI and A3 (iOS, smoke) are also open.
+**Wave 5 as built (2026-10-16, uncommitted): L1, root lanes in the app, rolling checkpoints.** No
+wire message kind or ABI change: corpora byte-identical (541 of 541), convergence 549/0, purity
+178/8. No `SessionController` edit.
+
+- [x] **Root lanes: the applied marker moves with the lane.**
+  - `ProjectConvergenceFollower.recordLaneApplied(writer:repoPath:floor:touched:)` writes
+    `refs/nucleic/convergence/applied/<writer>` from the root lane: the whole in-scope local tree
+    after the lane's first reset (`touched` nil), else the existing marker (HEAD's tree when none)
+    with just the paths the lane wrote taken from disk (a removal leaves the tree). The marker
+    commit's message carries `lane-floor=<ownerGeneration>.<snapshotSeq>`, the newest root pin
+    phase 1 had seen when the ops applied.
+  - Phase 1 reads it two ways. The replay's "local work" test compares against the marker, so
+    lane-applied files are not backed up as local edits; and `replayRoot` returns the new
+    `RootOutcome.supersededByLane` for a pin at or below the floor (generation first, then
+    sequence), instead of replaying an older pin over lane-applied edits. A newer pin replays
+    and rewrites the marker without the floor. Residual window: an op in flight when the lane
+    drops, covered by a pin already seen, reaches the root with the writer's next capture.
+  - `HydrangeaNodeLanes` collects what each root-lane frame wrote (`RootMarker`: full after a
+    finished reset, else the touched paths), stamps the floor from
+    `HydrangeaNodeConvergence.latestRootPin`, and writes once per tick on a task of its own, under
+    the project's integration writer lease (`recordRootLaneApplied`). It flushes before the lane
+    is discarded, at stop, and from `converge` before phase 1 looks at a root whose lane is not
+    live (`rootLaneFlush`).
+  - **App:** `AppStore.followsRootLanes()` answers true (kill switch:
+    `nucleic.convergence.rootLanes` = false; fake-dependency tests run no lanes). Hazard tests:
+    `RootLaneMarkerTests` (older pin skipped and nothing backed up; the same replay without the
+    marker backs up and steps the root back; local work on top of lane files still backed up;
+    full marker and removals; generation ordering).
+- [x] **L1: implicit device-user locks.** `ImplicitPathLocks` (`HydrangeaConvergence`, node
+  clock) and `HydrangeaNodeImplicitLockPort` over the existing lock vocabulary, no new kind:
+  - **Take.** A root lane streams a changed path only while this device holds its lock, in the
+    project's default-branch lock domain, as holder `user@<device>:<path>` (one holder per path,
+    so a wait can be cancelled without dropping a sibling). The capture asks
+    `LanePublisher.changedPaths` (a dry diff that skips apply echoes) and takes the free ones
+    without waiting: `HydrangeaLockManager.wouldBlock` then `acquire` when this host is the
+    authority, `hydrangeaLockAcquire` over the wire when another is, a queued answer cancelled by
+    `hydrangeaLockRelease`. An agent session's lock on the file, or another Mac's user, denies it.
+  - **Parked.** A denied or unanswered (fail closed) path is withheld from the capture
+    (`LaneCapturer.capture(_:withholding:)` leaves its shadow untouched, so the difference is
+    still there), its local version is copied to `<convergence>/parked/<project>/<ms>/`, and it
+    shows in `ImplicitPathLocks.Status.parked`. It is never applied to another root. Each tick
+    asks again; a path granted meanwhile is captured at once. The holder's own ops replace the
+    parked file here, the root replica backing the local version up first.
+  - **Age.** A hold with no edit for 60 s starts releasing; a further edit calls that off.
+  - **Applied gate.** The release carries a fence, the lane's `opSeq` when the hold ended, and
+    the lock goes back to the authority only once every attached follower acked it
+    (`LanePublisher.allFollowersApplied(through:)`, a reset in flight counted as not applied), so
+    whoever is granted the path next edits a copy that has the last edit. A follower that never
+    acks releases it after 30 s (`gateTimeout`); its later reset backs up whatever it edited
+    meanwhile. This is the lock-level form of the mesh ref lease's observed fence, carried by
+    the existing `laneAck`, not by a new lock field: a lane `(epoch, opSeq)` is not a
+    `HydrangeaHead`, and `requiredHeads` stays for landings.
+  - **Not built:** the receiving side's own refusal ("apply W's op only while W holds the
+    path"). The source gate and the protected replica's backup stand in for it; a refusing sink
+    would have to withhold single ops from a dense `opSeq` stream.
+  - **Switch.** `HydrangeaConvergenceHostDelegate.implicitPathLocks()` (default false; the app
+    reads `nucleic.convergence.implicitLocks`, default off) until a status surface for parked
+    edits exists. Off, every edit streams as before.
+  - Finding: the app's `reconcileLocks` sweep releases any local lock holder without a controller,
+    so on the authority host a `user@…` hold can be freed early. The next edit takes it again; a
+    sweep exemption (AppStore.swift) is the follow-up if that shows.
+- [x] **Rolling checkpoints, with no controller hook.** The owner already pumps the session's
+  transcript to its standby, and `stepCompleted` is in it. `fenceCompletedSteps` (in the pump)
+  fences the newest completed step it sees: flush files, native bytes and transcript, then one
+  frame with a `NativeCut` built from the event (`durability.byteOffset`, the native file's
+  prefix digest, `toolCallID`), `checkpointTranscriptSeq` the event's seq. Steps one pump carries
+  are folded into the newest (the files are as they stand now). An event with no offset, or a
+  host that cannot name the file, gives a bare fence: a turn-boundary cut with no checkpoint.
+  Latency is the 50 ms transcript tap. Dormant until a backend turns `stepBoundaries` on. Codex's
+  v1 `AgentStepCheckpoint` is still not produced (no rollout location in the app).
+- Tests: `ImplicitPathLocksTests` (8), `RootLaneMarkerTests` (5), `HydrangeaNodeLanesL1Tests`
+  (7: step fences, port over the real engine and a fake wire, locks on a root lane, locks off),
+  `ProjectConvergenceTests` (3, app). Bug found by them: the local port's park-timeout branch
+  released a grant that had just won the race.
+- Linux (`--no-parallel`, scratch container): filtered `Convergence|Lane|Lock|Mirror` 306;
+  HydrangeaNodeTests, HydrangeaConvergenceTests and HydrangeaMirrorTests 778 together, drills
+  included, no scenario regenerated by this work. **Darwin: not run (VMs disabled).** CI must
+  pass `swift test --filter 'ProjectConvergence|Convergence|Lane'` in the root package
+  (`ProjectConvergenceTests`, `AppStoreProjectConvergenceDelegateTests`,
+  `WorktreeManagerLaneTests`) and `make test-compile`. `swift build --target NucleicCore` does
+  not build on Linux (GRDB's C module), so the app edits were re-read by eye.
+
+**Still open after wave 5:**
+- The Standby Mac picker UI and A3 (iOS, smoke); the status surface for parked edits (phase 6),
+  which is what turns `nucleic.convergence.implicitLocks` on; the receiving-side refusal.
+
+**Still open after wave 4 (kept as the record; L1, root lanes and rolling checkpoints closed in
+wave 5):**
+- **L1**, **root lanes in the app** and **A2's rolling checkpoints**: see wave 5.
 - **DOC**: `docs/LIVE_PROJECT_CONVERGENCE.md` and AGENT_RESUSCITATION §10's note.
 - **Codex native location**: the controller names only Claude's JSONL.
 

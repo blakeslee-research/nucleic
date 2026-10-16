@@ -207,7 +207,7 @@ test and the sudden-death drill on a real drill mesh remain.
 | Item | Size | Status |
 |---|---|---|
 | A1 `HydrangeaRuntime` port | M | done 2026-10-09 |
-| A2 Backends become plugins | XL | in progress (P0–P5, P7 and P8's credential half done; P6 launch wiring and P8's proxy move wait for C1) |
+| A2 Backends become plugins | XL | in progress (P0–P5, P7, P8's credential half and the D5-independent P9 prerequisites done; P6 launch wiring, the proxy-lease move and P9 wait for C1 D5 and the plugin targets) |
 | A3 Approvals and session control in the SDK | M | todo |
 | A4 Step boundaries | M | landed 2026-10-09 (adapters behind default-off flags) |
 | A5 Resume from a step | M (XL with fallback) | landed (behind flags; B2 turns on after a real-CLI e2e) |
@@ -317,6 +317,16 @@ registry and the relayed-socket binding stay put: they wait for C1's `relayedSoc
 plugin target (P9d). Registered tool list, Codex/Grok goldens and verdicts unchanged
 ([HYDRANGEA_PLUGINS_A2_PLAN.md §5.4](HYDRANGEA_PLUGINS_A2_PLAN.md#54-progress)).
 
+*2026-10-16 (P9 prerequisites, uncommitted).* `SessionController.preparedContainerSpec` now asks the
+credential port for every backend's container env: the Codex and Grok API-key modes, Control's Anthropic key
+(shared containers) and the forwarded ambient keys moved into `NucleicCredentialPort`, and
+`AgentEnvironmentGoldenTests` pins the env byte-identical to the old code for Claude, Codex and Grok, in a
+container (shared and per-session) and on the host. The container-side token proxy reads its translated
+lanes through the leasing backend's host credentials. `ClaudeTokenProxy` logs through a new SDK
+`HydrangeaLogSink` (`HydrangeaRuntime/Host/Logging.swift`), and `Claude/Translation` and the proxy no
+longer name an app type, so P9d can move them as they are. Darwin verification was not run (VMs disabled)
+and is deferred to CI ([HYDRANGEA_PLUGINS_A2_PLAN.md §5.4](HYDRANGEA_PLUGINS_A2_PLAN.md#54-progress)).
+
 **A3 Approvals and session control in the SDK.** Move the approval pipeline and
 interrupt/skip/monitor controls behind the port, so a headless host runs complete sessions.
 
@@ -365,9 +375,9 @@ the flags on after a real-CLI Darwin end-to-end.
 | B2 Live moves v1: step-boundary handoff | L | landed (behind the step-boundary flags; real-CLI e2e pending) |
 | B3 Evacuation E4 | M | landed in the SDK behind `auto` (off by default); inbound refusal by a departing host and the app's "Automatic evacuation" toggle landed 2026-10-13; open: host feeds (shutdown, logout), the Darwin bridge adapter in the app, the cooperative handover verb, hardware and drill-mesh runs |
 | B4 Failover control plane and detection tiers | L | in progress (both tiers pass their drills 2026-10-13; sub-second tier wired live 2026-10-13; open: app activation port, F4 thresholds, native-resume gate) |
-| B5 Live state streaming | L | waves 1–3 and wave 4's B6 slice landed (uncommitted); L1, app root lanes, rolling checkpoints, picker, iOS, doc todo |
+| B5 Live state streaming | L | waves 1–5 landed (uncommitted); L1, app root lanes and rolling checkpoints done; picker, iOS, doc todo |
 | B6 Warm standby | L | in progress (per-session election, second-path confirmation, `.lane` code source and the warm-standby drill landed 2026-10-15, uncommitted; failover stays opt-in; open: pre-spawned backend, workspace image, Standby Mac picker UI, real-hardware run) |
-| B7 Redo policy | M | todo |
+| B7 Redo policy | M | landed 2026-10-16, uncommitted (pure decision, re-run via A5 / ask via Interrupted steps, redo and `processCrash` drills; Darwin not run; open: trace tail on the lane, rolling checkpoints, chat card) |
 | B8 Phone copy cache | M | blocked (D3 Phase 12) |
 | B9 Drills for B2–B8 | M | todo (continuous) |
 
@@ -628,8 +638,19 @@ What B6 promotes from is now in place.
   `withinMilliseconds` and the workload `standby`. The designated standby is promoted (34 s after
   the crash, the relay's 30 s ping linger plus the 3 s standby debounce; 0.3 s on the wired path),
   and adopts its lane rolled back to step 4 (Codex) or at its tip (Claude).
-- Still open: L1, root lanes in the app, rolling checkpoints from the controller, the picker UI,
-  iOS/smoke, and the phase-6 document.
+- Still open after wave 4: L1, root lanes in the app, rolling checkpoints from the controller, the
+  picker UI, iOS/smoke, and the phase-6 document.
+
+*2026-10-16 (wave 5, uncommitted;
+[HYDRANGEA_CONVERGENCE_B5_PLAN.md §7](HYDRANGEA_CONVERGENCE_B5_PLAN.md)).* L1, root lanes and
+rolling checkpoints are in. Phase 1's applied marker moves with the root lane (a pin older than the
+lane's state is skipped, not replayed), so the app follows root lanes (kill switch
+`nucleic.convergence.rootLanes`). Implicit device-user path locks gate what a root lane streams,
+over the existing lock vocabulary and `laneAck` (no new wire kind), behind
+`nucleic.convergence.implicitLocks`, off. Step fences follow `stepCompleted` in the transcript the
+owner already streams, so no controller hook. Still open: the Standby Mac picker, iOS/smoke, the
+phase-6 document and the parked-edit status surface. Darwin: not run (VMs disabled); CI runs the
+app suites.
 
 **B6 Warm standby.** A standby is chosen per session by the scorer: an always-on or AC host that
 holds the project, preferring a different failure domain and lower RTT. It holds the worktree lane,
@@ -668,6 +689,25 @@ is bounded by the backend resume latency measured in F4.
 writes outside the worktree mean ask; anything else is re-run. Before C3 lands, any step whose tool
 can reach the network is treated as "ask".
 
+*2026-10-16 (built, uncommitted; [HYDRANGEA_WARM_STANDBY_B6_PLAN.md §7](HYDRANGEA_WARM_STANDBY_B6_PLAN.md)).*
+- **Decision.** `HydrangeaRedoPolicy` (pure, `HydrangeaNode/Resuscitation/`) reads the steps after
+  the lane's accepted checkpoint through `node.trace` (N5) and C3's `HydrangeaTraceRedoPolicy`.
+  Re-run, or ask with `networkReach`, `outsideWorktreeWrite` (git-dir writes too, by default),
+  `credentialRead` or `traceUnavailable`. No trace, no data for the step, or unknown evidence for
+  a step that can act asks. `Configuration.redoPolicy`, encoded only when not default.
+- **Path.** `HydrangeaLaneRestore.checkpoint` (additive) carries the cut; the resuscitator decides
+  after activation and hands the result to `HydrangeaResuscitationRedoDelegate`. Re-run is A5's
+  `resumeAfterHandoff`; ask is `pendingResuscitationRedos` under Settings ▸ Remote ▸ Interrupted
+  steps, a chat note and the blocked cue.
+- **Drills.** `takeover-redo-clean` re-runs, `takeover-redo-asks` asks (network reach), both on
+  the lane fake mesh with a fake trace source. `processCrash` (additive fault and capability):
+  `process-crash-takeover` promotes in 0.3 s against `sub-second-path-takeover`'s 3.3 s.
+- No wire kinds or ABI change: convergence 549/0. Linux: filtered 297/297, HydrangeaNodeTests
+  697/697. Darwin not run (VMs disabled), left to CI.
+- **Open:** the trace tail on the lane (real standbys hold only sealed segments, so interrupted
+  tool steps ask), B5's rolling checkpoints in the app (until then a takeover has nothing to
+  re-run from), a chat card for the question, C3 open point 5.
+
 **B8 Phone copy cache.** New capability `canCacheHydrangea`; a phone-profile cache that is opt-in
 and capped at about 2 GiB, by recency. Not counted toward R; the restore planner uses it as a
 last-resort source. Needs SDK Phase 12 (iOS consuming the SDK) and an iOS `xcodebuild`.
@@ -680,7 +720,7 @@ last-resort source. Needs SDK Phase 12 (iOS consuming the SDK) and an iOS `xcode
 
 | Item | Size | Status |
 |---|---|---|
-| C1 Workspace engines into the SDK | XL | in progress (plan APPROVED 2026-10-14; W1 model and W2 word gate landed; W4 and D1 container seams landed; W5/D2 shed and reshape steps built 2026-10-15, uncommitted, SDK leg green, Darwin unverified (VM cap); the manager and engine now name no app type, so the W5/D2 moves are renames; real-container e2e an owner step; D3 VM seams and M1 in progress) |
+| C1 Workspace engines into the SDK | XL | in progress (plan APPROVED 2026-10-14; W1 model and W2 word gate landed; W4 and D1 container seams landed; W5/D2 shed and reshape steps built 2026-10-15, uncommitted, SDK leg green, Darwin unverified (VM cap); the manager and engine now name no app type, so the W5/D2 moves are renames; real-container e2e an owner step; D3 VM seams and M1 in progress; 2026-10-16: D5's WorkspaceHost half built, uncommitted, Linux green, Darwin not run (VMs disabled), D5's exec adapter remains; L3 and M2 alongside, see their rows) |
 | C2 Kernel gate G3 | M | in progress |
 | C3 Trace model | L | in progress (T1–T3, N1–N6, A1, A2 landed 2026-10-14, N2–N4 committed; A4 viewer built 2026-10-14, awaiting acceptance on a seeded session; G1 vminitd patch #22 built 2026-10-15, unpublished; open: A3 gate roots/credential rules, A5 DNS wiring (waits on the `-nucleic7` publish), A6 broker reads; recording stays off by default, now gated on the viewer's acceptance) |
 | C4 Coverage of every host type | L | todo |
@@ -773,6 +813,19 @@ HEAD Linux breaks that predate these slices: `MacVMEngine+QuietNotifications` an
 **Darwin is unverified:** the macOS VM sat at the host's VM cap for 45 minutes. The root
 `--build-tests`, `nucleic-local` and the container suites (whose bar is W4/D1's 193 tests) still
 have to run, and the real-container e2e is still an owner step. Windows is unverified (owner).
+
+*2026-10-16 (wave: D5 host half built, uncommitted, with L3 and M2 alongside; each slice's results
+are in its row of the C1 plan).* **D5.** `WorkspaceHost` (SDK protocol) with the app's `NucleicWorkspaceHost`: one live
+policy provider (`MacVMSettings.workspacePolicy()`, container fields unchanged), one delegate both
+managers share (the VM eviction ranking folded into `WorkspaceHostDelegate`; `AppStore` binds it on
+the delegate instead of `setEvictionPolicy`), the provisioner and gate. The app and headless build
+both managers through it; the `SandboxEngine` adapter is left only for wslc and the test fakes.
+Builders pass `role:` explicitly and the legacy spec init is deprecated. The four `ContainerSpec`
+guest-path statics are gone, every reader on `WorkspaceGuestContract.nucleic`. Both HEAD Linux
+breaks are fixed, so `NucleicCore` builds on Linux again. The exec adapter (`WorkspaceExecAdapter`)
+is still to do. Linux: SDK 156 tests green, `NucleicCore` green; Darwin not run (VMs disabled), so
+CI's root `--build-tests`, `nucleic-local` and the container/VM suites are owed. **L3** and **M2**:
+see their rows.
 
 **C2 Kernel gate G3** ([HYDRANGEAOS_KERNEL_GATE](../../docs/HYDRANGEAOS_KERNEL_GATE.md)). Host
 subscription to `GateEvents`; lock projection from `HydrangeaLockManager.setLockEventHandler` into
