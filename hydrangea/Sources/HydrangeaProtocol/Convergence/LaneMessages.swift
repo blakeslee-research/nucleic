@@ -14,8 +14,14 @@ public enum LaneSubject: Codable, Sendable, Hashable {
     case projectRoot(projectUUID: UUID, writerDeviceID: String)
     /// A session's worktree (phase 5); the writer is the session's owner.
     case session(sessionID: SessionID)
+    /// A leased workspace's write-back (hydrangea/docs/HYDRANGEA_LEASES_C5_PLAN.md §1.5); the
+    /// writer is the grantor. An older decoder throws on this kind, so it is sent only to a host
+    /// advertising both `canFollowLanes` and `canServeWorkspaceLeases`.
+    case lease(leaseID: UUID)
 
-    private enum CodingKeys: String, CodingKey { case kind, projectUUID, writerDeviceID, sessionID }
+    private enum CodingKeys: String, CodingKey {
+        case kind, projectUUID, writerDeviceID, sessionID, leaseID
+    }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -26,6 +32,8 @@ public enum LaneSubject: Codable, Sendable, Hashable {
                 writerDeviceID: try c.decode(String.self, forKey: .writerDeviceID))
         case "session":
             self = .session(sessionID: try c.decode(SessionID.self, forKey: .sessionID))
+        case "lease":
+            self = .lease(leaseID: try c.decode(UUID.self, forKey: .leaseID))
         case let other:
             throw DecodingError.dataCorruptedError(
                 forKey: .kind, in: c, debugDescription: "unknown lane subject \(other)")
@@ -42,6 +50,9 @@ public enum LaneSubject: Codable, Sendable, Hashable {
         case .session(let sessionID):
             try c.encode("session", forKey: .kind)
             try c.encode(sessionID, forKey: .sessionID)
+        case .lease(let leaseID):
+            try c.encode("lease", forKey: .kind)
+            try c.encode(leaseID, forKey: .leaseID)
         }
     }
 }

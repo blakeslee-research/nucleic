@@ -425,6 +425,9 @@ actor HydrangeaNodeLanes {
             else { return .refused(.notDesignated) }
             projectUUID = uuid
             path = project.rootPath
+        case .lease:
+            // Served by the grantor once C5 P5 lands; nothing writes one before then.
+            return .refused(.notDesignated)
         }
         guard let key = await environment.laneKey(projectUUID, nil) else { return .refused(.stopped) }
         return .serve(path: path, ownerGeneration: ownerGeneration, key: key)
@@ -1126,6 +1129,9 @@ actor HydrangeaNodeLanes {
             replica = LaneReplica(
                 subject: subject, treeRoot: tree, stateRoot: stateRoot, cache: chunkCache(),
                 options: LaneReplicaOptions(backupRoot: stateRoot.appendingPathComponent("backup")))
+        case .lease:
+            // Followed by the owner once C5 P5 lands.
+            return false
         }
         if replica.needsSeed {
             // Files already there (a root checkout, or a lane from an earlier run): the first
@@ -1568,6 +1574,7 @@ actor HydrangeaNodeLanes {
         switch subject {
         case .session(let id): return "session \(id.rawValue)"
         case .projectRoot(let uuid, let writer): return "root \(uuid.uuidString)@\(writer)"
+        case .lease(let id): return "lease \(id.uuidString)"
         }
     }
 }

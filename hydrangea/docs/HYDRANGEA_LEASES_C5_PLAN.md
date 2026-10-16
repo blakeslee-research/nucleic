@@ -1,9 +1,11 @@
 # Hydrangea C5: cross-host workspace leases
 
-Status: PROPOSED, 2026-10-16. Item C5 of
+Status: IN PROGRESS, 2026-10-16. Item C5 of
 [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md#track-c-workspaces-and-tracing-second-priority-c2-can-start-now)
-("L, then XL"; blocked on B5 lanes, which have since landed). The owner decisions this plan needs
-are in §6, each with a recommendation. Nothing here is built.
+("L, then XL"; blocked on B5 lanes, which have since landed). The owner decided carriage (§6
+decision 1) and phase-2 scope (decision 2) on 2026-10-16; the other §6 items take their
+recommendations. P1 (wire vocabulary) and P2 (lease model) are built, uncommitted, Linux green,
+Darwin not run; §8 records them as built, with two corrections to the design below.
 
 Inputs:
 
@@ -181,7 +183,7 @@ absent: `git push` from a leased workspace has no credentials in phase 2 (§7).
 | **Grant / refuse** | grantor | Admission against the grantor's own caps (`MacVMAdmission`, container caps), the fence check (§1.6) and the serving opt-in (§3.3). Grant returns a `MeshWorkspaceLease`. Refuse returns a raw-string `WorkspaceLeaseRefusal`. There is no "queued" state: a full grantor refuses with `capacity`, and the borrower tries the next candidate | `TransferRejectReason`'s raw-string-struct shape; the lock decision's typed outcome |
 | **Attach** | both | The grantor follows the session's lane as `.lease` and gets a reset. The workspace mounts the lane checkout at `guestWorktreePath`. The borrower follows the grantor's write-back lane (§1.5). The borrower's adapter records the lease, and `attach(onLost:)` registers the run | B5 lanes; `WorkspaceLeasing.attach` |
 | **Exec** | borrower → grantor | `exec{leaseID, execID, argv, env, workdir, user, stdin, laneOpSeq}`. The grantor waits until its lane checkout has applied `laneOpSeq` (the owner's lane cursor when the tool call started), bounded at 5 s, then runs the exec through its local provider. Output streams back. The exit is reported only after the write-back fence for that exec has been applied on the owner (§1.5) | `WorkspaceExecProvider.exec` |
-| **Heartbeat** | grantor ↔ borrower | The grantor emits a `heartbeat` event every 5 s idle (the lane keepalive cadence), and the borrower's credit acks are its liveness. "Renewed by use": any exec or ack renews | lane keepalive; live-view acks |
+| **Heartbeat** | grantor ↔ borrower | The grantor emits a `heartbeat` event every 5 s idle (the lane keepalive cadence). The borrower's liveness is its own `ack` input (output positions; an empty one is the idle keepalive), sent at least every 5 s: a live-view producer never sees the mux's credit acks (§8.3). "Renewed by use": any input renews | lane keepalive; the `ack` input |
 | **Orphan** | grantor | No ack from the borrower for 15 s. Running execs continue, with output buffered to the ring cap and then back-pressured on the pipe. The borrower may re-open the channel with `resume{epoch, afterSeq}` within the 120 s grace | the lane server's 30 s linger; live-view resume |
 | **Release** | borrower → grantor | `release{leaseID}` from the adapter's `release` (run end, or the `.pin` dropped). The grantor releases its local lease, and the class's own idle timer decides when the guest stops or suspends. Idempotent | `WorkspaceLeasing.release` |
 | **Revoke** | grantor | `ended{leaseID, reason}`, with reason one of: `fenced`, `departing`, `servingDisabled`, `projectKeyLost`, `capacityReclaimed` (idle leases only), `orphaned`, `workspaceLost`, `grantorRestarted`. The borrower fires the attachment's `onLost` | `WorkspaceLeasing.attach(onLost:)` |
@@ -306,7 +308,7 @@ Leases ride the existing live-view primitive under an **SDK-owned namespace,
 | Lease concept | Live-view mechanism |
 |---|---|
 | The lease channel (one per borrower→grantor connection, all leases between them multiplexed by `leaseID`, so the 8-views-per-connection cap is never reached) | `viewOpen{namespace, sessionID: nil, params: {channelVersion}}`, opened over `PeerClient.openView` |
-| offer, exec, stdin, signal, release, adopt, write-back stream control | `viewInput{inputSeq, body, blob}`, at **control scope**: the mux already drops input from a view-scope peer, which is the lease's scope floor |
+| offer (adopt is a field of it), exec, stdin, signal, release, ack (output positions and liveness) | `viewInput{inputSeq, body, blob}`, at **control scope**: the mux already drops input from a view-scope peer, which is the lease's scope floor |
 | grant, refuse, exec output, exit, heartbeat, trace, revoke | `viewFrames`: `append` frames for output (body `{leaseID, execID, stream, offset}`, bytes in `blob`); `event` frames for the rest |
 | reconnect | `viewOpen.resume{epoch: grantorEpoch, afterSeq}`. A different epoch means the grantor restarted, and every lease on the channel is lost |
 | flow control, batching, byte budget, relay cap, path class | `LiveViewMux`'s credit window, 50/200 ms tick, token bucket and `pathChanged`, unchanged |
@@ -319,6 +321,11 @@ Leases ride the existing live-view primitive under an **SDK-owned namespace,
   pipe, so the process itself is back-pressured.
 - On `resync` it sends a `replace` carrying the ring from the borrower's last acked offset. The
   borrower deduplicates by `offset`.
+- The acked offset is the borrower's own report: the producer never sees the mux's credit acks, so
+  the borrower sends `ack{outputs: [{leaseID, execID, stdout, stderr}]}` inputs (§8.3).
+- A queued `replace` drops every queued non-event frame of the view, other commands' appends
+  included, so on a resync **every** ring rewinds, the first output frame after it is the
+  `replace` (zero bytes when nothing is buffered), and the rest follow as `append`.
 - This contract is the namespace's, and the drills test it with a forced overflow (§5, P9).
 
 **Why not the alternatives.**
@@ -348,7 +355,7 @@ the lane messages.
 | 2 | `EnvironmentClassCapacity.leasable: Bool` | `Sync/MeshCastChannels.swift` | additive-optional in the `RunnerPresence` cast (encoded only when true) | none | The grantor's per-class serving opt-in. `inUse`/`queued` already count leased-out guests. Pinned by `defaultRunnerPresenceIsByteIdenticalToItsPreSliceThreeEncoding` |
 | 3 | `SessionSummary.leaseGrantorIDs: [String]?` | `Sync/WireMessages.swift` | additive-optional (encoded only when non-empty) | none | The `standbyDeviceID` precedent. `WireMessageTests.withStatusReplacesOnlyTheStatus` pins the field count (40 → 41) |
 | 4 | `LaneSubject.lease(leaseID:)` (`kind: "lease"`) | `Convergence/LaneMessages.swift` | **new value in an existing payload**, capability-gated | none | An older decoder throws on an unknown subject kind, but it never receives one: it is sent only to a host advertising both `canFollowLanes` and #1. The corpus's `laneFollow` representative stays `.session`. Round-trip vectors go in `LaneMessagesTests` |
-| 5 | Lease channel DTOs: `WorkspaceLeaseOffer`, `MeshWorkspaceLease`, `WorkspaceLeaseSpec`, `WorkspaceLeaseRefusal`, `WorkspaceLeaseEnd`, `LeaseExecRequest`, `LeaseExecOutputHeader`, `LeaseExecExit`, `LeaseHeartbeat`, `LeaseTraceBatch`, `LeaseStreamControl` (2b) | new `HydrangeaProtocol/Workspace/WorkspaceLeaseMessages.swift` | **namespace payloads** inside `viewInput`/`viewFrames`; not discriminators | none in `protocol-abi`; a **new own corpus** `hydrangea/fixtures/workspace-lease/v1/` | Same pattern as `trace/v1` and `runtime-checkpoint/v1`. Raw-string enums decode unknown values as themselves; `channelVersion` gates future shapes |
+| 5 | Lease channel DTOs (as built, §8.1): `WorkspaceLeaseInput`/`WorkspaceLeaseEvent` envelopes over `WorkspaceLeaseOffer`, `WorkspaceLeaseSpec`, `LeaseExecRequest`, `LeaseExecStdin`, `LeaseExecSignal`, `WorkspaceLeaseRelease`, `LeaseChannelAck`; `WorkspaceLeaseGrant` (with `WorkspaceLeaseHold`, the wire twin of the local lease), `WorkspaceLeaseRefused`, `LeaseExecOutputHeader`, `LeaseExecExit`, `LeaseHeartbeat`, `LeaseTraceBatch`, `WorkspaceLeaseEnd`. `LeaseStreamControl` waits for run leases (2b) | new `HydrangeaProtocol/Workspace/WorkspaceLeaseMessages.swift` | **namespace payloads** inside `viewInput`/`viewFrames`; not discriminators | none in `protocol-abi`; a **new own corpus** `hydrangea/fixtures/workspace-lease/v1/` | Same pattern as `trace/v1` and `runtime-checkpoint/v1`. Raw-string enums decode unknown values as themselves; `channelVersion` gates future shapes |
 | 6 | The namespace prefix `org.hydrangea.` reserved for SDK views | node live-view routing | policy, no bytes | none | The node serves SDK namespaces before the host's `HydrangeaLiveViewDelegate` is asked, so the app never sees them |
 
 **Nothing in the recommended set is a new message kind.** Every §11.4 step that a discriminator
@@ -488,8 +495,8 @@ fake engines and the lane fake mesh. No slice needs a VM except P10. Gates on ev
 
 | Slice | Scope (files; disjoint across slices) | Validation (Linux) | Size |
 |---|---|---|---|
-| **P1 — Wire vocabulary** (first) | `hydrangea/Sources/HydrangeaProtocol/Workspace/WorkspaceLeaseMessages.swift` (new); field-only edits: `WireCapabilities.canServeWorkspaceLeases` and `SessionSummary.leaseGrantorIDs` in `…/Sync/WireMessages.swift`, `EnvironmentClassCapacity.leasable` in `…/Sync/MeshCastChannels.swift`, the `.lease` case in `…/Convergence/LaneMessages.swift`; `hydrangea/fixtures/workspace-lease/v1/**` (new); `hydrangea/Tests/HydrangeaProtocolTests/WorkspaceLeaseMessagesTests.swift` (new); `LaneMessagesTests` (new vectors only); `WireMessageTests` (field count 41) | `HydrangeaProtocolTests` green; the new corpus pinned; every existing vector byte-identical (presence default, summary, welcome); purity 0 new | S |
-| **P2 — Lease model** | `hydrangea/Sources/HydrangeaWorkspaces/Lease/{MeshWorkspaceLease,WorkspaceLeaseSpec,WorkspaceLeaseTable,LeaseExecRing,WorkspaceLeasePorts}.swift` (new); `hydrangea/Tests/HydrangeaWorkspacesTests/WorkspaceLeaseTableTests.swift` (new). Needs P1's DTOs | the state machine on a virtual clock: idempotent offer, fence revoke, orphan → resume, orphan → reap, adopt at `G+1`, epoch mismatch; the ring's back-pressure and replace-from-offset | M |
+| **P1 — Wire vocabulary** (first; **built 2026-10-16**, §8.1) | `hydrangea/Sources/HydrangeaProtocol/Workspace/WorkspaceLeaseMessages.swift` (new); field-only edits: `WireCapabilities.canServeWorkspaceLeases` and `SessionSummary.leaseGrantorIDs` in `…/Sync/WireMessages.swift`, `EnvironmentClassCapacity.leasable` in `…/Sync/MeshCastChannels.swift`, the `.lease` case in `…/Convergence/LaneMessages.swift`; `hydrangea/fixtures/workspace-lease/v1/**` (new); `hydrangea/Tests/HydrangeaProtocolTests/WorkspaceLeaseMessagesTests.swift` (new); `LaneMessagesTests` (new vectors only); `WireMessageTests` (field count 41) | `HydrangeaProtocolTests` green; the new corpus pinned; every existing vector byte-identical (presence default, summary, welcome); purity 0 new | S |
+| **P2 — Lease model** (**built 2026-10-16**, §8.2; files as built there) | `hydrangea/Sources/HydrangeaWorkspaces/Lease/{MeshWorkspaceLease,WorkspaceLeaseSpec,WorkspaceLeaseTable,LeaseExecRing,WorkspaceLeasePorts}.swift` (new); `hydrangea/Tests/HydrangeaWorkspacesTests/WorkspaceLeaseTableTests.swift` (new). Needs P1's DTOs | the state machine on a virtual clock: idempotent offer, fence revoke, orphan → resume, orphan → reap, adopt at `G+1`, epoch mismatch; the ring's back-pressure and replace-from-offset | M |
 | **P3 — Grantor service** | `hydrangea/Sources/HydrangeaNode/Leases/{HydrangeaLeaseGrantor,HydrangeaLeaseChannelProducer}.swift` (new); node wiring: the `Delegates.workspaceLeases` slot and `Configuration.leaseServing` in `HydrangeaNodeConfiguration.swift`, namespace routing in `Server/HydrangeaServerBridgeAdapter.swift`, the capability overlay; `hydrangea/Package.swift` (the node → `HydrangeaWorkspaces` edge only) | a `FakeLeaseServing` over the fake mesh: grant/refuse/exec/exit/heartbeat; a forced mux overflow loses no byte; a newer stamp revokes and kills | M |
 | **P4 — Borrower client** | `hydrangea/Sources/HydrangeaNode/Leases/{HydrangeaLeaseClient,HydrangeaLeaseRegistry}.swift` (new); the `laneLeaseHolders` answer and the `leaseGrantorIDs` stamp source (node side only) | two nodes in-process: open, offer, exec round trip, reconnect with resume, grantor silence → lost, epoch change → lost | M |
 | **P5 — Lanes both ways** | `HydrangeaConvergence` (`LaneSubject.lease` in publisher/replica, origin tagging); `HydrangeaNode/Convergence/HydrangeaNodeLanes.swift` (the `.lease(id)` serve arm and the grantor's `.lease` follow placement only) | lane fake mesh: the forward exec barrier, the write-back fence before exit, a conflicting owner edit parks, no echo, relay-only path → `writeBackPending` | L |
@@ -506,12 +513,16 @@ file. P3 owns every node wiring file, and P4 adds only new files plus the delega
 
 ---
 
-## 6. Owner decisions needed
+## 6. Owner decisions
+
+**Decided 2026-10-16** by the owner: 1 and 2. The rest take their recommendations as written (the
+same day's instruction: adopt a recommendation unless it changes bytes); none of them changes a
+protocol-abi byte, and decision 8's field is P1's additive-optional `leaseGrantorIDs`.
 
 | # | Decision | Recommendation |
 |---|---|---|
-| 1 | **Carriage**: live-view namespace (0 new kinds), two new discriminators (8 corpus files), or RUNNER's `env*` family (32) | **Live-view namespace** (§2.1, §2.3 A). No reviewed exception needed; the lossless contract is pinned by drills |
-| 2 | **Lease kinds in phase 2** | **Exec leases only.** Run leases (the agent CLI in a remote workspace, the endpoint tunnel, agent home and credentials proxy) after D1, and only if a session move does not already cover the need |
+| 1 | **Carriage**: live-view namespace (0 new kinds), two new discriminators (8 corpus files), or RUNNER's `env*` family (32) | **DECIDED 2026-10-16: the live-view namespace** `org.hydrangea.workspace.lease`, with its own corpus (`fixtures/workspace-lease/v1`) and no new protocol-abi message kinds (corpora stay 270 per tree). The lossless contract is pinned by the P2 loopback tests now and the P9 drills later |
+| 2 | **Lease kinds in phase 2** | **DECIDED 2026-10-16: phase 2 is command-only** (exec leases). Run leases (the agent CLI in a remote workspace, the endpoint tunnel, agent home and credentials proxy) stay P11, after D1, and only if a session move does not already cover the need |
 | 3 | **Write-back** | **A reverse lane (`LaneSubject.lease`) with an exec-end fence.** Gitignored state stays in the leased workspace; conflicts park. Not a snapshot copy at exit, and not waiting for phase 3's mount |
 | 4 | **Opt-in** | Serving per device per class, **on** for the same account's paired devices (re-confirming 2026-10-03 under the SDK); borrowing per project, on; automatic spill-over with a transcript note |
 | 5 | **Grantor qualification** | B6's hard filters minus "can own sessions", plus class, free slot and native arch; **steady power is a hard filter** (a laptop on battery never grants) |
@@ -551,3 +562,101 @@ file. P3 owns every node wiring file, and P4 adds only new files plus the delega
   of one branch are fine in detached mode, but this is unverified); the Linux guest `guestPath`
   mount for leased Linux VMs on Macs (MeshEnvironmentBalancing obs 3427); Windows grantors wait for
   N1 (wslc behind the SDK).
+
+---
+
+## 8. As built: P1 and P2 (2026-10-16, uncommitted)
+
+Linux only, in a scratch container. HydrangeaProtocolTests 571 (557 + 14), HydrangeaWorkspacesTests
+133 (38 new), and the node lane suites (61) are green; `protocol-abi` is byte-identical between the
+trees (541/541, 270 per dialect directory); convergence 549 PASS / 0 DRIFT, with no checker mapping
+needed (the new file is not twinned); the purity scan finds nothing in any file these slices touch.
+Darwin was not run.
+
+### 8.1 P1: the wire
+
+Additive-optional fields, each encoded only when it differs from its default, so every existing
+vector stays byte-identical:
+
+| Field | Where | Pin |
+|---|---|---|
+| `WireCapabilities.canServeWorkspaceLeases` | `Sync/WireMessages.swift` | `WireMessageTests.canServeWorkspaceLeasesIsOmittedUntilSet`; the Welcome vectors unchanged |
+| `SessionSummary.leaseGrantorIDs: [String]?` (an empty list is stored and encoded as nil; `withStatus` carries it) | `Sync/WireMessages.swift` | the field-count pin in `withStatusReplacesOnlyTheStatus` moved **40 → 41** deliberately; `leaseGrantorIDsAreEncodedOnlyWhenNonEmpty` |
+| `EnvironmentClassCapacity.leasable` | `Sync/MeshCastChannels.swift` | `WorkspaceLeaseMessagesTests.leasableIsEncodedOnlyWhenTrue`; `defaultRunnerPresenceIsByteIdenticalToItsPreSliceThreeEncoding` unchanged |
+| `LaneSubject.lease(leaseID:)` (`{"kind":"lease","leaseID":…}`) | `Convergence/LaneMessages.swift` | `LaneMessagesTests.theLeaseSubjectRoundTripsInEveryMessage` (follow, frame, ack, both dialects, JSON and CBOR) and `aLeaseSubjectWithoutItsIDIsRefused`; the corpus representatives stay `.session` |
+
+The node's three exhaustive switches over `LaneSubject` (`HydrangeaNodeLanes.resolve`, `open`,
+`describe`) gained inert `.lease` arms: refused `notDesignated` and not followed until P5.
+
+The channel (`HydrangeaProtocol/Workspace/WorkspaceLeaseMessages.swift`):
+- `WorkspaceLeaseChannel`: the namespace, `currentVersion = 1`, scope floor `control`; the open's
+  params are `WorkspaceLeaseChannelParams{channelVersion}`.
+- Two envelopes, flattened with a `type` key beside the payload's keys, each keeping an unknown
+  `type` verbatim (`.unknown(type:raw:)`), with `body()`/`init(body:)` for the live-view `JSONValue`:
+  - `WorkspaceLeaseInput` (borrower → grantor): `offer`, `exec`, `stdin` (bytes in `blob`),
+    `signal`, `release`, `ack`.
+  - `WorkspaceLeaseEvent` (grantor → borrower): `grant`, `refuse`, `output` (bytes in `blob`; the
+    only `append`-mode event, via `frameMode`), `exit`, `heartbeat`, `trace`, `revoke`.
+- The portable request `WorkspaceLeaseSpec` names its class as a raw string (HydrangeaProtocol
+  cannot see `WorkspaceClass`); `WorkspaceLeaseHold` is the local lease's wire twin with exactly its
+  `Codable` keys (a P2 test pins the two encodings equal).
+- Raw-string vocabularies: `WorkspaceLeaseRefusal` (capacity, fenced, servingDisabled,
+  unsupportedClass, unsupportedArchitecture, projectNotHeld, noDirectPath, departing,
+  adoptionExpired, workspaceFailed, duplicateLease), `WorkspaceLeaseEndReason` (fenced, departing,
+  servingDisabled, projectKeyLost, capacityReclaimed, orphaned, workspaceLost, grantorRestarted,
+  released), `LeaseExecStream` (stdout, stderr).
+- The corpus `fixtures/workspace-lease/v1`: 14 vectors (`channel-params`, six `input-*`, seven
+  `event-*`, mostly every field set) and a README. `WorkspaceLeaseMessagesTests` pins the bytes and
+  the file set, regenerating only under `HYDRANGEA_UPDATE_WORKSPACE_LEASE_FIXTURES=1`, and also
+  checks default omission, unknown reasons and types, and each payload through a `JSONValue` body
+  over CBOR inside `LiveViewInput`/`LiveViewFrame`.
+
+### 8.2 P2: the lease model (`HydrangeaWorkspaces/Lease/`)
+
+| File | What |
+|---|---|
+| `MeshWorkspaceLease.swift` | `MeshWorkspaceLease` (`local` + grantor, borrower, epoch, arch, emulated, guest worktree path; `init(grant:)`/`grant`); `WorkspaceLease.hold`/`init(hold:)`; typed `WorkspaceLeaseSpec` helpers (`requestedClass`, `isLeasable`, `workspaceUser`); `WorkspaceClass.isLeasable` (never `host`); `WorkspaceLeaseConfiguration` with the decision-13 timers: heartbeat 5 s, orphan 15 s, orphan grace 120 s, adoption grace 120 s, grantor silence 15 s, exec barrier 5 s, write-back wait 30 s, ring 8 MiB |
+| `WorkspaceLeaseGrantorTable.swift` | the grantor's pure state machine: `admit` (idempotent re-offer → `regrant`; id reuse → `duplicateLease`; `host` → `unsupportedClass`; a stale generation → `fenced`; a newer one fences older leases in the same step; `adopt` within the grace), `record`, `observeOwnerGeneration` (kills running commands, keeps the guest warm), `heard`/`resume(epoch:)`, `admitExec` with the lane barrier and `laneApplied`, `execFinished`, `release`, `revoke` (`capacityReclaimed` only when idle, `departing` at the exec boundary), `tick` (orphan, reap, adoption expiry, heartbeats, barrier timeouts), `nextDeadline`, `staleLeases(currentEpoch:)` for the reaper, tombstones for ended leases |
+| `WorkspaceLeaseBorrowerTable.swift` | the borrower's: `offered`, `receive` (grant, refuse → next candidate, revoke → lost with in-flight commands, heartbeat epoch change → `grantorRestarted`, a lease missing from a heartbeat → `forgotten`, trace accepted only at the lease's generation), `channelEpoch`, silence → `suspect` once → `confirmLost` (`grantorUnreachable`), the write-back fence (`writeBackApplied`; after 30 s the exit is delivered `writeBackPending`), `grantorIDs(for:)` (the `leaseGrantorIDs` stamp source), `release` |
+| `LeaseExecRing.swift` | `LeaseExecRing` (both streams under one budget; a short `append` is the back-pressure signal; `nextChunk` on credit; `acknowledge`; `rewind` marks re-sends), `LeaseOutputAssembler` (borrower: dedupe by offset, refuse a gap, report positions), `LeaseOutputPump` (one channel's rings, the replace-first resync rule) |
+| `WorkspaceLeasePorts.swift` | `WorkspaceLeaseSpecResolver`, `WorkspaceLeaseServing` (grantor, implemented in P6), `WorkspaceLeaseClient` (borrower, P4), `WorkspaceLeaseResolution`, `WorkspaceLeaseRefusalError`, `WorkspaceLeaseLoss` (in the borrower table file) |
+| `WorkspaceLeaseLoopback.swift` | the fake transport: one view with the mux's rules (window, append cap → resync, appends dropped until a `replace`, a queued `replace` drops queued non-events, events never dropped), inputs, `forceOverflow`, `reopen(epoch:)` |
+
+Tests in `Tests/HydrangeaWorkspacesTests/Lease/`: idempotent offer, fence revoke, adoption at G+1
+and its expiry, orphan → resume, orphan → reap, epoch mismatch and the reaper, the exec barrier,
+capacity and departure, release tombstones, heartbeat cadence; the borrower's grant, refusal,
+revoke, restart, forgotten, silence, write-back fence and trace filter; the ring's back-pressure,
+interleaving, re-send and the assembler; and over the loopback, two commands with forced overflows
+delivered byte-exact with no duplicates, a full ring stalling the producer until acknowledged, and a
+reopened epoch losing the leases.
+
+### 8.3 Corrections to the design above
+
+- **The borrower acknowledges explicitly.** §1.4 and §2.1 had the borrower's credit acks as the
+  grantor's liveness and the source of the acked offset. A `SyncLiveViewProducer` never sees the
+  mux's acks (only `emit`, `isCongested`, `waitForCredit`, `resync`). So the borrower sends
+  `ack{outputs}` inputs: positions free the grantor's rings and anchor a resync's re-send, and an
+  empty ack every heartbeat interval is the borrower's keepalive.
+- **The lease id is the borrower's, not the provider's.** A local provider mints its own
+  `WorkspaceLease.id`. `record` keeps the provider's hold (`Entry.localHold`, used for exec and
+  release) and grants the same hold re-identified under the offer's `leaseID`, so the id still names
+  the lease on both hosts and `PreparedWorkspace.leaseID` needs no new field. P6's
+  `WorkspaceLeaseServer` must exec and release through `localHold`, never through the granted id.
+- The lifecycle's separate `attached` state is folded into `active`: attachment is the lane follow
+  (P5), which the table does not see.
+
+### 8.4 What P3 needs
+
+- The node → `HydrangeaWorkspaces` package edge (decision 9).
+- Namespace routing ahead of the host's live-view delegate (`org.hydrangea.` prefix, decision 11),
+  scope floor `WorkspaceLeaseChannel.scopeFloor`, and the capability overlay: the bridge adapter
+  rebuilds `WireCapabilities` field by field (`HydrangeaServerBridgeAdapter.swift`, beside
+  `canFollowLanes: lanesServed`), so it must pass `canServeWorkspaceLeases` and force
+  `canServeLiveViews` with it.
+- A channel producer that owns one `WorkspaceLeaseGrantorTable` and one `LeaseOutputPump` per
+  channel, emits `pump.nextFrame()` only while `!sink.isCongested`, calls `pump.resync()` from
+  `SyncLiveViewProducer.resync()`, applies `ack` inputs, calls `heard` on every input, runs `tick` at
+  `nextDeadline` on the node clock, uses the grantor epoch as the frame epoch, and reads command
+  pipes only while `pump.canRead`.
+- A `FakeLeaseServing: WorkspaceLeaseServing` for its tests; `Delegates.workspaceLeases` and
+  `Configuration.leaseServing`.

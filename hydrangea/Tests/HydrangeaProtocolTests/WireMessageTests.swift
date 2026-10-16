@@ -43,14 +43,15 @@ import Testing
             worktreePath: "/tmp/wt", createdAt: Date(timeIntervalSince1970: 1_699_000_000),
             parentRef: "dev", appFacets: ["com.example": .object(["k": .string("v")])],
             ownership: SessionOwnership(ownerDeviceID: "d1", generation: 2),
-            standbyDeviceID: "standby")
+            standbyDeviceID: "standby", leaseGrantorIDs: ["grantor"])
 
         let restatused = full.withStatus(.running)
         #expect(restatused.status == .running)
 
         let source = Array(Mirror(reflecting: full).children)
         let copy = Array(Mirror(reflecting: restatused).children)
-        #expect(source.count == 40)
+        // 41 since C5 P1 added `leaseGrantorIDs` (hydrangea/docs/HYDRANGEA_LEASES_C5_PLAN.md §2.2).
+        #expect(source.count == 41)
         #expect(copy.count == source.count)
         for (lhs, rhs) in zip(source, copy) {
             #expect(lhs.label == rhs.label)
@@ -63,6 +64,51 @@ import Testing
 
         // Round-tripping the status back yields the original value outright.
         #expect(restatused.withStatus(full.status) == full)
+    }
+
+    /// C5 P1: a summary names its lease grantors only when it has some, so every summary without
+    /// one encodes exactly as before the field existed.
+    @Test func leaseGrantorIDsAreEncodedOnlyWhenNonEmpty() throws {
+        func summary(_ grantors: [String]?) -> SessionSummary {
+            SessionSummary(
+                sessionID: SessionID(rawValue: "s1"), projectID: "p1", projectName: "ProjA",
+                backend: .claudeCode, status: .running, title: "t", branch: "b", lastSeq: 1,
+                diffStat: nil, updatedAt: Date(timeIntervalSince1970: 1_700_000_000),
+                leaseGrantorIDs: grantors)
+        }
+        let plain = try ProtocolJSON.encode(summary(nil))
+        #expect(try ProtocolJSON.encode(summary([])) == plain)
+        #expect(summary([]).leaseGrantorIDs == nil)
+        #expect(!String(decoding: plain, as: UTF8.self).contains("leaseGrantorIDs"))
+
+        let named = summary(["desk-mac", "linux-box"])
+        #expect(try roundTrip(named) == named)
+        #expect(try ProtocolJSON.decode(SessionSummary.self, from: ProtocolJSON.encode(named))
+            .leaseGrantorIDs == ["desk-mac", "linux-box"])
+        #expect(named.withStatus(.idle).leaseGrantorIDs == ["desk-mac", "linux-box"])
+        // An explicit empty list from a peer reads as none.
+        var object = try JSONValue(parsing: plain)
+        if case .object(var fields) = object {
+            fields["leaseGrantorIDs"] = .array([])
+            object = .object(fields)
+        }
+        #expect(try ProtocolJSON.decode(SessionSummary.self, from: object.encodedData())
+            .leaseGrantorIDs == nil)
+    }
+
+    /// C5 P1: the lease-serving capability is omitted until set and survives both codecs.
+    @Test func canServeWorkspaceLeasesIsOmittedUntilSet() throws {
+        let off = WireCapabilities(canModifyToolInput: false, allowAlwaysScopes: [])
+        #expect(!String(decoding: try ProtocolJSON.encode(off), as: UTF8.self)
+            .contains("canServeWorkspaceLeases"))
+        #expect(try !ProtocolJSON.decode(WireCapabilities.self, from: ProtocolJSON.encode(off))
+            .canServeWorkspaceLeases)
+        let on = WireCapabilities(
+            canModifyToolInput: false, allowAlwaysScopes: [], canServeLiveViews: true,
+            canFollowLanes: true, canServeWorkspaceLeases: true)
+        #expect(try roundTrip(on) == on)
+        #expect(try ProtocolJSON.decode(WireCapabilities.self, from: ProtocolJSON.encode(on))
+            .canServeWorkspaceLeases)
     }
 
     @Test func releaseChannelCompatibility() {

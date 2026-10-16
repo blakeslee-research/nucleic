@@ -139,4 +139,31 @@ import Testing
                 sessionID: Self.sid, ownerDeviceID: "owner", ownerGeneration: 2)])
         try roundTrips(presence)
     }
+
+    /// C5 P1 (hydrangea/docs/HYDRANGEA_LEASES_C5_PLAN.md §2.2 #4): the write-back subject. The
+    /// corpus's `laneFollow`/`laneFrame` representatives stay `.session`, so these are its only pins.
+    @Test func theLeaseSubjectRoundTripsInEveryMessage() throws {
+        let leaseID = UUID(uuidString: "1EA5E000-0000-4000-8000-0000000000C5")!
+        let subject = LaneSubject.lease(leaseID: leaseID)
+        #expect(try json(subject)
+            == #"{"kind":"lease","leaseID":"1EA5E000-0000-4000-8000-0000000000C5"}"#)
+        try roundTrips(LaneFollowRequest(subject: subject, cursor: LaneCursor(epoch: 1, opSeq: 2)))
+        try roundTrips(ClientMsg.laneFollow(LaneFollowRequest(subject: subject)))
+        let frame = LaneFrame(
+            subject: subject, epoch: 1, frameSeq: 3, ownerGeneration: 4,
+            sealedOps: Data([1, 2]), keyGeneration: 1, opSeqRange: 5...6)
+        try roundTrips(frame)
+        try roundTrips(HostMsg.laneFrame(frame))
+        try roundTrips(LaneAck(subject: subject, epoch: 1, frameSeq: 3, appliedOpSeq: 6))
+        #expect(subject != .session(sessionID: Self.sid))
+    }
+
+    @Test func aLeaseSubjectWithoutItsIDIsRefused() throws {
+        #expect(throws: DecodingError.self) {
+            try ProtocolJSON.decode(LaneSubject.self, fromString: #"{"kind":"lease"}"#)
+        }
+        #expect(throws: DecodingError.self) {
+            try ProtocolJSON.decode(LaneSubject.self, fromString: #"{"kind":"leased","leaseID":"x"}"#)
+        }
+    }
 }
