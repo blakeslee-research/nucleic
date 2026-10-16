@@ -60,4 +60,80 @@ public protocol HydrangeaWorkspaceExecPort: Sendable {
     func release(_ workspace: PreparedWorkspace, attachment: WorkspaceRunAttachment?) async
     /// Post-mortem input for an abnormal exit; nil for host runs or when nothing could be probed.
     func diagnoseAbnormalExit(_ workspace: PreparedWorkspace) async -> WorkspaceExitDiagnosis?
+
+    // Run supervision (A2 P6). The host watches an attached run's workspace and its turn activity,
+    // and tells the run when it replaced the workspace under it; the run settles itself.
+
+    /// `attachRun` with the host's reason: `onLoss` fires when the host replaced or restarted the
+    /// workspace under the run. Defaulted over `attachRun(_:onLost:)` with a generic message.
+    func attachRun(
+        _ workspace: PreparedWorkspace, onLoss: @escaping @Sendable (WorkspaceRunLoss) async -> Void
+    ) async -> WorkspaceRunAttachment?
+    /// One of the run's own progress milestones, which the host's expected-activity lease reads.
+    /// Called on the decode path for every line, so it does not suspend: the host only records a
+    /// timestamp (uptime nanoseconds; `nil` = now). `expectsActivity` opens (`true`) or closes
+    /// (`false`) an expectation of further progress. Defaulted: the host keeps no activity record.
+    func noteRunActivity(
+        _ attachment: WorkspaceRunAttachment, _ kind: ContainerTurnActivityKind,
+        atUptimeNanos: UInt64?, expectsActivity: Bool?)
+    /// Stop supervising the run ahead of `release` (no loss is reported once this returns), for a
+    /// run that tears its process down before it gives the workspace back. Idempotent. Defaulted:
+    /// `release` detaches.
+    func detachRun(_ workspace: PreparedWorkspace, attachment: WorkspaceRunAttachment) async
+}
+
+/// The host lost an attached run's workspace under it (A2 P6): it replaced or restarted the
+/// workspace, so the run's process is gone or about to be. The run decides whether it still
+/// applies (`isCurrent`, evaluated where the run's own state is) and settles with `message`.
+public struct WorkspaceRunLoss: Sendable {
+    /// The attachment the loss is for, as `attachRun` returned it.
+    public let attachment: WorkspaceRunAttachment
+    /// Retryable, user-facing reason.
+    public let message: String
+    /// Whether the loss still applies: the run is still attached and the silence the host acted on
+    /// has not since been broken by new activity.
+    public let isCurrent: @Sendable () -> Bool
+
+    public init(
+        attachment: WorkspaceRunAttachment, message: String,
+        isCurrent: @escaping @Sendable () -> Bool = { true }
+    ) {
+        self.attachment = attachment
+        self.message = message
+        self.isCurrent = isCurrent
+    }
+
+    /// The message a port with no reason of its own reports.
+    public static let genericMessage = "The run's workspace was lost. Run it again."
+}
+
+extension HydrangeaWorkspaceExecPort {
+    public func attachRun(
+        _ workspace: PreparedWorkspace, onLoss: @escaping @Sendable (WorkspaceRunLoss) async -> Void
+    ) async -> WorkspaceRunAttachment? {
+        let attached = WorkspaceRunAttachmentCell()
+        let attachment = await attachRun(workspace) {
+            guard let attachment = attached.value else { return }
+            await onLoss(WorkspaceRunLoss(attachment: attachment, message: WorkspaceRunLoss.genericMessage))
+        }
+        attached.value = attachment
+        return attachment
+    }
+
+    public func noteRunActivity(
+        _ attachment: WorkspaceRunAttachment, _ kind: ContainerTurnActivityKind,
+        atUptimeNanos: UInt64?, expectsActivity: Bool?
+    ) {}
+
+    public func detachRun(_ workspace: PreparedWorkspace, attachment: WorkspaceRunAttachment) async {}
+}
+
+/// The attachment a loss callback reports, set once `attachRun` returns it.
+private final class WorkspaceRunAttachmentCell: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: WorkspaceRunAttachment?
+    var value: WorkspaceRunAttachment? {
+        get { lock.withLock { stored } }
+        set { lock.withLock { stored = newValue } }
+    }
 }

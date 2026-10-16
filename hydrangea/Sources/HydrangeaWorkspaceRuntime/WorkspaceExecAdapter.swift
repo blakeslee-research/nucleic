@@ -140,6 +140,54 @@ public final class WorkspaceExecAdapter: HydrangeaWorkspaceExecPort, @unchecked 
             ? WorkspaceRunAttachment(id: attachment.id, leaseID: lease.id) : attachment
     }
 
+    /// A supervising provider attaches with the loss callback and owns the run's activity record;
+    /// any other provider's `onLost` reports ``WorkspaceRunLoss/genericMessage``. The loss always
+    /// names the attachment this method returned.
+    public func attachRun(
+        _ workspace: PreparedWorkspace, onLoss: @escaping @Sendable (WorkspaceRunLoss) async -> Void
+    ) async -> WorkspaceRunAttachment? {
+        guard let provider = provider(for: workspace.placement), let lease = lease(for: workspace)
+        else { return nil }
+        let attached = AttachmentCell()
+        let attachment: WorkspaceRunAttachment?
+        if let supervising = provider as? any WorkspaceRunSupervisingProvider {
+            attachment = await supervising.attach(lease) { loss in
+                await onLoss(
+                    WorkspaceRunLoss(
+                        attachment: attached.value ?? loss.attachment, message: loss.message,
+                        isCurrent: loss.isCurrent))
+            }
+        } else {
+            attachment = await provider.attach(lease) {
+                guard let attachment = attached.value else { return }
+                await onLoss(
+                    WorkspaceRunLoss(attachment: attachment, message: WorkspaceRunLoss.genericMessage))
+            }
+        }
+        guard let attachment else { return nil }
+        let normalized = attachment.leaseID == nil
+            ? WorkspaceRunAttachment(id: attachment.id, leaseID: lease.id) : attachment
+        attached.value = normalized
+        return normalized
+    }
+
+    public func noteRunActivity(
+        _ attachment: WorkspaceRunAttachment, _ kind: ContainerTurnActivityKind,
+        atUptimeNanos: UInt64?, expectsActivity: Bool?
+    ) {
+        guard let id = attachment.leaseID, let lease = lock.withLock({ leases[id] }),
+            let provider = provider(for: lease.workspace.workspaceClass)
+                as? any WorkspaceRunSupervisingProvider
+        else { return }
+        provider.noteRunActivity(
+            attachment, kind, atUptimeNanos: atUptimeNanos, expectsActivity: expectsActivity)
+    }
+
+    public func detachRun(_ workspace: PreparedWorkspace, attachment: WorkspaceRunAttachment) async {
+        guard let provider = provider(for: workspace.placement), workspace.leaseID != nil else { return }
+        await provider.detach(attachment)
+    }
+
     public func release(_ workspace: PreparedWorkspace, attachment: WorkspaceRunAttachment?) async {
         guard let provider = provider(for: workspace.placement), let id = workspace.leaseID,
             let lease = lock.withLock({ leases.removeValue(forKey: id) })
@@ -191,11 +239,45 @@ public final class WorkspaceExecAdapter: HydrangeaWorkspaceExecPort, @unchecked 
         }
     }
 
+    private func provider(for workspaceClass: WorkspaceClass) -> (any WorkspaceExecProvider)? {
+        switch workspaceClass {
+        case .host: return nil
+        case .sessionContainer, .controlContainer, .scratchContainer: return providers.containers
+        case .macOSVM, .linuxVM: return providers.vms
+        }
+    }
+
     /// The container's own user when the spec names one: a uid or gid alone pairs with 0, as the
     /// container exec always did.
     private static func defaultUser(of spec: ContainerSpec) -> WorkspaceUser? {
         guard spec.runAsUID != nil || spec.runAsGID != nil else { return nil }
         return WorkspaceUser(uid: spec.runAsUID ?? 0, gid: spec.runAsGID ?? 0)
+    }
+}
+
+/// A provider that supervises the runs attached to its workspaces (A2 P6): it reports why it lost a
+/// run (``WorkspaceRunLoss``) and owns the run's turn-activity record, which the run feeds through
+/// ``WorkspaceExecAdapter/noteRunActivity(_:_:atUptimeNanos:expectsActivity:)``. The record and the
+/// loss callback live from `attach` until `detach`.
+public protocol WorkspaceRunSupervisingProvider: WorkspaceExecProvider {
+    /// Attach a run to the workspace `lease` holds. `onLoss` fires when the provider replaced or
+    /// restarted the workspace under it; nil when the workspace has no such notion.
+    func attach(
+        _ lease: WorkspaceLease, onLoss: @escaping @Sendable (WorkspaceRunLoss) async -> Void
+    ) async -> WorkspaceRunAttachment?
+    /// Record one of the attached run's progress milestones; never suspends.
+    func noteRunActivity(
+        _ attachment: WorkspaceRunAttachment, _ kind: ContainerTurnActivityKind,
+        atUptimeNanos: UInt64?, expectsActivity: Bool?)
+}
+
+/// The adapter's normalized attachment, set once `attach` returns it.
+private final class AttachmentCell: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: WorkspaceRunAttachment?
+    var value: WorkspaceRunAttachment? {
+        get { lock.withLock { stored } }
+        set { lock.withLock { stored = newValue } }
     }
 }
 

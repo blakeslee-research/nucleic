@@ -8,14 +8,15 @@ import Foundation
 // runtimes render the lease into their own client's MCP configuration with the plugin kit's
 // `MCPClientConfig`.
 //
-// Two app-side seams remain here, each in one place:
-// - `adopt`: a backend that still owns its `ApprovalCoordinator` and tool limits hands them to the
-//   endpoint before it leases. That is the Nucleic endpoint's concern only (A3's broker ownership
-//   retires it), so `leaseForRun` casts to reach it and a foreign host's endpoint skips it.
-// - `controlPlaneServer`: `ContainerControlPlane.bringUp` binds a container's relayed control socket to
-//   the lease's `MCPApprovalServer`, which the port hands out as an opaque handle. The workspace port's
-//   `prepare`/`attachRun` takes that over once the backends launch through `host.workspaces` (A2 P6,
-//   on C1's workspace model).
+// One app-side seam remains here: `adopt`. A backend that still owns its `ApprovalCoordinator` and
+// tool limits hands them to the endpoint before it leases. That is the Nucleic endpoint's concern only
+// (A3's broker ownership retires it), so `leaseForRun` casts to reach it and a foreign host's endpoint
+// skips it.
+//
+// A containerized run hands its lease to the workspace port (`prepare(_:session:endpoint:)`, A2 P6),
+// whose binder resolves the lease's server by token and binds the container's relayed control socket
+// to it, so no backend reaches the server to bring a container up. (Claude's step hook still registers
+// on the leased server directly; that goes with A4's hook moving onto `ToolEndpointCallbacks`.)
 
 extension NucleicToolEndpoint {
     /// The endpoint a runtime leases its tools from: the composed host's when it has one, else a
@@ -97,11 +98,5 @@ extension HydrangeaToolEndpointPort {
                 grants: PlatformToolGrants(run),
                 extensions: run.extensions.withPlatformToolRunScope(PlatformToolRunScope(run))),
             callbacks: callbacks)
-    }
-
-    /// The server a lease is registered on, for a containerized run to bind its relayed control socket
-    /// to once the container is up. `nil` from an endpoint whose servers are not Nucleic's.
-    func controlPlaneServer(_ lease: ToolEndpointLease) async -> MCPApprovalServer? {
-        await leasedServer(lease) as? MCPApprovalServer
     }
 }

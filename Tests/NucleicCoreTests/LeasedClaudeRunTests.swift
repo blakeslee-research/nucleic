@@ -223,9 +223,31 @@ import Testing
         #expect(firstEndpoint !== (second as? NucleicToolEndpoint))
     }
 
+    /// The workspace port a backend's container run launches through (A2 P6) resolves the same way:
+    /// a threaded host's port as is, else a private port per run over the backend's own manager.
+    @MainActor @Test func resolvedWorkspacesAreTheHostsWhenThreadedElseAPrivatePort() {
+        let host = AppStore.makeRuntimeHost(
+            containerManager: nil, claudeCredentialBroker: nil, conflictCoordinator: nil)
+        let shared = NucleicWorkspaceExec.resolved(
+            host: host, processHost: ProcessHost(), containerManager: nil,
+            endpoint: host.toolEndpoint)
+        #expect((shared as? NucleicWorkspaceExec) === host.workspaceExecAdapter)
+
+        let endpoint = NucleicToolEndpoint(registry: ApprovalServerRegistry())
+        let first = NucleicWorkspaceExec.resolved(
+            host: nil, processHost: ProcessHost(), containerManager: nil, endpoint: endpoint)
+        let second = NucleicWorkspaceExec.resolved(
+            host: nil, processHost: ProcessHost(), containerManager: nil, endpoint: endpoint)
+        let firstPort = first as? NucleicWorkspaceExec
+        #expect(firstPort != nil)
+        #expect(firstPort !== host.workspaceExecAdapter)
+        #expect(firstPort !== (second as? NucleicWorkspaceExec))
+    }
+
     /// A backend holding only the port reaches what it used to reach by the concrete type: the lease's
-    /// server (for the container control plane and Claude's step hook), the cards on its own
-    /// coordinator, and the session-keyed controls after the lease ends.
+    /// server handle (Claude's step hook; the container control plane binds through the workspace
+    /// port since A2 P6), the cards on its own coordinator, and the session-keyed controls after the
+    /// lease ends.
     @Test func thePortCarriesTheServerAndTheSessionControls() async throws {
         let approvals = ApprovalCoordinator()
         let port = NucleicToolEndpoint.resolved(
@@ -238,13 +260,13 @@ import Testing
             run, backend: .claudeCode, placement: .host, approvals: approvals,
             configuration: NucleicPlatformToolConfiguration(), callbacks: ToolEndpointCallbacks())
 
-        let server = try #require(await port.controlPlaneServer(lease))
+        let server = try #require(await port.leasedServer(lease) as? MCPApprovalServer)
         #expect(server === (await endpoint.server(forToken: lease.token)))
         #expect(await port.hasMonitorSink(session: run.sessionID))
         #expect(!(await port.hasArmedMonitors(session: run.sessionID)))
 
         await port.release(lease)
-        #expect(await port.controlPlaneServer(lease) == nil)
+        #expect(await port.leasedServer(lease) == nil)
         #expect(await port.hasMonitorSink(session: run.sessionID))
         #expect(await port.stopArmedMonitors(session: run.sessionID).isEmpty)
         await port.endSession(run.sessionID)

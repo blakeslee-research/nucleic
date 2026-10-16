@@ -259,6 +259,44 @@ import Testing
         await gate.observe(.gitOp(argv: ["git", "status"], exitCode: 0), session: session)
         #expect(await host.gate?.observations == [.gitOp(argv: ["git", "status"], exitCode: 0)])
     }
+
+    /// A2 P6: a host whose workspace port has only the D5 requirements still serves the run
+    /// supervision a backend now calls through `host.workspaces`: the loss callback over `onLost`
+    /// with the generic message and the attachment `attachRun` returned, a no-op activity note, and
+    /// a detach that leaves the attachment for `release`.
+    @Test func runSupervisionDefaultsThroughTheHostsWorkspacePort() async throws {
+        let host = FakeRuntimeHost()
+        let spec = ContainerSpec(
+            name: "box", image: "i", mounts: [], workdir: "/w", env: [:], idleTimeout: 60,
+            agentHomeStaging: "/s", agentHomeWritable: "/h")
+        let workspace = try await host.workspaces.prepare(
+            .container(spec), session: session, endpoint: nil)
+        let seen = LossBox()
+        let attachment = try #require(
+            await host.workspaces.attachRun(workspace) { loss in
+                await seen.append(loss.attachment, loss.message, loss.isCurrent())
+            })
+        host.workspaces.noteRunActivity(
+            attachment, .modelStreamOpen, atUptimeNanos: 1, expectsActivity: true)
+        await host.workspaceExec.loseWorkspace()
+        #expect(await seen.all.count == 1)
+        #expect(await seen.all.first?.0 == attachment)
+        #expect(await seen.all.first?.1 == WorkspaceRunLoss.genericMessage)
+        #expect(await seen.all.first?.2 == true)
+        await host.workspaces.detachRun(workspace, attachment: attachment)
+        await host.workspaces.release(workspace, attachment: attachment)
+        #expect(await host.workspaceExec.released == [attachment])
+        // A host workspace has nothing to attach.
+        let local = try await host.workspaces.prepare(.host, session: session, endpoint: nil)
+        #expect(await host.workspaces.attachRun(local) { _ in } == nil)
+    }
+}
+
+private actor LossBox {
+    private(set) var all: [(WorkspaceRunAttachment, String, Bool)] = []
+    func append(_ attachment: WorkspaceRunAttachment, _ message: String, _ current: Bool) {
+        all.append((attachment, message, current))
+    }
 }
 
 private actor ReportBox {

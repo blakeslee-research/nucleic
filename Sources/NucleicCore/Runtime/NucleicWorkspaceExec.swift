@@ -14,7 +14,14 @@ import HydrangeaWorkspaceRuntime
 ///   under the spec's own env, which wins.
 /// - `attachRun`/`release` carry the container's attached-run registration (macOS) and the
 ///   `finished(name:)` bookkeeping that arms its idle timer, as the lease's attach and release.
+///   The attachment owns the run's ``ContainerTurnActivityPublisher`` and turns the manager's
+///   restart outcome into a ``WorkspaceRunLoss`` (A2 P6); `noteRunActivity` feeds the publisher and
+///   `detachRun` ends both ahead of `release`.
 /// - `diagnoseAbnormalExit` is `diagnoseContainerKill` in the port's DTO.
+///
+/// Every backend's containerized run goes through this port (A2 P6): `prepare` with the run's tool
+/// lease, `attachRun`, `launch`, then `detachRun` and `release` at teardown. Host runs still launch
+/// on the backend's own ``ProcessHost`` until A2 P11.
 ///
 /// The SDK's errors become ``BackendError/spawnFailed(_:)`` with the same wording as before. A `.vm`
 /// placement fails as a spawn failure until the VM manager serves one (D4/D6).
@@ -26,14 +33,17 @@ public final class NucleicWorkspaceExec: HydrangeaWorkspaceExecPort, @unchecked 
     ///   - containerManager: nil for hosts with no sandbox; a containerized placement then throws.
     ///   - endpoint: the endpoint whose leases bind a container's control socket. Without it a
     ///     container is brought up with no control plane, as the registry-less backend paths do.
+    ///   - macVMManager: serves the `.vm` placement through the VM manager's admission and idle
+    ///     policy (C1 D6, `MacVMWorkspaceExecProvider`); nil (or off macOS) leaves `.vm` unserved.
     public init(
         processHost: ProcessHost = ProcessHost(), containerManager: ContainerManager?,
-        endpoint: NucleicToolEndpoint?
+        endpoint: NucleicToolEndpoint?, macVMManager: MacVMManager? = nil
     ) {
         self.adapter = WorkspaceExecAdapter(
             launcher: processHost,
             providers: WorkspaceExecAdapter.Providers(
-                containers: containerManager.map { NucleicContainerExecProvider(manager: $0) }),
+                containers: containerManager.map { NucleicContainerExecProvider(manager: $0) },
+                vms: macVMManager.flatMap { NucleicWorkspaceHost.vmExecProvider(manager: $0) }),
             binder: endpoint.map { NucleicEndpointBinder(endpoint: $0) })
     }
 
@@ -63,12 +73,47 @@ public final class NucleicWorkspaceExec: HydrangeaWorkspaceExecPort, @unchecked 
         await adapter.attachRun(workspace, onLost: onLost)
     }
 
+    public func attachRun(
+        _ workspace: PreparedWorkspace, onLoss: @escaping @Sendable (WorkspaceRunLoss) async -> Void
+    ) async -> WorkspaceRunAttachment? {
+        await adapter.attachRun(workspace, onLoss: onLoss)
+    }
+
+    public func noteRunActivity(
+        _ attachment: WorkspaceRunAttachment, _ kind: ContainerTurnActivityKind,
+        atUptimeNanos: UInt64?, expectsActivity: Bool?
+    ) {
+        adapter.noteRunActivity(
+            attachment, kind, atUptimeNanos: atUptimeNanos, expectsActivity: expectsActivity)
+    }
+
+    public func detachRun(_ workspace: PreparedWorkspace, attachment: WorkspaceRunAttachment) async {
+        await adapter.detachRun(workspace, attachment: attachment)
+    }
+
     public func release(_ workspace: PreparedWorkspace, attachment: WorkspaceRunAttachment?) async {
         await adapter.release(workspace, attachment: attachment)
     }
 
     public func diagnoseAbnormalExit(_ workspace: PreparedWorkspace) async -> WorkspaceExitDiagnosis? {
         await adapter.diagnoseAbnormalExit(workspace)
+    }
+}
+
+extension NucleicWorkspaceExec {
+    /// The workspace port a backend launches its containerized runs through (A2 P6): the composed
+    /// host's when one is threaded, else a private port over the backend's own container manager
+    /// whose binder is `endpoint`, the endpoint the backend leased its tools from (so the private
+    /// port binds a container's control socket to that lease's server, as the backend's own
+    /// `ContainerControlPlane.bringUp` did). A foreign endpoint binds nothing.
+    static func resolved(
+        host: (any HydrangeaRuntimeHost)?, processHost: ProcessHost,
+        containerManager: ContainerManager?, endpoint: any HydrangeaToolEndpointPort
+    ) -> any HydrangeaWorkspaceExecPort {
+        if let host { return host.workspaces }
+        return NucleicWorkspaceExec(
+            processHost: processHost, containerManager: containerManager,
+            endpoint: endpoint as? NucleicToolEndpoint)
     }
 }
 
@@ -79,14 +124,37 @@ extension ProcessHost: WorkspaceProcessLauncher {}
 /// `finished(name:)`, exactly the busy count the backends keep today. The portable
 /// `ContainerWorkspaceManager` (W5) replaces this with a native conformance.
 ///
+/// It supervises attached runs (A2 P6): on macOS an attachment is the manager's attached-run
+/// registration plus the run's ``ContainerTurnActivityPublisher``, both of which the backends used to
+/// hold. The publisher's raw-output feed is wired to the run's process handle as `exec` returns it,
+/// and the manager's emergency-restart outcome becomes a ``WorkspaceRunLoss`` that is current while
+/// the registration is attached and the lapsed activity has not resumed (the checks each backend's
+/// `deliverContainerRestartOutcome` made).
+///
 /// Leases carry generation 0: the attached-run registration captures the container's emergency
 /// generation itself. A `.pin` lease is served like a run lease; the app's background-wait pins are
 /// `holdForBackgroundWait`, which no port call reaches.
-final class NucleicContainerExecProvider: WorkspaceExecProvider, @unchecked Sendable {
+final class NucleicContainerExecProvider: WorkspaceRunSupervisingProvider, @unchecked Sendable {
     let manager: ContainerManager
     #if os(macOS)
+    /// One attached run: its registration, the activity publisher it owns, and the process handle
+    /// the publisher's raw-output feed is wired to (once launched).
+    private final class Attached: @unchecked Sendable {
+        let registration: ContainerAttachedRunRegistration
+        let publisher: ContainerTurnActivityPublisher
+        weak var handle: ContainerizedProcessHandle?
+
+        init(registration: ContainerAttachedRunRegistration, publisher: ContainerTurnActivityPublisher) {
+            self.registration = registration
+            self.publisher = publisher
+        }
+    }
+
     private let lock = NSLock()
-    private var registrations: [String: ContainerAttachedRunRegistration] = [:]
+    /// Keyed by attachment id (the registration's UUID).
+    private var attached: [String: Attached] = [:]
+    /// The attachment a lease's run holds, for `exec` to wire the handle and stamp the attempt.
+    private var attachmentByLease: [UUID: String] = [:]
     #endif
 
     init(manager: ContainerManager) {
@@ -128,40 +196,109 @@ final class NucleicContainerExecProvider: WorkspaceExecProvider, @unchecked Send
     func attach(_ lease: WorkspaceLease, onLost: @escaping @Sendable () async -> Void) async
         -> WorkspaceRunAttachment?
     {
+        await attach(lease) { _ in await onLost() }
+    }
+
+    func attach(
+        _ lease: WorkspaceLease, onLoss: @escaping @Sendable (WorkspaceRunLoss) async -> Void
+    ) async -> WorkspaceRunAttachment? {
         #if os(macOS)
+        let leaseID = lease.id
         guard
             let registration = await manager.registerContainerAttachedRun(
                 sessionID: lease.owner, containerName: lease.workspace.name,
-                deliverRestartOutcome: { _ in await onLost() })
+                deliverRestartOutcome: { [weak self] outcome in
+                    guard let loss = self?.loss(for: outcome, leaseID: leaseID) else { return }
+                    await onLoss(loss)
+                })
         else { return nil }
-        let attachment = WorkspaceRunAttachment(id: registration.id.uuidString, leaseID: lease.id)
-        lock.withLock { registrations[attachment.id] = registration }
+        let attachment = WorkspaceRunAttachment(id: registration.id.uuidString, leaseID: leaseID)
+        let publisher = ContainerTurnActivityPublisher(manager: manager, registration: registration)
+        lock.withLock {
+            attached[attachment.id] = Attached(registration: registration, publisher: publisher)
+            attachmentByLease[leaseID] = attachment.id
+        }
+        publisher.start()
         return attachment
         #else
-        _ = (lease, onLost)
+        _ = (lease, onLoss)
         return nil
         #endif
     }
 
     func detach(_ attachment: WorkspaceRunAttachment) async {
         #if os(macOS)
-        if let registration = lock.withLock({ registrations.removeValue(forKey: attachment.id) }) {
-            await manager.unregisterContainerAttachedRun(registration)
+        let run: Attached? = lock.withLock {
+            guard let run = attached.removeValue(forKey: attachment.id) else { return nil }
+            if let leaseID = attachment.leaseID, attachmentByLease[leaseID] == attachment.id {
+                attachmentByLease[leaseID] = nil
+            }
+            return run
         }
+        guard let run else { return }
+        run.handle?.setRawActivityObserver(nil)
+        run.publisher.stop()
+        await manager.unregisterContainerAttachedRun(run.registration)
         #else
         _ = attachment
         #endif
     }
 
+    func noteRunActivity(
+        _ attachment: WorkspaceRunAttachment, _ kind: ContainerTurnActivityKind,
+        atUptimeNanos: UInt64?, expectsActivity: Bool?
+    ) {
+        #if os(macOS)
+        guard let publisher = lock.withLock({ attached[attachment.id]?.publisher }) else { return }
+        publisher.publish(
+            kind, at: atUptimeNanos ?? DispatchTime.now().uptimeNanoseconds,
+            expectsActivity: expectsActivity)
+        #else
+        _ = (attachment, kind, atUptimeNanos, expectsActivity)
+        #endif
+    }
+
+    #if os(macOS)
+    /// The loss a restart outcome means for the run attached through `leaseID`, or nil when the
+    /// outcome is not for that run's registration (it was detached, or a newer one took its place).
+    private func loss(for outcome: ContainerRestartOutcome, leaseID: UUID) -> WorkspaceRunLoss? {
+        let id = outcome.registrationID.uuidString
+        guard let run = lock.withLock({ attached[id] }),
+            run.registration.containerName == outcome.containerName,
+            run.registration.generation.generation == outcome.generation,
+            run.registration.generation.handleID == outcome.handleID
+        else { return nil }
+        let publisher = run.publisher
+        return WorkspaceRunLoss(
+            attachment: WorkspaceRunAttachment(id: id, leaseID: leaseID), message: outcome.message,
+            isCurrent: { [weak self] in
+                guard self?.isAttached(id) == true else { return false }
+                return outcome.activityEpoch.map { publisher.isCurrentExhaustion($0) } ?? true
+            })
+    }
+
+    private func isAttached(_ id: String) -> Bool {
+        lock.withLock { attached[id] != nil }
+    }
+    #endif
+
     /// The spawn-attempt key a backend puts in the exec env is the app's last env convention: it is
     /// stripped from the child env and becomes the exec's spawn attribution and phase observer, as
-    /// at the engine boundary before. The session comes from the lease, never from the env.
+    /// at the engine boundary before.
+    ///
+    /// The exec stays bound to a session (the kernel-gate subject, the trace) only when its env
+    /// carries the session key, i.e. when the run's instrumentation installed it; that is the rule
+    /// the app-shaped exec applied (``NucleicExecConventions``), kept so no running session changes.
+    /// Attributing every session exec to the lease owner is an owner decision for a later slice.
     func exec(_ exec: WorkspaceExec, in lease: WorkspaceLease) async throws -> any ProcessHandle {
         var exec = exec
         let spawnAttemptID = exec.env.removeValue(forKey: ContainerSpawnPhaseHooks.environmentKey)
-        exec.attribution = exec.attribution.map {
-            WorkspaceExecAttribution(sessionID: $0.sessionID, spawnAttemptID: spawnAttemptID)
-        }
+        let sessionBound = !(exec.env[NucleicExecConventions.sessionIDKey] ?? "").isEmpty
+        exec.attribution = sessionBound
+            ? exec.attribution.map {
+                WorkspaceExecAttribution(sessionID: $0.sessionID, spawnAttemptID: spawnAttemptID)
+            }
+            : nil
         exec.onPhaseReport = ContainerSpawnPhaseHooks.shared.phaseObserver(attemptID: spawnAttemptID)
         #if os(Linux)
         // The LinuxSupport stub has only the app-shaped exec (and refuses every call).
@@ -169,7 +306,29 @@ final class NucleicContainerExecProvider: WorkspaceExecProvider, @unchecked Send
             name: lease.workspace.name, workdir: exec.workdir, env: exec.env, argv: exec.argv,
             uid: exec.user?.uid, gid: exec.user?.gid)
         #else
-        return try await manager.exec(lease.workspace.name, exec)
+        #if os(macOS)
+        let run: Attached? = lock.withLock {
+            attachmentByLease[lease.id].flatMap { attached[$0] }
+        }
+        // The attempt carries the attached generation from here, as the backend stamped it right
+        // after registering (reserving has no deadline, so only the attempt's record moves).
+        if let run {
+            ContainerSpawnPhaseHooks.shared.report(
+                id: spawnAttemptID, phase: .reserving,
+                generation: run.registration.generation.generation)
+        }
+        #endif
+        let handle = try await manager.exec(lease.workspace.name, exec)
+        #if os(macOS)
+        if let run, let containerHandle = handle as? ContainerizedProcessHandle {
+            run.handle = containerHandle
+            let publisher = run.publisher
+            containerHandle.setRawActivityObserver { [weak publisher] nanos in
+                publisher?.publish(.rawOutput, at: nanos)
+            }
+        }
+        #endif
+        return handle
         #endif
     }
 

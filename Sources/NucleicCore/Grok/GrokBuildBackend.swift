@@ -64,11 +64,15 @@ public actor GrokBuildBackend: AgentBackend {
     private var hookConfig: GrokHookConfig?
     private var mcpConfig: GrokMCPConfig?
     private var activeContainerName: String?
+    /// The workspace port this run's container launched through (A2 P6) and the workspace it holds;
+    /// `teardownTurn()` releases it, which arms the container's idle timer.
+    private var runWorkspaces: (any HydrangeaWorkspaceExecPort)?
+    private var runWorkspace: PreparedWorkspace?
     #if os(macOS)
-    /// Generation-scoped D4 attachment. The manager snapshots this callback before emergency stop.
-    private var attachedContainerRunRegistration: ContainerAttachedRunRegistration?
-    /// D2 activity record + expected-activity lease for that exact attachment.
-    private var containerTurnActivityPublisher: ContainerTurnActivityPublisher?
+    /// The run's generation-scoped attachment; the host settles an emergency stop through it.
+    private var runAttachment: WorkspaceRunAttachment?
+    /// The attachment's turn-activity feed (D2's 90-second expected-activity lease, host-owned).
+    private var containerTurnActivityPublisher: BackendRunActivity?
     #endif
     private var provisionalSeq: UInt64 = 0
     private var interruptRequested = false
@@ -291,22 +295,23 @@ public actor GrokBuildBackend: AgentBackend {
             hookURL = baseURL + MCPApprovalServer.preToolUsePath
 
             if isContainerized, let containerManager, let container = run.container {
-                let server = await endpoint.controlPlaneServer(lease)
-                let ready = try await ContainerControlPlane.bringUp(
-                    spec: container, manager: containerManager, server: server)
-                activeContainerName = ready.containerName
+                // The workspace port brings the container up under a lease and binds its control
+                // socket to the leased server in the platform's order (A2 P6).
+                let workspaces = NucleicWorkspaceExec.resolved(
+                    host: host, processHost: processHost, containerManager: containerManager,
+                    endpoint: endpoint)
+                runWorkspaces = workspaces
+                let workspace = try await workspaces.prepare(
+                    .container(container), session: run.sessionID, endpoint: lease)
+                runWorkspace = workspace
+                activeContainerName = workspace.containerName ?? container.name
                 #if os(macOS)
-                let registration = await containerManager.registerContainerAttachedRun(
-                    sessionID: run.sessionID, containerName: ready.containerName
-                ) { [weak self] outcome in
-                    await self?.deliverContainerRestartOutcome(outcome)
+                let attachment = await workspaces.attachRun(workspace) { [weak self] loss in
+                    await self?.deliverWorkspaceRunLoss(loss)
                 }
-                attachedContainerRunRegistration = registration
-                if let registration {
-                    let publisher = ContainerTurnActivityPublisher(
-                        manager: containerManager, registration: registration)
-                    containerTurnActivityPublisher = publisher
-                    publisher.start()
+                runAttachment = attachment
+                containerTurnActivityPublisher = attachment.map {
+                    BackendRunActivity(workspaces: workspaces, attachment: $0)
                 }
                 #endif
                 // In-guest the endpoint is the control bridge, which relays over the session's
@@ -352,12 +357,12 @@ public actor GrokBuildBackend: AgentBackend {
             defer { hostManagedGitCleanup() }
 
             let handle: any ProcessHandle
-            if isContainerized, let containerManager, let container = run.container {
-                handle = try await containerManager.exec(
-                    name: activeContainerName ?? container.name, workdir: container.workdir,
-                    env: launchEnvironment,
-                    argv: [configuration.executable] + args,
-                    uid: container.runAsUID, gid: container.runAsGID)
+            if isContainerized, let workspaces = runWorkspaces, let workspace = runWorkspace {
+                handle = try await workspaces.launch(
+                    ProcessSpec(
+                        executable: configuration.executable, args: args, cwd: workspace.workdir,
+                        env: launchEnvironment, stdinMode: .pipe),
+                    in: workspace, as: nil)
             } else {
                 let spec = ProcessSpec(
                     executable: configuration.executable, args: args, cwd: run.worktree,
@@ -365,14 +370,9 @@ public actor GrokBuildBackend: AgentBackend {
                     stdinMode: .closed)
                 handle = try await processHost.launch(spec)
             }
+            // The attachment feeds the handle's raw output to its activity publisher itself.
             self.handle = handle
             #if os(macOS)
-            if let containerHandle = handle as? ContainerizedProcessHandle,
-               let publisher = containerTurnActivityPublisher {
-                containerHandle.setRawActivityObserver { [weak publisher] nanos in
-                    publisher?.publish(.rawOutput, at: nanos)
-                }
-            }
             containerTurnActivityPublisher?.publish(.modelStreamOpen, expectsActivity: true)
             #endif
 
@@ -550,13 +550,14 @@ public actor GrokBuildBackend: AgentBackend {
     }
 
     private func teardownTurn() async {
+        var attachment: WorkspaceRunAttachment?
         #if os(macOS)
-        (handle as? ContainerizedProcessHandle)?.setRawActivityObserver(nil)
-        containerTurnActivityPublisher?.stop()
+        // Detach first, as the registration was dropped first.
+        attachment = runAttachment
         containerTurnActivityPublisher = nil
-        if let registration = attachedContainerRunRegistration {
-            await containerManager?.unregisterContainerAttachedRun(registration)
-            attachedContainerRunRegistration = nil
+        runAttachment = nil
+        if let workspaces = runWorkspaces, let workspace = runWorkspace, let attachment {
+            await workspaces.detachRun(workspace, attachment: attachment)
         }
         #endif
         if let endpoint = leasedEndpoint, let lease = activeLease {
@@ -573,23 +574,18 @@ public actor GrokBuildBackend: AgentBackend {
         mcpConfig = nil
         if let handle { await handle.terminate() }
         self.handle = nil
-        if let name = activeContainerName {
-            await containerManager?.finished(name: name)
+        if let workspaces = runWorkspaces, let workspace = runWorkspace {
+            await workspaces.release(workspace, attachment: attachment)
         }
+        runWorkspace = nil
+        runWorkspaces = nil
         activeContainerName = nil
     }
 
     #if os(macOS)
     /// Settle an emergency container replacement on the ordinary Grok event surface.
-    private func deliverContainerRestartOutcome(_ outcome: ContainerRestartOutcome) {
-        guard let registration = attachedContainerRunRegistration,
-              registration.id == outcome.registrationID,
-              registration.containerName == outcome.containerName,
-              registration.generation.generation == outcome.generation,
-              registration.generation.handleID == outcome.handleID,
-              (outcome.activityEpoch.map {
-                  containerTurnActivityPublisher?.isCurrentExhaustion($0) == true
-              } ?? true),
+    private func deliverWorkspaceRunLoss(_ loss: WorkspaceRunLoss) {
+        guard loss.attachment == runAttachment, loss.isCurrent(),
               !sawRunFinished,
               !interruptRequested, !terminating
         else { return }
@@ -597,7 +593,7 @@ public actor GrokBuildBackend: AgentBackend {
         handle?.sendSignal(SIGKILL)
         handle?.forceCloseStreams()
         emit(
-            .error(AgentError(recoverable: true, message: outcome.message)),
+            .error(AgentError(recoverable: true, message: loss.message)),
             nativeType: nil)
         finishRun(.errored)
     }

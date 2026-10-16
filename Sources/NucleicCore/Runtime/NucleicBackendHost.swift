@@ -30,3 +30,25 @@ extension EditClearance {
         }
     }
 }
+
+// How a backend runs in a container (A2 P6): it prepares the workspace through the host's workspace
+// port with its tool lease (`NucleicWorkspaceExec.resolved`), attaches the run, launches the agent,
+// and at teardown detaches and releases. The attachment owns the turn-activity publisher and the
+// restart callback; the backend feeds the publisher through this value and settles a reported loss.
+
+/// The attached run's activity feed, as a backend's decode loop publishes to it: the same `publish`
+/// shape the backends called on their own `ContainerTurnActivityPublisher` before the attachment
+/// took it over, forwarded to the workspace port.
+struct BackendRunActivity: Sendable {
+    let workspaces: any HydrangeaWorkspaceExecPort
+    let attachment: WorkspaceRunAttachment
+
+    func publish(
+        _ kind: ContainerTurnActivityKind,
+        at nanos: UInt64 = DispatchTime.now().uptimeNanoseconds,
+        expectsActivity: Bool? = nil
+    ) {
+        workspaces.noteRunActivity(
+            attachment, kind, atUptimeNanos: nanos, expectsActivity: expectsActivity)
+    }
+}

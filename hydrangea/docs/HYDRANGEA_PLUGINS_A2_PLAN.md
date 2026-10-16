@@ -950,24 +950,114 @@ commits. P6 and P8 are M. Everything else is S.
     (`RegisteredToolListGolden|PlanReview|MCPApprovalServer|ClaudeMCPLaunch|MCPBackendApproval|CodexMCPArgs|GrokMCPConfig|LeasedClaudeRun|OrchestrationMode|NucleicRuntimeHostContract`)
     passes, 178 tests in 13 suites. `RegisteredToolListGoldenTests` (13 scenarios, 104 entries),
     `CodexMCPArgsTests` and `GrokMCPConfigTests` were not edited and pass unchanged.
-- [ ] **P6 Wire backends to the workspace and supervision adapters: waits for C1.** Not started, by
-  decision: C1 (`HYDRANGEA_WORKSPACES_C1_PLAN.md`) replaces the workspace model this wave (`WorkspaceLeasing`
-  `attach`/`release` replace `attachRun`/`release`, `relayedSockets` replaces the socket-path fields), so
-  a rewire against today's `HydrangeaWorkspaceExecPort` would be redone. What the rewire touches, so its
-  scope can be cut once C1's W1 and engine seams land:
-  - the five launch regions: `ClaudeCodeBackend` run loop step 0b (`ContainerControlPlane.bringUp` inside the
-    `SpawnAttempt` boundary watchdog, `registerContainerAttachedRun`, `ContainerTurnActivityPublisher`,
-    `noteHostShellSocket`), and the container branches of `CodexAppServerBackend`, `CodexExecBackend`,
-    `GrokBuildBackend` and `ACPBackend` (`bringUp`, the attached-run registration and the publisher), plus
-    each backend's `teardownTurn`/`teardownRun` (`unregisterContainerAttachedRun`, `finished(name:)`);
-  - `Sources/NucleicCore/Runtime/NucleicWorkspaceExec.swift`: `attachRun` must absorb
-    `ContainerTurnActivityPublisher` and take the restart-outcome callback the backends pass today, and
-    `prepare` must cover Claude's spawn-phase watchdog (C1's `onPhase`);
-  - the seam this slice leaves for it: `controlPlaneServer(_:)` in `NucleicBackendLease.swift` and
-    `NucleicWorkspaceExec.prepare`'s `server(forToken:)` both bind the lease's `MCPApprovalServer`; once
-    backends call `host.workspaces.prepare(placement, session:, endpoint: lease)` the backend-side cast goes
-    away, and an SDK endpoint pairs with an SDK workspace adapter through `leasedServer`'s handle.
-  `BackendDiagnostics` → kit is independent of C1 and can run with P7.
+- [x] **P6 Backends launch their container runs through `host.workspaces`: landed 2026-10-16,
+  uncommitted** (on C1 D5's exec half, `2c6b59f63`). As built:
+  - **SDK port, additive and defaulted** (`HydrangeaRuntime/Host/WorkspaceExec.swift`):
+    `attachRun(_:onLoss:)` hands the run a `WorkspaceRunLoss` (`attachment`, a retryable `message`, and
+    `isCurrent`, which the run evaluates on its own executor); `noteRunActivity(_:_:atUptimeNanos:expectsActivity:)`
+    feeds the host's expected-activity lease; `detachRun(_:attachment:)` ends supervision ahead of
+    `release`. Defaults: `onLoss` over `onLost` with `WorkspaceRunLoss.genericMessage`, a no-op note, and
+    a no-op detach (so `release` detaches). `noteRunActivity` is the port's one synchronous effectful
+    requirement, on purpose: it runs on the decode path for every line and only records a timestamp. The
+    activity vocabulary is the existing SDK `ContainerTurnActivityKind` (HydrangeaWorkspaces).
+  - **`HydrangeaWorkspaceRuntime`**: `WorkspaceRunSupervisingProvider` refines `WorkspaceExecProvider` with
+    `attach(_:onLoss:)` and `noteRunActivity`. `WorkspaceExecAdapter` forwards all three: it names every
+    loss by the attachment it returned (lease id filled in), routes activity by the attachment's lease
+    (dropped once the lease is released), and gives a plain provider's `onLost` the generic message.
+  - **The attachment owns the publisher and the restart callback** (`NucleicContainerExecProvider`, a
+    supervising provider). On macOS an attachment is `registerContainerAttachedRun` plus the
+    `ContainerTurnActivityPublisher` it creates and starts; `exec` wires the handle's raw-output observer to
+    it, and `detach` clears the observer, stops the publisher and unregisters, in the order the backends
+    did. The manager's `ContainerRestartOutcome` becomes a loss only when its registration is still attached
+    and its container, generation and handle id match; `isCurrent` is "still attached, and the lapsed
+    activity epoch is still the publisher's current exhaustion". Those are the checks each backend's
+    `deliverContainerRestartOutcome` made. The publisher class still lives in `ClaudeCodeBackend.swift`
+    (macOS); only its ownership moved.
+  - **The spec env still carries the spawn-attempt key.** The provider strips it into the exec's
+    `spawnAttemptID` and phase observer, as before. Claude's generation stamp, which was
+    `attempt.transition(to: .reserving, generation:)` right after registering, is now reported by the
+    provider: just before it calls the manager, it reports `.reserving` with the attached generation for the
+    exec's attempt key. `.reserving` has no deadline, so only the attempt record's timing moves.
+  - **Attribution keeps the app-shaped rule.** An exec is bound to its session (kernel-gate subject, trace)
+    only when its env carries a non-empty `NUCLEIC_SESSION_ID`, i.e. when the run's instrumentation
+    installed it. The session is the lease owner. Otherwise the exec is unattributed, and the phase observer
+    is installed either way. This is exactly `NucleicExecConventions.workspaceExec`. *Owner decision for a
+    later slice:* attribute every session exec to the lease owner. That would gate-bind the sessions of
+    projects that are not lock-controlled (`installGitInterceptor` off, so the lease's `hookEnv` is empty).
+    The upside is trace coverage of every agent exec. The cost: in observe mode, those sessions' exec
+    events start being recorded against a subject; under enforcement, sessions with no lock system would be
+    gated for the first time.
+  - **Backends** (Claude, Codex app-server, Codex exec, Grok build, ACP). Each container branch now resolves
+    `NucleicWorkspaceExec.resolved(host:processHost:containerManager:endpoint:)`: the host's `workspaces`
+    when one is threaded, else a private port over the backend's own manager, whose binder is the
+    backend's own endpoint. It then calls `prepare(.container(spec), session:, endpoint: lease)`,
+    `attachRun(_:onLoss:)` (macOS) and `launch(ProcessSpec(executable, args, cwd: spec.workdir, env,
+    .pipe), in: workspace, as: nil)`. Teardown calls `detachRun` where `unregisterContainerAttachedRun`
+    was, and `release(workspace, attachment:)` where `finished(name:)` was.
+    - Gone from all five: every `ContainerControlPlane.bringUp`, `register`/`unregisterContainerAttachedRun`,
+      the publisher construction, the `setRawActivityObserver` blocks and the backend `finished(name:)`.
+    - The decode loops' `containerTurnActivityPublisher?.publish(...)` call sites are untouched: the
+      property is now a `BackendRunActivity` (`NucleicBackendHost.swift`), which has the same
+      `publish(_:at:expectsActivity:)` shape and forwards to `noteRunActivity`.
+    - `deliverContainerRestartOutcome` became `deliverWorkspaceRunLoss`: it checks `loss.attachment ==
+      runAttachment`, then `loss.isCurrent()`, then the backend's own flags.
+    - Codex exec merged the interceptor env only with a coordinator, so without one it launches in a copy
+      of the prepared workspace that has no instrumentation env.
+  - **Claude's spawn watchdog block.** The `SpawnAttempt` is armed before `prepare`, as it was before
+    `bringUp`, and its `SpawnBoundaryRace` and watchdog now race `workspaces.prepare` and, at exec,
+    `workspaces.launch`. The explicit `endpoint.noteHostShellSocket` call is gone, because `prepare` notes
+    the socket through the binder. The step hook's `registerClaudePreToolUse` is unchanged; its server is
+    `endpoint.leasedServer(lease) as? MCPApprovalServer`, the one backend-side cast left (it goes when A4's
+    hook moves onto `ToolEndpointCallbacks`).
+  - `controlPlaneServer(_:)` is deleted from `NucleicBackendLease.swift`. Host placements are unchanged:
+    they still launch on the backend's own `ProcessHost` (P11).
+  - **`host.supervision` is not wired.** The row says "as needed", and nothing in the launch or teardown
+    regions needs it: `terminate()` and `interruptThenKill()` are `ProcessHost.swift` extensions that move
+    with P11. Routing through a threaded host would also change behaviour, because
+    `FakeProcessSupervision.terminate` does not signal.
+  - **The one deliberate behaviour change.** Codex app-server, Codex exec, Grok build and ACP container
+    sessions now note the relayed control socket on the endpoint, as Claude's always did (the adapter's
+    `prepare` does it). So `host_exec` under hydrashell posts shell events to it, and default-image
+    `linux_container` scratch boxes reuse the session's socket. Everything else a running session sees is
+    the same.
+  - Tests:
+    - SDK: `WorkspaceRunSupervisionTests` (6, `HydrangeaWorkspaceRuntimeTests`) and
+      `runSupervisionDefaultsThroughTheHostsWorkspacePort` (`RuntimeHostPortTests`).
+    - App: `BackendLaunchGoldenTests` (new), with 11 container cases: five backends × interceptor on/off,
+      plus Codex exec without a coordinator. Each runs the backend against a recording engine and checks
+      that the engine's `WorkspaceExec` equals, field for field, the pre-P6
+      `ContainerManager.exec(name:workdir:env:argv:uid:gid:)` shape built from what the backend handed the
+      port. It also pins per-backend argv and env structure, and a lifecycle of one prepare (socket noted),
+      one launch, one release and no held lease. Five host cases check that a host run never reaches the
+      port and that its argv and env shape is the same.
+    - App `WorkspaceExecAdapterTests`: the attribution rule, port-vs-app-shaped exec parity over 30
+      env × user combinations, and stale-attachment no-ops. `LeasedClaudeRunTests`: workspace resolution,
+      plus the `controlPlaneServer` assertions moved to `leasedServer`. `ToolRuntimeHarness` holds the
+      shared `RecordingContainerEngine`, `RecordingWorkspaces` and `RecordingRuntimeHost`.
+  - **Left for P9** (what each move still meets):
+    - every backend still holds `ContainerManager` (the "is this run containerized" test, plus Claude's
+      `diagnoseContainerKill`, `probeControlPlane` and `requestControlPlaneRecovery`, and Codex
+      app-server's `requestNetworkRecovery`), and `ProcessHost` for host runs (P11);
+    - `NucleicWorkspaceExec.resolved` and `BackendRunActivity` are app-side;
+    - `SpawnAttempt` installs its observer through the app's `ContainerSpawnPhaseHooks`;
+    - `ContainerTurnActivityPublisher` must move out of the Claude file;
+    - `BackendDiagnostics` → kit is still open (independent).
+  - **Validation (Linux only).** Run in a scratch container on a clean `git archive HEAD` copy with this
+    slice's files overlaid, because siblings' in-progress edits broke the shared tree's
+    `hydrangea/Package.swift`. C1 D6's `macVMManager` init hunk in `NucleicWorkspaceExec.swift` was backed
+    out of the copy only; it is still in the tree.
+    - SDK `swift build --build-tests` passes, and `swift test --no-parallel --filter
+      'PluginKit|HydrangeaRuntime|WorkspaceRuntime'` passes 161 tests in 25 suites.
+    - `NUCLEIC_CHANNEL=dev swift build --target NucleicCore` type-checks, on the copy and on the shared
+      tree.
+    - Purity is 178 hits / 8 UNCLASSIFIED, with none in this slice's files. Convergence is 549 PASS /
+      0 DRIFT, and the protocol-abi corpora are byte-identical (541 files).
+    - `RegisteredToolListGoldenTests`, `CodexMCPArgsTests`, `GrokMCPConfigTests`,
+      `AgentEnvironmentGoldenTests` and the verdict goldens were not edited.
+    - Darwin: **not run (VMs disabled)**. CI must pass, from the repo root with `GIT_CONFIG_COUNT=0`:
+      `swift build --build-tests -j 2`, `NUCLEIC_CHANNEL=dev swift build --product nucleic-local -j 2`,
+      and `swift test --no-parallel -j 2 --filter
+      'BackendLaunchGolden|WorkspaceExecAdapter|LeasedClaudeRun|RegisteredToolListGolden|CodexMCPArgs|GrokMCPConfig|AgentEnvironmentGolden|RiskClassifier|MCPBackendApproval|ClaudeMCPLaunch|NucleicBackendHostThreading|NucleicRuntimeHostContract|Container|FakeACPContract'`.
 - [x] **P7 Policy split: landed 2026-10-14, uncommitted.** As built:
   - `ShellLexer`, `ShellCommandSummary` and `GitCommandSummary` moved by `git mv` to
     `hydrangea/Sources/HydrangeaRuntime/Policy/`. `GitCommandSummary` had to move as well, because

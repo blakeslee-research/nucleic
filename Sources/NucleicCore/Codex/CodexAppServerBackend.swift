@@ -69,13 +69,17 @@ public actor CodexAppServerBackend: AgentBackend {
     /// always host. Codex's approvals are native (JSON-RPC, no MCP), but a control container still
     /// runs the git/gh/command interceptor, whose reports reach the shared per-container server.
     private let containerManager: ContainerManager?
-    /// Name of the container the current run execs in (for the teardown `finished` callback).
+    /// Name of the container the current run execs in (for diagnostics and recovery requests).
     private var activeContainerName: String?
+    /// The workspace port this run's container launched through (A2 P6) and the workspace it holds;
+    /// teardown releases it, which arms the container's idle timer.
+    private var runWorkspaces: (any HydrangeaWorkspaceExecPort)?
+    private var runWorkspace: PreparedWorkspace?
     #if os(macOS)
-    /// Generation-scoped D4 attachment. The manager snapshots this callback before emergency stop.
-    private var attachedContainerRunRegistration: ContainerAttachedRunRegistration?
-    /// D2 activity record + expected-activity lease for that exact attachment.
-    private var containerTurnActivityPublisher: ContainerTurnActivityPublisher?
+    /// The run's generation-scoped attachment; the host settles an emergency stop through it.
+    private var runAttachment: WorkspaceRunAttachment?
+    /// The attachment's turn-activity feed (D2's 90-second expected-activity lease, host-owned).
+    private var containerTurnActivityPublisher: BackendRunActivity?
     #endif
     /// Conflict coordinator (locks + autoship). Joins Codex to the lock/arbitration system: the
     /// container's `PreToolUse` hook (``CodexToolGate``, docs/LOCKING.md §4.6) acquires locks on the
@@ -391,23 +395,23 @@ public actor CodexAppServerBackend: AgentBackend {
                     run, placement: .container(cspec), on: endpoint, gatesEdits: true)
                 nativeSubagentArgs = NativeSubagentPolicy.codexLaunchArguments(
                     blocking: lease.nativeRolesToBlock)
-                let controlServer = await endpoint.controlPlaneServer(lease)
-                let ready = try await ContainerControlPlane.bringUp(
-                    spec: cspec, manager: containerManager, server: controlServer)
-                let name = ready.containerName
-                activeContainerName = name
+                // The workspace port brings the container up under a lease and binds its control
+                // socket to the leased server in the platform's order (A2 P6).
+                let workspaces = NucleicWorkspaceExec.resolved(
+                    host: host, processHost: processHost, containerManager: containerManager,
+                    endpoint: endpoint)
+                runWorkspaces = workspaces
+                let workspace = try await workspaces.prepare(
+                    .container(cspec), session: run.sessionID, endpoint: lease)
+                runWorkspace = workspace
+                activeContainerName = workspace.containerName ?? cspec.name
                 #if os(macOS)
-                let registration = await containerManager.registerContainerAttachedRun(
-                    sessionID: run.sessionID, containerName: name
-                ) { [weak self] outcome in
-                    await self?.deliverContainerRestartOutcome(outcome)
+                let attachment = await workspaces.attachRun(workspace) { [weak self] loss in
+                    await self?.deliverWorkspaceRunLoss(loss)
                 }
-                attachedContainerRunRegistration = registration
-                if let registration {
-                    let publisher = ContainerTurnActivityPublisher(
-                        manager: containerManager, registration: registration)
-                    containerTurnActivityPublisher = publisher
-                    publisher.start()
+                runAttachment = attachment
+                containerTurnActivityPublisher = attachment.map {
+                    BackendRunActivity(workspaces: workspaces, attachment: $0)
                 }
                 #endif
                 var env = cspec.env.merging(run.extraEnv) { _, new in new }
@@ -438,13 +442,16 @@ public actor CodexAppServerBackend: AgentBackend {
                 let rendered = MCPClientConfig.codexArgs(lease, hostServer: true, exec: false)
                 let mcpArgs = CodexGateOwnership.launchArgs + rendered.args
                 env.merge(rendered.harnessEnv) { _, new in new }
-                handle = try await containerManager.exec(
-                    name: name, workdir: cspec.workdir, env: env,
-                    // Keep the native-agent feature override last among global config so a seeded
-                    // user config cannot put Codex's own collaboration tools back into Orchestra.
-                    argv: [configuration.executable] + externalMCPArgs + contextWindowArgs + mcpArgs
-                        + nativeSubagentArgs + ["app-server"],
-                    uid: cspec.runAsUID, gid: cspec.runAsGID)
+                handle = try await workspaces.launch(
+                    ProcessSpec(
+                        executable: configuration.executable,
+                        // Keep the native-agent feature override last among global config so a
+                        // seeded user config cannot put Codex's own collaboration tools back into
+                        // Orchestra.
+                        args: externalMCPArgs + contextWindowArgs + mcpArgs + nativeSubagentArgs
+                            + ["app-server"],
+                        cwd: cspec.workdir, env: env, stdinMode: .pipe),
+                    in: workspace, as: nil)
             } else {
                 let externalMCPArgs = ExternalAgentIntegrationSettings.allows(.mcp, model: run.model)
                     ? [] : ["-c", "mcp_servers={}"]
@@ -473,15 +480,8 @@ public actor CodexAppServerBackend: AgentBackend {
                     stdinMode: .pipe)
                 handle = try await processHost.launch(spec)
             }
+            // The attachment feeds the handle's raw output to its activity publisher itself.
             self.handle = handle
-            #if os(macOS)
-            if let containerHandle = handle as? ContainerizedProcessHandle,
-               let publisher = containerTurnActivityPublisher {
-                containerHandle.setRawActivityObserver { [weak publisher] nanos in
-                    publisher?.publish(.rawOutput, at: nanos)
-                }
-            }
-            #endif
 
             let stderrTask = Task {
                 for try await line in handle.stderrLines {
@@ -755,13 +755,15 @@ public actor CodexAppServerBackend: AgentBackend {
     /// Tear down the just-finished turn's process + JSON-RPC connection. `currentThreadID`
     /// and `backendSessionID` persist so the next `resume` reattaches the same thread.
     private func teardownTurn() async {
+        var attachment: WorkspaceRunAttachment?
         #if os(macOS)
-        (handle as? ContainerizedProcessHandle)?.setRawActivityObserver(nil)
-        containerTurnActivityPublisher?.stop()
+        // Detach first, as the registration was dropped first: no restart outcome reaches a turn
+        // that is tearing its process down.
+        attachment = runAttachment
         containerTurnActivityPublisher = nil
-        if let registration = attachedContainerRunRegistration {
-            await containerManager?.unregisterContainerAttachedRun(registration)
-            attachedContainerRunRegistration = nil
+        runAttachment = nil
+        if let workspaces = runWorkspaces, let workspace = runWorkspace, let attachment {
+            await workspaces.detachRun(workspace, attachment: attachment)
         }
         #endif
         if let rpc { await rpc.close() }
@@ -779,10 +781,12 @@ public actor CodexAppServerBackend: AgentBackend {
             activeLease = nil
         }
         bridgedMCPServerNames.removeAll()
-        if let name = activeContainerName {
-            await containerManager?.finished(name: name)
-            activeContainerName = nil
+        if let workspaces = runWorkspaces, let workspace = runWorkspace {
+            await workspaces.release(workspace, attachment: attachment)
         }
+        runWorkspace = nil
+        runWorkspaces = nil
+        activeContainerName = nil
         currentTurnID = nil
         fileChangePathsByItem.removeAll()
         settleStepPause()
@@ -919,15 +923,8 @@ public actor CodexAppServerBackend: AgentBackend {
 
     #if os(macOS)
     /// Settle an emergency container replacement on the ordinary Codex event surface.
-    private func deliverContainerRestartOutcome(_ outcome: ContainerRestartOutcome) {
-        guard let registration = attachedContainerRunRegistration,
-              registration.id == outcome.registrationID,
-              registration.containerName == outcome.containerName,
-              registration.generation.generation == outcome.generation,
-              registration.generation.handleID == outcome.handleID,
-              (outcome.activityEpoch.map {
-                  containerTurnActivityPublisher?.isCurrentExhaustion($0) == true
-              } ?? true),
+    private func deliverWorkspaceRunLoss(_ loss: WorkspaceRunLoss) {
+        guard loss.attachment == runAttachment, loss.isCurrent(),
               !sawRunFinished,
               !interruptRequested, !terminating
         else { return }
@@ -935,7 +932,7 @@ public actor CodexAppServerBackend: AgentBackend {
         handle?.sendSignal(SIGKILL)
         handle?.forceCloseStreams()
         emit(
-            .error(AgentError(recoverable: true, message: outcome.message)),
+            .error(AgentError(recoverable: true, message: loss.message)),
             nativeType: nil)
         finishRun(outcome: .errored)
     }

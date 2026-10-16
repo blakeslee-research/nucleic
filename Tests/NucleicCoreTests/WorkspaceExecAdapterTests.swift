@@ -91,67 +91,22 @@ struct WorkspaceExecAdapterAppTests {
     #endif
 
     #if !os(Linux)
-    /// An in-memory SDK container engine that records the execs it receives.
-    private actor RecordingEngine: ContainerWorkspaceEngine {
-        nonisolated let kind: WorkspaceEngineKind = "test.recording"
-        private var running: Set<String> = []
-        private(set) var execs: [(String, WorkspaceExec)] = []
-
-        func probe() async -> WorkspaceHostProfile { WorkspaceHostProfile(offers: []) }
-        func reconcileDisk(keep: WorkspaceKeepSet) async {}
-        func reclaimMemoryNow() async {}
-        func stopAllForRelocation() async {}
-        func ensureRunning(_ spec: ContainerSpec) async throws -> WorkspaceStarted {
-            running.insert(spec.name)
-            return WorkspaceStarted(name: spec.name, hostGateway: "192.168.64.1", generation: 1)
-        }
-        func exec(_ name: String, _ exec: WorkspaceExec) async throws -> any ProcessHandle {
-            execs.append((name, exec))
-            return InertProcessHandle()
-        }
-        func runCapturing(name: String, argv: [String], env: [String: String], user: WorkspaceUser)
-            async -> (exitCode: Int32, output: String)?
-        { running.contains(name) ? (0, "") : nil }
-        func stop(name: String) async { running.remove(name) }
-        func restart(name: String) async -> Bool { running.contains(name) }
-        func remove(name: String) async -> Bool { running.remove(name) != nil }
-        func isRunning(_ name: String) async -> Bool { running.contains(name) }
-        func containerExists(_ name: String) async -> Bool { running.contains(name) }
-        func list() async -> [String] { running.sorted() }
-        func sampleResourceUsage(name: String) async -> WorkspaceUsageSample? { nil }
-        func currentDownloadProgress() async -> WorkspaceDownloadProgress? { nil }
-        func probeControlPlane(name: String) async -> WorkspaceControlPlaneProbe { .responsive }
-        func resetNetwork() async {}
-        func diagnoseKill(name: String) async -> WorkspaceExitDiagnosis {
-            WorkspaceExitDiagnosis(running: running.contains(name), oomKills: 3, sample: nil)
-        }
-        func removeDefaultRootfs() async {}
-        func prefetchDefaultImage() async {}
-        func checkDefaultImageUpdate() async -> WorkspaceImageUpdateStatus { .upToDate }
-    }
-
-    private struct InertProcessHandle: ProcessHandle {
-        var stdoutLines: AsyncThrowingStream<Data, Error> { AsyncThrowingStream { $0.finish() } }
-        var stderrLines: AsyncThrowingStream<Data, Error> { AsyncThrowingStream { $0.finish() } }
-        var processID: Int32 { 1 }
-        func writeLine(_ data: Data) throws {}
-        func closeStdin() {}
-        func sendSignal(_ sig: Int32) {}
-        func wait() async -> Int32 { 0 }
+    private func spec(name: String, uid: Int? = 501, gid: Int? = 20) -> ContainerSpec {
+        ContainerSpec(
+            name: name, image: "i", mounts: [], workdir: "/wt", env: [:], idleTimeout: 60,
+            agentHomeStaging: "/s", agentHomeWritable: "/h", runAsUID: uid, runAsGID: gid,
+            role: .sessionContainer)
     }
 
     /// Prepare is the manager's start under a lease; launch carries the lease owner as typed
     /// attribution and turns the spawn-attempt env key into the exec's attempt id; release is
     /// `finished(name:)`, once.
     @Test func containerRunsGoThroughTheManagerUnderALease() async throws {
-        let engine = RecordingEngine()
+        let engine = RecordingContainerEngine()
         let manager = NucleicWorkspaceHost().containerManager(engine: engine)
         let port = NucleicWorkspaceExec(containerManager: manager, endpoint: nil)
-        let spec = ContainerSpec(
-            name: "nucleic-adapter-test", image: "i", mounts: [], workdir: "/wt", env: [:],
-            idleTimeout: 60, agentHomeStaging: "/s", agentHomeWritable: "/h", runAsUID: 501,
-            runAsGID: 20, role: .sessionContainer)
-        let workspace = try await port.prepare(.container(spec), session: session, endpoint: nil)
+        let workspace = try await port.prepare(
+            .container(spec(name: "nucleic-adapter-test")), session: session, endpoint: nil)
         #expect(workspace.containerName == "nucleic-adapter-test")
         #expect(workspace.hostShellSocketPath == nil)
         let lease = try #require(port.adapter.lease(for: workspace))
@@ -164,21 +119,123 @@ struct WorkspaceExecAdapterAppTests {
         _ = try await port.launch(
             ProcessSpec(
                 executable: "claude", args: ["-p"], cwd: "/ignored",
-                env: [ContainerSpawnPhaseHooks.environmentKey: attempt, "KEEP": "1"]),
+                env: [
+                    ContainerSpawnPhaseHooks.environmentKey: attempt, "KEEP": "1",
+                    NucleicExecConventions.sessionIDKey: session.rawValue,
+                ]),
             in: workspace, as: nil)
         let (name, exec) = try #require(await engine.execs.first)
         #expect(name == "nucleic-adapter-test")
         #expect(exec.argv == ["claude", "-p"])
         #expect(exec.workdir == "/wt")
-        #expect(exec.env == ["KEEP": "1"])
+        #expect(exec.env == ["KEEP": "1", NucleicExecConventions.sessionIDKey: session.rawValue])
         #expect(exec.user == WorkspaceUser(uid: 501, gid: 20))
         #expect(exec.attribution == WorkspaceExecAttribution(sessionID: session, spawnAttemptID: attempt))
+        #expect(exec.onPhaseReport != nil)
 
         #expect(await port.diagnoseAbnormalExit(workspace)?.oomKills == 3)
         await port.release(workspace, attachment: nil)
         await port.release(workspace, attachment: nil)
         #expect(port.adapter.heldLeaseCount == 0)
         #expect(await port.diagnoseAbnormalExit(workspace)?.oomKills == 3)
+    }
+
+    /// A2 P6 keeps the app-shaped exec's binding rule: an exec is bound to its session (kernel-gate
+    /// subject, trace) only when its env carries the session key, which the run's instrumentation
+    /// puts there. An interceptor-less run stays unbound, and its spawn attempt still gets its
+    /// phase observer.
+    @Test func anExecIsSessionBoundOnlyWhenItsEnvCarriesTheSessionKey() async throws {
+        let engine = RecordingContainerEngine()
+        let manager = NucleicWorkspaceHost().containerManager(engine: engine)
+        let port = NucleicWorkspaceExec(containerManager: manager, endpoint: nil)
+        let workspace = try await port.prepare(
+            .container(spec(name: "nucleic-adapter-unbound")), session: session, endpoint: nil)
+        let attempt = UUID().uuidString
+        _ = try await port.launch(
+            ProcessSpec(
+                executable: "codex", args: ["exec"], cwd: "/",
+                env: [ContainerSpawnPhaseHooks.environmentKey: attempt, "KEEP": "1"]),
+            in: workspace, as: nil)
+        _ = try await port.launch(
+            ProcessSpec(
+                executable: "codex", args: ["exec"], cwd: "/",
+                env: [NucleicExecConventions.sessionIDKey: ""]),
+            in: workspace, as: nil)
+        let execs = await engine.execs.map(\.1)
+        #expect(execs.count == 2)
+        #expect(execs[0].attribution == nil)
+        #expect(execs[0].env == ["KEEP": "1"])
+        #expect(execs[0].onPhaseReport != nil)
+        #expect(execs[1].attribution == nil)
+        #expect(execs[1].onPhaseReport == nil)
+        await port.release(workspace, attachment: nil)
+    }
+
+    /// The port's exec is the app-shaped exec the backends made before A2 P6, field for field: for
+    /// the same env, argv and user the engine receives the same `WorkspaceExec` either way.
+    @Test func thePortsExecEqualsTheAppShapedExec() async throws {
+        let attempt = UUID().uuidString
+        let envs: [[String: String]] = [
+            [:],
+            ["A": "1"],
+            [NucleicExecConventions.sessionIDKey: session.rawValue, "A": "1"],
+            [ContainerSpawnPhaseHooks.environmentKey: attempt],
+            [
+                ContainerSpawnPhaseHooks.environmentKey: attempt,
+                NucleicExecConventions.sessionIDKey: session.rawValue,
+            ],
+            [NucleicExecConventions.sessionIDKey: ""],
+        ]
+        let users: [(Int?, Int?)] = [(nil, nil), (501, 20), (7, nil), (nil, 9), (0, 0)]
+        for env in envs {
+            for (uid, gid) in users {
+                let engine = RecordingContainerEngine()
+                let manager = NucleicWorkspaceHost().containerManager(engine: engine)
+                let port = NucleicWorkspaceExec(containerManager: manager, endpoint: nil)
+                let container = spec(name: "nucleic-adapter-parity", uid: uid, gid: gid)
+                let workspace = try await port.prepare(
+                    .container(container), session: session, endpoint: nil)
+                _ = try await port.launch(
+                    ProcessSpec(
+                        executable: "agent", args: ["--x", "y"], cwd: "/ignored", env: env,
+                        stdinMode: .pipe),
+                    in: workspace, as: nil)
+                _ = try await manager.exec(
+                    name: container.name, workdir: container.workdir, env: env,
+                    argv: ["agent", "--x", "y"], uid: uid, gid: gid)
+                let execs = await engine.execs
+                #expect(execs.count == 2)
+                guard execs.count == 2 else { continue }
+                let (viaPort, viaManager) = (execs[0], execs[1])
+                #expect(viaPort.0 == viaManager.0)
+                #expect(viaPort.1.argv == viaManager.1.argv)
+                #expect(viaPort.1.env == viaManager.1.env)
+                #expect(viaPort.1.workdir == viaManager.1.workdir)
+                #expect(viaPort.1.user == viaManager.1.user)
+                #expect(viaPort.1.stdin == viaManager.1.stdin)
+                #expect(viaPort.1.memoryLimitBytes == viaManager.1.memoryLimitBytes)
+                #expect(viaPort.1.attribution == viaManager.1.attribution)
+                #expect((viaPort.1.onPhaseReport == nil) == (viaManager.1.onPhaseReport == nil))
+                await port.release(workspace, attachment: nil)
+            }
+        }
+    }
+
+    /// Detach and the activity note are safe on an attachment the provider never made (a stale or
+    /// foreign one), and a host workspace has nothing to attach.
+    @Test func supervisionCallsOnUnknownAttachmentsAreNoOps() async throws {
+        let engine = RecordingContainerEngine()
+        let manager = NucleicWorkspaceHost().containerManager(engine: engine)
+        let port = NucleicWorkspaceExec(containerManager: manager, endpoint: nil)
+        let workspace = try await port.prepare(
+            .container(spec(name: "nucleic-adapter-stale")), session: session, endpoint: nil)
+        let stale = WorkspaceRunAttachment(id: UUID().uuidString, leaseID: workspace.leaseID)
+        port.noteRunActivity(stale, .decodedEvent, atUptimeNanos: nil, expectsActivity: nil)
+        await port.detachRun(workspace, attachment: stale)
+        await port.release(workspace, attachment: stale)
+        #expect(port.adapter.heldLeaseCount == 0)
+        let host = try await port.prepare(.host, session: session, endpoint: nil)
+        #expect(await port.attachRun(host) { _ in } == nil)
     }
     #endif
 }

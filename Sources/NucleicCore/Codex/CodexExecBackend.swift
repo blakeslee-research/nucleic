@@ -61,11 +61,15 @@ public actor CodexExecBackend: AgentBackend {
     /// The lease the live run holds; released by `teardownRunState()`.
     private var activeLease: ToolEndpointLease?
     private var activeContainerName: String?
+    /// The workspace port this run's container launched through (A2 P6) and the workspace it holds;
+    /// `teardownRunState()` releases it, which arms the container's idle timer.
+    private var runWorkspaces: (any HydrangeaWorkspaceExecPort)?
+    private var runWorkspace: PreparedWorkspace?
     #if os(macOS)
-    /// Generation-scoped D4 attachment. The manager snapshots this callback before emergency stop.
-    private var attachedContainerRunRegistration: ContainerAttachedRunRegistration?
-    /// D2 activity record + expected-activity lease for that exact attachment.
-    private var containerTurnActivityPublisher: ContainerTurnActivityPublisher?
+    /// The run's generation-scoped attachment; the host settles an emergency stop through it.
+    private var runAttachment: WorkspaceRunAttachment?
+    /// The attachment's turn-activity feed (D2's 90-second expected-activity lease, host-owned).
+    private var containerTurnActivityPublisher: BackendRunActivity?
     #endif
     /// Conflict coordinator + approval-server registry. `codex exec` runs
     /// `--ask-for-approval never`, so no approval ever reaches Nucleic — its **acquire** seam is the
@@ -350,23 +354,23 @@ public actor CodexExecBackend: AgentBackend {
                     run, placement: .container(cspec), on: endpoint, gatesEdits: true)
                 nativeSubagentArgs = NativeSubagentPolicy.codexLaunchArguments(
                     blocking: lease.nativeRolesToBlock)
-                let controlServer = await endpoint.controlPlaneServer(lease)
-                let ready = try await ContainerControlPlane.bringUp(
-                    spec: cspec, manager: containerManager, server: controlServer)
-                let name = ready.containerName
-                activeContainerName = name
+                // The workspace port brings the container up under a lease and binds its control
+                // socket to the leased server in the platform's order (A2 P6).
+                let workspaces = NucleicWorkspaceExec.resolved(
+                    host: host, processHost: processHost, containerManager: containerManager,
+                    endpoint: endpoint)
+                runWorkspaces = workspaces
+                let workspace = try await workspaces.prepare(
+                    .container(cspec), session: run.sessionID, endpoint: lease)
+                runWorkspace = workspace
+                activeContainerName = workspace.containerName ?? cspec.name
                 #if os(macOS)
-                let registration = await containerManager.registerContainerAttachedRun(
-                    sessionID: run.sessionID, containerName: name
-                ) { [weak self] outcome in
-                    await self?.deliverContainerRestartOutcome(outcome)
+                let attachment = await workspaces.attachRun(workspace) { [weak self] loss in
+                    await self?.deliverWorkspaceRunLoss(loss)
                 }
-                attachedContainerRunRegistration = registration
-                if let registration {
-                    let publisher = ContainerTurnActivityPublisher(
-                        manager: containerManager, registration: registration)
-                    containerTurnActivityPublisher = publisher
-                    publisher.start()
+                runAttachment = attachment
+                containerTurnActivityPublisher = attachment.map {
+                    BackendRunActivity(workspaces: workspaces, attachment: $0)
                 }
                 #endif
                 var env = cspec.env.merging(run.extraEnv) { _, new in new }
@@ -398,15 +402,26 @@ public actor CodexExecBackend: AgentBackend {
                 let rendered = MCPClientConfig.codexArgs(lease, hostServer: true, exec: true)
                 let mcpArgs = CodexGateOwnership.launchArgs + rendered.args
                 env.merge(rendered.harnessEnv) { _, new in new }
-                handle = try await containerManager.exec(
-                    name: name, workdir: cspec.workdir, env: env,
-                    // Isolation and cwd are global options so this shape is valid for both
-                    // `codex exec` and `codex exec resume` (resume does not accept --sandbox/-C).
-                    argv: [configuration.executable] + externalMCPArgs + contextWindowArgs
-                        + mcpArgs + isolationArgs
-                        + nativeSubagentArgs
-                        + ["-C", run.worktree] + execArgs,
-                    uid: cspec.runAsUID, gid: cspec.runAsGID)
+                // The interceptor env reaches `codex exec` only with a coordinator (above), so without
+                // one the workspace's instrumentation env does not ride under the launch either.
+                let launchWorkspace = conflictCoordinator != nil
+                    ? workspace
+                    : PreparedWorkspace(
+                        placement: workspace.placement, workdir: workspace.workdir,
+                        containerName: workspace.containerName,
+                        hostShellSocketPath: workspace.hostShellSocketPath,
+                        leaseID: workspace.leaseID)
+                handle = try await workspaces.launch(
+                    ProcessSpec(
+                        executable: configuration.executable,
+                        // Isolation and cwd are global options so this shape is valid for both
+                        // `codex exec` and `codex exec resume` (resume does not accept
+                        // --sandbox/-C).
+                        args: externalMCPArgs + contextWindowArgs + mcpArgs + isolationArgs
+                            + nativeSubagentArgs
+                            + ["-C", run.worktree] + execArgs,
+                        cwd: cspec.workdir, env: env, stdinMode: .pipe),
+                    in: launchWorkspace, as: nil)
                 handle.closeStdin()  // single-shot; no stdin (matches the host .closed mode)
             } else {
                 var env = run.extraEnv.merging(hostManagedGitEnv) { _, new in new }
@@ -431,14 +446,9 @@ public actor CodexExecBackend: AgentBackend {
                     env: env, stdinMode: .closed)
                 handle = try await processHost.launch(spec)
             }
+            // The attachment feeds the handle's raw output to its activity publisher itself.
             self.handle = handle
             #if os(macOS)
-            if let containerHandle = handle as? ContainerizedProcessHandle,
-               let publisher = containerTurnActivityPublisher {
-                containerHandle.setRawActivityObserver { [weak publisher] nanos in
-                    publisher?.publish(.rawOutput, at: nanos)
-                }
-            }
             containerTurnActivityPublisher?.publish(.modelStreamOpen, expectsActivity: true)
             #endif
 
@@ -549,13 +559,14 @@ public actor CodexExecBackend: AgentBackend {
 
     /// Release the run's interceptor token + container hold at run end. Idempotent.
     private func teardownRunState() async {
+        var attachment: WorkspaceRunAttachment?
         #if os(macOS)
-        (handle as? ContainerizedProcessHandle)?.setRawActivityObserver(nil)
-        containerTurnActivityPublisher?.stop()
+        // Detach first, as the registration was dropped first.
+        attachment = runAttachment
         containerTurnActivityPublisher = nil
-        if let registration = attachedContainerRunRegistration {
-            await containerManager?.unregisterContainerAttachedRun(registration)
-            attachedContainerRunRegistration = nil
+        runAttachment = nil
+        if let workspaces = runWorkspaces, let workspace = runWorkspace, let attachment {
+            await workspaces.detachRun(workspace, attachment: attachment)
         }
         #endif
         if let endpoint = leasedEndpoint, let lease = activeLease {
@@ -565,23 +576,18 @@ public actor CodexExecBackend: AgentBackend {
             await endpoint.release(lease)
             activeLease = nil
         }
-        if let name = activeContainerName {
-            await containerManager?.finished(name: name)
-            activeContainerName = nil
+        if let workspaces = runWorkspaces, let workspace = runWorkspace {
+            await workspaces.release(workspace, attachment: attachment)
         }
+        runWorkspace = nil
+        runWorkspaces = nil
+        activeContainerName = nil
     }
 
     #if os(macOS)
     /// Settle an emergency container replacement on the ordinary Codex Exec event surface.
-    private func deliverContainerRestartOutcome(_ outcome: ContainerRestartOutcome) {
-        guard let registration = attachedContainerRunRegistration,
-              registration.id == outcome.registrationID,
-              registration.containerName == outcome.containerName,
-              registration.generation.generation == outcome.generation,
-              registration.generation.handleID == outcome.handleID,
-              (outcome.activityEpoch.map {
-                  containerTurnActivityPublisher?.isCurrentExhaustion($0) == true
-              } ?? true),
+    private func deliverWorkspaceRunLoss(_ loss: WorkspaceRunLoss) {
+        guard loss.attachment == runAttachment, loss.isCurrent(),
               !sawRunFinished,
               !interruptRequested, !terminating
         else { return }
@@ -589,7 +595,7 @@ public actor CodexExecBackend: AgentBackend {
         handle?.sendSignal(SIGKILL)
         handle?.forceCloseStreams()
         emit(
-            .error(AgentError(recoverable: true, message: outcome.message)),
+            .error(AgentError(recoverable: true, message: loss.message)),
             nativeType: nil)
         sawRunFinished = true
         emit(.runFinished(RunFinished(outcome: .errored)), nativeType: nil)

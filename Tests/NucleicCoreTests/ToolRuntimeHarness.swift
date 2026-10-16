@@ -91,3 +91,160 @@ actor ToolRuntimeHarness {
         await platformTools.reapInFlightPlatformCommands()
     }
 }
+
+// MARK: - Workspace launch recording (A2 P6)
+
+#if !os(Linux)
+/// An in-memory SDK container engine that records the execs it receives and answers each with a
+/// process that exits at once with no output.
+actor RecordingContainerEngine: ContainerWorkspaceEngine {
+    nonisolated let kind: WorkspaceEngineKind = "test.recording"
+    private var running: Set<String> = []
+    private(set) var execs: [(String, WorkspaceExec)] = []
+
+    func probe() async -> WorkspaceHostProfile { WorkspaceHostProfile(offers: []) }
+    func reconcileDisk(keep: WorkspaceKeepSet) async {}
+    func reclaimMemoryNow() async {}
+    func stopAllForRelocation() async {}
+    func ensureRunning(_ spec: ContainerSpec) async throws -> WorkspaceStarted {
+        running.insert(spec.name)
+        return WorkspaceStarted(name: spec.name, hostGateway: "192.168.64.1", generation: 1)
+    }
+    func exec(_ name: String, _ exec: WorkspaceExec) async throws -> any ProcessHandle {
+        execs.append((name, exec))
+        return InertProcessHandle()
+    }
+    func runCapturing(name: String, argv: [String], env: [String: String], user: WorkspaceUser)
+        async -> (exitCode: Int32, output: String)?
+    { running.contains(name) ? (0, "") : nil }
+    func stop(name: String) async { running.remove(name) }
+    func restart(name: String) async -> Bool { running.contains(name) }
+    func remove(name: String) async -> Bool { running.remove(name) != nil }
+    func isRunning(_ name: String) async -> Bool { running.contains(name) }
+    func containerExists(_ name: String) async -> Bool { running.contains(name) }
+    func list() async -> [String] { running.sorted() }
+    func sampleResourceUsage(name: String) async -> WorkspaceUsageSample? { nil }
+    func currentDownloadProgress() async -> WorkspaceDownloadProgress? { nil }
+    func probeControlPlane(name: String) async -> WorkspaceControlPlaneProbe { .responsive }
+    func resetNetwork() async {}
+    func diagnoseKill(name: String) async -> WorkspaceExitDiagnosis {
+        WorkspaceExitDiagnosis(running: running.contains(name), oomKills: 3, sample: nil)
+    }
+    func removeDefaultRootfs() async {}
+    func prefetchDefaultImage() async {}
+    func checkDefaultImageUpdate() async -> WorkspaceImageUpdateStatus { .upToDate }
+}
+#endif
+
+/// A process that has already exited 0 with no output.
+struct InertProcessHandle: ProcessHandle {
+    var stdoutLines: AsyncThrowingStream<Data, Error> { AsyncThrowingStream { $0.finish() } }
+    var stderrLines: AsyncThrowingStream<Data, Error> { AsyncThrowingStream { $0.finish() } }
+    var processID: Int32 { 1 }
+    func writeLine(_ data: Data) throws {}
+    func closeStdin() {}
+    func sendSignal(_ sig: Int32) {}
+    func wait() async -> Int32 { 0 }
+}
+
+/// The app's workspace port with every call recorded on the way through, so a test sees exactly what
+/// a backend handed the port (the spec env and argv, the workspace it launched in) beside what the
+/// engine finally received.
+final class RecordingWorkspaces: HydrangeaWorkspaceExecPort, @unchecked Sendable {
+    struct Launch {
+        let spec: ProcessSpec
+        let workspace: PreparedWorkspace
+        let user: WorkspaceUser?
+    }
+
+    let base: NucleicWorkspaceExec
+    private let lock = NSLock()
+    private var _prepared: [PreparedWorkspace] = []
+    private var _launches: [Launch] = []
+    private var _attached: [WorkspaceRunAttachment] = []
+    private var _detached: [WorkspaceRunAttachment] = []
+    private var _released: [(PreparedWorkspace, WorkspaceRunAttachment?)] = []
+
+    init(base: NucleicWorkspaceExec) { self.base = base }
+
+    var prepared: [PreparedWorkspace] { lock.withLock { _prepared } }
+    var launches: [Launch] { lock.withLock { _launches } }
+    var attached: [WorkspaceRunAttachment] { lock.withLock { _attached } }
+    var detached: [WorkspaceRunAttachment] { lock.withLock { _detached } }
+    var released: [(PreparedWorkspace, WorkspaceRunAttachment?)] { lock.withLock { _released } }
+
+    func prepare(
+        _ placement: WorkspacePlacement, session: SessionID, endpoint: ToolEndpointLease?
+    ) async throws -> PreparedWorkspace {
+        let workspace = try await base.prepare(placement, session: session, endpoint: endpoint)
+        lock.withLock { _prepared.append(workspace) }
+        return workspace
+    }
+
+    func launch(_ spec: ProcessSpec, in workspace: PreparedWorkspace, as user: WorkspaceUser?)
+        async throws -> any ProcessHandle
+    {
+        lock.withLock { _launches.append(Launch(spec: spec, workspace: workspace, user: user)) }
+        return try await base.launch(spec, in: workspace, as: user)
+    }
+
+    func attachRun(_ workspace: PreparedWorkspace, onLost: @escaping @Sendable () async -> Void)
+        async -> WorkspaceRunAttachment?
+    {
+        let attachment = await base.attachRun(workspace, onLost: onLost)
+        if let attachment { lock.withLock { _attached.append(attachment) } }
+        return attachment
+    }
+
+    func attachRun(
+        _ workspace: PreparedWorkspace, onLoss: @escaping @Sendable (WorkspaceRunLoss) async -> Void
+    ) async -> WorkspaceRunAttachment? {
+        let attachment = await base.attachRun(workspace, onLoss: onLoss)
+        if let attachment { lock.withLock { _attached.append(attachment) } }
+        return attachment
+    }
+
+    func noteRunActivity(
+        _ attachment: WorkspaceRunAttachment, _ kind: ContainerTurnActivityKind,
+        atUptimeNanos: UInt64?, expectsActivity: Bool?
+    ) {
+        base.noteRunActivity(
+            attachment, kind, atUptimeNanos: atUptimeNanos, expectsActivity: expectsActivity)
+    }
+
+    func detachRun(_ workspace: PreparedWorkspace, attachment: WorkspaceRunAttachment) async {
+        lock.withLock { _detached.append(attachment) }
+        await base.detachRun(workspace, attachment: attachment)
+    }
+
+    func release(_ workspace: PreparedWorkspace, attachment: WorkspaceRunAttachment?) async {
+        lock.withLock { _released.append((workspace, attachment)) }
+        await base.release(workspace, attachment: attachment)
+    }
+
+    func diagnoseAbnormalExit(_ workspace: PreparedWorkspace) async -> WorkspaceExitDiagnosis? {
+        await base.diagnoseAbnormalExit(workspace)
+    }
+}
+
+/// Nucleic's composed host with its workspace port recorded; every other concern is the base host's,
+/// so the recorder's binder is the very endpoint the backends lease from.
+struct RecordingRuntimeHost: HydrangeaRuntimeHost {
+    let base: NucleicRuntimeHost
+    let recorder: RecordingWorkspaces
+
+    init(base: NucleicRuntimeHost) {
+        self.base = base
+        self.recorder = RecordingWorkspaces(base: base.workspaceExecAdapter)
+    }
+
+    func approvals(for session: SessionID) -> any HydrangeaApprovalBroker {
+        base.approvals(for: session)
+    }
+    var approvalPolicy: any HydrangeaApprovalPolicy { base.approvalPolicy }
+    var credentials: any HydrangeaCredentialPort { base.credentials }
+    var workspaces: any HydrangeaWorkspaceExecPort { recorder }
+    var toolEndpoint: any HydrangeaToolEndpointPort { base.toolEndpoint }
+    var supervision: any HydrangeaProcessSupervisionPort { base.supervision }
+    var editGate: (any HydrangeaEditGatePort)? { base.editGate }
+}

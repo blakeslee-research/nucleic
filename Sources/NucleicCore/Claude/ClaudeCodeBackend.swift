@@ -819,13 +819,17 @@ public actor ClaudeCodeBackend: AgentBackend {
     private var leasedEndpoint: (any HydrangeaToolEndpointPort)?
     /// The lease the live run holds; released by `teardownRun()`.
     private var activeLease: ToolEndpointLease?
-    /// Name of the container the current run executes in (for the `finished` callback).
+    /// Name of the container the current run executes in (for the token proxy and diagnostics).
     private var activeContainerName: String?
+    /// The workspace port this run's container launched through (A2 P6) and the workspace it holds;
+    /// `teardownRun()` releases it, which arms the container's idle timer.
+    private var runWorkspaces: (any HydrangeaWorkspaceExecPort)?
+    private var runWorkspace: PreparedWorkspace?
     #if os(macOS)
-    /// Generation-scoped D4 attachment. The manager snapshots this callback before emergency stop.
-    private var attachedContainerRunRegistration: ContainerAttachedRunRegistration?
-    /// D2 activity record + 90-second expected-activity lease for that exact attachment.
-    private var containerTurnActivityPublisher: ContainerTurnActivityPublisher?
+    /// The run's generation-scoped attachment; the host settles an emergency stop through it.
+    private var runAttachment: WorkspaceRunAttachment?
+    /// The attachment's turn-activity feed (D2's 90-second expected-activity lease, host-owned).
+    private var containerTurnActivityPublisher: BackendRunActivity?
     #endif
     private var continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation? {
         didSet { platformEventPort.setContinuation(continuation) }
@@ -1303,7 +1307,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             activeLease = lease
             let token = lease.token
             serverToken = token
-            guard let server = await endpoint.controlPlaneServer(lease),
+            // The step hook below registers on the server the lease landed on; the workspace port binds
+            // a container's control socket to that server itself.
+            guard let server = await endpoint.leasedServer(lease) as? MCPApprovalServer,
                 let leasedPort = URL(string: lease.url)?.port.flatMap({ UInt16(exactly: $0) })
             else {
                 throw BackendError.spawnFailed("leased tool endpoint is not addressable")
@@ -1314,13 +1320,16 @@ public actor ClaudeCodeBackend: AgentBackend {
             // supervisor whose spawner is unavailable this turn (the mode fails closed).
             self.blockNativeSubagentSpawns = lease.nativeRolesToBlock.contains(.subagentSpawn)
 
-            // 0b. Sandbox: if this run is containerized, bring the container + its control
-            // plane up in the platform's required order (``ContainerControlPlane`` —
-            // relay-then-bind on macOS, gateway-TCP bind-then-create on Windows). The
-            // container's init also launches the in-guest control bridge the child reaches
-            // us through.
-            var containerControl: ContainerControlPlane.Ready?
+            // 0b. Sandbox: if this run is containerized, the workspace port brings the container +
+            // its control plane up under a lease, in the platform's required order
+            // (``ContainerControlPlane`` — relay-then-bind on macOS, gateway-TCP bind-then-create on
+            // Windows), and notes the relayed socket for host shells (A2 P6). The container's init
+            // also launches the in-guest control bridge the child reaches us through.
             if let sandbox, let cspec = run.container {
+                let workspaces = NucleicWorkspaceExec.resolved(
+                    host: host, processHost: processHost, containerManager: sandbox,
+                    endpoint: endpoint)
+                runWorkspaces = workspaces
                 #if os(macOS)
                 // Arm before bringUp: VM reservation/create/start and control-plane binding are
                 // spawn work too, and must not be able to hang outside the phase watchdog.
@@ -1329,11 +1338,11 @@ public actor ClaudeCodeBackend: AgentBackend {
                 ContainerSpawnPhaseHooks.shared.install(id: attempt.id) { [weak attempt] phase, generation in
                     attempt?.transition(to: phase, generation: generation)
                 }
-                let bringUpRace = SpawnBoundaryRace<ContainerControlPlane.Ready>()
+                let bringUpRace = SpawnBoundaryRace<PreparedWorkspace>()
                 let bringUpWork = Task {
                     do {
-                        let ready = try await ContainerControlPlane.bringUp(
-                            spec: cspec, manager: sandbox, server: server)
+                        let ready = try await workspaces.prepare(
+                            .container(cspec), session: run.sessionID, endpoint: lease)
                         _ = bringUpRace.settle(.success(ready))
                     } catch {
                         if let timeout = attempt.completeBoundaryDeadlineFailure(error) {
@@ -1364,27 +1373,21 @@ public actor ClaudeCodeBackend: AgentBackend {
                     }
                 }
                 #else
-                let ready = try await ContainerControlPlane.bringUp(
-                    spec: cspec, manager: sandbox, server: server)
+                let ready = try await workspaces.prepare(
+                    .container(cspec), session: run.sessionID, endpoint: lease)
                 #endif
-                activeContainerName = ready.containerName
+                runWorkspace = ready
+                activeContainerName = ready.containerName ?? cspec.name
                 #if os(macOS)
-                let registration = await sandbox.registerContainerAttachedRun(
-                    sessionID: run.sessionID, containerName: ready.containerName
-                ) { [weak self] outcome in
-                    await self?.deliverContainerRestartOutcome(outcome)
+                // The attachment stamps the spawn attempt with its generation as the exec starts.
+                let attachment = await workspaces.attachRun(ready) { [weak self] loss in
+                    await self?.deliverWorkspaceRunLoss(loss)
                 }
-                attachedContainerRunRegistration = registration
-                if let registration {
-                    attempt.transition(
-                        to: .reserving, generation: registration.generation.generation)
-                    let publisher = ContainerTurnActivityPublisher(
-                        manager: sandbox, registration: registration)
-                    containerTurnActivityPublisher = publisher
-                    publisher.start()
+                runAttachment = attachment
+                containerTurnActivityPublisher = attachment.map {
+                    BackendRunActivity(workspaces: workspaces, attachment: $0)
                 }
                 #endif
-                containerControl = ready
             }
 
             // 1. Transport: a containerized child rides the per-platform control plane
@@ -1394,12 +1397,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             // shims reach us via the in-guest loopback bridge either way, so the control
             // endpoint is `127.0.0.1:<bridge port>` inside the guest, which is the URL the lease
             // names. A host (non-container) run keeps the loopback TCP listener the lease bound.
-            if let containerControl {
-                // Host spawns (host_exec) under hydrashell post shell events straight to the relayed
-                // socket from the host filesystem (HYDRASHELL.md §7.7.3); nil on Windows (§9.4).
-                await endpoint.noteHostShellSocket(
-                    lease, path: containerControl.hostShellSocketPath)
-            }
+            // Host spawns (host_exec) under hydrashell post shell events straight to the relayed
+            // socket from the host filesystem (HYDRASHELL.md §7.7.3; nil on Windows, §9.4): the
+            // workspace port's `prepare` noted it on the endpoint.
             if configuration.stepBoundaries {
                 stepTracker = ClaudeStepBoundary.Tracker()
                 stepRun = run
@@ -1653,7 +1653,9 @@ public actor ClaudeCodeBackend: AgentBackend {
 
             // Spawn on the host, or exec the same `claude` invocation inside the container VM.
             let handle: any ProcessHandle
-            if let sandbox, let cspec = run.container, let name = activeContainerName {
+            if sandbox != nil, let cspec = run.container, let name = activeContainerName,
+                let workspaces = runWorkspaces, let workspace = runWorkspace
+            {
 #if os(macOS)
                 // The same transaction was armed before control-plane bringUp; carry it through
                 // exec so the attempt identity and process-unique generation never reset mid-spawn.
@@ -1718,10 +1720,11 @@ public actor ClaudeCodeBackend: AgentBackend {
                 let race = SpawnBoundaryRace<any ProcessHandle>()
                 let boundaryWork = Task {
                     do {
-                        let spawned = try await sandbox.exec(
-                            name: name, workdir: cspec.workdir, env: env,
-                            argv: [configuration.executable] + args,
-                            uid: cspec.runAsUID, gid: cspec.runAsGID)
+                        let spawned = try await workspaces.launch(
+                            ProcessSpec(
+                                executable: configuration.executable, args: args,
+                                cwd: cspec.workdir, env: env, stdinMode: .pipe),
+                            in: workspace, as: nil)
                         if attempt.completeBoundary(handle: spawned) {
                             _ = race.settle(.success(spawned))
                         } else {
@@ -1764,10 +1767,11 @@ public actor ClaudeCodeBackend: AgentBackend {
                     }
                 }
 #else
-                handle = try await sandbox.exec(
-                    name: name, workdir: cspec.workdir, env: env,
-                    argv: [configuration.executable] + args,
-                    uid: cspec.runAsUID, gid: cspec.runAsGID)
+                handle = try await workspaces.launch(
+                    ProcessSpec(
+                        executable: configuration.executable, args: args, cwd: cspec.workdir,
+                        env: env, stdinMode: .pipe),
+                    in: workspace, as: nil)
 #endif
             } else {
                 var hostEnv = Self.pinnedChildEnv
@@ -1827,15 +1831,8 @@ public actor ClaudeCodeBackend: AgentBackend {
                     stdinMode: .pipe)
                 handle = try await processHost.launch(spec)
             }
+            // The attachment feeds the handle's raw output to its activity publisher itself.
             self.handle = handle
-            #if os(macOS)
-            if let containerHandle = handle as? ContainerizedProcessHandle,
-               let publisher = containerTurnActivityPublisher {
-                containerHandle.setRawActivityObserver { [weak publisher] nanos in
-                    publisher?.publish(.rawOutput, at: nanos)
-                }
-            }
-            #endif
 
             // 3. Initial prompt over stdin (NDJSON user message).
             if !run.prompt.parts.isEmpty {
@@ -2355,13 +2352,15 @@ public actor ClaudeCodeBackend: AgentBackend {
     private func teardownRun() async {
         spawnAttempt?.release()
         spawnAttempt = nil
+        var attachment: WorkspaceRunAttachment?
         #if os(macOS)
-        (handle as? ContainerizedProcessHandle)?.setRawActivityObserver(nil)
-        containerTurnActivityPublisher?.stop()
+        // Detach first, as the registration was dropped first: no restart outcome reaches a run
+        // that is tearing down.
+        attachment = runAttachment
         containerTurnActivityPublisher = nil
-        if let registration = attachedContainerRunRegistration {
-            await containerManager?.unregisterContainerAttachedRun(registration)
-            attachedContainerRunRegistration = nil
+        runAttachment = nil
+        if let workspaces = runWorkspaces, let workspace = runWorkspace, let attachment {
+            await workspaces.detachRun(workspace, attachment: attachment)
         }
         #endif
         if let endpoint = leasedEndpoint, let lease = activeLease {
@@ -2376,26 +2375,20 @@ public actor ClaudeCodeBackend: AgentBackend {
         // outlive the token that was just retired.
         removeMCPConfigFile()
         settleStepPause()
-        if let name = activeContainerName {
-            await containerManager?.finished(name: name)
-            activeContainerName = nil
+        if let workspaces = runWorkspaces, let workspace = runWorkspace {
+            await workspaces.release(workspace, attachment: attachment)
         }
+        runWorkspace = nil
+        runWorkspaces = nil
+        activeContainerName = nil
         self.handle = nil
     }
 
     #if os(macOS)
     /// Manager-owned emergency replacement settles through the same provider event surface as a
     /// spawn watchdog. The guard makes delivery idempotent against a concurrently settling run.
-    private func deliverContainerRestartOutcome(_ outcome: ContainerRestartOutcome) {
-        let activityEpochIsCurrent = outcome.activityEpoch.map { epoch in
-            containerTurnActivityPublisher?.isCurrentExhaustion(epoch) == true
-        } ?? true
-        guard let registration = attachedContainerRunRegistration,
-              registration.id == outcome.registrationID,
-              registration.containerName == outcome.containerName,
-              registration.generation.generation == outcome.generation,
-              registration.generation.handleID == outcome.handleID,
-              activityEpochIsCurrent,
+    private func deliverWorkspaceRunLoss(_ loss: WorkspaceRunLoss) {
+        guard loss.attachment == runAttachment, loss.isCurrent(),
               !sawRunFinished,
               !interruptRequested, !terminating, !spawnStalled
         else { return }
@@ -2403,7 +2396,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         handle?.sendSignal(SIGKILL)
         handle?.forceCloseStreams()
         emit(
-            .error(AgentError(recoverable: true, message: outcome.message)),
+            .error(AgentError(recoverable: true, message: loss.message)),
             nativeType: nil)
         sawRunFinished = true
         emit(.runFinished(RunFinished(outcome: .errored)), nativeType: nil)
