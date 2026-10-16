@@ -50,6 +50,9 @@ public struct ProjectConvergenceFollower: Sendable {
         /// lane can run ahead of the root lane, or the branch diverged); retried next pass.
         case deferred(String)
         case replayed(backupRef: String?)
+        /// The pin is no newer than what this device's root lane already applied
+        /// (`recordLaneApplied`): replaying it would step the root back over lane-applied edits.
+        case supersededByLane
     }
 
     public struct Report: Sendable, Equatable {
@@ -189,6 +192,13 @@ public struct ProjectConvergenceFollower: Sendable {
             return .alreadyConverged
         }
 
+        // The root lane moved the marker past this pin: the root holds the writer's later edits.
+        if let floor = try await laneFloor(markerRef, rootPath),
+            Self.pin(pin.rootCheckout, isNoNewerThan: floor)
+        {
+            return .supersededByLane
+        }
+
         // Host wins, with a backup: whatever is here that neither HEAD nor the last replay put
         // here is local work this device made. Commit it where nothing will collect it.
         var backupRef: String?
@@ -225,13 +235,113 @@ public struct ProjectConvergenceFollower: Sendable {
         _ objects: HydrangeaPinnedCheckoutObjects, tip: String, markerRef: String,
         rootPath: String
     ) async throws {
-        if try await resolve("\(markerRef)^{tree}", in: rootPath) == objects.worktreeTreeSHA {
+        if try await resolve("\(markerRef)^{tree}", in: rootPath) == objects.worktreeTreeSHA,
+            try await laneFloor(markerRef, rootPath) == nil
+        {
             return
         }
         let commit = try await git.checked(
             ["commit-tree", objects.worktreeTreeSHA, "-p", tip, "-m", "Nucleic convergence marker"],
             in: rootPath)
         try await git.checked(["update-ref", markerRef, commit], in: rootPath)
+    }
+
+    // MARK: - Root lane
+
+    /// The newest root pin a root lane covers: the writer's owner generation and snapshot
+    /// sequence. A pin at or below it is older than the state the lane put in the root.
+    public struct LaneFloor: Sendable, Equatable {
+        public var generation: UInt64
+        public var seq: UInt64
+
+        public init(generation: UInt64, seq: UInt64) {
+            self.generation = generation
+            self.seq = seq
+        }
+    }
+
+    /// Moves the applied marker along with the root lane (B5 root lanes): after the lane wrote
+    /// files into the root checkout, `refs/nucleic/convergence/applied/<writer>` names a tree
+    /// holding what the lane put there and carries `floor`, so that when the lane detaches the
+    /// next replay (a) does not mistake lane-applied files for local work and (b) skips a pin
+    /// older than the lane's state instead of replaying it over lane-applied edits.
+    ///
+    /// - `touched` nil: the whole in-scope local state (untracked included, ignored excluded) is
+    ///   the marker. The lane's first reset is this case: the root then equals the writer's.
+    /// - `touched` given: the existing marker (HEAD's tree when there is none) with just those
+    ///   paths taken from disk (nil digest: removed), which is exactly what the lane wrote.
+    ///
+    /// Returns whether the marker moved.
+    @discardableResult
+    public func recordLaneApplied(
+        writer: String, repoPath: String, floor: LaneFloor?, touched: [String: String?]? = nil
+    ) async throws -> Bool {
+        let rootPath = try await toplevel(repoPath)
+        guard let head = try await resolve("HEAD", in: rootPath) else { return false }
+        let markerRef = Self.appliedRefPrefix + Self.refComponent(writer)
+        let scratch = try await scratchIndexPath(rootPath)
+        defer { try? FileManager.default.removeItem(atPath: scratch) }
+        let env = ["GIT_INDEX_FILE": scratch]
+        let existing = try await resolve("\(markerRef)^{tree}", in: rootPath)
+        if let touched {
+            try await git.checked(["read-tree", existing ?? head], in: rootPath, env: env)
+            var present: [String] = []
+            var gone: [String] = []
+            for path in touched.keys.sorted() {
+                let full = (rootPath as NSString).appendingPathComponent(path)
+                if touched[path] != nil,
+                    (try? FileManager.default.attributesOfItem(atPath: full)) != nil
+                {
+                    present.append(path)
+                } else {
+                    gone.append(path)
+                }
+            }
+            for batch in Self.batches(present) {
+                try await git.checked(["update-index", "--add", "--"] + batch, in: rootPath, env: env)
+            }
+            for batch in Self.batches(gone) {
+                try await git.checked(
+                    ["update-index", "--force-remove", "--"] + batch, in: rootPath, env: env)
+            }
+        } else {
+            try await git.checked(["read-tree", head], in: rootPath, env: env)
+            try await git.checked(["add", "-A"], in: rootPath, env: env)
+        }
+        let tree = try await git.checked(["write-tree"], in: rootPath, env: env)
+        if tree == existing, try await laneFloor(markerRef, rootPath) == floor { return false }
+        var message = "Nucleic convergence marker"
+        if let floor { message += "\n\n\(Self.floorKey)\(floor.generation).\(floor.seq)" }
+        let commit = try await git.checked(
+            ["commit-tree", tree, "-p", head, "-m", message], in: rootPath)
+        try await git.checked(["update-ref", markerRef, commit], in: rootPath)
+        return true
+    }
+
+    private static let floorKey = "lane-floor="
+
+    /// The floor a marker carries, if the root lane stamped one.
+    private func laneFloor(_ markerRef: String, _ rootPath: String) async throws -> LaneFloor? {
+        let result = try await git.run(["log", "-1", "--format=%B", markerRef, "--"], in: rootPath)
+        guard result.ok else { return nil }
+        for line in result.stdout.split(separator: "\n") where line.hasPrefix(Self.floorKey) {
+            let parts = line.dropFirst(Self.floorKey.count).split(separator: ".")
+            if parts.count == 2, let generation = UInt64(parts[0]), let seq = UInt64(parts[1]) {
+                return LaneFloor(generation: generation, seq: seq)
+            }
+        }
+        return nil
+    }
+
+    static func pin(_ head: HydrangeaPinnedHead, isNoNewerThan floor: LaneFloor) -> Bool {
+        if head.ownerGeneration != floor.generation { return head.ownerGeneration < floor.generation }
+        return head.snapshotSeq <= floor.seq
+    }
+
+    private static func batches(_ paths: [String], size: Int = 200) -> [[String]] {
+        stride(from: 0, to: paths.count, by: size).map {
+            Array(paths[$0..<min($0 + size, paths.count)])
+        }
     }
 
     // MARK: - Git helpers

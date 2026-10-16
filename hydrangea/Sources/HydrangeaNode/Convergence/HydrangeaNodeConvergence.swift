@@ -28,6 +28,9 @@ struct HydrangeaNodeConvergenceEnvironment: Sendable {
     var laneCoverage: @Sendable () async -> HydrangeaLaneCoverageState = { .init() }
     /// Whether a root lane from `writer` in `namespace` is attached and past its first reset.
     var rootLaneLive: @Sendable (UUID, String) async -> Bool = { _, _ in false }
+    /// Moves a root lane's pending applied-marker update to git now (the lane detached, or phase
+    /// 1 is about to look at the root again): the namespace and writer of the lane.
+    var rootLaneFlush: @Sendable (UUID, String) async -> Void = { _, _ in }
     /// The owner's standby election (B6): what one pass reads, or nil when it cannot run (no
     /// identity yet). Nil by default: no election runs.
     var electionInputs: @Sendable () async -> HydrangeaStandbyElectionInputs? = { nil }
@@ -87,6 +90,8 @@ actor HydrangeaNodeConvergence {
     // Follow.
     private var applied: [String: String] = [:]
     private var lastNote: [String: String] = [:]
+    /// The newest root pin seen per `namespace|writer` (B5 root lanes' marker floor).
+    private var latestRoot: [String: ProjectConvergenceFollower.LaneFloor] = [:]
     /// Project-level heads other writers pushed here (B5 §3.1's follower trigger), by namespace.
     private let headSignals = HydrangeaSignalBox<UUID>()
     private var headTask: Task<Void, Never>?
@@ -219,9 +224,16 @@ actor HydrangeaNodeConvergence {
             current.append(contentsOf: pins)
             for pin in pins {
                 let key = "\(project.projectID)|\(namespace.uuidString)|\(pin.sourceDeviceID)"
+                latestRoot["\(namespace.uuidString)|\(pin.sourceDeviceID)"] =
+                    ProjectConvergenceFollower.LaneFloor(
+                        generation: pin.rootCheckout.ownerGeneration,
+                        seq: pin.rootCheckout.snapshotSeq)
                 let identity = pin.history.manifestID + "/" + pin.rootCheckout.manifestID
                 guard applied[key] != identity else { continue }
                 let laneLive = await environment.rootLaneLive(namespace, pin.sourceDeviceID)
+                // A lane that just went away may hold applied files its marker does not name
+                // yet: write it before phase 1 compares the root against it.
+                if !laneLive { await environment.rootLaneFlush(namespace, pin.sourceDeviceID) }
                 if await follow(
                     pin, project: project,
                     followRoot: pin.sourceDeviceID == project.rootSourceDeviceID && !laneLive)
@@ -231,6 +243,38 @@ actor HydrangeaNodeConvergence {
             }
         }
         return current
+    }
+
+    /// The newest root pin seen from `writer` in `namespace`, as the floor a root lane stamps on
+    /// its marker: pins up to it are older than what the lane then applied.
+    func latestRootPin(_ namespace: UUID, writer: String)
+        -> ProjectConvergenceFollower.LaneFloor?
+    {
+        latestRoot["\(namespace.uuidString)|\(writer)"]
+    }
+
+    /// A root lane wrote files into the checkout at `repoPath`: move phase 1's applied marker
+    /// for `writer` along (`ProjectConvergenceFollower.recordLaneApplied`), under the project's
+    /// integration writer lease, so a replay never sees a half-written marker. `touched` nil
+    /// means the whole root equals the writer's (the lane's first reset).
+    func recordRootLaneApplied(
+        writer: String, repoPath: String, floor: ProjectConvergenceFollower.LaneFloor?,
+        touched: [String: String?]?
+    ) async {
+        guard let project = await environment.delegate.convergenceProjects()
+            .first(where: { $0.rootPath == repoPath })
+        else { return }
+        guard let lease = try? await environment.fence.acquireWriter(
+            projectUUID: project.projectUUID, reason: "converge-marker")
+        else { return }
+        do {
+            try await ProjectConvergenceFollower(git: git, now: environment.clock.now)
+                .recordLaneApplied(writer: writer, repoPath: repoPath, floor: floor, touched: touched)
+        } catch {
+            await environment.log(
+                "convergence: project=\(project.name) writer=\(writer) root lane marker not written: \(error)")
+        }
+        await environment.fence.releaseWriter(lease)
     }
 
     /// Run with the mesh ref lease held, before an integration into `branch`: bring this copy of
@@ -302,6 +346,9 @@ actor HydrangeaNodeConvergence {
             case .notFollowed, .alreadyConverged:
                 break
             case .replayed:
+                notes.append("root \(report.root)")
+            case .supersededByLane:
+                // The root lane already put later edits there: nothing is left to replay.
                 notes.append("root \(report.root)")
             case .deferred:
                 complete = false

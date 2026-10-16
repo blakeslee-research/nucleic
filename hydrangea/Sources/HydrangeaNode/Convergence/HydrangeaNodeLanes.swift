@@ -52,6 +52,20 @@ struct HydrangeaNodeLanesEnvironment: Sendable {
     /// The op ring's length; the drills shrink it to force a reset.
     var ringOps: Int = LaneOpLog.defaultMaxOps
     var tickInterval: Duration = .seconds(1)
+    /// A root lane wrote files into the checkout at the path: phase 1's applied marker for the
+    /// writer moves with it. `touched` nil: the whole root equals the writer's (a finished
+    /// reset). `floor` is the newest root pin seen when the ops applied.
+    var rootLaneApplied: @Sendable (
+        _ writer: String, _ repoPath: String, _ floor: ProjectConvergenceFollower.LaneFloor?,
+        _ touched: [String: String?]?
+    ) async -> Void = { _, _, _, _ in }
+    /// The newest root pin phase 1 has seen from a writer in a namespace.
+    var latestRootPin: @Sendable (UUID, String) async -> ProjectConvergenceFollower.LaneFloor? =
+        { _, _ in nil }
+    /// Phase 4 (B5 L1): the implicit path locks of the project in this namespace, which gate what
+    /// its root lane streams. Nil, the default: every edit streams, as before. The node answers
+    /// only when the host switched implicit locks on and the project has a lock domain.
+    var implicitLocks: @Sendable (UUID) async -> ImplicitPathLocks? = { _ in nil }
 }
 
 /// A session lane this host turned into the session's worktree (B5 §3.6), waiting for the
@@ -167,6 +181,22 @@ actor HydrangeaNodeLanes {
     private var served: [LaneSubject: Served] = [:]
     private var outboxes: [OutboxKey: Outbox] = [:]
 
+    /// What a root lane wrote into the checkout since phase 1's applied marker last moved
+    /// (B5 root lanes): the marker follows the lane, not just the pins.
+    private struct RootMarker {
+        /// The whole root equals the writer's (a finished reset): the marker is the root's tree.
+        var full = false
+        var touched: [String: String?] = [:]
+        var floor: ProjectConvergenceFollower.LaneFloor?
+        var dirty: Bool { full || !touched.isEmpty }
+    }
+
+    private var implicitLockSets: [UUID: ImplicitPathLocks] = [:]
+    private var rootMarkers: [LaneSubject: RootMarker] = [:]
+    private var markerWrites: [LaneSubject: Task<Void, Never>] = [:]
+    /// Marker writes started. Read by tests.
+    private(set) var markerWritesStarted = 0
+
     // Following.
     private struct Followed {
         var owner: String
@@ -239,6 +269,11 @@ actor HydrangeaNodeLanes {
         served.removeAll()
         for outbox in outboxes.values { outbox.continuation.finish() }
         outboxes.removeAll()
+        for subject in Array(followed.keys) {
+            if case .projectRoot(let namespace, let writer) = subject {
+                await flushRootMarker(namespace, writer: writer)
+            }
+        }
         // Followed lanes stay on disk with their cursors; the next start resumes them.
         followed.removeAll()
         installedGeneration = nil
@@ -255,6 +290,7 @@ actor HydrangeaNodeLanes {
         await resolveSource()
         await serveTick()
         await followTick()
+        writeRootMarkers()
         await publishStreamed()
         await publishReadiness()
         refreshTapWatch()
@@ -430,6 +466,7 @@ actor HydrangeaNodeLanes {
         else { return nil }
         var fetched: [UInt64: (revertEpoch: UInt64?, events: [AgentEvent])] = [:]
         var highest: UInt64?
+        var steps: [(seq: UInt64, step: StepCompleted)] = []
         for (peer, cursor) in cursors.sorted(by: { $0.key < $1.key }) {
             guard let current = await fetchTranscript(sessionID, after: cursor.afterSeq, &fetched)
             else { continue }
@@ -447,8 +484,67 @@ actor HydrangeaNodeLanes {
             if let seq = served[subject]?.publisher.transcriptCursors[peer]?.afterSeq {
                 highest = max(highest ?? 0, seq)
             }
+            for event in events {
+                if case .stepCompleted(let completed) = event.kind {
+                    steps.append((event.seq, completed))
+                }
+            }
         }
+        await fenceCompletedSteps(sessionID, steps)
         return highest
+    }
+
+    // MARK: - Rolling checkpoints (B5 §3.5)
+
+    /// The newest step of a session this host fenced, so a step is fenced once however many
+    /// standbys, pumps and re-attaches see it.
+    private var fencedStep: [SessionID: Int] = [:]
+    private var fencingSteps = false
+    /// Step fences sent for `stepCompleted` events the transcript carried, and steps a later
+    /// one in the same pump took the place of. Read by tests.
+    private(set) var stepFencesSent = 0
+    private(set) var stepFencesCoalesced = 0
+
+    /// A durable step at the controller is a `stepCompleted` in the transcript this host already
+    /// streams: the fence follows it with no hook in the controller (B5 A2). Of the steps one
+    /// pump carries only the newest is fenced: the files are as they stand now, and an older
+    /// step's cut would claim a tree that no longer exists. The native cut is the file's prefix
+    /// the event names (`durability.byteOffset`), read when the event arrives and digested; none
+    /// when the host cannot name the file or the event carries no offset (a turn-boundary
+    /// fence, which is still a consistent cut of files and transcript).
+    private func fenceCompletedSteps(
+        _ sessionID: SessionID, _ steps: [(seq: UInt64, step: StepCompleted)]
+    ) async {
+        guard !fencingSteps else { return }
+        let fresh = steps.filter { $0.step.stepIndex > (fencedStep[sessionID] ?? -1) }
+        guard let latest = fresh.max(by: { $0.step.stepIndex < $1.step.stepIndex }) else { return }
+        stepFencesCoalesced += Set(fresh.map(\.step.stepIndex)).count - 1
+        fencedStep[sessionID] = latest.step.stepIndex
+        fencingSteps = true
+        defer { fencingSteps = false }
+        let location = await environment.delegate.nativeTranscript(sessionID)
+        let cut = Self.nativeCut(for: latest.step, location: location)
+        stepFencesSent += 1
+        await noteStepCheckpoint(
+            sessionID, stepIndex: latest.step.stepIndex, transcriptSeq: latest.seq,
+            checkpoint: nil, nativeCut: cut)
+    }
+
+    static func nativeCut(
+        for step: StepCompleted, location: HydrangeaNativeTranscriptLocation?
+    ) -> NativeCut? {
+        guard let location, let length = step.durability.byteOffset,
+            let handle = try? FileHandle(forReadingFrom: location.url)
+        else { return nil }
+        defer { try? handle.close() }
+        guard let prefix = try? handle.read(upToCount: Int(length)), UInt64(prefix.count) == length
+        else { return nil }
+        let backend: BackendID = step.durability.source == .codexRollout ? .codex : .claudeCode
+        return NativeCut(
+            backend: backend, backendSessionID: location.backendSessionID,
+            relativePath: location.relativePath, byteLength: length,
+            sha256: HydrangeaLaneKey.digest(prefix), stepIndex: step.stepIndex,
+            lastToolCallID: step.toolCallID)
     }
 
     private func fetchTranscript(
@@ -505,6 +601,7 @@ actor HydrangeaNodeLanes {
                 continue
             }
             if case .session(let sessionID) = subject { await pumpSession(sessionID) }
+            await tickImplicitLocks(subject)
             let frames = served[subject]?.publisher.keepalives(now: environment.clock.now()) ?? [:]
             deliver(subject, frames)
         }
@@ -592,10 +689,55 @@ actor HydrangeaNodeLanes {
         guard let path = served[subject]?.path else { return }
         let listing = await LaneCapturer.list(root: path, scope: scope)
         guard served[subject] != nil else { return }
-        let frames = served[subject]?.publisher.publish(listing, now: environment.clock.now()) ?? [:]
+        // Phase 4: a root lane streams a device-user edit only while this device holds the
+        // path's implicit lock. An edit it cannot take stays out of the lane (parked).
+        var withheld: Set<String> = []
+        if case .projectRoot(let namespace, _) = subject,
+            let locks = await implicitLocks(for: namespace),
+            let changed = served[subject]?.publisher.changedPaths(listing), !changed.isEmpty
+        {
+            withheld = await locks.authorize(changed).parked
+            guard served[subject] != nil else { return }
+        }
+        let frames = served[subject]?.publisher.publish(
+            listing, withholding: withheld, now: environment.clock.now()) ?? [:]
         deliver(subject, frames)
         served[subject]?.flush = nil
         scheduleWake()
+    }
+
+    /// The implicit locks of a namespace's root, kept for the life of the service while the host
+    /// keeps them on. A nil answer is not remembered: the setting or the project's lock domain
+    /// may change.
+    private func implicitLocks(for namespace: UUID) async -> ImplicitPathLocks? {
+        if let existing = implicitLockSets[namespace] { return existing }
+        guard let made = await environment.implicitLocks(namespace) else { return nil }
+        guard implicitLockSets[namespace] == nil else { return implicitLockSets[namespace] }
+        implicitLockSets[namespace] = made
+        return made
+    }
+
+    private func releaseImplicitLocks(_ namespace: UUID) async {
+        await implicitLockSets.removeValue(forKey: namespace)?.releaseAll()
+    }
+
+    /// The implicit locks of a namespace now, if any. Read by tests.
+    func implicitLockStatus(_ namespace: UUID) async -> ImplicitPathLocks.Status? {
+        await implicitLockSets[namespace]?.status
+    }
+
+    /// Phase 4's clock for a served root lane: idle holds start releasing against the lane's
+    /// current op, finished fences go back to the authority, and a path that was parked and is
+    /// granted now is captured at once.
+    private func tickImplicitLocks(_ subject: LaneSubject) async {
+        guard case .projectRoot(let namespace, _) = subject,
+            let locks = await implicitLocks(for: namespace),
+            let publisher = served[subject]?.publisher
+        else { return }
+        let granted = await locks.tick(
+            fence: publisher.cursor.opSeq,
+            fenceApplied: { publisher.allFollowersApplied(through: $0) })
+        if !granted.isEmpty { await flushNow(subject, scope: granted) }
     }
 
     private func deliver(_ subject: LaneSubject, _ frames: [String: [LaneFrame]]) {
@@ -654,6 +796,10 @@ actor HydrangeaNodeLanes {
         guard let stream = served.removeValue(forKey: subject) else { return }
         stream.watch?.cancel()
         stream.flush?.cancel()
+        if case .projectRoot(let namespace, _) = subject {
+            // Nobody streams this root any more: its implicit holds go back now.
+            Task { [weak self] in await self?.releaseImplicitLocks(namespace) }
+        }
         for key in outboxes.keys where key.subject == subject {
             outboxes.removeValue(forKey: key)?.continuation.finish()
         }
@@ -909,6 +1055,7 @@ actor HydrangeaNodeLanes {
                     + receipt.backedUp.joined(separator: ", "))
         }
         if !receipt.touched.isEmpty { noteEchoes(follow.replica.treeRoot, receipt.touched) }
+        await noteRootApplied(frame.subject, follow: follow, receipt: receipt)
         if let ack = receipt.ack { _ = await environment.sendAck(ack, peer) }
         if receipt.reattach {
             if frame.sealedOps != nil, !sealer.holds(generation: frame.keyGeneration ?? 1) {
@@ -938,6 +1085,61 @@ actor HydrangeaNodeLanes {
         if receipt.completedReset || receipt.opsApplied > 0 {
             await attachWorktreeIfDue(frame.subject)
         }
+    }
+
+    // MARK: - Root lane marker (B5 root lanes)
+
+    /// Remembers what a root lane's frame wrote into the checkout, stamped with the newest root
+    /// pin seen now: everything up to that pin is covered by what the lane applies from here on.
+    private func noteRootApplied(
+        _ subject: LaneSubject, follow: Followed, receipt: LaneReceipt
+    ) async {
+        guard case .projectRoot(let namespace, let writer) = subject, follow.repo != nil,
+            receipt.completedReset || !receipt.touched.isEmpty
+        else { return }
+        var marker = rootMarkers[subject] ?? RootMarker()
+        if receipt.completedReset {
+            marker.full = true
+            marker.touched = [:]
+        } else if !marker.full {
+            // A reset still running is rewritten from the disk when it completes.
+            if !follow.replica.isResetting { marker.touched.merge(receipt.touched) { _, new in new } }
+        }
+        marker.floor = await environment.latestRootPin(namespace, writer) ?? marker.floor
+        rootMarkers[subject] = marker
+    }
+
+    /// Writes the pending marker updates of every root lane that has none in flight, without
+    /// holding up the lane loop: the write waits for the project's writer lease.
+    private func writeRootMarkers() {
+        for (subject, marker) in rootMarkers where marker.dirty && markerWrites[subject] == nil {
+            markerWrites[subject] = Task { [weak self] in
+                await self?.writeRootMarker(subject)
+                await self?.markerWriteFinished(subject)
+            }
+        }
+    }
+
+    private func markerWriteFinished(_ subject: LaneSubject) {
+        markerWrites[subject] = nil
+    }
+
+    private func writeRootMarker(_ subject: LaneSubject) async {
+        guard let marker = rootMarkers[subject], marker.dirty,
+            case .projectRoot(_, let writer) = subject, let repo = followed[subject]?.repo
+        else { return }
+        // Taken before the await: what arrives while the write waits is the next update's.
+        rootMarkers[subject] = nil
+        markerWritesStarted += 1
+        await environment.rootLaneApplied(
+            writer, repo, marker.floor, marker.full ? nil : marker.touched)
+    }
+
+    /// Phase 1 is about to compare the root against this writer's marker: bring it up to date.
+    func flushRootMarker(_ namespace: UUID, writer: String) async {
+        let subject = LaneSubject.projectRoot(projectUUID: namespace, writerDeviceID: writer)
+        if let running = markerWrites[subject] { await running.value }
+        await writeRootMarker(subject)
     }
 
     /// Appends a frame's transcript to the mirror (a revert truncates first) and returns the
@@ -1042,6 +1244,10 @@ actor HydrangeaNodeLanes {
     }
 
     private func discard(_ subject: LaneSubject) async {
+        if case .projectRoot(let namespace, let writer) = subject {
+            // The lane's files stay in the root: its marker must say so before the lane is gone.
+            await flushRootMarker(namespace, writer: writer)
+        }
         guard let follow = followed.removeValue(forKey: subject) else { return }
         if case .session = subject {
             await worktrees.remove(follow.replica.treeRoot, repo: follow.repo)

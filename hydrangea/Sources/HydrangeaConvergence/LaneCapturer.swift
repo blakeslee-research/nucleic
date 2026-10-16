@@ -153,7 +153,13 @@ public struct LaneCapturer: Sendable {
 
     /// Diffs disk against the shadow for `listing`'s scope, updates the shadow, and returns the
     /// ops for every real difference.
-    public mutating func capture(_ listing: LaneListing) -> LaneCapture {
+    ///
+    /// `withholding` names paths whose change must not be streamed yet (B5 phase 4: this device
+    /// does not hold their implicit lock). They are left exactly as the shadow has them, so the
+    /// difference is still there for the capture that finds them authorized.
+    public mutating func capture(
+        _ listing: LaneListing, withholding: Set<String> = []
+    ) -> LaneCapture {
         let scope = listing.scope
         var candidates = listing.paths
         for path in shadow.keys where Self.inScope(path, scope) { candidates.insert(path) }
@@ -164,6 +170,7 @@ public struct LaneCapturer: Sendable {
         let known = Set(chunkHomes.keys)
 
         for path in candidates.sorted() {
+            if withholding.contains(path) { continue }
             let previous = shadow[path]
             let listed = listing.paths.contains(path)
             guard listed, let (entry, mtime, bytes) = read(
@@ -214,6 +221,29 @@ public struct LaneCapturer: Sendable {
             capture.ops.append(.base(commit: next))
         }
         return capture
+    }
+
+    /// The paths `capture(listing)` would emit an op for, without changing the shadow: real
+    /// differences only, an apply echo not among them. Phase 4 asks the implicit locks about
+    /// exactly these before anything is streamed.
+    public func changedPaths(_ listing: LaneListing) -> Set<String> {
+        let scope = listing.scope
+        var candidates = listing.paths
+        for path in shadow.keys where Self.inScope(path, scope) { candidates.insert(path) }
+        var changed = Set<String>()
+        for path in candidates {
+            let previous = shadow[path]
+            guard listing.paths.contains(path),
+                let (entry, _, _) = read(path, hashing: scope != nil, previous: previous)
+            else {
+                if previous != nil, applied[path] != Self.appliedRemoval { changed.insert(path) }
+                continue
+            }
+            if let previous, previous.entry.sameContent(as: entry) { continue }
+            if applied[path] == entry.digest { continue }
+            changed.insert(path)
+        }
+        return changed
     }
 
     private static func inScope(_ path: String, _ scope: Set<String>?) -> Bool {

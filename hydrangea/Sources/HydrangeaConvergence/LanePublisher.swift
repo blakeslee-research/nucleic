@@ -95,6 +95,19 @@ public struct LanePublisher: Sendable {
 
     public var isEmpty: Bool { followers.isEmpty }
     public var cursor: LaneCursor { log.cursor }
+
+    /// The paths `publish(listing)` would send ops for (phase 4 asks the implicit locks first).
+    public func changedPaths(_ listing: LaneListing) -> Set<String> {
+        capturer.changedPaths(listing)
+    }
+
+    /// Whether every attached follower has applied the lane through `opSeq`, a listing it was
+    /// reset to included: the "applied to checkout" fence of phase 4's lock release. No
+    /// follower is vacuously true; one that detaches no longer counts, and holds a reset on
+    /// re-attach that protects whatever it edited meanwhile.
+    public func allFollowersApplied(through opSeq: UInt64) -> Bool {
+        followers.values.allSatisfy { $0.resetOpSeq == nil && $0.ackedOpSeq >= opSeq }
+    }
     public var treeID: String { capturer.treeID }
 
     /// Sets the shadow from the tree without emitting ops: a new epoch's starting point.
@@ -190,8 +203,10 @@ public struct LanePublisher: Sendable {
 
     /// Captures `listing`'s scope and fans the ops out to every caught-up follower. Returns the
     /// frames per peer; empty when nothing really changed.
-    public mutating func publish(_ listing: LaneListing, now: Date) -> [String: [LaneFrame]] {
-        let capture = capturer.capture(listing)
+    public mutating func publish(
+        _ listing: LaneListing, withholding: Set<String> = [], now: Date
+    ) -> [String: [LaneFrame]] {
+        let capture = capturer.capture(listing, withholding: withholding)
         guard !capture.isEmpty else { return [:] }
         let records = log.append(capture.ops, newChunks: capture.newChunks)
         var out: [String: [LaneFrame]] = [:]

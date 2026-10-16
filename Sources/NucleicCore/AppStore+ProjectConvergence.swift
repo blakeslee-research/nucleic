@@ -34,6 +34,34 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
         #endif
     }
 
+    /// Whether a materialized copy follows its root source's root lane (B5 §3.2): ops apply to
+    /// the root checkout as they happen, a local version they replace backed up first. On since
+    /// phase 1's applied marker moves with the lane (a pin older than the lane's state is skipped,
+    /// and lane-applied files are not mistaken for local work); `nucleic.convergence.rootLanes`
+    /// = false turns it off. Tests with fake node dependencies run no lanes.
+    public func followsRootLanes() async -> Bool {
+        guard Self.hydrangeaNodeServerDependenciesOverride == nil else { return false }
+        return Self.convergenceFlag(Self.rootLanesDefaultsKey, default: true)
+    }
+
+    /// Whether this Mac's root lane streams a device-user edit only while it holds the path's
+    /// implicit lock (B5 phase 4). Off until the status surface for parked edits exists:
+    /// `nucleic.convergence.implicitLocks` = true turns it on.
+    public func implicitPathLocks() async -> Bool {
+        guard Self.hydrangeaNodeServerDependenciesOverride == nil else { return false }
+        return Self.convergenceFlag(Self.implicitLocksDefaultsKey, default: false)
+    }
+
+    static let rootLanesDefaultsKey = "nucleic.convergence.rootLanes"
+    static let implicitLocksDefaultsKey = "nucleic.convergence.implicitLocks"
+
+    /// A boolean convergence setting: the stored value, else `default`.
+    static func convergenceFlag(
+        _ key: String, default fallback: Bool, defaults: UserDefaults = .standard
+    ) -> Bool {
+        defaults.object(forKey: key) == nil ? fallback : defaults.bool(forKey: key)
+    }
+
     /// Every peer session this Mac's ledger could rebuild, whether its copy is complete now (the
     /// same eligibility a manual Resuscitate checks), and the standby its owner last named, which
     /// is what tells this Mac to follow its lane (B6).
@@ -158,6 +186,10 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
     /// lane's verified copy where the resuscitator names a placement. Nil when there is no usable
     /// lane; the resuscitator then restores from shards (`restoreResuscitatedWorktree`). The
     /// resuscitator commits or puts back the adoption (`finishSessionLanePromotion`).
+    ///
+    /// A lane rolled back to a backend checkpoint returns it (`HydrangeaLaneRestore.checkpoint`):
+    /// once the session is active, the resuscitator decides from the trace whether the step after
+    /// it is re-run from there or put to the user (B7, `resuscitatedSessionRedo`).
     func restoreResuscitatedLane(
         node: HydrangeaNode, request: HydrangeaLaneRestoreRequest
     ) async -> HydrangeaLaneRestore? {
@@ -169,8 +201,9 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
         else { return nil }
         let at = restored.rolledBackToStep.map { "step \($0)" } ?? "its tip"
         let native = restored.nativeTranscript == nil ? "native file from shards" : "native file from the lane"
+        let redo = restored.checkpoint == nil ? "" : ", checkpoint kept for a re-run"
         meshDiag(.transfer,
-            "resuscitate: \(request.sessionID.short) restored from its standby lane at \(at), \(native)")
+            "resuscitate: \(request.sessionID.short) restored from its standby lane at \(at), \(native)\(redo)")
         return restored
     }
 

@@ -70,6 +70,18 @@ actor LaneTestTranscript {
         }
     }
 
+    /// A durable step as the controller emits it: `stepCompleted(step)` after the call's result
+    /// is on disk, naming how far into the native file that is.
+    func appendStep(_ step: Int, byteOffset: UInt64?, source: StepDurabilityMarker.Source = .claudeJSONL) {
+        let seq = (events.last?.seq ?? 0) + 1
+        events.append(AgentEvent(
+            sessionID: LaneTestMesh.session, seq: seq,
+            at: Date(timeIntervalSince1970: 1_800_000_000), backend: .claudeCode, nativeType: nil,
+            kind: .stepCompleted(StepCompleted(
+                stepIndex: step, toolCallID: "call-\(step)", toolName: "Write",
+                durability: StepDurabilityMarker(source: source, byteOffset: byteOffset)))))
+    }
+
     func revert(through seq: UInt64) {
         events.removeAll { $0.seq > seq }
         revertEpoch += 1
@@ -222,7 +234,13 @@ struct LaneTestMesh {
         keys: [UInt64: HydrangeaLaneKey] = [1: key],
         standbyKeys: [UInt64: HydrangeaLaneKey]? = nil,
         transcriptTap: HydrangeaLaneTranscriptTap? = nil,
-        pin: String? = standbyID, elected: String? = nil
+        pin: String? = standbyID, elected: String? = nil,
+        ownerImplicitLocks: (@Sendable (UUID) async -> ImplicitPathLocks?)? = nil,
+        standbyRootApplied: (@Sendable (
+            String, String, ProjectConvergenceFollower.LaneFloor?, [String: String?]?
+        ) async -> Void)? = nil,
+        latestRootPin: ProjectConvergenceFollower.LaneFloor? = nil,
+        clock givenClock: HydrangeaDrillVirtualClock? = nil
     ) async throws -> LaneTestMesh {
         // `pin` is both hosts' "Standby Mac" (B5); `elected` is the standby the owner's election
         // stamped on the session (B6), which its worktree and the standby's ledger then name.
@@ -250,7 +268,8 @@ struct LaneTestMesh {
             try await git.checked(["checkout", "-q", "-b", "standby-main"], in: clone)
             standbyRepo = clone
         }
-        let clock = HydrangeaDrillVirtualClock(start: Date(timeIntervalSince1970: 1_800_000_000))
+        let clock = givenClock
+            ?? HydrangeaDrillVirtualClock(start: Date(timeIntervalSince1970: 1_800_000_000))
         let link = LaneTestLink()
         let ownerDelegate = LaneTestDelegate(source: source)
         ownerDelegate.setWorktree(
@@ -294,7 +313,10 @@ struct LaneTestMesh {
             if local == ownerID {
                 environment.transcriptEvents = { _, seq in await transcript.after(seq) }
                 environment.transcriptTap = transcriptTap
+                if let ownerImplicitLocks { environment.implicitLocks = ownerImplicitLocks }
             } else {
+                if let standbyRootApplied { environment.rootLaneApplied = standbyRootApplied }
+                if let latestRootPin { environment.latestRootPin = { _, _ in latestRootPin } }
                 environment.mirror = mirror.port
                 environment.setStreamedSessions = { await streamed.record($0) }
             }

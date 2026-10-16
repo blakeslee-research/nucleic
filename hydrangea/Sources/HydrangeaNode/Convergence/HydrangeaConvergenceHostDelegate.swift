@@ -170,6 +170,11 @@ public protocol HydrangeaConvergenceHostDelegate: Sendable {
     /// to the root checkout as they happen, a local version they replace backed up first. Off
     /// by default; phase 1's pin follow is the root's only follower then.
     func followsRootLanes() async -> Bool
+    /// Whether this host's root lane streams a device-user edit only while this device holds the
+    /// path's implicit lock (B5 phase 4, `nucleic.convergence.implicitLocks`). Off by default: an
+    /// edit another holder's lock keeps out is parked, which reads as lost work until the status
+    /// surface exists.
+    func implicitPathLocks() async -> Bool
 }
 
 public extension HydrangeaConvergenceHostDelegate {
@@ -183,4 +188,5 @@ public extension HydrangeaConvergenceHostDelegate {
     func laneLeaseHolders(_ id: SessionID) async -> Set<String> { [] }
     func nativeTranscript(_ id: SessionID) async -> HydrangeaNativeTranscriptLocation? { nil }
     func followsRootLanes() async -> Bool { false }
+    func implicitPathLocks() async -> Bool { false }
 }

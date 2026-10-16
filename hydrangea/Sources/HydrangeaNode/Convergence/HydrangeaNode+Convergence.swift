@@ -192,6 +192,9 @@ extension HydrangeaNode {
         environment.rootLaneLive = { [weak self] namespace, writer in
             await self?.laneService?.rootLaneLive(namespace, writer: writer) ?? false
         }
+        environment.rootLaneFlush = { [weak self] namespace, writer in
+            await self?.laneService?.flushRootMarker(namespace, writer: writer)
+        }
         standbyAssignments.setPin(configuration.standbyDeviceID)
         environment.assignments = standbyAssignments
         environment.electionInputs = { [weak self] in await self?.standbyElectionInputs() }

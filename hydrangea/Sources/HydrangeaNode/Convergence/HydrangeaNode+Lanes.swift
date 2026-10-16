@@ -237,6 +237,78 @@ extension HydrangeaNode {
         environment.readinessChanged = { [weak self] in
             await self?.convergenceService?.refreshStandby()
         }
+        // A root lane's files move phase 1's applied marker (B5 root lanes).
+        environment.rootLaneApplied = { [weak self] writer, repoPath, floor, touched in
+            await self?.ensureConvergenceService()?.recordRootLaneApplied(
+                writer: writer, repoPath: repoPath, floor: floor, touched: touched)
+        }
+        environment.latestRootPin = { [weak self] namespace, writer in
+            await self?.convergenceService?.latestRootPin(namespace, writer: writer)
+        }
+        environment.implicitLocks = { [weak self] namespace in
+            await self?.makeImplicitLocks(namespace)
+        }
         return environment
+    }
+
+    /// Phase 4's implicit device-user locks for a project's root (B5 L1), over the project's lock
+    /// domain. Nil, so that every edit streams as before, unless the host switched them on, this
+    /// host has an identity, and the host knows the project. A project whose locks the ledger does
+    /// not replicate holds on this host's engine only.
+    /// Edits are written to the lock domain of the project's default branch: the root checkout
+    /// is the base of every session's worktree, and that branch is the domain of the sessions
+    /// that edit the same files.
+    func makeImplicitLocks(_ namespace: UUID) async -> ImplicitPathLocks? {
+        guard let delegate = delegates.convergence, await delegate.implicitPathLocks(),
+            let device = serverDependencies.ownerDeviceIDProvider.value()
+        else { return nil }
+        guard let project = await delegates.durability.lockContexts().compactMap(\.project)
+            .first(where: { $0.uuid == namespace })
+        else { return nil }
+        let domain = LockDomain(project.defaultBranch)
+        let port = HydrangeaNodeImplicitLockPort(
+            deviceID: device, projectUUID: namespace, domain: domain,
+            engine: serverDependencies.lockEngine,
+            remoteAuthority: { [weak self] in
+                await self?.lockAuthority?.remoteAuthority(projectUUID: namespace)
+            },
+            wireAcquire: { [weak self] holder, path, authority, onQueued in
+                guard let client = await self?.committedClient else { return nil }
+                return await client.runtime.hydrangeaLockAcquire(
+                    projectUUID: namespace, domainRef: domain.ref, sessionID: holder,
+                    paths: [path], from: authority, onQueued: onQueued)
+            },
+            wireRelease: { [weak self] holder, authority in
+                guard let client = await self?.committedClient else { return false }
+                return await client.runtime.hydrangeaLockRelease(
+                    projectUUID: namespace, domainRef: domain.ref, sessionID: holder,
+                    paths: nil, requiredHeads: [], from: authority)
+            })
+        let clock = serverDependencies.clock
+        let parkedRoot = configuration.durabilityStoreRoot
+            .appendingPathComponent("convergence", isDirectory: true)
+            .appendingPathComponent("parked", isDirectory: true)
+            .appendingPathComponent(namespace.uuidString, isDirectory: true)
+        let rootPath = project.rootPath
+        let log = diagnosticsLog
+        return ImplicitPathLocks(
+            port: port, now: { clock.now() },
+            park: { paths in
+                // "Captured and parked": the local version is copied beside the convergence state,
+                // and the path stays out of the lane until its lock is granted.
+                let stamp = Int(clock.now().timeIntervalSince1970 * 1000)
+                for path in paths.sorted() {
+                    let source = URL(fileURLWithPath: rootPath).appendingPathComponent(path)
+                    let target = parkedRoot.appendingPathComponent("\(stamp)", isDirectory: true)
+                        .appendingPathComponent(path)
+                    try? FileManager.default.createDirectory(
+                        at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try? FileManager.default.copyItem(at: source, to: target)
+                }
+                log.append(
+                    subsystem: .durability,
+                    message: "convergence: parked \(paths.count) edit(s) waiting on another holder's lock",
+                    at: clock.now())
+            })
     }
 }
