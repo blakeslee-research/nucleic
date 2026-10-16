@@ -27,6 +27,28 @@ public enum ListenerTransport: String, Codable, Sendable, Equatable, Hashable, C
     case relay
 }
 
+/// Where the LAN listener binds and which addresses the node publishes for it (pairing payload,
+/// `PeerAddresses`, rendezvous). Every field is optional; an unset field keeps the default. Meant
+/// for a headless host whose interfaces do not say how peers reach it (a daemon behind a forward,
+/// a container, a loopback-only test).
+public struct LANListenerConfiguration: Codable, Sendable, Equatable {
+    /// The one address to bind. Nil binds every interface. Honoured where the LAN listener is
+    /// NIO (no Network.framework); a Network.framework listener always binds every interface.
+    public var bindHost: String?
+    /// The port to bind, strictly: a busy port fails the LAN transport instead of moving to
+    /// another. Zero asks for an ephemeral port. Nil keeps the channel-stable port ladder.
+    public var port: UInt16?
+    /// The hosts published for this listener, in preference order, instead of the interface
+    /// scan. Nil or empty keeps the scan.
+    public var advertisedHosts: [String]?
+
+    public init(bindHost: String? = nil, port: UInt16? = nil, advertisedHosts: [String]? = nil) {
+        self.bindHost = bindHost
+        self.port = port
+        self.advertisedHosts = advertisedHosts
+    }
+}
+
 /// The complete desired inbound transport value. Callers replace this atomically through
 /// `HydrangeaNode.restartTransports(_:)`; the node never reads ambient settings.
 public struct TransportSelection: Codable, Sendable, Equatable {
@@ -34,21 +56,25 @@ public struct TransportSelection: Codable, Sendable, Equatable {
     public var directPathEnabled: Bool
     public var relayBaseURL: URL?
     public var pushRelay: PushRelayConfiguration?
+    /// Additive (2026-10-16): nil keeps the LAN listener's defaults and is never encoded.
+    public var lanListener: LANListenerConfiguration?
 
     public init(
         enabled: Set<ListenerTransport>,
         directPathEnabled: Bool,
         relayBaseURL: URL? = nil,
-        pushRelay: PushRelayConfiguration? = nil
+        pushRelay: PushRelayConfiguration? = nil,
+        lanListener: LANListenerConfiguration? = nil
     ) {
         self.enabled = enabled
         self.directPathEnabled = directPathEnabled
         self.relayBaseURL = relayBaseURL
         self.pushRelay = pushRelay
+        self.lanListener = lanListener
     }
 
     private enum CodingKeys: String, CodingKey {
-        case enabled, directPathEnabled, relayBaseURL, pushRelay
+        case enabled, directPathEnabled, relayBaseURL, pushRelay, lanListener
     }
 
     public init(from decoder: Decoder) throws {
@@ -58,6 +84,8 @@ public struct TransportSelection: Codable, Sendable, Equatable {
         self.relayBaseURL = try container.decodeIfPresent(URL.self, forKey: .relayBaseURL)
         self.pushRelay = try container.decodeIfPresent(
             PushRelayConfiguration.self, forKey: .pushRelay)
+        self.lanListener = try container.decodeIfPresent(
+            LANListenerConfiguration.self, forKey: .lanListener)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -66,6 +94,7 @@ public struct TransportSelection: Codable, Sendable, Equatable {
         try container.encode(directPathEnabled, forKey: .directPathEnabled)
         try container.encodeIfPresent(relayBaseURL, forKey: .relayBaseURL)
         try container.encodeIfPresent(pushRelay, forKey: .pushRelay)
+        try container.encodeIfPresent(lanListener, forKey: .lanListener)
     }
 }
 

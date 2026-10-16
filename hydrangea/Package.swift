@@ -92,6 +92,14 @@ let hydrangeaMeshTarget: Target = .target(
         "HydrangeaProtocol", "HydrangeaTailnet", "HydrangeaTransfer", "HydrangeaCore",
         // `CastTip` and `WireSessionSummary` are Continuity's; SyncHostBridge names both.
         "HydrangeaContinuity",
+        // The LAN listener and dialer on platforms without Network.framework (NIOLANTransport).
+        // Same platform set as HydrangeaProtocol's declaration, so nothing narrows package-wide.
+        .product(
+            name: "NIOCore", package: "swift-nio",
+            condition: .when(platforms: [.macOS, .linux, .windows])),
+        .product(
+            name: "NIOPosix", package: "swift-nio",
+            condition: .when(platforms: [.macOS, .linux, .windows])),
     ],
     // LANListener.channelPreferredPort and the tailnet node name read the channel define.
     swiftSettings: [.define(channelDefine)])

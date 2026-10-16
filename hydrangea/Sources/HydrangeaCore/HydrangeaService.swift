@@ -2629,16 +2629,25 @@ public final class HydrangeaService {
     /// aggregate, credential tombstone ledger and v49 cleanup obligation) and therefore does not
     /// call this. A standalone live Mac can prove the complete producer-side state available to
     /// Core: durable pending suppression, inventory revocations, physical key removal and marker
-    /// clearance, in that order. A recover-only runner has no producer inventory and fails runtime
-    /// construction rather than existing forever latched with no release path.
+    /// clearance, in that order.
+    ///
+    /// Without an inventory only a self-contained receiver may release (2026-10-16, D1: a Linux
+    /// standalone node, whose live seam has neither escrow nor a vault): it mints nothing and has
+    /// no source outside custody's own files, so the custody steps alone are its complete
+    /// reconstruction. A producer without an inventory, or a runner that reads a vault, still fails
+    /// runtime construction rather than existing forever latched with no release path: the vault's
+    /// revocations live where Core cannot prove them.
     package func releaseStandaloneProjectKeyCustodyAfterReconstruction() throws {
-        guard let inventory = projectKeyInventory else {
+        let inventory = projectKeyInventory
+        if inventory == nil,
+           custody.canMintProjectKeys || custody.hasExternalKeySource
+        {
             throw HydrangeaProjectKeyStoreError.inventoryReconciliationRequired
         }
         try custody.retrySuppressionPersistence()
         var slots = Set(custody.suppressedSlots())
         slots.formUnion(try custody.unresolvedSuppressionSlots())
-        slots.formUnion(try inventory.revokedKeyGenerations())
+        if let inventory { slots.formUnion(try inventory.revokedKeyGenerations()) }
         if !slots.isEmpty {
             try custody.suppress(Array(slots))
             for slot in slots {
