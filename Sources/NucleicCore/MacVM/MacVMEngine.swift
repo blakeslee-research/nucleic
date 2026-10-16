@@ -357,6 +357,9 @@ public actor MacVMEngine {
             self.guestCredentials = guestCredentials
             self.activityReason = activityReason
         }
+
+        /// Clones, bases and caches under ``storageRoot`` (C1 D4).
+        public var layout: VMStorageLayout { VMStorageLayout(root: storageRoot) }
     }
 
     let configuration: Configuration
@@ -387,24 +390,27 @@ public actor MacVMEngine {
 
     // MARK: - On-disk layout
 
+    // Every path below is the SDK's `VMStorageLayout` over the storage root
+    // (`WorkspaceArtifacts.vmLayout`, C1 D4), with the leaf names this engine has always used.
+
     /// Directory holding per-session clone bundles.
-    var instancesDir: URL { storageRoot.appendingPathComponent("instances", isDirectory: true) }
+    var instancesDir: URL { configuration.layout.instances }
     /// The golden base bundle the engine builds when the user hasn't supplied a prebuilt one.
-    var builtBaseDir: URL { storageRoot.appendingPathComponent("base", isDirectory: true) }
+    var builtBaseDir: URL { configuration.layout.macOSBase }
     /// The golden **Linux** base bundle (kernel + initrd + provisioned ext4 rootfs).
-    var builtLinuxBaseDir: URL { storageRoot.appendingPathComponent("linux-base", isDirectory: true) }
+    var builtLinuxBaseDir: URL { configuration.layout.linuxBase }
     /// Cached Linux boot artifacts (downloaded kernel `Image`, initrd, Ubuntu Base rootfs tarball),
     /// version-keyed by source filename like the restore-image cache.
-    var linuxArtifactsDir: URL { storageRoot.appendingPathComponent("linux-artifacts", isDirectory: true) }
+    var linuxArtifactsDir: URL { configuration.layout.linuxArtifacts }
     /// Cached restore images (`.ipsw`).
-    var restoreDir: URL { storageRoot.appendingPathComponent("restore", isDirectory: true) }
+    var restoreDir: URL { configuration.layout.restoreImages }
     /// Small persisted credentials the base build needs (currently just the generated `agent`-account
     /// password used to prime sudo during provisioning). No SSH keys — the control plane is vsock.
-    var credentialsDir: URL { storageRoot.appendingPathComponent("credentials", isDirectory: true) }
+    var credentialsDir: URL { configuration.layout.credentials }
 
     /// Per-session clone bundle for `name`.
     func instanceBundle(for name: String) -> MacVMBundle {
-        MacVMBundle(root: instancesDir.appendingPathComponent(name, isDirectory: true))
+        MacVMBundle(root: configuration.layout.instance(named: name))
     }
 
     // MARK: - Base-image progress
@@ -1501,6 +1507,12 @@ public actor MacVMEngine {
         Set(live.keys).union(diskSuspended.keys)
     }
 
+    /// ``retainedInstanceNames()`` plus every boot in flight: what the SDK conformance's disk GC
+    /// keeps whatever its keep set says (C1 D4, MacVMEngine+Workspace.swift).
+    func workspaceRetainedNames() -> Set<String> {
+        retainedInstanceNames().union(boots.keys)
+    }
+
     /// The engine's whole on-disk footprint — clones, both golden bases, the cached restore images
     /// and Linux artifacts — so a reclamation pass can weigh it before and after.
     nonisolated var localStorageRoot: URL { storageRoot }
@@ -1914,7 +1926,15 @@ final class MacVMInstance: NSObject, VZVirtualMachineDelegate, @unchecked Sendab
     /// Fired (once) when the guest powers itself off or stops with an error.
     private var onStop: (@Sendable () -> Void)? = nil
 
-    init(configuration: VZVirtualMachineConfiguration, label: String) {
+    /// The serial queue's label: the host's prefix, then the instance label (C1 D4). The prefix is
+    /// host-supplied so the engine names no product; the app's is
+    /// ``productQueueLabelPrefix`` (MacVMManager+Product.swift).
+    static func queueLabel(prefix: String, label: String) -> String { prefix + label }
+
+    init(
+        configuration: VZVirtualMachineConfiguration, label: String,
+        queueLabelPrefix: String = MacVMInstance.productQueueLabelPrefix
+    ) {
         // EVERY VM runs on its own dedicated serial queue — never the main queue — so guest virtio
         // device I/O never contends with the app's UI on the main thread. This includes VMs whose
         // screen is displayed: a `VZVirtualMachineView` requires only that the *view* object be
@@ -1924,7 +1944,9 @@ final class MacVMInstance: NSObject, VZVirtualMachineDelegate, @unchecked Sendab
         // priority-inversion warnings that `.userInteractive` triggers against the main thread.
         // `init` runs on the engine actor (never on this fresh queue), so the `q.sync` calls below —
         // which create the VM and set its delegate on its own queue, as VZ requires — can't deadlock.
-        let q = DispatchQueue(label: "xyz.blakeslee.nucleic.macvm.\(label)", qos: .userInitiated)
+        let q = DispatchQueue(
+            label: MacVMInstance.queueLabel(prefix: queueLabelPrefix, label: label),
+            qos: .userInitiated)
         self.queue = q
         self.vm = q.sync { VZVirtualMachine(configuration: configuration, queue: q) }
         super.init()

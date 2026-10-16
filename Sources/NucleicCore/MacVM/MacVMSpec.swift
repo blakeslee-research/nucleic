@@ -668,3 +668,48 @@ public struct MacVMBaseStatus: Sendable, Equatable {
         return "Installed — computer use ready; toolchain provisioning incomplete."
     }
 }
+
+// MARK: - The SDK's VM spec (C1 D4)
+
+extension GuestOS {
+    /// The SDK's guest OS for this one (the raw values are equal; D6 makes `GuestOS` a typealias).
+    public init(_ guestOS: WorkspaceGuestOS) {
+        switch guestOS {
+        case .macOS: self = .macOS
+        case .linux: self = .linux
+        }
+    }
+
+    /// This guest OS as the SDK's value.
+    public var workspaceGuestOS: WorkspaceGuestOS {
+        switch self {
+        case .macOS: return .macOS
+        case .linux: return .linux
+        }
+    }
+}
+
+extension MacVMSpec {
+    /// The engine's spec for an SDK `VMSpec` (C1 D4), macOS and Linux guests alike: field for field,
+    /// with `guestUser` as the exec account and a display as a computer-use boot. Three fields have
+    /// no engine counterpart yet and are not carried: `diskGiB` (a clone is the base's size), the
+    /// display's pixel size (the engine boots one fixed display) and `baseImage` (the engine clones
+    /// its provisioner's default base, so the conformance refuses any other variant before this).
+    public init(_ spec: VMSpec) {
+        self.init(
+            name: spec.name,
+            os: GuestOS(spec.guestOS),
+            cpus: spec.cpus,
+            memoryGiB: spec.memoryGiB,
+            mounts: spec.mounts.map {
+                Mount(
+                    host: $0.host, name: $0.name, readOnly: $0.readOnly,
+                    recreateHostPath: $0.recreateHostPath, guestPath: $0.guestPath)
+            },
+            workdir: spec.workdir,
+            env: spec.env,
+            idleTimeout: spec.idleTimeout,
+            sshUser: spec.guestUser,
+            computerUse: spec.wantsDisplay)
+    }
+}

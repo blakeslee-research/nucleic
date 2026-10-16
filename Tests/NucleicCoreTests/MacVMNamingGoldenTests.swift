@@ -190,5 +190,180 @@ struct MacVMNamingGoldenTests {
         await maintenance.setMaintenanceActivity(nil)
         #expect(await engine.baseMaintenanceVM() == nil)
     }
+
+    // MARK: - C1 D4
+
+    /// Every path the engine reads under its store, as literals: the layout now comes from the SDK's
+    /// `VMStorageLayout`, and a renamed leaf would orphan every clone, base and cached download.
+    @Test func engineStoreLayoutIsByteIdentical() async throws {
+        let root = try Self.scratchRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let engine = MacVMEngine(storageRoot: root)
+        let r = root.path
+        #expect(await engine.instancesDir.path == r + "/instances")
+        #expect(await engine.builtBaseDir.path == r + "/base")
+        #expect(await engine.builtLinuxBaseDir.path == r + "/linux-base")
+        #expect(await engine.linuxArtifactsDir.path == r + "/linux-artifacts")
+        #expect(await engine.restoreDir.path == r + "/restore")
+        #expect(await engine.credentialsDir.path == r + "/credentials")
+        #expect(await engine.instanceBundle(for: "nucleic-mac-abcdef12").root.path
+            == r + "/instances/nucleic-mac-abcdef12")
+        #expect(await engine.instanceBundle(for: "nucleic-lin-abcdef12-beta").root.path
+            == r + "/instances/nucleic-lin-abcdef12-beta")
+
+        // The same store through a host's artifacts.
+        let artifacts = WorkspaceArtifacts(
+            defaultImage: "image", kernel: "kernel", initfs: "initfs",
+            storageRoot: root.appendingPathComponent("containers", isDirectory: true),
+            vmStorageRoot: root)
+        let configuration = MacVMEngine.Configuration.nucleic(artifacts: artifacts)
+        #expect(configuration.storageRoot == root)
+        #expect(configuration.layout == artifacts.vmLayout)
+        #expect(configuration.activityReason == "Nucleic macOS VM running")
+    }
+
+    /// The VZ queue label: the host-supplied prefix plus the instance label, the same bytes as before.
+    @Test func vzQueueLabelIsByteIdentical() {
+        #if arch(arm64)
+        #expect(MacVMInstance.productQueueLabelPrefix == "xyz.blakeslee.nucleic.macvm.")
+        #expect(MacVMInstance.queueLabel(
+            prefix: MacVMInstance.productQueueLabelPrefix, label: "nucleic-mac-abcdef12")
+            == "xyz.blakeslee.nucleic.macvm.nucleic-mac-abcdef12")
+        #expect(MacVMInstance.queueLabel(
+            prefix: MacVMInstance.productQueueLabelPrefix, label: "base-install")
+            == "xyz.blakeslee.nucleic.macvm.base-install")
+        #endif
+    }
+
+    /// The SDK view of the engine: its own store (never the protocol's `nil` default), its kind, the
+    /// policy's per-OS capacity, and an empty registry.
+    @Test func workspaceEngineWitnessesTheEngine() async throws {
+        let root = try Self.scratchRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let engine = MacVMEngine(storageRoot: root)
+        let workspace: any VMWorkspaceEngine = engine.workspaceEngine
+        #expect(workspace.localStorageRoot == engine.localStorageRoot)
+        #expect(workspace.localStorageRoot == root)
+        #expect(workspace.kind == .darwinVirtualization)
+        #expect(workspace.surface == nil)
+        #expect(await workspace.runningVMs().isEmpty)
+
+        let profile = await workspace.probe()
+        #if arch(arm64)
+        #expect(profile.offer(for: .macOSVM)?.capacity == MacVMSettings.maxConcurrentVMs)
+        #expect(profile.offer(for: .linuxVM)?.capacity == MacVMSettings.maxConcurrentTotalVMs)
+        #expect(profile.offer(for: .macOSVM)?.inUse == 0)
+        #expect(profile.offer(for: .macOSVM)?.kernelGate == .notApplicable)
+        #else
+        #expect(profile.offers.isEmpty)
+        #expect(profile.unavailable[.macOSVM] != nil)
+        #endif
+    }
+
+    /// Disk GC over a keep set keeps the exact names and every prefix match, and drops the rest.
+    @Test func workspaceReconcileHonoursTheKeepSet() async throws {
+        let root = try Self.scratchRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let engine = MacVMEngine(storageRoot: root)
+        let instances = root.appendingPathComponent("instances", isDirectory: true)
+        for name in ["keep-a", "pre-x", "pre-y", "stray"] {
+            try FileManager.default.createDirectory(
+                at: instances.appendingPathComponent(name), withIntermediateDirectories: true)
+        }
+        await engine.workspaceEngine.reconcileDisk(
+            keep: WorkspaceKeepSet(names: ["keep-a"], prefixes: ["pre-"]))
+        #expect(Set(try FileManager.default.contentsOfDirectory(atPath: instances.path))
+            == ["keep-a", "pre-x", "pre-y"])
+    }
+
+    /// `VMSpec` maps field for field onto `MacVMSpec`, for both guest OSes.
+    @Test func vmSpecMapsOntoTheEngineSpec() {
+        let mount = VMSpec.Mount(
+            host: "/repo", name: "repo", readOnly: false, recreateHostPath: true, guestPath: "/g")
+        let mac = MacVMSpec(VMSpec(
+            name: "nucleic-mac-abcdef12", guestOS: .macOS, cpus: 6, memoryGiB: 12, diskGiB: 200,
+            mounts: [mount], workdir: "/repo", env: ["A": "1"], idleTimeout: 900,
+            guestUser: "agent", display: VMDisplay()))
+        #expect(mac == MacVMSpec(
+            name: "nucleic-mac-abcdef12", os: .macOS, cpus: 6, memoryGiB: 12,
+            mounts: [MacVMSpec.Mount(
+                host: "/repo", name: "repo", readOnly: false, recreateHostPath: true,
+                guestPath: "/g")],
+            workdir: "/repo", env: ["A": "1"], idleTimeout: 900, sshUser: "agent",
+            computerUse: true))
+
+        let linux = MacVMSpec(VMSpec(
+            name: "nucleic-lin-abcdef12", guestOS: .linux, cpus: 2, memoryGiB: 4,
+            idleTimeout: 60, guestUser: "dev"))
+        #expect(linux == MacVMSpec(
+            name: "nucleic-lin-abcdef12", os: .linux, cpus: 2, memoryGiB: 4, idleTimeout: 60,
+            sshUser: "dev", computerUse: false))
+        #expect(GuestOS(.linux) == .linux)
+        #expect(GuestOS.macOS.workspaceGuestOS == .macOS)
+    }
+
+    /// Registry rows map onto the SDK's states.
+    @Test func registryRowsMapOntoVMEntryStates() {
+        func state(_ entry: MacVMEntry) -> VMEntry.State { VMEntry(entry).state }
+        #expect(state(MacVMEntry(name: "a", ipAddress: nil, booting: true)) == .booting)
+        #expect(state(MacVMEntry(name: "a", ipAddress: nil, paused: true, resuming: true)) == .booting)
+        #expect(state(MacVMEntry(name: "a", ipAddress: nil, paused: true)) == .suspended)
+        #expect(state(MacVMEntry(
+            name: "a", ipAddress: nil, paused: true, suspendedToDisk: true)) == .suspended)
+        #expect(state(MacVMEntry(name: "a", ipAddress: "192.168.64.2")) == .running)
+        #expect(VMEntry(MacVMEntry(name: "b", ipAddress: nil, os: .linux)).guestOS == .linux)
+    }
+
+    /// The conformance refuses what the engine cannot honour before touching a guest: a base variant
+    /// (at boot and at the provisioner), and an exec into a guest that is not running, after
+    /// reporting that it was dialing.
+    @Test func workspaceEngineRefusesBeforeTouchingAGuest() async throws {
+        let root = try Self.scratchRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let engine = MacVMEngine(storageRoot: root)
+        let variant = VMBaseImageRef(guestOS: .macOS, variant: "debug")
+        await #expect(throws: MacVMWorkspaceEngineError.baseVariantUnsupported(variant)) {
+            _ = try await engine.workspaceEngine.ensureRunning(VMSpec(
+                name: "nucleic-mac-abcdef12", guestOS: .macOS, cpus: 2, memoryGiB: 4,
+                idleTimeout: 900, guestUser: "agent", baseImage: variant))
+        }
+        await #expect(throws: MacVMWorkspaceEngineError.baseVariantUnsupported(variant)) {
+            _ = try await engine.baseImageProvisioner.readyBase(for: variant)
+        }
+
+        let phases = PhaseRecorder()
+        await #expect(throws: MacVMError.self) {
+            _ = try await engine.workspaceEngine.exec(
+                "nucleic-mac-abcdef12",
+                .maintenance(argv: ["true"]).withPhases { phases.append($0) },
+                longRunning: nil)
+        }
+        #expect(phases.values == [.dialing])
+    }
+}
+
+private final class PhaseRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [WorkspaceExecPhase] = []
+
+    func append(_ phase: WorkspaceExecPhase) {
+        lock.lock()
+        defer { lock.unlock() }
+        stored.append(phase)
+    }
+
+    var values: [WorkspaceExecPhase] {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+}
+
+private extension WorkspaceExec {
+    func withPhases(_ onPhase: @escaping @Sendable (WorkspaceExecPhase) -> Void) -> WorkspaceExec {
+        var copy = self
+        copy.onPhase = onPhase
+        return copy
+    }
 }
 #endif

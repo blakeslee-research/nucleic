@@ -31,7 +31,24 @@ extension MacVMEngine.Configuration {
             guestCredentials: { MacVMSettings.guestCredentials() },
             activityReason: "Nucleic macOS VM running")
     }
+
+    /// The app's engine configuration over a host's artifacts (C1 D4): the VM store is
+    /// ``WorkspaceArtifacts/vmStorageRoot``, laid out by its ``WorkspaceArtifacts/vmLayout``.
+    public static func nucleic(
+        artifacts: WorkspaceArtifacts, host: NucleicWorkspaceHost = NucleicWorkspaceHost()
+    ) -> MacVMEngine.Configuration {
+        nucleic(storageRoot: artifacts.vmStorageRoot, host: host)
+    }
 }
+
+#if arch(arm64)
+extension MacVMInstance {
+    /// The app's VZ queue-label prefix (C1 D4): every guest's serial queue is
+    /// `xyz.blakeslee.nucleic.macvm.<label>`, the label every earlier build used, so a sample or a
+    /// crash report still names the queue the same way.
+    static let productQueueLabelPrefix = "xyz.blakeslee.nucleic.macvm."
+}
+#endif
 
 extension MacVMEngine {
     /// The app's engine (unchanged call sites: the app entry, headless, `macvm-spike`, tests). A

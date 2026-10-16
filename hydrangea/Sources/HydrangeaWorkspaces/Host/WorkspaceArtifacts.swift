@@ -34,4 +34,7 @@ public struct WorkspaceArtifacts: Sendable, Equatable {
         self.kernelOverride = kernelOverride
         self.reuseLocalKernel = reuseLocalKernel
     }
+
+    /// Where a VM engine keeps clones, bases and cached downloads under ``vmStorageRoot`` (C1 D4).
+    public var vmLayout: VMStorageLayout { VMStorageLayout(root: vmStorageRoot) }
 }
