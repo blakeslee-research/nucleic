@@ -210,6 +210,19 @@ let workspacesMDMTestsTarget: Target = .testTarget(
         .product(name: "_CryptoExtras", package: "swift-crypto"),
     ])
 
+// The Linux-host workspace engines (C1 plan §4). Slice L3 is the probe and the no-KVM ladder:
+// /dev/kvm (microVMs, L1-L2), else a hydrangeaOS host kernel whose gate accepts this process as
+// writer (host-kernel engine, K2), else shell-only; the engine slots stay empty until those slices.
+// Every source is `#if os(Linux)`, so the module is empty and the graph unchanged on Darwin and
+// Windows. Foundation-only until L1 adds the Containerization dependency.
+let workspacesLinuxTarget: Target = .target(
+    name: "HydrangeaWorkspacesLinux",
+    dependencies: ["HydrangeaWorkspaces", "HydrangeaProtocol"])
+
+let workspacesLinuxTestsTarget: Target = .testTarget(
+    name: "HydrangeaWorkspacesLinuxTests",
+    dependencies: ["HydrangeaWorkspacesLinux", "HydrangeaWorkspaces", "HydrangeaProtocol"])
+
 // The code every agent plugin shares (docs/HYDRANGEA_PLUGINS_A2_PLAN.md, platform plan A2). Plugins and
 // the kit live under `hydrangea/Plugins`, which the monorepo root also uses for a SwiftPM build-tool
 // plugin, so these are ordinary `.target`s with an explicit `path:`; they must never be `.plugin`s.
@@ -335,6 +348,7 @@ let allProducts: [Product] = [
     .library(name: "HydrangeaRuntime", targets: ["HydrangeaRuntime"]),
     .library(name: "HydrangeaWorkspaces", targets: ["HydrangeaWorkspaces"]),
     .library(name: "HydrangeaWorkspacesMDM", targets: ["HydrangeaWorkspacesMDM"]),
+    .library(name: "HydrangeaWorkspacesLinux", targets: ["HydrangeaWorkspacesLinux"]),
     .library(name: "HydrangeaPluginKit", targets: ["HydrangeaPluginKit"]),
     .library(name: "HydrangeaHostSensing", targets: ["HydrangeaHostSensing"]),
     // Test-only fixtures (see `testSupportTarget`); never linked by a production target.
@@ -357,6 +371,7 @@ let allTargets: [Target] = [
     runtimeTarget,
     workspacesTarget,
     workspacesMDMTarget,
+    workspacesLinuxTarget,
     pluginKitTarget,
     hostSensingTarget,
     testSupportTarget,
@@ -374,6 +389,7 @@ let allTargets: [Target] = [
     runtimeTestsTarget,
     workspacesTestsTarget,
     workspacesMDMTestsTarget,
+    workspacesLinuxTestsTarget,
     pluginKitTestsTarget,
     hostSensingTestsTarget,
 ] + (tailscaleKitAvailable
