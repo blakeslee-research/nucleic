@@ -352,7 +352,7 @@ struct MacVMNamingGoldenTests {
         let workspace: any VMWorkspaceEngine = engine
         #expect(engine.workspaceEngine === engine)
         #expect(workspace.localStorageRoot == root)
-        #expect(engine.storageRoot == root)
+        #expect(await engine.storageRoot == root)
         let rows: [VMEntry] = await engine.runningVMs()
         #expect(rows.isEmpty)
         let sample: WorkspaceUsageSample? = await engine.sampleResourceUsage(name: "nucleic-mac-abcdef12")

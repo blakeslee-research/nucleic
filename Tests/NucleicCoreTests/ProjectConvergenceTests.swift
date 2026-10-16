@@ -6,6 +6,7 @@ import Testing
 /// The app's half of B5's root lanes and implicit locks: the two settings the convergence
 /// delegate answers the node with.
 @Suite("Project convergence settings")
+@MainActor
 struct ProjectConvergenceTests {
     private func scratchDefaults() -> UserDefaults {
         let name = "nucleic.tests.convergence.\(UUID().uuidString)"

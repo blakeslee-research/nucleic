@@ -180,8 +180,9 @@ struct WorkspaceExecAdapterAppTests {
 
     /// A run's spawn observer travels through the port (A2 P9 prep): the exec carries the attempt
     /// on its lease-owner attribution, no env key reaches the child, and the engine's phase reports
-    /// reach the observer. On macOS an attached run's exec also reports `.reserving` with the
-    /// attached generation first, as the backend's own stamp did.
+    /// reach the observer. The recording engine has no emergency lane, so on macOS the manager
+    /// registers no attached run: the attach is nil and no `.reserving` stamp precedes the engine's
+    /// reports (the stamp needs a retained generation, as the backend's own did).
     @Test func theObservedLaunchCarriesTheSpawnObserver() async throws {
         let engine = RecordingContainerEngine()
         let manager = NucleicWorkspaceHost().containerManager(engine: engine)
@@ -190,7 +191,7 @@ struct WorkspaceExecAdapterAppTests {
             .container(spec(name: "nucleic-adapter-observed")), session: session, endpoint: nil)
         #if os(macOS)
         let attachment = await port.attachRun(workspace) { _ in }
-        #expect(attachment != nil)
+        #expect(attachment == nil)
         #endif
         let reports = PhaseReports()
         let attempt = UUID().uuidString
@@ -202,8 +203,7 @@ struct WorkspaceExecAdapterAppTests {
         #expect(exec.env == ["KEEP": "1"])
         #expect(exec.attribution == WorkspaceExecAttribution(sessionID: session, spawnAttemptID: attempt))
         #if os(macOS)
-        #expect(reports.all.first?.phase == .reserving)
-        #expect(reports.all.first?.generation != nil)
+        #expect(reports.all.isEmpty)
         #endif
         let before = reports.all.count
         exec.report(.dialing, generation: 7)
