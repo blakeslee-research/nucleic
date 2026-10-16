@@ -72,6 +72,14 @@ public protocol ContainerWorkspaceEngine: WorkspaceEngine {
     /// The address the guest reaches the host at, when knowable before any container exists (the
     /// wslc gateway); `nil` where it is per-container.
     func sessionHostGateway() async throws -> String?
+    /// The kernel-gate transport of a running container's current VM generation, `nil` when this
+    /// engine has no guest gate (C1 plan §5.3, W3). Defaulted.
+    func gateTransport(name: String) async -> (any HydrangeaGateTransport)?
+}
+
+extension ContainerWorkspaceEngine {
+    /// Default: no guest gate, so the container runs ungated.
+    public func gateTransport(name: String) async -> (any HydrangeaGateTransport)? { nil }
 }
 
 extension ContainerWorkspaceEngine {

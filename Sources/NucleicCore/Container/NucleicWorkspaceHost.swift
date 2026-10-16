@@ -95,9 +95,9 @@ public struct NucleicWorkspaceHost: WorkspaceHost {
 
 #if canImport(Containerization)
 extension NucleicWorkspaceHost {
-    /// The exec gate the container engine binds session execs through: the app's coordinator, until
-    /// W3/D6 replace `.shared` with an instance this host owns.
-    public var execGate: any WorkspaceExecGate { HydrangeaGateCoordinator.shared }
+    /// The exec gate the container engine binds session execs through: this host's gate coordinator
+    /// (``gateCoordinator``, C1 W3).
+    public var execGate: any WorkspaceExecGate { gateCoordinator }
 
     /// The Apple-containerization engine over `storageRoot` (`locations.containers`), configured
     /// from this host (``ContainerEngine/Configuration/nucleic(storageRoot:host:)``).

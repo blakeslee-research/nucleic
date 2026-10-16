@@ -763,10 +763,6 @@ struct NucleicRegistryCredentials: WorkspaceRegistryCredentials {
     }
 }
 
-/// The app's gate coordinator is the engine's exec gate (bind a session exec's subject; drop a
-/// stopped container's state).
-extension HydrangeaGateCoordinator: WorkspaceExecGate {}
-
 extension ContainerEngine.Configuration {
     /// Nucleic's engine configuration over `storageRoot` (`locations.containers`). Every value equals
     /// what the engine read directly before D1: the pins (`ProjectSandbox.defaultImage`,

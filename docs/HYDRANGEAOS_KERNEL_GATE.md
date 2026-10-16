@@ -51,6 +51,25 @@ exec's first kernel event; a resolver record precedes the reply it describes, an
 shim is off unless the host sets `capture` on `ConfigureDns`. Everything is in the unpublished
 `vminit:0.34.0-nucleic7`; see `hydrangea/third_party/containerization/PATCHES.md` #22 and
 `hydrangea/docs/HYDRANGEA_TRACE_C3_PLAN.md` §5.
+
+**C1 W3 (2026-10-16): the host-side gate core moved into the SDK; no plan byte changed.** The
+projection, the plan and event types and the coordinator now live in
+`hydrangea/Sources/HydrangeaWorkspaces/Gate/`, with unchanged names. `HydrangeaGateMode` is an app
+alias of `WorkspaceGateMode`, whose raw values are the same strings. `HydrangeaGateCoordinator.shared`
+is gone; the app's one coordinator is `NucleicWorkspaceHost.gateCoordinator`. Its product inputs
+are now values or a delegate:
+- the scratch-box prefix comes from `WorkspaceNaming.nucleic`;
+- the mode comes from the host policy's `gate.mode`, which still maps
+  `nucleic.container.kernelGateMode` with **observe** as the default;
+- the `GATETRACE` lines go to `HydrangeaGateLog.nucleic`, the same `com.nucleic`/`gate` log and the
+  same text;
+- the lock table, session facts, scratch owners, credential paths, shared roots and the trace's
+  `environment` feed come from the delegate `AppStore` installs (`NucleicGateDelegate`).
+
+A golden captured from the pre-move code pins every plan the projection and the coordinator produce
+(`GateGoldenTests`, 576 lines). Pins, the kernel ABI, the vminit RPCs and the vendored client are
+untouched. The Darwin transport (`HydrangeaGateContainerTransport.swift`) stays in the app until D6.
+
 The approved plan merged the old K0/K1/K2 milestones; where this doc says "K0/K1/K2"
 read "G0/G1/G2". This doc originally mapped the design space for
 enforcing harness file locks (LOCKING.md) *below* user space, proposes a concrete

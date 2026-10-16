@@ -27,32 +27,24 @@ enum HydrangeaGateTraceFeed {
     }
 }
 
-/// Kernel gate G3 (docs/HYDRANGEAOS_KERNEL_GATE.md): the app's side of `HydrangeaGateCoordinator`.
+/// Kernel gate G3 (docs/HYDRANGEAOS_KERNEL_GATE.md): the app's side of the SDK's
+/// `HydrangeaGateCoordinator` (the workspace host's instance, ``hydrangeaGateCoordinator``).
 /// Lock events flow in through ``hydrangeaGateLockStateChanged(_:_:)`` (chained off the lock
 /// manager's single event handler in `activateMergeQueue`); gate events flow out through
 /// ``hydrangeaGateEventsDidArrive(_:)``.
 @MainActor
 extension AppStore {
-    /// Wire the coordinator to this store: the lock table and session facts it projects, and the
-    /// one consumer of its event sink. Called once from `activateConflictArbitration()`.
+    /// The workspace host's gate coordinator (C1 W3: `.shared` retired).
+    nonisolated var hydrangeaGateCoordinator: HydrangeaGateCoordinator {
+        NucleicWorkspaceHost.gateCoordinator
+    }
+
+    /// Wire the coordinator to this store: the lock table and session facts it projects (the
+    /// app's ``NucleicGateDelegate``), and the one consumer of its event sink. Called once from
+    /// `activateConflictArbitration()`.
     func activateHydrangeaGate() async {
-        let coordinator = HydrangeaGateCoordinator.shared
-        let lockManager = self.lockManager
-        await coordinator.install(HydrangeaGateProviders(
-            lockState: {
-                await lockManager.rawState().holds.map {
-                    HydrangeaGateLockHold(holder: $0.session, domain: $0.domain.ref, path: $0.path)
-                }
-            },
-            session: { [weak self] sid in await self?.hydrangeaGateSessionInfo(sid) },
-            scratchOwner: { [weak self] short in await self?.hydrangeaGateScratchOwner(short: short) },
-            credentialPaths: { [weak self] sid in await self?.hydrangeaGateCredentialPaths(sid) ?? [] },
-            sharedRoots: { [weak self] descriptor in
-                await self?.hydrangeaGateSharedRoots(descriptor) ?? []
-            },
-            environmentChanged: { [weak self] change in
-                await self?.feedHydrangeaTrace(environmentChange: change)
-            }))
+        let coordinator = hydrangeaGateCoordinator
+        await coordinator.install(NucleicGateDelegate(store: self))
         guard await coordinator.claimEventConsumer() else { return }
         let stream = coordinator.sink.stream
         Task { [weak self] in
@@ -67,7 +59,7 @@ extension AppStore {
     /// coordinator). Queueing changes no holder, so it doesn't re-push.
     func hydrangeaGateLockStateChanged(_ sessionID: SessionID, _ event: LockEvent) async {
         if case .waiting = event { return }
-        await HydrangeaGateCoordinator.shared.lockStateChanged()
+        await hydrangeaGateCoordinator.lockStateChanged()
     }
 
     /// The single entry point for kernel gate events. For now every event is appended to the
@@ -288,12 +280,12 @@ extension AppStore {
     /// Gate event batches shed because the app consumed them slower than the guests produced them
     /// (the sink is bounded; it drops rather than buffers).
     public nonisolated var hydrangeaGateDroppedEventCount: UInt64 {
-        HydrangeaGateCoordinator.shared.sink.droppedEvents
+        hydrangeaGateCoordinator.sink.droppedEvents
     }
 
     /// The `gate:` diagnostic of every attached container, keyed by logical name.
     public func hydrangeaGateStatuses() async -> [String: HydrangeaGateStatus] {
-        await HydrangeaGateCoordinator.shared.statusByLogicalName()
+        await hydrangeaGateCoordinator.statusByLogicalName()
     }
 
     // MARK: Providers

@@ -97,7 +97,7 @@ extension ContainerManager {
     /// The container's kernel-gate diagnostic (`gate: observe (2 subjects)`, `gate: unavailable
     /// (…)`), keyed by logical name; nil when the gate never attached (not running, non-Darwin).
     public func kernelGateStatus(name: String) async -> HydrangeaGateStatus? {
-        await HydrangeaGateCoordinator.shared.status(container: physicalName(of: name))
+        await NucleicWorkspaceHost.gateCoordinator.status(container: physicalName(of: name))
     }
 
     // MARK: - Names (app shims over `WorkspaceNaming.nucleic`)
@@ -298,14 +298,15 @@ extension ContainerManager {
 /// (docs/HYDRANGEAOS_KERNEL_GATE.md G3), which pushes its lock-projected policy and subscribes to its
 /// events. Idempotent per generation, so the every-turn call costs one actor hop; a replaced VM
 /// (restart, emergency replacement) is a new generation and re-attaches. Darwin engine only: the wslc
-/// engine has no guest gate. Until the gate core moves into the SDK (W3), the transport comes from
-/// the engine here.
+/// engine has no guest gate. The coordinator is the workspace host's (C1 W3); the transport still
+/// comes from the concrete engine here until D6 attaches through the SDK's
+/// `HydrangeaGateEngineAttachment`.
 struct NucleicKernelGateAttachment: ContainerGateAttachment {
     let engine: ContainerEngine
 
     func containerStarted(_ spec: ContainerSpec, physicalName: String) async {
         guard let transport = engine.gateTransport(name: physicalName) else { return }
-        await HydrangeaGateCoordinator.shared.containerRunning(
+        await NucleicWorkspaceHost.gateCoordinator.containerRunning(
             HydrangeaGateContainerDescriptor(
                 containerID: physicalName, logicalName: spec.name, kind: .session,
                 writableMounts: spec.mounts.filter { !$0.readOnly }.map(\.container)),

@@ -967,8 +967,9 @@ public actor ContainerEngine {
 
     /// The kernel gate transport for `name`'s current VM generation (vendored patch #21), or nil
     /// when it isn't running. Read off the lock-backed emergency registry, so it never queues on
-    /// this actor. `ContainerManager` attaches it to the gate coordinator on every start.
-    nonisolated func gateTransport(name: String) -> (any HydrangeaGateTransport)? {
+    /// this actor. `ContainerManager` attaches it to the gate coordinator on every start. Public:
+    /// it is this engine's `ContainerWorkspaceEngine.gateTransport(name:)` (C1 W3).
+    public nonisolated func gateTransport(name: String) -> (any HydrangeaGateTransport)? {
         guard let entry = emergencyVMs.entry(name: name) else { return nil }
         return LinuxContainerGateTransport(
             container: entry.container,
