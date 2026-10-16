@@ -976,6 +976,13 @@ public actor ContainerEngine {
             generationID: "\(entry.handle.id.uuidString)-\(entry.handle.generation)")
     }
 
+    /// The kernel-gate coordinator this engine binds session execs through, when its configured
+    /// exec gate is one (C1 D6). A host attaches the engine's started containers to the same one,
+    /// so an exec's binding and its container's policy always meet in one coordinator.
+    public nonisolated var gateCoordinator: HydrangeaGateCoordinator? {
+        configuration.gate as? HydrangeaGateCoordinator
+    }
+
     /// Begin/end the process-activity assertion so it tracks `live`: hold it while any VM is running,
     /// release it once the last one stops. Idempotent — safe to call after every `live` mutation.
     /// Deliberately *allows* idle system sleep: a sleeping Mac suspends and later resumes the VM,
@@ -1398,3 +1405,72 @@ extension ContainerEngine: ContainerWorkspaceEngine {
 /// handle above) is the SDK's `ContainerEmergencyLane`, which the manager's emergency-replacement
 /// quorum drives.
 extension ContainerEngine: ContainerEmergencyLane {}
+
+// MARK: - Kernel gate transport
+
+/// `HydrangeaGateTransport` over one container VM generation's vendored gate client (vendored
+/// patch #21: `LinuxContainer.setGatePolicy(_:)` / `gateEvents(onBatch:)`), what
+/// ``ContainerEngine/gateTransport(name:)`` hands out. The conversion to and from the vendored types
+/// lives only here, so the projection and coordinator stay platform-neutral. It sits with the engine
+/// (C1 D6; formerly HydrangeaGateContainerTransport.swift) because it moves with it to the Darwin and
+/// Linux microVM engine targets.
+struct LinuxContainerGateTransport: HydrangeaGateTransport {
+    let container: LinuxContainer
+    let generationID: String
+
+    func apply(_ plan: HydrangeaGatePlan) async throws -> HydrangeaGateApplyResult {
+        let result = try await container.setGatePolicy(Self.policy(plan))
+        return HydrangeaGateApplyResult(
+            supported: result.supported, registeredSubjects: result.registeredSubjects,
+            mode: result.mode)
+    }
+
+    func events(onBatch: @Sendable @escaping ([HydrangeaGateRawEvent]) async -> Void) async throws {
+        try await container.gateEvents { batch in
+            await onBatch(batch.map(Self.raw))
+        }
+    }
+
+    static func policy(_ plan: HydrangeaGatePlan) -> GatePolicy {
+        let mode: GateMode
+        switch plan.mode {
+        case .off: mode = .off
+        case .observe: mode = .observe
+        case .enforce: mode = .enforce
+        }
+        return GatePolicy(
+            mode: mode,
+            roots: plan.roots,
+            rules: plan.rules.map {
+                GateRule(
+                    subjectID: $0.subjectID, read: $0.read, write: $0.write, enforce: $0.enforce,
+                    path: $0.path)
+            },
+            bindings: plan.bindings.map {
+                GateBinding(containerID: $0.containerID, execID: $0.execID, subjectID: $0.subjectID)
+            })
+    }
+
+    static func raw(_ e: GateEvent) -> HydrangeaGateRawEvent {
+        let kind: HydrangeaGateRawEvent.Kind
+        switch e.kind {
+        case .exec: kind = .exec
+        case .write: kind = .write
+        case .read: kind = .read
+        case .connect: kind = .connect
+        case .mount: kind = .mount
+        case .unknown(let v): kind = .unknown(v)
+        }
+        let action: HydrangeaGateRawEvent.Action
+        switch e.action {
+        case .observed: action = .observed
+        case .wouldDeny: action = .wouldDeny
+        case .denied: action = .denied
+        case .reported: action = .reported
+        case .unknown(let v): action = .unknown(v)
+        }
+        return HydrangeaGateRawEvent(
+            seq: e.seq, subjectID: e.subjectID, cgroupID: e.cgroupID, dropped: e.dropped,
+            pid: e.pid, kind: kind, action: action, aux: e.aux, comm: e.comm, path: e.path)
+    }
+}

@@ -1,34 +1,27 @@
-// The VM engine behind the SDK's `VMWorkspaceEngine` (C1 D4,
+// The VM engine as the SDK's `VMWorkspaceEngine` (C1 D4, D6;
 // hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md §1.10, §2.3).
 //
-// A wrapper rather than `extension MacVMEngine: VMWorkspaceEngine`: several requirements differ from
-// the engine's own members only in their return type (`runningVMs`, `changes`, `sampleResourceUsage`,
-// and `suspend`/`resume`, which return a `Bool` here and throw there), so a direct conformance would
-// make every context-free call site of those members ambiguous. ContainerEngine took the direct path
-// once D2's readout typealiases collapsed the twins; the VM readouts get theirs in D6, and the
-// wrapper collapses into a direct conformance then. Every member forwards; no engine member changed.
+// A direct conformance since D6, as ContainerEngine's has been since D2: `GuestOS`, `MacVMEntry` and
+// `MacVMResourceSample` are now the SDK's `WorkspaceGuestOS`, `VMEntry` and `WorkspaceUsageSample`,
+// so the engine's own `runningVMs`, `changes` and `sampleResourceUsage` are the witnesses and D4's
+// `MacVMWorkspaceEngine` wrapper is gone. Only `suspend`/`resume` keep a twin (the engine's report
+// a `Bool`, the requirements throw), so a context-free call of either says `as Bool`. No engine
+// member's behaviour changed.
 //
 // Compiled only where MacVMEngine.swift is (Package.swift excludes it on Linux and Windows).
 #if os(macOS)
 import Foundation
 
-/// `MacVMEngine` as the SDK's VM engine. Reach it as ``MacVMEngine/workspaceEngine``.
-public struct MacVMWorkspaceEngine: VMWorkspaceEngine {
-    public let engine: MacVMEngine
+extension MacVMEngine: VMWorkspaceEngine {
+    public nonisolated var kind: WorkspaceEngineKind { .darwinVirtualization }
 
-    public init(engine: MacVMEngine) {
-        self.engine = engine
-    }
+    // `localStorageRoot` (MacVMEngine.swift) is the engine's whole store: clones, both bases, the
+    // restore and Linux caches. Never the protocol's `nil`.
 
-    public var kind: WorkspaceEngineKind { .darwinVirtualization }
-
-    /// The engine's whole store (clones, both bases, the restore and Linux caches).
-    public var localStorageRoot: URL? { engine.localStorageRoot }
-
-    public func probe() async -> WorkspaceHostProfile { await engine.workspaceProfile() }
+    public func probe() async -> WorkspaceHostProfile { workspaceProfile() }
 
     public func reconcileDisk(keep: WorkspaceKeepSet) async {
-        await engine.reconcileWorkspaceDisk(keep: keep)
+        await reconcileWorkspaceDisk(keep: keep)
     }
 
     /// No pass to force: a guest's memory is its configured ceiling, released only by a stop or a
@@ -38,9 +31,9 @@ public struct MacVMWorkspaceEngine: VMWorkspaceEngine {
     /// Stop every guest the engine knows, the disk-suspended ones included, keeping each clone on
     /// disk (the manager's own `stopAllForRelocation` also clears its timers first).
     public func stopAllForRelocation() async {
-        let entries: [MacVMEntry] = await engine.runningVMs()
+        let entries = await runningVMs()
         for name in entries.map(\.name).sorted() {
-            await engine.stop(name: name)
+            await stop(name: name)
         }
     }
 
@@ -48,8 +41,7 @@ public struct MacVMWorkspaceEngine: VMWorkspaceEngine {
         guard spec.baseImage.variant.isEmpty else {
             throw MacVMWorkspaceEngineError.baseVariantUnsupported(spec.baseImage)
         }
-        let started: (name: String, ipAddress: String) =
-            try await engine.ensureRunning(MacVMSpec(spec))
+        let started: (name: String, ipAddress: String) = try await ensureRunning(MacVMSpec(spec))
         // The control plane is vsock, so the guest reaches the host at no address of its own; the
         // NAT IP the engine reports is the guest's, for display only. A VZ instance has no
         // generation the SDK's diagnostics could tie an exec to yet.
@@ -59,64 +51,31 @@ public struct MacVMWorkspaceEngine: VMWorkspaceEngine {
     public func exec(_ name: String, _ exec: WorkspaceExec, longRunning: VMLongRunning?)
         async throws -> any ProcessHandle
     {
-        try await engine.workspaceExec(name: name, exec, longRunning: longRunning)
+        try await workspaceExec(name: name, exec, longRunning: longRunning)
     }
 
     public func suspend(name: String) async throws {
-        guard await engine.suspend(name: name) else {
-            throw MacVMWorkspaceEngineError.suspendFailed(name)
-        }
+        let suspended: Bool = await suspend(name: name)
+        guard suspended else { throw MacVMWorkspaceEngineError.suspendFailed(name) }
     }
 
     public func resume(name: String) async throws {
-        guard await engine.resume(name: name) else {
-            throw MacVMWorkspaceEngineError.resumeFailed(name)
-        }
-    }
-
-    public func stop(name: String) async { await engine.stop(name: name) }
-
-    @discardableResult public func remove(name: String) async -> Bool {
-        await engine.remove(name: name)
-    }
-
-    public func runningVMs() async -> [VMEntry] {
-        let entries: [MacVMEntry] = await engine.runningVMs()
-        return entries.map { VMEntry($0) }
-    }
-
-    /// The engine's registry stream, each snapshot mapped. Latest-wins like the source; ending the
-    /// consumer's iteration ends the forwarding task, which unsubscribes from the engine.
-    public func changes() async -> AsyncStream<[VMEntry]> {
-        let source: AsyncStream<[MacVMEntry]> = await engine.changes()
-        return AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
-            let task = Task {
-                for await entries in source { continuation.yield(entries.map { VMEntry($0) }) }
-                continuation.finish()
-            }
-            continuation.onTermination = { _ in task.cancel() }
-        }
-    }
-
-    public func sampleResourceUsage(name: String) async -> WorkspaceUsageSample? {
-        let sample: MacVMResourceSample? = await engine.sampleResourceUsage(name: name)
-        return sample.map {
-            WorkspaceUsageSample(
-                cpuPercent: $0.cpuPercent, memoryUsedBytes: $0.memoryUsedBytes,
-                memoryTotalBytes: $0.memoryTotalBytes)
-        }
+        let resumed: Bool = await resume(name: name)
+        guard resumed else { throw MacVMWorkspaceEngineError.resumeFailed(name) }
     }
 
     public func baseStatus(_ guestOS: WorkspaceGuestOS) async -> VMBaseStatus {
-        await engine.baseImageProvisioner.baseStatus(guestOS)
+        await baseImageProvisioner.baseStatus(guestOS)
     }
 
-    // `surface` keeps the protocol's `nil`: `VMWorkspaceSurface` has no members yet, and computer
-    // use still goes through `MacVMManager` and the app's `MacVMSurfaceHost`.
+    // `stop(name:)`, `remove(name:)`, `runningVMs()`, `changes()` and `sampleResourceUsage(name:)`
+    // are the engine's own (MacVMEngine.swift). `surface` keeps the protocol's `nil`:
+    // `VMWorkspaceSurface` has no members yet, and computer use still goes through `MacVMManager`
+    // and the app's `MacVMSurfaceHost`.
 }
 
-/// Why a `VMWorkspaceEngine` call on ``MacVMWorkspaceEngine`` failed where the engine's own member
-/// reports only `false`.
+/// Why a `VMWorkspaceEngine` call on ``MacVMEngine`` failed where the engine's own member reports
+/// only `false`.
 public enum MacVMWorkspaceEngineError: Error, Sendable, Equatable, CustomStringConvertible {
     /// The guest is not running, or the framework refused to pause it.
     case suspendFailed(String)
@@ -139,26 +98,18 @@ public enum MacVMWorkspaceEngineError: Error, Sendable, Equatable, CustomStringC
 }
 
 extension VMEntry {
-    /// The SDK's entry for an engine registry row: booting until the agent answers (a thaw in
-    /// flight reads as booting too), suspended for a RAM-paused or disk-suspended guest, else
-    /// running. The engine does not track the owning session, so `owner` is `nil`.
+    /// D4's mapping from the engine's registry row, kept for its call sites. Since D6 the row is a
+    /// `VMEntry` (``MacVMEntry``) whose registry-flag initializer derives the state, so this is the
+    /// identity.
     init(_ entry: MacVMEntry) {
-        let state: State
-        if entry.booting || entry.resuming {
-            state = .booting
-        } else if entry.paused {
-            state = .suspended
-        } else {
-            state = .running
-        }
-        self.init(name: entry.name, guestOS: entry.os.workspaceGuestOS, state: state)
+        self = entry
     }
 }
 
 extension MacVMEngine {
     /// This engine as the SDK's `VMWorkspaceEngine` (C1 D4): what a host's `.vm` placement and the
-    /// exec adapter drive.
-    public nonisolated var workspaceEngine: MacVMWorkspaceEngine { MacVMWorkspaceEngine(engine: self) }
+    /// exec adapter drive. The engine itself since D6, which dropped the wrapper.
+    public nonisolated var workspaceEngine: MacVMEngine { self }
 
     /// The macOS and Linux guest classes: capacity is the policy's per-OS ceiling and occupancy the
     /// admission gate's, the same counts ``ensureRunning(_:)`` admits against. Trace coverage is not

@@ -5,46 +5,18 @@ import CoreGraphics
 import HydrangeaCore
 import HydrangeaProtocol
 
-/// One running guest VM, for the VM settings panel and the Control panel's Virtual Machines section.
-/// `os` lets the Control panel show whether the guest is a macOS or Linux VM as its subtext; it
-/// defaults so the settings panel's existing call sites are unaffected.
-public struct MacVMEntry: Sendable, Equatable {
-    public let name: String
-    public let ipAddress: String?
-    /// Which guest OS this VM boots — surfaced as the Control panel VM row's "macOS"/"Linux" subtext.
-    public let os: GuestOS
-    /// True while the guest is suspended — either RAM-paused or suspended-to-disk. The live monitor lays
-    /// a "Suspended" overlay over the frozen still; defaults so the settings panel's existing call sites
-    /// are unaffected.
-    public let paused: Bool
-    /// True for the brief window while a suspended guest is thawing back — the resume call is in flight
-    /// but the guest isn't live yet. Lets the Control panel show "Resuming…" instead of a stale reading;
-    /// defaults so existing call sites are unaffected.
-    public let resuming: Bool
-    /// True when this VM is **suspended to disk** (its runtime state saved, its host RAM and concurrency
-    /// slot released) rather than merely RAM-paused. Both report `paused == true`; this distinguishes the
-    /// two for a UI that wants to say "Suspended (disk)" vs. "Paused". Defaults so existing call sites
-    /// are unaffected.
-    public let suspendedToDisk: Bool
-    /// True while the guest is still coming up — booted but not yet usable (the in-guest agent hasn't
-    /// answered over vsock / host paths aren't mounted). This is the Control panel's "Booting…" signal;
-    /// it is deliberately **independent of `ipAddress`**, since the vsock control plane leaves a
-    /// fully-ready guest with a nil NAT IP. Defaults so existing call sites are unaffected.
-    public let booting: Bool
-    public init(
-        name: String, ipAddress: String?, os: GuestOS = .macOS,
-        paused: Bool = false, resuming: Bool = false, suspendedToDisk: Bool = false,
-        booting: Bool = false
-    ) {
-        self.name = name
-        self.ipAddress = ipAddress
-        self.os = os
-        self.paused = paused
-        self.resuming = resuming
-        self.suspendedToDisk = suspendedToDisk
-        self.booting = booting
-    }
-}
+/// One running guest VM, for the VM settings panel and the Control panel's Virtual Machines section:
+/// its name, NAT address, guest OS (the Control panel row's "macOS"/"Linux" subtext), and the
+/// `paused` (RAM-paused or suspended to disk), `resuming` (a thaw in flight), `suspendedToDisk`
+/// (runtime state saved, RAM and concurrency slot released) and `booting` (the in-guest agent has
+/// not answered yet; deliberately independent of `ipAddress`, which the vsock control plane leaves
+/// nil on a fully ready guest) flags, every one but the name and address defaulted.
+///
+/// The SDK's `VMEntry` since C1 D6: its registry-flag initializer is the one this type had, and its
+/// `state` (booting while booting or resuming, suspended while paused, else running) is what the
+/// engine's `VMWorkspaceEngine` readout reports. The engine does not track the owning session, so
+/// `owner` stays nil.
+public typealias MacVMEntry = VMEntry
 
 /// A **system-managed** base-image VM the app has booted for maintenance right now — currently the
 /// brief boot that injects user apps into the golden base without a full rebuild
@@ -199,6 +171,14 @@ public actor MacVMManager {
         name: String, workdir: String?, env: [String: String], argv: [String]
     ) async throws -> any ProcessHandle {
         try await engine.exec(name: name, workdir: workdir, env: env, argv: argv)
+    }
+
+    /// Run a typed exec in the named VM (C1 D6; what ``MacVMWorkspaceExecProvider`` runs a `.vm`
+    /// placement's processes through). An attributed exec is agent-run and gets Managed Git like
+    /// ``exec(name:workdir:env:argv:)``; a maintenance exec gets none. An empty workdir is the guest
+    /// account's home. Forwards to the engine; no lifecycle effect.
+    public func exec(_ name: String, _ exec: WorkspaceExec) async throws -> any ProcessHandle {
+        try await engine.exec(name, exec, longRunning: nil)
     }
 
     /// One-shot: run a shell `command` in the named VM and capture exit code + stdout/stderr (the
@@ -379,9 +359,10 @@ public actor MacVMManager {
     /// records the VM as suspended and its own `ensureRunning` path performs the transparent resume
     /// (restoring from disk when it was suspended to disk).
     private func suspendUnlessReactivated(_ name: String) async {
-        let suspended = await engine.suspend(name: name)
+        // Typed: the engine's `VMWorkspaceEngine` witnesses overload both names with a throwing form.
+        let suspended: Bool = await engine.suspend(name: name)
         if suspended, (active[name] ?? 0) > 0 {
-            _ = await engine.resume(name: name)
+            _ = await engine.resume(name: name) as Bool
         }
     }
 
@@ -813,7 +794,7 @@ public actor MacVMManager {
     }
 
     /// Where the VM engine keeps its clones and caches, for reclamation byte accounting.
-    public nonisolated var storageRoot: URL { engine.localStorageRoot }
+    public nonisolated var storageRoot: URL { engine.storageRoot }
 
     /// Power off every VM this process is running, so the VM storage root can be moved out from
     /// under the engine.

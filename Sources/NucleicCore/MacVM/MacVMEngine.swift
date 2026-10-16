@@ -346,16 +346,27 @@ public actor MacVMEngine {
         public var guestCredentials: @Sendable () -> VMGuestCredentials
         /// The App Nap assertion's reason while any guest runs.
         public var activityReason: String
+        /// The head of every guest's VZ serial-queue label (`<prefix><label>`, C1 D4/D6), so a sample
+        /// or crash report names the host's queues. The engine's own boots read it; the base pipeline's
+        /// instances still take ``MacVMInstance``'s default until it moves (M3).
+        public var queueLabelPrefix: String
+        /// The base port over the engine (``MacVMEngine/baseImageProvisioner``, C1 D6), built per
+        /// read because it holds the engine; `nil` keeps the engine's own base resolution.
+        public var baseImageProvisioner: (@Sendable (MacVMEngine) -> any VMBaseImageProvisioner)?
 
         public init(
             storageRoot: URL, policy: @escaping @Sendable () -> WorkspacePolicy,
             guestCredentials: @escaping @Sendable () -> VMGuestCredentials,
-            activityReason: String
+            activityReason: String,
+            queueLabelPrefix: String = Configuration.productQueueLabelPrefix,
+            baseImageProvisioner: (@Sendable (MacVMEngine) -> any VMBaseImageProvisioner)? = nil
         ) {
             self.storageRoot = storageRoot
             self.policy = policy
             self.guestCredentials = guestCredentials
             self.activityReason = activityReason
+            self.queueLabelPrefix = queueLabelPrefix
+            self.baseImageProvisioner = baseImageProvisioner
         }
 
         /// Clones, bases and caches under ``storageRoot`` (C1 D4).
@@ -442,8 +453,9 @@ public actor MacVMEngine {
         // send every follow-up call for a live VM into `performBoot`, double-booting its own disk.
         if let existing = live[spec.name], existing.ready {
             // Transparently thaw a VM the agent suspended (`*_vm_control suspend`) before handing it
-            // back, so exec/computer-use never has to know it was frozen.
-            if existing.paused { _ = await resume(name: spec.name) }
+            // back, so exec/computer-use never has to know it was frozen. (`as Bool`: the
+            // `VMWorkspaceEngine` witness overloads `resume(name:)` with a throwing form.)
+            if existing.paused { _ = await resume(name: spec.name) as Bool }
             return (spec.name, existing.ipAddress ?? "")
         }
         // Join an in-flight boot for the same name rather than starting a second one.
@@ -477,7 +489,7 @@ public actor MacVMEngine {
             // dedup/reuse fast paths before consuming a slot for a duplicate of a VM that now exists.
             // Same rule as the fast path above: reuse keys on `ready`, never on the NAT IP.
             if let existing = live[spec.name], existing.ready {
-                if existing.paused { _ = await resume(name: spec.name) }
+                if existing.paused { _ = await resume(name: spec.name) as Bool }
                 return (spec.name, existing.ipAddress ?? "")
             }
             if let inFlight = boots[spec.name] { return try await inFlight.value }
@@ -489,7 +501,7 @@ public actor MacVMEngine {
             // state isn't retained past this point, so there's nothing worth a grace period. Either way
             // the clone survives on disk, and a wedged victim can't stall the boot we're queued behind.
             if let victim = await pickEvictable(excluding: spec.name, for: spec.os) {
-                if live[victim]?.canSaveState == true { _ = await suspend(name: victim) }
+                if live[victim]?.canSaveState == true { _ = await suspend(name: victim) as Bool }
                 if live[victim] != nil { await stop(name: victim) }
                 continue
             }
@@ -561,7 +573,11 @@ public actor MacVMEngine {
                 throw MacVMError.startFailed("configuration: \(error)")
             }
             let canSaveState = (try? config.validateSaveRestoreSupport()) != nil
-            return (MacVMInstance(configuration: config, label: s.name), canSaveState)
+            return (
+                MacVMInstance(
+                    configuration: config, label: s.name,
+                    queueLabelPrefix: configuration.queueLabelPrefix),
+                canSaveState)
         }
 
         // The spec the running instance's configuration is built from: the caller's, unless a restore
@@ -1514,8 +1530,10 @@ public actor MacVMEngine {
     }
 
     /// The engine's whole on-disk footprint — clones, both golden bases, the cached restore images
-    /// and Linux artifacts — so a reclamation pass can weigh it before and after.
-    nonisolated var localStorageRoot: URL { storageRoot }
+    /// and Linux artifacts — so a reclamation pass can weigh it before and after. Public and optional:
+    /// it is this engine's `WorkspaceEngine.localStorageRoot` witness (C1 D6), which an actor cannot
+    /// also declare as a non-optional `URL` (the store is ``storageRoot``).
+    public nonisolated var localStorageRoot: URL? { storageRoot }
 
     // MARK: - Background activity
 
@@ -1827,7 +1845,9 @@ extension MacVMEngine: VMBaseMaintenance {
             bundle: MacVMBundle(root: request.bundle),
             os: GuestOS(rawValue: request.guestOS.rawValue) ?? .macOS,
             cpus: request.cpus, memoryGiB: request.memoryGiB, mac: Self.randomMAC(), mounts: [])
-        let instance = MacVMInstance(configuration: config, label: request.label)
+        let instance = MacVMInstance(
+            configuration: config, label: request.label,
+            queueLabelPrefix: configuration.queueLabelPrefix)
         try await instance.start()
         let handle = VMMaintenanceHandle(label: request.label, guestOS: request.guestOS)
         maintenanceInstances[handle.id] = instance
@@ -1927,8 +1947,9 @@ final class MacVMInstance: NSObject, VZVirtualMachineDelegate, @unchecked Sendab
     private var onStop: (@Sendable () -> Void)? = nil
 
     /// The serial queue's label: the host's prefix, then the instance label (C1 D4). The prefix is
-    /// host-supplied so the engine names no product; the app's is
-    /// ``productQueueLabelPrefix`` (MacVMManager+Product.swift).
+    /// host-supplied so the engine names no product: the engine's own boots pass
+    /// `MacVMEngine.Configuration.queueLabelPrefix` (D6), and the base pipeline's instances take the
+    /// default, the app's ``productQueueLabelPrefix`` (MacVMManager+Product.swift), until M3.
     static func queueLabel(prefix: String, label: String) -> String { prefix + label }
 
     init(

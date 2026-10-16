@@ -20,16 +20,24 @@ import os
 let macvmLog = Logger(subsystem: "com.nucleic", category: "macvm")
 
 extension MacVMEngine.Configuration {
+    /// The app's VZ queue-label prefix (C1 D4/D6): every guest's serial queue is
+    /// `xyz.blakeslee.nucleic.macvm.<label>`, the label every earlier build used, so a sample or a
+    /// crash report still names the queue the same way. The configuration's default.
+    public static let productQueueLabelPrefix = "xyz.blakeslee.nucleic.macvm."
+
     /// The app's engine configuration: clones under `storageRoot`, the host's settings-backed policy
     /// (C1 D5; the same ``MacVMSettings/workspacePolicy()`` as before) and the guest account (both
-    /// read live), and the App Nap reason the app has always used.
+    /// read live), the App Nap reason the app has always used, and (D6) the app's queue-label prefix
+    /// and base port (``NucleicVMBaseImageProvisioner``).
     public static func nucleic(
         storageRoot: URL, host: NucleicWorkspaceHost = NucleicWorkspaceHost()
     ) -> MacVMEngine.Configuration {
         MacVMEngine.Configuration(
             storageRoot: storageRoot, policy: host.policyProvider,
             guestCredentials: { MacVMSettings.guestCredentials() },
-            activityReason: "Nucleic macOS VM running")
+            activityReason: "Nucleic macOS VM running",
+            queueLabelPrefix: productQueueLabelPrefix,
+            baseImageProvisioner: { NucleicVMBaseImageProvisioner(engine: $0) })
     }
 
     /// The app's engine configuration over a host's artifacts (C1 D4): the VM store is
@@ -43,10 +51,10 @@ extension MacVMEngine.Configuration {
 
 #if arch(arm64)
 extension MacVMInstance {
-    /// The app's VZ queue-label prefix (C1 D4): every guest's serial queue is
-    /// `xyz.blakeslee.nucleic.macvm.<label>`, the label every earlier build used, so a sample or a
-    /// crash report still names the queue the same way.
-    static let productQueueLabelPrefix = "xyz.blakeslee.nucleic.macvm."
+    /// The app's VZ queue-label prefix (C1 D4), the instance initializer's default for the base
+    /// pipeline's instances until M3 threads the configuration's through them; the same bytes as
+    /// ``MacVMEngine/Configuration/productQueueLabelPrefix``.
+    static let productQueueLabelPrefix = MacVMEngine.Configuration.productQueueLabelPrefix
 }
 #endif
 

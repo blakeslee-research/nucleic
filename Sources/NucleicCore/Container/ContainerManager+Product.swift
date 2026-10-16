@@ -97,7 +97,20 @@ extension ContainerManager {
     /// The container's kernel-gate diagnostic (`gate: observe (2 subjects)`, `gate: unavailable
     /// (…)`), keyed by logical name; nil when the gate never attached (not running, non-Darwin).
     public func kernelGateStatus(name: String) async -> HydrangeaGateStatus? {
-        await NucleicWorkspaceHost.gateCoordinator.status(container: physicalName(of: name))
+        guard let coordinator = gateCoordinator else { return nil }
+        return await coordinator.status(container: physicalName(of: name))
+    }
+
+    /// The kernel-gate coordinator this manager's containers attach to (C1 D6): the one its
+    /// Apple-containerization engine binds execs through, which the host that built the engine owns.
+    /// `nil` for an engine without a guest gate (wslc, the test fakes). `AppStore` installs its gate
+    /// delegate into this one.
+    public nonisolated var gateCoordinator: HydrangeaGateCoordinator? {
+        #if canImport(Containerization)
+        (engine as? ContainerEngine)?.gateCoordinator
+        #else
+        nil
+        #endif
     }
 
     // MARK: - Names (app shims over `WorkspaceNaming.nucleic`)
@@ -294,25 +307,13 @@ extension ContainerManager {
 // MARK: - The app's ports into the manager
 
 #if canImport(Containerization)
-/// Hands each started container's current VM generation to the app's kernel gate
+/// Each started container's current VM generation goes to the kernel gate
 /// (docs/HYDRANGEAOS_KERNEL_GATE.md G3), which pushes its lock-projected policy and subscribes to its
-/// events. Idempotent per generation, so the every-turn call costs one actor hop; a replaced VM
-/// (restart, emergency replacement) is a new generation and re-attaches. Darwin engine only: the wslc
-/// engine has no guest gate. The coordinator is the workspace host's (C1 W3); the transport still
-/// comes from the concrete engine here until D6 attaches through the SDK's
-/// `HydrangeaGateEngineAttachment`.
-struct NucleicKernelGateAttachment: ContainerGateAttachment {
-    let engine: ContainerEngine
-
-    func containerStarted(_ spec: ContainerSpec, physicalName: String) async {
-        guard let transport = engine.gateTransport(name: physicalName) else { return }
-        await NucleicWorkspaceHost.gateCoordinator.containerRunning(
-            HydrangeaGateContainerDescriptor(
-                containerID: physicalName, logicalName: spec.name, kind: .session,
-                writableMounts: spec.mounts.filter { !$0.readOnly }.map(\.container)),
-            transport: transport)
-    }
-}
+/// events, through the SDK's `HydrangeaGateEngineAttachment` over the engine's own transport (C1 D6;
+/// `NucleicWorkspaceHost.gateAttachment(for:)` builds it, Darwin engine only). Idempotent per
+/// generation, so the every-turn call costs one actor hop; a replaced VM (restart, emergency
+/// replacement) is a new generation and re-attaches. The old app name remains for its readers.
+typealias NucleicKernelGateAttachment = HydrangeaGateEngineAttachment
 #endif
 
 // `NucleicSpawnTimeoutSource` (the spawn watchdog's timeouts as quorum evidence) moved to

@@ -29,9 +29,11 @@ public struct NucleicVMBaseImageProvisioner: VMBaseImageProvisioner {
 }
 
 extension MacVMEngine {
-    /// The base port over this engine (C1 D4).
-    public nonisolated var baseImageProvisioner: NucleicVMBaseImageProvisioner {
-        NucleicVMBaseImageProvisioner(engine: self)
+    /// The base port over this engine (C1 D4): the host's, from
+    /// ``MacVMEngine/Configuration/baseImageProvisioner`` (D6; the app's `.nucleic` configuration
+    /// passes this file's), else this file's resolution, which is the engine's own.
+    public nonisolated var baseImageProvisioner: any VMBaseImageProvisioner {
+        configuration.baseImageProvisioner?(self) ?? NucleicVMBaseImageProvisioner(engine: self)
     }
 
     /// ``ensureBaseBundle(for:)`` as the SDK's bundle reference. A bundle outside the engine's own

@@ -340,6 +340,112 @@ struct MacVMNamingGoldenTests {
         }
         #expect(phases.values == [.dialing])
     }
+
+    // MARK: - C1 D6
+
+    /// The engine is the SDK's VM engine itself (D4's wrapper is gone) and its readouts are the
+    /// SDK's types, with the same raw values and the same clamping.
+    @Test func engineConformsDirectlyOverTheSDKReadouts() async throws {
+        let root = try Self.scratchRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let engine = MacVMEngine(storageRoot: root)
+        let workspace: any VMWorkspaceEngine = engine
+        #expect(engine.workspaceEngine === engine)
+        #expect(workspace.localStorageRoot == root)
+        #expect(engine.storageRoot == root)
+        let rows: [VMEntry] = await engine.runningVMs()
+        #expect(rows.isEmpty)
+        let sample: WorkspaceUsageSample? = await engine.sampleResourceUsage(name: "nucleic-mac-abcdef12")
+        #expect(sample == nil)
+        let os: WorkspaceGuestOS = GuestOS.linux
+        #expect(os.rawValue == "linux")
+        #expect(GuestOS(rawValue: "macOS") == .macOS)
+        #expect(MacVMResourceSample(cpuPercent: 150, memoryUsedBytes: 1, memoryTotalBytes: 4).cpuPercent
+            == 100)
+        // The throwing witnesses report where the engine's own members return `false`.
+        await #expect(throws: MacVMWorkspaceEngineError.suspendFailed("nucleic-mac-abcdef12")) {
+            try await workspace.suspend(name: "nucleic-mac-abcdef12")
+        }
+        await #expect(throws: MacVMWorkspaceEngineError.resumeFailed("nucleic-mac-abcdef12")) {
+            try await workspace.resume(name: "nucleic-mac-abcdef12")
+        }
+        #expect(await engine.suspend(name: "nucleic-mac-abcdef12") as Bool == false)
+    }
+
+    private struct StubProvisioner: VMBaseImageProvisioner {
+        func readyBase(for base: VMBaseImageRef) async throws -> VMBundleRef { throw CancellationError() }
+    }
+
+    /// The queue-label prefix and the base port come from the engine's configuration: the app's
+    /// carries the bytes every build used and its own provisioner, a bare configuration the same
+    /// prefix and the engine's own resolution, a host's anything it likes.
+    @Test func configurationCarriesTheQueuePrefixAndTheProvisioner() throws {
+        let root = try Self.scratchRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let app = MacVMEngine.Configuration.nucleic(storageRoot: root)
+        #expect(MacVMEngine.Configuration.productQueueLabelPrefix == "xyz.blakeslee.nucleic.macvm.")
+        #expect(app.queueLabelPrefix == "xyz.blakeslee.nucleic.macvm.")
+        #expect(app.baseImageProvisioner != nil)
+        #expect(MacVMEngine(configuration: app).baseImageProvisioner is NucleicVMBaseImageProvisioner)
+        #if arch(arm64)
+        #expect(MacVMInstance.productQueueLabelPrefix == app.queueLabelPrefix)
+        #endif
+
+        let bare = MacVMEngine.Configuration(
+            storageRoot: root, policy: { WorkspacePolicy() },
+            guestCredentials: { VMGuestCredentials(user: "agent") }, activityReason: "r")
+        #expect(bare.queueLabelPrefix == "xyz.blakeslee.nucleic.macvm.")
+        #expect(bare.baseImageProvisioner == nil)
+        #expect(MacVMEngine(configuration: bare).baseImageProvisioner is NucleicVMBaseImageProvisioner)
+
+        let custom = MacVMEngine.Configuration(
+            storageRoot: root, policy: { WorkspacePolicy() },
+            guestCredentials: { VMGuestCredentials(user: "agent") }, activityReason: "r",
+            queueLabelPrefix: "com.acme.vm.", baseImageProvisioner: { _ in StubProvisioner() })
+        #expect(custom.queueLabelPrefix == "com.acme.vm.")
+        #expect(MacVMEngine(configuration: custom).baseImageProvisioner is StubProvisioner)
+    }
+
+    /// The `.vm` placement's app provider is the VM manager's, and it refuses what it cannot serve
+    /// before touching a guest: another class, a base variant, a lease it never issued. Releasing an
+    /// unknown lease is a no-op, and a post-mortem answers by identity.
+    @Test func managerProviderRefusesBeforeTouchingAGuest() async throws {
+        let root = try Self.scratchRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = MacVMManager(engine: MacVMEngine(storageRoot: root))
+        #expect(NucleicWorkspaceHost.vmExecProvider(manager: manager) is MacVMWorkspaceExecProvider)
+        let provider = MacVMWorkspaceExecProvider(manager: manager)
+        let owner = Self.sessions[0]
+
+        await #expect(throws: WorkspaceExecError.unsupportedSpec(.host)) {
+            _ = try await provider.acquire(.host, for: owner, ownerGeneration: nil, kind: .run)
+        }
+        let variant = VMBaseImageRef(guestOS: .linux, variant: "debug")
+        await #expect(throws: MacVMWorkspaceEngineError.baseVariantUnsupported(variant)) {
+            _ = try await provider.acquire(
+                .vm(VMSpec(
+                    name: "nucleic-lin-abcdef12", guestOS: .linux, cpus: 2, memoryGiB: 4,
+                    idleTimeout: 60, guestUser: "agent", baseImage: variant)),
+                for: owner, ownerGeneration: nil, kind: .run)
+        }
+
+        let stray = WorkspaceLease(
+            workspace: WorkspaceID(name: "nucleic-lin-abcdef12", workspaceClass: .linuxVM),
+            physicalName: "nucleic-lin-abcdef12", generation: 0, owner: owner, ownerGeneration: nil,
+            acquiredAt: Date())
+        await #expect(throws: WorkspaceExecError.unknownLease) {
+            _ = try await provider.exec(.maintenance(argv: ["true"]), in: stray)
+        }
+        #expect(await provider.attach(stray, onLost: {}) == nil)
+        await provider.release(stray)
+        #expect(await provider.holdCount("nucleic-lin-abcdef12") == 0)
+
+        #expect(await provider.diagnoseExit(
+            of: WorkspaceID(name: "nucleic-abcdef12", workspaceClass: .sessionContainer)) == nil)
+        let diagnosis = try #require(await provider.diagnoseExit(of: stray.workspace))
+        #expect(!diagnosis.running)
+        #expect(diagnosis.sample == nil)
+    }
 }
 
 private final class PhaseRecorder: @unchecked Sendable {

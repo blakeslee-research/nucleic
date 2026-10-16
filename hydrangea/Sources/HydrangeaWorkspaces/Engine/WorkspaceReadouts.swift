@@ -164,13 +164,51 @@ public struct VMEntry: Sendable, Equatable {
     public let state: State
     /// The session holding it, when the engine knows.
     public let owner: SessionID?
+    /// The guest's NAT address, for display; `nil` when unknown (a vsock control plane leaves a
+    /// fully ready guest without one).
+    public let ipAddress: String?
+    /// Suspended: paused in RAM or saved to disk.
+    public let paused: Bool
+    /// A resume is in flight and the guest is not live yet.
+    public let resuming: Bool
+    /// Saved to disk, its memory and admission slot released (``paused`` is true as well).
+    public let suspendedToDisk: Bool
+    /// Started, but the in-guest agent has not answered yet.
+    public let booting: Bool
 
     public init(name: String, guestOS: WorkspaceGuestOS, state: State, owner: SessionID? = nil) {
         self.name = name
         self.guestOS = guestOS
         self.state = state
         self.owner = owner
+        self.ipAddress = nil
+        self.paused = state == .suspended
+        self.resuming = false
+        self.suspendedToDisk = false
+        self.booting = state == .booting
     }
+
+    /// An entry from a VM engine's registry flags (the Darwin engine's readout, C1 D6): booting
+    /// while the agent has not answered or a resume is in flight, suspended while paused or saved
+    /// to disk, else running.
+    public init(
+        name: String, ipAddress: String?, os: WorkspaceGuestOS = .macOS, paused: Bool = false,
+        resuming: Bool = false, suspendedToDisk: Bool = false, booting: Bool = false,
+        owner: SessionID? = nil
+    ) {
+        self.name = name
+        self.guestOS = os
+        self.state = booting || resuming ? .booting : paused ? .suspended : .running
+        self.owner = owner
+        self.ipAddress = ipAddress
+        self.paused = paused
+        self.resuming = resuming
+        self.suspendedToDisk = suspendedToDisk
+        self.booting = booting
+    }
+
+    /// ``guestOS`` under the Darwin engine's readout name.
+    public var os: WorkspaceGuestOS { guestOS }
 }
 
 /// Whether an OS's base is ready to clone.

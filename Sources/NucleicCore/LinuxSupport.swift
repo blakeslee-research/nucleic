@@ -225,29 +225,9 @@ public struct UncheckedSendableBox<T>: @unchecked Sendable {
     public init(_ value: T) { self.value = value }
 }
 
-/// Mirrors of the two Control-panel value types `MacVM/MacVMManager.swift` defines on Darwin.
-public struct MacVMEntry: Sendable, Equatable {
-    public let name: String
-    public let ipAddress: String?
-    public let os: GuestOS
-    public let paused: Bool
-    public let resuming: Bool
-    public let suspendedToDisk: Bool
-    public let booting: Bool
-    public init(
-        name: String, ipAddress: String?, os: GuestOS = .macOS,
-        paused: Bool = false, resuming: Bool = false, suspendedToDisk: Bool = false,
-        booting: Bool = false
-    ) {
-        self.name = name
-        self.ipAddress = ipAddress
-        self.os = os
-        self.paused = paused
-        self.resuming = resuming
-        self.suspendedToDisk = suspendedToDisk
-        self.booting = booting
-    }
-}
+/// Mirrors of the two Control-panel value types `MacVM/MacVMManager.swift` defines on Darwin. The
+/// entry is the SDK's `VMEntry` there since C1 D6, so it is the same alias here.
+public typealias MacVMEntry = VMEntry
 
 public struct MacVMMaintenanceInfo: Sendable, Equatable {
     public let name: String

@@ -9,10 +9,10 @@ import Foundation
 ///
 /// NB: the surrounding types keep their `MacVM*` names for now to bound churn — a neutral `VMEngine`
 /// rename is a deliberate follow-up. Treat these types as "the VM service," not "the macOS VM service."
-public enum GuestOS: String, Sendable, Equatable, Codable {
-    case macOS
-    case linux
-}
+///
+/// The SDK's `WorkspaceGuestOS` since C1 D6 (same cases and raw values, so every stored or encoded
+/// value reads back unchanged).
+public typealias GuestOS = WorkspaceGuestOS
 
 /// Request to bring up a **guest VM** (Apple's `Virtualization` framework) for a session, so
 /// an agent can run Mac-only work — `xcodebuild`, `xcrun simctl`, `codesign`, simulator-driven
@@ -339,22 +339,9 @@ public enum MacVMError: Error, Sendable, CustomStringConvertible {
 
 /// A point-in-time reading for a running macOS guest, for the VM panel's resource monitor. Memory
 /// is the configured ceiling and (best-effort) the guest's own reported free/used; CPU is a coarse
-/// host-side estimate. Absent when the VM isn't running.
-public struct MacVMResourceSample: Sendable, Equatable {
-    public let cpuPercent: Double
-    public let memoryUsedBytes: UInt64
-    public let memoryTotalBytes: UInt64
-
-    public init(cpuPercent: Double, memoryUsedBytes: UInt64, memoryTotalBytes: UInt64) {
-        self.cpuPercent = min(100, max(0, cpuPercent))
-        self.memoryUsedBytes = memoryUsedBytes
-        self.memoryTotalBytes = memoryTotalBytes
-    }
-
-    public var memoryPercent: Double {
-        memoryTotalBytes == 0 ? 0 : min(100, Double(memoryUsedBytes) / Double(memoryTotalBytes) * 100)
-    }
-}
+/// host-side estimate. Absent when the VM isn't running. The SDK's `WorkspaceUsageSample` since C1
+/// D6 (the same clamped CPU and memory percentage; the VM engine reports no I/O counter).
+public typealias MacVMResourceSample = WorkspaceUsageSample
 
 /// The engine's two concurrent-guest ceilings and how full they are. It is the one place admission
 /// is decided: ``MacVMEngine/ensureRunning(_:)`` admits a boot only when ``hasSlot(for:)`` holds,
@@ -672,21 +659,14 @@ public struct MacVMBaseStatus: Sendable, Equatable {
 // MARK: - The SDK's VM spec (C1 D4)
 
 extension GuestOS {
-    /// The SDK's guest OS for this one (the raw values are equal; D6 makes `GuestOS` a typealias).
+    /// The D4 conversion from the SDK's guest OS, kept for its call sites: since D6 `GuestOS` is
+    /// `WorkspaceGuestOS`, so this is the identity.
     public init(_ guestOS: WorkspaceGuestOS) {
-        switch guestOS {
-        case .macOS: self = .macOS
-        case .linux: self = .linux
-        }
+        self = guestOS
     }
 
-    /// This guest OS as the SDK's value.
-    public var workspaceGuestOS: WorkspaceGuestOS {
-        switch self {
-        case .macOS: return .macOS
-        case .linux: return .linux
-        }
-    }
+    /// This guest OS as the SDK's value (the identity since D6).
+    public var workspaceGuestOS: WorkspaceGuestOS { self }
 }
 
 extension MacVMSpec {

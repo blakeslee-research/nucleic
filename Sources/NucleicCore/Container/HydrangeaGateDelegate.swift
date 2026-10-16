@@ -5,8 +5,9 @@ import HydrangeaCore
 /// `AppStore`. The lock table comes straight from the store's lock manager; session facts, the
 /// scratch-box owners, the credential paths and shared roots the trace wants, and the trace's
 /// `environment` feed go through the store (AppStore+HydrangeaGate.swift), held weakly so the
-/// app-lifetime coordinator never keeps a store alive. Installed by
-/// `AppStore.activateHydrangeaGate()`; until then the coordinator pushes nothing but `off`.
+/// workspace host's app-lifetime coordinator never keeps a store alive. Installed by
+/// `AppStore.activateHydrangeaGate()` into the coordinator its container manager's engine binds
+/// execs through (C1 D6); until then the coordinator pushes nothing but `off`.
 final class NucleicGateDelegate: HydrangeaGateDelegate, @unchecked Sendable {
     // Written once in `init` and only read after; a weak load is safe from any thread.
     private weak var store: AppStore?

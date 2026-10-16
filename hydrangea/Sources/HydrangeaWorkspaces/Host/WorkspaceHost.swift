@@ -30,6 +30,24 @@ public protocol WorkspaceHost: Sendable {
     /// The kernel-gate attach for containers started on `engine`; `nil` when this host runs no gate
     /// on that engine.
     func gateAttachment(for engine: any ContainerWorkspaceEngine) -> (any ContainerGateAttachment)?
+
+    /// The kernel-gate coordinator this host owns (C1 plan §5.3, D6): one per host, shared by every
+    /// engine and manager it builds, with the host's gate delegate installed once it can answer.
+    /// `nil` (the default) for a host that runs no gate.
+    var kernelGateCoordinator: HydrangeaGateCoordinator? { get }
+}
+
+extension WorkspaceHost {
+    /// Default: no gate coordinator.
+    public var kernelGateCoordinator: HydrangeaGateCoordinator? { nil }
+
+    /// Default: started containers attach to ``kernelGateCoordinator`` over the engine's own gate
+    /// transport (``HydrangeaGateEngineAttachment``); nothing attaches without a coordinator.
+    public func gateAttachment(for engine: any ContainerWorkspaceEngine)
+        -> (any ContainerGateAttachment)?
+    {
+        kernelGateCoordinator.map { HydrangeaGateEngineAttachment(coordinator: $0, engine: engine) }
+    }
 }
 
 extension WorkspaceHost {

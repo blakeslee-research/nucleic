@@ -29,21 +29,27 @@ enum HydrangeaGateTraceFeed {
 
 /// Kernel gate G3 (docs/HYDRANGEAOS_KERNEL_GATE.md): the app's side of the SDK's
 /// `HydrangeaGateCoordinator` (the workspace host's instance, ``hydrangeaGateCoordinator``).
-/// Lock events flow in through ``hydrangeaGateLockStateChanged(_:_:)`` (chained off the lock
-/// manager's single event handler in `activateMergeQueue`); gate events flow out through
-/// ``hydrangeaGateEventsDidArrive(_:)``.
+/// Lock events flow in through the host's `NucleicWorkspaceHost.gateLockEventHandler` (C1 D6),
+/// chained off the lock manager's single event handler in `activateMergeQueue`; gate events flow
+/// out through ``hydrangeaGateEventsDidArrive(_:)``.
 @MainActor
 extension AppStore {
-    /// The workspace host's gate coordinator (C1 W3: `.shared` retired).
-    nonisolated var hydrangeaGateCoordinator: HydrangeaGateCoordinator {
-        NucleicWorkspaceHost.gateCoordinator
+    /// The workspace host's gate coordinator, reached through the container manager (C1 D6: the
+    /// host owns it, and the store holds the manager the host built, not the host). `nil` with no
+    /// container manager, or one whose engine has no guest gate (Linux, wslc): nothing is gated.
+    nonisolated var hydrangeaGateCoordinator: HydrangeaGateCoordinator? {
+        #if os(Linux)
+        nil
+        #else
+        containerManager?.gateCoordinator
+        #endif
     }
 
     /// Wire the coordinator to this store: the lock table and session facts it projects (the
     /// app's ``NucleicGateDelegate``), and the one consumer of its event sink. Called once from
     /// `activateConflictArbitration()`.
     func activateHydrangeaGate() async {
-        let coordinator = hydrangeaGateCoordinator
+        guard let coordinator = hydrangeaGateCoordinator else { return }
         await coordinator.install(NucleicGateDelegate(store: self))
         guard await coordinator.claimEventConsumer() else { return }
         let stream = coordinator.sink.stream
@@ -55,12 +61,9 @@ extension AppStore {
         }
     }
 
-    /// A lock was granted or released: re-project every container's gate policy (debounced in the
-    /// coordinator). Queueing changes no holder, so it doesn't re-push.
-    func hydrangeaGateLockStateChanged(_ sessionID: SessionID, _ event: LockEvent) async {
-        if case .waiting = event { return }
-        await hydrangeaGateCoordinator.lockStateChanged()
-    }
+    // A lock grant or release re-projects every container's gate policy through the host's
+    // `NucleicWorkspaceHost.gateLockEventHandler(_:)` (C1 D6), which `activateMergeQueue` chains off
+    // the lock manager's event handler.
 
     /// The single entry point for kernel gate events. For now every event is appended to the
     /// `com.nucleic` / `gate` diagnostic log (`GATEEVENT …`; `log stream --predicate 'subsystem ==
@@ -280,12 +283,12 @@ extension AppStore {
     /// Gate event batches shed because the app consumed them slower than the guests produced them
     /// (the sink is bounded; it drops rather than buffers).
     public nonisolated var hydrangeaGateDroppedEventCount: UInt64 {
-        hydrangeaGateCoordinator.sink.droppedEvents
+        hydrangeaGateCoordinator?.sink.droppedEvents ?? 0
     }
 
     /// The `gate:` diagnostic of every attached container, keyed by logical name.
     public func hydrangeaGateStatuses() async -> [String: HydrangeaGateStatus] {
-        await hydrangeaGateCoordinator.statusByLogicalName()
+        await hydrangeaGateCoordinator?.statusByLogicalName() ?? [:]
     }
 
     // MARK: Providers

@@ -8887,9 +8887,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         await mergeQueue.setIntegrator { [weak self] request in
             await self?.performShip(request) ?? .failed("app store gone")
         }
+        // The kernel gate's lock-event wiring is the workspace host's (C1 D6), over the coordinator
+        // the container manager's engine binds execs through.
+        let gateLockEvent = NucleicWorkspaceHost.gateLockEventHandler(hydrangeaGateCoordinator)
         await lockManager.setLockEventHandler { [weak self] sid, event in
-            await self?.recordLockEvent(sid, event)
-            await self?.hydrangeaGateLockStateChanged(sid, event)
+            guard let self else { return }
+            await self.recordLockEvent(sid, event)
+            await gateLockEvent(sid, event)
         }
         // Reap dead waiters (LOCKING invariant 7): a queued session whose chat has been deleted,
         // gone terminal, or been archived can never consume a grant — granting it would strand

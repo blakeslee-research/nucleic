@@ -2,14 +2,17 @@
 // one place the app, the headless entry point and hostd build their container and VM engines and
 // managers from. It supplies the single policy provider (container settings with the VM settings
 // applied over them, read live), and owns the host delegate both managers share, the provisioner
-// and the kernel-gate wiring. ContainerManager.swift, MacVMManager.swift and the generic engines read
-// none of these directly.
+// and the kernel-gate wiring: since D6 the host owns its gate coordinator (one per host value, which
+// every engine and manager it builds shares) and supplies the lock-event wiring the store chains off
+// its lock manager. ContainerManager.swift, MacVMManager.swift and the generic engines read none of
+// these directly.
 //
 // Compiled on every platform. The container manager and engine halves follow where their files
 // compile (the real manager everywhere but Linux, the Apple-containerization engine where
 // `Containerization` imports, the VM manager and engine on macOS only); elsewhere the host builds the
 // LinuxSupport.swift stubs.
 import Foundation
+import HydrangeaCore
 
 /// The app's host delegate, shared by its container and VM managers (C1 D5). A permanently removed
 /// shared control container releases its container-scoped approval server and control socket; the
@@ -51,18 +54,27 @@ public final class NucleicWorkspaceHostDelegate: WorkspaceHostDelegate, @uncheck
 
 /// Nucleic's workspace host: `WorkspaceNaming.nucleic`, `WorkspaceGuestContract.nucleic`, the
 /// settings-backed policy, ``NucleicWorkspaceProvisioner``, the spawn watchdog's timeouts and the
-/// kernel gate. A struct of references: copies share the delegate.
+/// kernel gate. A struct of references: copies share the delegate and the gate coordinator.
 public struct NucleicWorkspaceHost: WorkspaceHost {
     /// The delegate every manager this host builds reports to.
     public let hostDelegate: NucleicWorkspaceHostDelegate
     /// The provisioner the engine seeds clones with and the manager runs ready steps through.
     public let nucleicProvisioner = NucleicWorkspaceProvisioner()
+    /// This host's kernel gate coordinator (C1 D6; there is no process-wide instance): over
+    /// `WorkspaceNaming.nucleic` and the live policy (whose `gate.mode` maps
+    /// `nucleic.container.kernelGateMode`, observe by default), logging to the app's `gate` log. The
+    /// container engine this host builds binds session execs through it (``execGate``), the manager
+    /// attaches started containers to it (``gateAttachment(for:)``), and `AppStore` installs its
+    /// delegate into it, reaching it through its container manager (`ContainerManager.gateCoordinator`).
+    public let gateCoordinator: HydrangeaGateCoordinator
 
     /// A host whose delegate forwards permanent shared-container removals to
     /// `onSharedWorkspaceRemoved` (the app releases the container-scoped approval server there).
     public init(onSharedWorkspaceRemoved: (@Sendable (String) async -> Void)? = nil) {
         self.hostDelegate = NucleicWorkspaceHostDelegate(
             onSharedWorkspaceRemoved: onSharedWorkspaceRemoved)
+        self.gateCoordinator = HydrangeaGateCoordinator(
+            naming: .nucleic, policy: { NucleicWorkspaceHost.policy() }, log: .nucleic)
     }
 
     /// The single policy provider: the container settings' policy with the VM settings applied over
@@ -77,17 +89,41 @@ public struct NucleicWorkspaceHost: WorkspaceHost {
     public var provisioner: (any WorkspaceProvisioner)? { nucleicProvisioner }
     public var guestContract: WorkspaceGuestContract { .nucleic }
     public var spawnTimeouts: (any ContainerSpawnTimeoutSource)? { NucleicSpawnTimeoutSource() }
+    public var kernelGateCoordinator: HydrangeaGateCoordinator? { gateCoordinator }
 
     /// The kernel gate attaches to Apple-containerization containers only; the wslc engine and the
-    /// test fakes have no guest gate.
+    /// test fakes have no guest gate. A started container attaches to the coordinator its engine
+    /// binds execs through (``ContainerEngine/gateCoordinator``), so an engine and a manager built by
+    /// two host values (the construction shims) still meet in one coordinator, as they did when it
+    /// was process-wide; an engine configured without a coordinator attaches to this host's.
     public func gateAttachment(for engine: any ContainerWorkspaceEngine)
         -> (any ContainerGateAttachment)?
     {
         #if canImport(Containerization)
-        (engine as? ContainerEngine).map { NucleicKernelGateAttachment(engine: $0) }
+        guard let engine = engine as? ContainerEngine else { return nil }
+        return HydrangeaGateEngineAttachment(
+            coordinator: engine.gateCoordinator ?? gateCoordinator, engine: engine)
         #else
         nil
         #endif
+    }
+
+    /// The lock manager's events as this host's gate hears them (C1 plan §5.3: the lock-event
+    /// wiring is the host's, not the store's). Chain it off the lock manager's single event handler.
+    public var gateLockEventHandler: @Sendable (SessionID, LockEvent) async -> Void {
+        Self.gateLockEventHandler(gateCoordinator)
+    }
+
+    /// ``gateLockEventHandler`` for a coordinator reached through a container manager (`nil`: no
+    /// gate, and the handler does nothing). A grant or release re-projects every container's policy,
+    /// debounced in the coordinator; queueing changes no holder, so it does not.
+    public static func gateLockEventHandler(_ coordinator: HydrangeaGateCoordinator?)
+        -> @Sendable (SessionID, LockEvent) async -> Void
+    {
+        { _, event in
+            if case .waiting = event { return }
+            await coordinator?.lockStateChanged()
+        }
     }
 }
 
@@ -96,7 +132,7 @@ public struct NucleicWorkspaceHost: WorkspaceHost {
 #if canImport(Containerization)
 extension NucleicWorkspaceHost {
     /// The exec gate the container engine binds session execs through: this host's gate coordinator
-    /// (``gateCoordinator``, C1 W3).
+    /// (``gateCoordinator``, C1 W3/D6).
     public var execGate: any WorkspaceExecGate { gateCoordinator }
 
     /// The Apple-containerization engine over `storageRoot` (`locations.containers`), configured
@@ -157,10 +193,21 @@ extension MacVMManager {
         delegate as? NucleicWorkspaceHostDelegate
     }
 }
+
+extension NucleicWorkspaceHost {
+    /// The `.vm` placement's provider (C1 D6): `manager`'s guests behind the exec adapter, under its
+    /// admission, idle suspend and Done reap (``MacVMWorkspaceExecProvider``).
+    public static func vmExecProvider(manager: MacVMManager) -> (any WorkspaceExecProvider)? {
+        MacVMWorkspaceExecProvider(manager: manager)
+    }
+}
 #else
 extension NucleicWorkspaceHost {
     /// Linux and Windows build the LinuxSupport.swift stub, which has no engine seam.
     public func macVMManager() -> MacVMManager { MacVMManager() }
+
+    /// The stub has no VM service, so the `.vm` placement has no provider.
+    public static func vmExecProvider(manager: MacVMManager) -> (any WorkspaceExecProvider)? { nil }
 }
 
 extension MacVMManager {
