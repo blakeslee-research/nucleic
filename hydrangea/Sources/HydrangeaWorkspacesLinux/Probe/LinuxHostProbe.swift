@@ -32,8 +32,9 @@ public enum LinuxHostRung: Int, Sendable, Comparable, CaseIterable, CustomString
 /// The engine slots the ladder fills a rung from. An empty slot means this build has no engine
 /// for that rung yet, and the ladder falls past it with that reason: the microVM slot is L2's
 /// `MicroVMContainerEngine`, the host-kernel slot K2's `HostKernelContainerEngine`, and the Linux
-/// VM slot the later cloud-hypervisor VM engine. Until K2 the host-kernel slot is empty, so a
-/// hydrangeaOS host without KVM reports rung 2 as unavailable and takes rung 3.
+/// VM slot the later cloud-hypervisor VM engine. A host that leaves the host-kernel slot empty
+/// reports rung 2 as unavailable on a hydrangeaOS host without KVM and takes rung 3;
+/// `LinuxHostProbe(view:hostKernel:)` (K2) fills it together with its gate probe.
 public struct LinuxHostEngines: Sendable {
     public var microVM: (any ContainerWorkspaceEngine)?
     public var hostKernel: (any ContainerWorkspaceEngine)?

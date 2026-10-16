@@ -70,6 +70,27 @@ A golden captured from the pre-move code pins every plan the projection and the 
 (`GateGoldenTests`, 576 lines). Pins, the kernel ABI, the vminit RPCs and the vendored client are
 untouched. The Darwin transport (`HydrangeaGateContainerTransport.swift`) stays in the app until D6.
 
+**C1 K2 (2026-10-16, uncommitted): the host kernel's gate has a client.** On a hydrangeaOS host
+without KVM, `HostKernelContainerEngine` (in `hydrangea/Sources/HydrangeaWorkspacesLinux/HostKernel/`)
+runs containers under `crun`. The daemon, as the boot-named writer, drives the host's own
+`/sys/kernel/security/hydrangeaos_gate/` nodes through `HostKernelGate`. This is what `vminitd` does
+in a guest:
+- the engine creates each exec's cgroup itself and registers it as a subject before the exec
+  starts;
+- one reader drains `events` and routes each record by cgroup id.
+
+Because every container shares the host kernel, the gate writes the **union** of the coordinator's
+per-container plans, not a per-container full replace. Tasks outside a registered cgroup, including
+the daemon itself, stay unattributed, so they are neither reported nor denied.
+
+The probe compares the daemon's configured writer with the kernel's trimmed value. It also refuses
+workspace cgroups inside the writer's subtree, and container root never gets `CAP_MAC_ADMIN`. The
+ABI, the record layouts and the coordinator are unchanged. The host encoder's bytes are pinned to
+the guest client's.
+
+Verified only on Linux with a fake securityfs, with a real `crun` lifecycle. Booting the K1 kernel
+as a host under QEMU was not run.
+
 The approved plan merged the old K0/K1/K2 milestones; where this doc says "K0/K1/K2"
 read "G0/G1/G2". This doc originally mapped the design space for
 enforcing harness file locks (LOCKING.md) *below* user space, proposes a concrete

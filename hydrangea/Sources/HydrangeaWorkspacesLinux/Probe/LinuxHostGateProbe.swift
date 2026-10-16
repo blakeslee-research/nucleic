@@ -76,15 +76,21 @@ public struct LinuxHostGateStatus: Sendable, Equatable {
     /// The kernel's own verdict: opening `rules` read-only, attempted only when every static check
     /// passed (a non-writer gets `EPERM` on open). `nil` when not attempted.
     public let kernelVerdict: LinuxHostOpenResult?
+    /// What a gate probe in the slot found beyond the kernel's facts (K2's
+    /// `HostKernelGateProbe`: the daemon's configured writer against the kernel's trimmed value,
+    /// where the workspace cgroups sit, the OCI runtime); `nil` when nothing else blocks.
+    public let configurationBlocker: String?
 
     public init(
         presence: Presence, writer: LinuxGateWriterParameter,
-        credentials: LinuxProcessCredentials, kernelVerdict: LinuxHostOpenResult?
+        credentials: LinuxProcessCredentials, kernelVerdict: LinuxHostOpenResult?,
+        configurationBlocker: String? = nil
     ) {
         self.presence = presence
         self.writer = writer
         self.credentials = credentials
         self.kernelVerdict = kernelVerdict
+        self.configurationBlocker = configurationBlocker
     }
 
     public var isPresent: Bool {
@@ -101,6 +107,7 @@ public struct LinuxHostGateStatus: Sendable, Equatable {
     /// can (the kernel accepted it).
     public var blocker: String? {
         if let blocker = staticBlocker { return blocker }
+        if let configurationBlocker { return configurationBlocker }
         switch kernelVerdict {
         case .opened?: return nil
         case .denied?: return "the kernel refused this process as the gate's writer"
