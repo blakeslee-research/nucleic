@@ -1,0 +1,64 @@
+{
+  "clients": {
+    "acpServers": [
+      {
+        "headers": [
+          {
+            "name": "Authorization",
+            "value": "Bearer 00000000-0000-4000-8000-0000000000D1"
+          }
+        ],
+        "name": "acme",
+        "type": "http",
+        "url": "http://127.0.0.1:5880/mcp"
+      }
+    ],
+    "codexArgs": {
+      "args": [
+        "-c",
+        "mcp_servers.acme.url=\"http://127.0.0.1:5880/mcp\"",
+        "-c",
+        "mcp_servers.acme.bearer_token_env_var=\"ACME_MCP_TOKEN\"",
+        "-c",
+        "mcp_servers.acme.default_tools_approval_mode=\"approve\"",
+        "-c",
+        "mcp_servers.acme.tool_timeout_sec=2147483647"
+      ],
+      "harnessEnv": {},
+      "warnings": []
+    },
+    "codexHostServerArgs": [
+      "-c",
+      "mcp_servers.acme.url=\"http://127.0.0.1:5880/mcp\"",
+      "-c",
+      "mcp_servers.acme.bearer_token_env_var=\"ACME_MCP_TOKEN\"",
+      "-c",
+      "mcp_servers.acme.default_tools_approval_mode=\"approve\"",
+      "-c",
+      "mcp_servers.acme.tool_timeout_sec=2147483647"
+    ],
+    "grokSections": {
+      "harnessEnv": {},
+      "sections": [
+        "[mcp_servers.acme]\nurl = \"http://127.0.0.1:5880/mcp\"\nenabled = true\n\n[mcp_servers.acme.headers]\nAuthorization = \"Bearer 00000000-0000-4000-8000-0000000000D1\""
+      ]
+    }
+  },
+  "lease": {
+    "blockedNatives": [],
+    "hookEnv": {
+      "ACME_HOOK_TOKEN": "00000000-0000-4000-8000-0000000000D1",
+      "ACME_HOOK_URL": "http://127.0.0.1:5880"
+    },
+    "mcpConfigJSON": "{\"mcpServers\":{\"acme\":{\"headers\":{\"Authorization\":\"Bearer 00000000-0000-4000-8000-0000000000D1\"},\"type\":\"http\",\"url\":\"http://127.0.0.1:5880/mcp\"}}}",
+    "serverName": "acme",
+    "servers": [],
+    "skipped": [],
+    "token": "00000000-0000-4000-8000-0000000000D1",
+    "tokenEnvVar": "ACME_MCP_TOKEN",
+    "tools": [],
+    "unattended": false,
+    "url": "http://127.0.0.1:5880/mcp",
+    "version": 1
+  }
+}

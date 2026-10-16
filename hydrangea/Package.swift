@@ -347,6 +347,48 @@ let projectionStoreTestsTarget: Target = .testTarget(
     name: "HydrangeaProjectionStoreTests",
     dependencies: ["HydrangeaProjectionStore", "HydrangeaProtocol"])
 
+// The SDK's generic MCP tool-endpoint server (platform plan D1, docs/HYDRANGEA_HYDRANGEAD_D1_PLAN.md):
+// transport (loopback TCP and Unix sockets, token-multiplexed), session binding, bearer tokens, the
+// host-filled tool registry and the approval round-trip; the permission prompt is its only built-in
+// tool. It implements HydrangeaToolEndpointPort and the workspace endpoint binder, and reuses the
+// plugin kit's NIO control-socket listener. Its lease golden is hydrangea/fixtures/tool-endpoint-lease/v1.
+let toolServerTarget: Target = .target(
+    name: "HydrangeaToolServer",
+    dependencies: [
+        "HydrangeaRuntime", "HydrangeaWorkspaces", "HydrangeaProtocol", "HydrangeaPluginKit",
+        .product(name: "NIOCore", package: "swift-nio"),
+    ])
+
+let toolServerTestsTarget: Target = .testTarget(
+    name: "HydrangeaToolServerTests",
+    dependencies: [
+        "HydrangeaToolServer", "HydrangeaPluginKit", "HydrangeaRuntime", "HydrangeaWorkspaces",
+        "HydrangeaProtocol",
+    ])
+
+// hydrangead's testable core (platform plan D1): its WorkspaceHost, runtime host, plugin registry,
+// headless node delegates, the --check report and the local control socket. Linux first: the
+// ladder probe is HydrangeaWorkspacesLinux, an empty module elsewhere.
+let hydrangeadCoreTarget: Target = .target(
+    name: "HydrangeadCore",
+    dependencies: [
+        "HydrangeaToolServer", "HydrangeaWorkspaceRuntime", "HydrangeaWorkspacesLinux",
+        "HydrangeaWorkspaces", "HydrangeaRuntime", "HydrangeaNode", "HydrangeaCore",
+        "HydrangeaContinuity", "HydrangeaPluginKit", "HydrangeaProtocol",
+    ])
+
+let hydrangeadCoreTestsTarget: Target = .testTarget(
+    name: "HydrangeadCoreTests",
+    dependencies: [
+        "HydrangeadCore", "HydrangeaToolServer", "HydrangeaWorkspaceRuntime",
+        "HydrangeaWorkspacesLinux", "HydrangeaWorkspaces", "HydrangeaRuntime", "HydrangeaProtocol",
+    ])
+
+// The daemon executable: argument parsing over HydrangeadCore.
+let hydrangeadTarget: Target = .executableTarget(
+    name: "hydrangead",
+    dependencies: ["HydrangeadCore"])
+
 let allProducts: [Product] = [
     .library(name: "HydrangeaProtocol", targets: ["HydrangeaProtocol"]),
     .library(name: "HydrangeaTailnet", targets: ["HydrangeaTailnet"]),
@@ -367,6 +409,9 @@ let allProducts: [Product] = [
     .library(name: "HydrangeaWorkspacesLinux", targets: ["HydrangeaWorkspacesLinux"]),
     .library(name: "HydrangeaPluginKit", targets: ["HydrangeaPluginKit"]),
     .library(name: "HydrangeaHostSensing", targets: ["HydrangeaHostSensing"]),
+    .library(name: "HydrangeaToolServer", targets: ["HydrangeaToolServer"]),
+    .library(name: "HydrangeadCore", targets: ["HydrangeadCore"]),
+    .executable(name: "hydrangead", targets: ["hydrangead"]),
     // Test-only fixtures (see `testSupportTarget`); never linked by a production target.
     .library(name: "HydrangeaTestSupport", targets: ["HydrangeaTestSupport"]),
 ]
@@ -410,6 +455,11 @@ let allTargets: [Target] = [
     workspacesLinuxTestsTarget,
     pluginKitTestsTarget,
     hostSensingTestsTarget,
+    toolServerTarget,
+    toolServerTestsTarget,
+    hydrangeadCoreTarget,
+    hydrangeadCoreTestsTarget,
+    hydrangeadTarget,
 ] + (tailscaleKitAvailable
     ? [.binaryTarget(
         name: "TailscaleKit",
