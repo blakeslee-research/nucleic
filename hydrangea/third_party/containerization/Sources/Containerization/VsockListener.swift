@@ -31,7 +31,9 @@ public final class VsockListener: NSObject, Sendable, AsyncSequence {
     private let cont: AsyncStream<FileHandle>.Continuation
     private let stopListening: @Sendable (_ port: UInt32) throws -> Void
 
-    package init(port: UInt32, stopListen: @Sendable @escaping (_ port: UInt32) throws -> Void) {
+    // [Nucleic vendored patch #23] public, so a VirtualMachineInstance outside this package (the
+    // Linux host's cloud-hypervisor instance) can return one from `listen(_:)`.
+    public init(port: UInt32, stopListen: @Sendable @escaping (_ port: UInt32) throws -> Void) {
         self.port = port
         let (stream, continuation) = AsyncStream.makeStream(of: FileHandle.self)
         self.connections = stream
@@ -46,6 +48,18 @@ public final class VsockListener: NSObject, Sendable, AsyncSequence {
 
     public func makeAsyncIterator() -> AsyncStream<FileHandle>.AsyncIterator {
         connections.makeAsyncIterator()
+    }
+
+    // [Nucleic vendored patch #23] Hand the stream a connection the guest opened, for a listener
+    // that is not fed by Virtualization's delegate. Returns false, having closed the connection,
+    // once the listener is finished.
+    @discardableResult
+    public func accept(_ connection: FileHandle) -> Bool {
+        if case .terminated = cont.yield(connection) {
+            try? connection.close()
+            return false
+        }
+        return true
     }
 }
 

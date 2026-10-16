@@ -1,0 +1,182 @@
+{
+  "clients": {
+    "acpServers": [
+      {
+        "headers": [
+          {
+            "name": "Authorization",
+            "value": "Bearer 00000000-0000-4000-8000-0000000000D1"
+          }
+        ],
+        "name": "acme",
+        "type": "http",
+        "url": "http://127.0.0.1:5880/mcp"
+      },
+      {
+        "headers": [
+          {
+            "name": "Authorization",
+            "value": "Bearer 00000000-0000-4000-8000-0000000000D1"
+          }
+        ],
+        "name": "docs",
+        "type": "http",
+        "url": "http://127.0.0.1:5880/mcp/bridged/docs"
+      },
+      {
+        "args": [
+          "-c",
+          "exec db-mcp"
+        ],
+        "command": "/bin/sh",
+        "env": [
+          {
+            "name": "DB_MODE",
+            "value": "ro"
+          }
+        ],
+        "name": "db"
+      }
+    ],
+    "codexArgs": {
+      "args": [
+        "-c",
+        "mcp_servers.acme.url=\"http://127.0.0.1:5880/mcp\"",
+        "-c",
+        "mcp_servers.acme.bearer_token_env_var=\"ACME_MCP_TOKEN\"",
+        "-c",
+        "mcp_servers.acme.default_tools_approval_mode=\"approve\"",
+        "-c",
+        "mcp_servers.acme.tool_timeout_sec=2147483647",
+        "-c",
+        "mcp_servers.docs.url=\"http://127.0.0.1:5880/mcp/bridged/docs\"",
+        "-c",
+        "mcp_servers.docs.bearer_token_env_var=\"ACME_MCP_TOKEN\"",
+        "-c",
+        "mcp_servers.docs.default_tools_approval_mode=\"approve\"",
+        "-c",
+        "mcp_servers.docs.tool_timeout_sec=2147483647",
+        "-c",
+        "mcp_servers.db.command=\"/bin/sh\"",
+        "-c",
+        "mcp_servers.db.args=[\"-c\", \"exec db-mcp\"]",
+        "-c",
+        "mcp_servers.db.env={\"DB_MODE\"=\"ro\"}"
+      ],
+      "harnessEnv": {
+        "DB_SECRET_HOLDER": "s3cret"
+      },
+      "warnings": []
+    },
+    "codexHostServerArgs": [
+      "-c",
+      "mcp_servers.acme.url=\"http://127.0.0.1:5880/mcp\"",
+      "-c",
+      "mcp_servers.acme.bearer_token_env_var=\"ACME_MCP_TOKEN\"",
+      "-c",
+      "mcp_servers.acme.default_tools_approval_mode=\"approve\"",
+      "-c",
+      "mcp_servers.acme.tool_timeout_sec=2147483647"
+    ],
+    "grokSections": {
+      "harnessEnv": {
+        "DB_SECRET_HOLDER": "s3cret"
+      },
+      "sections": [
+        "[mcp_servers.acme]\nurl = \"http://127.0.0.1:5880/mcp\"\nenabled = true\n\n[mcp_servers.acme.headers]\nAuthorization = \"Bearer 00000000-0000-4000-8000-0000000000D1\"",
+        "[mcp_servers.docs]\nurl = \"http://127.0.0.1:5880/mcp/bridged/docs\"\nenabled = true\n\n[mcp_servers.docs.headers]\nAuthorization = \"Bearer 00000000-0000-4000-8000-0000000000D1\"",
+        "[mcp_servers.db]\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"exec db-mcp\"]\nenv = { DB_MODE = \"ro\" }\nenabled = true"
+      ]
+    }
+  },
+  "lease": {
+    "blockedNatives": [
+      "ask-user"
+    ],
+    "hookEnv": {},
+    "mcpConfigJSON": "{\"mcpServers\":{\"acme\":{\"headers\":{\"Authorization\":\"Bearer 00000000-0000-4000-8000-0000000000D1\"},\"type\":\"http\",\"url\":\"http://127.0.0.1:5880/mcp\"},\"db\":{\"args\":[\"-c\",\"exec db-mcp\"],\"command\":\"/bin/sh\",\"env\":{\"DB_MODE\":\"ro\"},\"type\":\"stdio\"},\"docs\":{\"headers\":{\"Authorization\":\"Bearer 00000000-0000-4000-8000-0000000000D1\"},\"type\":\"http\",\"url\":\"http://127.0.0.1:5880/mcp/bridged/docs\"}}}",
+    "serverName": "acme",
+    "servers": [
+      {
+        "autoApprove": true,
+        "name": "docs",
+        "transport": {
+          "type": "http",
+          "url": "http://127.0.0.1:5880/mcp/bridged/docs"
+        }
+      },
+      {
+        "autoApprove": false,
+        "name": "db",
+        "transport": {
+          "args": [
+            "-c",
+            "exec db-mcp"
+          ],
+          "command": "/bin/sh",
+          "env": {
+            "DB_SECRET_HOLDER": "s3cret"
+          },
+          "type": "stdio"
+        },
+        "workspace": {
+          "args": [
+            "--stdio"
+          ],
+          "command": "db-mcp",
+          "cwd": "/wt",
+          "env": {
+            "DB_MODE": "ro"
+          },
+          "secretsPresent": true
+        }
+      }
+    ],
+    "skipped": [
+      {
+        "name": "figma",
+        "reason": "the host bridge is not running"
+      }
+    ],
+    "token": "00000000-0000-4000-8000-0000000000D1",
+    "tokenEnvVar": "ACME_MCP_TOKEN",
+    "tools": [
+      {
+        "approvalGated": false,
+        "longRunning": false,
+        "name": "approve",
+        "qualifiedName": "mcp__acme__approve",
+        "replacesNative": []
+      },
+      {
+        "approvalGated": true,
+        "longRunning": true,
+        "name": "host_shell",
+        "qualifiedName": "mcp__acme__host_shell",
+        "replacesNative": [],
+        "risk": "hostExec"
+      },
+      {
+        "approvalGated": false,
+        "longRunning": false,
+        "name": "spawn_worker",
+        "qualifiedName": "mcp__acme__spawn_worker",
+        "replacesNative": [
+          "subagent-spawn"
+        ]
+      },
+      {
+        "approvalGated": false,
+        "longRunning": true,
+        "name": "watch",
+        "qualifiedName": "mcp__acme__watch",
+        "replacesNative": [
+          "monitor"
+        ]
+      }
+    ],
+    "unattended": true,
+    "url": "http://127.0.0.1:5880/mcp",
+    "version": 1
+  }
+}

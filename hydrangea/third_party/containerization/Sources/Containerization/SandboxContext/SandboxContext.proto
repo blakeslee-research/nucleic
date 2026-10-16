@@ -148,8 +148,44 @@ message GateEvent {
   string path = 10;
 }
 
+// [Nucleic vendored patch #22] One resolver answer captured by the guest DNS shim
+// (HydrangeaResolverShim). Emitted on the GateEvents stream BEFORE the reply is
+// returned to the client, so any CONNECT that uses the answer follows it.
+message GateResolverRecord {
+  // The highest kernel event seq already handed to the stream when this record
+  // was emitted. A kernel event with a larger seq can have used the answer; one
+  // with a smaller-or-equal seq cannot.
+  uint64 after_seq = 1;
+  string qname = 2;
+  // DNS RR type of the question (1 A, 28 AAAA, ...).
+  uint32 qtype = 3;
+  // CNAME targets in answer order; the last is the canonical name.
+  repeated string cname_chain = 4;
+  // A and AAAA addresses in answer order, in text form.
+  repeated string addresses = 5;
+  // Smallest TTL among the A, AAAA and CNAME answers (0 when there are none).
+  uint32 ttl_seconds = 6;
+  uint32 rcode = 7;
+}
+
+// [Nucleic vendored patch #22] An exec's (or whole container's) cgroup was
+// registered as a gate subject. Emitted before any process joins the cgroup, so
+// it precedes the subject's first kernel event.
+message GateBindingRecord {
+  string container_id = 1;
+  // Empty = the whole container cgroup.
+  string exec_id = 2;
+  uint64 cgroup_id = 3;
+  uint64 subject_id = 4;
+}
+
+// A response carries kernel events, or (patch #22) resolver / binding records.
+// The guest writes each kind as its own message so stream order is the order
+// the records were produced in.
 message GateEventsResponse {
   repeated GateEvent events = 1;
+  repeated GateResolverRecord resolvers = 2;
+  repeated GateBindingRecord bindings = 3;
 }
 
 message Stdio {
@@ -439,6 +475,9 @@ message ConfigureDnsRequest {
   optional string domain = 3;
   repeated string searchDomains = 4;
   repeated string options = 5;
+  // [Nucleic vendored patch #22] Run the guest resolver shim on 127.0.0.53 and
+  // point resolv.conf at it; `nameservers` become the shim's upstreams.
+  optional bool capture = 6;
 }
 
 message ConfigureDnsResponse {}

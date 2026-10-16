@@ -1,0 +1,2 @@
+{"firstSeq":1,"generation":1,"lastSeq":1,"producer":"host-a","sessionID":"5E55-0000-4000-8000-00000000C3C3","steps":[],"throughMs":1790000000000,"traceFormat":1}
+{"atMs":1790000000000,"attribution":{"coverage":{},"environment":{"id":"local","kind":"host"},"host":"host-a","source":"ingest","step":{"basis":"none","phase":"outsideTurn"}},"body":{"phase":"turnStarted","type":"agentStep"},"generation":1,"seq":1,"sessionID":"5E55-0000-4000-8000-00000000C3C3"}

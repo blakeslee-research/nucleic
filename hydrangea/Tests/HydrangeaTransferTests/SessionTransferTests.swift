@@ -508,6 +508,51 @@ import HydrangeaCore
         #expect(await destination.batchCalls == 0)
     }
 
+    @Test func aDepartingDestinationRefusesAnOfferBeforeTakingAnyClaim() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let value = lease(f, "departing")
+        let copy = try SessionHydrangeaCopy.prepare(lease: value, repository: Repository())
+        defer { copy.cleanup() }
+        let authority = HydrangeaTransferClaimAuthority()
+        let persistence = Persistence()
+        let destination = Delegate(project: f.project)
+        let engine = HydrangeaTransferEngine(dependencies: .init(
+            payloadDelegate: destination, persistence: persistence,
+            repository: Repository(), transport: FenceTransport(),
+            mirrorSource: EmptyHydrangeaTransferMirrorSource(),
+            claimAuthority: authority, claimProjection: Projection(),
+            projectFence: HydrangeaProjectMutationFence(),
+            stagingRoot: f.destinationStaging, now: { self.now }))
+
+        let replies = await engine.receiveOffer(
+            copy.offer, from: "host-A", localHostDeparting: true)
+        guard case .transferReject(let rejection) = replies.first, replies.count == 1 else {
+            Issue.record("expected one reject"); return
+        }
+        #expect(rejection.reason == .departing)
+        #expect(rejection.transferID == copy.offer.transferID)
+        #expect((await authority.snapshot()).sessionIDs.isEmpty)
+        #expect(try await persistence.allActiveTransfers().isEmpty)
+        #expect(await destination.batchCalls == 0)
+
+        // The same offer is accepted once the host is not leaving.
+        guard case .transferAccept = (await engine.receiveOffer(
+            copy.offer, from: "host-A")).first else {
+            Issue.record("expected accept"); return
+        }
+    }
+
+    @Test func theDepartingReasonRidesTheExistingReasonFieldAsItsRawString() throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let reject = TransferReject(transferID: "t", reason: .departing)
+        let json = try #require(String(data: try encoder.encode(reject), encoding: .utf8))
+        #expect(json.contains(#""reason":"departing""#))        // An older peer reads it as an unknown raw reason, not an error.
+        let decoded = try JSONDecoder().decode(TransferReject.self, from: Data(json.utf8))
+        #expect(decoded.reason == .departing)
+        #expect(!decoded.reason.message.isEmpty)
+    }
+
     @Test func descriptorChunkMismatchRejects() async throws {
         let f = try fixture(); defer { f.cleanup() }
         let target = importer(f, Persistence(), Repository(), Delegate(project: f.project))

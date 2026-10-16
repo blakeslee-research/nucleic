@@ -67,9 +67,15 @@ public enum LANAddress {
         }
     }
 
+    /// Darwin names its physical ports `en*`; Linux uses `eth*`, `en*` (predictable names) and
+    /// `wl*`. Linux's container and VM plumbing (`docker0`, `br-*`, `veth*`, `virbr*`, `cni*`,
+    /// `flannel*`, `podman*`, `lxc*`) sorts last: those addresses are reachable only from the same
+    /// host, and alphabetically `docker0` would otherwise lead `eth0`.
     private static func interfacePreference(_ name: String) -> Int {
-        if name.hasPrefix("en") { return 0 }
+        if name.hasPrefix("en") || name.hasPrefix("eth") || name.hasPrefix("wl") { return 0 }
         if name.hasPrefix("bridge") { return 1 }
+        let hostLocal = ["docker", "br-", "veth", "virbr", "cni", "flannel", "podman", "lxc"]
+        if hostLocal.contains(where: name.hasPrefix) { return 3 }
         return 2
     }
 

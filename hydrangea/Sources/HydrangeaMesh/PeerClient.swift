@@ -212,7 +212,11 @@ public actor PeerClient {
                 canReceiveLiveViews: true,
                 // A4 step markers: this build's `AgentEvent.Kind` decodes `stepStarted` /
                 // `stepCompleted`, so the host need not downconvert them to `raw` for us.
-                canReceiveStepEvents: true)
+                canReceiveStepEvents: true,
+                // C3 §3.3: this build decodes the `trace` stream kind, and the node that dials
+                // through this client routes every `trace` head into its `hydrangea-trace/` root
+                // (never the main root's `heads.json`), so peers may send us trace heads.
+                canServeHydrangeaTrace: true)
         }
     }
 
@@ -399,6 +403,8 @@ public actor PeerClient {
     /// One Relay pass consumes the suppression and proceeds directly to STUN.
     private var skipLANOptimization: Set<String> = []
     private var liveClients: [String: SyncClient] = [:]
+    /// Sub-second heartbeat sampling (platform plan B4); nil, the default, sends nothing extra.
+    private var pathHeartbeat: PathHeartbeatConfig?
     private var peerCapabilities: [String: WireCapabilities] = [:]
     private var presence: [String: PeerPresence] = [:]
     private var emit: AsyncStream<[PeerPresence]>.Continuation?
@@ -445,6 +451,9 @@ public actor PeerClient {
     /// Where a peer's `hydrangeaHeadAdvanced` push lands (HYDRANGEA_SHARDING §8.2 step 1) — set by
     /// the app to route into its `HydrangeaSyncCoordinator`. Nil in tests/minimal hosts → dropped.
     private var hydrangeaHeadObserver: (@Sendable (HydrangeaHead, String) async -> Void)?
+    /// Where a peer's `laneFrame`s land, with the peer's device ID (B5 M1): the node's lane
+    /// follower. Nil in tests/minimal hosts → dropped.
+    private var laneFrameHandler: (@Sendable (LaneFrame, String) async -> Void)?
     /// Where a roster a peer Mac gossips is merged (mesh "join"). Set by the app to route into its
     /// single merge path (`AppStore.mergeMeshRoster`), which mutates the shared store, reconciles,
     /// and re-gossips. Nil in tests/minimal hosts → a received roster is dropped.
@@ -572,6 +581,35 @@ public actor PeerClient {
 
     /// Current presence list (pull companion to the `start()` stream).
     public func presences() -> [PeerPresence] { sortedPresence() }
+
+    public struct PathHeartbeatConfig: Sendable {
+        public var hub: PathHeartbeatHub
+        public var interval: Duration
+        /// Only peers this returns true for are probed (the node asks for owners it may fail over).
+        public var shouldProbe: @Sendable (String) -> Bool
+        public var now: @Sendable () -> Date
+        public var sleep: @Sendable (Duration) async throws -> Void
+
+        public init(
+            hub: PathHeartbeatHub, interval: Duration = .milliseconds(100),
+            shouldProbe: @escaping @Sendable (String) -> Bool = { _ in true },
+            now: @escaping @Sendable () -> Date = Date.init,
+            sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+        ) {
+            self.hub = hub
+            self.interval = interval
+            self.shouldProbe = shouldProbe
+            self.now = now
+            self.sleep = sleep
+        }
+    }
+
+    /// Probe LAN connections with the wire's existing ping at `interval` and feed `hub` with the
+    /// round trips and silences. Takes effect for connections that become ready afterwards. Relay
+    /// and tailnet connections are never probed; they only mark the peer as not direct.
+    public func setPathHeartbeat(_ config: PathHeartbeatConfig?) {
+        pathHeartbeat = config
+    }
 
     /// Route rosters gossiped by peer Macs into the app's single merge path (mesh "join").
     public func setMeshRosterHandler(_ handler: @escaping @Sendable (MeshRosterPush, String) async -> Void) {
@@ -1055,7 +1093,7 @@ public actor PeerClient {
         guard head.ownerDeviceID != nil, head.key.sessionID == nil else { return false }
         switch head.key.stream {
         case .history, .worktreeSnapshot: return true
-        case .nativeTranscript, .lock: return false
+        case .nativeTranscript, .lock, .trace: return false
         }
     }
 
@@ -1134,6 +1172,43 @@ public actor PeerClient {
         guard let client = liveClients[deviceID] else { return false }
         await client.send(msg)
         return true
+    }
+
+    // MARK: - Live lanes (HYDRANGEA_CONVERGENCE_B5_PLAN.md §4.1, M1)
+
+    /// Route every peer's `laneFrame`s, in order per peer, to `handler`. Replaces any earlier one.
+    public func setLaneFrameHandler(_ handler: (@Sendable (LaneFrame, String) async -> Void)?) {
+        laneFrameHandler = handler
+    }
+
+    /// Whether `deviceID` can serve this device a lane now: connected, it advertised
+    /// `canFollowLanes`, and the path is not the relay (lanes never ride it, the mirror rule).
+    public func canFollowLanes(on deviceID: String) -> Bool {
+        liveClients[deviceID] != nil && peerCapabilities[deviceID]?.canFollowLanes == true
+            && presence[deviceID]?.transport != .relay
+    }
+
+    /// Attach to, re-attach to, or stop a lane `deviceID` writes. False when the peer cannot serve
+    /// lanes now (`canFollowLanes(on:)`), so nothing was sent.
+    @discardableResult
+    public func sendLaneFollow(_ request: LaneFollowRequest, to deviceID: String) async -> Bool {
+        guard canFollowLanes(on: deviceID), let client = liveClients[deviceID] else { return false }
+        await client.send(.laneFollow(request))
+        return true
+    }
+
+    /// Ack a lane `deviceID` streams to this device.
+    @discardableResult
+    public func sendLaneAck(_ ack: LaneAck, to deviceID: String) async -> Bool {
+        guard canFollowLanes(on: deviceID), let client = liveClients[deviceID] else { return false }
+        await client.send(.laneAck(ack))
+        return true
+    }
+
+    private func routeLaneFrame(_ frame: LaneFrame, from deviceID: String, client: SyncClient) async {
+        // A frame still draining from a connection this peer already replaced is stale.
+        guard liveClients[deviceID] === client else { return }
+        await laneFrameHandler?(frame, deviceID)
     }
 
     /// Re-read the store and start/stop per-peer dial loops to match it. Call after anything
@@ -1534,6 +1609,7 @@ public actor PeerClient {
         var directBox: DirectReplyBox?
         var directTask: Task<Void, Never>?
         var optimizationTask: Task<Void, Never>?
+        var heartbeatSampler: PathHeartbeatSampler?
         let events = await client.start()
         // `SyncClient` has no handshake/hello deadline — a connected-but-silent host would block
         // `for await` forever. Disconnect if no welcome lands in time; the stream then ends and
@@ -1554,6 +1630,12 @@ public actor PeerClient {
                 becameReady = true
                 liveClients[deviceID] = client
                 peerCapabilities[deviceID] = welcome.capabilities
+                if welcome.capabilities.canFollowLanes {
+                    await client.setLaneFrameSink { [weak self, weak client] frame in
+                        guard let client else { return }
+                        await self?.routeLaneFrame(frame, from: deviceID, client: client)
+                    }
+                }
                 setPresence(deviceID) {
                     $0.label = welcome.host.hostName
                     $0.connected = true
@@ -1580,6 +1662,19 @@ public actor PeerClient {
                     $0.lastError = nil
                 }
                 if transport == .lan { skipLANOptimization.remove(deviceID) }
+                if let heartbeat = pathHeartbeat {
+                    heartbeat.hub.setDirect(deviceID, transport == .lan)
+                    if transport == .lan, heartbeat.shouldProbe(deviceID) {
+                        heartbeatSampler?.stop()
+                        let sampler = PathHeartbeatSampler(
+                            deviceID: deviceID, interval: heartbeat.interval, hub: heartbeat.hub,
+                            now: heartbeat.now, sleep: heartbeat.sleep,
+                            sendPing: { [weak client] in await client?.sendHeartbeatPing() })
+                        await client.setPongObserver { [weak sampler] rtt in sampler?.pong(rtt: rtt) }
+                        sampler.start()
+                        heartbeatSampler = sampler
+                    }
+                }
                 // Re-advertise where *we* can be dialed now the session is live: our hello may
                 // have carried a stale snapshot (the LAN port binds after startup, so a just-
                 // relaunched Mac dials out before it knows its own new port). This is the peer's
@@ -1906,6 +2001,7 @@ public actor PeerClient {
         // The upgrade driver (if any) dies with the connection — its mux is closed below.
         directTask?.cancel()
         optimizationTask?.cancel()
+        heartbeatSampler?.stop()
         directBox?.finish()
         // The event stream ends on disconnect *or* on our own task's cancellation — make
         // sure the channel is really down in the second case.

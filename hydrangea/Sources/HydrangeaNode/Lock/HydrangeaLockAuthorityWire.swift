@@ -200,6 +200,8 @@ extension HydrangeaNode {
 
     func lockWouldBlock(_ request: HydrangeaLockRequest, from deviceID: String) async -> Bool {
         guard let lockAuthority else { return true }
+        // R15: a project whose authority is being handed over grants nothing new.
+        guard !lockAuthorityIsClosing(for: request.projectUUID) else { return true }
         return await lockAuthority.wouldBlock(request, from: deviceID)
     }
 
@@ -207,6 +209,9 @@ extension HydrangeaNode {
         _ request: HydrangeaLockRequest, from deviceID: String
     ) async -> HydrangeaLockDecisionMsg.Outcome {
         guard let lockAuthority else { return .cancelled }
+        // R15: stop granting once this host's authority for the project is closing (fail closed;
+        // the requester re-resolves the authority when the new head reaches it).
+        guard !lockAuthorityIsClosing(for: request.projectUUID) else { return .cancelled }
         return await lockAuthority.acquire(request, from: deviceID)
     }
 
@@ -237,7 +242,12 @@ extension HydrangeaNode {
     /// can no longer be dialed, so a ledger it stamped is exactly the authority-loss case.
     func lockAuthorityKnownMembers() async -> Set<String>? {
         guard let committed = currentCommittedServer() else { return nil }
-        return Set((await committed.store.all()).map(\.deviceID))
+        let roster = Set((await committed.store.all()).map(\.deviceID))
+        // R15: on the one host that succeeds a departed authority, that authority is no longer a
+        // member for this check, so `remoteAuthority` answers nil for the projects it stamped and
+        // the §17.3 succession (`authorityChanged(gen+1)`) runs here. Every other host keeps
+        // routing to the old stamp until the new head reaches it.
+        return roster.subtracting(departingLockAuthoritiesWeSucceed())
     }
 
     /// The §17.5 reap exemption, read by the app's two liveness sweeps (its lock reconcile and the

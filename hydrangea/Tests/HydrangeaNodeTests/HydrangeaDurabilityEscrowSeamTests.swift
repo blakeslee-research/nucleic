@@ -161,20 +161,86 @@ struct HydrangeaDurabilityEscrowSeamTests {
         let owner = HydrangeaOwnerDeviceIDProvider()
         owner.install("standalone-device")
 
-        #if canImport(Security)
         let runtime = try HydrangeaDurabilityRuntimeFactory.live.makeRuntime(
             root, seam, owner)
         let service = try #require(await runtime.hydrangeaService)
         #expect(!service.custody.startupLatched)
         #expect(service.custody.quarantineState == .none)
-        #else
+        #if !canImport(Security)
+        // Without Keychain escrow the standalone route is a self-contained receiver (2026-10-16,
+        // D1): no producer inventory, no vault, so custody's own markers are the whole
+        // reconstruction. This used to throw inventoryReconciliationRequired (error 14), which
+        // kept every standalone Linux node's durability off.
+        #expect(!service.custody.canMintProjectKeys)
+        #expect(!service.custody.hasExternalKeySource)
+        #endif
+    }
+
+    @MainActor
+    @Test("A standalone runner that reads a vault still cannot release custody itself")
+    func standaloneVaultRunnerFailsClosed() async throws {
+        let store = try landedStore(try temporaryDirectory())
+        let seam = HydrangeaDurabilityEscrowSeam.runner(
+            recoverGeneration: adapter(store),
+            releaseStartupLatch: { service in
+                try service.releaseStandaloneProjectKeyCustodyAfterReconstruction()
+            })
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let owner = HydrangeaOwnerDeviceIDProvider()
+        owner.install("standalone-runner")
         do {
             _ = try HydrangeaDurabilityRuntimeFactory.live.makeRuntime(root, seam, owner)
-            Issue.record("recover-only standalone live runtime had no reconstruction authority")
+            Issue.record("a vault-reading runner released custody without its vault's revocations")
         } catch HydrangeaProjectKeyStoreError.inventoryReconciliationRequired {
-            // Expected: without Keychain escrow this public standalone route has no producer
-            // inventory or runner vault from which it could reconstruct custody.
+            // Expected: the vault's revocations live where Core cannot prove them.
         }
-        #endif
+    }
+
+    @MainActor
+    @Test("A producer without an inventory still cannot release custody")
+    func producerWithoutInventoryFailsClosed() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = HydrangeaService(
+            root: root, escrow: { _, _ in }, ownerDeviceID: { "producer" }, startLatched: true)
+        #expect(service.custody.canMintProjectKeys)
+        do {
+            try service.releaseStandaloneProjectKeyCustodyAfterReconstruction()
+            Issue.record("a producer released custody with no inventory to reconcile")
+        } catch HydrangeaProjectKeyStoreError.inventoryReconciliationRequired {}
+        #expect(service.custody.startupLatched)
+    }
+
+    @MainActor
+    @Test("A self-contained receiver never mints and serves only keys delivered to it")
+    func selfContainedReceiverHoldsOnlyDeliveredKeys() async throws {
+        let seam = HydrangeaDurabilityEscrowSeam.runner(
+            recoverGeneration: nil,
+            releaseStartupLatch: { service in
+                try service.releaseStandaloneProjectKeyCustodyAfterReconstruction()
+            })
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let owner = HydrangeaOwnerDeviceIDProvider()
+        owner.install("standalone-receiver")
+        let runtime = try HydrangeaDurabilityRuntimeFactory.live.makeRuntime(root, seam, owner)
+        let custody = try #require(await runtime.hydrangeaService).custody
+        #expect(!custody.startupLatched)
+
+        do {
+            _ = try custody.ensureKey(for: projectA)
+            Issue.record("a self-contained receiver minted a project key")
+        } catch HydrangeaKeyCustodyError.mintNotPermitted {}
+        #expect(custody.key(for: projectA, generation: 1) == nil)
+
+        let delivered = try HydrangeaCrypto.ProjectKey(bytes: Data(repeating: 0xD1, count: 32))
+        try custody.installDeliveredKey(delivered, projectUUID: projectA, generation: 1)
+        #expect(custody.key(for: projectA, generation: 1)?.bytes == delivered.bytes)
+        #expect(try custody.isDeliveredKey(projectUUID: projectA, generation: 1))
+        #expect(custody.key(for: foreign, generation: 1) == nil)
+        let keyFiles = (try? FileManager.default.contentsOfDirectory(
+            atPath: root.appendingPathComponent("keys").path)) ?? []
+        #expect(keyFiles.filter { $0.hasSuffix(".key") } == ["\(projectA.uuidString).key"])
     }
 }

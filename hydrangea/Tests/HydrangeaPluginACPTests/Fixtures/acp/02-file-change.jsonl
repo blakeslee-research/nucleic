@@ -1,0 +1,3 @@
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"grok-sess-002","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","title":"Create hello.txt","kind":"edit","status":"pending","rawInput":{"file_path":"hello.txt","content":"hi"},"locations":[{"path":"hello.txt"}]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"grok-sess-002","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"wrote hello.txt"}}]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"grok-sess-002","update":{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":"Created hello.txt."}}}}

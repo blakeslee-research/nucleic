@@ -70,6 +70,7 @@ struct RemoteAccessSection: View {
                 // and leaving — folded into this section now that "Remote access" and
                 // "Mesh" are one. Only meaningful while the meshing service runs.
                 MeshMacsView(showPairing: $showPairing)
+                FailureDomainField()
             }
         }
         .sheet(isPresented: $showPairing, onDismiss: { Task { await store.endPairing() } }) {
@@ -80,6 +81,12 @@ struct RemoteAccessSection: View {
         // the user can always recover their work.
         if !store.pendingArrivedTransfers.isEmpty {
             InterruptedArrivalsSection()
+        }
+
+        // A chat this Mac took over mid-step, whose step the trace would not let it re-run unasked
+        // (platform plan B7). Surfaced regardless of remote-access state, like the arrivals.
+        if !store.pendingResuscitationRedos.isEmpty {
+            InterruptedStepsSection()
         }
 
         // The managed runner pool ships dark — `RunnerSettings.isAvailable` is false on every
@@ -501,6 +508,48 @@ private struct InterruptedArrivalsSection: View {
     }
 }
 
+/// Settings ▸ Remote ▸ Interrupted steps (platform plan B7): chats this Mac took over after their
+/// Mac stopped mid-step, where the trace showed the step reaching the network, writing outside its
+/// worktree or reading a credential, or could not show what it did. Each waits for the user:
+/// re-run the step from the last checkpoint, or resume without re-running it.
+private struct InterruptedStepsSection: View {
+    @Environment(AppStore.self) private var store
+
+    private func sourceName(_ deviceID: String) -> String {
+        store.pairedDevices.first { $0.deviceID == deviceID }?.label ?? "another Mac"
+    }
+
+    var body: some View {
+        Section("Interrupted steps") {
+            Text("These chats moved here when their Mac stopped in the middle of a step. The "
+                 + "step wasn't re-run automatically — re-run it, or carry on without it.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            ForEach(store.pendingResuscitationRedos) { prompt in
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(prompt.title.isEmpty ? "Untitled chat" : prompt.title)
+                            .font(.callout).lineLimit(1)
+                        Text("step \(prompt.step) from \(sourceName(prompt.previousOwnerDeviceID)): "
+                             + prompt.reasonText)
+                            .font(.caption).foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                    Spacer()
+                    Button("Re-run") {
+                        Task { await store.answerResuscitationRedo(prompt.sessionID, rerun: true) }
+                    }
+                    .buttonStyle(.borderless)
+                    Button("Resume without re-running") {
+                        Task { await store.answerResuscitationRedo(prompt.sessionID, rerun: false) }
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+        }
+    }
+}
+
 /// The sibling Macs this one is meshed with (mesh P4): live presence and the connection
 /// method in use, plus joining and leaving. Rendered inside the combined "Mesh" section
 /// (it has no Section of its own). "Join mesh…" is the joining side of the ceremony — the
@@ -511,6 +560,7 @@ private struct MeshMacsView: View {
     @Environment(AppStore.self) private var store
     @Binding var showPairing: Bool
     @State private var showPairMac = false
+    @State private var showEvacuate = false
     @State private var confirmLeave = false
 
     private var pairedMacs: [PairedDevice] {
@@ -601,6 +651,17 @@ private struct MeshMacsView: View {
                     }
                 }
 
+                // Move this Mac's chats to the other Macs while it is still here to hand them
+                // over (AGENT_EVACUATION R11). Only meaningful with a Mac to send them to.
+                if !pairedMacs.isEmpty {
+                    Button {
+                        showEvacuate = true
+                    } label: {
+                        Label("Evacuate this Mac…", systemImage: "arrow.up.right.square")
+                    }
+                    .disabled(!store.canEvacuate)
+                }
+
                 Spacer()
             }
 
@@ -623,97 +684,9 @@ private struct MeshMacsView: View {
         .sheet(isPresented: $showPairMac) {
             PairMacSheet()
         }
-    }
-}
-
-/// Bulk hand-off (mesh P5): pick which live chats to move to one connected peer Mac at once —
-/// the "take the laptop home, hand its sessions to the Mac that stays" flow. Each selected chat
-/// rides the same single-session transfer path, run in sequence.
-///
-/// Currently unwired from Settings — the per-peer "Hand off…" button was removed from the Mesh
-/// section; this sheet is retained for the relocated hand-off entry point.
-private struct HandoffSheet: View {
-    @Environment(AppStore.self) private var store
-    @Environment(\.dismiss) private var dismiss
-    let deviceID: String
-    let label: String
-
-    @State private var sessions: [NucleicCore.SessionSummary] = []
-    @State private var selected: Set<SessionID> = []
-    @State private var loaded = false
-    @State private var moving = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Hand off to \(label)").font(.title2).bold()
-
-            if !loaded {
-                ProgressView().frame(maxWidth: .infinity, minHeight: 120)
-            } else if sessions.isEmpty {
-                Text("No chats are ready to move. A chat must be idle, standalone (not part of a "
-                     + "stack), and have its own worktree.")
-                    .font(.callout).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                Text("Each chat is quiesced, bundled, and reopened on \(label). It leaves this Mac "
-                     + "as a “Moved to \(label)” tombstone.")
-                    .font(.caption).foregroundStyle(.secondary)
-                HStack {
-                    Button(selected.count == sessions.count ? "Deselect all" : "Select all") {
-                        selected = selected.count == sessions.count ? [] : Set(sessions.map(\.id))
-                    }
-                    .buttonStyle(.borderless).font(.caption)
-                    Spacer()
-                }
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 2) {
-                        ForEach(sessions) { summary in
-                            Toggle(isOn: Binding(
-                                get: { selected.contains(summary.id) },
-                                set: { on in
-                                    if on { selected.insert(summary.id) } else { selected.remove(summary.id) }
-                                }
-                            )) {
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(summary.title).lineLimit(1)
-                                    Text(store.project(summary.projectID)?.name ?? "")
-                                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                }
-                            }
-                        }
-                    }
-                    .padding(.vertical, 4)
-                }
-                .frame(minHeight: 160)
-            }
-
-            HStack {
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Spacer()
-                if !sessions.isEmpty {
-                    Button(moving ? "Moving…" : moveButtonTitle) {
-                        moving = true
-                        Task {
-                            await store.moveSessionsToPeer(Array(selected), to: deviceID, label: label)
-                            dismiss()
-                        }
-                    }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(selected.isEmpty || moving)
-                }
-            }
+        .sheet(isPresented: $showEvacuate) {
+            EvacuationSheet()
         }
-        .padding(20)
-        .frame(width: 440, height: 480)
-        .task {
-            sessions = await store.transferableSessions()
-            selected = Set(sessions.map(\.id))   // default: hand off everything
-            loaded = true
-        }
-    }
-
-    private var moveButtonTitle: String {
-        selected.count == 1 ? "Move 1 chat" : "Move \(selected.count) chats"
     }
 }
 
@@ -1170,5 +1143,39 @@ struct PairingQRSheet: View {
         let context = CIContext()
         guard let cg = context.createCGImage(scaled, from: scaled.extent) else { return nil }
         return NSImage(cgImage: cg, size: NSSize(width: scaled.extent.width, height: scaled.extent.height))
+    }
+}
+
+/// Settings ▸ Hydrangea ▸ Devices ▸ "Location group (optional)": the opaque label (`home`,
+/// `office-sf`) that tells the mesh which of your machines share a failure domain, so an
+/// evacuation can prefer a refuge somewhere else (docs/AGENT_EVACUATION.md R8, R17). It is only
+/// ever what you type here: a Mac never derives it from the network name or its location.
+private struct FailureDomainField: View {
+    @Environment(AppStore.self) private var store
+    @State private var text = ""
+    @State private var loaded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            TextField("Location group (optional)", text: $text, prompt: Text("home"))
+                .autocorrectionDisabled()
+                .onSubmit { commit() }
+            Text("Never set automatically. Letters, digits and . _ / - only; leave empty for none.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .onAppear {
+            guard !loaded else { return }
+            loaded = true
+            text = store.hydrangeaFailureDomain ?? ""
+        }
+        .onDisappear { commit() }
+    }
+
+    private func commit() {
+        guard loaded else { return }
+        store.setHydrangeaFailureDomain(text)
+        // Show what was kept: the stored value is trimmed and lowercased, and an invalid one is
+        // dropped rather than saved.
+        text = store.hydrangeaFailureDomain ?? ""
     }
 }

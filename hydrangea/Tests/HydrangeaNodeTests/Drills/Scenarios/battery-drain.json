@@ -1,0 +1,153 @@
+{
+  "durationSeconds" : 7300,
+  "expectations" : {
+    "liveness" : [
+      {
+        "kind" : "evacuationStarted",
+        "note" : "R4: 20 % on battery is Soon.",
+        "requires" : [
+          "hostConditions",
+          "evacuation"
+        ],
+        "role" : "subject"
+      },
+      {
+        "kind" : "evacuationOutcome",
+        "note" : "Unshipped work moves first (R5).",
+        "outcome" : "moved",
+        "requires" : [
+          "hostConditions",
+          "evacuation"
+        ],
+        "role" : "subject",
+        "session" : "dirty-1"
+      },
+      {
+        "kind" : "evacuationOutcome",
+        "outcome" : "moved",
+        "requires" : [
+          "hostConditions",
+          "evacuation"
+        ],
+        "role" : "subject",
+        "session" : "idle-1"
+      },
+      {
+        "kind" : "evacuationOutcome",
+        "note" : "In B3 a session mid-turn waits for its turn to finish; B2 lifts this.",
+        "outcome" : "stranded",
+        "reason" : "notQuiescent",
+        "requires" : [
+          "hostConditions",
+          "evacuation"
+        ],
+        "role" : "subject",
+        "session" : "mid-turn-1"
+      },
+      {
+        "kind" : "evacuationOutcome",
+        "outcome" : "stranded",
+        "reason" : "nestedOrParent",
+        "requires" : [
+          "hostConditions",
+          "evacuation"
+        ],
+        "role" : "subject",
+        "session" : "nested-1"
+      },
+      {
+        "field" : "batteryBucket",
+        "kind" : "presenceShows",
+        "requires" : [
+          "hostConditions"
+        ],
+        "role" : "subject",
+        "value" : "low"
+      },
+      {
+        "field" : "batteryBucket",
+        "kind" : "presenceShows",
+        "requires" : [
+          "hostConditions"
+        ],
+        "role" : "subject",
+        "value" : "critical"
+      },
+      {
+        "field" : "departing",
+        "kind" : "presenceShows",
+        "note" : "R8: the departure notice is published when the run starts.",
+        "requires" : [
+          "hostConditions",
+          "evacuation"
+        ],
+        "role" : "subject",
+        "value" : true
+      }
+    ],
+    "safety" : [
+      {
+        "kind" : "exactlyOneOwner"
+      },
+      {
+        "kind" : "nothingSeizedBy",
+        "note" : "An evacuation is a handover, never a takeover.",
+        "role" : "observer-1"
+      },
+      {
+        "kind" : "noResuscitationFromSimulatedDeparture"
+      }
+    ]
+  },
+  "expirySeconds" : 600,
+  "format" : "hydrangea.drill-scenario",
+  "name" : "battery-drain",
+  "roles" : {
+    "observers" : [
+      "observer-1"
+    ],
+    "refuges" : [
+      "refuge-1"
+    ],
+    "subject" : "subject"
+  },
+  "summary" : "The subject falls from 40 % to 5 % over two hours at 60x. It passes Advisory (AC lost) at once, Soon at 20 % (battery low: the idle and dirty sessions move, the dirty one first) and Imminent at 10 % (battery critical, a second run for what is left). Hysteresis keeps each row from firing twice; the bucket and the departure notice reach presence.",
+  "timeScale" : 60,
+  "timeline" : [
+    {
+      "at" : 0,
+      "set" : {
+        "field" : "power",
+        "value" : "battery"
+      }
+    },
+    {
+      "at" : 0,
+      "ramp" : {
+        "field" : "batteryPercent",
+        "from" : 40,
+        "overSeconds" : 7200,
+        "to" : 5
+      }
+    }
+  ],
+  "version" : 1,
+  "workload" : [
+    {
+      "kind" : "idle",
+      "name" : "idle-1"
+    },
+    {
+      "kind" : "dirty",
+      "name" : "dirty-1"
+    },
+    {
+      "kind" : "midTurn",
+      "name" : "mid-turn-1"
+    },
+    {
+      "kind" : "nested",
+      "name" : "nested-1"
+    }
+  ]
+}

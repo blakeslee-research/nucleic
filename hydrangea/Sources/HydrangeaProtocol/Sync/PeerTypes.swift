@@ -412,6 +412,14 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
     /// (`PeerClient.Config.clientCaps`) sets it. Encoded only when `true`, like
     /// `canReceiveLiveViews`, so every existing `Hello` stays byte-identical. Omitted ⇒ `false`.
     public let canReceiveStepEvents: Bool
+    /// Whether this client's stream decoder knows the `trace` stream kind (C3,
+    /// hydrangea/docs/HYDRANGEA_TRACE_C3_PLAN.md §3.3). It **gates traffic**: heads decode
+    /// all-or-nothing, so a host removes every `trace` head from `hydrangeaHeads` replies and
+    /// `hydrangeaHeadAdvanced` pushes to a client that did not set it; one leaked head would fail
+    /// that peer's whole heads exchange for the project. Truthful-or-false like
+    /// `canReceiveStepEvents`, and encoded only when `true`, so every existing `Hello` stays
+    /// byte-identical. Omitted ⇒ `false`.
+    public let canServeHydrangeaTrace: Bool
 
     public init(
         mesh: Int = 0, canHost: Bool = false, canRunAgents: Bool = false,
@@ -430,7 +438,8 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         canServeUnifiedProjection: Bool = false,
         canReadHydrangeaWriterHeads: Bool = false,
         canReceiveLiveViews: Bool = false,
-        canReceiveStepEvents: Bool = false
+        canReceiveStepEvents: Bool = false,
+        canServeHydrangeaTrace: Bool = false
     ) {
         self.mesh = mesh
         self.canHost = canHost
@@ -452,6 +461,7 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         self.canReadHydrangeaWriterHeads = canReadHydrangeaWriterHeads
         self.canReceiveLiveViews = canReceiveLiveViews
         self.canReceiveStepEvents = canReceiveStepEvents
+        self.canServeHydrangeaTrace = canServeHydrangeaTrace
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -471,6 +481,7 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         case canServeTreeApprovals, canRouteAppMessages, canServeUnifiedProjection
         case canReadHydrangeaWriterHeads, canReceiveLiveViews
         case canReceiveStepEvents
+        case canServeHydrangeaTrace
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -509,6 +520,8 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canReceiveLiveViews) ?? false
         self.canReceiveStepEvents =
             try c.decodeIfPresent(Bool.self, forKey: .canReceiveStepEvents) ?? false
+        self.canServeHydrangeaTrace =
+            try c.decodeIfPresent(Bool.self, forKey: .canServeHydrangeaTrace) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -542,6 +555,9 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         }
         if canReceiveStepEvents {
             try c.encode(true, forKey: .canReceiveStepEvents)
+        }
+        if canServeHydrangeaTrace {
+            try c.encode(true, forKey: .canServeHydrangeaTrace)
         }
     }
 }

@@ -1,0 +1,111 @@
+{
+  "durationSeconds" : 90,
+  "expectations" : {
+    "liveness" : [
+      {
+        "kind" : "evacuationStarted",
+        "note" : "R4, R18: SIGTERM within the grace period.",
+        "requires" : [
+          "hostConditions",
+          "evacuation"
+        ],
+        "role" : "subject"
+      },
+      {
+        "kind" : "evacuationOutcome",
+        "outcome" : "moved",
+        "refuge" : "refuge-1",
+        "requires" : [
+          "hostConditions",
+          "evacuation"
+        ],
+        "role" : "subject",
+        "session" : "dirty-1"
+      },
+      {
+        "kind" : "evacuationOutcome",
+        "outcome" : "moved",
+        "refuge" : "refuge-1",
+        "requires" : [
+          "hostConditions",
+          "evacuation"
+        ],
+        "role" : "subject",
+        "session" : "idle-1"
+      },
+      {
+        "kind" : "evacuationOutcome",
+        "outcome" : "moved",
+        "refuge" : "refuge-1",
+        "requires" : [
+          "hostConditions",
+          "evacuation"
+        ],
+        "role" : "subject",
+        "session" : "started-here-1"
+      },
+      {
+        "field" : "departing",
+        "kind" : "presenceShows",
+        "requires" : [
+          "hostConditions",
+          "evacuation"
+        ],
+        "role" : "subject",
+        "value" : true
+      }
+    ],
+    "safety" : [
+      {
+        "kind" : "exactlyOneOwner"
+      },
+      {
+        "kind" : "nothingSeizedBy",
+        "note" : "An evacuation is a handover, never a takeover; nothing is left to resuscitate.",
+        "role" : "refuge-1"
+      },
+      {
+        "kind" : "noResuscitationFromSimulatedDeparture"
+      }
+    ]
+  },
+  "expirySeconds" : 600,
+  "format" : "hydrangea.drill-scenario",
+  "name" : "runner-sigterm",
+  "roles" : {
+    "observers" : [
+
+    ],
+    "refuges" : [
+      "refuge-1"
+    ],
+    "subject" : "subject"
+  },
+  "summary" : "A pool scale-down sends the runner SIGTERM with a 30-second grace period. The runner announces its termination, evacuates every session within the grace period, publishes its departure notice, and only then exits.",
+  "timeScale" : 1,
+  "timeline" : [
+    {
+      "at" : 10,
+      "fault" : {
+        "kind" : "sigterm",
+        "role" : "subject",
+        "seconds" : 30
+      }
+    }
+  ],
+  "version" : 1,
+  "workload" : [
+    {
+      "kind" : "idle",
+      "name" : "idle-1"
+    },
+    {
+      "kind" : "startedHere",
+      "name" : "started-here-1"
+    },
+    {
+      "kind" : "dirty",
+      "name" : "dirty-1"
+    }
+  ]
+}

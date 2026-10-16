@@ -56,4 +56,13 @@ public protocol HydrangeaEvacuationDelegate: Sendable {
     ) async -> [HydrangeaEvacuationCandidate]
     /// Called once per run, with the totals, so the host shows one summary (R16).
     func evacuationDidFinish(_ run: HydrangeaEvacuationRun) async
+    /// What holds the Mac awake while a run goes on behalf of a closed lid or an announced sleep
+    /// (R10). Nil, the default, means the host has no bridge: the run is best effort inside the
+    /// OS's sleep window and what is left is stranded by sleep. A running drill never uses it
+    /// (R19.2); it takes a simulated lease.
+    var sleepAssertionPort: (any HydrangeaPowerAssertionPort)? { get }
+}
+
+public extension HydrangeaEvacuationDelegate {
+    var sleepAssertionPort: (any HydrangeaPowerAssertionPort)? { nil }
 }

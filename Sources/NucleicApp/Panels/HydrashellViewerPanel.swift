@@ -56,6 +56,8 @@ struct HydrashellViewerPanel: View {
     /// Auto-scroll to the newest row. Pausing lets you read while the agent keeps working.
     @State private var follow = true
     @State private var expanded: Set<UInt64> = []
+    /// Events (the log as it always was) or Trace (the step-grouped timeline). Opens on Events.
+    @State private var mode: ShellViewerMode = .events
 
     private var feed: any HydrashellFeed { store.hydrashellFeed(for: session?.id) }
     private var remoteFeed: RemoteHydrashellFeed? { store.remoteHydrashellFeed(for: session?.id) }
@@ -123,14 +125,25 @@ struct HydrashellViewerPanel: View {
                     title: "No chat open",
                     message: "Open a chat to watch what its shell does.")
             } else {
-                // Every pass over the ring happens here, once, and is handed down.
-                let retained = allEvents
-                let visible = filtered(retained)
                 VStack(spacing: 0) {
-                    controls(tally(retained), total: retained.count, visible: visible)
-                    Divider()
-                    if let remoteFeed { remoteStatus(remoteFeed) }
-                    list(visible, retainedCount: retained.count)
+                    // The VM Monitor's pinned copies are about one guest's shell; they stay Events.
+                    if pinnedEnvironment == nil {
+                        ShellViewerModePicker(mode: $mode)
+                        Divider()
+                    }
+                    if mode == .trace && pinnedEnvironment == nil {
+                        TraceTimelineView(session: session)
+                    } else {
+                        // Every pass over the ring happens here, once, and is handed down.
+                        let retained = allEvents
+                        let visible = filtered(retained)
+                        VStack(spacing: 0) {
+                            controls(tally(retained), total: retained.count, visible: visible)
+                            Divider()
+                            if let remoteFeed { remoteStatus(remoteFeed) }
+                            list(visible, retainedCount: retained.count)
+                        }
+                    }
                 }
             }
         }

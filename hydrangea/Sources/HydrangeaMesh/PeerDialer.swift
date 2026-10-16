@@ -66,7 +66,8 @@ public enum PeerDialError: Error, Equatable {
     case unreachable(String)
 }
 
-/// The production dialer. LAN dials an outbound TCP connection (`LANDialChannel`); tailnet
+/// The production dialer. LAN dials an outbound TCP connection (`LANDialChannel`, or
+/// `NIOLANChannel` where Network.framework is absent; Bonjour stays Darwin-only); tailnet
 /// dials through the one shared embedded node — which the sync server already runs when the
 /// tailnet method is enabled, so no extra node state is created here (`TailnetNode.dial`
 /// throws `.notConfigured` when the node isn't up, and the caller just tries the next path).
@@ -82,6 +83,8 @@ public struct MacPeerDialer: PeerDialer {
         case .lan(let host, let port):
             #if canImport(Network)
             return try await LANDialChannel.dial(host: host, port: port, timeout: lanTimeout)
+            #elseif canImport(NIOCore) && canImport(NIOPosix) && (canImport(Glibc) || canImport(Musl))
+            return try await NIOLANChannel.dial(host: host, port: port, timeout: lanTimeout)
             #else
             throw PeerDialError.unreachable("LAN dialing unavailable on this platform")
             #endif

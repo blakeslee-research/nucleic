@@ -164,27 +164,81 @@ public struct HydrangeaListenerFactory: Sendable {
         [any SyncListener],
         @escaping CompositeSyncListener.ChildStartFailureHandler
     ) -> any SyncListener
+    /// The LAN listener for a selection that carries a `LANListenerConfiguration`. Nil (every
+    /// injected test factory) falls back to `makeLANListener`, so a configured selection never
+    /// bypasses an injected listener.
+    var makeConfiguredLANListener: (@Sendable (
+        DeviceIdentity, LANListenerConfiguration
+    ) throws -> HydrangeaLANListenerCandidate)? = nil
 
     public static let live = HydrangeaListenerFactory(
-        makeLANListener: { identity in
-            #if canImport(Network)
-            let raw = UserDefaults.standard.integer(forKey: "nucleic.sync.lanPort")
-            let preferred = (raw > 0 && raw <= 65_535) ? UInt16(raw) : nil
-            let listener = LANListener(
-                preferredPort: preferred,
-                identityFingerprint: identity.fingerprint)
-            return HydrangeaLANListenerCandidate(
-                listener: listener,
-                assignedPort: { [weak listener] in listener?.assignedPort },
-                localHost: { LANAddress.primaryIPv4() })
-            #else
-            throw HydrangeaTransportUnavailable(
-                errorDescription: "LAN transport is unavailable in this build.")
-            #endif
-        },
+        makeLANListener: { identity in try liveLANListener(identity, configuration: nil) },
         makeComposite: { listeners, failure in
             CompositeSyncListener(listeners, onChildStartFailure: failure)
+        },
+        makeConfiguredLANListener: { identity, configuration in
+            try liveLANListener(identity, configuration: configuration)
         })
+
+    func lanListener(
+        _ identity: DeviceIdentity, configuration: LANListenerConfiguration?
+    ) throws -> HydrangeaLANListenerCandidate {
+        if let configuration, let makeConfiguredLANListener {
+            return try makeConfiguredLANListener(identity, configuration)
+        }
+        return try makeLANListener(identity)
+    }
+
+    /// Network.framework's listener on Apple platforms, NIO's elsewhere (2026-10-16, D1): both
+    /// serve the same framed wire, so only discovery differs (no Bonjour advertisement off Darwin).
+    private static func liveLANListener(
+        _ identity: DeviceIdentity, configuration: LANListenerConfiguration?
+    ) throws -> HydrangeaLANListenerCandidate {
+        let raw = UserDefaults.standard.integer(forKey: "nucleic.sync.lanPort")
+        let persisted = (raw > 0 && raw <= 65_535) ? UInt16(raw) : nil
+        let ladder = [LANListenerPort.channelPreferred] + (persisted.map { [$0] } ?? [])
+        let advertised = (configuration?.advertisedHosts ?? []).filter { !$0.isEmpty }
+        let injectedCandidates: (@Sendable (UInt16) -> [WireLANEndpoint])? = advertised.isEmpty
+            ? nil
+            : { @Sendable port in advertised.map { WireLANEndpoint(host: $0, port: port) } }
+        #if canImport(Network)
+        let listener: LANListener
+        if let port = configuration?.port {
+            // NWListener has no strict bind here; the configured port leads the usual ladder.
+            listener = LANListener(
+                preferredPorts: [port] + ladder, identityFingerprint: identity.fingerprint)
+        } else {
+            listener = LANListener(
+                preferredPort: persisted,
+                identityFingerprint: identity.fingerprint)
+        }
+        return HydrangeaLANListenerCandidate(
+            listener: listener,
+            assignedPort: { [weak listener] in listener?.assignedPort },
+            localHost: { LANAddress.primaryIPv4() },
+            injectedCandidates: injectedCandidates)
+        #elseif canImport(NIOCore) && canImport(NIOPosix) && (canImport(Glibc) || canImport(Musl))
+        _ = identity
+        let listener: NIOLANListener
+        if let port = configuration?.port {
+            listener = NIOLANListener(
+                preferredPorts: [port], bindHost: configuration?.bindHost,
+                allowsEphemeralFallback: false)
+        } else {
+            listener = NIOLANListener(
+                preferredPorts: ladder, bindHost: configuration?.bindHost)
+        }
+        return HydrangeaLANListenerCandidate(
+            listener: listener,
+            assignedPort: { [weak listener] in listener?.assignedPort },
+            localHost: { LANAddress.primaryIPv4() },
+            injectedCandidates: injectedCandidates)
+        #else
+        _ = (identity, ladder, injectedCandidates)
+        throw HydrangeaTransportUnavailable(
+            errorDescription: "LAN transport is unavailable in this build.")
+        #endif
+    }
 }
 
 private final class HydrangeaTransportFailureBox: @unchecked Sendable {
@@ -389,6 +443,10 @@ final class HydrangeaTransportManager: @unchecked Sendable {
     private let retirementLock = NSLock()
     private var retired = false
     private var rendezvousPublisher: HydrangeaRendezvousPublisher?
+    /// Per-path heartbeat samples (platform plan B4). `PeerClient.setPathHeartbeat` fills it from
+    /// live pong timing on LAN connections; the low-latency tier reads it through
+    /// `pathEvidence(localPower:peerPower:)`.
+    let pathHeartbeats = PathHeartbeatHub()
 
     private init(
         listener: any SyncListener,
@@ -493,7 +551,8 @@ final class HydrangeaTransportManager: @unchecked Sendable {
 
         if selection.enabled.contains(.lan) {
             do {
-                let candidate = try dependencies.listenerFactory.makeLANListener(identity)
+                let candidate = try dependencies.listenerFactory.lanListener(
+                    identity, configuration: selection.lanListener)
                 lanCandidate = candidate
                 children.append((.lan, candidate.listener))
                 runtimeState.set(.lan, state: .active, message: nil, loginURL: nil)
@@ -595,11 +654,8 @@ final class HydrangeaTransportManager: @unchecked Sendable {
         if let injectedCandidates = lanCandidate?.injectedCandidates {
             return injectedCandidates(port)
         }
-        #if canImport(Network)
+        // getifaddrs-based, so the interface scan runs on Linux too (it was Darwin-only before D1).
         let collected = LANAddress.candidates(port: port)
-        #else
-        let collected: [WireLANEndpoint] = []
-        #endif
         return collected.isEmpty
             ? lanCandidate?.localHost().map { [WireLANEndpoint(host: $0, port: port)] } ?? []
             : collected
@@ -607,6 +663,16 @@ final class HydrangeaTransportManager: @unchecked Sendable {
 
     func networkPathChanged() {
         relayListener?.networkPathChanged()
+    }
+
+    /// Drains the heartbeat samples into per-path evidence. AC status comes from the two ends'
+    /// presence `powerSource`; nil from either closure means that end is not known to be on AC.
+    func pathEvidence(
+        localPower: HydrangeaPowerSource?,
+        peerPower: (String) -> HydrangeaPowerSource?
+    ) -> [HydrangeaPathEvidence] {
+        HydrangeaPathEvidence.drain(
+            pathHeartbeats, localPower: localPower, peerPower: peerPower)
     }
 
     func healthRows(now: Date) -> [HydrangeaTransportHealthRow] {
@@ -784,15 +850,8 @@ final class HydrangeaTransportManager: @unchecked Sendable {
         let active = activeTransportsAfterStart
         var result: [HydrangeaRendezvousEndpoint] = []
         if active.contains(.lan), let port = lanCandidate?.assignedPort() {
-            #if canImport(Network)
-            let collected = LANAddress.candidates(port: port)
-            #else
-            let collected: [WireLANEndpoint] = []
-            #endif
-            let candidates = collected.isEmpty
-                ? lanCandidate?.localHost().map { [WireLANEndpoint(host: $0, port: port)] } ?? []
-                : collected
-            result.append(contentsOf: candidates.map {
+            // The same published set as pairing and `PeerAddresses`, configured hosts included.
+            result.append(contentsOf: localLANCandidates(port: port).map {
                 HydrangeaRendezvousEndpoint(kind: "lan", host: $0.host, port: $0.port)
             })
         }

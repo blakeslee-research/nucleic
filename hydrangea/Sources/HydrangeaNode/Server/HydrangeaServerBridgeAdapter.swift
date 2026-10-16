@@ -64,18 +64,23 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
         get async {
             let base = await hostBridge.capabilities
             let storageAdvertisement = await storageAdvertisementProvider()
-            let liveViewsServed: Bool? = liveViews == nil ? nil : true
+            // The lease channel is a live view (C5 §2.1), so serving leases forces live views on.
+            let leasesServed = await node?.servesWorkspaceLeases ?? false
+            let liveViewsServed: Bool? = liveViews == nil && !leasesServed ? nil : true
+            let lanesServed = await node?.servesLanes ?? false
             guard let enabled = await node?.directPathEnabled(generationID: generationID) else {
                 return base.replacingTransferEnabled(
                     transferPayloadsAvailable,
                     hydrangeaStorage: .replaced(storageAdvertisement),
-                    liveViewsServed: liveViewsServed)
+                    liveViewsServed: liveViewsServed, lanesServed: lanesServed,
+                    leasesServed: leasesServed)
             }
             return base.replacingNodeCapabilities(
                 directPathEnabled: enabled,
                 transferEnabled: transferPayloadsAvailable,
                 hydrangeaStorage: .replaced(storageAdvertisement),
-                liveViewsServed: liveViewsServed)
+                liveViewsServed: liveViewsServed, lanesServed: lanesServed,
+                leasesServed: leasesServed)
         }
     }
     var hostKind: PeerKind { get async { await hostBridge.hostKind } }
@@ -136,10 +141,32 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     func openLiveView(
         _ request: SyncLiveViewRequest, sink: SyncLiveViewSink
     ) async throws -> any SyncLiveViewProducer {
+        // `org.hydrangea.*` is the node's own (C5 decision 11): routed before the host is asked.
+        if let node, let routed = try await node.openSDKLiveView(request, sink: sink) {
+            return routed
+        }
         guard let liveViews else { return try await hostBridge.openLiveView(request, sink: sink) }
         let producer = try await liveViews.openLiveView(
             HydrangeaLiveViewRequest(request), sink: HydrangeaLiveViewSink(sink))
         return HydrangeaLiveViewProducerAdapter(producer)
+    }
+    /// Live lanes are node-owned (B5 M1): the embedder's bridge never sees them.
+    func laneFollow(
+        _ request: LaneFollowRequest, from peer: SyncLanePeer,
+        sink: @escaping @Sendable (LaneFrame) async -> Bool
+    ) async {
+        guard let node else {
+            if !request.stop {
+                _ = await sink(LaneFrame(
+                    subject: request.subject, epoch: 0, frameSeq: 0,
+                    end: LaneEnd(reason: .notDesignated)))
+            }
+            return
+        }
+        await node.serveLaneFollow(request, from: peer, sink: sink)
+    }
+    func laneAck(_ ack: LaneAck, from peer: SyncLanePeer) async {
+        await node?.receiveLaneAck(ack, from: peer)
     }
     func cancelQueuedMessage(_ id: SessionID, _ messageID: UUID) async throws {
         try await hostBridge.cancelQueuedMessage(id, messageID)
@@ -308,6 +335,10 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     private func yieldBroadcast(_ broadcast: HostBroadcast) {
         let active = broadcastLock.nodeWithLock { !broadcastsRetired }
         if active { broadcastContinuation.yield(broadcast) }
+        // B5's live transcript tap: a synchronous note, never awaited on the broadcast path.
+        if active, case .events(let sessionID, _) = broadcast {
+            node?.noteLaneTranscriptActivity(sessionID)
+        }
     }
     func peerSummaries() async -> [PeerSummary] {
         await node?.peerSummaries(generationID: generationID) ?? []
@@ -604,20 +635,26 @@ extension WireCapabilities {
     func replacingTransferEnabled(
         _ enabled: Bool,
         hydrangeaStorage: WireHydrangeaStorageOverlay = .unchanged,
-        liveViewsServed: Bool? = nil
+        liveViewsServed: Bool? = nil,
+        lanesServed: Bool = false,
+        leasesServed: Bool = false
     ) -> WireCapabilities {
         replacingNodeCapabilities(
             directPathEnabled: canDirectConnect,
             transferEnabled: enabled,
             hydrangeaStorage: hydrangeaStorage,
-            liveViewsServed: liveViewsServed)
+            liveViewsServed: liveViewsServed,
+            lanesServed: lanesServed,
+            leasesServed: leasesServed)
     }
 
     func replacingNodeCapabilities(
         directPathEnabled: Bool,
         transferEnabled: Bool,
         hydrangeaStorage: WireHydrangeaStorageOverlay = .unchanged,
-        liveViewsServed: Bool? = nil
+        liveViewsServed: Bool? = nil,
+        lanesServed: Bool = false,
+        leasesServed: Bool = false
     ) -> WireCapabilities {
         let hydrangeaStorage = hydrangeaStorage.applied(to: self.hydrangeaStorage)
         return WireCapabilities(
@@ -695,7 +732,15 @@ extension WireCapabilities {
             // Carried through unless overridden: whether a live-view producer exists is the
             // embedder's to say, and `HydrangeaHostDelegateBridge` says it from whether a
             // live-view delegate was supplied.
-            canServeLiveViews: liveViewsServed ?? canServeLiveViews)
+            canServeLiveViews: liveViewsServed ?? canServeLiveViews,
+            // Forced from the node, like `canOpenSealedV2`: the lane server is node code, so
+            // whether this host serves and holds lanes (B5 §4.2) is the node's fact, not the
+            // embedder's. False keeps the key off the Welcome entirely.
+            canFollowLanes: lanesServed,
+            // Forced from the node, like `canFollowLanes`: the lease service is node code behind
+            // `Delegates.workspaceLeases` and `Configuration.leaseServing` (C5 §2.2 row 1). False
+            // keeps the key off the Welcome entirely.
+            canServeWorkspaceLeases: leasesServed)
     }
 }
 

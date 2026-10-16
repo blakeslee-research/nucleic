@@ -30,6 +30,36 @@ public final class MCPURLSessionRequestExecutor: MCPHTTPRequestExecuting, @unche
         self.session = session
     }
 
+    #if canImport(FoundationNetworking)
+    /// swift-corelibs-foundation has no `URLSession.bytes(for:)`, so on Linux and Windows the body
+    /// streams through a data delegate on a one-request session sharing `session`'s configuration.
+    /// Lines split on LF with a trailing CR dropped; empty lines are kept (they end SSE events).
+    public func stream(for request: URLRequest) async throws -> MCPHTTPResponseStream {
+        let (lines, continuation) = AsyncThrowingStream<String, Error>.makeStream()
+        let relay = MCPLineStreamDelegate(lines: continuation)
+        let streaming = URLSession(
+            configuration: session.configuration, delegate: relay, delegateQueue: nil)
+        let task = streaming.dataTask(with: request)
+        continuation.onTermination = { _ in
+            task.cancel()
+            streaming.finishTasksAndInvalidate()
+        }
+        let response = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (waiter: CheckedContinuation<URLResponse, Error>) in
+                relay.awaitResponse(waiter)
+                task.resume()
+            }
+        } onCancel: {
+            task.cancel()
+        }
+        guard let response = response as? HTTPURLResponse else {
+            task.cancel()
+            throw MCPClientError.protocolViolation("MCP HTTP response is not HTTP")
+        }
+        return MCPHTTPResponseStream(
+            response: response, lines: lines, cancel: { task.cancel() })
+    }
+    #else
     public func stream(for request: URLRequest) async throws -> MCPHTTPResponseStream {
         let (bytes, response) = try await session.bytes(for: request)
         guard let response = response as? HTTPURLResponse else {
@@ -60,7 +90,91 @@ public final class MCPURLSessionRequestExecutor: MCPHTTPRequestExecuting, @unche
                 task?.cancel()
             })
     }
+    #endif
 }
+
+#if canImport(FoundationNetworking)
+/// The data delegate behind the FoundationNetworking `stream(for:)`: hands the response to the
+/// waiting caller once, then yields the body line by line and finishes (or fails) with the task.
+private final class MCPLineStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private let lines: AsyncThrowingStream<String, Error>.Continuation
+    private var waiter: CheckedContinuation<URLResponse, Error>?
+    private var pendingResponse: Result<URLResponse, Error>?
+    private var buffer = Data()
+
+    init(lines: AsyncThrowingStream<String, Error>.Continuation) {
+        self.lines = lines
+    }
+
+    func awaitResponse(_ waiter: CheckedContinuation<URLResponse, Error>) {
+        let ready: Result<URLResponse, Error>? = lock.withLock {
+            if let pendingResponse {
+                self.pendingResponse = nil
+                return pendingResponse
+            }
+            self.waiter = waiter
+            return nil
+        }
+        if let ready { waiter.resume(with: ready) }
+    }
+
+    private func deliver(_ result: Result<URLResponse, Error>) {
+        let waiter: CheckedContinuation<URLResponse, Error>? = lock.withLock {
+            guard let waiter = self.waiter else {
+                if pendingResponse == nil { pendingResponse = result }
+                return nil
+            }
+            self.waiter = nil
+            return waiter
+        }
+        waiter?.resume(with: result)
+    }
+
+    func urlSession(
+        _ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        deliver(.success(response))
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let complete: [String] = lock.withLock {
+            buffer.append(data)
+            var out: [String] = []
+            while let newline = buffer.firstIndex(of: UInt8(ascii: "\n")) {
+                out.append(Self.line(buffer[buffer.startIndex..<newline]))
+                buffer.removeSubrange(buffer.startIndex...newline)
+            }
+            return out
+        }
+        for line in complete { lines.yield(line) }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let tail: String? = lock.withLock {
+            defer { buffer.removeAll() }
+            return buffer.isEmpty ? nil : Self.line(buffer[...])
+        }
+        if let tail { lines.yield(tail) }
+        if let error {
+            deliver(.failure(error))
+            lines.finish(throwing: error)
+        } else {
+            deliver(.failure(MCPClientError.protocolViolation("MCP HTTP request ended without a response")))
+            lines.finish()
+        }
+        session.finishTasksAndInvalidate()
+    }
+
+    private static func line(_ bytes: Data.SubSequence) -> String {
+        var text = String(decoding: bytes, as: UTF8.self)
+        if text.hasSuffix("\r") { text.removeLast() }
+        return text
+    }
+}
+#endif
 
 private actor MCPLegacyEndpointPromise {
     private var result: Result<URL, MCPClientError>?

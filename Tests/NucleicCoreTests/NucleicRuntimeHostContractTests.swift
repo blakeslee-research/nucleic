@@ -14,7 +14,8 @@ struct NucleicRuntimeHostContractTests {
 
     private static let containerSpec = ContainerSpec(
         name: "runtime-host-container", image: "image", mounts: [], workdir: "/w", env: [:],
-        idleTimeout: 60, claudeHomeStaging: "/staging", claudeHomeWritable: "/writable")
+        idleTimeout: 60, agentHomeStaging: "/staging", agentHomeWritable: "/writable",
+        role: .sessionContainer)
 
     // MARK: Approvals
 
@@ -587,6 +588,47 @@ struct NucleicRuntimeHostContractTests {
         #expect(host.workspaces is NucleicWorkspaceExec)
         #expect(host.toolEndpoint is NucleicToolEndpoint)
         #expect(host.supervision is NucleicProcessSupervision)
+    }
+
+    // MARK: VM placement (C1 D5)
+
+    /// C1's VM placements are exec-only: the composed host's endpoint refuses to lease one (a guest
+    /// cannot reach a host loopback listener), its credentials hand a guest nothing, and its
+    /// workspace port, with no VM service wired yet, fails the prepare as a spawn failure.
+    @Test func composedHostTreatsAVMPlacementAsExecOnly() async throws {
+        let host = makeHost()
+        let vm = VMSpec(
+            name: "guest", guestOS: .linux, cpus: 2, memoryGiB: 4, idleTimeout: 60,
+            guestUser: "agent")
+        let request = ToolEndpointRequest(
+            sessionID: session, backend: .claudeCode, placement: .vm(vm),
+            grants: PlatformToolGrants(), extensions: RunExtensions())
+        do {
+            _ = try await host.toolEndpoint.lease(
+                request,
+                callbacks: ToolEndpointCallbacks(
+                    permissionPrompt: { call in .allow(updatedInput: call.input) },
+                    preToolUse: { _ in .allow }))
+            Issue.record("a VM placement should get no tool endpoint")
+        } catch let error as BackendError {
+            guard case .spawnFailed = error else {
+                Issue.record("expected spawnFailed, got \(error)")
+                return
+            }
+        }
+        #expect(await host.toolEndpointAdapter.activeLeaseCount == 0)
+        let env = try await host.credentials.agentEnvironment(for: .claudeCode, placement: .vm(vm))
+        #expect(env.isEmpty)
+        do {
+            _ = try await host.workspaces.prepare(.vm(vm), session: session, endpoint: nil)
+            Issue.record("prepare should have thrown")
+        } catch let error as BackendError {
+            guard case .spawnFailed = error else {
+                Issue.record("expected spawnFailed, got \(error)")
+                return
+            }
+        }
+        #expect(host.workspaceExecAdapter.adapter.heldLeaseCount == 0)
     }
 }
 

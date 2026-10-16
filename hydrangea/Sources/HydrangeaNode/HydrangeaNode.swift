@@ -41,10 +41,17 @@ public actor HydrangeaNode {
         case lockLedgerAdvanced(HydrangeaHead)
         case transferClaimsChanged(HydrangeaTransferClaimSnapshot)
         case settingsChanged(HydrangeaSettingsSnapshot)
+        /// The host's condition changed in a way presence or the app cares about: the battery
+        /// bucket, a strain, the power source, the lid or a pending transition (AGENT_EVACUATION
+        /// R2). Emitted once for the first reading, never for a re-read of an unchanged one.
+        case hostConditionChanged(HydrangeaHostCondition)
         /// The node loaded this device's identity and installed it as the owner-device id — ahead
         /// of durability start-up, before any lease commits. The app memoises the host id from
         /// here instead of re-reading the keychain on every projection access.
         case identityResolved(hostID: String)
+        /// An explicit evacuation's progress (AGENT_EVACUATION R5, R11): the same values
+        /// `evacuationEvents` yields, for a consumer that already reads this stream.
+        case evacuation(HydrangeaEvacuationEvent)
     }
 
     public nonisolated let diagnostics: HydrangeaDiagnostics
@@ -70,6 +77,33 @@ public actor HydrangeaNode {
     /// with drills off is a nil check. It is built on the node's injected clock, so a drill's
     /// expiry and a blackout's end read the same time as every other node timer.
     public nonisolated let drills: HydrangeaDrillController?
+    /// The trace (C3, hydrangea/docs/HYDRANGEA_TRACE_C3_PLAN.md §3.7): the ingest queue, the
+    /// correlator and the producer for the sessions this host owns, plus the legacy import. Its
+    /// `ingest` is a no-op unless `configuration.traceEnabled`.
+    public nonisolated let trace: HydrangeaNodeTrace
+    /// Replication of the `hydrangea-trace/` root's chains (§3.2–3.3), routed by every replication
+    /// seam through the durability box, whatever `traceEnabled` says.
+    public nonisolated let traceReplication: HydrangeaNodeTraceReplication
+    let traceAnnouncer: HydrangeaNodeTraceAnnouncer
+    let traceTransferBridge: HydrangeaNodeTraceTransferBridge
+
+    /// Installed when the host has its identity and persistence ports. The monitor exposes its
+    /// own typed event stream for app consumers, without changing the facade event enum.
+    public private(set) var resuscitationMonitor: HydrangeaResuscitationMonitor?
+    /// Live project convergence (B5), built on first start when `Delegates.convergence` is set.
+    var convergenceService: HydrangeaNodeConvergence?
+    /// Live lanes (B5 wave 2): the lane server and the standby's follower, built with it.
+    var laneService: HydrangeaNodeLanes?
+    /// The live transcript tap (B5 wave 4): the server bridge notes every `HostMsg.events`
+    /// fan-out here without awaiting, and the lane service pumps the streamed ones every 50 ms.
+    nonisolated let laneTranscriptTap = HydrangeaLaneTranscriptTap()
+    /// The owner's elected standbys (B6), read synchronously by the host when it stamps a summary.
+    nonisolated let standbyAssignments = HydrangeaStandbyAssignments()
+    /// Cross-host workspace leases (C5): the grantor service behind `Delegates.workspaceLeases`,
+    /// the borrower client, and the borrowed sessions' grantors the host stamps on summaries.
+    var leaseGrantor: HydrangeaLeaseGrantor?
+    var leaseBorrower: HydrangeaLeaseBorrower?
+    nonisolated let leaseGrantorStamps = HydrangeaLeaseGrantorStamps()
 
     var desiredRunning = false
     var desiredRevision: UInt64 = 0
@@ -112,6 +146,11 @@ public actor HydrangeaNode {
     var rebalanceSweepInProgress = false
     var rebalanceLastAttempt: [SessionID: Date] = [:]
     var rebalancingSessions: Set<SessionID> = []
+
+    // The explicit evacuation sweep (AGENT_EVACUATION R5): at most one run, its cancel request,
+    // the ledger and the preferred refuges, plus the hub that fans its progress out.
+    var evacuation = HydrangeaNodeEvacuationState()
+    nonisolated let evacuationEventHub = HydrangeaEvacuationEventHub()
 
     var nextDurabilityProducerGenerationID: UInt64 = 0
     var activeDurabilityProducerGenerationID: UInt64?
@@ -245,8 +284,13 @@ public actor HydrangeaNode {
             HydrangeaDrillController(options: $0, clock: dependencies.clock)
         }
         self.drills = drills
+        // C3 N6: the engine is built before the trace, so its trace hooks go through a bridge that
+        // is bound to the trace once it exists (beside `traceAnnouncer.bind(self)` below).
+        let traceTransfer = HydrangeaNodeTraceTransferBridge()
+        self.traceTransferBridge = traceTransfer
         self.transferEngine = HydrangeaTransferEngine(dependencies: .init(
-            payloadDelegate: delegates.transferPayloads,
+            payloadDelegate: HydrangeaNodeStepHandoffPayloads.wrap(
+                delegates.transferPayloads, stepHandoff: delegates.effectiveStepHandoff),
             // The `cutAt` fault point sees each 2PC step as a write through this seam; with
             // drills off the engine keeps the persistence it was given.
             persistence: drills.map { (controller) -> any HydrangeaTransferPersistence in
@@ -284,9 +328,51 @@ public actor HydrangeaNode {
                 return nil
             },
             stagingRoot: dependencies.transferStagingRoot,
-            now: dependencies.clock.now))
+            now: dependencies.clock.now,
+            traceHandoff: { [traceTransfer] lease in
+                await traceTransfer.handoff(sessionID: lease.record.sessionID)
+            },
+            traceAdopt: { [traceTransfer] sessionID, head in
+                await traceTransfer.adopt(head, sessionID: sessionID)
+            }))
         self.durabilityPort = HydrangeaNodeDurabilityPort(
             runtimeBox: durabilityRuntimeBox)
+        // C3: one trace store (the `hydrangea-trace/` sibling root), shared by the producer and the
+        // replication, whose keys resolve from the durability runtime's custody once installed.
+        let traceKeyring = HydrangeaTraceKeyring()
+        let traceAnnouncer = HydrangeaNodeTraceAnnouncer()
+        self.traceAnnouncer = traceAnnouncer
+        let traceStore = HydrangeaTraceStore(
+            shardStoreRoot: configuration.durabilityStoreRoot,
+            keyProvider: traceKeyring.keyProvider)
+        let traceReplication = HydrangeaNodeTraceReplication(
+            store: traceStore, keyring: traceKeyring, now: dependencies.clock.now)
+        durabilityRuntimeBox.traceReplication.install(traceReplication)
+        self.traceReplication = traceReplication
+        self.trace = HydrangeaNodeTrace(
+            configuration: .init(
+                enabled: configuration.traceEnabled,
+                durabilityStoreRoot: configuration.durabilityStoreRoot),
+            store: traceStore, keyring: traceKeyring,
+            dependencies: .init(
+                resolveSession: { [durability = delegates.durability] sessionID in
+                    await Self.traceSessionContext(sessionID, durability: durability)
+                },
+                resolveKeys: { [durabilityRuntimeBox] in
+                    guard let custody = await durabilityRuntimeBox.withRuntime({
+                        await $0.hydrangeaService?.custody
+                    }) ?? nil else { return nil }
+                    return { custody.key(for: $0) }
+                },
+                ownerDeviceID: { [provider = dependencies.ownerDeviceIDProvider] in
+                    provider.value()
+                },
+                legacySource: delegates.traceLegacySource,
+                onHeadAdvanced: { [traceAnnouncer] head in await traceAnnouncer.announce(head) },
+                nowMs: { [clock = dependencies.clock] in
+                    UInt64((clock.now().timeIntervalSince1970 * 1_000).rounded(.down))
+                },
+                sleep: dependencies.clock.sleep))
         self.diagnostics.installNodeProvider(
             projectName: { [durability = delegates.durability] projectUUID in
                 let projects = await durability.projectInputs()
@@ -311,6 +397,11 @@ public actor HydrangeaNode {
                     updatedAt: lock.updatedAt)
             }
         }
+        // The trace announces through the node once it exists, and starts now so a crash's journals
+        // seal and the legacy import runs at launch (both no-ops while the trace is off).
+        traceAnnouncer.bind(self)
+        traceTransferBridge.bind(trace)
+        trace.startIfNeeded()
     }
 
     nonisolated static var transferDiagnosticDirectionSourceRawValues: Set<String> {
@@ -328,6 +419,11 @@ public actor HydrangeaNode {
             desiredRevision &+= 1
         }
         startHostConditionSubscription()
+        startEvacuationTriggers()
+        await resuscitationMonitor?.start()
+        await startConvergence()
+        await startLanes()
+        await startWorkspaceLeases()
         guard committedServer == nil else { return }
         await reconcileServerIfNeeded()
         try? await persistenceCoordinator.synchronizeSettingsConsumer()
@@ -335,7 +431,12 @@ public actor HydrangeaNode {
 
     /// Invalidates the active generation, closes pairing fail-closed, and drains its resources.
     public func stop() async {
+        await resuscitationMonitor?.stop()
+        await convergenceService?.stop()
+        await laneService?.stop()
+        await stopWorkspaceLeases()
         cancelDispatchScheduling()
+        await stopEvacuationTriggers()
         stopHostConditionSubscription()
         desiredRunning = false
         desiredRevision &+= 1
@@ -344,6 +445,41 @@ public actor HydrangeaNode {
         await closePairingState(reason: .serverStopped, cancelHostSecret: true)
         await tearDownCommittedServer(publishOff: true)
         if desiredRunning { await reconcileServerIfNeeded() }
+    }
+
+    /// Install after supplying ledger/mirror evidence and an atomic activation adapter.
+    /// Final activation shares the node's session writer lane with transfers and captures;
+    /// reconstruction ports retain their existing project-then-session lease ordering.
+    /// `pathSamples` feeds the low-latency detection tier (thresholds from
+    /// `configuration.subSecondDetection`); by default it is the node's own
+    /// `HydrangeaMeshPathSampleSource` over live LAN pong timing, so the tier is live in production.
+    public func installResuscitationMonitor(
+        localDeviceID: String, environment: HydrangeaResuscitationMonitorEnvironment,
+        resuscitator: HydrangeaSessionResuscitator,
+        activation: any HydrangeaResuscitationActivationPersistence,
+        pathSamples: (any HydrangeaPathSampleSource)? = nil
+    ) async {
+        await resuscitationMonitor?.stop()
+        let monitor = HydrangeaResuscitationMonitor(
+            localDeviceID: localDeviceID, clock: serverDependencies.clock,
+            policy: configuration.resuscitationPolicy, environment: environment,
+            subSecond: HydrangeaSubSecondDetection(
+                parameters: configuration.subSecondDetection,
+                source: pathSamples ?? HydrangeaNodePathSampleSource(node: self)),
+            drills: drills,
+            restore: { [transferClaimAuthority] candidate, evidence, validate in
+                _ = try await resuscitator.resuscitateAutomatically(
+                    candidate, activation: activation, claimAuthority: transferClaimAuthority,
+                    ownerEvidence: evidence, validate: validate)
+                return SessionOwnership.claim(by: localDeviceID, over: candidate.ownership)
+            })
+        resuscitationMonitor = monitor
+        if desiredRunning { await monitor.start() }
+    }
+
+    public func setResuscitationPolicy(_ policy: HydrangeaResuscitationPolicy) async {
+        configuration.resuscitationPolicy = policy
+        await resuscitationMonitor?.setPolicy(policy)
     }
 
     /// Atomically replaces the desired transport value and reconciles to a fresh generation.
@@ -458,7 +594,7 @@ struct HydrangeaNodeEventContinuation: Sendable {
 
 public extension HydrangeaNode {
     func transferSession(_ request: TransferRequest) async throws -> TransferResult {
-        return try await transferEngine.transfer(request)
+        return try await transferSessionWithStepHandoff(request)
     }
 
     func recoverInterruptedTransfers() async -> [TransferRecoverableInboundTransfer] {
@@ -520,7 +656,13 @@ extension HydrangeaNode {
     public func receiveTransferOffer(
         _ offer: TransferOffer, from deviceID: String
     ) async -> [HostMsg] {
-        await transferEngine.receiveOffer(offer, from: deviceID)
+        // A host that has published `departing` (R8) takes no new sessions: its own card, folded
+        // locally, or the notice it is about to publish.
+        let selfHostID = serverDependencies.ownerDeviceIDProvider.value()
+        let departing = evacuation.departure != nil
+            || selfHostID.flatMap { runnerPresenceByHost[$0]?.departing } != nil
+        return await transferEngine.receiveOffer(
+            offer, from: deviceID, localHostDeparting: departing)
     }
 
     public func receiveTransferChunk(_ chunk: TransferChunk) async -> [HostMsg] {

@@ -32,7 +32,7 @@ import Testing
         let port = try await server.start()
         defer { Task { await server.stop() } }
 
-        let runtime = ClaudeCodeBackend()
+        let runtime = ToolRuntimeHarness()
         let run = RunSpec(
             sessionID: SessionID(rawValue: "worker-plans"), worktree: "/repo",
             prompt: AgentInput(parts: []),
@@ -58,7 +58,7 @@ import Testing
         defer { Task { await server.stop() } }
 
         let approvals = ApprovalCoordinator()
-        let runtime = ClaudeCodeBackend(approvals: approvals)
+        let runtime = ToolRuntimeHarness(approvals: approvals)
         let requests = RequestLog()
         let run = RunSpec(
             sessionID: SessionID(rawValue: "codex-plans"), worktree: "/repo",

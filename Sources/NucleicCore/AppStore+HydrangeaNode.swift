@@ -3,6 +3,7 @@ import HydrangeaProtocol
 import HydrangeaCore
 import HydrangeaMesh
 import HydrangeaContinuity
+import HydrangeaHostSensing
 import HydrangeaNode
 
 /// Narrow node-owned settings facade. It exists so app consumers cannot accidentally regain a
@@ -44,6 +45,119 @@ extension AppStore {
     static var hydrangeaNodeServerDependenciesOverride:
         ((AppStore, HydrangeaNodeServerDependencies) -> HydrangeaNodeServerDependencies)?
 
+    // Test seam: the host-condition source the node reads. Nil leaves the platform source in
+    // production, and no source when the node's dependencies are faked (below).
+    static var hydrangeaHostConditionSourceOverride:
+        ((AppStore) -> (any HydrangeaHostConditionSource)?)?
+
+    /// The user's "Location group", persisted under the node settings key and handed to the node
+    /// as its failure-domain hint (platform plan E-a). Nil when unset. Never derived from a
+    /// network name or a location (AGENT_EVACUATION R17).
+    public var hydrangeaFailureDomain: String? {
+        HydrangeaFailureDomain.normalized(
+            UserDefaults.standard.string(forKey: HydrangeaNodeSettings.failureDomainKey))
+    }
+
+    /// Stores the Location group and tells the running node, which republishes presence.
+    public func setHydrangeaFailureDomain(_ value: String?) {
+        let normalized = HydrangeaFailureDomain.normalized(value)
+        if let normalized {
+            UserDefaults.standard.set(normalized, forKey: HydrangeaNodeSettings.failureDomainKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: HydrangeaNodeSettings.failureDomainKey)
+        }
+        guard let node = hydrangeaNode else { return }
+        Task { await node.setFailureDomain(normalized) }
+    }
+
+    /// Where the "Standby Mac" setting is persisted (B5 §5.4).
+    static let hydrangeaStandbyDeviceDefaultsKey = "nucleic.hydrangea.standbyDeviceID"
+
+    /// The "Standby Mac": since B6 a pin on the node's per-session standby election — the device
+    /// it names stands by for this Mac's chats whenever it qualifies, else the election picks one.
+    /// Nil — the default — pins nothing, and the election alone decides.
+    public var hydrangeaStandbyDeviceID: String? {
+        let value = UserDefaults.standard.string(forKey: Self.hydrangeaStandbyDeviceDefaultsKey)
+        return value?.isEmpty == false ? value : nil
+    }
+
+    /// Stores the Standby Mac and tells the running node, which republishes coverage when this
+    /// Mac starts or stops being the standby.
+    public func setHydrangeaStandbyDevice(_ deviceID: String?) {
+        if let deviceID, !deviceID.isEmpty {
+            UserDefaults.standard.set(deviceID, forKey: Self.hydrangeaStandbyDeviceDefaultsKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Self.hydrangeaStandbyDeviceDefaultsKey)
+        }
+        guard let node = hydrangeaNode else { return }
+        let value = hydrangeaStandbyDeviceID
+        Task { await node.setStandbyDevice(value) }
+    }
+
+    /// The Settings ▸ Standby Mac picker's model (B6): every peer that could stand by, judged by the
+    /// election's hard filters on its connection and presence card, this Mac's projects with their
+    /// resuscitation opt-out, the pin, and how many chats each Mac stands by for now.
+    public func standbyPickerModel() async -> StandbyPickerModel {
+        let pickerProjects = projects.filter { $0.archivedAt == nil }.map {
+            StandbyPickerProject(
+                id: $0.id, name: $0.name, descriptor: descriptor(for: $0),
+                optedOut: $0.resuscitationOptOut)
+        }
+        var peers: [StandbyPeerFacts] = meshPeers.map { peer in
+            StandbyPeerFacts.make(
+                deviceID: peer.deviceID,
+                label: peer.label.isEmpty ? meshHostLabel(peer.deviceID) : peer.label,
+                kind: peer.kind, connected: peer.connected, transport: peer.transport,
+                presence: runnerPresenceByHost[peer.deviceID], projects: pickerProjects)
+        }
+        // A runner that only a presence card names: its liveness is not known here, so it is
+        // listed as not connected until it also shows up as a peer.
+        let seen = Set(peers.map(\.deviceID))
+        for (hostID, presence) in runnerPresenceByHost.sorted(by: { $0.key < $1.key })
+        where hostID != castOriginID && !seen.contains(hostID) {
+            peers.append(StandbyPeerFacts.make(
+                deviceID: hostID, label: meshHostLabel(hostID), kind: presence.kind,
+                connected: false, transport: nil, presence: presence, projects: pickerProjects))
+        }
+        var standingBy: [String: Int] = [:]
+        if let node = hydrangeaNode {
+            for session in await standbySessions() {
+                if let device = node.electedStandby(for: session.sessionID), !device.isEmpty {
+                    standingBy[device, default: 0] += 1
+                }
+            }
+        }
+        return StandbyPickerModel.make(
+            peers: peers, projects: pickerProjects, pin: hydrangeaStandbyDeviceID,
+            standingBy: standingBy,
+            knownLabels: Dictionary(
+                pairedDevices.map { ($0.deviceID, $0.label) }, uniquingKeysWith: { first, _ in first }))
+    }
+
+    /// The question a takeover is waiting on in `sessionID`'s chat, if any (B7). The chat's
+    /// transcript card and Settings ▸ Remote ▸ Interrupted steps read the same prompt.
+    public func resuscitationRedoPrompt(for sessionID: SessionID) -> ResuscitationRedoPrompt? {
+        pendingResuscitationRedos.first { $0.sessionID == sessionID }
+    }
+
+    /// The platform source for this host's power, lid, heat and disk (R2, R3). Tests that fake the
+    /// node's dependencies do not read the machine they run on, so they get no source unless they
+    /// install one.
+    func hydrangeaHostConditionSource() -> (any HydrangeaHostConditionSource)? {
+        if let override = Self.hydrangeaHostConditionSourceOverride { return override(self) }
+        guard Self.hydrangeaNodeServerDependenciesOverride == nil else { return nil }
+        return HydrangeaHostSensing.makeDefaultSource(dataRoot: hydrangeaDurabilityStoreRoot)
+    }
+
+    /// A Mac with no battery and no lid never goes away on its own (a mini, Studio or Pro), so
+    /// presence says `alwaysOn` (R8). A laptop, and any host the source cannot read, is not.
+    func hydrangeaAlwaysOnHint(for source: (any HydrangeaHostConditionSource)?) -> Bool {
+        guard meshSelfKind == .mac,
+              let source = source as? any HydrangeaRereadableHostConditionSource
+        else { return false }
+        return HydrangeaLocalHostCondition.isDesktop(source.refresh())
+    }
+
     func resolvedHydrangeaTransportSelection() -> TransportSelection {
         var enabled = SyncTransportSetting.resolveEnabled()
         if UserDefaults.standard.bool(forKey: SyncedSettings.resolveApprovalsViaCloudKey) {
@@ -80,16 +194,21 @@ extension AppStore {
         if let hydrangeaNode { return hydrangeaNode }
         if syncHostName == "Mac" { syncHostName = Host.current().localizedName ?? "Mac" }
 
-        let configuration = HydrangeaNode.Configuration(
+        let hostConditions = hydrangeaHostConditionSource()
+        var configuration = HydrangeaNode.Configuration(
             hostName: syncHostName,
             selfKind: meshSelfKind,
             releaseChannel: releaseChannel,
             transports: resolvedHydrangeaTransportSelection(),
             inboundPairingPolicy: meshAutoApprovePairing ? .autoApprove : .requireApproval,
-            durabilityStoreRoot: hydrangeaDurabilityStoreRoot)
+            durabilityStoreRoot: hydrangeaDurabilityStoreRoot,
+            failureDomainHint: hydrangeaFailureDomain,
+            alwaysOnHint: hydrangeaAlwaysOnHint(for: hostConditions),
+            evacuation: Self.hydrangeaEvacuationPolicy())
+        configuration.standbyDeviceID = hydrangeaStandbyDeviceID
         // The credential/intelligence delegates the node routes every credential and intelligence
         // call to once its generation commits.
-        let delegates = HydrangeaNode.Delegates(
+        var delegates = HydrangeaNode.Delegates(
             host: self,
             durability: self,
             dispatch: self,
@@ -98,6 +217,19 @@ extension AppStore {
             intelligence: HydrangeaAppStoreIntelligenceExecutor(store: self),
             transferPayloads: self,
             liveViews: NucleicLiveViewService(store: self))
+        // The node reads the host's condition through this and overlays it on every presence card.
+        delegates.hostConditions = hostConditions
+        // The sessions this Mac would move away: "Evacuate this Mac…" and the bulk hand-off.
+        delegates.evacuation = self
+        // Live project convergence: the checkouts this Mac holds, its file watcher, and the peer
+        // sessions it could stand by for. The node runs the follow loop and capture itself.
+        delegates.convergence = self
+        // The trace (C3): off unless opted in; when on, the node imports `nash_event`'s session rows
+        // once through this read-only source, and the table keeps its dual-writes.
+        configuration.traceEnabled = Self.hydrangeaTraceEnabled()
+        delegates.traceLegacySource = (database as? GRDBMetadataStore).map {
+            HydrangeaGRDBTraceLegacySource(store: $0, launchID: hydrashellEvents.launchID)
+        }
         let durabilityRuntimeFactory = HydrangeaDurabilityRuntimeFactory.live
         // A runner has no Keychain to escrow to and mints nothing: the keys it can read arrived
         // over the credential mesh, so the recover half of its seam reads the vault and the escrow
@@ -158,6 +290,9 @@ extension AppStore {
             preconditionFailure("Hydrangea node configuration rejected: \(error)")
         }
         hydrangeaNode = node
+        installHydrangeaTraceShellFeed(node.trace)
+        installHydrangeaTraceAgentFeed(node.trace)
+        installHydrangeaTraceHydration(node.trace)
         hydrangeaSettingsNodeStore = HydrangeaSettingsNodeStore(node: node)
         hydrangeaDurabilityPort = node.durabilityPort
         hydrangeaNodeEventsTask = Task { [weak self, events = node.events] in
@@ -264,6 +399,9 @@ extension AppStore {
                 break
             case .settingsChanged(let settings):
                 foldHydrangeaSettings(settings)
+            case .hostConditionChanged(let condition):
+                // The node owns the reading; the UI's synchronous power and battery reads mirror it.
+                HydrangeaLocalHostCondition.shared.update(condition)
             case .identityResolved(let hostID):
                 verifiedHydrangeaIdentityMemo.hostID = hostID
                 verifiedHydrangeaIdentityMemo.checked = true
@@ -271,6 +409,13 @@ extension AppStore {
                 // The memo is `@ObservationIgnored`, so no didSet sees this change of local id.
                 rememberLocalHostID()
                 projectionRebindLocalIfIdentityMoved()
+                // The activation port and the monitor need this Mac's device ID; install them
+                // when any project has opted in to automatic failover.
+                Task { [weak self] in await self?.applyHydrangeaAutomaticFailover() }
+            case .evacuation(let progress):
+                // The sheet subscribes to `evacuationEvents` itself; this is the feed and
+                // mesh-activity trail of the same run.
+                foldHydrangeaEvacuation(progress)
             }
         }
 
@@ -360,6 +505,33 @@ extension AppStore {
         hydrangeaSettings = snapshot
         hydrangeaFullStorageEnabled = snapshot.storageMode == .all
         hydrangeaSettingsChangedHook?(snapshot)
+    }
+}
+
+// MARK: - Automatic evacuation setting (platform plan B3)
+
+extension AppStore {
+    static let automaticEvacuationDefaultsKey = "nucleic.evacuation.auto"
+
+    /// R16's single `auto` switch is a per-Mac policy on the node (`Configuration.evacuation`),
+    /// not a project field, so the setting is global to this Mac. Off unless the user turned it on.
+    public static func automaticEvacuationSetting(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: automaticEvacuationDefaultsKey)
+    }
+
+    /// The node's evacuation policy at construction: the defaults with `auto` from the setting.
+    static func hydrangeaEvacuationPolicy(
+        defaults: UserDefaults = .standard
+    ) -> HydrangeaEvacuationPolicy {
+        HydrangeaEvacuationPolicy(auto: automaticEvacuationSetting(in: defaults))
+    }
+
+    public var automaticEvacuationEnabled: Bool { Self.automaticEvacuationSetting() }
+
+    /// Persists the choice, then applies it to the running node without touching its thresholds.
+    public func setAutomaticEvacuationEnabled(_ enabled: Bool) async {
+        UserDefaults.standard.set(enabled, forKey: Self.automaticEvacuationDefaultsKey)
+        await setAutomaticEvacuation(enabled)
     }
 }
 
@@ -1568,5 +1740,511 @@ struct HydrangeaAppStoreRevertMigrationPort: HydrangeaNodeRevertMigrationPort {
     ) async {
         await store?.applyPeerRevert(
             sessionID, throughSeq: throughSeq, revertEpoch: revertEpoch, from: deviceID)
+    }
+}
+
+// MARK: - Trace (C3, hydrangea/docs/HYDRANGEA_TRACE_C3_PLAN.md §3.7–3.8)
+
+extension AppStore {
+    /// Opt-in for the node trace (`defaults write … hydrangeaTraceEnabled -bool YES`). Off by default
+    /// until the trace has a viewer (A4) and its first consumer (B7).
+    static let hydrangeaTraceEnabledKey = "hydrangeaTraceEnabled"
+
+    static func hydrangeaTraceEnabled(_ defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: hydrangeaTraceEnabledKey)
+    }
+
+    /// Every session shell batch the log records also goes to the node's trace ingest, as the wire
+    /// events the runtime port carries. App-scoped origins (Build & Run) have no session trace.
+    func installHydrangeaTraceShellFeed(_ trace: HydrangeaNodeTrace) {
+        guard trace.configuration.enabled else { return }
+        hydrashellEvents.shellBatchObserver = { [trace] sessionID, calls, environment, at in
+            guard let observation = Self.hydrangeaTraceShellObservation(
+                sessionID: sessionID, calls: calls, environment: environment, at: at)
+            else { return }
+            trace.ingest([observation])
+        }
+    }
+
+    /// One shell batch as a trace observation; nil for an app-scoped origin or an empty batch.
+    nonisolated static func hydrangeaTraceShellObservation(
+        sessionID: SessionID, calls: [MCPApprovalServer.ShellReportCall],
+        environment: HydrashellEnvironment?, at: Date
+    ) -> HydrangeaTraceObservation? {
+        let batchEnvironment = environment ?? calls.first?.environment ?? .agent
+        guard batchEnvironment.kind != .app, !calls.isEmpty,
+            let reference = hydrangeaTraceEnvironment(batchEnvironment)
+        else { return nil }
+        let events = calls.map { call -> JSONValue in
+            var wire = call.wireEvent()
+            // The batch's environment is the one the ring files the call under; the decoder reads
+            // it from each event, so a call that did not carry its own gets the batch's.
+            if case .object(var fields) = wire, fields["environmentKind"] == nil {
+                let effective = call.environment ?? batchEnvironment
+                fields["environmentKind"] = .string(effective.kind.rawValue)
+                fields["environmentId"] = .string(effective.id)
+                fields["environmentLabel"] = .string(effective.label)
+                wire = .object(fields)
+            }
+            return wire
+        }
+        return .shell(
+            sessionID: sessionID, environment: reference, events: events,
+            atMs: hydrangeaTraceMs(at))
+    }
+
+    /// The shell's environment kinds as the trace spells them (the agent's own environment is its
+    /// container).
+    nonisolated static func hydrangeaTraceEnvironment(
+        _ environment: HydrashellEnvironment
+    ) -> HydrangeaTraceEnvironmentRef? {
+        switch environment.kind {
+        case .agent, .container: HydrangeaTraceEnvironmentRef(.container, id: environment.id)
+        case .linuxVM: HydrangeaTraceEnvironmentRef(.linuxVM, id: environment.id)
+        case .macVM: HydrangeaTraceEnvironmentRef(.macVM, id: environment.id)
+        case .host: HydrangeaTraceEnvironmentRef(.host, id: environment.id)
+        case .app: nil
+        }
+    }
+}
+
+/// `nash_event` as the trace import's legacy source: read-only, watermarked by row id.
+struct HydrangeaGRDBTraceLegacySource: HydrangeaTraceLegacyShellSource {
+    let store: GRDBMetadataStore
+    let launchID: String
+
+    func fingerprint() async throws -> String { store.hydrashellLegacyFingerprint() }
+
+    func maxRowID() async throws -> Int64 { try await store.hydrashellLegacyMaxRowID() }
+
+    func sessions() async throws -> [String] { try await store.hydrashellLegacySessionIDs() }
+
+    func rows(
+        session: String, afterRowID: Int64, limit: Int
+    ) async throws -> [HydrangeaTraceLegacyRow] {
+        try await store.hydrashellLegacyRows(
+            sessionID: session, afterRowID: afterRowID, limit: limit)
+    }
+}
+
+// MARK: - Trace: the viewer's read-only source (C3 A4)
+
+extension AppStore {
+    /// The node's trace as the trace viewer reads it; nil until the node has started.
+    public var traceViewerSource: (any TraceViewerSource)? {
+        hydrangeaNode.map { HydrangeaNodeTraceViewerSource(trace: $0.trace) }
+    }
+}
+
+/// ``TraceViewerSource`` over `node.trace`: read-only (N5), nothing here writes to the node.
+struct HydrangeaNodeTraceViewerSource: TraceViewerSource {
+    let trace: HydrangeaNodeTrace
+
+    var traceEnabled: Bool { trace.configuration.enabled }
+
+    func overview(sessionID: SessionID) async throws -> TraceViewerOverview {
+        do {
+            let overview = try await trace.overview(sessionID: sessionID)
+            return TraceViewerOverview(
+                steps: overview.steps, coverage: overview.coverage,
+                completeness: overview.completeness, eventCount: overview.eventCount,
+                gapCount: overview.gapCount, unreadableSegments: overview.unreadableSegments,
+                legacyImportComplete: overview.legacyImportComplete, live: overview.live)
+        } catch let HydrangeaTraceQueryError.keyMissing(project) {
+            throw TraceViewerSourceError.keyMissing(projectUUID: project.uuidString)
+        }
+    }
+
+    func query(_ query: HydrangeaTraceQuery) async throws -> HydrangeaTracePage {
+        do {
+            return try await trace.query(query)
+        } catch let HydrangeaTraceQueryError.keyMissing(project) {
+            throw TraceViewerSourceError.keyMissing(projectUUID: project.uuidString)
+        }
+    }
+
+    func liveEvents(sessionID: SessionID) async -> AsyncStream<[HydrangeaTraceEvent]> {
+        await trace.liveEvents(sessionID: sessionID)
+    }
+}
+
+// MARK: - Trace: agent events and the viewer's dual-read (C3 A1, A2)
+
+extension AppStore {
+    /// Every session controller's step-relevant agent events go to the node's trace ingest, through
+    /// the process-wide ``SessionTraceTap``. A nonisolated yield: nothing here waits on the node.
+    func installHydrangeaTraceAgentFeed(_ trace: HydrangeaNodeTrace) {
+        guard trace.configuration.enabled else { return }
+        SessionTraceTap.install { [trace] sessionID, signal, at in
+            trace.ingest([.agent(
+                sessionID: sessionID, signal: signal, atMs: Self.hydrangeaTraceMs(at))])
+        }
+    }
+
+    /// The Hydrashell Viewer reads the trace first and `nash_event` for what is not imported yet
+    /// (§3.8 dual-read). Installed only while the trace is on; with it off, `hydrate` reads the
+    /// durable store exactly as before.
+    func installHydrangeaTraceHydration(_ trace: HydrangeaNodeTrace) {
+        guard trace.configuration.enabled,
+            let fallback = database as? any HydrashellEventPersisting
+        else { return }
+        hydrashellEvents.hydrationSource = HydrangeaTraceHydrationStore(
+            fallback: fallback, trace: trace, launchStartMs: Self.hydrangeaTraceMs(now()))
+    }
+}
+
+/// Serves `hydrate(sessionID:)` from the node's trace for a session whose legacy rows are imported
+/// and verified (`legacyImportComplete`), and from the durable store otherwise. Writes and deletes
+/// pass through to the store, which keeps its dual-writes through the rollback window.
+///
+/// "Previous runs only": the trace holds this launch's rows too (they were ingested live), and the
+/// viewer's ring already has those, so only events observed before the app launched are served. A
+/// trace that cannot be read (no project key here) falls back to the store, whose rows are still
+/// there.
+struct HydrangeaTraceHydrationStore: HydrashellEventPersisting {
+    let fallback: any HydrashellEventPersisting
+    let trace: HydrangeaNodeTrace
+    /// Events at or after this time belong to the running launch.
+    let launchStartMs: UInt64
+
+    func saveHydrashellEvents(
+        _ records: [HydrashellEventRecord], retention: HydrashellRetention
+    ) async throws {
+        try await fallback.saveHydrashellEvents(records, retention: retention)
+    }
+
+    func deleteHydrashellEvents(sessionID: SessionID) async throws {
+        try await fallback.deleteHydrashellEvents(sessionID: sessionID)
+    }
+
+    func loadHydrashellEvents(
+        sessionID: SessionID, excludingLaunch: String, limit: Int
+    ) async throws -> [HydrashellEventRecord] {
+        guard let records = await traceRecords(sessionID: sessionID, limit: limit) else {
+            return try await fallback.loadHydrashellEvents(
+                sessionID: sessionID, excludingLaunch: excludingLaunch, limit: limit)
+        }
+        return records
+    }
+
+    func hydrashellEventTotals(
+        sessionID: SessionID, excludingLaunch: String
+    ) async throws -> [HydrashellEvent.Kind: Int] {
+        guard let records = await traceRecords(sessionID: sessionID, limit: .max) else {
+            return try await fallback.hydrashellEventTotals(
+                sessionID: sessionID, excludingLaunch: excludingLaunch)
+        }
+        return records.reduce(into: [:]) { totals, record in totals[record.kind, default: 0] += 1 }
+    }
+
+    /// The newest `limit` viewer rows before this launch, oldest first; nil when the trace is not
+    /// the source of truth for the session or cannot be read.
+    private func traceRecords(sessionID: SessionID, limit: Int) async -> [HydrashellEventRecord]? {
+        guard limit > 0, await trace.legacyImportComplete(sessionID: sessionID),
+            launchStartMs > 0
+        else { return limit > 0 ? nil : [] }
+        var rows: [HydrashellEventRecord] = []
+        var after: HydrangeaTraceCursor?
+        do {
+            while rows.count < limit {
+                let page = try await trace.query(HydrangeaTraceQuery(
+                    sessionID: sessionID, kinds: HydrangeaTraceHydration.viewerKinds,
+                    after: after, limit: HydrangeaTraceQuery.maxLimit, order: .descending,
+                    toMs: launchStartMs - 1))
+                rows += page.events.compactMap { HydrangeaTraceHydration.record(from: $0) }
+                guard let next = page.nextCursor else { break }
+                after = next
+            }
+        } catch {
+            return nil
+        }
+        return Array(rows.prefix(limit).reversed())
+    }
+}
+
+/// A trace event as the Hydrashell Viewer's row (the inverse of the legacy import): the same
+/// projection a live row goes through, so a restored row renders exactly as the live one did.
+/// Events the viewer has no row for (agent steps, environment changes, resolver answers, gaps other
+/// than a shell's dropped batch) are skipped.
+enum HydrangeaTraceHydration {
+    /// The body types a viewer row can come from, for the query's `kinds` filter.
+    static let viewerKinds: Set<String> = [
+        "shellCommand", "shellActivity", "processExec", "fileWrite", "networkConnect",
+        "credentialRead", "gap", "legacyKernel",
+    ]
+
+    static func record(from event: HydrangeaTraceEvent) -> HydrashellEventRecord? {
+        let environment = hydrashellEnvironment(event.attribution.environment)
+        let at = Date(timeIntervalSince1970: Double(event.atMs) / 1_000)
+        func row(_ kind: MCPApprovalServer.ShellReportCall.Kind, shellID: String) -> HydrashellEventRecord {
+            HydrashellEventRecord(
+                event: HydrashellEventLog.project(
+                    seq: 0, at: at, sessionID: event.sessionID, environment: environment,
+                    shellID: shellID, kind: kind),
+                launchID: "trace")
+        }
+        func gate(_ built: HydrangeaGateEvent) -> HydrashellEventRecord {
+            HydrashellEventRecord(
+                event: HydrashellEventLog.projectKernelGate(
+                    seq: 0, sessionID: event.sessionID, gate: built),
+                launchID: "trace")
+        }
+        func preview(_ payload: HydrangeaTracePayload?) -> (bytes: Int, truncated: Bool, hash: String, b64: String) {
+            (payload?.bytes ?? 0, payload?.truncated ?? false, payload?.hash ?? "",
+             payload?.preview.map { Data($0.utf8).base64EncodedString() } ?? "")
+        }
+
+        switch event.body {
+        case .shellCommand(let command):
+            return row(
+                .exec(
+                    argv: command.argv, cwd: command.cwd, exitCode: command.exitCode ?? 0,
+                    durationMs: command.durationMs,
+                    pipeline: command.pipeline.map {
+                        HydrashellPipelineSlot(id: $0.id, index: $0.index, length: $0.length)
+                    }),
+                shellID: command.shellID)
+        case .shellActivity(let activity):
+            guard let known = activity.activity.known else { return nil }
+            let p = preview(activity.payload)
+            switch known {
+            case .cd:
+                guard let from = activity.from, let to = activity.to else { return nil }
+                return row(.cd(from: from, to: to), shellID: activity.shellID)
+            case .export:
+                guard let op = activity.op, let names = activity.names else { return nil }
+                return row(.export(op: op, names: names), shellID: activity.shellID)
+            case .redirect:
+                guard let op = activity.op, let fd = activity.fd else { return nil }
+                return row(
+                    .redirect(
+                        op: op, fd: fd, target: activity.target, bytes: p.bytes,
+                        truncated: p.truncated, hash: p.hash, previewB64: p.b64),
+                    shellID: activity.shellID)
+            case .substitution:
+                return row(
+                    .cmdsub(bytes: p.bytes, truncated: p.truncated, hash: p.hash, previewB64: p.b64),
+                    shellID: activity.shellID)
+            case .pipe:
+                guard let id = activity.pipelineID, let from = activity.fromIndex,
+                    let to = activity.toIndex
+                else { return nil }
+                return row(
+                    .pipe(
+                        pipelineID: id, fromIndex: from, toIndex: to,
+                        fromText: activity.fromText ?? "", toText: activity.toText ?? "",
+                        bytes: p.bytes, truncated: p.truncated, hash: p.hash, previewB64: p.b64),
+                    shellID: activity.shellID)
+            case .fallback:
+                guard let reason = activity.reason, let input = activity.input else { return nil }
+                return row(.fallback(reason: reason, input: input), shellID: activity.shellID)
+            case .policy:
+                guard let lever = activity.lever, let value = activity.value,
+                    let action = activity.action, let note = activity.note
+                else { return nil }
+                return row(
+                    .policy(lever: lever, value: value, action: action, note: note),
+                    shellID: activity.shellID)
+            }
+        case .gap(let gap):
+            guard gap.reason == .shellDropped else { return nil }
+            return row(.dropped(count: Int(gap.count ?? 0)), shellID: "")
+        case .processExec(let exec):
+            return gate(gateEvent(
+                event, kind: .exec, target: exec.path, command: exec.comm, pid: exec.pid))
+        case .fileWrite(let write):
+            guard write.op.known != .redirect else { return nil }  // a shell redirect, not a kernel write
+            return gate(gateEvent(
+                event, kind: .write, target: write.path, writeOperation: writeOperation(write.op)))
+        case .networkConnect(let connect):
+            return gate(gateEvent(
+                event, kind: .connect, target: connectTarget(connect),
+                port: connect.port.map { UInt32($0) }))
+        case .credentialRead(let read):
+            return gate(gateEvent(event, kind: .credentialRead, target: read.path ?? read.label ?? ""))
+        case .unknown(let type, let raw) where type == "legacyKernel":
+            guard let kindText = raw["gate"]?.stringValue,
+                let target = raw["target"]?.stringValue
+            else { return nil }
+            return gate(gateEvent(
+                event, kind: HydrangeaGateEvent.Kind(rawValue: kindText) ?? .unknown, target: target,
+                command: raw["command"]?.stringValue))
+        default:
+            return nil
+        }
+    }
+
+    private static func gateEvent(
+        _ event: HydrangeaTraceEvent, kind: HydrangeaGateEvent.Kind, target: String,
+        command: String? = nil, pid: UInt32? = nil,
+        writeOperation: HydrangeaGateEvent.WriteOperation? = nil, port: UInt32? = nil
+    ) -> HydrangeaGateEvent {
+        let container = event.attribution.environment.id
+        let verdict = event.attribution.verdict.flatMap { HydrangeaGateEvent.Verdict(rawValue: $0.rawValue) }
+            ?? .observed
+        return HydrangeaGateEvent(
+            containerID: container.hasPrefix("container:") ? String(container.dropFirst(10)) : container,
+            sessionID: event.sessionID, kind: kind, target: target, verdict: verdict,
+            timestamp: Date(timeIntervalSince1970: Double(event.atMs) / 1_000),
+            seq: event.attribution.sourceSeq ?? event.seq,
+            pid: pid ?? event.attribution.process?.pid ?? 0,
+            command: command ?? event.attribution.process?.comm ?? "",
+            writeOperation: writeOperation, port: port)
+    }
+
+    private static func writeOperation(
+        _ op: HydrangeaTraceOpen<HydrangeaTraceFileWrite.Op>
+    ) -> HydrangeaGateEvent.WriteOperation? {
+        switch op.known {
+        case .openForWrite?: .openForWrite
+        case .truncate?: .truncate
+        case .create?: .create
+        case .unlink?: .unlink
+        case .rmdir?: .rmdir
+        case .symlink?: .symlink
+        case .link?: .link
+        case .rename?: .rename
+        default: nil
+        }
+    }
+
+    /// The gate's own spelling of a connect target (`tcp4 1.2.3.4:443`, `tcp6 [::1]:80`, `unix`).
+    private static func connectTarget(_ connect: HydrangeaTraceNetworkConnect) -> String {
+        let family = connect.family.rawValue
+        guard let address = connect.address else { return family }
+        let host = connect.family.known == .tcp6 ? "[\(address)]" : address
+        return connect.port.map { "\(family) \(host):\($0)" } ?? "\(family) \(host)"
+    }
+
+    /// The viewer's environment for a trace one: the ids the live feed files rows under.
+    static func hydrashellEnvironment(_ ref: HydrangeaTraceEnvironmentRef) -> HydrashellEnvironment {
+        let id = ref.id
+        if id == HydrashellEnvironment.agent.id { return .agent }
+        if id == HydrashellEnvironment.host.id { return .host }
+        for (prefix, make) in [
+            ("mac-vm:", HydrashellEnvironment.macVM(name:)),
+            ("linux-vm:", HydrashellEnvironment.linuxVM(name:)),
+            ("container:", HydrashellEnvironment.container(name:)),
+        ] where id.hasPrefix(prefix) {
+            return make(String(id.dropFirst(prefix.count)))
+        }
+        switch ref.kind.known {
+        case .linuxVM?: return .linuxVM(name: id)
+        case .macVM?: return .macVM(name: id)
+        case .host?: return .host
+        default: return .container(name: id)
+        }
+    }
+}
+
+// MARK: - Re-run or ask after a takeover (platform plan B7)
+
+// The resuscitator decides, once a takeover is active here, whether the step the previous host
+// was in may be re-run (`HydrangeaRedoPolicy`, owner decision 2026-10-08): yes unless the trace
+// shows network reach, a write outside the worktree or a credential read, and never without a
+// trace that can vouch for the step. It finds this conformance on its transfer payload delegate.
+//
+// - **Re-run** goes through A5's step resume, the path a step handoff continues on: the lane's
+//   accepted checkpoint, localized for where the native file now lives, into
+//   `SessionController.resumeAfterHandoff`. A note in the chat says so; a checkpoint the backend
+//   refuses leaves the chat waiting for the user, with the refusal noted.
+// - **Ask** lists the chat in `pendingResuscitationRedos` (Settings ▸ Remote ▸ Interrupted
+//   steps), notes the reasons in the chat and plays the `.blocked` cue. Nothing runs until the
+//   user answers `answerResuscitationRedo`.
+
+extension AppStore: HydrangeaResuscitationRedoDelegate {
+    public func resuscitationRedoEvaluator() async -> HydrangeaRedoEvaluator? {
+        await hydrangeaNode?.redoEvaluator()
+    }
+
+    public func resuscitatedSessionRedo(_ redo: HydrangeaResuscitationRedo) async {
+        let step = redo.decision.steps.first?.step ?? redo.checkpoint.stepIndex + 1
+        let peer = meshHostLabel(redo.ownerDeviceID)
+        switch redo.decision.action {
+        case .rerun:
+            meshDiag(.transfer,
+                "resuscitate: \(redo.sessionID.short) re-running step \(step) from \(peer)'s checkpoint",
+                detail: "the trace shows no network reach and no write outside the worktree")
+            await rerunResuscitatedStep(
+                redo.sessionID, from: redo.checkpoint,
+                nativeTranscriptPath: redo.nativeTranscriptPath,
+                note: "This chat moved here from \(peer), which stopped in the middle of step "
+                    + "\(step). Its trace shows no network access and no writes outside the "
+                    + "worktree, so step \(step) is being re-run.")
+        case .ask:
+            guard let controller = await remoteController(for: redo.sessionID) else { return }
+            let reasons = ResuscitationRedoPrompt.describe(redo.decision.reasons)
+            meshDiag(.transfer, level: .warning,
+                "resuscitate: \(redo.sessionID.short) step \(step) not re-run — \(reasons); waiting for you",
+                detail: redo.decision.reasons.map(\.rawValue).joined(separator: ","))
+            await controller.note(
+                "This chat moved here from \(peer), which stopped in the middle of step \(step). "
+                    + "It was not re-run because \(reasons). Choose Re-run or Resume without "
+                    + "re-running in Settings ▸ Remote ▸ Interrupted steps, or send a message to "
+                    + "carry on.",
+                icon: "questionmark.circle")
+            let session = await controller.snapshot.session
+            pendingResuscitationRedos.removeAll { $0.sessionID == redo.sessionID }
+            pendingResuscitationRedos.append(ResuscitationRedoPrompt(
+                sessionID: redo.sessionID, title: session.title,
+                previousOwnerDeviceID: redo.ownerDeviceID, step: step,
+                reasons: redo.decision.reasons, checkpoint: redo.checkpoint,
+                nativeTranscriptPath: redo.nativeTranscriptPath, askedAtSeq: session.lastSeq,
+                askedAt: now()))
+            chatStatusSoundHook?(.blocked)
+        }
+    }
+
+    /// The user's answer to a takeover's question: re-run the interrupted step from the previous
+    /// host's checkpoint, or leave the chat as it is. A chat that moved on since it asked (the
+    /// user sent a message) is not re-run from the old checkpoint.
+    public func answerResuscitationRedo(_ sessionID: SessionID, rerun: Bool) async {
+        guard let index = pendingResuscitationRedos.firstIndex(where: { $0.sessionID == sessionID })
+        else { return }
+        let prompt = pendingResuscitationRedos.remove(at: index)
+        guard let controller = await remoteController(for: sessionID) else { return }
+        guard rerun else {
+            await controller.note(
+                "Resumed without re-running step \(prompt.step). Send a message to carry on.",
+                icon: "pause.circle")
+            return
+        }
+        let snapshot = await controller.snapshot
+        if let asked = prompt.askedAtSeq, snapshot.session.lastSeq != asked || !snapshot.isBetweenTurns {
+            await controller.note(
+                "Step \(prompt.step) was not re-run: the chat has moved on since it was interrupted.",
+                icon: "exclamationmark.triangle")
+            return
+        }
+        await rerunResuscitatedStep(
+            sessionID, from: prompt.checkpoint, nativeTranscriptPath: prompt.nativeTranscriptPath,
+            note: "Re-running step \(prompt.step), as you chose.")
+    }
+
+    /// A5's step resume from a takeover's checkpoint. The run starts on its own task so the
+    /// resuscitation (or the user's click) does not wait on the agent's spawn.
+    private func rerunResuscitatedStep(
+        _ sessionID: SessionID, from checkpoint: AgentStepCheckpoint,
+        nativeTranscriptPath: String?, note: String
+    ) async {
+        guard let controller = await remoteController(for: sessionID) else { return }
+        await controller.note(note, icon: "arrow.clockwise.circle")
+        let localized = Self.localized(checkpoint, nativeTranscriptPath: nativeTranscriptPath)
+        Task { [weak self] in
+            guard let refusal = await controller.resumeAfterHandoff(at: localized) else { return }
+            await self?.noteResuscitationRerunRefused(
+                sessionID, step: checkpoint.stepIndex + 1, controller: controller, refusal: refusal)
+        }
+    }
+
+    private func noteResuscitationRerunRefused(
+        _ sessionID: SessionID, step: Int, controller: SessionController, refusal: any Error
+    ) async {
+        let why = (refusal as? LocalizedError)?.errorDescription ?? String(describing: refusal)
+        meshDiag(.transfer, level: .warning,
+            "resuscitate: \(sessionID.short) step \(step) could not be re-run — \(why)")
+        await controller.note(
+            "Step \(step) could not be re-run here (\(why)). Send a message to carry on.",
+            icon: "exclamationmark.triangle")
     }
 }

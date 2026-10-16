@@ -2799,6 +2799,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let title: String
     }
     private var transferSourceLeaseContexts: [UUID: TransferSourceLeaseContext] = [:]
+    /// The controller a live source lease detached, for the step-handoff pause (B2,
+    /// `AppStore+Transfer.swift`); nil once the lease is released.
+    func transferLeaseController(_ leaseID: UUID) -> SessionController? {
+        transferSourceLeaseContexts[leaseID]?.controller
+    }
     /// The session fence generation of each local row, mirrored from the store so a summary can
     /// carry the stamp without a read. A row missing here is at the baseline (AGENT_RESUSCITATION
     /// §4.3: new rows start at 1).
@@ -2810,6 +2815,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public private(set) var resuscitationCandidates: [SessionID: HydrangeaResuscitationCandidate]?
     /// Asks the relay whether a peer still holds its own room. Replaceable for tests.
     var relayPresenceProbe = HydrangeaRelayPresenceProbe(clock: .continuous)
+    /// Whether the node's automatic failover monitor has been installed with the app's activation
+    /// port (`applyHydrangeaAutomaticFailover`); it installs the first time a project opts in.
+    @ObservationIgnored var hydrangeaAutomaticFailoverInstalled = false
     /// Synchronous main-actor projection of the selected claim authority. This is the safety read
     /// for app guards; node events are only a redundant observable mirror.
     private var transferClaimSnapshot = HydrangeaTransferClaimSnapshot(
@@ -2838,6 +2846,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// the source vanished before commit. The UI offers each an "Activate anyway" / "Discard".
     /// Populated by `recoverInterruptedTransfers`; cleared as the user resolves each.
     public private(set) var pendingArrivedTransfers: [ArrivedTransferPrompt] = []
+    /// Takeovers whose interrupted step the trace would not let this Mac re-run unasked (B7): each
+    /// waits for the owner's "Re-run" / "Resume without re-running". See `AppStore+HydrangeaNode`.
+    public internal(set) var pendingResuscitationRedos: [ResuscitationRedoPrompt] = []
     /// Sessions currently blocked in the `LockManager` queue, so the UI can show a "waiting"
     /// indicator on the blocked chat (LOCKING §4). Driven by `arbitrate` + `reconcileLocks`.
     /// Folded mesh-wide in `AppStore+Projection.swift`, so a peer's blocked chat shows its
@@ -4055,6 +4066,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             CodexAuthFile.currentSubscriptionPlanType()
         },
         now: @escaping @Sendable () -> Date = { Date() },
+        // The host the backend factory also captures, so the store and its backends share one set of
+        // adapters (`makeRuntimeHost` with the factory's approval-server registry). Absent (tests),
+        // the store composes its own.
+        runtimeHost: NucleicRuntimeHost? = nil,
         backendFactory: @escaping BackendFactory
     ) {
         // SDK git (snapshots, transfer, materialization) finds `git` the way the app's own runner
@@ -4140,10 +4155,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         self.grokCredentialBroker = grokCredentialBroker
         self.macVMManager = macVMManager
         self.conflictCoordinator = conflictCoordinator
-        self.runtimeHost = Self.makeRuntimeHost(
+        self.runtimeHost = runtimeHost ?? Self.makeRuntimeHost(
             containerManager: containerManager, claudeCredentialBroker: claudeCredentialBroker,
             codexSubscriptionPlanProvider: codexSubscriptionPlanProvider,
-            conflictCoordinator: conflictCoordinator)
+            conflictCoordinator: conflictCoordinator, macVMManager: macVMManager)
         self.githubService = githubService
         self.obsidianManager = obsidianManager
         self.obsidianProjectOverrides = obsidianProjectOverrides
@@ -4646,8 +4661,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
         // Teach the VM engine which chats' VMs are reclaimable when the concurrent-VM ceiling is hit,
         // so a fan-out of agents evicts a stalest *done* chat's VM (or queues) instead of failing a
-        // boot. Installed before any maintenance/commands can boot a VM (it's an O(1) closure set).
-        await macVMManager?.setEvictionPolicy { [weak self] occupying in
+        // boot. Bound on the manager's workspace-host delegate (C1 D5) before any maintenance/commands
+        // can boot a VM (an O(1) closure set); the manager hands it to the engine before its next boot.
+        macVMManager?.workspaceHostDelegate?.bindEvictionRanking { [weak self] occupying in
             await self?.evictableVMsRanked(among: occupying) ?? []
         }
         // Keep this host's environment profile current on its presence card as VM slots fill
@@ -8871,9 +8887,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         await mergeQueue.setIntegrator { [weak self] request in
             await self?.performShip(request) ?? .failed("app store gone")
         }
+        // The kernel gate's lock-event wiring is the workspace host's (C1 D6), over the coordinator
+        // the container manager's engine binds execs through.
+        let gateLockEvent = NucleicWorkspaceHost.gateLockEventHandler(hydrangeaGateCoordinator)
         await lockManager.setLockEventHandler { [weak self] sid, event in
-            await self?.recordLockEvent(sid, event)
-            await self?.hydrangeaGateLockStateChanged(sid, event)
+            guard let self else { return }
+            await self.recordLockEvent(sid, event)
+            await gateLockEvent(sid, event)
         }
         // Reap dead waiters (LOCKING invariant 7): a queued session whose chat has been deleted,
         // gone terminal, or been archived can never consume a grant — granting it would strand
@@ -24394,6 +24414,21 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         return inputs
     }
 
+    /// The live controller's native resume file and backend session for `id`, for the standby
+    /// lane that streams it (B5 §3.5; `nativeTranscript(_:)` in AppStore+ProjectConvergence).
+    /// Nil for a session with no live controller, one mid-transfer, or one whose backend has no
+    /// file this Mac can locate.
+    func hydrangeaLaneNativeTranscript(
+        _ id: SessionID
+    ) async -> (url: URL, backendSessionID: String)? {
+        guard let controller = controllers[id], !sessionIsTransferClaimed(id),
+            let url = await controller.nativeTranscriptURL(),
+            let backendSessionID = await controller.session.backendSessionID,
+            !backendSessionID.isEmpty, controllers[id] === controller
+        else { return nil }
+        return (url, backendSessionID)
+    }
+
     func hydrangeaDurabilityProjectInputs() -> [HydrangeaService.ProjectInput] {
         projects
             .filter { $0.archivedAt == nil }
@@ -25083,7 +25118,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             parentRef: session.parentRef,
             appFacets: NucleicFacetCodec.setting(
                 nucleicSessionFacet(for: session), namespace: NucleicFacetNamespace.session),
-            ownership: publishedOwnership(for: session))
+            ownership: publishedOwnership(for: session),
+            // B5 §5.2: the owner names its standby, B6's per-session election (the Standby Mac
+            // pinning it); nil (not encoded) without one.
+            standbyDeviceID: publishedStandbyDeviceID(for: session))
     }
 
     /// The status a *published* summary carries. A worker parked on Orchestra's concurrency slot
@@ -26391,7 +26429,9 @@ extension AppStore: SyncHostBridge {
             hasBranch: session.branch != nil,
             hasBaseSHA: session.baseSHA != nil,
             isNested: session.parentSessionID != nil,
-            isParentOfLiveChild: isParent)
+            isParentOfLiveChild: isParent,
+            supportsStepBoundaries: await controller.supportsStepBoundaries,
+            stepHandoffRequested: request.stepHandoff)
         if let reason = TransferClassifier.sourceReject(facts) {
             return await rejected(reason)
         }
@@ -26720,16 +26760,30 @@ extension AppStore: SyncHostBridge {
         guard let localDeviceID = hydrangeaOwnerDeviceIDProvider.value(),
               let node = hydrangeaNode
         else { throw HydrangeaResuscitationError.noCodeSource }
+        let resuscitator = makeHydrangeaResuscitator(localDeviceID: localDeviceID, node: node)
+        meshDiag(.transfer,
+            "resuscitate: \"\(candidate.summary.title)\" from \(meshHostLabel(candidate.ownerDeviceID))")
+        _ = try await resuscitator.resuscitate(candidate)
+        // It runs here now, so it is no longer a peer session this Mac could rebuild.
+        var removal = HydrangeaResuscitationLedger.Changes()
+        removal.removals = [id]
+        if (try? await database.applyResuscitationCandidateChanges(removal)) != nil {
+            resuscitationCandidates?[id] = nil
+        }
+        meshDiag(.transfer,
+            "resuscitate: \"\(candidate.summary.title)\" is running here, generation \(candidate.ownership.generation + 1)")
+    }
+
+    /// The reconstruction ports a resuscitation runs on, shared by the manual Resuscitate and the
+    /// node's automatic failover monitor so both rebuild a session identically.
+    func makeHydrangeaResuscitator(
+        localDeviceID: String, node: HydrangeaNode
+    ) -> HydrangeaSessionResuscitator {
         let mirror = mirrorStore
         let defaultBranches = Dictionary(
             projects.map { ($0.rootPath, $0.defaultBranch.value) },
             uniquingKeysWith: { first, _ in first })
-        let resuscitator = HydrangeaSessionResuscitator(
-            localDeviceID: localDeviceID,
-            persistence: SessionMetadataTransferPersistence(database),
-            ownership: SessionMetadataOwnershipPersistence(database, localDeviceID: localDeviceID),
-            delegate: self,
-            environment: HydrangeaResuscitationEnvironment(
+        var environment = HydrangeaResuscitationEnvironment(
                 confirmOwnerGone: { [weak self] deviceID in
                     await self?.confirmOwnerGone(deviceID)
                         ?? .unreachable("this Mac's store is gone")
@@ -26742,10 +26796,16 @@ extension AppStore: SyncHostBridge {
                     UUID(uuidString: projectID.rawValue)
                         ?? HydrangeaService.derivedUUID(fromLegacyID: projectID.rawValue)
                 },
-                restoreWorktree: { root, projectUUID, sessionID, worktree in
-                    try await node.rebuildDurabilitySession(
-                        sessionID: sessionID.rawValue, projectUUID: projectUUID,
-                        repoPath: root.path, worktreePath: worktree.path, progress: { _ in })
+                restoreWorktree: { [weak self] root, projectUUID, sessionID, worktree in
+                    // Shards; the resuscitator tried the standby lane first (B6).
+                    guard let self else {
+                        return try await node.rebuildDurabilitySession(
+                            sessionID: sessionID.rawValue, projectUUID: projectUUID,
+                            repoPath: root.path, worktreePath: worktree.path, progress: { _ in })
+                    }
+                    return try await self.restoreResuscitatedWorktree(
+                        node: node, root: root, projectUUID: projectUUID, sessionID: sessionID,
+                        worktree: worktree)
                 },
                 restoreFromRemote: { root, branch, worktree in
                     // Decision 3's fallback: committed and pushed work only. `-b` refuses rather
@@ -26767,18 +26827,22 @@ extension AppStore: SyncHostBridge {
                     try await node.restoreDurabilityNativeTranscript(
                         sessionID: sessionID.rawValue, projectUUID: projectUUID, to: file)
                 },
-                now: now))
-        meshDiag(.transfer,
-            "resuscitate: \"\(candidate.summary.title)\" from \(meshHostLabel(candidate.ownerDeviceID))")
-        _ = try await resuscitator.resuscitate(candidate)
-        // It runs here now, so it is no longer a peer session this Mac could rebuild.
-        var removal = HydrangeaResuscitationLedger.Changes()
-        removal.removals = [id]
-        if (try? await database.applyResuscitationCandidateChanges(removal)) != nil {
-            resuscitationCandidates?[id] = nil
+                now: now)
+        // B6's `.lane` code source: this Mac's standby lane, adopted in place, with the native
+        // file from its verified copy; the resuscitator commits or puts back the adoption.
+        environment.restoreFromLane = { [weak self] request in
+            await self?.restoreResuscitatedLane(node: node, request: request)
         }
-        meshDiag(.transfer,
-            "resuscitate: \"\(candidate.summary.title)\" is running here, generation \(candidate.ownership.generation + 1)")
+        environment.finishLanePromotion = { sessionID, committed in
+            await node.finishSessionLanePromotion(sessionID, committed: committed)
+        }
+        let resuscitator = HydrangeaSessionResuscitator(
+            localDeviceID: localDeviceID,
+            persistence: SessionMetadataTransferPersistence(database),
+            ownership: SessionMetadataOwnershipPersistence(database, localDeviceID: localDeviceID),
+            delegate: self,
+            environment: environment)
+        return resuscitator
     }
 
     /// Whether `deviceID` is gone (AGENT_RESUSCITATION §6.1): this Mac has no live connection to
@@ -26855,58 +26919,22 @@ extension AppStore: SyncHostBridge {
         }
     }
 
-    /// The sessions eligible to hand off to a peer Mac right now (mesh P5 bulk hand-off): live,
-    /// non-archived, quiescent, standalone (not a nested child or a parent of a live child), and not
-    /// already moving. Repo-shape rejects (shallow/LFS/…) are only known after a git probe, so a
-    /// listed session can still fail at move time — surfaced in the batch's rollup.
-    public func transferableSessions() async -> [SessionSummary] {
-        var out: [SessionSummary] = []
+    /// The live, non-archived sessions this Mac could evacuate (B1), each with its project and
+    /// whether a live child depends on it. Sessions already claimed by a transfer are left out.
+    /// `AppStore+Evacuation.swift` builds the node's candidates from these and rebuilds the bulk
+    /// hand-off (`transferableSessions`, `moveSessionsToPeer`) on the evacuation path; this
+    /// bridge exists only because the controller table and the claim check are private here.
+    func evacuationSessionFacts() async -> [EvacuationSessionFacts] {
+        var out: [EvacuationSessionFacts] = []
         for (id, controller) in controllers where !sessionIsTransferClaimed(id) {
             let session = await controller.snapshot.session
             guard !session.archived, let project = projectsByID[session.projectID] else { continue }
-            let isParent = await isParentOfLiveChild(id)
-            let facts = TransferSourceEligibilityFacts(
-                hasTurnInFlight: session.status.hasTurnInFlight,
-                nvrsionActive: project.nvrsionActive,
-                hasWorktree: session.worktreePath != nil,
-                hasBranch: session.branch != nil,
-                hasBaseSHA: session.baseSHA != nil,
-                isNested: session.parentSessionID != nil,
-                isParentOfLiveChild: isParent)
-            if TransferClassifier.sourceReject(facts) == nil {
-                out.append(SessionSummary(session, pendingApprovalCount: 0))
-            }
+            out.append(EvacuationSessionFacts(
+                session: session, project: project,
+                isParentOfLiveChild: await isParentOfLiveChild(id),
+                supportsStepBoundaries: await controller.supportsStepBoundaries))
         }
-        return out.sorted { $0.updatedAt > $1.updatedAt }
-    }
-
-    /// Hand several sessions off to one peer Mac in sequence (mesh P5). Each rides the single-session
-    /// path; failures are aggregated into one `lastError` rollup rather than a burst of alerts.
-    /// Sequential so the per-peer transfer channel is never opened concurrently. Returns the counts.
-    @discardableResult
-    public func moveSessionsToPeer(
-        _ ids: [SessionID], to peerDeviceID: String, label: String
-    ) async -> (moved: Int, failed: Int) {
-        var moved = 0, failed = 0
-        var firstFailure: String?
-        for id in ids {
-            do {
-                try await moveSession(id, to: peerDeviceID)
-                moved += 1
-            } catch SessionTransferError.committedButUnconfirmed {
-                moved += 1   // durably moved; only the ack is missing (recovery finishes it)
-            } catch {
-                failed += 1
-                if firstFailure == nil { firstFailure = Self.transferErrorMessage(error, label: label) }
-            }
-        }
-        if failed > 0 {
-            let total = moved + failed
-            lastError = moved == 0
-                ? "Couldn't hand off to \(label). \(firstFailure ?? "")"
-                : "Handed \(moved) of \(total) off to \(label). \(firstFailure ?? "")"
-        }
-        return (moved, failed)
+        return out
     }
 
     /// Whether any live session has `id` as its parent (a stack member can't move alone).
@@ -29132,7 +29160,11 @@ extension AppStore: SyncHostBridge {
     /// The tier-independent half of `MeshDispatchScorer.rank`'s eligibility (§3.1), mirrored here
     /// only to *explain* an empty ranking. It is never a prefilter: `rank` sees every candidate and
     /// makes the decision; this reads the same fields afterwards to say which half failed.
-    private func meshDispatchCandidateIsEligible(
+    ///
+    /// The three evacuation gates (B1: departing, low battery, strained) repeat `commonMisses`
+    /// over the presence's public fields. A card that carries none of those fields, from a peer
+    /// older than B1, fails none of them, exactly as in the scorer.
+    func meshDispatchCandidateIsEligible(
         _ candidate: MeshDispatchScorer.Candidate
     ) -> Bool {
         guard candidate.hostID != castOriginID, candidate.live,
@@ -29144,6 +29176,12 @@ extension AppStore: SyncHostBridge {
         else { return false }
         if let cap = candidate.presence.maxConcurrent,
            candidate.presence.activeSessionCount >= cap { return false }
+        if candidate.presence.departing != nil { return false }
+        if candidate.presence.powerSource == .battery,
+           candidate.presence.batteryBucket?.isLow ?? false { return false }
+        if candidate.presence.hostStrain.contains(where: HydrangeaHostStrain.known.contains) {
+            return false
+        }
         return true
     }
 

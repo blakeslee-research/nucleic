@@ -50,7 +50,11 @@ public final class SessionHydrangeaCopy: @unchecked Sendable {
     }
 
     public static func prepare(
-        lease: TransferSourceLease, repository: any HydrangeaTransferRepository
+        lease: TransferSourceLease, repository: any HydrangeaTransferRepository,
+        evacuation: HydrangeaEvacuationContext? = nil,
+        stepCheckpoint: AgentStepCheckpoint? = nil,
+        extraPayloads: [TransferBackendPayloadSource] = [],
+        traceHead: HydrangeaHead? = nil
     ) throws -> SessionHydrangeaCopy {
         let stagingDir = lease.stagingRoot.appendingPathComponent(lease.transferID, isDirectory: true)
         try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
@@ -63,7 +67,12 @@ public final class SessionHydrangeaCopy: @unchecked Sendable {
 
         var descriptors: [TransferBackendPayloadDescriptor] = []
         var restoresBackendSession = false
-        for source in lease.payloads.backendPayloads.sorted(by: { $0.itemID < $1.itemID }) {
+        // A step handoff's extra payloads (B2) ride beside the lease's inventory; an item ID
+        // already in the inventory keeps the inventory's copy.
+        let inventoryIDs = Set(lease.payloads.backendPayloads.map(\.itemID))
+        let sources = lease.payloads.backendPayloads
+            + extraPayloads.filter { !inventoryIDs.contains($0.itemID) }
+        for source in sources.sorted(by: { $0.itemID < $1.itemID }) {
             guard SessionTransferImporter.isSafeOpaqueItemID(source.itemID),
                   source.payloadVersion > 0, source.metadata.count <= 64 * 1024,
                   FileManager.default.fileExists(atPath: source.sourceURL.path)
@@ -94,7 +103,8 @@ public final class SessionHydrangeaCopy: @unchecked Sendable {
             transferID: lease.transferID, record: record, project: lease.project,
             transcriptHeaderVersion: lease.payloads.transcript.headerVersion,
             availableBaseSHAs: lease.worktree.availableBaseSHAs,
-            knownItems: [transcript.legacyDescriptor], backendPayloadItems: descriptors)
+            knownItems: [transcript.legacyDescriptor], backendPayloadItems: descriptors,
+            evacuation: evacuation, stepCheckpoint: stepCheckpoint, traceHead: traceHead)
         return SessionHydrangeaCopy(
             lease: lease, offer: offer, stagingDir: stagingDir,
             stagedItems: items, repository: repository)

@@ -60,6 +60,21 @@ public struct SyncAppMessagePeer: Sendable, Equatable {
     }
 }
 
+/// The authenticated device behind a lane verb (B5 §4.1), as the connection proved it.
+public struct SyncLanePeer: Sendable, Equatable {
+    public let deviceID: String
+    public let grantedScope: DeviceScope
+    /// Whether the connection rides the relay. A lane server never streams over it; the
+    /// connection refuses such verbs before the bridge sees them, and the bridge may check again.
+    public let isRelay: Bool
+
+    public init(deviceID: String, grantedScope: DeviceScope, isRelay: Bool = false) {
+        self.deviceID = deviceID
+        self.grantedScope = grantedScope
+        self.isRelay = isRelay
+    }
+}
+
 /// The authority seam between the sync server and the running host (RUNTIME §1; the phone is
 /// "another renderer of the same authority"). `SyncHost` depends only on this, so it's
 /// testable with a fake and the real `AppStore` conformance stays thin.
@@ -464,6 +479,32 @@ public protocol SyncHostBridge: Sendable {
     /// result as `HostMsg.settings` so every device converges. Defaulted no-op so bridges that
     /// don't sync settings keep compiling — they just shouldn't advertise `canSyncSettings`.
     func updateSyncedSettings(_ settings: SyncedSettings) async
+
+    /// A follower attached to, re-attached to, or stopped a lane this host writes
+    /// (`ClientMsg.laneFollow`, hydrangea/docs/HYDRANGEA_CONVERGENCE_B5_PLAN.md §4.1). The
+    /// connection has already refused relay paths and checked scope; the bridge decides whether
+    /// `peer` may follow this subject, then streams frames through `sink` in order. `sink` returns
+    /// false once the connection is gone, and the bridge must then stop. Defaulted: a host without
+    /// a lane server answers `end: notDesignated`.
+    func laneFollow(
+        _ request: LaneFollowRequest, from peer: SyncLanePeer,
+        sink: @escaping @Sendable (LaneFrame) async -> Bool
+    ) async
+    /// A follower's applied cursor and missing chunks (`ClientMsg.laneAck`). Defaulted no-op.
+    func laneAck(_ ack: LaneAck, from peer: SyncLanePeer) async
+}
+
+extension SyncHostBridge {
+    public func laneFollow(
+        _ request: LaneFollowRequest, from peer: SyncLanePeer,
+        sink: @escaping @Sendable (LaneFrame) async -> Bool
+    ) async {
+        guard !request.stop else { return }
+        _ = await sink(LaneFrame(
+            subject: request.subject, epoch: 0, frameSeq: 0,
+            end: LaneEnd(reason: .notDesignated)))
+    }
+    public func laneAck(_ ack: LaneAck, from peer: SyncLanePeer) async {}
 }
 
 extension SyncHostBridge {

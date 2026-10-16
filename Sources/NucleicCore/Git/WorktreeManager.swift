@@ -1530,6 +1530,14 @@ public actor GitWorktreeManager: WorktreeManaging {
 
     // MARK: reconcile
 
+    /// A standby's live lane of another Mac's chat (hydrangea/docs/HYDRANGEA_CONVERGENCE_B5_PLAN.md
+    /// §3.4): a linked worktree under `<worktree base>/.lanes/`, which the node creates, follows
+    /// and removes itself. It has no session row here, so it is never an orphan of this Mac's.
+    static func isLaneWorktreePath(_ path: String, worktreeBase: String) -> Bool {
+        let lanes = (canonical(worktreeBase) as NSString).appendingPathComponent(".lanes")
+        return canonical(path).hasPrefix(lanes + "/")
+    }
+
     public func reconcile(_ project: Project, expected: [Worktree]) async throws -> [Orphan] {
         let root = project.rootPath
         let listing = try await git.checked(["worktree", "list", "--porcelain"], in: root)
@@ -1538,7 +1546,8 @@ public actor GitWorktreeManager: WorktreeManaging {
             expected.map { (Self.canonical($0.path), $0) }, uniquingKeysWith: { a, _ in a })
 
         var orphans: [Orphan] = []
-        for path in actual where expectedByPath[path] == nil {
+        for path in actual where expectedByPath[path] == nil
+            && !Self.isLaneWorktreePath(path, worktreeBase: project.resolvedWorktreeBase) {
             orphans.append(Orphan(kind: .inGitNotDB, path: path, branch: nil))
         }
         for worktree in expected where !actual.contains(Self.canonical(worktree.path)) {

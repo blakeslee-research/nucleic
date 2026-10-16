@@ -178,6 +178,9 @@ public actor FakeWorkspaceExec: HydrangeaWorkspaceExecPort {
         case .container(let spec):
             workdir = spec.workdir
             name = spec.name
+        case .vm(let spec):
+            workdir = spec.workdir ?? "/"
+            name = nil
         }
         return PreparedWorkspace(
             placement: placement, workdir: workdir, containerName: name,

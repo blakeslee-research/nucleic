@@ -32,17 +32,24 @@ public struct DNS: Sendable {
     public var searchDomains: [String]
     /// The DNS options to use.
     public var options: [String]
+    /// [Nucleic vendored patch #22] Run the guest resolver shim on 127.0.0.53 and point
+    /// resolv.conf at it, with `nameservers` as its upstreams. The shim reports each answer on the
+    /// gate event stream (`GateResolverRecord`). Needs a guest kernel with the hydrangeaos gate;
+    /// without one the container keeps the plain configuration.
+    public var capture: Bool
 
     public init(
         nameservers: [String] = defaultNameservers,
         domain: String? = nil,
         searchDomains: [String] = [],
-        options: [String] = []
+        options: [String] = [],
+        capture: Bool = false
     ) {
         self.nameservers = nameservers
         self.domain = domain
         self.searchDomains = searchDomains
         self.options = options
+        self.capture = capture
     }
 
     /// Validates the DNS configuration.

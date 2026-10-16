@@ -1,30 +1,56 @@
 import Foundation
 import HydrangeaCore
+import HydrangeaNode
 
 // os.Logger on Darwin; the stderr shim (PortableLogging.swift) elsewhere.
 #if canImport(os)
 import os
 #endif
 
-/// Kernel gate G3 (docs/HYDRANGEAOS_KERNEL_GATE.md): the app's side of `HydrangeaGateCoordinator`.
-/// Lock events flow in through ``hydrangeaGateLockStateChanged(_:_:)`` (chained off the lock
-/// manager's single event handler in `activateMergeQueue`); gate events flow out through
-/// ``hydrangeaGateEventsDidArrive(_:)``.
+/// The gate sink's cumulative shed count as of the last batch fed to the trace, so each batch
+/// reports only what was shed since.
+@MainActor
+enum HydrangeaGateTraceFeed {
+    private static var lastShed: UInt64 = 0
+
+    /// The last `environment` observation per (container, session), so the CLI's exec start can
+    /// add its pid to what the gate last said about the container (C3 A3).
+    struct Key: Hashable {
+        let container: String
+        let session: SessionID
+    }
+    static var environments: [Key: HydrangeaTraceEnvironment] = [:]
+
+    static func takeShed(total: UInt64) -> UInt64 {
+        defer { lastShed = total }
+        return total > lastShed ? total - lastShed : 0
+    }
+}
+
+/// Kernel gate G3 (docs/HYDRANGEAOS_KERNEL_GATE.md): the app's side of the SDK's
+/// `HydrangeaGateCoordinator` (the workspace host's instance, ``hydrangeaGateCoordinator``).
+/// Lock events flow in through the host's `NucleicWorkspaceHost.gateLockEventHandler` (C1 D6),
+/// chained off the lock manager's single event handler in `activateMergeQueue`; gate events flow
+/// out through ``hydrangeaGateEventsDidArrive(_:)``.
 @MainActor
 extension AppStore {
-    /// Wire the coordinator to this store: the lock table and session facts it projects, and the
-    /// one consumer of its event sink. Called once from `activateConflictArbitration()`.
+    /// The workspace host's gate coordinator, reached through the container manager (C1 D6: the
+    /// host owns it, and the store holds the manager the host built, not the host). `nil` with no
+    /// container manager, or one whose engine has no guest gate (Linux, wslc): nothing is gated.
+    nonisolated var hydrangeaGateCoordinator: HydrangeaGateCoordinator? {
+        #if os(Linux)
+        nil
+        #else
+        containerManager?.gateCoordinator
+        #endif
+    }
+
+    /// Wire the coordinator to this store: the lock table and session facts it projects (the
+    /// app's ``NucleicGateDelegate``), and the one consumer of its event sink. Called once from
+    /// `activateConflictArbitration()`.
     func activateHydrangeaGate() async {
-        let coordinator = HydrangeaGateCoordinator.shared
-        let lockManager = self.lockManager
-        await coordinator.install(HydrangeaGateProviders(
-            lockState: {
-                await lockManager.rawState().holds.map {
-                    HydrangeaGateLockHold(holder: $0.session, domain: $0.domain.ref, path: $0.path)
-                }
-            },
-            session: { [weak self] sid in await self?.hydrangeaGateSessionInfo(sid) },
-            scratchOwner: { [weak self] short in await self?.hydrangeaGateScratchOwner(short: short) }))
+        guard let coordinator = hydrangeaGateCoordinator else { return }
+        await coordinator.install(NucleicGateDelegate(store: self))
         guard await coordinator.claimEventConsumer() else { return }
         let stream = coordinator.sink.stream
         Task { [weak self] in
@@ -35,12 +61,9 @@ extension AppStore {
         }
     }
 
-    /// A lock was granted or released: re-project every container's gate policy (debounced in the
-    /// coordinator). Queueing changes no holder, so it doesn't re-push.
-    func hydrangeaGateLockStateChanged(_ sessionID: SessionID, _ event: LockEvent) async {
-        if case .waiting = event { return }
-        await HydrangeaGateCoordinator.shared.lockStateChanged()
-    }
+    // A lock grant or release re-projects every container's gate policy through the host's
+    // `NucleicWorkspaceHost.gateLockEventHandler(_:)` (C1 D6), which `activateMergeQueue` chains off
+    // the lock manager's event handler.
 
     /// The single entry point for kernel gate events. For now every event is appended to the
     /// `com.nucleic` / `gate` diagnostic log (`GATEEVENT …`; `log stream --predicate 'subsystem ==
@@ -66,6 +89,188 @@ extension AppStore {
             }
         }
         surfaceHydrangeaGateEventsInFeed(events)
+        feedHydrangeaTrace(gateEvents: events)
+    }
+
+    /// Hand a gate batch to the node's trace ingest (C3 §3.7) as `kernel` observations, one per
+    /// container, plus a `deliverySink` loss for any batches the bounded sink shed since the last
+    /// one. A nonisolated yield: nothing here waits on the node, and it is a no-op while the trace
+    /// is off.
+    ///
+    /// Each record carries the kernel subject, the exec's cgroup, the container VM generation its
+    /// `seq` belongs to, and the ring's cumulative drop counter (C3 A1), so the node can tell a VM
+    /// restart from a redelivery, separate sessions that share a subject, and turn a jump in the
+    /// counter into a `kernelRing` gap. A batch that spans two generations is two observations.
+    func feedHydrangeaTrace(gateEvents events: [HydrangeaGateEvent]) {
+        guard let trace = hydrangeaNode?.trace, trace.configuration.enabled else { return }
+        var observations: [HydrangeaTraceObservation] = []
+        let shed = HydrangeaGateTraceFeed.takeShed(total: hydrangeaGateDroppedEventCount)
+        if shed > 0 {
+            observations.append(.loss(
+                sessionIDs: [], source: .kernel, reason: .deliverySink, count: shed,
+                atMs: Self.hydrangeaTraceMs(now())))
+        }
+        observations += Self.hydrangeaTraceKernelObservations(events, fallbackNow: now())
+        trace.ingest(observations)
+    }
+
+    // MARK: Trace evidence (C3 A3)
+
+    /// Whether the trace is recording, so the gate projects the extra roots and credential rules
+    /// only then (they add ring traffic nothing else reads).
+    private var hydrangeaTraceRecording: Bool { hydrangeaNode?.trace.configuration.enabled == true }
+
+    /// Credential paths of a session's agent home, which the kernel reports reads of.
+    func hydrangeaGateCredentialPaths(_ id: SessionID) async -> [String] {
+        guard hydrangeaTraceRecording, let controller = await remoteController(for: id) else {
+            return []
+        }
+        let transcript = await controller.snapshot.session.transcriptPath
+        let sessionDir = (transcript as NSString).deletingLastPathComponent
+        let home = GitWorktreeManager.canonical(
+            (sessionDir as NSString).appendingPathComponent("claude-home"))
+        return Self.hydrangeaGateCredentialPaths(home: home)
+    }
+
+    /// The credential files a session's agent home can hold, as guest paths. A private key's name
+    /// is listed rather than `.ssh` whole, since the ssh client reads `.ssh/config` on every
+    /// connection. The backend CLI's own login is listed too: its reads are the agent runtime's,
+    /// which the trace's summaries leave out (C3 §2.5), while a tool's read of it is the point.
+    nonisolated static func hydrangeaGateCredentialPaths(home: String) -> [String] {
+        let relative = [
+            ".credentials.json", ".claude/.credentials.json", ".codex/auth.json",
+            GitHubCredentialProvisioner.credentialsFile, GitHubCredentialProvisioner.sshKeyFile,
+            ".git-credentials", ".netrc", ".npmrc",
+            ".aws/credentials", ".config/gh/hosts.yml", ".docker/config.json",
+            ".ssh/id_rsa", ".ssh/id_ecdsa", ".ssh/id_ed25519",
+        ]
+        return relative.map { (home as NSString).appendingPathComponent($0) }
+    }
+
+    /// Writable shared mounts of a session container the kernel reports ordinary writes under.
+    func hydrangeaGateSharedRoots(_ descriptor: HydrangeaGateContainerDescriptor) -> [String] {
+        hydrangeaTraceRecording ? descriptor.writableMounts : []
+    }
+
+    /// The container's gate status or roots changed: one `environment` observation per member
+    /// session. Remembered per (container, session), so the CLI's exec start can add its pid.
+    func feedHydrangeaTrace(environmentChange change: HydrangeaGateEnvironmentChange) {
+        guard let trace = hydrangeaNode?.trace, trace.configuration.enabled else { return }
+        let atMs = Self.hydrangeaTraceMs(now())
+        var observations: [HydrangeaTraceObservation] = []
+        for member in change.members {
+            let key = HydrangeaGateTraceFeed.Key(container: change.logicalName, session: member.sessionID)
+            let environment = Self.hydrangeaTraceEnvironment(
+                change, member: member, agentPid: HydrangeaGateTraceFeed.environments[key]?.agentPid)
+            HydrangeaGateTraceFeed.environments[key] = environment
+            observations.append(.environment(
+                sessionID: member.sessionID, environment: environment, atMs: atMs))
+        }
+        trace.ingest(observations)
+    }
+
+    /// The backend CLI of `sessionID` started as an exec in `container` (the logical name) with
+    /// the guest pid `pid` (`LinuxProcess.pid`, the init-namespace tgid the kernel reports; C3 plan
+    /// §2.5). Records it in an `environment` observation, so the node marks that process's kernel
+    /// records `agentRuntime`. A no-op for a non-positive pid or while the trace is off. Called by
+    /// the engine's session exec once the process has started.
+    func feedHydrangeaTrace(agentExec sessionID: SessionID, container: String, pid: Int32) {
+        guard pid > 0, let trace = hydrangeaNode?.trace, trace.configuration.enabled else { return }
+        let key = HydrangeaGateTraceFeed.Key(container: container, session: sessionID)
+        // A session the gate has not reported yet borrows what it last said about the container,
+        // since the node keeps coverage per environment and `.unknown` would overwrite it.
+        let last = HydrangeaGateTraceFeed.environments[key]
+            ?? HydrangeaGateTraceFeed.environments.first { $0.key.container == container }?.value
+        let environment = HydrangeaTraceEnvironment(
+            environment: last?.environment ?? HydrangeaTraceEnvironmentRef(.container, id: container),
+            coverage: last?.coverage ?? .unknown, gate: last?.gate ?? "",
+            // Roots are per session (its own worktree), never borrowed from a neighbour.
+            roots: HydrangeaGateTraceFeed.environments[key]?.roots ?? [],
+            hostServices: last?.hostServices ?? [], agentPid: UInt32(pid))
+        HydrangeaGateTraceFeed.environments[key] = environment
+        trace.ingest([.environment(
+            sessionID: sessionID, environment: environment, atMs: Self.hydrangeaTraceMs(now()))])
+    }
+
+    /// One member's view of a container's environment: the gate text, the coverage that gate
+    /// state supports, and the roots classified for this member (its own worktree and git dir by
+    /// name, everything else a shared mount).
+    nonisolated static func hydrangeaTraceEnvironment(
+        _ change: HydrangeaGateEnvironmentChange, member: HydrangeaGateSessionInfo, agentPid: UInt32?
+    ) -> HydrangeaTraceEnvironment {
+        var facets: Set<HydrangeaTraceCoverage.Facet> = []
+        let gate: String
+        if case .active = change.status {
+            facets = [.processExec, .fileWrites, .network]
+            // A scratch box has no hydrashell of its own.
+            if !change.isScratch { facets.insert(.shellCommands) }
+            if change.credentialRules > 0 { facets.insert(.credentialReads) }
+            // Writes under a root the kernel cap left out were never reported.
+            if !change.droppedRoots.isEmpty { facets.remove(.fileWrites) }
+            gate = "gate: \(change.mode ?? "active")"
+                + (change.droppedRoots.isEmpty ? "" : " (\(change.droppedRoots.count) roots over cap)")
+        } else {
+            if !change.isScratch { facets.insert(.shellCommands) }
+            gate = change.status.description
+        }
+        let worktree = member.worktree.flatMap(HydrangeaGateProjection.normalizedAbsolute)
+        let gitDir = member.gitDir.flatMap(HydrangeaGateProjection.normalizedAbsolute)
+        let roots = change.roots.map { path -> HydrangeaTraceEnvironment.Root in
+            if path == worktree { return .init(path: path, scope: .known(.worktree)) }
+            if path == gitDir { return .init(path: path, scope: .known(.gitDir)) }
+            return .init(path: path, scope: .known(.sharedMount))
+        }
+        return HydrangeaTraceEnvironment(
+            environment: HydrangeaTraceEnvironmentRef(.container, id: change.logicalName),
+            coverage: HydrangeaTraceCoverage(facets), gate: gate, roots: roots,
+            agentPid: agentPid)
+    }
+
+    /// One `kernel` observation per (container, VM generation), in first-seen order.
+    nonisolated static func hydrangeaTraceKernelObservations(
+        _ events: [HydrangeaGateEvent], fallbackNow: Date
+    ) -> [HydrangeaTraceObservation] {
+        struct Key: Hashable { let container: String; let generation: String }
+        var grouped: [Key: [HydrangeaGateEvent]] = [:]
+        var order: [Key] = []
+        for event in events {
+            let key = Key(container: event.containerID, generation: event.generationID)
+            if grouped[key] == nil { order.append(key) }
+            grouped[key, default: []].append(event)
+        }
+        return order.map { key -> HydrangeaTraceObservation in
+            let batch = grouped[key] ?? []
+            let records = batch.map { event in
+                HydrangeaTraceKernelRecord(
+                    seq: event.seq, subjectID: event.subjectID, cgroupID: event.cgroupID,
+                    dropped: event.guestDropped, pid: event.pid,
+                    type: hydrangeaTraceRecordType(event.kind),
+                    action: event.verdict.rawValue,
+                    aux: event.writeOperation?.rawValue ?? event.port ?? 0,
+                    comm: event.command, path: event.target,
+                    sessions: event.sessionID.map { [$0] } ?? [])
+            }
+            return .kernel(
+                container: key.container, generation: key.generation, records: records,
+                atMs: hydrangeaTraceMs(batch.last?.timestamp ?? fallbackNow))
+        }
+    }
+
+    nonisolated static func hydrangeaTraceRecordType(
+        _ kind: HydrangeaGateEvent.Kind
+    ) -> HydrangeaTraceOpen<HydrangeaTraceKernelRecord.RecordType> {
+        switch kind {
+        case .exec: .known(.exec)
+        case .write: .known(.write)
+        case .credentialRead: .known(.read)
+        case .connect: .known(.connect)
+        case .mount: .known(.mount)
+        case .unknown: .unknown("unknown")
+        }
+    }
+
+    nonisolated static func hydrangeaTraceMs(_ date: Date) -> UInt64 {
+        UInt64(max(0, (date.timeIntervalSince1970 * 1_000).rounded(.down)))
     }
 
     /// Surface gate events in the shell-viewer feed as `kernel` rows, beside what the shell
@@ -78,12 +283,12 @@ extension AppStore {
     /// Gate event batches shed because the app consumed them slower than the guests produced them
     /// (the sink is bounded; it drops rather than buffers).
     public nonisolated var hydrangeaGateDroppedEventCount: UInt64 {
-        HydrangeaGateCoordinator.shared.sink.droppedEvents
+        hydrangeaGateCoordinator?.sink.droppedEvents ?? 0
     }
 
     /// The `gate:` diagnostic of every attached container, keyed by logical name.
     public func hydrangeaGateStatuses() async -> [String: HydrangeaGateStatus] {
-        await HydrangeaGateCoordinator.shared.statusByLogicalName()
+        await hydrangeaGateCoordinator?.statusByLogicalName() ?? [:]
     }
 
     // MARK: Providers

@@ -36,15 +36,26 @@ public actor GrokBuildBackend: AgentBackend {
 
     private let configuration: Configuration
     private let processHost: ProcessHost
-    private let approvalServer: MCPApprovalServer
     public let approvals: ApprovalCoordinator
     private let conflictCoordinator: ConflictCoordinator?
+    /// The composed runtime host this backend was constructed with (platform plan A2); `nil` in
+    /// tests. The hook's raw-shell and edit arbitration reach the lock system through its edit-gate port.
+    private let host: (any HydrangeaRuntimeHost)?
+    private var editGate: (any HydrangeaEditGatePort)? {
+        resolveBackendEditGate(host: host, coordinator: conflictCoordinator)
+    }
     private let containerManager: ContainerManager?
     private let approvalServerRegistry: ApprovalServerRegistry?
-    /// Provider-neutral Nucleic MCP handlers, shared with every other backend. Grok's own approval
-    /// hook covers only *its* built-in tools; this is what puts `nucleic_*` — the knowledge graph,
+    /// Kept for the private tool endpoint a backend with no composed host builds (tests).
+    private let macVMManager: MacVMManager?
+    /// The host tool endpoint this backend leases its runs' tools from (platform plan A2, P6): the
+    /// composed host's, or a private one over the services it was built with. Grok's own approval hook
+    /// covers only *its* built-in tools; the lease is what puts the host's tools — the knowledge graph,
     /// ask-user, plan review, mesh, monitor, host/VM/container execution — on the table at all.
-    private let nucleicToolRuntime: ClaudeCodeBackend
+    /// Resolved on first use.
+    private var leasedEndpoint: (any HydrangeaToolEndpointPort)?
+    /// The lease the live run holds; released by `teardownTurn()`.
+    private var activeLease: ToolEndpointLease?
 
     private var handle: (any ProcessHandle)?
     private var continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation?
@@ -52,14 +63,16 @@ public actor GrokBuildBackend: AgentBackend {
     private var agentWorkdir: String?
     private var hookConfig: GrokHookConfig?
     private var mcpConfig: GrokMCPConfig?
-    private var activeServer: MCPApprovalServer?
-    private var serverToken: String?
     private var activeContainerName: String?
+    /// The workspace port this run's container launched through (A2 P6) and the workspace it holds;
+    /// `teardownTurn()` releases it, which arms the container's idle timer.
+    private var runWorkspaces: (any HydrangeaWorkspaceExecPort)?
+    private var runWorkspace: PreparedWorkspace?
     #if os(macOS)
-    /// Generation-scoped D4 attachment. The manager snapshots this callback before emergency stop.
-    private var attachedContainerRunRegistration: ContainerAttachedRunRegistration?
-    /// D2 activity record + expected-activity lease for that exact attachment.
-    private var containerTurnActivityPublisher: ContainerTurnActivityPublisher?
+    /// The run's generation-scoped attachment; the host settles an emergency stop through it.
+    private var runAttachment: WorkspaceRunAttachment?
+    /// The attachment's turn-activity feed (D2's 90-second expected-activity lease, host-owned).
+    private var containerTurnActivityPublisher: BackendRunActivity?
     #endif
     private var provisionalSeq: UInt64 = 0
     private var interruptRequested = false
@@ -77,20 +90,18 @@ public actor GrokBuildBackend: AgentBackend {
         conflictCoordinator: ConflictCoordinator? = nil,
         containerManager: ContainerManager? = nil,
         macVMManager: MacVMManager? = nil,
-        approvalServerRegistry: ApprovalServerRegistry? = nil
+        approvalServerRegistry: ApprovalServerRegistry? = nil,
+        host: (any HydrangeaRuntimeHost)? = nil
     ) {
         self.configuration = configuration
         self.processHost = processHost
-        self.approvalServer = approvalServer
         self.approvals = approvals
         self.conflictCoordinator = conflictCoordinator
+        self.host = host
         self.containerManager = containerManager
         self.approvalServerRegistry = approvalServerRegistry
-        self.nucleicToolRuntime = ClaudeCodeBackend(
-            processHost: processHost, approvals: approvals,
-            containerManager: containerManager, macVMManager: macVMManager,
-            conflictCoordinator: conflictCoordinator,
-            approvalServerRegistry: approvalServerRegistry)
+        self.macVMManager = macVMManager
+        _ = approvalServer  // the lease brings its own server; the parameter keeps callers compiling
     }
 
     public nonisolated func start(_ run: RunSpec) -> AsyncThrowingStream<AgentEvent, Error> {
@@ -144,16 +155,64 @@ public actor GrokBuildBackend: AgentBackend {
 
     public func interrupt() async {
         interruptRequested = true
-        // Host commands the run started through `nucleic_*` tools outlive the `grok` process,
+        // Host commands the run started through the host's tools outlive the `grok` process,
         // so reap them here just as Claude and the ACP backends do.
-        await nucleicToolRuntime.interruptPlatformToolProcesses()
+        if let endpoint = leasedEndpoint, let sessionID {
+            await endpoint.noteStopRequested(session: sessionID)
+            await endpoint.interruptProcesses(session: sessionID)
+        }
         handle?.interruptThenKill()
     }
 
-    /// Host commands run through the nested Nucleic tool runtime, so a hang alert (and its Kill)
-    /// is resolved there.
+    /// Host commands run through the host's tools, so a hang alert (and its Kill) is resolved there.
     public func resolveProcessStall(stallID: String, kill: Bool) async {
-        await nucleicToolRuntime.resolveProcessStall(stallID: stallID, kill: kill)
+        guard let endpoint = leasedEndpoint, let sessionID else { return }
+        await endpoint.resolveProcessStall(session: sessionID, stallID: stallID, kill: kill)
+    }
+
+    /// Kill every armed background watch because the user said so; the watches belong to the host's
+    /// tools, not to this agent.
+    public func stopArmedMonitors() async -> [String] {
+        guard let endpoint = leasedEndpoint, let sessionID else { return [] }
+        return await endpoint.stopArmedMonitors(session: sessionID)
+    }
+
+    /// The endpoint this backend leases its runs' tools from. See ``leasedEndpoint``.
+    private func resolveToolEndpoint() -> any HydrangeaToolEndpointPort {
+        if let leasedEndpoint { return leasedEndpoint }
+        let endpoint = NucleicToolEndpoint.resolved(
+            host: host, processHost: processHost, containerManager: containerManager,
+            macVMManager: macVMManager, conflictCoordinator: conflictCoordinator,
+            approvalServerRegistry: approvalServerRegistry, approvals: approvals,
+            now: configuration.now)
+        leasedEndpoint = endpoint
+        return endpoint
+    }
+
+    /// Lease this run's tools from the host and remember what the client must be told. The backend
+    /// contributes its native gates only: the `grok` hook's pre-tool-use arbitration, the transcript
+    /// hand-off and the run-cancel action ("cancel the run" has to interrupt this backend's `grok`).
+    private func leaseTools(
+        _ run: RunSpec, placement: WorkspacePlacement, on endpoint: any HydrangeaToolEndpointPort
+    ) async throws -> ToolEndpointLease {
+        let lease = try await endpoint.leaseForRun(
+            run, backend: .grok, placement: placement, approvals: approvals, now: configuration.now,
+            callbacks: ToolEndpointCallbacks(
+                preToolUse: { [weak self] call in
+                    guard let self else { return .deny(reason: "Session ended") }
+                    return await self.handlePreToolUse(call)
+                },
+                emit: { [weak self] kind, nativeType in
+                    Task { await self?.emit(kind, nativeType: nativeType) }
+                },
+                cancelRun: { [weak self] in await self?.cancelForBridgedTool() }))
+        activeLease = lease
+        return lease
+    }
+
+    private func cancelForBridgedTool() {
+        interruptRequested = true
+        handle?.interruptThenKill()
     }
 
     public func shutdown() async {
@@ -161,6 +220,9 @@ public actor GrokBuildBackend: AgentBackend {
         await approvals.cancelOutstanding(reason: "Session terminated")
         await handle?.terminate()
         await teardownTurn()
+        // The leased tools are the host's, held per session: end the session's armed watches, scratch
+        // containers and in-flight commands, which would otherwise outlive it.
+        if let endpoint = leasedEndpoint, let sessionID { await endpoint.endSession(sessionID) }
     }
 
     private nonisolated func makeStream(
@@ -207,91 +269,73 @@ public actor GrokBuildBackend: AgentBackend {
             leftover?.cleanup()
         }
         do {
-            let token = UUID().uuidString
-            serverToken = token
-            let isContainerized = containerManager != nil
+            // The workspace port this run would launch through answers whether it can be
+            // containerized (A2 P9 prep), so the decision does not read the container manager.
+            let workspacePort = NucleicWorkspaceExec.resolved(
+                host: host, processHost: processHost, containerManager: containerManager,
+                endpoint: resolveToolEndpoint())
+            let isContainerized = workspacePort.servesContainers
                 && run.container?.controlSocketHostPath != nil
-            let server: MCPApprovalServer
             let hookURL: String
-            let mcpURL: String
             var launchEnvironment = run.extraEnv
 
-            if isContainerized, let containerManager, let container = run.container {
-                if let approvalServerRegistry {
-                    server = await approvalServerRegistry.server(for: container.name)
-                } else {
-                    server = approvalServer
-                }
-                let ready = try await ContainerControlPlane.bringUp(
-                    spec: container, manager: containerManager, server: server)
-                activeContainerName = ready.containerName
+            // Lease this run's tool endpoint from the host. The lease picks the server (the shared
+            // Control container's, or one of its own), mints the token, and registers the host's
+            // tools and report routes; this backend contributes its hook gate, the transcript
+            // hand-off and the run-cancel action. The provider-neutral tool surface is on both the
+            // container and host paths: without it a Grok turn is *told* about the knowledge graph by
+            // the environment briefing while having no tool to write it back with.
+            let endpoint = resolveToolEndpoint()
+            let placement: WorkspacePlacement
+            if isContainerized, let container = run.container {
+                placement = .container(container)
+            } else {
+                placement = .host
+            }
+            let lease = try await leaseTools(run, placement: placement, on: endpoint)
+            let token = lease.token
+            let blockedNatives = lease.nativeRolesToBlock
+            // The hook posts to the leased server, one path next to the MCP endpoint.
+            let baseURL = lease.url.hasSuffix("/mcp") ? String(lease.url.dropLast(4)) : lease.url
+            hookURL = baseURL + MCPApprovalServer.preToolUsePath
+
+            if isContainerized, let container = run.container {
+                // The workspace port brings the container up under a lease and binds its control
+                // socket to the leased server in the platform's order (A2 P6).
+                let workspaces = workspacePort
+                runWorkspaces = workspaces
+                let workspace = try await workspaces.prepare(
+                    .container(container), session: run.sessionID, endpoint: lease)
+                runWorkspace = workspace
+                activeContainerName = workspace.containerName ?? container.name
                 #if os(macOS)
-                let registration = await containerManager.registerContainerAttachedRun(
-                    sessionID: run.sessionID, containerName: ready.containerName
-                ) { [weak self] outcome in
-                    await self?.deliverContainerRestartOutcome(outcome)
+                let attachment = await workspaces.attachRun(workspace) { [weak self] loss in
+                    await self?.deliverWorkspaceRunLoss(loss)
                 }
-                attachedContainerRunRegistration = registration
-                if let registration {
-                    let publisher = ContainerTurnActivityPublisher(
-                        manager: containerManager, registration: registration)
-                    containerTurnActivityPublisher = publisher
-                    publisher.start()
+                runAttachment = attachment
+                containerTurnActivityPublisher = attachment.map {
+                    BackendRunActivity(workspaces: workspaces, attachment: $0)
                 }
                 #endif
-                hookURL = "http://127.0.0.1:\(ContainerSpec.controlBridgePort)"
-                    + MCPApprovalServer.preToolUsePath
                 // In-guest the endpoint is the control bridge, which relays over the session's
                 // vsock control plane to the same server the hook posts to.
-                mcpURL = "http://127.0.0.1:\(ContainerSpec.controlBridgePort)/mcp"
                 launchEnvironment = container.env.merging(run.extraEnv) { _, new in new }
-                launchEnvironment.merge(CommandInterceptor.hookEnv(
-                    host: "127.0.0.1", port: ContainerSpec.controlBridgePort, token: token,
-                    sessionID: run.sessionID,
-                    commandTracing: ContainerServiceSettings.commandTracingEnabled
-                )) { _, new in new }
-            } else {
-                server = approvalServer
-                let port = try await server.start(host: "127.0.0.1")
-                hookURL = "http://127.0.0.1:\(port)" + MCPApprovalServer.preToolUsePath
-                mcpURL = "http://127.0.0.1:\(port)/mcp"
+                launchEnvironment.merge(lease.hookEnv) { _, new in new }
             }
-            activeServer = server
-            await server.registerPreToolUse(token: token) { [weak self] call in
-                guard let self else { return .deny(reason: "Session ended") }
-                return await self.handlePreToolUse(call)
-            }
-            // The provider-neutral tool surface, on both the container and host paths. Without
-            // this a Grok turn is *told* about the knowledge graph by the environment briefing
-            // while having no tool to write it back with.
-            await nucleicToolRuntime.configurePlatformToolRuntime(for: run) {
-                [weak self] kind, nativeType in
-                Task { await self?.emit(kind, nativeType: nativeType) }
-            }
-            // Grok owns the bridged-server approval presentation, so the shared runtime registers
-            // the bridge with *Grok's* handler rather than Claude's — one registration, one owner.
-            // Cancelling from an MCP prompt has to interrupt this backend's `grok`, not the nested
-            // runtime's (unused) Claude process.
-            let bridgedRegistration = await nucleicToolRuntime.registerNucleicTools(
-                on: server, token: token, run: run
-            ) { [weak self] call in
-                guard let self else { return .deny(reason: "Session ended") }
-                return await self.handleBridgedToolApproval(call)
-            }
-            // A server that could not be wired up is not advertised: writing it into the TOML would
-            // hand `grok` a URL that 404s on every call.
-            let advertisedMCP = bridgedRegistration.advertised(in: run.mcp)
-            bridgedMCPServerNames = Set(advertisedMCP?.bridged.map(\.name) ?? [])
+            // A server that could not be wired up is not in the lease, so it is not advertised:
+            // writing it into the TOML would hand `grok` a URL that 404s on every call.
+            bridgedMCPServerNames = Set(
+                lease.servers.filter { if case .http = $0.transport { return true } else { return false } }
+                    .map(\.name))
 
             let hook = try GrokHookConfig.generate(
                 inWorktree: run.worktree, serverURL: hookURL, token: token)
             hookConfig = hook
             launchEnvironment.merge(hook.environment) { _, new in new }
             // `grok` has no MCP command-line flag, so the server is advertised through the
-            // project config file it reads at startup (see `GrokMCPConfig`).
+            // project config file it reads at startup (see `GrokMCPConfig`), rendered from the lease.
             let generatedMCPConfig = try GrokMCPConfig.generate(
-                inWorktree: run.worktree, serverURL: mcpURL, token: token,
-                launchSpec: advertisedMCP)
+                inWorktree: run.worktree, sections: MCPClientConfig.grokSections(lease))
             mcpConfig = generatedMCPConfig
             // Container-local servers' resolved secrets are named by the config and carried here.
             launchEnvironment.merge(generatedMCPConfig.harnessEnvironment) { _, new in new }
@@ -300,7 +344,7 @@ public actor GrokBuildBackend: AgentBackend {
                 prompt: prompt, model: run.model, effort: run.effort,
                 permissionMode: configuration.permissionMode,
                 resumeSessionID: resumeSessionID, fork: fork, extraArgs: run.extraArgs,
-                nativeSubagentsDisabled: NativeSubagentPolicy.applies(to: run))
+                nativeSubagentsDisabled: blockedNatives.contains(.subagentSpawn))
 
             let isHostRun = !isContainerized
             var hostManagedGitEnvironment: [String: String] = [:]
@@ -316,12 +360,12 @@ public actor GrokBuildBackend: AgentBackend {
             defer { hostManagedGitCleanup() }
 
             let handle: any ProcessHandle
-            if isContainerized, let containerManager, let container = run.container {
-                handle = try await containerManager.exec(
-                    name: activeContainerName ?? container.name, workdir: container.workdir,
-                    env: launchEnvironment,
-                    argv: [configuration.executable] + args,
-                    uid: container.runAsUID, gid: container.runAsGID)
+            if isContainerized, let workspaces = runWorkspaces, let workspace = runWorkspace {
+                handle = try await workspaces.launch(
+                    ProcessSpec(
+                        executable: configuration.executable, args: args, cwd: workspace.workdir,
+                        env: launchEnvironment, stdinMode: .pipe),
+                    in: workspace, as: nil)
             } else {
                 let spec = ProcessSpec(
                     executable: configuration.executable, args: args, cwd: run.worktree,
@@ -329,14 +373,9 @@ public actor GrokBuildBackend: AgentBackend {
                     stdinMode: .closed)
                 handle = try await processHost.launch(spec)
             }
+            // The attachment feeds the handle's raw output to its activity publisher itself.
             self.handle = handle
             #if os(macOS)
-            if let containerHandle = handle as? ContainerizedProcessHandle,
-               let publisher = containerTurnActivityPublisher {
-                containerHandle.setRawActivityObserver { [weak publisher] nanos in
-                    publisher?.publish(.rawOutput, at: nanos)
-                }
-            }
             containerTurnActivityPublisher?.publish(.modelStreamOpen, expectsActivity: true)
             #endif
 
@@ -446,7 +485,7 @@ public actor GrokBuildBackend: AgentBackend {
             } else {
                 match = await conflictCoordinator.checkProjectScope(
                     sessionID: sessionID,
-                    paths: RiskClassifier.referencedPaths(toolName: toolName, input: input))
+                    paths: GenericRiskClassifier.referencedPaths(toolName: toolName, input: input))
             }
             if let match {
                 return .deny(reason: ProjectMisroutePrompt.denial(match: match))
@@ -454,45 +493,28 @@ public actor GrokBuildBackend: AgentBackend {
         }
 
         if toolName == "Bash", let command = input["command"]?.stringValue {
-            let clearance: ShellWriteClearance
-            if let conflictCoordinator {
-                clearance = await conflictCoordinator.arbitrateShellWrites(
-                    sessionID: sessionID ?? SessionID(rawValue: "unknown"), command: command,
-                    workdir: call.cwd ?? agentWorkdir, toolUseID: call.toolUseID)
+            let clearance: EditClearance
+            if let editGate {
+                clearance = await editGate.clearShellWrites(
+                    session: sessionID ?? SessionID(rawValue: "unknown"), command: command,
+                    workdir: call.cwd ?? agentWorkdir, toolCallID: call.toolUseID)
             } else if let reason = WorktreeMutationGuard.denialReason(command: command) {
-                clearance = .deny(reason)
+                clearance = .deny(reason: reason)
             } else {
                 clearance = .clear
             }
-            if case .deny(let reason) = clearance { return .deny(reason: reason) }
+            if let reason = clearance.denialReason { return .deny(reason: reason) }
         }
 
-        let paths = RiskClassifier.editedPaths(toolName: toolName, input: input)
-        if let conflictCoordinator, !paths.isEmpty {
-            let result = await conflictCoordinator.arbitrate(
-                sessionID: sessionID ?? SessionID(rawValue: "unknown"), task: "",
-                files: paths, toolUseID: call.toolUseID)
-            switch result.resolution {
-            // A refusal with its own notice (an Orchestra worker outside its file scope,
-            // LOCKING §11.3; an update-on-grant merge conflict, §4.5) states the real reason;
-            // prefer it over the contention wording.
-            case .deferred:
-                if let notice = result.denialNotice { return .deny(reason: notice) }
-                return .deny(reason:
-                    "This edit was not applied: it overlaps work another active Nucleic agent has "
-                        + "in progress, and the user filed it on Nucleic's to-do list to be handled "
-                        + "later. Leave these files as they are and carry on with the rest of your "
-                        + "task, then tell the user this edit was deferred.")
-            case .cancelled:
-                if let notice = result.denialNotice { return .deny(reason: notice) }
-                return .deny(reason:
-                    "This edit was not applied: it overlaps work another active Nucleic agent has "
-                        + "in progress, and the user declined it. Leave these files as they are and "
-                        + "carry on with the rest of your task, then tell the user this edit was "
-                        + "declined.")
-            case .proceed, .noConflict:
-                if let notice = result.refreshNotice { return .deny(reason: notice) }
-            }
+        let paths = GenericRiskClassifier.editedPaths(toolName: toolName, input: input)
+        if let editGate, !paths.isEmpty {
+            // The port maps the arbitration outcome to the refusal text: a refusal with its own
+            // notice (an Orchestra worker outside its file scope, LOCKING §11.3; an update-on-grant
+            // merge conflict, §4.5) states the real reason and beats the contention wording.
+            let clearance = await editGate.clearEdit(
+                session: sessionID ?? SessionID(rawValue: "unknown"), task: "",
+                files: paths, toolCallID: call.toolUseID)
+            if let reason = clearance.denialReason { return .deny(reason: reason) }
         }
 
         let requiresExplicitUserDecision = NucleicApprovalPolicy.requiresExplicitUserDecision(
@@ -502,7 +524,8 @@ public actor GrokBuildBackend: AgentBackend {
         {
             return Self.hookDecision(cached.decision)
         }
-        let risk = RiskClassifier.classify(toolName: toolName, input: input)
+        let risk = NucleicApprovalPolicyAdapter.resolved(host).risk(
+            toolName: toolName, input: input)
         if risk == .readOnly, !requiresExplicitUserDecision {
             return .allow
         }
@@ -516,7 +539,8 @@ public actor GrokBuildBackend: AgentBackend {
         let request = ApprovalRequest(
             id: .generate(), sessionID: sessionID ?? SessionID(rawValue: "unknown"),
             toolCallID: call.toolUseID, toolName: toolName, input: input,
-            title: RiskClassifier.title(toolName: toolName, input: input), risk: risk,
+            title: NucleicApprovalPolicyAdapter.resolved(host).title(
+                toolName: toolName, input: input), risk: risk,
             createdAt: configuration.now())
         emit(.approvalRequested(request), nativeType: "grok/pre_tool_use")
         let resolved = await approvals.waitForDecision(request)
@@ -528,83 +552,24 @@ public actor GrokBuildBackend: AgentBackend {
         return Self.hookDecision(resolved.decision)
     }
 
-    /// Gate a user-configured host MCP tool at the proxy boundary. The server owns any filesystem
-    /// effects after this point, so project-path and worktree-lock heuristics do not apply; exact
-    /// arguments, annotation-derived risk, remembered grants, and Auto still use Nucleic's shared
-    /// approval policy and coordinator.
-    /// Internal rather than private so `MCPBackendApprovalTests` can assert that a server-claimed
-    /// `readOnlyHint` no longer buys a skipped prompt here.
-    func handleBridgedToolApproval(
-        _ call: MCPBridgedToolCall
-    ) async -> MCPBridgedToolDecision {
-        let input = call.arguments ?? .object([:])
-        let risk = MCPToolRisk.risk(for: call.annotations)
-        let hasRememberedRule: Bool
-        if risk == .destructive {
-            hasRememberedRule = false
-        } else {
-            hasRememberedRule = await approvals.cachedDecision(
-                toolName: call.qualifiedName, input: input) != nil
-        }
-        if let decision = MCPBridgedToolPolicy.preDecision(
-            call: call,
-            autoApprove: autoApprove,
-            remembered: { qualifiedName, arguments in
-                qualifiedName == call.qualifiedName
-                    && (arguments ?? .object([:])) == input
-                    && hasRememberedRule
-            })
-        {
-            return decision
-        }
-
-        let heading = "MCP \(call.serverName): \(call.toolName)"
-        let summary = call.toolDescription?
-            .split(whereSeparator: { $0.isNewline })
-            .first.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let title = summary.flatMap { $0.isEmpty ? nil : "\(heading)\n\($0)" } ?? heading
-        let request = ApprovalRequest(
-            id: .generate(),
-            sessionID: sessionID ?? SessionID(rawValue: "unknown"),
-            toolCallID: nil,
-            toolName: call.qualifiedName,
-            input: input,
-            title: title,
-            risk: risk,
-            createdAt: configuration.now())
-        emit(.approvalRequested(request), nativeType: "mcp/tools/call")
-        let resolved = await approvals.waitForDecision(request)
-        emit(.approvalResolved(resolved), nativeType: nil)
-
-        switch resolved.decision {
-        case .allow, .allowAlways:
-            return .allow
-        case .deny(let reason):
-            return .deny(reason: reason ?? "The user denied this MCP tool call.")
-        case .cancelRun:
-            interruptRequested = true
-            handle?.interruptThenKill()
-            return .deny(reason: "The user cancelled the run.")
-        }
-    }
-
     private func teardownTurn() async {
+        var attachment: WorkspaceRunAttachment?
         #if os(macOS)
-        (handle as? ContainerizedProcessHandle)?.setRawActivityObserver(nil)
-        containerTurnActivityPublisher?.stop()
+        // Detach first, as the registration was dropped first.
+        attachment = runAttachment
         containerTurnActivityPublisher = nil
-        if let registration = attachedContainerRunRegistration {
-            await containerManager?.unregisterContainerAttachedRun(registration)
-            attachedContainerRunRegistration = nil
+        runAttachment = nil
+        if let workspaces = runWorkspaces, let workspace = runWorkspace, let attachment {
+            await workspaces.detachRun(workspace, attachment: attachment)
         }
         #endif
-        if let token = serverToken {
-            // `unregister` already cascades into the bridged registrations for this token; the
-            // separate pre-call was a second owner for the same teardown.
-            await activeServer?.unregister(token: token)
+        if let endpoint = leasedEndpoint, let lease = activeLease {
+            // Releasing the lease unregisters its token, which already cascades into the bridged
+            // registrations for it, and stops a server the lease created. A shared per-container
+            // server keeps serving the other sessions in the box.
+            await endpoint.release(lease)
+            activeLease = nil
         }
-        serverToken = nil
-        activeServer = nil
         bridgedMCPServerNames.removeAll()
         hookConfig?.cleanup()
         hookConfig = nil
@@ -612,23 +577,18 @@ public actor GrokBuildBackend: AgentBackend {
         mcpConfig = nil
         if let handle { await handle.terminate() }
         self.handle = nil
-        if let name = activeContainerName {
-            await containerManager?.finished(name: name)
+        if let workspaces = runWorkspaces, let workspace = runWorkspace {
+            await workspaces.release(workspace, attachment: attachment)
         }
+        runWorkspace = nil
+        runWorkspaces = nil
         activeContainerName = nil
     }
 
     #if os(macOS)
     /// Settle an emergency container replacement on the ordinary Grok event surface.
-    private func deliverContainerRestartOutcome(_ outcome: ContainerRestartOutcome) {
-        guard let registration = attachedContainerRunRegistration,
-              registration.id == outcome.registrationID,
-              registration.containerName == outcome.containerName,
-              registration.generation.generation == outcome.generation,
-              registration.generation.handleID == outcome.handleID,
-              (outcome.activityEpoch.map {
-                  containerTurnActivityPublisher?.isCurrentExhaustion($0) == true
-              } ?? true),
+    private func deliverWorkspaceRunLoss(_ loss: WorkspaceRunLoss) {
+        guard loss.attachment == runAttachment, loss.isCurrent(),
               !sawRunFinished,
               !interruptRequested, !terminating
         else { return }
@@ -636,7 +596,7 @@ public actor GrokBuildBackend: AgentBackend {
         handle?.sendSignal(SIGKILL)
         handle?.forceCloseStreams()
         emit(
-            .error(AgentError(recoverable: true, message: outcome.message)),
+            .error(AgentError(recoverable: true, message: loss.message)),
             nativeType: nil)
         finishRun(.errored)
     }
@@ -672,77 +632,38 @@ public actor GrokBuildBackend: AgentBackend {
         return effort
     }
 
+    /// The Grok plugin's ``GrokCommandLine/arguments(prompt:model:reasoningEffort:permissionMode:resumeSessionID:fork:extraArgs:nativeSubagentsDisabled:)``
+    /// over Nucleic's effort vocabulary (``reasoningEffort(_:)``).
     static func commandArguments(
         prompt: String, model: String?, effort: String?, permissionMode: String,
         resumeSessionID: String?, fork: Bool, extraArgs: [String],
         nativeSubagentsDisabled: Bool = false
     ) -> [String] {
-        var args = [
-            "-p", prompt,
-            "--output-format", "streaming-json",
-            "--permission-mode", permissionMode,
-        ]
-        if let model, !model.isEmpty { args += ["--model", model] }
-        if let effort = reasoningEffort(effort) {
-            args += ["--reasoning-effort", effort]
-        }
-        if let resumeSessionID, !resumeSessionID.isEmpty {
-            args += ["--resume", resumeSessionID]
-            if fork { args.append("--fork-session") }
-        }
-        args += extraArgs
-        // Last wins: a caller-supplied argument cannot restore Grok's provider-native workers in a
-        // session whose delegation must flow through Nucleic.
-        if nativeSubagentsDisabled { args.append("--no-subagents") }
-        return args
+        GrokCommandLine.arguments(
+            prompt: prompt, model: model, reasoningEffort: reasoningEffort(effort),
+            permissionMode: permissionMode, resumeSessionID: resumeSessionID, fork: fork,
+            extraArgs: extraArgs, nativeSubagentsDisabled: nativeSubagentsDisabled)
     }
 
     static func promptText(_ input: AgentInput, systemPrompt: String?) -> String {
-        var pieces: [String] = []
-        if let systemPrompt, !systemPrompt.isEmpty {
-            pieces.append("[Nucleic environment instructions]\n" + systemPrompt)
-        }
-        for part in input.parts {
-            switch part {
-            case .text(let text): pieces.append(text)
-            case .context(let label, let body): pieces.append("[\(label)]\n\(body)")
-            case .attachment(let attachment):
-                pieces.append("[Attached file: \(attachment.filename)]")
-            }
-        }
-        return pieces.joined(separator: "\n\n")
+        GrokCommandLine.promptText(
+            input, systemPrompt: systemPrompt, instructionsLabel: "Nucleic environment instructions")
     }
 
     static func normalizedTool(_ rawName: String, input: JSONValue) -> (name: String, input: JSONValue) {
-        // An unrecognized tool keeps its raw name — it then classifies as `.unknown` and surfaces
-        // for approval, which is the safe default for a tool we can't reason about.
-        let name = GrokToolNames.canonical(rawName) ?? rawName
-        var fields = input.objectValue ?? [:]
-        if ["Edit", "Write", "Read"].contains(name), fields["file_path"] == nil,
-            let path = fields["path"]?.stringValue
-        {
-            fields["file_path"] = .string(path)
-        }
-        return (name, .object(fields))
+        GrokCommandLine.normalizedTool(rawName, input: input)
     }
 
     /// Whether a hook event names a tool already gated by Nucleic: either Nucleic's own server or
     /// one of this run's host-bridged servers. Container-local names are deliberately absent and
-    /// retain Grok's ordinary PreToolUse approval flow.
-    ///
-    /// `rawName` is a machine tool-identity field, so both the qualified `mcp__<server>__<tool>` and
-    /// Grok's bare `<server>__<tool>` spelling count. Separator-shaped variants (`<server>.` and
-    /// `<server>:`) are deliberately *not* matched anywhere: they are prose shapes, and a server
-    /// named `git` would otherwise silence the gate for every `git: push` and `git.push` in a
-    /// free-form field.
+    /// retain Grok's ordinary PreToolUse approval flow. The matching rules are the Grok plugin's
+    /// (``GrokCommandLine/concernsGatedServer(_:serverNames:)``).
     static func concernsNucleicMCP(
         _ rawName: String, bridgedServerNames: Set<String> = []
     ) -> Bool {
         var serverNames = bridgedServerNames
         serverNames.insert(GrokMCPConfig.serverName)
-        return serverNames.contains { name in
-            rawName.hasPrefix("\(name)__") || rawName.hasPrefix("mcp__\(name)__")
-        }
+        return GrokCommandLine.concernsGatedServer(rawName, serverNames: serverNames)
     }
 
     static func hookDecision(_ decision: Decision) -> MCPApprovalServer.PreToolUseDecision {

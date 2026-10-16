@@ -1,0 +1,9 @@
+{
+  "baseMinimalAgentSurfaceName" : "base-minimal-agent",
+  "baseProvisionSurfaceName" : "base-provision",
+  "bootstrapScriptName" : "nucleic-bootstrap.sh",
+  "minimalAgentCACertName" : "nucleic-mdm-ca.cer",
+  "minimalAgentTrustSettingsName" : "nucleic-mdm-trust-admin.plist",
+  "provisionMountPoint" : "/Volumes/nucleic-provision",
+  "provisionShareName" : "nucleic-provision"
+}

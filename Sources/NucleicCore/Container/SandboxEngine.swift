@@ -3,12 +3,8 @@ import Foundation
 /// Result of resolving a public hostname from inside a sandbox. This deliberately separates a
 /// real lookup failure from a probe that could not run: both warrant rebuilding networking after
 /// Codex has already reported `getaddrinfo` failure, while `.responsive` cancels recovery when a
-/// transient host-network transition has healed on its own.
-public enum SandboxDNSProbe: Sendable, Equatable {
-    case responsive
-    case lookupFailed(String)
-    case probeFailed(String)
-}
+/// transient host-network transition has healed on its own. The SDK's probe result (C1 W5).
+public typealias SandboxDNSProbe = WorkspaceDNSProbe
 
 /// The platform-neutral sandbox **mechanism** surface `ContainerManager` (the policy layer)
 /// drives — exactly the slice of `ContainerEngine`'s API the manager and backends use, with
@@ -20,6 +16,11 @@ public enum SandboxDNSProbe: Sendable, Equatable {
 ///
 /// Compiles on every platform (Linux included, where only the LinuxSupport.swift stub manager
 /// exists and no conformer is built) so the protocol itself never forks.
+///
+/// Since C1 W5 the manager drives the SDK's `ContainerWorkspaceEngine`. `ContainerEngine` is one
+/// natively, and the app builds its manager on it through `NucleicWorkspaceHost` (D5) without this
+/// protocol. What still reaches the manager only as a `SandboxEngine`, through
+/// `SandboxEngineWorkspaceAdapter`, is the wslc broker engine (until N1) and the test fakes.
 public protocol SandboxEngine: Sendable {
     /// Idempotent create-or-start; returns the container name and the address at which the
     /// guest reaches the host (macOS: vmnet gateway; Windows: WSL vEthernet gateway).

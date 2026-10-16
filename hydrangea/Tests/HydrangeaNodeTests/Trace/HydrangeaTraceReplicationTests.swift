@@ -1,0 +1,241 @@
+import Foundation
+import HydrangeaCore
+import HydrangeaProtocol
+import HydrangeaTrace
+import Testing
+
+@testable import HydrangeaNode
+
+/// Replication routing for the trace root (hydrangea/docs/HYDRANGEA_TRACE_C3_PLAN.md §3.2–3.3, N3):
+/// a second sync coordinator over `hydrangea-trace/`, the head split every peer reply goes through,
+/// placement by the main storage policy, the shared disk cap, and eviction of both roots.
+@Suite("Hydrangea trace replication", .serialized)
+struct HydrangeaTraceReplicationTests {
+    static let session = SessionID(rawValue: "replicated-trace")
+    static var project: UUID { HydrangeaNodeTraceRig.project }
+
+    /// One host: its trace store, its replication, and (for the routing test) a main store.
+    struct Host {
+        let rig: HydrangeaNodeTraceRig
+        let store: HydrangeaTraceStore
+        let replication: HydrangeaNodeTraceReplication
+        let main: HydrangeaShardStore
+
+        init() throws {
+            rig = try HydrangeaNodeTraceRig()
+            store = rig.store()
+            replication = HydrangeaNodeTraceReplication(
+                store: store,
+                keyring: HydrangeaTraceKeyring(provider: { _ in HydrangeaNodeTraceRig.key }))
+            main = HydrangeaShardStore(
+                root: rig.shardRoot, keyProvider: { _ in HydrangeaNodeTraceRig.key })
+        }
+
+        /// Seals `count` segments on the session's trace chain as its owner.
+        @discardableResult
+        func produce(segments count: Int, generation: UInt64 = 1) async throws -> HydrangeaHead {
+            let producer = HydrangeaTraceProducer(
+                store: store, durabilityStoreRoot: rig.durability, ownerDeviceID: "owner-a",
+                keyProvider: { _ in HydrangeaNodeTraceRig.key }, currentGeneration: { _ in generation })
+            try await producer.open(
+                sessionID: HydrangeaTraceReplicationTests.session,
+                project: .init(uuid: HydrangeaTraceReplicationTests.project), generation: generation)
+            var head: HydrangeaHead?
+            for index in 0..<count {
+                try await producer.record(
+                    [HydrangeaTraceEvent(
+                        seq: 0, generation: 0, atMs: UInt64(index),
+                        sessionID: HydrangeaTraceReplicationTests.session,
+                        attribution: .init(
+                            turn: 0, step: .init(index: index, phase: .known(.inStep), basis: .known(.window)),
+                            host: "owner-a", environment: .init(.container, id: "ctr"),
+                            source: .known(.kernel), coverage: .containerWithShell),
+                        body: .processExec(.init(path: "/bin/step\(index)", comm: "sh", pid: 1)))],
+                    sessionID: HydrangeaTraceReplicationTests.session)
+                head = try await producer.quiesce(sessionID: HydrangeaTraceReplicationTests.session)
+            }
+            return try #require(head)
+        }
+
+        /// The peer transport another host reaches this one through: heads replies carry this host's
+        /// main heads *and* its trace heads, as the node's serving path does.
+        var served: HydrangeaSyncCoordinator.PeerTransport {
+            let replication = self.replication
+            let main = self.main
+            return HydrangeaSyncCoordinator.PeerTransport(
+                fetchHeads: { _, projectUUID in
+                    var heads: [HydrangeaHead] = []
+                    if let projectUUID {
+                        heads = Array(await main.heads(projectUUID: projectUUID).values)
+                    }
+                    return heads + (await replication.heads(projectUUID: projectUUID))
+                },
+                fetchManifests: { _, projectUUID, ids in
+                    var out: [String: Data] = [:]
+                    for id in ids {
+                        if let blob = await main.manifestBlob(id: id, projectUUID: projectUUID) {
+                            out[id] = blob
+                        } else if let blob = await replication.manifestBlob(
+                            id: id, projectUUID: projectUUID)
+                        {
+                            out[id] = blob
+                        }
+                    }
+                    return out
+                },
+                fetchShards: { _, projectUUID, ids in
+                    var out: [String: Data] = [:]
+                    for id in ids {
+                        if let blob = await main.shard(id: id, projectUUID: projectUUID) {
+                            out[id] = blob
+                        } else if let blob = await replication.shardBlob(
+                            id: id, projectUUID: projectUUID)
+                        {
+                            out[id] = blob
+                        }
+                    }
+                    return out
+                })
+        }
+    }
+
+    static func policy(
+        _ decision: HydrangeaHoldDecision = .replica, cap: UInt64? = nil, mainUsage: UInt64 = 0
+    ) -> HydrangeaNodeTraceReplication.Policy {
+        .init(
+            holdDecision: { _, _ in decision }, capBytes: { cap }, mainUsageBytes: { mainUsage })
+    }
+
+    @Test func twoNodesReplicateATraceChainAndFollowItsPushes() async throws {
+        let owner = try Host()
+        let replica = try Host()
+        let head = try await owner.produce(segments: 2)
+        await replica.replication.activate(transport: owner.served, policy: Self.policy())
+        await replica.replication.reconcile(peers: ["owner"])
+        #expect(await replica.store.head(projectUUID: Self.project, sessionID: Self.session) == head)
+        // The replica holds every manifest and shard the chain reaches, and reads the same events.
+        let replicated = try await chainEvents(replica.store)
+        #expect(replicated == (try await chainEvents(owner.store)))
+        #expect(replicated.count == 2)
+
+        // A pushed head advances the replica (the `hydrangeaHeadAdvanced` path).
+        let next = try await owner.produce(segments: 1)
+        await replica.replication.observe(next, from: "owner", candidates: [])
+        #expect(await replica.store.head(projectUUID: Self.project, sessionID: Self.session) == next)
+        await replica.replication.deactivate()
+        #expect(!(await replica.replication.isActive))
+    }
+
+    @Test func aCapablePeersTraceHeadsLandOnlyInTheTraceRoot() async throws {
+        let owner = try Host()
+        let replica = try Host()
+        let head = try await owner.produce(segments: 1)
+        // The replica's main coordinator gets the node's main transport: trace heads are split off.
+        let raw = owner.served
+        let mainCoordinator = HydrangeaSyncCoordinator(
+            store: replica.main, keyProvider: { _ in HydrangeaNodeTraceRig.key },
+            transport: replica.replication.mainTransport(raw))
+        await replica.replication.activate(transport: raw, policy: Self.policy())
+
+        await mainCoordinator.reconcile(projectUUID: nil, peers: ["owner"])
+        await replica.replication.reconcile(peers: ["owner"])
+
+        #expect(await replica.main.heads(projectUUID: Self.project).isEmpty)
+        let mainHeadsFile = replica.rig.shardRoot
+            .appendingPathComponent(Self.project.uuidString.lowercased())
+            .appendingPathComponent("heads.json")
+        let upperHeadsFile = replica.rig.shardRoot
+            .appendingPathComponent(Self.project.uuidString)
+            .appendingPathComponent("heads.json")
+        for file in [mainHeadsFile, upperHeadsFile] {
+            let text = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+            #expect(!text.contains("\"trace\""))
+        }
+        #expect(await replica.store.head(projectUUID: Self.project, sessionID: Self.session) == head)
+        #expect(replica.store.root.lastPathComponent == "hydrangea-trace")
+        // The split itself: the main half never carries a trace head.
+        let split = HydrangeaTraceRouting.split(await replica.replication.heads(projectUUID: nil))
+        #expect(split.main.isEmpty && split.trace == [head])
+    }
+
+    @Test func aMemberOutsideTheReplicaSetHoldsNoTrace() async throws {
+        let owner = try Host()
+        let bystander = try Host()
+        try await owner.produce(segments: 1)
+        await bystander.replication.activate(transport: owner.served, policy: Self.policy(.notAssigned))
+        await bystander.replication.reconcile(peers: ["owner"])
+        #expect(await bystander.store.head(projectUUID: Self.project, sessionID: Self.session) == nil)
+    }
+
+    @Test func theDiskCapCountsBothRoots() async throws {
+        let owner = try Host()
+        try await owner.produce(segments: 1)
+        // The main root alone already fills the cap: the trace chain is deferred, not taken.
+        let full = try Host()
+        await full.replication.activate(
+            transport: owner.served, policy: Self.policy(cap: 1_000_000, mainUsage: 1_000_000))
+        await full.replication.reconcile(peers: ["owner"])
+        #expect(await full.store.head(projectUUID: Self.project, sessionID: Self.session) == nil)
+        // Room left: taken, and its bytes now count.
+        let roomy = try Host()
+        await roomy.replication.activate(
+            transport: owner.served, policy: Self.policy(cap: 1_000_000, mainUsage: 0))
+        await roomy.replication.reconcile(peers: ["owner"])
+        #expect(await roomy.store.head(projectUUID: Self.project, sessionID: Self.session) != nil)
+        #expect(await roomy.replication.usageBytes() > 0)
+    }
+
+    @Test func evictingAProjectRemovesItsTraceDirectory() async throws {
+        let owner = try Host()
+        try await owner.produce(segments: 1)
+        #expect(await owner.store.shards.knownProjects() == [Self.project])
+        await owner.replication.evict(projects: [Self.project])
+        #expect(await owner.store.shards.knownProjects().isEmpty)
+        #expect(await owner.replication.heads(projectUUID: nil).isEmpty)
+    }
+
+    @Test func aReconcileReusesTheMainPassesTraceHeads() async throws {
+        let owner = try Host()
+        let replica = try Host()
+        try await owner.produce(segments: 1)
+        let counter = Counter()
+        let raw = owner.served
+        let counted = HydrangeaSyncCoordinator.PeerTransport(
+            fetchHeads: { peer, project in
+                counter.bump()
+                return await raw.fetchHeads(peer, project)
+            },
+            fetchManifests: raw.fetchManifests, fetchShards: raw.fetchShards)
+        let mainCoordinator = HydrangeaSyncCoordinator(
+            store: replica.main, keyProvider: { _ in HydrangeaNodeTraceRig.key },
+            transport: replica.replication.mainTransport(counted))
+        await replica.replication.activate(transport: counted, policy: Self.policy())
+        await mainCoordinator.reconcile(projectUUID: nil, peers: ["owner"])
+        await replica.replication.reconcile(peers: ["owner"])
+        #expect(counter.value == 1)
+        #expect(await replica.store.head(projectUUID: Self.project, sessionID: Self.session) != nil)
+    }
+
+    final class Counter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        var value: Int { lock.withLock { count } }
+        func bump() { lock.withLock { count += 1 } }
+    }
+
+    func chainEvents(_ store: HydrangeaTraceStore) async throws -> [HydrangeaTraceEvent] {
+        guard let head = await store.head(projectUUID: Self.project, sessionID: Self.session) else {
+            return []
+        }
+        var segments: [[HydrangeaTraceEvent]] = []
+        var cursor: String? = head.manifestID
+        while let id = cursor, let manifest = try await store.shards.manifest(id: id, projectUUID: Self.project) {
+            let payload = try await HydrangeaSegmentSealing.payload(
+                of: manifest, crypto: HydrangeaCrypto(projectKey: HydrangeaNodeTraceRig.key),
+                store: store.shards)
+            segments.append(try HydrangeaTraceSegment.decode(payload).events)
+            cursor = manifest.parentManifest
+        }
+        return segments.reversed().flatMap { $0 }
+    }
+}

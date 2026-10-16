@@ -1,15 +1,10 @@
 import Foundation
 import CoreGraphics
+import HydrangeaCore
 import os
 #if arch(arm64)
 import Virtualization
 #endif
-
-/// Engine diagnostics (`log stream --predicate 'subsystem == "com.nucleic" && category == "macvm"'`).
-/// Suspend-to-disk save/restore failures MUST land here: both degrade silently by design (save falls
-/// back to a RAM-pause, restore falls back to a cold boot), so without a log record a discarded
-/// saved state is indistinguishable from a resume that never ran.
-private let macvmLog = Logger(subsystem: "com.nucleic", category: "macvm")
 
 /// In-process **macOS-guest VM runtime** built directly on Apple's `Virtualization` framework — the
 /// Mac-native counterpart to ``ContainerEngine``. Where the container engine boots Linux guests via
@@ -184,6 +179,11 @@ public actor MacVMEngine {
     /// boot failed), or `false` when its own wait deadline elapses. Keyed so a timeout resumes exactly
     /// its own waiter and a normal wake can drain them all. See ``awaitSlotOrTimeout(_:os:)``.
     private var slotWaiters: [UUID: SlotWaiter] = [:]
+    /// Guests booted through ``VMBaseMaintenance`` (outside ``live``), by handle id. A pass owns its
+    /// guest only through the handle, so this map is what keeps the instance alive between calls.
+    #if arch(arm64)
+    private var maintenanceInstances: [UUID: MacVMInstance] = [:]
+    #endif
     /// One parked boot: the OS it is waiting to boot, and how to wake it.
     private struct SlotWaiter {
         let os: GuestOS
@@ -333,8 +333,51 @@ public actor MacVMEngine {
         evictionRanker = ranker
     }
 
-    public init(storageRoot: URL? = nil) {
-        self.storageRoot = storageRoot ?? Self.defaultStorageRoot()
+    /// Everything product-specific the engine reads (C1 D3, hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md
+    /// §2.3). Nested in the engine because it moves with it (D4). The app's value is
+    /// `.nucleic(storageRoot:)` in `MacVMManager+Product.swift`.
+    public struct Configuration: Sendable {
+        /// Clones, bases, restore images and credentials (`WorkspaceArtifacts.vmStorageRoot`).
+        public var storageRoot: URL
+        /// The workspace policy, read at each decision (the admission ceilings, the queue timeout),
+        /// because a host's settings may change while the engine runs.
+        public var policy: @Sendable () -> WorkspacePolicy
+        /// The in-guest account, for the base pipeline (read when a pass needs it).
+        public var guestCredentials: @Sendable () -> VMGuestCredentials
+        /// The App Nap assertion's reason while any guest runs.
+        public var activityReason: String
+        /// The head of every guest's VZ serial-queue label (`<prefix><label>`, C1 D4/D6), so a sample
+        /// or crash report names the host's queues. The engine's own boots read it; the base pipeline's
+        /// instances still take ``MacVMInstance``'s default until it moves (M3).
+        public var queueLabelPrefix: String
+        /// The base port over the engine (``MacVMEngine/baseImageProvisioner``, C1 D6), built per
+        /// read because it holds the engine; `nil` keeps the engine's own base resolution.
+        public var baseImageProvisioner: (@Sendable (MacVMEngine) -> any VMBaseImageProvisioner)?
+
+        public init(
+            storageRoot: URL, policy: @escaping @Sendable () -> WorkspacePolicy,
+            guestCredentials: @escaping @Sendable () -> VMGuestCredentials,
+            activityReason: String,
+            queueLabelPrefix: String = Configuration.productQueueLabelPrefix,
+            baseImageProvisioner: (@Sendable (MacVMEngine) -> any VMBaseImageProvisioner)? = nil
+        ) {
+            self.storageRoot = storageRoot
+            self.policy = policy
+            self.guestCredentials = guestCredentials
+            self.activityReason = activityReason
+            self.queueLabelPrefix = queueLabelPrefix
+            self.baseImageProvisioner = baseImageProvisioner
+        }
+
+        /// Clones, bases and caches under ``storageRoot`` (C1 D4).
+        public var layout: VMStorageLayout { VMStorageLayout(root: storageRoot) }
+    }
+
+    let configuration: Configuration
+
+    public init(configuration: Configuration) {
+        self.configuration = configuration
+        self.storageRoot = configuration.storageRoot
     }
 
     // MARK: - Capability
@@ -356,34 +399,29 @@ public actor MacVMEngine {
         #endif
     }
 
-    static func defaultStorageRoot() -> URL {
-        let base = (try? FileManager.default.url(
-            for: .applicationSupportDirectory, in: .userDomainMask,
-            appropriateFor: nil, create: true))
-            ?? URL(fileURLWithPath: NSTemporaryDirectory())
-        return base.appendingPathComponent("Nucleic/macvms", isDirectory: true)
-    }
-
     // MARK: - On-disk layout
 
+    // Every path below is the SDK's `VMStorageLayout` over the storage root
+    // (`WorkspaceArtifacts.vmLayout`, C1 D4), with the leaf names this engine has always used.
+
     /// Directory holding per-session clone bundles.
-    var instancesDir: URL { storageRoot.appendingPathComponent("instances", isDirectory: true) }
+    var instancesDir: URL { configuration.layout.instances }
     /// The golden base bundle the engine builds when the user hasn't supplied a prebuilt one.
-    var builtBaseDir: URL { storageRoot.appendingPathComponent("base", isDirectory: true) }
+    var builtBaseDir: URL { configuration.layout.macOSBase }
     /// The golden **Linux** base bundle (kernel + initrd + provisioned ext4 rootfs).
-    var builtLinuxBaseDir: URL { storageRoot.appendingPathComponent("linux-base", isDirectory: true) }
+    var builtLinuxBaseDir: URL { configuration.layout.linuxBase }
     /// Cached Linux boot artifacts (downloaded kernel `Image`, initrd, Ubuntu Base rootfs tarball),
     /// version-keyed by source filename like the restore-image cache.
-    var linuxArtifactsDir: URL { storageRoot.appendingPathComponent("linux-artifacts", isDirectory: true) }
+    var linuxArtifactsDir: URL { configuration.layout.linuxArtifacts }
     /// Cached restore images (`.ipsw`).
-    var restoreDir: URL { storageRoot.appendingPathComponent("restore", isDirectory: true) }
+    var restoreDir: URL { configuration.layout.restoreImages }
     /// Small persisted credentials the base build needs (currently just the generated `agent`-account
     /// password used to prime sudo during provisioning). No SSH keys — the control plane is vsock.
-    var credentialsDir: URL { storageRoot.appendingPathComponent("credentials", isDirectory: true) }
+    var credentialsDir: URL { configuration.layout.credentials }
 
     /// Per-session clone bundle for `name`.
     func instanceBundle(for name: String) -> MacVMBundle {
-        MacVMBundle(root: instancesDir.appendingPathComponent(name, isDirectory: true))
+        MacVMBundle(root: configuration.layout.instance(named: name))
     }
 
     // MARK: - Base-image progress
@@ -415,8 +453,9 @@ public actor MacVMEngine {
         // send every follow-up call for a live VM into `performBoot`, double-booting its own disk.
         if let existing = live[spec.name], existing.ready {
             // Transparently thaw a VM the agent suspended (`*_vm_control suspend`) before handing it
-            // back, so exec/computer-use never has to know it was frozen.
-            if existing.paused { _ = await resume(name: spec.name) }
+            // back, so exec/computer-use never has to know it was frozen. (`as Bool`: the
+            // `VMWorkspaceEngine` witness overloads `resume(name:)` with a throwing form.)
+            if existing.paused { _ = await resume(name: spec.name) as Bool }
             return (spec.name, existing.ipAddress ?? "")
         }
         // Join an in-flight boot for the same name rather than starting a second one.
@@ -444,13 +483,13 @@ public actor MacVMEngine {
             throw MacVMError.concurrencyLimit(admission().bindingLimit(for: spec.os))
         }
         var waited = false
-        let deadline = Date().addingTimeInterval(TimeInterval(MacVMSettings.vmQueueTimeoutSeconds))
+        let deadline = Date().addingTimeInterval(configuration.policy().capacity.queueTimeout)
         while !admission().hasSlot(for: spec.os) {
             // Another call may have booted or joined this exact VM while we were parked — re-honor the
             // dedup/reuse fast paths before consuming a slot for a duplicate of a VM that now exists.
             // Same rule as the fast path above: reuse keys on `ready`, never on the NAT IP.
             if let existing = live[spec.name], existing.ready {
-                if existing.paused { _ = await resume(name: spec.name) }
+                if existing.paused { _ = await resume(name: spec.name) as Bool }
                 return (spec.name, existing.ipAddress ?? "")
             }
             if let inFlight = boots[spec.name] { return try await inFlight.value }
@@ -462,7 +501,7 @@ public actor MacVMEngine {
             // state isn't retained past this point, so there's nothing worth a grace period. Either way
             // the clone survives on disk, and a wedged victim can't stall the boot we're queued behind.
             if let victim = await pickEvictable(excluding: spec.name, for: spec.os) {
-                if live[victim]?.canSaveState == true { _ = await suspend(name: victim) }
+                if live[victim]?.canSaveState == true { _ = await suspend(name: victim) as Bool }
                 if live[victim] != nil { await stop(name: victim) }
                 continue
             }
@@ -534,7 +573,11 @@ public actor MacVMEngine {
                 throw MacVMError.startFailed("configuration: \(error)")
             }
             let canSaveState = (try? config.validateSaveRestoreSupport()) != nil
-            return (MacVMInstance(configuration: config, label: s.name), canSaveState)
+            return (
+                MacVMInstance(
+                    configuration: config, label: s.name,
+                    queueLabelPrefix: configuration.queueLabelPrefix),
+                canSaveState)
         }
 
         // The spec the running instance's configuration is built from: the caller's, unless a restore
@@ -1245,9 +1288,10 @@ public actor MacVMEngine {
         }
         var waiting: [GuestOS: Int] = [:]
         for waiter in slotWaiters.values { waiting[waiter.os, default: 0] += 1 }
+        let capacity = configuration.policy().capacity
         return MacVMAdmission(
-            totalLimit: MacVMSettings.maxConcurrentTotalVMs,
-            macOSLimit: MacVMSettings.maxConcurrentVMs, occupied: occupied, waiting: waiting)
+            totalLimit: capacity.maxConcurrentVMs,
+            macOSLimit: capacity.limit(for: .macOS), occupied: occupied, waiting: waiting)
     }
 
     /// Guests whose most recent admission had to wait for a slot or was refused one, with the OS
@@ -1479,9 +1523,17 @@ public actor MacVMEngine {
         Set(live.keys).union(diskSuspended.keys)
     }
 
+    /// ``retainedInstanceNames()`` plus every boot in flight: what the SDK conformance's disk GC
+    /// keeps whatever its keep set says (C1 D4, MacVMEngine+Workspace.swift).
+    func workspaceRetainedNames() -> Set<String> {
+        retainedInstanceNames().union(boots.keys)
+    }
+
     /// The engine's whole on-disk footprint — clones, both golden bases, the cached restore images
-    /// and Linux artifacts — so a reclamation pass can weigh it before and after.
-    nonisolated var localStorageRoot: URL { storageRoot }
+    /// and Linux artifacts — so a reclamation pass can weigh it before and after. Public and optional:
+    /// it is this engine's `WorkspaceEngine.localStorageRoot` witness (C1 D6), which an actor cannot
+    /// also declare as a non-optional `URL` (the store is ``storageRoot``).
+    public nonisolated var localStorageRoot: URL? { storageRoot }
 
     // MARK: - Background activity
 
@@ -1501,7 +1553,7 @@ public actor MacVMEngine {
                     .userInitiatedAllowingIdleSystemSleep, .suddenTerminationDisabled,
                     .automaticTerminationDisabled,
                 ],
-                reason: "Nucleic macOS VM running")
+                reason: configuration.activityReason)
         } else if !needed, let activity = backgroundActivity {
             ProcessInfo.processInfo.endActivity(activity)
             backgroundActivity = nil
@@ -1779,6 +1831,107 @@ public actor MacVMEngine {
     }
 }
 
+// MARK: - Base maintenance (C1 D3)
+
+/// The narrow surface the base-image pipeline drives (hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md
+/// §2.3, slice D3). Each method forwards to the primitive the pipeline's `extension MacVMEngine` files
+/// call directly today (`makeConfiguration`, `awaitAgentReady(onInstance:)`, `openExecChannel(instance:)`,
+/// `shutdownBaseGuest`, the instance's own `stop`), so M2 can turn those files into a separate type
+/// over this protocol without a behaviour change.
+extension MacVMEngine: VMBaseMaintenance {
+    public func bootMaintenance(_ request: VMMaintenanceBoot) async throws -> VMMaintenanceHandle {
+        #if arch(arm64)
+        let config = try Self.makeConfiguration(
+            bundle: MacVMBundle(root: request.bundle),
+            os: GuestOS(rawValue: request.guestOS.rawValue) ?? .macOS,
+            cpus: request.cpus, memoryGiB: request.memoryGiB, mac: Self.randomMAC(), mounts: [])
+        let instance = MacVMInstance(
+            configuration: config, label: request.label,
+            queueLabelPrefix: configuration.queueLabelPrefix)
+        try await instance.start()
+        let handle = VMMaintenanceHandle(label: request.label, guestOS: request.guestOS)
+        maintenanceInstances[handle.id] = instance
+        return handle
+        #else
+        throw MacVMError.unavailable(Self.unsupportedReason ?? "requires Apple silicon")
+        #endif
+    }
+
+    public func awaitMaintenanceReady(_ handle: VMMaintenanceHandle, timeout: TimeInterval)
+        async throws
+    {
+        #if arch(arm64)
+        guard let instance = maintenanceInstances[handle.id] else {
+            throw MacVMError.notRunning(handle.label)
+        }
+        try await awaitAgentReady(onInstance: instance, label: handle.label, timeout: timeout)
+        #else
+        throw MacVMError.unavailable(Self.unsupportedReason ?? "requires Apple silicon")
+        #endif
+    }
+
+    /// Stdout and stderr are each capped at 64 KiB (``drainLines(_:cap:)``), as the pipeline's own
+    /// installers read them.
+    public func runMaintenance(
+        _ handle: VMMaintenanceHandle, command: String, workdir: String?, env: [String: String]
+    ) async throws -> (exitCode: Int32, stdout: String, stderr: String) {
+        #if arch(arm64)
+        guard let instance = maintenanceInstances[handle.id] else {
+            throw MacVMError.notRunning(handle.label)
+        }
+        let channel = try await openExecChannel(
+            instance: instance, label: handle.label, workdir: workdir, env: env, remoteBody: command)
+        channel.closeStdin()
+        async let stderrText = Self.drainLines(channel.stderrLines)
+        let stdoutText = await Self.drainLines(channel.stdoutLines)
+        let code = await channel.wait()
+        return (code, stdoutText, await stderrText)
+        #else
+        throw MacVMError.unavailable(Self.unsupportedReason ?? "requires Apple silicon")
+        #endif
+    }
+
+    public func shutdownMaintenance(_ handle: VMMaintenanceHandle) async {
+        #if arch(arm64)
+        guard let instance = maintenanceInstances.removeValue(forKey: handle.id) else { return }
+        await shutdownBaseGuest(instance)
+        #endif
+    }
+
+    public func stopMaintenance(_ handle: VMMaintenanceHandle) async {
+        #if arch(arm64)
+        guard let instance = maintenanceInstances.removeValue(forKey: handle.id) else { return }
+        await instance.stop()
+        #endif
+    }
+
+    public func setMaintenanceActivity(_ activity: VMMaintenanceActivity?) async {
+        baseMaintenance = activity.map {
+            MacVMMaintenanceInfo(
+                name: $0.name, os: GuestOS(rawValue: $0.guestOS.rawValue) ?? .macOS,
+                activity: $0.activity, booting: $0.booting)
+        }
+    }
+
+    /// The exec stdin pump the base app copy uses (C1 M2): ``pumpStdinAndDrain(_:stdin:timeout:)``
+    /// over an exec channel on the maintenance instance.
+    public func runMaintenance(
+        _ handle: VMMaintenanceHandle, command: String, workdir: String?, env: [String: String],
+        stdin: @escaping @Sendable () -> Data, stdinTimeout: TimeInterval
+    ) async throws -> (exitCode: Int32, stdout: String, stderr: String, stdinDelivered: Bool) {
+        #if arch(arm64)
+        guard let instance = maintenanceInstances[handle.id] else {
+            throw MacVMError.notRunning(handle.label)
+        }
+        let channel = try await openExecChannel(
+            instance: instance, label: handle.label, workdir: workdir, env: env, remoteBody: command)
+        return await Self.pumpStdinAndDrain(channel, stdin: stdin, timeout: stdinTimeout)
+        #else
+        throw MacVMError.unavailable(Self.unsupportedReason ?? "requires Apple silicon")
+        #endif
+    }
+}
+
 #if arch(arm64)
 /// Owns one live `VZVirtualMachine` and the serial dispatch queue every VZ call must run on. VZ
 /// objects are not `Sendable` and are only safe to touch on their own queue, so this box confines all
@@ -1793,7 +1946,16 @@ final class MacVMInstance: NSObject, VZVirtualMachineDelegate, @unchecked Sendab
     /// Fired (once) when the guest powers itself off or stops with an error.
     private var onStop: (@Sendable () -> Void)? = nil
 
-    init(configuration: VZVirtualMachineConfiguration, label: String) {
+    /// The serial queue's label: the host's prefix, then the instance label (C1 D4). The prefix is
+    /// host-supplied so the engine names no product: the engine's own boots pass
+    /// `MacVMEngine.Configuration.queueLabelPrefix` (D6), and the base pipeline's instances take the
+    /// default, the app's ``productQueueLabelPrefix`` (MacVMManager+Product.swift), until M3.
+    static func queueLabel(prefix: String, label: String) -> String { prefix + label }
+
+    init(
+        configuration: VZVirtualMachineConfiguration, label: String,
+        queueLabelPrefix: String = MacVMInstance.productQueueLabelPrefix
+    ) {
         // EVERY VM runs on its own dedicated serial queue — never the main queue — so guest virtio
         // device I/O never contends with the app's UI on the main thread. This includes VMs whose
         // screen is displayed: a `VZVirtualMachineView` requires only that the *view* object be
@@ -1803,7 +1965,9 @@ final class MacVMInstance: NSObject, VZVirtualMachineDelegate, @unchecked Sendab
         // priority-inversion warnings that `.userInteractive` triggers against the main thread.
         // `init` runs on the engine actor (never on this fresh queue), so the `q.sync` calls below —
         // which create the VM and set its delegate on its own queue, as VZ requires — can't deadlock.
-        let q = DispatchQueue(label: "xyz.blakeslee.nucleic.macvm.\(label)", qos: .userInitiated)
+        let q = DispatchQueue(
+            label: MacVMInstance.queueLabel(prefix: queueLabelPrefix, label: label),
+            qos: .userInitiated)
         self.queue = q
         self.vm = q.sync { VZVirtualMachine(configuration: configuration, queue: q) }
         super.init()

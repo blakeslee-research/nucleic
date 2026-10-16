@@ -1,6 +1,11 @@
 # Backends become plugins (platform plan A2)
 
-Status: PLAN, 2026-10-09. Not started. Item A2 of
+Status: IN PROGRESS, 2026-10-14. P0, P1, the first half of P2 (threading the host), P3 (the platform
+tools behind `NucleicPlatformTools`), P4 (the product tools and report routes), P5 (every backend leases)
+and its follow-ups (one resolution path, backends hold only the port), P7 (the policy split) with its
+follow-ups (approval title/detail on the policy, host-filled tool risk) and the credential half of P8 are done;
+P6's launch wiring and P8's token-proxy move wait for C1's workspace model; see
+[§5.4](#54-progress) for the tracker and [§6](#6-risks-and-owner-decisions) for the owner decisions. Item A2 of
 [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md#track-a-agent-runtime-in-the-sdk-needs-f2-staffed-first-alongside-b).
 Builds on A1 ([HYDRANGEA_RUNTIME_PORT.md](HYDRANGEA_RUNTIME_PORT.md), commit `bdc8d7269`).
 
@@ -427,7 +432,7 @@ it stays app-side and is unseen by plugins.
 | `LoginShellPATH`, `LoginShellEnv` | **Port.** These are inside the launcher: a plugin asks to launch `claude`/`codex`/`grok` and the host resolves PATH. They move with `ProcessHost` in P11. Other app users (`GitRunner`, `GhCLITokenBridge`, `MCPConfigImporter`, `AppStore`) keep using them through the SDK module. | process launcher | — | P6, P11 |
 | `ProcessStallMonitor` | **Port** (`NucleicProcessSupervision`). Its main users move host-side with `NucleicPlatformTools`. The plugin keeps only agent-CLI spawn supervision. | `HydrangeaProcessSupervisionPort` | — | P3, P11 |
 | `RiskClassifier` (453 lines) | **Split.** The generic shell/file/tool classification (Bash via `ShellLexer`, Read/Edit/Write/WebFetch, `ToolSearchOutput`) moves to `HydrangeaRuntime/Policy/GenericRiskClassifier`. The Obsidian tool table (`RiskClassifier.swift:28-37`, 111 hits) and the host-tool risks become host data: `AdvertisedTool.risk` plus a `ToolRiskTable` that `NucleicApprovalPolicyAdapter` composes. Plugins call `host.approvalPolicy.risk(toolName:input:)` and never the classifier directly. | `HydrangeaApprovalPolicy` (A1, already landed as an adapter) | `obsidian` ×111 stays app-side in the table | P7 |
-| `ShellLexer` (341 lines) + `ShellCommandSummary` | **Move** verbatim. They are pure. | `HydrangeaRuntime/Policy/` | — | P7 |
+| `ShellLexer` (341 lines) + `ShellCommandSummary` + `GitCommandSummary` | **Move** verbatim. They are pure. `ShellCommandSummary` calls `GitCommandSummary.classify`, so the git summary moves with it (as built, P7). | `HydrangeaRuntime/Policy/` | `autoship` ×2 (comments only) | P7 |
 | `NucleicApprovalPolicy`, `GitPublishGate`, `GitHubPublishGate`, `HostExecPolicy` | **Stay** behind the policy port and host tools. The publish gates fire from host-side instrumentation (git/gh gate routes), not from plugins. | `HydrangeaApprovalPolicy`, host tools | — | P4, P7 |
 | `ApprovalCoordinator` | **Port** (A1 conformance landed). A3 moves it into the SDK. | `HydrangeaApprovalBroker` | — | P2 |
 | `NativeSubagentPolicy` | **Split.** The `applies(to:)` predicate (which reads `orchestraActive`) is replaced by "the lease advertises a tool with `replacesNative ∋ .subagentSpawn`". The per-provider argument spellings move into each plugin. | `ToolEndpointLease.tools` | `orchestra` (via `run.orchestraActive`) | P5 |
@@ -530,6 +535,11 @@ In A2, **`BackendID` stays the closed `String` enum on the wire and in the store
   it, and with the enum still closed the case cannot otherwise arise.
 - **The `UnavailableBackend` stub is required even with a closed enum.** `hydrangead` builds may
   link a subset of plugins, so the factory stops being total.
+  *Superseded by the owner, 2026-10-16:* no stub type (`AgentBackend.id` is static, so one stub cannot stand
+  for nine ids). A registry miss is `notInstalled(backendID)`: `makeBackend` throws it, and the caller surfaces
+  the session as unavailable. The app's `NucleicBackendRegistry` (P9a) and D1's `HydrangeadPluginRegistry`
+  both answer that way; until P9e makes `AppStore.BackendFactory` able to carry it, the app's factory switches
+  log the miss and build the backend themselves (§5.4, P9a).
 
 `BackendID.forModel` stays in Protocol, because iOS uses it. The registry consults descriptors
 first, so a plugin's `modelPrefixes` add routing without editing Protocol.
@@ -616,6 +626,942 @@ type reference is behind a port. Ordering constraints follow the table.
 Rough size: P3 and P4 are L (about 5,000 lines moved, most of them verbatim). P5 is L across five
 commits. P6 and P8 are M. Everything else is S.
 
+### 5.4 Progress
+
+- [x] **P0 Scaffold and gate.** `hydrangea/Plugins/HydrangeaPluginKit` is declared in
+  `hydrangea/Package.swift` as an ordinary `.target(name:path:)` with `path: "Plugins/HydrangeaPluginKit"`,
+  one `.library` product, and a `HydrangeaPluginKitTests` test target (`path: "Tests/HydrangeaPluginKitTests"`).
+  The kit depends on `HydrangeaRuntime`, `HydrangeaProtocol` and `NIOCore`/`NIOPosix`/`NIOHTTP1`.
+  Per-backend plugin targets are **not** declared yet: SwiftPM rejects a target with no sources and git
+  does not track empty directories, so each of `HydrangeaPlugin{Claude,Codex,Grok,ACP}` is declared in
+  the slice that lands its first file (P9a–d); `hydrangea/Plugins/README.md` records the layout. The
+  purity gate scans `hydrangea/Plugins` with `nucleic` as a plugins-only stem
+  ([tools/hydrangea-purity](../../tools/hydrangea-purity/README.md)); the production baseline is
+  unchanged (178 hits, 8 `UNCLASSIFIED`), the kit has zero hits, and `tools/hydrangea-purity/test_check.py`
+  pins that a planted `orchestra*` identifier or a `nucleic` string under a temp `Plugins/` is reported.
+- [x] **P1 Kit primitives move.** `JSONRPCConnection` and `ControlSocketServer` (with
+  `ControlSocketLimitPolicy`, `ControlSocketRejectionResponse`, `ControlSocketRequest`,
+  `ControlSocketRequestBody`, `ControlSocketResponseWriter`, `ControlSocketKeepalive` and the two error
+  enums) are `git mv`'d into `HydrangeaPluginKit/{JSONRPC,Endpoint}` and made `public` (the two value
+  structs gained explicit public initializers). `ProtocolExports.swift` re-exports the kit, and the root
+  `Package.swift` lists `HydrangeaPluginKit` on `NucleicCore` and `NucleicCoreTests`. Their unit tests moved
+  to `HydrangeaPluginKitTests` and run on Linux. The debug-only counters (`debugConnectionCount`,
+  `debugKeepaliveEmissions`, `debugIsOutputWritable`) stay internal and are reached with `@testable`.
+- [~] **P2 Thread the host in** (first half; the lease contract is unchanged). All five backends take
+  `host: (any HydrangeaRuntimeHost)? = nil`; the factories in `NucleicApp.swift` and `NucleicHeadless.swift`
+  build **one** `NucleicRuntimeHost` over the shared `ApprovalServerRegistry` (the A1 follow-up) and hand
+  it to `AppStore(runtimeHost:)` and to every backend, so the store and its backends share one set of
+  adapters. Backends reach the lock system through the host's `HydrangeaEditGatePort`
+  (`resolveBackendEditGate`) at the raw-shell write check, the edit arbitration (Claude and Grok build,
+  whose texts the port reproduces exactly) and the git/gh observations. Deliberately **not** routed
+  yet, each for a stated reason:
+  - *approvals*: `NucleicApprovalBrokers` hands out one coordinator per session, but the store builds a
+    new backend for the same session at a context switch or compaction and shuts the old one down, which
+    cancels its outstanding approvals. A shared broker would let that cancel the new backend's waiters.
+    Routing waits for A3's broker ownership;
+  - *project-misroute*: the port's `checkScope(session:paths:)` has no `command:workdir:` form, which
+    every backend's Bash check uses. It needs an SDK edit-gate addition first;
+  - *Codex app-server and ACP file-change arbitration*: they pass the arbiter's optional
+    `denialNotice` through (a bare deny when it is nil), which `clearEdit`'s generic text would change;
+  - *command and shell observations*: `WorkspaceObservation.command`/`.shell` are a lossy view of the
+    report DTOs the coordinator consumes.
+- **Gotcha (found in P1): product-dependency conditions are package-wide.** SwiftPM's swiftbuild backend
+  (Xcode 27 default) narrows a package product dependency to the platforms of the narrowest declaration
+  anywhere in the *same package*. `HydrangeaProtocol` declared NIOCore/NIOPosix/NIOHTTP1 as
+  `.when(platforms: [.linux, .windows])`, so `HydrangeaPluginKit`'s unconditional NIO dependency was
+  dropped on macOS and its `import NIOCore` failed with "unable to resolve module dependency" (a bare
+  repro package builds; the native backend also builds, which is what hid it from Linux). Fix:
+  `.macOS` joined those three conditions in `hydrangea/Package.swift` (with a comment so nobody
+  re-narrows them). `NIOFoundationCompat`/`NIOWebSocket`/`NIOSSL`/`Crypto` stay linux+windows, so
+  `NIOClientFrameChannel`'s `canImport(NIOFoundationCompat)` gate still excludes it on macOS. Any future
+  plugin target that needs another NIO product on macOS must widen that product's condition the same way.
+- [x] **P3 Extract `NucleicPlatformTools` (verbatim).** `Sources/NucleicCore/Runtime/NucleicPlatformTools.swift`
+  (an `actor`, one per session) now owns everything that was the platform half of `ClaudeCodeBackend`:
+  the registrations and handlers for `copy_artifact`, `host_exec`, `mac_vm_exec`, `mac_vm_computer`,
+  `mac_vm_computer_batch`, `mac_vm_request_operator`, `mac_vm_clear_notifications`, `mac_vm_control`,
+  `linux_vm_exec`, `linux_vm_computer`, `linux_vm_computer_batch`, `linux_vm_control`,
+  `linux_container` and `nucleic_monitor` (process and WebSocket sources, deadlines, idle and stall
+  watches), plus the per-session state they used (grant flags, in-flight host and container handles,
+  stalled-handle maps, scratch-container specs, VM shell-drain poller, armed monitors). The handler
+  bodies were cut out of `ClaudeCodeBackend.swift` by anchor and pasted unchanged; the only edits to
+  them are `handle?.sendSignal(SIGINT)` → `await cancelRun()` (six sites: the run-cancel callback),
+  three `private` → internal on methods the backend and endpoint call, and one `ClaudeCodeBackend.` →
+  `Self.`. `ClaudeCodeBackend` shrank from 6,349 to about 3,400 lines.
+  - **Seams.** The handlers reach the app through `NucleicPlatformToolConfiguration` (the three limits
+    they read from `Configuration`), `NucleicPlatformToolRun` (the `RunSpec` fields registration reads,
+    under their `RunSpec` names), `NucleicPlatformToolRunLink` (the run's server, token, loopback control
+    endpoint and relayed shell-socket path), and three closures: `emit`, `cancelRun`, `shellReport`.
+    `emit` is a synchronous hand-off (`PlatformToolEventPort`, a lock around the stream continuation and
+    a provisional sequence), not a `Task` per event, so a tool's start note still precedes its result;
+    a nested runtime (Codex, Grok, ACP) still routes through its own `eventSink`.
+  - **`ClaudeCodeBackend`** keeps `registerPlatformTools`, `registerNucleicTools`,
+    `configurePlatformToolRuntime`, `interruptPlatformToolProcesses`, `resolveProcessStall` and
+    `stopArmedMonitors` as thin delegates, so the nested runtimes keep working unchanged. Its own run loop
+    still registers on its own server and token; it switches to the lease's list in P5, when Claude
+    starts leasing (nothing leases yet).
+  - **The lease.** `NucleicToolEndpoint` takes optional `PlatformServices` (built by `NucleicRuntimeHost`
+    from the managers it already holds, plus an optional `macVMManager:`), registers the platform tools
+    on the leased server through the same `NucleicPlatformTools`, and returns them in `tools` with
+    `approvalGated`/`longRunning`/`replacesNative` (`nucleic_monitor` replaces `NativeToolRole.monitor`).
+    The tools are held **per session**, not per lease, so grants, scratch containers and armed monitors
+    persist across turns as they did on the Claude actor; `endSession(_:)` ends them. The port gained
+    `resolveProcessStall`, `interruptTools` and `stopMonitors` (default no-ops in an extension, so
+    `FakeRuntimeHost` and the contract needed no change). A containerized lease learns its relayed
+    control-socket path from `NucleicWorkspaceExec.prepare` (`noteHostShellSocket`).
+  - **§2.3 lease additions, SDK-typed and defaulted** (`hydrangea/Sources/HydrangeaRuntime/Host/ToolEndpoint.swift`):
+    `NativeToolRole` (open `RawRepresentable`; `subagentSpawn`, `monitor`, `askUser`, `planExit`),
+    `AdvertisedTool.replacesNative: [NativeToolRole]` and `longRunning`, `ToolEndpointLease.serverName`
+    (`"nucleic"`) and `tokenEnvVar` (`NUCLEIC_MCP_TOKEN`), `ToolEndpointCallbacks.emit` and `cancelRun`.
+    Not yet added (nothing consumes them before P4/P5): `AdvertisedServer`/`servers`/`skipped` and the
+    `risk` field. `HydrangeaRuntimeTests` pass on Linux (41 tests).
+  - **Golden.** `Tests/NucleicCoreTests/RegisteredToolListGoldenTests.swift` pins the `tools/list`
+    names plus a SHA-256 of each tool's `inputSchema` and of its whole entry, for 13 grant, manager,
+    monitor and worker combinations. It was captured from the **pre-move** code, and the same pinned
+    values pass after the move. A second test leases the same combinations through
+    `NucleicToolEndpoint` and checks that the lease serves the golden list minus the product tools and
+    that `lease.tools` equals what the server serves. Plan deviation: the plan names this
+    `LeaseToolSetGoldenTests`; the owner's slice named it `RegisteredToolListGoldenTests`.
+  - **Left for P4/P5 (P4 has since landed; see below).** The lease did not serve the product tools (`nucleic_ask_user`,
+    `nucleic_review_plan`, Orchestra, mesh, knowledge, Obsidian, PR review, bridged MCP) or the
+    interceptor reports; `AppStore.makeRuntimeHost` does not pass a `macVMManager` yet, so a leased
+    endpoint on the real host advertises no VM tools until P5 wires it; Claude still registers on its
+    own server rather than leasing; `reportHostStall`'s auto-kill still keys off
+    `isUnattendedOrchestraRun` (the run value is computed from the same keys) and becomes
+    `RunSpec.unattended` in P5.
+- [x] **P4 Host product tools and report routes (verbatim).** Two new files in
+  `Sources/NucleicCore/Runtime/` took the rest of `registerNucleicTools` and every backend's duplicated
+  interceptor registrations. This slice touched only app-side files (the SDK is untouched).
+  - **`NucleicProductTools`** (an `actor`, one per session) now owns, with the handler bodies moved
+    unchanged: the user's bridged MCP servers (the `MCPBridgeLocator` registration, the "unavailable this
+    turn" note, and the `handleBridgedToolApproval` gate in both of its shapes); `nucleic_worker` (the
+    Orchestra and the blocking shape, with the `else if` that ties the blocking worker to the plan
+    handler's `if` kept as it was), `nucleic_delegate_plan`, `nucleic_supervise`,
+    `nucleic_reply_to_worker`, `archive_subsession`, `nucleic_update_worker` and `nucleic_ask_supervisor`;
+    `nucleic_send_message`, `nucleic_subscribe_topic` and `nucleic_wait_for_message`; the four
+    `nucleic_knowledge_*` tools; the 13 `obsidian_*` tools with the watch wrapper, the armed-subscription
+    set and `teardownObsidianWatches`; `nucleic_pull_request_review`; `nucleic_ask_user` and
+    `nucleic_review_plan` (the approval round-trips, `askUserAnswers` included). It is the only code that
+    reads the product keys of `RunExtensions`, through a `NucleicProductToolRun` that reads a `RunSpec` or a
+    lease request the same way. `MCPBridgedRegistration` moved into the file with it. The only edits to the
+    moved bodies: `interruptRequested = true; handle?.sendSignal(SIGINT)` is `await cancelRun()` (three
+    sites: ask-user, plan review, the bridged gate's default), `self.configuration.now()` is `now()`, and
+    the run's session id and auto-approve flag are set by `register` (they were backend fields).
+  - **`NucleicReportRoutes`** (a `Sendable` struct of closures and services) owns the git, gh, command and
+    shell report routes and the two publish gates (`GitPublishGate`, `GitHubPublishGate`), the six
+    forwarding methods that every backend carried a private copy of, and `surface(forContainer:)`, the
+    placement rule (full interceptors for a Control container, a hydrangeaOS host or a hydrashell host run;
+    `shellOnly` for any other sandbox; none otherwise). A gate answers `deny` with its original text once
+    `isAlive()` is false, which is what the `guard let self else` in each backend closure did.
+  - **`ClaudeCodeBackend`** keeps `registerNucleicTools` as a thin delegate (platform, then product, then
+    the monitor), so the nested Codex/Grok/ACP runtimes keep calling it unchanged; `handleBridgedToolApproval`
+    (both shapes) and `askUserAnswers` forward. Its run loop registers the routes through
+    `reportRoutes.register(on:token:surface:)`. The file lost about 640 lines.
+  - **Codex app-server, Codex exec and ACP** each dropped their six registrations and their six private
+    handler copies for `makeReportRoutes().register(...)`. Their gates' approval cards now reach `emit`
+    through a `Task` hop (the same hop their nested platform tools already use), where they were a direct
+    actor call.
+  - **The lease.** `NucleicToolEndpoint.lease` now registers the report routes for the request's placement
+    (a plugin's own `shellObserved` still replaces the default `/shell-event` handler), then the platform
+    tools, then the product tools through a per-session `NucleicProductTools`, and returns all of them in
+    `tools`. `NucleicProductTools.advertisedTools` states the registration's conditions, with
+    `replacesNative`: `nucleic_worker` supersedes `.subagentSpawn`, `nucleic_ask_user` `.askUser`,
+    `nucleic_review_plan` `.planExit`, and the ask and plan tools are `approvalGated`. The config document
+    drops bridged servers whose registration was skipped (`MCPBridgedRegistration.advertised(in:)`).
+    `endSession` also unsubscribes the session's Obsidian watches.
+  - **Golden.** `RegisteredToolListGoldenTests` still pins the same 13 scenarios and 104 entries,
+    unchanged (the pinned values were not touched), and the lease test now expects the **full** list
+    instead of the golden minus the product tools. New tests there: the lease serves the same entries as
+    the backend for a supervisor with every product capability and for a worker; the native roles and
+    `approvalGated` flags; an Obsidian watch survives a lease and is unsubscribed by `endSession`; the
+    report routes' surfaces and gates (accept, allow, deny after the session ends).
+  - **Validation (macOS VM, local-disk copy).** Root `swift build --build-tests` and
+    `NUCLEIC_CHANNEL=dev swift build --product nucleic-local` build. The filtered `swift test`
+    (`RegisteredToolList|ClaudeCodeBackend|MCPApprovalServer|Orchestra|Knowledge|Obsidian|PlanReview|AskUser|PRReview|NucleicRuntimeHost|Codex|Grok|ACP`,
+    635 tests) passes except three tests that this slice does not touch: two Orchestra chat-creation tests
+    that throw `notPrepared([.sessionAttribution])` from `AppStore` (the node's persistence prerequisites),
+    and `unixSocketStartSelfHealsAfterFileRemoved`, which passes when re-run alone (a load flake). The two
+    Orchestra failures were not baselined against a clean HEAD. The copy omitted a sibling's in-progress
+    `EvacuationPolicySettingTests.swift`, which did not compile at the time.
+  - **Deviations.** (1) The plan puts the Obsidian teardown at `release(lease)`; it is at `endSession`,
+    because the subscriptions deliver events as fresh turns across turns, which the Claude actor kept
+    until shutdown. (2) The plan splits `NucleicInteractionTools` from `NucleicProductTools`; ask-user and
+    plan review are the same approval round-trips over the same state, so they stayed in one actor, and
+    the same goes for `NucleicWorkspaceInstrumentation`, which is `NucleicReportRoutes` here. (3) The SDK
+    additions the plan lists for P4 (`AdvertisedServer`, `servers`, `skipped`, `risk`, `FakeRuntimeHost`
+    updates) are not made: this slice was scoped to app-side files, and nothing consumes them before P5.
+  - **Left for P5.** Claude still registers on its own server rather than leasing, and the nested runtimes
+    still call `registerNucleicTools`; the lease has no `servers`/`skipped` fields, so a plugin gets bridged
+    servers only inside `mcpConfigJSON`; fail-closed native-subagent blocking (`NativeSubagentPolicy.applies`
+    is true for an Orchestra supervisor whose spawner is missing, when no `nucleic_worker` is advertised to
+    carry `.subagentSpawn`) needs either a lease field or `RunSpec.unattended`-style resolved data;
+    `.askUser` and `.planExit` are advertised but no plugin blocks the natives yet (Claude's `AskUserQuestion`
+    and `ExitPlanMode` still arrive through the permission prompt); `reportHostStall`'s auto-kill still
+    keys off `isUnattendedOrchestraRun`.
+- [x] **P5 Backends lease instead of nesting** (all five legs landed; the nested legs and the `ContainerSpec` rename are tracker slice "P6", see below).
+  - **How a leased Claude run acquires its endpoint.** `runLoop` builds a `ToolEndpointRequest`
+    (`.container(spec)` when the run is sandboxed and a container manager exists, else `.host`;
+    `PlatformToolGrants(run)`; `run.extensions.withPlatformToolRunScope(PlatformToolRunScope(run))`) and
+    calls `lease` on the host's `NucleicToolEndpoint` (`host.toolEndpoint`; a backend built without a host
+    gets a private endpoint over the services it was built with, whose brokers hand back its own
+    coordinator). Its callbacks are the backend's own gate (`permissionPrompt` → `handleApprovalCall`), the
+    ordered `emit` hand-off into the run's stream, and `cancelRun`. The lease picks the server (a shared
+    Control container's registry server, or one of its own), mints the token, registers the platform tools,
+    product tools, report routes and publish gates, and the backend consumes `token`, `mcpConfigJSON`,
+    `hookEnv` (the interceptor env, empty unless the placement installs it), `tools` and `servers`. A
+    container's control plane is brought up after the lease, bound to the leased server, and the relayed
+    socket path goes back through `noteHostShellSocket`. `teardownRun` releases the lease; `shutdown` ends
+    the session's tools (`endSession`). The step-boundary hook still registers on the leased server
+    (`registerClaudePreToolUse`), untouched.
+  - **Consumed from `tools`.** The `--allowedTools` pre-allow entries for host tools are filtered to what
+    the lease advertises (`leasedAllowedTools`), so they no longer depend on the backend's own
+    `macVMManager`/`containerManager` (a host with a VM manager advertises and pre-allows the VM tools even
+    when the backend was built without one). The caller's own `allowedTools` pass through. The tool list was
+    not turned into the pre-allow list itself: the pre-allow set is not derivable from `approvalGated`
+    (Obsidian mutations are advertised but deliberately not pre-allowed; the legacy worker spelling is not
+    advertised).
+  - **Lease fields added** (`ToolEndpoint.swift`, additive, all defaulted so `FakeRuntimeHost` is
+    unchanged): `AdvertisedServer` (`.http(url:bearerEnv:)` / `.stdio(command:args:env:)`, `autoApprove`),
+    `SkippedServer`, `ToolEndpointLease.servers`, `.skipped`, `.unattended`, `.blockedNatives` (plus the
+    computed `nativeRolesToBlock`, which unions it with what advertised tools replace), and
+    `AdvertisedTool.risk` (optional; the host does not fill it yet, P7). Claude's bridged-server pre-allow
+    and container-local harness env now come from `lease.servers`.
+  - **Fail-closed rule.** `blockedNatives` holds `.subagentSpawn` whenever the request is an Orchestra
+    supervisor (`orchestraActive`) or carries the blocking worker spawner, which is exactly
+    `NativeSubagentPolicy.applies`, even when no `nucleic_worker` is advertised (spawner missing this
+    turn). Claude renders `--disallowedTools Task,Agent` and the permission-time Task/Agent deny from it.
+    `LeasedClaudeRunTests` pins the verdict and the launch arguments equal to the policy's for plain,
+    supervisor, supervisor-without-spawner and worker runs.
+  - **Unattended.** `PlatformToolRunScope.unattended` (filled from `RunSpec.isUnattendedOrchestraRun`)
+    reaches `NucleicPlatformToolRun.unattended`, which is what `reportHostStall`'s auto-kill reads; the
+    endpoint no longer reads Orchestra keys for it. `lease.unattended` carries the same value to plugins.
+  - **Session-keyed control.** The port's control calls take a lease, which ends with the run, but armed
+    monitors and in-flight commands outlive it. `NucleicToolEndpoint` gained session-keyed counterparts
+    (`hasArmedMonitors`, `hasMonitorSink`, `noteStopRequested`, `interruptProcesses`, `stopArmedMonitors`,
+    `resolveProcessStall`), which Stop, the stall alert's Kill, `stopArmedMonitors` and the
+    `waitingOnBackground` check use; the port methods delegate to them. `adopt(approvals:configuration:for:)`
+    lets a backend that owns its approval coordinator and tool limits hand them over before it leases, so
+    the leased tools' cards are the ones `respond` resolves. A leased scratch container's hydrashell events
+    fall back to the report route when the plugin passes no `shellObserved`.
+  - **`macVMManager`.** `AppStore.makeRuntimeHost` takes it; the app and `AppStore.init`'s fallback pass it
+    (headless has none, as before), so a lease on the real host advertises the VM tools.
+  - **Nested legs landed (tracker slice "P6": Codex exec, Codex app-server, Grok build, ACP lease; the
+    nesting and `claudeHome*` are gone).** Codex exec, Codex app-server, Grok build and every ACP agent no
+    longer build a `ClaudeCodeBackend` to obtain tools. Each leases from the host's `NucleicToolEndpoint`
+    through the shared `NucleicToolEndpoint.resolved(...)`/`leaseForRun(...)`
+    (`Sources/NucleicCore/Runtime/NucleicBackendLease.swift`: the composed host's endpoint, else a private
+    one over the services the backend was built with, whose brokers hand back the backend's own
+    `ApprovalCoordinator`), contributes only its native gates (Codex's and Grok's `preToolUse` edit gate,
+    the transcript `emit` hand-off, a `cancelRun` that stops its own agent), and renders the lease into its
+    client's MCP configuration with the kit's `MCPClientConfig`. A containerized run leases first and then
+    binds the leased server in `ContainerControlPlane.bringUp`; teardown releases the lease and `shutdown`
+    ends the session's tools (`endSession`). The control calls (`interrupt`, `resolveProcessStall`) go to the
+    endpoint by session, and all four backends now implement `stopArmedMonitors()` (they were no-ops).
+  - **The kit surface** (`hydrangea/Plugins/HydrangeaPluginKit/MCPClientConfig/MCPClientConfig.swift`, pure
+    and `Sendable`, no product words): `codexHostServerArgs(lease)`, `codexServerArgs(_:tokenEnvVar:exec:)`
+    and `codexArgs(lease, hostServer:workspaceServers:exec:)` (Codex `-c mcp_servers.<name>…`, with the
+    harness environment and collision warnings); `grokSections(lease)` (the `[mcp_servers.*]` tables, which
+    `GrokMCPConfig.generate(inWorktree:sections:)` wraps in its markers); `acpServers(lease)` /
+    `acpServers(endpoint:servers:)` (the `session/new` array); `harnessEnvironment(of:)`; and the TOML
+    escapes (`tomlString/Key/Array` for Codex, `grokString/Key/Array` for Grok, which differ in how they
+    spell `\b` and `\f`, kept byte-for-byte). The server name and the bearer env var come from the lease.
+  - **The lease learned a workspace server's own launch** (`WorkspaceServerLaunch` on
+    `AdvertisedServer.workspace`, defaulted nil): command, args, `cwd` and the literal env before any
+    launch wrapper, plus `secretsPresent`. Codex needs the unwrapped command and the native `cwd` for a
+    server without secrets, and Grok and ACP need the literal env; secrets still flow only through the
+    `.stdio` wrapper's holder variables.
+  - **Deleted.** `ClaudeCodeBackend.registerNucleicTools`, `configurePlatformToolRuntime`,
+    `registerPlatformTools`, `interruptPlatformToolProcesses`, both `handleBridgedToolApproval` overloads, the
+    `platformToolEventSink` and the lazy `platformTools`/`productTools`/`reportRoutes` (a Claude run's tools
+    exist only on a lease). `NativeSubagentPolicy.applies` is gone: the policy keeps only the per-provider
+    spellings, now `…LaunchArguments(blocking: Set<NativeToolRole>)`, and every backend reads the verdict
+    from `lease.nativeRolesToBlock` (a run that takes no lease, such as a Codex host run with no bridged
+    servers, uses `NucleicToolEndpoint.nativeRolesToBlock(for:backend:)`, the lease's own fail-closed rule).
+    `CodexGateOwnership.nucleicMCPArgs/mcpServerArgs`, `GrokMCPConfig.block/tomlString/…` and
+    `ACPBackend.mcpServers/mcpHarnessEnvironment` stay as thin adapters over the kit so
+    `CodexMCPArgsTests`, `GrokMCPConfigTests` and `ACPMCPServersTests` keep pinning the same bytes.
+  - **Rename.** `ContainerSpec.claudeHomeStaging/claudeHomeWritable` → `agentHomeStaging/agentHomeWritable`
+    (owner decision), with every call site (`SessionController`, `NucleicPlatformTools`, `container-spike`,
+    the SDK and app tests, `docs/WINDOWS_PORT.md`). No fixture pins the field name (`ContainerSpec` is not
+    `Codable`), so no corpus changed.
+  - **Behavior notes.** (1) Grok build's bridged-tool gate is now the shared `NucleicProductTools` one (the
+    lease has no per-backend bridged-approval hook); its own `handleBridgedToolApproval` was deleted in the
+    follow-up slice below. (2) A container run leases a server of its own for a non-Control container
+    (the registry's shared server only for Control containers), as Claude's does. (3) The lease's
+    `hookEnv` is merged for container runs only; a host run keeps no interceptor env, as before.
+    (4) Nested runs do not call `noteHostShellSocket`; host shells they spawn post no hydrashell events, as
+    before (the workspace port slice owns it).
+  - **Left open by P5.** The backends reached the endpoint by its concrete type, and
+    `ClaudeCodeBackend.resolveToolEndpoint` kept a copy of the resolution (both closed by the follow-up slice
+    below); `.askUser`/`.planExit` natives are advertised but no plugin blocks them (still open).
+  - **Validation (tracker slice "P6").** macOS VM, local-disk copy incl `.git`, `GIT_CONFIG_COUNT=0`, `-j 2`:
+    root `swift build --build-tests` and `NUCLEIC_CHANNEL=dev swift build --product nucleic-local` build; the
+    filtered `swift test` (564 tests in 59 suites) passes except
+    `sandboxBuildGuidanceSaysSwiftUnavailableWithoutHostExec`, which this slice does not touch
+    (`SessionController.sandboxBuildGuidance(allowHostExec: false)` now mentions `host_exec` in its `copy_artifact`
+    sentence). `RegisteredToolListGoldenTests` is unchanged byte-for-byte for 13 scenarios and gained
+    `everyLeasedBackendServesThePinnedToolList` (all nine leasing backend ids). Linux: `swift test
+    --no-parallel --filter 'PluginKit|HydrangeaRuntime'` passes (79 tests, including the new
+    `MCPClientConfigTests` and the `WorkspaceServerLaunch` tests). Purity is unchanged (178 hits, 8
+    UNCLASSIFIED, none under `hydrangea/Plugins`).
+  - **Validation.** macOS VM, local-disk copy, `-j 2`: root `swift build --build-tests` and
+    `NUCLEIC_CHANNEL=dev swift build --product nucleic-local` build. The filtered `swift test`
+    (`RegisteredToolList|LeasedClaudeRun|ClaudeCodeBackend|MCPApprovalServer|NucleicRuntimeHost|NucleicBackendHostThreading|Orchestra|Codex|Grok|ACP|LinuxContainerExec|ProcessHost|FakeClaude|MCPBackendApproval|ClaudeMCPLaunch|PlanReview|ClaudeStepBoundary`,
+    497 tests) passes; the one failure on the first run was this slice's own new test expecting a bridged
+    server with no bridge wired, since corrected, and `LeasedClaudeRun|RegisteredToolList` (17 tests, the
+    golden's 13 scenarios and 104 entries unchanged byte-for-byte, plus the lease-parity tests) passes
+    after it. The VM copy needed a one-line `import HydrangeaConvergence` in
+    `AppStore+ProjectConvergence.swift` (a sibling's unfinished convergence move; not in this slice's tree).
+    Linux: `swift test --no-parallel --filter HydrangeaRuntime` passes (45 tests, including
+    `ToolEndpointLeaseTests`). Purity is unchanged (178 hits, 8 UNCLASSIFIED).
+- [x] **P5 follow-ups: one resolution path, backends hold only the port** (2026-10-14).
+  - **One resolution path.** `ClaudeCodeBackend.resolveToolEndpoint` is now `NucleicToolEndpoint.resolved(...)`
+    (`Runtime/NucleicBackendLease.swift`) and its run loop leases through `leaseForRun(...)`, like the other
+    four. Both gained a `configuration: NucleicPlatformToolConfiguration` overload so Claude's private
+    endpoint and the adopted session settings keep its command timeouts and stall thresholds (the `now:`
+    overloads the others call are unchanged). `resolved` returns the port and uses any threaded host's
+    endpoint (it used to fall back to a private one for a host whose endpoint was not Nucleic's; no app or
+    test host hit that); `leaseForRun` is a `HydrangeaToolEndpointPort` extension that adopts the backend's
+    coordinator only when the endpoint is Nucleic's (the one remaining cast, retired by A3's broker
+    ownership). The step-boundary hook is untouched; it still registers on the lease's server.
+  - **Backends hold only the port.** `HydrangeaToolEndpointPort` gained, additive and defaulted (so
+    `FakeToolEndpoint` and `RuntimePortContract` are unchanged): `leasedServer(_:) -> (any
+    ToolEndpointServerHandle)?` (a new opaque `AnyObject & Sendable` marker; `MCPApprovalServer` conforms
+    app-side), `noteHostShellSocket(_:path:)`, and the session-keyed controls `noteStopRequested(session:)`,
+    `interruptProcesses(session:)`, `resolveProcessStall(session:stallID:kill:)`,
+    `stopArmedMonitors(session:)`, `hasArmedMonitors(session:)`, `hasMonitorSink(session:)` and
+    `endSession(_:)`. Claude keeps `noteStopRequested` and `interruptProcesses` separate because it sends
+    SIGINT between them. All five backends type `leasedEndpoint` as `(any HydrangeaToolEndpointPort)?`; none
+    names `NucleicToolEndpoint` as a type (they still call its static helpers `nativeRolesToBlock`,
+    `servers(for:port:)` and `serverName`, which are app data, not the endpoint). The handle's one cast back
+    lives in `controlPlaneServer(_:)` (`NucleicBackendLease.swift`), which feeds
+    `ContainerControlPlane.bringUp` and Claude's step hook.
+  - **Grok build's gate deleted.** `GrokBuildBackend.handleBridgedToolApproval` (dead since P5) is gone.
+    `MCPBackendApprovalTests` drives the shared `NucleicProductTools` gate through `ToolRuntimeHarness` (new
+    `configureProductTools(sessionID:autoApprove:cancelRun:)`, which does what a lease does) and keeps every
+    assertion: a server-claimed `readOnlyHint` still prompts (title, risk, qualified name, the session on the
+    card, the user's deny reason), `.autoAllow` skips the prompt in both gate shapes, a caller's `onCancel`
+    is what "cancel the run" calls, and a leased gate cancels through the bound `cancelRun` (which replaced
+    Grok's direct interrupt of its own process).
+  - **Tests added.** SDK: `controlRequirementsDispatchThroughTheExistential` (the new requirements reach a
+    host's own versions through `any HydrangeaToolEndpointPort`), `sessionControlsDefaultToNothingHeld`
+    (the fake host's defaults). App: `resolvedEndpointIsTheHostsWhenThreadedElseAPrivateOne` and
+    `thePortCarriesTheServerAndTheSessionControls` (`LeasedClaudeRunTests`).
+  - **Validation.** Linux (scratch container, HEAD plus this slice only, because a sibling's C1 move was
+    half-landed in the shared tree): `swift build --build-tests` and `swift test --no-parallel --filter
+    'PluginKit|HydrangeaRuntime'` pass (81 tests in 16 suites). Purity unchanged (178 hits, 8
+    UNCLASSIFIED, none under `hydrangea/Plugins`). macOS VM (local-disk clone of HEAD plus this slice's
+    files, `GIT_CONFIG_COUNT=0`, `-j 2`): root `swift build --build-tests` and `NUCLEIC_CHANNEL=dev swift
+    build --product nucleic-local` build, and the filtered `swift test`
+    (`RegisteredToolListGolden|PlanReview|MCPApprovalServer|ClaudeMCPLaunch|MCPBackendApproval|CodexMCPArgs|GrokMCPConfig|LeasedClaudeRun|OrchestrationMode|NucleicRuntimeHostContract`)
+    passes, 178 tests in 13 suites. `RegisteredToolListGoldenTests` (13 scenarios, 104 entries),
+    `CodexMCPArgsTests` and `GrokMCPConfigTests` were not edited and pass unchanged.
+- [x] **P6 Backends launch their container runs through `host.workspaces`: landed 2026-10-16,
+  uncommitted** (on C1 D5's exec half, `2c6b59f63`). As built:
+  - **SDK port, additive and defaulted** (`HydrangeaRuntime/Host/WorkspaceExec.swift`):
+    `attachRun(_:onLoss:)` hands the run a `WorkspaceRunLoss` (`attachment`, a retryable `message`, and
+    `isCurrent`, which the run evaluates on its own executor); `noteRunActivity(_:_:atUptimeNanos:expectsActivity:)`
+    feeds the host's expected-activity lease; `detachRun(_:attachment:)` ends supervision ahead of
+    `release`. Defaults: `onLoss` over `onLost` with `WorkspaceRunLoss.genericMessage`, a no-op note, and
+    a no-op detach (so `release` detaches). `noteRunActivity` is the port's one synchronous effectful
+    requirement, on purpose: it runs on the decode path for every line and only records a timestamp. The
+    activity vocabulary is the existing SDK `ContainerTurnActivityKind` (HydrangeaWorkspaces).
+  - **`HydrangeaWorkspaceRuntime`**: `WorkspaceRunSupervisingProvider` refines `WorkspaceExecProvider` with
+    `attach(_:onLoss:)` and `noteRunActivity`. `WorkspaceExecAdapter` forwards all three: it names every
+    loss by the attachment it returned (lease id filled in), routes activity by the attachment's lease
+    (dropped once the lease is released), and gives a plain provider's `onLost` the generic message.
+  - **The attachment owns the publisher and the restart callback** (`NucleicContainerExecProvider`, a
+    supervising provider). On macOS an attachment is `registerContainerAttachedRun` plus the
+    `ContainerTurnActivityPublisher` it creates and starts; `exec` wires the handle's raw-output observer to
+    it, and `detach` clears the observer, stops the publisher and unregisters, in the order the backends
+    did. The manager's `ContainerRestartOutcome` becomes a loss only when its registration is still attached
+    and its container, generation and handle id match; `isCurrent` is "still attached, and the lapsed
+    activity epoch is still the publisher's current exhaustion". Those are the checks each backend's
+    `deliverContainerRestartOutcome` made. The publisher class still lives in `ClaudeCodeBackend.swift`
+    (macOS); only its ownership moved.
+  - **The spec env still carries the spawn-attempt key.** The provider strips it into the exec's
+    `spawnAttemptID` and phase observer, as before. Claude's generation stamp, which was
+    `attempt.transition(to: .reserving, generation:)` right after registering, is now reported by the
+    provider: just before it calls the manager, it reports `.reserving` with the attached generation for the
+    exec's attempt key. `.reserving` has no deadline, so only the attempt record's timing moves.
+  - **Attribution keeps the app-shaped rule.** An exec is bound to its session (kernel-gate subject, trace)
+    only when its env carries a non-empty `NUCLEIC_SESSION_ID`, i.e. when the run's instrumentation
+    installed it. The session is the lease owner. Otherwise the exec is unattributed, and the phase observer
+    is installed either way. This is exactly `NucleicExecConventions.workspaceExec`. *Superseded 2026-10-16
+    by the owner decision recorded under "P9 prerequisites, wave 2" below: every session exec is now
+    attributed to the lease owner.* The owner decision as it was framed: That would gate-bind the sessions of
+    projects that are not lock-controlled (`installGitInterceptor` off, so the lease's `hookEnv` is empty).
+    The upside is trace coverage of every agent exec. The cost: in observe mode, those sessions' exec
+    events start being recorded against a subject; under enforcement, sessions with no lock system would be
+    gated for the first time.
+  - **Backends** (Claude, Codex app-server, Codex exec, Grok build, ACP). Each container branch now resolves
+    `NucleicWorkspaceExec.resolved(host:processHost:containerManager:endpoint:)`: the host's `workspaces`
+    when one is threaded, else a private port over the backend's own manager, whose binder is the
+    backend's own endpoint. It then calls `prepare(.container(spec), session:, endpoint: lease)`,
+    `attachRun(_:onLoss:)` (macOS) and `launch(ProcessSpec(executable, args, cwd: spec.workdir, env,
+    .pipe), in: workspace, as: nil)`. Teardown calls `detachRun` where `unregisterContainerAttachedRun`
+    was, and `release(workspace, attachment:)` where `finished(name:)` was.
+    - Gone from all five: every `ContainerControlPlane.bringUp`, `register`/`unregisterContainerAttachedRun`,
+      the publisher construction, the `setRawActivityObserver` blocks and the backend `finished(name:)`.
+    - The decode loops' `containerTurnActivityPublisher?.publish(...)` call sites are untouched: the
+      property is now a `BackendRunActivity` (`NucleicBackendHost.swift`), which has the same
+      `publish(_:at:expectsActivity:)` shape and forwards to `noteRunActivity`.
+    - `deliverContainerRestartOutcome` became `deliverWorkspaceRunLoss`: it checks `loss.attachment ==
+      runAttachment`, then `loss.isCurrent()`, then the backend's own flags.
+    - Codex exec merged the interceptor env only with a coordinator, so without one it launches in a copy
+      of the prepared workspace that has no instrumentation env.
+  - **Claude's spawn watchdog block.** The `SpawnAttempt` is armed before `prepare`, as it was before
+    `bringUp`, and its `SpawnBoundaryRace` and watchdog now race `workspaces.prepare` and, at exec,
+    `workspaces.launch`. The explicit `endpoint.noteHostShellSocket` call is gone, because `prepare` notes
+    the socket through the binder. The step hook's `registerClaudePreToolUse` is unchanged; its server is
+    `endpoint.leasedServer(lease) as? MCPApprovalServer`, the one backend-side cast left (it goes when A4's
+    hook moves onto `ToolEndpointCallbacks`).
+  - `controlPlaneServer(_:)` is deleted from `NucleicBackendLease.swift`. Host placements are unchanged:
+    they still launch on the backend's own `ProcessHost` (P11).
+  - **`host.supervision` is not wired.** The row says "as needed", and nothing in the launch or teardown
+    regions needs it: `terminate()` and `interruptThenKill()` are `ProcessHost.swift` extensions that move
+    with P11. Routing through a threaded host would also change behaviour, because
+    `FakeProcessSupervision.terminate` does not signal.
+  - **The one deliberate behaviour change.** Codex app-server, Codex exec, Grok build and ACP container
+    sessions now note the relayed control socket on the endpoint, as Claude's always did (the adapter's
+    `prepare` does it). So `host_exec` under hydrashell posts shell events to it, and default-image
+    `linux_container` scratch boxes reuse the session's socket. Everything else a running session sees is
+    the same.
+  - Tests:
+    - SDK: `WorkspaceRunSupervisionTests` (6, `HydrangeaWorkspaceRuntimeTests`) and
+      `runSupervisionDefaultsThroughTheHostsWorkspacePort` (`RuntimeHostPortTests`).
+    - App: `BackendLaunchGoldenTests` (new), with 11 container cases: five backends × interceptor on/off,
+      plus Codex exec without a coordinator. Each runs the backend against a recording engine and checks
+      that the engine's `WorkspaceExec` equals, field for field, the pre-P6
+      `ContainerManager.exec(name:workdir:env:argv:uid:gid:)` shape built from what the backend handed the
+      port. It also pins per-backend argv and env structure, and a lifecycle of one prepare (socket noted),
+      one launch, one release and no held lease. Five host cases check that a host run never reaches the
+      port and that its argv and env shape is the same.
+    - App `WorkspaceExecAdapterTests`: the attribution rule, port-vs-app-shaped exec parity over 30
+      env × user combinations, and stale-attachment no-ops. `LeasedClaudeRunTests`: workspace resolution,
+      plus the `controlPlaneServer` assertions moved to `leasedServer`. `ToolRuntimeHarness` holds the
+      shared `RecordingContainerEngine`, `RecordingWorkspaces` and `RecordingRuntimeHost`.
+  - **Left for P9** (what each move still meets; the first three are closed by "P9 prerequisites,
+    wave 2" below):
+    - ~~every backend still holds `ContainerManager` (the "is this run containerized" test, plus Claude's
+      `diagnoseContainerKill`, `probeControlPlane` and `requestControlPlaneRecovery`, and Codex
+      app-server's `requestNetworkRecovery`)~~; `ProcessHost` for host runs stays until P11;
+    - ~~`NucleicWorkspaceExec.resolved` and `BackendRunActivity` are app-side~~;
+    - ~~`SpawnAttempt` installs its observer through the app's `ContainerSpawnPhaseHooks`~~;
+    - `ContainerTurnActivityPublisher` must move out of the Claude file;
+    - `BackendDiagnostics` → kit is still open (independent).
+  - **Validation (Linux only).** Run in a scratch container on a clean `git archive HEAD` copy with this
+    slice's files overlaid, because siblings' in-progress edits broke the shared tree's
+    `hydrangea/Package.swift`. C1 D6's `macVMManager` init hunk in `NucleicWorkspaceExec.swift` was backed
+    out of the copy only; it is still in the tree.
+    - SDK `swift build --build-tests` passes, and `swift test --no-parallel --filter
+      'PluginKit|HydrangeaRuntime|WorkspaceRuntime'` passes 161 tests in 25 suites.
+    - `NUCLEIC_CHANNEL=dev swift build --target NucleicCore` type-checks, on the copy and on the shared
+      tree.
+    - Purity is 178 hits / 8 UNCLASSIFIED, with none in this slice's files. Convergence is 549 PASS /
+      0 DRIFT, and the protocol-abi corpora are byte-identical (541 files).
+    - `RegisteredToolListGoldenTests`, `CodexMCPArgsTests`, `GrokMCPConfigTests`,
+      `AgentEnvironmentGoldenTests` and the verdict goldens were not edited.
+    - Darwin: **not run (VMs disabled)**. CI must pass, from the repo root with `GIT_CONFIG_COUNT=0`:
+      `swift build --build-tests -j 2`, `NUCLEIC_CHANNEL=dev swift build --product nucleic-local -j 2`,
+      and `swift test --no-parallel -j 2 --filter
+      'BackendLaunchGolden|WorkspaceExecAdapter|LeasedClaudeRun|RegisteredToolListGolden|CodexMCPArgs|GrokMCPConfig|AgentEnvironmentGolden|RiskClassifier|MCPBackendApproval|ClaudeMCPLaunch|NucleicBackendHostThreading|NucleicRuntimeHostContract|Container|FakeACPContract'`.
+- [x] **P7 Policy split: landed 2026-10-14, uncommitted.** As built:
+  - `ShellLexer`, `ShellCommandSummary` and `GitCommandSummary` moved by `git mv` to
+    `hydrangea/Sources/HydrangeaRuntime/Policy/`. `GitCommandSummary` had to move as well, because
+    `ShellCommandSummary.summary` calls `GitCommandSummary.classify`. The changes are: `ShellLexer`'s
+    access raised to `public` (the app's `CommandSummary`, `GhCommandSummary`, `HostCommandSummary`,
+    `GitPublishGate`, `GitHubPublishGate` and `WorktreeMutationGuard` reach it through NucleicCore's
+    `@_exported import HydrangeaRuntime`, with no edits); three brand comments in `GitCommandSummary`
+    reworded; and a private copy of the word-boundary `clip` (12 lines) in place of the app's
+    `HeuristicTitle.clip`.
+  - New `GenericRiskClassifier` (`Policy/GenericRiskClassifier.swift`) holds the verbatim command
+    classifier, the shared tools' risk (`risk(...) -> Risk?`), `editedPaths`/`referencedPaths`, and
+    `title`/`detail` returning nil for tools it does not recognize, plus `fallbackDetail`. New
+    `ToolRiskTable` (`Policy/ToolRiskTable.swift`) maps a host's tool names to risk rules.
+    `classify(toolName:input:table:)` consults the built-in rows first, so a host table cannot relabel
+    `Bash`. The discovery tool's name is `GenericRiskClassifier.toolSearchToolName`, pinned equal to
+    `ToolSearchOutput.toolName` app-side.
+  - The app's `RiskClassifier` keeps its public API. It is now `hostToolRisks` (the 26 Obsidian names as
+    a `ToolRiskTable`) and the Obsidian titles and details, composed over the generic classifier.
+    `NucleicApprovalPolicyAdapter` composes `GenericRiskClassifier` with `toolRisks`, which defaults to
+    `hostToolRisks`, and gains `resolved(_ host:)`: the host's `approvalPolicy`, or Nucleic's own when a
+    backend has no host.
+  - Backend sites (the 15 are 5 `classify`, 6 path and 4 `title` calls): four `classify` calls
+    (Claude ×2, Grok build, ACP) now call `NucleicApprovalPolicyAdapter.resolved(host).risk(...)`. The
+    fifth, in Codex app-server's `static reviewApprovalFields`, has no `host` and stays on
+    `RiskClassifier.classify`. The six `editedPaths`/`referencedPaths` calls go to
+    `GenericRiskClassifier`. The four `title` calls stay on `RiskClassifier.title`, because the policy
+    port has no title (P9 item, below). `CodexExecBackend` had no call site. `ApprovalCoordinator`,
+    `SessionController`, `TranscriptProjection` and `SessionDetailView` keep calling `RiskClassifier`
+    (the composition).
+  - Verdict golden: a scratch generator ran the pre-move sources (from `HEAD`) and the post-move sources
+    over a 1,178-row corpus. The corpus is every string literal in the classifier, lexer, both summary,
+    worktree-guard and publish-gate tests run as `Bash`, the shared tools with and without their key
+    arguments, and the 13 Obsidian tools by bare and qualified name against 24 inputs each. The output
+    covers risk, title, detail, edited and referenced paths. Both runs gave byte-identical output
+    (sha256 `465a0497…`), so zero verdicts changed. The 554 generic rows are pinned SDK-side in
+    `hydrangea/Tests/HydrangeaRuntimeTests/Policy/RiskVerdictGolden.swift`
+    (`GenericRiskClassifierTests`). The 624 Obsidian rows are pinned app-side in `RiskClassifierTests`,
+    against both `RiskClassifier` and the composed `NucleicApprovalPolicyAdapter`, alongside a parity test
+    (`adapter.risk == resolved(nil).risk == RiskClassifier.classify`).
+  - The moved `ShellLexerTests`, `ShellCommandSummaryTests` and `GitCommandSummaryTests` run on Linux
+    under `HydrangeaRuntimeTests`. Two literals were rewritten to drop brand words (a commit subject and a
+    temp path); expectations are unchanged.
+  - Validation: Linux `swift build --build-tests` passes, and the filter
+    `PluginKit|HydrangeaRuntime|Policy|Risk|Shell` passes 193 tests in 38 suites. Purity is 178 hits /
+    8 UNCLASSIFIED, with zero hits under `HydrangeaRuntime/Policy` including tests. Convergence is
+    549/0, and the protocol-abi corpora are byte-identical. Darwin (root build, `nucleic-local`,
+    `RiskClassifierTests`) is **unverified**: all six macOS VM attempts hit the host's VM cap.
+  - Left for P9 at the time (closed by the follow-ups below): titles and details needed a host seam,
+    Codex app-server's `static reviewApprovalFields` needed the policy, the host needed to fill
+    `AdvertisedTool.risk`, and `HeuristicTitle.clip` needed a public SDK home.
+- [x] **P7 follow-ups: titles, details and risk through the host** (2026-10-15, uncommitted).
+  - **Hook shape: the policy, not `AdvertisedTool`.** `HydrangeaApprovalPolicy` (declared in
+    `HydrangeaRuntime/Host/Approvals.swift`) gained `title(toolName:input:) -> String` and
+    `detail(toolName:input:) -> String`, both defaulted in a protocol extension (the shared tools' text from
+    `GenericRiskClassifier`, else the tool name or the pretty-printed input), so every existing conformer
+    and `FakeApprovalPolicy` compile unchanged. They sit beside `risk` because a card's title and detail
+    are functions of the call's input (a `Bash` command, a note path), which a per-tool `AdvertisedTool`
+    cannot carry; `AdvertisedTool.risk` stays the static default for the tool as a whole. A requirement
+    must be in the protocol body to dispatch through `any HydrangeaApprovalPolicy`, which is why
+    `Approvals.swift` and not `ToolEndpoint.swift` changed.
+  - `NucleicApprovalPolicyAdapter` overrides both with `RiskClassifier.title/detail` (the generic text,
+    then the Obsidian text, then the fallback), so the composed policy agrees with the app classifier on
+    every call: `composedPolicyMatchesClassifier` now checks title and detail too, and the 624-row
+    Obsidian golden checks the adapter's title and detail.
+  - **Call sites.** The four title calls (Claude's permission prompt, Grok build, ACP, Codex app-server's
+    review fields) go through `NucleicApprovalPolicyAdapter.resolved(host)`. Codex app-server's
+    `static reviewApprovalFields` takes `policy:` as a parameter, so the fifth classify call is the host's
+    too. `CodexExecBackend` has no approval call site.
+  - **`AdvertisedTool.risk` is filled by the host.** `NucleicToolEndpoint.withHostRisks` maps the lease's
+    combined tool list through `RiskClassifier.hostToolRisks` (bare or qualified name). The default is the
+    table's verdict for a call with no arguments, so Obsidian delete reports `.write` and the policy still
+    escalates a `permanent` call. Only the 13 Obsidian tools carry one; platform, product and `approve`
+    tools keep `nil` for the policy to decide at call time. `RegisteredToolListGoldenTests` compares names
+    and schemas, so it is unaffected.
+  - **`HeuristicTitle.clip`** forwards to the new public `WordBoundaryClip.clip(_:max:)` in
+    `HydrangeaRuntime/Policy`, which also replaces `GitCommandSummary`'s private copy (one rule, one home).
+    The clip lives in `Intelligence.swift`; there is no `HeuristicTitle.swift`.
+  - Tests: SDK `ApprovalPolicyTextTests` (defaults, an override through the existential, the clip); app
+    `RiskClassifierTests.hostFillsAdvertisedToolRisks`,
+    `LeasedClaudeRunTests.leasedObsidianToolsCarryTheHostsDefaultRisk` and
+    `codexReviewApprovalGoesThroughThePolicy`.
+- [~] **P8 Credentials and the token proxy: the credential half landed 2026-10-15, uncommitted.**
+  - **Port.** `HydrangeaCredentialPort` gained `secret(_ kind: CredentialKind) async -> String?`, defaulted
+    to nil (short-lived reads of static API keys; never a refresh token, never placed in a lease, log or
+    fixture). `NucleicCredentialPort` serves `.openAIAPIKey` (`CodexControlAPIKeyStore`) and `.xaiAPIKey`
+    (`XAIControlAPIKeyStore`) through new injectable `Sources`, and `freshAccessToken(.grokAuth)` returns the
+    Grok subscription's access token (the logic that was in `TranslationCredentials.live`, kill switch
+    included). Blank values are nil.
+  - **`agentEnvironment` is authoritative for Claude.** A model-aware overload,
+    `agentEnvironment(for:placement:model:)` (app-side, not on the SDK protocol, so `Credentials.swift` only
+    gained `secret`), absorbs `SessionController.preparedContainerSpec`'s merge: a translated SKU yields
+    only `ANTHROPIC_API_KEY = NucleicCredentialPort.translatedAPIKeyPlaceholder` (`"nucleic-translated"`)
+    without consulting the broker; any other Claude model yields the broker's access token as
+    `CLAUDE_CODE_OAUTH_TOKEN`; other backends yield nothing. `preparedContainerSpec` now builds a port over
+    `claudeCredentialBroker` and merges its result. One nuance: a blank access token is no longer merged as
+    an empty `CLAUDE_CODE_OAUTH_TOKEN` (the port already dropped blanks on the host path); the broker never
+    produces one. The host launch's `applyTranslationEnvironment` spells the placeholder through the same
+    constant, so the string has one home.
+  - **Relay decision.** `NucleicCredentialPort.requiresModelProxyRelay(backend:isSharedContainer:translated:proxyEnabled:)`
+    is the old `proxySocketHostPath` condition as a pure function (the host's answer to the plugin's future
+    `WorkspaceRequirements.relayedSockets = ["model-proxy"]`); `SessionController.containerSpec` calls it.
+  - **Translation reads through the port.** `TranslationCredentials.Sources.port(_:)` builds the sources from
+    a credential port (Grok access token, stored xAI and OpenAI keys; the Codex-CLI tier stays unavailable)
+    and `.live` is that over `NucleicCredentialPort.live`, so precedence and de-duplication are unchanged.
+    `TranslatingUpstream.make(target:credentialPort:)` is the host-supplied form; Claude's host translation
+    proxy uses the threaded host's credentials and falls back to the app's. The container-side proxy (built
+    by `ApprovalServerRegistry`) still uses `.live`, which reads the same stores.
+  - **The dummy key never reaches an upstream** (`CredentialPortContractTests`): driving
+    `TranslatingUpstream` with the placeholder in both `x-api-key` and `Authorization`, no outbound header
+    or body contains it, the single `Authorization` is `Bearer <provider key>`, no `x-api-key` or
+    `anthropic-*` header survives, and with no provider key the request stops at the proxy (401) with the
+    upstream never called. Both providers (OpenAI and xAI) are covered. Test keys are inert literals.
+  - **Not done, and why (P9 prerequisites; none is D1-only, all are P6/P9d sequencing).**
+    (1) Moving `ClaudeTokenProxy` and `Translation/` into `HydrangeaPluginClaude` is P9d: it needs the
+    plugin target, and `ClaudeTokenProxy` still logs through the app's `claudeAuthLog`.
+    (2) The per-container proxy lease half of `ApprovalServerRegistry`
+    (`acquireTokenProxy`/`releaseTokenProxy`/`tokenProxyIsActive`) moving to a plugin-side
+    `ClaudeProxyRegistry`, and the plugin binding the proxy's listener at
+    `PreparedWorkspace.relayedSockets`, both wait for the backends to launch through `host.workspaces` (P6,
+    blocked on C1 W5/D5; C1's `HydrangeaWorkspaces` guest contract already carries `relayedSockets`).
+    (3) The Codex and Grok env merges in `SessionController` (API keys, `CODEX_HOME`/`GROK_HOME`) still come
+    from the controller, not `agentEnvironment`. (4) `ClaudeTokenProxy.swift` and the kit needed no change:
+    the plan places the proxy in the Claude plugin, not the kit, so this slice has no kit credential piece.
+  - Tests: SDK `CredentialSecretDefaultTests`; app `CredentialPortContractTests` (secret, blank and missing
+    keys, the Grok bearer, container-env parity with the old merge over every `Preparation`, a translated SKU
+    never consulting the broker, no login secret in any env value, the relay decision over every
+    backend/shared/translated/enabled combination, and the placeholder-never-upstream proofs).
+  - Validation: Linux (scratch container, `--scratch-path hydrangea/.build/a2p8`, `-j 2`) `swift build
+    --build-tests` and `swift test --no-parallel --filter 'PluginKit|HydrangeaRuntime|Policy|Risk|Shell'`
+    pass (204 tests in 41 suites, which includes a sibling's workspace-VM policy suite). Purity 178 hits /
+    8 UNCLASSIFIED with zero under `hydrangea/Plugins` and `HydrangeaRuntime/Policy`; convergence 549 PASS /
+    0 DRIFT, with the protocol-abi fixtures (541 files) byte-identical. macOS VM (a local-disk clone of HEAD
+    with this slice's 20 files overlaid, because a sibling's in-progress `HydrangeaNode` trace edit broke the
+    shared tree; `GIT_CONFIG_COUNT=0`, `-j 2`): root `swift build --build-tests` and
+    `NUCLEIC_CHANNEL=dev swift build --product nucleic-local` build; the filtered `swift test`
+    (`Risk|Shell|RegisteredToolListGolden|CodexMCPArgs|GrokMCPConfig|LeasedClaudeRun|MCPBackendApproval|TokenProxy|Credential|TranslationProxy|NucleicRuntimeHost|IntelligenceTests|ToolSearchOutput`)
+    passes 431 tests in 48 suites, and the targeted run of the touched suites passes 127 tests in 9 suites.
+    `RegisteredToolListGoldenTests` (104 entries, SHA prefix `625b4866bb83f2f9`), `CodexMCPArgsTests`,
+    `GrokMCPConfigTests` and the verdict goldens were not edited and pass byte-for-byte.
+- [x] **P9 prerequisites that need neither D5 nor a plugin target** (2026-10-16, uncommitted). Closes P8's
+  "not done" items (1) (the log half) and (3); items (1) (the move itself) and (2) remain.
+  - [x] **Every backend's container env comes from the port.** `NucleicCredentialPort.agentEnvironment(for:placement:model:sharedContainer:)`
+    now returns, for any backend in a container, `containerCredentialEnvironment(sharedContainer:)`: the
+    forwarded ambient keys (`forwardedAmbientKeys`: `XAI_API_KEY`, `GROK_CODE_XAI_API_KEY`, `OPENCODE_API_KEY`,
+    `CURSOR_API_KEY`, `HERMES_API_KEY`, `NOUS_API_KEY`, when set and not blank), then Codex's API-key mode
+    (`OPENAI_API_KEY` + `CODEX_API_KEY`), then Grok's (`XAI_API_KEY` + `GROK_CODE_XAI_API_KEY`), then, in a shared
+    control container, Control's `ANTHROPIC_API_KEY`. Claude adds its P8 login env over that; the broker is
+    handed the spec with the shared env merged, because it reads a configured `ANTHROPIC_API_KEY` off the spec
+    to decide `.ready(nil)`. New injectable `Sources`: `codexModeAPIKey`, `grokModeAPIKey`,
+    `controlAnthropicAPIKey`, `ambientEnvironment` (live defaults read exactly what `containerSpec` read).
+    A host placement still yields nothing for Codex/Grok (they inherit the app's environment).
+    `SessionController.containerSpec` no longer writes any credential variable, and `preparedContainerSpec`
+    asks the port for every backend (passing `project.usesSharedControlContainer`). There are no
+    `CODEX_HOME`/`GROK_HOME` variables: those homes are seeded files under `$HOME`, which stays the
+    controller's. One nuance: the mode keys are now read twice per turn (once for home seeding, once by the
+    port), so a mode flipped between the two reads could disagree for one turn.
+  - [x] **Byte-identity pin.** `AgentEnvironmentGoldenTests` transcribes the pre-move `containerSpec`
+    credential lines and `preparedContainerSpec` merge and compares the final env (and every env the broker
+    stub saw) over 3,456 cases: Claude, Codex and Grok × shared/per-session × four models (Claude, GPT, Grok,
+    nil) × three ambient sets (blank, whitespace and never-forwarded keys included) × each mode key on/off ×
+    six broker outcomes; the host placement is pinned for the same matrix with three host-key states; and
+    five literal goldens pin the result independently of the transcription.
+  - [x] **The container proxy reads through the host's port.** `ApprovalServerRegistry.acquireTokenProxy`
+    gained a defaulted `credentialPort:`; the physical proxy's dispatching upstream resolves provider keys
+    through `TranslationCredentials.Sources.port(credentialPort)` (nil = `.live`, the old behaviour), and
+    `ClaudeCodeBackend.startContainerTokenProxy` passes `host?.credentials`. The app host's port reads the same
+    stores as `.live`, so no lane changes. The lease half (`acquire`/`release`/`tokenProxyIsActive`) is untouched.
+  - [x] **Log seam.** `HydrangeaRuntime/Host/Logging.swift` adds `HydrangeaLogLevel` (debug, info, notice,
+    error), `HydrangeaLogSink` (one requirement, `log(_:_:)`, plus level helpers) and
+    `HydrangeaDiscardingLogSink`. It sits in the runtime port, not the kit, because it is a host-supplied
+    service like the other ports and both the host and plugins already see `HydrangeaRuntime`.
+    `ClaudeTokenProxy`'s designated inits take `log: any HydrangeaLogSink` and its six `claudeAuthLog` sites
+    (and the static `writeResponse`) log through it; the app's `NucleicLogSink.claudeAuth` (in
+    `NucleicRuntimeAdapters.swift`) records each line as `privacy: .public` in the same "claudeauth" category,
+    which is what every replaced site did. The app-side `ClaudeTokenProxy` init overloads without `log:`
+    (public and the test `limitPolicy:` one) pass it, so no call site changed.
+  - [x] **`Claude/Translation` and `ClaudeTokenProxy.swift` name no app type.** `TranslationCredentials.Sources.live`
+    and `TranslatingUpstream.make(target:)` moved into an extension in `NucleicCredentialPort.swift`;
+    `resolve(provider:sources:)` and `makeDispatching(activeTranslationTargets:credentials:...)` lost their
+    `.live` defaults (every caller already passed them). Two doc comments in the proxy dropped the brand word.
+  - [x] **Codex plan through the port.** Codex app-server's effort gate reads
+    `host.credentials.subscriptionPlan(.codexAuth)` when a host is threaded (the app host's source is the same
+    `CodexAuthFile.currentSubscriptionPlanType`), else the login file directly.
+  - Tests: SDK `LogSinkTests` (in `HydrangeaPluginKitTests`); app `AgentEnvironmentGoldenTests`;
+    `CredentialPortContractTests` gained the container-env contract, the control-key-reaches-the-broker case,
+    the proxy logging through an injected sink (the exact former line, no token), and the container proxy's
+    translated lane reading the leasing host's port over a real Unix socket (401 with no key, both reads seen).
+  - Validation: Linux scratch container (a clean `git archive HEAD` copy with this slice's two SDK files
+    overlaid, because siblings' in-progress edits broke the shared tree; `--scratch-path hydrangea/.build/a2p9p`,
+    container-local `TMPDIR`, `-j 2`): `swift build --build-tests` passes, and `swift test --no-parallel
+    --filter 'PluginKit|HydrangeaRuntime|Policy'` passes 199 tests in 39 suites. (`--disable-index-store`
+    avoids a "too many open files" failure on the shared mount but breaks Linux test discovery, so the final
+    run kept the index store.) Purity on the shared tree reads 179 / 9: the extra hit is a sibling's
+    `isNucleicControlled` in `HydrangeaNode+Lanes.swift`; this slice adds none, and none under
+    `hydrangea/Plugins` or `HydrangeaRuntime/Policy`. `NUCLEIC_CHANNEL=dev swift build --target NucleicCore` from the repo
+    root type-checks the whole target on Linux (after C1 D5's guards; the mode-key defaults became public
+    `Sources.live*` functions because a public init's default argument may not read `SessionController`'s
+    internal statics). App tests were not run on Linux. Darwin: **not run (VMs disabled)**;
+    CI must pass, from the repo root with `GIT_CONFIG_COUNT=0`: `swift build --build-tests -j 2`,
+    `NUCLEIC_CHANNEL=dev swift build --product nucleic-local -j 2`, and `swift test --no-parallel -j 2 --filter
+    'Credential|Translation|TokenProxy|RegisteredToolListGolden|CodexMCPArgs|GrokMCPConfig|LeasedClaudeRun|MCPBackendApproval|AgentEnvironment'`.
+  - Left for P9: the proxy and `Translation/` move (P9d, with the plugin target; the app-side init overloads and
+    `.live`/`make(target:)` extensions stay app-side and the plugin's `ClaudeTokenProxy` keeps `log:` required);
+    the proxy-lease half to a plugin `ClaudeProxyRegistry` and the `relayedSockets` binding (D5/P6);
+    `ClaudeCodeBackend`'s own two `claudeAuthLog` lines (proxy start failures) and `MCPApprovalServer`'s one need a
+    logger handed to the plugin at construction (no `HydrangeaRuntimeHost.log` yet); the Claude host launch's
+    mediated-token branch still reads `oauthTokenProvider` rather than the port (its API-key gate also consults
+    the configuration's env, which the port's host case does not).
+- [x] **P9 prerequisites, wave 2: the workspace port answers placement, post-mortem, recovery and spawn
+  observation; every exec is attributed to the lease owner** (2026-10-16, uncommitted). Closes the first three
+  "Left for P9" items under P6.
+  - [x] **Lease attribution (owner decision 2026-10-16; reverses P6's rule).** `NucleicContainerExecProvider.exec`
+    no longer reads `NUCLEIC_SESSION_ID`: it keeps the attribution the adapter built from the lease owner for
+    every exec (adding the spawn attempt), and keeps `onPhaseReport`. **Gate-binding change:** a container
+    session of a project that is not lock-controlled (`installGitInterceptor` off, so the lease's `hookEnv` and
+    the exec env carry no session key) is now bound to its kernel-gate subject and attributed in the trace.
+    In observe mode its exec events are recorded against the session; under enforcement it is gated for the
+    first time. Interceptor-on sessions bind exactly as before (same session, same attempt id). Ripple on the
+    app's `SandboxEngine` adapter path (wslc, test fakes): `sandboxArguments` now puts Claude's spawn-attempt
+    key back into the env of interceptor-off runs too, because the attribution is no longer nil; no engine
+    reads it for gating.
+  - [x] **SDK port, additive and defaulted** (`HydrangeaRuntime/Host/WorkspaceExec.swift`):
+    `servesContainers` (default `false`: a port that never says so is never handed a container);
+    `launch(_:in:as:observing:)` with a `WorkspaceSpawnObservation { attemptID, onPhase }` (default: plain
+    `launch`, nothing reported); `probeControlPlane(_:) -> WorkspaceControlPlaneProbe?` (default `nil`); and
+    `requestRecovery(_:_:)` with `WorkspaceRecovery` `.controlPlane` / `.network(hostname:)` (default no-op).
+    `diagnoseAbnormalExit` was already a requirement. Probe and recovery answer by workspace identity, so they
+    work after `release`, like the post-mortem.
+  - [x] **`HydrangeaWorkspaceRuntime`.** `WorkspaceExecAdapter.servesContainers` is "a container provider is
+    configured"; the observed launch puts `attemptID` on the lease-owner attribution and `onPhase` on the exec's
+    `onPhaseReport` (the plain `launch` now forwards to the same private path with no observation); probe and
+    recovery forward by `WorkspaceID` to a new `WorkspaceRecoveringProvider` (refines `WorkspaceExecProvider`;
+    new file, nothing in `HydrangeaWorkspaces/Lease` changed). `NucleicContainerExecProvider` conforms: probe is
+    `ContainerManager.probeControlPlane(name:)`, recovery is `requestControlPlaneRecovery(name:)` /
+    `requestNetworkRecovery(name:hostname:)`, so the manager's drain-and-re-probe policy is unchanged.
+    `NucleicWorkspaceExec` forwards all four (the observed launch maps `WorkspaceExecError` to the same
+    `spawnFailed` wording).
+  - [x] **Backends stop asking the manager.** All five resolve the run's workspace port up front and place a run
+    in a container only when `workspacePort.servesContainers` (plus the spec, and for Codex/ACP the control
+    socket; ACP also `supportsContainerizedRuns`), where they tested `containerManager != nil`. In the app the
+    host's port and the backend's manager are the same manager (`NucleicApp`/headless factories), so no run
+    changes placement; a hostless backend's private port serves containers exactly when its own manager is
+    set. Claude's kill message reads `diagnoseAbnormalExit` (rebuilt into the app's `ContainerKillDiagnosis` with
+    the manager's zeroed CPU, so the text is byte-identical; a port with no post-mortem falls back to the
+    generic abnormal-exit text), and its out-of-band spawn diagnostics read the port's post-mortem and probe and
+    call `requestRecovery(_, .controlPlane)`; Codex app-server's DNS-failure path calls
+    `requestRecovery(_, .network(hostname: "chatgpt.com"))`. The backends still store `ContainerManager` only to
+    build their hostless private endpoint and workspace port (the platform tools need it), never to call it.
+  - [x] **Host-neutral helpers in the plugin kit** (`Plugins/HydrangeaPluginKit/Workspace/RunWorkspaces.swift`):
+    `RunWorkspaces.resolved(host:fallback:)` (the host's `workspaces`, else the embedder's fallback, built only
+    when there is no host) and `WorkspaceRunActivity` (the decode loops' `publish(_:at:expectsActivity:)` over
+    `noteRunActivity`). The app keeps thin aliases: `NucleicWorkspaceExec.resolved(...)` calls the kit with the
+    app-shaped fallback, and `BackendRunActivity` is a typealias of `WorkspaceRunActivity`.
+  - [x] **Spawn-phase seam.** Claude's `SpawnAttempt` no longer installs into `ContainerSpawnPhaseHooks` and
+    puts no spawn-attempt key in its env: it hands the port a `WorkspaceSpawnObservation` at `launch` whose
+    callback maps the engine phase with `ContainerSpawnPhaseHooks.spawnPhase(for:)` and transitions the attempt.
+    The provider reports the attached generation's `.reserving` to the exec's own observer. The three
+    `remove(id:)` calls are gone: every path that removed the observer had already settled the boundary, and
+    `SpawnAttempt.transition` ignores a report once the boundary settled, so the drop is behaviour-identical.
+    `ContainerSpawnPhaseHooks` itself stays (app env convention for `NucleicExecConventions` and the
+    `SandboxEngine` adapter; `ContainerNamingGoldenTests` pins `spawnPhase(for:)`) and leaves the Claude file in
+    P9d.
+  - Test delta for the attribution change (deliberate): `WorkspaceExecAdapterTests`
+    `anExecIsSessionBoundOnlyWhenItsEnvCarriesTheSessionKey` became `everyExecIsAttributedToTheLeaseOwner`
+    (spawn key only → `(session, attempt)`; empty session key → `(session, nil)`; no key → `(session, nil)`);
+    `thePortsExecEqualsTheAppShapedExec` now expects the lease owner's attribution over all 30 env × user cases
+    and equality with the app-shaped exec wherever that one was bound. `BackendLaunchGoldenTests`: the 11
+    container cases expect `attribution.sessionID == run.sessionID` in every case (before: `nil` when the
+    interceptor env was not merged, i.e. 5 interceptor-off cases plus Codex exec without a coordinator), the
+    app-shaped expectation still `nil` there, Claude's exec carrying a spawn attempt and an observer (macOS) and
+    no other backend's, and no spawn key in any spec env. New: `aPortThatServesNoContainersKeepsTheRunOnTheHost`
+    (5 cases), `theObservedLaunchCarriesTheSpawnObserver`, `capabilityProbeAndPostMortemGoThroughThePort` (the
+    kill diagnosis rebuilt from the port equals the manager's), `LeasedClaudeRunTests.theKitResolutionBacksTheAppAlias`.
+    SDK: `RunWorkspacesTests` (3, kit), `capabilityObservationAndRecoveryDefaults` (`RuntimeHostPortTests`),
+    `WorkspaceRecoveryTests` (3). `ToolRuntimeHarness.RecordingWorkspaces` forwards the four new requirements.
+  - Validation (Linux scratch container, a clean `git archive HEAD` copy with this slice's files overlaid,
+    because a sibling's in-progress `hydrangea/Package.swift` names a missing test directory; `-j 2`):
+    - SDK `swift build --build-tests` passes, and `swift test --no-parallel --filter
+      'PluginKit|HydrangeaRuntime|WorkspaceRuntime'` passes 168 tests in 27 suites (P6's 161 plus 7).
+    - `NUCLEIC_CHANNEL=dev swift build --target NucleicCore` type-checks; no new warning in the touched files.
+      Linux compiles neither the `#if os(macOS)` launch blocks nor `NucleicCoreTests`, so those were reviewed by eye.
+    - On the copy: purity 178 / 8 UNCLASSIFIED with no hit in this slice's SDK files (the shared tree reads
+      183 / 13 from a sibling's `HydrangeadCore`); convergence 549 PASS / 0 DRIFT; protocol-abi corpora
+      byte-identical (541 files). `RegisteredToolListGoldenTests` (104 / `625b4866bb83f2f9`), `CodexMCPArgsTests`,
+      `GrokMCPConfigTests`, `AgentEnvironmentGoldenTests` and `RiskVerdictGolden` were not edited.
+    - Darwin: **not run (VMs disabled)**. CI must pass, from the repo root with `GIT_CONFIG_COUNT=0`:
+      `swift build --build-tests -j 2`, `NUCLEIC_CHANNEL=dev swift build --product nucleic-local -j 2`, and
+      `swift test --no-parallel -j 2 --filter
+      'BackendLaunchGolden|WorkspaceExecAdapter|LeasedClaudeRun|RegisteredToolListGolden|CodexMCPArgs|GrokMCPConfig|AgentEnvironmentGolden|RiskClassifier|MCPBackendApproval|ClaudeMCPLaunch|NucleicBackendHostThreading|NucleicRuntimeHostContract|ContainerNamingGolden|Container|FakeACPContract|CodexAppServerBackend'`.
+  - **What P9a (Codex plugin) can move now.** Probed by compiling candidate files as a standalone target over
+    `HydrangeaPluginKit`/`HydrangeaRuntime`/`HydrangeaProtocol` and running the purity gate with them under
+    `hydrangea/Plugins/`:
+    - **Move now (compile standalone, zero purity hits):** `Sources/NucleicCore/Codex/CodexAppServerDecoder.swift`,
+      `Sources/NucleicCore/Codex/CodexExecDecoder.swift`, `Sources/NucleicCore/Codex/CodexDecisionMapping.swift`
+      → `hydrangea/Plugins/HydrangeaPluginCodex/`, with their tests `Tests/NucleicCoreTests/CodexAppServerDecoderTests.swift`,
+      `CodexExecDecoderTests.swift`, `CodexDecisionMappingTests.swift` → `hydrangea/Tests/HydrangeaPluginCodexTests/`
+      (they name no other app type). The three types are already `public`; every member the app-side callers
+      use must become `public` too (the two Codex backends, which stay app-side for now, and
+      `ConversationCompaction.swift`/`DelegatedIntelligence.swift`, which build a `CodexExecDecoder`), through the temporary
+      `@_exported import HydrangeaPluginCodex` in `ProtocolExports.swift`. Manifest: a `HydrangeaPluginCodex`
+      target (deps `HydrangeaPluginKit`, `HydrangeaRuntime`, `HydrangeaProtocol`), its library product and test
+      target in `hydrangea/Package.swift`, and the root `Package.swift` dep line.
+    - **Not yet:** `CodexAppServerBackend.swift` (still names `ApprovalCoordinator`, `ConflictCoordinator`,
+      `ApprovalServerRegistry`, `MacVMManager`, `ContainerManager`/`ProcessHost`/`NucleicToolEndpoint`/`NucleicWorkspaceExec`
+      for the hostless fallbacks, `MCPApprovalServer`, `GitHubCredentialProvisioner`, `ExternalAgentIntegrationSettings`,
+      `AgentContextWindowSettings`, `NativeSubagentPolicy`, `EffortLadder`, `ClaudeStepBoundary`/`StepBoundarySetting`,
+      `ProjectMisroute*`, `WorktreeMutationGuard`, `NucleicApprovalPolicyAdapter`; 41 purity hits);
+      `CodexExecBackend.swift` (the same family plus `BackendDiagnostics`; 20 hits); `CodexToolGate.swift`
+      (`CommandInterceptor`, `ConflictCoordinator`, `ProjectMisroute*`, `WorktreeMutationGuard`, `MCPApprovalServer`,
+      Nucleic text; 18 hits); `CodexGateOwnership.swift` (`NucleicToolEndpoint.serverName`/`servers(for:port:)`,
+      `MCPLaunchSpec`, `NUCLEIC_MCP_TOKEN`; 4 hits); `CodexRuntimeEnvironment.swift` (product guidance text,
+      `MCPApprovalServer.obsidian*` names; 26 hits; becomes host-supplied text); `CodexStepBoundary.swift` (app
+      `StepResumeError` in `ClaudeStepBoundary.swift`; A4/A5); `CodexAuthFile.swift` (needs `CodexOAuth`, P10,
+      and spells `NUCLEIC_DISABLE_LOGIN_SYNC`); `CodexOAuth.swift`/`CodexCredentialBroker.swift` (P10, stay).
+    - So the backend move itself still waits on: the hostless-fallback constructors (an embedder-supplied
+      factory instead of `ContainerManager`/`ProcessHost`/`ApprovalServerRegistry`/`MacVMManager` at init), A3's
+      approval ownership (`ApprovalCoordinator`, `adopt`), the edit-gate/misroute text behind `host.editGate`,
+      host-supplied guidance text, and P11 for host runs.
+- [~] **P9a Codex plugin target: landed 2026-10-16, uncommitted; the two backends stay app-side.** The plugin is
+  `hydrangea/Plugins/HydrangeaPluginCodex` (deps `HydrangeaPluginKit`, `HydrangeaRuntime`, `HydrangeaProtocol`, plus
+  swift-crypto off Apple platforms for the step boundary's SHA-256, same condition as the SDK targets), with its
+  library product and `HydrangeaPluginCodexTests`; the root `Package.swift` links it into `NucleicCore` and
+  `NucleicCoreTests`, and `ProtocolExports.swift` re-exports it (temporary, dropped in P9e).
+  - [x] **Moved by `git mv`** (`Sources/NucleicCore/Codex/` → the plugin): `CodexAppServerDecoder.swift`,
+    `CodexExecDecoder.swift`, `CodexDecisionMapping.swift` (verbatim plus `import HydrangeaProtocol`;
+    `fileChangeItemPaths` became `public`); `CodexStepBoundary.swift` (verbatim, made `public` where the app-side
+    backend reads it: the enum, `pollInterval`, `LineReader`, `ResumePlan`, `Tracker`, `resumePlan`,
+    `localRolloutPath` and the helpers they call); `CodexGateOwnership.swift`, split: the plugin keeps
+    `launchArgs`, `toolTimeoutSeconds`, `hostMCPArgs(serverName:port:tokenEnvVar:)` and
+    `mcpServerArgs(servers: [AdvertisedServer], tokenEnvVar:exec:)` (both over the kit's `MCPClientConfig`); the
+    app keeps `tokenEnvVar = "NUCLEIC_MCP_TOKEN"`, `nucleicMCPArgs(port:)` and `mcpServerArgs(spec:port:tokenEnvVar:exec:)`
+    as thin adapters in `Sources/NucleicCore/Codex/CodexGateOwnership+Nucleic.swift` (over
+    `NucleicToolEndpoint.serverName`/`servers(for:port:)`), so `NucleicToolEndpoint`, `CodexMCPArgsTests` and
+    `RegisteredToolListGoldenTests` read unchanged. New in the plugin: `CodexPlugin.manifest` (`"codex"`,
+    `[.codex, .codexExec]`).
+  - [x] **Kit, additive.** `Steps/StepResumeError.swift`: `StepResumeError` and its `LocalizedError` text cut
+    verbatim from `ClaudeStepBoundary.swift` (the Codex boundary throws it; Claude keeps throwing the same type
+    through the kit re-export). `Plugin/AgentPluginManifest.swift`: `{ name, backends: [BackendID] }`, the data a
+    host registers a plugin under while its constructors still live host-side; P9e's SDK registry supersedes it.
+  - [x] **Registry (owner decision 2026-10-16: a missing plugin is `notInstalled(backendID)`, no stub type).**
+    `Sources/NucleicCore/Runtime/NucleicBackendRegistry.swift`: `install(_ manifest:factory:)` (a second claim
+    is a precondition), `availability(_:)` → `.installed(plugin:)` / `.notInstalled(id)`,
+    `makeBackend(_:) throws` → `Error.notInstalled(id)` ("<id> is not installed on this host"), and
+    `makeBackend(_:fallback:)`, which logs the miss (category `backends`) and builds the fallback.
+    `NucleicBackendRegistry.linked(codex:)` installs `CodexPlugin.manifest`. Both factory switches
+    (`NucleicApp.swift`, `NucleicHeadless.swift`) now resolve `.codex`/`.codexExec` through it, with the same
+    constructors as the factory and as the fallback, so a miss is logged and behaves exactly as before. The
+    other ids keep their direct `case`s until P9b–d.
+  - [x] **Tests.** `git mv` into `HydrangeaPluginCodexTests` (de-branded, every expected value kept):
+    `CodexAppServerDecoderTests`, `CodexExecDecoderTests` (the input MCP server name `nucleic` → `host`; not
+    asserted), `CodexDecisionMappingTests`; their two golden captures are copied beside them under
+    `Fixtures/` (the target excludes it) so the SDK runs them on its own; the monorepo copies stay for
+    `CodexToolGateTests` and `docs/ADAPTERS.md`. Split, pure halves to the plugin: `CodexStepBoundaryTests`
+    (record detection, line reader, tracker, resume plan, rollout home; the scripted app-server end-to-end
+    tests stay app-side with the backend) and `CodexGateOwnershipTests` (launch args, a de-branded host server,
+    and `AdvertisedServer` rendering with `CodexMCPArgsTests`' expected strings; the `nucleic`/`NUCLEIC_MCP_TOKEN`
+    spellings stay app-side). `CodexMCPArgsTests` stays in `NucleicCoreTests` byte-for-byte (it builds
+    `MCPLaunchSpec`/`MCPBridgedServer`/`MCPContainerServer` and calls `CodexAppServerBackend.concernsNucleicMCP`),
+    pinning the app adapter over the plugin core end to end. New `BackendRegistryTests` (4): Codex resolves to
+    the plugin, unclaimed ids are `notInstalled`, a removed plugin answers `notInstalled` and the fallback logs
+    once, an installed plugin logs nothing. `BackendLaunchGoldenTests` and `RegisteredToolListGoldenTests` are
+    unchanged.
+  - [x] **Validation (Linux scratch container, the shared tree, `-j 2`).** SDK `swift build --build-tests`
+    passes; `swift test --filter 'PluginKit|HydrangeaRuntime|WorkspaceRuntime|Codex'` passes 222 tests in 35
+    suites (the predecessor's `PluginKit|HydrangeaRuntime|WorkspaceRuntime` 168 / 27 unchanged; the plugin's own
+    40 / 5). `NUCLEIC_CHANNEL=dev swift build --target NucleicCore` type-checks (including `NucleicHeadless` and
+    the registry); no new warning in the touched files. Purity: zero hits under `hydrangea/Plugins` (the shared
+    tree reads 180 / 8, which is 178 / 8 plus a sibling's two `HydrangeadNodeControl.swift` rows). Convergence
+    549 PASS / 0 DRIFT; protocol-abi corpora byte-identical (541 files); no `HydrangeaProtocol` change. Darwin:
+    **not run (VMs disabled)**; CI, from the repo root with `GIT_CONFIG_COUNT=0`: `swift build --build-tests -j 2`,
+    `NUCLEIC_CHANNEL=dev swift build --product nucleic-local -j 2`, and `swift test --no-parallel -j 2 --filter
+    'BackendRegistry|CodexMCPArgs|CodexGateOwnership|CodexStepBoundary|CodexAppServerBackend|CodexToolGate|ClaudeStepBoundary|StepHandoff|BackendLaunchGolden|RegisteredToolListGolden|NucleicBackendHostThreading|ConversationCompaction|DelegatedIntelligence'`.
+  - **Stayed app-side, and why** (what P9a's backend half still needs; each is a host seam, not a rename):
+    `CodexAppServerBackend.swift` / `CodexExecBackend.swift` (approvals via `ApprovalCoordinator`/`adopt`, A3;
+    the hostless-fallback constructors over `ContainerManager`/`ProcessHost`/`ApprovalServerRegistry`/`MacVMManager`,
+    which need an embedder-supplied fallback factory; `ConflictCoordinator`/`WorktreeMutationGuard`/misroute text
+    behind `host.editGate`; `NativeSubagentPolicy`, `EffortLadder`, context-window and integration settings as
+    `RunExtensions`/host data; `ClaudeCodeBackend.Configuration.StepBoundarySetting`; P11 for host runs);
+    `CodexToolGate.swift` (`CommandInterceptor`, misroute and Nucleic text); `CodexRuntimeEnvironment.swift`
+    (product guidance text and Obsidian tool names, to become host-supplied text); `CodexAuthFile.swift`,
+    `CodexOAuth.swift`, `CodexCredentialBroker.swift` (P10). `CodexMCPArgsTests` follows the backend.
+  - **For P9b/c/d (same pattern):** declare `HydrangeaPlugin<X>` with its first pure file, register its
+    manifest in `NucleicBackendRegistry.linked(...)` (add a parameter) and route that backend's `case`s through
+    `makeBackend(_:fallback:)`; carry golden captures into the test target's `Fixtures/`; split a test file where
+    half of it drives an app-side backend. Grok build's pure files (`GrokStreamDecoder`, `GrokHookConfig`,
+    `GrokToolNames`) and ACP's decoder/mapping are the likely first movers; `GrokMCPConfig.serverName = "nucleic"`
+    needs the same adapter split as `CodexGateOwnership`. P9d's Claude step boundary already finds
+    `StepResumeError` in the kit.
+  - **For P9e:** make `AppStore.BackendFactory` (`AppStore.swift` typealias at ~`:672`) throwing or optional so a
+    `notInstalled` surfaces the session as unavailable instead of falling back, at its five call sites (~`:5555`
+    and ~`:14075` session-controller construction, ~`:20280` and ~`:20389` backend swaps, ~`:31331` the selected
+    backend), then drop the factory switches' fallbacks; fold `NucleicBackendRegistry` and `AgentPluginManifest`
+    into the SDK `AgentPluginRegistry`/`HydrangeaAgentPlugin` (D1's `HydrangeadPluginRegistry` is the
+    `hydrangead` twin); drop the `HydrangeaPluginCodex` re-export.
+- [~] **P9b Grok build and P9c ACP plugin targets: landed 2026-10-16, uncommitted; both backends stay
+  app-side.** Owner decision (2026-10-16): one ACP plugin serves the five ACP ids, and the `GrokACP*` files are
+  renamed `ACP*`. `hydrangea/Plugins/HydrangeaPluginACP` depends on the kit, runtime and protocol.
+  `hydrangea/Plugins/HydrangeaPluginGrok` depends on those three and on `HydrangeaPluginACP`. This is the only
+  plugin-to-plugin edge, and it exists because `GrokStreamDecoder` hands its `tool_call` events to the ACP
+  decoder. Both plugins are under the purity root, so neither names a Nucleic module. Each has a library
+  product and a test target in `hydrangea/Package.swift`. The root `Package.swift` links both into
+  `NucleicCore` and `NucleicCoreTests`, and `ProtocolExports.swift` re-exports both (temporary, dropped in
+  P9e).
+  - [x] **Moved by `git mv` to the ACP plugin.** From `Sources/NucleicCore/Grok/`: `GrokACPDecoder.swift` →
+    `ACPDecoder.swift` (type `ACPDecoder`; `locationPaths` made `public` for the backend's approval handler).
+    `GrokACPDecisionMapping.swift` → `ACPDecisionMapping.swift` (type `ACPDecisionMapping`).
+    `GrokToolNames.swift` keeps its name and moves to the ACP plugin, not Grok, because `ACPDecoder.toolName(forKind:rawName:)`
+    consults it for any agent's native `toolName`. It is now `public`, so `ToolSearchOutputTests` reads it
+    unchanged. `Sources/NucleicCore/ToolSearchOutput.swift` → kit `Tools/ToolSearchOutput.swift`
+    (supervisor-approved; pure, already `public`; one comment de-branded). `GrokToolNames` and the moved Grok
+    decoder test both name it, and app callers still reach it through the kit re-export.
+  - [x] **New in the ACP plugin.** `ACPProtocol` holds `protocolVersion`, `initializeParams(clientName:clientVersion:)`,
+    `sessionNewParams`/`sessionLoadParams` and `promptContent(for:systemPrompt:instructionsLabel:)`. It also
+    holds `outcome(forStopReason:interrupted:)` and `concernsGatedServer(_:serverNames:)`, each cut verbatim
+    from the backend, with brand strings turned into parameters. `ACPPlugin.manifest` is
+    `"acp"` with `[.opencode, .openclaw, .hermes, .cursorAgent, .acp]`. The custom `.acp` agent's profile stays
+    host-side until `PluginBackendConfiguration` exists.
+  - [x] **Moved by `git mv` to the Grok plugin.** `GrokStreamDecoder.swift` (verbatim plus imports;
+    `GrokACPDecoder()` → `ACPDecoder()`). `GrokHookConfig.swift`, split: the plugin takes a
+    `GrokHookConfig.Naming` (`filePrefix`, `configEnvironmentKey`, `bridgeName`). The script's denial is now
+    rendered through the same JSON `literal` as the URL. For `Nucleic`, that is byte-identical to the old
+    literal. `GrokMCPConfig.swift`, split: the plugin keeps `generate(inWorktree:sections:markers:)`,
+    `cleanup`, `block(sections:markers:)`, `stripping(_:markers:)` and the now-public `GrokWorktreeExclude`.
+    New: `GrokCommandLine`, with `arguments(..., reasoningEffort:...)`, `promptText(_:systemPrompt:instructionsLabel:)`,
+    `normalizedTool` and `concernsGatedServer(_:serverNames:)`, cut from `GrokBuildBackend`'s statics.
+    `GrokPlugin.manifest` is `"grok"` with `[.grok]`.
+  - [x] **App adapters** (`Sources/NucleicCore/Grok/`). `GrokHookConfig+Nucleic.swift` supplies the
+    `nucleic-` prefix, `NUCLEIC_GROK_HOOK_CONFIG` (which `fake-grok` reads) and `Nucleic`.
+    `GrokMCPConfig+Nucleic.swift` keeps `serverName = "nucleic"` (also `NucleicToolEndpoint.serverName`), the
+    two marker lines, `generate(inWorktree:serverURL:token:launchSpec:)`, `generate(inWorktree:sections:)`,
+    `renderedSections`/`block`/`bridgedServerURL` over `MCPLaunchSpec`, `stripping(_:)` and the `toml*`
+    names. As a result, `GrokMCPConfigTests` and `RegisteredToolListGoldenTests` read unchanged.
+    `GrokBuildBackend`'s `commandArguments`, `promptText`, `normalizedTool` and `concernsNucleicMCP` forward
+    to `GrokCommandLine`; `reasoningEffort` (Orchestra-aware) stays. `Sources/NucleicCore/ACP/ACPBackend.swift`
+    (`git mv` from `Grok/GrokACPBackend.swift`, supervisor-approved) builds its handshake from `ACPProtocol`.
+    Its `promptContent`, `outcome` and `concernsNucleicMCP` forward there under the `Nucleic environment instructions`
+    label and the `nucleic` server name, so `ACPMCPServersTests`, `FakeACPContractTests` and `RunSpecCompatTests`
+    are unchanged.
+  - [x] **Registry.** `NucleicBackendRegistry.linked(codex:grok:acp:log:)`: every factory is optional, and
+    a `nil` factory leaves that plugin uninstalled. Both factory switches resolve `.grok` through
+    `linked(grok:)` and the five ACP ids through `linked(acp:)`, each with the same constructor as factory and
+    fallback (`ACPAgent.forBackend(id) ?? .opencode`, as before).
+  - [x] **Tests.** These moved by `git mv` with every expected value kept. `GrokACPDecoderTests` →
+    `HydrangeaPluginACPTests/ACPDecoderTests.swift`, renamed; its two captures are copied under `Fixtures/acp/`
+    (excluded), and the monorepo `fixtures/grok/acp/` stays for `docs/GROK_ADAPTER.md`.
+    `GrokStreamDecoderTests` → `HydrangeaPluginGrokTests/`; its hook test passes a de-branded `Naming`
+    (`host`), and its prefix expectation follows that input. It also pins the env key and the denial line.
+    New tests: `ACPPluginDescriptorTests` (7; five ids and not `.grok`, handshake, session params, prompt
+    content, stop reasons, gated-server matching, never `allow_always`); `GrokPluginTests` (6; manifest,
+    argument order, prompt label, name normalization, prefix-only matching, marker round trip over a user
+    file); `BackendRegistryTests` +2 (Grok and the five ACP ids resolve to their plugins; with both plugins
+    removed, every id answers `notInstalled` and each fallback logs once). Placement (host-only) is a
+    property of the app-side `ACPAgent` profiles, so the plan's "host-only placement" check waits for them.
+    `GrokMCPConfigTests`, `BackendLaunchGoldenTests`, `RegisteredToolListGoldenTests`, `ToolSearchOutputTests`,
+    `ACPMCPServersTests`, `FakeACPContractTests` and `FakeGrokContractTests` were not edited.
+  - [x] **Validation.** This ran in a Linux scratch container (`swift:6.3-noble`, `-j 2`) over a clean HEAD
+    copy overlaid with this slice's files only, because a sibling's in-progress `HydrangeaWorkspacesLinux`
+    (`accept4`) broke the shared tree. The SDK `swift build --build-tests` passes. `swift test --filter
+    'PluginKit|HydrangeaRuntime|WorkspaceRuntime|Codex|Grok|ACP'` passes 265 tests in 43 suites. Of these,
+    the two new plugins' own are 31 / 4, and the P9a filter still reads 222 / 35. `NUCLEIC_CHANNEL=dev swift
+    build --target NucleicCore` type-checks, with no new warnings in touched files. Purity reads 180 / 8 on the
+    shared tree, with zero hits under `hydrangea/Plugins`. Convergence is 549 PASS / 0 DRIFT, the
+    protocol-abi corpora are byte-identical (541 files), and `HydrangeaProtocol` did not change. The scratch
+    container's image lacked three packages for the SDK test link: `libarchive-dev`, `libssl-dev` and the
+    compression `-dev`s. Darwin: **not run (VMs disabled)**. CI must pass these, from the repo root with
+    `GIT_CONFIG_COUNT=0`: `swift build --build-tests -j 2`, `NUCLEIC_CHANNEL=dev swift build --product
+    nucleic-local -j 2`, and `swift test --no-parallel -j 2 --filter
+    'BackendRegistry|GrokMCPConfig|ToolSearchOutput|FakeGrokContract|FakeACPContract|ACPMCPServers|RunSpecCompat|BackendLaunchGolden|RegisteredToolListGolden|NucleicBackendHostThreading|AgentLoginCoordinator|GrokAuthFile|GrokOAuth|BackendRouting'`.
+  - **Stayed app-side, and why** (per file):
+    - `Grok/GrokBuildBackend.swift` uses approvals through `ApprovalCoordinator`/`adopt` (A3) and the hook
+      bridge's `MCPApprovalServer.PreToolUseDecision`. Its hostless-fallback constructors run over
+      `ContainerManager`/`ProcessHost`/`ApprovalServerRegistry`/`MacVMManager`. `ConflictCoordinator`
+      handles the edit gate. Its `reasoningEffort` reads `OrchestrationMode` (purity stem `orchestra`), and
+      the `Denied in Nucleic` texts remain. Host runs wait for P11.
+    - `ACP/ACPBackend.swift` has the same family: `ApprovalCoordinator`/`adopt`, `ConflictCoordinator`,
+      the hostless constructors and `ACPAgent`.
+    - `ACP/ACPAgent.swift` (not edited) holds UserDefaults keys and the `NUCLEIC_ACP_EXECUTABLE`/`_ARGUMENTS`
+      spellings. The custom agent waits for `PluginBackendConfiguration`, and the profiles answer
+      placement (`supportsContainerizedRuns`).
+    - `Grok/GrokAuthFile.swift` spells `NUCLEIC_DISABLE_LOGIN_SYNC` and pairs with the OAuth/broker files (P10).
+    - `Grok/GrokOAuth.swift` and `Grok/GrokCredentialBroker.swift` wait for P10.
+    - `GrokHookConfig+Nucleic.swift` and `GrokMCPConfig+Nucleic.swift` are the adapters described above.
+  - **For P9d (Claude):** use the same pattern. A plugin may now depend on another plugin where they share
+    a decoder; the Grok→ACP edge is the precedent. Claude's `ClaudeTokenProxy`/`Translation/` move is
+    already app-type-free. Split the hook/approval text and server-name spellings the way
+    `GrokHookConfig.Naming` and `GrokMCPConfig.Markers` do. Add a `claude:` parameter to
+    `NucleicBackendRegistry.linked`. `ToolSearchOutput` is now in the kit if Claude's decoder needs it.
+  - **For P9e:** fold `linked(codex:grok:acp:)` into the SDK `AgentPluginRegistry`. Make
+    `AppStore.BackendFactory` throwing or optional (five call sites, above) and drop the per-case fallbacks.
+    Drop the `HydrangeaPluginACP`/`HydrangeaPluginGrok` re-exports along with Codex's and the kit's; app files
+    naming `ACPDecoder`, `GrokCommandLine`, `GrokHookConfig`, `GrokMCPConfig`, `ToolSearchOutput` and
+    `GrokToolNames` will then need explicit imports. Retiring the `GrokMCPConfig+Nucleic` launch-spec helpers
+    waits on `MCPLaunchSpec` leaving the tests.
+- [ ] P9d–P12: not started. Neither `GRDBMetadataStore`'s unknown-backend fallback (P9e) nor
+  `SessionController` needed a change for P9a–c: `SessionController` receives its backend from the
+  factory and never constructs one.
+
 ## 6. Risks and owner decisions
 
 ### Risks
@@ -654,6 +1600,21 @@ commits. P6 and P8 are M. Everything else is S.
   revert is cheap.
 
 ### Decisions for the owner
+
+**Resolved by the owner, 2026-10-12.** The numbered options below keep their original wording; this
+block records what was chosen.
+
+| # | Decision | Chosen |
+|---|---|---|
+| 1 | Tool endpoint ownership | The MCP approval server stays app-side behind `NucleicToolEndpoint` for all of A2; its generic core moves into the SDK in D1, after C1. The endpoint **lease** contract is designed so an SDK-owned server can implement it later with no plugin change. Today (A1) a plugin hands `HydrangeaToolEndpointPort.lease` a `ToolEndpointRequest` (session, backend, placement, `PlatformToolGrants`, the typed `RunExtensions` bag) plus `ToolEndpointCallbacks` (permission prompt, pre-tool-use, shell-observed, all closures over SDK DTOs) and gets back a `ToolEndpointLease` of plain values (`token`, `url`, `mcpConfigJSON`, `tools: [AdvertisedTool]`, `hookEnv`); `release` and `skipToolCall` complete the port. Every input and output is a `Sendable` value or an SDK DTO; no plugin-visible type names `MCPApprovalServer`, `ApprovalServerRegistry`, a route path or a socket, and which server a lease lands on (a shared control-container server multiplexed by token, or a server of its own that the lease owns and stops) is decided inside `lease`. An SDK server therefore needs only to register the same three callbacks under a fresh token and fill the same struct. The §2.3 additions (`NativeToolRole`, `serverName`, `servers`, `skipped`, `tokenEnvVar`, `emit`/`cancelRun`, `resolveProcessStall`/`interruptTools`/`stopMonitors`) are additive data and port methods in the same style. One app-side seam to carry over: `NucleicWorkspaceExec.prepare` reaches the lease's concrete server (`NucleicToolEndpoint.server(forToken:)`) to bind a container's relayed control socket; an SDK endpoint pairs with an SDK workspace adapter the same way. **Approvals are the only SDK-provided tool; every other tool is host-registered** and arrives as data in `lease.tools`. |
+| 2 | `BackendID` openness | A registry keyed by the closed `BackendID` enum, no wire change. An id with no linked plugin resolves to the `UnavailableBackend` stub, which reports `"<id> is not installed on this host"`. *2026-10-16:* no stub type; a miss is `notInstalled(backendID)` with that text (§4.1). The `GRDBMetadataStore` unknown-id fallback (`BackendID(rawValue:) ?? .claudeCode`, ~`:2611`) is fixed when the registry slice (P9e) reaches it, so a session naming an unlinked backend is kept and surfaced as unavailable instead of silently retargeted. The open-ID conversion stays deferred (§4.2). |
+| 3 | Brand-word purity | `nucleic` is a gated stem for `hydrangea/Plugins` only (not for `hydrangea/Sources`, which legitimately reads `NUCLEIC_CHANNEL`). Landed in P0. |
+| 4 | Provider login split (P10) | Moves with D1; optional for A2. "A2 done" does not require P10. |
+| 6 | `ContainerSpec` renames | `claudeHome*` → `agentHome*` in P6 (typealias accessors in the app). |
+| 7 | ACP target identity | One `HydrangeaPluginACP` serves its five `BackendID`s; the `GrokACP*` files are renamed `ACP*`. |
+
+Decision 5 (long-term home of the platform tools) was not part of this round and stays at its
+recommendation: `NucleicPlatformTools` is app-side in A2.
 
 1. **Tool endpoint ownership in A2.** *Recommended:* the MCP server stays app-side as the engine
    of `NucleicToolEndpoint` for all of A2. Its generic core moves to an SDK

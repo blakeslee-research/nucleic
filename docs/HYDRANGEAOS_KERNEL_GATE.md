@@ -26,6 +26,71 @@ publish `nucleic-kernel` (hydrangeaOS build) and `vminit:0.34.0-nucleic6` to GHC
 `ProjectSandbox.kernelImage` and `ContainerEngine.vminitReference`; a week of observe-mode
 dogfooding (read the `GATEEVENT … WOULD_DENY` lines); then default the mode to `enforce`. The
 shell-viewer feed kind for gate events is the next app step (`surfaceHydrangeaGateEventsInFeed`).
+
+**C1 K1 (2026-10-14): the host-OS writer rule landed in the kernel tree, inert by default and not
+published.** This is a new boot parameter, `hydrangeaos_gate.writer=<cgroup v2 path>`, for a
+hydrangeaOS *host*. There PID 1 is systemd, and the gate's client is `hydrangead`. With the
+parameter, `hg_caller_may_write()` also admits a caller that is in that cgroup or below it, as seen
+from the init cgroup namespace, **and** holds `CAP_MAC_ADMIN` in the initial user namespace.
+Without it, the rule is exactly the PID-1-only one. microVM guests never set the parameter. The
+value is sealed at boot (`__ro_after_init`); an invalid one is ignored with a warning. Record
+layouts are unchanged. The ABI is in `hydrangea/os/kernel/hydrangeaos_gate/README.md`, and the
+design is in `hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md` §4.3.1. `test/run-qemu.sh` now
+boots twice: the original 21 cases plus the unset case, then the writer cases with
+`hydrangeaos_gate.writer=/hgw`. 30/30 checks pass under QEMU TCG. The kernel publishes as
+`hydrangeaos-kernel` (`nucleic-kernel` kept as an alias) at the next owner-approved publish. The
+engine that uses the rule is C1 K2.
+
+**C3 G1 (2026-10-15): vminitd patch #22 widens the `GateEvents` stream, not the kernel contract.**
+The kernel module, its securityfs ABI and the record layouts are unchanged. The stream between
+vminitd and the host gains two additive message kinds, each written as its own `GateEventsResponse`
+so stream order is production order: a **resolver record** from the new guest DNS shim, and a
+**binding record** when vminitd registers a cgroup as a subject. The binding record precedes the
+exec's first kernel event; a resolver record precedes the reply it describes, and carries `afterSeq`
+(the highest kernel seq already delivered) so a `connect` joins its answer by stream order. The
+shim is off unless the host sets `capture` on `ConfigureDns`. Everything is in the unpublished
+`vminit:0.34.0-nucleic7`; see `hydrangea/third_party/containerization/PATCHES.md` #22 and
+`hydrangea/docs/HYDRANGEA_TRACE_C3_PLAN.md` §5.
+
+**C1 W3 (2026-10-16): the host-side gate core moved into the SDK; no plan byte changed.** The
+projection, the plan and event types and the coordinator now live in
+`hydrangea/Sources/HydrangeaWorkspaces/Gate/`, with unchanged names. `HydrangeaGateMode` is an app
+alias of `WorkspaceGateMode`, whose raw values are the same strings. `HydrangeaGateCoordinator.shared`
+is gone; the app's one coordinator is `NucleicWorkspaceHost.gateCoordinator`. Its product inputs
+are now values or a delegate:
+- the scratch-box prefix comes from `WorkspaceNaming.nucleic`;
+- the mode comes from the host policy's `gate.mode`, which still maps
+  `nucleic.container.kernelGateMode` with **observe** as the default;
+- the `GATETRACE` lines go to `HydrangeaGateLog.nucleic`, the same `com.nucleic`/`gate` log and the
+  same text;
+- the lock table, session facts, scratch owners, credential paths, shared roots and the trace's
+  `environment` feed come from the delegate `AppStore` installs (`NucleicGateDelegate`).
+
+A golden captured from the pre-move code pins every plan the projection and the coordinator produce
+(`GateGoldenTests`, 576 lines). Pins, the kernel ABI, the vminit RPCs and the vendored client are
+untouched. The Darwin transport (`HydrangeaGateContainerTransport.swift`) stays in the app until D6.
+
+**C1 K2 (2026-10-16, uncommitted): the host kernel's gate has a client.** On a hydrangeaOS host
+without KVM, `HostKernelContainerEngine` (in `hydrangea/Sources/HydrangeaWorkspacesLinux/HostKernel/`)
+runs containers under `crun`. The daemon, as the boot-named writer, drives the host's own
+`/sys/kernel/security/hydrangeaos_gate/` nodes through `HostKernelGate`. This is what `vminitd` does
+in a guest:
+- the engine creates each exec's cgroup itself and registers it as a subject before the exec
+  starts;
+- one reader drains `events` and routes each record by cgroup id.
+
+Because every container shares the host kernel, the gate writes the **union** of the coordinator's
+per-container plans, not a per-container full replace. Tasks outside a registered cgroup, including
+the daemon itself, stay unattributed, so they are neither reported nor denied.
+
+The probe compares the daemon's configured writer with the kernel's trimmed value. It also refuses
+workspace cgroups inside the writer's subtree, and container root never gets `CAP_MAC_ADMIN`. The
+ABI, the record layouts and the coordinator are unchanged. The host encoder's bytes are pinned to
+the guest client's.
+
+Verified only on Linux with a fake securityfs, with a real `crun` lifecycle. Booting the K1 kernel
+as a host under QEMU was not run.
+
 The approved plan merged the old K0/K1/K2 milestones; where this doc says "K0/K1/K2"
 read "G0/G1/G2". This doc originally mapped the design space for
 enforcing harness file locks (LOCKING.md) *below* user space, proposes a concrete

@@ -346,6 +346,9 @@ public struct RunnerPresence: CastPayload, Equatable {
     public let drill: HydrangeaDrillID?
     /// The departure notice (R8). Honoured only from the publishing host's own card.
     public let departing: HydrangeaDeparture?
+    /// The sessions this host stands by for (B5 §5.1), sorted by session ID and unique. Empty —
+    /// the default, and every pre-B5 host — means a standby for nothing.
+    public let standbyCoverage: [HydrangeaStandbyCoverage]
 
     public init(
         hostName: String, kind: PeerKind, canRunAgents: Bool, acceptsMeshDispatch: Bool,
@@ -361,7 +364,8 @@ public struct RunnerPresence: CastPayload, Equatable {
         hostStrain: [HydrangeaHostStrain] = [],
         failureDomain: String? = nil,
         drill: HydrangeaDrillID? = nil,
-        departing: HydrangeaDeparture? = nil
+        departing: HydrangeaDeparture? = nil,
+        standbyCoverage: [HydrangeaStandbyCoverage] = []
     ) {
         self.hostName = hostName
         self.kind = kind
@@ -383,6 +387,7 @@ public struct RunnerPresence: CastPayload, Equatable {
         self.failureDomain = HydrangeaFailureDomain.normalized(failureDomain)
         self.drill = drill
         self.departing = departing
+        self.standbyCoverage = HydrangeaStandbyCoverage.normalized(standbyCoverage)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -391,6 +396,7 @@ public struct RunnerPresence: CastPayload, Equatable {
         case canMaterializeProjects, decryptableProjectKeyGenerations
         case environmentProfile
         case powerSource, batteryBucket, alwaysOn, hostStrain, failureDomain, drill, departing
+        case standbyCoverage
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -433,6 +439,10 @@ public struct RunnerPresence: CastPayload, Equatable {
         self.drill = (try? c.decodeIfPresent(HydrangeaDrillID.self, forKey: .drill)) ?? nil
         self.departing =
             (try? c.decodeIfPresent(HydrangeaDeparture.self, forKey: .departing)) ?? nil
+        // Lenient per entry (B5 §5.1): a malformed entry is dropped alone, never the card.
+        self.standbyCoverage = ((try? c.decodeIfPresent(
+            HydrangeaLenientStandbyCoverageList.self, forKey: .standbyCoverage)) ?? nil)?
+            .entries ?? []
     }
 
     /// Writes every legacy field in the order and with the optionality the synthesized encoder
@@ -467,6 +477,23 @@ public struct RunnerPresence: CastPayload, Equatable {
         try c.encodeIfPresent(failureDomain, forKey: .failureDomain)
         try c.encodeIfPresent(drill, forKey: .drill)
         try c.encodeIfPresent(departing, forKey: .departing)
+        if !standbyCoverage.isEmpty { try c.encode(standbyCoverage, forKey: .standbyCoverage) }
+    }
+
+    /// This card with `standbyCoverage` replaced, every other field unchanged. The node applies it
+    /// last, after the evacuation overlay, so no other overlay can drop it.
+    public func withStandbyCoverage(_ coverage: [HydrangeaStandbyCoverage]) -> RunnerPresence {
+        RunnerPresence(
+            hostName: hostName, kind: kind, canRunAgents: canRunAgents,
+            acceptsMeshDispatch: acceptsMeshDispatch, activeSessionCount: activeSessionCount,
+            maxConcurrent: maxConcurrent, backends: backends, projects: projects,
+            canCreateProjects: canCreateProjects, updatedAt: updatedAt,
+            canMaterializeProjects: canMaterializeProjects,
+            decryptableProjectKeyGenerations: decryptableProjectKeyGenerations,
+            environmentProfile: environmentProfile, powerSource: powerSource,
+            batteryBucket: batteryBucket, alwaysOn: alwaysOn, hostStrain: hostStrain,
+            failureDomain: failureDomain, drill: drill, departing: departing,
+            standbyCoverage: coverage)
     }
 }
 
@@ -500,10 +527,14 @@ public struct EnvironmentClassCapacity: Sendable, Codable, Equatable {
     /// Callers waiting for a slot. Waiting is demand the host could not meet, so it counts toward
     /// the class's load as much as a running guest does.
     public let queued: Int
+    /// Whether this host lends the class to other members as a cross-host workspace lease
+    /// (hydrangea/docs/HYDRANGEA_LEASES_C5_PLAN.md §3.3): the grantor's per-class serving opt-in.
+    /// `inUse` and `queued` already count leased-out guests. Encoded only when true.
+    public let leasable: Bool
 
     public init(
         environmentClass: EnvironmentClass, nativeArches: [String], emulatedArches: [String] = [],
-        capacity: Int?, inUse: Int, queued: Int = 0
+        capacity: Int?, inUse: Int, queued: Int = 0, leasable: Bool = false
     ) {
         self.environmentClass = environmentClass
         self.nativeArches = nativeArches
@@ -511,6 +542,7 @@ public struct EnvironmentClassCapacity: Sendable, Codable, Equatable {
         self.capacity = capacity
         self.inUse = inUse
         self.queued = queued
+        self.leasable = leasable
     }
 
     /// Slots free now, or nil when the class has no fixed count.
@@ -529,6 +561,7 @@ public struct EnvironmentClassCapacity: Sendable, Codable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case environmentClass = "class"
         case nativeArches, emulatedArches, capacity, inUse, queued
+        case leasable
     }
 
     public init(from decoder: Decoder) throws {
@@ -539,6 +572,7 @@ public struct EnvironmentClassCapacity: Sendable, Codable, Equatable {
         self.capacity = try c.decodeIfPresent(Int.self, forKey: .capacity)
         self.inUse = try c.decodeIfPresent(Int.self, forKey: .inUse) ?? 0
         self.queued = try c.decodeIfPresent(Int.self, forKey: .queued) ?? 0
+        self.leasable = try c.decodeIfPresent(Bool.self, forKey: .leasable) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -549,6 +583,7 @@ public struct EnvironmentClassCapacity: Sendable, Codable, Equatable {
         try c.encodeIfPresent(capacity, forKey: .capacity)
         try c.encode(inUse, forKey: .inUse)
         if queued != 0 { try c.encode(queued, forKey: .queued) }
+        if leasable { try c.encode(true, forKey: .leasable) }
     }
 }
 

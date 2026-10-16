@@ -5,7 +5,7 @@ import FoundationNetworking
 #endif
 /// A loopback token-injecting reverse proxy for Claude's API traffic.
 ///
-/// The problem it solves: Nucleic keeps the rotating refresh token broker-only and hands a session
+/// The problem it solves: the host keeps the rotating refresh token broker-only and hands a session
 /// only a *static* `CLAUDE_CODE_OAUTH_TOKEN`, fixed for the life of the `claude` process. Access
 /// tokens are short-lived, so a single long turn can outlive its token and 401 mid-turn — and
 /// `claude` can't self-refresh because it never held the refresh token. This proxy closes that gap
@@ -19,8 +19,12 @@ import FoundationNetworking
 /// SSE streamed through untouched) is pure and unit-tested through an injected ``Upstream``; the
 /// listeners (`AF_UNIX` for the container relay, loopback TCP for host runs) share the bounded,
 /// event-driven ``ControlSocketServer`` transport with ``MCPApprovalServer``.
+///
+/// Diagnostics go to an injected ``HydrangeaLogSink`` (platform plan A2): the host's own init
+/// overloads, declared host-side, pass its auth log, so this file names no host logger and can move
+/// into the Claude plugin unchanged.
 public actor ClaudeTokenProxy {
-    /// Supplies the current access token to inject, refreshing through Nucleic's own OAuth when near
+    /// Supplies the current access token to inject, refreshing through the host's own OAuth when near
     /// expiry. `nil` result ⇒ no subscription login (API-key mode or signed out); the proxy then
     /// forwards whatever `Authorization` the client sent, so an API key still works.
     public typealias TokenProvider = @Sendable () async -> String?
@@ -139,6 +143,8 @@ public actor ClaudeTokenProxy {
     private let tokenProvider: TokenProvider
     private let upstream: Upstream
     private let limitPolicy: LimitPolicy
+    /// Where the proxy's token-free diagnostics go (upstream failures, pressure rejections).
+    private let log: any HydrangeaLogSink
     private var controlTransport: ControlSocketServer?
     private static let bufferedInputBudget = ProxyBufferedInputBudget()
 
@@ -180,20 +186,27 @@ public actor ClaudeTokenProxy {
             streamIdleLease: .seconds(90))
     }
 
-    public init(tokenProvider: @escaping TokenProvider, upstream: @escaping Upstream = ClaudeTokenProxy.liveUpstream) {
+    public init(
+        tokenProvider: @escaping TokenProvider,
+        upstream: @escaping Upstream = ClaudeTokenProxy.liveUpstream,
+        log: any HydrangeaLogSink
+    ) {
         self.tokenProvider = tokenProvider
         self.upstream = upstream
         self.limitPolicy = .phase1
+        self.log = log
     }
 
     init(
         tokenProvider: @escaping TokenProvider,
         upstream: @escaping Upstream,
-        limitPolicy: LimitPolicy
+        limitPolicy: LimitPolicy,
+        log: any HydrangeaLogSink
     ) {
         self.tokenProvider = tokenProvider
         self.upstream = upstream
         self.limitPolicy = limitPolicy
+        self.log = log
     }
 
     // MARK: - Request handling (pure; unit-tested over in-memory byte streams)
@@ -228,11 +241,11 @@ public actor ClaudeTokenProxy {
         do {
             response = try await upstream(forwarded)
         } catch {
-            claudeAuthLog.error("Claude token proxy upstream failed: \(String(describing: error), privacy: .public)")
+            log.error("Claude token proxy upstream failed: \(String(describing: error))")
             await Self.writeSimpleResponse(502, "Bad Gateway", to: writer)
             return
         }
-        await Self.writeResponse(response, to: writer)
+        await Self.writeResponse(response, to: writer, log: log)
     }
 
     /// Live transport entry point. NIO has already framed the request head; consume its body one
@@ -267,8 +280,8 @@ public actor ClaudeTokenProxy {
         guard let inputLease = Self.bufferedInputBudget.reserve(
             reservationBytes, limit: limitPolicy.maximumBufferedInputBytes)
         else {
-            claudeAuthLog.notice(
-                "health_event=claude_token_proxy_input_pressure result=rejected status=503 requested_bytes=\(reservationBytes, privacy: .public) budget_bytes=\(self.limitPolicy.maximumBufferedInputBytes, privacy: .public)")
+            log.notice(
+                "health_event=claude_token_proxy_input_pressure result=rejected status=503 requested_bytes=\(reservationBytes) budget_bytes=\(self.limitPolicy.maximumBufferedInputBytes)")
             try? await Self.writeSimpleResponse(503, "Service Unavailable", to: writer)
             await writer.finish(close: true)
             return
@@ -305,8 +318,7 @@ public actor ClaudeTokenProxy {
                 try await upstream(forwarded)
             }
         } catch {
-            claudeAuthLog.error(
-                "Claude token proxy upstream failed: \(String(describing: error), privacy: .public)")
+            log.error("Claude token proxy upstream failed: \(String(describing: error))")
             // A header timeout is the gateway giving up, not the upstream answering badly, so it
             // gets its own status; otherwise it reads as an Anthropic 502 in the client.
             if (error as? ProxyError) == .upstreamHeaderTimeout {
@@ -325,8 +337,7 @@ public actor ClaudeTokenProxy {
             // Once the upstream head is on the wire a 502 is no longer legal. Closing both the
             // response iterator (which cancels the live URLSession) and the downstream channel is
             // the only unambiguous failure signal for a truncated HTTP/SSE response.
-            claudeAuthLog.notice(
-                "Claude token proxy response stream ended early: \(String(describing: error), privacy: .public)")
+            log.notice("Claude token proxy response stream ended early: \(String(describing: error))")
         }
         await writer.finish(close: true)
     }
@@ -445,7 +456,9 @@ public actor ClaudeTokenProxy {
     /// representation framing stripped), `Connection: close`, then the body chunks as they arrive.
     /// URLSession transparently decodes compressed upstream bodies, so forwarding the original
     /// `Content-Encoding` would make Claude's fetch decode those bytes a second time (`ZlibError`).
-    static func writeResponse(_ response: UpstreamResponse, to writer: ByteWriter) async {
+    static func writeResponse(
+        _ response: UpstreamResponse, to writer: ByteWriter, log: any HydrangeaLogSink
+    ) async {
         defer { response.cancelBodyProduction?() }
         var head = "HTTP/1.1 \(response.status) \(reasonPhrase(response.status))\r\n"
         for (name, value) in response.headers {
@@ -463,7 +476,7 @@ public actor ClaudeTokenProxy {
         } catch {
             // The upstream stream faulted mid-body; we've already sent the head, so the best we can
             // do is close (below, via the caller's defer). The client sees a truncated stream.
-            claudeAuthLog.notice("Claude token proxy response stream ended early: \(String(describing: error), privacy: .public)")
+            log.notice("Claude token proxy response stream ended early: \(String(describing: error))")
         }
     }
 
@@ -620,10 +633,11 @@ public actor ClaudeTokenProxy {
 
     private func transportServer() -> ControlSocketServer {
         if let controlTransport { return controlTransport }
+        let log = self.log
         let transport = ControlSocketServer(
             policy: limitPolicy.transport,
             onPressure: {
-                claudeAuthLog.notice(
+                log.notice(
                     "health_event=claude_token_proxy_transport_pressure result=rejected status=503")
             }
         ) { [weak self] request, writer in

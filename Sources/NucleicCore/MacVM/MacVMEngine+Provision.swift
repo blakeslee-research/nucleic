@@ -386,16 +386,16 @@ extension MacVMEngine {
     </plist>
     """
 
-    /// The staged filename of the MDM CA root this pass must make the guest trust.
-    static let minimalAgentCACertName = MDMServerController.Artifact.caCert
     /// The staged admin-domain trust settings installed when no API can establish trust
     /// non-interactively (``MDMAdminTrustSettings``).
     static let minimalAgentTrustSettingsName = "nucleic-mdm-trust-admin.plist"
 
     /// The only pre-MDM guest mutation: durable sudo, hydrashell, auto-login, the native vsock agent, and
     /// system trust for the MDM CA. It deliberately performs no toolchain download, custom mount, TCC
-    /// write, or optional app copy.
-    static func minimalAgentBootstrapScript(user: String) -> String {
+    /// write, or optional app copy. `branding` names the staged CA root and its keychain common name.
+    static func minimalAgentBootstrapScript(
+        user: String, branding: MacOSBaseImageBranding = MacVMEngine.baseImageBranding
+    ) -> String {
         let entry = guestSharePath(os: .macOS, name: provisionShareName)
         let plist = "/Library/LaunchAgents/xyz.blakeslee.nucleic.vmagent.plist"
         let tccDB = "/Library/Application Support/com.apple.TCC/TCC.db"
@@ -511,7 +511,7 @@ extension MacVMEngine {
         # root-owned and carries no SIP `restricted` flag, and trustd reads the admin trust domain from
         # there — so a plain `cp` establishes the same trust while calling no authorization-gated API
         # at all, and `cp`/`chown`/`chmod` cannot prompt.
-        CA_CERT="$SHARE/\(minimalAgentCACertName)"
+        CA_CERT="$SHARE/\(branding.artifactFileNames.caCertificate)"
         CA_TRUST_PLIST="$SHARE/\(minimalAgentTrustSettingsName)"
         ADMIN_TRUST="/Library/Security/Trust Settings/Admin.plist"
         CA=0
@@ -578,7 +578,7 @@ extension MacVMEngine {
           # start-up, and `killall trustd` is not obviously equivalent to a boot.
           if sudo /bin/test -s "$ADMIN_TRUST"; then CAFILE=1; fi
           if run_bounded 30 sudo /usr/bin/security find-certificate \\
-            -c "Nucleic MDM Root CA" /Library/Keychains/System.keychain >/dev/null 2>&1
+            -c "\(branding.rootCACommonName)" /Library/Keychains/System.keychain >/dev/null 2>&1
           then
             echo "  the CA is present in the System keychain"
           else
@@ -650,8 +650,9 @@ extension MacVMEngine {
             throw MacVMError.provisionFailed(
                 "no darwin hydrashell binary is available for the minimal exec-agent pass")
         }
-        let user = MacVMSettings.sshUser
+        let user = configuration.guestCredentials().user
         let password = try resolveAgentPassword()
+        let branding = Self.baseImageBranding
         let fm = FileManager.default
         let stageDir = fm.temporaryDirectory
             .appendingPathComponent("nucleic-minimal-agent-\(UUID().uuidString)", isDirectory: true)
@@ -677,7 +678,7 @@ extension MacVMEngine {
                 to: stagedPlist, atomically: true, encoding: .utf8)
         }
         let bootstrapURL = stageDir.appendingPathComponent(Self.bootstrapScriptName)
-        try Self.minimalAgentBootstrapScript(user: user).write(
+        try Self.minimalAgentBootstrapScript(user: user, branding: branding).write(
             to: bootstrapURL, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bootstrapURL.path)
         // Stage the CA root so this boot can put it in the guest's admin trust domain, plus the
@@ -686,7 +687,7 @@ extension MacVMEngine {
         // persisted — before the guest that must trust it ever boots; the MDM pass loads the same one.
         let mdm = try loadOrCreateMDMController(for: bundle)
         try mdm.caCertificateDER().write(
-            to: stageDir.appendingPathComponent(Self.minimalAgentCACertName))
+            to: stageDir.appendingPathComponent(branding.artifactFileNames.caCertificate))
         try mdm.adminTrustSettingsPlist().write(
             to: stageDir.appendingPathComponent(Self.minimalAgentTrustSettingsName))
 
@@ -789,7 +790,7 @@ extension MacVMEngine {
         bundle: MacVMBundle,
         carryAppPaths: [String] = [], carryPackageIDs: [String] = []
     ) async throws -> ProvisionResult {
-        let user = MacVMSettings.sshUser
+        let user = configuration.guestCredentials().user
         let password = try resolveAgentPassword()
         guard let scriptURL = resolveProvisionScript() else {
             throw MacVMError.provisionFailed(
@@ -944,9 +945,14 @@ extension MacVMEngine {
         // the union to installable catalog ids.
         let installablePkgIDs = Set(MacVMPackage.catalog.filter { $0.isInstallable }.map { $0.id })
         // The installable subset we're staging — recorded into `bundle.json` for carry-forward.
-        let stagedPackageIDs = Self.orderedUnion(MacVMSettings.selectedPackageIDs, carryPackageIDs)
+        // The selection comes through the base-image host port (C1 M2), already narrowed to
+        // installable entries in the stored order, so the union below is unchanged.
+        let selectedPackageIDs = await baseImageHost.packageSelection().map(\.id)
+        let stagedPackageIDs = Self.orderedUnion(selectedPackageIDs, carryPackageIDs)
             .filter { installablePkgIDs.contains($0) }
-        if let pkgShell = MacVMPackage.installShell(forIDs: stagedPackageIDs) {
+        if let pkgShell = MacVMPackage.installShell(
+            forIDs: stagedPackageIDs, header: Self.baseImageBranding.packageInstallerHeader)
+        {
             try? pkgShell.write(
                 to: stageDir.appendingPathComponent("install-packages.sh"),
                 atomically: true, encoding: .utf8)

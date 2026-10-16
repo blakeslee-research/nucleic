@@ -1,0 +1,113 @@
+import Foundation
+import HydrangeadCore
+#if canImport(Glibc)
+import Glibc
+#elseif canImport(Darwin)
+import Darwin
+#endif
+
+// hydrangead: the Hydrangea host daemon (platform plan D1). A thin shell over HydrangeadCore.
+//
+//   hydrangead [--config <path>]          run until SIGTERM/SIGINT
+//   hydrangead --check [--config <path>]  print the host ladder, profile and plugins, then exit
+//   hydrangead control <verb> ...         talk to a running daemon over its control socket (v1)
+//   hydrangead --version
+
+let usage = """
+    usage: hydrangead [--config <path>] [--check] [--version]
+           hydrangead control [--config <path> | --socket <path>] <verb> [arguments]
+      --config <path>  the configuration file (default /etc/hydrangead/config.json; absent = defaults)
+      --check          print the host ladder, host profile, tool endpoint and plugins, then exit
+      --version        print the version and exit
+      control          a control-socket client; `hydrangead control` alone lists its verbs
+    """
+
+let version = HydrangeadDaemon.version
+
+func fail(_ message: String, code: Int32 = 2) -> Never {
+    FileHandle.standardError.write(Data("hydrangead: \(message)\n".utf8))
+    exit(code)
+}
+
+signal(SIGPIPE, SIG_IGN)
+
+if CommandLine.arguments.dropFirst().first == "control" {
+    let controlArguments = Array(CommandLine.arguments.dropFirst(2))
+    // Top-level tasks run on the main actor, so the main queue must stay free: no semaphore.
+    Task {
+        exit(await ControlCommand.run(controlArguments))
+    }
+    dispatchMain()
+}
+
+var configPath: String?
+var checkOnly = false
+var arguments = CommandLine.arguments.dropFirst()
+while let argument = arguments.popFirst() {
+    switch argument {
+    case "--config":
+        guard let path = arguments.popFirst() else { fail("--config needs a path\n\(usage)") }
+        configPath = path
+    case "--check": checkOnly = true
+    case "--version":
+        print(version)
+        exit(0)
+    case "-h", "--help":
+        print(usage)
+        exit(0)
+    default: fail("unknown argument \(argument)\n\(usage)")
+    }
+}
+
+let configuration: HydrangeadConfiguration
+let resolvedPath: String?
+do {
+    configuration = try resolveConfiguration(configPath)
+    resolvedPath =
+        configPath
+        ?? (FileManager.default.fileExists(atPath: defaultConfigurationPath)
+            ? defaultConfigurationPath : nil)
+} catch {
+    fail(String(describing: error))
+}
+
+let daemon = HydrangeadDaemon(configuration: configuration, configurationPath: resolvedPath)
+
+if checkOnly {
+    // Top-level tasks run on the main actor, so the main queue must stay free: no semaphore.
+    Task {
+        FileHandle.standardOutput.write(Data(await daemon.check().rendered().utf8))
+        exit(0)
+    }
+    dispatchMain()
+}
+
+signal(SIGTERM, SIG_IGN)
+signal(SIGINT, SIG_IGN)
+signal(SIGPIPE, SIG_IGN)
+let stopSources = [SIGTERM, SIGINT].map { DispatchSource.makeSignalSource(signal: $0, queue: .main) }
+for source in stopSources {
+    source.setEventHandler {
+        Task {
+            await daemon.stop()
+            FileHandle.standardError.write(Data("hydrangead: stopped\n".utf8))
+            exit(0)
+        }
+    }
+    source.resume()
+}
+
+Task {
+    do {
+        try await daemon.start()
+        // Unbuffered, so a supervisor tailing stdout sees readiness at once.
+        FileHandle.standardOutput.write(
+            Data(
+                ("hydrangead: running; tool endpoint \(configuration.toolSocketPath), control "
+                    + configuration.controlSocketPath + "\n").utf8))
+    } catch {
+        fail("failed to start: \(error)", code: 1)
+    }
+}
+
+dispatchMain()

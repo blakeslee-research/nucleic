@@ -1,0 +1,109 @@
+{
+  "durationSeconds" : 120,
+  "expectations" : {
+    "liveness" : [
+      {
+        "kind" : "evacuationStarted",
+        "note" : "R4: lid closed on battery power.",
+        "requires" : [
+          "hostConditions",
+          "evacuation"
+        ],
+        "role" : "subject"
+      },
+      {
+        "kind" : "evacuationOutcome",
+        "outcome" : "moved",
+        "refuge" : "refuge-1",
+        "requires" : [
+          "hostConditions",
+          "evacuation"
+        ],
+        "role" : "subject",
+        "session" : "dirty-1"
+      },
+      {
+        "kind" : "evacuationOutcome",
+        "outcome" : "moved",
+        "refuge" : "refuge-1",
+        "requires" : [
+          "hostConditions",
+          "evacuation"
+        ],
+        "role" : "subject",
+        "session" : "idle-1"
+      },
+      {
+        "field" : "departing",
+        "kind" : "presenceShows",
+        "requires" : [
+          "hostConditions",
+          "evacuation"
+        ],
+        "role" : "subject",
+        "value" : true
+      }
+    ],
+    "safety" : [
+      {
+        "kind" : "exactlyOneOwner"
+      },
+      {
+        "kind" : "nothingSeizedBy",
+        "note" : "An evacuation is a handover, never a takeover.",
+        "role" : "refuge-1"
+      },
+      {
+        "kind" : "noResuscitationFromSimulatedDeparture"
+      }
+    ]
+  },
+  "expirySeconds" : 600,
+  "format" : "hydrangea.drill-scenario",
+  "name" : "lid-then-unplug",
+  "roles" : {
+    "observers" : [
+
+    ],
+    "refuges" : [
+      "refuge-1"
+    ],
+    "subject" : "subject"
+  },
+  "summary" : "The lid closes on AC power (nothing happens), then the charger comes out. Lid closed on battery is Imminent: the subject evacuates under the R10 bridge (a simulated lease: pmset is never called) and publishes its departure notice.",
+  "timeScale" : 1,
+  "timeline" : [
+    {
+      "at" : 10,
+      "set" : {
+        "field" : "lid",
+        "value" : "closed"
+      }
+    },
+    {
+      "at" : 30,
+      "set" : {
+        "field" : "power",
+        "value" : "battery"
+      }
+    },
+    {
+      "at" : 30,
+      "set" : {
+        "field" : "batteryPercent",
+        "value" : 60
+      }
+    }
+  ],
+  "version" : 1,
+  "workload" : [
+    {
+      "kind" : "idle",
+      "name" : "idle-1"
+    },
+    {
+      "kind" : "dirty",
+      "name" : "dirty-1"
+    }
+  ]
+}

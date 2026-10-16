@@ -48,17 +48,18 @@ struct ContainerSandboxTests {
     @Test func controlSocketRelayPlumbing() {
         let base = ContainerSpec(
             name: "nucleic-control", image: "img", mounts: [], workdir: "/w", env: [:],
-            idleTimeout: 60, claudeHomeStaging: "/s", claudeHomeWritable: "/h")
+            idleTimeout: 60, agentHomeStaging: "/s", agentHomeWritable: "/h",
+            role: .controlContainer)
         #expect(base.controlSocketHostPath == nil)  // struct default: no relay (no control plane)
 
         let wired = ContainerSpec(
             name: "nucleic-control", image: "img", mounts: [], workdir: "/w", env: [:],
-            idleTimeout: 60, claudeHomeStaging: "/s", claudeHomeWritable: "/h",
-            controlSocketHostPath: "/tmp/nuc-control.sock")
+            idleTimeout: 60, agentHomeStaging: "/s", agentHomeWritable: "/h",
+            role: .controlContainer, relayedSockets: [.control(hostPath: "/tmp/nuc-control.sock")])
         #expect(wired.controlSocketHostPath == "/tmp/nuc-control.sock")
         // The randomized physical-name rename must carry the host socket path through unchanged.
         #expect(wired.renamed("nucleic-7f3a9c21").controlSocketHostPath == "/tmp/nuc-control.sock")
-        #expect(ContainerSpec.controlSocketGuestPath == "/run/nucleic/control.sock")
+        #expect(WorkspaceGuestContract.nucleic.control?.guestPath == "/run/nucleic/control.sock")
 
         let authenticated = wired.mergingEnvironment([
             "CLAUDE_CODE_OAUTH_TOKEN": "access",
@@ -74,20 +75,24 @@ struct ContainerSandboxTests {
     @Test func tokenProxyRelayPlumbing() {
         let base = ContainerSpec(
             name: "nucleic-control", image: "img", mounts: [], workdir: "/w", env: [:],
-            idleTimeout: 60, claudeHomeStaging: "/s", claudeHomeWritable: "/h")
+            idleTimeout: 60, agentHomeStaging: "/s", agentHomeWritable: "/h",
+            role: .controlContainer)
         #expect(base.proxySocketHostPath == nil)  // default: no proxy relay
 
         let wired = ContainerSpec(
             name: "nucleic-control", image: "img", mounts: [], workdir: "/w", env: [:],
-            idleTimeout: 60, claudeHomeStaging: "/s", claudeHomeWritable: "/h",
-            controlSocketHostPath: "/tmp/nuc-control.sock",
-            proxySocketHostPath: "/tmp/nuc-proxy.sock")
+            idleTimeout: 60, agentHomeStaging: "/s", agentHomeWritable: "/h",
+            role: .controlContainer,
+            relayedSockets: [
+                .control(hostPath: "/tmp/nuc-control.sock"), .proxy(hostPath: "/tmp/nuc-proxy.sock"),
+            ])
         #expect(wired.proxySocketHostPath == "/tmp/nuc-proxy.sock")
         #expect(wired.renamed("nucleic-7f3a9c21").proxySocketHostPath == "/tmp/nuc-proxy.sock")
         #expect(wired.mergingEnvironment(["X": "y"]).proxySocketHostPath == "/tmp/nuc-proxy.sock")
-        #expect(ContainerSpec.proxySocketGuestPath == "/run/nucleic/proxy.sock")
-        #expect(ContainerSpec.proxyBridgePort == 9098)
-        #expect(ContainerSpec.proxyBridgePort != ContainerSpec.controlBridgePort)
+        #expect(WorkspaceGuestContract.nucleic.proxy?.guestPath == "/run/nucleic/proxy.sock")
+        #expect(WorkspaceGuestContract.nucleic.proxy?.bridgePort == 9098)
+        #expect(WorkspaceGuestContract.nucleic.proxy?.bridgePort
+            != WorkspaceGuestContract.nucleic.control?.bridgePort)
     }
 
     // MARK: - stable naming
@@ -539,20 +544,22 @@ struct ContainerSandboxTests {
         // VM configuration.
         let clamped = ContainerSpec(
             name: "n", image: "i", mounts: [], workdir: "/w", env: [:], idleTimeout: 1,
-            claudeHomeStaging: "/s", claudeHomeWritable: "/cw", cpus: 0, memoryGiB: -3)
+            agentHomeStaging: "/s", agentHomeWritable: "/cw", cpus: 0, memoryGiB: -3,
+            role: .sessionContainer)
         #expect(clamped.cpus == 1)
         #expect(clamped.memoryGiB == 1)
 
         let configured = ContainerSpec(
             name: "n", image: "i", mounts: [], workdir: "/w", env: [:], idleTimeout: 1,
-            claudeHomeStaging: "/s", claudeHomeWritable: "/cw", cpus: 8, memoryGiB: 16)
+            agentHomeStaging: "/s", agentHomeWritable: "/cw", cpus: 8, memoryGiB: 16,
+            role: .sessionContainer)
         #expect(configured.cpus == 8)
         #expect(configured.memoryGiB == 16)
 
         // Spec defaults track the app-wide defaults.
         let defaulted = ContainerSpec(
             name: "n", image: "i", mounts: [], workdir: "/w", env: [:], idleTimeout: 1,
-            claudeHomeStaging: "/s", claudeHomeWritable: "/cw")
+            agentHomeStaging: "/s", agentHomeWritable: "/cw", role: .sessionContainer)
         #expect(defaulted.cpus == ContainerServiceSettings.defaultContainerCPUs)
         #expect(defaulted.memoryGiB == ContainerServiceSettings.defaultContainerMemoryGiB)
         // runAsUID/runAsGID default to nil (root) and round-trip when set.
@@ -560,7 +567,8 @@ struct ContainerSandboxTests {
         #expect(defaulted.runAsGID == nil)
         let nonRoot = ContainerSpec(
             name: "n", image: "i", mounts: [], workdir: "/w", env: [:], idleTimeout: 1,
-            claudeHomeStaging: "/s", claudeHomeWritable: "/cw", runAsUID: 501, runAsGID: 20)
+            agentHomeStaging: "/s", agentHomeWritable: "/cw", runAsUID: 501, runAsGID: 20,
+            role: .sessionContainer)
         #expect(nonRoot.runAsUID == 501)
         #expect(nonRoot.runAsGID == 20)
     }
@@ -592,7 +600,7 @@ struct ContainerSandboxTests {
     /// on history nobody approved, so the gate branch must sit ahead of every spawn of the user's
     /// command, and every uncertain path must refuse rather than fall through to git.
     @Test func gitInterceptorGatesCommitAndPushBeforeSpawningGit() throws {
-        let source = ContainerEngine.gitInterceptorSource
+        let source = NucleicWorkspaceProvisioner.gitInterceptorSource
 
         // The shim's coarse pre-filter is the host's gated set, spelled the same way — a subcommand
         // that drifts out of here is never asked about at all.
@@ -624,7 +632,7 @@ struct ContainerSandboxTests {
 
         // A reused container clone must be re-seeded with this shim rather than keeping the old
         // report-only one, which would commit ungated forever.
-        #expect(ContainerEngine.seedRecipe >= 5)
+        #expect(NucleicWorkspaceProvisioner.seedRecipe >= 5)
     }
 
     /// The git/gh interceptor env is always wired (the conflict/merge system depends on it), but the
@@ -727,7 +735,7 @@ struct ContainerSandboxTests {
         }
         #expect(script.contains("chmod 1777 /var/spool/nucleic-hydrashell"))
         #expect(script.contains("/var/spool/nucleic-hydrashell/journal"))
-        #expect(ContainerEngine.seedRecipe >= 6)
+        #expect(NucleicWorkspaceProvisioner.seedRecipe >= 6)
     }
 
     /// Flipping `legacyShell` has to reach containers that already exist. The lever used to be an
@@ -736,13 +744,13 @@ struct ContainerSandboxTests {
     @Test func seedRecipeStampTracksTheLegacyShellLever() {
         ContainerServiceSettings.defaults.removeObject(
             forKey: ContainerServiceSettings.legacyShellKey)
-        let plain = ContainerEngine.seedRecipeStamp
+        let plain = NucleicWorkspaceProvisioner.seedRecipeStamp
         ContainerServiceSettings.defaults.set(true, forKey: ContainerServiceSettings.legacyShellKey)
         defer {
             ContainerServiceSettings.defaults.removeObject(
                 forKey: ContainerServiceSettings.legacyShellKey)
         }
-        #expect(ContainerEngine.seedRecipeStamp != plain)
+        #expect(NucleicWorkspaceProvisioner.seedRecipeStamp != plain)
     }
 
     /// Nucleic's own containerized exec argv (docs/HYDRASHELL.md §7.2): prefer hydrashell when the image has

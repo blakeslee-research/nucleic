@@ -366,7 +366,7 @@ mid-handshake without Workstream 2, and the protocol is unreachable without Work
   compared `mdmStateURL.deletingLastPathComponent()` (a directory URL) against a non-directory `root`
   URL. The product code was correct; the assertion now compares paths.
 - Verification: `swift build` clean across all targets; `MacVM` suites 139/139 and `NucleicMDMTests`
-  34/34 pass, including new coverage for the body preview, the guest-output formatters, and the
+  (now the SDK's `HydrangeaWorkspacesMDMTests`) 34/34 pass, including new coverage for the body preview, the guest-output formatters, and the
   approval state labels.
 
 ### First live run against Workstream 0 (2026-07-23)
@@ -896,7 +896,8 @@ reaching the guest at all" from "they land but the sheet rejects them", which no
       advertising the per-user channel safe by acking the unmodeled check-ins it triggers.
 - [x] 2.2 Never 400 the check-in channel: add an `other(type:udid:)` case, ack unknown types with an
       empty 200, and reserve 400 for a body that is not a property list (logging its prefix).
-- [x] 2.3 Regression-test both; they are Linux-runnable in `NucleicMDMTests`.
+- [x] 2.3 Regression-test both; they are Linux-runnable in `NucleicMDMTests` (since C1 M1 the SDK's
+      `HydrangeaWorkspacesMDMTests`, run from `hydrangea/`).
 
 ## Workstream 3 — CA and TLS identity correctness
 
@@ -931,7 +932,8 @@ fallback, but it flips the base's security posture and is a last resort.
 
 ## Test plan
 
-Linux-runnable (`NucleicMDMTests`), no toolchain gate:
+Linux-runnable (`NucleicMDMTests`, since C1 M1 the SDK's `HydrangeaWorkspacesMDMTests`), no
+toolchain gate:
 
 - unknown check-in `MessageType` → 200 empty (2.2)
 - the enrollment profile carries no `ServerCapabilities` (2.1)

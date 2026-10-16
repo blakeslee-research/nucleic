@@ -2,10 +2,7 @@ import Foundation
 
 // MARK: - Process launch contract (ADAPTERS §0.1)
 
-public enum StdinMode: Sendable {
-    case pipe
-    case closed
-}
+// `StdinMode` lives in HydrangeaWorkspaces (C1 W1), re-exported by this module.
 
 public struct ProcessSpec: Sendable {
     public let executable: String

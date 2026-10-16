@@ -19,11 +19,59 @@ public enum HydrangeaResuscitationError: Error, Sendable, Equatable {
     case noCodeSource
     /// The shards exist on peers this Mac can only reach over a direct link.
     case needsDirectLink
+    /// The candidate's ownership was superseded while reconstruction was in progress.
+    case ownershipChanged
+    /// Automatic reconstruction refuses unsafe paths or a stale/non-owner candidate envelope.
+    case invalidCandidate
+}
+
+/// Where a resuscitated session's files came from (B6).
+public enum HydrangeaResuscitationCodeSource: String, Sendable, Equatable {
+    /// This host's warm standby lane, adopted in place (B5 §3.6).
+    case lane
+    /// The Hydrangea shards (decision 3).
+    case shards
+    /// The pushed branch, when no shards were held.
+    case remote
+}
+
+/// What the `.lane` code source is asked for (B6): everything the adoption needs that the
+/// resuscitator knows.
+public struct HydrangeaLaneRestoreRequest: Sendable, Equatable {
+    public var projectRoot: URL
+    public var sessionID: SessionID
+    public var worktree: URL
+    public var branch: String?
+    /// The dead owner's generation: a lane following another one is not used.
+    public var ownerGeneration: UInt64
+    /// Roll back to the lane's accepted checkpoint. False for Claude until the F4 follow-up spike
+    /// shows `--resume` continues from a tool-result cut (B5 §8), so a Claude lane keeps its tip.
+    public var rollBackToCheckpoint: Bool
+    /// Where the backend resumes from its native file, when the resuscitator can name it.
+    public var nativePlacement: URL?
+
+    public init(
+        projectRoot: URL, sessionID: SessionID, worktree: URL, branch: String?,
+        ownerGeneration: UInt64, rollBackToCheckpoint: Bool, nativePlacement: URL?
+    ) {
+        self.projectRoot = projectRoot
+        self.sessionID = sessionID
+        self.worktree = worktree
+        self.branch = branch
+        self.ownerGeneration = ownerGeneration
+        self.rollBackToCheckpoint = rollBackToCheckpoint
+        self.nativePlacement = nativePlacement
+    }
 }
 
 /// What a resuscitation reads and writes outside the node's ports: each a thin seam over an
 /// existing primitive, so the sequence can be tested without a mesh.
 public struct HydrangeaResuscitationEnvironment: Sendable {
+    /// The `.lane` code source (B6): adopt this host's standby lane of the session as its
+    /// worktree. Nil, or a nil answer, means no usable lane, and the shards are tried as before.
+    public var restoreFromLane: (@Sendable (HydrangeaLaneRestoreRequest) async -> HydrangeaLaneRestore?)?
+    /// Ends a lane adoption: committed once the session activated here, else put back.
+    public var finishLanePromotion: @Sendable (SessionID, _ committed: Bool) async -> Void = { _, _ in }
     /// `AppStore.confirmOwnerGone`: only `.hostAbsent` lets a resuscitation proceed.
     public var confirmOwnerGone: @Sendable (String) async -> HydrangeaRelayPresenceProbeResult
     /// The local transcript mirror for a session, with its contiguous held prefix.
@@ -72,13 +120,17 @@ public struct HydrangeaResuscitationEnvironment: Sendable {
 ///
 /// 1. the relay confirms the owner gone;
 /// 2. the project is resolved through the transfer delegate, by project ID;
-/// 3. the worktree is restored from shards, or else from the pushed branch;
+/// 3. the worktree is this host's standby lane, adopted in place (B6), or else restored from
+///    shards, or else from the pushed branch (`codeSource(of:)` records which);
 /// 4. the mirrored transcript is placed and its header rewritten for the new worktree;
-/// 5. the native transcript is restored from shards where it exists (else fresh context);
+/// 5. the native transcript is the lane's verified copy, or restored from shards where it exists
+///    (else fresh context);
 /// 6. the relay is asked again, and only then the session is activated through the transfer
 ///    persistence port, carrying the dead owner's generation, so the row lands one higher. That
 ///    write is the claim (§4), and the only commit point: everything before it is files at paths
-///    derived from the session, which a retry clears first through the transfer discard.
+///    derived from the session, which a retry clears first through the transfer discard;
+/// 7. once the session is active, a lane rolled back to a backend checkpoint has its interrupted
+///    step re-run or put to the owner, by the trace (B7, `HydrangeaRedoPolicy`).
 public actor HydrangeaSessionResuscitator {
     private let localDeviceID: String
     private let persistence: any HydrangeaTransferPersistence
@@ -86,6 +138,15 @@ public actor HydrangeaSessionResuscitator {
     private let delegate: any HydrangeaTransferPayloadDelegate
     private let environment: HydrangeaResuscitationEnvironment
     private var running: Set<SessionID> = []
+    private var codeSources: [SessionID: HydrangeaResuscitationCodeSource] = [:]
+    private var redoDecisions: [SessionID: HydrangeaRedoDecision] = [:]
+
+    /// Where the last resuscitation of `id` here took its files from, whether or not it committed.
+    public func codeSource(of id: SessionID) -> HydrangeaResuscitationCodeSource? { codeSources[id] }
+
+    /// What the last committed resuscitation of `id` here decided about its interrupted step
+    /// (B7); nil when it had nothing to re-run from or the host takes no decision.
+    public func redoDecision(of id: SessionID) -> HydrangeaRedoDecision? { redoDecisions[id] }
 
     public init(
         localDeviceID: String,
@@ -112,8 +173,53 @@ public actor HydrangeaSessionResuscitator {
         return try await run(candidate)
     }
 
+    /// What convinced the monitor the owner is gone. The manual gate and the general tier need the
+    /// relay to confirm the host's absence at the start and again before activation. The
+    /// low-latency tier acts on a qualified direct path falling silent, which the relay cannot
+    /// confirm in time (it keeps a dead socket for its ping timeout), so it skips that check; the
+    /// monitor's final validation re-checks the heartbeat instead, and the owner fence settles
+    /// any false positive (decision 7).
+    public enum OwnerEvidence: Sendable, Equatable {
+        case relayAbsence
+        case heartbeatSilence
+    }
+
+    /// Automatic mode requires an atomic fence+activation port. The monitor's final validation
+    /// runs after reconstruction and before that transaction, never bypassing the manual gate.
+    /// Reconstruction ports acquire their own project-then-session leases. Do not wrap the whole
+    /// restore in a session lease: that inverts the order and nests non-reentrant writer claims.
+    /// The node's claim authority is held only across final validation and CAS activation.
+    public func resuscitateAutomatically(
+        _ candidate: HydrangeaResuscitationCandidate,
+        activation: any HydrangeaResuscitationActivationPersistence,
+        claimAuthority: HydrangeaTransferClaimAuthority? = nil,
+        ownerEvidence: OwnerEvidence = .relayAbsence,
+        validate: @escaping @Sendable () async throws -> Void
+    ) async throws -> TransferDestinationActivation {
+        let id = candidate.sessionID
+        let slug = candidate.summary.branch.hasPrefix("nucleic/")
+            ? String(candidate.summary.branch.dropFirst("nucleic/".count)) : id.rawValue
+        guard SessionTransferImporter.isSafePathComponent(id.rawValue),
+              SessionTransferImporter.isSafePathComponent(slug),
+              candidate.summary.ownership == candidate.ownership,
+              candidate.summary.movedTo == nil, !candidate.summary.archived else {
+            throw HydrangeaResuscitationError.invalidCandidate
+        }
+        guard !running.contains(id) else { throw HydrangeaResuscitationError.alreadyRunning }
+        running.insert(id)
+        defer { running.remove(id) }
+        try await validate()
+        return try await run(candidate, automaticActivation: activation,
+                             claimAuthority: claimAuthority, ownerEvidence: ownerEvidence,
+                             validate: validate)
+    }
+
     private func run(
-        _ candidate: HydrangeaResuscitationCandidate
+        _ candidate: HydrangeaResuscitationCandidate,
+        automaticActivation: (any HydrangeaResuscitationActivationPersistence)? = nil,
+        claimAuthority: HydrangeaTransferClaimAuthority? = nil,
+        ownerEvidence: OwnerEvidence = .relayAbsence,
+        validate: (@Sendable () async throws -> Void)? = nil
     ) async throws -> TransferDestinationActivation {
         let summary = candidate.summary
         let id = candidate.sessionID
@@ -124,8 +230,11 @@ public actor HydrangeaSessionResuscitator {
         if try await ownership.sessionOwnership(id: id)?.ownerDeviceID == localDeviceID {
             throw HydrangeaResuscitationError.alreadyHere
         }
-        try await requireOwnerGone(owner)
+        if ownerEvidence == .relayAbsence { try await requireOwnerGone(owner) }
         guard let mirror = await environment.mirroredTranscript(id) else {
+            throw HydrangeaResuscitationError.noMirroredTranscript
+        }
+        if automaticActivation != nil, mirror.heldSeq < summary.lastSeq {
             throw HydrangeaResuscitationError.noMirroredTranscript
         }
         let projectID = ProjectID(rawValue: summary.projectID)
@@ -146,6 +255,10 @@ public actor HydrangeaSessionResuscitator {
             .appendingPathComponent(id.rawValue, isDirectory: true)
         let transcriptURL = transcriptDir.appendingPathComponent("transcript.jsonl")
         let mirroredHeader = try TransferTranscriptHeader.read(from: mirror.url)
+        if automaticActivation != nil,
+           let epoch = summary.revertEpoch, epoch != (mirroredHeader.revertEpoch ?? 0) {
+            throw HydrangeaResuscitationError.noMirroredTranscript
+        }
 
         func staged(
             _ worktree: TransferStagedWorktree, _ native: NativeRestore = NativeRestore()
@@ -162,6 +275,22 @@ public actor HydrangeaSessionResuscitator {
             try await delegate.discardTransferredSession(TransferDestinationDiscard(
                 manifest: manifest, reason: .staleStaging, discardedAt: environment.now()))
         }
+        func discardUncommitted(_ manifest: TransferStagedSessionManifest, leaseHeld: Bool = false) async {
+            guard automaticActivation != nil else { try? await discard(manifest); return }
+            var cleanupLease: HydrangeaExclusiveSessionLease?
+            do {
+                if !leaseHeld {
+                    cleanupLease = try await claimAuthority?.acquireExclusiveSessionLease(
+                        sessionID: id, reason: "resuscitation-discard")
+                }
+                // Session-derived paths may now belong to a transfer that landed locally.
+                // A failed read is fail-closed too: the storage failure could be post-commit.
+                if try await ownership.sessionOwnership(id: id)?.ownerDeviceID != localDeviceID {
+                    try? await discard(manifest)
+                }
+            } catch { /* Keep files if a transfer holds the lane or ownership is unknown. */ }
+            if let cleanupLease { await claimAuthority?.releaseExclusiveSessionLease(cleanupLease) }
+        }
 
         // A crashed earlier attempt left files and no row; clear them the way a transfer does.
         let provisional = TransferStagedWorktree(
@@ -172,29 +301,78 @@ public actor HydrangeaSessionResuscitator {
             try await discard(staged(provisional))
         }
 
-        let worktree = try await restoreWorktree(
-            project: project, projectUUID: projectUUID, sessionID: id,
-            branch: summary.branch, at: worktreeURL)
+        // B6: this host's standby lane first, with the native file placed from its verified copy.
+        var lane: HydrangeaLaneRestore?
+        var nativePlacement: URL?
+        if let restoreFromLane = environment.restoreFromLane {
+            nativePlacement = await nativeDestination(
+                candidate, mirror: mirror, mirroredHeader: mirroredHeader, project: project,
+                worktree: provisional, resuscitationID: resuscitationID)?.url
+            lane = await restoreFromLane(HydrangeaLaneRestoreRequest(
+                projectRoot: project.root, sessionID: id, worktree: worktreeURL,
+                branch: summary.branch.isEmpty ? nil : summary.branch,
+                ownerGeneration: candidate.ownership.generation,
+                rollBackToCheckpoint: summary.backend != .claudeCode,
+                nativePlacement: nativePlacement))
+        }
+        var lanePending = lane != nil
+        /// Commits the lane adoption, or puts the lane back; once, and only when one is pending.
+        func settleLane(committed: Bool) async {
+            guard lanePending else { return }
+            lanePending = false
+            await environment.finishLanePromotion(id, committed)
+        }
+        let worktree: TransferStagedWorktree
+        if let lane {
+            codeSources[id] = .lane
+            worktree = TransferStagedWorktree(
+                path: URL(fileURLWithPath: lane.restored.worktreePath, isDirectory: true),
+                branch: lane.restored.branch,
+                baseSHA: lane.restored.baseSHA ?? lane.restored.branchTipSHA)
+        } else {
+            worktree = try await restoreWorktree(
+                project: project, projectUUID: projectUUID, sessionID: id,
+                branch: summary.branch, at: worktreeURL)
+        }
         var native = NativeRestore()
         do {
+            if automaticActivation != nil,
+               let current = try await ownership.sessionOwnership(id: id),
+               current != candidate.ownership {
+                throw HydrangeaResuscitationError.ownershipChanged
+            }
             try FileManager.default.createDirectory(
                 at: transcriptDir, withIntermediateDirectories: true)
             try? FileManager.default.removeItem(at: transcriptURL)
             try FileManager.default.copyItem(at: mirror.url, to: transcriptURL)
 
-            native = try await restoreNative(
-                candidate, mirror: mirror, mirroredHeader: mirroredHeader, project: project,
-                projectUUID: projectUUID, worktree: worktree, resuscitationID: resuscitationID)
+            if let placed = lane?.nativeTranscript, let placement = nativePlacement,
+                placed.standardizedFileURL == placement.standardizedFileURL,
+                let backendSessionID = mirroredHeader.backendSessionID
+            {
+                // The lane's copy, cut at its checkpoint and verified against its digest.
+                native = NativeRestore(
+                    backendSessionID: backendSessionID, path: placed.path,
+                    payloads: [TransferStagedPayload(
+                        descriptor: Self.claudeNativeDescriptor, destinationURL: placed,
+                        disposition: .receive, verified: true)])
+            } else {
+                native = try await restoreNative(
+                    candidate, mirror: mirror, mirroredHeader: mirroredHeader, project: project,
+                    projectUUID: projectUUID, worktree: worktree, resuscitationID: resuscitationID)
+            }
             try mirroredHeader.replacingDestination(
                 worktree: worktree.path.path, nativeTranscriptPath: native.path,
                 backendSessionID: native.backendSessionID
             ).rewriteFile(at: transcriptURL)
 
             // The restore can take minutes: the owner may have come back meanwhile.
-            try await requireOwnerGone(owner)
+            if automaticActivation == nil { try await requireOwnerGone(owner) }
         } catch {
-            // Nothing is committed yet: leave no half-built session behind.
-            try? await discard(staged(worktree, native))
+            // Nothing is committed yet: leave no half-built session behind. An adopted lane goes
+            // back to being a lane first, so the discard finds nothing of it.
+            await settleLane(committed: false)
+            await discardUncommitted(staged(worktree, native))
             throw error
         }
 
@@ -202,9 +380,66 @@ public actor HydrangeaSessionResuscitator {
             manifest: staged(worktree, native),
             // Whatever turn the owner was in died with it; the session waits for the user.
             status: .awaitingInput, activatedAt: environment.now())
-        try await persistence.activateDestination(activation)
+        if let automaticActivation {
+            var lease: HydrangeaExclusiveSessionLease?
+            do {
+                lease = try await claimAuthority?.acquireExclusiveSessionLease(
+                    sessionID: id, reason: "resuscitation-activation")
+                try Task.checkCancellation()
+                if ownerEvidence == .relayAbsence { try await requireOwnerGone(owner) }
+                try await validate?()
+                guard candidate.ownership.generation < UInt64.max else {
+                    throw HydrangeaResuscitationError.ownershipChanged
+                }
+                let claim = SessionOwnership.claim(by: localDeviceID, over: candidate.ownership)
+                guard try await automaticActivation.activateResuscitation(
+                    activation, expectedOwner: candidate.ownership, claimingOwner: claim)
+                else { throw HydrangeaResuscitationError.ownershipChanged }
+            } catch {
+                // A failed read leaves the lane alone (fail-closed, as the discard is): the lane
+                // service commits it once it sees the session owned here, or drops it.
+                do {
+                    let current = try await ownership.sessionOwnership(id: id)
+                    await settleLane(committed: current?.ownerDeviceID == localDeviceID)
+                } catch {}
+                await discardUncommitted(staged(worktree, native), leaseHeld: lease != nil)
+                if let lease { await claimAuthority?.releaseExclusiveSessionLease(lease) }
+                throw error
+            }
+            if let lease { await claimAuthority?.releaseExclusiveSessionLease(lease) }
+        } else {
+            do {
+                try await persistence.activateDestination(activation)
+            } catch {
+                await settleLane(committed: false)
+                throw error
+            }
+        }
+        await settleLane(committed: true)
         await delegate.activateTransferredSession(activation)
+        await decideRedo(
+            id, owner: owner, checkpoint: lane?.checkpoint, native: native.path,
+            worktree: worktree.path)
         return activation
+    }
+
+    /// B7: after the claim, re-run the interrupted step or ask the owner. Only a lane rolled back
+    /// to a backend checkpoint has a step to re-run from; the decision is made after activation
+    /// so the trace reads never delay the claim.
+    private func decideRedo(
+        _ id: SessionID, owner: String, checkpoint: AgentStepCheckpoint?, native: String?,
+        worktree: URL
+    ) async {
+        redoDecisions[id] = nil
+        guard let checkpoint, let host = delegate as? any HydrangeaResuscitationRedoDelegate
+        else { return }
+        let evaluator = await host.resuscitationRedoEvaluator() ?? HydrangeaRedoEvaluator(trace: nil)
+        guard evaluator.policy.enabled else { return }
+        let decision = await evaluator.decide(sessionID: id, checkpoint: checkpoint)
+        redoDecisions[id] = decision
+        await host.resuscitatedSessionRedo(HydrangeaResuscitationRedo(
+            sessionID: id, ownerDeviceID: owner, decision: decision, checkpoint: checkpoint,
+            nativeTranscriptPath: native, worktreePath: worktree.path))
     }
 
     private func requireOwnerGone(_ owner: String) async throws {
@@ -222,6 +457,7 @@ public actor HydrangeaSessionResuscitator {
             project.root, projectUUID, sessionID, worktreeURL)
         {
         case .restored(let restored):
+            codeSources[sessionID] = .shards
             return TransferStagedWorktree(
                 path: URL(fileURLWithPath: restored.worktreePath, isDirectory: true),
                 branch: restored.branch,
@@ -233,6 +469,7 @@ public actor HydrangeaSessionResuscitator {
             guard let fromRemote = try await environment.restoreFromRemote(
                 project.root, branch, worktreeURL)
             else { throw HydrangeaResuscitationError.noCodeSource }
+            codeSources[sessionID] = .remote
             return fromRemote
         }
     }
@@ -243,20 +480,25 @@ public actor HydrangeaSessionResuscitator {
         var payloads: [TransferStagedPayload] = []
     }
 
-    private func restoreNative(
+    private static let claudeNativeDescriptor = TransferBackendPayloadDescriptor(
+        itemID: TransferBackendPayloadSource.claudeNativeTranscriptItemID,
+        backendID: .claudeCode, payloadVersion: 1, metadata: Data(),
+        restoresBackendSession: true, byteCount: 0, sha256: "", chunkCount: 0)
+
+    /// Where the backend resumes from its native file once the session lives at `worktree`, as the
+    /// transfer destination decides it; nil for a backend whose file is not carried (Codex
+    /// rollouts are not located yet) or a session with no backend session.
+    private func nativeDestination(
         _ candidate: HydrangeaResuscitationCandidate,
         mirror: (url: URL, heldSeq: UInt64),
         mirroredHeader: TransferTranscriptHeader,
-        project: TransferDestinationProject, projectUUID: UUID,
+        project: TransferDestinationProject,
         worktree: TransferStagedWorktree, resuscitationID: String
-    ) async throws -> NativeRestore {
+    ) async -> (url: URL, backendSessionID: String)? {
         guard candidate.summary.backend == .claudeCode,
               let backendSessionID = mirroredHeader.backendSessionID
-        else { return NativeRestore() }
-        let descriptor = TransferBackendPayloadDescriptor(
-            itemID: TransferBackendPayloadSource.claudeNativeTranscriptItemID,
-            backendID: .claudeCode, payloadVersion: 1, metadata: Data(),
-            restoresBackendSession: true, byteCount: 0, sha256: "", chunkCount: 0)
+        else { return nil }
+        let descriptor = Self.claudeNativeDescriptor
         let decisions = await delegate.resolveTransferPayloadDestinations(
             TransferPayloadDestinationBatchRequest(
                 transferID: resuscitationID, sourceDeviceID: candidate.ownerDeviceID,
@@ -265,7 +507,22 @@ public actor HydrangeaSessionResuscitator {
         guard let destination = decisions.decisions.first(where: {
                   $0.itemID == descriptor.itemID && $0.disposition == .receive
               })?.destinationURL
+        else { return nil }
+        return (destination, backendSessionID)
+    }
+
+    private func restoreNative(
+        _ candidate: HydrangeaResuscitationCandidate,
+        mirror: (url: URL, heldSeq: UInt64),
+        mirroredHeader: TransferTranscriptHeader,
+        project: TransferDestinationProject, projectUUID: UUID,
+        worktree: TransferStagedWorktree, resuscitationID: String
+    ) async throws -> NativeRestore {
+        guard let (destination, backendSessionID) = await nativeDestination(
+            candidate, mirror: mirror, mirroredHeader: mirroredHeader, project: project,
+            worktree: worktree, resuscitationID: resuscitationID)
         else { return NativeRestore() }
+        let descriptor = Self.claudeNativeDescriptor
         try FileManager.default.createDirectory(
             at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
         guard let restoredID = try await environment.restoreNativeTranscript(

@@ -317,7 +317,7 @@ public actor WslcContainerEngine: SandboxEngine {
             const net = require('net');
             let done = false;
             const finish = (code, msg) => { if (done) return; done = true; console.log(msg); process.exit(code); };
-            const s = net.connect(\(ContainerSpec.controlBridgePort), '127.0.0.1');
+            const s = net.connect(\(WorkspaceGuestContract.nucleicControl.bridgePort), '127.0.0.1');
             s.on('connect', () => { s.write('GET /mcp HTTP/1.1\\r\\nHost: nucleic\\r\\nConnection: close\\r\\n\\r\\n'); });
             s.on('data', () => finish(0, 'RESPONSIVE'));
             s.on('error', (e) => finish(2, 'REFUSED:' + (e && e.code)));

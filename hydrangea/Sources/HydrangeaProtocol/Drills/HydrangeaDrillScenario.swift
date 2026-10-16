@@ -114,6 +114,10 @@ public extension HydrangeaDrillScenario {
             case nested
             case large
             case lfsRepo
+            /// The host's post-turn pipeline is still running for the session (AGENT_EVACUATION
+            /// R5's hold): the sweep waits for it, then strands it as `pipelineBusy`. The generic
+            /// name for what `autoship` meant.
+            case pipelineBusy
         }
 
         /// The scenario's own name for the session. Steps and expectations refer to it by this.
@@ -122,11 +126,16 @@ public extension HydrangeaDrillScenario {
         /// Never valid in a scenario (I1): a scenario creates its own sessions and cannot opt a
         /// real one in. It is decoded so that a file which tries is refused by name.
         public var sessionID: String?
+        /// The host role the session's owner designates as its standby at drill start (B5
+        /// §5.4's `setStandby`): it follows the session's lane and is the election's designated
+        /// backup. Absent: the session has no standby.
+        public var standby: String?
 
-        public init(name: String, kind: Kind, sessionID: String? = nil) {
+        public init(name: String, kind: Kind, sessionID: String? = nil, standby: String? = nil) {
             self.name = name
             self.kind = kind
             self.sessionID = sessionID
+            self.standby = standby
         }
     }
 
@@ -264,6 +273,10 @@ public extension HydrangeaDrillScenario {
             case heal
             case degrade
             case sigterm
+            /// The host's process dies but the machine stays up: the kernel closes its sockets at
+            /// once, so the relay sees the host leave its room (`crash` models power loss, where
+            /// the relay keeps the socket until its ping timeout).
+            case processCrash
             // Fault points in the node, consulted only while a drill runs.
             case blackout
             case cutAt
@@ -378,6 +391,27 @@ public extension HydrangeaDrillScenario {
             /// From the first condition step aimed at `role` (for `withinSeconds`, or until the
             /// drill ends), no peer ranks `role` for dispatch or offers it as a refuge.
             case noDispatchTo
+            /// `role`'s evacuation ended `session` (or every session, with no `session`) with
+            /// `outcome`: `moved`, `movedAckPending`, `refused`, `stranded` or `cancelled`. With
+            /// `reason`, the strand or refusal reason must match; with `refuge`, the session must
+            /// have landed on that role (AGENT_EVACUATION R5, R13).
+            case evacuationOutcome
+            /// For every step `session` (or every session) completes while `role` is connected to
+            /// its owner, `role` accepts that step's fence within `withinSeconds`, its lane tree
+            /// then equals the owner's worktree, and its mirror holds the step's transcript seq.
+            /// After a heal it is live again within `withinSeconds` of the next step
+            /// (hydrangea/docs/HYDRANGEA_CONVERGENCE_B5_PLAN.md §6).
+            case standbyLive
+            /// `role`'s presence card lists `standbyCoverage` for `session` (or every session) at
+            /// its owner's generation, within `withinSeconds` of the drill's start when set: its
+            /// lane of the session finished a reset (B5 §5.1).
+            case standbyCoverage
+            /// `role` took `session` (or every session) over by adopting its standby lane, with no
+            /// worktree shards: its adopted tree equals the owner's tree at the last checkpoint
+            /// `role` accepted (or at the lane's tip, for a turn-boundary cut), and the handoff,
+            /// from the lane's freeze to the adoption's end, took at most `withinMilliseconds` on
+            /// the node clock (B5 §3.6, §6.2).
+            case promotedFromLane
         }
 
         public var kind: Kind
@@ -385,6 +419,9 @@ public extension HydrangeaDrillScenario {
         /// A workload session name; absent means every drill session.
         public var session: String?
         public var withinSeconds: Double?
+        /// A budget in milliseconds, for an expectation that times a handoff
+        /// (`promotedFromLane`).
+        public var withinMilliseconds: Double?
         public var requires: [HydrangeaDrillCapability]?
         /// Why the expectation exists, for the report.
         public var note: String?
@@ -392,21 +429,38 @@ public extension HydrangeaDrillScenario {
         public var field: String?
         /// The value a `presenceShows` expectation wants to see.
         public var value: HydrangeaDrillConditionValue?
+        /// The outcome an `evacuationOutcome` expectation wants.
+        public var outcome: String?
+        /// The strand or refusal reason an `evacuationOutcome` expectation wants, if any.
+        public var reason: String?
+        /// The role an `evacuationOutcome` expectation wants the session to land on, if any.
+        public var refuge: String?
 
         public init(
             _ kind: Kind, role: String? = nil, session: String? = nil,
             withinSeconds: Double? = nil, requires: [HydrangeaDrillCapability]? = nil,
-            note: String? = nil, field: String? = nil, value: HydrangeaDrillConditionValue? = nil
+            note: String? = nil, field: String? = nil, value: HydrangeaDrillConditionValue? = nil,
+            outcome: String? = nil, reason: String? = nil, refuge: String? = nil,
+            withinMilliseconds: Double? = nil
         ) {
             self.kind = kind
             self.role = role
             self.session = session
             self.withinSeconds = withinSeconds
+            self.withinMilliseconds = withinMilliseconds
             self.requires = requires
             self.note = note
             self.field = field
             self.value = value
+            self.outcome = outcome
+            self.reason = reason
+            self.refuge = refuge
         }
+
+        /// The outcomes an `evacuationOutcome` expectation can name.
+        public static let evacuationOutcomes: Set<String> = [
+            "moved", "movedAckPending", "refused", "stranded", "cancelled",
+        ]
     }
 }
 
@@ -444,6 +498,11 @@ public struct HydrangeaDrillCapability: RawRepresentable, Codable, Sendable, Has
     public static let automaticFailover = Self(rawValue: "automaticFailover")
     /// The sub-second detection tier on qualifying direct paths (platform plan B4).
     public static let subSecondDetection = Self(rawValue: "subSecondDetection")
+    /// Live session lanes between an owner and its standby (platform plan B5).
+    public static let liveLanes = Self(rawValue: "liveLanes")
+    /// The runner closes a `processCrash`ed host's relay socket at once (the relay confirms it
+    /// gone), rather than modelling every crash as a power loss.
+    public static let processCrash = Self(rawValue: "processCrash")
 }
 
 /// The `HydrangeaHostCondition` fields (AGENT_EVACUATION R2) a drill can override.

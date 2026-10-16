@@ -80,7 +80,7 @@ struct LinuxContainerExecTests {
             await call(backend, .init(op: "exec", name: name, command: "wait-forever"))
         }
         #expect(await eventually { await engine.execCount() == 1 })
-        await backend.interruptPlatformToolProcesses()
+        await backend.interruptProcesses()
         _ = await firstCall.value
         #expect(hanging.signals.contains(Int32(SIGTERM)))
 
@@ -162,23 +162,26 @@ struct LinuxContainerExecTests {
         session: SessionID,
         configuration: ClaudeCodeBackend.Configuration = .init(),
         eventSink: @escaping @Sendable (AgentEvent.Kind, String?) -> Void = { _, _ in }
-    ) async -> ClaudeCodeBackend {
-        let backend = ClaudeCodeBackend(configuration: configuration, containerManager: manager)
-        let run = RunSpec(
-            sessionID: session, worktree: FileManager.default.currentDirectoryPath,
-            prompt: AgentInput(parts: []), allowAgentContainers: true)
-        await backend.configurePlatformToolRuntime(for: run, eventSink: eventSink)
-        return backend
+    ) async -> NucleicPlatformTools {
+        // The container tool lives in `NucleicPlatformTools` (A2 P3), which a nested provider runtime
+        // configures the same way: its events go to the sink.
+        let tools = NucleicPlatformTools(
+            configuration: NucleicPlatformToolConfiguration(configuration),
+            processHost: ProcessHost(), containerManager: manager, macVMManager: nil,
+            conflictCoordinator: nil, approvals: ApprovalCoordinator(),
+            emit: eventSink, cancelRun: {}, shellReport: { _ in })
+        await tools.configure(sessionID: session, autoApprove: false, eventSink: eventSink)
+        return tools
     }
 
     private func call(
-        _ backend: ClaudeCodeBackend, _ call: MCPApprovalServer.ContainerToolCall
+        _ backend: NucleicPlatformTools, _ call: MCPApprovalServer.ContainerToolCall
     ) async -> MCPApprovalServer.ContainerToolReply {
         return await backend.handleLinuxContainerCall(
             call, defaultImage: "test-image", hostWorktree: FileManager.default.currentDirectoryPath)
     }
 
-    private func createContainer(_ backend: ClaudeCodeBackend) async throws -> String {
+    private func createContainer(_ backend: NucleicPlatformTools) async throws -> String {
         switch await call(backend, .init(op: "create", name: "build")) {
         case .ok(let name, _, _): return name
         case .denied(let message):

@@ -1,6 +1,7 @@
 import Foundation
 import HydrangeaProtocol
 import HydrangeaTransfer
+import HydrangeaWorkspaces
 
 /// The inbound trust decision applied before a newly presented Mac joins the mesh.
 public enum InboundPairingPolicy: String, Codable, Sendable, Equatable, CaseIterable {
@@ -27,6 +28,28 @@ public enum ListenerTransport: String, Codable, Sendable, Equatable, Hashable, C
     case relay
 }
 
+/// Where the LAN listener binds and which addresses the node publishes for it (pairing payload,
+/// `PeerAddresses`, rendezvous). Every field is optional; an unset field keeps the default. Meant
+/// for a headless host whose interfaces do not say how peers reach it (a daemon behind a forward,
+/// a container, a loopback-only test).
+public struct LANListenerConfiguration: Codable, Sendable, Equatable {
+    /// The one address to bind. Nil binds every interface. Honoured where the LAN listener is
+    /// NIO (no Network.framework); a Network.framework listener always binds every interface.
+    public var bindHost: String?
+    /// The port to bind, strictly: a busy port fails the LAN transport instead of moving to
+    /// another. Zero asks for an ephemeral port. Nil keeps the channel-stable port ladder.
+    public var port: UInt16?
+    /// The hosts published for this listener, in preference order, instead of the interface
+    /// scan. Nil or empty keeps the scan.
+    public var advertisedHosts: [String]?
+
+    public init(bindHost: String? = nil, port: UInt16? = nil, advertisedHosts: [String]? = nil) {
+        self.bindHost = bindHost
+        self.port = port
+        self.advertisedHosts = advertisedHosts
+    }
+}
+
 /// The complete desired inbound transport value. Callers replace this atomically through
 /// `HydrangeaNode.restartTransports(_:)`; the node never reads ambient settings.
 public struct TransportSelection: Codable, Sendable, Equatable {
@@ -34,21 +57,25 @@ public struct TransportSelection: Codable, Sendable, Equatable {
     public var directPathEnabled: Bool
     public var relayBaseURL: URL?
     public var pushRelay: PushRelayConfiguration?
+    /// Additive (2026-10-16): nil keeps the LAN listener's defaults and is never encoded.
+    public var lanListener: LANListenerConfiguration?
 
     public init(
         enabled: Set<ListenerTransport>,
         directPathEnabled: Bool,
         relayBaseURL: URL? = nil,
-        pushRelay: PushRelayConfiguration? = nil
+        pushRelay: PushRelayConfiguration? = nil,
+        lanListener: LANListenerConfiguration? = nil
     ) {
         self.enabled = enabled
         self.directPathEnabled = directPathEnabled
         self.relayBaseURL = relayBaseURL
         self.pushRelay = pushRelay
+        self.lanListener = lanListener
     }
 
     private enum CodingKeys: String, CodingKey {
-        case enabled, directPathEnabled, relayBaseURL, pushRelay
+        case enabled, directPathEnabled, relayBaseURL, pushRelay, lanListener
     }
 
     public init(from decoder: Decoder) throws {
@@ -58,6 +85,8 @@ public struct TransportSelection: Codable, Sendable, Equatable {
         self.relayBaseURL = try container.decodeIfPresent(URL.self, forKey: .relayBaseURL)
         self.pushRelay = try container.decodeIfPresent(
             PushRelayConfiguration.self, forKey: .pushRelay)
+        self.lanListener = try container.decodeIfPresent(
+            LANListenerConfiguration.self, forKey: .lanListener)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -66,6 +95,7 @@ public struct TransportSelection: Codable, Sendable, Equatable {
         try container.encode(directPathEnabled, forKey: .directPathEnabled)
         try container.encodeIfPresent(relayBaseURL, forKey: .relayBaseURL)
         try container.encodeIfPresent(pushRelay, forKey: .pushRelay)
+        try container.encodeIfPresent(lanListener, forKey: .lanListener)
     }
 }
 
@@ -88,6 +118,8 @@ public extension HydrangeaNode {
         public var inboundPairingPolicy: InboundPairingPolicy
         public var durabilityStoreRoot: URL
         public var profile: Profile
+        /// Automatic failover is opt-in per project; the default is omitted when encoded.
+        public var resuscitationPolicy: HydrangeaResuscitationPolicy
         /// Drills (docs/AGENT_EVACUATION.md R19, I6). Nil, the default, leaves the node with no
         /// drill seam at all; Nucleic sets it only in `dev`-channel builds.
         public var drills: DrillOptions?
@@ -98,6 +130,33 @@ public extension HydrangeaNode {
         /// The host does not go away on its own: the app sets it for a desktop Mac (no lid, no
         /// battery). A `.cloud` host is always on without it (AGENT_EVACUATION R8 `alwaysOn`).
         public var alwaysOnHint: Bool
+        /// Low-latency detection tier thresholds (platform plan B4). Proposed defaults pending
+        /// the F4 LAN measurements; omitted when encoded while they equal the defaults.
+        public var subSecondDetection: HydrangeaSubSecondParameters
+        /// Automatic evacuation (docs/AGENT_EVACUATION.md R4, R10, R16): `auto` (off by default
+        /// until dogfooded) and the trigger thresholds. Omitted when encoded while it equals the
+        /// default.
+        public var evacuation: HydrangeaEvacuationPolicy
+        /// The "Standby Mac" (B5 §5.4): the device that stands by for the sessions this host can
+        /// see. Nil, the default, designates none and is omitted when encoded. Since B6 it pins the
+        /// owner's per-session election (`standbyElection`) whenever it qualifies, and stands in
+        /// for a session the election has not run for.
+        public var standbyDeviceID: String? = nil
+        /// The owner's per-session warm standby election (B6). On by default; omitted when encoded
+        /// while it equals the default.
+        public var standbyElection = HydrangeaStandbyElectionPolicy()
+        /// The trace (C3, hydrangea/docs/HYDRANGEA_TRACE_C3_PLAN.md §3.7–3.8): ingest, production
+        /// and the legacy import. Off by default, and omitted when encoded while off. Replicating
+        /// other hosts' trace chains does not depend on it.
+        public var traceEnabled: Bool = false
+        /// What a takeover does about the step the dead owner was in (B7): re-run it unless the
+        /// trace shows network reach or a write outside the worktree. On by default; omitted when
+        /// encoded while it equals the default.
+        public var redoPolicy = HydrangeaRedoPolicy()
+        /// The workspace classes this node lends to the mesh (C5 §3.3, hydrangea/docs/
+        /// HYDRANGEA_LEASES_C5_PLAN.md). Empty, the default, serves no leases; `host` is never
+        /// served. Serving also needs `Delegates.workspaceLeases`. Omitted when encoded while empty.
+        public var leaseServing: Set<WorkspaceClass> = []
 
         public init(
             hostName: String,
@@ -107,9 +166,12 @@ public extension HydrangeaNode {
             inboundPairingPolicy: InboundPairingPolicy,
             durabilityStoreRoot: URL,
             profile: Profile = .full,
+            resuscitationPolicy: HydrangeaResuscitationPolicy = .init(),
             drills: DrillOptions? = nil,
             failureDomainHint: String? = nil,
-            alwaysOnHint: Bool = false
+            alwaysOnHint: Bool = false,
+            subSecondDetection: HydrangeaSubSecondParameters = .init(),
+            evacuation: HydrangeaEvacuationPolicy = .init()
         ) {
             self.hostName = hostName
             self.selfKind = selfKind
@@ -118,15 +180,26 @@ public extension HydrangeaNode {
             self.inboundPairingPolicy = inboundPairingPolicy
             self.durabilityStoreRoot = durabilityStoreRoot
             self.profile = profile
+            self.resuscitationPolicy = resuscitationPolicy
             self.drills = drills
             self.failureDomainHint = failureDomainHint
             self.alwaysOnHint = alwaysOnHint
+            self.subSecondDetection = subSecondDetection
+            self.evacuation = evacuation
         }
 
         private enum CodingKeys: String, CodingKey {
             case hostName, selfKind, releaseChannel, transports, inboundPairingPolicy
             case durabilityStoreRoot, profile, drills
+            case resuscitationPolicy
             case failureDomainHint, alwaysOnHint
+            case subSecondDetection
+            case evacuation
+            case standbyDeviceID
+            case standbyElection
+            case traceEnabled
+            case redoPolicy
+            case leaseServing
         }
 
         /// Writes each field as the synthesized encoder did, then the two evacuation hints only
@@ -140,9 +213,25 @@ public extension HydrangeaNode {
             try container.encode(inboundPairingPolicy, forKey: .inboundPairingPolicy)
             try container.encode(durabilityStoreRoot, forKey: .durabilityStoreRoot)
             try container.encode(profile, forKey: .profile)
+            if resuscitationPolicy != .init() {
+                try container.encode(resuscitationPolicy, forKey: .resuscitationPolicy)
+            }
             try container.encodeIfPresent(drills, forKey: .drills)
             try container.encodeIfPresent(failureDomainHint, forKey: .failureDomainHint)
             if alwaysOnHint { try container.encode(true, forKey: .alwaysOnHint) }
+            if subSecondDetection != .init() {
+                try container.encode(subSecondDetection, forKey: .subSecondDetection)
+            }
+            if evacuation != .init() { try container.encode(evacuation, forKey: .evacuation) }
+            try container.encodeIfPresent(standbyDeviceID, forKey: .standbyDeviceID)
+            if standbyElection != .init() {
+                try container.encode(standbyElection, forKey: .standbyElection)
+            }
+            if traceEnabled { try container.encode(true, forKey: .traceEnabled) }
+            if redoPolicy != .init() { try container.encode(redoPolicy, forKey: .redoPolicy) }
+            if !leaseServing.isEmpty {
+                try container.encode(leaseServing.map(\.rawValue).sorted(), forKey: .leaseServing)
+            }
         }
 
         /// Configurations persisted before profiles existed describe the only then-supported
@@ -161,10 +250,28 @@ public extension HydrangeaNode {
                 URL.self, forKey: .durabilityStoreRoot)
             self.profile = try container.decodeIfPresent(Profile.self, forKey: .profile) ?? .full
             self.drills = try container.decodeIfPresent(DrillOptions.self, forKey: .drills)
+            self.resuscitationPolicy = try container.decodeIfPresent(
+                HydrangeaResuscitationPolicy.self, forKey: .resuscitationPolicy) ?? .init()
             self.failureDomainHint = try container.decodeIfPresent(
                 String.self, forKey: .failureDomainHint)
             self.alwaysOnHint =
                 try container.decodeIfPresent(Bool.self, forKey: .alwaysOnHint) ?? false
+            self.subSecondDetection = try container.decodeIfPresent(
+                HydrangeaSubSecondParameters.self, forKey: .subSecondDetection) ?? .init()
+            self.evacuation = try container.decodeIfPresent(
+                HydrangeaEvacuationPolicy.self, forKey: .evacuation) ?? .init()
+            self.standbyDeviceID = try container.decodeIfPresent(
+                String.self, forKey: .standbyDeviceID)
+            self.standbyElection = try container.decodeIfPresent(
+                HydrangeaStandbyElectionPolicy.self, forKey: .standbyElection) ?? .init()
+            self.traceEnabled =
+                try container.decodeIfPresent(Bool.self, forKey: .traceEnabled) ?? false
+            self.redoPolicy = try container.decodeIfPresent(
+                HydrangeaRedoPolicy.self, forKey: .redoPolicy) ?? .init()
+            // A class this build does not know is dropped, not a decode failure.
+            self.leaseServing = Set(
+                try container.decodeIfPresent([String].self, forKey: .leaseServing)?
+                    .compactMap(WorkspaceClass.init(rawValue:)) ?? [])
         }
     }
 
@@ -204,6 +311,22 @@ public extension HydrangeaNode {
         /// Supplies evacuation candidates and hears each run's result (R1, R5). Nil: no
         /// evacuation, and every plan is empty.
         public var evacuation: (any HydrangeaEvacuationDelegate)? = nil
+        /// Pauses a session's running turn at its next durable step and continues it again, for a
+        /// step-boundary handoff (platform plan B2). Nil: the node asks `transferPayloads` (a host
+        /// often implements both on one object), and with neither a step handoff moves only
+        /// quiescent sessions. See `effectiveStepHandoff`.
+        public var stepHandoff: (any HydrangeaStepHandoffDelegate)? = nil
+        /// Live project convergence (B5): the checkouts the host holds, its file watcher, and its
+        /// standby candidates. Nil: the node follows and watches nothing, and publishes no
+        /// standby coverage.
+        public var convergence: (any HydrangeaConvergenceHostDelegate)? = nil
+        /// The host's legacy shell-event rows, for the trace's one-time import (C3 §3.8). Nil: no
+        /// import (a host with no legacy table, `hydrangead`).
+        public var traceLegacySource: (any HydrangeaTraceLegacyShellSource)? = nil
+        /// Serves cross-host workspace leases over the host's local providers (C5 §4; P6's
+        /// `WorkspaceLeaseServer`). Nil, or an empty `Configuration.leaseServing`: the node
+        /// grants nothing and advertises no `canServeWorkspaceLeases`.
+        public var workspaceLeases: (any WorkspaceLeaseServing)? = nil
 
         /// Full-scope construction: one witness of the composed `HydrangeaHostDelegate` populates
         /// observation and control alike. This is the pre-split signature, unchanged.

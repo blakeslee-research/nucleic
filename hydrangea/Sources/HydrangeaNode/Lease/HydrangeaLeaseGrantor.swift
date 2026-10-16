@@ -1,0 +1,643 @@
+import Foundation
+import HydrangeaProtocol
+import HydrangeaWorkspaces
+
+/// The grantor's lease service (hydrangea/docs/HYDRANGEA_LEASES_C5_PLAN.md §1.4, §2.1, §8.4): it
+/// owns the node's `WorkspaceLeaseGrantorTable` on the node clock, drives the host's
+/// `WorkspaceLeaseServing` for every admitted offer and command, and feeds each borrower's lease
+/// view.
+///
+/// One table for the node, not per channel: the fence view, tombstones and orphaned leases must
+/// outlive a borrower's connection, since a borrower that re-opens with `resume` within the orphan
+/// grace keeps its leases. For the same reason each borrower has one `LeaseOutputPump` that
+/// survives re-opens; attaching a new view rewinds every ring (`pump.resync()`), so the first
+/// output frame on it is a `replace`.
+///
+/// The output discipline is the namespace's contract: output is emitted only while the sink is not
+/// congested, a command's pipes are read only while its ring has room, and an `exit` is emitted
+/// only once its command's ring holds nothing unsent (a resync after it re-sends bytes behind the
+/// exit, which the borrower places by the exit's lengths and offsets).
+actor HydrangeaLeaseGrantor {
+    struct ExecKey: Hashable, Sendable {
+        let leaseID: UUID
+        let execID: UUID
+    }
+
+    /// One queued event; an exit waits for its command's output to be sent.
+    private struct Outgoing: Sendable {
+        let event: WorkspaceLeaseEvent
+        let after: ExecKey?
+    }
+
+    private struct Channel {
+        let id: UUID
+        let sink: any HydrangeaLeaseChannelSink
+        let kick: AsyncStream<Void>.Continuation
+        let drain: Task<Void, Never>
+    }
+
+    private struct Borrower {
+        var pump: LeaseOutputPump
+        var outbox: [Outgoing] = []
+        var channel: Channel?
+        var execs: Set<ExecKey> = []
+    }
+
+    private struct Running {
+        let borrower: String
+        var handle: (any ProcessHandle)?
+        var task: Task<Void, Never>?
+        /// Stdin bytes received in order, and the unterminated tail (the port writes whole lines).
+        var stdinReceived: UInt64 = 0
+        var stdinPartial = Data()
+        var stdinClosed = false
+        var ended = false
+        var exitSent = false
+        var roomWaiters: [CheckedContinuation<Void, Never>] = []
+        /// Stdin and signals sent before the handle exists.
+        var early: [WorkspaceLeaseInput] = []
+        var earlyBlobs: [Data?] = []
+    }
+
+    nonisolated let deviceID: String
+    /// This node's boot instance: every grant and every frame carries it.
+    nonisolated let epoch: String
+    private let serving: any WorkspaceLeaseServing
+    private let servedClasses: Set<WorkspaceClass>
+    private let clock: HydrangeaNodeClock
+    private var table: WorkspaceLeaseGrantorTable
+    private var borrowers: [String: Borrower] = [:]
+    private var running: [ExecKey: Running] = [:]
+    private var acquiring: Set<UUID> = []
+    private var timer: Task<Void, Never>?
+    private var timerDeadline: Date?
+    private var stopped = false
+    /// The lane cursor the grantor's checkout of `session` has applied (C5 P5 supplies it); nil
+    /// holds a command that names a lane cursor until the barrier expires.
+    private let laneApplied: @Sendable (SessionID) async -> UInt64?
+
+    init(
+        deviceID: String, epoch: String = UUID().uuidString.lowercased(),
+        serving: any WorkspaceLeaseServing, servedClasses: Set<WorkspaceClass>,
+        clock: HydrangeaNodeClock, configuration: WorkspaceLeaseConfiguration = .default,
+        laneApplied: @escaping @Sendable (SessionID) async -> UInt64? = { _ in nil }
+    ) {
+        self.deviceID = deviceID
+        self.epoch = epoch
+        self.serving = serving
+        self.servedClasses = servedClasses.filter(\.isLeasable)
+        self.clock = clock
+        self.laneApplied = laneApplied
+        self.table = WorkspaceLeaseGrantorTable(
+            grantorDeviceID: deviceID, grantorEpoch: epoch, configuration: configuration)
+    }
+
+    // MARK: - Channels
+
+    /// A borrower opened (or re-opened) its lease view. A re-open replaces the previous view, whose
+    /// late `cancel` then detaches nothing. Returns the channel's id for the producer.
+    func attach(
+        borrower: String, sink: any HydrangeaLeaseChannelSink, resume: LiveViewResume?
+    ) -> UUID {
+        let now = clock.now()
+        if let resume, !table.resume(borrower: borrower, epoch: resume.epoch, now: now) {
+            // An older boot's resume: nothing of it lives here. The heartbeat below names this
+            // epoch, and the borrower loses the leases it held under the old one.
+        }
+        table.heard(from: borrower, now: now)
+        var state = borrowers[borrower] ?? Borrower(
+            pump: LeaseOutputPump(ringCapacity: table.configuration.outputRingBytes))
+        state.channel?.kick.finish()
+        state.channel?.drain.cancel()
+        let id = UUID()
+        let (kicks, kick) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let drain = Task { [weak self] in
+            for await _ in kicks {
+                while let self, await self.flush(borrower: borrower, channel: id) {
+                    await sink.waitForCredit()
+                    guard sink.isOpen, !Task.isCancelled else { break }
+                }
+            }
+        }
+        state.channel = Channel(id: id, sink: sink, kick: kick, drain: drain)
+        // Everything in flight on the old view is gone: rewind, and lead with a `replace`.
+        state.pump.resync()
+        state.outbox.insert(
+            Outgoing(event: .heartbeat(table.heartbeat(for: borrower)), after: nil), at: 0)
+        borrowers[borrower] = state
+        kick.yield()
+        reschedule()
+        return id
+    }
+
+    /// The view is gone. The borrower's leases keep running; silence orphans them on the clock.
+    func detach(borrower: String, channel: UUID) {
+        guard let current = borrowers[borrower]?.channel, current.id == channel else { return }
+        current.kick.finish()
+        current.drain.cancel()
+        borrowers[borrower]?.channel = nil
+    }
+
+    /// The mux discarded queued frames: every ring rewinds and the next output is a `replace`.
+    func resync(borrower: String, channel: UUID) {
+        guard borrowers[borrower]?.channel?.id == channel else { return }
+        borrowers[borrower]?.pump.resync()
+        kick(borrower)
+    }
+
+    /// One input from the borrower's view, at control scope (the node forwards no other).
+    func receive(_ input: WorkspaceLeaseInput, blob: Data?, from borrower: String) async {
+        guard !stopped else { return }
+        let now = clock.now()
+        table.heard(from: borrower, now: now)
+        switch input {
+        case .offer(let offer):
+            await admit(offer, from: borrower)
+        case .exec(let request):
+            await admitExec(request, from: borrower)
+        case .stdin, .signal:
+            deliverToProcess(input, blob: blob)
+        case .release(let release):
+            guard table.entry(release.leaseID)?.borrowerDeviceID == borrower,
+                let revocation = table.release(release.leaseID, now: now)
+            else { break }
+            await apply(revocation, notify: false)
+        case .ack(let ack):
+            borrowers[borrower]?.pump.acknowledge(ack)
+            for position in ack.outputs {
+                let key = ExecKey(leaseID: position.leaseID, execID: position.execID)
+                wakeReaders(key)
+                retireIfDone(key)
+            }
+            kick(borrower)
+        case .unknown:
+            break
+        }
+        reschedule()
+    }
+
+    /// Fold an owner generation observed outside an offer (gossip, a summary; C5 P8): a newer one
+    /// revokes the session's older leases and kills their commands.
+    func observeOwnerGeneration(_ generation: UInt64, for session: SessionID) async {
+        let revocations = table.observeOwnerGeneration(generation, for: session, now: clock.now())
+        for revocation in revocations { await apply(revocation, notify: true) }
+        reschedule()
+    }
+
+    /// End one lease for `reason` (capacity reclaim of an idle lease, departure at the exec
+    /// boundary, serving disabled). False when the table declined (a running command).
+    @discardableResult
+    func revoke(_ leaseID: UUID, reason: WorkspaceLeaseEndReason) async -> Bool {
+        guard let revocation = table.revoke(leaseID, reason: reason, now: clock.now()) else {
+            return false
+        }
+        await apply(revocation, notify: true)
+        reschedule()
+        return true
+    }
+
+    /// Node stop: kill every command and release every hold. No frames are owed.
+    func stop() async {
+        stopped = true
+        timer?.cancel()
+        timer = nil
+        for (key, process) in running {
+            process.handle?.sendSignal(SIGKILL)
+            process.task?.cancel()
+            wakeReaders(key)
+        }
+        for state in borrowers.values {
+            state.channel?.kick.finish()
+            state.channel?.drain.cancel()
+        }
+        let holds = table.entries.values.map(\.localHold)
+        running = [:]
+        borrowers = [:]
+        for hold in holds { await serving.release(hold) }
+    }
+
+    // MARK: - Observation (tests, diagnostics)
+
+    var leaseCount: Int { table.entries.count }
+    func entry(_ leaseID: UUID) -> WorkspaceLeaseGrantorTable.Entry? { table.entry(leaseID) }
+    func isAttached(_ borrower: String) -> Bool { borrowers[borrower]?.channel != nil }
+    func channelID(of borrower: String) -> UUID? { borrowers[borrower]?.channel?.id }
+    func bufferedBytes(leaseID: UUID, execID: UUID) -> Int {
+        borrowers.values.lazy.compactMap { $0.pump.ring(leaseID: leaseID, execID: execID) }
+            .first?.bufferedBytes ?? 0
+    }
+
+    // MARK: - Offers
+
+    private func admit(_ offer: WorkspaceLeaseOffer, from borrower: String) async {
+        // A re-sent offer while the first is still acquiring is answered by that grant.
+        guard !acquiring.contains(offer.leaseID) else { return }
+        let now = clock.now()
+        let admission = table.admit(offer, from: borrower, now: now)
+        for revocation in admission.revocations { await apply(revocation, notify: true) }
+        var adopting: WorkspaceLease?
+        switch admission.decision {
+        case .regrant(let grant):
+            send(.grant(grant), to: borrower)
+            return
+        case .refuse(let reason):
+            refuse(offer, reason, to: borrower)
+            return
+        case .acquire:
+            break
+        case .adopt(let prior):
+            adopting = table.entry(prior.id)?.localHold
+        }
+        guard let requested = offer.spec.requestedClass, servedClasses.contains(requested),
+            await serving.leasableClasses.contains(requested)
+        else {
+            refuse(offer, .servingDisabled, to: borrower)
+            return
+        }
+        acquiring.insert(offer.leaseID)
+        defer { acquiring.remove(offer.leaseID) }
+        do {
+            let (local, resolution) = try await serving.acquire(offer, adopting: adopting)
+            guard !stopped else {
+                await serving.release(local)
+                return
+            }
+            let recorded = table.record(
+                offer, from: borrower, local: local, architecture: resolution.architecture,
+                emulated: resolution.emulated, guestWorktreePath: resolution.guestWorktreePath,
+                now: clock.now())
+            if let retired = recorded.retiredPrior { await serving.release(retired) }
+            send(.grant(recorded.grant), to: borrower)
+        } catch let refusal as WorkspaceLeaseRefusalError {
+            refuse(offer, refusal.reason, detail: refusal.detail, to: borrower)
+        } catch {
+            refuse(offer, .workspaceFailed, detail: "\(error)", to: borrower)
+        }
+    }
+
+    private func refuse(
+        _ offer: WorkspaceLeaseOffer, _ reason: WorkspaceLeaseRefusal, detail: String? = nil,
+        to borrower: String
+    ) {
+        send(.refused(WorkspaceLeaseRefused(
+            leaseID: offer.leaseID, reason: reason, detail: detail)), to: borrower)
+    }
+
+    // MARK: - Commands
+
+    private func admitExec(_ request: LeaseExecRequest, from borrower: String) async {
+        guard table.entry(request.leaseID).map({ $0.borrowerDeviceID == borrower }) ?? true else {
+            return
+        }
+        var applied: UInt64?
+        if request.laneOpSeq != nil, let session = table.entry(request.leaseID)?.sessionID {
+            applied = await laneApplied(session)
+        }
+        switch table.admitExec(request, laneAppliedOpSeq: applied, now: clock.now()) {
+        case .run:
+            start(request, borrower: borrower)
+        case .waitForLane:
+            // Held; `tick` releases it at the barrier deadline, or P5's lane cursor earlier.
+            reserve(request, borrower: borrower)
+        case .duplicate, .unknownLease:
+            break
+        case .ended(let reason):
+            send(.revoked(WorkspaceLeaseEnd(leaseID: request.leaseID, reason: reason)), to: borrower)
+        }
+    }
+
+    /// Book a held command so its stdin and signals are kept until it starts.
+    private func reserve(_ request: LeaseExecRequest, borrower: String) {
+        let key = ExecKey(leaseID: request.leaseID, execID: request.execID)
+        if running[key] == nil { running[key] = Running(borrower: borrower) }
+    }
+
+    /// The lane checkout applied `opSeq` for `session` (C5 P5): held commands it satisfies run.
+    func laneApplied(through opSeq: UInt64, session: SessionID) async {
+        for request in table.laneApplied(through: opSeq, session: session, now: clock.now()) {
+            if let borrower = table.entry(request.leaseID)?.borrowerDeviceID {
+                start(request, borrower: borrower)
+            }
+        }
+        reschedule()
+    }
+
+    private func start(_ request: LeaseExecRequest, borrower: String) {
+        guard let entry = table.entry(request.leaseID) else { return }
+        let key = ExecKey(leaseID: request.leaseID, execID: request.execID)
+        var process = running[key] ?? Running(borrower: borrower)
+        guard process.task == nil else { return }
+        borrowers[borrower, default: Borrower(
+            pump: LeaseOutputPump(ringCapacity: table.configuration.outputRingBytes))]
+            .pump.start(leaseID: key.leaseID, execID: key.execID)
+        borrowers[borrower]?.execs.insert(key)
+        let exec = WorkspaceExec(
+            argv: request.argv, env: request.env, workdir: request.workdir,
+            user: request.user.map { WorkspaceUser(uid: $0.uid, gid: $0.gid) },
+            memoryLimitBytes: request.memoryLimitBytes,
+            stdin: request.stdinClosed ? .closed : .pipe,
+            attribution: WorkspaceExecAttribution(sessionID: entry.lease.local.owner))
+        // The provider's own hold, never the granted id (§8.3): the provider minted its own.
+        let hold = entry.localHold
+        let serving = serving
+        process.task = Task { [weak self] in
+            let handle: any ProcessHandle
+            do {
+                handle = try await serving.exec(exec, in: hold)
+            } catch {
+                await self?.ended(key, exitCode: nil, failure: "\(error)")
+                return
+            }
+            guard await self?.started(key, handle) == true else {
+                handle.sendSignal(SIGKILL)
+                return
+            }
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { await self?.pumpOutput(handle.stdoutLines, .stdout, key) }
+                group.addTask { await self?.pumpOutput(handle.stderrLines, .stderr, key) }
+            }
+            let code = await handle.wait()
+            await self?.ended(key, exitCode: code, failure: nil)
+        }
+        running[key] = process
+    }
+
+    /// The command started: false when its lease ended meanwhile (the caller kills it).
+    private func started(_ key: ExecKey, _ handle: any ProcessHandle) -> Bool {
+        guard var process = running[key], !process.ended else { return false }
+        process.handle = handle
+        let early = zip(process.early, process.earlyBlobs)
+        process.early = []
+        process.earlyBlobs = []
+        running[key] = process
+        for (input, blob) in early { deliverToProcess(input, blob: blob) }
+        return true
+    }
+
+    /// Read one of the command's line streams into its ring, only while the ring has room.
+    private nonisolated func pumpOutput(
+        _ lines: AsyncThrowingStream<Data, Error>, _ stream: LeaseExecStream, _ key: ExecKey
+    ) async {
+        var iterator = lines.makeAsyncIterator()
+        while true {
+            guard await waitForRoom(key) else { return }
+            // `ProcessHandle` is line-oriented: each element is one line, newline stripped.
+            guard let line = try? await iterator.next() else { return }
+            var pending = line
+            pending.append(0x0A)
+            while !pending.isEmpty {
+                let taken = await append(pending, stream, key)
+                guard taken >= 0 else { return }
+                pending.removeFirst(taken)
+                if !pending.isEmpty, !(await waitForRoom(key)) { return }
+            }
+        }
+    }
+
+    /// Buffer output; -1 when the command is gone.
+    private func append(_ data: Data, _ stream: LeaseExecStream, _ key: ExecKey) -> Int {
+        guard let process = running[key], !process.ended || process.handle != nil,
+            borrowers[process.borrower] != nil
+        else { return -1 }
+        let taken = borrowers[process.borrower]?.pump.append(
+            data, to: stream, leaseID: key.leaseID, execID: key.execID) ?? 0
+        if taken > 0 { kick(process.borrower) }
+        return taken
+    }
+
+    /// Suspends until the command's ring has room. False when the command is gone.
+    private func waitForRoom(_ key: ExecKey) async -> Bool {
+        while true {
+            guard let process = running[key], !stopped,
+                let state = borrowers[process.borrower],
+                state.pump.ring(leaseID: key.leaseID, execID: key.execID) != nil
+            else { return false }
+            if state.pump.canRead(leaseID: key.leaseID, execID: key.execID) { return true }
+            await withCheckedContinuation { continuation in
+                running[key]?.roomWaiters.append(continuation)
+            }
+        }
+    }
+
+    private func wakeReaders(_ key: ExecKey) {
+        guard let waiters = running[key]?.roomWaiters, !waiters.isEmpty else { return }
+        running[key]?.roomWaiters = []
+        for waiter in waiters { waiter.resume() }
+    }
+
+    private func ended(_ key: ExecKey, exitCode: Int32?, failure: String?) async {
+        guard var process = running[key], !process.ended else { return }
+        process.ended = true
+        process.handle = nil
+        running[key] = process
+        wakeReaders(key)
+        let now = clock.now()
+        let live = table.entry(key.leaseID)?.isLive ?? false
+        let revocation = table.execFinished(leaseID: key.leaseID, execID: key.execID, now: now)
+        if live, let ring = borrowers[process.borrower]?.pump.ring(
+            leaseID: key.leaseID, execID: key.execID)
+        {
+            let exit = LeaseExecExit(
+                leaseID: key.leaseID, execID: key.execID, exitCode: exitCode,
+                stdoutLength: ring.written(.stdout), stderrLength: ring.written(.stderr),
+                failure: failure)
+            borrowers[process.borrower]?.outbox.append(Outgoing(event: .exit(exit), after: key))
+            kick(process.borrower)
+        } else {
+            forget(key)
+        }
+        if let revocation { await apply(revocation, notify: true) }
+        reschedule()
+    }
+
+    private func deliverToProcess(_ input: WorkspaceLeaseInput, blob: Data?) {
+        let key: ExecKey
+        switch input {
+        case .stdin(let stdin): key = ExecKey(leaseID: stdin.leaseID, execID: stdin.execID)
+        case .signal(let signal): key = ExecKey(leaseID: signal.leaseID, execID: signal.execID)
+        default: return
+        }
+        guard var process = running[key], !process.ended else { return }
+        guard let handle = process.handle else {
+            process.early.append(input)
+            process.earlyBlobs.append(blob)
+            running[key] = process
+            return
+        }
+        switch input {
+        case .signal(let signal):
+            handle.sendSignal(signal.signal)
+        case .stdin(let stdin):
+            guard !process.stdinClosed else { return }
+            let bytes = blob ?? Data()
+            let end = stdin.offset + UInt64(bytes.count)
+            // Dedupe a re-sent range; a gap is dropped (the borrower re-sends from its position).
+            if stdin.offset <= process.stdinReceived, end > process.stdinReceived {
+                process.stdinPartial.append(bytes.dropFirst(Int(process.stdinReceived - stdin.offset)))
+                process.stdinReceived = end
+            }
+            // The port writes whole lines; an unterminated tail waits for its newline or EOF.
+            while let newline = process.stdinPartial.firstIndex(of: 0x0A) {
+                let line = process.stdinPartial[process.stdinPartial.startIndex..<newline]
+                try? handle.writeLine(Data(line))
+                process.stdinPartial.removeSubrange(process.stdinPartial.startIndex...newline)
+            }
+            if stdin.eof, stdin.offset + UInt64(bytes.count) >= process.stdinReceived {
+                if !process.stdinPartial.isEmpty { try? handle.writeLine(process.stdinPartial) }
+                process.stdinPartial = Data()
+                process.stdinClosed = true
+                handle.closeStdin()
+            }
+            running[key] = process
+        default:
+            break
+        }
+    }
+
+    /// Drop a command's ring once its exit went out and the borrower holds every byte.
+    private func retireIfDone(_ key: ExecKey) {
+        guard let process = running[key], process.ended, process.exitSent,
+            borrowers[process.borrower]?.pump.isDrained(
+                leaseID: key.leaseID, execID: key.execID) ?? true
+        else { return }
+        forget(key)
+    }
+
+    private func forget(_ key: ExecKey) {
+        guard let process = running.removeValue(forKey: key) else { return }
+        for waiter in process.roomWaiters { waiter.resume() }
+        borrowers[process.borrower]?.pump.finish(leaseID: key.leaseID, execID: key.execID)
+        borrowers[process.borrower]?.execs.remove(key)
+    }
+
+    // MARK: - Ending
+
+    private func apply(
+        _ revocation: WorkspaceLeaseGrantorTable.Revocation, notify: Bool
+    ) async {
+        let leaseID = revocation.lease.id
+        let borrower = revocation.lease.borrowerDeviceID
+        for key in running.keys where key.leaseID == leaseID {
+            running[key]?.handle?.sendSignal(SIGKILL)
+            running[key]?.ended = true
+            forget(key)
+        }
+        // A superseded owner's undelivered output is discarded with its lease (decision 7).
+        borrowers[borrower]?.pump.finish(leaseID: leaseID)
+        // Computed first: reading `borrowers` inside its own optional-chained modify traps.
+        let doomed = borrowers[borrower]?.execs.filter { $0.leaseID == leaseID } ?? []
+        borrowers[borrower]?.execs.subtract(doomed)
+        borrowers[borrower]?.outbox.removeAll { $0.after?.leaseID == leaseID }
+        if notify, revocation.reason != .released {
+            send(.revoked(revocation.end), to: borrower)
+        }
+        if revocation.releasesLocal { await serving.release(revocation.localHold) }
+    }
+
+    // MARK: - Sending
+
+    private func send(_ event: WorkspaceLeaseEvent, to borrower: String) {
+        borrowers[borrower, default: Borrower(
+            pump: LeaseOutputPump(ringCapacity: table.configuration.outputRingBytes))]
+            .outbox.append(Outgoing(event: event, after: nil))
+        kick(borrower)
+    }
+
+    private func kick(_ borrower: String) {
+        borrowers[borrower]?.channel?.kick.yield()
+    }
+
+    /// Emit what is owed on `channel`. True when output is still owed and the sink is congested,
+    /// so the drain waits for credit and calls again.
+    private func flush(borrower: String, channel: UUID) -> Bool {
+        guard var state = borrowers[borrower], let current = state.channel, current.id == channel,
+            current.sink.isOpen
+        else { return false }
+        let sink = current.sink
+        var sent = false
+        func emitEvents() {
+            var kept: [Outgoing] = []
+            for item in state.outbox {
+                if let key = item.after,
+                    state.pump.ring(leaseID: key.leaseID, execID: key.execID)?.hasUnsent == true
+                {
+                    kept.append(item)
+                    continue
+                }
+                guard let body = try? item.event.body() else { continue }
+                _ = sink.emit(epoch: epoch, mode: item.event.frameMode, body: body, blob: nil)
+                sent = true
+                if let key = item.after { running[key]?.exitSent = true }
+            }
+            state.outbox = kept
+        }
+        emitEvents()
+        let frameBytes = Self.frameBytes(for: sink.path)
+        while !sink.isCongested, let frame = state.pump.nextFrame(maxBytes: frameBytes) {
+            guard let body = try? WorkspaceLeaseEvent.output(frame.header).body() else { continue }
+            _ = sink.emit(epoch: epoch, mode: frame.mode, body: body, blob: frame.bytes)
+            sent = true
+        }
+        if !state.outbox.isEmpty { emitEvents() }
+        let owesOutput = state.execs.contains {
+            state.pump.ring(leaseID: $0.leaseID, execID: $0.execID)?.hasUnsent == true
+        }
+        borrowers[borrower] = state
+        if sent { table.noteSent(to: borrower, now: clock.now()) }
+        for key in state.execs { retireIfDone(key) }
+        return owesOutput && sink.isOpen
+    }
+
+    /// An output frame's blob size for `path`. `isCongested` only counts frames against the credit
+    /// window, so up to a full window (at most `LiveViewLimits.windowRange.upperBound`) of appends
+    /// can queue in the mux between its flush ticks; past the mux's per-path append cap it
+    /// discards them all and asks for a resync, and a frame at the cap would re-overflow forever.
+    /// A window of these stays under the cap (256 KiB local, 64 KiB relayed).
+    static func frameBytes(for path: LiveViewPath) -> Int {
+        let cap = path.pathClass == .relayed ? 64 * 1024 : 256 * 1024
+        return cap / (LiveViewLimits.windowRange.upperBound + 2)
+    }
+
+    // MARK: - The clock
+
+    private func reschedule() {
+        guard !stopped else { return }
+        let now = clock.now()
+        guard let deadline = table.nextDeadline(after: now) else {
+            timer?.cancel()
+            timer = nil
+            timerDeadline = nil
+            return
+        }
+        if timer != nil, let scheduled = timerDeadline, scheduled <= deadline { return }
+        timer?.cancel()
+        timerDeadline = deadline
+        let delay = max(0, deadline.timeIntervalSince(now))
+        let clock = clock
+        timer = Task { [weak self] in
+            do { try await clock.sleep(.milliseconds(Int64((delay * 1000).rounded(.up)))) } catch {
+                return
+            }
+            await self?.fire()
+        }
+    }
+
+    private func fire() async {
+        timer = nil
+        timerDeadline = nil
+        guard !stopped else { return }
+        let tick = table.tick(now: clock.now())
+        for request in tick.released {
+            if let borrower = table.entry(request.leaseID)?.borrowerDeviceID {
+                start(request, borrower: borrower)
+            }
+        }
+        for revocation in tick.revocations { await apply(revocation, notify: true) }
+        for hold in tick.reaped { await serving.release(hold) }
+        for (borrower, heartbeat) in tick.heartbeats.sorted(by: { $0.key < $1.key })
+        where borrowers[borrower]?.channel != nil {
+            send(.heartbeat(heartbeat), to: borrower)
+        }
+        reschedule()
+    }
+}

@@ -468,6 +468,12 @@ public actor HydrangeaDurabilityRuntimeBox {
     private var evictionRecovery: (recovered: Int, unresolved: Int) = (0, 0)
     private var producingOperations = 0
     private var drainWaiters: [CheckedContinuation<Void, Never>] = []
+    /// The trace root's replication (C3 §3.2), installed by the node at construction: every
+    /// replication seam already holds this box, so this is how they route `trace` heads.
+    public nonisolated let traceReplication = HydrangeaTraceReplicationSlot()
+
+    /// The newest storage policy, for the trace root's admission against the one disk cap.
+    public func currentPolicy() -> HydrangeaDurabilityPolicy? { cachedPolicy }
 
     public func installIfNeeded(
         factory: HydrangeaDurabilityRuntimeFactory,
@@ -486,6 +492,12 @@ public actor HydrangeaDurabilityRuntimeBox {
         if let fence = factory.projectMutationFence, let service = await installed.hydrangeaService
         {
             await MainActor.run { service.projectMutationFence = fence }
+        }
+        // C3: the trace root's bytes count against the same cap as the service's own store.
+        if let service = await installed.hydrangeaService {
+            await service.setAuxiliaryUsage { [slot = traceReplication] in
+                await slot.current?.strictUsage()
+            }
         }
         // The recovery outcome is not discarded any more: a project recovery could neither restore
         // nor finalize still has its serving gate on, and that has to reach diagnostics.
@@ -829,6 +841,21 @@ public actor HydrangeaNodeDurabilityPort {
         } ?? nil
     }
 
+    /// Watcher-triggered capture (B5 phase 2): ``HydrangeaService/captureNow(projectUUID:sessionID:project:session:now:)``
+    /// on the producing runtime. `nil` means no producing runtime; `false`, capture not admitted.
+    /// The caller holds the session's capture claim or the project's reader lease.
+    public func captureNow(
+        project: HydrangeaService.ProjectInput, session: HydrangeaService.SessionInput?,
+        now: Date
+    ) async -> Bool? {
+        await runtimeBox.withProducingRuntime { runtime in
+            guard let service = await runtime.hydrangeaService else { return Bool?.none }
+            return await service.captureNow(
+                projectUUID: project.uuid, sessionID: session?.sessionID,
+                project: project, session: session, now: now)
+        } ?? nil
+    }
+
     public func fetchCopies(
         projectUUID: UUID, candidates: [String],
         progress: @escaping @Sendable (HydrangeaBackfillProgress) -> Void
@@ -890,13 +917,18 @@ public actor HydrangeaNodeDurabilityPort {
         now: Date,
         inspectAll: Bool
     ) async -> HydrangeaEvictionPassReport? {
-        await runtimeBox.withProducingRuntime { runtime in
+        let report = await runtimeBox.withProducingRuntime { runtime in
             await runtime.runStorageEvictionPass(
                 inventory: inventory,
                 connectedPeers: connectedPeers,
                 now: now,
                 inspectAll: inspectAll)
         } ?? nil
+        // Eviction drops the project from both roots (C3 §3.2).
+        if let evicted = report?.evicted {
+            await runtimeBox.traceReplication.current?.evict(projects: [evicted.projectUUID])
+        }
+        return report
     }
 
     /// Drop every store directory whose project this Mac no longer has — a deleted project's

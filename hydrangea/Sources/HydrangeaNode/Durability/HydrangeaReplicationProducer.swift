@@ -47,7 +47,7 @@ actor HydrangeaReplicationGeneration {
     func activate() async {
         guard !active, await isCurrent(generationID) else { return }
         active = true
-        let transport = HydrangeaSyncCoordinator.PeerTransport(
+        let rawTransport = HydrangeaSyncCoordinator.PeerTransport(
             fetchHeads: { [weak self] peer, projectUUID in
                 await self?.fetchHeads(projectUUID: projectUUID, from: peer)
             },
@@ -60,14 +60,50 @@ actor HydrangeaReplicationGeneration {
             transportClass: { [weak self] peer in
                 await self?.transportClass(for: peer) ?? .direct
             })
+        // C3 §3.2: `trace` heads never reach the main coordinator (and so never the main root's
+        // `heads.json`); the trace coordinator syncs them into the `hydrangea-trace/` root.
+        let trace = durability.traceReplication.current
+        let transport = trace?.mainTransport(rawTransport) ?? rawTransport
         _ = await durability.withRuntime { runtime in
             runtime.activateReplication(transport: transport)
+        }
+        if let trace {
+            if !trace.keyring.isInstalled,
+                let custody = await durability.withRuntime({ await $0.hydrangeaService?.custody })
+                    ?? nil
+            {
+                trace.keyring.install { custody.key(for: $0) }
+            }
+            await trace.activate(
+                transport: rawTransport, policy: Self.tracePolicy(durability: durability))
         }
         let stillCurrent = await isCurrent(generationID)
         if !active || !stillCurrent {
             active = false
             _ = await durability.withRuntime { $0.deactivateReplication() }
+            await trace?.deactivate()
         }
+    }
+
+    /// The trace store's placement and accounting: the main storage policy's hold decision (the
+    /// project's R=2 replica set), and one disk cap counted over both roots. Also installs the
+    /// project keys the trace store reads once the runtime holds custody.
+    private static func tracePolicy(
+        durability: HydrangeaDurabilityRuntimeBox
+    ) -> HydrangeaNodeTraceReplication.Policy {
+        HydrangeaNodeTraceReplication.Policy(
+            holdDecision: { projectUUID, ownerDeviceID in
+                guard let policy = await durability.withRuntime({ await $0.storagePolicy() })
+                else { return .unknown }
+                return await policy.holdDecision(
+                    projectUUID: projectUUID, ownerDeviceID: ownerDeviceID)
+            },
+            capBytes: { await durability.currentPolicy()?.capBytes },
+            mainUsageBytes: {
+                await durability.withRuntime { runtime in
+                    (try? await runtime.hydrangeaService?.store.strictTotalUsage().bytesTotal) ?? 0
+                } ?? 0
+            })
     }
 
     func reconcile(_ peers: [MeshPeer]) async {
@@ -83,6 +119,11 @@ actor HydrangeaReplicationGeneration {
             await runtime.reconcile(peers: candidates)
         }
         guard await operationIsCurrent() else { return }
+        // After the main pass, so the trace half of its heads replies is reused.
+        if let trace = durability.traceReplication.current {
+            await trace.updatePeerConnections(connections)
+            await trace.reconcile(peers: candidates)
+        }
     }
 
     func observe(
@@ -98,6 +139,12 @@ actor HydrangeaReplicationGeneration {
         guard await operationIsCurrent() else { return }
         await durability.updatePeerConnections(connections)
         guard await operationIsCurrent() else { return }
+        if HydrangeaTraceRouting.isTrace(head) {
+            // C3 §3.2: a pushed trace head syncs into the trace root, never the main one.
+            await durability.traceReplication.current?.observe(
+                head, from: deviceID, candidates: candidates)
+            return
+        }
         _ = await durability.withRuntime { runtime in
             await runtime.observePeerHead(
                 head,
@@ -111,6 +158,7 @@ actor HydrangeaReplicationGeneration {
         guard active || inFlight > 0 else { return }
         active = false
         _ = await durability.withRuntime { $0.deactivateReplication() }
+        await durability.traceReplication.current?.deactivate()
         guard inFlight > 0 else { return }
         await withCheckedContinuation { drainWaiters.append($0) }
     }
@@ -466,7 +514,7 @@ extension HydrangeaNode {
             guard activeDurabilityProducerGenerationID == epoch,
                   serverDependencies.ownerDeviceIDProvider.isResolved()
             else { return }
-            _ = await durabilityRuntimeBox.withProducingRuntime { runtime in
+            let report = await durabilityRuntimeBox.withProducingRuntime { runtime in
                 await runtime.reconcileHoldingLedgers(now: now)
                 let report = await runtime.runStorageEvictionPass(
                     inventory: storageInventory,
@@ -475,6 +523,11 @@ extension HydrangeaNode {
                     inspectAll: false)
                 if report?.evicted != nil { await runtime.reevaluateBudget() }
                 return report
+            } ?? nil
+            // Eviction drops the project from both roots (C3 §3.2).
+            if let evicted = report?.evicted {
+                await durabilityRuntimeBox.traceReplication.current?.evict(
+                    projects: [evicted.projectUUID])
             }
         }
 
@@ -512,6 +565,12 @@ extension HydrangeaNode {
         guard let run else { return }
         let report = run.report
         let authorization = run.authorization
+        // The trace root collects over its own heads (C3 §3.2), on the same cadence.
+        if let trace = durabilityRuntimeBox.traceReplication.current {
+            _ = await trace.collectGarbage(
+                projectUUID: due.projectUUID, mode: serverDependencies.garbageCollectionMode,
+                now: now)
+        }
         // Advance even for `skippedBusy`: the project remains due and will be retried after the
         // cursor gives every other due project one turn, rather than starving higher UUIDs.
         garbageCollectionState.lastConsideredProjectUUID = due.projectUUID
@@ -746,22 +805,35 @@ extension HydrangeaNode {
         eventsContinuation.yield(.durabilityDiagnosticsChanged(snapshot))
     }
 
+    /// The main root's heads, then the trace root's (C3 §3.2). The connection drops the trace heads
+    /// for a peer that did not advertise `canServeHydrangeaTrace`.
     func durabilityHeads(projectUUID: UUID?) async -> [HydrangeaHead] {
-        await durabilityRuntimeBox.withRuntime { runtime in
+        let main = await durabilityRuntimeBox.withRuntime { runtime in
             await runtime.headsSnapshot(projectUUID: projectUUID)
         } ?? []
+        guard let trace = durabilityRuntimeBox.traceReplication.current else { return main }
+        return main + (await trace.heads(projectUUID: projectUUID))
     }
 
+    /// The main store first, then the trace store: ids are content hashes, so they cannot collide.
     func durabilityManifestBlob(id: String, projectUUID: UUID) async -> Data? {
-        await durabilityRuntimeBox.withRuntime { runtime in
+        if let blob = await durabilityRuntimeBox.withRuntime({ runtime in
             await runtime.manifestBlob(id: id, projectUUID: projectUUID)
-        } ?? nil
+        }) ?? nil {
+            return blob
+        }
+        return await durabilityRuntimeBox.traceReplication.current?.manifestBlob(
+            id: id, projectUUID: projectUUID)
     }
 
     func durabilityShardBlob(id: String, projectUUID: UUID) async -> Data? {
-        await durabilityRuntimeBox.withRuntime { runtime in
+        if let blob = await durabilityRuntimeBox.withRuntime({ runtime in
             await runtime.shardBlob(id: id, projectUUID: projectUUID)
-        } ?? nil
+        }) ?? nil {
+            return blob
+        }
+        return await durabilityRuntimeBox.traceReplication.current?.shardBlob(
+            id: id, projectUUID: projectUUID)
     }
 }
 

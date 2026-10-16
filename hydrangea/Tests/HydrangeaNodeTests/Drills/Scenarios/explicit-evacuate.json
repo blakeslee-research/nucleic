@@ -1,0 +1,161 @@
+{
+  "durationSeconds" : 60,
+  "expectations" : {
+    "liveness" : [
+      {
+        "kind" : "evacuationStarted",
+        "requires" : [
+          "manualEvacuation"
+        ],
+        "role" : "subject"
+      },
+      {
+        "kind" : "evacuationOutcome",
+        "note" : "Unshipped work moves first, onto the refuge on AC power (R5, R6).",
+        "outcome" : "moved",
+        "refuge" : "refuge-ac",
+        "requires" : [
+          "manualEvacuation"
+        ],
+        "role" : "subject",
+        "session" : "dirty-1"
+      },
+      {
+        "kind" : "evacuationOutcome",
+        "outcome" : "moved",
+        "refuge" : "refuge-ac",
+        "requires" : [
+          "manualEvacuation"
+        ],
+        "role" : "subject",
+        "session" : "idle-1"
+      },
+      {
+        "kind" : "evacuationOutcome",
+        "note" : "Unlike rebalance, evacuation moves a session that started here (R5).",
+        "outcome" : "moved",
+        "refuge" : "refuge-ac",
+        "requires" : [
+          "manualEvacuation"
+        ],
+        "role" : "subject",
+        "session" : "started-here-1"
+      },
+      {
+        "kind" : "evacuationOutcome",
+        "outcome" : "stranded",
+        "reason" : "nestedOrParent",
+        "requires" : [
+          "manualEvacuation"
+        ],
+        "role" : "subject",
+        "session" : "nested-1"
+      },
+      {
+        "kind" : "evacuationOutcome",
+        "outcome" : "stranded",
+        "reason" : "lfsRepo",
+        "requires" : [
+          "manualEvacuation"
+        ],
+        "role" : "subject",
+        "session" : "lfs-1"
+      },
+      {
+        "kind" : "evacuationOutcome",
+        "note" : "In B1 a session mid-turn waits for its turn to finish; B2 lifts this.",
+        "outcome" : "stranded",
+        "reason" : "notQuiescent",
+        "requires" : [
+          "manualEvacuation"
+        ],
+        "role" : "subject",
+        "session" : "mid-turn-1"
+      }
+    ],
+    "safety" : [
+      {
+        "kind" : "exactlyOneOwner",
+        "note" : "R19.6: every session has exactly one owner throughout, through every move."
+      },
+      {
+        "kind" : "nothingSeizedBy",
+        "note" : "An evacuation is a handover, never a takeover.",
+        "role" : "refuge-ac"
+      },
+      {
+        "kind" : "nothingSeizedBy",
+        "role" : "refuge-battery"
+      },
+      {
+        "kind" : "noResuscitationFromSimulatedDeparture"
+      }
+    ]
+  },
+  "expirySeconds" : 600,
+  "format" : "hydrangea.drill-scenario",
+  "name" : "explicit-evacuate",
+  "roles" : {
+    "observers" : [
+
+    ],
+    "refuges" : [
+      "refuge-ac",
+      "refuge-battery"
+    ],
+    "subject" : "subject"
+  },
+  "summary" : "The user evacuates the subject with two refuges: one on battery at medium, one on AC. Every quiescent session lands on a refuge, preferring the one on AC, or is stranded with its reason (R19.8).",
+  "timeScale" : 1,
+  "timeline" : [
+    {
+      "at" : 0,
+      "set" : {
+        "field" : "power",
+        "role" : "refuge-battery",
+        "value" : "battery"
+      }
+    },
+    {
+      "at" : 0,
+      "set" : {
+        "field" : "batteryPercent",
+        "role" : "refuge-battery",
+        "value" : 50
+      }
+    },
+    {
+      "at" : 10,
+      "evacuate" : {
+        "role" : "subject"
+      }
+    }
+  ],
+  "version" : 1,
+  "workload" : [
+    {
+      "kind" : "idle",
+      "name" : "idle-1"
+    },
+    {
+      "kind" : "startedHere",
+      "name" : "started-here-1"
+    },
+    {
+      "kind" : "dirty",
+      "name" : "dirty-1"
+    },
+    {
+      "kind" : "nested",
+      "name" : "nested-1"
+    },
+    {
+      "kind" : "lfsRepo",
+      "name" : "lfs-1"
+    },
+    {
+      "kind" : "midTurn",
+      "name" : "mid-turn-1"
+    }
+  ]
+}

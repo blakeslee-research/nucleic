@@ -155,7 +155,7 @@ import Testing
         // Exactly what CodexExecBackend / CodexAppServerBackend emit on the `else if` branch.
         let rendered = CodexGateOwnership.mcpServerArgs(
             spec: MCPLaunchSpec(containerLocal: spec.containerLocal),
-            port: ContainerSpec.controlBridgePort,
+            port: WorkspaceGuestContract.nucleicControl.bridgePort,
             tokenEnvVar: CodexGateOwnership.tokenEnvVar,
             exec: true)
 

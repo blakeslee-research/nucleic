@@ -1,6 +1,6 @@
 // mdm-spike — the P0 de-risking + ops harness for the Nucleic MDM plane (docs/MACOS_VM_MDM.md §7).
 //
-// Stands up the real `NucleicMDMServer` with a fresh local CA, writes the enrollment artifacts (CA
+// Stands up the real `MDMServer` under Nucleic's branding with a fresh local CA, writes the enrollment artifacts (CA
 // cert, `.mobileconfig`, `mdm-enroll.sh`) to a directory, queues the notification-fix profiles, and
 // logs every protocol exchange. Point a throwaway guest's `mdm-enroll.sh` at the staged directory to
 // validate the load-bearing assumptions on real hardware:
@@ -66,7 +66,9 @@ let outDir = URL(fileURLWithPath: opts["dir"] ?? defaultOutDir().path)
 
 do {
     let port = Int(opts["port"] ?? "8443") ?? 8443
-    let controller = try MDMServerController.makeFresh(config: .generate(port: port))
+    let controller = try MDMServerController.makeFresh(
+        branding: .nucleic, config: .generate(branding: .nucleic, port: port))
+    let artifacts = controller.artifactFileNames
 
     // Stage the three artifacts + write the queued profiles' identifiers for reference.
     let script = try controller.stageArtifacts(into: outDir)
@@ -75,9 +77,9 @@ do {
 
     print("── Nucleic MDM spike ─────────────────────────────────────────")
     print("CA + enrollment staged at: \(outDir.path)")
-    print("  • \(MDMServerController.Artifact.caCert)")
-    print("  • \(MDMServerController.Artifact.profile)")
-    print("  • \(MDMServerController.Artifact.enrollScript)  (run as root in the guest)")
+    print("  • \(artifacts.caCertificate)")
+    print("  • \(artifacts.enrollmentProfile)")
+    print("  • \(artifacts.enrollScript)  (run as root in the guest)")
     print("Queued \(profiles.count) InstallProfile command(s) to drain at enrollment.")
     print("Server DNS name: \(controller.config.serverDNSName)  Topic: \(controller.config.topic)")
     print("Enroll script:   \(script.path)")
@@ -100,7 +102,7 @@ do {
     }
     let bound = try await server.start(host: host, ipSANs: host == "127.0.0.1" ? [] : [host])
     print("Listening on https://\(host):\(bound)  (strict-sig=\(strict))")
-    print("In the guest, run:  sudo \(MDMServerController.Artifact.enrollScript)  (from the staged share)")
+    print("In the guest, run:  sudo \(artifacts.enrollScript)  (from the staged share)")
     print("Ctrl-C to stop. Watching for check-ins…")
     // Run forever.
     try await Task.sleep(nanoseconds: .max)

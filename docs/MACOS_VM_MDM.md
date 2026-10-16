@@ -22,7 +22,7 @@ ship a **pre-baked PKCS#12 device identity** embedded in the enrollment profile
 issues its cert, and the profile carries the `PKCS12`+`Password`. This is also
 hand-rolled ASN.1 (RFC 7292: a `pbeWithSHAAnd3-KeyTripleDES-CBC` shrouded key bag
 plus a SHA-1 PKCS#12 v1 MAC — those obsolete algorithms are **mandatory**, not a
-default; see `Sources/NucleicMDM/PKCS12.swift` and run 22 of the debug log), but
+default; see `hydrangea/Sources/HydrangeaWorkspacesMDM/PKCS12.swift` and run 22 of the debug log), but
 it is **self-contained and verifiable on-host** with `openssl pkcs12` /
 `security import`, needs **no `/scep` endpoint**, and makes Mode A + the
 notification fix work end to end. SCEP moves to the P0 hardware

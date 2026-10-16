@@ -1,0 +1,599 @@
+import Foundation
+import HydrangeaCore
+import HydrangeaConvergence
+import HydrangeaProtocol
+
+/// What `HydrangeaNodeConvergence` runs on. The node builds it from its own ports (durability,
+/// the project fence, the capture claim, presence); tests build it from fakes on a virtual clock.
+struct HydrangeaNodeConvergenceEnvironment: Sendable {
+    var clock: HydrangeaNodeClock
+    var delegate: any HydrangeaConvergenceHostDelegate
+    var fence: HydrangeaProjectMutationFence
+    var followablePins:
+        @Sendable (UUID) async -> Result<[HydrangeaMaterializationPin], any Error>?
+    var applyFollowedPinObjects:
+        @Sendable (HydrangeaMaterializationPin, String) async
+            -> Result<HydrangeaPinnedCheckoutObjects, any Error>?
+    /// The trees capture watches: every project root and every live session worktree this host
+    /// captures, exactly what the cadence pass captures. Empty while durability is not producing.
+    var captureTargets: @Sendable () async -> [HydrangeaCaptureTarget]
+    /// Runs one capture under the claim or lease the cadence pass would hold; whether it ran.
+    var capture: @Sendable (HydrangeaCaptureTarget) async -> Bool
+    var localDeviceID: @Sendable () -> String?
+    var standbyDeviceID: @Sendable () async -> String?
+    var connectedPeerIDs: @Sendable () async -> Set<String>
+    var coverageChanged: @Sendable () async -> Void
+    var log: @Sendable (String) async -> Void
+    /// This host's session lanes, for coverage (a finished lane reset, B5 §5.1).
+    var laneCoverage: @Sendable () async -> HydrangeaLaneCoverageState = { .init() }
+    /// Whether a root lane from `writer` in `namespace` is attached and past its first reset.
+    var rootLaneLive: @Sendable (UUID, String) async -> Bool = { _, _ in false }
+    /// Moves a root lane's pending applied-marker update to git now (the lane detached, or phase
+    /// 1 is about to look at the root again): the namespace and writer of the lane.
+    var rootLaneFlush: @Sendable (UUID, String) async -> Void = { _, _ in }
+    /// The owner's standby election (B6): what one pass reads, or nil when it cannot run (no
+    /// identity yet). Nil by default: no election runs.
+    var electionInputs: @Sendable () async -> HydrangeaStandbyElectionInputs? = { nil }
+    /// Where the election's answers go, for the host to read synchronously.
+    var assignments: HydrangeaStandbyAssignments?
+}
+
+/// One tree capture watches, and what a settled batch under it captures.
+struct HydrangeaCaptureTarget: Sendable, Equatable {
+    enum Stream: Sendable, Hashable {
+        case project(UUID)
+        case session(String)
+    }
+
+    var stream: Stream
+    var path: String
+    var project: HydrangeaService.ProjectInput
+    var session: HydrangeaService.SessionInput?
+}
+
+/// Live project convergence in the node (hydrangea/docs/HYDRANGEA_CONVERGENCE_B5_PLAN.md §2–3,
+/// wave 1). Three loops share one actor:
+///
+/// - **Follow** (phase 1, moved from the app). Every 2 s, for each checkout the host holds and each
+///   namespace it reads, every other writer's validated pin is indexed and handed to
+///   `ProjectConvergenceFollower` under the project's integration writer lease, so a merge or a
+///   capture never sees a half-moved checkout. A pin already applied is skipped until the writer's
+///   lanes move. A project-level head another writer pushes (`noteHeadAdvanced`) follows its
+///   project at once, so the 2 s poll is only the floor.
+/// - **Capture** (phase 2). Each project root and live session worktree is watched through the
+///   host's `HydrangeaTreeChangeSource`, or scanned with `git status` every 2 s without one.
+///   Gitignored paths are dropped; a batch settles after 150 ms quiet or 1 s at most, then runs the
+///   cadence's own capture at once, at most one in flight and one per 2 s per stream. The 20 s
+///   cadence stays as the floor.
+/// - **Standby** (B5 §5.1). For every peer session whose owner names this host its standby (or,
+///   with no name, whose standby this host's "Standby Mac" says it is), the registry turns the
+///   lane that finished its first reset into `standbyCoverage` and asks for a presence republish
+///   when the set changes.
+/// - **Election** (B6). As an owner, each pass elects every live session's standby
+///   (`HydrangeaStandbyElector`) and tells the host which sessions' standbys moved, so it
+///   republishes their summaries.
+///
+/// A root a live root lane already follows (B5 §3.2) is not replayed from pins: phase 1 still
+/// follows its refs, and replays the root again once the lane is gone.
+///
+/// Every timer reads the injected node clock.
+actor HydrangeaNodeConvergence {
+    static let followInterval: Duration = .seconds(2)
+    static let integrationPollInterval: Duration = .seconds(2)
+
+    private let environment: HydrangeaNodeConvergenceEnvironment
+    private let git = GitRunner()
+    private var loopTask: Task<Void, Never>?
+    /// Set by `stop`, so a capture finishing afterwards arms no timer.
+    private var stopped = false
+
+    // Follow.
+    private var applied: [String: String] = [:]
+    private var lastNote: [String: String] = [:]
+    /// The newest root pin seen per `namespace|writer` (B5 root lanes' marker floor).
+    private var latestRoot: [String: ProjectConvergenceFollower.LaneFloor] = [:]
+    /// Project-level heads other writers pushed here (B5 §3.1's follower trigger), by namespace.
+    private let headSignals = HydrangeaSignalBox<UUID>()
+    private var headTask: Task<Void, Never>?
+    /// Projects a follow pass is running for now, and those a head reached meanwhile.
+    private var following: Set<String> = []
+    private var followAgain: Set<String> = []
+    /// Follow passes a pushed head started, outside the 2 s loop. Read by tests.
+    private(set) var headTriggeredFollows = 0
+
+    // Capture.
+    private var targets: [String: HydrangeaCaptureTarget] = [:]
+    private var debounces: [HydrangeaCaptureTarget.Stream: HydrangeaCaptureDebounce] = [:]
+    private var watches: [String: Task<Void, Never>] = [:]
+    private var source: (any HydrangeaTreeChangeSource)?
+    private var sourceResolved = false
+    private var scanFingerprints: [String: String] = [:]
+    private var wakeTask: Task<Void, Never>?
+    private var captures: [HydrangeaCaptureTarget.Stream: Task<Void, Never>] = [:]
+    /// Every capture this actor started, in order. Read by tests.
+    private(set) var captureLog: [HydrangeaCaptureTarget.Stream] = []
+
+    // Standby.
+    private var registry = HydrangeaStandbyRegistry()
+    private var elector = HydrangeaStandbyElector()
+    /// Peers the election set aside so far. Read by tests.
+    var standbySetAsideCount: Int { elector.setAsideCount }
+    /// When each peer was last seen on a live path, for the evidence's 60 s freshness.
+    private var peerSeenAt: [String: Date] = [:]
+
+    init(environment: HydrangeaNodeConvergenceEnvironment) {
+        self.environment = environment
+    }
+
+    var standbyCoverage: [HydrangeaStandbyCoverage] { registry.coverage }
+
+    func start() {
+        guard loopTask == nil else { return }
+        stopped = false
+        loopTask = Task { [weak self, clock = environment.clock] in
+            while !Task.isCancelled {
+                await self?.tick()
+                do { try await clock.sleep(Self.followInterval) } catch { return }
+            }
+        }
+        let heads = headSignals.signals(bufferingPolicy: .bufferingNewest(64))
+        headTask = Task { [weak self] in
+            for await namespace in heads {
+                await self?.followHeadAdvance(namespace)
+            }
+        }
+    }
+
+    func stop() {
+        stopped = true
+        loopTask?.cancel()
+        loopTask = nil
+        headTask?.cancel()
+        headTask = nil
+        headSignals.finish()
+        wakeTask?.cancel()
+        wakeTask = nil
+        for watch in watches.values { watch.cancel() }
+        watches.removeAll()
+        targets.removeAll()
+        scanFingerprints.removeAll()
+        debounces.removeAll()
+        source = nil
+        sourceResolved = false
+    }
+
+    /// One pass of every loop. The 2 s timer calls it; a virtual-time test may call it directly.
+    func tick() async {
+        await followPass()
+        await refreshCaptureTargets()
+        await refreshStandby()
+    }
+
+    // MARK: - Follow (phase 1)
+
+    func followPass() async {
+        for project in await environment.delegate.convergenceProjects() {
+            guard !Task.isCancelled else { return }
+            await followOnce(project)
+        }
+    }
+
+    /// A peer pushed a head (`hydrangeaHeadAdvanced`) and its chain sync has run. A project-level
+    /// history or root head of a namespace a checkout here reads follows that project at once,
+    /// on this service's own task; the 2 s loop stays the floor. Never awaits, so the client's
+    /// head path is not held up.
+    nonisolated func noteHeadAdvanced(_ head: HydrangeaHead, from deviceID: String) {
+        guard head.key.sessionID == nil,
+            head.key.stream == .history || head.key.stream == .worktreeSnapshot
+        else { return }
+        headSignals.yield(head.key.projectUUID)
+    }
+
+    func followHeadAdvance(_ namespace: UUID) async {
+        guard !stopped else { return }
+        for project in await environment.delegate.convergenceProjects()
+        where project.namespaces.contains(namespace) {
+            headTriggeredFollows += 1
+            await followOnce(project)
+        }
+    }
+
+    /// One follow pass for `project`, unless one is running: then that pass runs once more when
+    /// it ends, so a head that arrived mid-pass is never left for the next tick.
+    private func followOnce(_ project: HydrangeaConvergenceProject) async {
+        guard following.insert(project.projectID).inserted else {
+            followAgain.insert(project.projectID)
+            return
+        }
+        defer { following.remove(project.projectID) }
+        repeat {
+            followAgain.remove(project.projectID)
+            _ = await converge(project)
+        } while followAgain.contains(project.projectID) && !stopped
+    }
+
+    /// Follow every other writer's lanes for one checkout, returning the pins that were current
+    /// (applied or not). Takes and releases the project's integration writer per pin, so it must
+    /// not run while that writer is held.
+    @discardableResult
+    func converge(_ project: HydrangeaConvergenceProject) async -> [HydrangeaMaterializationPin] {
+        var current: [HydrangeaMaterializationPin] = []
+        for namespace in project.namespaces {
+            guard case .success(let pins)? = await environment.followablePins(namespace)
+            else { continue }
+            current.append(contentsOf: pins)
+            for pin in pins {
+                let key = "\(project.projectID)|\(namespace.uuidString)|\(pin.sourceDeviceID)"
+                latestRoot["\(namespace.uuidString)|\(pin.sourceDeviceID)"] =
+                    ProjectConvergenceFollower.LaneFloor(
+                        generation: pin.rootCheckout.ownerGeneration,
+                        seq: pin.rootCheckout.snapshotSeq)
+                let identity = pin.history.manifestID + "/" + pin.rootCheckout.manifestID
+                guard applied[key] != identity else { continue }
+                let laneLive = await environment.rootLaneLive(namespace, pin.sourceDeviceID)
+                // A lane that just went away may hold applied files its marker does not name
+                // yet: write it before phase 1 compares the root against it.
+                if !laneLive { await environment.rootLaneFlush(namespace, pin.sourceDeviceID) }
+                if await follow(
+                    pin, project: project,
+                    followRoot: pin.sourceDeviceID == project.rootSourceDeviceID && !laneLive)
+                {
+                    applied[key] = identity
+                }
+            }
+        }
+        return current
+    }
+
+    /// The newest root pin seen from `writer` in `namespace`, as the floor a root lane stamps on
+    /// its marker: pins up to it are older than what the lane then applied.
+    func latestRootPin(_ namespace: UUID, writer: String)
+        -> ProjectConvergenceFollower.LaneFloor?
+    {
+        latestRoot["\(namespace.uuidString)|\(writer)"]
+    }
+
+    /// A root lane wrote files into the checkout at `repoPath`: move phase 1's applied marker
+    /// for `writer` along (`ProjectConvergenceFollower.recordLaneApplied`), under the project's
+    /// integration writer lease, so a replay never sees a half-written marker. `touched` nil
+    /// means the whole root equals the writer's (the lane's first reset).
+    func recordRootLaneApplied(
+        writer: String, repoPath: String, floor: ProjectConvergenceFollower.LaneFloor?,
+        touched: [String: String?]?
+    ) async {
+        guard let project = await environment.delegate.convergenceProjects()
+            .first(where: { $0.rootPath == repoPath })
+        else { return }
+        guard let lease = try? await environment.fence.acquireWriter(
+            projectUUID: project.projectUUID, reason: "converge-marker")
+        else { return }
+        do {
+            try await ProjectConvergenceFollower(git: git, now: environment.clock.now)
+                .recordLaneApplied(writer: writer, repoPath: repoPath, floor: floor, touched: touched)
+        } catch {
+            await environment.log(
+                "convergence: project=\(project.name) writer=\(writer) root lane marker not written: \(error)")
+        }
+        await environment.fence.releaseWriter(lease)
+    }
+
+    /// Run with the mesh ref lease held, before an integration into `branch`: bring this copy of
+    /// the target up to every other writer's, so the merge starts from the mesh's tip. Throws when
+    /// the target stays strictly behind a writer past `timeout` (node-clock seconds).
+    func convergeBeforeIntegration(
+        _ project: HydrangeaConvergenceProject, branch: String, timeout: TimeInterval
+    ) async throws {
+        let ref = "refs/heads/\(branch)"
+        let deadline = environment.clock.now().addingTimeInterval(timeout)
+        let follower = ProjectConvergenceFollower(git: git, now: environment.clock.now)
+        var behind: [String] = []
+        repeat {
+            let pins = await converge(project)
+            behind = await follower.writersAhead(of: ref, pins: pins, repoPath: project.rootPath)
+            if behind.isEmpty { return }
+            try await environment.clock.sleep(Self.integrationPollInterval)
+        } while environment.clock.now() < deadline
+        throw HydrangeaConvergenceBehind(branch: branch, writers: behind)
+    }
+
+    private func follow(
+        _ pin: HydrangeaMaterializationPin, project: HydrangeaConvergenceProject, followRoot: Bool
+    ) async -> Bool {
+        let lease: HydrangeaProjectWriterLease
+        do {
+            lease = try await environment.fence.acquireWriter(
+                projectUUID: project.projectUUID, reason: "converge-follow")
+        } catch {
+            return false
+        }
+        let complete = await followHoldingLease(pin, project: project, followRoot: followRoot)
+        await environment.fence.releaseWriter(lease)
+        return complete
+    }
+
+    private func followHoldingLease(
+        _ pin: HydrangeaMaterializationPin, project: HydrangeaConvergenceProject, followRoot: Bool
+    ) async -> Bool {
+        let objects: HydrangeaPinnedCheckoutObjects
+        switch await environment.applyFollowedPinObjects(pin, project.rootPath) {
+        case .success(let value)?:
+            objects = value
+        case .failure(let error)?:
+            await note(project, pin, "objects not applied: \(error)")
+            return false
+        case nil:
+            return false
+        }
+        do {
+            let report = try await ProjectConvergenceFollower(git: git, now: environment.clock.now)
+                .follow(pin, objects: objects, repoPath: project.rootPath, followRoot: followRoot)
+            var complete = true
+            var notes: [String] = []
+            for (ref, outcome) in report.refs.sorted(by: { $0.key < $1.key }) {
+                switch outcome {
+                case .unchanged, .localAhead:
+                    break
+                case .created, .fastForwarded, .checkedOutElsewhere, .diverged:
+                    notes.append("\(ref) \(outcome)")
+                case .deferredDirtyRoot:
+                    // The root replay may already have carried it; only a non-replayed root
+                    // leaves the branch behind.
+                    if case .replayed = report.root {} else { complete = false }
+                    notes.append("\(ref) \(outcome)")
+                }
+            }
+            switch report.root {
+            case .notFollowed, .alreadyConverged:
+                break
+            case .replayed:
+                notes.append("root \(report.root)")
+            case .supersededByLane:
+                // The root lane already put later edits there: nothing is left to replay.
+                notes.append("root \(report.root)")
+            case .deferred:
+                complete = false
+                notes.append("root \(report.root)")
+            }
+            if !notes.isEmpty { await note(project, pin, notes.joined(separator: "; ")) }
+            return complete
+        } catch {
+            await note(project, pin, "follow failed: \(error)")
+            return false
+        }
+    }
+
+    /// Logged on change only: a deferred root is retried every pass, and an unconditional line
+    /// would repeat forever.
+    private func note(
+        _ project: HydrangeaConvergenceProject, _ pin: HydrangeaMaterializationPin, _ message: String
+    ) async {
+        let key = "\(project.projectID)|\(pin.sourceDeviceID)"
+        guard lastNote[key] != message else { return }
+        lastNote[key] = message
+        await environment.log(
+            "convergence: project=\(project.name) writer=\(pin.sourceDeviceID) \(message)")
+    }
+
+    // MARK: - Capture (phase 2)
+
+    /// Brings the watched set in line with what capture covers now. With a watcher, each new tree
+    /// gets a watch and each gone one loses it; without, each tree is scanned.
+    func refreshCaptureTargets() async {
+        if !sourceResolved {
+            source = await environment.delegate.treeChangeSource()
+            sourceResolved = true
+        }
+        var next: [String: HydrangeaCaptureTarget] = [:]
+        for target in await environment.captureTargets() where !target.path.isEmpty {
+            next[target.path] = target
+        }
+        for path in targets.keys where next[path] == nil {
+            watches.removeValue(forKey: path)?.cancel()
+            scanFingerprints[path] = nil
+        }
+        targets = next
+        let live = Set(next.values.map(\.stream))
+        debounces = debounces.filter { live.contains($0.key) || captures[$0.key] != nil }
+        guard !stopped else { return }
+        if let source {
+            for path in next.keys where watches[path] == nil {
+                let stream = source.changes(under: path)
+                watches[path] = Task { [weak self] in
+                    for await batch in stream {
+                        await self?.ingest(batch, under: path)
+                    }
+                }
+            }
+        } else {
+            for path in next.keys.sorted() {
+                await scan(path)
+            }
+        }
+    }
+
+    /// A watcher batch under `root`: gitignored paths dropped, the rest one pending change.
+    func ingest(_ changes: [HydrangeaTreeChange], under root: String) async {
+        guard let target = targets[root] else { return }
+        let rescan = changes.contains { $0.kind == .rescan }
+        if !rescan {
+            let paths = Array(Set(changes.map(\.path).filter {
+                !$0.isEmpty && !HydrangeaTreeChange.isGitInternal($0)
+            })).sorted()
+            guard !paths.isEmpty else { return }
+            let ignored = await ignoredPaths(paths, in: root)
+            guard paths.contains(where: { !ignored.contains($0) }) else { return }
+        }
+        record(target.stream)
+    }
+
+    /// The scan that stands in for a watcher: `git status` (untracked included, ignored excluded)
+    /// plus each listed path's size and mtime, so a second edit to an already-dirty file still
+    /// counts. The first scan of a tree only sets its baseline.
+    private func scan(_ root: String) async {
+        guard let target = targets[root],
+            let status = try? await git.run(
+                ["status", "--porcelain", "-uall", "-z"], in: root, timeout: 30),
+            status.ok
+        else { return }
+        var fingerprint = status.stdout
+        var skipNext = false
+        for entry in status.stdout.split(separator: "\0") {
+            if skipNext { skipNext = false; continue }
+            guard entry.count > 3 else { continue }
+            let code = entry.prefix(2)
+            if code.contains("R") || code.contains("C") { skipNext = true }
+            let path = (root as NSString).appendingPathComponent(String(entry.dropFirst(3)))
+            if let attributes = try? FileManager.default.attributesOfItem(atPath: path) {
+                let size = (attributes[.size] as? NSNumber)?.int64Value ?? -1
+                let modified = (attributes[.modificationDate] as? Date)?
+                    .timeIntervalSince1970 ?? 0
+                fingerprint += "|\(size):\(modified)"
+            }
+        }
+        let previous = scanFingerprints[root]
+        scanFingerprints[root] = fingerprint
+        if let previous, previous != fingerprint { record(target.stream) }
+    }
+
+    private func ignoredPaths(_ paths: [String], in root: String) async -> Set<String> {
+        var ignored = Set<String>()
+        var start = 0
+        while start < paths.count {
+            let chunk = Array(paths[start..<min(start + 256, paths.count)])
+            start += chunk.count
+            // 0: some ignored, 1: none. Anything else is no answer, so nothing is dropped.
+            guard let result = try? await git.run(
+                ["check-ignore", "--"] + chunk, in: root, timeout: 30),
+                result.status == 0
+            else { continue }
+            for line in result.stdout.split(separator: "\n") {
+                ignored.insert(String(line))
+            }
+        }
+        return ignored
+    }
+
+    /// Something changed in `stream`'s tree now.
+    func record(_ stream: HydrangeaCaptureTarget.Stream) {
+        debounces[stream, default: HydrangeaCaptureDebounce()].record(at: environment.clock.now())
+        scheduleWake()
+    }
+
+    /// A session reached a turn end, Done or archive: capture it without waiting out the quiet.
+    func noteSessionSettled(_ sessionID: String) async {
+        await settle(.session(sessionID))
+    }
+
+    /// An integration landed in a project here: capture the root without waiting out the quiet.
+    func noteIntegrationLanded(projectUUID: UUID) async {
+        await settle(.project(projectUUID))
+    }
+
+    private func settle(_ stream: HydrangeaCaptureTarget.Stream) async {
+        if targets.values.contains(where: { $0.stream == stream }) == false {
+            await refreshCaptureTargets()
+        }
+        var debounce = debounces[stream] ?? HydrangeaCaptureDebounce()
+        // Settled now: the batch is due as soon as the rate limit allows.
+        debounce.record(at: environment.clock.now() - HydrangeaCaptureDebounce.maxLatency)
+        debounces[stream] = debounce
+        runDueCaptures()
+    }
+
+    /// Starts every stream whose batch is due, then sleeps until the next one is.
+    func runDueCaptures() {
+        let now = environment.clock.now()
+        for stream in Array(debounces.keys) {
+            guard var debounce = debounces[stream],
+                let target = targets.values.first(where: { $0.stream == stream }),
+                debounce.begin(at: now)
+            else { continue }
+            debounces[stream] = debounce
+            captureLog.append(stream)
+            captures[stream] = Task { [weak self, environment] in
+                _ = await environment.capture(target)
+                await self?.captureFinished(stream)
+            }
+        }
+        scheduleWake()
+    }
+
+    private func captureFinished(_ stream: HydrangeaCaptureTarget.Stream) {
+        captures[stream] = nil
+        // The entry stays even with nothing pending: it carries the 2 s window's start.
+        debounces[stream]?.finish()
+        scheduleWake()
+    }
+
+    /// Streams with a change waiting to be captured. Read by tests.
+    var pendingStreams: Set<HydrangeaCaptureTarget.Stream> {
+        Set(debounces.filter(\.value.hasPending).keys)
+    }
+
+    /// Waits for every capture this actor started. Read by tests.
+    func drainCaptures() async {
+        while let next = captures.values.first { await next.value }
+    }
+
+    private func scheduleWake() {
+        wakeTask?.cancel()
+        wakeTask = nil
+        guard !stopped, let due = debounces.values.compactMap(\.dueAt).min() else { return }
+        let delay = max(0, due.timeIntervalSince(environment.clock.now()))
+        wakeTask = Task { [weak self, clock = environment.clock] in
+            do { try await clock.sleep(.milliseconds(Int64((delay * 1000).rounded(.up)))) }
+            catch { return }
+            await self?.runDueCaptures()
+        }
+    }
+
+    // MARK: - Standby (B5 §5.1)
+
+    func lastSeen(_ deviceID: String) -> Date? { peerSeenAt[deviceID] }
+
+    func refreshStandby() async {
+        let now = environment.clock.now()
+        for deviceID in await environment.connectedPeerIDs() { peerSeenAt[deviceID] = now }
+        await elect(now: now)
+        let local = environment.localDeviceID()
+        let pin = await environment.standbyDeviceID()
+        let candidates = await environment.delegate.standbyCandidates()
+            .filter { $0.designates(local, pin: pin) }
+        let isStandby = !candidates.isEmpty
+        let lanes = isStandby ? await environment.laneCoverage() : HydrangeaLaneCoverageState()
+        guard registry.update(
+            isStandby: isStandby, localDeviceID: local, candidates: candidates, lanes: lanes)
+        else { return }
+        await environment.coverageChanged()
+    }
+
+    /// The owner's half (B6): elect every live session's standby and hand the host the sessions
+    /// whose answer moved.
+    private func elect(now: Date) async {
+        guard let box = environment.assignments,
+            let inputs = await environment.electionInputs()
+        else { return }
+        box.setPin(inputs.pin)
+        let sessions = inputs.policy.enabled ? await environment.delegate.standbySessions() : []
+        let next = elector.run(sessions: sessions, inputs: inputs, now: now)
+        let changed = box.replace(next, elected: Set(sessions.map(\.sessionID)))
+        guard !changed.isEmpty else { return }
+        for id in changed {
+            let named = box.standby(for: id)
+            await environment.log(
+                "standby: session \(id.rawValue) now stands by on \(named ?? "no host")")
+        }
+        await environment.delegate.standbyAssignmentsChanged(changed)
+    }
+}
+
+/// An integration's target stayed strictly behind another writer's tip past the wait.
+public struct HydrangeaConvergenceBehind: Error, Sendable, Equatable, CustomStringConvertible {
+    public let branch: String
+    public let writers: [String]
+
+    public var description: String {
+        "\(branch) here is behind \(writers.joined(separator: ", "))"
+            + " and did not catch up; merge again once it has synced"
+    }
+}

@@ -1,0 +1,1 @@
+{"at_ms":1790000000004,"bytes":5,"details":"{\"redirect\":{\"op\":\">\",\"fd\":1,\"target\":\"out.txt\"}}","env_id":"ctr-1","env_kind":"container","env_label":"Container","hash":"fnv1a:00ff","id":4,"kind":"redirect","launch_id":"launch-1","preview":"hello","session_id":"5E55-0000-4000-8000-00000000C3C3","shell_id":"sh-1","summary":"s","truncated":false}

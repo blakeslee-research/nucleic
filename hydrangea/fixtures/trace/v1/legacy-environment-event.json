@@ -1,0 +1,1 @@
+{"atMs":1790000000003,"attribution":{"coverage":{},"environment":{"id":"ctr-1","kind":"container"},"host":"host-legacy","source":"legacy","step":{"basis":"legacy","phase":"unknown"}},"body":{"activity":"export","names":["PATH"],"op":"export","shellID":"sh-1","type":"shellActivity"},"generation":0,"seq":3,"sessionID":"5E55-0000-4000-8000-00000000C3C3"}

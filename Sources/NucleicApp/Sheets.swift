@@ -212,6 +212,13 @@ struct ProjectSettingsSheet: View {
     @State private var suggestPullRequestAfterAutoshipPush: Bool
     /// The inverse of `Project.resuscitationOptOut`: on means peers may resuscitate its chats.
     @State private var allowResuscitation: Bool
+    /// Whether this Mac rebuilds this project's chats on its own once their owner is confirmed
+    /// gone (`Configuration.resuscitationPolicy.automaticProjectIDs`). A per-Mac choice, held by
+    /// the store, not a field of the project; default off.
+    @State private var automaticFailover = false
+    /// R16's `auto` for this Mac's node (`Configuration.evacuation.auto`). One switch for the whole
+    /// Mac, not per project, because the policy is the node's; shown here beside failover. Off by default.
+    @State private var automaticEvacuation = false
     @State private var sandboxEnabled: Bool
     @State private var image: String
     @State private var idleMinutes: Int
@@ -346,6 +353,29 @@ struct ProjectSettingsSheet: View {
                             + "chats in this project and continue them. Turn it off to keep them "
                             + "from being rebuilt elsewhere. This Mac stops advertising them at "
                             + "once; it applies to this Mac only.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                Toggle(isOn: $automaticFailover) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Automatic failover")
+                        Text("If a Mac running this project's chats stops answering and the relay "
+                            + "confirms it is gone, this Mac rebuilds them and continues without "
+                            + "waiting for you. Off by default: turn it on to let this Mac take "
+                            + "over automatically; otherwise you resuscitate them by hand. It "
+                            + "applies to this Mac only.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                Toggle(isOn: $automaticEvacuation) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Automatic evacuation")
+                        Text("When this Mac is about to go away (low battery, lid closed on "
+                            + "battery, shutdown or restart), move its chats to other Macs on "
+                            + "your mesh without waiting for you. Off by default. It covers "
+                            + "every project and applies to this Mac only.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     .fixedSize(horizontal: false, vertical: true)
@@ -584,6 +614,8 @@ struct ProjectSettingsSheet: View {
         }
         .padding(20)
         .task { canPublishToGitHub = !(await store.githubHasOrigin(root: project.rootPath)) }
+        .task { automaticFailover = store.projectAutomaticFailover(project.id) }
+        .task { automaticEvacuation = store.automaticEvacuationEnabled }
         .sheet(isPresented: $showMove) { MoveProjectSheet(project: project) }
         .sheet(isPresented: $showingPublish) {
             PublishToGitHubSheet(project: project) { canPublishToGitHub = false }
@@ -671,6 +703,12 @@ struct ProjectSettingsSheet: View {
         if updated.resuscitationOptOut != project.resuscitationOptOut {
             await store.setProjectResuscitationOptOut(
                 project.id, optedOut: updated.resuscitationOptOut)
+        }
+        if automaticFailover != store.projectAutomaticFailover(project.id) {
+            await store.setProjectAutomaticFailover(project.id, enabled: automaticFailover)
+        }
+        if automaticEvacuation != store.automaticEvacuationEnabled {
+            await store.setAutomaticEvacuationEnabled(automaticEvacuation)
         }
         dismiss()
     }

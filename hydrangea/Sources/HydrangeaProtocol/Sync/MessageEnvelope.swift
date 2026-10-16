@@ -276,6 +276,13 @@ public enum ClientMsg: Sendable, Equatable {
     /// Return credit for consumed frames, possibly across several views.
     case viewAck(LiveViewAck)
     case viewClose(LiveViewClose)
+    // Live lanes (hydrangea/docs/HYDRANGEA_CONVERGENCE_B5_PLAN.md §4.1). Sent only to a host
+    // advertising `WireCapabilities.canFollowLanes`. The tags have no legacy spelling, so they
+    // encode identically in both dialects.
+    /// Attach to, re-attach to, or stop following a lane.
+    case laneFollow(LaneFollowRequest)
+    /// What a follower has applied, and the chunks it lacks.
+    case laneAck(LaneAck)
 }
 
 /// Host → Client messages (SYNC_PROTOCOL §5.2). Forward-compatible: unknown tags decode to
@@ -484,6 +491,10 @@ public enum HostMsg: Sendable, Equatable {
     /// The host ended a live view. Sent only to a client advertising `canReceiveLiveViews`.
     case viewClosed(LiveViewClosed)
 
+    /// One frame of a lane stream, sent only in answer to this connection's `laneFollow`
+    /// (B5 §4.1). Safe as a new tag (`.unknown` fallback).
+    case laneFrame(LaneFrame)
+
     case error(WireError)
     case pong
     /// An unrecognized future message tag (forward-compat); the client ignores it.
@@ -565,6 +576,8 @@ private enum EnvelopeKey: String, CodingKey {
     case agentLogin, requestID, authStatus
     // Live views (docs/REMOTE_LIVE_VIEWS.md §4).
     case view
+    // Live lanes (B5 §4.1).
+    case lane
 }
 
 extension ClientMsg: Codable {
@@ -767,6 +780,8 @@ extension ClientMsg: Codable {
         case "viewInput": self = .viewInput(try c.decode(LiveViewInput.self, forKey: .view))
         case "viewAck": self = .viewAck(try c.decode(LiveViewAck.self, forKey: .view))
         case "viewClose": self = .viewClose(try c.decode(LiveViewClose.self, forKey: .view))
+        case "laneFollow": self = .laneFollow(try c.decode(LaneFollowRequest.self, forKey: .lane))
+        case "laneAck": self = .laneAck(try c.decode(LaneAck.self, forKey: .lane))
         case let other:
             throw DecodingError.dataCorruptedError(
                 forKey: .t, in: c, debugDescription: "Unknown ClientMsg \(other)")
@@ -1011,6 +1026,10 @@ extension ClientMsg: Codable {
             try c.encode("viewAck", forKey: .t); try c.encode(ack, forKey: .view)
         case .viewClose(let close):
             try c.encode("viewClose", forKey: .t); try c.encode(close, forKey: .view)
+        case .laneFollow(let request):
+            try c.encode("laneFollow", forKey: .t); try c.encode(request, forKey: .lane)
+        case .laneAck(let ack):
+            try c.encode("laneAck", forKey: .t); try c.encode(ack, forKey: .lane)
         }
     }
 }
@@ -1145,6 +1164,7 @@ extension HostMsg: Codable {
         case "viewFrames":
             self = .viewFrames(try c.decode(LiveViewFrameBatch.self, forKey: .view))
         case "viewClosed": self = .viewClosed(try c.decode(LiveViewClosed.self, forKey: .view))
+        case "laneFrame": self = .laneFrame(try c.decode(LaneFrame.self, forKey: .lane))
         case "error": self = .error(try WireError(from: decoder))
         case "pong": self = .pong
         default: self = .unknown(tag)  // forward-compatible
@@ -1297,6 +1317,8 @@ extension HostMsg: Codable {
             try c.encode("viewFrames", forKey: .t); try c.encode(batch, forKey: .view)
         case .viewClosed(let closed):
             try c.encode("viewClosed", forKey: .t); try c.encode(closed, forKey: .view)
+        case .laneFrame(let frame):
+            try c.encode("laneFrame", forKey: .t); try c.encode(frame, forKey: .lane)
         case .error(let e):
             try c.encode("error", forKey: .t); try e.encode(to: encoder)
         case .pong:

@@ -1,5 +1,6 @@
 import Foundation
 import GRDB
+import HydrangeaNode
 
 /// Frozen: Hydrashell Viewer persistence keeps the pre-rename `nash_event` table name from v35.
 /// Writes are one transaction per batch — insert then evict — so the table is never observably over budget,
@@ -89,6 +90,60 @@ extension GRDBMetadataStore: HydrashellEventPersisting {
               ) WHERE running > ?
             )
             """, arguments: [budget])
+    }
+}
+
+// MARK: - Legacy trace import (hydrangea/docs/HYDRANGEA_TRACE_C3_PLAN.md §3.8)
+
+/// A watermarked, read-only view of `nash_event` for the Hydrangea node's trace import: raw frozen
+/// columns, ascending by row id, app-scoped origins (`buildrun:*`, `env_kind = 'app'`) excluded —
+/// they have no session trace and stay in this table. Copy, never move: nothing here deletes.
+extension GRDBMetadataStore {
+    /// The database this table lives in, so an import is never continued against another one.
+    public func hydrashellLegacyFingerprint() -> String {
+        "nash_event.v35@" + writer.path
+    }
+
+    /// The highest row id, or 0 for an empty table.
+    public func hydrashellLegacyMaxRowID() async throws -> Int64 {
+        try await writer.read { db in
+            try Int64.fetchOne(db, sql: "SELECT MAX(id) FROM nash_event") ?? 0
+        }
+    }
+
+    /// Every session id with rows, ascending.
+    public func hydrashellLegacySessionIDs() async throws -> [String] {
+        try await writer.read { db in
+            try String.fetchAll(db, sql: """
+                SELECT DISTINCT session_id FROM nash_event
+                WHERE env_kind <> 'app' AND session_id NOT LIKE 'buildrun:%'
+                ORDER BY session_id
+                """)
+        }
+    }
+
+    /// Up to `limit` of the session's rows with `id > afterRowID`, ascending, as the frozen columns.
+    public func hydrashellLegacyRows(
+        sessionID: String, afterRowID: Int64, limit: Int
+    ) async throws -> [HydrangeaTraceLegacyRow] {
+        guard limit > 0 else { return [] }
+        let rows = try await writer.read { db in
+            try HydrashellEventRow.fetchAll(db, sql: """
+                SELECT * FROM nash_event
+                WHERE session_id = ? AND id > ? AND env_kind <> 'app'
+                ORDER BY id ASC LIMIT ?
+                """, arguments: [sessionID, afterRowID, limit])
+        }
+        return rows.compactMap { row in
+            guard let id = row.id else { return nil }
+            return HydrangeaTraceLegacyRow(
+                id: id, sessionID: row.session_id, launchID: row.launch_id,
+                atMs: UInt64(max(0, (row.at.timeIntervalSince1970 * 1_000).rounded(.down))),
+                envKind: row.env_kind, envID: row.env_id, envLabel: row.env_label,
+                shellID: row.shell_id, kind: row.kind, summary: row.summary, detail: row.detail,
+                details: row.details, preview: row.preview, bytes: row.bytes,
+                truncated: row.truncated, hash: row.hash)
+        }
     }
 }
 

@@ -146,13 +146,16 @@ enum HydrangeaPayload {
 /// manifests cut by the old fixed-size slicer stay valid. The parameters are nonetheless part of
 /// the store's dedup identity — changing them cuts every new payload differently from every old
 /// one — which is why golden vectors pin them.
-enum HydrangeaChunker {
+///
+/// `package` so the live lane capturer (`HydrangeaConvergence`, B5 §3.2) cuts large files with
+/// exactly these parameters. Lane chunks never enter the store, so its dedup identity is unchanged.
+package enum HydrangeaChunker {
     /// No cut before this many bytes, so a chunk is never a sliver (except a payload's tail).
-    static let minBytes = 256 * 1024
+    package static let minBytes = 256 * 1024
     /// The size chunks tend toward: the strict mask applies below it, the loose one above.
-    static let targetBytes = 1024 * 1024
+    package static let targetBytes = 1024 * 1024
     /// A cut is forced here: the spec's shard limit.
-    static let maxBytes = HydrangeaPayload.maxShardPlaintextBytes
+    package static let maxBytes = HydrangeaPayload.maxShardPlaintextBytes
 
     /// A cut needs log2(targetBytes) ± 2 leading zero bits of the fingerprint — the
     /// "normalization" that tightens chunk sizes around the target. The top bits are tested
@@ -212,7 +215,7 @@ enum HydrangeaChunker {
     }
 
     /// Every chunk of `payload`, in order, as ranges of its indices.
-    static func chunks(of payload: Data) -> [Range<Data.Index>] {
+    package static func chunks(of payload: Data) -> [Range<Data.Index>] {
         payload.withUnsafeBytes { raw in
             var ranges: [Range<Data.Index>] = []
             var offset = 0

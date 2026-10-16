@@ -636,6 +636,56 @@ struct HydrangeaServiceTests {
             await service.store.heads(projectUUID: projectUUID)[chainKey]?.ownerGeneration == 2)
     }
 
+    /// R15 (docs/AGENT_EVACUATION.md): a successor does not wait for its first grant to take over
+    /// a departed authority's chain. It appends one inert `released` event, with no paths, which
+    /// makes the claim at the next generation and changes nothing else.
+    @MainActor
+    @Test func aSuccessorsInertReleaseClaimsTheDepartedAuthoritysChainExactlyOnce() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let service = makeService(f)  // ownerDeviceID: "host-A", the successor
+        let project = HydrangeaService.ProjectInput(
+            uuid: projectUUID, displayName: "Test Project",
+            rootPath: f.repo, defaultBranch: "main")
+        _ = try service.custody.ensureKey(for: projectUUID)
+        let ref = HydrangeaManifest.ProjectRef(uuid: projectUUID)
+        let chainKey = HydrangeaStreamKey(
+            projectUUID: projectUUID, stream: .lock, sessionID: nil)
+
+        // The departed authority's chain, with a lock it still held when it left.
+        _ = try await service.lockLedger.append(
+            HydrangeaLockEvent(kind: .authorityChanged, deviceID: "departed"),
+            project: ref, ownerDeviceID: "departed", generation: 1)
+        _ = try await service.lockLedger.append(
+            HydrangeaLockEvent(
+                kind: .acquired, domainRef: "main", sessionID: "moved", deviceID: "departed",
+                paths: ["Sources"]),
+            project: ref, ownerDeviceID: "departed", generation: 1)
+        let before = try #require(await service.lockFold(projectUUID: projectUUID))
+
+        let inert = HydrangeaLockLedgerRecord(
+            kind: .released, domain: LockDomain("main"), session: nil, paths: [])
+        await service.appendLockEvent(inert, project: project)
+
+        // authorityChanged(gen+1): the chain moved from generation 1 to 2, stamped by this host.
+        let head = try #require(await service.store.heads(projectUUID: projectUUID)[chainKey])
+        #expect(head.ownerGeneration == 2)
+        let manifest = try await service.store.manifest(
+            id: head.manifestID, projectUUID: projectUUID)
+        #expect(manifest?.ownerDeviceID == "host-A")
+
+        // Nothing else changed: the departed host's lock is in the fold as it was.
+        let after = try #require(await service.lockFold(projectUUID: projectUUID))
+        #expect(after.generation == 2)
+        #expect(after.domains == before.domains)
+        #expect(after.domains["main"]?.held["Sources"]?.sessionID == "moved")
+
+        // Exactly once: a second inert event rides generation 2 instead of bumping the fence.
+        await service.appendLockEvent(inert, project: project)
+        #expect(
+            await service.store.heads(projectUUID: projectUUID)[chainKey]?.ownerGeneration == 2)
+    }
+
     @MainActor
     @Test func appendingToThisHostsOwnChainDoesNotBumpTheGeneration() async throws {
         let f = try await makeFixture()

@@ -4,96 +4,14 @@ import HydrangeaCore
 import os
 #endif
 
-private let containerHealthLog = Logger(subsystem: "com.nucleic", category: "container.health")
+// `containerHealthLog` and every product value (names, labels, the settings-backed policy, the
+// cloudflared step, the agent-CLI updater) live in ContainerManager+Product.swift (C1 W4), so this
+// file carries only the policy actor and moves into the SDK by rename (W5).
 
-/// Identity of one live VM generation's retained emergency lane. `handleID` keeps identities
-/// unique even when a newly allocated `LinuxContainer` restarts its public counter at zero.
-struct ContainerEmergencyGeneration: Sendable, Hashable {
-    let generation: UInt64
-    let handleID: UUID
-}
-
-/// Opaque token for one run attached to an exact retained VM generation.
-struct ContainerAttachedRunRegistration: Sendable, Hashable {
-    let id: UUID
-    let containerName: String
-    let generation: ContainerEmergencyGeneration
-}
-
-/// Generation-scoped, retryable outcome delivered before an automatic emergency replacement.
-struct ContainerRestartOutcome: Sendable {
-    let containerName: String
-    let generation: UInt64
-    let handleID: UUID
-    let registrationID: UUID
-    let activityEpoch: UInt64?
-    let message: String
-}
-
-/// The four transport/control milestones published by an attached container turn. Timestamps use
-/// `DispatchTime` uptime nanoseconds so wall-clock changes cannot manufacture or hide silence.
-enum ContainerTurnActivityKind: String, Sendable {
-    case rawOutput
-    case decodedEvent
-    case pendingControl
-    case modelStreamOpen
-}
-
-/// Diagnostic snapshot captured when one expected-activity lease expires. `expectedActivity`
-/// identifies what should have progressed; `lastEvent` identifies what actually progressed last.
-struct ContainerTurnActivityRecord: Sendable {
-    let activityEpoch: UInt64
-    let rawOutputAtNanos: UInt64?
-    let decodedEventAtNanos: UInt64?
-    let pendingControlAtNanos: UInt64?
-    let modelStreamOpenAtNanos: UInt64?
-    let lastEvent: ContainerTurnActivityKind
-    let expectedActivity: ContainerTurnActivityKind
-    let silenceOnsetNanos: UInt64
-    let leaseExhaustedAtNanos: UInt64
-}
-
-/// Evidence sources which may request independent probes but cannot directly satisfy D4's quorum.
-/// The Phase-1 cross-session correlator calls ``ContainerManager/generationEvidence(_:)``.
-enum ContainerGenerationEvidence: Sendable {
-    case crossSessionSilence(containerName: String, generation: UInt64?)
-}
-
-private enum CancellingTimeoutResult<Value: Sendable>: Sendable {
-    case value(Value?)
-    case timedOut
-}
-
-/// Structured timeout for cancellable boundary work. Unlike the AFM timeout helper, this cancels
-/// the losing child and does not return until cancellation/deadline handling has ended that child.
-func withCancellingTimeout<Value: Sendable>(
-    until deadline: ContinuousClock.Instant,
-    operation: @escaping @Sendable () async -> Value?
-) async -> Value? {
-    await withTaskGroup(of: CancellingTimeoutResult<Value>.self) { group in
-        group.addTask { .value(await operation()) }
-        group.addTask {
-            try? await ContinuousClock().sleep(until: deadline)
-            return .timedOut
-        }
-        let first = await group.next() ?? .timedOut
-        group.cancelAll()
-        switch first {
-        case .value(let value): return value
-        case .timedOut: return nil
-        }
-    }
-}
-
-func withCancellingTimeout<Value: Sendable>(
-    _ seconds: TimeInterval,
-    operation: @escaping @Sendable () async -> Value?
-) async -> Value? {
-    guard seconds > 0 else { return await operation() }
-    let nanos = Int64(min(seconds * 1_000_000_000, Double(Int64.max)))
-    return await withCancellingTimeout(
-        until: ContinuousClock.now.advanced(by: .nanoseconds(nanos)), operation: operation)
-}
+// The recovery vocabulary this actor speaks (attached-run registrations, restart outcomes, turn
+// activity records, generation evidence, the emergency lane and its fresh-channel ping) and
+// `withCancellingTimeout` live in the SDK (HydrangeaWorkspaces/Container/ContainerRecovery.swift,
+// C1 W5), so the manager names no app type.
 
 /// Deadline-bound acknowledgment gate for provider outcome deliveries. Delivery callbacks are
 /// deliberately unstructured: a non-cooperative provider cannot hold emergency stop past the
@@ -213,9 +131,33 @@ public actor ContainerManager {
     private var automaticReplacementHistory: [String: [Date]] = [:]
     private var observingSpawnTimeouts = false
 
-    /// The sandbox **mechanism** this policy actor drives: the Apple-containerization
-    /// `ContainerEngine` on macOS, the wslc broker engine on Windows (docs/WINDOWS_PORT.md §3.1).
-    private let engine: any SandboxEngine
+    /// The sandbox **mechanism** this policy actor drives, through the SDK's container engine
+    /// protocol (C1 W5): the Apple-containerization `ContainerEngine` on macOS, the wslc broker engine
+    /// on Windows (docs/WINDOWS_PORT.md §3.1). Internal (not private) so the product extension can
+    /// reach it for its maintenance actions.
+    let engine: any ContainerWorkspaceEngine
+
+    /// How this host names its containers (C1 W4). Every name this actor derives — per-session,
+    /// scratch, shared control, randomized physical — comes from here, never from a literal.
+    nonisolated let naming: WorkspaceNaming
+
+    /// The host's current policy. Read at each decision rather than captured once, because the host
+    /// may replace it at any time (the app reads its settings live, as it always has).
+    private let policySource: @Sendable () -> WorkspacePolicy
+
+    /// Product notifications that need more than a value (C1 plan §5.4). Nil in tests and
+    /// host-only setups.
+    private let delegate: (any WorkspaceHostDelegate)?
+
+    /// Product steps run each time a container is ready (``WorkspaceProvisioner/onReady``).
+    private let provisioner: (any WorkspaceProvisioner)?
+
+    /// The kernel gate's attach on every successful start; nil for a host without a gate.
+    private let gate: (any ContainerGateAttachment)?
+
+    /// Where spawn-timeout evidence for the emergency-replacement quorum comes from; nil disables
+    /// that half of the quorum (as it does for an engine without an emergency lane).
+    private let spawnTimeouts: (any ContainerSpawnTimeoutSource)?
 
     /// Where the engine keeps its clones, caches and image store — nil for an engine with no local
     /// store. Exposed so the manual reclamation pass can report the bytes it actually freed.
@@ -295,12 +237,12 @@ public actor ContainerManager {
     /// reconciliation deletes scratch clones, so this intentionally needs no disk persistence.
     private var agentContainerSpecs: [String: ContainerSpec] = [:]
 
-    /// Logical names whose container already has `cloudflared` installed this run — so the
-    /// "SSH over cloudflared" install costs one guest exec per container, not one per turn. Dropped
-    /// alongside ``physicalNames`` on teardown/recreate, which is exactly when the guest filesystem
-    /// holding the binary goes away (an idle stop or in-place restart keeps the rootfs clone, and
-    /// with it the install).
-    private var cloudflaredInstalled: Set<String> = []
+    /// Per logical name, the provisioner's ready steps already settled this run (the app's
+    /// `cloudflared` install) — so such a step costs one guest exec per container, not one per turn.
+    /// Dropped alongside ``physicalNames`` on teardown/recreate, which is exactly when the guest
+    /// filesystem holding what the step installed goes away (an idle stop or in-place restart keeps
+    /// the rootfs clone, and with it the install).
+    private var readySteps: [String: Set<String>] = [:]
 
     /// When each logical container last had a turn start or end in it. Only the throwaway
     /// `linux_container` boxes consult it (``reclaimIdleClones(keepSessions:scratchIdleRetention:)``
@@ -309,166 +251,38 @@ public actor ContainerManager {
     /// exec. Entries die with the container's other bookkeeping.
     private var lastActivity: [String: Date] = [:]
 
-    /// Invoked with a shared control container's **logical** name the moment that container is
-    /// *permanently* removed (``teardownShared()`` / ``recreateShared()``), so the owner can release
-    /// the container-scoped approval server and its control socket. Idle-stop / restart deliberately do
-    /// NOT fire it: the long-lived server is meant to survive those, and the reconnecting session's
-    /// `MCPApprovalServer.start(unixSocketPath:)` re-validates the socket, so tearing it down there
-    /// would be pure churn. Nil in tests / host-only setups.
-    private let onSharedContainerRemoved: (@Sendable (String) async -> Void)?
-
-    #if canImport(Containerization)
+    /// The policy actor over `engine` (C1 W4). `naming` derives every container name; `policy` is
+    /// read at each decision (the per-exec memory cap in shared containers, the fallback idle
+    /// timeout); `delegate` hears when a shared control container is *permanently* removed
+    /// (``teardownShared()`` / ``recreateShared()``) — idle-stop / restart deliberately do NOT fire
+    /// it, since the state scoped to the container (the app's approval server and control socket)
+    /// is meant to survive those; `provisioner` runs its ready steps on every start; `gate` hears
+    /// every start; `spawnTimeouts` feeds the emergency-replacement quorum. The app builds it through
+    /// `NucleicWorkspaceHost.containerManager(engine:)` (C1 D5), which supplies every one of these;
+    /// the `init(engine:onSharedContainerRemoved:)` shim is in ContainerManager+Product.swift.
     public init(
-        engine: any SandboxEngine = ContainerEngine(),
-        onSharedContainerRemoved: (@Sendable (String) async -> Void)? = nil
+        engine: any ContainerWorkspaceEngine,
+        naming: WorkspaceNaming,
+        policy: @escaping @Sendable () -> WorkspacePolicy,
+        delegate: (any WorkspaceHostDelegate)? = nil,
+        provisioner: (any WorkspaceProvisioner)? = nil,
+        gate: (any ContainerGateAttachment)? = nil,
+        spawnTimeouts: (any ContainerSpawnTimeoutSource)? = nil
     ) {
         self.engine = engine
-        self.onSharedContainerRemoved = onSharedContainerRemoved
-    }
-    #else
-    // Windows has no defaultable engine yet: hostd injects the wslc broker engine explicitly
-    // once `Container/Windows/WslcContainerEngine.swift` lands (docs/WINDOWS_PORT.md §3.2).
-    public init(
-        engine: any SandboxEngine,
-        onSharedContainerRemoved: (@Sendable (String) async -> Void)? = nil
-    ) {
-        self.engine = engine
-        self.onSharedContainerRemoved = onSharedContainerRemoved
-    }
-    #endif
-
-    /// Per-channel suffix appended to every container name on non-release builds, so several
-    /// installed Nucleic builds (release + beta + local dev, etc.) running against the **shared**
-    /// on-disk container store (`ContainerEngine.defaultStorageRoot`) don't collide on their
-    /// per-container rootfs clones. Empty for the stable release; `-canary` / `-beta` / `-rc` /
-    /// `-local` for the non-release channels. Baked in at build time from the `NUCLEIC_CHANNEL` define
-    /// (mirrors NucleicApp's `BuildChannel`); NucleicCore is compiled with that define — see Package.swift.
-    public nonisolated static let channelSuffix: String = {
-        #if NUCLEIC_STABLE
-        return ""
-        #elseif NUCLEIC_RC
-        return "-rc"
-        #elseif NUCLEIC_BETA
-        return "-beta"
-        #elseif NUCLEIC_CANARY
-        return "-canary"
-        #else
-        return "-local"
-        #endif
-    }()
-
-    /// Every non-empty `channelSuffix` a build can carry. Used to tell a stable build's untagged
-    /// containers apart from other channels' tagged ones during disk GC. Keep in lockstep with the
-    /// `channelSuffix` cases above.
-    public nonisolated static let nonReleaseSuffixes = ["-local", "-canary", "-beta", "-rc"]
-
-    /// Whether a container/clone name belongs to THIS build channel's namespace. The on-disk
-    /// container store is shared across installed builds (`ContainerEngine.defaultStorageRoot`), so
-    /// the launch-time disk GC uses this to reap only its own channel's clones and never another
-    /// build's. A non-release build owns names ending in its `channelSuffix`; the stable release owns
-    /// names carrying none of the non-release tags.
-    public nonisolated static func ownsContainer(named name: String) -> Bool {
-        channelSuffix.isEmpty
-            ? !nonReleaseSuffixes.contains(where: name.hasSuffix)
-            : name.hasSuffix(channelSuffix)
-    }
-
-    /// Stable container name for a session. Lowercased because `UUID().uuidString` (hence
-    /// `SessionID.short`) is uppercase, while container names are conventionally lowercase
-    /// and our reconcile parser matches lowercase hex. Carries the per-channel `channelSuffix`.
-    public nonisolated static func containerName(for session: SessionID) -> String {
-        "nucleic-\(session.short.lowercased())\(channelSuffix)"
-    }
-
-    /// The logical-name prefix every throwaway box a session creates with `linux_container` carries
-    /// (`ClaudeCodeBackend.agentContainerName`). Session-scoped by construction, so a name test is
-    /// enough to tell which chat owns a scratch box — used by the Systems inventory's attribution and
-    /// by ``holdForBackgroundWait(_:)``, which has to cover a chat's scratch boxes as well as its own
-    /// sandbox. The per-channel suffix rides on the *end* of the composed name, so it isn't here.
-    public nonisolated static func agentContainerPrefix(for session: SessionID) -> String {
-        "\(agentContainerNamePrefix)\(session.short.lowercased())-"
-    }
-
-    /// The session-agnostic head of that name — "is this logical name a scratch box at all?", for
-    /// the sweeps that reason about every chat's boxes at once.
-    public nonisolated static let agentContainerNamePrefix = "nucleic-scr-"
-
-    /// The single **primary** container shared by all Nucleic Control projects that haven't
-    /// opted into per-session containers. Deliberately not of the `nucleic-<8 hex>` shape, so
-    /// the reconcile/list parser never mistakes it for a per-session container (and so a
-    /// per-session `teardown` — which computes a `nucleic-<short>` name — never removes it).
-    /// Its busy/idle lifecycle is ref-counted by name across every control session that uses it.
-    /// Used by every backend when backend-splitting is off; with splitting on, each agent family
-    /// gets its own suffixed sibling (`-claude`/`-codex`/`-xai`) instead. Carries the per-channel
-    /// `channelSuffix`.
-    public static let sharedControlContainerName = "nucleic-control" + channelSuffix
-
-    /// The per-family shared control containers, used only when
-    /// `ContainerServiceSettings.splitControlContainersByBackend` is on — one sandbox per agent
-    /// family so competitive Claude / GPT / xAI agents can't kill each other's processes
-    /// ("agenticide") in a shared box. Same non-`nucleic-<8 hex>` shape as the primary, so they're
-    /// likewise invisible to the per-session list parser. Each carries the `channelSuffix` at the
-    /// very end (e.g. `nucleic-control-codex-beta`).
-    public static let claudeControlContainerName = "nucleic-control-claude" + channelSuffix
-    public static let codexControlContainerName = "nucleic-control-codex" + channelSuffix
-    public static let xaiControlContainerName = "nucleic-control-xai" + channelSuffix
-    public static let opencodeControlContainerName = "nucleic-control-opencode" + channelSuffix
-    public static let openclawControlContainerName = "nucleic-control-openclaw" + channelSuffix
-    public static let hermesControlContainerName = "nucleic-control-hermes" + channelSuffix
-    public static let cursorControlContainerName = "nucleic-control-cursor" + channelSuffix
-
-    /// Every shared control container name that can exist. Lifecycle sweeps (reconcile, teardown,
-    /// status, recreate) iterate this so they stay correct no matter how the split setting is
-    /// currently configured — e.g. turning splitting back off still reaps the per-family containers.
-    public static let allSharedControlContainerNames =
-        [sharedControlContainerName, claudeControlContainerName,
-         codexControlContainerName, xaiControlContainerName,
-         opencodeControlContainerName, openclawControlContainerName,
-         hermesControlContainerName, cursorControlContainerName]
-
-    /// The shared control container a session should use, given its backend and whether
-    /// backend-splitting is on. With splitting off, every backend shares `nucleic-control`; with it
-    /// on, each agent family gets its own sandbox: Claude → `nucleic-control-claude`, GPT/Codex →
-    /// `nucleic-control-codex`, xAI/Grok → `nucleic-control-xai`.
-    public nonisolated static func sharedContainerName(
-        for backend: BackendID, split: Bool
-    ) -> String {
-        guard split else { return sharedControlContainerName }
-        switch backend {
-        case .claudeCode: return claudeControlContainerName
-        case .codex, .codexExec: return codexControlContainerName
-        case .grok: return xaiControlContainerName
-        case .opencode: return opencodeControlContainerName
-        case .openclaw: return openclawControlContainerName
-        case .hermes: return hermesControlContainerName
-        case .cursorAgent: return cursorControlContainerName
-        case .acp: return sharedControlContainerName
-        }
+        self.naming = naming
+        self.policySource = policy
+        self.delegate = delegate
+        self.provisioner = provisioner
+        self.gate = gate
+        self.spawnTimeouts = spawnTimeouts
     }
 
     // MARK: - Randomized physical names
 
-    /// The logical control-container names that run under a **randomized** physical name: the
-    /// per-agent-family containers. The primary `sharedControlContainerName` is excluded — when
-    /// splitting is off it's the lone control sandbox, so there's no sibling for an agent to target.
-    public nonisolated static let randomizedControlNames: Set<String> =
-        [claudeControlContainerName, codexControlContainerName, xaiControlContainerName,
-         opencodeControlContainerName, openclawControlContainerName,
-         hermesControlContainerName, cursorControlContainerName]
-
-    /// Friendly type label for a shared control container's *logical* name (Control panel heading).
-    public nonisolated static func controlTypeLabel(forLogical logical: String) -> String {
-        switch logical {
-        case claudeControlContainerName: return "Claude"
-        case codexControlContainerName: return "Codex"
-        case xaiControlContainerName: return "Grok"
-        case opencodeControlContainerName: return "OpenCode"
-        case openclawControlContainerName: return "OpenClaw"
-        case hermesControlContainerName: return "Hermes"
-        case cursorControlContainerName: return "Cursor"
-        default: return "Shared"
-        }
-    }
+    // The name statics (`containerName(for:)`, the shared control names, the randomized set,
+    // `physicalControlName(word:)`, `ownsContainer(named:)`) are app shims over the app's
+    // `WorkspaceNaming` in ContainerManager+Product.swift. Code in this actor reads ``naming``.
 
     /// Dictionary of fun / curious / odd words the random sandbox suffix is drawn from. Lowercase,
     /// single tokens (container names are lowercase, hyphen-delimited), and deliberately free of the
@@ -495,33 +309,27 @@ public actor ContainerManager {
     /// Pick a random fun word for a new sandbox.
     public nonisolated static func randomFunWord() -> String { funWords.randomElement() ?? "sandbox" }
 
-    /// Compose the physical name for a randomized control container from a fun `word`:
-    /// `nucleic-control-<word><channelSuffix>`. Crucially the agent *family is not encoded* — all
-    /// split families share the `nucleic-control-…` shape — so an agent that glimpses a sibling's
-    /// name can't tell which family (Claude / Codex / xAI) it serves, only the trusted host UI maps
-    /// name → type. The channel tag stays last so the disk-GC's `ownsContainer` scoping still works.
-    /// Pure, for testability.
-    public nonisolated static func physicalControlName(word: String) -> String {
-        "nucleic-control-\(word)\(channelSuffix)"
-    }
-
     /// The physical name a logical name currently maps to (identity until materialized).
     private func physical(_ logical: String) -> String { physicalNames[logical] ?? logical }
+
+    /// ``physical(_:)`` for the product extension (the kernel gate's status is keyed on the name
+    /// the engine runs a container under).
+    func physicalName(of logical: String) -> String { physical(logical) }
 
     /// Resolve (allocating on first use) the physical name for `logical`. Randomized control names
     /// get a fresh fun-word physical name — distinct from every other live sandbox's, so the three
     /// split families never collide on a word; everything else maps to itself.
     private func materializePhysical(_ logical: String) -> String {
         if let existing = physicalNames[logical] { return existing }
-        guard Self.randomizedControlNames.contains(logical) else {
+        guard naming.randomizedControls.contains(logical) else {
             physicalNames[logical] = logical
             return logical
         }
         let used = Set(physicalNames.values)
-        var phys = Self.physicalControlName(word: Self.randomFunWord())
+        var phys = naming.physicalControl(word: Self.randomFunWord())
         var tries = 0
         while used.contains(phys) && tries < 50 {
-            phys = Self.physicalControlName(word: Self.randomFunWord())
+            phys = naming.physicalControl(word: Self.randomFunWord())
             tries += 1
         }
         physicalNames[logical] = phys
@@ -556,13 +364,15 @@ public actor ContainerManager {
             // time, no in-container `ip route` probe needed. The engine runs it under the randomized
             // physical name; callers keep using the stable logical name (returned here).
             let phys = materializePhysical(spec.name)
-            let (_, gateway) = try await engine.ensureRunning(spec.renamed(phys))
-            await attachKernelGate(spec, physical: phys)
-            if spec.installCloudflared { await ensureCloudflared(logical: spec.name, physical: phys) }
-            if spec.name.hasPrefix(Self.agentContainerNamePrefix) {
+            let started = try await engine.ensureRunning(spec.renamed(phys))
+            await gate?.containerStarted(spec, physicalName: phys)
+            await runReadySteps(spec, physical: phys)
+            if spec.name.hasPrefix(naming.scratchNamePrefix) {
                 agentContainerSpecs[spec.name] = spec
             }
-            return (spec.name, gateway)
+            // Every engine today reports a gateway; one without (none yet) reaches the host only
+            // through the relayed control socket, which needs no address.
+            return (spec.name, started.hostGateway ?? "")
         } catch {
             // Roll back the activity bump so a failed start doesn't pin the container busy.
             finishBookkeeping(spec.name)
@@ -570,67 +380,33 @@ public actor ContainerManager {
         }
     }
 
-    /// Hand the container's current VM generation to the kernel gate (docs/HYDRANGEAOS_KERNEL_GATE.md
-    /// G3), which pushes its lock-projected policy and subscribes to its events. Idempotent per
-    /// generation, so the every-turn call costs one actor hop; a replaced VM (restart, emergency
-    /// replacement) is a new generation and re-attaches. Darwin engine only — the wslc engine has no
-    /// guest gate.
-    private func attachKernelGate(_ spec: ContainerSpec, physical phys: String) async {
-        #if canImport(Containerization)
-        guard let engine = engine as? ContainerEngine,
-            let transport = engine.gateTransport(name: phys)
-        else { return }
-        await HydrangeaGateCoordinator.shared.containerRunning(
-            HydrangeaGateContainerDescriptor(
-                containerID: phys, logicalName: spec.name, kind: .session,
-                writableMounts: spec.mounts.filter { !$0.readOnly }.map(\.container)),
-            transport: transport)
-        #endif
-    }
+    // The kernel gate (docs/HYDRANGEAOS_KERNEL_GATE.md G3) hears every start through ``gate``, which
+    // hands the container's current VM generation to the host's coordinator; its status readout,
+    // `kernelGateStatus(name:)`, is the app's (ContainerManager+Product.swift) until the gate core
+    // moves into the SDK (W3).
 
-    /// The container's kernel-gate diagnostic (`gate: observe (2 subjects)`, `gate: unavailable
-    /// (…)`), keyed by logical name; nil when the gate never attached (not running, non-Darwin).
-    public func kernelGateStatus(name: String) async -> HydrangeaGateStatus? {
-        await HydrangeaGateCoordinator.shared.status(container: physical(name))
-    }
-
-    /// Put `cloudflared` in the container for a project with "SSH over cloudflared" on, before the
-    /// turn's first command runs — the ssh configs written into the session's home name it by
-    /// absolute path, so it has to exist by the time git or the agent opens a connection.
-    ///
-    /// Runs here, on the start path, rather than in the image or the fresh-clone seed: the shared
-    /// control container is long-lived and its rootfs was cloned long before anyone ticked the
-    /// checkbox, so a seed-time install would never reach it. The script is idempotent (it exits
-    /// early when the binary is already there) and memoized per container, so the steady-state cost
-    /// is nothing. Best-effort: a failed download is logged and the turn proceeds — ssh then fails
-    /// with cloudflared's own "no such file" against the ProxyCommand, which is a far more legible
-    /// failure than refusing to start the container.
-    private func ensureCloudflared(logical: String, physical phys: String) async {
-        guard !cloudflaredInstalled.contains(logical) else { return }
-        let result = await engine.runCapturing(
-            name: phys,
-            argv: ["sh", "-c", CloudflaredSSH.installScript()],
-            env: [
-                "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-                "HOME": "/root",
-            ],
-            uid: 0, gid: 0)
-        guard let result, result.exitCode == 0 else {
-            containerHealthLog.error(
-                "cloudflared install failed in \(phys, privacy: .public): \(result?.output ?? "container not running", privacy: .public)"
-            )
-            return
+    /// Run the provisioner's ready steps (the app's on-demand `cloudflared` install) before the
+    /// turn's first command. Runs on the start path, rather than in the image or the fresh-clone
+    /// seed, because a long-lived shared container's rootfs was cloned long before the step was
+    /// wanted. Settled steps are memoized per logical name (``readySteps``), so the steady-state cost
+    /// is nothing; an unsettled one is retried on the next start. The provisioner sees the spec
+    /// under its physical name — the name the engine runs it under.
+    private func runReadySteps(_ spec: ContainerSpec, physical phys: String) async {
+        guard let provisioner else { return }
+        let engine = self.engine
+        let settled = await provisioner.onReady(
+            spec.renamed(phys), done: readySteps[spec.name] ?? []
+        ) { argv, env, user in
+            await engine.runCapturing(name: phys, argv: argv, env: env, user: user)
         }
-        cloudflaredInstalled.insert(logical)
+        if !settled.isEmpty { readySteps[spec.name, default: []].formUnion(settled) }
     }
 
-    /// Run `argv` inside the named container, returning a process handle (forwards to the engine;
+    /// Run `exec` inside the named container, returning a process handle (forwards to the engine;
     /// no lifecycle effect). The handle streams the guest process's stdio over vsock and satisfies
-    /// the same `ProcessHandle` contract a host spawn does.
-    public func exec(
-        name: String, workdir: String, env: [String: String], argv: [String],
-        uid: Int? = nil, gid: Int? = nil
-    ) async throws -> any ProcessHandle {
+    /// the same `ProcessHandle` contract a host spawn does. The manager owns the exec's memory cap
+    /// (below); the app's env-convention form is in ContainerManager+Product.swift.
+    public func exec(_ name: String, _ exec: WorkspaceExec) async throws -> any ProcessHandle {
         // A turn which passed `ensureRunning` just before quorum must still join the replacement
         // barrier rather than enter the confirmed-dead generation.
         if admissionFrozen[name] != nil, let pending = pendingLifecycle[name] {
@@ -639,15 +415,14 @@ public actor ContainerManager {
         // Hard per-session memory ceiling, opt-in and ONLY for the shared control container (per-session
         // sandbox containers already run one session each, so a cap there would just throttle that one
         // session). When set, each control-session exec gets its own cgroup `memory.max` so one session
-        // can't consume the whole shared box before its own OOM. 0 = off (see `controlPerSessionMemoryGiB`).
-        var memoryLimitBytes: UInt64? = nil
-        if Self.allSharedControlContainerNames.contains(name) {
-            let gib = ContainerServiceSettings.controlPerSessionMemoryGiB
-            if gib > 0 { memoryLimitBytes = UInt64(gib) * 1024 * 1024 * 1024 }
+        // can't consume the whole shared box before its own OOM. nil = off (the policy's
+        // `perExecMemoryCapBytes`; the app maps `controlPerSessionMemoryGiB`, 0 → nil).
+        var exec = exec
+        exec.memoryLimitBytes = nil
+        if naming.allSharedControls.contains(name) {
+            exec.memoryLimitBytes = policySource().resources.perExecMemoryCapBytes
         }
-        return try await engine.exec(
-            name: physical(name), workdir: workdir, env: env, argv: argv, uid: uid, gid: gid,
-            memoryLimitBytes: memoryLimitBytes)
+        return try await engine.exec(physical(name), exec)
     }
 
     /// Mark a turn finished. When the last in-flight turn ends, arm the idle timer.
@@ -876,8 +651,8 @@ public actor ContainerManager {
     /// command monitor holds its own `ensureRunning` ref on whatever box it spawned in, which is what
     /// keeps the shared case alive for exactly as long as the watch actually needs it.
     private func backgroundWaitNames(for session: SessionID) -> [String] {
-        let prefix = Self.agentContainerPrefix(for: session)
-        return [Self.containerName(for: session)]
+        let prefix = naming.scratchPrefix(for: session)
+        return [naming.sessionContainer(for: session)]
             + physicalNames.keys.filter { $0.hasPrefix(prefix) }
     }
 
@@ -892,7 +667,7 @@ public actor ContainerManager {
     /// Point-in-time CPU/memory/I/O activity for one managed container, translated through the
     /// logical→physical name boundary. Scratch-exec stall detection uses this instead of trying to
     /// interpret the guest pid as a host process.
-    public func sampleResourceUsage(name: String) async -> ContainerResourceSample? {
+    public func sampleResourceUsage(name: String) async -> WorkspaceUsageSample? {
         await engine.sampleResourceUsage(name: physical(name))
     }
 
@@ -900,7 +675,7 @@ public actor ContainerManager {
     /// is the ownership boundary: callers cannot recover or address another chat's container even if
     /// they know its logical name.
     public func agentContainerSpecs(for session: SessionID) -> [ContainerSpec] {
-        let prefix = Self.agentContainerPrefix(for: session)
+        let prefix = naming.scratchPrefix(for: session)
         return agentContainerSpecs.values
             .filter { $0.name.hasPrefix(prefix) }
             .sorted { $0.name < $1.name }
@@ -964,7 +739,7 @@ public actor ContainerManager {
         let removed = await engine.remove(name: physical(name))
         physicalNames[name] = nil
         agentContainerSpecs[name] = nil
-        cloudflaredInstalled.remove(name)
+        readySteps[name] = nil
         return removed
     }
 
@@ -987,7 +762,7 @@ public actor ContainerManager {
     /// outlive every archive and delete, which is most of the disk a "cleaned up" chat left behind.
     @discardableResult
     public func teardown(_ session: SessionID, waitForActive: Bool = false) async -> String? {
-        let name = Self.containerName(for: session)
+        let name = naming.sessionContainer(for: session)
         if waitForActive { await waitUntilIdle(name) }
         cancelIdleTimer(name)
         pinned.remove(name)
@@ -996,9 +771,9 @@ public actor ContainerManager {
         lastActivity[name] = nil
         let removed = await engine.remove(name: physical(name))
         physicalNames[name] = nil
-        cloudflaredInstalled.remove(name)
+        readySteps[name] = nil
         // Snapshot before removing: `removeAgentContainer` mutates `physicalNames`.
-        let prefix = Self.agentContainerPrefix(for: session)
+        let prefix = naming.scratchPrefix(for: session)
         for scratch in physicalNames.keys.filter({ $0.hasPrefix(prefix) }).sorted() {
             if waitForActive { await waitUntilIdle(scratch) }
             await removeAgentContainer(name: scratch)
@@ -1013,15 +788,15 @@ public actor ContainerManager {
     /// reach these (it derives a `nucleic-<short>` name), so AppStore calls this once the last
     /// control session is gone.
     public func teardownShared() async {
-        for name in Self.allSharedControlContainerNames {
+        for name in naming.allSharedControls {
             guard (active[name] ?? 0) == 0 else { continue }
             cancelIdleTimer(name)
             active[name] = nil
             idleTimeouts[name] = nil
             await engine.remove(name: physical(name))
             physicalNames[name] = nil  // next creation re-randomizes
-            cloudflaredInstalled.remove(name)
-            await onSharedContainerRemoved?(name)  // release the container-scoped approval server + socket
+            readySteps[name] = nil
+            await delegate?.sharedWorkspaceRemoved(name)  // the app releases the container-scoped approval server + socket
         }
     }
 
@@ -1031,7 +806,7 @@ public actor ContainerManager {
     /// check only when none is running.
     public func controlContainerStatus() async -> (exists: Bool, running: Bool) {
         var exists = false
-        for name in Self.allSharedControlContainerNames {
+        for name in naming.allSharedControls {
             let phys = physical(name)
             if await engine.isRunning(phys) { return (true, true) }
             if await engine.containerExists(phys) { exists = true }
@@ -1039,20 +814,20 @@ public actor ContainerManager {
         return (exists, false)
     }
 
-    /// The shared control containers that currently exist this run, each with its friendly type
-    /// label and its **actual (randomized) name**, for the Control panel — which shows the type as
-    /// the heading and the opaque name as subtext. Only materialized containers appear.
-    public func controlContainers() async -> [ControlContainerEntry] {
-        var out: [ControlContainerEntry] = []
-        for logical in Self.allSharedControlContainerNames {
+    /// The shared control containers that currently exist this run, in ``WorkspaceNaming``'s order,
+    /// each with its **actual (randomized) name**. Only materialized containers appear. The app labels
+    /// them for the Control panel (`controlContainers()`, ContainerManager+Product.swift).
+    func sharedControlInventory() async
+        -> [(logicalName: String, physicalName: String, running: Bool)]
+    {
+        var out: [(logicalName: String, physicalName: String, running: Bool)] = []
+        for logical in naming.allSharedControls {
             let phys = physical(logical)
             let running = await engine.isRunning(phys)
             var exists = running
             if !exists { exists = await engine.containerExists(phys) }
             guard exists else { continue }
-            out.append(ControlContainerEntry(
-                typeLabel: Self.controlTypeLabel(forLogical: logical), name: phys,
-                logicalName: logical, running: running))
+            out.append((logical, phys, running))
         }
         return out
     }
@@ -1062,12 +837,12 @@ public actor ContainerManager {
     /// session-owned `linux_container` scratch boxes all pass through `ensureRunning` and therefore
     /// have an entry here. Runtime checks fan out because one unresponsive guest must not serialize
     /// the whole sidebar.
-    func materializedContainers() async -> [MaterializedContainerEntry] {
+    func materializedContainers() async -> [WorkspaceInventoryEntry] {
         let candidates = physicalNames.map {
             (logicalName: $0.key, physicalName: $0.value)
         }
         let engine = self.engine
-        return await withTaskGroup(of: MaterializedContainerEntry?.self) { group in
+        return await withTaskGroup(of: WorkspaceInventoryEntry?.self) { group in
             for candidate in candidates {
                 group.addTask {
                     let running = await engine.isRunning(candidate.physicalName)
@@ -1078,14 +853,14 @@ public actor ContainerManager {
                         exists = await engine.containerExists(candidate.physicalName)
                     }
                     guard exists else { return nil }
-                    return MaterializedContainerEntry(
+                    return WorkspaceInventoryEntry(
                         logicalName: candidate.logicalName,
                         physicalName: candidate.physicalName,
                         running: running)
                 }
             }
 
-            var entries: [MaterializedContainerEntry] = []
+            var entries: [WorkspaceInventoryEntry] = []
             for await entry in group {
                 if let entry { entries.append(entry) }
             }
@@ -1107,11 +882,11 @@ public actor ContainerManager {
     /// distinction in UI state.
     public func controlContainerUsages(
         of logicalNames: Set<String>? = nil
-    ) async -> [String: ContainerResourceSample] {
+    ) async -> [String: WorkspaceUsageSample] {
         let engine = self.engine
-        let names = logicalNames.map { Array($0).sorted() } ?? Self.allSharedControlContainerNames
+        let names = logicalNames.map { Array($0).sorted() } ?? naming.allSharedControls
         let targets = names.map { ($0, physical($0)) }
-        return await withTaskGroup(of: (String, ContainerResourceSample?).self) { group in
+        return await withTaskGroup(of: (String, WorkspaceUsageSample?).self) { group in
             for (logicalName, physicalName) in targets {
                 group.addTask {
                     let sample = await withCancellingTimeout(Self.controlUsagePerContainerDeadlineSeconds) {
@@ -1121,7 +896,7 @@ public actor ContainerManager {
                 }
             }
 
-            var out: [String: ContainerResourceSample] = [:]
+            var out: [String: WorkspaceUsageSample] = [:]
             for await (name, sample) in group {
                 if let sample { out[name] = sample }
             }
@@ -1133,21 +908,22 @@ public actor ContainerManager {
     /// the Control panel's progress bar and the chat's delay hint. One engine backs every container,
     /// so this is a single, cheap read (no I/O); `nil` whenever everything is cached and nothing is
     /// downloading.
-    public func controlDownloadProgress() async -> ContainerDownloadProgress? {
+    public func controlDownloadProgress() async -> WorkspaceDownloadProgress? {
         await engine.currentDownloadProgress()
     }
 
     /// Post-mortem for an agent that exited 137/SIGKILL in container `name`: was the container
     /// itself taken down, did the kernel OOM-kill, or was it killed while healthy? Forwards to the
-    /// runtime; pure lookup, no lifecycle effect. Best-effort.
-    public func diagnoseContainerKill(name: String) async -> ContainerKillDiagnosis {
+    /// runtime; pure lookup, no lifecycle effect. Best-effort. (The app reads it in its own shape
+    /// through `diagnoseContainerKill(name:)`, ContainerManager+Product.swift.)
+    public func diagnoseExit(name: String) async -> WorkspaceExitDiagnosis {
         await engine.diagnoseKill(name: physical(name))
     }
 
     /// End-to-end probe of the container's control plane (loopback bridge → relayed socket → host
     /// approval server), run from inside the guest. Pure lookup, no lifecycle effect. Used by the
     /// spawn-stall watchdog to identify which hop is dead instead of guessing.
-    public func probeControlPlane(name: String) async -> ContainerEngine.ControlPlaneProbe {
+    public func probeControlPlane(name: String) async -> WorkspaceControlPlaneProbe {
         await engine.probeControlPlane(name: physical(name))
     }
 
@@ -1172,7 +948,8 @@ public actor ContainerManager {
     private func startSpawnTimeoutObservationIfNeeded() async {
         guard !observingSpawnTimeouts else { return }
         observingSpawnTimeouts = true
-        let stream = await SpawnAttemptPhaseTimeoutEvents.shared.stream()
+        guard let spawnTimeouts else { return }
+        let stream = await spawnTimeouts.spawnTimeouts()
         Task { [weak self] in
             for await event in stream {
                 await self?.recordSpawnTimeout(event)
@@ -1180,16 +957,16 @@ public actor ContainerManager {
         }
     }
 
+    /// The engine's independent recovery lane, when it has one (the Apple-containerization engine
+    /// does; the wslc engine does not, and the quorum never fires for it).
+    private var emergencyLane: (any ContainerEmergencyLane)? { engine as? any ContainerEmergencyLane }
+
     private func emergencyGeneration(for logicalName: String) async -> ContainerEmergencyGeneration? {
-        #if canImport(Containerization)
-        guard let engine = engine as? ContainerEngine else { return nil }
+        guard let engine = emergencyLane else { return nil }
         return engine.emergencyGeneration(name: physical(logicalName))
-        #else
-        return nil
-        #endif
     }
 
-    private func recordSpawnTimeout(_ event: SpawnAttemptPhaseTimeoutEvent) async {
+    private func recordSpawnTimeout(_ event: ContainerSpawnTimeoutEvent) async {
         guard let reportedGeneration = event.generation,
               let generation = await emergencyGeneration(for: event.containerName),
               generation.generation == reportedGeneration
@@ -1206,7 +983,7 @@ public actor ContainerManager {
         state.spawnTimeouts[event.attemptID] = event.occurredAt
         interimQuorum[key] = state
         containerHealthLog.error(
-            "quorum spawn_timeout container=\(event.containerName, privacy: .public) generation=\(reportedGeneration, privacy: .public) attempt=\(event.attemptID.uuidString, privacy: .public) phase=\(event.phase.rawValue, privacy: .public) distinct_attempts=\(state.spawnTimeouts.count, privacy: .public)")
+            "quorum spawn_timeout container=\(event.containerName, privacy: .public) generation=\(reportedGeneration, privacy: .public) attempt=\(event.attemptID.uuidString, privacy: .public) phase=\(event.phase, privacy: .public) distinct_attempts=\(state.spawnTimeouts.count, privacy: .public)")
         await evaluateInterimQuorum(for: key, quorumObservedAt: event.occurredAt)
         startFreshChannelProbe(for: key)
     }
@@ -1215,8 +992,7 @@ public actor ContainerManager {
         guard !retiringGenerations.contains(key), freshProbeInFlight.insert(key).inserted else {
             return
         }
-        #if canImport(Containerization)
-        guard let engine = engine as? ContainerEngine else {
+        guard let engine = emergencyLane else {
             freshProbeInFlight.remove(key)
             return
         }
@@ -1247,9 +1023,6 @@ public actor ContainerManager {
             }
             await self?.finishFreshChannelProbe(for: key)
         }
-        #else
-        freshProbeInFlight.remove(key)
-        #endif
     }
 
     private func recordFreshChannelPingSuccess(for key: GenerationKey, attempt: Int) {
@@ -1319,8 +1092,7 @@ public actor ContainerManager {
             "quorum replacement decided container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) attached_sessions=\(runs.count, privacy: .public) ping_failures=\(refreshed.consecutivePingFailures, privacy: .public) spawn_timeouts=\(refreshed.spawnTimeouts.count, privacy: .public)")
 
         let physicalName = physical(key.containerName)
-        #if canImport(Containerization)
-        guard let containerEngine = engine as? ContainerEngine else {
+        guard let containerEngine = emergencyLane else {
             replacementInFlight.remove(key)
             admissionFrozen[key.containerName] = nil
             return
@@ -1380,10 +1152,6 @@ public actor ContainerManager {
             await self?.finishEmergencyReplacement(for: key, requested: requested, restarted: restarted)
         }
         pendingLifecycle[key.containerName] = task
-        #else
-        replacementInFlight.remove(key)
-        admissionFrozen[key.containerName] = nil
-        #endif
     }
 
     private func finishEmergencyReplacement(
@@ -1536,22 +1304,12 @@ public actor ContainerManager {
     /// clones (so they rebuild fresh on next use, picking up the current bind-mount paths) and image
     /// caches superseded by a bundled-image bump.
     public func reconcile(activeSessions: [SessionID]) async {
-        let keep = Set(activeSessions.map { Self.containerName(for: $0) })
+        let keep = Set(activeSessions.map { naming.sessionContainer(for: $0) })
         // No `keepPrefixes` here on purpose: a fresh process has no live guests, so the scratch
         // boxes are pure disk and their owners can recreate them on demand. Launch is the one moment
         // we can reclaim them without risking a box a running agent still expects.
-        await engine.reconcileDisk(keepNames: keep, keepPrefixes: [])
+        await engine.reconcileDisk(keep: WorkspaceKeepSet(names: keep))
         agentContainerSpecs.removeAll()
-    }
-
-    /// Drop cached sandbox images that neither the default nor any project in `projectImages` uses
-    /// and that no container has started from recently (``ContainerEngine/pruneUnusedImages``).
-    /// The default image is always kept, whatever the caller passes.
-    @discardableResult
-    public func pruneUnusedImages(projectImages: Set<String>) async -> Int {
-        guard let engine = engine as? ContainerEngine else { return 0 }
-        return await engine.pruneUnusedImages(
-            keeping: projectImages.union([ProjectSandbox.defaultImage]))
     }
 
     /// Periodic in-session disk reclamation — the running-app counterpart to the launch-time
@@ -1566,15 +1324,15 @@ public actor ContainerManager {
     /// the Settings "Never" choice and keeps every scratch box its chat still owns.
     ///
     /// Busy and background-wait-pinned containers are kept regardless of their chat's state, and the
-    /// engine independently refuses to delete anything live (``SandboxEngine/reconcileDisk``), so a
+    /// engine independently refuses to delete anything live (``WorkspaceEngine/reconcileDisk(keep:)``), so a
     /// wrong keep-list here can waste a rebuild but can never corrupt a running guest.
     public func reclaimIdleClones(
         keepSessions: [SessionID], scratchIdleRetention: TimeInterval?
     ) async {
-        let keepPrefixes = Set(keepSessions.map { Self.agentContainerPrefix(for: $0) })
+        let keepPrefixes = Set(keepSessions.map { naming.scratchPrefix(for: $0) })
         let cutoff = scratchIdleRetention.map { Date().addingTimeInterval(-$0) }
         let scratch = physicalNames.keys
-            .filter { $0.hasPrefix(Self.agentContainerNamePrefix) }.sorted()
+            .filter { $0.hasPrefix(naming.scratchNamePrefix) }.sorted()
         for name in scratch {
             guard (active[name] ?? 0) == 0, !pinned.contains(name) else { continue }
             let ownerKept = keepPrefixes.contains(where: name.hasPrefix)
@@ -1583,18 +1341,20 @@ public actor ContainerManager {
             await removeAgentContainer(name: name)
         }
 
-        var keepNames = Set(keepSessions.map { physical(Self.containerName(for: $0)) })
+        var keepNames = Set(keepSessions.map { physical(naming.sessionContainer(for: $0)) })
         // The shared control boxes are ref-counted across every control chat and rebuilt only on an
         // explicit "recreate" — unlike at launch, dropping one here would yank it out from under
         // whatever chats are using it.
-        keepNames.formUnion(Self.allSharedControlContainerNames.map { physical($0) })
+        keepNames.formUnion(naming.allSharedControls.map { physical($0) })
         keepNames.formUnion(active.filter { $0.value > 0 }.keys.map { physical($0) })
         keepNames.formUnion(pinned.map { physical($0) })
         await engine.reconcileDisk(
-            keepNames: keepNames,
-            // Scratch clones a *kept* chat owns but this process has no record of — created before
-            // the last restart. They're not in `physicalNames`, so nothing above can name them.
-            keepPrefixes: keepPrefixes)
+            keep: WorkspaceKeepSet(
+                names: keepNames,
+                // Scratch clones a *kept* chat owns but this process has no record of — created
+                // before the last restart. They're not in `physicalNames`, so nothing above can
+                // name them.
+                prefixes: keepPrefixes))
     }
 
     /// Force a fresh shared Nucleic Control sandbox: stop and remove the shared container and
@@ -1603,14 +1363,14 @@ public actor ContainerManager {
     /// — it's a deliberate "rebuild now" from Settings; a control session mid-turn will have its
     /// container yanked and must retry. Returns once teardown + image delete complete.
     public func recreateShared() async {
-        for name in Self.allSharedControlContainerNames {
+        for name in naming.allSharedControls {
             cancelIdleTimer(name)
             active[name] = nil
             idleTimeouts[name] = nil
             await engine.remove(name: physical(name))
             physicalNames[name] = nil  // force a fresh random name on the next creation
-            cloudflaredInstalled.remove(name)
-            await onSharedContainerRemoved?(name)  // release the container-scoped approval server + socket
+            readySteps[name] = nil
+            await delegate?.sharedWorkspaceRemoved(name)  // the app releases the container-scoped approval server + socket
         }
         await engine.removeDefaultRootfs()
     }
@@ -1623,7 +1383,7 @@ public actor ContainerManager {
     /// yanked — the user can retry once it's idle. Re-arms nothing; the next turn's `ensureRunning`
     /// takes over the idle bookkeeping.
     public func restartShared() async {
-        for name in Self.allSharedControlContainerNames {
+        for name in naming.allSharedControls {
             guard (active[name] ?? 0) == 0 else { continue }
             cancelIdleTimer(name)
             let engine = self.engine
@@ -1636,60 +1396,28 @@ public actor ContainerManager {
         }
     }
 
-    /// Refresh the npm-based agent CLIs (Codex + Claude Code) **in place** inside every running
-    /// shared control container — the "Check for updates" action. Runs `npm install -g …@latest`
-    /// as root so a new Codex/Claude Code release (and the models it unlocks) is available
-    /// immediately, without a full image re-pull or an app update. Only touches containers that are
-    /// currently live — an in-place upgrade only makes sense against a running guest; a stopped one
-    /// gets the fresh CLI the next time its rootfs is (re-)created from a rebuilt image. Grok is
-    /// installed via its own curl installer into a root-only tree and isn't refreshed here; it rides
-    /// image re-creation. Best-effort per container; returns a per-container summary. The busy
-    /// ref-count is bumped for the duration so the idle timer can't stop a container mid-update.
-    public func updateAgentCLIs() async -> [AgentCLIUpdateResult] {
-        // Root env with a full PATH (npm lives at /usr/local/bin) and the update-notifier silenced.
-        let env = [
-            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-            "HOME": "/root",
-            "NO_UPDATE_NOTIFIER": "1",
-        ]
-        var results: [AgentCLIUpdateResult] = []
-        for name in Self.allSharedControlContainerNames {
-            let phys = physical(name)
-            guard await engine.isRunning(phys) else { continue }
-            let label = Self.controlTypeLabel(forLogical: name)
+    /// Hold a **live** container busy for a maintenance action run against it from outside this
+    /// actor (the app's in-place agent-CLI update): returns its physical name with the idle timer
+    /// cancelled and the busy ref-count bumped, or `nil` (and no effect) when it isn't running. Pair
+    /// with ``endMaintenance(_:)``, which re-arms the idle timer like a finished turn.
+    func beginMaintenance(_ name: String) async -> String? {
+        let phys = physical(name)
+        guard await engine.isRunning(phys) else { return nil }
+        cancelIdleTimer(name)
+        active[name, default: 0] += 1
+        return phys
+    }
 
-            cancelIdleTimer(name)
-            active[name, default: 0] += 1
-            let install = await engine.runCapturing(
-                name: phys,
-                argv: ["npm", "install", "-g", "@openai/codex@latest", "@anthropic-ai/claude-code@latest"],
-                env: env, uid: 0, gid: 0)
-            if let install, install.exitCode == 0 {
-                // Report the resulting versions (best-effort — a missing `--version` doesn't fail it).
-                let ver = await engine.runCapturing(
-                    name: phys,
-                    argv: ["sh", "-c", "codex --version 2>/dev/null; claude --version 2>/dev/null"],
-                    env: env, uid: 0, gid: 0)
-                let detail = ver?.output.trimmingCharacters(in: .whitespacesAndNewlines)
-                results.append(AgentCLIUpdateResult(
-                    container: label, success: true,
-                    detail: (detail?.isEmpty == false) ? detail! : "Updated"))
-            } else {
-                results.append(AgentCLIUpdateResult(
-                    container: label, success: false,
-                    detail: install?.output.trimmingCharacters(in: .whitespacesAndNewlines)
-                        ?? "Container not running"))
-            }
-            finishBookkeeping(name)
-        }
-        return results
+    /// End a ``beginMaintenance(_:)`` hold.
+    func endMaintenance(_ name: String) {
+        finishBookkeeping(name)
     }
 
     /// Whether the registry serves a newer sandbox base image than the one currently unpacked (the
     /// asset auto-update check), compared cheaply by manifest digest. Forwards to the engine; no
     /// lifecycle effect and never re-pulls — the caller applies an available update via
     /// ``recreateShared``.
-    public func checkImageUpdate() async -> ImageUpdateStatus {
+    public func checkImageUpdate() async -> WorkspaceImageUpdateStatus {
         await engine.checkDefaultImageUpdate()
     }
 
@@ -1720,7 +1448,7 @@ public actor ContainerManager {
         cancelIdleTimer(name)
         // Pinned for a background wait — suppress idle-stop entirely until released.
         guard !pinned.contains(name) else { return }
-        let timeout = idleTimeouts[name] ?? TimeInterval(ProjectSandbox.defaultIdleTimeoutSeconds)
+        let timeout = idleTimeouts[name] ?? policySource().lifecycle.defaultIdleTimeout
         idleTimers[name] = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
             guard !Task.isCancelled else { return }

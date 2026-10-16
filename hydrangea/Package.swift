@@ -37,21 +37,32 @@ let protocolTarget: Target = .target(
         .product(
             name: "Crypto", package: "swift-crypto",
             condition: .when(platforms: [.linux, .windows])),
+        // SwiftPM/swiftbuild narrows a package product dependency to the platforms of the *narrowest*
+        // declaration anywhere in the package, so a condition here is package-wide. NIOCore,
+        // NIOPosix and NIOHTTP1 also back `HydrangeaPluginKit`'s control-socket listener, which the
+        // macOS app links; with only [.linux, .windows] here the kit loses all three on macOS
+        // ("unable to resolve module dependency 'NIOCore'"). Keep `.macOS` on these three, and do
+        // not narrow them again. NIOFoundationCompat gets `.macOS` too: with NIOCore resolvable on
+        // macOS, `NIOClientFrameChannel` (gated by `canImport(NIOCore/NIOFoundationCompat/NIOPosix)`,
+        // which SwiftPM's shared module directory can satisfy without a link dependency) compiles
+        // and calls `ByteBuffer.readData`, so an executable that links HydrangeaProtocol without
+        // NucleicCore (nucleic-smoke, nucleic-punch-harness) needs the library on its link line.
+        // iOS stays out: none of these conditions name it.
         .product(
             name: "NIOCore", package: "swift-nio",
-            condition: .when(platforms: [.linux, .windows])),
+            condition: .when(platforms: [.macOS, .linux, .windows])),
         .product(
             name: "NIOPosix", package: "swift-nio",
-            condition: .when(platforms: [.linux, .windows])),
+            condition: .when(platforms: [.macOS, .linux, .windows])),
         .product(
             name: "NIOHTTP1", package: "swift-nio",
-            condition: .when(platforms: [.linux, .windows])),
+            condition: .when(platforms: [.macOS, .linux, .windows])),
         .product(
             name: "NIOWebSocket", package: "swift-nio",
             condition: .when(platforms: [.linux, .windows])),
         .product(
             name: "NIOFoundationCompat", package: "swift-nio",
-            condition: .when(platforms: [.linux, .windows])),
+            condition: .when(platforms: [.macOS, .linux, .windows])),
         .product(
             name: "NIOSSL", package: "swift-nio-ssl",
             condition: .when(platforms: [.linux, .windows])),
@@ -81,6 +92,14 @@ let hydrangeaMeshTarget: Target = .target(
         "HydrangeaProtocol", "HydrangeaTailnet", "HydrangeaTransfer", "HydrangeaCore",
         // `CastTip` and `WireSessionSummary` are Continuity's; SyncHostBridge names both.
         "HydrangeaContinuity",
+        // The LAN listener and dialer on platforms without Network.framework (NIOLANTransport).
+        // Same platform set as HydrangeaProtocol's declaration, so nothing narrows package-wide.
+        .product(
+            name: "NIOCore", package: "swift-nio",
+            condition: .when(platforms: [.macOS, .linux, .windows])),
+        .product(
+            name: "NIOPosix", package: "swift-nio",
+            condition: .when(platforms: [.macOS, .linux, .windows])),
     ],
     // LANListener.channelPreferredPort and the tailnet node name read the channel define.
     swiftSettings: [.define(channelDefine)])
@@ -102,6 +121,13 @@ let hydrangeaContinuityTarget: Target = .target(
     name: "HydrangeaContinuity",
     dependencies: ["HydrangeaProtocol"])
 
+// Live project convergence (docs/HYDRANGEA_CONVERGENCE_B5_PLAN.md §2.1): the follower's git rules
+// and, from wave 2, the lane capturer and applier. Its own target rather than Continuity because
+// it needs HydrangeaCore (git, the chunker, sealing), which must not reach under the mesh.
+let hydrangeaConvergenceTarget: Target = .target(
+    name: "HydrangeaConvergence",
+    dependencies: ["HydrangeaProtocol", "HydrangeaCore"])
+
 let hydrangeaNodeTarget: Target = .target(
     name: "HydrangeaNode",
     dependencies: [
@@ -112,7 +138,18 @@ let hydrangeaNodeTarget: Target = .target(
         "HydrangeaContinuity",
         "HydrangeaTransfer",
         "HydrangeaMirror",
+        "HydrangeaConvergence",
+        "HydrangeaTrace",
+        // C5 decision 9: the lease service uses the workspace model itself (Foundation-only).
+        "HydrangeaWorkspaces",
     ])
+
+// The trace model's pure logic (hydrangea/docs/HYDRANGEA_TRACE_C3_PLAN.md §1.1): step matching,
+// scopes, coalescing, summaries and the legacy-row converter. Foundation-only by choice, so it
+// tests without a node and is reusable by a headless daemon and by drills.
+let hydrangeaTraceTarget: Target = .target(
+    name: "HydrangeaTrace",
+    dependencies: ["HydrangeaProtocol"])
 
 // The remote transcript projection and its flat render-diff ABI: pure Foundation +
 // HydrangeaProtocol model folding, with no UI framework and no conditional compilation.
@@ -135,7 +172,143 @@ let projectionStoreTarget: Target = .target(
 // a headless daemon and a test can each host it.
 let runtimeTarget: Target = .target(
     name: "HydrangeaRuntime",
+    dependencies: ["HydrangeaProtocol", "HydrangeaWorkspaces"])
+
+// The portable workspace model (hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md §1, platform plan C1):
+// workspace classes, the host profile, specs, exec attribution, local leases, policy, the
+// host-supplied naming/artifacts/guest contract, and the engine protocols. Foundation +
+// HydrangeaProtocol only, so it builds and tests on every platform; HydrangeaRuntime re-exports it.
+// The platform engines (HydrangeaWorkspacesDarwin/Linux/Windows) are separate targets added by their
+// slices. tools/hydrangea-purity gates the brand stem in every HydrangeaWorkspace* directory.
+let workspacesTarget: Target = .target(
+    name: "HydrangeaWorkspaces",
     dependencies: ["HydrangeaProtocol"])
+
+let workspacesTestsTarget: Target = .testTarget(
+    name: "HydrangeaWorkspacesTests",
+    dependencies: ["HydrangeaWorkspaces", "HydrangeaProtocol"])
+
+// The workspace-exec port's adapter (C1 plan §5.1, slice D5): HydrangeaRuntime's
+// HydrangeaWorkspaceExecPort over a host's exec providers (local leases, exec with typed session
+// attribution, the post-mortem) and its endpoint binder. Foundation-only like the two modules it
+// joins; the embedding app and hydrangead both build it.
+let workspaceRuntimeTarget: Target = .target(
+    name: "HydrangeaWorkspaceRuntime",
+    dependencies: ["HydrangeaRuntime", "HydrangeaWorkspaces", "HydrangeaProtocol"])
+
+let workspaceRuntimeTestsTarget: Target = .testTarget(
+    name: "HydrangeaWorkspaceRuntimeTests",
+    dependencies: [
+        "HydrangeaWorkspaceRuntime", "HydrangeaRuntime", "HydrangeaWorkspaces",
+        "HydrangeaProtocol", "HydrangeaTestSupport",
+    ])
+
+// The host-side MDM plane for macOS guests (C1 plan §2.3, slice M1; docs/MACOS_VM_MDM.md in the
+// monorepo): the local CA, the device identity and its hand-rolled PKCS#12, the enrollment profile,
+// the command queue and the check-in protocol. Every product string arrives in a
+// MacOSBaseImageBranding value. Pure Swift + crypto/ASN.1, so it builds and tests on Linux; the one
+// Darwin-only surface (the NWListener + TLS server, MDMServer) is behind `#if canImport(Network)`.
+// Its golden corpus is hydrangea/fixtures/macos-base/v1. `Crypto` is Linux/Windows-only like
+// everywhere else in this package (a product condition is package-wide; Darwin uses CryptoKit).
+let workspacesMDMTarget: Target = .target(
+    name: "HydrangeaWorkspacesMDM",
+    dependencies: [
+        "HydrangeaWorkspaces",
+        .product(name: "X509", package: "swift-certificates"),
+        .product(name: "SwiftASN1", package: "swift-asn1"),
+        .product(
+            name: "Crypto", package: "swift-crypto",
+            condition: .when(platforms: [.linux, .windows])),
+        .product(name: "_CryptoExtras", package: "swift-crypto"),
+    ])
+
+let workspacesMDMTestsTarget: Target = .testTarget(
+    name: "HydrangeaWorkspacesMDMTests",
+    dependencies: [
+        "HydrangeaWorkspacesMDM",
+        "HydrangeaWorkspaces",
+        .product(name: "X509", package: "swift-certificates"),
+        .product(name: "SwiftASN1", package: "swift-asn1"),
+        .product(
+            name: "Crypto", package: "swift-crypto",
+            condition: .when(platforms: [.linux, .windows])),
+        .product(name: "_CryptoExtras", package: "swift-crypto"),
+    ])
+
+// The Linux-host workspace engines (C1 plan §4). Slice L3 is the probe and the no-KVM ladder:
+// /dev/kvm (cloud-hypervisor microVMs, L2), else a hydrangeaOS host kernel whose gate accepts this
+// process as writer (host-kernel engine over crun, K2), else shell-only. Every source is
+// `#if os(Linux)`, so the module is empty on Darwin and Windows. L2's microVM engine is the vendored
+// Containerization's LinuxContainer over a cloud-hypervisor VirtualMachineManager, so the target
+// depends on Containerization on Linux only (the Darwin app links it separately, macOS-conditioned).
+// Its CArchive links the system libarchive, libbz2, liblzma, zlib and libcrypto: a Linux build needs
+// libarchive-dev, libbz2-dev, liblzma-dev, zlib1g-dev and libssl-dev.
+let workspacesLinuxTarget: Target = .target(
+    name: "HydrangeaWorkspacesLinux",
+    dependencies: [
+        "HydrangeaWorkspaces", "HydrangeaProtocol",
+        .product(
+            name: "Containerization", package: "containerization",
+            condition: .when(platforms: [.linux])),
+        .product(
+            name: "ContainerizationOCI", package: "containerization",
+            condition: .when(platforms: [.linux])),
+        .product(
+            name: "ContainerizationExtras", package: "containerization",
+            condition: .when(platforms: [.linux])),
+    ])
+
+let workspacesLinuxTestsTarget: Target = .testTarget(
+    name: "HydrangeaWorkspacesLinuxTests",
+    dependencies: ["HydrangeaWorkspacesLinux", "HydrangeaWorkspaces", "HydrangeaProtocol"])
+
+// The code every agent plugin shares (docs/HYDRANGEA_PLUGINS_A2_PLAN.md, platform plan A2). Plugins and
+// the kit live under `hydrangea/Plugins`, which the monorepo root also uses for a SwiftPM build-tool
+// plugin, so these are ordinary `.target`s with an explicit `path:`; they must never be `.plugin`s.
+// A plugin depends on this kit, `HydrangeaRuntime` and `HydrangeaProtocol`, and on nothing else (no
+// mesh, no node, no Nucleic module); tools/hydrangea-purity scans the directory. Per-backend plugin
+// targets are declared when their first source file lands (P9a–d): SwiftPM rejects an empty target.
+let pluginKitTarget: Target = .target(
+    name: "HydrangeaPluginKit",
+    dependencies: [
+        "HydrangeaRuntime", "HydrangeaProtocol",
+        .product(name: "NIOCore", package: "swift-nio"),
+        .product(name: "NIOPosix", package: "swift-nio"),
+        .product(name: "NIOHTTP1", package: "swift-nio"),
+    ],
+    path: "Plugins/HydrangeaPluginKit")
+
+// The Codex agent plugin (A2 P9a): the app-server and `codex exec` decoders, decision mapping, step
+// boundary and gate-ownership overrides; the two backends follow once their host types leave. Its
+// one dependency beyond the plugin trio is swift-crypto off Apple platforms, for the step boundary's
+// rollout SHA-256 (CryptoKit on Apple), declared with the same condition as the SDK targets above.
+let pluginCodexTarget: Target = .target(
+    name: "HydrangeaPluginCodex",
+    dependencies: [
+        "HydrangeaPluginKit", "HydrangeaRuntime", "HydrangeaProtocol",
+        .product(
+            name: "Crypto", package: "swift-crypto",
+            condition: .when(platforms: [.linux, .windows])),
+    ],
+    path: "Plugins/HydrangeaPluginCodex")
+
+// The ACP agent plugin (A2 P9c): one generic Agent Client Protocol client for the five ACP ids — the
+// `session/update` decoder, the permission-outcome mapping, the handshake and prompt rendering; the
+// backend and the per-agent profiles follow once their host types leave.
+let pluginACPTarget: Target = .target(
+    name: "HydrangeaPluginACP",
+    dependencies: ["HydrangeaPluginKit", "HydrangeaRuntime", "HydrangeaProtocol"],
+    path: "Plugins/HydrangeaPluginACP")
+
+// The Grok Build agent plugin (A2 P9b): the `grok -p` stream decoder, command line, and the per-turn
+// hook and project MCP config writers. Its stream decoder reuses the ACP plugin's tool-call decoding,
+// the one plugin-to-plugin edge (both are plugins, so the purity rule still holds).
+let pluginGrokTarget: Target = .target(
+    name: "HydrangeaPluginGrok",
+    dependencies: [
+        "HydrangeaPluginACP", "HydrangeaPluginKit", "HydrangeaRuntime", "HydrangeaProtocol",
+    ],
+    path: "Plugins/HydrangeaPluginGrok")
 
 // Shared test fixtures — in-memory channels, listeners and dialers, a scriptable host bridge,
 // polling — for the SDK's own test targets and the embedding monorepo's app tests. Test-only: no
@@ -146,6 +319,49 @@ let testSupportTarget: Target = .target(
         "HydrangeaProtocol", "HydrangeaCore", "HydrangeaMesh", "HydrangeaContinuity",
         "HydrangeaRuntime",
     ])
+
+// The platform sources behind HydrangeaHostConditionSource (docs/HYDRANGEA_EVACUATION_B1_PLAN.md
+// §1.3): IOKit and ProcessInfo on macOS, sysfs and procfs on Linux, and an adapter for the
+// Windows broker's pushes. It depends on HydrangeaProtocol only, and HydrangeaNode does not
+// depend on it: the host builds the source and hands it to the node, which never polls the OS.
+let hostSensingTarget: Target = .target(
+    name: "HydrangeaHostSensing",
+    dependencies: ["HydrangeaProtocol"],
+    linkerSettings: [.linkedFramework("IOKit", .when(platforms: [.macOS]))])
+
+let pluginKitTestsTarget: Target = .testTarget(
+    name: "HydrangeaPluginKitTests",
+    dependencies: [
+        "HydrangeaPluginKit", "HydrangeaRuntime", "HydrangeaProtocol", "HydrangeaTestSupport",
+    ],
+    path: "Tests/HydrangeaPluginKitTests")
+
+let pluginCodexTestsTarget: Target = .testTarget(
+    name: "HydrangeaPluginCodexTests",
+    dependencies: [
+        "HydrangeaPluginCodex", "HydrangeaPluginKit", "HydrangeaRuntime", "HydrangeaProtocol",
+        .product(
+            name: "Crypto", package: "swift-crypto",
+            condition: .when(platforms: [.linux, .windows])),
+    ],
+    path: "Tests/HydrangeaPluginCodexTests",
+    // The captured wire transcripts the decoder tests replay, read through #filePath.
+    exclude: ["Fixtures"])
+
+let pluginACPTestsTarget: Target = .testTarget(
+    name: "HydrangeaPluginACPTests",
+    dependencies: ["HydrangeaPluginACP", "HydrangeaPluginKit", "HydrangeaRuntime", "HydrangeaProtocol"],
+    path: "Tests/HydrangeaPluginACPTests",
+    // The captured ACP transcripts the decoder tests replay, read through #filePath.
+    exclude: ["Fixtures"])
+
+let pluginGrokTestsTarget: Target = .testTarget(
+    name: "HydrangeaPluginGrokTests",
+    dependencies: [
+        "HydrangeaPluginGrok", "HydrangeaPluginACP", "HydrangeaPluginKit", "HydrangeaRuntime",
+        "HydrangeaProtocol",
+    ],
+    path: "Tests/HydrangeaPluginGrokTests")
 
 let protocolTestsTarget: Target = .testTarget(
     name: "HydrangeaProtocolTests",
@@ -163,6 +379,13 @@ let hydrangeaContinuityTestsTarget: Target = .testTarget(
     name: "HydrangeaContinuityTests",
     dependencies: ["HydrangeaContinuity", "HydrangeaProtocol", "HydrangeaTestSupport"])
 
+let hydrangeaConvergenceTestsTarget: Target = .testTarget(
+    name: "HydrangeaConvergenceTests",
+    // HostSensing too: its tree-change sources are this target's watchers (B5 S1).
+    dependencies: [
+        "HydrangeaConvergence", "HydrangeaProtocol", "HydrangeaCore", "HydrangeaHostSensing",
+    ])
+
 let hydrangeaMeshTestsTarget: Target = .testTarget(
     name: "HydrangeaMeshTests",
     dependencies: [
@@ -179,8 +402,17 @@ let hydrangeaNodeTestsTarget: Target = .testTarget(
     dependencies: [
         "HydrangeaNode", "HydrangeaProtocol", "HydrangeaCore", "HydrangeaTransfer",
         "HydrangeaMirror",
+        "HydrangeaTrace",
     ],
     exclude: ["Fixtures", "Drills/Scenarios"])
+
+let hydrangeaTraceTestsTarget: Target = .testTarget(
+    name: "HydrangeaTraceTests",
+    dependencies: ["HydrangeaTrace", "HydrangeaProtocol"])
+
+let hostSensingTestsTarget: Target = .testTarget(
+    name: "HydrangeaHostSensingTests",
+    dependencies: ["HydrangeaHostSensing", "HydrangeaProtocol"])
 
 let hydrangeaMirrorTestsTarget: Target = .testTarget(
     name: "HydrangeaMirrorTests",
@@ -198,6 +430,60 @@ let projectionStoreTestsTarget: Target = .testTarget(
     name: "HydrangeaProjectionStoreTests",
     dependencies: ["HydrangeaProjectionStore", "HydrangeaProtocol"])
 
+// The SDK's generic MCP tool-endpoint server (platform plan D1, docs/HYDRANGEA_HYDRANGEAD_D1_PLAN.md):
+// transport (loopback TCP and Unix sockets, token-multiplexed), session binding, bearer tokens, the
+// host-filled tool registry and the approval round-trip; the permission prompt is its only built-in
+// tool. It implements HydrangeaToolEndpointPort and the workspace endpoint binder, and reuses the
+// plugin kit's NIO control-socket listener. Its lease golden is hydrangea/fixtures/tool-endpoint-lease/v1.
+let toolServerTarget: Target = .target(
+    name: "HydrangeaToolServer",
+    dependencies: [
+        "HydrangeaRuntime", "HydrangeaWorkspaces", "HydrangeaProtocol", "HydrangeaPluginKit",
+        .product(name: "NIOCore", package: "swift-nio"),
+    ])
+
+let toolServerTestsTarget: Target = .testTarget(
+    name: "HydrangeaToolServerTests",
+    dependencies: [
+        "HydrangeaToolServer", "HydrangeaPluginKit", "HydrangeaRuntime", "HydrangeaWorkspaces",
+        "HydrangeaProtocol",
+    ])
+
+// The daemon's local control protocol v1 (platform plan D1 slice 2): its CBOR-envelope messages,
+// framing and a Unix-socket client, on HydrangeaProtocol alone so a client links no daemon code.
+// Its corpus is hydrangea/fixtures/hydrangead-control/v1.
+let hydrangeadControlTarget: Target = .target(
+    name: "HydrangeadControl",
+    dependencies: ["HydrangeaProtocol"])
+
+let hydrangeadControlTestsTarget: Target = .testTarget(
+    name: "HydrangeadControlTests",
+    dependencies: ["HydrangeadControl", "HydrangeaProtocol"])
+
+// hydrangead's testable core (platform plan D1): its WorkspaceHost, runtime host, plugin registry,
+// headless node delegates, the --check report and the local control socket. Linux first: the
+// ladder probe is HydrangeaWorkspacesLinux, an empty module elsewhere.
+let hydrangeadCoreTarget: Target = .target(
+    name: "HydrangeadCore",
+    dependencies: [
+        "HydrangeaToolServer", "HydrangeaWorkspaceRuntime", "HydrangeaWorkspacesLinux",
+        "HydrangeaWorkspaces", "HydrangeaRuntime", "HydrangeaNode", "HydrangeaCore",
+        "HydrangeaContinuity", "HydrangeaPluginKit", "HydrangeaProtocol", "HydrangeadControl",
+    ])
+
+let hydrangeadCoreTestsTarget: Target = .testTarget(
+    name: "HydrangeadCoreTests",
+    dependencies: [
+        "HydrangeadCore", "HydrangeaToolServer", "HydrangeaWorkspaceRuntime",
+        "HydrangeaWorkspacesLinux", "HydrangeaWorkspaces", "HydrangeaRuntime", "HydrangeaProtocol",
+        "HydrangeadControl",
+    ])
+
+// The daemon executable: argument parsing over HydrangeadCore.
+let hydrangeadTarget: Target = .executableTarget(
+    name: "hydrangead",
+    dependencies: ["HydrangeadCore", "HydrangeadControl"])
+
 let allProducts: [Product] = [
     .library(name: "HydrangeaProtocol", targets: ["HydrangeaProtocol"]),
     .library(name: "HydrangeaTailnet", targets: ["HydrangeaTailnet"]),
@@ -205,11 +491,26 @@ let allProducts: [Product] = [
     .library(name: "HydrangeaCore", targets: ["HydrangeaCore"]),
     .library(name: "HydrangeaMirror", targets: ["HydrangeaMirror"]),
     .library(name: "HydrangeaContinuity", targets: ["HydrangeaContinuity"]),
+    .library(name: "HydrangeaConvergence", targets: ["HydrangeaConvergence"]),
     .library(name: "HydrangeaTransfer", targets: ["HydrangeaTransfer"]),
     .library(name: "HydrangeaNode", targets: ["HydrangeaNode"]),
+    .library(name: "HydrangeaTrace", targets: ["HydrangeaTrace"]),
     .library(name: "HydrangeaRemoteProjection", targets: ["HydrangeaRemoteProjection"]),
     .library(name: "HydrangeaProjectionStore", targets: ["HydrangeaProjectionStore"]),
     .library(name: "HydrangeaRuntime", targets: ["HydrangeaRuntime"]),
+    .library(name: "HydrangeaWorkspaces", targets: ["HydrangeaWorkspaces"]),
+    .library(name: "HydrangeaWorkspaceRuntime", targets: ["HydrangeaWorkspaceRuntime"]),
+    .library(name: "HydrangeaWorkspacesMDM", targets: ["HydrangeaWorkspacesMDM"]),
+    .library(name: "HydrangeaWorkspacesLinux", targets: ["HydrangeaWorkspacesLinux"]),
+    .library(name: "HydrangeaPluginKit", targets: ["HydrangeaPluginKit"]),
+    .library(name: "HydrangeaPluginCodex", targets: ["HydrangeaPluginCodex"]),
+    .library(name: "HydrangeaPluginACP", targets: ["HydrangeaPluginACP"]),
+    .library(name: "HydrangeaPluginGrok", targets: ["HydrangeaPluginGrok"]),
+    .library(name: "HydrangeaHostSensing", targets: ["HydrangeaHostSensing"]),
+    .library(name: "HydrangeaToolServer", targets: ["HydrangeaToolServer"]),
+    .library(name: "HydrangeadCore", targets: ["HydrangeadCore"]),
+    .library(name: "HydrangeadControl", targets: ["HydrangeadControl"]),
+    .executable(name: "hydrangead", targets: ["hydrangead"]),
     // Test-only fixtures (see `testSupportTarget`); never linked by a production target.
     .library(name: "HydrangeaTestSupport", targets: ["HydrangeaTestSupport"]),
 ]
@@ -222,21 +523,50 @@ let allTargets: [Target] = [
     hydrangeaCoreTarget,
     hydrangeaMirrorTarget,
     hydrangeaContinuityTarget,
+    hydrangeaConvergenceTarget,
     hydrangeaNodeTarget,
+    hydrangeaTraceTarget,
     remoteProjectionTarget,
     projectionStoreTarget,
     runtimeTarget,
+    workspacesTarget,
+    workspaceRuntimeTarget,
+    workspacesMDMTarget,
+    workspacesLinuxTarget,
+    pluginKitTarget,
+    pluginCodexTarget,
+    pluginACPTarget,
+    pluginGrokTarget,
+    hostSensingTarget,
     testSupportTarget,
     protocolTestsTarget,
     hydrangeaTestsTarget,
     hydrangeaContinuityTestsTarget,
+    hydrangeaConvergenceTestsTarget,
     hydrangeaMeshTestsTarget,
     hydrangeaNodeTestsTarget,
+    hydrangeaTraceTestsTarget,
     hydrangeaMirrorTestsTarget,
     hydrangeaTransferTestsTarget,
     remoteProjectionTestsTarget,
     projectionStoreTestsTarget,
     runtimeTestsTarget,
+    workspacesTestsTarget,
+    workspaceRuntimeTestsTarget,
+    workspacesMDMTestsTarget,
+    workspacesLinuxTestsTarget,
+    pluginKitTestsTarget,
+    pluginCodexTestsTarget,
+    pluginACPTestsTarget,
+    pluginGrokTestsTarget,
+    hostSensingTestsTarget,
+    toolServerTarget,
+    toolServerTestsTarget,
+    hydrangeadCoreTarget,
+    hydrangeadCoreTestsTarget,
+    hydrangeadTarget,
+    hydrangeadControlTarget,
+    hydrangeadControlTestsTarget,
 ] + (tailscaleKitAvailable
     ? [.binaryTarget(
         name: "TailscaleKit",
@@ -251,10 +581,18 @@ let package = Package(
         : allProducts,
     dependencies: [
         .package(url: "https://github.com/apple/swift-crypto.git", from: "3.0.0"),
+        // X.509 issuance and the DER layer under HydrangeaWorkspacesMDM; the monorepo pins the same.
+        .package(url: "https://github.com/apple/swift-certificates.git", from: "1.19.0"),
+        .package(url: "https://github.com/apple/swift-asn1.git", from: "1.7.0"),
         .package(url: "https://github.com/apple/swift-nio.git", from: "2.101.3"),
         .package(
             url: "https://github.com/Joannis/swift-nio-ssl.git",
             revision: "bc3bd90098701c6c1d7aa6275b6911860fe9d439"),
+        // The vendored Containerization (third_party/containerization/PATCHES.md), for the Linux
+        // microVM engine (HydrangeaWorkspacesLinux, Linux-conditioned). It reaches the upstream
+        // swift-nio-ssl URL, so SwiftPM warns "Conflicting identity for swift-nio-ssl"; the fork
+        // above wins, as in the monorepo root.
+        .package(path: "third_party/containerization"),
     ],
     targets: protocolOnly ? [protocolTarget, protocolTestsTarget] : allTargets
 )

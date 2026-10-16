@@ -298,7 +298,7 @@ import HydrangeaTransfer
 
     @Test func theBlackoutScenarioDropsThePeersAndBringsThemBackWithNoTakeover() async throws {
         let scenario = try HydrangeaDrillScenarioLibrary.load("blackout-reconnect")
-        for policy: (any DrillFailoverPolicy)? in [nil, DrillConfirmedGoneElectionPolicy()] {
+        for policy: (any DrillFailoverPolicy)? in [nil] {
             let report = try await HydrangeaDrillNodeRunner.run(
                 scenario, options: DrillRunOptions(policy: policy))
             #expect(report.safetyHolds, "\(report.results(.safety))")
@@ -312,9 +312,7 @@ import HydrangeaTransfer
                     || $0.kind == HydrangeaDrillEventKind.ownerConfirmedGone.rawValue
             })
             #expect(report.events.contains { $0.role == "subject" && $0.kind == "returned" })
-            if policy != nil {
-                #expect(report.results.allSatisfy { $0.outcome.isPass })
-            }
+            #expect(report.results.allSatisfy { $0.outcome.isPass })
         }
     }
 
@@ -322,14 +320,12 @@ import HydrangeaTransfer
     func aCutScenarioArmsTheFaultAndTheSessionsStayWithOneOwner(name: String) async throws {
         let report = try await HydrangeaDrillNodeRunner.run(
             HydrangeaDrillScenarioLibrary.load(name),
-            options: DrillRunOptions(policy: DrillConfirmedGoneElectionPolicy()))
+            options: DrillRunOptions())
         #expect(report.safetyHolds, "\(report.results(.safety))")
         #expect(report.events.contains { $0.kind == "cutAt" && $0.detail == "node fault point armed" })
-        // The runner has no 2PC to cut; the move itself is the evacuation capability. Host
-        // conditions it has since B1.
-        #expect(report.results(.liveness).allSatisfy {
-            $0.outcome == .pending(missing: [.evacuation])
-        })
+        // The runner's `.evacuate` step is a real node sweep, so `manualEvacuation` and host
+        // conditions are both available and the started expectation runs.
+        #expect(report.results(.liveness).allSatisfy { $0.outcome.isPass })
     }
 
     @Test func aNodeWithoutDrillsHandsTheEngineItsOwnPersistence() async throws {

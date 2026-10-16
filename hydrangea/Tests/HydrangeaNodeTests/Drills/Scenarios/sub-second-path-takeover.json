@@ -1,21 +1,22 @@
 {
-  "durationSeconds" : 10,
+  "durationSeconds" : 15,
   "expectations" : {
     "liveness" : [
       {
         "kind" : "promoted",
-        "note" : "Sub-second detection, millisecond promotion.",
+        "note" : "Sub-second detection; the relay still holds the crashed host's socket, so the second-path confirmation falls back to the 3 s standby debounce (B6).",
         "requires" : [
           "automaticFailover",
           "subSecondDetection"
         ],
         "role" : "refuge-1",
-        "withinSeconds" : 1
+        "withinSeconds" : 4
       },
       {
         "kind" : "stepsDown",
         "requires" : [
-          "automaticFailover"
+          "automaticFailover",
+          "subSecondDetection"
         ],
         "role" : "subject"
       }
@@ -60,7 +61,7 @@
     ],
     "subject" : "subject"
   },
-  "summary" : "The subject crashes while its standby holds a qualifying wired path, both on AC. The standby detects the death and is promoted within the low-latency tier's one-second budget; the subject relaunches and steps down.",
+  "summary" : "The subject crashes while its standby holds a qualifying wired path, both on AC. The standby sees the silence within 300 ms; the relay, which keeps a dead host's socket until its ping timeout, cannot confirm it inside the 1 s confirmation window, so the standby waits out the general tier's 3 s standby debounce on the silent path and is promoted about 3.3 s after the crash (B6, owner decision 2026-10-14); the subject relaunches and steps down.",
   "timeScale" : 1,
   "timeline" : [
     {
@@ -90,11 +91,11 @@
       "at" : 5,
       "wait" : {
         "event" : "ownerChanged",
-        "timeoutSeconds" : 1
+        "timeoutSeconds" : 4
       }
     },
     {
-      "at" : 8,
+      "at" : 12,
       "fault" : {
         "kind" : "relaunch",
         "role" : "subject"

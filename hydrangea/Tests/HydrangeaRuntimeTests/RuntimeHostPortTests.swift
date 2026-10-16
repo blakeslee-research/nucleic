@@ -131,6 +131,30 @@ import Testing
         #expect(await endpoint.skipped.count == 1)
     }
 
+    /// A host that holds nothing per session (the fake) takes the port's defaults for the A2 control
+    /// requirements: no server handle, nothing armed, nothing to stop, and the calls are harmless.
+    @Test func sessionControlsDefaultToNothingHeld() async throws {
+        let host = FakeRuntimeHost()
+        let port = host.toolEndpoint
+        let lease = try await port.lease(
+            ToolEndpointRequest(
+                sessionID: session, backend: .codex, placement: .host, grants: PlatformToolGrants(),
+                extensions: RunExtensions()),
+            callbacks: ToolEndpointCallbacks())
+        #expect(await port.leasedServer(lease) == nil)
+        await port.noteHostShellSocket(lease, path: "/tmp/shell.sock")
+        await port.noteStopRequested(session: session)
+        await port.interruptProcesses(session: session)
+        await port.resolveProcessStall(session: session, stallID: "s", kill: true)
+        #expect(await port.stopArmedMonitors(session: session).isEmpty)
+        #expect(await !port.hasArmedMonitors(session: session))
+        #expect(await !port.hasMonitorSink(session: session))
+        await port.endSession(session)
+        // The lease is untouched by the session calls; only `release` ends it.
+        #expect(await host.endpoint.active.count == 1)
+        await port.release(lease)
+    }
+
     @Test func grantsMirrorTheSpec() {
         let run = RunSpec(
             sessionID: session, worktree: "/wt", prompt: AgentInput(text: "x"),
@@ -161,7 +185,7 @@ import Testing
         let host = FakeRuntimeHost()
         let spec = ContainerSpec(
             name: "c", image: "i", mounts: [], workdir: "/wt", env: [:], idleTimeout: 1,
-            claudeHomeStaging: "/s", claudeHomeWritable: "/w")
+            agentHomeStaging: "/s", agentHomeWritable: "/w")
         let workspace = try await host.workspaces.prepare(.container(spec), session: session, endpoint: nil)
         #expect(workspace.containerName == "c")
         let lost = ReportBox()
@@ -180,6 +204,36 @@ import Testing
         #expect(await handle.wait() == 0)
         await host.workspaces.release(workspace, attachment: attachment)
         #expect(await host.workspaceExec.released == [attachment])
+    }
+
+    @Test func vmPlacementIsAdditiveAndPreparesWithoutAContainerName() async throws {
+        let host = FakeRuntimeHost()
+        let vm = VMSpec(
+            name: "guest", guestOS: .linux, cpus: 2, memoryGiB: 4, workdir: "/home/agent",
+            idleTimeout: 60, guestUser: "agent")
+        #expect(WorkspacePlacement.vm(vm) == .vm(vm))
+        #expect(WorkspacePlacement.vm(vm) != .host)
+        let workspace = try await host.workspaces.prepare(.vm(vm), session: session, endpoint: nil)
+        #expect(workspace.placement == .vm(vm))
+        #expect(workspace.workdir == "/home/agent")
+        #expect(workspace.containerName == nil)
+        #expect(await host.workspaceExec.prepared.last?.1 == .vm(vm))
+    }
+
+    @Test func leaseIDsDefaultToNilAndTakePartInEquality() {
+        let id = UUID()
+        let bare = PreparedWorkspace(placement: .host, workdir: "/")
+        #expect(bare.leaseID == nil)
+        let leased = PreparedWorkspace(placement: .host, workdir: "/", leaseID: id)
+        #expect(leased.leaseID == id)
+        #expect(leased != bare)
+
+        let attachment = WorkspaceRunAttachment(id: "a")
+        #expect(attachment.leaseID == nil)
+        let correlated = WorkspaceRunAttachment(id: "a", leaseID: id)
+        #expect(correlated.leaseID == id)
+        #expect(correlated != attachment)
+        #expect(Set([attachment, correlated]).count == 2)
     }
 
     @Test func credentialsAreKeyedByTheSDKVocabulary() async throws {
@@ -204,6 +258,78 @@ import Testing
         #expect(await gate.checkScope(session: session, paths: ["/x", "/y"])?.paths == ["/x"])
         await gate.observe(.gitOp(argv: ["git", "status"], exitCode: 0), session: session)
         #expect(await host.gate?.observations == [.gitOp(argv: ["git", "status"], exitCode: 0)])
+    }
+
+    /// A2 P6: a host whose workspace port has only the D5 requirements still serves the run
+    /// supervision a backend now calls through `host.workspaces`: the loss callback over `onLost`
+    /// with the generic message and the attachment `attachRun` returned, a no-op activity note, and
+    /// a detach that leaves the attachment for `release`.
+    @Test func runSupervisionDefaultsThroughTheHostsWorkspacePort() async throws {
+        let host = FakeRuntimeHost()
+        let spec = ContainerSpec(
+            name: "box", image: "i", mounts: [], workdir: "/w", env: [:], idleTimeout: 60,
+            agentHomeStaging: "/s", agentHomeWritable: "/h")
+        let workspace = try await host.workspaces.prepare(
+            .container(spec), session: session, endpoint: nil)
+        let seen = LossBox()
+        let attachment = try #require(
+            await host.workspaces.attachRun(workspace) { loss in
+                await seen.append(loss.attachment, loss.message, loss.isCurrent())
+            })
+        host.workspaces.noteRunActivity(
+            attachment, .modelStreamOpen, atUptimeNanos: 1, expectsActivity: true)
+        await host.workspaceExec.loseWorkspace()
+        #expect(await seen.all.count == 1)
+        #expect(await seen.all.first?.0 == attachment)
+        #expect(await seen.all.first?.1 == WorkspaceRunLoss.genericMessage)
+        #expect(await seen.all.first?.2 == true)
+        await host.workspaces.detachRun(workspace, attachment: attachment)
+        await host.workspaces.release(workspace, attachment: attachment)
+        #expect(await host.workspaceExec.released == [attachment])
+        // A host workspace has nothing to attach.
+        let local = try await host.workspaces.prepare(.host, session: session, endpoint: nil)
+        #expect(await host.workspaces.attachRun(local) { _ in } == nil)
+    }
+
+    /// A2 P9 prerequisites: a port with only the earlier requirements claims no containers (so a
+    /// plugin keeps its run on the host), launches an observed spawn as a plain launch with no
+    /// phase reported, has no control-plane verdict, and ignores a recovery request.
+    @Test func capabilityObservationAndRecoveryDefaults() async throws {
+        let host = FakeRuntimeHost()
+        #expect(!host.workspaces.servesContainers)
+        let spec = ContainerSpec(
+            name: "box", image: "i", mounts: [], workdir: "/w", env: [:], idleTimeout: 60,
+            agentHomeStaging: "/s", agentHomeWritable: "/h")
+        let workspace = try await host.workspaces.prepare(
+            .container(spec), session: session, endpoint: nil)
+        let phases = PhaseBox()
+        let launched = ProcessSpec(executable: "agent", args: ["-x"], cwd: "/w", env: ["K": "v"])
+        let handle = try await host.workspaces.launch(
+            launched, in: workspace, as: nil,
+            observing: WorkspaceSpawnObservation(attemptID: "attempt-1") { report in
+                Task { await phases.append(report) }
+            })
+        #expect(await handle.wait() == 0)
+        #expect(await host.workspaceExec.launched.map(\.executable) == ["agent"])
+        #expect(await host.workspaceExec.launched.first?.env == ["K": "v"])
+        #expect(await phases.all.isEmpty)
+        #expect(await host.workspaces.probeControlPlane(workspace) == nil)
+        await host.workspaces.requestRecovery(workspace, .controlPlane)
+        await host.workspaces.requestRecovery(workspace, .network(hostname: "example.com"))
+        #expect(WorkspaceRecovery.network(hostname: "a") != .network(hostname: "b"))
+        await host.workspaces.release(workspace, attachment: nil)
+    }
+}
+
+private actor PhaseBox {
+    private(set) var all: [WorkspaceExecPhaseReport] = []
+    func append(_ report: WorkspaceExecPhaseReport) { all.append(report) }
+}
+
+private actor LossBox {
+    private(set) var all: [(WorkspaceRunAttachment, String, Bool)] = []
+    func append(_ attachment: WorkspaceRunAttachment, _ message: String, _ current: Bool) {
+        all.append((attachment, message, current))
     }
 }
 
