@@ -1,6 +1,7 @@
 import Foundation
 import HydrangeaProtocol
 import HydrangeaTransfer
+import HydrangeaWorkspaces
 
 /// The inbound trust decision applied before a newly presented Mac joins the mesh.
 public enum InboundPairingPolicy: String, Codable, Sendable, Equatable, CaseIterable {
@@ -152,6 +153,10 @@ public extension HydrangeaNode {
         /// trace shows network reach or a write outside the worktree. On by default; omitted when
         /// encoded while it equals the default.
         public var redoPolicy = HydrangeaRedoPolicy()
+        /// The workspace classes this node lends to the mesh (C5 §3.3, hydrangea/docs/
+        /// HYDRANGEA_LEASES_C5_PLAN.md). Empty, the default, serves no leases; `host` is never
+        /// served. Serving also needs `Delegates.workspaceLeases`. Omitted when encoded while empty.
+        public var leaseServing: Set<WorkspaceClass> = []
 
         public init(
             hostName: String,
@@ -194,6 +199,7 @@ public extension HydrangeaNode {
             case standbyElection
             case traceEnabled
             case redoPolicy
+            case leaseServing
         }
 
         /// Writes each field as the synthesized encoder did, then the two evacuation hints only
@@ -223,6 +229,9 @@ public extension HydrangeaNode {
             }
             if traceEnabled { try container.encode(true, forKey: .traceEnabled) }
             if redoPolicy != .init() { try container.encode(redoPolicy, forKey: .redoPolicy) }
+            if !leaseServing.isEmpty {
+                try container.encode(leaseServing.map(\.rawValue).sorted(), forKey: .leaseServing)
+            }
         }
 
         /// Configurations persisted before profiles existed describe the only then-supported
@@ -259,6 +268,10 @@ public extension HydrangeaNode {
                 try container.decodeIfPresent(Bool.self, forKey: .traceEnabled) ?? false
             self.redoPolicy = try container.decodeIfPresent(
                 HydrangeaRedoPolicy.self, forKey: .redoPolicy) ?? .init()
+            // A class this build does not know is dropped, not a decode failure.
+            self.leaseServing = Set(
+                try container.decodeIfPresent([String].self, forKey: .leaseServing)?
+                    .compactMap(WorkspaceClass.init(rawValue:)) ?? [])
         }
     }
 
@@ -310,6 +323,10 @@ public extension HydrangeaNode {
         /// The host's legacy shell-event rows, for the trace's one-time import (C3 §3.8). Nil: no
         /// import (a host with no legacy table, `hydrangead`).
         public var traceLegacySource: (any HydrangeaTraceLegacyShellSource)? = nil
+        /// Serves cross-host workspace leases over the host's local providers (C5 §4; P6's
+        /// `WorkspaceLeaseServer`). Nil, or an empty `Configuration.leaseServing`: the node
+        /// grants nothing and advertises no `canServeWorkspaceLeases`.
+        public var workspaceLeases: (any WorkspaceLeaseServing)? = nil
 
         /// Full-scope construction: one witness of the composed `HydrangeaHostDelegate` populates
         /// observation and control alike. This is the pre-split signature, unchanged.

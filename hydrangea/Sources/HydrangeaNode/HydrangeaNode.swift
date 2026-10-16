@@ -99,6 +99,11 @@ public actor HydrangeaNode {
     nonisolated let laneTranscriptTap = HydrangeaLaneTranscriptTap()
     /// The owner's elected standbys (B6), read synchronously by the host when it stamps a summary.
     nonisolated let standbyAssignments = HydrangeaStandbyAssignments()
+    /// Cross-host workspace leases (C5): the grantor service behind `Delegates.workspaceLeases`,
+    /// the borrower client, and the borrowed sessions' grantors the host stamps on summaries.
+    var leaseGrantor: HydrangeaLeaseGrantor?
+    var leaseBorrower: HydrangeaLeaseBorrower?
+    nonisolated let leaseGrantorStamps = HydrangeaLeaseGrantorStamps()
 
     var desiredRunning = false
     var desiredRevision: UInt64 = 0
@@ -418,6 +423,7 @@ public actor HydrangeaNode {
         await resuscitationMonitor?.start()
         await startConvergence()
         await startLanes()
+        await startWorkspaceLeases()
         guard committedServer == nil else { return }
         await reconcileServerIfNeeded()
         try? await persistenceCoordinator.synchronizeSettingsConsumer()
@@ -428,6 +434,7 @@ public actor HydrangeaNode {
         await resuscitationMonitor?.stop()
         await convergenceService?.stop()
         await laneService?.stop()
+        await stopWorkspaceLeases()
         cancelDispatchScheduling()
         await stopEvacuationTriggers()
         stopHostConditionSubscription()

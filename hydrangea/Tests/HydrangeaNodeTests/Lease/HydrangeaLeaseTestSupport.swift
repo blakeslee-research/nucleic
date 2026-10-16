@@ -1,0 +1,349 @@
+import Foundation
+import HydrangeaMesh
+import HydrangeaProtocol
+import HydrangeaWorkspaces
+
+@testable import HydrangeaNode
+
+// The C5 P3 fake mesh: a grantor node behind its real server bridge adapter and a real `SyncHost`,
+// a borrower `SyncClient` over an in-memory Noise + CBOR pipe, the real `LiveViewMux` between
+// them, and a `FakeLeaseServing` standing in for P6's `WorkspaceLeaseServer`.
+
+enum LeaseNodeFixtures {
+    static let grantorID = "grantor-mac"
+    static let borrowerID = "borrower-mac"
+    static let session = SessionID(rawValue: "lease-chat")
+    static let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+
+    static func spec(_ workspaceClass: WorkspaceClass = .linuxVM) -> WorkspaceLeaseSpec {
+        WorkspaceLeaseSpec(
+            workspaceClass: workspaceClass, architectures: ["arm64"], logicalName: "session-vm")
+    }
+
+    static func offer(
+        _ leaseID: UUID = UUID(), generation: UInt64? = 1,
+        spec: WorkspaceLeaseSpec = spec()
+    ) -> WorkspaceLeaseOffer {
+        WorkspaceLeaseOffer(
+            leaseID: leaseID, sessionID: session, ownerGeneration: generation, spec: spec)
+    }
+
+    static func exec(_ leaseID: UUID, _ execID: UUID = UUID()) -> LeaseExecRequest {
+        LeaseExecRequest(leaseID: leaseID, execID: execID, argv: ["make"], workdir: "/work")
+    }
+}
+
+/// A command the test drives: it writes lines, exits, and records stdin and signals.
+final class FakeLeaseProcess: ProcessHandle, @unchecked Sendable {
+    let exec: WorkspaceExec
+    let hold: WorkspaceLease
+    let stdoutLines: AsyncThrowingStream<Data, Error>
+    let stderrLines: AsyncThrowingStream<Data, Error>
+    private let stdout: AsyncThrowingStream<Data, Error>.Continuation
+    private let stderr: AsyncThrowingStream<Data, Error>.Continuation
+    private let lock = NSLock()
+    private var code: Int32?
+    private var waiters: [CheckedContinuation<Int32, Never>] = []
+    private var stdinLines: [Data] = []
+    private var stdinClosed = false
+    private var signals: [Int32] = []
+
+    init(exec: WorkspaceExec, hold: WorkspaceLease) {
+        self.exec = exec
+        self.hold = hold
+        (stdoutLines, stdout) = AsyncThrowingStream<Data, Error>.makeStream()
+        (stderrLines, stderr) = AsyncThrowingStream<Data, Error>.makeStream()
+    }
+
+    var processID: Int32 { 4242 }
+    var received: [Data] { lock.withLock { stdinLines } }
+    var receivedEOF: Bool { lock.withLock { stdinClosed } }
+    var receivedSignals: [Int32] { lock.withLock { signals } }
+    var exitCode: Int32? { lock.withLock { code } }
+
+    func write(_ line: String, stream: LeaseExecStream = .stdout) {
+        (stream == .stderr ? stderr : stdout).yield(Data(line.utf8))
+    }
+
+    func finish(_ exitCode: Int32) {
+        let waiting = lock.withLock { () -> [CheckedContinuation<Int32, Never>]? in
+            guard code == nil else { return nil }
+            code = exitCode
+            defer { waiters = [] }
+            return waiters
+        }
+        guard let waiting else { return }
+        stdout.finish()
+        stderr.finish()
+        for waiter in waiting { waiter.resume(returning: exitCode) }
+    }
+
+    func writeLine(_ data: Data) throws { lock.withLock { stdinLines.append(data) } }
+    func closeStdin() { lock.withLock { stdinClosed = true } }
+    func sendSignal(_ sig: Int32) {
+        lock.withLock { signals.append(sig) }
+        if sig == SIGKILL || sig == SIGTERM { finish(128 + sig) }
+    }
+
+    func wait() async -> Int32 {
+        await withCheckedContinuation { continuation in
+            let done = lock.withLock { () -> Int32? in
+                if let code { return code }
+                waiters.append(continuation)
+                return nil
+            }
+            if let done { continuation.resume(returning: done) }
+        }
+    }
+}
+
+/// The grantor host's serving port (P6's `WorkspaceLeaseServer` in production).
+final class FakeLeaseServing: WorkspaceLeaseServing, @unchecked Sendable {
+    private let lock = NSLock()
+    private let classes: Set<WorkspaceClass>
+    private var refusal: WorkspaceLeaseRefusalError?
+    private var acquiredHolds: [WorkspaceLease] = []
+    private var releasedHolds: [WorkspaceLease] = []
+    private var started: [FakeLeaseProcess] = []
+
+    init(classes: Set<WorkspaceClass> = [.linuxVM, .sessionContainer]) { self.classes = classes }
+
+    var acquired: [WorkspaceLease] { lock.withLock { acquiredHolds } }
+    var released: [WorkspaceLease] { lock.withLock { releasedHolds } }
+    var processes: [FakeLeaseProcess] { lock.withLock { started } }
+    func refuseNext(_ refusal: WorkspaceLeaseRefusalError) { lock.withLock { self.refusal = refusal } }
+
+    var leasableClasses: Set<WorkspaceClass> { get async { classes } }
+
+    func acquire(
+        _ offer: WorkspaceLeaseOffer, adopting: WorkspaceLease?
+    ) async throws -> (lease: WorkspaceLease, resolution: WorkspaceLeaseResolution) {
+        if let refusal = lock.withLock({ () -> WorkspaceLeaseRefusalError? in
+            defer { self.refusal = nil }
+            return self.refusal
+        }) { throw refusal }
+        // A provider mints its own lease id (§8.3): never the borrower's.
+        let hold = WorkspaceLease(
+            workspace: WorkspaceID(
+                name: offer.spec.logicalName,
+                workspaceClass: offer.spec.requestedClass ?? .linuxVM),
+            physicalName: "vm-\(acquired.count + 1)", generation: 1, owner: offer.sessionID,
+            ownerGeneration: offer.ownerGeneration, kind: .run, acquiredAt: LeaseNodeFixtures.t0)
+        lock.withLock { acquiredHolds.append(hold) }
+        return (hold, WorkspaceLeaseResolution(spec: .host, architecture: "arm64"))
+    }
+
+    func exec(_ exec: WorkspaceExec, in lease: WorkspaceLease) async throws -> any ProcessHandle {
+        let process = FakeLeaseProcess(exec: exec, hold: lease)
+        lock.withLock { started.append(process) }
+        return process
+    }
+
+    func release(_ lease: WorkspaceLease) async { lock.withLock { releasedHolds.append(lease) } }
+}
+
+/// Records every `openLiveView` the host side is asked for (to prove SDK views never reach it).
+final class LeaseRecordingLiveViews: HydrangeaLiveViewDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var opened: [String] = []
+    var namespaces: [String] { lock.withLock { opened } }
+
+    func openLiveView(
+        _ request: HydrangeaLiveViewRequest, sink: HydrangeaLiveViewSink
+    ) async throws -> any HydrangeaLiveViewProducer {
+        lock.withLock { opened.append(request.namespace) }
+        throw LiveViewTerminated(reason: .unsupported)
+    }
+}
+
+/// An in-memory frame pipe (the HydrangeaTestSupport `MemoryChannel`, which node tests do not
+/// link).
+final class LeaseTestChannel: FrameChannel, @unchecked Sendable {
+    let peerDescription: String
+    let transport: SyncTransportHint? = .lan
+    private let stream: AsyncStream<Data>
+    private let continuation: AsyncStream<Data>.Continuation
+    private var peer: LeaseTestChannel?
+
+    private init(name: String) {
+        peerDescription = name
+        (stream, continuation) = AsyncStream<Data>.makeStream(bufferingPolicy: .unbounded)
+    }
+
+    func frames() -> AsyncStream<Data> { stream }
+    func send(_ frame: Data) { peer?.continuation.yield(frame) }
+    func close() {
+        continuation.finish()
+        peer?.continuation.finish()
+    }
+
+    static func pair() -> (client: LeaseTestChannel, server: LeaseTestChannel) {
+        let client = LeaseTestChannel(name: "client")
+        let server = LeaseTestChannel(name: "server")
+        client.peer = server
+        server.peer = client
+        return (client, server)
+    }
+}
+
+final class LeaseTestListener: SyncListener, @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: AsyncStream<any FrameChannel>.Continuation?
+
+    func start() throws -> AsyncStream<any FrameChannel> {
+        AsyncStream { continuation in lock.withLock { self.continuation = continuation } }
+    }
+    func push(_ channel: any FrameChannel) { lock.withLock { continuation }?.yield(channel) }
+    func stop() { lock.withLock { continuation }?.finish() }
+}
+
+extension HydrangeaNode {
+    /// The grantor service, as the SDK routing builds it.
+    func leaseGrantorForTesting() -> HydrangeaLeaseGrantor? { workspaceLeaseGrantor() }
+}
+
+/// A grantor node served over a real `SyncHost`, and borrower connections into it.
+struct LeaseTestMesh {
+    let clock: HydrangeaDrillVirtualClock
+    let serving: FakeLeaseServing
+    let node: HydrangeaNode
+    let adapter: HydrangeaServerBridgeAdapter
+    let host: SyncHost
+    let listener: LeaseTestListener
+    let hostLiveViews: LeaseRecordingLiveViews
+
+    /// `leaseServing` and `serving` decide the node's lease role; `hostLiveViews` makes the host
+    /// side serve live views of its own, so a non-SDK namespace reaches it.
+    static func make(
+        leaseServing: Set<WorkspaceClass> = [.linuxVM, .sessionContainer],
+        serving: FakeLeaseServing? = FakeLeaseServing(), hostServesLiveViews: Bool = true
+    ) async throws -> LeaseTestMesh {
+        let clock = HydrangeaDrillVirtualClock(start: LeaseNodeFixtures.t0)
+        let host = NodeTestHostDelegate()
+        let liveViews = LeaseRecordingLiveViews()
+        var dependencies = HydrangeaNodeServerDependencies.live(
+            hostObservation: host, hostControl: nil)
+        dependencies.clock = clock.nodeClock
+        let owner = HydrangeaOwnerDeviceIDProvider()
+        owner.install(LeaseNodeFixtures.grantorID)
+        dependencies.ownerDeviceIDProvider = owner
+        var delegates = HydrangeaNode.Delegates(
+            hostObservation: host, durability: NodeTestEmptyDurabilityDataSource(), dispatch: nil)
+        delegates.workspaceLeases = serving
+        var config = HydrangeaNode.Configuration(
+            hostName: "Lease Grantor", selfKind: .mac,
+            transports: TransportSelection(enabled: [], directPathEnabled: false),
+            inboundPairingPolicy: .requireApproval,
+            durabilityStoreRoot: FileManager.default.temporaryDirectory
+                .appendingPathComponent("hydrangea-lease-tests-\(UUID().uuidString)"),
+            profile: .headless)
+        config.leaseServing = leaseServing
+        let node = HydrangeaNode(
+            uncheckedForTesting: config, delegates: delegates, serverDependencies: dependencies)
+        let adapter = HydrangeaServerBridgeAdapter(
+            node: node, generationID: 1,
+            hostBridge: HydrangeaHostDelegateBridge(observation: host, control: nil),
+            transferPayloadsAvailable: false, liveViews: hostServesLiveViews ? liveViews : nil)
+        let syncHost = SyncHost(identity: DeviceIdentity(), bridge: adapter)
+        let listener = LeaseTestListener()
+        try await syncHost.start(listener: listener)
+        return LeaseTestMesh(
+            clock: clock, serving: serving ?? FakeLeaseServing(), node: node, adapter: adapter,
+            host: syncHost, listener: listener, hostLiveViews: liveViews)
+    }
+
+    /// Pair and connect a client; its `openView` reaches the adapter's routing.
+    func connect(
+        deviceID: String = LeaseNodeFixtures.borrowerID, scope: DeviceScope = .control
+    ) async throws -> SyncClient {
+        let payload = await host.beginPairing()
+        let (clientEnd, serverEnd) = LeaseTestChannel.pair()
+        listener.push(serverEnd)
+        let client = SyncClient(
+            channel: clientEnd, identity: DeviceIdentity(), hostStaticKey: payload.hostStaticKey,
+            mode: .pair(secret: payload.pairingSecret), deviceID: deviceID,
+            deviceLabel: "Device \(deviceID)", scopeClaim: scope,
+            clientCaps: WireClientCapabilities(canReceiveLiveViews: true))
+        let events = await client.start()
+        let ready = Task {
+            for await event in events { if case .ready = event { return true } }
+            return false
+        }
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(10))
+            ready.cancel()
+        }
+        defer { timeout.cancel() }
+        guard await ready.value else { throw LeaseTestFailure("client never became ready") }
+        return client
+    }
+
+    /// A borrower client whose channel to the grantor is a view on `client`.
+    func borrower(
+        over client: SyncClient, probe: @escaping @Sendable (String) async -> Bool = { _ in false },
+        configuration: WorkspaceLeaseConfiguration = .default
+    ) -> HydrangeaLeaseBorrower {
+        HydrangeaLeaseBorrower(
+            deviceID: LeaseNodeFixtures.borrowerID,
+            opener: { _, resume in
+                try await client.openView(
+                    namespace: WorkspaceLeaseChannel.namespace, params: .object([
+                        "channelVersion": .number(Double(WorkspaceLeaseChannel.currentVersion)),
+                    ]), resume: resume)
+            },
+            clock: clock.nodeClock, configuration: configuration, probe: probe)
+    }
+
+    func grantor() async throws -> HydrangeaLeaseGrantor {
+        guard let grantor = await node.leaseGrantorForTesting() else {
+            throw LeaseTestFailure("no grantor")
+        }
+        return grantor
+    }
+
+    /// Advance virtual time once `armed` lease timers are sleeping on it, so none computes its
+    /// deadline from a clock that already moved past it.
+    func advance(by seconds: Int, armed: Int) async {
+        _ = await leaseEventually { clock.pendingSleepers >= armed }
+        try? await Task.sleep(for: .milliseconds(20))
+        clock.advance(by: .seconds(seconds))
+    }
+
+    func stop() async {
+        await node.stopWorkspaceLeases()
+        await host.stop()
+    }
+}
+
+struct LeaseTestFailure: Error, CustomStringConvertible {
+    let description: String
+    init(_ description: String) { self.description = description }
+}
+
+/// Poll `condition` on real time (the mux and the tasks are real; only the lease timers are
+/// virtual) until it holds or `timeout` passes.
+func leaseEventually(
+    timeout: Duration = .seconds(10), _ condition: @Sendable () async -> Bool
+) async -> Bool {
+    let deadline = ContinuousClock.now + timeout
+    while ContinuousClock.now < deadline {
+        if await condition() { return true }
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    return await condition()
+}
+
+/// Read a process handle's lines until both streams end.
+func leaseCollect(_ handle: any ProcessHandle) async -> (stdout: [String], stderr: [String]) {
+    async let out: [String] = {
+        var lines: [String] = []
+        do { for try await line in handle.stdoutLines { lines.append(String(decoding: line, as: UTF8.self)) } } catch {}
+        return lines
+    }()
+    async let err: [String] = {
+        var lines: [String] = []
+        do { for try await line in handle.stderrLines { lines.append(String(decoding: line, as: UTF8.self)) } } catch {}
+        return lines
+    }()
+    return await (out, err)
+}

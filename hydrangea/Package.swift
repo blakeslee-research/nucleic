@@ -140,6 +140,8 @@ let hydrangeaNodeTarget: Target = .target(
         "HydrangeaMirror",
         "HydrangeaConvergence",
         "HydrangeaTrace",
+        // C5 decision 9: the lease service uses the workspace model itself (Foundation-only).
+        "HydrangeaWorkspaces",
     ])
 
 // The trace model's pure logic (hydrangea/docs/HYDRANGEA_TRACE_C3_PLAN.md §1.1): step matching,

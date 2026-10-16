@@ -246,10 +246,14 @@ public struct LeaseOutputPump: Sendable, Equatable {
         rings[Key(leaseID: leaseID, execID: execID)].map { !$0.isFull } ?? false
     }
 
-    /// The next frame to emit, when the view has credit. Nil when nothing is owed.
-    public mutating func nextFrame() -> Frame? {
+    /// The next frame to emit, when the view has credit. Nil when nothing is owed. `maxBytes`
+    /// lowers ``maxFrameBytes`` for this frame: a live-view mux discards a view's queued appends
+    /// past its per-path cap, and a window's worth of frames can queue between its ticks, so the
+    /// channel sizes frames to the path (C5 P3).
+    public mutating func nextFrame(maxBytes: Int? = nil) -> Frame? {
+        let limit = min(maxFrameBytes, max(1, maxBytes ?? maxFrameBytes))
         for key in order {
-            guard var ring = rings[key], let chunk = ring.nextChunk(maxBytes: maxFrameBytes) else {
+            guard var ring = rings[key], let chunk = ring.nextChunk(maxBytes: limit) else {
                 continue
             }
             rings[key] = ring
