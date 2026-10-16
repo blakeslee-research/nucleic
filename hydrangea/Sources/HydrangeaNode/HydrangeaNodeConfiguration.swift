@@ -119,6 +119,10 @@ public extension HydrangeaNode {
         /// and the legacy import. Off by default, and omitted when encoded while off. Replicating
         /// other hosts' trace chains does not depend on it.
         public var traceEnabled: Bool = false
+        /// What a takeover does about the step the dead owner was in (B7): re-run it unless the
+        /// trace shows network reach or a write outside the worktree. On by default; omitted when
+        /// encoded while it equals the default.
+        public var redoPolicy = HydrangeaRedoPolicy()
 
         public init(
             hostName: String,
@@ -160,6 +164,7 @@ public extension HydrangeaNode {
             case standbyDeviceID
             case standbyElection
             case traceEnabled
+            case redoPolicy
         }
 
         /// Writes each field as the synthesized encoder did, then the two evacuation hints only
@@ -188,6 +193,7 @@ public extension HydrangeaNode {
                 try container.encode(standbyElection, forKey: .standbyElection)
             }
             if traceEnabled { try container.encode(true, forKey: .traceEnabled) }
+            if redoPolicy != .init() { try container.encode(redoPolicy, forKey: .redoPolicy) }
         }
 
         /// Configurations persisted before profiles existed describe the only then-supported
@@ -222,6 +228,8 @@ public extension HydrangeaNode {
                 HydrangeaStandbyElectionPolicy.self, forKey: .standbyElection) ?? .init()
             self.traceEnabled =
                 try container.decodeIfPresent(Bool.self, forKey: .traceEnabled) ?? false
+            self.redoPolicy = try container.decodeIfPresent(
+                HydrangeaRedoPolicy.self, forKey: .redoPolicy) ?? .init()
         }
     }
 

@@ -12,14 +12,18 @@ public struct HydrangeaLaneRestore: Sendable {
     public var nativeTranscript: URL?
     /// The step the lane was rolled back to; nil when it kept its tip (a turn boundary).
     public var rolledBackToStep: Int?
+    /// The backend checkpoint the lane was rolled back to (B7): what a re-run of the interrupted
+    /// step resumes from. Nil when the lane kept its tip or its cut carried no checkpoint.
+    public var checkpoint: AgentStepCheckpoint?
 
     public init(
         restored: HydrangeaRestore.RestoredSession, nativeTranscript: URL? = nil,
-        rolledBackToStep: Int? = nil
+        rolledBackToStep: Int? = nil, checkpoint: AgentStepCheckpoint? = nil
     ) {
         self.restored = restored
         self.nativeTranscript = nativeTranscript
         self.rolledBackToStep = rolledBackToStep
+        self.checkpoint = checkpoint
     }
 
     init(_ adopted: HydrangeaLaneAdoption.Adopted) {
@@ -30,7 +34,8 @@ public struct HydrangeaLaneRestore: Sendable {
                 // The index is not streamed (B5 §3.2): everything arrives unstaged.
                 indexUnavailable: true),
             nativeTranscript: adopted.nativeTranscript,
-            rolledBackToStep: adopted.rolledBack ? adopted.cut?.stepIndex : nil)
+            rolledBackToStep: adopted.rolledBack ? adopted.cut?.stepIndex : nil,
+            checkpoint: adopted.rolledBack ? adopted.cut?.checkpoint : nil)
     }
 }
 

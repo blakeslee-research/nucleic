@@ -48,7 +48,8 @@ public enum HydrangeaDrillFaultPoint: Sendable, Equatable {
                 HydrangeaDrillSessionNaming.sessionID(drill: drill, workload: session))
         case .blackout:
             self = .blackout(until: now + (fault.seconds ?? 0))
-        case .crash, .relaunch, .freeze, .thaw, .partition, .heal, .degrade, .sigterm:
+        case .crash, .processCrash, .relaunch, .freeze, .thaw, .partition, .heal, .degrade,
+            .sigterm:
             return nil
         }
     }

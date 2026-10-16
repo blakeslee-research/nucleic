@@ -267,7 +267,7 @@ final class HydrangeaDrillNodeRunner {
 
     var capabilities: Set<HydrangeaDrillCapability> {
         (options.policy?.capabilities ?? [.automaticFailover, .subSecondDetection])
-            .union([.hostConditions, .manualEvacuation, .evacuation])
+            .union([.hostConditions, .manualEvacuation, .evacuation, .processCrash])
     }
 
     private var elapsed: Double { clock.now().timeIntervalSince(Self.epoch) }
@@ -901,6 +901,11 @@ final class HydrangeaDrillNodeRunner {
         switch fault.kind {
         case .crash:
             crashHost(target, detail: "no goodbye")
+        case .processCrash:
+            // The machine stays up and its kernel closes the dead process's sockets, so the relay
+            // drops the host from its room at once instead of keeping it until its ping timeout.
+            crashHost(target, detail: "process gone, sockets closed")
+            target.lastRelayContact = .distantPast
         case .relaunch:
             guard target.state == .crashed else { break }
             target.state = .running

@@ -128,7 +128,9 @@ public struct HydrangeaResuscitationEnvironment: Sendable {
 /// 6. the relay is asked again, and only then the session is activated through the transfer
 ///    persistence port, carrying the dead owner's generation, so the row lands one higher. That
 ///    write is the claim (§4), and the only commit point: everything before it is files at paths
-///    derived from the session, which a retry clears first through the transfer discard.
+///    derived from the session, which a retry clears first through the transfer discard;
+/// 7. once the session is active, a lane rolled back to a backend checkpoint has its interrupted
+///    step re-run or put to the owner, by the trace (B7, `HydrangeaRedoPolicy`).
 public actor HydrangeaSessionResuscitator {
     private let localDeviceID: String
     private let persistence: any HydrangeaTransferPersistence
@@ -137,9 +139,14 @@ public actor HydrangeaSessionResuscitator {
     private let environment: HydrangeaResuscitationEnvironment
     private var running: Set<SessionID> = []
     private var codeSources: [SessionID: HydrangeaResuscitationCodeSource] = [:]
+    private var redoDecisions: [SessionID: HydrangeaRedoDecision] = [:]
 
     /// Where the last resuscitation of `id` here took its files from, whether or not it committed.
     public func codeSource(of id: SessionID) -> HydrangeaResuscitationCodeSource? { codeSources[id] }
+
+    /// What the last committed resuscitation of `id` here decided about its interrupted step
+    /// (B7); nil when it had nothing to re-run from or the host takes no decision.
+    public func redoDecision(of id: SessionID) -> HydrangeaRedoDecision? { redoDecisions[id] }
 
     public init(
         localDeviceID: String,
@@ -410,7 +417,29 @@ public actor HydrangeaSessionResuscitator {
         }
         await settleLane(committed: true)
         await delegate.activateTransferredSession(activation)
+        await decideRedo(
+            id, owner: owner, checkpoint: lane?.checkpoint, native: native.path,
+            worktree: worktree.path)
         return activation
+    }
+
+    /// B7: after the claim, re-run the interrupted step or ask the owner. Only a lane rolled back
+    /// to a backend checkpoint has a step to re-run from; the decision is made after activation
+    /// so the trace reads never delay the claim.
+    private func decideRedo(
+        _ id: SessionID, owner: String, checkpoint: AgentStepCheckpoint?, native: String?,
+        worktree: URL
+    ) async {
+        redoDecisions[id] = nil
+        guard let checkpoint, let host = delegate as? any HydrangeaResuscitationRedoDelegate
+        else { return }
+        let evaluator = await host.resuscitationRedoEvaluator() ?? HydrangeaRedoEvaluator(trace: nil)
+        guard evaluator.policy.enabled else { return }
+        let decision = await evaluator.decide(sessionID: id, checkpoint: checkpoint)
+        redoDecisions[id] = decision
+        await host.resuscitatedSessionRedo(HydrangeaResuscitationRedo(
+            sessionID: id, ownerDeviceID: owner, decision: decision, checkpoint: checkpoint,
+            nativeTranscriptPath: native, worktreePath: worktree.path))
     }
 
     private func requireOwnerGone(_ owner: String) async throws {

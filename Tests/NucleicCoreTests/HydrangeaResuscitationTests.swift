@@ -69,3 +69,138 @@ struct HydrangeaResuscitationTests {
         #expect(!FileManager.default.fileExists(atPath: worktree.path))
     }
 }
+
+/// B7 in the app: what the resuscitator decided about the interrupted step reaches the store
+/// through `HydrangeaResuscitationRedoDelegate`. A re-run goes through A5's step resume
+/// (`SessionController.resumeAfterHandoff`); an ask is listed in `pendingResuscitationRedos`
+/// with a note in the chat, and nothing runs until the user answers.
+@Suite("Hydrangea takeover redo (B7)", .serialized, .serializedHydrangeaNodeOverride)
+@MainActor
+struct HydrangeaResuscitationRedoTests {
+    private static func checkpoint(_ id: SessionID) -> AgentStepCheckpoint {
+        AgentStepCheckpoint(
+            sessionID: id, backend: .claudeCode, turn: .init(turnIndex: 1, nativeTurnID: nil),
+            stepIndex: 4,
+            native: .init(
+                backendSessionID: "native-1", relativePath: nil, byteLength: nil, sha256: nil,
+                boundary: .claudeDeferMarker(toolUseID: "call_5")),
+            pendingToolCall: nil, pendingApprovals: [],
+            worktree: .init(path: "/dead/worktree", branch: nil, headCommit: nil,
+                            uncommittedDigest: nil),
+            resume: .init(model: nil, effort: nil, autoApprove: false, sandbox: nil),
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000))
+    }
+
+    private static func redo(
+        _ id: SessionID, _ action: HydrangeaRedoDecision.Action,
+        reasons: [HydrangeaRedoReason] = []
+    ) -> HydrangeaResuscitationRedo {
+        HydrangeaResuscitationRedo(
+            sessionID: id, ownerDeviceID: "dead-mac",
+            decision: HydrangeaRedoDecision(
+                action: action, after: HydrangeaRedoStep(turn: 1, step: 4),
+                steps: [HydrangeaRedoStep(turn: 1, step: 5)], reasons: reasons),
+            checkpoint: checkpoint(id), nativeTranscriptPath: nil, worktreePath: "/tmp")
+    }
+
+    private func notes(_ store: AppStore, _ id: SessionID) async -> [String] {
+        guard let controller = await store.remoteController(for: id) else { return [] }
+        let path = await controller.snapshot.session.transcriptPath
+        let events = (try? TranscriptReader(url: URL(fileURLWithPath: path)).read().events) ?? []
+        return events.compactMap { if case .note(let note) = $0.kind { note.text } else { nil } }
+    }
+
+    private func session(_ fixture: AppStoreHydrangeaFixture) async throws -> SessionID {
+        let project = try #require(await fixture.store.addProject(
+            name: "redo-project", rootPath: fixture.repo.root, defaultBranch: "main"))
+        return try await fixture.store.createSession(
+            in: project, title: "Interrupted chat", prompt: "", startRun: false)
+    }
+
+    @Test("the reasons read as one clause")
+    func reasonText() {
+        #expect(ResuscitationRedoPrompt.describe([.networkReach]) == "it reached the network")
+        #expect(ResuscitationRedoPrompt.describe([.networkReach, .outsideWorktreeWrite])
+            == "it reached the network and it wrote outside its worktree")
+        #expect(ResuscitationRedoPrompt.describe([.networkReach, .credentialRead, .traceUnavailable])
+            == "it reached the network, it read a credential and the trace can't show what it did")
+        #expect(ResuscitationRedoPrompt.describe([]) == "the trace can't show what it did")
+    }
+
+    @Test("an ask lists the chat, notes why, and runs nothing until the user answers")
+    func askWaitsForTheUser() async throws {
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        let store = fixture.store
+        let id = try await session(fixture)
+        var cues: [ChatStatusSound] = []
+        store.chatStatusSoundHook = { cues.append($0) }
+
+        await store.resuscitatedSessionRedo(Self.redo(id, .ask, reasons: [.networkReach]))
+        let prompt = try #require(store.pendingResuscitationRedos.first)
+        #expect(store.pendingResuscitationRedos.count == 1)
+        #expect(prompt.sessionID == id)
+        #expect(prompt.title == "Interrupted chat")
+        #expect(prompt.step == 5)
+        #expect(prompt.reasons == [.networkReach])
+        #expect(prompt.previousOwnerDeviceID == "dead-mac")
+        #expect(cues == [.blocked])
+        #expect(await notes(store, id).contains { $0.contains("It was not re-run because it reached the network") })
+        let controller = try #require(await store.remoteController(for: id))
+        #expect(await controller.snapshot.session.status != .running)
+
+        // Asking again for the same chat replaces the prompt rather than stacking it.
+        await store.resuscitatedSessionRedo(Self.redo(id, .ask, reasons: [.traceUnavailable]))
+        #expect(store.pendingResuscitationRedos.map(\.reasons) == [[.traceUnavailable]])
+
+        await store.answerResuscitationRedo(id, rerun: false)
+        #expect(store.pendingResuscitationRedos.isEmpty)
+        #expect(await notes(store, id).last == "Resumed without re-running step 5. Send a message to carry on.")
+        #expect(await controller.snapshot.session.status != .running)
+    }
+
+    @Test("a re-run goes through A5's step resume, and a refusing backend is noted")
+    func rerunTakesTheStepResumePath() async throws {
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        let store = fixture.store
+        let id = try await session(fixture)
+
+        await store.resuscitatedSessionRedo(Self.redo(id, .rerun))
+        #expect(store.pendingResuscitationRedos.isEmpty)
+        #expect(await notes(store, id).contains { $0.contains("so step 5 is being re-run") })
+        // The fixture's scripted backend has no step resume: `resume(at:)` refuses before
+        // anything runs, which proves the re-run reached it, and the chat waits for the user.
+        #expect(await hydrangeaEventually {
+            await notes(store, id).contains {
+                $0.contains("Step 5 could not be re-run here") && $0.contains("step checkpoint")
+            }
+        })
+    }
+
+    @Test("a chat that moved on since it asked is not re-run from the old checkpoint")
+    func aChatThatMovedOnIsNotRerun() async throws {
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        let store = fixture.store
+        let id = try await session(fixture)
+
+        await store.resuscitatedSessionRedo(Self.redo(id, .ask, reasons: [.outsideWorktreeWrite]))
+        let controller = try #require(await store.remoteController(for: id))
+        await controller.note("something happened since")
+        await store.answerResuscitationRedo(id, rerun: true)
+        #expect(store.pendingResuscitationRedos.isEmpty)
+        let last = await notes(store, id).last
+        #expect(last == "Step 5 was not re-run: the chat has moved on since it was interrupted.")
+    }
+
+    @Test("an answer for a chat with no prompt does nothing")
+    func answerWithoutPrompt() async throws {
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        let id = try await session(fixture)
+        let before = await notes(fixture.store, id)
+        await fixture.store.answerResuscitationRedo(id, rerun: true)
+        #expect(await notes(fixture.store, id) == before)
+    }
+}

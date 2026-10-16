@@ -7,7 +7,8 @@ import HydrangeaTransfer
 /// Fake mesh evidence and real reconstruction files. Only the external persistence/shard ports
 /// are fake: drills run the production monitor, election, resuscitator and owner fence.
 actor DrillResuscitationPorts: HydrangeaTransferPersistence, HydrangeaTransferPayloadDelegate,
-    HydrangeaResuscitationActivationPersistence, HydrangeaPathSampleSource {
+    HydrangeaResuscitationActivationPersistence, HydrangeaPathSampleSource,
+    HydrangeaResuscitationRedoDelegate {
     let root: URL
     let deviceID: String
     let ownership: DrillOwnershipStore
@@ -15,6 +16,31 @@ actor DrillResuscitationPorts: HydrangeaTransferPersistence, HydrangeaTransferPa
     private var pathEvidence: [HydrangeaPathEvidence] = []
     var presence: [String: HydrangeaRelayPresenceProbeResult] = [:]
     private(set) var activations: [TransferDestinationActivation] = []
+
+    // B7: the trace the redo decision reads (nil: none here), and what the host did with it. A
+    // re-run is the host resuming from the checkpoint (A5 in the app); an ask waits for an answer.
+    private var redoTrace: (any HydrangeaRedoTraceSource)?
+    private var redoPolicy = HydrangeaRedoPolicy()
+    private(set) var redos: [HydrangeaResuscitationRedo] = []
+    private(set) var reruns: [(session: SessionID, from: AgentStepCheckpoint)] = []
+    private(set) var asks: [(session: SessionID, reasons: [HydrangeaRedoReason])] = []
+
+    func setRedoTrace(_ trace: (any HydrangeaRedoTraceSource)?, policy: HydrangeaRedoPolicy = .init()) {
+        redoTrace = trace
+        redoPolicy = policy
+    }
+
+    func resuscitationRedoEvaluator() async -> HydrangeaRedoEvaluator? {
+        redoTrace.map { HydrangeaRedoEvaluator(trace: $0, policy: redoPolicy) }
+    }
+
+    func resuscitatedSessionRedo(_ redo: HydrangeaResuscitationRedo) async {
+        redos.append(redo)
+        switch redo.decision.action {
+        case .rerun: reruns.append((redo.sessionID, redo.checkpoint))
+        case .ask: asks.append((redo.sessionID, redo.decision.reasons))
+        }
+    }
 
     init(root: URL, deviceID: String, ownership: DrillOwnershipStore) {
         self.root = root

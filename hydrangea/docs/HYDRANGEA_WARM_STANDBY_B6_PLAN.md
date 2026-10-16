@@ -249,3 +249,106 @@ Runner changes:
 - **Real hardware**: two Macs on a LAN, an elected standby, a pulled cable under 3 s (no
   failover), and a killed owner. Record the handoff and the time to first output.
 - **Decision 5's default** (failover opt-in): unchanged; revisit after the hardware run.
+
+## 7. B7: re-run or ask after a takeover (2026-10-16, uncommitted)
+
+Owner decision 2026-10-08: after a takeover the standby re-runs the interrupted step, unless the
+trace shows it reached the network or wrote outside the worktree; then it asks the owner.
+
+### 7.1 The decision (`HydrangeaRedoPolicy`, pure, `HydrangeaNode/Resuscitation/`)
+
+- **Input:** the lane's accepted checkpoint (turn index and step k) and, from the trace (C3 N5:
+  `node.trace.steps` and `stepSummary`), the step index of that turn and a summary of every step
+  after k. A fence that never arrived means a re-run from k repeats every later step too, so all
+  of them count.
+- **Re-run** only when each step after k reads clean through C3's table
+  (`HydrangeaTraceRedoPolicy`): `notObserved` everywhere, or `unknown` for a step whose tools are
+  all on the pure list (`Read`, `Grep`, `Glob`, `LS`, `TodoWrite`).
+- **Ask**, with reasons in this order:
+  - `networkReach`: an observed connect outside loopback/unix/host service, or an in-process
+    network tool (`WebFetch`, `WebSearch`), which leaves no kernel evidence;
+  - `outsideWorktreeWrite`: an observed write to a shared mount, the host or an unknown scope,
+    and a git-dir write while `gitDirWritesAsk` (on by default, C3 open point 5 still open);
+  - `credentialRead`: a credential read the summary flags;
+  - `traceUnavailable`: no trace here, a read error, a checkpoint without a turn index, no step
+    after k in the trace, or `unknown` evidence (a missing facet, a gap, an unsealed tail) for a
+    step that can act. Never a silent re-run.
+- The decision carries the steps, the tools, the unknown reasons and the evidence event ids.
+- `Configuration.redoPolicy` (`enabled`, the two tool lists, `gitDirWritesAsk`) is encoded only
+  when not default. Off: no decision, the session waits for the user as before B7.
+
+### 7.2 The promotion path
+
+- `HydrangeaLaneRestore` gained an optional `checkpoint` (the cut's `AgentStepCheckpoint` when the
+  lane rolled back), filled by the node's promotion; `restoreResuscitatedLane` passes it through
+  and logs it.
+- `HydrangeaSessionResuscitator` decides **after** activation, so trace reads never delay the
+  claim, and only for a lane rolled back to a backend checkpoint: a shard or remote restore, or a
+  Claude lane kept at its tip, has nothing to re-run from. `redoDecision(of:)` records it.
+- The host is reached through a new protocol, `HydrangeaResuscitationRedoDelegate`, found on the
+  transfer payload delegate (the `effectiveStepHandoff` pattern), so `makeHydrangeaResuscitator`
+  is unchanged: `resuscitationRedoEvaluator()` (the app returns `node.redoEvaluator()`: the
+  node's trace and `redoPolicy`) and `resuscitatedSessionRedo(_:)`. No wire or DTO change.
+
+### 7.3 The app
+
+- **Re-run:** A5's step resume, the path a step handoff continues on. The checkpoint is localized
+  for where the native file now lives (`AppStore.localized`) and handed to
+  `SessionController.resumeAfterHandoff`, with a chat note. A checkpoint the backend refuses
+  (`StepResumeError`, step boundaries off) leaves the chat waiting for the user, noted.
+- **Ask:** `AppStore.pendingResuscitationRedos` (`ResuscitationRedoPrompt`, in
+  `ChatAttentionAlerts.swift`), a chat note with the reasons, and the `.blocked` status cue.
+  Settings ▸ Remote ▸ **Interrupted steps** (beside "Interrupted arrivals") offers **Re-run** and
+  **Resume without re-running** (`answerResuscitationRedo`). Nothing runs until the user answers.
+  A chat that moved on since it asked (its transcript grew, or a turn runs) is not re-run from the
+  old checkpoint.
+- Follow-up: a card in the chat itself, rather than in Settings, and on the phone.
+
+### 7.4 Drills
+
+- **`takeover-redo-clean`** and **`takeover-redo-asks`**: the node runner promotes refuge-1 3.3 s
+  after a power-loss crash with safety holding (the lane expectation pending, `liveLanes`). The
+  lane half runs the real resuscitator over the lane fake mesh: steps 1–4 as Codex checkpoints,
+  step 5 half written, a fake trace source (`DrillRedoTrace`: the real step clock and summarizer,
+  holding the owner's tail through the crash). Clean: step 5 wrote only in the worktree, so the
+  host re-runs from step 4. Asks: step 5 also connected to an internet address, so the host
+  records an ask (`networkReach`, one evidence id) and re-runs nothing. The `promotedFromLane`
+  expectation's `outcome` (and `reason`) name the result.
+- **`processCrash`** (B6's follow-up): an additive harness fault kind and drill capability. The
+  node runner crashes the host and closes its relay socket at once. `process-crash-takeover` is
+  `sub-second-path-takeover` with it: the first relay probe finds the room empty and the standby
+  promotes about 0.3 s after the crash, against 3.3 s for the power-loss case.
+
+### 7.5 What a real takeover does today
+
+- The standby holds only the owner's **sealed** trace segments: C3's `HydrangeaTraceTail` is not
+  streamed on the lane yet. An interrupted step's slice is therefore `unknown(openTail)`, and the
+  decision asks (`traceUnavailable`) unless every tool was pure. That is the owner's "never a
+  silent re-run", and the residual window shrinks to B5's cadence once the tail rides the lane.
+- The app never calls `noteStepCheckpoint` yet (B5's rolling checkpoints), step boundaries are
+  off by default (A4/A5), Claude lanes keep their tip until the F4 follow-up, and Codex lanes
+  carry no rollout file in the app. Until those land, a real takeover has no checkpoint and no
+  decision: the session waits for the user as before.
+
+### 7.6 Validation (2026-10-16)
+
+- **Linux, scratch container** (`--scratch-path hydrangea/.build/b7` on a loop-mounted ext4
+  image, because swift-certificates does not check out on the case-insensitive share; `-j 2`,
+  `--no-parallel`; HEAD plus B7's files): build and test build clean; filtered
+  `Resuscitat|Redo|HydrangeaDrill|Standby|Trace` 297 of 297; HydrangeaNodeTests 697 of 697.
+  `process-crash-takeover` 0.30 s, `sub-second-path-takeover` 3.30 s; `takeover-redo-clean`
+  rerun after 1.4 (steps [5]), `takeover-redo-asks` ask `[networkReach]`.
+- **Gates.** No new wire kinds, no ABI change: protocol-abi 541 of 541 byte-identical,
+  convergence 549/0; purity adds no hit in B7's files (the tree reads 179/9 because of a
+  sibling's `isNucleicControlled` in `HydrangeaNode+Lanes.swift`'s implicit-lock wiring).
+- **Darwin** was not run (VMs disabled for the orchestrator), and is left to CI:
+`swift build --build-tests -j 2` and
+`swift test --skip-build --filter 'Resuscitat|Redo|Standby|StepResume|Attention|RemoteAccess'`
+at the repo root.
+
+### 7.7 Still open for B7
+
+- The trace tail on the lane stream (C3 × B5), without which real takeovers mostly ask.
+- B5's rolling checkpoints in `SessionController`, and the A4/A5 flags on.
+- A chat card for the question, and the phone.
+- Owner: whether git-dir writes count as outside the worktree (C3 open point 5); default asks.

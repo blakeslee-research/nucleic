@@ -344,6 +344,13 @@
       }
     },
     {
+      "at" : 6500,
+      "fault" : {
+        "kind" : "processCrash",
+        "role" : "observer-1"
+      }
+    },
+    {
       "at" : 7000,
       "fault" : {
         "kind" : "relaunch",

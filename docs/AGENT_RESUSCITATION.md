@@ -60,6 +60,25 @@
 > - **Still open:** B7's redo policy (re-run unless the trace shows network or outside-worktree
 >   writes); pre-spawned backends and the prepared workspace image; the default for decision 5.
 
+> **B7 note (2026-10-16, uncommitted): re-run or ask after a takeover.** Record:
+> [HYDRANGEA_WARM_STANDBY_B6_PLAN.md §7](../hydrangea/docs/HYDRANGEA_WARM_STANDBY_B6_PLAN.md).
+> - **Decision** (`HydrangeaRedoPolicy`, pure, in the node): once a takeover is active, a lane
+>   rolled back to a backend checkpoint has the steps after it judged from the trace (C3 N5). It
+>   re-runs unless the trace shows network reach, a write outside the worktree (git-dir writes
+>   included by default) or a credential read; it asks with `traceUnavailable` whenever the trace
+>   cannot vouch for a step that can act (no trace, no data for the step, unknown evidence).
+> - **App:** a re-run goes through A5's step resume (`SessionController.resumeAfterHandoff`); an
+>   ask lists the chat under Settings ▸ Remote ▸ Interrupted steps with Re-run / Resume without
+>   re-running, notes the reasons in the chat and plays the blocked cue. Nothing runs until the
+>   user answers. Delivery is `HydrangeaResuscitationRedoDelegate`; no wire change.
+> - **Drills:** `takeover-redo-clean` (re-run) and `takeover-redo-asks` (ask, network reach); the
+>   `processCrash` fault promotes a wired standby in 0.3 s (`process-crash-takeover`) against
+>   3.3 s for a power loss.
+> - **Today** a real standby holds only sealed trace segments, so an interrupted tool step reads
+>   `unknown(openTail)` and asks; and with no rolling checkpoints from the app yet, a takeover has
+>   nothing to re-run from and waits for the user as before. Open: the trace tail on the lane,
+>   B5's rolling checkpoints, a chat card for the question.
+
 > **Status (2026-10-12): fence and manual reconstruction built; B4 general-tier node control
 > plane implemented.** `HydrangeaResuscitationMonitor` owns detection and election on the injected
 > clock and drives the resuscitator through an atomic activation port. Automatic failover stays

@@ -41,7 +41,7 @@ import HydrangeaProtocol
         #expect(report.safetyHolds)
         #expect(!report.results(.liveness).isEmpty)
         for result in report.results(.liveness) {
-            let missing = Set(result.expectation.requires ?? []).subtracting([.automaticFailover, .hostConditions, .subSecondDetection, .manualEvacuation, .evacuation])
+            let missing = Set(result.expectation.requires ?? []).subtracting([.automaticFailover, .hostConditions, .subSecondDetection, .manualEvacuation, .evacuation, .processCrash])
             if missing.isEmpty {
                 #expect(
                     result.outcome == .pass,
@@ -50,7 +50,7 @@ import HydrangeaProtocol
                 #expect(result.outcome == .pending(missing: missing.sorted()))
             }
         }
-        #expect(report.capabilities == [.automaticFailover, .hostConditions, .subSecondDetection, .manualEvacuation, .evacuation].sorted())
+        #expect(report.capabilities == [.automaticFailover, .hostConditions, .subSecondDetection, .manualEvacuation, .evacuation, .processCrash].sorted())
         #expect(report.endedBy == .completed)
         // I3: every event is marked with the drill.
         #expect(report.events.allSatisfy { $0.drillID == report.drillID })
@@ -76,6 +76,7 @@ import HydrangeaProtocol
 
     @Test(arguments: [
         "lan-blip-false-positive", "sub-second-path-takeover", "wired-cut-needs-confirmation",
+        "process-crash-takeover",
     ])
     func theSubSecondTierPassesThePathScenarios(name: String) async throws {
         let report = try await HydrangeaDrillNodeRunner.run(
@@ -96,6 +97,34 @@ import HydrangeaProtocol
         // when the 3 s standby debounce from the suspicion runs out (B6).
         #expect(abs((claim.at - crash.at) - 3.3) < 0.01, "\(claim.at - crash.at)")
         #expect(claim.role == "refuge-1")
+    }
+
+    /// B6's requested `processCrash` variant, beside the power-loss case above: the same wired
+    /// path, but the dead process's socket closes at once, so the relay confirms the subject gone
+    /// inside the confirmation window and the standby promotes sub-second.
+    @Test func aProcessCrashPromotesSubSecondWhereAPowerLossTakesTheDebounce() async throws {
+        func handoff(_ name: String, detail: String) async throws -> (Double, HydrangeaDrillReport) {
+            let report = try await HydrangeaDrillNodeRunner.run(
+                Library.load(name), options: DrillRunOptions())
+            // Both faults record a `crash` event; the detail tells them apart.
+            let crash = try #require(report.events.first { $0.kind == "crash" })
+            #expect(crash.detail == detail)
+            let claim = try #require(report.events.first {
+                $0.kind == HydrangeaDrillEventKind.ownerChanged.rawValue
+            })
+            #expect(claim.role == "refuge-1")
+            return (claim.at - crash.at, report)
+        }
+        let (processCrash, report) = try await handoff(
+            "process-crash-takeover", detail: "process gone, sockets closed")
+        let (powerLoss, _) = try await handoff("sub-second-path-takeover", detail: "no goodbye")
+        print("process-crash-takeover: \(processCrash)s; sub-second-path-takeover: \(powerLoss)s")
+        #expect(report.passed, "\(failures(report, .safety) + failures(report, .liveness))")
+        // 300 ms of silent heartbeat slots, then the first relay probe finds the room empty.
+        #expect(processCrash < 1, "\(processCrash)")
+        #expect(abs(processCrash - 0.3) < 0.15, "\(processCrash)")
+        #expect(abs(powerLoss - 3.3) < 0.01, "\(powerLoss)")
+        #expect(report.events.contains { $0.kind == HydrangeaDrillEventKind.ownerConfirmedGone.rawValue })
     }
 
     // MARK: Host conditions (B1)

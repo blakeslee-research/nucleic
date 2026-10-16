@@ -17,6 +17,7 @@ enum HydrangeaDrillScenarioLibrary {
         "lan-blip-false-positive",
         "sub-second-path-takeover",
         "wired-cut-needs-confirmation",
+        "process-crash-takeover",
         "blackout-reconnect",
         "cut-at-offering",
         "cut-at-tombstoned",

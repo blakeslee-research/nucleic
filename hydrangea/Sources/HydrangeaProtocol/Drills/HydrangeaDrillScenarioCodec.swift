@@ -157,7 +157,8 @@ public extension HydrangeaDrillScenario {
         }
         let needsRole: Bool
         switch fault.kind {
-        case .crash, .relaunch, .freeze, .thaw, .heal, .refugeDeparts, .refugeRefuses:
+        case .crash, .processCrash, .relaunch, .freeze, .thaw, .heal, .refugeDeparts,
+            .refugeRefuses:
             needsRole = true
         case .partition:
             needsRole = true

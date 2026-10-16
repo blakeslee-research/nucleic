@@ -2090,3 +2090,115 @@ enum HydrangeaTraceHydration {
         }
     }
 }
+
+// MARK: - Re-run or ask after a takeover (platform plan B7)
+
+// The resuscitator decides, once a takeover is active here, whether the step the previous host
+// was in may be re-run (`HydrangeaRedoPolicy`, owner decision 2026-10-08): yes unless the trace
+// shows network reach, a write outside the worktree or a credential read, and never without a
+// trace that can vouch for the step. It finds this conformance on its transfer payload delegate.
+//
+// - **Re-run** goes through A5's step resume, the path a step handoff continues on: the lane's
+//   accepted checkpoint, localized for where the native file now lives, into
+//   `SessionController.resumeAfterHandoff`. A note in the chat says so; a checkpoint the backend
+//   refuses leaves the chat waiting for the user, with the refusal noted.
+// - **Ask** lists the chat in `pendingResuscitationRedos` (Settings ▸ Remote ▸ Interrupted
+//   steps), notes the reasons in the chat and plays the `.blocked` cue. Nothing runs until the
+//   user answers `answerResuscitationRedo`.
+
+extension AppStore: HydrangeaResuscitationRedoDelegate {
+    public func resuscitationRedoEvaluator() async -> HydrangeaRedoEvaluator? {
+        await hydrangeaNode?.redoEvaluator()
+    }
+
+    public func resuscitatedSessionRedo(_ redo: HydrangeaResuscitationRedo) async {
+        let step = redo.decision.steps.first?.step ?? redo.checkpoint.stepIndex + 1
+        let peer = meshHostLabel(redo.ownerDeviceID)
+        switch redo.decision.action {
+        case .rerun:
+            meshDiag(.transfer,
+                "resuscitate: \(redo.sessionID.short) re-running step \(step) from \(peer)'s checkpoint",
+                detail: "the trace shows no network reach and no write outside the worktree")
+            await rerunResuscitatedStep(
+                redo.sessionID, from: redo.checkpoint,
+                nativeTranscriptPath: redo.nativeTranscriptPath,
+                note: "This chat moved here from \(peer), which stopped in the middle of step "
+                    + "\(step). Its trace shows no network access and no writes outside the "
+                    + "worktree, so step \(step) is being re-run.")
+        case .ask:
+            guard let controller = await remoteController(for: redo.sessionID) else { return }
+            let reasons = ResuscitationRedoPrompt.describe(redo.decision.reasons)
+            meshDiag(.transfer, level: .warning,
+                "resuscitate: \(redo.sessionID.short) step \(step) not re-run — \(reasons); waiting for you",
+                detail: redo.decision.reasons.map(\.rawValue).joined(separator: ","))
+            await controller.note(
+                "This chat moved here from \(peer), which stopped in the middle of step \(step). "
+                    + "It was not re-run because \(reasons). Choose Re-run or Resume without "
+                    + "re-running in Settings ▸ Remote ▸ Interrupted steps, or send a message to "
+                    + "carry on.",
+                icon: "questionmark.circle")
+            let session = await controller.snapshot.session
+            pendingResuscitationRedos.removeAll { $0.sessionID == redo.sessionID }
+            pendingResuscitationRedos.append(ResuscitationRedoPrompt(
+                sessionID: redo.sessionID, title: session.title,
+                previousOwnerDeviceID: redo.ownerDeviceID, step: step,
+                reasons: redo.decision.reasons, checkpoint: redo.checkpoint,
+                nativeTranscriptPath: redo.nativeTranscriptPath, askedAtSeq: session.lastSeq,
+                askedAt: now()))
+            chatStatusSoundHook?(.blocked)
+        }
+    }
+
+    /// The user's answer to a takeover's question: re-run the interrupted step from the previous
+    /// host's checkpoint, or leave the chat as it is. A chat that moved on since it asked (the
+    /// user sent a message) is not re-run from the old checkpoint.
+    public func answerResuscitationRedo(_ sessionID: SessionID, rerun: Bool) async {
+        guard let index = pendingResuscitationRedos.firstIndex(where: { $0.sessionID == sessionID })
+        else { return }
+        let prompt = pendingResuscitationRedos.remove(at: index)
+        guard let controller = await remoteController(for: sessionID) else { return }
+        guard rerun else {
+            await controller.note(
+                "Resumed without re-running step \(prompt.step). Send a message to carry on.",
+                icon: "pause.circle")
+            return
+        }
+        let snapshot = await controller.snapshot
+        if let asked = prompt.askedAtSeq, snapshot.session.lastSeq != asked || !snapshot.isBetweenTurns {
+            await controller.note(
+                "Step \(prompt.step) was not re-run: the chat has moved on since it was interrupted.",
+                icon: "exclamationmark.triangle")
+            return
+        }
+        await rerunResuscitatedStep(
+            sessionID, from: prompt.checkpoint, nativeTranscriptPath: prompt.nativeTranscriptPath,
+            note: "Re-running step \(prompt.step), as you chose.")
+    }
+
+    /// A5's step resume from a takeover's checkpoint. The run starts on its own task so the
+    /// resuscitation (or the user's click) does not wait on the agent's spawn.
+    private func rerunResuscitatedStep(
+        _ sessionID: SessionID, from checkpoint: AgentStepCheckpoint,
+        nativeTranscriptPath: String?, note: String
+    ) async {
+        guard let controller = await remoteController(for: sessionID) else { return }
+        await controller.note(note, icon: "arrow.clockwise.circle")
+        let localized = Self.localized(checkpoint, nativeTranscriptPath: nativeTranscriptPath)
+        Task { [weak self] in
+            guard let refusal = await controller.resumeAfterHandoff(at: localized) else { return }
+            await self?.noteResuscitationRerunRefused(
+                sessionID, step: checkpoint.stepIndex + 1, controller: controller, refusal: refusal)
+        }
+    }
+
+    private func noteResuscitationRerunRefused(
+        _ sessionID: SessionID, step: Int, controller: SessionController, refusal: any Error
+    ) async {
+        let why = (refusal as? LocalizedError)?.errorDescription ?? String(describing: refusal)
+        meshDiag(.transfer, level: .warning,
+            "resuscitate: \(sessionID.short) step \(step) could not be re-run — \(why)")
+        await controller.note(
+            "Step \(step) could not be re-run here (\(why)). Send a message to carry on.",
+            icon: "exclamationmark.triangle")
+    }
+}

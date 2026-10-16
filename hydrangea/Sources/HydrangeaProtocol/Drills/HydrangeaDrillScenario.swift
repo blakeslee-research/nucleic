@@ -273,6 +273,10 @@ public extension HydrangeaDrillScenario {
             case heal
             case degrade
             case sigterm
+            /// The host's process dies but the machine stays up: the kernel closes its sockets at
+            /// once, so the relay sees the host leave its room (`crash` models power loss, where
+            /// the relay keeps the socket until its ping timeout).
+            case processCrash
             // Fault points in the node, consulted only while a drill runs.
             case blackout
             case cutAt
@@ -496,6 +500,9 @@ public struct HydrangeaDrillCapability: RawRepresentable, Codable, Sendable, Has
     public static let subSecondDetection = Self(rawValue: "subSecondDetection")
     /// Live session lanes between an owner and its standby (platform plan B5).
     public static let liveLanes = Self(rawValue: "liveLanes")
+    /// The runner closes a `processCrash`ed host's relay socket at once (the relay confirms it
+    /// gone), rather than modelling every crash as a power loss.
+    public static let processCrash = Self(rawValue: "processCrash")
 }
 
 /// The `HydrangeaHostCondition` fields (AGENT_EVACUATION R2) a drill can override.

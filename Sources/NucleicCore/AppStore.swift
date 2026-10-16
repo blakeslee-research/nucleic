@@ -2845,6 +2845,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// the source vanished before commit. The UI offers each an "Activate anyway" / "Discard".
     /// Populated by `recoverInterruptedTransfers`; cleared as the user resolves each.
     public private(set) var pendingArrivedTransfers: [ArrivedTransferPrompt] = []
+    /// Takeovers whose interrupted step the trace would not let this Mac re-run unasked (B7): each
+    /// waits for the owner's "Re-run" / "Resume without re-running". See `AppStore+HydrangeaNode`.
+    public internal(set) var pendingResuscitationRedos: [ResuscitationRedoPrompt] = []
     /// Sessions currently blocked in the `LockManager` queue, so the UI can show a "waiting"
     /// indicator on the blocked chat (LOCKING §4). Driven by `arbitrate` + `reconcileLocks`.
     /// Folded mesh-wide in `AppStore+Projection.swift`, so a peer's blocked chat shows its

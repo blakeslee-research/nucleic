@@ -83,6 +83,12 @@ struct RemoteAccessSection: View {
             InterruptedArrivalsSection()
         }
 
+        // A chat this Mac took over mid-step, whose step the trace would not let it re-run unasked
+        // (platform plan B7). Surfaced regardless of remote-access state, like the arrivals.
+        if !store.pendingResuscitationRedos.isEmpty {
+            InterruptedStepsSection()
+        }
+
         // The managed runner pool ships dark — `RunnerSettings.isAvailable` is false on every
         // distributed channel, so only a local dev build shows the section.
         if RunnerSettings.isAvailable {
@@ -496,6 +502,48 @@ private struct InterruptedArrivalsSection: View {
                     }
                     .buttonStyle(.borderless)
                     .foregroundStyle(.red)
+                }
+            }
+        }
+    }
+}
+
+/// Settings ▸ Remote ▸ Interrupted steps (platform plan B7): chats this Mac took over after their
+/// Mac stopped mid-step, where the trace showed the step reaching the network, writing outside its
+/// worktree or reading a credential, or could not show what it did. Each waits for the user:
+/// re-run the step from the last checkpoint, or resume without re-running it.
+private struct InterruptedStepsSection: View {
+    @Environment(AppStore.self) private var store
+
+    private func sourceName(_ deviceID: String) -> String {
+        store.pairedDevices.first { $0.deviceID == deviceID }?.label ?? "another Mac"
+    }
+
+    var body: some View {
+        Section("Interrupted steps") {
+            Text("These chats moved here when their Mac stopped in the middle of a step. The "
+                 + "step wasn't re-run automatically — re-run it, or carry on without it.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            ForEach(store.pendingResuscitationRedos) { prompt in
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(prompt.title.isEmpty ? "Untitled chat" : prompt.title)
+                            .font(.callout).lineLimit(1)
+                        Text("step \(prompt.step) from \(sourceName(prompt.previousOwnerDeviceID)): "
+                             + prompt.reasonText)
+                            .font(.caption).foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                    Spacer()
+                    Button("Re-run") {
+                        Task { await store.answerResuscitationRedo(prompt.sessionID, rerun: true) }
+                    }
+                    .buttonStyle(.borderless)
+                    Button("Resume without re-running") {
+                        Task { await store.answerResuscitationRedo(prompt.sessionID, rerun: false) }
+                    }
+                    .buttonStyle(.borderless)
                 }
             }
         }
