@@ -171,10 +171,15 @@ public struct ControlStatus: Codable, Sendable, Equatable {
     /// Every backend, in `BackendID` declaration order.
     public var plugins: [ControlPlugin]
     public var node: ControlNodeStatus
+    /// Why the host-kernel rung (rung 2) is not the one in use, spelled out as `--check` prints it
+    /// (the writer cgroup, the capability, the cmdline); absent when it is in use or a better rung
+    /// was taken. Added after the first v1 corpus, so an older daemon omits it.
+    public var rungBlocker: String?
 
     public init(
         daemon: String, hostID: String, hostName: String, rung: String, activeLeases: Int,
-        activeSessions: Int, plugins: [ControlPlugin], node: ControlNodeStatus
+        activeSessions: Int, plugins: [ControlPlugin], node: ControlNodeStatus,
+        rungBlocker: String? = nil
     ) {
         self.daemon = daemon
         self.hostID = hostID
@@ -184,6 +189,7 @@ public struct ControlStatus: Codable, Sendable, Equatable {
         self.activeSessions = activeSessions
         self.plugins = plugins
         self.node = node
+        self.rungBlocker = rungBlocker
     }
 }
 

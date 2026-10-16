@@ -92,7 +92,9 @@ enum ControlFixtureVectors {
                         running: true, profile: "headless", kind: "cloud", transports: ["lan"],
                         server: "running", client: "running", pairingWindowOpen: true,
                         pendingPairings: 1, pairedDevices: 2,
-                        problems: ["durability: durabilityUnavailable: no projects"])))),
+                        problems: ["durability: durabilityUnavailable: no projects"]),
+                    rungBlocker: "the host kernel's gate accepts only PID 1: boot it with "
+                        + "hydrangeaos_gate.writer=<this service's cgroup>"))),
         .init(id: 3, reply: .check(ControlCheckReport(text: "hydrangead check\nhost: build-01\n"))),
         .init(id: 4, reply: .lease(ControlLease(lease: leaseDocument, socketPath: "/run/hydrangead/tools.sock"))),
         .init(id: 5, reply: .leaseReleased(ControlLeaseReleased(released: true))),

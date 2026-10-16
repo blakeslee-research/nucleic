@@ -12,6 +12,8 @@ public actor HydrangeadSessionTable {
         public var finishedAt: Date?
         /// Workspace names (containers, VMs) the session holds.
         public var workspaces: Set<String>
+        /// The checkout the session works in, when it has one (what the kernel gate watches).
+        public var worktree: String?
 
         public var isFinished: Bool { finishedAt != nil }
     }
@@ -24,13 +26,15 @@ public actor HydrangeadSessionTable {
     }
 
     /// Record a session start (idempotent: a restarted turn keeps its first start).
-    public func begin(_ session: SessionID, backend: BackendID) {
+    public func begin(_ session: SessionID, backend: BackendID, worktree: String? = nil) {
         if records[session] != nil {
             records[session]?.finishedAt = nil
+            if let worktree { records[session]?.worktree = worktree }
             return
         }
         records[session] = Record(
-            sessionID: session, backend: backend, startedAt: now(), finishedAt: nil, workspaces: [])
+            sessionID: session, backend: backend, startedAt: now(), finishedAt: nil, workspaces: [],
+            worktree: worktree)
     }
 
     public func finish(_ session: SessionID) {
@@ -86,16 +90,58 @@ public struct HydrangeadWorkspaceDelegate: WorkspaceHostDelegate {
     }
 }
 
+/// What the kernel gate's coordinator asks the daemon: which sessions exist and where they work.
+/// The daemon holds no lock table (locks are a product concern), so no path is ever denied by a
+/// lock and the gate observes writes under each session's checkout; its container kind is the
+/// session container, and a scratch box belongs to the session its name carries.
+public struct HydrangeadGateDelegate: HydrangeaGateDelegate {
+    public let sessions: HydrangeadSessionTable
+    /// The checkout of a session that recorded none.
+    public let defaultWorktree: String
+
+    public init(sessions: HydrangeadSessionTable, defaultWorktree: String) {
+        self.sessions = sessions
+        self.defaultWorktree = defaultWorktree
+    }
+
+    public func lockState() async -> [HydrangeaGateLockHold] { [] }
+
+    public func session(_ id: SessionID) async -> HydrangeaGateSessionInfo? {
+        guard let record = await sessions.record(id) else { return nil }
+        return HydrangeaGateSessionInfo(
+            sessionID: id, lockIdentity: id, worktree: record.worktree ?? defaultWorktree,
+            gitDir: nil, domain: nil)
+    }
+
+    public func scratchOwner(short: String) async -> SessionID? {
+        await sessions.all().first { $0.sessionID.short.lowercased() == short }?.sessionID
+    }
+}
+
 /// `hydrangead`'s own `WorkspaceHost` (C1 plan §5.3): naming and policy from its configuration, a
-/// delegate over its session table, no provisioner, and no kernel gate. Shell-only until L2/K2 put
-/// an engine in a `LinuxHostEngines` slot, so `gateAttachment` answers nil for every engine and the
-/// guest contract relays nothing.
+/// delegate over its session table, no provisioner. Shell-only hosts relay nothing and have no
+/// gate; on rung 2 the guest contract names the control socket the host-kernel engine relays and
+/// `gateAttachment` hands a started host-kernel container to the daemon's gate coordinator.
 public final class HydrangeadWorkspaceHost: WorkspaceHost, @unchecked Sendable {
     public let naming: WorkspaceNaming
     public let delegate: any WorkspaceHostDelegate
     public let guestContract: WorkspaceGuestContract
-    private let lock = NSLock()
-    private var policy: WorkspacePolicy
+    /// The daemon's one gate coordinator (`gated: true`); it reads the live policy's gate mode at
+    /// every push, so a reload reaches running containers at their next exec.
+    public let gate: HydrangeaGateCoordinator?
+    private let policyCell: PolicyCell
+
+    private final class PolicyCell: @unchecked Sendable {
+        private let lock = NSLock()
+        private var policy: WorkspacePolicy
+
+        init(_ policy: WorkspacePolicy) { self.policy = policy }
+
+        var value: WorkspacePolicy {
+            get { lock.withLock { policy } }
+            set { lock.withLock { policy = newValue } }
+        }
+    }
 
     /// The contract of a host with no guest images: nothing is relayed and there is no VM agent.
     public static let noGuestContract = WorkspaceGuestContract(
@@ -103,34 +149,46 @@ public final class HydrangeadWorkspaceHost: WorkspaceHost, @unchecked Sendable {
 
     public init(
         naming: WorkspaceNaming, policy: WorkspacePolicy, sessions: HydrangeadSessionTable,
-        guestContract: WorkspaceGuestContract = HydrangeadWorkspaceHost.noGuestContract
+        guestContract: WorkspaceGuestContract = HydrangeadWorkspaceHost.noGuestContract,
+        gated: Bool = false, gateLog: HydrangeaGateLog = .silent
     ) {
+        let cell = PolicyCell(policy)
         self.naming = naming
-        self.policy = policy
+        self.policyCell = cell
         self.delegate = HydrangeadWorkspaceDelegate(sessions: sessions)
         self.guestContract = guestContract
+        self.gate = gated
+            ? HydrangeaGateCoordinator(naming: naming, policy: { cell.value }, log: gateLog)
+            : nil
     }
 
-    public convenience init(configuration: HydrangeadConfiguration, sessions: HydrangeadSessionTable)
-    {
+    public convenience init(
+        configuration: HydrangeadConfiguration, sessions: HydrangeadSessionTable,
+        guestContract: WorkspaceGuestContract = HydrangeadWorkspaceHost.noGuestContract,
+        gated: Bool = false, gateLog: HydrangeaGateLog = .silent
+    ) {
         self.init(
             naming: configuration.naming.workspaceNaming,
-            policy: configuration.policy.workspacePolicy, sessions: sessions)
+            policy: configuration.policy.workspacePolicy, sessions: sessions,
+            guestContract: guestContract, gated: gated, gateLog: gateLog)
     }
 
-    public func currentPolicy() -> WorkspacePolicy { lock.withLock { policy } }
+    public func currentPolicy() -> WorkspacePolicy { policyCell.value }
 
     /// A configuration reload: managers read the new policy at their next decision.
-    public func replacePolicy(_ policy: WorkspacePolicy) { lock.withLock { self.policy = policy } }
+    public func replacePolicy(_ policy: WorkspacePolicy) { policyCell.value = policy }
 
     public var provisioner: (any WorkspaceProvisioner)? { nil }
 
     public var spawnTimeouts: (any ContainerSpawnTimeoutSource)? { nil }
 
-    /// No gate on the shell-only rung; K2's host-kernel engine brings the first attachment.
+    /// The host-kernel engine gates through the daemon's coordinator: every start hands the
+    /// container's current generation to it. Any other engine (and a host with no coordinator)
+    /// runs ungated.
     public func gateAttachment(for engine: any ContainerWorkspaceEngine)
         -> (any ContainerGateAttachment)?
     {
-        nil
+        guard let gate, engine.kind == .linuxHostKernel else { return nil }
+        return HydrangeaGateEngineAttachment(coordinator: gate, engine: engine)
     }
 }

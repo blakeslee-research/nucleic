@@ -163,6 +163,30 @@ final class HydrangeadControlListener: @unchecked Sendable {
         }
     }
 
+    /// Send FIN, discard whatever the peer still sends until it closes (at most about a second),
+    /// then close.
+    private static func lingerThenClose(_ socket: ControlStreamSocket, fd: Int32) {
+        #if canImport(Glibc)
+        _ = Glibc.shutdown(fd, Int32(SHUT_WR))
+        #else
+        _ = Darwin.shutdown(fd, SHUT_WR)
+        #endif
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        let deadline = DispatchTime.now().uptimeNanoseconds + 1_000_000_000
+        while DispatchTime.now().uptimeNanoseconds < deadline {
+            var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&descriptor, 1, 100)
+            if ready < 0, errno == EINTR { continue }
+            if ready < 0 { break }
+            if ready == 0 { continue }
+            let count = buffer.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
+            if count < 0, errno == EINTR { continue }
+            if count <= 0 { break }
+        }
+        socket.shutdown()
+        socket.close()
+    }
+
     private func admitConnection(_ fd: Int32) {
         let socket = ControlStreamSocket(fd: fd)
         let peer = credentials.credentials(ofConnectedSocket: fd)
@@ -179,8 +203,10 @@ final class HydrangeadControlListener: @unchecked Sendable {
             if let bytes = try? ControlCodec.encode(refusal) {
                 _ = socket.writeAll(ControlCodec.framed(bytes))
             }
-            socket.shutdown()
-            socket.close()
+            // Closing with the peer's hello still unread makes the kernel reset the connection,
+            // which can discard the refusal before the peer reads it. Half-close, let the peer see
+            // the frame and leave (bounded), and only then close. Nothing it sends is read.
+            Thread.detachNewThread { Self.lingerThenClose(socket, fd: fd) }
             return
         }
         let connection = HydrangeadControlConnection(socket: socket, peer: peer, grant: grant)

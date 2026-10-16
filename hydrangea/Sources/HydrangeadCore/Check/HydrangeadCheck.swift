@@ -36,20 +36,32 @@ public struct HydrangeadCheckReport: Sendable {
     public let profile: WorkspaceHostProfile
     public let plugins: [(BackendID, HydrangeadPluginRegistry.Availability)]
 
-    /// Probe this host with the engines this build has (none: shell-only until L2/K2).
+    /// The ladder's rung 2 is the one in use.
+    public var onHostKernelRung: Bool { ladder.chosen == "hostKernel" }
+
+    /// Why rung 2 is not in use: the first thing that blocks it, spelled out; `nil` when it is in
+    /// use or a better rung was taken.
+    public var hostKernelBlocker: String? {
+        ladder.rungs.first { $0.number == 2 }?.skipped.flatMap { $0 == "not reached" ? nil : $0 }
+    }
+
+    /// Probe this host with the engines this build has (the host-kernel engine on Linux; the
+    /// microVM engine is L2's).
     public static func probe(
         configuration: HydrangeadConfiguration, path: String?,
         plugins: HydrangeadPluginRegistry = HydrangeadPluginRegistry(), hostInUse: Int = 0
     ) async -> HydrangeadCheckReport {
-        let (ladder, profile) = await probeHost(hostInUse: hostInUse)
+        let (ladder, profile) = await probeHost(configuration: configuration, hostInUse: hostInUse)
         return HydrangeadCheckReport(
             configurationPath: path, configuration: configuration, ladder: ladder,
             profile: profile, plugins: plugins.report)
     }
 
     #if os(Linux)
-    static func probeHost(hostInUse: Int) async -> (HydrangeadLadderReport, WorkspaceHostProfile) {
-        let probe = LinuxHostProbe(engines: .none)
+    static func probeHost(configuration: HydrangeadConfiguration, hostInUse: Int) async
+        -> (HydrangeadLadderReport, WorkspaceHostProfile)
+    {
+        let probe = HydrangeadHostKernel(configuration: configuration, execGate: nil).probe
         return (ladder(from: probe.report()), await probe.profile(hostInUse: hostInUse))
     }
 
@@ -95,7 +107,9 @@ public struct HydrangeadCheckReport: Sendable {
         return "\(presence); \(writer)" + (gate.blocker.map { "; \($0)" } ?? "")
     }
     #else
-    static func probeHost(hostInUse: Int) async -> (HydrangeadLadderReport, WorkspaceHostProfile) {
+    static func probeHost(configuration: HydrangeadConfiguration, hostInUse: Int) async
+        -> (HydrangeadLadderReport, WorkspaceHostProfile)
+    {
         let ladder = HydrangeadLadderReport(
             platform: "other", kernelRelease: nil, architecture: nil, hydrangeaOSKernel: false,
             kvm: "not probed", gate: "not probed",
@@ -156,10 +170,28 @@ public struct HydrangeadCheckReport: Sendable {
             "  naming: prefix \(naming.prefix), channel suffix \"\(naming.channelSuffix)\", "
                 + "session container e.g. \(naming.sessionContainer(for: SessionID(rawValue: "0123456789ABCDEF")))")
         lines.append(
-            "  policy: gate \(policy.gateMode.rawValue) (no gate on the shell-only rung), idle "
+            "  policy: gate \(policy.gateMode.rawValue) "
+                + (onHostKernelRung ? "(the host kernel's gate)" : "(no gate off the host-kernel rung)")
+                + ", idle "
                 + "\(Int(policy.defaultIdleTimeoutSeconds))s, done-reap grace "
                 + "\(Int(policy.doneReapGraceSeconds))s, max VMs \(policy.maxConcurrentVMs)")
-        lines.append("  launchers: host")
+        lines.append("  launchers: host" + (onHostKernelRung ? ", container (host-kernel engine)" : ""))
+        let kernel = configuration.workspaces
+        lines.append("")
+        lines.append("host kernel rung")
+        lines.append(
+            "  cgroups \(kernel.cgroupMount)\(kernel.cgroupParent), writer cgroup "
+                + (kernel.writerCgroup ?? "(not compared with the kernel's)")
+                + ", runtime \(kernel.runtime), network \(kernel.network)")
+        lines.append(
+            "  image \(kernel.image) (\(kernel.imageLayouts.count) layouts, "
+                + "\(kernel.rootfsDirectories.count) directories), state "
+                + configuration.workspacesStateRoot)
+        lines.append(
+            "  control socket in the container: \(kernel.controlSocketGuestPath), bridge port "
+                + "\(kernel.controlBridgePort)")
+        lines.append(
+            "  " + (onHostKernelRung ? "IN USE" : "not in use: \(hostKernelBlocker ?? "see the ladder")"))
         lines.append("")
         lines.append("tool endpoint")
         lines.append(

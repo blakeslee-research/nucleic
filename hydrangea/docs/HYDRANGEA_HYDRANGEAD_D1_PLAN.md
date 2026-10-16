@@ -1,7 +1,8 @@
 # Hydrangea D1: `hydrangead`
 
 Status: IN PROGRESS, 2026-10-16. The plan was PROPOSED and slice 1 built that day (committed in
-fb553c68a). Slice 2 was built the same day, uncommitted, Linux only. Item D1 of
+fb553c68a). Slices 2 and 3 were built the same day, uncommitted, Linux only (3 is the
+host-kernel rung; the old "plugins run" slice is now 4). Item D1 of
 [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md#track-d-daemon-and-platform-third-priority).
 
 Inputs, all owner decisions already taken:
@@ -46,13 +47,16 @@ D2 (retire the old daemon, migrate its stores, switch the runner image) and D3 (
 |---|---|---|
 | **1** | SDK tool server core; `hydrangead` shell-only skeleton (WorkspaceHost, binder, adapter, registry, node, config, `--check`, control v0) | built 2026-10-16, committed fb553c68a, Linux green |
 | **2** | Control endpoint v1: the SDK surface over the CBOR envelope, its own version and corpus, `SO_PEERCRED`/`LOCAL_PEERCRED` auth; node control scope (pairing approvals, input, starts) | built 2026-10-16, uncommitted, Linux green (§3.5) |
-| 3 | Plugins run: link the plugin targets as A2 P9a-d land them, a daemon session controller (start/resume/send/stop through `AgentBackend`), sessions on the node's observation surface | todo, waits for A2 P9 |
-| 4 | Credentials: A2 P10 provider login and OAuth refresh in the SDK, a daemon credential store, the node's credential delegate on it | todo |
-| 5 | Host tools: the platform tools (`host_exec`, monitors, scratch containers) as SDK host tools registered on the server, once A2 P11 moves the process host | todo, waits for A2 P11 |
-| 6 | Engines: L2 microVM and K2 host-kernel engines fill `LinuxHostEngines`; container leases bind relayed sockets through the server's binder; the gate attaches | todo, waits for L2/K2 |
+| **3** | The host-kernel rung (K2's engine in the daemon): rung-2 `--check`, the container exec provider over `HostKernelContainerEngine`, a daemon-owned gate coordinator, relayed sockets bound before start, the cap on unavailable sessions, a `posix_spawn` host launcher | built 2026-10-16, uncommitted, Linux green (§3.7) |
+| 4 | Plugins run: link the plugin targets as A2 P9a-d land them, a daemon session controller (start/resume/send/stop through `AgentBackend`), sessions on the node's observation surface, the session's container spec built from the rung | todo, waits for A2 P9 (§5) |
+| 5 | Credentials: A2 P10 provider login and OAuth refresh in the SDK, a daemon credential store, the node's credential delegate on it | todo |
+| 6 | Host tools: the platform tools (`host_exec`, monitors, scratch containers) as SDK host tools registered on the server, once A2 P11 moves the process host | todo, waits for A2 P11 |
 | 7 | Packaging: systemd/launchd units, headless pairing by code, the `.deb` | todo |
 
-Slices 2, 4 and 7 are independent of A2 and C1 progress; 3, 5 and 6 follow those items.
+L2's microVM engine needs no slice of its own: when it lands, the daemon fills `LinuxHostEngines.microVM`
+the way slice 3 fills `hostKernel`, behind the same container provider.
+
+Slices 2, 5 and 7 are independent of A2 and C1 progress; 4 and 6 follow those items.
 
 ## 3. Slice 1 as built (2026-10-16)
 
@@ -124,7 +128,7 @@ server implements.
 - **`WorkspaceExecAdapter`** with only `HydrangeadHostLauncher` (Foundation `Process`, line-framed
   pipes) and the `ToolServerEndpointBinder`: host placements only.
 - **`HydrangeadRuntimeHost`** (`HydrangeaRuntimeHost`): per-session `InMemoryApprovalBroker`s, the
-  generic approval policy (`GenericRiskClassifier`), a credential port holding nothing (slice 4),
+  generic approval policy (`GenericRiskClassifier`), a credential port holding nothing (slice 5),
   `HydrangeadProcessSupervision` (SIGTERM/SIGINT then SIGKILL after the grace; no stall sampling
   until A2 P11), the adapter, the tool server, no edit gate.
 - **`HydrangeadPluginRegistry`** keyed by `BackendID` (an exhaustive switch keeps it in step with the
@@ -317,7 +321,7 @@ stranger. The real second uid is exercised end to end (§3.6).
   `BackendID.forModel(model)`, else the configured `sessions.defaultBackend` (default `claudeCode`).
 - Every other act throws `unsupported on this host`.
 
-**Session controller** (`HydrangeadSessionController`, which slice 3 fills in):
+**Session controller** (`HydrangeadSessionController`, which slice 4 fills in):
 
 - A start records the session as `unavailable` and answers `notInstalled(backend)` with its
   `sessionID`. This follows the owner decision: the registry reports it, and there is no stub type.
@@ -419,6 +423,152 @@ untested.
   - **Other corpora:** `ProtocolABIFixtureTests`, `ToolEndpointLeaseGoldenTests` and
     `AgentStepCheckpointFixtureTests` pass, 37 tests. No existing corpus changed.
 
+### 3.7 Slice 3 as built (2026-10-16): the host-kernel rung
+
+K2's engine is in the daemon. The ladder takes rung 2 when the host kernel, the writer, the
+daemon's cgroup and `crun` line up, and the daemon is shell-only, as any user, everywhere else.
+
+- **`HydrangeadHostKernel`** (Linux; `Workspaces/HydrangeadHostKernel.swift`) builds K2's
+  `HostKernelRung`: the engine over `crun`, the one host gate, and the gate probe.
+  - State root `stateDirectory/workspaces`; bundles, clones and crun's state live under it.
+  - `configuredWriter` is `workspaces.writerCgroup`.
+  - The container cgroups are `workspaces.cgroupParent`, outside the daemon's own service
+    cgroup and outside the writer's subtree (the probe refuses a parent inside it).
+  - The guest contract relays the control socket at `workspaces.controlSocketGuestPath`, bridge
+    port `workspaces.controlBridgePort`.
+  - The probe is `LinuxHostProbe` over the rung's engine, with K2's `HostKernelGateProbe` wrapped in
+    one more daemon check: **uid 0**. Without it an ordinary user holding `CAP_MAC_ADMIN` and
+    `CAP_DAC_OVERRIDE` would pass the kernel's writer test and be offered a rung it cannot run.
+  - Every host fact is read through `workspaces.hostRoot` (default `/`), so a test points the
+    probe at a directory tree that stands for procfs, sysfs and securityfs.
+- **`HydrangeadContainerExecProvider`** (`WorkspaceExecProvider`, portable) over any
+  `ContainerWorkspaceEngine`:
+  - Holds are counted per container, and a lease carries the engine's physical name and generation.
+  - Bind before start: with an engine that says `bindBeforeStart` (K2's), the endpoint is bound to
+    the control socket's host path first, which creates the listening socket. Every other relayed
+    socket file that does not exist is created empty, so **every relayed socket exists before
+    `ensureRunning`**. A relay-after-start engine gets the SDK's default order.
+  - A running, unheld container whose relayed socket changed identity is stopped and recreated
+    (finding 12).
+  - The last release starts the spec's idle timer; the container stops when it expires unheld.
+  - An attached run is told when its container stops or is replaced (polled once a second; the engine has
+    no change stream).
+  - Every start is reported to the gate attachment (idempotent).
+- **The daemon's gate.** `HydrangeadWorkspaceHost` builds the one `HydrangeaGateCoordinator`
+  (`naming:policy:sink:log:`, the policy read live so a reload reaches the next push) and passes it
+  as the engine's `execGate` and, through `gateAttachment(for:)`, as the host-kernel engine's
+  attachment. `HydrangeadGateDelegate` answers from the session table (a session's worktree, which
+  defaults to the daemon's workdir; no lock table, so the gate observes). On start the daemon
+  installs the delegate and drains the event stream (`gateEventsSeen`). On stop it stops every
+  container, so none outlives the gate that watches it.
+- **`WorkspaceExecAdapter`** gets the container provider only if the ladder, read once at
+  construction, chose rung 2 (finding 17). A container placement on a shell-only daemon answers
+  `noProvider(.sessionContainer)`. The tool server gets `guestBridgePort`
+  (`workspaces.controlBridgePort`), so container leases can be made.
+- **`HydrangeadHostLauncher`** spawns with `posix_spawn`, a closed-above-stdio descriptor table
+  and `waitpid` (finding 15). `cwd` and the exact environment are applied in the spawn.
+- **Unavailable sessions** are capped at `sessions.maxUnavailable` (default 32): a start past it
+  reaps the oldest, and a reaped session answers `unknownSession` (finding 11).
+- **Control v1, additive:** `ControlStatus.rungBlocker` (optional): why rung 2 is not in use, as
+  `--check` spells it. Only `reply/status` changed in the corpus (the vector sets the field), and
+  the other 77 vectors are byte-identical; an older client decodes the new reply.
+
+**Configuration** (additive, still version 1):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `workspaces.cgroupParent` | `/hydrangea.workspaces` | where container cgroups live, outside the service's cgroup |
+| `workspaces.writerCgroup` | none | the service's cgroup as the kernel's `hydrangeaos_gate.writer=`; compared after the kernel's trimming; none skips the comparison |
+| `workspaces.cgroupMount` | `/sys/fs/cgroup` | the cgroup2 mount |
+| `workspaces.runtime` | `crun` | the OCI runtime |
+| `workspaces.image` | `hydrangea-agent` | the default image name |
+| `workspaces.rootfsDirectories` | `{}` | image name to an unpacked rootfs directory |
+| `workspaces.imageLayouts` | `{}` | image name to a local OCI image layout (unpacked per manifest digest) |
+| `workspaces.network` | `host` | `host` or `none` |
+| `workspaces.controlSocketGuestPath` / `controlBridgePort` | `/run/hydrangea/control.sock` / `9099` | the image's ABI for the relayed control socket |
+| `workspaces.hostRoot` | `/` | test and chroot knob: the root host facts are read under |
+| `sessions.maxUnavailable` | `32` | unavailable records kept before the oldest are reaped |
+
+`--check` gains a `host kernel rung` section, says `host, container (host-kernel engine)` under
+`launchers` and the host kernel's gate under `policy` when rung 2 is in use, and gives the reason
+when it is not.
+
+`hydrangead --check`, rung 2 in use (a root daemon, a hydrangeaOS host tree under `hostRoot`):
+
+```
+  gate: present (mode observe); writer cgroup /system.slice/hydrangead.service
+  rung 1 microVM: skipped: no /dev/kvm: enable nested virtualization on this instance
+  rung 2 hostKernel: CHOSEN
+  rung 3 shellOnly: skipped: not reached
+  containers: available
+  policy: gate observe (the host kernel's gate), idle 900s, done-reap grace 300s, max VMs 4
+  launchers: host, container (host-kernel engine)
+host kernel rung
+  cgroups /sys/fs/cgroup/hydrangea.workspaces, writer cgroup /system.slice/hydrangead.service, runtime /bin/sh, network host
+  IN USE
+```
+
+Rung 2 blocked, the writer configured differently from the kernel's (the daemon stays on rung 3):
+
+```
+  gate: present (mode observe); writer cgroup /system.slice/hydrangead.service; the kernel's hydrangeaos_gate.writer is /system.slice/hydrangead.service (as trimmed at boot), but this daemon is configured for /other.slice/hydrangead.service
+  rung 2 hostKernel: skipped: the kernel's hydrangeaos_gate.writer is /system.slice/hydrangead.service (as trimmed at boot), but this daemon is configured for /other.slice/hydrangead.service
+  rung 3 shellOnly: CHOSEN
+  launchers: host
+  not in use: the kernel's hydrangeaos_gate.writer is /system.slice/hydrangead.service (as trimmed at boot), but this daemon is configured for /other.slice/hydrangead.service
+```
+
+On the real scratch container (no gate kernel) the same line reads `rung 2 hostKernel: skipped:
+securityfs is not mounted at /sys/kernel/security, so the host kernel's gate cannot be checked`.
+
+### 3.8 Validation (slice 3)
+
+Linux only, in a scratch hydrangeaos-agent container with `-j 2`, `crun` 1.21 and `busybox-static`
+from apt, and a container-local `TMPDIR`. The shared checkout had siblings' in-flight edits that
+broke the whole-package build, so the build ran from a HEAD snapshot with this slice's files laid
+over it (`swift build --build-tests`, whole package, green). Darwin was not run; the non-Linux
+branches are compiled out of the Linux build and were reasoned only.
+
+- **71 tests in 18 suites pass** (HydrangeadControlTests + HydrangeadCoreTests +
+  HydrangeaToolServerTests; was 52 in 12), three clean runs in a row. New:
+  - *Provider (5, fake engine):* bind before start with every socket present, the SDK order for a
+    relaying engine, the refusals (no control socket, a VM spec), the stale-mount restart and the
+    unchanged case, idle stop and its cancellation, exec and loss.
+  - *Cap (2):* the oldest of five starts reaped at a cap of 3 and leased sessions kept; a cap of 0;
+    the default 32.
+  - *Launcher (3):* a child that leaves a background job does not hang `wait()`; `cwd` and the
+    exact environment; a missing executable, and the signal number.
+  - *Configuration (2):* the defaults, every key read and round-tripped, and seven refusals.
+  - *Rung (5):* a fake host tree takes rung 2 with the exact `--check` text; nine blockers (no
+    writer parameter, no gate in the kernel, a configured writer that differs, a trailing slash
+    that is not a difference, workspace cgroups inside the writer, a daemon outside the writer
+    cgroup, no `CAP_MAC_ADMIN`, capabilities but uid 1000, a missing runtime), each named in the
+    gate line, the rung line and the rung section; the provider registered only on rung 2 and
+    `rungBlocker` in the status; the gate attachment only for the host-kernel engine.
+  - *Real crun (1):* see below.
+  - The fixture suite pins the new `status` vector; the control refusal test no longer flakes.
+- **What ran for real.** In the root scratch container, with the real binary and real crun:
+  - `hydrangead --check` (no gate kernel here) reports rung 2 blocked with the exact reason and
+    shell-only; with the fake host tree it reports rung 2 CHOSEN, and the three blocked variants
+    above print their reasons.
+  - The daemon as uid 65534 (`setpriv`) starts, answers `status` with `rung shellOnly` and the
+    `rungBlocker`, serves a v1 lease, and keeps two of three unavailable starts at
+    `maxUnavailable: 2`.
+  - `HydrangeadRungTwoCrunTests`, a daemon with a fake securityfs under `hostRoot` and the real
+    cgroup2 mount:
+    1. `status` over v1 answers `hostKernel` with no blocker, and `check` shows `rung 2 hostKernel: CHOSEN`
+       and a `sessionContainer` offer from `linux.hostKernel`.
+    2. A v1 `leaseOpen` and `leaseRelease` work.
+    3. A container lease and `prepare(.container)` bind the tool server to the control socket and
+       start a crun container from a busybox rootfs.
+    4. An exec as uid 1000 runs in its own `0::/exec-…` cgroup, sees the control socket bind-mounted
+       at `/run/hydrangea/control.sock`, and exits 0; the coordinator holds the container's gate.
+    5. `release` drops the lease, and `daemon.stop()` stops the container and removes its cgroup.
+  - Not run: a hydrangeaOS host kernel (no gate here, so the writer test is the probe's fake and
+    the kernel's own verdict is K2's QEMU item), and a registry pull.
+- **Gates.** Purity 180 hits / 8 unclassified, unchanged, with zero hits under the new files.
+  Convergence 549 PASS / 0 DRIFT, protocol-abi 541/541 byte-identical; no other corpus changed.
+
 ## 4. Findings
 
 1. **No `UnavailableBackend` stub is possible as A2 §4.1 sketches it**: `AgentBackend.id` is a
@@ -437,7 +587,7 @@ untested.
    scratch container; `-j 3` was OOM-killed).
 5. `HydrangeadProcessSupervision.terminate` signals the process, not its tree. A child that
    outlives a killed shell keeps its pipes open. Tree kill (a process group per launch) comes with
-   A2 P11's process host (slice 5).
+   A2 P11's process host (slice 6).
 6. In the hydrangeaos-agent image, `/bin/sh`, `bash` and `dash` are all hydrashell, and `$!` is empty
    there. The end-to-end script therefore drives start and stop from Python.
 7. A top-level `Task {}` in `main.swift` runs on the main actor, so `--check` must not block the main
@@ -451,6 +601,39 @@ untested.
    path is tested in process through the node control delegate. What is missing is a node change:
    a NIO LAN `SyncListener` and LAN address enumeration for Linux. That is a prerequisite of
    headless pairing (slice 7) and of D2, and it belongs to the node, not D1.
+
+   *Resolved 2026-10-16 (node, uncommitted).* `HydrangeaMesh/NIOLANTransport.swift` adds
+   `NIOLANListener` (a `SyncListener`) and `NIOLANChannel` (a `FrameChannel`, accepted or dialed)
+   over SwiftNIO. They are compiled where Network.framework is absent and Glibc or Musl is present.
+   They carry the same bytes as `LANListener`/`LANDialChannel`: 4-byte length-prefixed frames, with
+   Noise and CBOR above them. Keepalive is 15 s idle, 15 s interval and 3 probes; `TCP_NODELAY` is
+   on.
+   - `HydrangeaListenerFactory.live` builds the NIO listener off Darwin. `MacPeerDialer` dials
+     `.lan` endpoints through `NIOLANChannel`.
+   - The interface scan (`LANAddress`, getifaddrs) now runs on Linux too. It prefers
+     `eth*`/`en*`/`wl*` and ranks `docker0`/`br-*`/`veth*` and the like last.
+   - `TransportSelection.lanListener` (`LANListenerConfiguration`: `bindHost`, a strict `port`, and
+     `advertisedHosts`) is additive and is not encoded when nil. It lets a headless host say where
+     to bind and what to publish. `hydrangead`'s configuration does not expose it yet; that is a
+     slice-3/7 item.
+   - **Discovery stays manual.** Off Darwin there is no Bonjour advertisement and no browse, and a
+     `.bonjour` endpoint is undialable. Peers reach the node through the addresses it publishes:
+     the pairing payload's LAN candidates, the paired-device row's `PeerAddresses`, and the
+     rendezvous record. Rendezvous discovery is portable.
+   - A real two-node e2e passes on Linux:
+     `HydrangeaNodeTests/Linux/LinuxNodePairingEndToEndTests`. It uses the production factory and
+     dialer, real TCP on loopback, and the full XXpsk0 → IK ceremony, and it syncs one session
+     summary.
+   - Two real `hydrangead` processes in one container also pair through `hydrangead control pair
+     open | requests | accept | join`. The code carried the container's IPv4 and its IPv6 ULA.
+     Both list each other in `pair devices`, and both report `server`/`client` `running` with no
+     node problems.
+   - **Caveat for a second daemon under the same user.** The node's `.live` persistence ignores
+     `stateDirectory`: Application Support, user defaults and the secret directory are per user.
+     So a second daemon run by the same user collides on the host identity ("startup persistence
+     preparation did not verify"). The e2e isolates each daemon with its own `HOME`,
+     `XDG_DATA_HOME`, `XDG_CONFIG_HOME` and `NUCLEIC_SECRETS_DIR`. Rooting the node's persistence
+     under `stateDirectory` is a daemon item for slice 7.
 9. **The node control delegate spells two gated stems.** `HydrangeaHostControlDelegate` requires
    `setSessionAutoShip` and `setSessionShipBranch`, so every conformer carries `autoship` and
    `shipBranch` identifiers. They are baselined MIGRATE in
@@ -461,24 +644,102 @@ untested.
     Hydrangea durability: HydrangeaProjectKeyStoreError error 14". The daemon holds no projects, so
     this harms nothing yet. D2 (stores) and C5 (leases) will meet it; it is a node and key-store
     item.
+
+    *Root cause and fix, 2026-10-16 (uncommitted; a decision for owner review).* Error 14 is
+    `HydrangeaProjectKeyStoreError.inventoryReconciliationRequired`. It is not a filesystem,
+    permission or xattr problem. (The virtiofs-`TMPDIR` failure of `HydrangeaKeyCustodyTests` is
+    unrelated; it is a test-environment issue.)
+    - Without the Security framework, `HydrangeaDurabilityEscrowSeam.live` is the recover-only
+      `.runner(recoverGeneration: nil)` seam. That seam mints nothing, so the factory installs no
+      producer inventory.
+    - The standalone release closure,
+      `HydrangeaService.releaseStandaloneProjectKeyCustodyAfterReconstruction`, threw whenever the
+      inventory was nil. That was by design, and a test pinned it. Every standalone Linux node
+      therefore failed durability construction.
+    - The fix: with no inventory, a **self-contained receiver** may release. That is a custody
+      that cannot mint and has no external key source
+      (`HydrangeaKeyCustody.hasExternalKeySource`, new). Its reconstruction is custody's own:
+      retry suppression persistence, suppress and purge suppressed or unresolved slots, purge
+      everything if `purgePending`, then release. It never mints. It serves only keys delivered
+      into its own `keys/`.
+    - Two cases still fail closed with error 14:
+      - a producer without an inventory;
+      - a runner whose seam reads a vault, because the vault's revocations live where Core cannot
+        prove them.
+
+    `HydrangeaDurabilityEscrowSeamTests` pins all three cases.
 11. **Unavailable sessions accumulate until stopped.** A start whose backend is not installed keeps
     its record, so input to it can answer `notInstalled`. It is the same state a session moved onto
-    this host would be in. Records are in memory and forgotten by `sessionStop` or a restart. Slice
-    3 should cap them, or reap unavailable ones on an idle timer, once real sessions share the table.
+    this host would be in. Records are in memory and forgotten by `sessionStop` or a restart.
+    *Resolved in slice 3:* `sessions.maxUnavailable` (default 32) caps them and the oldest are
+    reaped (§3.7).
+12. **A relayed socket is a bind mount of one inode, and a listener that comes back is another.**
+    On rung 2 the container bind-mounts the control socket's file. The tool server stops a
+    socket's listener (and unlinks the file) when the last lease that bound it goes, and the next
+    turn's lease binds a new one at the same path. A container left running across those turns
+    would keep the old, dead inode. `HydrangeadContainerExecProvider` therefore records each
+    relayed socket's identity at start, as device, inode and change time (a deleted file's inode
+    number may go to its replacement, so the inode alone is not enough), and stops and recreates
+    an idle container whose socket changed. A *held* container is never touched: the socket
+    outlives its leases there. Nothing in K2 or the server had to change.
+13. **The v1 `leaseOpen` verb is host-placement only.** Rung 2 container leases are made through
+    the daemon API (`leaseForClient(placement: .container(spec))`) and the workspace adapter,
+    because a `ContainerSpec` has no wire form. The session controller of slice 4 builds the spec
+    itself, so the wire needs no change for it. A control client that wants a container lease
+    would need a spec-by-name verb; none is planned.
+14. **A signaled host child reports the signal number, as `Process` did.** The `posix_spawn`
+    launcher keeps that convention (`wait()` is 9 for SIGKILL), unlike the container engine
+    (`128 + signal`, as K2's handle reports). The two differ today; consumers that classify an exit
+    must read both, or A2 P11's process host should settle one.
+15. **`Process` on Linux hangs on a child that leaves a daemon behind** (swift-corelibs-foundation
+    detects exit through an inherited socket; see the K2 note on `CorelibsProcessInheritedSocketHang`).
+    `HydrangeadHostLauncher` now spawns with `posix_spawn`, closes every descriptor above stdio in
+    the child and reaps with `waitpid`. A test launches a shell that leaves a background job and
+    requires `wait()` to answer while the job still runs. The Darwin branch keeps `Process`
+    (compiled, not run).
+16. **The control listener's refusal could be lost to a reset.** It wrote the `unauthorized` frame
+    and closed with the peer's `hello` still unread, so the kernel could reset the connection and
+    the peer never read the frame (one failure in about six full-suite runs, under load). The
+    listener now half-closes, discards what the peer sends for up to a second, then closes.
+17. **Rung 2 decides once, at construction.** The daemon reads the ladder when it is built and
+    registers the container provider only if rung 2 was chosen. A kernel that gains its writer
+    parameter, a `crun` installed after start, or a changed cgroup is noticed at the next restart,
+    and `--check` (which probes again) shows it before then.
+18. **An ordinary-user daemon with `CAP_MAC_ADMIN` and `CAP_DAC_OVERRIDE` would pass the kernel's
+    writer check**, but rung 2 also needs uid 0 (crun without a user namespace, cgroups created
+    under the cgroup2 mount). The daemon's gate probe adds that: "run hydrangead as uid 0 (this
+    process is uid N)".
 
-## 5. What slice 3 needs (from slice 2)
+## 5. What slice 4 needs (from slices 2 and 3)
 
 - **The `installed` arm of `HydrangeadSessionController`.** `start` should make the backend
   (`HydrangeadPluginRegistry.makeBackend` over the runtime host), lease the tool endpoint, launch
   through `host.workspaces`, and answer `sessionStarted`. `send` should deliver to it, and `stop`
   should end it. `requireDeliverable` already routes the node's `interrupt` and `skipToolCall`.
-  Every verb and error code slice 3 needs exists in v1; the `running` state is already in the
+  Every verb and error code slice 4 needs exists in v1; the `running` state is already in the
   session list.
-- **Session observation.** `HydrangeadNodeObservation` still returns no sessions. Slice 3 fills
+- **A container placement on rung 2.** The controller builds a `ContainerSpec` for each session:
+  - its name from `host.naming.sessionContainer(for:)`, the image from `workspaces.image`, the
+    worktree mounted at its identical path, `role: .sessionContainer`;
+  - `relayedSockets: [.init(name: "control", hostPath: <short path>)]`, with the path short enough
+    for `sun_path` (under `runtimeDirectory`, not under the worktree);
+  - the session's worktree recorded with `HydrangeadSessionTable.begin(_:backend:worktree:)`, which
+    the gate delegate already reads;
+  - the lease made with `placement: .container(spec)`, then `workspaces.prepare` and `launch`.
+
+  The provider, the gate attachment, the bind-before-start order and the stale-mount handling are
+  in place (finding 12). On the shell-only rung the same code runs with `.host`.
+- **Session observation.** `HydrangeadNodeObservation` still returns no sessions. Slice 4 fills
   `sessionSummaries`, `sessionSnapshot` and `transcriptBatch` from the controller. A control-socket
   event stream would be an additive verb (`subscribe`, announced in `welcome.verbs`), with an
   `event` reply tag that older clients decode as unknown.
-- **A cap or reaper for `unavailable` records** (finding 11).
+- **Gate events to the trace.** The daemon drains the coordinator's event stream and counts it
+  (`gateEventsSeen`). When the daemon records traces, the drain becomes the sink that maps
+  `HydrangeaGateEvent`s to `HydrangeaTrace` observations.
+- **Locks.** The gate delegate reports no lock table, so the gate only observes writes under each
+  session's checkout. Enforcement needs a lock domain, which is a product concern.
+- **One image.** `workspaces.rootfsDirectories` / `imageLayouts` name a rootfs today; the shared pull
+  and cache arrive with L2 (the engine's `HostKernelRootfsSource` is the seam).
 - **No protocol change is expected.** If one is needed, add the tag, list it in
   `ControlRequest.tags` and `welcome.verbs`, and regenerate the corpus. The pin test fails until
   the vector exists.
@@ -487,8 +748,9 @@ untested.
 
 - **D2 (retire the old daemon):** D2 needs:
   - slice 2's control v1, now built: the runner control plane's client links `HydrangeadControl`;
-  - slice 3, so dispatched chats execute;
-  - slice 4, which puts the runner credential vault on the SDK credential port;
+  - slice 3 (built): the runner's containers run on rung 2 under crun, gated by the host kernel;
+  - slice 4, so dispatched chats execute;
+  - slice 5, which puts the runner credential vault on the SDK credential port;
   - slice 7, which switches the image to the `.deb`/binary;
   - a store migration step beside the node's store, under the frozen `carbon/` rules;
   - the node's Linux inbound listener, so a runner can pair (finding 8).
@@ -496,5 +758,5 @@ untested.
   (`cloud/...-edge`) move can proceed independently. iOS (Phase 12) never links `HydrangeadCore`.
 - **The app adopting the SDK server** (after D1): `NucleicToolEndpoint` registers its platform and
   product tools as `HostTool`s, bridged servers become `ToolServerLeaseExtras.servers`, the report
-  routes become host routes (a slice-5 server addition), and `MCPApprovalServer`'s generic core is
+  routes become host routes (a slice-6 server addition), and `MCPApprovalServer`'s generic core is
   deleted. The lease golden is the contract that this changes nothing a plugin reads.

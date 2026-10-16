@@ -12,7 +12,10 @@ import HydrangeadControl
 ///   decision 2026-10-16: the registry reports a missing plugin; there is no stub backend type);
 /// - input to that session, or to one an out-of-process client leased, answers
 ///   `notInstalled(backend)` too, because the daemon holds no backend to deliver it to;
-/// - a stop forgets an unavailable session, and ends a leased one's leases and approvals.
+/// - a stop forgets an unavailable session, and ends a leased one's leases and approvals;
+/// - at most `maxUnavailable` unavailable records are kept (sessions.maxUnavailable, 32): a start
+///   past it reaps the oldest, so a peer that keeps starting an absent backend cannot grow the
+///   table. A reaped session answers `unknownSession` afterwards, as a stopped one does.
 ///
 /// Slice 3 replaces the `installed` arm with a running `AgentBackend` per session.
 public actor HydrangeadSessionController {
@@ -22,15 +25,20 @@ public actor HydrangeadSessionController {
     private let toolServer: ToolEndpointServer
     /// Sessions a start requested (as opposed to a lease), with the backend they asked for.
     private var started: [SessionID: BackendID] = [:]
+    private let maxUnavailable: Int
+    /// How many unavailable records the cap has reaped since the daemon started.
+    public private(set) var reapedUnavailable = 0
 
     public init(
         sessions: HydrangeadSessionTable, plugins: HydrangeadPluginRegistry,
-        brokers: HydrangeadApprovalBrokers, toolServer: ToolEndpointServer
+        brokers: HydrangeadApprovalBrokers, toolServer: ToolEndpointServer,
+        maxUnavailable: Int = HydrangeadConfiguration.Sessions.defaultMaxUnavailable
     ) {
         self.sessions = sessions
         self.plugins = plugins
         self.brokers = brokers
         self.toolServer = toolServer
+        self.maxUnavailable = max(0, maxUnavailable)
     }
 
     /// Start a session. Throws ``ControlError`` (`notInstalled` for every backend in this build).
@@ -48,6 +56,7 @@ public actor HydrangeadSessionController {
         case .notInstalled:
             await sessions.begin(id, backend: request.backend)
             started[id] = request.backend
+            await reapUnavailable()
             throw ControlError.notInstalled(request.backend, session: id)
         case .installed:
             throw ControlError(
@@ -90,6 +99,21 @@ public actor HydrangeadSessionController {
         await brokers.end(id, reason: "The session was stopped.")
         await sessions.finish(id)
         return true
+    }
+
+    /// Forget the oldest unavailable records until at most `maxUnavailable` remain.
+    private func reapUnavailable() async {
+        var unavailable: [SessionID] = []
+        for record in await sessions.all() where !record.isFinished && started[record.sessionID] != nil {
+            if case .notInstalled = plugins.availability(record.backend) {
+                unavailable.append(record.sessionID)
+            }
+        }
+        for id in unavailable.dropLast(maxUnavailable) {
+            started.removeValue(forKey: id)
+            await sessions.forget(id)
+            reapedUnavailable += 1
+        }
     }
 
     /// A leased session's last lease went away.

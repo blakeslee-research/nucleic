@@ -18,7 +18,8 @@ import HydrangeaWorkspaces
 ///   "toolEndpoint": { "serverName": "hydrangea", "tokenEnvVar": "HYDRANGEA_MCP_TOKEN" },
 ///   "node": { "kind": "cloud", "transports": [], "inboundPairingPolicy": "requireApproval" },
 ///   "control": { "allowedGroups": ["hydrangead"], "legacyV0": false },
-///   "sessions": { "defaultBackend": "claudeCode" }
+///   "sessions": { "defaultBackend": "claudeCode", "maxUnavailable": 32 },
+///   "workspaces": { "cgroupParent": "/hydrangea.workspaces", "writerCgroup": "/system.slice/hydrangead.service" }
 /// }
 /// ```
 public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
@@ -174,17 +175,90 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
 
     /// Sessions a peer or the control socket starts.
     public struct Sessions: Codable, Sendable, Equatable {
+        public static let defaultMaxUnavailable = 32
+
         /// The backend a peer's start runs on when its model names none.
         public var defaultBackend: BackendID = .claudeCode
+        /// How many `unavailable` records (a start whose backend this host does not hold) the
+        /// daemon keeps; past it the oldest are reaped, so a start loop cannot grow the table.
+        public var maxUnavailable: Int = Sessions.defaultMaxUnavailable
 
-        public init(defaultBackend: BackendID = .claudeCode) {
+        public init(
+            defaultBackend: BackendID = .claudeCode,
+            maxUnavailable: Int = Sessions.defaultMaxUnavailable
+        ) {
             self.defaultBackend = defaultBackend
+            self.maxUnavailable = maxUnavailable
         }
 
         public init(from decoder: any Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             defaultBackend = try c.decodeIfPresent(BackendID.self, forKey: .defaultBackend)
                 ?? .claudeCode
+            maxUnavailable = try c.decodeIfPresent(Int.self, forKey: .maxUnavailable)
+                ?? Sessions.defaultMaxUnavailable
+        }
+    }
+
+    /// The host-kernel rung's knobs (D1 slice 3, C1 plan §4.3.1). All of them are inert on a host
+    /// that stays on the shell-only rung; rung 2 needs uid 0 with `CAP_MAC_ADMIN`, so a daemon
+    /// running as an ordinary user never acts on them.
+    public struct Workspaces: Codable, Sendable, Equatable {
+        public static let defaultCgroupParent = "/hydrangea.workspaces"
+
+        /// Where the engine puts container cgroups (`<parent>/<container>/exec-<id>`), relative to
+        /// the cgroup2 mount. It must be outside the daemon's own service cgroup and the kernel's
+        /// writer cgroup, so no container process sits in the subtree the kernel trusts, and the
+        /// service must be allowed to create cgroups under it (a top-level or delegated group).
+        public var cgroupParent: String = Workspaces.defaultCgroupParent
+        /// The cgroup this daemon's service runs in, as the host kernel was booted with
+        /// `hydrangeaos_gate.writer=`. When set it must equal the kernel's (trimmed) value or
+        /// rung 2 is refused with both spelled out; `null` skips the comparison (the kernel still
+        /// checks the daemon's real cgroup).
+        public var writerCgroup: String?
+        public var cgroupMount: String = "/sys/fs/cgroup"
+        /// The OCI runtime binary (`crun`), by name or absolute path.
+        public var runtime: String = "crun"
+        /// The image a container starts from unless its spec names another.
+        public var image: String = "hydrangea-agent"
+        /// Unpacked root filesystems by image name.
+        public var rootfsDirectories: [String: String] = [:]
+        /// Local OCI image layouts by image name, unpacked per manifest digest under
+        /// `stateDirectory/workspaces/rootfs`.
+        public var imageLayouts: [String: String] = [:]
+        /// `host` (the default: the agent reaches model APIs directly and the daemon's endpoint
+        /// arrives as a bind-mounted socket) or `none` (loopback only).
+        public var network: String = "host"
+        /// The guest side of the relayed control socket: where it appears in the container and the
+        /// loopback port the image's bridge forwards to it. These are the image's ABI.
+        public var controlSocketGuestPath: String = "/run/hydrangea/control.sock"
+        public var controlBridgePort: UInt16 = 9099
+        /// Test and chroot knob: the root every host fact (procfs, sysfs, securityfs) is read
+        /// under. `/` is the real host.
+        public var hostRoot: String = "/"
+
+        public init() {}
+
+        public init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            let defaults = Workspaces()
+            cgroupParent = try c.decodeIfPresent(String.self, forKey: .cgroupParent)
+                ?? defaults.cgroupParent
+            writerCgroup = try c.decodeIfPresent(String.self, forKey: .writerCgroup)
+            cgroupMount = try c.decodeIfPresent(String.self, forKey: .cgroupMount)
+                ?? defaults.cgroupMount
+            runtime = try c.decodeIfPresent(String.self, forKey: .runtime) ?? defaults.runtime
+            image = try c.decodeIfPresent(String.self, forKey: .image) ?? defaults.image
+            rootfsDirectories = try c.decodeIfPresent(
+                [String: String].self, forKey: .rootfsDirectories) ?? [:]
+            imageLayouts = try c.decodeIfPresent([String: String].self, forKey: .imageLayouts)
+                ?? [:]
+            network = try c.decodeIfPresent(String.self, forKey: .network) ?? defaults.network
+            controlSocketGuestPath = try c.decodeIfPresent(
+                String.self, forKey: .controlSocketGuestPath) ?? defaults.controlSocketGuestPath
+            controlBridgePort = try c.decodeIfPresent(UInt16.self, forKey: .controlBridgePort)
+                ?? defaults.controlBridgePort
+            hostRoot = try c.decodeIfPresent(String.self, forKey: .hostRoot) ?? defaults.hostRoot
         }
     }
 
@@ -204,6 +278,7 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
     public var node: Node
     public var control: Control
     public var sessions: Sessions
+    public var workspaces: Workspaces
 
     public init(
         hostName: String = ProcessInfo.processInfo.hostName, hostID: String? = nil,
@@ -211,7 +286,8 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
         runtimeDirectory: String = "/run/hydrangead", workdir: String? = nil,
         naming: Naming = Naming(), policy: Policy = Policy(),
         toolEndpoint: ToolEndpoint = ToolEndpoint(), node: Node = Node(),
-        control: Control = Control(), sessions: Sessions = Sessions()
+        control: Control = Control(), sessions: Sessions = Sessions(),
+        workspaces: Workspaces = Workspaces()
     ) {
         self.version = Self.currentVersion
         self.hostName = hostName
@@ -225,6 +301,7 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
         self.node = node
         self.control = control
         self.sessions = sessions
+        self.workspaces = workspaces
     }
 
     public init(from decoder: any Decoder) throws {
@@ -249,7 +326,9 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
                 ?? ToolEndpoint(),
             node: try c.decodeIfPresent(Node.self, forKey: .node) ?? Node(),
             control: try c.decodeIfPresent(Control.self, forKey: .control) ?? Control(),
-            sessions: try c.decodeIfPresent(Sessions.self, forKey: .sessions) ?? Sessions())
+            sessions: try c.decodeIfPresent(Sessions.self, forKey: .sessions) ?? Sessions(),
+            workspaces: try c.decodeIfPresent(Workspaces.self, forKey: .workspaces)
+                ?? Workspaces())
         try validate()
     }
 
@@ -286,6 +365,31 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
             throw HydrangeadConfigurationError.invalid(
                 "toolEndpoint.socketName", toolEndpoint.socketName)
         }
+        guard sessions.maxUnavailable >= 0 else {
+            throw HydrangeadConfigurationError.invalid(
+                "sessions.maxUnavailable", String(sessions.maxUnavailable))
+        }
+        guard workspaces.cgroupParent.hasPrefix("/"), workspaces.cgroupParent != "/" else {
+            throw HydrangeadConfigurationError.invalid(
+                "workspaces.cgroupParent", workspaces.cgroupParent)
+        }
+        if let writer = workspaces.writerCgroup, !writer.hasPrefix("/") || writer == "/" {
+            throw HydrangeadConfigurationError.invalid("workspaces.writerCgroup", writer)
+        }
+        guard ["host", "none"].contains(workspaces.network) else {
+            throw HydrangeadConfigurationError.invalid("workspaces.network", workspaces.network)
+        }
+        guard !workspaces.image.isEmpty, !workspaces.runtime.isEmpty,
+            workspaces.controlSocketGuestPath.hasPrefix("/"), workspaces.controlBridgePort != 0
+        else {
+            throw HydrangeadConfigurationError.invalid(
+                "workspaces", "image, runtime, controlSocketGuestPath and controlBridgePort")
+        }
+    }
+
+    /// Where the host-kernel engine keeps bundles, rootfs clones and the OCI runtime's state.
+    public var workspacesStateRoot: String {
+        (stateDirectory as NSString).appendingPathComponent("workspaces")
     }
 
     /// The tool endpoint's Unix socket.

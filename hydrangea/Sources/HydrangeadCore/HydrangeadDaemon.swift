@@ -6,14 +6,20 @@ import HydrangeaToolServer
 import HydrangeaWorkspaceRuntime
 import HydrangeaWorkspaces
 import HydrangeadControl
+#if os(Linux)
+import HydrangeaWorkspacesLinux
+#endif
 
-/// `hydrangead`, composed (platform plan D1, slices 1-2; hydrangea/docs/HYDRANGEA_HYDRANGEAD_D1_PLAN.md).
+/// `hydrangead`, composed (platform plan D1, slices 1-3; hydrangea/docs/HYDRANGEA_HYDRANGEAD_D1_PLAN.md).
 ///
 /// - A ``HydrangeadWorkspaceHost`` built from the configuration, its delegate over the daemon's
-///   ``HydrangeadSessionTable``, no gate.
+///   ``HydrangeadSessionTable``, and (on Linux) a daemon-owned `HydrangeaGateCoordinator`.
 /// - The SDK ``ToolEndpointServer`` on the configured Unix socket (and loopback once a host-placed
 ///   lease needs it), with a ``ToolServerEndpointBinder`` over it.
-/// - A ``WorkspaceExecAdapter`` with only the host launcher: shell-only until L2/K2.
+/// - A ``WorkspaceExecAdapter`` with the host launcher and, when the ladder takes rung 2 (a
+///   hydrangeaOS host kernel with the gate, the daemon as uid 0 in the kernel's writer cgroup,
+///   `crun` installed), a ``HydrangeadContainerExecProvider`` over K2's host-kernel engine.
+///   Everywhere else the daemon is shell-only and runs as any user.
 /// - A ``HydrangeadRuntimeHost`` tying the ports together for plugin backends, and the
 ///   ``HydrangeadPluginRegistry`` (every backend not installed until A2 P9).
 /// - A headless `HydrangeaNode` with the ``HydrangeadNodeControl`` scope, built and started by
@@ -22,7 +28,7 @@ import HydrangeadControl
 /// - The local control socket, API v1 (``HydrangeadControlEndpoint``), and the slice-1 v0 socket
 ///   only when `control.legacyV0` asks for it (``HydrangeadControlServer``).
 public final class HydrangeadDaemon: @unchecked Sendable {
-    public static let version = "hydrangead 0.2.0 (D1 slice 2, shell-only)"
+    public static let version = "hydrangead 0.3.0 (D1 slice 3, host-kernel rung)"
 
     public let configuration: HydrangeadConfiguration
     public let configurationPath: String?
@@ -33,6 +39,14 @@ public final class HydrangeadDaemon: @unchecked Sendable {
     public let toolServer: ToolEndpointServer
     public let binder: ToolServerEndpointBinder
     public let workspaces: WorkspaceExecAdapter
+    /// The gate coordinator that binds container execs to their sessions and relays the kernel's
+    /// events (Linux; `nil` elsewhere).
+    public let gate: HydrangeaGateCoordinator?
+    /// The container provider, present only when the ladder took rung 2.
+    public let containerProvider: HydrangeadContainerExecProvider?
+    #if os(Linux)
+    public let hostKernel: HydrangeadHostKernel
+    #endif
     public let runtimeHost: HydrangeadRuntimeHost
     public let plugins: HydrangeadPluginRegistry
     public let sessionController: HydrangeadSessionController
@@ -45,6 +59,8 @@ public final class HydrangeadDaemon: @unchecked Sendable {
     private var control: HydrangeadControlEndpoint?
     private var legacyControl: HydrangeadControlServer?
     private var hostID: String?
+    private var gateEvents: Task<Void, Never>?
+    private let gateEventCounter = HydrangeadEventCounter()
 
     public init(
         configuration: HydrangeadConfiguration, configurationPath: String? = nil,
@@ -57,7 +73,21 @@ public final class HydrangeadDaemon: @unchecked Sendable {
         self.peerCredentials = peerCredentials
         let sessions = HydrangeadSessionTable()
         self.sessions = sessions
-        self.workspaceHost = HydrangeadWorkspaceHost(configuration: configuration, sessions: sessions)
+        #if os(Linux)
+        let host = HydrangeadWorkspaceHost(
+            configuration: configuration, sessions: sessions,
+            guestContract: HydrangeadHostKernel.guestContract(configuration.workspaces),
+            gated: true,
+            gateLog: HydrangeaGateLog { level, message in
+                if level == .notice || level == .error {
+                    FileHandle.standardError.write(Data("hydrangead: gate: \(message)\n".utf8))
+                }
+            })
+        #else
+        let host = HydrangeadWorkspaceHost(configuration: configuration, sessions: sessions)
+        #endif
+        self.workspaceHost = host
+        self.gate = host.gate
         let brokers = HydrangeadApprovalBrokers()
         self.brokers = brokers
         let policy = HydrangeadApprovalPolicy()
@@ -68,6 +98,7 @@ public final class HydrangeadDaemon: @unchecked Sendable {
                 serverName: endpoint.serverName, tokenEnvVar: endpoint.tokenEnvVar,
                 implementationName: "hydrangead"),
             loopbackHost: endpoint.loopbackHost,
+            guestBridgePort: configuration.workspaces.controlBridgePort,
             approvals: { brokers.broker(for: $0) }, approvalPolicy: policy)
         if let tokenSource { serverConfiguration.tokenSource = tokenSource }
         let server = ToolEndpointServer(configuration: serverConfiguration)
@@ -75,8 +106,24 @@ public final class HydrangeadDaemon: @unchecked Sendable {
         let binder = ToolServerEndpointBinder(server: server)
         self.binder = binder
         let workdir = configuration.workdir
+        var providers = WorkspaceExecAdapter.Providers()
+        var containerProvider: HydrangeadContainerExecProvider?
+        #if os(Linux)
+        let hostKernel = HydrangeadHostKernel(configuration: configuration, execGate: host.gate)
+        self.hostKernel = hostKernel
+        // The ladder is read once: a daemon that starts on shell-only stays there until restarted.
+        if hostKernel.probe.report().rung == .hostKernel {
+            let provider = HydrangeadContainerExecProvider(
+                engine: hostKernel.engine,
+                gateAttachment: host.gateAttachment(for: hostKernel.engine))
+            containerProvider = provider
+            providers.containers = provider
+        }
+        #endif
+        self.containerProvider = containerProvider
         let workspaces = WorkspaceExecAdapter(
-            launcher: HydrangeadHostLauncher(), binder: binder, hostWorkdir: { workdir })
+            launcher: HydrangeadHostLauncher(), providers: providers, binder: binder,
+            hostWorkdir: { workdir })
         self.workspaces = workspaces
         self.runtimeHost = HydrangeadRuntimeHost(
             brokers: brokers, approvalPolicy: policy, credentials: HydrangeadCredentialPort(),
@@ -84,7 +131,8 @@ public final class HydrangeadDaemon: @unchecked Sendable {
             supervision: HydrangeadProcessSupervision())
         self.plugins = plugins
         self.sessionController = HydrangeadSessionController(
-            sessions: sessions, plugins: plugins, brokers: brokers, toolServer: server)
+            sessions: sessions, plugins: plugins, brokers: brokers, toolServer: server,
+            maxUnavailable: configuration.sessions.maxUnavailable)
         self.pairing = HydrangeadPairingRequests()
         self.nodeControl = HydrangeadNodeControl(
             pairing: pairing, brokers: brokers, controller: sessionController,
@@ -145,6 +193,11 @@ public final class HydrangeadDaemon: @unchecked Sendable {
         }
         await node.start()
 
+        if containerProvider != nil, let gate {
+            await gate.install(
+                HydrangeadGateDelegate(sessions: sessions, defaultWorktree: configuration.workdir))
+            startGateEvents(gate)
+        }
         try await toolServer.listen(unixSocketPath: configuration.toolSocketPath)
         let control = HydrangeadControlEndpoint(daemon: self)
         try control.start(
@@ -158,10 +211,30 @@ public final class HydrangeadDaemon: @unchecked Sendable {
         }
     }
 
+    /// Drain the gate's event stream (its one consumer is the daemon's), counting what the kernel
+    /// reported. A trace sink takes this over when the daemon records traces.
+    private func startGateEvents(_ gate: HydrangeaGateCoordinator) {
+        let counter = gateEventCounter
+        let task = Task {
+            guard await gate.claimEventConsumer() else { return }
+            for await batch in gate.sink.stream { counter.add(batch.count) }
+        }
+        lock.withLock { gateEvents = task }
+    }
+
+    /// How many kernel gate events the daemon has drained.
+    public var gateEventsSeen: Int { gateEventCounter.value }
+
     public func stop() async {
         let (control, legacy, node) = lock.withLock { (self.control, self.legacyControl, self.node) }
         control?.stop()
         legacy?.stop()
+        // Containers do not outlive the daemon that gates them: their subjects would stay
+        // registered in the kernel with nobody to unbind them.
+        #if os(Linux)
+        if containerProvider != nil { await hostKernel.engine.stopAllForRelocation() }
+        #endif
+        lock.withLock { gateEvents }?.cancel()
         await toolServer.stop()
         await node?.stop()
         lock.withLock {
@@ -208,7 +281,8 @@ public final class HydrangeadDaemon: @unchecked Sendable {
                 server: server?.state.rawValue ?? "off", client: client?.state.rawValue ?? "off",
                 pairingWindowOpen: server?.pairingWindow != nil,
                 pendingPairings: await pairing.count,
-                pairedDevices: server?.pairedDevices.count ?? 0, problems: problems))
+                pairedDevices: server?.pairedDevices.count ?? 0, problems: problems),
+            rungBlocker: report.hostKernelBlocker)
     }
 
     /// The host id: the configured one, else the one kept in the state directory (created once).
@@ -254,4 +328,14 @@ public final class HydrangeadDaemon: @unchecked Sendable {
         await sessionController.leaseEnded(session)
         return true
     }
+}
+
+/// A counter safe to bump from a task and read from anywhere.
+final class HydrangeadEventCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    func add(_ amount: Int) { lock.withLock { count += amount } }
+
+    var value: Int { lock.withLock { count } }
 }
