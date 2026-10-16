@@ -362,13 +362,13 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     public var hostID: String?
     /// Set when this session is a machine-spawned worker (Orchestra's `nucleic_worker` tool) —
     /// the spawning parent session's id. Drives `isWorker`: hidden from the sidebar, listed under
-    /// its parent's Workers panel. `nil` for a user-started chat. Not carried on the wire, so a
-    /// remote summary always reads `nil` (see the Mesh caveat).
+    /// its parent's Workers panel. `nil` for a user-started chat. A remote summary reads it from
+    /// the owner's `workerParentSessionID`, so a peer's worker is a worker here too.
     public var spawnedBySessionID: SessionID?
     /// The root of this worker's spawn lineage — the top-level chat every worker in the tree
     /// descends from (a worker may itself spawn workers). Lets a root chat's Workers panel
     /// roll up its *entire* descendant tree, not just its direct workers. `nil` for a user-started
-    /// chat; like `spawnedBySessionID`, not carried on the wire. See `Session.rootSpawnedBySessionID`.
+    /// chat; a remote summary reads it from `workerRootSessionID`. See `Session.rootSpawnedBySessionID`.
     public var rootSpawnedBySessionID: SessionID?
     /// Durable placement in an ordered delegation-plan chain.
     public var orchestraSequence: OrchestraSequencePlacement?
@@ -452,8 +452,9 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.movedTo = wire.movedTo
         self.arrivedFromDeviceID = wire.arrivedFrom?.deviceID
         self.hostID = hostID
-        self.spawnedBySessionID = nil
-        self.rootSpawnedBySessionID = nil
+        self.spawnedBySessionID = wire.workerParentSessionID
+        self.rootSpawnedBySessionID = AppStore.workerRoot(
+            parent: wire.workerParentSessionID, advertised: wire.workerRootSessionID)
         self.orchestraSequence = nil
         self.orchestraBatch = nil
     }
@@ -19348,6 +19349,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         Session(
             id: s.sessionID, projectID: ProjectID(rawValue: s.projectID), backend: s.backend,
             title: s.title, status: s.status, worktreePath: nil, branch: s.branch,
+            // Spawn lineage is what makes a chat a worker, and the detail view keys its read-only
+            // composer on it. Dropping it here let a peer Mac type into another Mac's subagent.
+            spawnedBySessionID: s.workerParentSessionID,
+            rootSpawnedBySessionID: Self.workerRoot(
+                parent: s.workerParentSessionID, advertised: s.workerRootSessionID),
             model: s.model, effort: s.effort,
             // Carry the owner's routing provenance too. `model`/`effort` are only the *result*
             // of a route; the composer's Intelligence rail seeds from the level and purpose that
@@ -19376,9 +19382,20 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         Session(
             id: s.id, projectID: s.projectID, backend: .claudeCode,
             title: s.title, status: s.status, worktreePath: nil, branch: nil,
+            spawnedBySessionID: s.spawnedBySessionID,
+            rootSpawnedBySessionID: s.rootSpawnedBySessionID,
             effort: s.effort, transcriptPath: "", diffStat: s.diffStat,
             auto: s.auto, favorite: s.favorite, archived: s.archived,
             createdAt: s.createdAt, updatedAt: s.updatedAt)
+    }
+
+    /// A worker's spawn root from the wire's lineage pair. The owner advertises a top-level chat
+    /// as its *own* root (SDK §10.2), but locally `rootSpawnedBySessionID` is nil for anything that
+    /// isn't a worker; and a worker that predates root tracking falls back to its direct parent,
+    /// keeping `Session.rootSpawnedBySessionID`'s "never nil while spawned" invariant.
+    nonisolated static func workerRoot(parent: SessionID?, advertised: SessionID?) -> SessionID? {
+        guard let parent else { return nil }
+        return advertised ?? parent
     }
 
     // MARK: - Intelligence: summary + auto-naming
