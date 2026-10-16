@@ -12,6 +12,9 @@ public struct LanePublisherStats: Sendable, Equatable {
     public var chunksSent = 0
     public var keepalives = 0
     public var fences = 0
+    /// Trace tail frames sent to standbys (B5 lane tail), and the events they carried.
+    public var traceTailFrames = 0
+    public var traceTailEvents = 0
 
     public init() {}
 }
@@ -50,6 +53,7 @@ struct LaneChunkLedger: Sendable {
 /// - every capture with a real difference: its ops, and the chunks the follower lacks;
 /// - a step fence (`fence`): first the ops captured up to it, then one frame with the
 ///   checkpoint (if the follower wants them), `checkpointLaneOpSeq` and the owner's tree ID;
+/// - for a standby, the session's open trace tail since what it was last sent (`traceTailFrames`);
 /// - a header-only keepalive once nothing else went out for `keepaliveInterval`.
 public struct LanePublisher: Sendable {
     public static let keepaliveInterval: TimeInterval = 5
@@ -66,6 +70,8 @@ public struct LanePublisher: Sendable {
         /// A standby's transcript position: the last event seq it holds, at the revert epoch it
         /// holds it at. Nil for a follower that asked for no transcript.
         public var transcript: LaneTranscriptCursor?
+        /// What a standby was last sent of the session's open trace tail; nil before the first.
+        public var traceTail: LaneTraceTail.Position?
         var sent = LaneChunkLedger()
     }
 
@@ -267,6 +273,34 @@ public struct LanePublisher: Sendable {
         return frames
     }
 
+    // MARK: - Trace tail
+
+    /// Whether any follower takes the session's trace tail (standbys do).
+    public var wantsTraceTail: Bool {
+        followers.values.contains { $0.role == .standby }
+    }
+
+    /// One trace tail frame per standby that has something new, or whose vouch is due
+    /// (`LaneTraceTail.delta`): `tail` is the producer's whole unsealed tail. A follower re-attached
+    /// starts from the tail's base again, since it may have missed frames.
+    public mutating func traceTailFrames(
+        _ tail: HydrangeaTraceTail, now: Date
+    ) -> [String: [LaneFrame]] {
+        var out: [String: [LaneFrame]] = [:]
+        for peer in followers.keys.sorted() where followers[peer]?.role == .standby {
+            guard let delta = LaneTraceTail.delta(
+                of: tail, after: followers[peer]?.traceTail, now: now),
+                let sealed = try? sealer.seal(delta),
+                let frame = frame(for: peer, batch: nil, traceTail: sealed, now: now)
+            else { continue }
+            followers[peer]?.traceTail = LaneTraceTail.position(after: delta, now: now)
+            stats.traceTailFrames += 1
+            stats.traceTailEvents += delta.events.count
+            out[peer] = [frame]
+        }
+        return out
+    }
+
     /// A step fence (B5 §3.5): call after a `publish` that flushed the tree, so every op up to the
     /// cut has already gone out. One frame per follower carries the cut's lane position, the
     /// transcript position, the checkpoint or native cut (for followers that want them), and the
@@ -369,7 +403,8 @@ public struct LanePublisher: Sendable {
         for peer: String, batch: LaneBatch?, reset: LaneReset? = nil,
         events: [AgentEvent]? = nil, revert: LaneTranscriptRevert? = nil,
         checkpoint: AgentStepCheckpoint? = nil, nativeCut: NativeCut? = nil,
-        checkpointLaneOpSeq: UInt64? = nil, checkpointTranscriptSeq: UInt64? = nil, now: Date
+        checkpointLaneOpSeq: UInt64? = nil, checkpointTranscriptSeq: UInt64? = nil,
+        traceTail: Data? = nil, now: Date
     ) -> LaneFrame? {
         guard var follower = followers[peer] else { return nil }
         var sealed: Data?
@@ -384,10 +419,10 @@ public struct LanePublisher: Sendable {
         return LaneFrame(
             subject: subject, epoch: log.epoch, frameSeq: follower.frameSeq,
             ownerGeneration: ownerGeneration, sealedOps: sealed,
-            keyGeneration: sealed == nil ? nil : sealer.wireKeyGeneration,
+            keyGeneration: sealed == nil && traceTail == nil ? nil : sealer.wireKeyGeneration,
             opSeqRange: batch?.opSeqRange, events: events, revert: revert,
             checkpoint: checkpoint, nativeCut: nativeCut,
             checkpointLaneOpSeq: checkpointLaneOpSeq,
-            checkpointTranscriptSeq: checkpointTranscriptSeq, reset: reset)
+            checkpointTranscriptSeq: checkpointTranscriptSeq, reset: reset, traceTail: traceTail)
     }
 }

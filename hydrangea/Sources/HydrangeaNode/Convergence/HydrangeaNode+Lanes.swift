@@ -253,6 +253,14 @@ extension HydrangeaNode {
         environment.implicitLocks = { [weak self] namespace in
             await self?.makeImplicitLocks(namespace)
         }
+        // B5 lane tail: the owner streams its open trace tail to a session's standby, which joins
+        // it to the sealed segments it holds; recorded events open a tap window like an append.
+        let trace = self.trace
+        environment.traceTail = { id in await trace.laneTail(sessionID: id) }
+        environment.followedTraceTail = { tail, projectUUID in
+            await trace.receiveFollowedTail(tail, projectUUID: projectUUID)
+        }
+        trace.recordedHook.set { [tap = laneTranscriptTap] id in tap.note(id) }
         return environment
     }
 

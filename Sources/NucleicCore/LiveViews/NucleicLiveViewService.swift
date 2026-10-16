@@ -21,6 +21,16 @@ final class NucleicLiveViewService: HydrangeaLiveViewDelegate {
         switch request.namespace {
         case NucleicLiveViewNamespace.shell:
             let sessionID = try servedSession(request, floor: .view, in: store)
+            // While the node's trace speaks for the session, the view reads its tail (C3 §4.1);
+            // its source stops following the trace when the view is cancelled.
+            if let traced = await store.shellViewTraceSource(for: sessionID) {
+                let producer = ShellViewProducer(
+                    source: traced, sessionID: sessionID, sink: sink,
+                    params: ShellViewParams(json: request.params), path: request.path,
+                    paused: request.paused)
+                producer.start()
+                return producer
+            }
             let log = store.hydrashellEvents
             // A cold session's history lives on disk until something reads it; the snapshot
             // should carry it, as the local panel does.

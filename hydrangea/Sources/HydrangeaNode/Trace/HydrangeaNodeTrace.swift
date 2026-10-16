@@ -28,7 +28,9 @@ import HydrangeaTrace
 /// marks a `sharedSubject` gap in the other members whose step it would have charged.
 ///
 /// **Queries.** `query`, `steps`, `stepSlice`, `stepSummary`, `coverage`, `overview` and
-/// `liveEvents` (HydrangeaNodeTraceQuery.swift) read the sealed chain, cached, plus the open tail.
+/// `liveEvents` (HydrangeaNodeTraceQuery.swift) read the sealed chain, cached, plus the open tail:
+/// this host's own, or for a session it follows as a standby the owner's, streamed on the lane
+/// (``laneTail(sessionID:)`` on the owner, ``receiveFollowedTail(_:projectUUID:)`` here).
 ///
 /// **Resolver answers and bindings (G1).** A `resolver` observation lands in a per-container,
 /// per-VM-generation ``HydrangeaTraceResolverJoin``; a later kernel connect to an answered address
@@ -144,12 +146,17 @@ public actor HydrangeaNodeTrace {
     private nonisolated let stream: AsyncStream<[HydrangeaTraceObservation]>
     private nonisolated let continuation: AsyncStream<[HydrangeaTraceObservation]>.Continuation
     private nonisolated let gate = IngestGate()
+    /// Told, without awaiting, of each session that recorded events: the lane service's tap, so
+    /// a standby's trace tail goes out within its 50 ms window (B5 lane tail).
+    nonisolated let recordedHook = HydrangeaTraceRecordedHook()
     /// The query surface's read path (``query(_:)`` and friends): the sealed chain, cached.
     nonisolated let reader: HydrangeaTraceChainReader
     /// Live subscribers (``liveEvents(sessionID:)``), by session.
     var subscribers: [SessionID: [UUID: AsyncStream<[HydrangeaTraceEvent]>.Continuation]] = [:]
     /// Heads a committed move carried, until the session opens on top of them (N6).
     var adoptedHeads: [SessionID: HydrangeaHead] = [:]
+    /// Open tails of sessions this host follows as a standby (B5 lane tail).
+    var followedTails = HydrangeaTraceFollowedTails()
 
     private(set) var producer: HydrangeaTraceProducer?
     private var correlator = HydrangeaTraceCorrelator()
@@ -261,6 +268,21 @@ public actor HydrangeaNodeTrace {
         await producer?.tail(sessionID: sessionID)
     }
 
+    /// The tail a session's lane streams to its standby (B5 lane tail): nil unless this host is
+    /// producing the session now. A superseded producer's tail stays local (§3.5).
+    public func laneTail(sessionID: SessionID) async -> HydrangeaTraceTail? {
+        guard let producer, await !producer.isSuperseded(sessionID: sessionID) else { return nil }
+        return await producer.tail(sessionID: sessionID)
+    }
+
+    /// A tail frame from the owner of a session this host follows as its standby: joined to the
+    /// sealed chain by the N5 reads (``HydrangeaTraceFollowedTails``). New events reach this
+    /// host's `liveEvents` subscribers too.
+    public func receiveFollowedTail(_ tail: HydrangeaTraceTail, projectUUID: UUID) {
+        let fresh = followedTails.ingest(tail, projectUUID: projectUUID)
+        publish(fresh, sessionID: tail.sessionID)
+    }
+
     /// Every event the session's chain holds here plus its unsealed tail, oldest first.
     public func storedEvents(sessionID: SessionID) async throws -> [HydrangeaTraceEvent] {
         guard let projectUUID = await projectHolding(sessionID) else { return [] }
@@ -322,6 +344,7 @@ public actor HydrangeaNodeTrace {
             do {
                 let recorded = try await producer.record(events, sessionID: sessionID)
                 publish(recorded, sessionID: sessionID)
+                if !recorded.isEmpty { recordedHook.note(sessionID) }
             } catch {
                 diagnostics.lastError = String(describing: error)
             }
@@ -707,6 +730,8 @@ public actor HydrangeaNodeTrace {
     func projectHolding(_ sessionID: SessionID) async -> UUID? {
         if let context = contexts[sessionID] { return context.projectUUID }
         if let context = await dependencies.resolveSession(sessionID) { return context.projectUUID }
+        // A followed session's tail names its project before any segment has replicated here.
+        if let followed = followedTails.projectUUID(of: sessionID) { return followed }
         for project in await store.shards.knownProjects()
         where await store.head(projectUUID: project, sessionID: sessionID) != nil {
             return project
@@ -888,6 +913,19 @@ public struct HydrangeaTraceImportSummary: Sendable, Equatable {
         pendingSessions = outcome.pendingSessions
         mismatchedSessions = outcome.mismatchedSessions
         fingerprintMismatch = outcome.fingerprintMismatch
+    }
+}
+
+/// A nonisolated callback the trace calls for each session that recorded events; nil until set.
+final class HydrangeaTraceRecordedHook: @unchecked Sendable {
+    private let lock = NSLock()
+    private var hook: (@Sendable (SessionID) -> Void)?
+
+    func set(_ hook: (@Sendable (SessionID) -> Void)?) { lock.withLock { self.hook = hook } }
+
+    func note(_ sessionID: SessionID) {
+        let hook = lock.withLock { self.hook }
+        hook?(sessionID)
     }
 }
 

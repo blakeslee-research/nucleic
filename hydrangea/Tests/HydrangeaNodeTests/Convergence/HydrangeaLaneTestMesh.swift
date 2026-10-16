@@ -240,7 +240,9 @@ struct LaneTestMesh {
             String, String, ProjectConvergenceFollower.LaneFloor?, [String: String?]?
         ) async -> Void)? = nil,
         latestRootPin: ProjectConvergenceFollower.LaneFloor? = nil,
-        clock givenClock: HydrangeaDrillVirtualClock? = nil
+        clock givenClock: HydrangeaDrillVirtualClock? = nil,
+        ownerTraceTail: (@Sendable (SessionID) async -> HydrangeaTraceTail?)? = nil,
+        standbyTraceTail: (@Sendable (HydrangeaTraceTail, UUID) async -> Void)? = nil
     ) async throws -> LaneTestMesh {
         // `pin` is both hosts' "Standby Mac" (B5); `elected` is the standby the owner's election
         // stamped on the session (B6), which its worktree and the standby's ledger then name.
@@ -314,7 +316,9 @@ struct LaneTestMesh {
                 environment.transcriptEvents = { _, seq in await transcript.after(seq) }
                 environment.transcriptTap = transcriptTap
                 if let ownerImplicitLocks { environment.implicitLocks = ownerImplicitLocks }
+                if let ownerTraceTail { environment.traceTail = ownerTraceTail }
             } else {
+                if let standbyTraceTail { environment.followedTraceTail = standbyTraceTail }
                 if let standbyRootApplied { environment.rootLaneApplied = standbyRootApplied }
                 if let latestRootPin { environment.latestRootPin = { _, _ in latestRootPin } }
                 environment.mirror = mirror.port

@@ -188,26 +188,39 @@ public struct HydrangeaTraceSegment: Sendable, Hashable {
 
 /// The events since the last seal, for B5 to stream to a standby (§4.3). `liveThroughMs` says how
 /// far the producer vouches it had delivered everything it received.
+///
+/// On the lane (B5 lane tail) a frame carries a delta: `afterSeq` says which of the producer's
+/// `seq` in `generation` the events follow with nothing between, and `partial` that the producer
+/// held more than fitted, so the next frame continues and nothing more is vouched for yet. Both
+/// are additive: omitted when nil or false, so a tail without them encodes as before.
 public struct HydrangeaTraceTail: Sendable, Hashable, Codable {
     public let traceFormat: Int
     public let sessionID: SessionID
     public let generation: UInt64
     public let events: [HydrangeaTraceEvent]
     public let liveThroughMs: UInt64
+    /// The events continue the producer's sequence directly after this `seq` of `generation` (0:
+    /// from the generation's start). Nil: unknown, so a reader cannot join it to what it holds.
+    public let afterSeq: UInt64?
+    /// The producer held events past these that did not fit: the next frame continues them.
+    public let partial: Bool
 
     public init(
         traceFormat: Int = HydrangeaTraceFormat.current, sessionID: SessionID, generation: UInt64,
-        events: [HydrangeaTraceEvent], liveThroughMs: UInt64
+        events: [HydrangeaTraceEvent], liveThroughMs: UInt64, afterSeq: UInt64? = nil,
+        partial: Bool = false
     ) {
         self.traceFormat = traceFormat
         self.sessionID = sessionID
         self.generation = generation
         self.events = events
         self.liveThroughMs = liveThroughMs
+        self.afterSeq = afterSeq
+        self.partial = partial
     }
 
     private enum CodingKeys: String, CodingKey {
-        case traceFormat, sessionID, generation, events, liveThroughMs
+        case traceFormat, sessionID, generation, events, liveThroughMs, afterSeq, partial
     }
 
     public init(from decoder: Decoder) throws {
@@ -220,5 +233,18 @@ public struct HydrangeaTraceTail: Sendable, Hashable, Codable {
         generation = try c.decode(UInt64.self, forKey: .generation)
         events = try c.decode([HydrangeaTraceEvent].self, forKey: .events)
         liveThroughMs = try c.decode(UInt64.self, forKey: .liveThroughMs)
+        afterSeq = try c.decodeIfPresent(UInt64.self, forKey: .afterSeq)
+        partial = try c.decodeIfPresent(Bool.self, forKey: .partial) ?? false
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(traceFormat, forKey: .traceFormat)
+        try c.encode(sessionID, forKey: .sessionID)
+        try c.encode(generation, forKey: .generation)
+        try c.encode(events, forKey: .events)
+        try c.encode(liveThroughMs, forKey: .liveThroughMs)
+        try c.encodeIfPresent(afterSeq, forKey: .afterSeq)
+        if partial { try c.encode(true, forKey: .partial) }
     }
 }

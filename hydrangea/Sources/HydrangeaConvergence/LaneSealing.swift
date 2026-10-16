@@ -31,6 +31,11 @@ public struct LaneSealer: Sendable {
         generation == key.generation || others[generation] != nil
     }
 
+    /// The key for frames sealed under `generation`, when this end holds it.
+    func opener(_ generation: UInt64) -> HydrangeaLaneKey? {
+        generation == key.generation ? key : others[generation]
+    }
+
     /// This sealer, also able to open frames under `other`'s generation.
     public func adding(_ other: HydrangeaLaneKey) -> LaneSealer {
         guard other.generation != key.generation else { return self }

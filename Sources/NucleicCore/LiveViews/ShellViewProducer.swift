@@ -3,6 +3,28 @@ import NucleicLiveViews
 import HydrangeaProtocol
 import HydrangeaNode
 
+/// What the shell live view reads: the session's rows, oldest first, with their environments,
+/// lifetime totals and pipeline stages, and a change feed. ``HydrashellEventLog`` (the ring) is
+/// one; ``ShellViewTraceSource`` (the node's trace, hydrangea/docs/HYDRANGEA_TRACE_C3_PLAN.md §4.1)
+/// is the other. `launchID` is the epoch a viewer's `seq`s are an identity within.
+@MainActor
+protocol ShellViewSource: AnyObject {
+    var launchID: String { get }
+    func events(for sessionID: SessionID) -> [HydrashellEvent]
+    func environments(for sessionID: SessionID) -> [HydrashellEnvironment]
+    func total(for sessionID: SessionID, kind: HydrashellEvent.Kind) -> Int
+    func stages(
+        for sessionID: SessionID, pipeline: HydrashellPipelineKey
+    ) -> [Int: HydrashellPipelineStage]
+    @discardableResult
+    func addObserver(
+        for sessionID: SessionID, _ handler: @escaping @MainActor (HydrashellEventLog.Change) -> Void
+    ) -> UUID
+    func removeObserver(_ token: UUID, for sessionID: SessionID)
+}
+
+extension HydrashellEventLog: ShellViewSource {}
+
 /// Streams one session's hydrashell log as `com.nucleic.view.shell` (docs/REMOTE_LIVE_VIEWS.md
 /// §6.1): a `replace` snapshot of the newest tail, then `append` deltas of exactly the rows that
 /// landed.
@@ -16,6 +38,10 @@ import HydrangeaNode
 ///
 /// Encoding and deflate run off the main actor, chained so frames reach the sink in the order
 /// they were built: a snapshot's intern tables must land before the deltas that index into them.
+///
+/// The rows come from a ``ShellViewSource``: the trace's tail while the node records the session
+/// (``ShellViewTraceSource``), the ring otherwise. Everything past the source is the same code, so
+/// a view on the ring is exactly what it was before the trace existed.
 @MainActor
 final class ShellViewProducer: HydrangeaLiveViewProducer {
     /// Most rows one window holds before the oldest are dropped into a gap.
@@ -25,7 +51,7 @@ final class ShellViewProducer: HydrangeaLiveViewProducer {
     static let relayedTail = ShellViewParams.phoneTail
     static let relayedPreviewHead = ShellViewParams.defaultPreviewHead
 
-    private let log: HydrashellEventLog
+    private let log: any ShellViewSource
     private let sessionID: SessionID
     private let sink: HydrangeaLiveViewSink
     /// The log's launch: `seq` is only an identity within it, so a viewer holding rows from
@@ -55,17 +81,27 @@ final class ShellViewProducer: HydrangeaLiveViewProducer {
     private var emitChain: Task<Void, Never>?
 
     init(
-        log: HydrashellEventLog, sessionID: SessionID, sink: HydrangeaLiveViewSink,
+        source: any ShellViewSource, sessionID: SessionID, sink: HydrangeaLiveViewSink,
         params: ShellViewParams, path: LiveViewPath, paused: Bool
     ) {
-        self.log = log
+        self.log = source
         self.sessionID = sessionID
         self.sink = sink
-        self.epoch = log.launchID
+        self.epoch = source.launchID
         self.params = params
         self.path = path
         self.paused = paused
         self.needsSnapshot = true
+    }
+
+    /// A view on the ring.
+    convenience init(
+        log: HydrashellEventLog, sessionID: SessionID, sink: HydrangeaLiveViewSink,
+        params: ShellViewParams, path: LiveViewPath, paused: Bool
+    ) {
+        self.init(
+            source: log, sessionID: sessionID, sink: sink, params: params, path: path,
+            paused: paused)
     }
 
     /// Subscribe to the log and, unless opened as a prefetch, send the first snapshot. A resume
@@ -396,19 +432,21 @@ final class ShellPayloadProducer: HydrangeaLiveViewProducer {
     func cancel() async {}
 
     /// Emit the row's preview and finish, or throw `.notFound` for a row this launch no longer
-    /// holds — including every row of a different launch, whose `seq` means nothing here.
+    /// holds — including every row of a different launch, whose `seq` means nothing here. A row a
+    /// trace-sourced view sent is read from that view's source, which its epoch names.
     @MainActor
     static func open(
         log: HydrashellEventLog, sessionID: SessionID, params: ShellPayloadParams,
         sink: HydrangeaLiveViewSink
     ) throws -> ShellPayloadProducer {
-        guard params.epoch == log.launchID,
-            let event = log.events(for: sessionID).last(where: { $0.seq == params.seq }),
+        let source: any ShellViewSource = ShellViewTraceSource.open(epoch: params.epoch) ?? log
+        guard params.epoch == source.launchID,
+            let event = source.events(for: sessionID).last(where: { $0.seq == params.seq }),
             let preview = event.preview
         else { throw LiveViewTerminated(reason: .notFound) }
         let packed = LiveViewBlobCodec.pack(
             bytes: Data(preview.utf8), kind: ShellPayloadParams.kind, deflate: params.deflate)
-        sink.emit(epoch: log.launchID, mode: .replace, body: packed.body, blob: packed.blob)
+        sink.emit(epoch: source.launchID, mode: .replace, body: packed.body, blob: packed.blob)
         sink.finish(.complete)
         return ShellPayloadProducer()
     }

@@ -269,7 +269,8 @@ public struct LaneEnd: Codable, Sendable, Hashable {
 
 /// `HostMsg.laneFrame`: one frame of a lane stream. Every field past the header is optional, and
 /// one frame may carry several: ops, transcript events, a revert, a step fence (checkpoint or
-/// native cut with the lane and transcript positions it covers), a reset, or the end.
+/// native cut with the lane and transcript positions it covers), a reset, the session's open
+/// trace tail, or the end.
 public struct LaneFrame: Codable, Sendable, Equatable {
     /// A sealed batch is at most this large; a larger batch is split across frames.
     public static let maxSealedOpsBytes = 4 * 1024 * 1024
@@ -280,7 +281,7 @@ public struct LaneFrame: Codable, Sendable, Equatable {
     public let ownerGeneration: UInt64?
     /// Sealed-v2: the ops and their new chunk bytes.
     public let sealedOps: Data?
-    /// Absent: generation 1.
+    /// The key generation `sealedOps` and `traceTail` are sealed under. Absent: generation 1.
     public let keyGeneration: UInt64?
     public let opSeqRange: ClosedRange<UInt64>?
     /// Transcript events, as `HostMsg.events` carries them.
@@ -293,6 +294,10 @@ public struct LaneFrame: Codable, Sendable, Equatable {
     public let checkpointTranscriptSeq: UInt64?
     public let reset: LaneReset?
     public let end: LaneEnd?
+    /// Standby only (B5 lane tail): the session's open trace tail, C3's `HydrangeaTraceTail` as
+    /// JSON, sealed under the lane key like `sealedOps`: the events after what this follower was
+    /// last sent. A follower that cannot open it loses only the tail.
+    public let traceTail: Data?
 
     public init(
         subject: LaneSubject, epoch: UInt64, frameSeq: UInt64, ownerGeneration: UInt64? = nil,
@@ -300,7 +305,8 @@ public struct LaneFrame: Codable, Sendable, Equatable {
         opSeqRange: ClosedRange<UInt64>? = nil, events: [AgentEvent]? = nil,
         revert: LaneTranscriptRevert? = nil, checkpoint: AgentStepCheckpoint? = nil,
         nativeCut: NativeCut? = nil, checkpointLaneOpSeq: UInt64? = nil,
-        checkpointTranscriptSeq: UInt64? = nil, reset: LaneReset? = nil, end: LaneEnd? = nil
+        checkpointTranscriptSeq: UInt64? = nil, reset: LaneReset? = nil, end: LaneEnd? = nil,
+        traceTail: Data? = nil
     ) {
         self.subject = subject
         self.epoch = epoch
@@ -317,12 +323,13 @@ public struct LaneFrame: Codable, Sendable, Equatable {
         self.checkpointTranscriptSeq = checkpointTranscriptSeq
         self.reset = reset
         self.end = end
+        self.traceTail = traceTail
     }
 
     private enum CodingKeys: String, CodingKey {
         case subject, epoch, frameSeq, ownerGeneration, sealedOps, keyGeneration
         case opSeqFirst, opSeqLast, events, revert, checkpoint, nativeCut
-        case checkpointLaneOpSeq, checkpointTranscriptSeq, reset, end
+        case checkpointLaneOpSeq, checkpointTranscriptSeq, reset, end, traceTail
     }
 
     public init(from decoder: any Decoder) throws {
@@ -351,6 +358,7 @@ public struct LaneFrame: Codable, Sendable, Equatable {
             try c.decodeIfPresent(UInt64.self, forKey: .checkpointTranscriptSeq)
         reset = try c.decodeIfPresent(LaneReset.self, forKey: .reset)
         end = try c.decodeIfPresent(LaneEnd.self, forKey: .end)
+        traceTail = try c.decodeIfPresent(Data.self, forKey: .traceTail)
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -373,6 +381,7 @@ public struct LaneFrame: Codable, Sendable, Equatable {
         try c.encodeIfPresent(checkpointTranscriptSeq, forKey: .checkpointTranscriptSeq)
         try c.encodeIfPresent(reset, forKey: .reset)
         try c.encodeIfPresent(end, forKey: .end)
+        try c.encodeIfPresent(traceTail, forKey: .traceTail)
     }
 }
 

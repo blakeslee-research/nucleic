@@ -305,11 +305,14 @@ public actor HydrangeaTraceProducer {
         sessions[sessionID]?.pending ?? []
     }
 
+    /// The unsealed events with the seq they follow (`afterSeq`): pending is always the dense run
+    /// of seqs after what this generation sealed, so a reader can join it to the chain.
     public func tail(sessionID: SessionID) -> HydrangeaTraceTail? {
         guard let session = sessions[sessionID] else { return nil }
         return HydrangeaTraceTail(
             sessionID: sessionID, generation: session.generation, events: session.pending,
-            liveThroughMs: nowMs())
+            liveThroughMs: nowMs(),
+            afterSeq: session.pending.first.map { $0.seq - 1 } ?? session.nextSeq - 1)
     }
 
     /// Whether the session's fence moved past this producer (its tail stays local).

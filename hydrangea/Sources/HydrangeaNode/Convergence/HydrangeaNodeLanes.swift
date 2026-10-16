@@ -66,6 +66,12 @@ struct HydrangeaNodeLanesEnvironment: Sendable {
     /// its root lane streams. Nil, the default: every edit streams, as before. The node answers
     /// only when the host switched implicit locks on and the project has a lock domain.
     var implicitLocks: @Sendable (UUID) async -> ImplicitPathLocks? = { _ in nil }
+    /// B5 lane tail, owner side: the session's open trace tail while this host produces it
+    /// (`HydrangeaNodeTrace.laneTail`). Nil: no tail goes out.
+    var traceTail: @Sendable (SessionID) async -> HydrangeaTraceTail? = { _ in nil }
+    /// Standby side: a tail frame from the owner of a followed session, with its project
+    /// (`HydrangeaNodeTrace.receiveFollowedTail`).
+    var followedTraceTail: @Sendable (HydrangeaTraceTail, UUID) async -> Void = { _, _ in }
 }
 
 /// A session lane this host turned into the session's worktree (B5 §3.6), waiting for the
@@ -89,6 +95,9 @@ public struct HydrangeaLanePromotion: Sendable {
 /// - a standby also receives the transcript (from where it holds it) and the native resume
 ///   file's bytes, within one 50 ms window of an append the host's event fan-out reports (the
 ///   live tap), and in any case every tick and before every fence;
+/// - a standby also receives the session's open trace tail while this host traces it, after the
+///   rest of each pump and in one bounded frame (B5 lane tail); the trace's recorded events open a
+///   tap window too. The standby's trace joins it to its sealed segments (`receiveFollowedTail`);
 /// - `noteStepCheckpoint` and `noteSessionSettled` flush the tree, the native file and the
 ///   transcript, then send a step fence;
 /// - a follower nothing reached for 5 s gets a keepalive.
@@ -136,6 +145,8 @@ actor HydrangeaNodeLanes {
         /// Lanes found under the old default directory after the host placed lanes elsewhere,
         /// and dropped so they are rebuilt where they now belong.
         var relocatedLanes = 0
+        /// Trace tail frames a followed session's owner sent that this host opened (B5 lane tail).
+        var traceTailFrames = 0
     }
 
     private let environment: HydrangeaNodeLanesEnvironment
@@ -463,7 +474,10 @@ actor HydrangeaNodeLanes {
             deliver(subject, frames)
         }
         guard let cursors = served[subject]?.publisher.transcriptCursors, !cursors.isEmpty
-        else { return nil }
+        else {
+            await pumpTraceTail(sessionID)
+            return nil
+        }
         var fetched: [UInt64: (revertEpoch: UInt64?, events: [AgentEvent])] = [:]
         var highest: UInt64?
         var steps: [(seq: UInt64, step: StepCompleted)] = []
@@ -490,8 +504,22 @@ actor HydrangeaNodeLanes {
                 }
             }
         }
+        await pumpTraceTail(sessionID)
         await fenceCompletedSteps(sessionID, steps)
         return highest
+    }
+
+    /// The session's open trace tail for its standbys (B5 lane tail), after the files, native
+    /// bytes and transcript of the same pump: at most one bounded frame per standby, so a chatty
+    /// step never holds the rest up; what does not fit goes on the next pump.
+    private func pumpTraceTail(_ sessionID: SessionID) async {
+        let subject = LaneSubject.session(sessionID: sessionID)
+        guard served[subject]?.publisher.wantsTraceTail == true,
+            let tail = await environment.traceTail(sessionID), tail.sessionID == sessionID
+        else { return }
+        let frames = served[subject]?.publisher.traceTailFrames(
+            tail, now: environment.clock.now()) ?? [:]
+        deliver(subject, frames)
     }
 
     // MARK: - Rolling checkpoints (B5 §3.5)
@@ -808,11 +836,13 @@ actor HydrangeaNodeLanes {
 
     // MARK: - The live transcript tap (B5 §3.5)
 
-    /// Served sessions with a standby that takes the transcript: the ones the tap watches.
+    /// Served sessions with a standby that takes the transcript or the trace tail: the ones the
+    /// tap watches (the trace notes recorded events on it too).
     private func refreshTapWatch() {
         guard let tap = environment.transcriptTap else { return }
         var sessions = Set<SessionID>()
-        for (subject, stream) in served where !stream.publisher.transcriptCursors.isEmpty {
+        for (subject, stream) in served
+        where !stream.publisher.transcriptCursors.isEmpty || stream.publisher.wantsTraceTail {
             if case .session(let id) = subject { sessions.insert(id) }
         }
         if sessions != tap.watchedSessions { tap.setWatched(sessions) }
@@ -1020,7 +1050,8 @@ actor HydrangeaNodeLanes {
         followed[frame.subject]?.lastFrameAt = environment.clock.now()
         var sealer = follow.sealer
         // An absent `keyGeneration` on a sealed frame is generation 1.
-        if frame.sealedOps != nil, case let generation = frame.keyGeneration ?? 1,
+        if frame.sealedOps != nil || frame.traceTail != nil,
+            case let generation = frame.keyGeneration ?? 1,
             !sealer.holds(generation: generation),
             let key = await environment.laneKey(follow.projectUUID, generation)
         {
@@ -1031,6 +1062,16 @@ actor HydrangeaNodeLanes {
         var held: UInt64?
         if case .session(let id) = frame.subject, let mirror = environment.mirror {
             held = await applyTranscript(frame, id, mirror)
+        }
+        if case .session(let id) = frame.subject, let sealedTail = frame.traceTail {
+            // Only the tail is lost to a frame this host cannot open: the next delta that does
+            // not continue what it holds starts its tail over.
+            if let tail = try? sealer.openTail(sealedTail, keyGeneration: frame.keyGeneration),
+                tail.sessionID == id
+            {
+                stats.traceTailFrames += 1
+                await environment.followedTraceTail(tail, follow.projectUUID)
+            }
         }
         let streaming = follow.transcriptStreaming
         let heldNow = held ?? 0

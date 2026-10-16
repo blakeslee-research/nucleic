@@ -4,6 +4,13 @@ import HydrangeaTrace
 
 /// The two trace reads the redo decision needs (C3 N5). `HydrangeaNodeTrace` is the production
 /// source; a drill supplies a fake.
+///
+/// On a standby the production source reads the dead owner's open trace tail as well as its
+/// sealed segments (B5 lane tail): every summary is judged at the completeness the tail earned,
+/// `liveThrough(ownerClock)` once it joins the chain, so an interrupted step the tail covered
+/// reads by its evidence rather than `unknown(openTail)`. Without a joined tail (none streamed,
+/// the owner traced nothing, the standby restarted, or the owner died mid backlog) it reads as
+/// before, and an interrupted tool step asks with `traceUnavailable`.
 public protocol HydrangeaRedoTraceSource: Sendable {
     func steps(sessionID: SessionID, turn: Int?) async throws -> [HydrangeaTraceStepIndexEntry]
     func stepSummary(

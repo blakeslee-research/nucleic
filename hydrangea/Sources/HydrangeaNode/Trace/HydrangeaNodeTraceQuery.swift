@@ -44,7 +44,9 @@ extension HydrangeaNodeTrace {
 
     /// The session's events in cursor order: its sealed chain (decoded once, cached) plus the open
     /// tail, with the completeness this host can vouch for. A host that is producing the session
-    /// holds everything it received (`liveThrough`); a replica holds what was sealed
+    /// holds everything it received (`liveThrough`); a standby holding the owner's lane tail,
+    /// joined to the chain, holds what the owner vouched for (`liveThrough(ownerClock)`, or
+    /// `openTail` while the owner had more than it sent); any other replica holds what was sealed
     /// (`sealedThrough`), so an interrupted step on it reads as `unknown` (§4.3).
     func snapshot(sessionID: SessionID) async throws -> Snapshot {
         guard let projectUUID = await projectHolding(sessionID) else {
@@ -75,11 +77,20 @@ extension HydrangeaNodeTrace {
         } else {
             events += pending
         }
+        // B5 lane tail: a session this host follows as a standby adds the owner's open tail,
+        // and, once it is joined to the chain, vouches as far as the owner did. Read after the
+        // chain, so what replicated in meanwhile is dropped from the tail, not held twice.
+        let followed = followedTails.read(sessionID, lastSealed: chain.lastSealed)
+        if let followed {
+            let held = Set(events.map(\.cursor))
+            events += followed.events.filter { !held.contains($0.cursor) }
+        }
         events = HydrangeaTraceQueryEngine.ordered(events)
         let completeness: HydrangeaTraceCompleteness =
             live
             ? .liveThrough(ms: dependencies.nowMs())
-            : .sealedThrough(chain.lastSealed ?? .init(generation: 0, seq: 0))
+            : followed?.completeness
+                ?? .sealedThrough(chain.lastSealed ?? .init(generation: 0, seq: 0))
         return Snapshot(
             events: events, completeness: completeness,
             unreadableSegments: chain.unreadableSegments, live: live)
@@ -145,7 +156,8 @@ extension HydrangeaNodeTrace {
     // MARK: Live
 
     /// Events as this host records them, in batches, for a live viewer. Only a session this host
-    /// is producing yields; pair it with a `query` for the history before it (take the stream
+    /// is producing yields, or one it follows as a standby (the owner's lane tail, as it arrives);
+    /// pair it with a `query` for the history before it (take the stream
     /// first, then query, and drop any event at or below the query's newest cursor). Buffers the
     /// newest 64 batches for a slow consumer; the stream ends when the consumer stops iterating.
     public func liveEvents(sessionID: SessionID) -> AsyncStream<[HydrangeaTraceEvent]> {
