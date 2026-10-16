@@ -1495,44 +1495,11 @@ public actor SessionController {
         let stagingPath = "/nucleic/host-claude"
         var mounts: [ContainerSpec.Mount] = []
         var env: [String: String] = [:]
-        // Credential policy (mesh consistency): Claude and Codex agents authenticate ONLY with
-        // credentials Nucleic itself mediates — the OAuth login seeded/refreshed above, or an API
-        // key the user configured IN Nucleic (Control settings, applied below via
-        // `ControlAPIKeyStore` / `codexAPIKey`). We deliberately do NOT inherit an ambient
-        // ANTHROPIC_API_KEY / OPENAI_API_KEY / CODEX_API_KEY from the app's launchd environment:
-        // Claude/Codex prefer an API key over OAuth, so a stray host key would silently override the
-        // mediated login — and, never having been captured/sealed, it can't be reproduced on the
-        // machines the mesh transfers credentials to. Managed keys flow through `CredentialProvider`.
-        //
-        // Grok now has the same mediated pair (the seeded `~/.grok/auth.json` above, or
-        // `XAIControlAPIKeyStore` below), but its ambient keys stay forwarded for the OAuth mode:
-        // grok's precedence puts the seeded session token ABOVE `XAI_API_KEY`, so a stray host key
-        // can't shadow the mediated login the way it would for Claude/Codex — it only serves as a
-        // fallback when there is no login at all. The ACP wrapper agents still authenticate only
-        // via their own env keys (no in-Nucleic store yet).
-        for key in [
-            "XAI_API_KEY", "GROK_CODE_XAI_API_KEY",
-            "OPENCODE_API_KEY", "CURSOR_API_KEY", "HERMES_API_KEY", "NOUS_API_KEY",
-        ] {
-            if let value = ProcessInfo.processInfo.environment[key], !Self.isBlankAPIKey(value) {
-                env[key] = value
-            }
-        }
-        // Codex API-key auth mode: the stored key overrides whatever env forwarding found, and is why
-        // the seeding above kept the OAuth login out. `OPENAI_API_KEY` covers the app-server backend;
-        // `CODEX_API_KEY` covers `codex exec`.
-        if let codexAPIKey {
-            env["OPENAI_API_KEY"] = codexAPIKey
-            env["CODEX_API_KEY"] = codexAPIKey
-        }
-        // Grok API-key auth mode: the stored key overrides whatever env forwarding found, and is
-        // why the seeding above withheld `auth.json` (a stored session token outranks
-        // `XAI_API_KEY`). The per-model variable is overridden too — it outranks *both*, so an
-        // ambient one forwarded above would otherwise beat the key the user configured here.
-        if let xaiAPIKey {
-            env["XAI_API_KEY"] = xaiAPIKey
-            env["GROK_CODE_XAI_API_KEY"] = xaiAPIKey
-        }
+        // Credential policy (mesh consistency): agents authenticate ONLY with credentials Nucleic
+        // itself mediates — the login seeded above, or an API key the user configured IN Nucleic.
+        // The credential env (the API-key modes, Control's Anthropic key, the forwarded ambient
+        // keys, Claude's access token) is the credential port's, merged by `preparedContainerSpec`
+        // (`NucleicCredentialPort.containerCredentialEnvironment`).
 
         // Claude plugin payloads are shared read-only at their identical host path rather than
         // copied per session (see `seedClaudeHomeTemplate`): the seeded `installed_plugins.json` /
@@ -1580,14 +1547,8 @@ public actor SessionController {
             if let hostPlugins {
                 mounts.append(.init(host: hostPlugins, container: hostPlugins, readOnly: true))
             }
-            // Control container auth: by default reuse the host OAuth login (the
-            // `.credentials.json` seeded above). If the user chose API-key auth for Control and
-            // saved a key, forward it — claude prefers ANTHROPIC_API_KEY over OAuth, so it takes
-            // over cleanly. (Blank/missing key → fall back to OAuth.)
-            if ContainerServiceSettings.controlAuthMode == .apiKey,
-               let apiKey = ControlAPIKeyStore.load() {
-                env["ANTHROPIC_API_KEY"] = apiKey
-            }
+            // Control container auth (the host OAuth login, or Control's stored Anthropic key in
+            // API-key mode) comes from the credential port's shared-container env.
             // Pick the shared container by backend: with backend-splitting on, each agent family
             // lands in its own sandbox so they can't kill each other's processes. This is the stable
             // *logical* name (Claude → `nucleic-control-claude`, etc.); `ContainerManager` runs it
@@ -1716,19 +1677,22 @@ public actor SessionController {
                 installCloudflared: cloudflaredSSHHost != nil))
     }
 
-    /// Build the turn's container spec, then merge the credential port's Claude env into it: the
-    /// shared Claude broker refreshes and re-exports subscription OAuth before the backend starts
-    /// (the access token only; the refresh token stays broker-only so session CLIs cannot fork its
-    /// lineage), or a translated SKU gets only the placeholder key. Host runs and non-Claude
-    /// backends are unchanged. A signed-out or unavailable login merges nothing, so Claude emits its
-    /// own authentication diagnostic, which the transcript turns into Nucleic's native Log in row.
+    /// Build the turn's container spec, then merge the credential port's env into it, for every
+    /// backend: the provider keys the user configured (Codex's and Grok's API-key modes, Control's
+    /// Anthropic key in a shared container) and the forwarded ambient keys; for Claude, the shared
+    /// broker also refreshes and re-exports subscription OAuth before the backend starts (the access
+    /// token only; the refresh token stays broker-only so session CLIs cannot fork its lineage), or
+    /// a translated SKU gets the placeholder key. Host runs are unchanged. A signed-out or
+    /// unavailable login merges nothing, so Claude emits its own authentication diagnostic, which
+    /// the transcript turns into Nucleic's native Log in row.
     private func preparedContainerSpec() async -> ContainerSpec? {
         let spec = containerSpec(cloudflaredSSHHost: await cloudflaredSSHHost())
-        guard session.backend == .claudeCode, let spec else { return spec }
+        guard let spec else { return nil }
         let credentials = NucleicCredentialPort(sources: .init(claude: claudeCredentialBroker))
         guard
             let environment = try? await credentials.agentEnvironment(
-                for: session.backend, placement: .container(spec), model: session.model),
+                for: session.backend, placement: .container(spec), model: session.model,
+                sharedContainer: project?.usesSharedControlContainer ?? false),
             !environment.isEmpty
         else { return spec }
         return spec.mergingEnvironment(environment)

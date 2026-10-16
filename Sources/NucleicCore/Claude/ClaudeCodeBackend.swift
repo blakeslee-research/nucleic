@@ -1226,9 +1226,11 @@ public actor ClaudeCodeBackend: AgentBackend {
                 for: previous.containerName, target: previous.target)
             containerTokenProxyLease = nil
         }
+        // The container's translated lanes read provider keys through the threaded host's
+        // credentials, as the host-run translation proxy does; no host = the app's own stores.
         let acquired = await approvalServerRegistry.acquireTokenProxy(
             for: containerName, socketPath: socketPath, target: target,
-            tokenProvider: tokenProvider)
+            credentialPort: host?.credentials, tokenProvider: tokenProvider)
         if acquired { containerTokenProxyLease = requestedLease }
         return acquired
         #else
@@ -1691,7 +1693,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                     }
                     Self.applyTranslationEnvironment(target: target, to: &env)
                     env["ANTHROPIC_BASE_URL"] =
-                        "http://127.0.0.1:\(ContainerSpec.proxyBridgePort)"
+                        "http://127.0.0.1:\(WorkspaceGuestContract.nucleicProxy.bridgePort)"
                 } else {
                     // Claude token proxy: start the host end of the relayed proxy socket and
                     // point the guest `claude` at it via `ANTHROPIC_BASE_URL`, so every request is
@@ -1706,7 +1708,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                            containerName: name, socketPath: proxySocket, target: nil,
                            tokenProvider: oauthTokenProvider) {
                         env["ANTHROPIC_BASE_URL"] =
-                            "http://127.0.0.1:\(ContainerSpec.proxyBridgePort)"
+                            "http://127.0.0.1:\(WorkspaceGuestContract.nucleicProxy.bridgePort)"
                     }
                 }
                 // Exec inside the running container VM; the returned handle streams the guest

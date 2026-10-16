@@ -1,4 +1,9 @@
 import Foundation
+import HydrangeaCore
+// os.Logger on Darwin; the stderr shim (HydrangeaCore's PortableLogging) elsewhere.
+#if canImport(os)
+import os
+#endif
 
 // Nucleic's implementations of the SDK runtime-host ports (hydrangea/docs/HYDRANGEA_RUNTIME_PORT.md
 // §3, checklist step 6), one concern per file in this directory:
@@ -9,6 +14,7 @@ import Foundation
 //   tool endpoint      NucleicToolEndpoint            ApprovalServerRegistry, MCPApprovalServer
 //   supervision        NucleicProcessSupervision      ProcessStallMonitor and the handle escalation
 //   edit gate          ConflictCoordinator            conforms in ConflictCoordinator.swift
+//   log sink           this file                      NucleicLogSink over the app's Logger categories
 //
 // `NucleicRuntimeHost` (NucleicRuntimeHost.swift) composes them, and `AppStore` holds one. Nothing
 // passes it to the backends yet: they keep their direct calls until A2 swaps them over one concern at
@@ -84,4 +90,42 @@ public final class NucleicApprovalBrokers: @unchecked Sendable {
 
     /// Sessions that currently have a broker.
     public var sessionCount: Int { lock.withLock { bySession.count } }
+}
+
+/// The SDK's log sink over one of the app's `Logger` categories. Every line is recorded public,
+/// which is what the call sites it replaces did: their only interpolations were error
+/// descriptions and byte counts, each already marked `privacy: .public`.
+public struct NucleicLogSink: HydrangeaLogSink {
+    private let logger: Logger
+
+    init(_ logger: Logger) { self.logger = logger }
+
+    /// Claude subscription auth and token-proxy tracing (category "claudeauth").
+    public static let claudeAuth = NucleicLogSink(claudeAuthLog)
+
+    public func log(_ level: HydrangeaLogLevel, _ message: String) {
+        switch level {
+        case .debug: logger.debug("\(message, privacy: .public)")
+        case .info: logger.info("\(message, privacy: .public)")
+        case .notice: logger.notice("\(message, privacy: .public)")
+        case .error: logger.error("\(message, privacy: .public)")
+        }
+    }
+}
+
+/// The app's token proxies log to its "claudeauth" category. These overloads live host-side so the
+/// proxy itself names no app logger (it moves into the Claude plugin in A2 P9d).
+extension ClaudeTokenProxy {
+    public init(
+        tokenProvider: @escaping TokenProvider,
+        upstream: @escaping Upstream = ClaudeTokenProxy.liveUpstream
+    ) {
+        self.init(tokenProvider: tokenProvider, upstream: upstream, log: NucleicLogSink.claudeAuth)
+    }
+
+    init(tokenProvider: @escaping TokenProvider, upstream: @escaping Upstream, limitPolicy: LimitPolicy) {
+        self.init(
+            tokenProvider: tokenProvider, upstream: upstream, limitPolicy: limitPolicy,
+            log: NucleicLogSink.claudeAuth)
+    }
 }

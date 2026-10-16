@@ -14,7 +14,8 @@ struct NucleicRuntimeHostContractTests {
 
     private static let containerSpec = ContainerSpec(
         name: "runtime-host-container", image: "image", mounts: [], workdir: "/w", env: [:],
-        idleTimeout: 60, agentHomeStaging: "/staging", agentHomeWritable: "/writable")
+        idleTimeout: 60, agentHomeStaging: "/staging", agentHomeWritable: "/writable",
+        role: .sessionContainer)
 
     // MARK: Approvals
 

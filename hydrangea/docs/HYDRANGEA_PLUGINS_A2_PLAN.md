@@ -1107,6 +1107,75 @@ commits. P6 and P8 are M. Everything else is S.
     passes 431 tests in 48 suites, and the targeted run of the touched suites passes 127 tests in 9 suites.
     `RegisteredToolListGoldenTests` (104 entries, SHA prefix `625b4866bb83f2f9`), `CodexMCPArgsTests`,
     `GrokMCPConfigTests` and the verdict goldens were not edited and pass byte-for-byte.
+- [x] **P9 prerequisites that need neither D5 nor a plugin target** (2026-10-16, uncommitted). Closes P8's
+  "not done" items (1) (the log half) and (3); items (1) (the move itself) and (2) remain.
+  - [x] **Every backend's container env comes from the port.** `NucleicCredentialPort.agentEnvironment(for:placement:model:sharedContainer:)`
+    now returns, for any backend in a container, `containerCredentialEnvironment(sharedContainer:)`: the
+    forwarded ambient keys (`forwardedAmbientKeys`: `XAI_API_KEY`, `GROK_CODE_XAI_API_KEY`, `OPENCODE_API_KEY`,
+    `CURSOR_API_KEY`, `HERMES_API_KEY`, `NOUS_API_KEY`, when set and not blank), then Codex's API-key mode
+    (`OPENAI_API_KEY` + `CODEX_API_KEY`), then Grok's (`XAI_API_KEY` + `GROK_CODE_XAI_API_KEY`), then, in a shared
+    control container, Control's `ANTHROPIC_API_KEY`. Claude adds its P8 login env over that; the broker is
+    handed the spec with the shared env merged, because it reads a configured `ANTHROPIC_API_KEY` off the spec
+    to decide `.ready(nil)`. New injectable `Sources`: `codexModeAPIKey`, `grokModeAPIKey`,
+    `controlAnthropicAPIKey`, `ambientEnvironment` (live defaults read exactly what `containerSpec` read).
+    A host placement still yields nothing for Codex/Grok (they inherit the app's environment).
+    `SessionController.containerSpec` no longer writes any credential variable, and `preparedContainerSpec`
+    asks the port for every backend (passing `project.usesSharedControlContainer`). There are no
+    `CODEX_HOME`/`GROK_HOME` variables: those homes are seeded files under `$HOME`, which stays the
+    controller's. One nuance: the mode keys are now read twice per turn (once for home seeding, once by the
+    port), so a mode flipped between the two reads could disagree for one turn.
+  - [x] **Byte-identity pin.** `AgentEnvironmentGoldenTests` transcribes the pre-move `containerSpec`
+    credential lines and `preparedContainerSpec` merge and compares the final env (and every env the broker
+    stub saw) over 3,456 cases: Claude, Codex and Grok × shared/per-session × four models (Claude, GPT, Grok,
+    nil) × three ambient sets (blank, whitespace and never-forwarded keys included) × each mode key on/off ×
+    six broker outcomes; the host placement is pinned for the same matrix with three host-key states; and
+    five literal goldens pin the result independently of the transcription.
+  - [x] **The container proxy reads through the host's port.** `ApprovalServerRegistry.acquireTokenProxy`
+    gained a defaulted `credentialPort:`; the physical proxy's dispatching upstream resolves provider keys
+    through `TranslationCredentials.Sources.port(credentialPort)` (nil = `.live`, the old behaviour), and
+    `ClaudeCodeBackend.startContainerTokenProxy` passes `host?.credentials`. The app host's port reads the same
+    stores as `.live`, so no lane changes. The lease half (`acquire`/`release`/`tokenProxyIsActive`) is untouched.
+  - [x] **Log seam.** `HydrangeaRuntime/Host/Logging.swift` adds `HydrangeaLogLevel` (debug, info, notice,
+    error), `HydrangeaLogSink` (one requirement, `log(_:_:)`, plus level helpers) and
+    `HydrangeaDiscardingLogSink`. It sits in the runtime port, not the kit, because it is a host-supplied
+    service like the other ports and both the host and plugins already see `HydrangeaRuntime`.
+    `ClaudeTokenProxy`'s designated inits take `log: any HydrangeaLogSink` and its six `claudeAuthLog` sites
+    (and the static `writeResponse`) log through it; the app's `NucleicLogSink.claudeAuth` (in
+    `NucleicRuntimeAdapters.swift`) records each line as `privacy: .public` in the same "claudeauth" category,
+    which is what every replaced site did. The app-side `ClaudeTokenProxy` init overloads without `log:`
+    (public and the test `limitPolicy:` one) pass it, so no call site changed.
+  - [x] **`Claude/Translation` and `ClaudeTokenProxy.swift` name no app type.** `TranslationCredentials.Sources.live`
+    and `TranslatingUpstream.make(target:)` moved into an extension in `NucleicCredentialPort.swift`;
+    `resolve(provider:sources:)` and `makeDispatching(activeTranslationTargets:credentials:...)` lost their
+    `.live` defaults (every caller already passed them). Two doc comments in the proxy dropped the brand word.
+  - [x] **Codex plan through the port.** Codex app-server's effort gate reads
+    `host.credentials.subscriptionPlan(.codexAuth)` when a host is threaded (the app host's source is the same
+    `CodexAuthFile.currentSubscriptionPlanType`), else the login file directly.
+  - Tests: SDK `LogSinkTests` (in `HydrangeaPluginKitTests`); app `AgentEnvironmentGoldenTests`;
+    `CredentialPortContractTests` gained the container-env contract, the control-key-reaches-the-broker case,
+    the proxy logging through an injected sink (the exact former line, no token), and the container proxy's
+    translated lane reading the leasing host's port over a real Unix socket (401 with no key, both reads seen).
+  - Validation: Linux scratch container (a clean `git archive HEAD` copy with this slice's two SDK files
+    overlaid, because siblings' in-progress edits broke the shared tree; `--scratch-path hydrangea/.build/a2p9p`,
+    container-local `TMPDIR`, `-j 2`): `swift build --build-tests` passes, and `swift test --no-parallel
+    --filter 'PluginKit|HydrangeaRuntime|Policy'` passes 199 tests in 39 suites. (`--disable-index-store`
+    avoids a "too many open files" failure on the shared mount but breaks Linux test discovery, so the final
+    run kept the index store.) Purity on the shared tree reads 179 / 9: the extra hit is a sibling's
+    `isNucleicControlled` in `HydrangeaNode+Lanes.swift`; this slice adds none, and none under
+    `hydrangea/Plugins` or `HydrangeaRuntime/Policy`. `NUCLEIC_CHANNEL=dev swift build --target NucleicCore` from the repo
+    root type-checks the whole target on Linux (after C1 D5's guards; the mode-key defaults became public
+    `Sources.live*` functions because a public init's default argument may not read `SessionController`'s
+    internal statics). App tests were not run on Linux. Darwin: **not run (VMs disabled)**;
+    CI must pass, from the repo root with `GIT_CONFIG_COUNT=0`: `swift build --build-tests -j 2`,
+    `NUCLEIC_CHANNEL=dev swift build --product nucleic-local -j 2`, and `swift test --no-parallel -j 2 --filter
+    'Credential|Translation|TokenProxy|RegisteredToolListGolden|CodexMCPArgs|GrokMCPConfig|LeasedClaudeRun|MCPBackendApproval|AgentEnvironment'`.
+  - Left for P9: the proxy and `Translation/` move (P9d, with the plugin target; the app-side init overloads and
+    `.live`/`make(target:)` extensions stay app-side and the plugin's `ClaudeTokenProxy` keeps `log:` required);
+    the proxy-lease half to a plugin `ClaudeProxyRegistry` and the `relayedSockets` binding (D5/P6);
+    `ClaudeCodeBackend`'s own two `claudeAuthLog` lines (proxy start failures) and `MCPApprovalServer`'s one need a
+    logger handed to the plugin at construction (no `HydrangeaRuntimeHost.log` yet); the Claude host launch's
+    mediated-token branch still reads `oauthTokenProvider` rather than the port (its API-key gate also consults
+    the configuration's env, which the port's host case does not).
 - [ ] P9–P12: not started. Neither `GRDBMetadataStore`'s unknown-backend fallback (P9e) nor
   `SessionController` needed a change for this slice: `SessionController` receives its backend from the
   factory and never constructs one.

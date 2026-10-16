@@ -9,11 +9,13 @@ import Foundation
 /// consuming half over the same kinds, so a headless host backs both with one store. Login flows are
 /// not on the port.
 ///
-/// `agentEnvironment(for:placement:model:)` is authoritative for the Claude env merge that
-/// `SessionController.preparedContainerSpec` used to build: the subscription access token, or for a
-/// translated (GPT/Grok) SKU the placeholder key (``translatedAPIKeyPlaceholder``) and nothing else.
-/// The other backends' env (API keys, the Codex and Grok homes) still comes from `SessionController`
-/// until A2's workspace slice moves it here.
+/// `agentEnvironment(for:placement:model:sharedContainer:)` is authoritative for every credential
+/// variable a sandboxed agent receives, whichever backend it runs; `SessionController` asks it for
+/// every container and merges the answer. A container gets the provider keys the user configured in
+/// Nucleic (Codex's and Grok's API-key modes, Control's Anthropic key in a shared container) and the
+/// ambient keys Nucleic forwards; a Claude session also gets the subscription access token, or for a
+/// translated (GPT/Grok) SKU the placeholder key (``translatedAPIKeyPlaceholder``). The Codex and
+/// Grok homes are not env: they are seeded as files under the session's `$HOME`.
 public struct NucleicCredentialPort: HydrangeaCredentialPort {
     /// The `ANTHROPIC_API_KEY` a translated Claude session carries. It only satisfies the Claude CLI's
     /// startup precondition: the translating proxy drops every inbound credential header and
@@ -31,6 +33,18 @@ public struct NucleicCredentialPort: HydrangeaCredentialPort {
     ) -> Bool {
         (translated || proxyEnabled) && (backend == .claudeCode || isSharedContainer)
     }
+
+    /// Ambient provider keys forwarded from the app's environment into every container when set and
+    /// not blank. Grok's ambient keys stay forwarded in its OAuth mode because grok ranks the seeded
+    /// session token above `XAI_API_KEY`, so a stray host key cannot shadow the mediated login; the
+    /// ACP wrapper agents authenticate only through their own env keys. Claude's and Codex's ambient
+    /// keys are deliberately not forwarded: they rank an API key above OAuth, so a stray host key
+    /// would silently override the login Nucleic mediates (and could not be reproduced on the
+    /// machines the mesh transfers credentials to).
+    public static let forwardedAmbientKeys = [
+        "XAI_API_KEY", "GROK_CODE_XAI_API_KEY",
+        "OPENCODE_API_KEY", "CURSOR_API_KEY", "HERMES_API_KEY", "NOUS_API_KEY",
+    ]
 
     /// Where the port reads from. Closures, so a test (or a host without a broker) supplies its own.
     public struct Sources: Sendable {
@@ -52,6 +66,17 @@ public struct NucleicCredentialPort: HydrangeaCredentialPort {
         /// The Grok subscription's access token from the host login file (never its refresh
         /// token); nil = signed out or login sync disabled.
         public var grokAccessToken: @Sendable () -> String?
+        /// Codex's stored OpenAI key when Control's Codex auth is in API-key mode with a key saved;
+        /// nil = OAuth mode. Distinct from ``openAIAPIKey``, which is the key whatever the mode.
+        public var codexModeAPIKey: @Sendable () -> String?
+        /// Grok's stored xAI key when Control's Grok auth is in API-key mode with a key saved;
+        /// nil = OAuth mode.
+        public var grokModeAPIKey: @Sendable () -> String?
+        /// Control's stored Anthropic key when its Claude auth is in API-key mode; nil = OAuth.
+        /// Only a shared control container carries it.
+        public var controlAnthropicAPIKey: @Sendable () -> String?
+        /// The app's environment, read for ``NucleicCredentialPort/forwardedAmbientKeys``.
+        public var ambientEnvironment: @Sendable (_ name: String) -> String?
 
         public init(
             claudeAccessToken: @escaping @Sendable () async -> String? = { nil },
@@ -67,7 +92,14 @@ public struct NucleicCredentialPort: HydrangeaCredentialPort {
             },
             openAIAPIKey: @escaping @Sendable () -> String? = { CodexControlAPIKeyStore.load() },
             xaiAPIKey: @escaping @Sendable () -> String? = { XAIControlAPIKeyStore.load() },
-            grokAccessToken: @escaping @Sendable () -> String? = Self.liveGrokAccessToken
+            grokAccessToken: @escaping @Sendable () -> String? = Self.liveGrokAccessToken,
+            codexModeAPIKey: @escaping @Sendable () -> String? = Self.liveCodexModeAPIKey,
+            grokModeAPIKey: @escaping @Sendable () -> String? = Self.liveGrokModeAPIKey,
+            controlAnthropicAPIKey: @escaping @Sendable () -> String? =
+                Self.liveControlAnthropicAPIKey,
+            ambientEnvironment: @escaping @Sendable (_ name: String) -> String? = {
+                ProcessInfo.processInfo.environment[$0]
+            }
         ) {
             self.claudeAccessToken = claudeAccessToken
             self.prepareClaudeContainer = prepareClaudeContainer
@@ -76,6 +108,10 @@ public struct NucleicCredentialPort: HydrangeaCredentialPort {
             self.openAIAPIKey = openAIAPIKey
             self.xaiAPIKey = xaiAPIKey
             self.grokAccessToken = grokAccessToken
+            self.codexModeAPIKey = codexModeAPIKey
+            self.grokModeAPIKey = grokModeAPIKey
+            self.controlAnthropicAPIKey = controlAnthropicAPIKey
+            self.ambientEnvironment = ambientEnvironment
         }
 
         /// The app's sources: the shared Claude broker (when this build has one) and the host
@@ -93,6 +129,22 @@ public struct NucleicCredentialPort: HydrangeaCredentialPort {
                     return await broker.prepare(container: spec)
                 },
                 codexPlan: codexPlan)
+        }
+
+        /// Codex's stored key when `SessionController.codexControlUsesAPIKey` (mode on, key saved).
+        /// Functions rather than default-argument closures, which may not read internal statics.
+        @Sendable public static func liveCodexModeAPIKey() -> String? {
+            SessionController.codexControlUsesAPIKey ? CodexControlAPIKeyStore.load() : nil
+        }
+
+        /// Grok's stored key when `SessionController.grokControlUsesAPIKey` (mode on, key saved).
+        @Sendable public static func liveGrokModeAPIKey() -> String? {
+            SessionController.grokControlUsesAPIKey ? XAIControlAPIKeyStore.load() : nil
+        }
+
+        /// Control's stored Anthropic key when its Claude auth is in API-key mode.
+        @Sendable public static func liveControlAnthropicAPIKey() -> String? {
+            ContainerServiceSettings.controlAuthMode == .apiKey ? ControlAPIKeyStore.load() : nil
         }
 
         /// The Grok subscription's access token. LOGIN SYNC's kill switch also forbids this read.
@@ -142,13 +194,58 @@ public struct NucleicCredentialPort: HydrangeaCredentialPort {
         try await agentEnvironment(for: backend, placement: placement, model: nil)
     }
 
-    /// The env for `backend` at `placement` running `model`. A Claude session on a translated SKU
-    /// never touches Anthropic OAuth, so the broker is not consulted: only the placeholder key goes
-    /// in, which the proxy replaces with the provider credential on every request.
+    /// The env for `backend` at `placement` running `model`. In a container every backend gets
+    /// ``containerCredentialEnvironment(sharedContainer:)``; a Claude session then adds its own
+    /// login over it. A Claude session on a translated SKU never touches Anthropic OAuth, so the
+    /// broker is not consulted: only the placeholder key goes in, which the proxy replaces with the
+    /// provider credential on every request. A host run inherits the app's environment, so only
+    /// Claude's mediated token is added there.
     public func agentEnvironment(
-        for backend: BackendID, placement: WorkspacePlacement, model: String?
+        for backend: BackendID, placement: WorkspacePlacement, model: String?,
+        sharedContainer: Bool = false
     ) async throws -> [String: String] {
-        guard backend == .claudeCode else { return [:] }
+        guard case .container(let spec) = placement else {
+            guard backend == .claudeCode else { return [:] }
+            return await claudeEnvironment(placement: placement, model: model)
+        }
+        let base = containerCredentialEnvironment(sharedContainer: sharedContainer)
+        guard backend == .claudeCode else { return base }
+        // The broker reads a configured `ANTHROPIC_API_KEY` off the spec (it outranks the
+        // subscription), so it sees the spec with this env in it, as when the controller built it in.
+        let claude = await claudeEnvironment(
+            placement: .container(base.isEmpty ? spec : spec.mergingEnvironment(base)),
+            model: model)
+        return base.merging(claude) { _, new in new }
+    }
+
+    /// The provider keys every container carries, whatever its backend: the forwarded ambient keys,
+    /// then Codex's and Grok's API-key modes (each overrides what forwarding found; `CODEX_API_KEY`
+    /// covers `codex exec`, and Grok's per-model variable outranks `XAI_API_KEY`, so both are set),
+    /// then Control's Anthropic key in a shared control container. The order and the values are
+    /// exactly what `SessionController.containerSpec` used to write.
+    public func containerCredentialEnvironment(sharedContainer: Bool) -> [String: String] {
+        var env: [String: String] = [:]
+        for key in Self.forwardedAmbientKeys {
+            if let value = Self.nonBlank(sources.ambientEnvironment(key)) { env[key] = value }
+        }
+        if let codexKey = sources.codexModeAPIKey() {
+            env["OPENAI_API_KEY"] = codexKey
+            env["CODEX_API_KEY"] = codexKey
+        }
+        if let xaiKey = sources.grokModeAPIKey() {
+            env["XAI_API_KEY"] = xaiKey
+            env["GROK_CODE_XAI_API_KEY"] = xaiKey
+        }
+        if sharedContainer, let anthropicKey = sources.controlAnthropicAPIKey() {
+            env["ANTHROPIC_API_KEY"] = anthropicKey
+        }
+        return env
+    }
+
+    /// Claude's own login env at `placement` (the P8 merge, unchanged).
+    private func claudeEnvironment(placement: WorkspacePlacement, model: String?) async
+        -> [String: String]
+    {
         if TranslationTarget.forSKU(model) != nil {
             return ["ANTHROPIC_API_KEY": Self.translatedAPIKeyPlaceholder]
         }
@@ -182,5 +279,20 @@ public struct NucleicCredentialPort: HydrangeaCredentialPort {
             return nil
         }
         return value
+    }
+}
+
+// The translation engine's host defaults, declared here so `Claude/Translation` names no app type
+// (A2 P9d moves it into the Claude plugin while these stay with the app's port).
+
+extension TranslationCredentials.Sources {
+    /// The app's stores, through the app's own credential port.
+    public static let live = port(NucleicCredentialPort.live)
+}
+
+extension TranslatingUpstream {
+    /// A translating upstream over the app's own stores, for a backend built without a host.
+    public static func make(target: TranslationTarget) -> ClaudeTokenProxy.Upstream {
+        make(target: target, credentialPort: NucleicCredentialPort.live)
     }
 }

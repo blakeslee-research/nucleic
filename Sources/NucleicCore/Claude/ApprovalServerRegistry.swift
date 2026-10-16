@@ -47,10 +47,14 @@ public actor ApprovalServerRegistry {
 
     /// Lease the one token proxy attached to `containerName`'s relayed socket. Idempotence belongs
     /// to the backend: it calls this once, then keeps the lease across that session's turns.
+    /// `credentialPort` is where the physical proxy's translated lanes read provider keys (the
+    /// leasing backend's host credentials; nil = the app's own stores). The first lease builds the
+    /// listener, so later leases share its port, which is the same host's in practice.
     public func acquireTokenProxy(
         for containerName: String,
         socketPath: String,
         target: TranslationTarget? = nil,
+        credentialPort: (any HydrangeaCredentialPort)? = nil,
         tokenProvider: @escaping ClaudeTokenProxy.TokenProvider
     ) async -> Bool {
         #if canImport(Network)
@@ -67,12 +71,17 @@ public actor ApprovalServerRegistry {
         }
         // Always construct the physical proxy with the OAuth provider. A translated session may
         // create the shared listener first, then a genuine Anthropic session can lease it later.
+        let credentialSources = credentialPort.map { TranslationCredentials.Sources.port($0) }
+            ?? .live
         let proxy = ClaudeTokenProxy(
             tokenProvider: tokenProvider,
             upstream: TranslatingUpstream.makeDispatching(
                 activeTranslationTargets: { [weak self] in
                     guard let self else { return [] }
                     return await self.activeTranslationTargets(for: containerName)
+                },
+                credentials: {
+                    await TranslationCredentials.resolve(provider: $0, sources: credentialSources)
                 }))
         do {
             try await proxy.start(unixSocketPath: socketPath)
@@ -170,7 +179,7 @@ public actor ApprovalServerRegistry {
     }
 
     /// The container-stable **host** path for a control container's approval socket, relayed into the
-    /// guest at ``ContainerSpec/controlSocketGuestPath``. Lives under an app-owned runtime dir in
+    /// guest at ``WorkspaceGuestContract/nucleicControl``. Lives under an app-owned runtime dir in
     /// Application Support — deliberately NOT `/tmp`, which the OS can reap out from under a long-lived
     /// listener (one of the desyncs that used to permanently brick a shared control server; the server's
     /// `start(unixSocketPath:)` self-heal and the spawn-time listening check are the other guards).
@@ -185,7 +194,7 @@ public actor ApprovalServerRegistry {
 
     /// The **host** path for a container's Claude token-proxy socket, a sibling of
     /// ``controlSocketPath(for:)`` in the same short, reaper-safe `Nucleic/run` dir so it stays under
-    /// the AF_UNIX `sun_path` cap. Relayed into the guest at ``ContainerSpec/proxySocketGuestPath``.
+    /// the AF_UNIX `sun_path` cap. Relayed into the guest at ``WorkspaceGuestContract/nucleicProxy``.
     public nonisolated static func proxySocketPath(for containerName: String) -> String {
         "\(NucleicPaths.runDirectory.path)/\(containerName)-proxy.sock"
     }

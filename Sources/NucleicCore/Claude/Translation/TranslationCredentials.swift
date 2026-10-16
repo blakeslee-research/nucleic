@@ -42,15 +42,14 @@ public enum TranslationCredentials {
                 openAIControlAPIKey: { await credentials.secret(.openAIAPIKey) },
                 environment: environment)
         }
-
-        /// The app's stores, through the app's own credential port.
-        public static let live = port(NucleicCredentialPort.live)
+        // The host's own sources (`Sources.live`) are declared host-side, beside its credential
+        // port, so this directory names no host type (A2 P9d moves it into the Claude plugin).
     }
 
     /// Returns non-empty, de-duplicated credentials in provider precedence order.
     public static func resolve(
         provider: TranslationTarget.Provider,
-        sources: Sources = .live
+        sources: Sources
     ) async -> [String] {
         let candidates: [String?]
         switch provider {

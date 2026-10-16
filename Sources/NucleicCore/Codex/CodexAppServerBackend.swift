@@ -578,10 +578,16 @@ public actor CodexAppServerBackend: AgentBackend {
             ]
             // `effort` is a per-turn override; only forward a value codex accepts as a
             // `ReasoningEffort` so an unrecognized string can't fail the turn. GPT-6 accepts
-            // `max`; `ultra` is the Sol-only option Nucleic labels “Pro”.
+            // `max`; `ultra` is the Sol-only option Nucleic labels “Pro”. The plan is the host's
+            // credential fact (the host Codex login's plan); no host = read the login directly.
+            let codexPlan: String?
+            if let host {
+                codexPlan = await host.credentials.subscriptionPlan(.codexAuth)
+            } else {
+                codexPlan = CodexAuthFile.currentSubscriptionPlanType()
+            }
             if let effort = Self.acceptedReasoningEffort(
-                run.effort, model: run.model,
-                codexPro: CodexAuthFile.currentSubscriptionPlanType() == "pro") {
+                run.effort, model: run.model, codexPro: codexPlan == "pro") {
                 turnParams["effort"] = .string(effort)
             }
             // `model` is a per-turn override too ("this turn and subsequent turns"). The thread
