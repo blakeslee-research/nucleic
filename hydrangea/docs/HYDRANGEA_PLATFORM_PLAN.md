@@ -207,7 +207,7 @@ test and the sudden-death drill on a real drill mesh remain.
 | Item | Size | Status |
 |---|---|---|
 | A1 `HydrangeaRuntime` port | M | done 2026-10-09 |
-| A2 Backends become plugins | XL | in progress (P0–P5, P7, P8's credential half and the D5-independent P9 prerequisites done; P6 launch wiring, the proxy-lease move and P9 wait for C1 D5 and the plugin targets) |
+| A2 Backends become plugins | XL | in progress (P0–P7, P8's credential half and the D5-independent P9 prerequisites done; P6's container launch through `host.workspaces` landed 2026-10-16; the proxy-lease move and P9 wait for the plugin targets) |
 | A3 Approvals and session control in the SDK | M | todo |
 | A4 Step boundaries | M | landed 2026-10-09 (adapters behind default-off flags) |
 | A5 Resume from a step | M (XL with fallback) | landed (behind flags; B2 turns on after a real-CLI e2e) |
@@ -327,6 +327,18 @@ lanes through the leasing backend's host credentials. `ClaudeTokenProxy` logs th
 longer name an app type, so P9d can move them as they are. Darwin verification was not run (VMs disabled)
 and is deferred to CI ([HYDRANGEA_PLUGINS_A2_PLAN.md §5.4](HYDRANGEA_PLUGINS_A2_PLAN.md#54-progress)).
 
+*2026-10-16 (P6, uncommitted).* All five backends now launch their containerized runs through the host's
+workspace port: `prepare` with the run's tool lease, `attachRun`, `launch`, and at teardown `detachRun`
+then `release`. No backend calls `ContainerControlPlane.bringUp` or the attached-run registration any
+more, and the `controlPlaneServer` cast is gone. The port gained, additive and defaulted, a
+loss-reporting `attachRun(_:onLoss:)`, a run-activity note and `detachRun`. The attachment now owns the
+turn-activity publisher and the restart callback, which the backends used to hold. Session attribution
+keeps the app-shaped rule (bound only when the instrumentation env names the session). A golden over the
+five backends and both placements pins the engine exec equal to the pre-P6 call. The one deliberate
+change: Codex, Grok and ACP container sessions now note their relayed control socket for host shells, as
+Claude's did. Host runs and `host.supervision` are untouched (P11). Darwin verification was not run (VMs
+disabled) and is deferred to CI ([HYDRANGEA_PLUGINS_A2_PLAN.md §5.4](HYDRANGEA_PLUGINS_A2_PLAN.md#54-progress)).
+
 **A3 Approvals and session control in the SDK.** Move the approval pipeline and
 interrupt/skip/monitor controls behind the port, so a headless host runs complete sessions.
 
@@ -375,7 +387,7 @@ the flags on after a real-CLI Darwin end-to-end.
 | B2 Live moves v1: step-boundary handoff | L | landed (behind the step-boundary flags; real-CLI e2e pending) |
 | B3 Evacuation E4 | M | landed in the SDK behind `auto` (off by default); inbound refusal by a departing host and the app's "Automatic evacuation" toggle landed 2026-10-13; open: host feeds (shutdown, logout), the Darwin bridge adapter in the app, the cooperative handover verb, hardware and drill-mesh runs |
 | B4 Failover control plane and detection tiers | L | in progress (both tiers pass their drills 2026-10-13; sub-second tier wired live 2026-10-13; open: app activation port, F4 thresholds, native-resume gate) |
-| B5 Live state streaming | L | waves 1–5 landed (uncommitted); L1, app root lanes and rolling checkpoints done; picker, iOS, doc todo |
+| B5 Live state streaming | L | waves 1–5 landed (uncommitted); L1, app root lanes, rolling checkpoints and the parked-edit node API done; picker, iOS, doc todo |
 | B6 Warm standby | L | in progress (per-session election, second-path confirmation, `.lane` code source and the warm-standby drill landed 2026-10-15, uncommitted; failover stays opt-in; Standby Mac picker and monitor `designatedBackup` built 2026-10-16, Darwin not run; open: pre-spawned backend, workspace image, real-hardware run) |
 | B7 Redo policy | M | landed 2026-10-16, uncommitted (pure decision, re-run via A5 / ask via Interrupted steps, redo and `processCrash` drills; Darwin not run; open: trace tail on the lane, rolling checkpoints, chat card) |
 | B8 Phone copy cache | M | blocked (D3 Phase 12) |
@@ -652,6 +664,15 @@ owner already streams, so no controller hook. Still open: the Standby Mac picker
 phase-6 document and the parked-edit status surface. Darwin: not run (VMs disabled); CI runs the
 app suites.
 
+*2026-10-16 (parked-edit node API, uncommitted;
+[HYDRANGEA_CONVERGENCE_B5_PLAN.md §10](HYDRANGEA_CONVERGENCE_B5_PLAN.md)).* The node now owns the
+truth the parked-edit panel needed: `HydrangeaNode.parkedEdits()`, `retryParkedEdits(namespace:)`
+and `discardParkedEdit(namespace:path:)`, and an aside copy is removed once its lock is granted.
+Discard re-seats the file to the lane's version, or changes nothing when that version cannot be
+rebuilt. The app's provider reads the node, so Retry and Discard are on (Discard asks first). No
+new wire kind; both corpora are unchanged. The Lock-files switch stays off by default. Darwin: not
+run (VMs disabled); CI runs the app suites.
+
 **B6 Warm standby.** A standby is chosen per session by the scorer: an always-on or AC host that
 holds the project, preferring a different failure domain and lower RTT. It holds the worktree lane,
 transcript, latest checkpoint and a prepared workspace image, and keeps a pre-spawned backend
@@ -731,7 +752,7 @@ last-resort source. Needs SDK Phase 12 (iOS consuming the SDK) and an iOS `xcode
 
 | Item | Size | Status |
 |---|---|---|
-| C1 Workspace engines into the SDK | XL | in progress (plan APPROVED 2026-10-14; W1 model and W2 word gate landed; W4 and D1 container seams landed; W5/D2 shed and reshape steps built 2026-10-15, uncommitted, SDK leg green, Darwin unverified (VM cap); the manager and engine now name no app type, so the W5/D2 moves are renames; real-container e2e an owner step; D3 VM seams and M1 in progress; 2026-10-16: D5 built in two halves (the WorkspaceHost, then the exec adapter in the new HydrangeaWorkspaceRuntime target), uncommitted, Linux green, Darwin not run (VMs disabled); W3 and D4 in the same wave, L3 and M2 alongside, see their rows) |
+| C1 Workspace engines into the SDK | XL | in progress (plan APPROVED 2026-10-14; W1 model and W2 word gate landed; W4 and D1 container seams landed; W5/D2 shed and reshape steps built 2026-10-15, uncommitted, SDK leg green, Darwin unverified (VM cap); the manager and engine now name no app type, so the W5/D2 moves are renames; real-container e2e an owner step; D3 VM seams and M1 in progress; 2026-10-16: D5 built in two halves (the WorkspaceHost, then the exec adapter in the new HydrangeaWorkspaceRuntime target), uncommitted, Linux green, Darwin not run (VMs disabled); W3 and D4 in the same wave, L3 and M2 alongside, see their rows; D6's gate, VM-readout and `.vm` half built 2026-10-16, uncommitted, Linux green, Darwin not run, the other `AppStore` sites remain) |
 | C2 Kernel gate G3 | M | in progress |
 | C3 Trace model | L | in progress (T1–T3, N1–N6, A1, A2 landed 2026-10-14, N2–N4 committed; A4 viewer built 2026-10-14, awaiting acceptance on a seeded session; G1 vminitd patch #22 built 2026-10-15, unpublished; trace tail on the lane (B5 × C3) and the remote shell view on the tail built 2026-10-16; open: A3 gate roots/credential rules, A5 DNS wiring (waits on the `-nucleic7` publish), A6 broker reads; recording stays off by default, now gated on the viewer's acceptance) |
 | C4 Coverage of every host type | L | todo |
@@ -852,6 +873,26 @@ It is exec-only: no tool endpoint until L2/D6 bring a guest-reachable listener. 
 its provider; the backends are untouched, since moving them onto the port is A2 P6. Linux: SDK 180
 tests in 29 suites green, `NucleicCore` green; Darwin not run (VMs disabled). **W3** and **D4**: see
 their rows.
+
+*2026-10-16 (D6's gate, VM-readout and `.vm` half built, uncommitted; details in its row of the C1
+plan).* No behaviour change intended:
+- **Gate coordinator.** Each `NucleicWorkspaceHost` owns one (a stored property, also the SDK's new
+  defaulted `WorkspaceHost.kernelGateCoordinator`), so the process-wide static is gone. A started
+  container attaches to the coordinator its engine binds execs through, and `AppStore` finds it
+  through the container manager. The lock-event wiring is the host's `gateLockEventHandler`.
+- **Transport and attachment.** The Containerization gate transport sits in `ContainerEngine.swift`.
+  The attachment is the SDK's `HydrangeaGateEngineAttachment`.
+- **VM readouts.** `GuestOS`, `MacVMResourceSample` and `MacVMEntry` are now typealiases of the SDK
+  readouts (`VMEntry` gained the registry flags). `MacVMEngine` conforms to `VMWorkspaceEngine`
+  directly, and D4's wrapper is gone.
+- **`.vm` placement.** It can be served through the VM manager (`MacVMWorkspaceExecProvider`, which
+  applies admission and the idle timer), but no caller passes a manager yet.
+- **Configuration.** The VZ queue prefix and the base provisioner arrive through
+  `MacVMEngine.Configuration`.
+
+The rest of D6 is still to do: the remaining `AppStore` sites, `.pin` leases and the environment
+profile. Linux: SDK 221 tests in 36 suites green, `NucleicCore` green; Darwin not run (VMs
+disabled).
 
 **C2 Kernel gate G3** ([HYDRANGEAOS_KERNEL_GATE](../../docs/HYDRANGEAOS_KERNEL_GATE.md)). Host
 subscription to `GateEvents`; lock projection from `HydrangeaLockManager.setLockEventHandler` into
@@ -990,7 +1031,7 @@ handoff.
 
 | Item | Size | Status |
 |---|---|---|
-| D1 `hydrangead` | L | todo |
+| D1 `hydrangead` | L | in progress (plan [HYDRANGEA_HYDRANGEAD_D1_PLAN.md](HYDRANGEA_HYDRANGEAD_D1_PLAN.md); slice 1 built 2026-10-16, uncommitted, Linux green: the SDK tool server `HydrangeaToolServer` with its lease golden, and a shell-only `hydrangead` with `--check`; Darwin not run) |
 | D2 Retire `nucleicd` | M | todo |
 | D3 SDK Phases 10, 12 and 13 | M each | todo |
 
@@ -998,6 +1039,42 @@ handoff.
 control endpoint over a Unix socket with its own version and fixtures, authenticated by peer
 credentials (see [SDK_DESIGN §4](HYDRANGEA_SDK_DESIGN.md#4-daemon-readiness)). systemd and launchd
 units; headless pairing by code; a `.deb` in the hydrangeaOS apt repo.
+
+*2026-10-16 (slice 1 built, uncommitted; plan
+[HYDRANGEA_HYDRANGEAD_D1_PLAN.md](HYDRANGEA_HYDRANGEAD_D1_PLAN.md), PROPOSED and IN PROGRESS the same
+day).* Two pieces, per the owner decisions that the SDK owns the generic MCP server core with
+approvals as its only built-in tool, and that `hydrangead` starts shell-only after D5 + L3:
+- **`HydrangeaToolServer`** (new SDK target). `ToolEndpointServer` implements
+  `HydrangeaToolEndpointPort`: streamable-HTTP MCP on loopback TCP and Unix sockets, every listener
+  token-multiplexed; a lease binds a fresh bearer to a session and its callbacks, and release revokes
+  it on every listener. `/mcp`, `/pre-tool-use` and `/shell-event` routes; SSE for blocking calls.
+  Hosts fill a `HostToolRegistry`; `approve` is the only SDK tool. The approval round-trip is an
+  in-memory broker, a permission-prompt bridge over any broker, and a gate in front of
+  approval-gated host tools (fail-closed without a broker). `ToolServerEndpointBinder` is D5's
+  binder over the server. The lease's shape is pinned by a new corpus,
+  `hydrangea/fixtures/tool-endpoint-lease/v1/` (3 vectors: the lease plus every plugin-kit client
+  rendering), and a transcription test equates it with the app endpoint's lease. No
+  `ToolEndpoint.swift` change was needed.
+- **`hydrangead`** (new `HydrangeadCore` library and executable). Its own `WorkspaceHost` (naming and
+  policy from a JSON config, a delegate over its session table, no gate), `LinuxHostProbe(engines:
+  .none)` folded into the host profile, a `WorkspaceExecAdapter` with only the host launcher and the
+  SDK binder, a `HydrangeaRuntimeHost`, a plugin registry keyed by `BackendID` where all nine backends
+  report "not installed on this host", a headless node, `hydrangead --check`, and a v0 control socket
+  (lease, list and answer approvals).
+
+Linux (scratch container, `--scratch-path hydrangea/.build/d1`): the whole package builds with
+tests. HydrangeaToolServerTests and HydrangeadCoreTests pass 32 tests in 8 suites. The real
+end-to-end also passes: the built binary's `--check` prints the ladder (no KVM, securityfs not
+mounted, rung 3 chosen) and the profile (host offer only, shell-only coverage). The daemon then
+starts with its sockets at mode 0600 in a 0700 directory, and a fake plugin client works over both
+Unix sockets: it leases through control, runs MCP initialize and tools/list, blocks on `approve`,
+sees the card on the control socket, answers it with an edited input, and gets
+`{"behavior":"allow",...}` back. Release then 401s the token, and SIGTERM exits 0 and unlinks both
+sockets. Purity is unchanged at 178/8, with zero hits in the new directories. Convergence is 549/0,
+with protocol-abi 541/541 byte-identical. Darwin was not run. Found: `AgentBackend.id` is static, so
+A2's `UnavailableBackend` stub cannot stand for nine ids (the registry throws instead). Next:
+slice 2, control v1 (CBOR envelope, corpus, peer-credential auth); slices 3–6 follow A2 P9–P11 and
+L2/K2.
 
 **D2 Retire `nucleicd`.** Migrate existing `nucleicd` stores in place (the frozen `carbon/` rules
 apply). The runner image switches to `hydrangead`. The Nucleic app keeps its in-process node;

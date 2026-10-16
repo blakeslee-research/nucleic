@@ -1671,8 +1671,9 @@ surfaces:
 ## 10. The parked-edit surface (2026-10-16, uncommitted)
 
 §7 wave 5 held `nucleic.convergence.implicitLocks` back until parked edits had a place to be seen.
-The place now exists in the app; the node does not yet give it the truth, so Retry and Discard stay
-off. What was built, and the node slice that finishes it:
+The place exists in the app, and the node now gives it the truth (the API as built is at the end of
+this section), so Retry and Discard are on. What was built first, and the node slice that finished
+it:
 
 **Built (app, Darwin-only views; pure model in NucleicCore).**
 - `ParkedEditsModel`, `ParkedEdit`, `ParkedEditsProviding` and `ParkedEditsDiskScanner`
@@ -1717,8 +1718,57 @@ retry state. The panel says so rather than guessing.
    `knowsLockState`, `canRetry` and `canDiscard`; the panel and model need no change.
 
 Also stale after this: §7 wave 5's "Switch … until a status surface for parked edits exists" and
-the "Still open after wave 5" line. The surface exists; the switch stays off by default until the
-node slice above makes the list authoritative.
+the "Still open after wave 5" line. The surface exists and the node slice above is built; the
+switch stays off by default (experimental), a product call rather than a missing piece.
+
+**The node API as built (2026-10-16, uncommitted).** No new wire kind, no protocol change; both
+corpora are byte-identical.
+
+1. `ImplicitPathLocks.parkedEdits() -> [ParkedEditState]` (`path`, `since`, `lastAsked`, `holder`),
+   oldest parking first. `since` is the first parking and survives retries; `lastAsked` moves on
+   every ask (a fresh `authorize` or a retry). `isParked(_:)`, `discard(_:)` and `retryNow(fence:
+   fenceApplied:)` (a tick that ignores the 2 s interval) sit beside it. `init` gained an
+   `unpark:` closure, called with the paths whose aside copies stop standing for a waiting edit.
+2. **Holder.** `ImplicitLockPort.holder(of:)` (default nil) is asked only after a `denied` answer.
+   The node's port answers from its own engine when this host is the lock authority: another Mac's
+   implicit lock reads as that device's ID (`user@<device>:<path>` unpacked), a session as its
+   session ID. When another host is the authority the lock wire's decision names no holder and
+   adding one would change the wire, so the holder is nil and the panel says "waiting for the
+   lock". An `unavailable` answer names none.
+3. `HydrangeaNode.parkedEdits() async -> [HydrangeaParkedEdit]` (public; `namespace`, `path`,
+   `since`, `lastAsked`, `holder`, `copies`), newest first, over `HydrangeaNodeLanes`' per-namespace
+   lock sets. `copies` counts the `<stamp>/<path>` aside copies.
+4. `retryParkedEdits(namespace:) async -> Bool` resets the retry clock and ticks now; what is
+   granted is captured at once. False when the node serves no locks for the namespace. The panel's
+   Retry asks for the whole project, as the node does not retry one path alone.
+5. `discardParkedEdit(namespace:path:) async -> HydrangeaParkedEditDiscard`:
+   `.discarded`, `.notParked`, or `.laneVersionUnavailable`.
+6. The aside copy is removed when the path is granted (a fresh `authorize` or a retry tick), and by
+   a discard; empty stamp folders go with it.
+7. The app: `AppStore.parkedEditsProvider()` returns `ParkedEditsNodeProvider` (three closures over
+   1–5; `knowsLockState`, `canRetry`, `canDiscard` all true) when this Mac runs a node, and the
+   disk scanner otherwise. The panel asks before a Discard.
+
+**Re-seat semantics.** Discard puts the *lane's version* of the path back, meaning the owner's
+capture shadow for it, and only then drops the parking and the aside copies:
+- the shadow has a file: its bytes are rebuilt from the op ring (the chunks an earlier edit
+  streamed), else from the owner's other files holding a chunk, else from `git cat-file blob
+  HEAD:<path>` when its digest equals the shadow's. They are verified against the shadow's digest,
+  written beside the file and `rename(2)`d over it (atomic; executable bit from the shadow). A
+  locally deleted path is written back.
+- the shadow has a symlink: it is recreated.
+- the shadow has no entry (the lane never had the path): the local file is removed.
+- the shadow's version cannot be rebuilt (a path seeded at attach, never streamed, and not in git
+  at that content; or a file over the size limit with no committed copy): **nothing changes**. The
+  file stays edited, the path stays parked, the aside copy stays, and the result is
+  `.laneVersionUnavailable` (the panel shows no change; the edit is still safe).
+The re-seat writes content the shadow already holds, so the capture that follows finds no
+difference and neither streams nor parks it again. Nothing is echoed to followers.
+
+**Known edges.** The parked set lives in memory: after a relaunch the aside copies remain on disk
+but are no longer listed, and the next capture seeds from the tree as it is (the edit is then the
+lane's version). `ImplicitPathLocks` is kept for the life of the service, so turning the switch off
+still fully applies after a relaunch (as §10 above says). Retry is per project; Discard per path.
 
 ---
 
