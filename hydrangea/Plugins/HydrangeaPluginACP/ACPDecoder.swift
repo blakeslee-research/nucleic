@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaProtocol
 
 /// Translates xAI Grok's **ACP** (`grok agent stdio`) `session/update` notifications into the
 /// normalized `AgentEvent.Kind`s (BACKEND_PROTOCOL §3). The Agent Client Protocol is an open
@@ -20,7 +21,7 @@ import Foundation
 /// emitted only on success; the authoritative diff still comes from `WorktreeManager`
 /// (`emitsFileChangeEvents = false`). Lenient by contract: anything unrecognized → `.raw`
 /// (the CLI-drift early-warning signal, OBSERVABILITY A.5).
-public final class GrokACPDecoder {
+public final class ACPDecoder {
     public struct Decoded: Sendable, Equatable {
         public let nativeType: String?
         public let kind: AgentEvent.Kind
@@ -314,7 +315,7 @@ public final class GrokACPDecoder {
             ?? locations.first
     }
 
-    static func locationPaths(_ locations: JSONValue?) -> [String] {
+    public static func locationPaths(_ locations: JSONValue?) -> [String] {
         (locations?.arrayValue ?? []).compactMap { $0["path"]?.stringValue }
     }
 

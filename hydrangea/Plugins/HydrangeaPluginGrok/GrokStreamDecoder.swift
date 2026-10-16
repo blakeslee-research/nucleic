@@ -1,4 +1,6 @@
 import Foundation
+import HydrangeaPluginACP
+import HydrangeaProtocol
 
 /// Decodes `grok -p --output-format streaming-json` NDJSON into Nucleic's provider-neutral
 /// event stream. Grok's headless stream is a projection of its native agent updates, but unlike
@@ -18,7 +20,7 @@ public final class GrokStreamDecoder {
     private let fallbackCWD: String
     private var sawStart = false
     private var sawTerminal = false
-    private var acp = GrokACPDecoder()
+    private var acp = ACPDecoder()
 
     public init(fallbackModel: String = "", fallbackCWD: String = "") {
         self.fallbackModel = fallbackModel

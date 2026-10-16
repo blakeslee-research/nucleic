@@ -60,6 +60,47 @@ import Testing
         #expect(log.lines.first?.1.hasPrefix("codex is not installed on this host") == true)
     }
 
+    private static let grok: NucleicBackendRegistry.Factory = { _ in GrokBuildBackend() }
+
+    private static let acp: NucleicBackendRegistry.Factory = { id in
+        ACPBackend(configuration: .init(agent: ACPAgent.forBackend(id) ?? .opencode))
+    }
+
+    /// A2 P9b/c: Grok resolves under the Grok plugin, and the five ACP ids under the one ACP plugin.
+    @Test func grokAndACPResolveToTheirPlugins() throws {
+        let registry = NucleicBackendRegistry.linked(
+            codex: Self.codex, grok: Self.grok, acp: Self.acp)
+        #expect(registry.availability(.grok) == .installed(plugin: "grok"))
+        #expect(type(of: try registry.makeBackend(.grok)).id == .grok)
+        #expect(ACPPlugin.manifest.backends == [.opencode, .openclaw, .hermes, .cursorAgent, .acp])
+        for id in ACPPlugin.manifest.backends {
+            #expect(registry.availability(id) == .installed(plugin: "acp"))
+            #expect(try registry.makeBackend(id) is ACPBackend)
+        }
+        #expect(registry.availability(.claudeCode) == .notInstalled(.claudeCode))
+    }
+
+    @Test func aRemovedGrokOrACPPluginAnswersNotInstalled() {
+        let log = RecordingLog()
+        let registry = NucleicBackendRegistry.linked(codex: Self.codex, log: log)
+        for id in [BackendID.grok, .opencode, .openclaw, .hermes, .cursorAgent, .acp] {
+            #expect(registry.availability(id) == .notInstalled(id))
+            #expect(throws: NucleicBackendRegistry.Error.notInstalled(id)) {
+                _ = try registry.makeBackend(id)
+            }
+        }
+        #expect(
+            NucleicBackendRegistry.Error.notInstalled(.hermes).localizedDescription
+                == "hermes is not installed on this host")
+
+        // The factory switches' path: each miss is logged once and the switch's constructor runs.
+        #expect(type(of: registry.makeBackend(.grok, fallback: Self.grok)).id == .grok)
+        #expect(registry.makeBackend(.cursorAgent, fallback: Self.acp) is ACPBackend)
+        #expect(log.lines.count == 2)
+        #expect(log.lines.map(\.0) == [.error, .error])
+        #expect(log.lines.first?.1.hasPrefix("grok is not installed on this host") == true)
+    }
+
     @Test func anInstalledPluginIsNotLogged() {
         let log = RecordingLog()
         let registry = NucleicBackendRegistry.linked(codex: Self.codex, log: log)

@@ -1459,8 +1459,107 @@ commits. P6 and P8 are M. Everything else is S.
     backend), then drop the factory switches' fallbacks; fold `NucleicBackendRegistry` and `AgentPluginManifest`
     into the SDK `AgentPluginRegistry`/`HydrangeaAgentPlugin` (D1's `HydrangeadPluginRegistry` is the
     `hydrangead` twin); drop the `HydrangeaPluginCodex` re-export.
-- [ ] P9b–P12: not started. Neither `GRDBMetadataStore`'s unknown-backend fallback (P9e) nor
-  `SessionController` needed a change for P9a: `SessionController` receives its backend from the
+- [~] **P9b Grok build and P9c ACP plugin targets: landed 2026-10-16, uncommitted; both backends stay
+  app-side.** Owner decision (2026-10-16): one ACP plugin serves the five ACP ids, and the `GrokACP*` files are
+  renamed `ACP*`. `hydrangea/Plugins/HydrangeaPluginACP` depends on the kit, runtime and protocol.
+  `hydrangea/Plugins/HydrangeaPluginGrok` depends on those three and on `HydrangeaPluginACP`. This is the only
+  plugin-to-plugin edge, and it exists because `GrokStreamDecoder` hands its `tool_call` events to the ACP
+  decoder. Both plugins are under the purity root, so neither names a Nucleic module. Each has a library
+  product and a test target in `hydrangea/Package.swift`. The root `Package.swift` links both into
+  `NucleicCore` and `NucleicCoreTests`, and `ProtocolExports.swift` re-exports both (temporary, dropped in
+  P9e).
+  - [x] **Moved by `git mv` to the ACP plugin.** From `Sources/NucleicCore/Grok/`: `GrokACPDecoder.swift` →
+    `ACPDecoder.swift` (type `ACPDecoder`; `locationPaths` made `public` for the backend's approval handler).
+    `GrokACPDecisionMapping.swift` → `ACPDecisionMapping.swift` (type `ACPDecisionMapping`).
+    `GrokToolNames.swift` keeps its name and moves to the ACP plugin, not Grok, because `ACPDecoder.toolName(forKind:rawName:)`
+    consults it for any agent's native `toolName`. It is now `public`, so `ToolSearchOutputTests` reads it
+    unchanged. `Sources/NucleicCore/ToolSearchOutput.swift` → kit `Tools/ToolSearchOutput.swift`
+    (supervisor-approved; pure, already `public`; one comment de-branded). `GrokToolNames` and the moved Grok
+    decoder test both name it, and app callers still reach it through the kit re-export.
+  - [x] **New in the ACP plugin.** `ACPProtocol` holds `protocolVersion`, `initializeParams(clientName:clientVersion:)`,
+    `sessionNewParams`/`sessionLoadParams` and `promptContent(for:systemPrompt:instructionsLabel:)`. It also
+    holds `outcome(forStopReason:interrupted:)` and `concernsGatedServer(_:serverNames:)`, each cut verbatim
+    from the backend, with brand strings turned into parameters. `ACPPlugin.manifest` is
+    `"acp"` with `[.opencode, .openclaw, .hermes, .cursorAgent, .acp]`. The custom `.acp` agent's profile stays
+    host-side until `PluginBackendConfiguration` exists.
+  - [x] **Moved by `git mv` to the Grok plugin.** `GrokStreamDecoder.swift` (verbatim plus imports;
+    `GrokACPDecoder()` → `ACPDecoder()`). `GrokHookConfig.swift`, split: the plugin takes a
+    `GrokHookConfig.Naming` (`filePrefix`, `configEnvironmentKey`, `bridgeName`). The script's denial is now
+    rendered through the same JSON `literal` as the URL. For `Nucleic`, that is byte-identical to the old
+    literal. `GrokMCPConfig.swift`, split: the plugin keeps `generate(inWorktree:sections:markers:)`,
+    `cleanup`, `block(sections:markers:)`, `stripping(_:markers:)` and the now-public `GrokWorktreeExclude`.
+    New: `GrokCommandLine`, with `arguments(..., reasoningEffort:...)`, `promptText(_:systemPrompt:instructionsLabel:)`,
+    `normalizedTool` and `concernsGatedServer(_:serverNames:)`, cut from `GrokBuildBackend`'s statics.
+    `GrokPlugin.manifest` is `"grok"` with `[.grok]`.
+  - [x] **App adapters** (`Sources/NucleicCore/Grok/`). `GrokHookConfig+Nucleic.swift` supplies the
+    `nucleic-` prefix, `NUCLEIC_GROK_HOOK_CONFIG` (which `fake-grok` reads) and `Nucleic`.
+    `GrokMCPConfig+Nucleic.swift` keeps `serverName = "nucleic"` (also `NucleicToolEndpoint.serverName`), the
+    two marker lines, `generate(inWorktree:serverURL:token:launchSpec:)`, `generate(inWorktree:sections:)`,
+    `renderedSections`/`block`/`bridgedServerURL` over `MCPLaunchSpec`, `stripping(_:)` and the `toml*`
+    names. As a result, `GrokMCPConfigTests` and `RegisteredToolListGoldenTests` read unchanged.
+    `GrokBuildBackend`'s `commandArguments`, `promptText`, `normalizedTool` and `concernsNucleicMCP` forward
+    to `GrokCommandLine`; `reasoningEffort` (Orchestra-aware) stays. `Sources/NucleicCore/ACP/ACPBackend.swift`
+    (`git mv` from `Grok/GrokACPBackend.swift`, supervisor-approved) builds its handshake from `ACPProtocol`.
+    Its `promptContent`, `outcome` and `concernsNucleicMCP` forward there under the `Nucleic environment instructions`
+    label and the `nucleic` server name, so `ACPMCPServersTests`, `FakeACPContractTests` and `RunSpecCompatTests`
+    are unchanged.
+  - [x] **Registry.** `NucleicBackendRegistry.linked(codex:grok:acp:log:)`: every factory is optional, and
+    a `nil` factory leaves that plugin uninstalled. Both factory switches resolve `.grok` through
+    `linked(grok:)` and the five ACP ids through `linked(acp:)`, each with the same constructor as factory and
+    fallback (`ACPAgent.forBackend(id) ?? .opencode`, as before).
+  - [x] **Tests.** These moved by `git mv` with every expected value kept. `GrokACPDecoderTests` →
+    `HydrangeaPluginACPTests/ACPDecoderTests.swift`, renamed; its two captures are copied under `Fixtures/acp/`
+    (excluded), and the monorepo `fixtures/grok/acp/` stays for `docs/GROK_ADAPTER.md`.
+    `GrokStreamDecoderTests` → `HydrangeaPluginGrokTests/`; its hook test passes a de-branded `Naming`
+    (`host`), and its prefix expectation follows that input. It also pins the env key and the denial line.
+    New tests: `ACPPluginDescriptorTests` (7; five ids and not `.grok`, handshake, session params, prompt
+    content, stop reasons, gated-server matching, never `allow_always`); `GrokPluginTests` (6; manifest,
+    argument order, prompt label, name normalization, prefix-only matching, marker round trip over a user
+    file); `BackendRegistryTests` +2 (Grok and the five ACP ids resolve to their plugins; with both plugins
+    removed, every id answers `notInstalled` and each fallback logs once). Placement (host-only) is a
+    property of the app-side `ACPAgent` profiles, so the plan's "host-only placement" check waits for them.
+    `GrokMCPConfigTests`, `BackendLaunchGoldenTests`, `RegisteredToolListGoldenTests`, `ToolSearchOutputTests`,
+    `ACPMCPServersTests`, `FakeACPContractTests` and `FakeGrokContractTests` were not edited.
+  - [x] **Validation.** This ran in a Linux scratch container (`swift:6.3-noble`, `-j 2`) over a clean HEAD
+    copy overlaid with this slice's files only, because a sibling's in-progress `HydrangeaWorkspacesLinux`
+    (`accept4`) broke the shared tree. The SDK `swift build --build-tests` passes. `swift test --filter
+    'PluginKit|HydrangeaRuntime|WorkspaceRuntime|Codex|Grok|ACP'` passes 265 tests in 43 suites. Of these,
+    the two new plugins' own are 31 / 4, and the P9a filter still reads 222 / 35. `NUCLEIC_CHANNEL=dev swift
+    build --target NucleicCore` type-checks, with no new warnings in touched files. Purity reads 180 / 8 on the
+    shared tree, with zero hits under `hydrangea/Plugins`. Convergence is 549 PASS / 0 DRIFT, the
+    protocol-abi corpora are byte-identical (541 files), and `HydrangeaProtocol` did not change. The scratch
+    container's image lacked three packages for the SDK test link: `libarchive-dev`, `libssl-dev` and the
+    compression `-dev`s. Darwin: **not run (VMs disabled)**. CI must pass these, from the repo root with
+    `GIT_CONFIG_COUNT=0`: `swift build --build-tests -j 2`, `NUCLEIC_CHANNEL=dev swift build --product
+    nucleic-local -j 2`, and `swift test --no-parallel -j 2 --filter
+    'BackendRegistry|GrokMCPConfig|ToolSearchOutput|FakeGrokContract|FakeACPContract|ACPMCPServers|RunSpecCompat|BackendLaunchGolden|RegisteredToolListGolden|NucleicBackendHostThreading|AgentLoginCoordinator|GrokAuthFile|GrokOAuth|BackendRouting'`.
+  - **Stayed app-side, and why** (per file):
+    - `Grok/GrokBuildBackend.swift` uses approvals through `ApprovalCoordinator`/`adopt` (A3) and the hook
+      bridge's `MCPApprovalServer.PreToolUseDecision`. Its hostless-fallback constructors run over
+      `ContainerManager`/`ProcessHost`/`ApprovalServerRegistry`/`MacVMManager`. `ConflictCoordinator`
+      handles the edit gate. Its `reasoningEffort` reads `OrchestrationMode` (purity stem `orchestra`), and
+      the `Denied in Nucleic` texts remain. Host runs wait for P11.
+    - `ACP/ACPBackend.swift` has the same family: `ApprovalCoordinator`/`adopt`, `ConflictCoordinator`,
+      the hostless constructors and `ACPAgent`.
+    - `ACP/ACPAgent.swift` (not edited) holds UserDefaults keys and the `NUCLEIC_ACP_EXECUTABLE`/`_ARGUMENTS`
+      spellings. The custom agent waits for `PluginBackendConfiguration`, and the profiles answer
+      placement (`supportsContainerizedRuns`).
+    - `Grok/GrokAuthFile.swift` spells `NUCLEIC_DISABLE_LOGIN_SYNC` and pairs with the OAuth/broker files (P10).
+    - `Grok/GrokOAuth.swift` and `Grok/GrokCredentialBroker.swift` wait for P10.
+    - `GrokHookConfig+Nucleic.swift` and `GrokMCPConfig+Nucleic.swift` are the adapters described above.
+  - **For P9d (Claude):** use the same pattern. A plugin may now depend on another plugin where they share
+    a decoder; the Grok→ACP edge is the precedent. Claude's `ClaudeTokenProxy`/`Translation/` move is
+    already app-type-free. Split the hook/approval text and server-name spellings the way
+    `GrokHookConfig.Naming` and `GrokMCPConfig.Markers` do. Add a `claude:` parameter to
+    `NucleicBackendRegistry.linked`. `ToolSearchOutput` is now in the kit if Claude's decoder needs it.
+  - **For P9e:** fold `linked(codex:grok:acp:)` into the SDK `AgentPluginRegistry`. Make
+    `AppStore.BackendFactory` throwing or optional (five call sites, above) and drop the per-case fallbacks.
+    Drop the `HydrangeaPluginACP`/`HydrangeaPluginGrok` re-exports along with Codex's and the kit's; app files
+    naming `ACPDecoder`, `GrokCommandLine`, `GrokHookConfig`, `GrokMCPConfig`, `ToolSearchOutput` and
+    `GrokToolNames` will then need explicit imports. Retiring the `GrokMCPConfig+Nucleic` launch-spec helpers
+    waits on `MCPLaunchSpec` leaving the tests.
+- [ ] P9d–P12: not started. Neither `GRDBMetadataStore`'s unknown-backend fallback (P9e) nor
+  `SessionController` needed a change for P9a–c: `SessionController` receives its backend from the
   factory and never constructs one.
 
 ## 6. Risks and owner decisions

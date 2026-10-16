@@ -1,16 +1,33 @@
 import Foundation
+import HydrangeaProtocol
 
 /// Per-turn Grok `PreToolUse` hook that translates Grok's camel-case hook envelope to the
-/// existing Nucleic `/pre-tool-use` gate. Project hooks are enabled only for this child process;
+/// host's `/pre-tool-use` gate. Project hooks are enabled only for this child process;
 /// the generated files are excluded from git and removed when the turn ends.
 public struct GrokHookConfig: Sendable {
+    /// The host's spellings: the generated files' prefix (`<filePrefix>-<uuid>.py`/`.json`, excluded
+    /// from git as `.grok/hooks/<filePrefix>-*`), the environment key naming the generated config,
+    /// and the gate's name in the denial the script prints when the bridge is unreachable.
+    public struct Naming: Sendable, Equatable {
+        public let filePrefix: String
+        public let configEnvironmentKey: String
+        public let bridgeName: String
+
+        public init(filePrefix: String, configEnvironmentKey: String, bridgeName: String) {
+            self.filePrefix = filePrefix
+            self.configEnvironmentKey = configEnvironmentKey
+            self.bridgeName = bridgeName
+        }
+    }
+
     public let configPath: URL
     public let scriptPath: URL
+    private let configEnvironmentKey: String
     private let createdGrokDirectory: Bool
     private let createdHooksDirectory: Bool
 
     public static func generate(
-        inWorktree worktreePath: String, serverURL: String, token: String
+        inWorktree worktreePath: String, serverURL: String, token: String, naming: Naming
     ) throws -> GrokHookConfig {
         let fm = FileManager.default
         let grokDirectory = URL(fileURLWithPath: worktreePath, isDirectory: true)
@@ -21,16 +38,18 @@ public struct GrokHookConfig: Sendable {
         try fm.createDirectory(at: hooksDirectory, withIntermediateDirectories: true)
 
         let suffix = UUID().uuidString.lowercased()
-        let scriptPath = hooksDirectory.appendingPathComponent("nucleic-\(suffix).py")
-        let configPath = hooksDirectory.appendingPathComponent("nucleic-\(suffix).json")
-        try script(serverURL: serverURL, token: token).write(
+        let scriptPath = hooksDirectory.appendingPathComponent("\(naming.filePrefix)-\(suffix).py")
+        let configPath = hooksDirectory.appendingPathComponent("\(naming.filePrefix)-\(suffix).json")
+        try script(serverURL: serverURL, token: token, bridgeName: naming.bridgeName).write(
             to: scriptPath, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptPath.path)
         try config(command: scriptPath.path).write(
             to: configPath, atomically: true, encoding: .utf8)
-        GrokWorktreeExclude.add(worktreePath: worktreePath, pattern: ".grok/hooks/nucleic-*")
+        GrokWorktreeExclude.add(
+            worktreePath: worktreePath, pattern: ".grok/hooks/\(naming.filePrefix)-*")
         return GrokHookConfig(
             configPath: configPath, scriptPath: scriptPath,
+            configEnvironmentKey: naming.configEnvironmentKey,
             createdGrokDirectory: createdGrokDirectory,
             createdHooksDirectory: createdHooksDirectory)
     }
@@ -54,11 +73,11 @@ public struct GrokHookConfig: Sendable {
     }
 
     /// Grok project hooks are normally trust-gated. This opt-out is scoped to the spawned Grok
-    /// process and is necessary because Nucleic creates and owns this ephemeral hook itself.
+    /// process and is necessary because the host creates and owns this ephemeral hook itself.
     public var environment: [String: String] {
         [
             "GROK_FOLDER_TRUST": "0",
-            "NUCLEIC_GROK_HOOK_CONFIG": configPath.path,
+            configEnvironmentKey: configPath.path,
         ]
     }
 
@@ -77,9 +96,10 @@ public struct GrokHookConfig: Sendable {
         ]).canonicalString()
     }
 
-    static func script(serverURL: String, token: String) -> String {
+    static func script(serverURL: String, token: String, bridgeName: String) -> String {
         let url = literal(serverURL)
         let authorization = literal("Bearer \(token)")
+        let unavailable = literal("\(bridgeName) approval bridge unavailable: %s")
         return """
         #!/usr/bin/env python3
         import json, sys, urllib.request
@@ -108,7 +128,7 @@ public struct GrokHookConfig: Sendable {
                 reply = json.loads(response.read().decode("utf-8"))
             print(json.dumps(reply))
         except Exception as error:
-            deny("Nucleic approval bridge unavailable: %s" % error)
+            deny(\(unavailable) % error)
         """
     }
 

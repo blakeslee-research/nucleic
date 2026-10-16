@@ -1,7 +1,11 @@
 import Foundation
 import Testing
 
-@testable import NucleicCore
+import HydrangeaPluginKit
+import HydrangeaProtocol
+import HydrangeaRuntime
+
+@testable import HydrangeaPluginGrok
 
 @Suite struct GrokStreamDecoderTests {
     private func decode(_ text: String) -> [GrokStreamDecoder.Decoded] {
@@ -92,20 +96,26 @@ import Testing
 
     @Test func generatedHookCarriesThePerTurnEndpointAndCleansUp() throws {
         let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("nucleic-grok-hook-\(UUID().uuidString)")
+            .appendingPathComponent("host-grok-hook-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
+        // The host's spellings are data; the app passes its own (`GrokHookConfig+Nucleic.swift`).
         let hook = try GrokHookConfig.generate(
             inWorktree: root.path, serverURL: "http://127.0.0.1:9123/pre-tool-use",
-            token: "turn-token")
-        #expect(hook.configPath.lastPathComponent.hasPrefix("nucleic-"))
+            token: "turn-token",
+            naming: .init(
+                filePrefix: "host", configEnvironmentKey: "HOST_GROK_HOOK_CONFIG",
+                bridgeName: "Host"))
+        #expect(hook.configPath.lastPathComponent.hasPrefix("host-"))
         #expect(hook.scriptPath.lastPathComponent.hasSuffix(".py"))
         #expect(hook.environment["GROK_FOLDER_TRUST"] == "0")
+        #expect(hook.environment["HOST_GROK_HOOK_CONFIG"] == hook.configPath.path)
         let script = try String(contentsOf: hook.scriptPath, encoding: .utf8)
         let config = try String(contentsOf: hook.configPath, encoding: .utf8)
         #expect(script.contains("http://127.0.0.1:9123/pre-tool-use"))
         #expect(script.contains("Bearer turn-token"))
+        #expect(script.contains(#"deny("Host approval bridge unavailable: %s" % error)"#))
         #expect(config.contains(hook.scriptPath.path))
 
         hook.cleanup()

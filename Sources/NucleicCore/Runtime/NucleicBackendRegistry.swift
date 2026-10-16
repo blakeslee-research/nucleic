@@ -42,12 +42,16 @@ public struct NucleicBackendRegistry: Sendable {
         self.log = log ?? NucleicLogSink(backendRegistryLog)
     }
 
-    /// The plugins this build links, each with the factory that builds its backends.
+    /// The plugins this build links, each with the factory that builds its backends. A `nil` factory
+    /// leaves that plugin uninstalled, so its ids answer `notInstalled`.
     public static func linked(
-        codex: @escaping Factory, log: (any HydrangeaLogSink)? = nil
+        codex: Factory? = nil, grok: Factory? = nil, acp: Factory? = nil,
+        log: (any HydrangeaLogSink)? = nil
     ) -> NucleicBackendRegistry {
         var registry = NucleicBackendRegistry(log: log)
-        registry.install(CodexPlugin.manifest, factory: codex)
+        if let codex { registry.install(CodexPlugin.manifest, factory: codex) }
+        if let grok { registry.install(GrokPlugin.manifest, factory: grok) }
+        if let acp { registry.install(ACPPlugin.manifest, factory: acp) }
         return registry
     }
 

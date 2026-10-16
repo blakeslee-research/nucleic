@@ -278,6 +278,24 @@ let pluginCodexTarget: Target = .target(
     ],
     path: "Plugins/HydrangeaPluginCodex")
 
+// The ACP agent plugin (A2 P9c): one generic Agent Client Protocol client for the five ACP ids — the
+// `session/update` decoder, the permission-outcome mapping, the handshake and prompt rendering; the
+// backend and the per-agent profiles follow once their host types leave.
+let pluginACPTarget: Target = .target(
+    name: "HydrangeaPluginACP",
+    dependencies: ["HydrangeaPluginKit", "HydrangeaRuntime", "HydrangeaProtocol"],
+    path: "Plugins/HydrangeaPluginACP")
+
+// The Grok Build agent plugin (A2 P9b): the `grok -p` stream decoder, command line, and the per-turn
+// hook and project MCP config writers. Its stream decoder reuses the ACP plugin's tool-call decoding,
+// the one plugin-to-plugin edge (both are plugins, so the purity rule still holds).
+let pluginGrokTarget: Target = .target(
+    name: "HydrangeaPluginGrok",
+    dependencies: [
+        "HydrangeaPluginACP", "HydrangeaPluginKit", "HydrangeaRuntime", "HydrangeaProtocol",
+    ],
+    path: "Plugins/HydrangeaPluginGrok")
+
 // Shared test fixtures — in-memory channels, listeners and dialers, a scriptable host bridge,
 // polling — for the SDK's own test targets and the embedding monorepo's app tests. Test-only: no
 // production target may depend on it.
@@ -315,6 +333,21 @@ let pluginCodexTestsTarget: Target = .testTarget(
     path: "Tests/HydrangeaPluginCodexTests",
     // The captured wire transcripts the decoder tests replay, read through #filePath.
     exclude: ["Fixtures"])
+
+let pluginACPTestsTarget: Target = .testTarget(
+    name: "HydrangeaPluginACPTests",
+    dependencies: ["HydrangeaPluginACP", "HydrangeaPluginKit", "HydrangeaRuntime", "HydrangeaProtocol"],
+    path: "Tests/HydrangeaPluginACPTests",
+    // The captured ACP transcripts the decoder tests replay, read through #filePath.
+    exclude: ["Fixtures"])
+
+let pluginGrokTestsTarget: Target = .testTarget(
+    name: "HydrangeaPluginGrokTests",
+    dependencies: [
+        "HydrangeaPluginGrok", "HydrangeaPluginACP", "HydrangeaPluginKit", "HydrangeaRuntime",
+        "HydrangeaProtocol",
+    ],
+    path: "Tests/HydrangeaPluginGrokTests")
 
 let protocolTestsTarget: Target = .testTarget(
     name: "HydrangeaProtocolTests",
@@ -457,6 +490,8 @@ let allProducts: [Product] = [
     .library(name: "HydrangeaWorkspacesLinux", targets: ["HydrangeaWorkspacesLinux"]),
     .library(name: "HydrangeaPluginKit", targets: ["HydrangeaPluginKit"]),
     .library(name: "HydrangeaPluginCodex", targets: ["HydrangeaPluginCodex"]),
+    .library(name: "HydrangeaPluginACP", targets: ["HydrangeaPluginACP"]),
+    .library(name: "HydrangeaPluginGrok", targets: ["HydrangeaPluginGrok"]),
     .library(name: "HydrangeaHostSensing", targets: ["HydrangeaHostSensing"]),
     .library(name: "HydrangeaToolServer", targets: ["HydrangeaToolServer"]),
     .library(name: "HydrangeadCore", targets: ["HydrangeadCore"]),

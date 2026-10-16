@@ -1,4 +1,6 @@
 import Foundation
+import HydrangeaPluginKit
+import HydrangeaProtocol
 
 /// Grok's native tool names, mapped onto Nucleic's (Claude-flavored) tool vocabulary.
 ///
@@ -12,10 +14,10 @@ import Foundation
 /// `canonical` returns nil for a name that isn't in the table, so callers can fall back to
 /// whatever they already had — the raw name for the hook path, the ACP `kind` mapping for the
 /// stream decoder — rather than inventing a name for a tool we don't know.
-enum GrokToolNames {
+public enum GrokToolNames {
 
     /// The Nucleic tool name for one of grok's, or nil when the name is unknown to us.
-    static func canonical(_ rawName: String) -> String? {
+    public static func canonical(_ rawName: String) -> String? {
         switch rawName {
         case "run_terminal_command", "run_terminal_cmd", "Bash": "Bash"
         case "read_file", "Read": "Read"

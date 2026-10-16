@@ -1,32 +1,35 @@
 import Foundation
 import Testing
 
-@testable import NucleicCore
+import HydrangeaProtocol
+import HydrangeaRuntime
 
-/// `GrokACPDecoder`: Grok's **ACP** `session/update` notifications → normalized `AgentEvent`s
+@testable import HydrangeaPluginACP
+
+/// `ACPDecoder`: Grok's **ACP** `session/update` notifications → normalized `AgentEvent`s
 /// (BACKEND_PROTOCOL §3). Unlike the previous inferred streaming-json vocab, these shapes are
 /// pinned to the published Agent Client Protocol schema. Note ACP carries no session-start /
-/// turn-complete / usage *notifications* — those are synthesized by `GrokACPBackend` from the
+/// turn-complete / usage *notifications* — those are synthesized by `ACPBackend` from the
 /// handshake + the `session/prompt` response — so the decoder's surface is message/thought
 /// chunks, tool calls, and (synthesized) file changes.
-@Suite struct GrokACPDecoderTests {
+@Suite struct ACPDecoderTests {
     /// Decode a stream of `session/update` notification lines (one JSON object per line).
-    private func decodeNotifications(_ s: String) -> [GrokACPDecoder.Decoded] {
-        let decoder = GrokACPDecoder()
-        return s.split(separator: "\n").flatMap { line -> [GrokACPDecoder.Decoded] in
+    private func decodeNotifications(_ s: String) -> [ACPDecoder.Decoded] {
+        let decoder = ACPDecoder()
+        return s.split(separator: "\n").flatMap { line -> [ACPDecoder.Decoded] in
             guard let msg = try? JSONValue(parsing: Data(line.utf8)),
                 let method = msg["method"]?.stringValue
             else { return [] }
             return decoder.decode(method: method, params: msg["params"] ?? .object([:]))
         }
     }
-    private func tags(_ d: [GrokACPDecoder.Decoded]) -> [String] { d.map(\.kind.tag) }
+    private func tags(_ d: [ACPDecoder.Decoded]) -> [String] { d.map(\.kind.tag) }
 
+    /// A copy of the monorepo's fixtures/grok/acp captures, kept beside the test (Fixtures/).
     private func fixture(_ name: String) throws -> String {
-        let repoRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        return try String(
-            contentsOf: repoRoot.appendingPathComponent("fixtures/grok/acp/\(name)"),
+        try String(
+            contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+                .appendingPathComponent("Fixtures/acp/\(name)"),
             encoding: .utf8)
     }
 
@@ -143,11 +146,11 @@ import Testing
 
     @Test func moveKindLocksBothEndpoints() {
         // A rename touches source AND destination — both must be returned for conflict locking.
-        let fromRaw = GrokACPDecoder.editPaths(
+        let fromRaw = ACPDecoder.editPaths(
             forKind: "move", rawInput: ["old_path": "a.txt", "new_path": "b.txt"], locations: [])
         #expect(fromRaw == ["a.txt", "b.txt"])
 
-        let fromLocations = GrokACPDecoder.editPaths(
+        let fromLocations = ACPDecoder.editPaths(
             forKind: "move", rawInput: .object([:]), locations: ["x.txt", "y.txt"])
         #expect(fromLocations == ["x.txt", "y.txt"])
     }

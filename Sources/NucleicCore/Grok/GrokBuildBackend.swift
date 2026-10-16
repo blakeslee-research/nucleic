@@ -632,77 +632,38 @@ public actor GrokBuildBackend: AgentBackend {
         return effort
     }
 
+    /// The Grok plugin's ``GrokCommandLine/arguments(prompt:model:reasoningEffort:permissionMode:resumeSessionID:fork:extraArgs:nativeSubagentsDisabled:)``
+    /// over Nucleic's effort vocabulary (``reasoningEffort(_:)``).
     static func commandArguments(
         prompt: String, model: String?, effort: String?, permissionMode: String,
         resumeSessionID: String?, fork: Bool, extraArgs: [String],
         nativeSubagentsDisabled: Bool = false
     ) -> [String] {
-        var args = [
-            "-p", prompt,
-            "--output-format", "streaming-json",
-            "--permission-mode", permissionMode,
-        ]
-        if let model, !model.isEmpty { args += ["--model", model] }
-        if let effort = reasoningEffort(effort) {
-            args += ["--reasoning-effort", effort]
-        }
-        if let resumeSessionID, !resumeSessionID.isEmpty {
-            args += ["--resume", resumeSessionID]
-            if fork { args.append("--fork-session") }
-        }
-        args += extraArgs
-        // Last wins: a caller-supplied argument cannot restore Grok's provider-native workers in a
-        // session whose delegation must flow through Nucleic.
-        if nativeSubagentsDisabled { args.append("--no-subagents") }
-        return args
+        GrokCommandLine.arguments(
+            prompt: prompt, model: model, reasoningEffort: reasoningEffort(effort),
+            permissionMode: permissionMode, resumeSessionID: resumeSessionID, fork: fork,
+            extraArgs: extraArgs, nativeSubagentsDisabled: nativeSubagentsDisabled)
     }
 
     static func promptText(_ input: AgentInput, systemPrompt: String?) -> String {
-        var pieces: [String] = []
-        if let systemPrompt, !systemPrompt.isEmpty {
-            pieces.append("[Nucleic environment instructions]\n" + systemPrompt)
-        }
-        for part in input.parts {
-            switch part {
-            case .text(let text): pieces.append(text)
-            case .context(let label, let body): pieces.append("[\(label)]\n\(body)")
-            case .attachment(let attachment):
-                pieces.append("[Attached file: \(attachment.filename)]")
-            }
-        }
-        return pieces.joined(separator: "\n\n")
+        GrokCommandLine.promptText(
+            input, systemPrompt: systemPrompt, instructionsLabel: "Nucleic environment instructions")
     }
 
     static func normalizedTool(_ rawName: String, input: JSONValue) -> (name: String, input: JSONValue) {
-        // An unrecognized tool keeps its raw name — it then classifies as `.unknown` and surfaces
-        // for approval, which is the safe default for a tool we can't reason about.
-        let name = GrokToolNames.canonical(rawName) ?? rawName
-        var fields = input.objectValue ?? [:]
-        if ["Edit", "Write", "Read"].contains(name), fields["file_path"] == nil,
-            let path = fields["path"]?.stringValue
-        {
-            fields["file_path"] = .string(path)
-        }
-        return (name, .object(fields))
+        GrokCommandLine.normalizedTool(rawName, input: input)
     }
 
     /// Whether a hook event names a tool already gated by Nucleic: either Nucleic's own server or
     /// one of this run's host-bridged servers. Container-local names are deliberately absent and
-    /// retain Grok's ordinary PreToolUse approval flow.
-    ///
-    /// `rawName` is a machine tool-identity field, so both the qualified `mcp__<server>__<tool>` and
-    /// Grok's bare `<server>__<tool>` spelling count. Separator-shaped variants (`<server>.` and
-    /// `<server>:`) are deliberately *not* matched anywhere: they are prose shapes, and a server
-    /// named `git` would otherwise silence the gate for every `git: push` and `git.push` in a
-    /// free-form field.
+    /// retain Grok's ordinary PreToolUse approval flow. The matching rules are the Grok plugin's
+    /// (``GrokCommandLine/concernsGatedServer(_:serverNames:)``).
     static func concernsNucleicMCP(
         _ rawName: String, bridgedServerNames: Set<String> = []
     ) -> Bool {
         var serverNames = bridgedServerNames
         serverNames.insert(GrokMCPConfig.serverName)
-        return serverNames.contains { name in
-            rawName.hasPrefix("\(name)__") || rawName.hasPrefix("mcp__\(name)__")
-        }
+        return GrokCommandLine.concernsGatedServer(rawName, serverNames: serverNames)
     }
 
     static func hookDecision(_ decision: Decision) -> MCPApprovalServer.PreToolUseDecision {

@@ -6,7 +6,7 @@ import Foundation
 /// [`CodexAppServerBackend`](../Codex/CodexAppServerBackend.swift): it speaks JSON-RPC via the
 /// shared [`JSONRPCConnection`](../JSONRPCConnection.swift) (with the `"jsonrpc"` header on, as
 /// ACP requires), normalizes `session/update` notifications into `AgentEvent`s
-/// ([`GrokACPDecoder`](GrokACPDecoder.swift)), and answers interactive approvals — which the agent
+/// (`ACPDecoder`, in the ACP plugin), and answers interactive approvals — which the agent
 /// sends as `session/request_permission` server→client *requests* — through the shared
 /// `ApprovalCoordinator`, the same suspension seam Claude's MCP bridge and Codex's JSON-RPC use.
 ///
@@ -61,8 +61,8 @@ public actor ACPBackend: AgentBackend {
         }
     }
 
-    /// ACP protocol version negotiated with wrapper agents.
-    static let protocolVersion = 1
+    /// ACP protocol version negotiated with wrapper agents (the ACP plugin's).
+    static let protocolVersion = ACPProtocol.protocolVersion
 
     private let configuration: Configuration
     private let processHost: ProcessHost
@@ -106,7 +106,7 @@ public actor ACPBackend: AgentBackend {
 
     private var handle: (any ProcessHandle)?
     private var rpc: JSONRPCConnection?
-    private var decoder = GrokACPDecoder()
+    private var decoder = ACPDecoder()
     private var continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation?
     private var sessionID: SessionID?
     /// The directory the agent's shell runs in (the session container's workdir when sandboxed,
@@ -284,7 +284,7 @@ public actor ACPBackend: AgentBackend {
         self.bridgedMCPServerNames = Set(run.mcp?.bridged.map(\.name) ?? [])
         self.leasedServers = []
         self.leasedMCPEndpoint = nil
-        self.decoder = GrokACPDecoder()
+        self.decoder = ACPDecoder()
 
         // A re-attach-only resume (no prompt) needs no process: the session id we'd reattach is
         // already known and the UI history comes from our transcript. Settle and return.
@@ -399,17 +399,10 @@ public actor ACPBackend: AgentBackend {
             }
 
             // 3. Handshake: initialize → (authenticate if required) → session/new | session/load.
-            let initResult = try await rpc.request("initialize", params: .object([
-                "protocolVersion": .number(Double(Self.protocolVersion)),
-                "clientCapabilities": .object([
-                    "fs": .object(["readTextFile": .bool(false), "writeTextFile": .bool(false)]),
-                    "terminal": .bool(false),
-                ]),
-                "clientInfo": .object([
-                    "name": .string(configuration.clientName),
-                    "version": .string(configuration.clientVersion),
-                ]),
-            ]))
+            let initResult = try await rpc.request(
+                "initialize",
+                params: ACPProtocol.initializeParams(
+                    clientName: configuration.clientName, clientVersion: configuration.clientVersion))
             let agentCaps = initResult["agentCapabilities"] ?? .object([:])
             let supportsLoad = agentCaps["loadSession"]?.boolValue ?? false
             // If the agent advertises auth methods, it isn't authenticated yet — pick the first
@@ -525,17 +518,15 @@ public actor ACPBackend: AgentBackend {
         let mcpServers = MCPClientConfig.acpServers(
             endpoint: leasedMCPEndpoint, servers: leasedServers)
         if let resumeSessionID, supportsLoad {
-            _ = try await rpc.request("session/load", params: .object([
-                "sessionId": .string(resumeSessionID),
-                "cwd": .string(run.worktree),
-                "mcpServers": mcpServers,
-            ]))
+            _ = try await rpc.request(
+                "session/load",
+                params: ACPProtocol.sessionLoadParams(
+                    sessionId: resumeSessionID, cwd: run.worktree, mcpServers: mcpServers))
             return resumeSessionID
         }
-        let result = try await rpc.request("session/new", params: .object([
-            "cwd": .string(run.worktree),
-            "mcpServers": mcpServers,
-        ]))
+        let result = try await rpc.request(
+            "session/new",
+            params: ACPProtocol.sessionNewParams(cwd: run.worktree, mcpServers: mcpServers))
         return result["sessionId"]?.stringValue ?? resumeSessionID ?? ""
     }
 
@@ -730,7 +721,7 @@ public actor ACPBackend: AgentBackend {
     /// Decide a `session/request_permission`. Mirrors the Claude/old-Grok approval path: conflict
     /// pre-check for edits, the always-rule cache, the read-only fast path, the auto-approve
     /// blanket, then surface to the human — all suspending on the shared `ApprovalCoordinator`.
-    /// The reply is an ACP outcome ([`GrokACPDecisionMapping`](GrokACPDecisionMapping.swift)).
+    /// The reply is an ACP outcome ([`ACPDecisionMapping`](ACPDecisionMapping.swift)).
     private func handlePermissionRequest(
         _ request: JSONRPCConnection.InboundRequest, rpc: JSONRPCConnection
     ) async {
@@ -752,14 +743,14 @@ public actor ACPBackend: AgentBackend {
         let prior = toolCallID.flatMap { decoder.announcedToolCall(id: $0) }
         let kindStr = toolCall["kind"]?.stringValue ?? prior?.kind ?? "other"
         let rawInput = toolCall["rawInput"] ?? prior?.rawInput ?? .object([:])
-        let requestLocations = GrokACPDecoder.locationPaths(toolCall["locations"])
+        let requestLocations = ACPDecoder.locationPaths(toolCall["locations"])
         let locations = requestLocations.isEmpty ? (prior?.locations ?? []) : requestLocations
         let rawName = toolCall["toolName"]?.stringValue ?? prior?.rawName
-        let toolName = GrokACPDecoder.toolName(forKind: kindStr, rawName: rawName)
-        let input = GrokACPDecoder.normalizedInput(forKind: kindStr, rawInput: rawInput, locations: locations)
+        let toolName = ACPDecoder.toolName(forKind: kindStr, rawName: rawName)
+        let input = ACPDecoder.normalizedInput(forKind: kindStr, rawInput: rawInput, locations: locations)
 
         func reply(_ decision: Decision) async {
-            let outcome = GrokACPDecisionMapping.permissionOutcome(for: decision, options: options)
+            let outcome = ACPDecisionMapping.permissionOutcome(for: decision, options: options)
             try? await rpc.reply(to: request.id, result: .object(["outcome": outcome]))
         }
 
@@ -817,7 +808,7 @@ public actor ACPBackend: AgentBackend {
 
         // Conflict pre-check (internal project management): arbitrate every edit-class call so each
         // touched file acquires its own lock before the edit lands (LOCKING §4.5).
-        let editPaths = GrokACPDecoder.editPaths(forKind: kindStr, rawInput: rawInput, locations: locations)
+        let editPaths = ACPDecoder.editPaths(forKind: kindStr, rawInput: rawInput, locations: locations)
         if let conflictCoordinator, !editPaths.isEmpty {
             let outcome = await conflictCoordinator.arbitrate(
                 sessionID: sessionID ?? SessionID(rawValue: "unknown"), task: "", files: editPaths,
@@ -897,82 +888,30 @@ public actor ACPBackend: AgentBackend {
 
     // MARK: - Helpers
 
-    /// Whether an ACP permission request concerns a server whose calls Nucleic already gates.
-    /// Container-local names are deliberately not supplied and retain ACP's normal permission UI.
-    ///
-    /// Matching is deliberately narrow, because a false positive here *skips a user approval*:
-    ///
-    /// * `serverName`/`server`/`mcpServer` are server fields — exact equality, nothing else.
-    /// * `name`/`toolName` are machine tool identities, so both the qualified `mcp__<server>__<tool>`
-    ///   and the bare `<server>__<tool>` spelling count.
-    /// * `title`/`kind` are free-form prose the agent composes, so only the unambiguous
-    ///   `mcp__<server>__` prefix counts there.
-    ///
-    /// Separator-shaped prefixes (`<server>.`, `<server>:`) are matched nowhere: for a server named
-    /// `git` they silently swallowed every `git: push` title and `git.push` label.
+    /// Whether an ACP permission request concerns a server whose calls Nucleic already gates:
+    /// Nucleic's own server or one of `bridgedServerNames`. Container-local names are deliberately
+    /// not supplied and retain ACP's normal permission UI. The deliberately narrow matching rules
+    /// live in the ACP plugin (``ACPProtocol/concernsGatedServer(_:serverNames:)``).
     static func concernsNucleicMCP(
         _ toolCall: JSONValue, bridgedServerNames: Set<String> = []
     ) -> Bool {
         var serverNames = bridgedServerNames
         serverNames.insert("nucleic")
-        for key in ["serverName", "server", "mcpServer"] {
-            if let name = toolCall[key]?.stringValue, serverNames.contains(name) { return true }
-        }
-        for key in ["name", "toolName"] {
-            if let value = toolCall[key]?.stringValue {
-                for name in serverNames where value == name
-                    || value.hasPrefix("mcp__\(name)__")
-                    || value.hasPrefix("\(name)__")
-                {
-                    return true
-                }
-            }
-        }
-        for key in ["title", "kind"] {
-            if let value = toolCall[key]?.stringValue {
-                for name in serverNames where value.hasPrefix("mcp__\(name)__") {
-                    return true
-                }
-            }
-        }
-        return false
+        return ACPProtocol.concernsGatedServer(toolCall, serverNames: serverNames)
     }
 
-    /// ACP `ContentBlock[]` for a turn. Context parts render as labeled text blocks.
+    /// ACP `ContentBlock[]` for a turn: the ACP plugin's rendering under Nucleic's instructions
+    /// label. Attachments are materialized and folded into text before reaching a backend
+    /// (`AppStore.materializeRemoteAttachments`).
     static func promptContent(for input: AgentInput, systemPrompt: String? = nil) -> JSONValue {
-        var blocks: [JSONValue] = []
-        if let systemPrompt, !systemPrompt.isEmpty {
-            blocks.append(.object([
-                "type": .string("text"),
-                "text": .string("[Nucleic environment instructions]\n" + systemPrompt),
-            ]))
-        }
-        for part in input.parts {
-            switch part {
-            case .text(let text):
-                blocks.append(.object(["type": .string("text"), "text": .string(text)]))
-            case .context(let label, let body):
-                blocks.append(.object(["type": .string("text"), "text": .string("[\(label)]\n\(body)")]))
-            case .attachment(let attachment):
-                // Defensive: attachments are materialized + folded into text before reaching a
-                // backend (`AppStore.materializeRemoteAttachments`); reference by name if one leaks.
-                blocks.append(.object(["type": .string("text"), "text": .string("[Attached file: \(attachment.filename)]")]))
-            }
-        }
-        return .array(blocks)
+        ACPProtocol.promptContent(
+            for: input, systemPrompt: systemPrompt,
+            instructionsLabel: "Nucleic environment instructions")
     }
 
-    /// Map an ACP `stopReason` onto a run outcome. `end_turn` is a normal turn end (→ awaitingInput,
-    /// resumable); token/request limits → maxTurns; an explicit cancel → interrupted.
+    /// Map an ACP `stopReason` onto a run outcome (``ACPProtocol/outcome(forStopReason:interrupted:)``).
     static func outcome(forStopReason stopReason: String?, interrupted: Bool) -> RunFinished.Outcome {
-        if interrupted { return .interrupted }
-        switch stopReason {
-        case "end_turn", "completed": return .completed
-        case "cancelled": return .interrupted
-        case "max_tokens", "max_turn_requests": return .maxTurns
-        case "refusal": return .completed  // the model declined; the turn ended cleanly
-        default: return .completed
-        }
+        ACPProtocol.outcome(forStopReason: stopReason, interrupted: interrupted)
     }
 
     private func emit(_ kind: AgentEvent.Kind, nativeType: String?) {

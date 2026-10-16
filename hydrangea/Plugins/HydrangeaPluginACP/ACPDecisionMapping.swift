@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaProtocol
 
 /// `Decision` → ACP `session/request_permission` outcome (the reply the agent expects). The agent
 /// offers `options: [{optionId, name, kind}]` with `kind` ∈ allow_once|allow_always|reject_once|
@@ -10,7 +11,7 @@ import Foundation
 /// so every call grok actually asks about still flows through our handler (and re-runs the conflict
 /// pre-check). Selecting the agent's own `allow_always` would let it stop asking and bypass us, so
 /// an "always" decision maps to `allow_once` here, exactly like a one-shot allow.
-public enum GrokACPDecisionMapping {
+public enum ACPDecisionMapping {
     /// The inner `outcome` object for the request's result (the backend wraps it as
     /// `{ "outcome": <this> }`). `.cancelRun` and any unmappable decision answer `cancelled`,
     /// which fail-closed stops the action rather than fabricating a selection.

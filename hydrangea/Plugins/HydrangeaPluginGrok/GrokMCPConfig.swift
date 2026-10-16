@@ -1,19 +1,21 @@
 import Foundation
+import HydrangeaPluginKit
+import HydrangeaProtocol
 
 /// Per-turn MCP entries in the worktree's `.grok/config.toml`, which is how the Grok CLI is told
-/// about Nucleic's own server and the run's user-configured servers.
+/// about the host's own server and the run's user-configured servers.
 ///
 /// Unlike Claude (`--mcp-config`) or ACP (`mcpServers` in `session/new`), `grok` has no CLI flag
 /// for MCP: the only discovery paths are the user config (`~/.grok/config.toml`) and the
-/// project config (`<cwd>/.grok/config.toml`). Nucleic owns the worktree, so the project file is
+/// project config (`<cwd>/.grok/config.toml`). The host owns the worktree, so the project file is
 /// the one that stays scoped to this run — but it is a *shared* file, not a uniquely-named one
 /// like the hook, so the entry is written inside sentinel markers and removed again at teardown.
 ///
 /// Two consequences of the marker design, both deliberate:
 ///
-/// * **Self-healing.** `generate` strips any pre-existing Nucleic block before appending, so a
+/// * **Self-healing.** `generate` strips any pre-existing host block before appending, so a
 ///   turn killed before `cleanup` leaves a stale block that the *next* turn silently replaces
-///   rather than duplicating (a duplicate `[mcp_servers.nucleic]` table is a TOML parse error and
+///   rather than duplicating (a duplicate `[mcp_servers.<name>]` table is a TOML parse error and
 ///   would take the user's whole config down with it).
 /// * **Concurrent turns in one worktree.** The last writer wins the file, but `grok` reads its
 ///   config once at startup, so an already-running turn keeps the connection it opened. What a
@@ -21,36 +23,34 @@ import Foundation
 ///
 /// Note that project MCP config is *not* trust-gated the way project hooks are — it loads with or
 /// without `GROK_FOLDER_TRUST=0` — so this carries no environment of its own.
+///
+/// The marker lines are the host's spelling (``Markers``); the tables come from the plugin kit's
+/// ``MCPClientConfig/grokSections(_:)``.
 public struct GrokMCPConfig: Sendable {
-    /// The MCP server name Grok will qualify tool names with (`nucleic__nucleic_knowledge_add`).
-    public static let serverName = "nucleic"
+    /// The sentinel lines around the host's block. Each must be a whole TOML comment line.
+    public struct Markers: Sendable, Equatable {
+        public let begin: String
+        public let end: String
 
-    static let beginMarker = "# >>> nucleic (managed by Nucleic; do not edit) >>>"
-    static let endMarker = "# <<< nucleic <<<"
+        public init(begin: String, end: String) {
+            self.begin = begin
+            self.end = end
+        }
+    }
 
     public let configPath: URL
     /// Harness variables holding the resolved secrets of this run's container-local servers. The
     /// TOML only ever *names* them; the caller must merge this into the `grok` child environment or
     /// those servers start without their credentials.
     public let harnessEnvironment: [String: String]
+    private let markers: Markers
     private let createdGrokDirectory: Bool
     private let createdConfigFile: Bool
 
-    public static func generate(
-        inWorktree worktreePath: String,
-        serverURL: String,
-        token: String,
-        launchSpec: MCPLaunchSpec? = nil
-    ) throws -> GrokMCPConfig {
-        try generate(
-            inWorktree: worktreePath,
-            sections: renderedSections(serverURL: serverURL, token: token, launchSpec: launchSpec))
-    }
-
     /// Write the tables the plugin kit rendered from a leased endpoint
-    /// (``MCPClientConfig/grokSections(_:)``) into the project config, inside the sentinel markers.
+    /// (``MCPClientConfig/grokSections(_:)``) into the project config, inside `markers`.
     public static func generate(
-        inWorktree worktreePath: String, sections: MCPClientConfig.GrokSections
+        inWorktree worktreePath: String, sections: MCPClientConfig.GrokSections, markers: Markers
     ) throws -> GrokMCPConfig {
         let fm = FileManager.default
         let grokDirectory = URL(fileURLWithPath: worktreePath, isDirectory: true)
@@ -64,17 +64,17 @@ public struct GrokMCPConfig: Sendable {
 
         // Unconditional and idempotent. Scoping this to the turn that *creates* the file left the
         // pattern unexcluded whenever a previous turn had created it and died before teardown —
-        // exactly the case where a Nucleic-owned block is sitting in `git status`.
+        // exactly the case where a host-owned block is sitting in `git status`.
         GrokWorktreeExclude.add(worktreePath: worktreePath, pattern: ".grok/config.toml")
 
-        let rendered = block(sections: sections)
-        var text = stripping(existing ?? "")
+        let rendered = block(sections: sections, markers: markers)
+        var text = stripping(existing ?? "", markers: markers)
         if !text.isEmpty && !text.hasSuffix("\n") { text += "\n" }
         if !text.isEmpty { text += "\n" }
         text += rendered.text
 
         let config = GrokMCPConfig(
-            configPath: configPath, harnessEnvironment: rendered.harnessEnv,
+            configPath: configPath, harnessEnvironment: rendered.harnessEnv, markers: markers,
             createdGrokDirectory: createdGrokDirectory, createdConfigFile: createdConfigFile)
         do {
             if createdConfigFile {
@@ -91,8 +91,8 @@ public struct GrokMCPConfig: Sendable {
                 }
             } else {
                 try text.write(to: configPath, atomically: true, encoding: .utf8)
-                // The file was the user's, but Nucleic's block has just put a bearer token in it, so
-                // Nucleic tightens the mode unconditionally — not only on the turn that created the
+                // The file was the user's, but the host's block has just put a bearer token in it, so
+                // the mode is tightened unconditionally — not only on the turn that created the
                 // file. This is deliberate and does change a mode the user may have chosen: an
                 // atomic write replaces the inode anyway, so the previous mode is already gone, and
                 // leaving a token in a worktree file at 0644 is not an option. Failing to tighten it
@@ -110,7 +110,9 @@ public struct GrokMCPConfig: Sendable {
 
     public func cleanup() {
         let fm = FileManager.default
-        let remaining = (try? String(contentsOf: configPath, encoding: .utf8)).map(Self.stripping)
+        let remaining = (try? String(contentsOf: configPath, encoding: .utf8)).map {
+            Self.stripping($0, markers: markers)
+        }
         if let remaining, !remaining.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             // The user had config of their own in this file; leave it exactly as they wrote it.
             try? remaining.write(to: configPath, atomically: true, encoding: .utf8)
@@ -125,58 +127,30 @@ public struct GrokMCPConfig: Sendable {
         }
     }
 
-    /// The tables for a launch spec as the app's tests state it, rendered by the plugin kit over the
-    /// servers the host would advertise for it: bridged servers at `serverURL`'s host, workspace
-    /// servers through the shared launch wrapper.
-    static func renderedSections(
-        serverURL: String, token: String, launchSpec: MCPLaunchSpec?
-    ) -> MCPClientConfig.GrokSections {
-        let servers = NucleicToolEndpoint.servers(for: launchSpec, port: 0).map { server in
-            guard case .http = server.transport else { return server }
-            return AdvertisedServer(
-                name: server.name,
-                transport: .http(
-                    url: bridgedServerURL(serverURL: serverURL, name: server.name), bearerEnv: nil),
-                autoApprove: server.autoApprove, workspace: server.workspace)
-        }
-        return MCPClientConfig.grokSections(
-            serverName: serverName, serverURL: serverURL, token: token, servers: servers)
-    }
-
     /// The marker-delimited block around a set of rendered tables, and the harness environment they
     /// depend on. A `url` key selects HTTP; `command` selects stdio. Grok has neither a `cwd` field nor
     /// any way to reference an environment variable, so a server that needs a working directory or
-    /// carries secrets is launched through ``MCPContainerServer/shellLaunch(secretEnvPrefix:)``.
-    static func block(sections: MCPClientConfig.GrokSections) -> (text: String, harnessEnv: [String: String]) {
-        (([beginMarker] + sections.sections + [endMarker, ""]).joined(separator: "\n"),
+    /// carries secrets is launched through the kit's shared launch wrapper.
+    public static func block(
+        sections: MCPClientConfig.GrokSections, markers: Markers
+    ) -> (text: String, harnessEnv: [String: String]) {
+        (([markers.begin] + sections.sections + [markers.end, ""]).joined(separator: "\n"),
             sections.harnessEnv)
     }
 
-    static func block(
-        serverURL: String, token: String, launchSpec: MCPLaunchSpec? = nil
-    ) -> (text: String, harnessEnv: [String: String]) {
-        block(sections: renderedSections(serverURL: serverURL, token: token, launchSpec: launchSpec))
-    }
-
-    static func bridgedServerURL(serverURL: String, name: String) -> String {
-        let trimmed = serverURL.hasSuffix("/") ? String(serverURL.dropLast()) : serverURL
-        let baseURL = trimmed.hasSuffix("/mcp") ? String(trimmed.dropLast(4)) : trimmed
-        return baseURL + MCPLaunchSpec.bridgedPath(for: name)
-    }
-
-    /// Remove every Nucleic-owned block. An unterminated block (a turn killed mid-write) takes the
+    /// Remove every host-owned block. An unterminated block (a turn killed mid-write) takes the
     /// rest of the file with it — our block is always appended last, so there is nothing after it
     /// to lose, and leaving a half-written table behind would break the file for `grok` outright.
-    static func stripping(_ text: String) -> String {
+    public static func stripping(_ text: String, markers: Markers) -> String {
         var kept: [Substring] = []
         var skipping = false
         for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if skipping {
-                if trimmed == endMarker { skipping = false }
+                if trimmed == markers.end { skipping = false }
                 continue
             }
-            if trimmed == beginMarker {
+            if trimmed == markers.begin {
                 skipping = true
                 continue
             }
@@ -186,21 +160,13 @@ public struct GrokMCPConfig: Sendable {
         while result.hasSuffix("\n\n") { result.removeLast() }
         return result
     }
-
-    /// Grok's TOML escapes live in the plugin kit, which renders the tables. Kept as the names this
-    /// file's tests and callers use.
-    static func tomlString(_ value: String) -> String { MCPClientConfig.grokString(value) }
-
-    static func tomlKey(_ value: String) -> String { MCPClientConfig.grokKey(value) }
-
-    static func tomlArray(_ values: [String]) -> String { MCPClientConfig.grokArray(values) }
 }
 
-/// Keeps Nucleic's ephemeral `.grok` files out of `git status` for both the hook and the MCP
+/// Keeps the host's ephemeral `.grok` files out of `git status` for both the hook and the MCP
 /// config. Worktree-aware: a linked worktree's `.git` is a file pointing at the common dir, and
 /// `info/exclude` lives with the common dir, not the per-worktree one.
-enum GrokWorktreeExclude {
-    static func add(worktreePath: String, pattern: String) {
+public enum GrokWorktreeExclude {
+    public static func add(worktreePath: String, pattern: String) {
         let fm = FileManager.default
         let dotGit = URL(fileURLWithPath: worktreePath).appendingPathComponent(".git")
         var isDirectory: ObjCBool = false

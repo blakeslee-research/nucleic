@@ -175,20 +175,31 @@ public enum NucleicHeadless {
                     oauthTokenProvider: claudeOAuthTokenProvider,
                     host: runtimeHost)
             case .grok:
-                return GrokBuildBackend(
-                    conflictCoordinator: conflictCoordinator,
-                    containerManager: containerManager,
-                    approvalServerRegistry: approvalServerRegistry,
-                    host: runtimeHost)
+                // Resolved under the Grok plugin (A2 P9b); a miss falls back to the same constructor.
+                let grok: NucleicBackendRegistry.Factory = { _ in
+                    GrokBuildBackend(
+                        conflictCoordinator: conflictCoordinator,
+                        containerManager: containerManager,
+                        approvalServerRegistry: approvalServerRegistry,
+                        host: runtimeHost)
+                }
+                return NucleicBackendRegistry.linked(grok: grok)
+                    .makeBackend(session.backend, fallback: grok)
             case .opencode, .openclaw, .hermes, .cursorAgent, .acp:
-                let agent = ACPAgent.forBackend(session.backend) ?? .opencode
-                return ACPBackend(
-                    configuration: .init(agent: agent),
-                    conflictCoordinator: conflictCoordinator,
-                    containerManager: containerManager,
-                    macVMManager: macVMManager,
-                    approvalServerRegistry: approvalServerRegistry,
-                    host: runtimeHost)
+                // Resolved under the ACP plugin (A2 P9c), which serves all five ids; a miss falls
+                // back to the same constructor.
+                let acp: NucleicBackendRegistry.Factory = { id in
+                    let agent = ACPAgent.forBackend(id) ?? .opencode
+                    return ACPBackend(
+                        configuration: .init(agent: agent),
+                        conflictCoordinator: conflictCoordinator,
+                        containerManager: containerManager,
+                        macVMManager: macVMManager,
+                        approvalServerRegistry: approvalServerRegistry,
+                        host: runtimeHost)
+                }
+                return NucleicBackendRegistry.linked(acp: acp)
+                    .makeBackend(session.backend, fallback: acp)
             }
         }
         // Headless runners accumulate the same per-session build output as the cockpit. Start the

@@ -218,12 +218,18 @@ struct NucleicApp: App {
                     // native resume, and explicit `--reasoning-effort`. It receives the same
                     // platform MCP tool surface as Claude, advertised through the project
                     // config file `grok` reads at startup (it has no MCP command-line flag).
-                    return GrokBuildBackend(
-                        conflictCoordinator: conflictCoordinator,
-                        containerManager: containerManager,
-                        macVMManager: macVMManager,
-                        approvalServerRegistry: approvalServerRegistry,
-                        host: runtimeHost)
+                    // Resolved under the Grok plugin (A2 P9b); a miss falls back to the same
+                    // constructor.
+                    let grok: NucleicBackendRegistry.Factory = { _ in
+                        GrokBuildBackend(
+                            conflictCoordinator: conflictCoordinator,
+                            containerManager: containerManager,
+                            macVMManager: macVMManager,
+                            approvalServerRegistry: approvalServerRegistry,
+                            host: runtimeHost)
+                    }
+                    return NucleicBackendRegistry.linked(grok: grok)
+                        .makeBackend(session.backend, fallback: grok)
                 case .opencode, .openclaw, .hermes, .cursorAgent, .acp:
                     // ACP agents (`opencode acp`, `openclaw acp`, `hermes acp`,
                     // `cursor-agent acp`): standards JSON-RPC over stdio with a native
@@ -233,14 +239,20 @@ struct NucleicApp: App {
                     // The conflict coordinator joins these sessions to the lock system + autoship;
                     // on the vsock control-plane path they exec in their control container with the
                     // interceptor wired. A non-ACP backend here is unreachable (compiler-checked).
-                    let agent = ACPAgent.forBackend(session.backend) ?? .opencode
-                    return ACPBackend(
-                        configuration: .init(agent: agent),
-                        conflictCoordinator: conflictCoordinator,
-                        containerManager: containerManager,
-                        macVMManager: macVMManager,
-                        approvalServerRegistry: approvalServerRegistry,
-                        host: runtimeHost)
+                    // Resolved under the ACP plugin (A2 P9c), which serves all five ids; a miss
+                    // falls back to the same constructor.
+                    let acp: NucleicBackendRegistry.Factory = { id in
+                        let agent = ACPAgent.forBackend(id) ?? .opencode
+                        return ACPBackend(
+                            configuration: .init(agent: agent),
+                            conflictCoordinator: conflictCoordinator,
+                            containerManager: containerManager,
+                            macVMManager: macVMManager,
+                            approvalServerRegistry: approvalServerRegistry,
+                            host: runtimeHost)
+                    }
+                    return NucleicBackendRegistry.linked(acp: acp)
+                        .makeBackend(session.backend, fallback: acp)
                 }
             }
             store.intelligence = AppleIntelligenceProvider()

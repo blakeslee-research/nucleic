@@ -19,7 +19,7 @@ import HydrangeaProtocol
 /// (grok's `use_tool`) stays unrecognized and keeps prompting.
 public enum ToolSearchOutput {
 
-    /// Nucleic's canonical name for the tool, matching Claude's spelling of the same capability.
+    /// The canonical name for the tool, matching Claude's spelling of the same capability.
     public static let toolName = "ToolSearch"
 
     /// One discovered tool. `input_schema` is deliberately dropped: it is most of the payload's
