@@ -21,6 +21,13 @@ public protocol ImplicitLockPort: Sendable {
     /// Gives `paths` back, unfenced: the "applied to checkout" gate (`ImplicitPathLocks.tick`)
     /// has already held the call until the lane's followers applied the path's last edit.
     func release(paths: [String]) async
+    /// Who holds `path` now, when this port can tell: a device or session name for the parked-edit
+    /// list. Nil when it cannot (the lock wire's decision names no holder).
+    func holder(of path: String) async -> String?
+}
+
+public extension ImplicitLockPort {
+    func holder(of path: String) async -> String? { nil }
 }
 
 /// Phase 4's implicit device-user locks (hydrangea/docs/HYDRANGEA_CONVERGENCE_B5_PLAN.md §3.3).
@@ -69,6 +76,25 @@ public actor ImplicitPathLocks {
         public var parked: Set<String> = []
     }
 
+    /// One parked edit as the operator surface lists it.
+    public struct ParkedEditState: Sendable, Equatable {
+        public var path: String
+        /// When the path was first parked; kept across retries, reset by a grant or a discard.
+        public var since: Date
+        /// When the lock was last asked for.
+        public var lastAsked: Date
+        /// The device or session the denied answer named; nil when none was named (no authority
+        /// answered, or the port cannot tell).
+        public var holder: String?
+
+        public init(path: String, since: Date, lastAsked: Date, holder: String? = nil) {
+            self.path = path
+            self.since = since
+            self.lastAsked = lastAsked
+            self.holder = holder
+        }
+    }
+
     public struct Status: Sendable, Equatable {
         public var held: Set<String>
         /// Paths with an edit waiting on someone else's lock.
@@ -83,12 +109,19 @@ public actor ImplicitPathLocks {
         var since: Date
     }
 
+    private struct Parking {
+        var since: Date
+        var lastAsked: Date
+        var holder: String?
+    }
+
     private let port: any ImplicitLockPort
     private let now: @Sendable () -> Date
     private let park: @Sendable (Set<String>) async -> Void
+    private let unpark: @Sendable (Set<String>) async -> Void
     private let configuration: Configuration
     private var held: [String: Date] = [:]
-    private var parked: [String: Date] = [:]
+    private var parked: [String: Parking] = [:]
     private var lastRetry: Date = .distantPast
     private var releasing: [String: Releasing] = [:]
     private var unavailable = 0
@@ -96,16 +129,51 @@ public actor ImplicitPathLocks {
     private(set) var gateTimeouts = 0
 
     /// `park` copies the local versions of newly parked paths aside; it is asked once per path
-    /// per parking.
+    /// per parking. `unpark` removes those copies again, once the path is granted (the edit
+    /// streams) or discarded.
     public init(
         port: any ImplicitLockPort, now: @escaping @Sendable () -> Date,
         configuration: Configuration = .init(),
-        park: @escaping @Sendable (Set<String>) async -> Void = { _ in }
+        park: @escaping @Sendable (Set<String>) async -> Void = { _ in },
+        unpark: @escaping @Sendable (Set<String>) async -> Void = { _ in }
     ) {
         self.port = port
         self.now = now
         self.configuration = configuration
         self.park = park
+        self.unpark = unpark
+    }
+
+    /// The paths with an edit waiting on someone else's lock, oldest parking first.
+    public func parkedEdits() -> [ParkedEditState] {
+        parked.map {
+            ParkedEditState(
+                path: $0.key, since: $0.value.since, lastAsked: $0.value.lastAsked,
+                holder: $0.value.holder)
+        }.sorted { $0.since != $1.since ? $0.since < $1.since : $0.path < $1.path }
+    }
+
+    /// Whether `path` is parked now.
+    public func isParked(_ path: String) -> Bool { parked[path] != nil }
+
+    /// Stops withholding `path` and removes its aside copies. The caller has already put the
+    /// lane's version back (the node's re-seat), so the next capture finds nothing to stream.
+    /// False when the path was not parked.
+    @discardableResult
+    public func discard(_ path: String) async -> Bool {
+        guard parked.removeValue(forKey: path) != nil else { return false }
+        await unpark([path])
+        return true
+    }
+
+    /// Asks for every parked path now, instead of at the next retry interval. Returns the paths
+    /// granted, as `tick` does.
+    @discardableResult
+    public func retryNow(
+        fence: UInt64, fenceApplied: @Sendable (UInt64) -> Bool
+    ) async -> Set<String> {
+        lastRetry = .distantPast
+        return await tick(fence: fence, fenceApplied: fenceApplied)
     }
 
     public var status: Status {
@@ -132,20 +200,30 @@ public actor ImplicitPathLocks {
         guard !wanted.isEmpty else { return result }
         let answers = await port.tryAcquire(paths: wanted)
         var newlyParked = Set<String>()
+        var granted = Set<String>()
         for path in wanted {
             switch answers[path] ?? .unavailable {
             case .granted:
                 held[path] = at
-                parked[path] = nil
+                if parked.removeValue(forKey: path) != nil { granted.insert(path) }
                 result.allowed.insert(path)
             case .denied, .unavailable:
-                if answers[path] != .denied { unavailable += 1 }
-                if parked[path] == nil { newlyParked.insert(path) }
-                parked[path] = at
+                let denied = answers[path] == .denied
+                if !denied { unavailable += 1 }
+                let holder = denied ? await port.holder(of: path) : nil
+                if var existing = parked[path] {
+                    existing.lastAsked = at
+                    existing.holder = holder
+                    parked[path] = existing
+                } else {
+                    newlyParked.insert(path)
+                    parked[path] = Parking(since: at, lastAsked: at, holder: holder)
+                }
                 result.parked.insert(path)
             }
         }
         if !newlyParked.isEmpty { await park(newlyParked) }
+        if !granted.isEmpty { await unpark(granted) }
         return result
     }
 
@@ -183,13 +261,23 @@ public actor ImplicitPathLocks {
         guard !parked.isEmpty, at.timeIntervalSince(lastRetry) >= configuration.retryInterval
         else { return [] }
         lastRetry = at
-        let answers = await port.tryAcquire(paths: parked.keys.sorted())
+        let asked = parked.keys.sorted()
+        let answers = await port.tryAcquire(paths: asked)
         var granted = Set<String>()
-        for path in parked.keys.sorted() where answers[path] == .granted {
-            held[path] = at
-            parked[path] = nil
-            granted.insert(path)
+        for path in asked {
+            // A discard while the port answered took the path out: it is not parked any more.
+            guard var state = parked[path] else { continue }
+            if answers[path] == .granted {
+                held[path] = at
+                parked[path] = nil
+                granted.insert(path)
+            } else {
+                state.lastAsked = at
+                state.holder = answers[path] == .denied ? await port.holder(of: path) : nil
+                parked[path] = state
+            }
         }
+        if !granted.isEmpty { await unpark(granted) }
         return granted
     }
 

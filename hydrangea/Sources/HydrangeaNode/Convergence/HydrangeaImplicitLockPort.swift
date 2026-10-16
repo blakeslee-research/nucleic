@@ -55,6 +55,20 @@ struct HydrangeaNodeImplicitLockPort: ImplicitLockPort {
         }
     }
 
+    /// The holder this host's own engine knows for `path`: the device of another Mac's implicit
+    /// lock, or the session. Nil when another host is the authority (the lock wire's decision
+    /// names no holder) or nobody holds it.
+    func holder(of path: String) async -> String? {
+        guard await remoteAuthority() == nil else { return nil }
+        let state = await engine.state(in: domain)
+        guard let holder = state.holders.first(where: { $0.paths.contains(path) })?.session.rawValue
+        else { return nil }
+        // `user@<device>:<path>` names the device; a session is named by its id.
+        let prefix = "user@"
+        guard holder.hasPrefix(prefix), let colon = holder.firstIndex(of: ":") else { return holder }
+        return String(holder[holder.index(holder.startIndex, offsetBy: prefix.count)..<colon])
+    }
+
     private func acquireLocally(_ holder: String, _ path: String) async -> ImplicitLockOutcome {
         let session = SessionID(rawValue: holder)
         if await engine.wouldBlock(session, domain: domain, files: [path]) { return .denied }

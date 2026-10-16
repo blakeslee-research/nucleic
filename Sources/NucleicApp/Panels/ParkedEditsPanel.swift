@@ -48,14 +48,17 @@ struct ParkedEditsSettingsSection: View {
 
 /// Edits set aside because another holder had their path's lock (B5 phase 4): path, when, who has
 /// the lock, and Retry / Discard. The rows, wording and which actions are available come from
-/// `ParkedEditsModel`; the provider behind it is the node's parked state once the node exposes it
-/// and, until then, the aside copies it keeps on disk (`ParkedEditsDiskScanner`). With only the
-/// disk view there is nothing true to retry or discard, so both buttons stay disabled and say why.
+/// `ParkedEditsModel`; the provider behind it is the node's own parked state
+/// (`ParkedEditsNodeProvider`) and, on a Mac with no node, the aside copies on disk
+/// (`ParkedEditsDiskScanner`). With only the disk view there is nothing true to retry or discard,
+/// so both buttons stay disabled and say why.
 struct ParkedEditsPanel: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @State private var model: ParkedEditsModel?
     @State private var provider: (any ParkedEditsProviding)?
+    /// The row whose Discard awaits confirmation: the one action that loses the edit.
+    @State private var discarding: ParkedEditsModel.Row?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -80,7 +83,7 @@ struct ParkedEditsPanel: View {
                                     ParkedEditRow(
                                         row: row, capabilities: model.capabilities,
                                         onRetry: { act { await $0.retry(row.edit) } },
-                                        onDiscard: { act { await $0.discard(row.edit) } })
+                                        onDiscard: { discarding = row })
                                 }
                             }
                         }
@@ -98,6 +101,18 @@ struct ParkedEditsPanel: View {
             }
         }
         .padding(16)
+        .confirmationDialog(
+            "Discard this edit?", isPresented: Binding(
+                get: { discarding != nil }, set: { if !$0 { discarding = nil } }),
+            presenting: discarding
+        ) { row in
+            Button("Discard Edit", role: .destructive) {
+                act { await $0.discard(row.edit) }
+            }
+        } message: { row in
+            Text("\(row.fileName) goes back to the version your other Macs have. "
+                + "Your edit to it is removed.")
+        }
         .task {
             while !Task.isCancelled {
                 await refresh()

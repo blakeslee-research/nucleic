@@ -23,6 +23,9 @@ struct ImplicitPathLocksTests {
 
         func setBlocked(_ paths: Set<String>) { blocked = paths }
         func setOffline(_ value: Bool) { offline = value }
+        private var holders: [String: String] = [:]
+        func setHolder(_ path: String, _ holder: String) { holders[path] = holder }
+        func holder(of path: String) async -> String? { holders[path] }
 
         func tryAcquire(paths: [String]) async -> [String: ImplicitLockOutcome] {
             asked.append(paths)
@@ -173,6 +176,103 @@ struct ImplicitPathLocksTests {
         #expect(await authority.releases == [["a.txt", "b.txt"]])
         let status = await locks.status
         #expect(status.held.isEmpty && status.parked.isEmpty)
+    }
+
+    // MARK: - Parked edits (the operator surface)
+
+    @Test("a parked edit reports its first parking, each ask and the holder; a grant clears it and its aside copy")
+    func parkedEditsReportTheirState() async {
+        let authority = Authority()
+        await authority.setBlocked(["a.txt"])
+        await authority.setHolder("a.txt", "Studio")
+        let clock = Clock()
+        let copies = ParkRecorder()
+        let locks = ImplicitPathLocks(
+            port: authority, now: { clock.now() }, park: { _ in },
+            unpark: { await copies.record($0) })
+        let first = clock.now()
+        _ = await locks.authorize(["a.txt"])
+        #expect(await locks.parkedEdits() == [
+            .init(path: "a.txt", since: first, lastAsked: first, holder: "Studio")])
+
+        // Each retry moves lastAsked and refreshes the holder; `since` stays.
+        clock.advance(3)
+        await authority.setHolder("a.txt", "Laptop")
+        _ = await locks.tick(fence: 0, fenceApplied: { _ in true })
+        let asked = clock.now()
+        #expect(await locks.parkedEdits() == [
+            .init(path: "a.txt", since: first, lastAsked: asked, holder: "Laptop")])
+        #expect(await copies.batches.isEmpty)
+
+        // The holder lets go: granted on the next ask, the parking and its aside copy are gone.
+        await authority.setBlocked([])
+        clock.advance(3)
+        let granted = await locks.tick(fence: 0, fenceApplied: { _ in true })
+        #expect(granted == ["a.txt"])
+        #expect(await locks.parkedEdits().isEmpty)
+        #expect(await copies.batches == [["a.txt"]])
+    }
+
+    @Test("an edit granted on a fresh authorize also drops its aside copy; one never parked drops nothing")
+    func grantOnAuthorizeDropsTheAsideCopy() async {
+        let authority = Authority()
+        await authority.setBlocked(["a.txt"])
+        let clock = Clock()
+        let copies = ParkRecorder()
+        let locks = ImplicitPathLocks(
+            port: authority, now: { clock.now() }, unpark: { await copies.record($0) })
+        _ = await locks.authorize(["a.txt"])
+        await authority.setBlocked([])
+        _ = await locks.authorize(["a.txt", "b.txt"])
+        #expect(await copies.batches == [["a.txt"]])
+        #expect(await locks.parkedEdits().isEmpty)
+    }
+
+    @Test("an unavailable authority parks with no holder named")
+    func unavailableNamesNoHolder() async {
+        let authority = Authority()
+        await authority.setOffline(true)
+        await authority.setHolder("a.txt", "Studio")
+        let locks = make(authority, Clock())
+        _ = await locks.authorize(["a.txt"])
+        #expect(await locks.parkedEdits().map(\.holder) == [nil])
+    }
+
+    @Test("retryNow asks at once, inside the retry interval")
+    func retryNowAsksImmediately() async {
+        let authority = Authority()
+        await authority.setBlocked(["a.txt"])
+        let clock = Clock()
+        let locks = make(authority, clock)
+        _ = await locks.authorize(["a.txt"])
+        clock.advance(3)
+        _ = await locks.tick(fence: 0, fenceApplied: { _ in true })
+        let before = await authority.asked.count
+        // Inside the 2 s interval a plain tick asks nothing.
+        _ = await locks.tick(fence: 0, fenceApplied: { _ in true })
+        #expect(await authority.asked.count == before)
+        await authority.setBlocked([])
+        let granted = await locks.retryNow(fence: 0, fenceApplied: { _ in true })
+        #expect(granted == ["a.txt"])
+        #expect(await authority.asked.count == before + 1)
+    }
+
+    @Test("discard takes the path out of the parked set and removes its aside copy, once")
+    func discardDropsTheParking() async {
+        let authority = Authority()
+        await authority.setBlocked(["a.txt", "b.txt"])
+        let copies = ParkRecorder()
+        let clock = Clock()
+        let locks = ImplicitPathLocks(
+            port: authority, now: { clock.now() }, unpark: { await copies.record($0) })
+        _ = await locks.authorize(["a.txt", "b.txt"])
+        #expect(await locks.isParked("a.txt"))
+        #expect(await locks.discard("a.txt"))
+        #expect(await !locks.isParked("a.txt"))
+        #expect(await !locks.discard("a.txt"))
+        #expect(await copies.batches == [["a.txt"]])
+        #expect(await locks.parkedEdits().map(\.path) == ["b.txt"])
+        #expect(await locks.status.parked == ["b.txt"])
     }
 
     actor ParkRecorder {

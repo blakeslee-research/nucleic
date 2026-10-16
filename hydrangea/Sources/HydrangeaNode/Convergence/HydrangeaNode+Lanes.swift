@@ -101,6 +101,125 @@ public extension HydrangeaNode {
     func finishSessionLanePromotion(_ sessionID: SessionID, committed: Bool) async {
         await laneService?.finishPromotion(sessionID, committed: committed)
     }
+
+    // MARK: Parked edits (B5 L1 operator surface; B5 plan §10)
+
+    /// Every edit this host is withholding from its root lanes because another holder has the
+    /// path's implicit lock, newest parking first. Empty when implicit locks are off.
+    func parkedEdits() async -> [HydrangeaParkedEdit] {
+        guard let service = laneService else { return [] }
+        var result: [HydrangeaParkedEdit] = []
+        for (namespace, states) in await service.parkedEditStates() {
+            for state in states {
+                result.append(HydrangeaParkedEdit(
+                    namespace: namespace, path: state.path, since: state.since,
+                    lastAsked: state.lastAsked, holder: state.holder,
+                    copies: parkedAsideCopies(namespace: namespace, path: state.path)))
+            }
+        }
+        return result.sorted {
+            $0.since != $1.since ? $0.since > $1.since
+                : ($0.namespace.uuidString, $0.path) < ($1.namespace.uuidString, $1.path)
+        }
+    }
+
+    /// Asks the lock authority for a namespace's parked paths now instead of at the next 2 s
+    /// tick; the ones granted stream at once. False when the node serves no locks for it.
+    @discardableResult
+    func retryParkedEdits(namespace: UUID) async -> Bool {
+        await laneService?.retryParkedEdits(namespace) ?? false
+    }
+
+    /// Drops one parked edit: the local file is put back to the lane's version, the aside copies
+    /// are removed and the path stops being parked. This is the only verb that loses user work
+    /// (the app confirms it). Nothing changes unless the lane's version could be rebuilt.
+    @discardableResult
+    func discardParkedEdit(namespace: UUID, path: String) async -> HydrangeaParkedEditDiscard {
+        switch await laneService?.discardParkedEdit(namespace, path: path) {
+        case .discarded?: return .discarded
+        case .laneVersionUnavailable?: return .laneVersionUnavailable
+        case .notParked?, nil: return .notParked
+        }
+    }
+
+    /// Where `ImplicitPathLocks.park` sets a namespace's edits aside.
+    internal func parkedAsideRoot(namespace: UUID) -> URL {
+        configuration.durabilityStoreRoot
+            .appendingPathComponent("convergence", isDirectory: true)
+            .appendingPathComponent("parked", isDirectory: true)
+            .appendingPathComponent(namespace.uuidString, isDirectory: true)
+    }
+
+    /// How many aside copies of `path` are kept (one per time it was parked).
+    internal func parkedAsideCopies(namespace: UUID, path: String) -> Int {
+        Self.asideCopies(root: parkedAsideRoot(namespace: namespace), path: path).count
+    }
+
+    /// The `<stamp>/<path>` copies under `root`.
+    internal static func asideCopies(root: URL, path: String) -> [URL] {
+        let fm = FileManager.default
+        guard let stamps = try? fm.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: nil)
+        else { return [] }
+        return stamps.map { $0.appendingPathComponent(path) }
+            .filter { fm.fileExists(atPath: $0.path) }
+    }
+
+    /// Removes the aside copies of `paths`, and the stamp directories that held only them.
+    internal static func removeAsideCopies(root: URL, paths: Set<String>) {
+        let fm = FileManager.default
+        for path in paths {
+            for copy in asideCopies(root: root, path: path) {
+                try? fm.removeItem(at: copy)
+                // Empty folders up to (not including) the namespace root.
+                var parent = copy.deletingLastPathComponent()
+                while parent.path.count > root.path.count,
+                    (try? fm.contentsOfDirectory(atPath: parent.path))?.isEmpty == true
+                {
+                    try? fm.removeItem(at: parent)
+                    parent = parent.deletingLastPathComponent()
+                }
+            }
+        }
+    }
+}
+
+/// One edit this host is withholding from its root lane until it holds the path's implicit lock.
+public struct HydrangeaParkedEdit: Sendable, Equatable {
+    /// The project's Hydrangea namespace.
+    public var namespace: UUID
+    /// The path relative to the project root.
+    public var path: String
+    /// When the path was first parked; kept across retries.
+    public var since: Date
+    /// When the lock was last asked for.
+    public var lastAsked: Date
+    /// The device or session that held the lock when it was last denied; nil when not named.
+    public var holder: String?
+    /// How many aside copies are kept.
+    public var copies: Int
+
+    public init(
+        namespace: UUID, path: String, since: Date, lastAsked: Date, holder: String? = nil,
+        copies: Int = 1
+    ) {
+        self.namespace = namespace
+        self.path = path
+        self.since = since
+        self.lastAsked = lastAsked
+        self.holder = holder
+        self.copies = copies
+    }
+}
+
+/// What `HydrangeaNode.discardParkedEdit` did.
+public enum HydrangeaParkedEditDiscard: Sendable, Equatable {
+    /// The checkout has the lane's version again and the aside copies are gone.
+    case discarded
+    /// The path was no longer parked (its lock was granted, or it was discarded already).
+    case notParked
+    /// The lane's version could not be rebuilt, so nothing was changed and the edit stays parked.
+    case laneVersionUnavailable
 }
 
 extension HydrangeaNode {
@@ -322,6 +441,11 @@ extension HydrangeaNode {
                     subsystem: .durability,
                     message: "convergence: parked \(paths.count) edit(s) waiting on another holder's lock",
                     at: clock.now())
+            },
+            unpark: { paths in
+                // Granted (the edit streams) or discarded: the aside copies no longer stand for
+                // a waiting edit.
+                HydrangeaNode.removeAsideCopies(root: parkedRoot, paths: paths)
             })
     }
 }

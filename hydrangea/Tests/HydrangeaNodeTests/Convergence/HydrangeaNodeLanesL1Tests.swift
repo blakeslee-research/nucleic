@@ -25,6 +25,8 @@ import HydrangeaProtocol
         func block(_ paths: Set<String>) { blocked.formUnion(paths) }
         func unblock(_ paths: Set<String>) { blocked.subtract(paths) }
         func park(_ paths: Set<String>) { parkedPaths.formUnion(paths) }
+        func unpark(_ paths: Set<String>) { parkedPaths.subtract(paths) }
+        func holder(of path: String) async -> String? { blocked.contains(path) ? "Studio" : nil }
 
         func tryAcquire(paths: [String]) async -> [String: ImplicitLockOutcome] {
             var result: [String: ImplicitLockOutcome] = [:]
@@ -241,6 +243,152 @@ import HydrangeaProtocol
         status = try #require(await mesh.owner.implicitLockStatus(namespace))
         #expect(status.held.isEmpty && status.releasing.isEmpty)
         #expect(Mesh.files(under: copy)["free.txt"] == Data("free again\n".utf8))
+    }
+
+    // MARK: - Parked edits: list, retry, discard
+
+    /// A mesh whose owner's root lane is gated by `authority`, with a follower copy.
+    private func lockedMesh(
+        authority: FakeAuthority, files: [String: Data], committed: Bool
+    ) async throws -> (mesh: Mesh, copy: String) {
+        let clock = HydrangeaDrillVirtualClock(start: Date(timeIntervalSince1970: 1_800_000_000))
+        let locks = ImplicitPathLocks(
+            port: authority, now: { clock.nodeClock.now() },
+            park: { await authority.park($0) }, unpark: { await authority.unpark($0) })
+        let mesh = try await Mesh.make(
+            files: files, committed: committed, ownerImplicitLocks: { _ in locks }, clock: clock)
+        let namespace = Mesh.projectUUID
+        mesh.ownerDelegate.setProjects([HydrangeaConvergenceProject(
+            projectID: "origin", name: "P", projectUUID: namespace, rootPath: mesh.worktree)])
+        let copy = (mesh.container as NSString).appendingPathComponent("copy")
+        try FileManager.default.createDirectory(atPath: copy, withIntermediateDirectories: true)
+        mesh.standbyDelegate.setCandidates([])
+        mesh.standbyDelegate.setProjects([HydrangeaConvergenceProject(
+            projectID: "copy", name: "P", projectUUID: UUID(), rootPath: copy,
+            sourceNamespaces: [namespace], rootSourceDeviceID: Mesh.ownerID)])
+        mesh.standbyDelegate.setFollowsRootLanes(true)
+        await mesh.advance(0)
+        return (mesh, copy)
+    }
+
+    @Test func theNodeListsParkedEditsAndRetryAsksForTheLockNowAndDropsTheAsideCopy() async throws {
+        let authority = FakeAuthority()
+        let (mesh, copy) = try await lockedMesh(
+            authority: authority, files: ["README.md": Data("# lane\n".utf8)], committed: false)
+        defer { mesh.cleanup() }
+        let namespace = Mesh.projectUUID
+        await authority.block(["notes.txt"])
+        try mesh.write("notes.txt", "mine\n")
+        await mesh.advance(2)
+
+        let listed = try #require(await mesh.owner.parkedEditStates()[namespace])
+        #expect(listed.map(\.path) == ["notes.txt"] && listed.first?.holder == "Studio")
+        #expect(await authority.parkedPaths == ["notes.txt"])
+        #expect(Mesh.files(under: copy)["notes.txt"] == nil)
+
+        // The holder lets go; the retry asks now, inside the 2 s interval, and the edit streams.
+        await authority.unblock(["notes.txt"])
+        #expect(await mesh.owner.retryParkedEdits(namespace))
+        await mesh.settle()
+        #expect(await mesh.owner.parkedEditStates()[namespace] == nil)
+        #expect(await authority.parkedPaths.isEmpty, "a granted edit's aside copy is removed")
+        #expect(Mesh.files(under: copy)["notes.txt"] == Data("mine\n".utf8))
+        // A namespace the node serves no locks for has nothing to retry.
+        #expect(await !mesh.owner.retryParkedEdits(UUID()))
+    }
+
+    @Test func discardingAParkedEditPutsTheCommittedLaneVersionBackAndNothingIsStreamed() async throws {
+        let authority = FakeAuthority()
+        let (mesh, copy) = try await lockedMesh(
+            authority: authority, files: ["doc.txt": Data("base\n".utf8)], committed: true)
+        defer { mesh.cleanup() }
+        let namespace = Mesh.projectUUID
+        await authority.block(["doc.txt", "new.txt"])
+        try mesh.write("doc.txt", "my local edit\n")
+        try mesh.write("new.txt", "only mine\n")
+        await mesh.advance(2)
+        #expect(Set(try #require(await mesh.owner.parkedEditStates()[namespace]).map(\.path))
+            == ["doc.txt", "new.txt"])
+
+        #expect(await mesh.owner.discardParkedEdit(namespace, path: "doc.txt") == .discarded)
+        #expect(await mesh.owner.discardParkedEdit(namespace, path: "new.txt") == .discarded)
+        // Back to the lane's version; a file the lane never had is gone with the edit.
+        #expect(Mesh.files(under: mesh.worktree)["doc.txt"] == Data("base\n".utf8))
+        #expect(Mesh.files(under: mesh.worktree)["new.txt"] == nil)
+        #expect(await mesh.owner.parkedEditStates()[namespace] == nil)
+        #expect(await authority.parkedPaths.isEmpty)
+        #expect(await mesh.owner.discardParkedEdit(namespace, path: "doc.txt") == .notParked)
+
+        // The re-seat is not captured again: nothing streams, nothing is parked afresh.
+        await mesh.advance(2)
+        await mesh.advance(2)
+        #expect(await mesh.owner.parkedEditStates()[namespace] == nil)
+        #expect(Mesh.files(under: copy)["doc.txt"] == Data("base\n".utf8))
+        #expect(Mesh.files(under: copy)["new.txt"] == nil)
+        #expect(await mesh.owner.implicitLockStatus(namespace)?.parked.isEmpty == true)
+    }
+
+    @Test func discardRebuildsTheLanesVersionFromTheOpRingWhenGitDoesNotHaveIt() async throws {
+        let authority = FakeAuthority()
+        let (mesh, copy) = try await lockedMesh(
+            authority: authority, files: ["README.md": Data("# lane\n".utf8)], committed: false)
+        defer { mesh.cleanup() }
+        let namespace = Mesh.projectUUID
+        // v1 streams (the op ring holds its bytes); once the hold ends, another holder takes it.
+        try mesh.write("doc.txt", "v1\n")
+        await mesh.advance(2)
+        #expect(Mesh.files(under: copy)["doc.txt"] == Data("v1\n".utf8))
+        await mesh.advance(65)
+        await mesh.advance(1)
+        await authority.block(["doc.txt"])
+        try mesh.write("doc.txt", "v2 mine\n")
+        await mesh.advance(2)
+        #expect(try #require(await mesh.owner.parkedEditStates()[namespace]).map(\.path) == ["doc.txt"])
+
+        #expect(await mesh.owner.discardParkedEdit(namespace, path: "doc.txt") == .discarded)
+        #expect(Mesh.files(under: mesh.worktree)["doc.txt"] == Data("v1\n".utf8))
+        await mesh.advance(2)
+        #expect(Mesh.files(under: copy)["doc.txt"] == Data("v1\n".utf8))
+        #expect(await mesh.owner.parkedEditStates()[namespace] == nil)
+    }
+
+    @Test func discardChangesNothingWhenTheLanesVersionCannotBeRebuilt() async throws {
+        let authority = FakeAuthority()
+        // Not committed and never streamed: the lane's copy of `doc.txt` is only its shadow.
+        let (mesh, _) = try await lockedMesh(
+            authority: authority, files: ["doc.txt": Data("base\n".utf8)], committed: false)
+        defer { mesh.cleanup() }
+        let namespace = Mesh.projectUUID
+        await authority.block(["doc.txt"])
+        try mesh.write("doc.txt", "my local edit\n")
+        await mesh.advance(2)
+        #expect(await mesh.owner.discardParkedEdit(namespace, path: "doc.txt")
+            == .laneVersionUnavailable)
+        #expect(Mesh.files(under: mesh.worktree)["doc.txt"] == Data("my local edit\n".utf8))
+        #expect(try #require(await mesh.owner.parkedEditStates()[namespace]).map(\.path) == ["doc.txt"])
+        #expect(await authority.parkedPaths == ["doc.txt"], "the aside copy stays")
+    }
+
+    @Test func asideCopiesAreFoundAndRemovedPerPathWithTheirEmptyFolders() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aside-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for stamp in ["100", "200"] {
+            for path in ["src/a.txt", "b.txt"] {
+                let file = root.appendingPathComponent(stamp).appendingPathComponent(path)
+                try FileManager.default.createDirectory(
+                    at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data("x".utf8).write(to: file)
+            }
+        }
+        #expect(HydrangeaNode.asideCopies(root: root, path: "src/a.txt").count == 2)
+        HydrangeaNode.removeAsideCopies(root: root, paths: ["src/a.txt"])
+        #expect(HydrangeaNode.asideCopies(root: root, path: "src/a.txt").isEmpty)
+        #expect(HydrangeaNode.asideCopies(root: root, path: "b.txt").count == 2)
+        // `src/` held only that copy and is gone; the stamp keeps `b.txt`.
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("100/src").path))
+        HydrangeaNode.removeAsideCopies(root: root, paths: ["b.txt"])
+        #expect((try? FileManager.default.contentsOfDirectory(atPath: root.path))?.isEmpty == true)
     }
 
     @Test func withImplicitLocksOffTheRootLaneStreamsEveryEdit() async throws {

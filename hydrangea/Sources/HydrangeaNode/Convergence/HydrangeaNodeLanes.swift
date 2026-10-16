@@ -757,15 +757,142 @@ actor HydrangeaNodeLanes {
     /// Phase 4's clock for a served root lane: idle holds start releasing against the lane's
     /// current op, finished fences go back to the authority, and a path that was parked and is
     /// granted now is captured at once.
-    private func tickImplicitLocks(_ subject: LaneSubject) async {
+    private func tickImplicitLocks(_ subject: LaneSubject, askNow: Bool = false) async {
         guard case .projectRoot(let namespace, _) = subject,
             let locks = await implicitLocks(for: namespace),
             let publisher = served[subject]?.publisher
         else { return }
-        let granted = await locks.tick(
-            fence: publisher.cursor.opSeq,
-            fenceApplied: { publisher.allFollowersApplied(through: $0) })
+        let granted: Set<String>
+        if askNow {
+            granted = await locks.retryNow(
+                fence: publisher.cursor.opSeq,
+                fenceApplied: { publisher.allFollowersApplied(through: $0) })
+        } else {
+            granted = await locks.tick(
+                fence: publisher.cursor.opSeq,
+                fenceApplied: { publisher.allFollowersApplied(through: $0) })
+        }
         if !granted.isEmpty { await flushNow(subject, scope: granted) }
+    }
+
+    // MARK: - Parked edits (B5 L1, the operator surface)
+
+    /// The served root lane of a namespace, if this host serves one.
+    private func rootSubject(_ namespace: UUID) -> LaneSubject? {
+        served.keys.first {
+            if case .projectRoot(let uuid, _) = $0 { return uuid == namespace }
+            return false
+        }
+    }
+
+    /// Every namespace's parked edits, as the locks hold them now.
+    func parkedEditStates() async -> [UUID: [ImplicitPathLocks.ParkedEditState]] {
+        var result: [UUID: [ImplicitPathLocks.ParkedEditState]] = [:]
+        for (namespace, locks) in implicitLockSets {
+            let edits = await locks.parkedEdits()
+            if !edits.isEmpty { result[namespace] = edits }
+        }
+        return result
+    }
+
+    /// Asks for a namespace's parked paths now rather than at the next 2 s tick; whatever is
+    /// granted streams at once. False when this host serves no implicit locks for it.
+    @discardableResult
+    func retryParkedEdits(_ namespace: UUID) async -> Bool {
+        guard implicitLockSets[namespace] != nil, let subject = rootSubject(namespace) else {
+            return false
+        }
+        await tickImplicitLocks(subject, askNow: true)
+        return true
+    }
+
+    /// What a discard did.
+    enum DiscardOutcome: Sendable, Equatable {
+        /// The file is the lane's version again, the aside copies are gone, the path is not parked.
+        case discarded
+        /// The path was not parked (granted or discarded meanwhile).
+        case notParked
+        /// The lane's version could not be rebuilt (its chunks are no longer held and git does not
+        /// have it): nothing was changed, the edit stays parked and its aside copy kept.
+        case laneVersionUnavailable
+    }
+
+    /// Drops one parked edit: puts the lane's version of the path back in the checkout (a path the
+    /// lane does not have is removed; a deleted one is written back), then takes the path out of
+    /// the parked set and removes its aside copies. The aside copy survives until the re-seat has
+    /// succeeded, and the re-seat writes the version the capture's shadow already holds, so the
+    /// watcher's next look finds no difference to stream or park.
+    func discardParkedEdit(_ namespace: UUID, path: String) async -> DiscardOutcome {
+        guard let locks = implicitLockSets[namespace], await locks.isParked(path),
+            let subject = rootSubject(namespace), let stream = served[subject]
+        else { return .notParked }
+        let root = stream.path
+        let capturer = stream.publisher.capturer
+        let log = stream.publisher.log
+        let full = (root as NSString).appendingPathComponent(path)
+        let fm = FileManager.default
+        guard let entry = capturer.entries[path] else {
+            // Not in the lane: a file only this edit made. Gone with the edit.
+            try? fm.removeItem(atPath: full)
+            return await locks.discard(path) ? .discarded : .notParked
+        }
+        switch entry.kind {
+        case .symlink:
+            guard let target = entry.target else { return .laneVersionUnavailable }
+            try? fm.removeItem(atPath: full)
+            try? fm.createDirectory(
+                atPath: (full as NSString).deletingLastPathComponent,
+                withIntermediateDirectories: true)
+            guard (try? fm.createSymbolicLink(atPath: full, withDestinationPath: target)) != nil
+            else { return .laneVersionUnavailable }
+        case .file:
+            var bytes: Data?
+            if let ids = entry.chunks {
+                var joined = Data()
+                var complete = true
+                for id in ids {
+                    guard let chunk = log.chunk(id) ?? capturer.chunkBytes(id) else {
+                        complete = false
+                        break
+                    }
+                    joined.append(chunk)
+                }
+                if complete, HydrangeaLaneKey.digest(joined) == entry.digest { bytes = joined }
+            }
+            if bytes == nil { bytes = await Self.committedBlob(root: root, path: path, entry: entry) }
+            guard let bytes else { return .laneVersionUnavailable }
+            let temp = full + ".hydrangea-reseat"
+            do {
+                try fm.createDirectory(
+                    atPath: (full as NSString).deletingLastPathComponent,
+                    withIntermediateDirectories: true)
+                try bytes.write(to: URL(fileURLWithPath: temp))
+                try fm.setAttributes(
+                    [.posixPermissions: entry.executable ? 0o755 : 0o644], ofItemAtPath: temp)
+                // rename(2) replaces the edited file in one step, and leaves it alone on failure.
+                guard rename(temp, full) == 0 else {
+                    try? fm.removeItem(atPath: temp)
+                    return .laneVersionUnavailable
+                }
+            } catch {
+                try? fm.removeItem(atPath: temp)
+                return .laneVersionUnavailable
+            }
+        }
+        return await locks.discard(path) ? .discarded : .notParked
+    }
+
+    /// The bytes git has at `HEAD` for `path`, when they are the lane's version (same digest).
+    private static func committedBlob(root: String, path: String, entry: LaneEntry) async -> Data? {
+        let scratch = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hydrangea-reseat-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        guard let result = try? await GitRunner().runRedirected(
+            ["cat-file", "blob", "HEAD:\(path)"], in: root, stdoutFile: scratch, timeout: 30),
+            result.ok, let data = FileManager.default.contents(atPath: scratch.path),
+            HydrangeaLaneKey.digest(data) == entry.digest
+        else { return nil }
+        return data
     }
 
     private func deliver(_ subject: LaneSubject, _ frames: [String: [LaneFrame]]) {

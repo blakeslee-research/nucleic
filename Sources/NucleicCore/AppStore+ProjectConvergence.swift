@@ -52,11 +52,26 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
         return Self.convergenceFlag(Self.implicitLocksDefaultsKey, default: false)
     }
 
-    /// Where the parked-edit panel reads from (B5 phase 4's status surface). Until the node exposes
-    /// its own parked state this is a read-only scan of the aside copies it keeps under the
-    /// durability store; see `ParkedEditsDiskScanner` for what that can and cannot say.
+    /// Where the parked-edit panel reads from (B5 phase 4's status surface): the node's own parked
+    /// state, with Retry and Discard, while this Mac runs a node. With none it is a read-only scan
+    /// of the aside copies under the durability store; see `ParkedEditsDiskScanner` for what that
+    /// can and cannot say.
     public func parkedEditsProvider() -> any ParkedEditsProviding {
-        ParkedEditsDiskScanner(durabilityStoreRoot: hydrangeaDurabilityStoreRoot)
+        guard let node = hydrangeaNode else {
+            return ParkedEditsDiskScanner(durabilityStoreRoot: hydrangeaDurabilityStoreRoot)
+        }
+        return ParkedEditsNodeProvider(
+            list: {
+                await node.parkedEdits().map {
+                    ParkedEdit(
+                        projectUUID: $0.namespace, path: $0.path, since: $0.since,
+                        copies: max(1, $0.copies), holder: $0.holder, lastAsked: $0.lastAsked)
+                }
+            },
+            retryProject: { namespace in await node.retryParkedEdits(namespace: namespace) },
+            discardPath: { namespace, path in
+                await node.discardParkedEdit(namespace: namespace, path: path)
+            })
     }
 
     /// Hydrangea namespace to project name for the parked-edit panel: a project's own namespace

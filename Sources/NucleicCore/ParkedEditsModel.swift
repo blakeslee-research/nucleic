@@ -10,13 +10,12 @@ import Foundation
 /// panel that lists them (`ParkedEditsPanel`): one value per parked path, a provider seam the node
 /// will fill, and the rows and sentences the view draws.
 ///
-/// **What is known today.** The authoritative state (which paths are parked right now, who holds
-/// the lock, when it was last asked for) lives inside the node's `ImplicitPathLocks` actor, which
-/// has no public accessor yet. `ParkedEditsDiskScanner` reads the aside copies instead, so the
-/// list shows what was set aside and when, not whether the lock has been granted since (a copy of
-/// an edit that was streamed later stays on disk). Retry and Discard need node verbs
-/// (`retryParkedEdits`, `discardParkedEdit`); until the provider reports them the panel shows both
-/// disabled.
+/// **Where it reads from.** The authoritative state (which paths are parked right now, who holds
+/// the lock, when it was last asked for) lives inside the node's `ImplicitPathLocks` actor, and
+/// `ParkedEditsNodeProvider` reads it through `HydrangeaNode.parkedEdits()` with Retry and Discard.
+/// Without a node, `ParkedEditsDiskScanner` reads the aside copies instead, so the list shows what
+/// was set aside and when, not whether the lock has been granted since, and the panel shows
+/// Retry and Discard disabled.
 public struct ParkedEdit: Sendable, Equatable, Identifiable {
     public var id: String { "\(projectUUID.uuidString)|\(path)" }
     /// The project's Hydrangea namespace.
@@ -65,13 +64,45 @@ public struct ParkedEditsCapabilities: Sendable, Equatable {
     public static let none = ParkedEditsCapabilities()
 }
 
-/// Where the panel reads parked edits from, and the two things it can do to them. The disk scanner
-/// is the provider until the node exposes `HydrangeaNode.parkedEdits()`.
+/// Where the panel reads parked edits from, and the two things it can do to them.
+/// `ParkedEditsNodeProvider` is the node's own view; the disk scanner is the fallback when this
+/// Mac runs no node.
 public protocol ParkedEditsProviding: Sendable {
     var capabilities: ParkedEditsCapabilities { get }
     func parkedEdits() async -> [ParkedEdit]
     func retry(_ edit: ParkedEdit) async
     func discard(_ edit: ParkedEdit) async
+}
+
+/// The node's own view (`HydrangeaNode.parkedEdits()` and its retry/discard verbs), as three
+/// closures so the model stays free of the SDK and tests can fake the node. Knows the lock holder
+/// and the retry state, and can retry and discard.
+public struct ParkedEditsNodeProvider: ParkedEditsProviding {
+    public var list: @Sendable () async -> [ParkedEdit]
+    public var retryProject: @Sendable (_ namespace: UUID) async -> Void
+    public var discardPath: @Sendable (_ namespace: UUID, _ path: String) async -> Void
+
+    public init(
+        list: @escaping @Sendable () async -> [ParkedEdit],
+        retryProject: @escaping @Sendable (UUID) async -> Void,
+        discardPath: @escaping @Sendable (UUID, String) async -> Void
+    ) {
+        self.list = list
+        self.retryProject = retryProject
+        self.discardPath = discardPath
+    }
+
+    public var capabilities: ParkedEditsCapabilities {
+        ParkedEditsCapabilities(canRetry: true, canDiscard: true, knowsLockState: true)
+    }
+
+    public func parkedEdits() async -> [ParkedEdit] { await list() }
+
+    /// The node asks for a project's parked paths together, so a retry of one row asks for all of
+    /// that project's.
+    public func retry(_ edit: ParkedEdit) async { await retryProject(edit.projectUUID) }
+
+    public func discard(_ edit: ParkedEdit) async { await discardPath(edit.projectUUID, edit.path) }
 }
 
 /// Reads the copies the node sets aside when it parks an edit. Read-only: it can neither retry nor

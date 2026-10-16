@@ -167,6 +167,40 @@ struct ParkedEditsModelTests {
         #expect(await ParkedEditsDiskScanner(durabilityStoreRoot: store, limit: 2).parkedEdits().count == 2)
     }
 
+    // MARK: Node provider
+
+    actor Calls {
+        private(set) var retried: [UUID] = []
+        private(set) var discarded: [String] = []
+        func retry(_ id: UUID) { retried.append(id) }
+        func discard(_ id: UUID, _ path: String) { discarded.append("\(id.uuidString)|\(path)") }
+    }
+
+    @Test("the node provider knows the lock state, retries by project and discards by path")
+    func nodeProviderDelegates() async {
+        let calls = Calls()
+        let listed = [ParkedEdit(
+            projectUUID: projectA, path: "src/a.swift", since: now, holder: "Studio",
+            lastAsked: now)]
+        let provider = ParkedEditsNodeProvider(
+            list: { listed }, retryProject: { await calls.retry($0) },
+            discardPath: { await calls.discard($0, $1) })
+        #expect(provider.capabilities
+            == ParkedEditsCapabilities(canRetry: true, canDiscard: true, knowsLockState: true))
+        #expect(await provider.parkedEdits() == listed)
+        await provider.retry(listed[0])
+        await provider.discard(listed[0])
+        #expect(await calls.retried == [projectA])
+        #expect(await calls.discarded == ["\(projectA.uuidString)|src/a.swift"])
+
+        let model = ParkedEditsModel.make(
+            edits: listed, projectNames: [projectA: "App"], capabilities: provider.capabilities,
+            now: now)
+        #expect(model.actionsNote == nil)
+        #expect(model.groups.first?.rows.first?.lockText == "held by Studio")
+        #expect(model.groups.first?.rows.first?.retryText == "asked again just now")
+    }
+
     @Test("a store with nothing parked yet lists nothing")
     func scannerOnAnEmptyStore() async throws {
         let store = try makeParkedRoot()
