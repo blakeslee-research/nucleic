@@ -1245,6 +1245,66 @@ race that a boot parameter does not have.
   `hydrangeaos_gate.writer`, and the daemon's own cgroup matches it. Otherwise it falls to rung 3
   with the reason.
 
+**As built (K2, 2026-10-16; uncommitted).** Everything is in `HydrangeaWorkspacesLinux/HostKernel/`,
+`#if os(Linux)`, with Foundation and Glibc only.
+
+- **The engine.** `HostKernelContainerEngine` is an actor conforming to `ContainerWorkspaceEngine`,
+  of kind `linux.hostKernel`. Its `Configuration` holds the state root, `HostKernelCgroups`, a
+  rootfs source, the runtime, the default image, the init argv, the network, the guest contract,
+  the host gate and the exec gate.
+  - `ensureRunning` clones the image's rootfs template per container (`cp -a --reflink=auto`, kept
+    across stops). It then writes `config.json` and runs `crun create` and `crun start`.
+  - The bundle bind-mounts every spec mount at its identical host path. Each relayed socket is
+    bind-mounted as a file at the guest contract's path, so `controlChannelOrder` is
+    `.bindBeforeStart`: the socket must exist first.
+  - Namespaces are pid, ipc, uts, mount and cgroup. The network is the host's by default (`.none`
+    gives a loopback-only namespace).
+  - Memory, CPU and pids limits are written only when the parent cgroup's `subtree_control` offers
+    the controller.
+  - Container root gets the OCI default capability set, never `CAP_MAC_ADMIN` or `CAP_SYS_ADMIN`.
+    A non-root exec gets no capabilities, and every process has `noNewPrivileges`.
+- **Execs.** Each exec gets its own cgroup, `<parent>/<name>/exec-<id>`, which the engine creates
+  first. The host gate learns of it, the exec gate (the coordinator) binds attributed execs, and
+  then `crun exec --process <typed WorkspaceExec JSON> --cgroup exec-<id> --pid-file` runs it.
+  - Phases are reported as reserving, dialing, starting and started.
+  - The handle signals the container process's real host pid, from the pid file, and supports host
+    CPU sampling.
+  - On exit, the exec's files, its cgroup and its subject are removed.
+- **Readouts.** `cpu.stat`, `memory.current`/`max`/`events` and `io.stat` back the usage sample and
+  the kill diagnosis. Disk GC keeps running, starting or kept containers.
+- **The host gate.** There is one `HostKernelGate` per host.
+  - In a microVM every guest has its own kernel. On the host all containers share one, so the gate
+    keeps each container's latest plan and writes their union. Roots and rules are deduplicated and
+    capped as the projection caps them, and the mode comes from the latest push.
+  - It writes roots, then subjects, then rules, then mode: the guest client's order.
+  - It binds a cgroup once both its binding and the cgroup exist, in either order.
+  - It reads the destructive `events` ring once (`poll` with `O_NONBLOCK`, reassembling partial
+    records) and routes each record to the container whose registered cgroup it matched.
+  - `HostKernelGateTransport` is one container's view of it, generation `<name>-<start count>`, so
+    `HydrangeaGateCoordinator` and `HydrangeaGateEngineAttachment` drive rung 2 unchanged.
+  - `HostKernelGateWire` is the host twin of the guest client's encoder. A test pins its bytes to
+    that encoder's output.
+- **The probe.** `HostKernelGateProbe` fills the `LinuxHostGateProbing` slot. It runs L3's probe,
+  then three more checks, reported through the new defaulted
+  `LinuxHostGateStatus.configurationBlocker`:
+  - The daemon's configured writer must equal the kernel's writer **as the kernel trimmed it at
+    boot**, so `/a/b/` on the cmdline and `/a/b` in the unit agree.
+  - The workspace cgroup parent must be outside the writer's subtree (componentwise), so no
+    container process sits in the cgroup the kernel trusts.
+  - `crun` must be installed.
+
+  `HostKernelRung` bundles the gate, the engine and the probe. `LinuxHostProbe(view:hostKernel:)`
+  fills the `hostKernel` slot.
+- **Rootfs.** L2 is not built yet, so K2 carries two sources of its own behind
+  `HostKernelRootfsSource`: `HostKernelDirectoryRootfs` (plain directories) and
+  `HostKernelOCILayoutRootfs`. The second unpacks a local OCI image layout per manifest digest with
+  `tar`, choosing by platform and applying `.wh.`/opaque whiteouts. There is no registry pull
+  (L2's), and the two are to be reconciled with L2's helpers.
+- **Gotcha.** swift-corelibs `Process` detects a child's exit through a socket the child inherits.
+  `crun create` hands it to the container init, so `waitUntilExit` never returns. Runtime commands
+  and exec handles therefore use `posix_spawn` (closing every descriptor above 2) and `waitpid`, and
+  a command's output goes through a file, never a pipe.
+
 **Ordering against W3.** K1 is kernel-only and touches no file that W3 or C3 A1 edits, so it can
 start now. K2 needs the `HydrangeaGateTransport` protocol in the SDK (W3, which waits for C3 A1),
 the probe slot (L3) and the rootfs helpers L2 extracts. So K2 is scheduled after W3, L2 and L3
@@ -1606,7 +1666,7 @@ touch one file, the row names the region, and §8.3 orders them.
 | **L2** | **Linux: the microVM engine.** `MicroVMContainerEngine` sharing the rootfs, seed and exec helpers extracted from the Darwin engine; TAP and bridge setup | `HydrangeaWorkspacesLinux/Container/**` (new); `HydrangeaWorkspaces/Container/RootfsSupport/**` (helpers extracted from D2's files, which change only by calling them) | Linux scratch: the helpers; **KVM leg:** a session turn, gate events in `observe` | L |
 | **L3** ✅ | **Linux: probe and fallbacks** (built 2026-10-15, uncommitted; as built in §4.3). The §4.3 ladder; the `HostKernelContainerEngine` slot (reports `.unavailable` until K2); shell-only reporting into the profile. **As built:** `LinuxHostProbe` over an injectable `LinuxHostFileView`; slots `LinuxHostEngines` (`microVM` for L2, `hostKernel` for K2, `linuxVM` later) and the gate-probe slot `LinuxHostGateProbing` (default `LinuxHostGateProbe`); `report()` returns the rung with an actionable reason for every rung it skipped, and `profile(hostInUse:)` always offers `.host` (shell-only coverage). Every source is `#if os(Linux)` (an empty module on Darwin and Windows), Foundation and Glibc only; no `HydrangeaWorkspaces/Engine` change. No container runtime by design: the crun `HostKernelContainerEngine` is K2, and `hydrangead` after D5 + L3 runs shell-only on every Linux host until L2 or K2 fill a slot | `HydrangeaWorkspacesLinux/Probe/**` (new); `hydrangea/Tests/HydrangeaWorkspacesLinuxTests/**` (new); `hydrangea/Package.swift` (target, test target, product, `allTargets`) | Linux scratch: probe tests with a fake `/dev/kvm` and a fake kernel identity. **As run (2026-10-15):** 21 tests in 4 suites pass, including the real probe in the scratch container (rung 3: no `/dev/kvm`, securityfs not mounted, cgroup `/../exec-…`) and a real character device standing in for `/dev/kvm`; the `HydrangeaWorkspaces*` filter passes (36 XCTest, 67 swift-testing); whole-package Linux `swift build --build-tests` green on HEAD plus the L3 files; purity 178/8, zero hits under the new roots; convergence 549/0. Darwin build not run (no VM leg): reasoned only, since the module is empty there and has no platform-conditional dependency | S |
 | **K1** | **Gate writer rule** (§4.3.1). The `hydrangeaos_gate.writer=` boot parameter and `hg_caller_may_write()`; the ABI README; four QEMU cases | `hydrangea/os/kernel/hydrangeaos_gate/{hydrangeaos_gate.c,README.md}`; `hydrangea/os/kernel/test/gate_test.c` (new cases); `docs/HYDRANGEAOS_KERNEL_GATE.md` (a dated note); `hydrangea/os/kernel/test/run-qemu.sh` (two boots) | Linux scratch: kernel build, `run-qemu.sh` (existing 21 cases plus the new 4). **Built 2026-10-14, uncommitted:** 30/30 checks (23 on the default boot, 7 on the `writer=/hgw` boot) pass under QEMU TCG; no publish and no pin bump (§4.3.1 as built) | M |
-| **K2** | **Rung 2: host-kernel engine.** `HostKernelContainerEngine` over `crun` and `HostKernelGateTransport` over the host's securityfs; the probe's rung-2 branch | `HydrangeaWorkspacesLinux/HostKernel/**` (new); `HydrangeaWorkspacesLinux/Probe/**` (the rung-2 branch only) | Linux scratch: transport against a fake securityfs directory. QEMU: the K1 kernel booted as a host with `hydrangead` in the named cgroup runs a session turn with gate events in `observe` | L |
+| **K2** ✅ | **Rung 2: host-kernel engine** (built 2026-10-16, uncommitted; as built in §4.3.1). `HostKernelContainerEngine` over `crun` and `HostKernelGateTransport` over the host's securityfs; the probe's rung-2 branch. **As built:** the engine, the shared `HostKernelGate` (one per host: it merges every container's plan, registers exec cgroups as subjects, and routes the `events` ring by cgroup id), `HostKernelGateTransport`, `HostKernelGateWire`, `HostKernelCgroups`, `CrunRuntime` over `posix_spawn`, two rootfs sources of K2's own (a directory, and an OCI image layout it unpacks), `HostKernelGateProbe`, `HostKernelRung` and `LinuxHostProbe(view:hostKernel:)`. Probe change: an additive `LinuxHostGateStatus.configurationBlocker` (defaulted `nil`). No `HydrangeaWorkspaces/Engine` change, no ABI change | `HydrangeaWorkspacesLinux/HostKernel/**` (new); `HydrangeaWorkspacesLinux/Probe/**` (the rung-2 branch only) | Linux scratch: transport against a fake securityfs directory. QEMU: the K1 kernel booted as a host with `hydrangead` in the named cgroup runs a session turn with gate events in `observe`. **As run (2026-10-16):** 48 tests in 9 suites pass, three runs in a row. That includes a real `crun` 1.21 create, start, exec, stop, restart and remove in a root scratch container: the exec ran as uid 1000 in its own `exec-…` cgroup, wrote through the identical-path worktree mount, and had its real cgroup inode registered by the coordinator into a fake securityfs. The wire bytes equal the guest client's encoder. Whole-package Linux `swift build --build-tests` is green on HEAD plus K2 (a HEAD snapshot was needed: siblings' in-flight edits broke the live manifest). Purity: zero hits under the new directories. Convergence 549/0, corpora 541/541. **Not run:** the QEMU host boot, because the box has no kernel cache, static Swift SDK or QEMU, and the -j 2 kernel build alone exceeds the hour budget. Darwin: the module is empty there, reasoned only | L |
 | **X1** | **Cleanup.** Remove typealiases and deprecated accessors with no callers | the app's compat files only | macOS VM full; SDK leg | S |
 
 ### 8.3 Ordering

@@ -207,7 +207,7 @@ test and the sudden-death drill on a real drill mesh remain.
 | Item | Size | Status |
 |---|---|---|
 | A1 `HydrangeaRuntime` port | M | done 2026-10-09 |
-| A2 Backends become plugins | XL | in progress (P0–P7, P8's credential half and the D5-independent P9 prerequisites done; P6's container launch through `host.workspaces` landed 2026-10-16; the proxy-lease move and P9 wait for the plugin targets) |
+| A2 Backends become plugins | XL | in progress (P0–P7, P8's credential half and the D5-independent P9 prerequisites done; P6's container launch through `host.workspaces` landed 2026-10-16; P9 prerequisites wave 2 (placement, post-mortem, recovery and spawn observation through the port; every exec attributed to the lease owner) landed 2026-10-16; P9a's `HydrangeaPluginCodex` target (decoders, decision mapping, step boundary, gate-ownership core) and the app's backend registry (`notInstalled`, no stub) landed 2026-10-16, with the Codex backends still app-side; the backend moves and the proxy-lease move wait for the hostless fallbacks, A3 and the remaining plugin targets) |
 | A3 Approvals and session control in the SDK | M | todo |
 | A4 Step boundaries | M | landed 2026-10-09 (adapters behind default-off flags) |
 | A5 Resume from a step | M (XL with fallback) | landed (behind flags; B2 turns on after a real-CLI e2e) |
@@ -338,6 +338,31 @@ five backends and both placements pins the engine exec equal to the pre-P6 call.
 change: Codex, Grok and ACP container sessions now note their relayed control socket for host shells, as
 Claude's did. Host runs and `host.supervision` are untouched (P11). Darwin verification was not run (VMs
 disabled) and is deferred to CI ([HYDRANGEA_PLUGINS_A2_PLAN.md §5.4](HYDRANGEA_PLUGINS_A2_PLAN.md#54-progress)).
+
+*2026-10-16 (P9 prerequisites wave 2, uncommitted).* Owner decision: every container session exec is now
+attributed to the workspace lease owner and so bound to the kernel gate, including projects that are not
+lock-controlled (this reverses P6's env-key rule; interceptor-on sessions bind as before). The workspace
+port gained, additive and defaulted, `servesContainers`, an observed `launch(_:in:as:observing:)` carrying a
+run's spawn-phase observer, `probeControlPlane` and `requestRecovery` (control plane, network), answered by
+workspace identity. The five backends now decide containerization from the port and reach Claude's kill
+post-mortem, spawn diagnostics and control-plane recovery, and Codex app-server's network recovery, through
+it; none calls the container manager. Claude's spawn attempt observes the exec through the port instead of
+the app's phase hooks. `RunWorkspaces.resolved` and `WorkspaceRunActivity` are host-neutral helpers in the
+plugin kit, with app aliases. P9a can now move the Codex decoders and decision mapping; the Codex backends
+still wait on the hostless fallbacks, A3's approval ownership and host-supplied text. Goldens unchanged;
+Darwin verification was not run (VMs disabled) and is deferred to CI
+([HYDRANGEA_PLUGINS_A2_PLAN.md §5.4](HYDRANGEA_PLUGINS_A2_PLAN.md#54-progress)).
+
+*2026-10-16 (P9a, uncommitted).* The first agent plugin target, `HydrangeaPluginCodex`, exists. It holds
+the Codex decoders, decision mapping and A4 step boundary, plus the brand-free half of the gate-ownership
+overrides, all moved by `git mv` with their tests (de-branded, every expected value kept). The app keeps
+its `nucleic` spellings as thin adapters. `StepResumeError` moved into the plugin kit. The two Codex
+backends stay app-side until the hostless fallbacks, A3's approval ownership and host-supplied text land.
+Owner decision: a missing plugin answers `notInstalled(backendID)`, with no stub type. The app's new
+backend registry resolves Codex through the plugin's manifest. Until P9e lets the store's backend factory
+surface an unavailable session, both factory switches log a miss and build the backend as before. Purity
+is clean under `hydrangea/Plugins`, and no wire changed. Darwin verification was not run (VMs disabled)
+and is deferred to CI ([HYDRANGEA_PLUGINS_A2_PLAN.md §5.4](HYDRANGEA_PLUGINS_A2_PLAN.md#54-progress)).
 
 **A3 Approvals and session control in the SDK.** Move the approval pipeline and
 interrupt/skip/monitor controls behind the port, so a headless host runs complete sessions.
@@ -752,11 +777,11 @@ last-resort source. Needs SDK Phase 12 (iOS consuming the SDK) and an iOS `xcode
 
 | Item | Size | Status |
 |---|---|---|
-| C1 Workspace engines into the SDK | XL | in progress (plan APPROVED 2026-10-14; W1 model and W2 word gate landed; W4 and D1 container seams landed; W5/D2 shed and reshape steps built 2026-10-15, uncommitted, SDK leg green, Darwin unverified (VM cap); the manager and engine now name no app type, so the W5/D2 moves are renames; real-container e2e an owner step; D3 VM seams and M1 in progress; 2026-10-16: D5 built in two halves (the WorkspaceHost, then the exec adapter in the new HydrangeaWorkspaceRuntime target), uncommitted, Linux green, Darwin not run (VMs disabled); W3 and D4 in the same wave, L3 and M2 alongside, see their rows; D6's gate, VM-readout and `.vm` half built 2026-10-16, uncommitted, Linux green, Darwin not run, the other `AppStore` sites remain) |
+| C1 Workspace engines into the SDK | XL | in progress (plan APPROVED 2026-10-14; W1 model and W2 word gate landed; W4 and D1 container seams landed; W5/D2 shed and reshape steps built 2026-10-15, uncommitted, SDK leg green, Darwin unverified (VM cap); the manager and engine now name no app type, so the W5/D2 moves are renames; real-container e2e an owner step; D3 VM seams and M1 in progress; 2026-10-16: D5 built in two halves (the WorkspaceHost, then the exec adapter in the new HydrangeaWorkspaceRuntime target), uncommitted, Linux green, Darwin not run (VMs disabled); W3 and D4 in the same wave, L3 and M2 alongside, see their rows; D6's gate, VM-readout and `.vm` half built 2026-10-16, uncommitted, Linux green, Darwin not run, the other `AppStore` sites remain; K2 (rung 2: crun host-kernel engine + host gate transport) built 2026-10-16, uncommitted, Linux green incl. a real crun lifecycle, no QEMU boot) |
 | C2 Kernel gate G3 | M | in progress |
 | C3 Trace model | L | in progress (T1–T3, N1–N6, A1, A2 landed 2026-10-14, N2–N4 committed; A4 viewer built 2026-10-14, awaiting acceptance on a seeded session; G1 vminitd patch #22 built 2026-10-15, unpublished; trace tail on the lane (B5 × C3) and the remote shell view on the tail built 2026-10-16; open: A3 gate roots/credential rules, A5 DNS wiring (waits on the `-nucleic7` publish), A6 broker reads; recording stays off by default, now gated on the viewer's acceptance) |
 | C4 Coverage of every host type | L | todo |
-| C5 Cross-host workspace leases | L, then XL | blocked (B5 lanes for worktree visibility) |
+| C5 Cross-host workspace leases | L, then XL | in progress (plan [HYDRANGEA_LEASES_C5_PLAN.md](HYDRANGEA_LEASES_C5_PLAN.md), carriage and phase-2 scope decided 2026-10-16; P1 wire vocabulary and P2 lease model built 2026-10-16, uncommitted, Linux green, Darwin not run; next P3 grantor service, P4 borrower client, P7 placement) |
 | C6 Research: bespoke process checkpoints | research | todo |
 
 **C1 Workspace engines into the SDK.**
@@ -894,6 +919,22 @@ The rest of D6 is still to do: the remaining `AppStore` sites, `.pin` leases and
 profile. Linux: SDK 221 tests in 36 suites green, `NucleicCore` green; Darwin not run (VMs
 disabled).
 
+*2026-10-16 (K2 built, uncommitted; details in its row and §4.3.1 of the C1 plan).* Rung 2 of
+the no-KVM ladder now has an engine. `HydrangeaWorkspacesLinux/HostKernel/` holds:
+- `HostKernelContainerEngine`, a `ContainerWorkspaceEngine` over `crun`. It writes OCI bundles that
+  mount the worktree at its identical host path, gives each exec its own cgroup, runs the typed
+  `WorkspaceExec` through `crun exec`, and reads usage from cgroup v2 files.
+- `HostKernelGate` with `HostKernelGateTransport`. They drive the host kernel's own securityfs
+  nodes and merge every container's plan, because all containers share one kernel.
+- `HostKernelGateProbe` and `LinuxHostProbe(view:hostKernel:)`, which fill the ladder's slots. The
+  daemon's configured writer is compared with the kernel's trimmed value.
+
+The kernel ABI, the corpora and the gate core are unchanged. Linux: 48 tests in 9 suites green,
+including a real `crun` create, start, exec, stop, restart and remove in a scratch container
+against a fake securityfs. A QEMU boot of the K1 kernel as a host was not run (no kernel cache,
+static SDK or QEMU in the box, so it would exceed the hour budget). `hydrangead` does not use the
+engine yet (D1 slice 6).
+
 **C2 Kernel gate G3** ([HYDRANGEAOS_KERNEL_GATE](../../docs/HYDRANGEAOS_KERNEL_GATE.md)). Host
 subscription to `GateEvents`; lock projection from `HydrangeaLockManager.setLockEventHandler` into
 gate rules; fix `ensureKernel` caching (it doesn't key on `ProjectSandbox.kernelImage`). User
@@ -1018,6 +1059,28 @@ Open: as before, A3's real-container acceptance, A5, A6, the `-nucleic7` publish
 Phase 3: the live mount and remote screen control. Each lease carries the owning session's gate
 policy, and its trace events flow back to that session.
 
+*2026-10-16 (P1 and P2 built, uncommitted; plan
+[HYDRANGEA_LEASES_C5_PLAN.md](HYDRANGEA_LEASES_C5_PLAN.md)).* The owner decided the carriage and the
+scope: lease traffic rides the existing live-view mechanism under `org.hydrangea.workspace.lease`
+with its own corpus and no new protocol-abi kinds, and phase 2 is exec (command) leases only. The
+`envOpen`/`envExec`/`envRelease` commands above are therefore superseded by namespace payloads.
+- **P1, the wire.** Additive-optional fields, each encoded only when set:
+  `WireCapabilities.canServeWorkspaceLeases`, `EnvironmentClassCapacity.leasable`,
+  `SessionSummary.leaseGrantorIDs` (the summary's field-count pin moved 40 → 41 on purpose), and a
+  capability-gated `LaneSubject.lease(leaseID:)`. The channel payloads (offer, exec, stdin, signal,
+  release, ack; grant, refuse, output, exit, heartbeat, trace, revoke) are pinned by a new
+  `fixtures/workspace-lease/v1` corpus of 14 vectors. protocol-abi is byte-identical (541/541, 270
+  per tree).
+- **P2, the model.** `MeshWorkspaceLease` wraps the grantor's local lease; pure grantor and borrower
+  state machines on an injected clock carry the fence, adoption, orphan and epoch rules with the
+  decision-13 timers as configuration; an 8 MiB per-command output ring with a pump that sends on
+  credit and re-sends from the acknowledged offset; a loopback fake transport with the mux's rules.
+- **Found:** a live-view producer never sees the mux's credit acks, so the borrower acknowledges
+  output positions (and proves liveness) with its own `ack` input; and a provider mints its own lease
+  id, so the grantor keeps the provider's hold and re-identifies it under the borrower's lease id.
+- Gates: HydrangeaProtocolTests 571, HydrangeaWorkspacesTests 133, node lane suites green;
+  convergence 549/0; no new purity hits. Darwin not run.
+
 **C6 Research: bespoke process checkpoints.** A design doc (`HYDRANGEA_CHECKPOINT.md`), then a
 prototype. Since every workspace already runs in its own VM, checkpointing works at the VM level:
 microVM snapshot and live migration (cloud-hypervisor), VZ saved state (configuration-exact;
@@ -1031,7 +1094,7 @@ handoff.
 
 | Item | Size | Status |
 |---|---|---|
-| D1 `hydrangead` | L | in progress (plan [HYDRANGEA_HYDRANGEAD_D1_PLAN.md](HYDRANGEA_HYDRANGEAD_D1_PLAN.md); slice 1 built 2026-10-16, uncommitted, Linux green: the SDK tool server `HydrangeaToolServer` with its lease golden, and a shell-only `hydrangead` with `--check`; Darwin not run) |
+| D1 `hydrangead` | L | in progress (plan [HYDRANGEA_HYDRANGEAD_D1_PLAN.md](HYDRANGEA_HYDRANGEAD_D1_PLAN.md); slice 1 committed fb553c68a: the SDK tool server `HydrangeaToolServer` with its lease golden, and a shell-only `hydrangead` with `--check`; slice 2 built 2026-10-16, uncommitted, Linux green: control protocol v1 (`HydrangeadControl`, CBOR envelope, corpus `fixtures/hydrangead-control/v1`), `SO_PEERCRED` auth, node control scope, `hydrangead control`; Darwin not run) |
 | D2 Retire `nucleicd` | M | todo |
 | D3 SDK Phases 10, 12 and 13 | M each | todo |
 
@@ -1075,6 +1138,51 @@ with protocol-abi 541/541 byte-identical. Darwin was not run. Found: `AgentBacke
 A2's `UnavailableBackend` stub cannot stand for nine ids (the registry throws instead). Next:
 slice 2, control v1 (CBOR envelope, corpus, peer-credential auth); slices 3–6 follow A2 P9–P11 and
 L2/K2.
+
+*2026-10-16 (slice 2 built, uncommitted; D1 plan §3.5–§3.6).* The control endpoint is now v1:
+
+- **Protocol.** A new SDK target, `HydrangeadControl`, depends on `HydrangeaProtocol` alone. A
+  frame is a length-prefixed CBOR map `{"t", "id", "body"}`. A `hello`/`welcome` handshake carries
+  the version and `verbs`. There are 19 request and 20 reply tags, and SDK wire types are reused for
+  the bodies. Errors are typed, including `notInstalled(backend)`. Its own corpus is
+  `hydrangea/fixtures/hydrangead-control/v1`, 39 vectors as CBOR and JSON; regenerate it only under
+  `HYDRANGEA_UPDATE_HYDRANGEAD_CONTROL_FIXTURES=1`.
+- **Auth.** The kernel reports each peer (`SO_PEERCRED`/`SO_PEERGROUPS`; Darwin `LOCAL_PEERCRED`).
+  The daemon admits its own uid, and members of `control.allowedGroups`, primary or supplementary.
+  Anyone else gets `unauthorized` and a close. File modes agree: 0600/0700, or 0660/0710 to the
+  first allowed group.
+- **Node control scope.** Pairing confirmations wait for the control socket, and approvals resolve
+  on the brokers. A peer's input and starts go through a session controller. Per the owner decision
+  it answers `notInstalled(backend)` for every backend, and also for input to a started or leased
+  session.
+- **v0.** It is kept for one release behind `control.legacyV0`, off by default.
+- **CLI.** `hydrangead control <verb>` is a v1 client.
+
+Linux (`--scratch-path hydrangea/.build/d1s2`):
+
+- The whole package builds with tests. HydrangeadControlTests, HydrangeadCoreTests and
+  HydrangeaToolServerTests pass 52 tests in 12 suites.
+- The real end-to-end passes 45 of 45 checks. The client is a Python v1 client with its own CBOR
+  codec. Along with a fake plugin on the tool socket, it covers:
+  - the handshake and status;
+  - a lease, with an approval round trip carrying an edited input;
+  - `notInstalled` for input and for all nine backends' starts;
+  - stop, then `unknownSession`.
+
+  A real second uid (65534) is refused, first by the filesystem and then by peer credentials, and
+  is admitted through a supplementary allowed group.
+- Purity reads 180 hits with 8 UNCLASSIFIED, unchanged. The two new hits are the SDK control
+  delegate's `setSessionAutoShip` and `setSessionShipBranch` method names, baselined MIGRATE as
+  rename debt.
+- Convergence is 549/0, and protocol-abi is byte-identical.
+
+Found:
+
+- A Linux node has no inbound listener (the LAN listener needs `Network`), so a Linux daemon cannot
+  open or join a pairing yet. A node item, needed before slice 7 and D2.
+- Durability's project key store fails to construct on Linux.
+
+Darwin was not run. Next is slice 3, which waits on A2 P9.
 
 **D2 Retire `nucleicd`.** Migrate existing `nucleicd` stores in place (the frozen `carbon/` rules
 apply). The runner image switches to `hydrangead`. The Nucleic app keeps its in-process node;
