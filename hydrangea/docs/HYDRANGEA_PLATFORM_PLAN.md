@@ -207,7 +207,7 @@ test and the sudden-death drill on a real drill mesh remain.
 | Item | Size | Status |
 |---|---|---|
 | A1 `HydrangeaRuntime` port | M | done 2026-10-09 |
-| A2 Backends become plugins | XL | in progress (P0–P7, P8's credential half and the D5-independent P9 prerequisites done; P6's container launch through `host.workspaces` landed 2026-10-16; P9 prerequisites wave 2 (placement, post-mortem, recovery and spawn observation through the port; every exec attributed to the lease owner) landed 2026-10-16; P9a's `HydrangeaPluginCodex` target (decoders, decision mapping, step boundary, gate-ownership core) and the app's backend registry (`notInstalled`, no stub) landed 2026-10-16, with the Codex backends still app-side; the backend moves and the proxy-lease move wait for the hostless fallbacks, A3 and the remaining plugin targets) |
+| A2 Backends become plugins | XL | in progress (P0–P7, P8's credential half and the D5-independent P9 prerequisites done; P6's container launch through `host.workspaces` landed 2026-10-16; P9 prerequisites wave 2 (placement, post-mortem, recovery and spawn observation through the port; every exec attributed to the lease owner) landed 2026-10-16; P9a's `HydrangeaPluginCodex` target (decoders, decision mapping, step boundary, gate-ownership core) and the app's backend registry (`notInstalled`, no stub) landed 2026-10-16, with the Codex backends still app-side; P9b's `HydrangeaPluginGrok` and P9c's `HydrangeaPluginACP` (one plugin for the five ACP ids; decoders, mapping, handshake/command-line rendering, Grok config writers) landed 2026-10-16, registered at both factory switches, with the Grok and ACP backends still app-side; the backend moves and the proxy-lease move wait for the hostless fallbacks, A3 and the remaining plugin targets) |
 | A3 Approvals and session control in the SDK | M | todo |
 | A4 Step boundaries | M | landed 2026-10-09 (adapters behind default-off flags) |
 | A5 Resume from a step | M (XL with fallback) | landed (behind flags; B2 turns on after a real-CLI e2e) |
@@ -363,6 +363,18 @@ backend registry resolves Codex through the plugin's manifest. Until P9e lets th
 surface an unavailable session, both factory switches log a miss and build the backend as before. Purity
 is clean under `hydrangea/Plugins`, and no wire changed. Darwin verification was not run (VMs disabled)
 and is deferred to CI ([HYDRANGEA_PLUGINS_A2_PLAN.md §5.4](HYDRANGEA_PLUGINS_A2_PLAN.md#54-progress)).
+
+*2026-10-16 (P9b and P9c, uncommitted).* Two more plugin targets exist. `HydrangeaPluginACP` is the one
+ACP plugin the owner chose; it serves all five ACP ids, and its `GrokACP*` files are renamed `ACP*`. It
+holds the `session/update` decoder, the permission mapping, the handshake and prompt rendering, and the
+native tool-name table. `HydrangeaPluginGrok` holds the `grok -p` stream decoder and command line. It also
+holds the per-turn hook and project MCP config writers, which now take the host's names and markers as
+data. Grok depends on ACP because its stream decoder reuses ACP tool-call decoding. `ToolSearchOutput`
+moved into the plugin kit. Both backends, the ACP agent profiles, and Grok's login and credential files
+stay app-side, behind thin adapters that keep the `nucleic` spellings. The registry resolves `.grok` and
+the five ACP ids at both factory switches, with the same-constructor fallback. Goldens, purity (zero hits
+under `hydrangea/Plugins`) and corpora are unchanged. Darwin verification was not run (VMs disabled) and is
+deferred to CI ([HYDRANGEA_PLUGINS_A2_PLAN.md §5.4](HYDRANGEA_PLUGINS_A2_PLAN.md#54-progress)).
 
 **A3 Approvals and session control in the SDK.** Move the approval pipeline and
 interrupt/skip/monitor controls behind the port, so a headless host runs complete sessions.
@@ -777,11 +789,11 @@ last-resort source. Needs SDK Phase 12 (iOS consuming the SDK) and an iOS `xcode
 
 | Item | Size | Status |
 |---|---|---|
-| C1 Workspace engines into the SDK | XL | in progress (plan APPROVED 2026-10-14; W1 model and W2 word gate landed; W4 and D1 container seams landed; W5/D2 shed and reshape steps built 2026-10-15, uncommitted, SDK leg green, Darwin unverified (VM cap); the manager and engine now name no app type, so the W5/D2 moves are renames; real-container e2e an owner step; D3 VM seams and M1 in progress; 2026-10-16: D5 built in two halves (the WorkspaceHost, then the exec adapter in the new HydrangeaWorkspaceRuntime target), uncommitted, Linux green, Darwin not run (VMs disabled); W3 and D4 in the same wave, L3 and M2 alongside, see their rows; D6's gate, VM-readout and `.vm` half built 2026-10-16, uncommitted, Linux green, Darwin not run, the other `AppStore` sites remain; K2 (rung 2: crun host-kernel engine + host gate transport) built 2026-10-16, uncommitted, Linux green incl. a real crun lifecycle, no QEMU boot) |
+| C1 Workspace engines into the SDK | XL | in progress (plan APPROVED 2026-10-14; W1 model and W2 word gate landed; W4 and D1 container seams landed; W5/D2 shed and reshape steps built 2026-10-15, uncommitted, SDK leg green, Darwin unverified (VM cap); the manager and engine now name no app type, so the W5/D2 moves are renames; real-container e2e an owner step; D3 VM seams and M1 in progress; 2026-10-16: D5 built in two halves (the WorkspaceHost, then the exec adapter in the new HydrangeaWorkspaceRuntime target), uncommitted, Linux green, Darwin not run (VMs disabled); W3 and D4 in the same wave, L3 and M2 alongside, see their rows; D6's gate, VM-readout and `.vm` half built 2026-10-16, uncommitted, Linux green, Darwin not run, the other `AppStore` sites remain; K2 (rung 2: crun host-kernel engine + host gate transport) built 2026-10-16, uncommitted, Linux green incl. a real crun lifecycle, no QEMU boot; L2 (rung 1: the vendored `LinuxContainer` over a cloud-hypervisor `VirtualMachineManager`) built 2026-10-16, uncommitted, Linux green against a fake cloud-hypervisor plus real virtiofsd, the real cloud-hypervisor run only to its no-KVM exit, a KVM boot an owner step) |
 | C2 Kernel gate G3 | M | in progress |
 | C3 Trace model | L | in progress (T1–T3, N1–N6, A1, A2 landed 2026-10-14, N2–N4 committed; A4 viewer built 2026-10-14, awaiting acceptance on a seeded session; G1 vminitd patch #22 built 2026-10-15, unpublished; trace tail on the lane (B5 × C3) and the remote shell view on the tail built 2026-10-16; open: A3 gate roots/credential rules, A5 DNS wiring (waits on the `-nucleic7` publish), A6 broker reads; recording stays off by default, now gated on the viewer's acceptance) |
 | C4 Coverage of every host type | L | todo |
-| C5 Cross-host workspace leases | L, then XL | in progress (plan [HYDRANGEA_LEASES_C5_PLAN.md](HYDRANGEA_LEASES_C5_PLAN.md), carriage and phase-2 scope decided 2026-10-16; P1 wire vocabulary and P2 lease model built 2026-10-16, uncommitted, Linux green, Darwin not run; next P3 grantor service, P4 borrower client, P7 placement) |
+| C5 Cross-host workspace leases | L, then XL | in progress (plan [HYDRANGEA_LEASES_C5_PLAN.md](HYDRANGEA_LEASES_C5_PLAN.md), carriage and phase-2 scope decided 2026-10-16; P1 wire vocabulary, P2 lease model and P3 grantor service with the node client built 2026-10-16, uncommitted, Linux green, Darwin not run; next P4 borrower wiring, P7 placement) |
 | C6 Research: bespoke process checkpoints | research | todo |
 
 **C1 Workspace engines into the SDK.**
@@ -935,6 +947,32 @@ against a fake securityfs. A QEMU boot of the K1 kernel as a host was not run (n
 static SDK or QEMU in the box, so it would exceed the hour budget). `hydrangead` does not use the
 engine yet (D1 slice 6).
 
+*2026-10-16 (L2 built, uncommitted; details in its row and §4.2 of the C1 plan).* Rung 1 of the
+Linux ladder now has an engine. It also covers L1's planned cloud-hypervisor VMM, which it needs.
+`HydrangeaWorkspacesLinux/MicroVM/` holds:
+- `CloudHypervisorVirtualMachineManager` and `CloudHypervisorInstance`, which conform to the
+  vendored `VirtualMachineManager` and `VirtualMachineInstance`. They drive cloud-hypervisor's REST
+  API, hybrid vsock, and one `virtiofsd` per VM serving every share at the guest path Containerization
+  expects.
+- `MicroVMContainerEngine`, which runs the vendored `LinuxContainer`, `LinuxProcess`, `Vminitd`
+  client, socket relays and gate RPCs unchanged over that manager.
+- `MicroVMArtifactCache`, which caches the kernel, initfs, rootfs and OCI layout by reference. K2's
+  new `HostKernelRegistryRootfs` pulls through the same cache.
+- `MicroVMBridgeNetwork` (TAP devices on a bridge, with nftables masquerade) and `MicroVMRung`, which
+  fills the ladder's microVM slot.
+
+The SDK now depends on the vendored Containerization on Linux. It needed one additive vendored patch
+(#23, a public `VsockListener` that code outside the package can feed). A Linux build now needs
+libarchive-dev, libbz2-dev, liblzma-dev, zlib1g-dev and libssl-dev.
+
+Linux: 81 tests in 16 suites green three times (33 new) on a HEAD snapshot plus L2, and the
+whole-package `--build-tests` is green. The live tree's build was broken by a sibling's in-flight
+edit. The tests run every path against a fake cloud-hypervisor that speaks its API subset and serves
+a gRPC vminitd stand-in. Real virtiofsd starts with its namespace binds and takes a hotplug bind.
+Real cloud-hypervisor v54.0 is run only to `--version` and to its no-KVM exit ("no supported
+hypervisor", before the API socket exists). Booting a guest, TAP and nftables, and a session turn
+with gate events need a host with `/dev/kvm` (an owner step).
+
 **C2 Kernel gate G3** ([HYDRANGEAOS_KERNEL_GATE](../../docs/HYDRANGEAOS_KERNEL_GATE.md)). Host
 subscription to `GateEvents`; lock projection from `HydrangeaLockManager.setLockEventHandler` into
 gate rules; fix `ensureKernel` caching (it doesn't key on `ProjectSandbox.kernelImage`). User
@@ -1081,6 +1119,27 @@ with its own corpus and no new protocol-abi kinds, and phase 2 is exec (command)
 - Gates: HydrangeaProtocolTests 571, HydrangeaWorkspacesTests 133, node lane suites green;
   convergence 549/0; no new purity hits. Darwin not run.
 
+*2026-10-16 (P3 built, uncommitted; plan §8.5).* The node serves and borrows leases over the
+live-view channel, with no new wire kind and the corpora byte-identical.
+- **P3, the grantor service and the node client.** `HydrangeaNode` depends on
+  `HydrangeaWorkspaces`. The node routes every `org.hydrangea.*` view before the host's live-view
+  delegate, with control scope as the floor (`HydrangeaNode/LiveViews/HydrangeaSDKLiveViewRouting.swift`).
+  `Configuration.leaseServing` (per class, default empty) plus `Delegates.workspaceLeases` turn on
+  `canServeWorkspaceLeases`, and `canServeLiveViews` with it. One grantor table per node on the node
+  clock, one output pump per borrower that survives a re-opened view, and a borrower client
+  (`WorkspaceLeaseClient`) that opens the view, drives the borrower table and feeds
+  `leaseGrantorIDs`.
+- **Found:** P2's 256 KiB output frame overflows the real mux's per-view append cap (256 KiB local,
+  64 KiB relayed) once a credit window of frames queues between flush ticks, and a frame at the cap
+  re-overflows on every resync, which is a livelock. Frames are now sized to the path (26 KiB local,
+  6.5 KiB relayed). `ProcessHandle` is line-oriented in both directions, so byte-exact output and
+  stdin wait for P6's port.
+- Gates: the node lease suites 15 (round trip, forced resync, fence revoke, refusals, routing,
+  heartbeat, orphan, reap, silent grantor, capability, configuration); HydrangeaWorkspacesTests 134; HydrangeaNodeTests 741 of
+  742 (the one failure reads the root app tree, which the hydrangea-only copy lacks); convergence
+  549/0; purity 180 hits, 8 unclassified, unchanged. Validated on a HEAD copy because a sibling's
+  in-flight `HydrangeaMesh` file did not build. Darwin not run.
+
 **C6 Research: bespoke process checkpoints.** A design doc (`HYDRANGEA_CHECKPOINT.md`), then a
 prototype. Since every workspace already runs in its own VM, checkpointing works at the VM level:
 microVM snapshot and live migration (cloud-hypervisor), VZ saved state (configuration-exact;
@@ -1094,7 +1153,7 @@ handoff.
 
 | Item | Size | Status |
 |---|---|---|
-| D1 `hydrangead` | L | in progress (plan [HYDRANGEA_HYDRANGEAD_D1_PLAN.md](HYDRANGEA_HYDRANGEAD_D1_PLAN.md); slice 1 committed fb553c68a: the SDK tool server `HydrangeaToolServer` with its lease golden, and a shell-only `hydrangead` with `--check`; slice 2 built 2026-10-16, uncommitted, Linux green: control protocol v1 (`HydrangeadControl`, CBOR envelope, corpus `fixtures/hydrangead-control/v1`), `SO_PEERCRED` auth, node control scope, `hydrangead control`; Darwin not run) |
+| D1 `hydrangead` | L | in progress (plan [HYDRANGEA_HYDRANGEAD_D1_PLAN.md](HYDRANGEA_HYDRANGEAD_D1_PLAN.md); slice 1 committed fb553c68a: the SDK tool server `HydrangeaToolServer` with its lease golden, and a shell-only `hydrangead` with `--check`; slice 2 built 2026-10-16, uncommitted, Linux green: control protocol v1 (`HydrangeadControl`, CBOR envelope, corpus `fixtures/hydrangead-control/v1`), `SO_PEERCRED` auth, node control scope, `hydrangead control`; Darwin not run; slice 3 built 2026-10-16, uncommitted, Linux green: K2's host-kernel rung in the daemon (rung-2 `--check`, a container exec provider and gate coordinator, `workspaces.*` config, the unavailable-session cap, a `posix_spawn` launcher), real crun e2e) |
 | D2 Retire `nucleicd` | M | todo |
 | D3 SDK Phases 10, 12 and 13 | M each | todo |
 
@@ -1183,6 +1242,39 @@ Found:
 - Durability's project key store fails to construct on Linux.
 
 Darwin was not run. Next is slice 3, which waits on A2 P9.
+
+*2026-10-16 (Linux node, uncommitted; D1 plan §4 findings 8 and 10).* A Linux node now serves and dials the mesh over NIO TCP (`NIOLANListener`/`NIOLANChannel`, same wire; no Bonjour off Darwin, so discovery is published addresses plus rendezvous), and its durability constructs (a self-contained receiver custody releases its own latch; flagged for owner review); a real two-node loopback pairing that syncs a session summary passes on Linux; Darwin not run.
+
+*2026-10-16 (slice 3 built, uncommitted; D1 plan §3.7–§3.8).* `hydrangead` now carries K2's
+host-kernel rung. The slice numbering moved: this is slice 3, "plugins run" (the "slice 3" in the
+note above) is slice 4, and L2's microVM engine needs no slice of its own.
+
+- **The rung.** The daemon builds K2's `HostKernelRung` from `workspaces.cgroupParent` and
+  `workspaces.writerCgroup`, and `--check` reports rung 2 only when the kernel, the writer, the
+  daemon's cgroup and `crun` line up. Otherwise the daemon is shell-only and says exactly why.
+  Rung 2 also needs uid 0; an ordinary-user daemon stays shell-only.
+- **The container provider.** A new `HydrangeadContainerExecProvider` serves `.container`
+  placements over the engine. It binds the control socket before the container starts, so every
+  relayed socket file exists first, and it restarts an idle container whose socket became a new
+  file. A daemon-owned `HydrangeaGateCoordinator` is the engine's exec gate and its gate attachment.
+- **Also.** `sessions.maxUnavailable` (default 32) caps unavailable sessions. The host launcher now
+  spawns with `posix_spawn` and `waitpid`, so a child that leaves a daemon behind cannot hang it.
+  The control listener no longer loses a refusal to a reset. `ControlStatus.rungBlocker` is the one
+  additive protocol field (one corpus vector changed; the other 77 are byte-identical).
+
+Linux (scratch container, `crun` 1.21, `--scratch-path hydrangea/.build/d1s3`, from a HEAD snapshot
+because siblings' edits broke the live build):
+
+- HydrangeadControlTests, HydrangeadCoreTests and HydrangeaToolServerTests pass 71 tests in 18
+  suites, three runs in a row. The whole package builds with tests.
+- In a root container with real `crun`, a daemon on a fake securityfs took rung 2, answered a v1
+  lease, and ran an exec as uid 1000 in a busybox container, in its own `exec-…` cgroup, with the
+  control socket bind-mounted. Stopping the daemon removed the container. The real binary's
+  `--check` reports rung 2 blocked with the kernel-side reason here (no gate kernel) and chosen
+  against a fake host tree. As uid 65534 the daemon runs shell-only.
+- Purity 180/8, unchanged. Convergence 549/0, protocol-abi byte-identical.
+
+Not run: a hydrangeaOS host kernel with the writer parameter (K2's QEMU item), and Darwin.
 
 **D2 Retire `nucleicd`.** Migrate existing `nucleicd` stores in place (the frozen `carbon/` rules
 apply). The runner image switches to `hydrangead`. The Nucleic app keeps its in-process node;

@@ -1115,6 +1115,129 @@ outer hypervisor (C3 §6, "Cloud runner (Firecracker)"), which is not ours to ch
   2026-10-14, §9 item 7) and reports the computer-use tool as unsupported there. The RUNNER §4.1
   broker then serves it from another member.
 
+**As built (L2, 2026-10-16; uncommitted).** L2 also covers L1's VMM, because the engine needs it.
+Everything is in `HydrangeaWorkspacesLinux/MicroVM/`, behind `#if os(Linux)`.
+
+- **The dependency.** The target now depends on the vendored `Containerization`,
+  `ContainerizationOCI` and `ContainerizationExtras` products, on Linux only.
+  - `hydrangea/Package.resolved` gains only the vendored package's pins.
+  - SwiftPM now warns "Conflicting identity for swift-nio-ssl" in the SDK as well; the fork pinned
+    in the SDK manifest wins, as it does at the monorepo root.
+  - The vendored `CArchive` links system libraries, so a Linux build (and the `hydrangead` `.deb`)
+    needs `libarchive-dev`, `libbz2-dev`, `liblzma-dev`, `zlib1g-dev` and `libssl-dev`.
+  - **Vendored patch #23** (host-side, additive): `VsockListener.init` is public, and
+    `accept(_:) -> Bool` feeds it. `LinuxProcess.start()` takes every exec's stdio from
+    `vm.listen(port)`, and before this patch only the package's own VZ delegate could feed a
+    listener.
+- **`CloudHypervisorVirtualMachineManager` / `CloudHypervisorInstance`** conform to the vendored
+  protocols, with `Agent == Vminitd`. There is one VM per container, and its run directory is
+  `<runRoot>/<hash>`, which keeps socket paths under 108 bytes.
+  - `start()` launches `virtiofsd`, waits for its socket, launches `cloud-hypervisor --api-socket`,
+    pings it, then sends `vm.create` and `vm.boot`. It then dials vsock 1024 until vminitd answers.
+  - The `vm.create` body:
+    - direct kernel boot, with the vendored defaults plus the VZ instance's
+      `init=/sbin/vminitd ro rootfstype=ext4 root=/dev/vda`;
+    - the vminitd initfs as a read-only disk (`/dev/vda`). This differs from §4.2: it is not an
+      initramfs, because the vendored initfs is an ext4 image and vminitd expects it as root;
+    - each workload's block mounts as the following disks, in VZ's allocation order;
+    - `memory.shared`, one `fs` device tagged `virtiofs`, and vsock CID 3 on `<run>/vsock.sock`;
+    - an optional balloon with free-page reporting, an rng device, the `hvc0` console to
+      `<run>/console.log`, and the serial port off.
+  - The guest contract is the VZ one: one `virtiofs` tag mounted at `/run/virtiofs`, with each share
+    at `/run/virtiofs/<Mount.tagHash>`. `virtiofsd` serves exactly one directory, so one daemon per VM
+    serves a staging directory. Each share is bind-mounted under its name inside the daemon's own
+    private mount namespace, through `unshare --mount` and a tiny `sh` that `exec`s virtiofsd.
+    - The host sees only empty directories.
+    - `hotplugVirtioFS` binds one more share with `nsenter --target <pid> --mount`.
+    - This replaces §4.2's "one virtiofsd per share and `vm.add-fs`", which could not give the
+      guest one tag holding many directories.
+    - `VirtioFSSandbox.userNamespace` (`unshare --user --map-root-user` plus virtiofsd's
+      `--translate-uid/gid squash-guest`) is the mode for a daemon without `CAP_SYS_ADMIN`.
+  - Hybrid vsock (`HybridVsock`): `dial` writes `CONNECT <port>\n` and reads `OK …\n` byte by byte,
+    so no guest bytes are consumed. `listen` binds `<vsock>_<port>` and feeds a vendored
+    `VsockListener` from an accept thread.
+  - `stop()` sends `vm.shutdown` and `vmm.shutdown`, then SIGTERM, and SIGKILL after the grace
+    period. It then stops virtiofsd and unlinks the sockets.
+  - When cloud-hypervisor exits before its API socket appears, the child's log is classified.
+    cloud-hypervisor v54.0's no-KVM wording ("no supported hypervisor" / "Failed to open hypervisor
+    interface") becomes `MicroVMError.hypervisorUnavailable`, which tells the user to check
+    `/dev/kvm` and the kvm group.
+  - Children are spawned with K2's `posix_spawn` and reaped on a thread.
+  - `CloudHypervisorLauncher` is the seam the tests' fake fills.
+- **`MicroVMContainerEngine`** is an actor and a `ContainerWorkspaceEngine` of kind
+  `linux.cloudHypervisor`.
+  - `ensureRunning` builds the manager once, from the kernel and initfs (pulled by reference, or the
+    local overrides). It clones the cached rootfs ext4 per container (`cp --reflink=auto
+    --sparse=always`, kept across stops) and runs `LinuxContainer.create()` and `start()`.
+  - The init is the Darwin engine's (`hydrangeaos-init`, the supervised bridge when the control
+    socket is relayed).
+  - Spec mounts become virtio-fs shares at their identical paths.
+  - Relayed sockets cross hybrid vsock through the vendored relay, which stages the guest socket
+    under `/run/sockets/` and binds it at the contract's path. `controlChannelOrder` is the default,
+    `.relayAfterStart`.
+  - Execs follow the Darwin engine's rules. A non-root exec gets empty capabilities and
+    `noNewPrivileges`. Phases are reserving, dialing, starting and started, and the exec gate binds
+    an attributed exec first.
+  - `MicroVMProcessHandle` and `MicroVMGateTransport` are SDK twins of the app's
+    `ContainerizedProcessHandle` and `LinuxContainerGateTransport`. §4.2 wanted helpers extracted
+    from the Darwin engine; they are not, because `Sources/NucleicCore` is outside L2's scope. The
+    Darwin engine should adopt these twins when it moves into the SDK.
+  - The seed runs on a fresh clone, and again only when its recipe changes.
+  - Readouts come from the guest's `statistics()`.
+  - `resetNetwork` stops every VM, then resets the provider.
+  - `reclaimMemoryNow` does nothing, because free-page reporting returns memory continuously.
+- **Artifacts (`MicroVMArtifactCache`).** It caches `.kernel`, `.initfs`, `.rootfs` and `.layout`
+  under `<root>/<kind>/<readable ref>-<fnv64>/`, keyed by the exact reference.
+  - Each entry records its `reference` and `digest`.
+  - Each fetch is staged and then renamed into place, and concurrent fetches of one artifact
+    coalesce.
+  - `updateStatus` compares the recorded digest with the registry's (`.unknown` when offline).
+  - The real `MicroVMRegistryFetcher` uses the vendored `ImageStore`:
+    - the kernel package's single layer is fetched raw;
+    - the initfs is materialized with `getInitImage` and `initBlock`;
+    - the rootfs is pulled and unpacked with `EXT4Unpacker` into an 8 GiB sparse ext4;
+    - `.layout` is pulled and exported as an OCI layout with `ImageStore.save`.
+  - **Reconciled with K2:** the new `HostKernelRegistryRootfs` pulls `.layout` through the same
+    cache, then unpacks it with K2's own `HostKernelOCILayoutRootfs`. One registry client and one
+    content store serve both rungs, and K2's two sources are unchanged.
+- **Networking (`MicroVMBridgeNetwork`).** It creates bridge `hgbr0` at `172.31.250.1/24` with
+  nftables masquerade (table `hydrangea_microvm`) and `ip_forward`.
+  - It adds one TAP per container (`ip tuntap add … user <uid>`, a bridge member) and leases the next
+    free `.2`–`.254`.
+  - Each TAP has a stable, locally administered MAC, and the gateway is the resolver.
+  - A host forwarder on the bridge address is `hydrangead`'s job.
+  - `passt` is not implemented: §4.2 lists it as a later option.
+- **The ladder.** `LinuxHostEngines` gained a defaulted `microVMBlocker`. `MicroVMRung` supplies it:
+  `cloud-hypervisor`, `virtiofsd` and `unshare` must be installed, and `KVM_GET_API_VERSION` must
+  answer 12. `LinuxHostProbe(view:microVM:hostKernel:linuxVM:)` fills the slot, so a host with
+  `/dev/kvm` but no cloud-hypervisor falls past rung 1 with the install advice.
+- **What ran for real (aarch64 scratch box, no `/dev/kvm`).**
+  - cloud-hypervisor v54.0 (static release binary) answers `--version`. Started with
+    `--api-socket`, it exits 1 before the socket exists ("no supported hypervisor"). The instance
+    reports that as `hypervisorUnavailable` and leaves nothing running.
+  - virtiofsd 1.13.2 starts in its namespace with the binds: visible through `/proc/<pid>/root`,
+    empty on the host. It takes a hotplug bind, enforces a read-only share, and drops the share
+    again.
+  - `ip link add … type bridge` works. `ip tuntap` cannot run (no `/dev/net/tun`), and nftables is
+    refused by this kernel ("Operation not supported").
+  - Every other path runs against the tests' fake cloud-hypervisor: its REST subset over the API
+    socket, the hybrid-vsock device, and a gRPC vminitd stand-in implementing the vendored
+    `SimpleServiceProtocol`. The fake dials exec stdio back over `<vsock>_<port>`, records gate
+    policies and streams a gate event.
+- **UNVERIFIED (needs a host with `/dev/kvm`, an owner step).**
+  - A real guest boot: cmdline, PCI order giving `/dev/vda`, `/dev/vdb`, `hvc0`, and virtio-fs with
+    shared memory.
+  - vminitd answering over real hybrid vsock, and the vendored relay against a real guest.
+  - A session turn with gate events in `observe`.
+  - `vm.shutdown` against a live guest.
+  - The balloon.
+  - TAP and nftables NAT and guest DNS.
+  - The real `MicroVMRegistryFetcher` against GHCR: the kernel package's media types, and
+    `getInitImage`/`EXT4Unpacker` on glibc Linux.
+  - `VirtioFSSandbox.userNamespace` ownership as the agent sees it.
+  - x86_64 (only aarch64 was built), and the hydrangeaOS kernel and initfs for cloud-hypervisor,
+    which are not published (`os/kernel/build.sh` is arm64-only).
+
 ### 4.3 No KVM: the fallback ladder
 
 `WorkspaceHost` probes at start and on demand (`probe()`), and the result goes into the profile:
@@ -1299,7 +1422,9 @@ race that a boot parameter does not have.
   `HostKernelRootfsSource`: `HostKernelDirectoryRootfs` (plain directories) and
   `HostKernelOCILayoutRootfs`. The second unpacks a local OCI image layout per manifest digest with
   `tar`, choosing by platform and applying `.wh.`/opaque whiteouts. There is no registry pull
-  (L2's), and the two are to be reconciled with L2's helpers.
+  (L2's), and the two are to be reconciled with L2's helpers. *(L2, 2026-10-16: reconciled by a
+  third source, `HostKernelRegistryRootfs`, which pulls an OCI layout through L2's cache and unpacks
+  it with this one; see §4.2's as-built.)*
 - **Gotcha.** swift-corelibs `Process` detects a child's exit through a socket the child inherits.
   `crun create` hands it to the container init, so `waitUntilExit` never returns. Runtime commands
   and exec handles therefore use `posix_spawn` (closing every descriptor above 2) and `waitpid`, and
@@ -1663,7 +1788,7 @@ touch one file, the row names the region, and §8.3 orders them.
 | **N2** | **x86_64 kernel and initfs.** `os/kernel/build.sh` `ARCH` parameter and `config-base-x86_64`; the vminitd x86_64 static build | `hydrangea/os/kernel/{build.sh,config-base-x86_64}`; `hydrangea/third_party/containerization/vminitd/Makefile` (x86_64 target only); root `Makefile` (the `vminit-image` arch variable only) | Linux scratch: cross-build both; the QEMU gate suite on x86_64 | M |
 | **N3** | **Windows: the Hyper-V utility VM.** Broker `hcs.*`/`vm.*`/`gate.*` RPCs and the C# vminitd client; `HcsWorkspaceEngine` | `windows/NucleicBroker/**` (new files); `HydrangeaWorkspacesWindows/Hcs/**` (new) | **Owner, on hardware:** HCS privilege and SKU, Plan 9 vs virtiofs, a session turn in the VM, gate `observe` events | XL |
 | **L1** | **Linux: the cloud-hypervisor VMM.** `CloudHypervisorVirtualMachineManager`/`Instance` (hybrid vsock, `virtiofsd`, API client) | `HydrangeaWorkspacesLinux/CloudHypervisor/**` (new); `hydrangea/Package.swift` (target only) | Linux scratch: API payload and vsock-handshake tests against a fake socket. **Owner or a nested-KVM VM:** boot | L |
-| **L2** | **Linux: the microVM engine.** `MicroVMContainerEngine` sharing the rootfs, seed and exec helpers extracted from the Darwin engine; TAP and bridge setup | `HydrangeaWorkspacesLinux/Container/**` (new); `HydrangeaWorkspaces/Container/RootfsSupport/**` (helpers extracted from D2's files, which change only by calling them) | Linux scratch: the helpers; **KVM leg:** a session turn, gate events in `observe` | L |
+| **L2** ✅ | **Linux: the microVM engine** (built 2026-10-16, uncommitted; also covers L1's VMM; as built in §4.2). `MicroVMContainerEngine` over the vendored `LinuxContainer`; TAP and bridge setup. **As built:** `CloudHypervisorVirtualMachineManager`/`CloudHypervisorInstance` (REST client, hybrid vsock, one `virtiofsd` per VM with namespace binds, KVM-unavailable classification), `MicroVMContainerEngine` (kind `linux.cloudHypervisor`), `MicroVMArtifactCache` + `MicroVMRegistryFetcher` (kernel, initfs, rootfs, OCI layout by reference), `MicroVMBridgeNetwork`, `MicroVMRung` and `LinuxHostProbe(view:microVM:hostKernel:linuxVM:)`; K2's additive `HostKernelRegistryRootfs` over the same cache; `LinuxHostEngines.microVMBlocker` (defaulted); vendored patch #23 (public `VsockListener` init + `accept(_:)`). No helpers were extracted from the Darwin engine (`Sources/NucleicCore` was out of scope): `MicroVMProcessHandle`/`MicroVMGateTransport` are the SDK twins it should adopt when it moves. **New Linux build prerequisites:** `libarchive-dev`, `libbz2-dev`, `liblzma-dev`, `zlib1g-dev`, `libssl-dev` (the `hydrangead` `.deb` must depend on them, with `cloud-hypervisor`, `virtiofsd` and util-linux) | `HydrangeaWorkspacesLinux/MicroVM/**` (new); `HydrangeaWorkspacesLinux/Probe/LinuxHostProbe.swift` (the microVM blocker); `HydrangeaWorkspacesLinux/HostKernel/HostKernelRegistryRootfs.swift` (new); `hydrangea/Package.swift` (the vendored package and the target's Linux-conditioned products); `hydrangea/Package.resolved` (additions); `third_party/containerization/…/VsockListener.swift` and `PATCHES.md` (#23) | Linux scratch: the helpers; **KVM leg:** a session turn, gate events in `observe`. **As run (2026-10-16, aarch64, no `/dev/kvm`):** 81 tests in 16 suites green three runs in a row (33 new: the engine's full lifecycle, exec through the vendored client, the privilege rule, gate transport over the vendored gate RPCs, the relay over hybrid vsock, network, readouts, seed, no-KVM, profile; the API payload bytes and client; the vsock handshake and listener; patch #23; cache keying, coalescing, failure, update status, K2's registry source; bridge commands; the ladder), against a fake cloud-hypervisor with a gRPC vminitd stand-in. Real: cloud-hypervisor v54.0 `--version` and its no-KVM exit before the API socket, classified as `hypervisorUnavailable`; virtiofsd 1.13.2 with namespace binds, a hotplug bind and a read-only share; a real bridge (TAP: no `/dev/net/tun`; nftables refused by the box's kernel). Whole-package `swift build --build-tests` green on a HEAD snapshot plus L2 (a sibling's in-flight `HydrangeaNode/Lease` edit broke the live tree). Purity 180/8 with zero hits in L2's files, convergence 549/0, corpora 541/541. **KVM-gated (owner):** a guest boot, vminitd over real hybrid vsock, a session turn with gate events in `observe`, the balloon, TAP and NAT and guest DNS, GHCR pulls through `MicroVMRegistryFetcher`, user-namespace virtio-fs ownership, x86_64, and publishing a cloud-hypervisor-bootable hydrangeaOS kernel and initfs | L |
 | **L3** ✅ | **Linux: probe and fallbacks** (built 2026-10-15, uncommitted; as built in §4.3). The §4.3 ladder; the `HostKernelContainerEngine` slot (reports `.unavailable` until K2); shell-only reporting into the profile. **As built:** `LinuxHostProbe` over an injectable `LinuxHostFileView`; slots `LinuxHostEngines` (`microVM` for L2, `hostKernel` for K2, `linuxVM` later) and the gate-probe slot `LinuxHostGateProbing` (default `LinuxHostGateProbe`); `report()` returns the rung with an actionable reason for every rung it skipped, and `profile(hostInUse:)` always offers `.host` (shell-only coverage). Every source is `#if os(Linux)` (an empty module on Darwin and Windows), Foundation and Glibc only; no `HydrangeaWorkspaces/Engine` change. No container runtime by design: the crun `HostKernelContainerEngine` is K2, and `hydrangead` after D5 + L3 runs shell-only on every Linux host until L2 or K2 fill a slot | `HydrangeaWorkspacesLinux/Probe/**` (new); `hydrangea/Tests/HydrangeaWorkspacesLinuxTests/**` (new); `hydrangea/Package.swift` (target, test target, product, `allTargets`) | Linux scratch: probe tests with a fake `/dev/kvm` and a fake kernel identity. **As run (2026-10-15):** 21 tests in 4 suites pass, including the real probe in the scratch container (rung 3: no `/dev/kvm`, securityfs not mounted, cgroup `/../exec-…`) and a real character device standing in for `/dev/kvm`; the `HydrangeaWorkspaces*` filter passes (36 XCTest, 67 swift-testing); whole-package Linux `swift build --build-tests` green on HEAD plus the L3 files; purity 178/8, zero hits under the new roots; convergence 549/0. Darwin build not run (no VM leg): reasoned only, since the module is empty there and has no platform-conditional dependency | S |
 | **K1** | **Gate writer rule** (§4.3.1). The `hydrangeaos_gate.writer=` boot parameter and `hg_caller_may_write()`; the ABI README; four QEMU cases | `hydrangea/os/kernel/hydrangeaos_gate/{hydrangeaos_gate.c,README.md}`; `hydrangea/os/kernel/test/gate_test.c` (new cases); `docs/HYDRANGEAOS_KERNEL_GATE.md` (a dated note); `hydrangea/os/kernel/test/run-qemu.sh` (two boots) | Linux scratch: kernel build, `run-qemu.sh` (existing 21 cases plus the new 4). **Built 2026-10-14, uncommitted:** 30/30 checks (23 on the default boot, 7 on the `writer=/hgw` boot) pass under QEMU TCG; no publish and no pin bump (§4.3.1 as built) | M |
 | **K2** ✅ | **Rung 2: host-kernel engine** (built 2026-10-16, uncommitted; as built in §4.3.1). `HostKernelContainerEngine` over `crun` and `HostKernelGateTransport` over the host's securityfs; the probe's rung-2 branch. **As built:** the engine, the shared `HostKernelGate` (one per host: it merges every container's plan, registers exec cgroups as subjects, and routes the `events` ring by cgroup id), `HostKernelGateTransport`, `HostKernelGateWire`, `HostKernelCgroups`, `CrunRuntime` over `posix_spawn`, two rootfs sources of K2's own (a directory, and an OCI image layout it unpacks), `HostKernelGateProbe`, `HostKernelRung` and `LinuxHostProbe(view:hostKernel:)`. Probe change: an additive `LinuxHostGateStatus.configurationBlocker` (defaulted `nil`). No `HydrangeaWorkspaces/Engine` change, no ABI change | `HydrangeaWorkspacesLinux/HostKernel/**` (new); `HydrangeaWorkspacesLinux/Probe/**` (the rung-2 branch only) | Linux scratch: transport against a fake securityfs directory. QEMU: the K1 kernel booted as a host with `hydrangead` in the named cgroup runs a session turn with gate events in `observe`. **As run (2026-10-16):** 48 tests in 9 suites pass, three runs in a row. That includes a real `crun` 1.21 create, start, exec, stop, restart and remove in a root scratch container: the exec ran as uid 1000 in its own `exec-…` cgroup, wrote through the identical-path worktree mount, and had its real cgroup inode registered by the coordinator into a fake securityfs. The wire bytes equal the guest client's encoder. Whole-package Linux `swift build --build-tests` is green on HEAD plus K2 (a HEAD snapshot was needed: siblings' in-flight edits broke the live manifest). Purity: zero hits under the new directories. Convergence 549/0, corpora 541/541. **Not run:** the QEMU host boot, because the box has no kernel cache, static Swift SDK or QEMU, and the -j 2 kernel build alone exceeds the hour budget. Darwin: the module is empty there, reasoned only | L |
