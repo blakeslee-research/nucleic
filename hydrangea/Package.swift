@@ -178,6 +178,21 @@ let workspacesTestsTarget: Target = .testTarget(
     name: "HydrangeaWorkspacesTests",
     dependencies: ["HydrangeaWorkspaces", "HydrangeaProtocol"])
 
+// The workspace-exec port's adapter (C1 plan §5.1, slice D5): HydrangeaRuntime's
+// HydrangeaWorkspaceExecPort over a host's exec providers (local leases, exec with typed session
+// attribution, the post-mortem) and its endpoint binder. Foundation-only like the two modules it
+// joins; the embedding app and hydrangead both build it.
+let workspaceRuntimeTarget: Target = .target(
+    name: "HydrangeaWorkspaceRuntime",
+    dependencies: ["HydrangeaRuntime", "HydrangeaWorkspaces", "HydrangeaProtocol"])
+
+let workspaceRuntimeTestsTarget: Target = .testTarget(
+    name: "HydrangeaWorkspaceRuntimeTests",
+    dependencies: [
+        "HydrangeaWorkspaceRuntime", "HydrangeaRuntime", "HydrangeaWorkspaces",
+        "HydrangeaProtocol", "HydrangeaTestSupport",
+    ])
+
 // The host-side MDM plane for macOS guests (C1 plan §2.3, slice M1; docs/MACOS_VM_MDM.md in the
 // monorepo): the local CA, the device identity and its hand-rolled PKCS#12, the enrollment profile,
 // the command queue and the check-in protocol. Every product string arrives in a
@@ -347,6 +362,7 @@ let allProducts: [Product] = [
     .library(name: "HydrangeaProjectionStore", targets: ["HydrangeaProjectionStore"]),
     .library(name: "HydrangeaRuntime", targets: ["HydrangeaRuntime"]),
     .library(name: "HydrangeaWorkspaces", targets: ["HydrangeaWorkspaces"]),
+    .library(name: "HydrangeaWorkspaceRuntime", targets: ["HydrangeaWorkspaceRuntime"]),
     .library(name: "HydrangeaWorkspacesMDM", targets: ["HydrangeaWorkspacesMDM"]),
     .library(name: "HydrangeaWorkspacesLinux", targets: ["HydrangeaWorkspacesLinux"]),
     .library(name: "HydrangeaPluginKit", targets: ["HydrangeaPluginKit"]),
@@ -370,6 +386,7 @@ let allTargets: [Target] = [
     projectionStoreTarget,
     runtimeTarget,
     workspacesTarget,
+    workspaceRuntimeTarget,
     workspacesMDMTarget,
     workspacesLinuxTarget,
     pluginKitTarget,
@@ -388,6 +405,7 @@ let allTargets: [Target] = [
     projectionStoreTestsTarget,
     runtimeTestsTarget,
     workspacesTestsTarget,
+    workspaceRuntimeTestsTarget,
     workspacesMDMTestsTarget,
     workspacesLinuxTestsTarget,
     pluginKitTestsTarget,

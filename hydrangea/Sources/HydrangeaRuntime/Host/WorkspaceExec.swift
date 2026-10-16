@@ -7,7 +7,10 @@ import HydrangeaProtocol
 public enum WorkspacePlacement: Sendable, Equatable {
     case host
     case container(ContainerSpec)
-    // Later items add VM and leased placements; additive.
+    /// A macOS or Linux guest (C1 D5). Exec-only in C1: the guest has no channel to the host's
+    /// tool endpoint yet, so a run placed here carries no endpoint.
+    case vm(VMSpec)
+    // C5 adds the leased (remote) placement; additive.
 }
 
 /// A workspace the host brought up for a run.
@@ -19,16 +22,21 @@ public struct PreparedWorkspace: Sendable, Equatable {
     /// Env that instruments commands in this workspace (interceptor hook URL/token, shell socket).
     public let instrumentationEnv: [String: String]
     public let hostShellSocketPath: String?
+    /// The local `WorkspaceLease` `prepare` took on the workspace (C1 D5); `launch`, `attachRun`
+    /// and `release` resolve it. `nil` for host runs and for ports that keep no leases.
+    public let leaseID: UUID?
 
     public init(
         placement: WorkspacePlacement, workdir: String, containerName: String? = nil,
-        instrumentationEnv: [String: String] = [:], hostShellSocketPath: String? = nil
+        instrumentationEnv: [String: String] = [:], hostShellSocketPath: String? = nil,
+        leaseID: UUID? = nil
     ) {
         self.placement = placement
         self.workdir = workdir
         self.containerName = containerName
         self.instrumentationEnv = instrumentationEnv
         self.hostShellSocketPath = hostShellSocketPath
+        self.leaseID = leaseID
     }
 }
 

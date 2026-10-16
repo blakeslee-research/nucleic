@@ -267,6 +267,9 @@ public struct NucleicCredentialPort: HydrangeaCredentialPort {
             if Self.nonBlank(sources.hostAnthropicAPIKey()) != nil { return [:] }
             guard let token = Self.nonBlank(await sources.claudeAccessToken()) else { return [:] }
             return ["CLAUDE_CODE_OAUTH_TOKEN": token]
+        case .vm:
+            // No host credential is handed to a guest that has no token proxy.
+            return [:]
         }
     }
 

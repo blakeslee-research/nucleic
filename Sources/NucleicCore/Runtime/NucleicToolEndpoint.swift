@@ -205,6 +205,10 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
                 throw BackendError.spawnFailed(
                     "approval server did not bind a port (control endpoint unreachable)")
             }
+        case .vm:
+            // A guest cannot reach a host loopback listener, and C1's VM placements are exec-only:
+            // a VM-placed run gets a tool endpoint once a guest-reachable listener lands (L2/D6).
+            throw BackendError.spawnFailed("a VM placement has no tool endpoint yet")
         }
 
         var tools: [AdvertisedTool] = []
@@ -380,6 +384,8 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
             // The relayed socket is bound later, by the workspace port's `prepare`, which reports it
             // through `noteHostShellSocket`.
             break
+        case .vm:
+            break
         }
         await tools.register(on: server, token: token, run: run, link: link)
         await tools.registerMonitor(on: server, token: token, run: run)
@@ -476,6 +482,8 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
             return CommandInterceptor.hookEnv(
                 host: "127.0.0.1", port: port, token: token, sessionID: request.sessionID,
                 commandTracing: false)
+        case .vm:
+            return [:]
         }
     }
 }

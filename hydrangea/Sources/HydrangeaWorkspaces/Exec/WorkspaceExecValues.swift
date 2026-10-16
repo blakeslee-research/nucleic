@@ -48,5 +48,11 @@ public struct WorkspaceExitDiagnosis: Sendable, Equatable {
 /// A live run registered against a workspace, so losing the workspace settles the run.
 public struct WorkspaceRunAttachment: Sendable, Hashable {
     public let id: String
-    public init(id: String) { self.id = id }
+    /// The `WorkspaceLease` the run is attached through (C1 D5), so attach and release correlate
+    /// (C5 carries it across hosts); `nil` from a port that keeps no leases.
+    public let leaseID: UUID?
+    public init(id: String, leaseID: UUID? = nil) {
+        self.id = id
+        self.leaseID = leaseID
+    }
 }

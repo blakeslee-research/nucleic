@@ -215,6 +215,7 @@ let darwinOnlyTargets: [Target] = [
             "NucleicCore", "NucleicProjection", "NucleicLiveViews",
             hydrangea("HydrangeaProtocol"),
             hydrangea("HydrangeaRuntime"),
+            hydrangea("HydrangeaWorkspaceRuntime"),
             hydrangea("HydrangeaPluginKit"),
             hydrangea("HydrangeaTailnet"),
             hydrangea("HydrangeaCore"),
@@ -506,6 +507,7 @@ let crossPlatformTargets: [Target] = [
                 // port the backends implement (re-exported by ProtocolExports.swift).
                 hydrangea("HydrangeaProtocol"),
                 hydrangea("HydrangeaRuntime"),
+                hydrangea("HydrangeaWorkspaceRuntime"),
                 hydrangea("HydrangeaPluginKit"),
                 hydrangea("HydrangeaTailnet"),
                 hydrangea("HydrangeaCore"),

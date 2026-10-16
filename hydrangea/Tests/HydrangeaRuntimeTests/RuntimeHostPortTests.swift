@@ -206,6 +206,36 @@ import Testing
         #expect(await host.workspaceExec.released == [attachment])
     }
 
+    @Test func vmPlacementIsAdditiveAndPreparesWithoutAContainerName() async throws {
+        let host = FakeRuntimeHost()
+        let vm = VMSpec(
+            name: "guest", guestOS: .linux, cpus: 2, memoryGiB: 4, workdir: "/home/agent",
+            idleTimeout: 60, guestUser: "agent")
+        #expect(WorkspacePlacement.vm(vm) == .vm(vm))
+        #expect(WorkspacePlacement.vm(vm) != .host)
+        let workspace = try await host.workspaces.prepare(.vm(vm), session: session, endpoint: nil)
+        #expect(workspace.placement == .vm(vm))
+        #expect(workspace.workdir == "/home/agent")
+        #expect(workspace.containerName == nil)
+        #expect(await host.workspaceExec.prepared.last?.1 == .vm(vm))
+    }
+
+    @Test func leaseIDsDefaultToNilAndTakePartInEquality() {
+        let id = UUID()
+        let bare = PreparedWorkspace(placement: .host, workdir: "/")
+        #expect(bare.leaseID == nil)
+        let leased = PreparedWorkspace(placement: .host, workdir: "/", leaseID: id)
+        #expect(leased.leaseID == id)
+        #expect(leased != bare)
+
+        let attachment = WorkspaceRunAttachment(id: "a")
+        #expect(attachment.leaseID == nil)
+        let correlated = WorkspaceRunAttachment(id: "a", leaseID: id)
+        #expect(correlated.leaseID == id)
+        #expect(correlated != attachment)
+        #expect(Set([attachment, correlated]).count == 2)
+    }
+
     @Test func credentialsAreKeyedByTheSDKVocabulary() async throws {
         let host = FakeRuntimeHost(
             credentials: FakeCredentialPort(

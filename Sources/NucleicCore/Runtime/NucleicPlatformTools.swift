@@ -109,6 +109,7 @@ struct NucleicPlatformToolRun: Sendable {
         switch request.placement {
         case .container(let spec): self.container = spec
         case .host: self.container = nil
+        case .vm: self.container = nil
         }
         self.autoApprove = scope?.autoApprove ?? false
         // Resolved by the caller into the scope (a `RunSpec` fills it from `isUnattendedOrchestraRun`),
