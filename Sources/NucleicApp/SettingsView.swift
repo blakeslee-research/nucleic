@@ -3835,6 +3835,11 @@ private struct HydrangeaDevicesSettingsTab: View {
             }
 
             RemoteAccessSection()
+
+            // Which Mac stands by for this Mac's chats (B6), and the experimental implicit file
+            // locks with their parked-edit list (B5 phase 4).
+            StandbyMacPickerSection()
+            ParkedEditsSettingsSection()
         }
         .formStyle(.grouped)
     }

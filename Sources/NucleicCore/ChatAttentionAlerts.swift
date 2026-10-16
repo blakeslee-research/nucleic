@@ -46,6 +46,27 @@ public struct ResuscitationRedoPrompt: Sendable, Equatable, Identifiable {
     /// Why the step was not re-run, as one clause ("it reached the network").
     public var reasonText: String { Self.describe(reasons) }
 
+    /// The SF Symbol of the transcript note the takeover writes when it asks
+    /// (`resuscitatedSessionRedo`); the chat card renders under that note.
+    public static let noteIcon = "questionmark.circle"
+
+    /// Whether a transcript note is the one this prompt announced: the question's own note is the
+    /// newest event when the prompt is recorded, so it sits at (or within two events of) the
+    /// sequence the prompt noted. A chat holds one prompt at a time, so only one note matches.
+    public func announces(noteSeq: UInt64, icon: String?) -> Bool {
+        guard icon == Self.noteIcon, let asked = askedAtSeq else { return false }
+        return noteSeq <= asked && asked - noteSeq < 3
+    }
+
+    /// The card's lead: which step was interrupted.
+    public var cardTitle: String { "Step \(step) was interrupted" }
+
+    /// One sentence for the card body. `previousOwner` is the stopped Mac's friendly name.
+    public func cardBody(previousOwner: String) -> String {
+        "This chat moved here when \(previousOwner) stopped in the middle of step \(step). It was "
+            + "not re-run automatically because \(reasonText)."
+    }
+
     static func describe(_ reasons: [HydrangeaRedoReason]) -> String {
         let clauses = reasons.map { reason -> String in
             switch reason {

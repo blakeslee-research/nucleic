@@ -30,6 +30,29 @@ struct HydrangeaResuscitationTests {
             optedOut: true) == nil)
     }
 
+    private static func summary(_ id: SessionID, standby: String?) -> WireSessionSummary {
+        WireSessionSummary(
+            sessionID: id, projectID: "p1", projectName: "demo", backend: .claudeCode,
+            status: .awaitingInput, title: "t", branch: "nucleic/t", lastSeq: 1, diffStat: nil,
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            ownership: SessionOwnership(ownerDeviceID: "owner-mac", generation: 1),
+            standbyDeviceID: standby)
+    }
+
+    @Test("the monitor's designated backup is the covering standby, else the one the owner named")
+    func designatedBackupRule() {
+        let id = SessionID(rawValue: "s")
+        let named = Self.summary(id, standby: "standby-mac")
+        // The evidence's answer (the named standby when it covers the session) wins.
+        #expect(AppStore.designatedBackup(covering: "covering-mac", summary: named) == "covering-mac")
+        // Not covering: the owner's last stamp still names who was elected.
+        #expect(AppStore.designatedBackup(covering: nil, summary: named) == "standby-mac")
+        #expect(AppStore.designatedBackup(covering: "", summary: named) == "standby-mac")
+        // Nobody named: the policy's backup applies (nil here).
+        #expect(AppStore.designatedBackup(covering: nil, summary: Self.summary(id, standby: nil)) == nil)
+        #expect(AppStore.designatedBackup(covering: nil, summary: Self.summary(id, standby: "")) == nil)
+    }
+
     @Test("before the election runs for a chat, the node answers the Standby Mac pin")
     func theNodeAnswersThePinForAChatNotYetElected() async throws {
         AppStore.hydrangeaNodeServerDependenciesOverride = { _, live in live }

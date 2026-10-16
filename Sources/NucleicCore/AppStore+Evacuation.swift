@@ -432,9 +432,22 @@ extension AppStore {
                 candidate: candidate, ownerConnected: ownerConnected,
                 standbyCovered: evidence?.standbyCovered ?? false,
                 eligibility: eligibility,
-                members: evidence?.members ?? [local]))
+                members: evidence?.members ?? [local],
+                designatedBackup: Self.designatedBackup(
+                    covering: evidence?.designatedBackup, summary: candidate.summary)))
         }
         return observations
+    }
+
+    /// The standby the monitor prefers for one observation (B6): the evidence's designated backup
+    /// (the owner's elected standby, or this Mac's "Standby Mac" when the owner names none, when
+    /// that Mac covers the session), else the standby on the owner's last published summary, which
+    /// the ledger keeps after the owner dies. The monitor ignores a name that is not an eligible
+    /// member, and its policy's backup applies only when this is nil.
+    static func designatedBackup(covering: String?, summary: WireSessionSummary) -> String? {
+        if let covering, !covering.isEmpty { return covering }
+        guard let named = summary.standbyDeviceID, !named.isEmpty else { return nil }
+        return named
     }
 
     private func projectsHoldingForResuscitation(_ projectID: ProjectID) -> Bool {

@@ -937,6 +937,16 @@ struct TranscriptRow: View, Equatable {
             // record of it having been raised, in amber so it still reads as the notable moment it
             // was. Its resolution note follows as an ordinary line.
             label("exclamationmark.triangle.fill", note.text, palette.attention)
+        case .note(let note) where store.resuscitationRedoPrompt(for: event.sessionID)?
+            .announces(noteSeq: event.seq, icon: note.icon) == true:
+            // A takeover's question (B7): the note that announced it, with the two answers under
+            // it. The card goes away once the question is answered.
+            VStack(alignment: .leading, spacing: 8) {
+                label(note.icon ?? ResuscitationRedoPrompt.noteIcon, note.text, .secondary)
+                if let prompt = store.resuscitationRedoPrompt(for: event.sessionID) {
+                    RedoAskCard(prompt: prompt)
+                }
+            }
         case .note(let note):
             label(note.icon ?? "arrow.triangle.branch", note.text, .secondary)
         case .raw(let raw):

@@ -94,6 +94,52 @@ extension AppStore {
         Task { await node.setStandbyDevice(value) }
     }
 
+    /// The Settings ▸ Standby Mac picker's model (B6): every peer that could stand by, judged by the
+    /// election's hard filters on its connection and presence card, this Mac's projects with their
+    /// resuscitation opt-out, the pin, and how many chats each Mac stands by for now.
+    public func standbyPickerModel() async -> StandbyPickerModel {
+        let pickerProjects = projects.filter { $0.archivedAt == nil }.map {
+            StandbyPickerProject(
+                id: $0.id, name: $0.name, descriptor: descriptor(for: $0),
+                optedOut: $0.resuscitationOptOut)
+        }
+        var peers: [StandbyPeerFacts] = meshPeers.map { peer in
+            StandbyPeerFacts.make(
+                deviceID: peer.deviceID,
+                label: peer.label.isEmpty ? meshHostLabel(peer.deviceID) : peer.label,
+                kind: peer.kind, connected: peer.connected, transport: peer.transport,
+                presence: runnerPresenceByHost[peer.deviceID], projects: pickerProjects)
+        }
+        // A runner that only a presence card names: its liveness is not known here, so it is
+        // listed as not connected until it also shows up as a peer.
+        let seen = Set(peers.map(\.deviceID))
+        for (hostID, presence) in runnerPresenceByHost.sorted(by: { $0.key < $1.key })
+        where hostID != castOriginID && !seen.contains(hostID) {
+            peers.append(StandbyPeerFacts.make(
+                deviceID: hostID, label: meshHostLabel(hostID), kind: presence.kind,
+                connected: false, transport: nil, presence: presence, projects: pickerProjects))
+        }
+        var standingBy: [String: Int] = [:]
+        if let node = hydrangeaNode {
+            for session in await standbySessions() {
+                if let device = node.electedStandby(for: session.sessionID), !device.isEmpty {
+                    standingBy[device, default: 0] += 1
+                }
+            }
+        }
+        return StandbyPickerModel.make(
+            peers: peers, projects: pickerProjects, pin: hydrangeaStandbyDeviceID,
+            standingBy: standingBy,
+            knownLabels: Dictionary(
+                pairedDevices.map { ($0.deviceID, $0.label) }, uniquingKeysWith: { first, _ in first }))
+    }
+
+    /// The question a takeover is waiting on in `sessionID`'s chat, if any (B7). The chat's
+    /// transcript card and Settings ▸ Remote ▸ Interrupted steps read the same prompt.
+    public func resuscitationRedoPrompt(for sessionID: SessionID) -> ResuscitationRedoPrompt? {
+        pendingResuscitationRedos.first { $0.sessionID == sessionID }
+    }
+
     /// The platform source for this host's power, lid, heat and disk (R2, R3). Tests that fake the
     /// node's dependencies do not read the machine they run on, so they get no source unless they
     /// install one.

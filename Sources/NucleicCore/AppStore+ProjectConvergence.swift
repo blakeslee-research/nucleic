@@ -52,6 +52,27 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
         return Self.convergenceFlag(Self.implicitLocksDefaultsKey, default: false)
     }
 
+    /// Where the parked-edit panel reads from (B5 phase 4's status surface). Until the node exposes
+    /// its own parked state this is a read-only scan of the aside copies it keeps under the
+    /// durability store; see `ParkedEditsDiskScanner` for what that can and cannot say.
+    public func parkedEditsProvider() -> any ParkedEditsProviding {
+        ParkedEditsDiskScanner(durabilityStoreRoot: hydrangeaDurabilityStoreRoot)
+    }
+
+    /// Hydrangea namespace to project name for the parked-edit panel: a project's own namespace
+    /// and the source namespaces a materialized copy is bound to.
+    public func parkedEditProjectNames() async -> [UUID: String] {
+        let bindings = (try? await database.hydrangeaNamespaceBindings()) ?? []
+        var names: [UUID: String] = [:]
+        for project in projects {
+            for namespace in convergenceProject(project, bindings: bindings).namespaces
+            where names[namespace] == nil {
+                names[namespace] = project.name
+            }
+        }
+        return names
+    }
+
     static let rootLanesDefaultsKey = "nucleic.convergence.rootLanes"
     static let implicitLocksDefaultsKey = "nucleic.convergence.implicitLocks"
 
