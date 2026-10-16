@@ -236,13 +236,27 @@ let workspacesMDMTestsTarget: Target = .testTarget(
     ])
 
 // The Linux-host workspace engines (C1 plan §4). Slice L3 is the probe and the no-KVM ladder:
-// /dev/kvm (microVMs, L1-L2), else a hydrangeaOS host kernel whose gate accepts this process as
-// writer (host-kernel engine, K2), else shell-only; the engine slots stay empty until those slices.
-// Every source is `#if os(Linux)`, so the module is empty and the graph unchanged on Darwin and
-// Windows. Foundation-only until L1 adds the Containerization dependency.
+// /dev/kvm (cloud-hypervisor microVMs, L2), else a hydrangeaOS host kernel whose gate accepts this
+// process as writer (host-kernel engine over crun, K2), else shell-only. Every source is
+// `#if os(Linux)`, so the module is empty on Darwin and Windows. L2's microVM engine is the vendored
+// Containerization's LinuxContainer over a cloud-hypervisor VirtualMachineManager, so the target
+// depends on Containerization on Linux only (the Darwin app links it separately, macOS-conditioned).
+// Its CArchive links the system libarchive, libbz2, liblzma, zlib and libcrypto: a Linux build needs
+// libarchive-dev, libbz2-dev, liblzma-dev, zlib1g-dev and libssl-dev.
 let workspacesLinuxTarget: Target = .target(
     name: "HydrangeaWorkspacesLinux",
-    dependencies: ["HydrangeaWorkspaces", "HydrangeaProtocol"])
+    dependencies: [
+        "HydrangeaWorkspaces", "HydrangeaProtocol",
+        .product(
+            name: "Containerization", package: "containerization",
+            condition: .when(platforms: [.linux])),
+        .product(
+            name: "ContainerizationOCI", package: "containerization",
+            condition: .when(platforms: [.linux])),
+        .product(
+            name: "ContainerizationExtras", package: "containerization",
+            condition: .when(platforms: [.linux])),
+    ])
 
 let workspacesLinuxTestsTarget: Target = .testTarget(
     name: "HydrangeaWorkspacesLinuxTests",
@@ -521,6 +535,8 @@ let allTargets: [Target] = [
     workspacesLinuxTarget,
     pluginKitTarget,
     pluginCodexTarget,
+    pluginACPTarget,
+    pluginGrokTarget,
     hostSensingTarget,
     testSupportTarget,
     protocolTestsTarget,
@@ -541,6 +557,8 @@ let allTargets: [Target] = [
     workspacesLinuxTestsTarget,
     pluginKitTestsTarget,
     pluginCodexTestsTarget,
+    pluginACPTestsTarget,
+    pluginGrokTestsTarget,
     hostSensingTestsTarget,
     toolServerTarget,
     toolServerTestsTarget,
@@ -570,6 +588,11 @@ let package = Package(
         .package(
             url: "https://github.com/Joannis/swift-nio-ssl.git",
             revision: "bc3bd90098701c6c1d7aa6275b6911860fe9d439"),
+        // The vendored Containerization (third_party/containerization/PATCHES.md), for the Linux
+        // microVM engine (HydrangeaWorkspacesLinux, Linux-conditioned). It reaches the upstream
+        // swift-nio-ssl URL, so SwiftPM warns "Conflicting identity for swift-nio-ssl"; the fork
+        // above wins, as in the monorepo root.
+        .package(path: "third_party/containerization"),
     ],
     targets: protocolOnly ? [protocolTarget, protocolTestsTarget] : allTargets
 )

@@ -39,15 +39,22 @@ public struct LinuxHostEngines: Sendable {
     public var microVM: (any ContainerWorkspaceEngine)?
     public var hostKernel: (any ContainerWorkspaceEngine)?
     public var linuxVM: (any VMWorkspaceEngine)?
+    /// Why the microVM engine in the slot cannot run even though `/dev/kvm` opens (its VMM or share
+    /// daemon is not installed, KVM answers an unexpected API version); `nil` when ready or when
+    /// there is no check. L2's `MicroVMRung` supplies it, so a host missing cloud-hypervisor falls to
+    /// rung 2 or 3 with that reason instead of offering containers it cannot start.
+    public var microVMBlocker: (@Sendable () -> String?)?
 
     public init(
         microVM: (any ContainerWorkspaceEngine)? = nil,
         hostKernel: (any ContainerWorkspaceEngine)? = nil,
-        linuxVM: (any VMWorkspaceEngine)? = nil
+        linuxVM: (any VMWorkspaceEngine)? = nil,
+        microVMBlocker: (@Sendable () -> String?)? = nil
     ) {
         self.microVM = microVM
         self.hostKernel = hostKernel
         self.linuxVM = linuxVM
+        self.microVMBlocker = microVMBlocker
     }
 
     /// No container or VM engine: every Linux host is shell-only.
@@ -118,7 +125,8 @@ public struct LinuxHostProbe: Sendable {
         let rung: LinuxHostRung
         let microVMReason = kvm.reason
             ?? (engines.microVM == nil
-                ? "/dev/kvm is usable, but this build has no microVM container engine" : nil)
+                ? "/dev/kvm is usable, but this build has no microVM container engine"
+                : engines.microVMBlocker?())
         let hostKernelReason = gate.blocker
             ?? (engines.hostKernel == nil
                 ? "the host kernel's gate accepts this process as its writer, but this build has "

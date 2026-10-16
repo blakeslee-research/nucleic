@@ -130,6 +130,17 @@ in-tree means the patch can't be lost to a dependency re-resolve.
    in `VZVirtualMachineInstance` (`start`/`dialAgent`, both already async) and the integration test now
    `try await`. Marked `[Nucleic vendored patch]`.
 
+23. **`Sources/Containerization/VsockListener.swift` — a listener a non-VZ instance can feed.**
+   `LinuxProcess.start()` takes every exec's stdio through `vm.listen(port)` (the guest dials the host
+   back), so any `VirtualMachineInstance` must return a `VsockListener` and push the connections the
+   guest opens into it. Upstream's `init(port:stopListen:)` was `package` and the only feeder was the
+   private `VZVirtioSocketListenerDelegate` conformance, so no conformer outside this package could
+   implement `listen`. The init is now `public`, and `public func accept(_:) -> Bool` yields a
+   connection to the stream (closing it and returning `false` once the listener is finished, as the
+   VZ delegate does). The Linux host's cloud-hypervisor instance (C1 L2,
+   `HydrangeaWorkspacesLinux/MicroVM`) uses both for hybrid vsock. Additive; the VZ path is
+   unchanged. Host-side. Marked `[Nucleic vendored patch #23]`.
+
 ### GUEST-side patches (require rebuilding the initfs — see below)
 
 Patches #1–#7 are host-side (the `Containerization` library), shipped by a normal `swift build`.
