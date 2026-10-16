@@ -25,19 +25,11 @@ public protocol MacOSBaseImageHostPort: Sendable {
     func presentVM(_ name: String, visible: Bool, reason: String) async
 }
 
-/// The agent account a macOS base is provisioned with.
-///
-/// The macOS pipeline's own value until a later slice unifies it with `VMGuestCredentials` (D3);
-/// the difference today is that a base build cannot proceed without a password.
-public struct MacOSBaseGuestCredentials: Sendable, Equatable {
-    public var user: String
-    public var password: String
-
-    public init(user: String, password: String) {
-        self.user = user
-        self.password = password
-    }
-}
+/// The agent account a macOS base is provisioned with: the engine's ``VMGuestCredentials`` under the
+/// name M1 gave the port (unified in C1 M2). A base build cannot proceed without a password, so a
+/// host's ``MacOSBaseImageHostPort/guestCredentials()`` resolves one (generating and persisting it
+/// when the host has none stored) and returns it non-`nil`.
+public typealias MacOSBaseGuestCredentials = VMGuestCredentials
 
 /// A host's managed git identity, shipped into a guest before any git runs there. The host stages
 /// the files (key material, ssh config, an askpass helper) and the environment that points git at

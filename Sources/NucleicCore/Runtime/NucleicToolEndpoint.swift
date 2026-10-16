@@ -193,7 +193,7 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
             }
             // The guest reaches the host through the supervised in-guest bridge; the host end is
             // bound by `ContainerControlPlane.bringUp` once the container is up.
-            port = ContainerSpec.controlBridgePort
+            port = WorkspaceGuestContract.nucleicControl.bridgePort
         case .host:
             server = MCPApprovalServer()
             ownsServer = true

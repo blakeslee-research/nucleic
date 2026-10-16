@@ -2525,10 +2525,11 @@ actor NucleicPlatformTools {
                 idleTimeout: TimeInterval(ProjectSandbox.defaultIdleTimeoutSeconds),
                 agentHomeStaging: "",
                 agentHomeWritable: "",
+                role: .scratchContainer,
                 // Default hydrangeaOS scratch containers can reuse the session's live control socket.
                 // Custom images keep their existing no-control-plane degradation behavior.
-                controlSocketHostPath: image == ProjectSandbox.defaultImage
-                    ? hostShellSocketPath : nil)
+                relayedSockets: (image == ProjectSandbox.defaultImage ? hostShellSocketPath : nil)
+                    .map { [.control(hostPath: $0)] } ?? [])
             do {
                 _ = try await manager.ensureRunning(spec)
                 await manager.finished(name: logical)  // arm the idle timer; the agent execs later
@@ -2592,7 +2593,7 @@ actor NucleicPlatformTools {
                         Task { await self?.handleShellReport(calls) }
                     }
                     env = CommandInterceptor.hookEnv(
-                        host: "127.0.0.1", port: ContainerSpec.controlBridgePort,
+                        host: "127.0.0.1", port: WorkspaceGuestContract.nucleicControl.bridgePort,
                         token: token, sessionID: sid, commandTracing: false,
                         environment: .container(name: logical))
                 }

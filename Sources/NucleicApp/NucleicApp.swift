@@ -101,11 +101,13 @@ struct NucleicApp: App {
             // lifecycle (idle stop, teardown, reconcile) stays consistent. When a shared control
             // container is permanently removed, drop its approval server + control socket so the next
             // session in a freshly-created container binds a clean one.
-            let containerManager = ContainerManager(
-                engine: ContainerEngine(configuration: .nucleic(storageRoot: locations.containers)),
-                onSharedContainerRemoved: { name in
-                    await approvalServerRegistry.teardown(containerName: name)
-                })
+            // Both managers are built from one workspace host (C1 D5): one live policy, one
+            // delegate (the store binds the VM eviction ranking on it at hydration).
+            let workspaceHost = NucleicWorkspaceHost(onSharedWorkspaceRemoved: { name in
+                await approvalServerRegistry.teardown(containerName: name)
+            })
+            let containerManager = workspaceHost.containerManager(
+                engine: workspaceHost.containerEngine(storageRoot: locations.containers))
             // macOS-guest VM orchestrator (Apple `Virtualization`): one shared instance backs both the
             // `mac_vm_exec` tool (per-session isolated Macs for Xcode/simulator work) and the Virtual
             // Machines settings panel. Dormant unless the macOS-VM service is enabled (docs/MACOS_VM.md).
@@ -132,8 +134,8 @@ struct NucleicApp: App {
                 openURL: { url in
                     Task { @MainActor in NSWorkspace.shared.open(url) }
                 })
-            let macVMManager = MacVMManager(
-                engine: MacVMEngine(storageRoot: locations.virtualMachines))
+            let macVMManager = workspaceHost.macVMManager(
+                engine: workspaceHost.macVMEngine(storageRoot: locations.virtualMachines))
             // Shared conflict coordinator: every backend consults it from the edit gate.
             // MCP tool; the store registers itself as its arbiter at startup (see `.task`).
             let conflictCoordinator = ConflictCoordinator()

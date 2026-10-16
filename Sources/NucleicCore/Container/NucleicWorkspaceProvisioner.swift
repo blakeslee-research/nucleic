@@ -649,21 +649,32 @@ extension WorkspaceGuestContract {
     /// `/run/nucleic/proxy.sock` bridged to 9098 (announced to the bridge through
     /// `NUCLEIC_PROXY_BRIDGE_*`), the bridge program at `/opt/nucleic/control-bridge.js`, and the VM
     /// guest agent on vsock 2035 (`MacVMAgentClient.port`).
+    ///
+    /// The only source of those bytes since D5 retired `ContainerSpec`'s four guest-path statics; the
+    /// two sockets are also named below for readers that need one of them (bridge URLs, the wslc
+    /// forwarder).
     public static let nucleic = WorkspaceGuestContract(
-        relayedSockets: [
-            RelayedSocket(
-                name: controlSocketName, guestPath: ContainerSpec.controlSocketGuestPath,
-                bridgePort: ContainerSpec.controlBridgePort),
-            RelayedSocket(
-                name: proxySocketName, guestPath: ContainerSpec.proxySocketGuestPath,
-                bridgePort: ContainerSpec.proxyBridgePort,
-                bridgeEnv: [
-                    "NUCLEIC_PROXY_BRIDGE_PORT": "\(ContainerSpec.proxyBridgePort)",
-                    "NUCLEIC_PROXY_BRIDGE_SOCKET": ContainerSpec.proxySocketGuestPath,
-                ]),
-        ],
+        relayedSockets: [nucleicControl, nucleicProxy],
         controlBridgeGuestPath: "/opt/nucleic/control-bridge.js",
         vmAgentPort: 2035)
+
+    /// Nucleic's control socket: `/run/nucleic/control.sock`, bridged to loopback 9099. The port
+    /// must match the default in `containers/nucleic-sandbox/control-bridge.js`; the agent's MCP
+    /// client and the git/gh/command interceptor shims target `http://127.0.0.1:9099` (loopback
+    /// inside the VM netns, invisible to the host).
+    public static let nucleicControl = RelayedSocket(
+        name: controlSocketName, guestPath: "/run/nucleic/control.sock", bridgePort: 9099)
+
+    /// Nucleic's token-proxy socket: `/run/nucleic/proxy.sock`, bridged to loopback 9098 (distinct
+    /// from the control port), announced to the bridge through `NUCLEIC_PROXY_BRIDGE_*`. The port
+    /// must match the `NUCLEIC_PROXY_BRIDGE_PORT` default in `control-bridge.js`;
+    /// `ANTHROPIC_BASE_URL` points `claude` at `http://127.0.0.1:9098`.
+    public static let nucleicProxy = RelayedSocket(
+        name: proxySocketName, guestPath: "/run/nucleic/proxy.sock", bridgePort: 9098,
+        bridgeEnv: [
+            "NUCLEIC_PROXY_BRIDGE_PORT": "9098",
+            "NUCLEIC_PROXY_BRIDGE_SOCKET": "/run/nucleic/proxy.sock",
+        ])
 }
 
 /// The app's exec conventions, mapped onto `WorkspaceExec` where they meet the engine (the app's
@@ -760,10 +771,12 @@ extension ContainerEngine.Configuration {
     /// Nucleic's engine configuration over `storageRoot` (`locations.containers`). Every value equals
     /// what the engine read directly before D1: the pins (`ProjectSandbox.defaultImage`,
     /// `ProjectSandbox.kernelImage`, ``ContainerEngine/vminitReference``), the `NUCLEIC_KERNEL_PATH`
-    /// and `NUCLEIC_KERNEL_NO_REUSE` developer overrides, the channel-scoped naming, the guest ABI,
-    /// the seed, the registry credentials, the settings-backed policy (read live), the shared gate
-    /// coordinator, and the App Nap reason.
-    public static func nucleic(storageRoot: URL) -> ContainerEngine.Configuration {
+    /// and `NUCLEIC_KERNEL_NO_REUSE` developer overrides, the registry credentials and the App Nap
+    /// reason; and, from `host` (C1 D5), the channel-scoped naming, the guest ABI, the seed, the
+    /// settings-backed policy (read live) and the shared gate coordinator.
+    public static func nucleic(
+        storageRoot: URL, host: NucleicWorkspaceHost = NucleicWorkspaceHost()
+    ) -> ContainerEngine.Configuration {
         let env = ProcessInfo.processInfo.environment
         return ContainerEngine.Configuration(
             artifacts: WorkspaceArtifacts(
@@ -776,10 +789,11 @@ extension ContainerEngine.Configuration {
                     $0.isEmpty ? nil : URL(fileURLWithPath: $0)
                 },
                 reuseLocalKernel: env["NUCLEIC_KERNEL_NO_REUSE"] == nil),
-            naming: .nucleic, guestContract: .nucleic, provisioner: NucleicWorkspaceProvisioner(),
+            naming: host.naming, guestContract: host.guestContract,
+            provisioner: host.nucleicProvisioner,
             registryCredentials: NucleicRegistryCredentials(),
-            policy: { ContainerServiceSettings.workspacePolicy() },
-            gate: HydrangeaGateCoordinator.shared,
+            policy: host.policyProvider,
+            gate: host.execGate,
             activityReason: "Nucleic sandbox container running",
             probeHostName: "nucleic",
             kernelPullHints: .nucleic)

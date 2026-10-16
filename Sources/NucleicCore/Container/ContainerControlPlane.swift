@@ -11,7 +11,7 @@ import Foundation
 ///     read by the in-guest bridge at container create), THEN create/start.
 ///
 /// Either way the agent-side contract is identical: inside the guest, the control endpoint
-/// is loopback `ContainerSpec.controlBridgePort`, served by the supervised bridge.
+/// is loopback `WorkspaceGuestContract.nucleicControl.bridgePort`, served by the supervised bridge.
 public enum ContainerControlPlane {
     public struct Ready: Sendable {
         /// The (logical) container name `ensureRunning` returned.

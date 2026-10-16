@@ -1704,14 +1704,16 @@ public actor SessionController {
             idleTimeout: TimeInterval(sandbox.idleTimeoutSeconds),
             agentHomeStaging: stagingPath,
             agentHomeWritable: writablePath,
-            installGitInterceptor: installGitInterceptor,
-            installCloudflared: cloudflaredSSHHost != nil,
             cpus: cpus,
             memoryGiB: memoryGiB,
             runAsUID: hostUID,
             runAsGID: hostGID,
-            controlSocketHostPath: controlSocketHostPath,
-            proxySocketHostPath: proxySocketHostPath)
+            role: shared ? .controlContainer : .sessionContainer,
+            relayedSockets: [.control(hostPath: controlSocketHostPath)]
+                + (proxySocketHostPath.map { [.proxy(hostPath: $0)] } ?? []),
+            extensions: .nucleic(
+                installGitInterceptor: installGitInterceptor,
+                installCloudflared: cloudflaredSSHHost != nil))
     }
 
     /// Build the turn's container spec, then merge the credential port's Claude env into it: the

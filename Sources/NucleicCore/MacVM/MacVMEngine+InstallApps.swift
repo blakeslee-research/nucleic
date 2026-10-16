@@ -177,7 +177,11 @@ extension MacVMEngine {
     public func installApps(name: String, appPaths: [String]) async throws -> [String] {
         #if arch(arm64)
         guard let instance = live[name]?.instance else { throw MacVMError.notRunning(name) }
-        return try await installApps(onInstance: instance, label: name, appPaths: appPaths)
+        return try await installApps(label: name, appPaths: appPaths) { body, stdin, timeout in
+            let channel = try await self.openExecChannel(
+                instance: instance, label: name, workdir: nil, env: [:], remoteBody: body)
+            return await Self.pumpStdinAndDrain(channel, stdin: stdin, timeout: timeout)
+        }
         #else
         throw MacVMError.unavailable(Self.unsupportedReason ?? "requires Apple silicon")
         #endif
@@ -227,27 +231,29 @@ extension MacVMEngine {
         // Publish the base as a running, system-managed VM so the Control panel's Virtual Machines
         // section shows it (with a live activity note) alongside the per-session guests while apps
         // install — the user's indication that the base is booted and working.
-        baseMaintenance = MacVMMaintenanceInfo(
-            name: "base-app-install", os: .macOS, activity: "Starting…", booting: true)
+        // The pass runs over the engine's `VMBaseMaintenance` surface (C1 M2); the maintenance boot
+        // itself sets neither `baseAppInstalling` nor the App Nap assertion, so both stay here.
+        await setMaintenanceActivity(VMMaintenanceActivity(
+            name: "base-app-install", guestOS: .macOS, activity: "Starting…", booting: true))
         defer {
             baseAppInstalling = false
-            baseMaintenance = nil
+            baseMaintenance = nil  // `setMaintenanceActivity(nil)`, which a defer cannot await
             syncBackgroundActivity()
         }
 
-        let config = try Self.makeConfiguration(
-            bundle: base, cpus: MacVMSettings.vmCPUs, memoryGiB: MacVMSettings.vmMemoryGiB,
-            mac: Self.randomMAC(), mounts: [])
-        let instance = MacVMInstance(configuration: config, label: "base-app-install")
+        let handle: VMMaintenanceHandle
         do {
-            try await instance.start()
+            handle = try await bootMaintenance(VMMaintenanceBoot(
+                bundle: base.root, guestOS: .macOS, cpus: MacVMSettings.vmCPUs,
+                memoryGiB: MacVMSettings.vmMemoryGiB, label: "base-app-install"))
         } catch {
             throw MacVMError.appInstallFailed("could not boot the base image: \(error)")
         }
         do {
-            try await awaitAgentReady(onInstance: instance, label: "base-app-install")
-            baseMaintenance = MacVMMaintenanceInfo(
-                name: "base-app-install", os: .macOS, activity: "Installing apps…", booting: false)
+            try await awaitMaintenanceReady(handle, timeout: 300)
+            await setMaintenanceActivity(VMMaintenanceActivity(
+                name: "base-app-install", guestOS: .macOS, activity: "Installing apps…",
+                booting: false))
             // Bound the vsock copy so a wedged guest can't hang the whole operation — and leave the
             // base VM booted — forever. The copy's own stdin pump is already capped at 30 min; this
             // outer deadline also covers the wait for the guest's `exit` frame, so a guest that stops
@@ -256,20 +262,25 @@ extension MacVMEngine {
             let installed: [String]
             do {
                 installed = try await withAgentTimeout(seconds: 2000) { [apps] in
-                    try await self.installApps(onInstance: instance, label: "base", appPaths: apps)
+                    try await self.installApps(label: "base", appPaths: apps) {
+                        body, stdin, timeout in
+                        try await self.runMaintenance(
+                            handle, command: body, workdir: nil, env: [:], stdin: stdin,
+                            stdinTimeout: timeout)
+                    }
                 }
             } catch is MacVMAgentError {  // only the timeout injects this; installApps throws MacVMError
                 throw MacVMError.appInstallFailed(
                     "the base image stopped responding while copying apps (timed out). It has been "
                         + "powered off — try again.")
             }
-            await shutdownBaseGuest(instance)  // clean power-off so the disk quiesces before re-cloning
+            await shutdownMaintenance(handle)  // clean power-off so the disk quiesces before re-cloning
             // Remember these apps live in the base now, so a later rebuild that replaces it carries
             // them forward even if they're no longer in the "Included apps" list.
             recordBaseInstalledApps(base, appPaths: apps)
             return installed
         } catch {
-            await instance.stop()  // force power-off on any failure; the base disk is unchanged on error
+            await stopMaintenance(handle)  // force power-off on any failure; the base disk is unchanged on error
             throw error
         }
         #else
@@ -278,10 +289,16 @@ extension MacVMEngine {
     }
 
     #if arch(arm64)
+    /// Runs a guest command with host data streamed into its stdin: an exec channel on a live clone,
+    /// or ``VMBaseMaintenance/runMaintenance(_:command:workdir:env:stdin:stdinTimeout:)`` on the base.
+    typealias StreamingRun = @Sendable (
+        _ remoteBody: String, _ stdin: @escaping @Sendable () -> Data, _ stdinTimeout: TimeInterval
+    ) async throws -> (exitCode: Int32, stdout: String, stderr: String, stdinDelivered: Bool)
+
     /// Shared streaming core: `tar` the bundles on the host and pipe the archive into a guest `tar -x`
-    /// over `exec` stdin. `label` names the target only for error text.
+    /// over `exec` stdin through `run`. `label` names the target only for error text.
     private func installApps(
-        onInstance instance: MacVMInstance, label: String, appPaths: [String]
+        label: String, appPaths: [String], run: StreamingRun
     ) async throws -> [String] {
         // Keep existing `.app` directories, de-duplicated by destination leaf name (last path wins).
         var sourceByLeaf: [String: URL] = [:]
@@ -325,19 +342,36 @@ extension MacVMEngine {
         for n in \(quotedNames); do /usr/bin/xattr -dr com.apple.quarantine "$DEST/$n" 2>/dev/null || true; done
         """
 
-        let channel: MacVMExecChannel
+        // The host archive is read chunk by chunk (empty data once `tar` closes its stdout); the
+        // stdin pump is capped at 30 min even for a very large bundle set.
+        let reader = tarOut.fileHandleForReading
+        let result: (exitCode: Int32, stdout: String, stderr: String, stdinDelivered: Bool)
         do {
-            channel = try await openExecChannel(
-                instance: instance, label: label, workdir: nil, env: [:], remoteBody: remoteBody)
+            result = try await run(remoteBody, { reader.availableData }, 1800)
         } catch {
             tar.terminate()
             throw MacVMError.appInstallFailed("\(error)")
         }
+        tar.waitUntilExit()
 
-        // Pump the tar archive into the guest's stdin on a detached task: `writeStdinRaw` blocks on
-        // guest backpressure (a slow unpack), which would otherwise park the actor. Natural end-to-end
-        // flow control — a full pipe stalls the host `tar` too — so no unbounded buffering.
-        let reader = tarOut.fileHandleForReading
+        guard result.stdinDelivered, result.exitCode == 0, tar.terminationStatus == 0 else {
+            let detail = result.stderr.isEmpty ? "guest exit \(result.exitCode)" : result.stderr
+            throw MacVMError.appInstallFailed("into \"\(label)\": \(detail)")
+        }
+        return order
+    }
+
+    /// Pump `stdin` into `channel`'s standard input until it returns empty data, then drain both
+    /// output streams and wait for the exit frame. Shared by the live-clone app copy and the engine's
+    /// ``VMBaseMaintenance`` streaming exec.
+    ///
+    /// The pump runs on a detached task: `writeStdinRaw` blocks on guest backpressure (a slow unpack),
+    /// which would otherwise park the actor. Natural end-to-end flow control — a full pipe stalls the
+    /// host producer too — so no unbounded buffering. `stdinDelivered` is `false` when a write failed
+    /// or `timeout` passed.
+    static func pumpStdinAndDrain(
+        _ channel: MacVMExecChannel, stdin: @escaping @Sendable () -> Data, timeout: TimeInterval
+    ) async -> (exitCode: Int32, stdout: String, stderr: String, stdinDelivered: Bool) {
         let streamTask = Task.detached(priority: .utility) { () -> Bool in
             // ALWAYS signal stdin EOF, even on an early exit (deadline/backpressure/torn channel).
             // Without it the guest `tar -x` blocks forever waiting for more input, so the guest shell
@@ -345,28 +379,21 @@ extension MacVMEngine {
             // drain below (and leave the base VM booted) indefinitely. A truncated archive instead
             // fails `tar` cleanly, surfacing as a nonzero exit rather than a permanent stall.
             defer { channel.closeStdin() }
-            let deadline = Date().addingTimeInterval(1800)  // ≤30 min even for a very large bundle set
+            let deadline = Date().addingTimeInterval(timeout)
             while true {
-                let chunk = reader.availableData
-                if chunk.isEmpty { break }  // host tar closed stdout — archive complete
+                let chunk = stdin()
+                if chunk.isEmpty { break }  // the producer closed its output — input complete
                 if !channel.writeStdinRaw(chunk, deadline: deadline) { return false }
             }
             return true
         }
 
         // Drain both guest streams concurrently so the exit frame is processed and stderr is captured.
-        async let stderrText = Self.drainLines(channel.stderrLines)
-        _ = await Self.drainLines(channel.stdoutLines)
+        async let stderrText = drainLines(channel.stderrLines)
+        let stdoutText = await drainLines(channel.stdoutLines)
         let streamed = await streamTask.value
         let code = await channel.wait()
-        tar.waitUntilExit()
-        let stderr = await stderrText
-
-        guard streamed, code == 0, tar.terminationStatus == 0 else {
-            let detail = stderr.isEmpty ? "guest exit \(code)" : stderr
-            throw MacVMError.appInstallFailed("into \"\(label)\": \(detail)")
-        }
-        return order
+        return (code, stdoutText, await stderrText, streamed)
     }
 
     /// Wait (bounded) until the agent in `instance` answers a vsock `ping` — the instance-based twin of

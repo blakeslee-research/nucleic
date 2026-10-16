@@ -1880,6 +1880,24 @@ extension MacVMEngine: VMBaseMaintenance {
                 activity: $0.activity, booting: $0.booting)
         }
     }
+
+    /// The exec stdin pump the base app copy uses (C1 M2): ``pumpStdinAndDrain(_:stdin:timeout:)``
+    /// over an exec channel on the maintenance instance.
+    public func runMaintenance(
+        _ handle: VMMaintenanceHandle, command: String, workdir: String?, env: [String: String],
+        stdin: @escaping @Sendable () -> Data, stdinTimeout: TimeInterval
+    ) async throws -> (exitCode: Int32, stdout: String, stderr: String, stdinDelivered: Bool) {
+        #if arch(arm64)
+        guard let instance = maintenanceInstances[handle.id] else {
+            throw MacVMError.notRunning(handle.label)
+        }
+        let channel = try await openExecChannel(
+            instance: instance, label: handle.label, workdir: workdir, env: env, remoteBody: command)
+        return await Self.pumpStdinAndDrain(channel, stdin: stdin, timeout: stdinTimeout)
+        #else
+        throw MacVMError.unavailable(Self.unsupportedReason ?? "requires Apple silicon")
+        #endif
+    }
 }
 
 #if arch(arm64)

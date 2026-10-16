@@ -23,9 +23,23 @@ swift-certificates 1.19.3, swift-asn1 1.7.1 and swift-crypto 3.15.1.
 | `admin-trust-settings.plist` | the admin trust-settings plist shape (issuer DER, serial, mod date, result) | SDK |
 | `base-stamp.json` | the provisioning-recipe numbers bases are sealed with; a change re-provisions every base | app |
 | `common-packages.json` | the optional-package catalog the user selects from | app |
+| `provision-bootstrap.sh`, `provision-bootstrap-remount.sh` | the full-provisioning bootstrap the host types into the guest, without and with the space-free remount (account `agent`, tag `nucleic-mount-0`) | app (M2) |
+| `minimal-agent-bootstrap.sh` | the pre-MDM minimal exec-agent bootstrap (account `agent`): sudo, hydrashell, the agent, CA trust | app (M2) |
+| `minimal-agent-launch-agent.plist` | the agent LaunchAgent written when an agent build ships none | app (M2) |
+| `provisioner-names.json` | the staged script, share, mount point, surface and trust-settings names | app (M2) |
+| `package-installer.sh` | the common-package installer for two synthetic packages | app (M2) |
+| `mdm-policy-vmagent-pppc.json` | the agent's PPPC grants after the designated-requirement rewrite (fixed requirement); JSON because the rewrite re-serializes the plist | app (M2) |
+| `quiet-notifications.mobileconfig` | the quiet-notification policy profile Mode A queues (passed through unchanged) | app (M2) |
+| `quiet-notifications-remote-body.txt` | the exec body that runs the quiet-notification seal script | app (M2) |
+| `consent-grant-targets.json` | what the OCR approval, consent and recovery loops look for and grant: lexicons, pane ids, the enrollment row, TCC services, surface names | app (M2) |
+| `pipeline-resources.json` | SHA-256 of the guest scripts and profiles the pipeline ships as resources | app (M2) |
 
-M2 adds the rest of the pipeline's choices (provisioner scripts, the package installer, the
-quiet-notification plist, consent-grant targets).
+The M2 files were rendered on Linux from the app's pre-M2 source text (HEAD `b2ddd6b96`): the
+pure string functions and constants were extracted verbatim and compiled in a scratch program,
+because the pipeline files are macOS-only and no macOS host was available. The same extraction
+over the post-M2 sources rendered identical bytes. `package-installer.sh` came from the unmodified
+`MacVMPackage.installShell(forIDs:)` with the two synthetic entries added to its catalog, because
+the shipped catalog has no installable entry. The resource digests are of the committed files.
 
 ## Fixed inputs and normalization
 

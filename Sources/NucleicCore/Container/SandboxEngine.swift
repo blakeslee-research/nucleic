@@ -16,6 +16,11 @@ public typealias SandboxDNSProbe = WorkspaceDNSProbe
 ///
 /// Compiles on every platform (Linux included, where only the LinuxSupport.swift stub manager
 /// exists and no conformer is built) so the protocol itself never forks.
+///
+/// Since C1 W5 the manager drives the SDK's `ContainerWorkspaceEngine`. `ContainerEngine` is one
+/// natively, and the app builds its manager on it through `NucleicWorkspaceHost` (D5) without this
+/// protocol. What still reaches the manager only as a `SandboxEngine`, through
+/// `SandboxEngineWorkspaceAdapter`, is the wslc broker engine (until N1) and the test fakes.
 public protocol SandboxEngine: Sendable {
     /// Idempotent create-or-start; returns the container name and the address at which the
     /// guest reaches the host (macOS: vmnet gateway; Windows: WSL vEthernet gateway).

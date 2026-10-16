@@ -77,9 +77,33 @@ public protocol VMBaseMaintenance: Sendable {
     func stopMaintenance(_ handle: VMMaintenanceHandle) async
     /// Publish (or clear, with `nil`) what the maintenance guest is doing, for the host's inventory.
     func setMaintenanceActivity(_ activity: VMMaintenanceActivity?) async
+    /// Run `command` in the guest with `stdin` pumped into its standard input (C1 M2: the base app
+    /// copy streams a host archive this way). `stdin` is called repeatedly off the caller's executor
+    /// and returns the next chunk, or empty data at end of input; the guest's input is closed at the
+    /// end of input, on a failed write, or once `stdinTimeout` (measured from the first chunk) passes,
+    /// so a stalled guest sees a truncated stream rather than waiting forever. `stdinDelivered` is
+    /// `false` when input was cut short.
+    func runMaintenance(
+        _ handle: VMMaintenanceHandle, command: String, workdir: String?, env: [String: String],
+        stdin: @escaping @Sendable () -> Data, stdinTimeout: TimeInterval
+    ) async throws -> (exitCode: Int32, stdout: String, stderr: String, stdinDelivered: Bool)
+}
+
+/// Why a ``VMBaseMaintenance`` engine refused a request.
+public enum VMMaintenanceError: Error, Sendable, Equatable {
+    /// The engine does not implement this optional requirement.
+    case unsupported(String)
 }
 
 extension VMBaseMaintenance {
     /// Default: an inventory that does not list maintenance guests.
     public func setMaintenanceActivity(_ activity: VMMaintenanceActivity?) async {}
+
+    /// Default: an engine with no streaming exec refuses.
+    public func runMaintenance(
+        _ handle: VMMaintenanceHandle, command: String, workdir: String?, env: [String: String],
+        stdin: @escaping @Sendable () -> Data, stdinTimeout: TimeInterval
+    ) async throws -> (exitCode: Int32, stdout: String, stderr: String, stdinDelivered: Bool) {
+        throw VMMaintenanceError.unsupported("streaming stdin into \"\(handle.label)\"")
+    }
 }

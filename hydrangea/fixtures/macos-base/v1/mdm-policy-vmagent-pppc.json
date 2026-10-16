@@ -1,0 +1,19 @@
+{
+  "grants" : [
+    {
+      "authorization" : "Allow",
+      "codeRequirement" : "identifier \"golden.agent\" and anchor apple generic",
+      "identifier" : "xyz.blakeslee.nucleic.vmagent",
+      "identifierType" : "bundleID",
+      "service" : "SystemPolicyAllFiles"
+    },
+    {
+      "authorization" : "Allow",
+      "codeRequirement" : "identifier \"golden.agent\" and anchor apple generic",
+      "identifier" : "xyz.blakeslee.nucleic.vmagent",
+      "identifierType" : "bundleID",
+      "service" : "SystemPolicyNetworkVolumes"
+    }
+  ],
+  "payloadIdentifier" : "xyz.blakeslee.nucleic.pppc.vmagent"
+}

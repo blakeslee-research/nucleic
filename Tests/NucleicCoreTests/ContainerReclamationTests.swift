@@ -13,7 +13,8 @@ import Testing
     private static func spec(_ name: String) -> ContainerSpec {
         ContainerSpec(
             name: name, image: "test", mounts: [], workdir: "/work", env: [:],
-            idleTimeout: 3_600, agentHomeStaging: "/staging", agentHomeWritable: "/home")
+            idleTimeout: 3_600, agentHomeStaging: "/staging", agentHomeWritable: "/home",
+            role: WorkspaceNaming.nucleic.containerRole(ofLogicalName: name))
     }
 
     /// Start `name` and immediately end its turn, leaving it idle-but-known — the state a scratch
@@ -28,7 +29,7 @@ import Testing
     /// those, so they're where the gigabytes are.
     @Test func teardownRemovesTheChatsScratchBoxes() async throws {
         let engine = ReclamationTestEngine()
-        let manager = ContainerManager(engine: engine)
+        let manager = NucleicWorkspaceHost().containerManager(adapting: engine)
         let sandbox = ContainerManager.containerName(for: Self.liveSession)
         let scratchA = ContainerManager.agentContainerPrefix(for: Self.liveSession) + "build"
         let scratchB = ContainerManager.agentContainerPrefix(for: Self.liveSession) + "test"
@@ -46,7 +47,7 @@ import Testing
     /// A live chat's are kept — until they've been quiet longer than the scratch retention.
     @Test func reclaimDropsDeadChatsScratchBoxesAndKeepsFreshOnes() async throws {
         let engine = ReclamationTestEngine()
-        let manager = ContainerManager(engine: engine)
+        let manager = NucleicWorkspaceHost().containerManager(adapting: engine)
         let liveScratch = ContainerManager.agentContainerPrefix(for: Self.liveSession) + "build"
         let deadScratch = ContainerManager.agentContainerPrefix(for: Self.deadSession) + "build"
         try await Self.warm(manager, liveScratch)
@@ -66,7 +67,7 @@ import Testing
     /// the ones whose chat is gone, which is residue rather than a retention decision.
     @Test func nilScratchRetentionKeepsLiveChatsBoxes() async throws {
         let engine = ReclamationTestEngine()
-        let manager = ContainerManager(engine: engine)
+        let manager = NucleicWorkspaceHost().containerManager(adapting: engine)
         let liveScratch = ContainerManager.agentContainerPrefix(for: Self.liveSession) + "build"
         let deadScratch = ContainerManager.agentContainerPrefix(for: Self.deadSession) + "build"
         try await Self.warm(manager, liveScratch)
@@ -83,7 +84,7 @@ import Testing
     /// `nucleic_monitor` container hold must not regress into "your build box vanished mid-watch".
     @Test func pinnedScratchBoxSurvivesTheIdleSweep() async throws {
         let engine = ReclamationTestEngine()
-        let manager = ContainerManager(engine: engine)
+        let manager = NucleicWorkspaceHost().containerManager(adapting: engine)
         let scratch = ContainerManager.agentContainerPrefix(for: Self.liveSession) + "build"
         try await Self.warm(manager, ContainerManager.containerName(for: Self.liveSession))
         try await Self.warm(manager, scratch)
@@ -103,7 +104,7 @@ import Testing
     /// from under whatever control chats are using it — and carry the kept chats' scratch prefixes.
     @Test func reclaimKeepListCoversSandboxesSharedBoxesAndPrefixes() async throws {
         let engine = ReclamationTestEngine()
-        let manager = ContainerManager(engine: engine)
+        let manager = NucleicWorkspaceHost().containerManager(adapting: engine)
 
         await manager.reclaimIdleClones(
             keepSessions: [Self.liveSession], scratchIdleRetention: nil)
@@ -123,7 +124,7 @@ import Testing
     /// engine's own live-container braces.
     @Test func busyContainerIsKeptEvenWhenItsChatIsNotWorthKeeping() async throws {
         let engine = ReclamationTestEngine()
-        let manager = ContainerManager(engine: engine)
+        let manager = NucleicWorkspaceHost().containerManager(adapting: engine)
         let sandbox = ContainerManager.containerName(for: Self.deadSession)
         _ = try await manager.ensureRunning(Self.spec(sandbox))  // no `finished` — still busy
 

@@ -128,18 +128,21 @@ public actor MacVMManager {
     /// The workspace policy, read at each decision (the Done reap grace, the fallback idle timeout),
     /// because the app's settings are read live.
     private let policy: @Sendable () -> WorkspacePolicy
-    /// The host's VM decisions. When present, its eviction ranking is installed on the engine before
-    /// the first boot or resume; the app passes none and wires ``setEvictionPolicy(_:)`` itself.
-    private let delegate: (any VMWorkspaceHostDelegate)?
+    /// The host's decisions, shared with its container manager (C1 D5). Once it says its eviction
+    /// ranking is in force (``WorkspaceHostDelegate/ranksEvictableVMs``), the ranking is installed on
+    /// the engine before the next boot or resume. Internal so the app's host can reach its own
+    /// delegate through the manager (NucleicWorkspaceHost.swift).
+    let delegate: (any WorkspaceHostDelegate)?
     private var delegateRankerInstalled = false
 
     /// The manager over `engine`, with every name from `naming`, every policy value from `policy` and
     /// the host's decisions from `delegate` (C1 D3, hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md
-    /// §2.3). The app's `init(engine:)` lives in `MacVMManager+Product.swift`.
+    /// §2.3). The app builds it through `NucleicWorkspaceHost`; the `init(engine:)` shim lives in
+    /// `MacVMManager+Product.swift`.
     public init(
         engine: MacVMEngine, naming: WorkspaceNaming,
         policy: @escaping @Sendable () -> WorkspacePolicy,
-        delegate: (any VMWorkspaceHostDelegate)? = nil
+        delegate: (any WorkspaceHostDelegate)? = nil
     ) {
         self.engine = engine
         self.naming = naming
@@ -157,11 +160,12 @@ public actor MacVMManager {
         [naming.vm(for: session, os: .macOS), naming.vm(for: session, os: .linux)]
     }
 
-    /// Hand the delegate's eviction ranking to the engine once, before anything can need a slot.
-    /// Synchronous (no suspension point) when there is no delegate or it is already installed, so
-    /// the app's path is unchanged.
+    /// Hand the delegate's eviction ranking to the engine once it is in force, before anything can
+    /// need a slot. Synchronous (no suspension point) when there is no delegate, its ranking is not
+    /// in force yet (the app binds it at hydration; until then a boot at the ceiling fails at once,
+    /// as it always did before the ranking was wired), or it is already installed.
     private func installDelegateRankerIfNeeded() async {
-        guard let delegate, !delegateRankerInstalled else { return }
+        guard let delegate, !delegateRankerInstalled, delegate.ranksEvictableVMs else { return }
         delegateRankerInstalled = true
         await engine.setEvictionRanker { names in await delegate.rankEvictableVMs(names) }
     }
@@ -706,6 +710,11 @@ public actor MacVMManager {
     /// session queues only when every slot is a busy chat. The `AppStore` supplies it (it alone knows
     /// chat state). Without it, the engine keeps the old hard throw-on-full behavior. See
     /// ``MacVMEngine/ensureRunning(_:)``.
+    ///
+    /// Superseded in C1 D5: the ranking is the host delegate's
+    /// (``WorkspaceHostDelegate/rankEvictableVMs(_:)``), which the app binds through
+    /// `NucleicWorkspaceHostDelegate.bindEvictionRanking(_:)`.
+    @available(*, deprecated, message: "Pass a WorkspaceHostDelegate that ranks evictable VMs (C1 D5)")
     public func setEvictionPolicy(_ ranker: @escaping @Sendable ([String]) async -> [String]) async {
         await engine.setEvictionRanker(ranker)
     }

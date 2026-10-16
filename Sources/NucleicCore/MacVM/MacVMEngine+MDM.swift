@@ -33,14 +33,16 @@ private enum MDMGuestTarget: Sendable {
 
 // Host-side orchestration for the Nucleic MDM plane (docs/MACOS_VM_MDM.md §4). These are the reusable
 // building blocks the provisioning flow (Mode A) and the live-clone push path (Mode B) call. The MDM
-// *protocol* server, CA, and artifact generation live in the `NucleicMDM` module; this file wires them
-// to a running guest via the existing vsock exec transport (registered clone or direct maintenance
-// instance), and the `MacVMSurfaceHost` for GUI approval. Everything here is Darwin-only in
-// effect (it drives `NucleicMDMServer`, which is `#if canImport(Network)`).
+// *protocol* server, CA, and artifact generation live in the SDK's `HydrangeaWorkspacesMDM` module
+// (re-exported by the app's `NucleicMDM` shim); this file wires them to a running guest via the
+// existing vsock exec transport (registered clone or direct maintenance instance), and the
+// `MacVMSurfaceHost` for GUI approval. Every product string it hands the module comes from
+// ``MacVMEngine/baseImageBranding``, passed explicitly (C1 M2). Everything here is Darwin-only in
+// effect (it drives `MDMServer`, which is `#if canImport(Network)`).
 //
 // NOT unit-testable without a live guest — the guest-side enroll, the UAMDM GUI approval, and the
 // no-APNs drain are the P0 hardware spike (§8). The pieces they compose (CA, PKCS#12, the protocol
-// server + queue) ARE covered by `NucleicMDMTests`.
+// server + queue) ARE covered by the SDK's `HydrangeaWorkspacesMDMTests`.
 extension MacVMEngine {
     /// Outcome of an enrollment or push attempt, with a captured log for the provisioning STATUS line
     /// and the settings panel.
@@ -295,12 +297,16 @@ extension MacVMEngine {
         let keyword: String
 
         static let enrollment = ProfileTarget(
-            displayName: "Nucleic MDM Enrollment", keyword: "Enrollment")
+            displayName: MacVMEngine.baseImageBranding.payloadDisplayNames.profile,
+            keyword: "Enrollment")
     }
 
+    /// `branding` names the enrollment context the review sheet is recognized in: its management
+    /// payload's display name, or "Device Management" next to its organization.
     static func uamdmApprovalAction(
         in lines: [(text: String, box: CGRect)],
-        profile: ProfileTarget = .enrollment
+        profile: ProfileTarget = .enrollment,
+        branding: MacOSBaseImageBranding = MacVMEngine.baseImageBranding
     ) -> UAMDMApprovalAction {
         let normalized = lines.map {
             (text: $0.text.trimmingCharacters(in: .whitespacesAndNewlines), box: $0.box)
@@ -371,9 +377,9 @@ extension MacVMEngine {
         // variants need no entries of their own: `ocrFold` drops trailing punctuation, so an ellipsis
         // (however Vision renders it) folds onto the bare label.
         let enrollmentContext = contains(profile.keyword)
-            || contains("Nucleic Device Management")
+            || contains(branding.payloadDisplayNames.management)
             || contains("install this device profile")
-            || (contains("Device Management") && contains("Nucleic"))
+            || (contains("Device Management") && contains(branding.organization))
         if enrollmentContext,
            let install = lowest(labelled("Enroll") + labelled("Install"))
         {
@@ -601,9 +607,10 @@ extension MacVMEngine {
     /// unsupported state file is fatal: replacing it would orphan the enrollment baked into the VM.
     func loadOrCreateMDMController(for bundle: MacVMBundle) throws -> MDMServerController {
         if FileManager.default.fileExists(atPath: bundle.mdmStateURL.path) {
-            return try MDMServerController.loadPersistedState(from: bundle.mdmStateURL)
+            return try MDMServerController.loadPersistedState(
+                from: bundle.mdmStateURL, branding: Self.baseImageBranding)
         }
-        let controller = try MDMServerController.makeFresh()
+        let controller = try MDMServerController.makeFresh(branding: Self.baseImageBranding)
         try controller.writePersistedState(to: bundle.mdmStateURL)
         return controller
     }
@@ -695,7 +702,7 @@ extension MacVMEngine {
         // deliberately never enter the ordinary session registry.
         let scriptGuestPath =
             Self.guestSharePath(os: .macOS, name: Self.provisionShareName)
-            + "/\(MDMServerController.Artifact.enrollScript)"
+            + "/\(controller.artifactFileNames.enrollScript)"
         // Run the enroll script as the console (agent) user, NOT under `sudo bash`: `open` must
         // register the profile for the console user's System Settings, and its privileged steps
         // self-elevate via passwordless sudo (see MDMServerController.enrollScript).
@@ -1018,9 +1025,9 @@ extension MacVMEngine {
         // reported alongside the verdict now so "installed but untrusted" is legible at a glance.
         let caPath = Self.shQuote(
             Self.guestSharePath(os: .macOS, name: Self.provisionShareName)
-                + "/\(MDMServerController.Artifact.caCert)")
+                + "/\(controller.artifactFileNames.caCertificate)")
         let command = """
-            N=$(/usr/bin/security find-certificate -a -c \(Self.shQuote("Nucleic MDM Root CA")) \
+            N=$(/usr/bin/security find-certificate -a -c \(Self.shQuote(controller.branding.rootCACommonName)) \
               /Library/Keychains/System.keychain 2>/dev/null | /usr/bin/grep -c 'labl' || true)
             SSL=no; /usr/bin/security verify-cert -c \(caPath) -p ssl >/dev/null 2>&1 && SSL=yes
             BASIC=no; /usr/bin/security verify-cert -c \(caPath) -p basic >/dev/null 2>&1 && BASIC=yes
@@ -1354,8 +1361,8 @@ extension MacVMEngine {
         recorder: MDMDiagnosticsRecorder?
     ) async throws {
         let share = Self.guestSharePath(os: .macOS, name: Self.provisionShareName)
-        let caPath = Self.shQuote("\(share)/\(MDMServerController.Artifact.caCert)")
-        let profilePath = Self.shQuote("\(share)/\(MDMServerController.Artifact.profile)")
+        let caPath = Self.shQuote("\(share)/\(controller.artifactFileNames.caCertificate)")
+        let profilePath = Self.shQuote("\(share)/\(controller.artifactFileNames.enrollmentProfile)")
         let checkIn = Self.shQuote(controller.config.checkInURL)
         let command = """
             SSL=0; PROF=0; TLS=0; REACH=0

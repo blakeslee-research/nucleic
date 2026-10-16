@@ -1,6 +1,7 @@
 // Nucleic's values for the VM policy actor and the generic VM engine (C1 D3,
 // hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md §2.3): the session VM names, the settings-backed
-// construction, the storage root, the App Nap reason and the logger. MacVMManager.swift and the
+// construction shims (over `NucleicWorkspaceHost`, D5), the storage root, the App Nap reason and the
+// logger. MacVMManager.swift and the
 // generic half of MacVMEngine.swift read none of these directly — they take a `WorkspaceNaming`, a
 // policy, a delegate and an engine configuration — so moving them into the SDK (D4) is a rename, and
 // this file stays in the app. The base-image pipeline's product inputs are M2's.
@@ -19,11 +20,14 @@ import os
 let macvmLog = Logger(subsystem: "com.nucleic", category: "macvm")
 
 extension MacVMEngine.Configuration {
-    /// The app's engine configuration: clones under `storageRoot`, the settings-backed policy and
-    /// guest account (both read live), and the App Nap reason the app has always used.
-    public static func nucleic(storageRoot: URL) -> MacVMEngine.Configuration {
+    /// The app's engine configuration: clones under `storageRoot`, the host's settings-backed policy
+    /// (C1 D5; the same ``MacVMSettings/workspacePolicy()`` as before) and the guest account (both
+    /// read live), and the App Nap reason the app has always used.
+    public static func nucleic(
+        storageRoot: URL, host: NucleicWorkspaceHost = NucleicWorkspaceHost()
+    ) -> MacVMEngine.Configuration {
         MacVMEngine.Configuration(
-            storageRoot: storageRoot, policy: { MacVMSettings.workspacePolicy() },
+            storageRoot: storageRoot, policy: host.policyProvider,
             guestCredentials: { MacVMSettings.guestCredentials() },
             activityReason: "Nucleic macOS VM running")
     }
@@ -47,10 +51,15 @@ extension MacVMEngine {
 }
 
 extension MacVMManager {
-    /// The app's manager: Nucleic's naming and the settings-backed policy, read live. No delegate:
-    /// `AppStore` wires the eviction ranking with ``setEvictionPolicy(_:)`` once it exists.
+    /// The app's manager built by a fresh ``NucleicWorkspaceHost`` (C1 D5): Nucleic's naming, the
+    /// settings-backed policy read live, and a host delegate on which `AppStore` binds the eviction
+    /// ranking once it exists (``workspaceHostDelegate``). For call sites that build no host
+    /// themselves (tests, `macvm-spike`); the app, headless and hostd build through their host.
     public init(engine: MacVMEngine = MacVMEngine()) {
-        self.init(engine: engine, naming: .nucleic, policy: { MacVMSettings.workspacePolicy() })
+        let host = NucleicWorkspaceHost()
+        self.init(
+            engine: engine, naming: host.naming, policy: host.policyProvider,
+            delegate: host.hostDelegate)
     }
 
     // MARK: - Names (app shims over `WorkspaceNaming.nucleic`)

@@ -1,6 +1,6 @@
 // Nucleic's values for the container policy actor (C1 W4, hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md
-// §2.2): the build channel, every container name, the Control panel labels, the settings-backed
-// construction, and the product-only maintenance actions. ContainerManager.swift reads none of these
+// §2.2): the build channel, every container name, the Control panel labels, the construction shims
+// over `NucleicWorkspaceHost` (D5), and the product-only maintenance actions. ContainerManager.swift reads none of these
 // directly — it takes a `WorkspaceNaming`, a policy, a delegate and a provisioner — so moving it into
 // the SDK (W5) is a rename, and this file stays in the app.
 //
@@ -16,33 +16,24 @@ import os
 let containerHealthLog = Logger(subsystem: "com.nucleic", category: "container.health")
 
 // `WorkspaceNaming.nucleic` is in ContainerSpecBuilders.swift, which every platform compiles (the
-// legacy spec builder derives a spec's role from it).
-
-/// The app's host delegate for the container manager: a permanently removed shared control
-/// container releases its container-scoped approval server and control socket.
-struct SharedContainerRemovalDelegate: WorkspaceHostDelegate {
-    let onRemoved: @Sendable (String) async -> Void
-
-    func sharedWorkspaceRemoved(_ logicalName: String) async { await onRemoved(logicalName) }
-}
+// legacy spec builder derives a spec's role from it). The host delegate, the spawn-timeout source
+// and the construction proper are `NucleicWorkspaceHost`'s (NucleicWorkspaceHost.swift, C1 D5).
 
 extension ContainerManager {
     #if canImport(Containerization)
-    /// The app's manager: Nucleic's naming, the settings-backed policy (read live), and the app's
-    /// provisioner. `onSharedContainerRemoved` is invoked with a shared control container's
+    /// The app's manager built by a fresh ``NucleicWorkspaceHost`` (C1 D5), for call sites that
+    /// build no host themselves (tests and the fakes they drive); the app, headless and hostd build
+    /// through their host. `onSharedContainerRemoved` is invoked with a shared control container's
     /// **logical** name the moment that container is *permanently* removed, so the owner can
-    /// release the container-scoped approval server and its control socket.
+    /// release the container-scoped approval server and its control socket. An engine that is not
+    /// yet an SDK engine is adapted (``NucleicWorkspaceHost/containerManager(adapting:)``).
     public init(
         engine: any SandboxEngine = ContainerEngine(),
         onSharedContainerRemoved: (@Sendable (String) async -> Void)? = nil
     ) {
         self.init(
-            engine: Self.workspaceEngine(engine), naming: .nucleic,
-            policy: { ContainerServiceSettings.workspacePolicy() },
-            delegate: onSharedContainerRemoved.map { SharedContainerRemovalDelegate(onRemoved: $0) },
-            provisioner: NucleicWorkspaceProvisioner(),
-            gate: (engine as? ContainerEngine).map { NucleicKernelGateAttachment(engine: $0) },
-            spawnTimeouts: NucleicSpawnTimeoutSource())
+            engine: Self.workspaceEngine(engine),
+            host: NucleicWorkspaceHost(onSharedWorkspaceRemoved: onSharedContainerRemoved))
     }
     #else
     // Windows has no defaultable engine yet: hostd injects the wslc broker engine explicitly
@@ -52,13 +43,20 @@ extension ContainerManager {
         onSharedContainerRemoved: (@Sendable (String) async -> Void)? = nil
     ) {
         self.init(
-            engine: Self.workspaceEngine(engine), naming: .nucleic,
-            policy: { ContainerServiceSettings.workspacePolicy() },
-            delegate: onSharedContainerRemoved.map { SharedContainerRemovalDelegate(onRemoved: $0) },
-            provisioner: NucleicWorkspaceProvisioner(),
-            spawnTimeouts: NucleicSpawnTimeoutSource())
+            engine: Self.workspaceEngine(engine),
+            host: NucleicWorkspaceHost(onSharedWorkspaceRemoved: onSharedContainerRemoved))
     }
     #endif
+
+    /// The manager over `engine`, with every port from `host` (C1 D5): its naming, live policy,
+    /// delegate, provisioner, gate and spawn timeouts. ``NucleicWorkspaceHost/containerManager(engine:)``
+    /// is the public spelling.
+    init(engine: any ContainerWorkspaceEngine, host: NucleicWorkspaceHost) {
+        self.init(
+            engine: engine, naming: host.naming, policy: host.policyProvider,
+            delegate: host.hostDelegate, provisioner: host.provisioner,
+            gate: host.gateAttachment(for: engine), spawnTimeouts: host.spawnTimeouts)
+    }
 
     /// The SDK engine the manager drives for an app `SandboxEngine`: the Apple-containerization engine
     /// conforms natively; any other (the wslc broker engine, test fakes) is adapted.
@@ -316,30 +314,13 @@ struct NucleicKernelGateAttachment: ContainerGateAttachment {
 }
 #endif
 
-/// The spawn watchdog's phase timeouts (``SpawnAttemptPhaseTimeoutEvents``), as the manager's
-/// quorum evidence.
-struct NucleicSpawnTimeoutSource: ContainerSpawnTimeoutSource {
-    func spawnTimeouts() async -> AsyncStream<ContainerSpawnTimeoutEvent> {
-        let events = await SpawnAttemptPhaseTimeoutEvents.shared.stream()
-        let (stream, continuation) = AsyncStream<ContainerSpawnTimeoutEvent>.makeStream(
-            bufferingPolicy: .bufferingNewest(64))
-        let relay = Task {
-            for await event in events {
-                continuation.yield(
-                    ContainerSpawnTimeoutEvent(
-                        attemptID: event.attemptID, containerName: event.containerName,
-                        generation: event.generation, phase: event.phase.rawValue,
-                        occurredAt: event.occurredAt))
-            }
-            continuation.finish()
-        }
-        continuation.onTermination = { _ in relay.cancel() }
-        return stream
-    }
-}
+// `NucleicSpawnTimeoutSource` (the spawn watchdog's timeouts as quorum evidence) moved to
+// NucleicWorkspaceHost.swift with the host that supplies it (D5).
 
 /// An app `SandboxEngine` that is not itself a `ContainerWorkspaceEngine` (the Windows wslc broker
 /// engine, the test fakes), seen through the SDK protocol the manager drives. Every call forwards;
+/// it remains only until those engines conform themselves (N1 for wslc, the fake migration for the
+/// tests); the Apple-containerization engine never goes through it (C1 D5).
 /// the exec's typed attribution goes back into the env conventions the engine reads
 /// (``NucleicExecConventions/sandboxArguments(for:)``).
 struct SandboxEngineWorkspaceAdapter: ContainerWorkspaceEngine {

@@ -12,7 +12,7 @@ struct ContainerNetworkRecoveryTests {
         ContainerServiceSettings.defaults.removeObject(
             forKey: ContainerServiceSettings.serviceDisabledForTestingKey)
         let engine = NetworkRecoveryTestEngine(dnsProbe: .responsive)
-        let manager = ContainerManager(engine: engine)
+        let manager = NucleicWorkspaceHost().containerManager(adapting: engine)
         let database = try GRDBMetadataStore(path: nil)
         let transcripts = FileManager.default.temporaryDirectory
             .appendingPathComponent("nucleic-prefetch-test-\(UUID().uuidString)")
@@ -36,7 +36,7 @@ struct ContainerNetworkRecoveryTests {
 
     @Test func waitsForEveryActiveContainerBeforeResettingSharedNetwork() async throws {
         let engine = NetworkRecoveryTestEngine(dnsProbe: .lookupFailed("EAI_AGAIN"))
-        let manager = ContainerManager(engine: engine)
+        let manager = NucleicWorkspaceHost().containerManager(adapting: engine)
         let first = Self.spec("network-first")
         let second = Self.spec("network-second")
         _ = try await manager.ensureRunning(first)
@@ -63,7 +63,7 @@ struct ContainerNetworkRecoveryTests {
 
     @Test func responsiveReprobeCancelsNetworkReset() async throws {
         let engine = NetworkRecoveryTestEngine(dnsProbe: .responsive)
-        let manager = ContainerManager(engine: engine)
+        let manager = NucleicWorkspaceHost().containerManager(adapting: engine)
         let spec = Self.spec("network-healed")
         _ = try await manager.ensureRunning(spec)
         await manager.finished(name: spec.name)
@@ -78,7 +78,7 @@ struct ContainerNetworkRecoveryTests {
 
     @Test func materializedInventoryIncludesSessionAndScratchContainers() async throws {
         let engine = NetworkRecoveryTestEngine(dnsProbe: .responsive)
-        let manager = ContainerManager(engine: engine)
+        let manager = NucleicWorkspaceHost().containerManager(adapting: engine)
         let session = Self.spec("nucleic-session")
         let worker = Self.spec("nucleic-worker")
         let scratch = Self.spec("nucleic-scr-deadbeef-build")
@@ -98,7 +98,7 @@ struct ContainerNetworkRecoveryTests {
     /// idle timer and was stopped mid-wait — taking the build being watched with it.
     @Test func backgroundWaitPinCoversScratchContainersNotJustTheSandbox() async throws {
         let engine = NetworkRecoveryTestEngine(dnsProbe: .responsive)
-        let manager = ContainerManager(engine: engine)
+        let manager = NucleicWorkspaceHost().containerManager(adapting: engine)
         let session = SessionID(rawValue: "DEADBEEF-1111-2222-3333-444444444444")
         let sandbox = Self.spec(ContainerManager.containerName(for: session), idleTimeout: 0.1)
         let scratch = Self.spec(
@@ -131,7 +131,7 @@ struct ContainerNetworkRecoveryTests {
     /// name never idle-stops again.
     @Test func agentStopAndRemoveClearTheBackgroundWaitPin() async throws {
         let engine = NetworkRecoveryTestEngine(dnsProbe: .responsive)
-        let manager = ContainerManager(engine: engine)
+        let manager = NucleicWorkspaceHost().containerManager(adapting: engine)
         let session = SessionID(rawValue: "FEEDFACE-1111-2222-3333-444444444444")
         let prefix = ContainerManager.agentContainerPrefix(for: session)
         let stopped = Self.spec(prefix + "stopped", idleTimeout: 0.1)
@@ -164,7 +164,8 @@ struct ContainerNetworkRecoveryTests {
     private static func spec(_ name: String, idleTimeout: TimeInterval = 60) -> ContainerSpec {
         ContainerSpec(
             name: name, image: "test", mounts: [], workdir: "/work", env: [:],
-            idleTimeout: idleTimeout, agentHomeStaging: "/staging", agentHomeWritable: "/home")
+            idleTimeout: idleTimeout, agentHomeStaging: "/staging", agentHomeWritable: "/home",
+            role: WorkspaceNaming.nucleic.containerRole(ofLogicalName: name))
     }
 }
 

@@ -86,10 +86,9 @@ public struct ContainerSpec: Sendable, Equatable {
     /// §1.4, §2.2). Read by the host's `WorkspaceProvisioner`; engines never interpret them.
     public let extensions: WorkspaceExtensions
 
-    // The guest-ABI statics `controlSocketGuestPath`, `controlBridgePort`, `proxySocketGuestPath`
-    // and `proxyBridgePort` stay in HydrangeaRuntime as an extension until a later slice replaces
-    // their last readers with `WorkspaceGuestContract` values (C1 plan §1.4, §1.8): their bytes are
-    // the embedding product's guest contract, not SDK vocabulary.
+    // The guest side of a relayed socket (its in-guest path and bridge port) is the host's
+    // `WorkspaceGuestContract`, never a static here (C1 plan §1.4, §1.8; the last statics were
+    // retired in D5): those bytes are the embedding product's image ABI, not SDK vocabulary.
 
     /// The uid the hydrangeaOS agent image bakes for its `agent` user (HYDRANGEAOS.md §6.1) — chosen to equal
     /// `getuid()` on a default single-user Mac, the value the host passes as `runAsUID`,

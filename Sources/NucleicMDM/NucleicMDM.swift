@@ -1,8 +1,7 @@
 // The app's MDM module is now the SDK's `HydrangeaWorkspacesMDM` (hydrangea/docs/
-// HYDRANGEA_WORKSPACES_C1_PLAN.md §2.3, slice M1). This shim re-exports it, holds Nucleic's branding,
-// and keeps the pre-move entry points — the ones that defaulted to Nucleic's strings — so the app's
-// MDM glue (`MacVMEngine+MDM` and friends) and `mdm-spike` compile unchanged until M2 passes the
-// branding explicitly. Removed in X1.
+// HYDRANGEA_WORKSPACES_C1_PLAN.md §2.3, slice M1). This shim re-exports it and holds Nucleic's
+// branding; since M2 every caller passes that branding explicitly, so no pre-move entry point is
+// left here. Removed in X1, when the constant moves beside the app's base-image host port.
 @_exported import HydrangeaWorkspacesMDM
 import Foundation
 import HydrangeaWorkspaces
@@ -40,47 +39,4 @@ extension MacOSBaseImageBranding {
             + "Console user,",
         packageInstallerHeader:
             "# Nucleic common-package installer (generated from Settings → Common packages)")
-}
-
-/// The server's pre-move name.
-public typealias NucleicMDMServer = MDMServer
-
-extension MDMConfiguration {
-    /// A fresh configuration with a random topic, defaulting to Nucleic's branding.
-    public static func generate(
-        serverDNSName: String = MacOSBaseImageBranding.nucleic.mdmServerDNSName,
-        port: Int = MacOSBaseImageBranding.nucleic.mdmPort,
-        organization: String = MacOSBaseImageBranding.nucleic.organization,
-        deviceName: String = MacOSBaseImageBranding.nucleic.deviceName,
-        topicUUID: UUID = UUID()
-    ) -> MDMConfiguration {
-        MDMConfiguration(
-            serverDNSName: serverDNSName, port: port, topic: topic(for: topicUUID),
-            organization: organization, deviceName: deviceName)
-    }
-}
-
-extension MDMServerController {
-    /// Nucleic's staged-artifact file names.
-    public enum Artifact {
-        public static let caCert = MacOSBaseImageBranding.nucleic.artifactFileNames.caCertificate
-        public static let profile =
-            MacOSBaseImageBranding.nucleic.artifactFileNames.enrollmentProfile
-        public static let enrollScript =
-            MacOSBaseImageBranding.nucleic.artifactFileNames.enrollScript
-    }
-
-    /// A controller with a fresh CA and identity under Nucleic's branding.
-    public static func makeFresh(
-        config: MDMConfiguration = .generate(), now: Date = Date()
-    ) throws -> MDMServerController {
-        try makeFresh(branding: .nucleic, config: config, now: now)
-    }
-
-    /// Restore a base's persisted controller under Nucleic's branding.
-    public static func loadPersistedState(
-        from url: URL, queue: MDMCommandQueue = MDMCommandQueue()
-    ) throws -> MDMServerController {
-        try loadPersistedState(from: url, branding: .nucleic, queue: queue)
-    }
 }

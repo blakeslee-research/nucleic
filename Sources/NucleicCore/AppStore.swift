@@ -4657,8 +4657,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
         // Teach the VM engine which chats' VMs are reclaimable when the concurrent-VM ceiling is hit,
         // so a fan-out of agents evicts a stalest *done* chat's VM (or queues) instead of failing a
-        // boot. Installed before any maintenance/commands can boot a VM (it's an O(1) closure set).
-        await macVMManager?.setEvictionPolicy { [weak self] occupying in
+        // boot. Bound on the manager's workspace-host delegate (C1 D5) before any maintenance/commands
+        // can boot a VM (an O(1) closure set); the manager hands it to the engine before its next boot.
+        macVMManager?.workspaceHostDelegate?.bindEvictionRanking { [weak self] occupying in
             await self?.evictableVMsRanked(among: occupying) ?? []
         }
         // Keep this host's environment profile current on its presence card as VM slots fill

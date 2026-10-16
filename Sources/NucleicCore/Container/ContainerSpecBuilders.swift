@@ -32,12 +32,47 @@ public enum InstallCloudflared: WorkspaceExtensionKey {
     public static let defaultValue = false
 }
 
+extension ContainerSpec.RelayedSocket {
+    /// The control socket relay (``WorkspaceGuestContract/controlSocketName``) bound at `hostPath`.
+    public static func control(hostPath: String) -> Self {
+        Self(name: WorkspaceGuestContract.controlSocketName, hostPath: hostPath)
+    }
+
+    /// The token-proxy socket relay (``WorkspaceGuestContract/proxySocketName``) bound at `hostPath`.
+    public static func proxy(hostPath: String) -> Self {
+        Self(name: WorkspaceGuestContract.proxySocketName, hostPath: hostPath)
+    }
+}
+
+extension WorkspaceExtensions {
+    /// Nucleic's provisioning flags as a spec's extensions (``InstallGitInterceptor``,
+    /// ``InstallCloudflared``); a flag left off is not stored.
+    public static func nucleic(
+        installGitInterceptor: Bool = false, installCloudflared: Bool = false
+    ) -> WorkspaceExtensions {
+        var extensions = WorkspaceExtensions()
+        extensions[InstallGitInterceptor.self] = installGitInterceptor
+        extensions[InstallCloudflared.self] = installCloudflared
+        return extensions
+    }
+}
+
 extension ContainerSpec {
     /// Nucleic's legacy spec builder: today's fields, mapped onto the reshaped spec. The two socket
     /// paths become the `control` and `proxy` relays of ``WorkspaceGuestContract`` (each only when
     /// set), the two flags become ``InstallGitInterceptor`` and ``InstallCloudflared``, and the role
     /// is what ``WorkspaceNaming/nucleic`` says `name` is (shared control, scratch, or a session's
-    /// own). Every app builder calls this today; its signature is frozen while they do.
+    /// own).
+    ///
+    /// Deprecated in C1 D5: every app builder now calls the SDK initializer with `role`,
+    /// `relayedSockets` (``RelayedSocket/control(hostPath:)``, ``RelayedSocket/proxy(hostPath:)``)
+    /// and `extensions` (``WorkspaceExtensions/nucleic(installGitInterceptor:installCloudflared:)``)
+    /// stated. The signature stays frozen for the readers outside D5's scope that still name a
+    /// legacy label (the naming golden's pin of this mapping, RegisteredToolListGoldenTests); X1
+    /// removes it with them.
+    @available(
+        *, deprecated,
+        message: "Pass role:, relayedSockets: and extensions: to the SDK initializer (C1 D5)")
     public init(
         name: String,
         image: String,
@@ -88,7 +123,7 @@ extension ContainerSpec {
     }
 
     /// Host path of the per-container Claude token proxy socket, when the host relays one (the
-    /// in-guest bridge forwards ``ContainerSpec/proxyBridgePort`` to it).
+    /// in-guest bridge forwards the guest contract's proxy port to it).
     public var proxySocketHostPath: String? {
         relayedSocket(named: WorkspaceGuestContract.proxySocketName)?.hostPath
     }

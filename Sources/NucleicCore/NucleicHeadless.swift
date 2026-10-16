@@ -84,26 +84,26 @@ public enum NucleicHeadless {
         let worktrees = GitWorktreeManager()
         let transcriptsDir = locations.sessions
         let approvalServerRegistry = ApprovalServerRegistry()
-        let onSharedContainerRemoved: @Sendable (String) async -> Void = { name in
+        // Both managers come from one workspace host (C1 D5), as in the app.
+        let workspaceHost = NucleicWorkspaceHost(onSharedWorkspaceRemoved: { name in
             await approvalServerRegistry.teardown(containerName: name)
-        }
+        })
         #if os(Windows)
         guard let sandboxEngine else { throw MissingSandboxEngine() }
-        let containerManager = ContainerManager(
-            engine: sandboxEngine, onSharedContainerRemoved: onSharedContainerRemoved)
+        let containerManager = workspaceHost.containerManager(adapting: sandboxEngine)
         #elseif canImport(Containerization)
-        let containerManager = ContainerManager(
-            engine: sandboxEngine ?? ContainerEngine(storageRoot: locations.containers),
-            onSharedContainerRemoved: onSharedContainerRemoved)
+        let containerManager = sandboxEngine.map { workspaceHost.containerManager(adapting: $0) }
+            ?? workspaceHost.containerManager(
+                engine: workspaceHost.containerEngine(storageRoot: locations.containers))
         #else
         _ = sandboxEngine  // Linux: the stub manager has no engine seam (see doc above)
-        let containerManager = ContainerManager(onSharedContainerRemoved: onSharedContainerRemoved)
+        let containerManager = workspaceHost.containerManager()
         #endif
-        #if canImport(Virtualization)
-        let macVMManager = MacVMManager(
-            engine: MacVMEngine(storageRoot: locations.virtualMachines))
+        #if os(macOS)
+        let macVMManager = workspaceHost.macVMManager(
+            engine: workspaceHost.macVMEngine(storageRoot: locations.virtualMachines))
         #else
-        let macVMManager = MacVMManager()  // Linux/Windows stub has no engine seam
+        let macVMManager = workspaceHost.macVMManager()  // Linux/Windows stub has no engine seam
         #endif
         let conflictCoordinator = ConflictCoordinator()
         // One broker owns the rotating Claude refresh-token lineage for the whole host. The same

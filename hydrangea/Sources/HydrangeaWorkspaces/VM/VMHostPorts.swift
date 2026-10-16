@@ -2,7 +2,8 @@ import Foundation
 
 /// The in-guest account a host's VM images are provisioned with (C1 plan §2.3). A host-supplied
 /// value: the password stays wherever the host keeps it and is handed over only when a pass needs it
-/// (priming `sudo` during a base build, a clean guest shutdown).
+/// (priming `sudo` during a base build, a clean guest shutdown). The macOS base-image port uses the
+/// same value as `MacOSBaseGuestCredentials` (C1 M2).
 public struct VMGuestCredentials: Sendable, Equatable {
     /// The account execs run as inside the guest.
     public var user: String
@@ -15,16 +16,9 @@ public struct VMGuestCredentials: Sendable, Equatable {
     }
 }
 
-/// What a VM manager needs from the product that embeds it, beyond ``WorkspaceHostDelegate``
-/// (C1 plan §2.3). A separate protocol while the container and VM halves land in different slices;
-/// `WorkspaceHost` (D5) folds the two into one delegate.
-public protocol VMWorkspaceHostDelegate: WorkspaceHostDelegate {
-    /// The guests the host would give up to admit a new boot at the concurrent-guest ceiling. Given
-    /// the names currently holding slots, return those whose owning session is finished, stalest
-    /// first; an empty result makes the boot wait on the admission queue. A manager with no VM
-    /// delegate never evicts: a boot at the ceiling fails at once.
-    func rankEvictableVMs(_ occupying: [String]) async -> [String]
-}
+// D3's separate `VMWorkspaceHostDelegate` folded into ``WorkspaceHostDelegate`` in D5: one delegate
+// per host serves both managers, and its `ranksEvictableVMs` says whether the eviction ranking is in
+// force.
 
 extension WorkspacePolicy.Capacity {
     /// The ceiling a `guestOS` boot is held to on its own: its per-OS limit, or the all-guests

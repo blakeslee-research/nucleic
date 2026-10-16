@@ -39,15 +39,17 @@ struct WorkspaceVMPolicyTests {
         #expect(VMGuestCredentials(user: "agent", password: "pw") != VMGuestCredentials(user: "agent"))
     }
 
-    private struct RankingDelegate: VMWorkspaceHostDelegate {
+    private struct RankingDelegate: WorkspaceHostDelegate {
+        var ranksEvictableVMs: Bool { true }
         func rankEvictableVMs(_ occupying: [String]) async -> [String] {
             occupying.filter { $0.hasPrefix("done-") }
         }
     }
 
-    @Test("a VM delegate ranks and inherits the workspace delegate's defaults")
+    @Test("a ranking delegate ranks and inherits the workspace delegate's defaults")
     func vmDelegate() async {
-        let delegate: any VMWorkspaceHostDelegate = RankingDelegate()
+        let delegate: any WorkspaceHostDelegate = RankingDelegate()
+        #expect(delegate.ranksEvictableVMs)
         #expect(await delegate.rankEvictableVMs(["busy-a", "done-b", "done-c"]) == ["done-b", "done-c"])
         await delegate.sharedWorkspaceRemoved("anything")
     }

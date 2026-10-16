@@ -257,9 +257,9 @@ public actor ContainerManager {
     /// (``teardownShared()`` / ``recreateShared()``) — idle-stop / restart deliberately do NOT fire
     /// it, since the state scoped to the container (the app's approval server and control socket)
     /// is meant to survive those; `provisioner` runs its ready steps on every start; `gate` hears
-    /// every start; `spawnTimeouts` feeds the emergency-replacement quorum. The app's
-    /// settings-backed construction, `init(engine:onSharedContainerRemoved:)`, is in
-    /// ContainerManager+Product.swift.
+    /// every start; `spawnTimeouts` feeds the emergency-replacement quorum. The app builds it through
+    /// `NucleicWorkspaceHost.containerManager(engine:)` (C1 D5), which supplies every one of these;
+    /// the `init(engine:onSharedContainerRemoved:)` shim is in ContainerManager+Product.swift.
     public init(
         engine: any ContainerWorkspaceEngine,
         naming: WorkspaceNaming,
