@@ -238,11 +238,11 @@ Runner changes:
 
 - **The prepared workspace image and the pre-spawned backend** (the platform plan's "warm" half
   beyond the lane): not started. They need the backends (A2) and C1's workspace engines.
-- **The Standby Mac picker UI** (A2): the setting exists; there is no UI yet.
+- **The Standby Mac picker UI**: built 2026-10-16, see §8.1. Not run on Darwin.
 - **A `processCrash` drill fault** whose relay socket closes at once, so the corpus covers both
   the ~0.3 s and the ~3.3 s outcomes. It needs an additive fault kind in
   `HydrangeaProtocol/Drills` and the codec fixture.
-- **`automaticFailoverObservations` passing `designatedBackup`** (A2's `AppStore+Evacuation.swift`).
+- **`automaticFailoverObservations` passing `designatedBackup`**: done 2026-10-16, see §8.3.
 - **The F4 follow-up spike**, which would let Claude roll back to a tool-result cut.
 - **Codex rollout location** in the app (lanes carry no Codex native file yet).
 - **B7**: redo or ask after a takeover.
@@ -302,7 +302,7 @@ trace shows it reached the network or wrote outside the worktree; then it asks t
   **Resume without re-running** (`answerResuscitationRedo`). Nothing runs until the user answers.
   A chat that moved on since it asked (its transcript grew, or a turn runs) is not re-run from the
   old checkpoint.
-- Follow-up: a card in the chat itself, rather than in Settings, and on the phone.
+- The card in the chat itself is built (§8.2); the phone is still open.
 
 ### 7.4 Drills
 
@@ -321,10 +321,16 @@ trace shows it reached the network or wrote outside the worktree; then it asks t
 
 ### 7.5 What a real takeover does today
 
-- The standby holds only the owner's **sealed** trace segments: C3's `HydrangeaTraceTail` is not
+- ~~The standby holds only the owner's **sealed** trace segments: C3's `HydrangeaTraceTail` is not
   streamed on the lane yet. An interrupted step's slice is therefore `unknown(openTail)`, and the
-  decision asks (`traceUnavailable`) unless every tool was pure. That is the owner's "never a
-  silent re-run", and the residual window shrinks to B5's cadence once the tail rides the lane.
+  decision asks (`traceUnavailable`) unless every tool was pure.~~ **Closed 2026-10-16
+  (uncommitted; HYDRANGEA_CONVERGENCE_B5_PLAN §11):** the owner streams its open trace tail on the
+  lane (`LaneFrame.traceTail`) and the standby's trace joins it to the sealed segments, so the
+  redo decision reads the interrupted step at `liveThrough(ownerClock)` by its evidence: clean
+  re-runs, a connect asks `networkReach`. `traceUnavailable` now means the tail is genuinely missing
+  (the owner traced nothing or streamed nothing, the standby restarted since) or the owner died
+  with a backlog it had not sent (`openTail`). The residual window is B5's cadence, 50 ms to 1 s.
+  `takeover-redo-clean-tail` drills it: the standby re-runs step 5 with no trace handed to it.
 - The app never calls `noteStepCheckpoint` yet (B5's rolling checkpoints), step boundaries are
   off by default (A4/A5), Claude lanes keep their tip until the F4 follow-up, and Codex lanes
   carry no rollout file in the app. Until those land, a real takeover has no checkpoint and no
@@ -348,7 +354,80 @@ at the repo root.
 
 ### 7.7 Still open for B7
 
-- The trace tail on the lane stream (C3 × B5), without which real takeovers mostly ask.
+- ~~The trace tail on the lane stream (C3 × B5), without which real takeovers mostly ask.~~ Built
+  2026-10-16 (§7.5).
 - B5's rolling checkpoints in `SessionController`, and the A4/A5 flags on.
-- A chat card for the question, and the phone.
+- The question on the phone (the Mac chat card is built, §8.2).
 - Owner: whether git-dir writes count as outside the worktree (C3 open point 5); default asks.
+
+## 8. Operator surfaces: picker, chat card, designated backup (2026-10-16, uncommitted)
+
+The three app-side pieces B6 and B7 left open. Each has a pure, Sendable model in `NucleicCore`
+with Linux tests, and a thin SwiftUI view that has not been compiled or run on Darwin.
+
+### 8.1 The Standby Mac picker
+
+- **Where:** Settings ▸ Hydrangea ▸ Devices ▸ **Standby Mac**, under Peers
+  (`Sources/NucleicApp/StandbyMacPicker.swift`, `StandbyMacPickerSection`, inserted in
+  `SettingsView`). The model is `StandbyPickerModel` (`Sources/NucleicCore/StandbyPickerModel.swift`),
+  fed by `AppStore.standbyPickerModel()` (`AppStore+HydrangeaNode.swift`).
+- **What it shows.** A picker whose default is **Automatic** (no pin) and whose other entries are
+  the Macs that could stand by. Under it, a sentence: under Automatic, who is standing by now and
+  for how many chats (`node.electedStandby(for:)` over `standbySessions()`), or who is next, or
+  that nobody qualifies; with a pin, what the pin means right now. A **Macs that can stand by**
+  list gives each peer a dot and a line: "Always on · holds all 3 projects · standing by for 2
+  chats", or "Not eligible now: is on battery". Projects left out of resuscitation are named
+  below it (per-project opt-out visibility), pointing at the project's own setting, which already
+  has the toggle (`Sheets.swift`).
+- **The facts are the election's hard filters**, read from what the app already holds, with no new
+  presence field: a live non-relay connection (`meshPeers`), a presence card that says it can run
+  agents, not departing, always on or on AC, not strained, and holding at least one project that
+  gets a standby (matched by `ProjectDescriptor.matches`). It does not re-check the lane key
+  (`decryptableProjectKeyGenerations`) or per-session coverage; the election does, per chat.
+- **The pin** is the existing `Configuration.standbyDeviceID`: choosing a Mac calls
+  `AppStore.setHydrangeaStandbyDevice`, Automatic clears it. A pinned Mac that does not qualify, or
+  is not a current peer, stays listed and selectable so the pin can be read and cleared; the note
+  says the election picks another Mac for each chat until it qualifies.
+- The list refreshes every 3 s while the pane is on screen.
+
+### 8.2 The redo-ask card in the chat
+
+- `RedoAskCard` (`Sources/NucleicApp/RedoAskCard.swift`) renders the same `ResuscitationRedoPrompt`
+  that Settings ▸ Remote ▸ Interrupted steps lists, under the transcript note that announced it,
+  with **Re-run** and **Resume without re-running** calling `answerResuscitationRedo`. One
+  insertion in `TranscriptRow.rawEventBody` (a `.note` case, ahead of the plain note) picks the
+  note by `ResuscitationRedoPrompt.announces(noteSeq:icon:)`: the question-mark note within two
+  events of the sequence the prompt recorded. Answering removes the prompt, so the card and the
+  Settings row go together; the Settings section stays.
+- Wording lives on the prompt type (`cardTitle`, `cardBody(previousOwner:)`), in
+  `ChatAttentionAlerts.swift`, and is tested. `AppStore.resuscitationRedoPrompt(for:)` is the
+  accessor.
+- The note's own text still says to choose in Settings ▸ Remote ▸ Interrupted steps; it is written
+  in `AppStore+HydrangeaNode.swift`'s ask branch, outside this change, and reads slightly off
+  beside the card. Reword it when that file is next open.
+
+### 8.3 `designatedBackup` on the monitor's observations
+
+`automaticFailoverObservations` now sets `HydrangeaResuscitationObservation.designatedBackup`
+(`AppStore.designatedBackup(covering:summary:)`, in `AppStore+Evacuation.swift`): the evidence's
+answer when that Mac covers the session (the owner's elected standby, or this Mac's pin when the
+owner names none), else the standby on the owner's last published summary, which the ledger keeps
+after the owner dies. The monitor prefers it over `policy.designatedBackupDeviceID` and ignores a
+name that is not an eligible member, so a standby that has not published coverage yet cannot win
+by being named. Tests: the rule (pure) and the observations from a candidate ledger, with and
+without a standby on the summary.
+
+### 8.4 Validation (2026-10-16)
+
+- **Linux:** `NUCLEIC_CHANNEL=dev swift build --target NucleicCore` in `swift:6.3-noble` (with
+  `libsqlite3-dev`, `--scratch-path` on the container's own disk) builds clean with these edits, no
+  warnings in the touched files. The pure models and their 26 tests (picker, parked edits, redo
+  prompt wording) compile and pass in a scratch package against the Hydrangea package. The
+  store-level tests (`OperatorSurfaceStoreTests`, the `designatedBackup` cases in
+  `HydrangeaResuscitationTests`) and every SwiftUI file were not run: `NucleicCoreTests` and the
+  app are Darwin-only.
+- **Darwin: not run (VMs disabled).** CI must pass, at the repo root: `swift build --build-tests`;
+  the `nucleic-local` build; and
+  `swift test --skip-build --filter 'Standby|Parked|Redo|Resuscitat|Settings|RemoteAccess|TraceViewer'`.
+- **Still open:** a look at the three views on a Mac (Settings pane layout, the card under its
+  note, the sheet), and the phone.

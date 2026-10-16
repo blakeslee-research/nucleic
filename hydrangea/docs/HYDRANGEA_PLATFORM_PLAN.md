@@ -376,7 +376,7 @@ the flags on after a real-CLI Darwin end-to-end.
 | B3 Evacuation E4 | M | landed in the SDK behind `auto` (off by default); inbound refusal by a departing host and the app's "Automatic evacuation" toggle landed 2026-10-13; open: host feeds (shutdown, logout), the Darwin bridge adapter in the app, the cooperative handover verb, hardware and drill-mesh runs |
 | B4 Failover control plane and detection tiers | L | in progress (both tiers pass their drills 2026-10-13; sub-second tier wired live 2026-10-13; open: app activation port, F4 thresholds, native-resume gate) |
 | B5 Live state streaming | L | waves 1–5 landed (uncommitted); L1, app root lanes and rolling checkpoints done; picker, iOS, doc todo |
-| B6 Warm standby | L | in progress (per-session election, second-path confirmation, `.lane` code source and the warm-standby drill landed 2026-10-15, uncommitted; failover stays opt-in; open: pre-spawned backend, workspace image, Standby Mac picker UI, real-hardware run) |
+| B6 Warm standby | L | in progress (per-session election, second-path confirmation, `.lane` code source and the warm-standby drill landed 2026-10-15, uncommitted; failover stays opt-in; Standby Mac picker and monitor `designatedBackup` built 2026-10-16, Darwin not run; open: pre-spawned backend, workspace image, real-hardware run) |
 | B7 Redo policy | M | landed 2026-10-16, uncommitted (pure decision, re-run via A5 / ask via Interrupted steps, redo and `processCrash` drills; Darwin not run; open: trace tail on the lane, rolling checkpoints, chat card) |
 | B8 Phone copy cache | M | blocked (D3 Phase 12) |
 | B9 Drills for B2–B8 | M | todo (continuous) |
@@ -685,6 +685,17 @@ is bounded by the backend resume latency measured in F4.
 - **Open:** pre-spawned backend and prepared workspace image, the Standby Mac picker UI, a
   `processCrash` drill fault, B7's redo policy, and the real-hardware run.
 
+*2026-10-16 (operator surfaces built, uncommitted;
+[HYDRANGEA_WARM_STANDBY_B6_PLAN.md §8](HYDRANGEA_WARM_STANDBY_B6_PLAN.md)).*
+- **Standby Mac picker.** Settings ▸ Hydrangea ▸ Devices ▸ Standby Mac: Automatic by default, the
+  existing `standbyDeviceID` pin as the override, a list of the Macs that could stand by with the
+  election's hard filters as sentences ("Not eligible now: is on battery"), who stands by for how
+  many chats, and the projects left out of resuscitation. Pure `StandbyPickerModel`, tested.
+- **`designatedBackup`.** The app's `automaticFailoverObservations` now passes the elected
+  standby to the monitor (the evidence's covering answer, else the standby on the owner's last
+  summary), closing the gap B6 recorded. B7's ask also has a chat card (§8.2).
+- Darwin: not run (VMs disabled); the models and their tests pass on Linux.
+
 **B7 Redo policy.** Classify the interrupted step from its trace slice (C3): network access or
 writes outside the worktree mean ask; anything else is re-run. Before C3 lands, any step whose tool
 can reach the network is treated as "ask".
@@ -720,9 +731,9 @@ last-resort source. Needs SDK Phase 12 (iOS consuming the SDK) and an iOS `xcode
 
 | Item | Size | Status |
 |---|---|---|
-| C1 Workspace engines into the SDK | XL | in progress (plan APPROVED 2026-10-14; W1 model and W2 word gate landed; W4 and D1 container seams landed; W5/D2 shed and reshape steps built 2026-10-15, uncommitted, SDK leg green, Darwin unverified (VM cap); the manager and engine now name no app type, so the W5/D2 moves are renames; real-container e2e an owner step; D3 VM seams and M1 in progress; 2026-10-16: D5's WorkspaceHost half built, uncommitted, Linux green, Darwin not run (VMs disabled), D5's exec adapter remains; L3 and M2 alongside, see their rows) |
+| C1 Workspace engines into the SDK | XL | in progress (plan APPROVED 2026-10-14; W1 model and W2 word gate landed; W4 and D1 container seams landed; W5/D2 shed and reshape steps built 2026-10-15, uncommitted, SDK leg green, Darwin unverified (VM cap); the manager and engine now name no app type, so the W5/D2 moves are renames; real-container e2e an owner step; D3 VM seams and M1 in progress; 2026-10-16: D5 built in two halves (the WorkspaceHost, then the exec adapter in the new HydrangeaWorkspaceRuntime target), uncommitted, Linux green, Darwin not run (VMs disabled); W3 and D4 in the same wave, L3 and M2 alongside, see their rows) |
 | C2 Kernel gate G3 | M | in progress |
-| C3 Trace model | L | in progress (T1–T3, N1–N6, A1, A2 landed 2026-10-14, N2–N4 committed; A4 viewer built 2026-10-14, awaiting acceptance on a seeded session; G1 vminitd patch #22 built 2026-10-15, unpublished; open: A3 gate roots/credential rules, A5 DNS wiring (waits on the `-nucleic7` publish), A6 broker reads; recording stays off by default, now gated on the viewer's acceptance) |
+| C3 Trace model | L | in progress (T1–T3, N1–N6, A1, A2 landed 2026-10-14, N2–N4 committed; A4 viewer built 2026-10-14, awaiting acceptance on a seeded session; G1 vminitd patch #22 built 2026-10-15, unpublished; trace tail on the lane (B5 × C3) and the remote shell view on the tail built 2026-10-16; open: A3 gate roots/credential rules, A5 DNS wiring (waits on the `-nucleic7` publish), A6 broker reads; recording stays off by default, now gated on the viewer's acceptance) |
 | C4 Coverage of every host type | L | todo |
 | C5 Cross-host workspace leases | L, then XL | blocked (B5 lanes for worktree visibility) |
 | C6 Research: bespoke process checkpoints | research | todo |
@@ -827,6 +838,21 @@ is still to do. Linux: SDK 156 tests green, `NucleicCore` green; Darwin not run 
 CI's root `--build-tests`, `nucleic-local` and the container/VM suites are owed. **L3** and **M2**:
 see their rows.
 
+*2026-10-16 (second wave: D5's exec half, W3 and D4, uncommitted; each slice's results are in its
+row of the C1 plan).* **D5 (exec half).** The new `HydrangeaWorkspaceRuntime` target holds
+`WorkspaceExecAdapter`, the SDK's workspace-exec port over a host's exec providers:
+- `prepare` takes a local `WorkspaceLease`, and the prepared workspace and the run attachment
+  carry its id. The lease is shaped for C5 to wrap.
+- `launch` attributes every exec to the lease's owner, so no env key is read to find the session.
+- The tool-endpoint bind sits behind `WorkspaceEndpointBinder`, so D1 swaps only the binder.
+
+`WorkspacePlacement` gains `.vm`, served by `VMEngineExecProvider` over any `VMWorkspaceEngine`.
+It is exec-only: no tool endpoint until L2/D6 bring a guest-reachable listener. The app's
+`NucleicWorkspaceExec` keeps its signatures and runs on the adapter, with the container manager as
+its provider; the backends are untouched, since moving them onto the port is A2 P6. Linux: SDK 180
+tests in 29 suites green, `NucleicCore` green; Darwin not run (VMs disabled). **W3** and **D4**: see
+their rows.
+
 **C2 Kernel gate G3** ([HYDRANGEAOS_KERNEL_GATE](../../docs/HYDRANGEAOS_KERNEL_GATE.md)). Host
 subscription to `GateEvents`; lock projection from `HydrangeaLockManager.setLockEventHandler` into
 gate rules; fix `ensureKernel` caching (it doesn't key on `ProjectSandbox.kernelImage`). User
@@ -923,6 +949,19 @@ before the exec's first event. The node decodes both: a connect names its host
 `subject.execID` (additive). Linux-only validation: vminitd builds for aarch64-musl, 17 gate and 32
 resolver/binding checks pass under QEMU, and the Trace suites pass. Open: the owner's `-nucleic7`
 publish (needs a brand-neutral tag), then A5 (set `capture`, read the records) and A6.
+
+*2026-10-16 (the trace tail on the lane and the remote shell view on the tail, uncommitted).* The
+owner streams its open trace tail to a session's standby on the existing `laneFrame`
+(`LaneFrame.traceTail`, sealed under the lane key; the tail DTO gained additive `afterSeq` and
+`partial`; no new wire kinds, both corpora and the trace corpus byte-identical), as bounded deltas
+(256 events / 256 KiB, one frame per pump after files and transcript) on the 50 ms tap and 1 s tick.
+The standby's trace joins it to the sealed segments it holds, so its N5 reads report
+`liveThrough(ownerClock)` for a followed session, and replicated segments replace the tail. B7's
+redo decision on a standby therefore reads the interrupted step by its evidence instead of
+`unknown(openTail)`; the drill `takeover-redo-clean-tail` re-runs without asking.
+`ShellViewProducer` reads `node.trace` (live stream plus newest history) while the trace is on and
+this host produces the session, and the ring, byte-identically, otherwise. Darwin is left to CI.
+Open: as before, A3's real-container acceptance, A5, A6, the `-nucleic7` publish.
 
 **C4 Coverage of every host type.**
 - **Linux:** KVM microVMs. Without KVM, offer to install hydrangeaOS as the host OS; otherwise run

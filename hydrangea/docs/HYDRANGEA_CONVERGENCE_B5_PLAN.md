@@ -1665,3 +1665,117 @@ surfaces:
 - **The wired-path decision** (§8, 2026-10-14) is built as the second-path confirmation.
   `promotion-from-lane-subsecond` now promotes about 3.3 s after the crash: the relay keeps the
   dead host's socket, so the 3 s standby debounce decides. Its budget is 4 s.
+
+---
+
+## 10. The parked-edit surface (2026-10-16, uncommitted)
+
+§7 wave 5 held `nucleic.convergence.implicitLocks` back until parked edits had a place to be seen.
+The place now exists in the app; the node does not yet give it the truth, so Retry and Discard stay
+off. What was built, and the node slice that finishes it:
+
+**Built (app, Darwin-only views; pure model in NucleicCore).**
+- `ParkedEditsModel`, `ParkedEdit`, `ParkedEditsProviding` and `ParkedEditsDiskScanner`
+  (`Sources/NucleicCore/ParkedEditsModel.swift`, pure and Sendable, tested on Linux: 26 model tests
+  across the three operator surfaces). The model groups edits by project, newest first, and words
+  each row: path split into name and folder, "set aside 12 min ago", "waiting for the lock" or
+  "held by <Mac>", "asked again 3 s ago", "3 copies kept".
+- `AppStore.parkedEditsProvider()` and `parkedEditProjectNames()`
+  (`AppStore+ProjectConvergence.swift`, read-only). The provider is the disk scanner.
+- **Panel:** `ParkedEditsPanel` (`Sources/NucleicApp/Panels/ParkedEditsPanel.swift`), a sheet
+  opened from **Settings ▸ Hydrangea ▸ Devices ▸ Live sync (experimental) ▸ Parked edits…**. The
+  same section has the **Lock files while I edit them** toggle, which is
+  `nucleic.convergence.implicitLocks`, described as experimental. Turning it on applies from the
+  next edit (`makeImplicitLocks` re-asks the delegate until it answers yes); turning it off fully
+  applies after a relaunch, because the node keeps a namespace's `ImplicitPathLocks` for the life
+  of the service.
+- Retry and Discard are rendered **disabled** with "Available once the node exposes
+  retry/discard", and the footnote says what the list cannot show.
+
+**What the disk view can and cannot say.** The scanner reads
+`<durability>/convergence/parked/<namespace>/<stampMs>/<path>`, the copies `ImplicitPathLocks`
+asks the host to set aside. It gives path, project and the newest park time. It cannot tell a
+parking that is still waiting from one whose lock was granted afterwards, because nothing removes
+an aside copy: an edit that streamed later still appears. It knows neither the lock holder nor the
+retry state. The panel says so rather than guessing.
+
+**Next convergence slice (node API; the trace-tail worker owns these files this wave).**
+1. `ImplicitPathLocks.parkedEdits() -> [ParkedEditState]` with `path`, `since` (first parked, kept
+   across retries), `lastAsked` and `holder` (the device or session the denied `tryAcquire` named;
+   `ImplicitLockOutcome.denied` would carry it).
+2. `HydrangeaNode.parkedEdits() async -> [HydrangeaParkedEdit]` (public), over
+   `HydrangeaNodeLanes`' per-namespace sets (today only the internal `implicitLockStatus(_:)`,
+   whose `parked` is a bare `Set<String>`).
+3. `HydrangeaNode.retryParkedEdits(namespace:) async`: reset `lastRetry` and tick now.
+4. `HydrangeaNode.discardParkedEdit(namespace:path:) async`: drop the path from `parked`, remove
+   its aside copies, and **re-seat** the local file to the lane's version (the shadow's copy), so
+   the discarded edit is not captured again as a fresh change. This is the only verb that loses
+   user work; the app should confirm it, and the aside copy should survive until the re-seat
+   succeeds.
+5. Remove an aside copy when its path is granted and streamed, so a disk view stays honest.
+6. The app then replaces `ParkedEditsDiskScanner` with a provider over (1)–(4) and reports
+   `knowsLockState`, `canRetry` and `canDiscard`; the panel and model need no change.
+
+Also stale after this: §7 wave 5's "Switch … until a status surface for parked edits exists" and
+the "Still open after wave 5" line. The surface exists; the switch stays off by default until the
+node slice above makes the list authoritative.
+
+---
+
+## 11. The lane tail (2026-10-16, uncommitted)
+
+C3 defined `HydrangeaTraceTail` for B5 to carry (HYDRANGEA_TRACE_C3_PLAN §4.3); until now nothing
+carried it, so a standby held only the trace's sealed segments and B7 read the step the owner died
+in as `unknown(openTail)`. The owner now streams its open trace tail to a session's standby on the
+lane. **No new wire message kinds and no ABI change:** both corpora are byte-identical.
+
+**Payload.** `LaneFrame.traceTail: Data?`, one more optional field on the existing `laneFrame`
+(encoded only when set; an older follower ignores the key). It is C3's `HydrangeaTraceTail` as JSON,
+sealed under the lane key at the frame's `keyGeneration` like `sealedOps`
+(`LaneSealer.seal(_:)`/`openTail(_:keyGeneration:)`). The tail DTO gained two additive fields,
+omitted when nil or false: `afterSeq` (the producer seq its events follow with nothing between) and
+`partial` (the producer held more than fitted). The trace corpus does not contain the tail, so the
+trace fixtures are unchanged.
+
+**Owner (`LaneTraceTail`, `LanePublisher.traceTailFrames`, `HydrangeaNodeLanes.pumpTraceTail`).**
+- Standbys only (role `.standby`; a lease or root follower gets none), while this host produces the
+  session's trace (`HydrangeaNodeTrace.laneTail`: nil when the trace is off, the session is not
+  open here, or the producer is superseded).
+- Each pump sends each standby a delta: the events after the last one it was sent, or the whole
+  unsealed tail from its base after an attach, a new generation, or a seal past what it got.
+- It rides the existing cadence: the 50 ms tap (the trace's recorded events now note the tap too,
+  through `HydrangeaNodeTrace.recordedHook`, and the tap watches every session with a standby), the
+  1 s tick, and before every fence. A quiet tail sends a vouch (no events, newer `liveThroughMs`)
+  at most once a second.
+- **Bounded:** at most 256 events and 256 KiB of event lines per frame, and one tail frame per
+  standby per pump, sent after that pump's file ops, native bytes and transcript. A frame that
+  leaves events behind is `partial` and vouches for nothing new.
+
+**Standby (`HydrangeaTraceFollowedTails` in `HydrangeaNodeTrace`).** The lane follower opens the
+frame (a frame it cannot open loses only the tail) and hands it to
+`HydrangeaNodeTrace.receiveFollowedTail(_:projectUUID:)`.
+- A frame that continues what is held appends; one that skips ahead replaces it, unjoined. A tail
+  is **joined** once its base is at or below the newest seq the chain holds for its generation (or
+  it starts the generation), and stays joined while frames continue it.
+- The N5 reads add the tail's events past the chain and, when joined, report
+  `liveThrough(ownerClock)` (`openTail` while the owner's last frame was partial); unjoined or
+  absent, a replica reports `sealedThrough` as before. `liveEvents` yields followed events too.
+- **Replacement:** events a replicated segment holds are dropped from the tail at the next read; a
+  segment from a newer generation (a successor sealed) drops the whole tail.
+- In memory only: 16,384 events per session, 128 sessions. A standby that restarts has no tail
+  until the next frame.
+
+**What it closes.** B7 (HYDRANGEA_WARM_STANDBY_B6_PLAN §7): the redo decision on a standby reads the
+dead owner's tail through the same N5 calls, so a step the tail covered re-runs or asks by its
+evidence; `traceUnavailable` is left for a tail that is genuinely missing (none streamed, the trace
+off on the owner, a standby restart) or partial. The drill `takeover-redo-clean-tail` streams the
+trace on the lane fake mesh and the standby re-runs step 5 without asking.
+
+**Residual.** The window between the last tail frame and the crash (the cadence, 50 ms to 1 s), and
+a backlog the owner had not sent (the decision then asks). A takeover whose new owner already
+produces the session reads `liveThrough(now)` from its own producer; the `gap(ownerChange)` its
+producer opens with keeps the dead owner's step unknown there.
+
+**Tests (Linux).** `LaneTraceTailTests` (7), `HydrangeaNodeLanesTraceTailTests` (3),
+`HydrangeaTraceFollowedTailTests` (8), `HydrangeaRedoTailTests` (4), `HydrangeaTraceTailTests` (3),
+`HydrangeaDrillTakeoverRedoTailTests` (3).

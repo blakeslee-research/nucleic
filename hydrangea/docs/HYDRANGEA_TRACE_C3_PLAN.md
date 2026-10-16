@@ -719,6 +719,11 @@ extension HydrangeaNodeTrace {                       // node.trace
   at or below the query's newest cursor. It yields only for a session this host produces, in the
   order recorded, and ends when the consumer stops iterating. The older one-shot
   `tail(sessionID:) -> HydrangeaTraceTail?` (unsealed events plus `liveThroughMs`) is unchanged.
+  **Update 2026-10-16 (B5 lane tail):** the tail now carries `afterSeq` (the seq its events
+  follow), `laneTail(sessionID:)` is the lane's owner-side source (nil unless producing and not
+  superseded), and `liveEvents` also yields a followed session's tail events as they arrive on the
+  standby. A standby's reads add the owner's tail joined to its chain and report
+  `liveThrough(ownerClock)`; see "With B5" in §4.3.
 - **Cost.** Decoded segments are cached by manifest ID and the merged chain by head manifest ID, so a
   seal costs one segment decode on the next read. The `index.json` sidecar of the original design is
   **not built**: `steps()` and `overview()` fold the cached events, which is cheap enough for a
@@ -728,6 +733,11 @@ extension HydrangeaNodeTrace {                       // node.trace
 - The owner's viewer reads locally.
 - A remote viewer of a live session uses the existing live view (`ShellViewProducer`). The app
   feeds it from `tail` instead of the ring.
+  **As built (2026-10-16):** `ShellViewProducer` reads a `ShellViewSource`. While the trace speaks
+  for the session (recording on, this host producing it, its legacy rows imported) the source is
+  `ShellViewTraceSource` (`liveEvents` first, then the newest 1,000 viewer rows by `query`, rows
+  through `HydrangeaTraceHydration`, `seq` = the cursor, a fresh epoch per view, payloads read back
+  by that epoch); otherwise it is the ring, byte for byte as before.
 - A replica's viewer reads its own copy.
 
 ### 4.2 Viewers
@@ -802,7 +812,16 @@ death may never leave the host.
   tool step is usually `unknown`, so B7 asks.
 - **With B5:** C3 defines `HydrangeaTraceTail`, a frame carrying the events since the last seal plus
   `liveThroughMs`. B5 streams it to the standby at the cadence of its other live state.
-- **The residual window** is then B5's cadence. §8 documents it as a bounded risk.
+  **As built (2026-10-16, HYDRANGEA_CONVERGENCE_B5_PLAN §11):** the owner sends each standby a
+  sealed delta on the existing `laneFrame` (`LaneFrame.traceTail`; the tail gained additive
+  `afterSeq` and `partial`), at most 256 events / 256 KiB and one frame per pump, after the pump's
+  files and transcript, on the 50 ms tap, the 1 s tick and before fences. The standby's
+  `HydrangeaTraceFollowedTails` joins it to the sealed chain: joined, `stepSummary` judges at
+  `liveThrough(ownerClock)`; while the owner's last frame was partial, `openTail`; unjoined or absent,
+  `sealedThrough`. Replicated segments replace the tail's events; a newer generation's seal drops
+  it. In memory only.
+- **The residual window** is then B5's cadence. §8 documents it as a bounded risk. As built: 50 ms
+  to 1 s, plus any backlog the owner had not sent (then the read is `openTail` and B7 asks).
 
 ---
 
@@ -1459,7 +1478,8 @@ observable at any moment.
 - Scope:
   - new `Sources/NucleicApp/Panels/TraceTimelineView.swift`;
   - `Sources/NucleicApp/Panels/HydrashellViewerPanel.swift`: only the mode switch;
-  - `Sources/NucleicCore/LiveViews/ShellViewProducer.swift`: only sourcing from `tail`.
+  - `Sources/NucleicCore/LiveViews/ShellViewProducer.swift`: only sourcing from `tail` (built
+    2026-10-16 with the B5 lane tail; see "`ShellViewProducer`" below).
 - Accept when:
   - checked through `mac_vm_computer` on a seeded session, the timeline shows steps, flags, gaps and
     coverage;
@@ -1481,8 +1501,19 @@ observable at any moment.
     (the VM Monitor's copies stay Events) and defaults to Events. Nothing in `PanelKind`,
     `PanelLayout` or `PanelChrome` changed, so the persisted `"nashViewer"` kind and every saved
     layout load unchanged. The switch itself is `@State`, not persisted.
-  - **`ShellViewProducer` is untouched.** The remote live view still reads the ring; sourcing it from
-    `tail` waits for B5's `HydrangeaTraceTail` frame. The viewer reads this Mac's trace only.
+  - **`ShellViewProducer`** was untouched by A4. **Built 2026-10-16 (uncommitted), with B5's lane
+    tail:** the producer reads a `ShellViewSource` (`HydrashellEventLog` conforms unchanged).
+    `NucleicLiveViewService`'s shell case asks `AppStore.shellViewTraceSource(for:)`, which answers
+    a `ShellViewTraceSource` when the trace is on, this host is producing the session
+    (`overview.live`) and `legacyImportComplete`, else nil and the view reads the ring through the
+    original `ShellViewProducer(log:)` path. The trace source takes `liveEvents` first, pages the
+    viewer kinds newest first (the newest 1,000 kept, every page counted into the totals), projects
+    rows with `HydrangeaTraceHydration.record`, numbers them by cursor (generation in the high bits)
+    under a fresh `trace-<uuid>` epoch, and stops following when its last observer leaves. A payload
+    fetch whose epoch names an open trace source reads that source's rows. `ShellViewProducerTests`
+    pins the fallback byte for byte against `ShellViewProducer(log:)` (snapshot and delta) and
+    covers the trace source and a trace-backed view with its payload. Darwin-only tests, not run
+    here (NucleicCore type-checks on Linux). The timeline viewer still reads this Mac's trace only.
   - **Shape.** Header (completeness line, per-environment coverage chips, counts), then per turn a
     spine of steps (`step N · tool`, flags as badges, the index's per-kind counts, open or closed)
     with bands between them: before the first step, between step N and the next, outside any turn,
@@ -1546,7 +1577,9 @@ observable at any moment.
 - **E3. C4's sources.** KVM microVMs, the Hyper-V utility VM, ES in macOS VM guests, and the Linux VM
   shim report through §6's facets. Each needs only an observation adapter.
 - **Not C1, but after it:**
-  - B5 carries `HydrangeaTraceTail` to the standby.
+  - B5 carries `HydrangeaTraceTail` to the standby. **Done 2026-10-16 (uncommitted):**
+    `LaneFrame.traceTail`, `HydrangeaTraceFollowedTails`, the remote shell view on the tail (§4.1,
+    §4.3 "With B5", HYDRANGEA_CONVERGENCE_B5_PLAN §11).
   - The optional kernel record v2 (§5.4) adds a `lineage` basis to the correlator.
 
 ### Validation
