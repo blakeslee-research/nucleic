@@ -2,6 +2,7 @@ import Foundation
 import Testing
 import HydrangeaProtocol
 import HydrangeaCore
+import HydrangeaMesh
 import HydrangeaNode
 
 @testable import NucleicCore

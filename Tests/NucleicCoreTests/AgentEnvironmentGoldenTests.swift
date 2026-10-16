@@ -194,7 +194,8 @@ import Testing
 
     @Test func containerEnvironmentIsByteIdenticalAcrossTheMatrix() async throws {
         let cases = Self.matrix()
-        #expect(cases.count == 3 * 2 * 4 * 3 * 2 * 2 * 2 * 6)
+        let expectedCount: Int = 3 * 2 * 4 * 3 * 2 * 2 * 2 * 6
+        #expect(cases.count == expectedCount)
         var checked = 0
         for inputs in cases {
             let legacyLog = BrokerLog()
