@@ -474,9 +474,9 @@ public actor GrokBuildBackend: AgentBackend {
         let input = normalized.input
 
         // Misrouted-prompt guard (docs/PROJECT_MISROUTE.md), ahead of the locks: a call that reaches
-        // into another Nucleic project means the prompt was typed in the wrong project, so refuse it
-        // and let the store raise the card and halt the run. Reads count, which is what puts the
-        // halt before any edit.
+        // into another Nucleic project means the prompt was typed in the wrong project. The store
+        // parks the call on the card until the user answers, and a match back means "restart
+        // elsewhere", so refuse it. Reads count, which is what puts the pause before any edit.
         if let conflictCoordinator, let sessionID {
             let match: ProjectMisrouteMatch?
             if toolName == "Bash", let command = input["command"]?.stringValue {

@@ -1303,6 +1303,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// asked twice (docs/PROJECT_MISROUTE.md).
     private var projectMisrouteAlerts: [SessionID: ProjectMisrouteAlert] = [:]
     private var projectMisrouteThrottle = ProjectMisrouteThrottle()
+    /// Chats paused on an open misroute card: every tool call they make waits here for the user's
+    /// answer rather than the run being torn down. Present from the moment the card fires until it
+    /// is answered or the run ends.
+    private var projectMisrouteHolds: [SessionID: ProjectMisrouteHold] = [:]
+    private struct ProjectMisrouteHold {
+        let match: ProjectMisrouteMatch
+        /// Parked gates, resumed with `true` to let their call through.
+        var waiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+    }
     /// Last logged canary identity per session, preventing draft debounce edits from recording the
     /// same visible situation over and over while the feature is dark-shipped.
     private var contextSwitchCanaryKeys: [SessionID: String] = [:]
@@ -16601,6 +16610,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         contextSwitchThrottle.removeSession(id)
         projectMisrouteAlerts[id] = nil
         projectMisrouteThrottle.removeSession(id)
+        resolveProjectMisrouteHold(id, proceed: false)
         if openSessionID == id {
             openContextSwitchOffer = nil
             openProjectMisroute = nil
@@ -18526,6 +18536,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // user or has finished, so the sidebar's "Awaiting input"/"Done" is accurate.
             if case .runFinished(let finished) = event.kind {
                 sawRunFinished = true
+                // A gate still parked on a misroute card belongs to the run that just ended (Stop
+                // mid-card): fail it closed. The card stays, and "Stay here" resumes the chat.
+                resolveProjectMisrouteHold(sessionID, proceed: false)
                 if finished.waitingOnBackground {
                     // The agent armed a background watch (`nucleic_monitor`) and ended its turn to
                     // wait for it to fire — neither done nor blocked on the user. Stamp the turn
@@ -20564,12 +20577,19 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     ///
     /// Runs in every backend's tool gate, so it is written to be cheap and to say "no" fast — the
     /// common case is a path inside the chat's own worktree, which the first containment test
-    /// settles. Only a genuine match does any further work, and even then the card and the halt are
-    /// raised on a detached task so the gate can return its denial immediately (a gate that awaits
-    /// its own session's interrupt would deadlock the very waiter it is trying to stop).
+    /// settles. Only a genuine match does any further work: it raises the card and then *blocks*
+    /// the gate on the user's answer, so the run is paused rather than stopped. The store never
+    /// interrupts from in here — a gate that awaits its own session's interrupt would deadlock the
+    /// very waiter it is trying to stop — and only "Restart" interrupts, after releasing the hold.
     public func projectMisrouteTarget(
         sessionID: SessionID, paths: [String]
     ) async -> ProjectMisrouteMatch? {
+        // While a card is waiting on the user, the whole chat is paused on it — not just the call
+        // that raised it. A sibling call (Claude reads in parallel) would otherwise sail through the
+        // one-shot throttle into the very project the card is asking about.
+        if let held = projectMisrouteHolds[sessionID]?.match {
+            return await parkOnProjectMisroute(sessionID) ? nil : held
+        }
         guard projectMisrouteEnabled, !paths.isEmpty else { return nil }
         guard !projectMisrouteThrottle.isSuppressed(sessionID) else { return nil }
         guard let summary = summaries.first(where: { $0.id == sessionID }) else { return nil }
@@ -20602,20 +20622,58 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             paths: paths, ownRoots: ownRoots, candidates: candidates)
         else { return nil }
 
-        // One card per chat, claimed here so two tool calls racing the gate can't raise two.
+        // One card per chat, claimed here so two tool calls racing the gate can't raise two. The
+        // hold goes up in the same step, before the awaits below, so siblings start queueing now.
         projectMisrouteThrottle.noteFired(sessionID)
-        Task { [weak self] in
-            await self?.raiseProjectMisroute(
-                match, for: sessionID, in: project, title: summary.title)
-        }
-        return match
+        projectMisrouteHolds[sessionID] = ProjectMisrouteHold(match: match)
+        let alert = await makeProjectMisrouteAlert(
+            match, for: sessionID, in: project, title: summary.title)
+        setProjectMisroute(alert, for: sessionID)
+
+        // Park the gate on the card instead of tearing the run down: the call simply doesn't
+        // return until the user answers. "Stay here" lets it through and the turn carries on as
+        // if nothing happened; "Restart" refuses it.
+        return await parkOnProjectMisroute(sessionID) ? nil : match
     }
 
-    /// Build the card and stop the run. Split out of the gate so the denial can return first.
-    private func raiseProjectMisroute(
+    /// Wait for the user's answer to this chat's misroute card. `true` lets the call through. A
+    /// call the backend abandons (Stop, a dropped hook connection) is refused on its own; the
+    /// card stays up and answering it then goes through `dismissProjectMisroute`'s halted path.
+    private func parkOnProjectMisroute(_ sessionID: SessionID) async -> Bool {
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                // The hold can already be gone — the run ended while the card was being built.
+                guard projectMisrouteHolds[sessionID] != nil else {
+                    continuation.resume(returning: false)
+                    return
+                }
+                projectMisrouteHolds[sessionID]?.waiters[waiterID] = continuation
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.projectMisrouteHolds[sessionID]?.waiters
+                    .removeValue(forKey: waiterID)?.resume(returning: false)
+            }
+        }
+    }
+
+    /// Release every call parked on this chat's misroute card. Returns whether the chat was still
+    /// on hold — `false` means the run that raised the card is already gone (stopped, or
+    /// interrupted for a restart), so there is nothing to release and the run must be resumed.
+    @discardableResult
+    private func resolveProjectMisrouteHold(_ sessionID: SessionID, proceed: Bool) -> Bool {
+        guard let hold = projectMisrouteHolds.removeValue(forKey: sessionID) else { return false }
+        for waiter in hold.waiters.values { waiter.resume(returning: proceed) }
+        return true
+    }
+
+    /// Build the card's model while the transcript still exists. Split out of the gate so the
+    /// policy checks above read on their own.
+    private func makeProjectMisrouteAlert(
         _ match: ProjectMisrouteMatch, for sessionID: SessionID, in project: Project,
         title: String
-    ) async {
+    ) async -> ProjectMisrouteAlert {
         let events = await controllers[sessionID]?.transcriptSoFar() ?? []
         let userMessages = events.compactMap { event -> String? in
             guard case .userText(let chunk) = event.kind else { return nil }
@@ -20627,10 +20685,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             userMessages: userMessages.isEmpty ? [title] : userMessages)
         let worktree = persistedSessionRecords[sessionID]?.worktreePath
         let dirty = await Self.worktreeIsDirty(worktree)
-        setProjectMisroute(ProjectMisrouteAlert(
+        return ProjectMisrouteAlert(
             sessionID: sessionID, fromProjectID: project.id, fromProjectName: project.name,
-            match: match, carriedPrompt: carried, canCarryChanges: dirty), for: sessionID)
-        await interruptSession(sessionID)
+            match: match, carriedPrompt: carried, canCarryChanges: dirty)
     }
 
     /// Whether a worktree has uncommitted work — what turns on "Bring my changes over".
@@ -20644,15 +20701,38 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     /// "Stay here" — the user says this chat is in the right place after all. The throttle already
     /// holds the one-shot flag, so the card doesn't come back.
+    ///
+    /// The usual case is a gate still parked on the card: releasing it lets the held tool call run
+    /// and the turn just continues. If the run is gone instead — the user pressed Stop while the
+    /// card was up, or a restart failed after interrupting it — the chat is picked back up with a
+    /// hidden continuation, so "Stay here" always means the work carries on.
     public func dismissProjectMisroute(_ sessionID: SessionID) {
+        let alert = projectMisrouteAlerts[sessionID]
         setProjectMisroute(nil, for: sessionID)
+        guard !resolveProjectMisrouteHold(sessionID, proceed: true), let alert else { return }
+        Task { [weak self] in await self?.resumeAfterProjectMisroute(alert) }
     }
 
     /// "Don't ask again for this chat" — dismiss and mute, so even a reset of the one-shot flag
     /// (a future re-arm) leaves this chat alone.
     public func muteProjectMisroute(_ sessionID: SessionID) {
         projectMisrouteThrottle.mute(sessionID)
-        setProjectMisroute(nil, for: sessionID)
+        dismissProjectMisroute(sessionID)
+    }
+
+    /// Restart a misrouted chat's halted run in place. Only an idle chat is nudged: one that's
+    /// already running again (the user typed a follow-up) needs nothing from us.
+    private func resumeAfterProjectMisroute(_ alert: ProjectMisrouteAlert) async {
+        guard let controller = await ensureController(for: alert.sessionID, prioritizing: true)
+        else { return }
+        let resumable: Set<SessionStatus> = [.awaitingInput, .interrupted, .finished, .error]
+        guard resumable.contains(await controller.snapshot.session.status) else { return }
+        // Backend-only, like the stalled-turn nudges: the user didn't type this. It has to undo the
+        // denial the agent read, which told it to stay out of the other project's paths.
+        try? await controller.sendInput(
+            AgentInput(text: ProjectMisroutePrompt.stayContinuation(
+                match: alert.match, fromProjectName: alert.fromProjectName)),
+            echoToTranscript: false)
     }
 
     /// "Restart in ‹Project›" — recreate this chat in the project it was meant for, carrying the
@@ -20672,6 +20752,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         var restarting = alert
         restarting.phase = .restarting
         setProjectMisroute(restarting, for: alert.sessionID)
+        // Refuse the held call (its denial tells the agent to stay out of the other project) and
+        // stop the run: this chat's turn has nothing more to do here, and if the restart fails the
+        // card's "Stay here" picks it back up.
+        if resolveProjectMisrouteHold(alert.sessionID, proceed: false) {
+            await interruptSession(alert.sessionID)
+        }
 
         // 1. Capture the diff while the old worktree still exists. `add -N` is what makes new,
         // untracked files show up in `diff` — without it the carry would silently drop exactly the

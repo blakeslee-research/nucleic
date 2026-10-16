@@ -31,12 +31,13 @@ one. Both are low-noise signals that can fire before any edit lands.
    of them fall inside another non-archived project's roots. The gate also extracts file-looking
    paths from the user's messages and compares relative paths with each project's knowledge-graph
    anchors.
-2. **Halt** — the call is denied with an explanation the model reads, and the run is interrupted.
+2. **Pause** — the call is held in the gate (a blocking wait, not an interrupt) until the user
+   answers the card, and every other tool call the chat makes meanwhile waits on the same answer.
    Because the check runs on reads too, and ahead of the always-rule cache and auto-approve, the
-   halt lands before the first edit.
+   pause lands before the first edit.
 3. **Offer** — an inline card in the composer's glass reveal slot: *"This chat is running in
    Alpha, but the agent went looking in Beta"*, with the offending path, **Restart in Beta** and
-   **Stay here**.
+   **Stay here**. **Stay here** releases the held call and the turn simply continues.
 4. **Restart** — on accept, a new chat opens in the correct project carrying the user's own
    messages verbatim; the misrouted chat is discarded once the new one exists.
 
@@ -45,7 +46,7 @@ one. Both are low-noise signals that can fire before any edit lands.
 | Decision | Choice |
 | --- | --- |
 | Trigger | Cross-project file access, or a prompt path uniquely anchored in one other project's knowledge graph. No project-name heuristic or agent self-report. |
-| Halt | Deny the offending tool call, then interrupt the run. Must fire before any edit. |
+| Halt | Hold the offending tool call (and any sibling call) on the card. **Stay here** lets it run; **Restart** denies it and interrupts the run. Must fire before any edit. |
 | Prompt carried over | **All user messages, verbatim, in order.** Agent replies and tool output are excluded — they were produced against the wrong repo and would seed the new agent with false claims. |
 | Misrouted chat | Discarded (session + worktree + branch) *after* the restart succeeds. |
 | Uncommitted edits | The card offers **Bring my uncommitted changes over**; when chosen the diff is carried into the new worktree, *then* the old chat is discarded. Otherwise discarded outright. |
@@ -117,9 +118,14 @@ the wrong repo:
 - `Codex/CodexAppServerBackend.swift` — `handleReviewApproval`, for parity.
 - `Grok/GrokBuildBackend.swift` and `Grok/GrokACPBackend.swift`.
 
-On a match the gate returns a denial carrying `ProjectMisroutePrompt.denial(match:)`. The card and
-the interrupt are raised by the store on a detached task, *after* the match is returned, so a gate
-awaiting its own session's interrupt can never deadlock the waiter it is stopping.
+The store raises the card and then suspends the gate on it (`projectMisrouteHolds`). While the
+hold is up, every tool call from that chat parks on the same answer, so a parallel read can't slip
+past the one-shot throttle. **Stay here** resumes them all with "proceed" (the arbiter returns nil);
+**Restart** resumes them with the match, which the gate turns into a denial carrying
+`ProjectMisroutePrompt.denial(match:)`. The store never interrupts from inside the gate — a gate
+awaiting its own session's interrupt would deadlock — only `restartInCorrectProject` does, after
+releasing the hold. A call the backend abandons (Stop, a closed hook connection, Codex's 14-minute
+hook deadline) is refused on its own; `runFinished` and `deleteSession` drop the hold.
 
 ## 4. Store — `AppStore`
 
@@ -150,19 +156,27 @@ policy seam for a match. Graphs that do not yet exist are not created by the rea
 Any failure before step 5 sets `phase = .failed`, surfaces the reason in the card, and leaves the
 old chat untouched. **The misrouted chat is never discarded until the new one exists.**
 
-`dismissProjectMisroute(_:)` clears the card; `muteProjectMisroute(_:)` also mutes the chat.
+`dismissProjectMisroute(_:)` ("Stay here") clears the card and releases the hold. If no hold is
+left — the user pressed Stop while the card was up, or a restart failed after interrupting the run —
+it resumes the chat with a hidden `ProjectMisroutePrompt.stayContinuation` turn that withdraws the
+earlier stop, so "Stay here" always means the work carries on. `muteProjectMisroute(_:)` does the
+same and also mutes the chat.
 
 ## 6. UI
 
 `ProjectMisrouteBar` in `Sources/NucleicApp/SessionDetailView.swift`, rendered in
 `floatingBottomCluster` between the lock cards and the approval bar, wired into
 `hasComposerRevealContent` and the cluster's animation list. Unlike the Context Switch offer it is
-not yielded to a permission request: the run is already halted, so there is no competing blocker.
+not yielded to a permission request: the run is parked on this card, so there is no competing
+blocker. The failed-restart card's button is also **Stay here**, which resumes the stopped run.
 
 Settings: **Catch prompts meant for another project**, `ModelCatalog.projectMisrouteEnabledKey`,
 default on (read with `object(forKey:)` so a missing key means enabled, not false).
 
 ## 7. Verification
+
+Store: `Tests/NucleicCoreTests/ProjectMisrouteHoldTests.swift` — the gate blocks until Stay here,
+sibling calls share the hold and a restart refuses them all, a cancelled gate is refused alone.
 
 Unit: `Tests/NucleicCoreTests/ProjectMisrouteTests.swift` — the match rules (sibling roots, own
 roots and own worktree, nested-own-inside-candidate, `/a/foobar` vs `/a/foo`, innermost candidate,
@@ -171,11 +185,12 @@ shell read, the carried-prompt passthrough and ordering, the denial text, and th
 
 End-to-end, in the app, with two registered projects A and B:
 
-1. Start a chat in A naming a file that only exists in B. The first read of it is denied, the run
-   stops, the card names B and the path, and the transcript shows no file changes.
+1. Start a chat in A naming a file that only exists in B. The first read of it is held, the run
+   pauses, the card names B and the path, and the transcript shows no file changes.
 2. **Restart in B** opens a new chat in B whose first user bubble is the original prompt verbatim;
    the chat in A is gone, along with its worktree directory and branch.
-3. **Stay here** leaves the chat alive with the card gone, and it does not immediately re-fire.
+3. **Stay here** lets the held read run and the turn continues, with the card gone; it does not
+   re-fire. Pressing Stop while the card is up and then **Stay here** resumes the chat.
 4. "Don't ask again for this chat" suppresses it for that session only.
 5. Turning the Setting off means no card and no deny.
 6. With an uncommitted edit in A, **Bring my uncommitted changes over** either applies cleanly in

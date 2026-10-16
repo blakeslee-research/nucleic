@@ -1022,7 +1022,8 @@ public actor CodexAppServerBackend: AgentBackend {
 
         // Misrouted-prompt guard (docs/PROJECT_MISROUTE.md), ahead of the locks and the auto-allows:
         // a call reaching into another Nucleic project means the prompt was typed in the wrong
-        // project, so refuse it and let the store raise the card and halt the run.
+        // project. The store parks the call on the card and returns a match only if the user
+        // chose to restart elsewhere, in which case the call is refused.
         if let conflictCoordinator, let sessionID {
             let match: ProjectMisrouteMatch?
             if fields.toolName == "Bash", let command = fields.input["command"]?.stringValue {

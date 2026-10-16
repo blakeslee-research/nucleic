@@ -284,8 +284,9 @@ public protocol ConflictArbiter: AnyObject, Sendable {
     /// The arbiter owns the whole policy, not just the path match: the feature toggle, the
     /// per-chat mute, the one-card-per-chat rule, and the "this chat hasn't changed a file yet"
     /// precondition that keeps a deliberate cross-project read late in a real session from
-    /// nagging. A non-nil result means the gate must refuse the call; raising the card and halting
-    /// the run is the arbiter's own doing.
+    /// nagging. On a suspected misroute the arbiter raises the card and suspends until the user
+    /// answers; a non-nil result means they chose to restart elsewhere and the gate must refuse
+    /// the call, nil that the call may proceed.
     @MainActor func projectMisrouteTarget(sessionID: SessionID, paths: [String]) async -> ProjectMisrouteMatch?
     /// Prompt-side companion to `projectMisrouteTarget`: checks file-looking references in the
     /// user's messages against knowledge-graph anchors before the current tool is allowed.

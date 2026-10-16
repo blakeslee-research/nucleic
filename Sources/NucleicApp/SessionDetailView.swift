@@ -3129,8 +3129,8 @@ struct SessionDetailView: View {
     }
 
     /// The wrong-project card for this chat (docs/PROJECT_MISROUTE.md). Unlike the Context Switch
-    /// offer this isn't yielded to a permission request: the run is already halted, so there is no
-    /// competing blocker to defer to — the only thing that hides it is the host pane.
+    /// offer this isn't yielded to a permission request: the run is parked on this card's answer,
+    /// so there is no competing blocker to defer to — the only thing that hides it is the host pane.
     private var visibleProjectMisroute: NucleicProjectMisrouteFacet? {
         guard !isArchived, canAnswerOpenCards else { return nil }
         guard store.openHostID == nil else { return store.openProjection?.projectMisroute }
@@ -5417,10 +5417,10 @@ struct ProjectMisrouteBar: View {
         switch alert.evidence {
         case "promptKnowledge":
             return "This chat is running in \(from), but the prompt names a file "
-                + "known only to \(targetName). The run was stopped before anything was edited."
+                + "known only to \(targetName). The agent is paused until you choose."
         default:
             return "This chat is running in \(from), but the agent went looking "
-                + "in \(targetName). The run was stopped before anything was edited."
+                + "in \(targetName). The agent is paused until you choose."
         }
     }
 
@@ -5445,7 +5445,8 @@ struct ProjectMisrouteBar: View {
                 .foregroundStyle(.secondary)
             HStack {
                 Spacer()
-                Button("Dismiss", action: onStay)
+                // Same answer as the offered card's: the chat is picked back up where it stopped.
+                Button("Stay here", action: onStay)
                     .buttonStyle(.bordered)
                     .controlSize(.small)
             }
