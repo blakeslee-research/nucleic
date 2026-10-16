@@ -1,0 +1,144 @@
+import Foundation
+import HydrangeaProtocol
+import HydrangeadControl
+import HydrangeadCore
+
+// `hydrangead control ...`: a control-protocol v1 client for operators and scripts. Every reply is
+// printed as JSON (ProtocolJSON: sorted keys, dates as seconds since 2001); an `error` reply goes to
+// stderr as `<code>: <message>` with exit status 1.
+
+let controlUsage = """
+    usage: hydrangead control [--config <path> | --socket <path>] <verb> [arguments]
+      status | check | ping
+      sessions | start <backend> [text] | input <session> <text> | stop <session>
+      lease <session> <backend> | release <token>
+      approvals | approve <approval> | deny <approval> [reason]
+      pair open | pair close <window> | pair requests | pair accept <request> |
+      pair decline <request> | pair join <code> | pair devices | pair revoke <device>
+    """
+
+enum ControlCommand {
+    static func run(_ arguments: [String]) async -> Int32 {
+        var arguments = arguments[...]
+        var socketPath: String?
+        var configPath: String?
+        while let first = arguments.first, first.hasPrefix("--") {
+            arguments = arguments.dropFirst()
+            switch first {
+            case "--socket": socketPath = arguments.popFirst()
+            case "--config": configPath = arguments.popFirst()
+            default: return usageFailure("unknown option \(first)")
+            }
+        }
+        let path: String
+        if let socketPath {
+            path = socketPath
+        } else {
+            do {
+                path = try resolveConfiguration(configPath).controlSocketPath
+            } catch {
+                return failure(String(describing: error))
+            }
+        }
+        let words = Array(arguments)
+        guard let request = request(words) else { return usageFailure(nil) }
+        do {
+            let client = try await HydrangeadControlClient.connect(
+                path: path, client: "hydrangead control")
+            defer { client.close() }
+            let reply = try await client.send(request)
+            switch reply {
+            case .error(let error):
+                return failure("\(error.code.rawValue): \(error.message)", code: 1)
+            case .check(let report):
+                FileHandle.standardOutput.write(Data(report.text.utf8))
+                return 0
+            default:
+                print(try render(reply))
+                return 0
+            }
+        } catch let error as ControlError {
+            return failure("\(error.code.rawValue): \(error.message)", code: 1)
+        } catch {
+            return failure(String(describing: error), code: 1)
+        }
+    }
+
+    static func request(_ words: [String]) -> ControlRequest? {
+        func text(_ from: Int) -> String { words.dropFirst(from).joined(separator: " ") }
+        switch (words.first, words.count) {
+        case ("status", 1): return .status
+        case ("check", 1): return .check
+        case ("ping", 1): return .ping
+        case ("sessions", 1): return .sessions
+        case ("start", 2...):
+            guard let backend = BackendID(rawValue: words[1]) else { return nil }
+            return .sessionStart(
+                ControlSessionStart(
+                    backend: backend, input: words.count > 2 ? AgentInput(text: text(2)) : nil))
+        case ("input", 3...):
+            return .sessionInput(
+                ControlSessionInput(
+                    sessionID: SessionID(rawValue: words[1]), input: AgentInput(text: text(2))))
+        case ("stop", 2): return .sessionStop(ControlSessionStop(sessionID: SessionID(rawValue: words[1])))
+        case ("lease", 3):
+            guard let backend = BackendID(rawValue: words[2]) else { return nil }
+            return .leaseOpen(ControlLeaseOpen(sessionID: SessionID(rawValue: words[1]), backend: backend))
+        case ("release", 2): return .leaseRelease(ControlLeaseRelease(token: words[1]))
+        case ("approvals", 1): return .approvals
+        case ("approve", 2):
+            return .approvalResolve(
+                ControlApprovalResolve(approvalID: ApprovalID(rawValue: words[1]), decision: .allow()))
+        case ("deny", 2...):
+            return .approvalResolve(
+                ControlApprovalResolve(
+                    approvalID: ApprovalID(rawValue: words[1]),
+                    decision: .deny(reason: words.count > 2 ? text(2) : nil)))
+        case ("pair", 2...):
+            switch (words[1], words.count) {
+            case ("open", 2): return .pairingOpen
+            case ("close", 3): return .pairingClose(ControlPairingClose(windowID: words[2]))
+            case ("requests", 2): return .pairingRequests
+            case ("accept", 3):
+                return .pairingRespond(ControlPairingRespond(requestID: words[2], approve: true))
+            case ("decline", 3):
+                return .pairingRespond(ControlPairingRespond(requestID: words[2], approve: false))
+            case ("join", 3): return .pairingJoin(ControlPairingJoin(code: words[2]))
+            case ("devices", 2): return .pairedDevices
+            case ("revoke", 3): return .pairedDeviceRevoke(ControlDeviceRevoke(deviceID: words[2]))
+            default: return nil
+            }
+        default: return nil
+        }
+    }
+
+    /// The reply frame's JSON view, pretty-printed.
+    static func render(_ reply: ControlReply) throws -> String {
+        let data = try ProtocolJSON.encode(
+            ControlReplyFrame(id: 0, reply: reply), wireDialect: HydrangeadControlAPI.wireDialect)
+        let object = try JSONSerialization.jsonObject(with: data)
+        let pretty = try JSONSerialization.data(
+            withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        return String(decoding: pretty, as: UTF8.self)
+    }
+
+    static func usageFailure(_ message: String?) -> Int32 {
+        failure((message.map { $0 + "\n" } ?? "") + controlUsage)
+    }
+
+    static func failure(_ message: String, code: Int32 = 2) -> Int32 {
+        FileHandle.standardError.write(Data("hydrangead: \(message)\n".utf8))
+        return code
+    }
+}
+
+/// The configuration at `path`, else the default file when present, else the defaults.
+func resolveConfiguration(_ path: String?) throws -> HydrangeadConfiguration {
+    if let path { return try HydrangeadConfiguration.load(from: path) }
+    if FileManager.default.fileExists(atPath: defaultConfigurationPath) {
+        return try HydrangeadConfiguration.load(from: defaultConfigurationPath)
+    }
+    return HydrangeadConfiguration()
+}
+
+let defaultConfigurationPath = "/etc/hydrangead/config.json"

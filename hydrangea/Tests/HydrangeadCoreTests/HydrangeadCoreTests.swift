@@ -191,16 +191,17 @@ import Testing
         return await condition()
     }
 
-    @Test("start opens both sockets, a client leases over control and round-trips an approval over the tool socket")
+    @Test("with legacyV0, a client leases over the v0 socket and round-trips an approval over the tool socket")
     func endToEnd() async throws {
-        let (configuration, root) = Self.temporaryConfiguration()
+        var (configuration, root) = Self.temporaryConfiguration()
+        configuration.control.legacyV0 = true
         defer { try? FileManager.default.removeItem(atPath: root) }
         let daemon = HydrangeadDaemon(configuration: configuration)
         try await daemon.start()
         #expect(daemon.startedNode != nil)
         let attributes = try FileManager.default.attributesOfItem(atPath: configuration.runtimeDirectory)
         #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o700)
-        let control = TestHTTPClient(target: .unix(configuration.controlSocketPath))
+        let control = TestHTTPClient(target: .unix(configuration.legacyControlSocketPath))
         let tools = TestHTTPClient(target: .unix(configuration.toolSocketPath))
 
         let status = try await control.get("/v0/status")
@@ -251,6 +252,7 @@ import Testing
         await daemon.stop()
         #expect(!FileManager.default.fileExists(atPath: configuration.toolSocketPath))
         #expect(!FileManager.default.fileExists(atPath: configuration.controlSocketPath))
+        #expect(!FileManager.default.fileExists(atPath: configuration.legacyControlSocketPath))
     }
 
     @Test("the host id is created once and kept")

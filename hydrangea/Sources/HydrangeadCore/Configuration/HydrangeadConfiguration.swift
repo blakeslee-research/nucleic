@@ -16,7 +16,9 @@ import HydrangeaWorkspaces
 ///   "naming": { "prefix": "hydrangea", "channelSuffix": "", "nonReleaseSuffixes": [] },
 ///   "policy": { "gateMode": "observe", "defaultIdleTimeoutSeconds": 900 },
 ///   "toolEndpoint": { "serverName": "hydrangea", "tokenEnvVar": "HYDRANGEA_MCP_TOKEN" },
-///   "node": { "kind": "cloud", "transports": [], "inboundPairingPolicy": "requireApproval" }
+///   "node": { "kind": "cloud", "transports": [], "inboundPairingPolicy": "requireApproval" },
+///   "control": { "allowedGroups": ["hydrangead"], "legacyV0": false },
+///   "sessions": { "defaultBackend": "claudeCode" }
 /// }
 /// ```
 public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
@@ -147,6 +149,45 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
         }
     }
 
+    /// The local control socket (D1 slice 2).
+    public struct Control: Codable, Sendable, Equatable {
+        /// Groups (names or numeric ids) whose members may use the control socket besides the
+        /// daemon's own user. Non-empty opens the runtime directory to the first group for traverse
+        /// (0710) and the socket to it for read/write (0660); the peer-credential check is what
+        /// admits a connection either way.
+        public var allowedGroups: [String] = []
+        /// Serve the slice-1 JSON-over-HTTP API (`hydrangead-control/v0`) on `control-v0.sock`, with
+        /// filesystem auth only. Off by default; kept for one release, then removed.
+        public var legacyV0: Bool = false
+
+        public init(allowedGroups: [String] = [], legacyV0: Bool = false) {
+            self.allowedGroups = allowedGroups
+            self.legacyV0 = legacyV0
+        }
+
+        public init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            allowedGroups = try c.decodeIfPresent([String].self, forKey: .allowedGroups) ?? []
+            legacyV0 = try c.decodeIfPresent(Bool.self, forKey: .legacyV0) ?? false
+        }
+    }
+
+    /// Sessions a peer or the control socket starts.
+    public struct Sessions: Codable, Sendable, Equatable {
+        /// The backend a peer's start runs on when its model names none.
+        public var defaultBackend: BackendID = .claudeCode
+
+        public init(defaultBackend: BackendID = .claudeCode) {
+            self.defaultBackend = defaultBackend
+        }
+
+        public init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            defaultBackend = try c.decodeIfPresent(BackendID.self, forKey: .defaultBackend)
+                ?? .claudeCode
+        }
+    }
+
     public var version: Int
     public var hostName: String
     /// A stable host id; absent = generated once and kept in `stateDirectory/host-id`.
@@ -161,13 +202,16 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
     public var policy: Policy
     public var toolEndpoint: ToolEndpoint
     public var node: Node
+    public var control: Control
+    public var sessions: Sessions
 
     public init(
         hostName: String = ProcessInfo.processInfo.hostName, hostID: String? = nil,
         stateDirectory: String = "/var/lib/hydrangead",
         runtimeDirectory: String = "/run/hydrangead", workdir: String? = nil,
         naming: Naming = Naming(), policy: Policy = Policy(),
-        toolEndpoint: ToolEndpoint = ToolEndpoint(), node: Node = Node()
+        toolEndpoint: ToolEndpoint = ToolEndpoint(), node: Node = Node(),
+        control: Control = Control(), sessions: Sessions = Sessions()
     ) {
         self.version = Self.currentVersion
         self.hostName = hostName
@@ -179,6 +223,8 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
         self.policy = policy
         self.toolEndpoint = toolEndpoint
         self.node = node
+        self.control = control
+        self.sessions = sessions
     }
 
     public init(from decoder: any Decoder) throws {
@@ -201,7 +247,9 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
             policy: try c.decodeIfPresent(Policy.self, forKey: .policy) ?? Policy(),
             toolEndpoint: try c.decodeIfPresent(ToolEndpoint.self, forKey: .toolEndpoint)
                 ?? ToolEndpoint(),
-            node: try c.decodeIfPresent(Node.self, forKey: .node) ?? Node())
+            node: try c.decodeIfPresent(Node.self, forKey: .node) ?? Node(),
+            control: try c.decodeIfPresent(Control.self, forKey: .control) ?? Control(),
+            sessions: try c.decodeIfPresent(Sessions.self, forKey: .sessions) ?? Sessions())
         try validate()
     }
 
@@ -245,9 +293,14 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
         (runtimeDirectory as NSString).appendingPathComponent(toolEndpoint.socketName)
     }
 
-    /// The daemon's local control socket.
+    /// The daemon's local control socket (API v1).
     public var controlSocketPath: String {
         (runtimeDirectory as NSString).appendingPathComponent("control.sock")
+    }
+
+    /// The slice-1 API's socket, served only with `control.legacyV0`.
+    public var legacyControlSocketPath: String {
+        (runtimeDirectory as NSString).appendingPathComponent("control-v0.sock")
     }
 
     /// The node's durable store.

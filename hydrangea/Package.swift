@@ -366,6 +366,17 @@ let toolServerTestsTarget: Target = .testTarget(
         "HydrangeaProtocol",
     ])
 
+// The daemon's local control protocol v1 (platform plan D1 slice 2): its CBOR-envelope messages,
+// framing and a Unix-socket client, on HydrangeaProtocol alone so a client links no daemon code.
+// Its corpus is hydrangea/fixtures/hydrangead-control/v1.
+let hydrangeadControlTarget: Target = .target(
+    name: "HydrangeadControl",
+    dependencies: ["HydrangeaProtocol"])
+
+let hydrangeadControlTestsTarget: Target = .testTarget(
+    name: "HydrangeadControlTests",
+    dependencies: ["HydrangeadControl", "HydrangeaProtocol"])
+
 // hydrangead's testable core (platform plan D1): its WorkspaceHost, runtime host, plugin registry,
 // headless node delegates, the --check report and the local control socket. Linux first: the
 // ladder probe is HydrangeaWorkspacesLinux, an empty module elsewhere.
@@ -374,7 +385,7 @@ let hydrangeadCoreTarget: Target = .target(
     dependencies: [
         "HydrangeaToolServer", "HydrangeaWorkspaceRuntime", "HydrangeaWorkspacesLinux",
         "HydrangeaWorkspaces", "HydrangeaRuntime", "HydrangeaNode", "HydrangeaCore",
-        "HydrangeaContinuity", "HydrangeaPluginKit", "HydrangeaProtocol",
+        "HydrangeaContinuity", "HydrangeaPluginKit", "HydrangeaProtocol", "HydrangeadControl",
     ])
 
 let hydrangeadCoreTestsTarget: Target = .testTarget(
@@ -382,12 +393,13 @@ let hydrangeadCoreTestsTarget: Target = .testTarget(
     dependencies: [
         "HydrangeadCore", "HydrangeaToolServer", "HydrangeaWorkspaceRuntime",
         "HydrangeaWorkspacesLinux", "HydrangeaWorkspaces", "HydrangeaRuntime", "HydrangeaProtocol",
+        "HydrangeadControl",
     ])
 
 // The daemon executable: argument parsing over HydrangeadCore.
 let hydrangeadTarget: Target = .executableTarget(
     name: "hydrangead",
-    dependencies: ["HydrangeadCore"])
+    dependencies: ["HydrangeadCore", "HydrangeadControl"])
 
 let allProducts: [Product] = [
     .library(name: "HydrangeaProtocol", targets: ["HydrangeaProtocol"]),

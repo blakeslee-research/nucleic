@@ -4,9 +4,9 @@ import HydrangeaCore
 import HydrangeaNode
 import HydrangeaProtocol
 
-/// What the daemon's node reads about its host. Observation only: the daemon gives the node no
-/// control scope in slice 1, so a peer can see this host but cannot drive it (pairing approvals,
-/// remote input and starts arrive with D1's control endpoint and agent sessions).
+/// What the daemon's node reads about its host. The control scope is ``HydrangeadNodeControl``
+/// (slice 2): pairing approvals through the control socket, input and starts through the session
+/// controller.
 struct HydrangeadNodeObservation: HydrangeaHostObservationDelegate {
     let hostInfo: HostInfo
     let kind: PeerKind
@@ -71,13 +71,15 @@ enum HydrangeadNodeFactory {
         return node
     }
 
-    static func make(_ configuration: HydrangeadConfiguration, hostID: String) throws -> HydrangeaNode
-    {
+    static func make(
+        _ configuration: HydrangeadConfiguration, hostID: String,
+        control: (any HydrangeaHostControlDelegate)?
+    ) throws -> HydrangeaNode {
         let observation = HydrangeadNodeObservation(
             hostInfo: HostInfo(hostID: hostID, hostName: configuration.hostName),
             kind: PeerKind(rawValue: configuration.node.kind))
         let delegates = HydrangeaNode.Delegates(
-            hostObservation: observation, hostControl: nil,
+            hostObservation: observation, hostControl: control,
             durability: HydrangeadDurabilitySource(), dispatch: nil)
         return try HydrangeaNode(
             configuration: Self.configuration(configuration), delegates: delegates)

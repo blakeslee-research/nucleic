@@ -181,7 +181,21 @@ public struct HydrangeadCheckReport: Sendable {
             "  profile headless, kind \(configuration.node.kind), transports "
                 + "[\(configuration.node.transports.map(\.rawValue).sorted().joined(separator: ", "))], "
                 + "store \(configuration.nodeStoreRoot.path)")
-        lines.append("control socket \(configuration.controlSocketPath)")
+        lines.append("")
+        lines.append("control")
+        let control = configuration.control
+        let access =
+            control.allowedGroups.isEmpty
+            ? "the daemon's user only"
+            : "the daemon's user and groups [\(control.allowedGroups.joined(separator: ", "))]"
+        lines.append(
+            "  socket \(configuration.controlSocketPath), api hydrangead-control v1, "
+                + "peer credentials: \(access)")
+        lines.append(
+            "  v0 socket: "
+                + (control.legacyV0
+                    ? "\(configuration.legacyControlSocketPath) (filesystem auth only; removed in a later release)"
+                    : "off"))
         return lines.joined(separator: "\n") + "\n"
     }
 

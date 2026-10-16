@@ -4,10 +4,11 @@ import HydrangeaProtocol
 import HydrangeaRuntime
 import HydrangeaToolServer
 
-/// The daemon's local control socket, API `hydrangead-control/v0` (slice 1: unversioned on the
-/// wire, no fixtures; D1 slice 2 freezes v1 with its own corpus). JSON over HTTP on a Unix socket
-/// in the 0700 runtime directory, the socket itself 0600, so only the daemon's user reaches it.
-/// Peer-credential checks (`SO_PEERCRED`) come with v1.
+/// The slice-1 control API, `hydrangead-control/v0`, kept for one release behind
+/// `control.legacyV0` (off by default) on `control-v0.sock`; ``HydrangeadControlEndpoint`` (v1) is
+/// the control socket. JSON over HTTP, unversioned on the wire, no fixtures, and filesystem auth
+/// only: the socket is 0600 inside the runtime directory and has no peer-credential check, so only
+/// the daemon's user reaches it.
 ///
 /// | Route | Body | Answer |
 /// |---|---|---|
