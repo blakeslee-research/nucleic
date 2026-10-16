@@ -31,24 +31,15 @@ extension EditClearance {
     }
 }
 
-// How a backend runs in a container (A2 P6): it prepares the workspace through the host's workspace
-// port with its tool lease (`NucleicWorkspaceExec.resolved`), attaches the run, launches the agent,
-// and at teardown detaches and releases. The attachment owns the turn-activity publisher and the
-// restart callback; the backend feeds the publisher through this value and settles a reported loss.
+// How a backend runs in a container (A2 P6): it resolves the workspace port (`NucleicWorkspaceExec.
+// resolved`, over the plugin kit's `RunWorkspaces.resolved`), places the run in a container only when
+// that port `servesContainers`, prepares the workspace with its tool lease, attaches the run, launches
+// the agent, and at teardown detaches and releases. The attachment owns the turn-activity publisher
+// and the restart callback; the backend feeds the publisher through this value and settles a reported
+// loss. Post-mortem and recovery go through the same port (`diagnoseAbnormalExit`,
+// `probeControlPlane`, `requestRecovery`), so no backend calls the container manager (A2 P9 prep).
 
-/// The attached run's activity feed, as a backend's decode loop publishes to it: the same `publish`
-/// shape the backends called on their own `ContainerTurnActivityPublisher` before the attachment
-/// took it over, forwarded to the workspace port.
-struct BackendRunActivity: Sendable {
-    let workspaces: any HydrangeaWorkspaceExecPort
-    let attachment: WorkspaceRunAttachment
-
-    func publish(
-        _ kind: ContainerTurnActivityKind,
-        at nanos: UInt64 = DispatchTime.now().uptimeNanoseconds,
-        expectsActivity: Bool? = nil
-    ) {
-        workspaces.noteRunActivity(
-            attachment, kind, atUptimeNanos: nanos, expectsActivity: expectsActivity)
-    }
-}
+/// The attached run's activity feed, as a backend's decode loop publishes to it: the plugin kit's
+/// ``WorkspaceRunActivity`` (the same `publish` shape the backends called on their own
+/// `ContainerTurnActivityPublisher` before the attachment took it over).
+typealias BackendRunActivity = WorkspaceRunActivity

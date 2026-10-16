@@ -12,8 +12,13 @@ import Testing
 /// - **The engine exec is the app-shaped exec.** What the engine receives equals, field for field,
 ///   what the pre-P6 call `ContainerManager.exec(name:workdir:env:argv:uid:gid:)` produced from the
 ///   env and argv the backend assembled (``NucleicExecConventions/workspaceExec``): argv, env (the
-///   spawn-attempt key stripped), workdir, user, stdin, memory cap, session attribution and the
-///   phase observer. The backends' env and argv assembly is unchanged code; this pins the seam.
+///   spawn-attempt key stripped), workdir, user, stdin and memory cap. The backends' env and argv
+///   assembly is unchanged code; this pins the seam.
+/// - **Attribution (the deliberate delta, owner decision 2026-10-16).** Every container exec is
+///   attributed to the run's session (the lease owner), so it is bound to its kernel-gate subject
+///   with or without the interceptor; before, only an exec whose env carried the session key was.
+///   Claude's exec also carries its spawn attempt and the observer it handed the port
+///   (`launch(_:in:as:observing:)`); no backend puts the spawn-attempt key in its env any more.
 /// - **The spec env and argv per backend** (structure that a transcription can state exactly: the
 ///   executable, the subcommand tail, the spec's and the run's env, the interceptor env exactly when
 ///   the backend merged it before, the bearer token where the lease names one).
@@ -212,9 +217,8 @@ struct BackendLaunchGoldenTests {
         #expect(exec.user == expected.user)
         #expect(exec.stdin == expected.stdin)
         #expect(exec.memoryLimitBytes == expected.memoryLimitBytes)
-        #expect(exec.attribution == expected.attribution)
-        #expect((exec.onPhaseReport == nil) == (expected.onPhaseReport == nil))
         #expect(exec.env[ContainerSpawnPhaseHooks.environmentKey] == nil)
+        #expect(launch.spec.env[ContainerSpawnPhaseHooks.environmentKey] == nil)
         #expect(exec.user == WorkspaceUser(uid: 501, gid: 20))
 
         // The spec env and argv for this backend.
@@ -222,11 +226,54 @@ struct BackendLaunchGoldenTests {
             && (testCase.backend != .codexExec || testCase.coordinator)
         Self.expectContainerShape(
             testCase.backend, exec: exec, launch: launch, run: run, interceptorMerged: merged)
+
+        // Attribution: always the lease owner now. The app-shaped exec bound only an env carrying
+        // the session key (the interceptor-merged cases), and there the session agrees.
+        #expect(exec.attribution?.sessionID == run.sessionID)
         if merged {
-            #expect(exec.attribution?.sessionID == run.sessionID)
+            #expect(expected.attribution?.sessionID == run.sessionID)
         } else {
-            #expect(exec.attribution == nil)
+            #expect(expected.attribution == nil)
         }
+        if testCase.backend == .claude {
+            #if os(macOS)
+            #expect(exec.attribution?.spawnAttemptID != nil)
+            #expect(exec.onPhaseReport != nil)
+            #endif
+        } else {
+            #expect(exec.attribution?.spawnAttemptID == nil)
+            #expect(exec.onPhaseReport == nil)
+        }
+    }
+
+    /// The placement decision is the workspace port's (A2 P9 prep): a backend that still holds a
+    /// container manager, on a host whose workspace port serves no containers, launches a run that
+    /// carries a container spec on the host and never prepares a container.
+    @Test(arguments: Backend.allCases)
+    func aPortThatServesNoContainersKeepsTheRunOnTheHost(_ backend: Backend) async throws {
+        let wired = try Self.fixture()
+        defer { try? FileManager.default.removeItem(atPath: wired.worktree) }
+        let host = RecordingRuntimeHost(
+            base: NucleicRuntimeHost(
+                containerManager: nil,
+                credentials: NucleicCredentialPort(sources: .init(claude: nil, codexPlan: { nil })),
+                conflictCoordinator: wired.coordinator))
+        #expect(!host.workspaces.servesContainers)
+        let fixture = Fixture(
+            engine: wired.engine, manager: wired.manager, host: host,
+            coordinator: wired.coordinator, worktree: wired.worktree, socket: wired.socket)
+        let script = try Self.recorderScript(in: fixture.worktree)
+        let container = Self.container(fixture, label: "noserve-\(backend.rawValue)", interceptor: true)
+        let run = Self.run(
+            backend, container: container, worktree: fixture.worktree,
+            extraEnv: [
+                "GOLDEN_ARGV_OUT": (fixture.worktree as NSString).appendingPathComponent("argv.out"),
+                "GOLDEN_ENV_OUT": (fixture.worktree as NSString).appendingPathComponent("env.out"),
+            ])
+        await Self.drive(Self.make(backend, fixture, executable: script), run)
+        #expect(host.recorder.prepared.isEmpty)
+        #expect(host.recorder.launches.isEmpty)
+        #expect(await fixture.engine.execs.isEmpty)
     }
 
     static func expectContainerShape(

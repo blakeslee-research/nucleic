@@ -80,6 +80,52 @@ public protocol HydrangeaWorkspaceExecPort: Sendable {
     /// run that tears its process down before it gives the workspace back. Idempotent. Defaulted:
     /// `release` detaches.
     func detachRun(_ workspace: PreparedWorkspace, attachment: WorkspaceRunAttachment) async
+
+    // Capability, spawn observation and recovery (A2 P9 prerequisites). A plugin asks the port
+    // whether a run can be containerized and reaches the host's post-mortem and repair through it,
+    // so it never holds the host's container service.
+
+    /// Whether this port can bring up a `.container` placement. A plugin places a run in a container
+    /// only when this is true (and the run carries a container spec). Defaulted: `false`, so a port
+    /// that never says it serves containers is never handed one.
+    var servesContainers: Bool { get }
+    /// `launch` with the run's spawn observer: the host reports each phase it passes while it starts
+    /// the process (`observation.onPhase`, on no particular executor) and attributes the exec to
+    /// `observation.attemptID` for spawn diagnostics. Defaulted over `launch`, reporting nothing.
+    func launch(
+        _ spec: ProcessSpec, in workspace: PreparedWorkspace, as user: WorkspaceUser?,
+        observing observation: WorkspaceSpawnObservation
+    ) async throws -> any ProcessHandle
+    /// End-to-end probe of the workspace's control channel, run the way the agent reaches it. Pure
+    /// lookup. Answers by workspace identity, so it works after `release`. Defaulted: `nil` (no
+    /// verdict).
+    func probeControlPlane(_ workspace: PreparedWorkspace) async -> WorkspaceControlPlaneProbe?
+    /// Ask the host to repair the workspace (`recovery` names what the run saw fail). The host owns
+    /// the policy: it may wait for other runs to drain, re-probe, and do nothing. Fire-and-forget
+    /// from the run's side. Defaulted: no-op.
+    func requestRecovery(_ workspace: PreparedWorkspace, _ recovery: WorkspaceRecovery) async
+}
+
+/// The spawn observer a run hands `launch(_:in:as:observing:)` (A2 P9 prerequisites): the attempt
+/// the exec is attributed to and the callback the host reports the exec's start phases to.
+public struct WorkspaceSpawnObservation: Sendable {
+    /// The run's spawn attempt, carried on the exec's attribution.
+    public let attemptID: String
+    /// Each phase the host passes while it starts the process, with the workspace generation.
+    public let onPhase: @Sendable (WorkspaceExecPhaseReport) -> Void
+
+    public init(attemptID: String, onPhase: @escaping @Sendable (WorkspaceExecPhaseReport) -> Void) {
+        self.attemptID = attemptID
+        self.onPhase = onPhase
+    }
+}
+
+/// What a run saw fail in its workspace, for ``HydrangeaWorkspaceExecPort/requestRecovery(_:_:)``.
+public enum WorkspaceRecovery: Sendable, Equatable {
+    /// The control channel into the workspace is dead (a failed control-plane probe).
+    case controlPlane
+    /// The workspace's network could not resolve `hostname` (a concrete resolver failure).
+    case network(hostname: String)
 }
 
 /// The host lost an attached run's workspace under it (A2 P6): it replaced or restarted the
@@ -126,6 +172,21 @@ extension HydrangeaWorkspaceExecPort {
     ) {}
 
     public func detachRun(_ workspace: PreparedWorkspace, attachment: WorkspaceRunAttachment) async {}
+
+    public var servesContainers: Bool { false }
+
+    public func launch(
+        _ spec: ProcessSpec, in workspace: PreparedWorkspace, as user: WorkspaceUser?,
+        observing observation: WorkspaceSpawnObservation
+    ) async throws -> any ProcessHandle {
+        try await launch(spec, in: workspace, as: user)
+    }
+
+    public func probeControlPlane(_ workspace: PreparedWorkspace) async -> WorkspaceControlPlaneProbe? {
+        nil
+    }
+
+    public func requestRecovery(_ workspace: PreparedWorkspace, _ recovery: WorkspaceRecovery) async {}
 }
 
 /// The attachment a loss callback reports, set once `attachRun` returns it.

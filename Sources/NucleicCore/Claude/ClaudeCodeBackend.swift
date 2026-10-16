@@ -247,6 +247,11 @@ final class ContainerTurnActivityPublisher: @unchecked Sendable {
 /// app's `SandboxEngine.exec` boundary (`NucleicExecConventions`) strips this key from the child's
 /// environment and subscribes the attempt through ``phaseObserver(attemptID:)`` to the engine's
 /// `WorkspaceExec.onPhaseReport` (C1 D1), so the engine itself never reads the key.
+///
+/// The Claude backend no longer installs here (A2 P9 prep): its spawn attempt observes the exec
+/// through the workspace port (`launch(_:in:as:observing:)` with a ``WorkspaceSpawnObservation``),
+/// so only the app's env convention and ``spawnPhase(for:)`` remain. Both are app-side and leave
+/// this file when Claude becomes a plugin (P9d).
 final class ContainerSpawnPhaseHooks: @unchecked Sendable {
     static let shared = ContainerSpawnPhaseHooks()
     static let environmentKey = "NUCLEIC_INTERNAL_SPAWN_ATTEMPT_ID"
@@ -1281,9 +1286,14 @@ public actor ClaudeCodeBackend: AgentBackend {
             // git/gh/command/shell report routes and the publish gates. This backend contributes only
             // its own gate (`approve`), the transcript hand-off and the run-cancel callback.
             let endpoint = resolveToolEndpoint()
-            let sandbox = (run.container != nil) ? containerManager : nil
+            // The run is containerized when it carries a container spec and the workspace port it
+            // launches through serves containers (A2 P9 prep: the port answers, not the manager).
+            let workspacePort = NucleicWorkspaceExec.resolved(
+                host: host, processHost: processHost, containerManager: containerManager,
+                endpoint: endpoint)
+            let containerized = run.container != nil && workspacePort.servesContainers
             let placement: WorkspacePlacement
-            if sandbox != nil, let cspec = run.container {
+            if containerized, let cspec = run.container {
                 placement = .container(cspec)
             } else {
                 placement = .host
@@ -1325,19 +1335,15 @@ public actor ClaudeCodeBackend: AgentBackend {
             // (``ContainerControlPlane`` — relay-then-bind on macOS, gateway-TCP bind-then-create on
             // Windows), and notes the relayed socket for host shells (A2 P6). The container's init
             // also launches the in-guest control bridge the child reaches us through.
-            if let sandbox, let cspec = run.container {
-                let workspaces = NucleicWorkspaceExec.resolved(
-                    host: host, processHost: processHost, containerManager: sandbox,
-                    endpoint: endpoint)
+            if containerized, let cspec = run.container {
+                let workspaces = workspacePort
                 runWorkspaces = workspaces
                 #if os(macOS)
                 // Arm before bringUp: VM reservation/create/start and control-plane binding are
-                // spawn work too, and must not be able to hang outside the phase watchdog.
+                // spawn work too, and must not be able to hang outside the phase watchdog. The
+                // attempt observes the exec's phases through the port at launch (`observing:`).
                 let attempt = SpawnAttempt(containerName: cspec.name)
                 spawnAttempt = attempt
-                ContainerSpawnPhaseHooks.shared.install(id: attempt.id) { [weak attempt] phase, generation in
-                    attempt?.transition(to: phase, generation: generation)
-                }
                 let bringUpRace = SpawnBoundaryRace<PreparedWorkspace>()
                 let bringUpWork = Task {
                     do {
@@ -1638,7 +1644,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             // run's lifetime — shredded when this `do` block exits, i.e. after the decode loop below
             // ends (the agent process exited). A containerized run gets the key via `provision`
             // (cspec.env) instead. No-op when no Managed Git credential is configured.
-            let isHostRun = !(sandbox != nil && run.container != nil && activeContainerName != nil)
+            let isHostRun = !(containerized && activeContainerName != nil)
             var hostManagedGitEnv: [String: String] = [:]
             let hostManagedGitCleanup: @Sendable () -> Void
             if isHostRun {
@@ -1653,7 +1659,7 @@ public actor ClaudeCodeBackend: AgentBackend {
 
             // Spawn on the host, or exec the same `claude` invocation inside the container VM.
             let handle: any ProcessHandle
-            if sandbox != nil, let cspec = run.container, let name = activeContainerName,
+            if containerized, let cspec = run.container, let name = activeContainerName,
                 let workspaces = runWorkspaces, let workspace = runWorkspace
             {
 #if os(macOS)
@@ -1670,9 +1676,6 @@ public actor ClaudeCodeBackend: AgentBackend {
                     // secret value reaches argv or any file.
                     .merging(mcpHarnessEnv) { _, new in new }
                     .merging(run.extraEnv) { _, new in new }
-#if os(macOS)
-                env[ContainerSpawnPhaseHooks.environmentKey] = attempt.id.uuidString
-#endif
                 // Tell the in-container `git` shim where to report (the host approval server,
                 // reached over the in-guest control bridge) and under which per-session bearer
                 // token. The env is inherited by every git subprocess the agent spawns.
@@ -1718,13 +1721,22 @@ public actor ClaudeCodeBackend: AgentBackend {
                 // host spawn, so the decode loop below is identical in-container and on the host.
 #if os(macOS)
                 let race = SpawnBoundaryRace<any ProcessHandle>()
+                // The engine's exec phases reach the attempt through the port. A report after the
+                // boundary settled is dropped by the attempt itself (it no longer transitions).
+                let observation = WorkspaceSpawnObservation(attemptID: attempt.id.uuidString) {
+                    [weak attempt] report in
+                    guard let phase = ContainerSpawnPhaseHooks.spawnPhase(for: report.phase) else {
+                        return
+                    }
+                    attempt?.transition(to: phase, generation: report.generation)
+                }
                 let boundaryWork = Task {
                     do {
                         let spawned = try await workspaces.launch(
                             ProcessSpec(
                                 executable: configuration.executable, args: args,
                                 cwd: cspec.workdir, env: env, stdinMode: .pipe),
-                            in: workspace, as: nil)
+                            in: workspace, as: nil, observing: observation)
                         if attempt.completeBoundary(handle: spawned) {
                             _ = race.settle(.success(spawned))
                         } else {
@@ -1743,11 +1755,9 @@ public actor ClaudeCodeBackend: AgentBackend {
                             _ = race.settle(.failure(error))
                         }
                     }
-                    ContainerSpawnPhaseHooks.shared.remove(id: attempt.id)
                 }
                 let boundaryWatchdog = Task {
                     guard let timeout = await attempt.waitForTimeout(boundaryOnly: true) else { return }
-                    ContainerSpawnPhaseHooks.shared.remove(id: attempt.id)
                     // Cancel the boundary before delivering the typed failure. ContainerEngine's
                     // cancellation hook closes streams and kills/deletes a partial process.
                     boundaryWork.cancel()
@@ -1760,7 +1770,6 @@ public actor ClaudeCodeBackend: AgentBackend {
                     return try await withCheckedThrowingContinuation { race.install($0) }
                 } onCancel: {
                     if attempt.completeBoundaryFailure() {
-                        ContainerSpawnPhaseHooks.shared.remove(id: attempt.id)
                         boundaryWork.cancel()
                         boundaryWatchdog.cancel()
                         _ = race.settle(.failure(CancellationError()))
@@ -1996,11 +2005,12 @@ public actor ClaudeCodeBackend: AgentBackend {
                     // going down vs. another process) — so probe the container now and report what
                     // actually happened, rather than assuming "out of memory".
                     if BackendDiagnostics.isSIGKILL(exitCode),
-                        let name = activeContainerName, let containerManager
+                        let workspaces = runWorkspaces, let workspace = runWorkspace,
+                        let diagnosis = await workspaces.diagnoseAbnormalExit(workspace)
                     {
-                        let diagnosis = await containerManager.diagnoseContainerKill(name: name)
                         message = BackendDiagnostics.containerKillMessage(
-                            tool: "claude", diagnosis: diagnosis, stderrTail: stderrTail.joined())
+                            tool: "claude", diagnosis: ContainerKillDiagnosis(diagnosis),
+                            stderrTail: stderrTail.joined())
                     } else {
                         message = BackendDiagnostics.abnormalExitMessage(
                             tool: "claude", exitCode: exitCode, stderrTail: stderrTail.joined(),
@@ -2453,9 +2463,14 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// Diagnostics intentionally run out of band after the affected run has its visible error and
     /// closed streams. A wedged statistics/probe path can no longer delay containment or settlement.
     private func scheduleSpawnDiagnosticsAfterSettlement() {
-        guard let name = activeContainerName, let containerManager else { return }
+        // Post-mortem and recovery go through the run's workspace port (A2 P9 prep), which answers
+        // by workspace identity, so the out-of-band task still works after the run released it.
+        guard let name = activeContainerName, let workspaces = runWorkspaces,
+            let workspace = runWorkspace
+        else { return }
         Task {
-            let diagnosis = await containerManager.diagnoseContainerKill(name: name)
+            guard let postMortem = await workspaces.diagnoseAbnormalExit(workspace) else { return }
+            let diagnosis = ContainerKillDiagnosis(postMortem)
             var controlPlaneDead = false
             if !diagnosis.containerRunning {
                 containerSpawnLog.error(
@@ -2465,7 +2480,10 @@ public actor ClaudeCodeBackend: AgentBackend {
                 containerSpawnLog.error(
                     "spawn diagnostic container=\(name, privacy: .public) statistics_unanswered=true")
             } else {
-                switch await containerManager.probeControlPlane(name: name) {
+                switch await workspaces.probeControlPlane(workspace) {
+                case nil:
+                    containerSpawnLog.error(
+                        "spawn diagnostic container=\(name, privacy: .public) control=probe_failed detail=no probe")
                 case .responsive:
                     containerSpawnLog.info(
                         "spawn diagnostic container=\(name, privacy: .public) control=responsive")
@@ -2483,7 +2501,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                 }
             }
             if controlPlaneDead {
-                await containerManager.requestControlPlaneRecovery(name: name)
+                await workspaces.requestRecovery(workspace, .controlPlane)
             }
         }
     }

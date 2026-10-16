@@ -17,7 +17,11 @@ import HydrangeaWorkspaceRuntime
 ///   The attachment owns the run's ``ContainerTurnActivityPublisher`` and turns the manager's
 ///   restart outcome into a ``WorkspaceRunLoss`` (A2 P6); `noteRunActivity` feeds the publisher and
 ///   `detachRun` ends both ahead of `release`.
-/// - `diagnoseAbnormalExit` is `diagnoseContainerKill` in the port's DTO.
+/// - `diagnoseAbnormalExit` is `diagnoseContainerKill` in the port's DTO; `probeControlPlane` and
+///   `requestRecovery` are the manager's control-plane probe and its control-plane and network
+///   recovery, by workspace name (A2 P9 prerequisites). `servesContainers` is "a container manager
+///   is wired".
+/// - `launch(_:in:as:observing:)` carries a run's spawn observer to the engine's phase reports.
 ///
 /// Every backend's containerized run goes through this port (A2 P6): `prepare` with the run's tool
 /// lease, `attachRun`, `launch`, then `detachRun` and `release` at teardown. Host runs still launch
@@ -98,6 +102,27 @@ public final class NucleicWorkspaceExec: HydrangeaWorkspaceExecPort, @unchecked 
     public func diagnoseAbnormalExit(_ workspace: PreparedWorkspace) async -> WorkspaceExitDiagnosis? {
         await adapter.diagnoseAbnormalExit(workspace)
     }
+
+    public var servesContainers: Bool { adapter.servesContainers }
+
+    public func launch(
+        _ spec: ProcessSpec, in workspace: PreparedWorkspace, as user: WorkspaceUser?,
+        observing observation: WorkspaceSpawnObservation
+    ) async throws -> any ProcessHandle {
+        do {
+            return try await adapter.launch(spec, in: workspace, as: user, observing: observation)
+        } catch let error as WorkspaceExecError {
+            throw BackendError.spawnFailed(error.description)
+        }
+    }
+
+    public func probeControlPlane(_ workspace: PreparedWorkspace) async -> WorkspaceControlPlaneProbe? {
+        await adapter.probeControlPlane(workspace)
+    }
+
+    public func requestRecovery(_ workspace: PreparedWorkspace, _ recovery: WorkspaceRecovery) async {
+        await adapter.requestRecovery(workspace, recovery)
+    }
 }
 
 extension NucleicWorkspaceExec {
@@ -106,14 +131,34 @@ extension NucleicWorkspaceExec {
     /// whose binder is `endpoint`, the endpoint the backend leased its tools from (so the private
     /// port binds a container's control socket to that lease's server, as the backend's own
     /// `ContainerControlPlane.bringUp` did). A foreign endpoint binds nothing.
+    ///
+    /// The app's thin alias over the plugin kit's ``RunWorkspaces/resolved(host:fallback:)``: only
+    /// the hostless fallback is app-shaped.
     static func resolved(
         host: (any HydrangeaRuntimeHost)?, processHost: ProcessHost,
         containerManager: ContainerManager?, endpoint: any HydrangeaToolEndpointPort
     ) -> any HydrangeaWorkspaceExecPort {
-        if let host { return host.workspaces }
-        return NucleicWorkspaceExec(
-            processHost: processHost, containerManager: containerManager,
-            endpoint: endpoint as? NucleicToolEndpoint)
+        RunWorkspaces.resolved(host: host) {
+            NucleicWorkspaceExec(
+                processHost: processHost, containerManager: containerManager,
+                endpoint: endpoint as? NucleicToolEndpoint)
+        }
+    }
+}
+
+extension ContainerKillDiagnosis {
+    /// The app's kill-diagnosis shape for the port's post-mortem: the inverse of the provider's
+    /// mapping, with the zeroed CPU reading `ContainerManager.diagnoseContainerKill` reports, so a
+    /// backend's kill message reads exactly what the manager's own diagnosis gave.
+    init(_ diagnosis: WorkspaceExitDiagnosis) {
+        self.init(
+            containerRunning: diagnosis.running, probeUnanswered: diagnosis.probeUnanswered,
+            oomKills: diagnosis.oomKills,
+            sample: diagnosis.sample.map {
+                ContainerResourceSample(
+                    cpuPercent: 0, memoryUsedBytes: $0.memoryUsedBytes,
+                    memoryTotalBytes: $0.memoryTotalBytes)
+            })
     }
 }
 
@@ -134,7 +179,9 @@ extension ProcessHost: WorkspaceProcessLauncher {}
 /// Leases carry generation 0: the attached-run registration captures the container's emergency
 /// generation itself. A `.pin` lease is served like a run lease; the app's background-wait pins are
 /// `holdForBackgroundWait`, which no port call reaches.
-final class NucleicContainerExecProvider: WorkspaceRunSupervisingProvider, @unchecked Sendable {
+final class NucleicContainerExecProvider: WorkspaceRunSupervisingProvider, WorkspaceRecoveringProvider,
+    @unchecked Sendable
+{
     let manager: ContainerManager
     #if os(macOS)
     /// One attached run: its registration, the activity publisher it owns, and the process handle
@@ -282,24 +329,24 @@ final class NucleicContainerExecProvider: WorkspaceRunSupervisingProvider, @unch
     }
     #endif
 
-    /// The spawn-attempt key a backend puts in the exec env is the app's last env convention: it is
-    /// stripped from the child env and becomes the exec's spawn attribution and phase observer, as
-    /// at the engine boundary before.
+    /// Every exec is attributed to the lease owner, as the adapter built it: the kernel-gate subject
+    /// and the trace bind every session exec, including those of projects that are not
+    /// lock-controlled (owner decision 2026-10-16, which reverses P6's env-key rule).
     ///
-    /// The exec stays bound to a session (the kernel-gate subject, the trace) only when its env
-    /// carries the session key, i.e. when the run's instrumentation installed it; that is the rule
-    /// the app-shaped exec applied (``NucleicExecConventions``), kept so no running session changes.
-    /// Attributing every session exec to the lease owner is an owner decision for a later slice.
+    /// A run's spawn observer arrives on the exec (``WorkspaceSpawnObservation``, through
+    /// `launch(_:in:as:observing:)`). The env-carried spawn-attempt key is still honoured for a
+    /// caller that sets it: it is stripped from the child env and becomes the attempt id and the
+    /// ``ContainerSpawnPhaseHooks`` observer, as at the engine boundary before.
     func exec(_ exec: WorkspaceExec, in lease: WorkspaceLease) async throws -> any ProcessHandle {
         var exec = exec
-        let spawnAttemptID = exec.env.removeValue(forKey: ContainerSpawnPhaseHooks.environmentKey)
-        let sessionBound = !(exec.env[NucleicExecConventions.sessionIDKey] ?? "").isEmpty
-        exec.attribution = sessionBound
-            ? exec.attribution.map {
-                WorkspaceExecAttribution(sessionID: $0.sessionID, spawnAttemptID: spawnAttemptID)
-            }
-            : nil
-        exec.onPhaseReport = ContainerSpawnPhaseHooks.shared.phaseObserver(attemptID: spawnAttemptID)
+        let envAttemptID = exec.env.removeValue(forKey: ContainerSpawnPhaseHooks.environmentKey)
+        let spawnAttemptID = exec.attribution?.spawnAttemptID ?? envAttemptID
+        exec.attribution = exec.attribution.map {
+            WorkspaceExecAttribution(sessionID: $0.sessionID, spawnAttemptID: spawnAttemptID)
+        }
+        if exec.onPhaseReport == nil {
+            exec.onPhaseReport = ContainerSpawnPhaseHooks.shared.phaseObserver(attemptID: envAttemptID)
+        }
         #if os(Linux)
         // The LinuxSupport stub has only the app-shaped exec (and refuses every call).
         return try await manager.exec(
@@ -313,9 +360,9 @@ final class NucleicContainerExecProvider: WorkspaceRunSupervisingProvider, @unch
         // The attempt carries the attached generation from here, as the backend stamped it right
         // after registering (reserving has no deadline, so only the attempt's record moves).
         if let run {
-            ContainerSpawnPhaseHooks.shared.report(
-                id: spawnAttemptID, phase: .reserving,
-                generation: run.registration.generation.generation)
+            exec.onPhaseReport?(
+                WorkspaceExecPhaseReport(
+                    phase: .reserving, generation: run.registration.generation.generation))
         }
         #endif
         let handle = try await manager.exec(lease.workspace.name, exec)
@@ -330,6 +377,22 @@ final class NucleicContainerExecProvider: WorkspaceRunSupervisingProvider, @unch
         #endif
         return handle
         #endif
+    }
+
+    func probeControlPlane(of workspace: WorkspaceID) async -> WorkspaceControlPlaneProbe? {
+        guard workspace.workspaceClass.isContainer else { return nil }
+        return await manager.probeControlPlane(name: workspace.name)
+    }
+
+    /// The manager's own recovery policy decides (drain, re-probe, then restart or reset).
+    func requestRecovery(of workspace: WorkspaceID, _ recovery: WorkspaceRecovery) async {
+        guard workspace.workspaceClass.isContainer else { return }
+        switch recovery {
+        case .controlPlane:
+            await manager.requestControlPlaneRecovery(name: workspace.name)
+        case .network(let hostname):
+            await manager.requestNetworkRecovery(name: workspace.name, hostname: hostname)
+        }
     }
 
     func diagnoseExit(of workspace: WorkspaceID) async -> WorkspaceExitDiagnosis? {

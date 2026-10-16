@@ -140,11 +140,11 @@ struct WorkspaceExecAdapterAppTests {
         #expect(await port.diagnoseAbnormalExit(workspace)?.oomKills == 3)
     }
 
-    /// A2 P6 keeps the app-shaped exec's binding rule: an exec is bound to its session (kernel-gate
-    /// subject, trace) only when its env carries the session key, which the run's instrumentation
-    /// puts there. An interceptor-less run stays unbound, and its spawn attempt still gets its
-    /// phase observer.
-    @Test func anExecIsSessionBoundOnlyWhenItsEnvCarriesTheSessionKey() async throws {
+    /// Owner decision 2026-10-16 (reverses A2 P6's env-key rule): every session exec is attributed to
+    /// the lease owner and so bound to its kernel-gate subject, whether or not the run's
+    /// instrumentation put the session key in its env. An env-carried spawn attempt still becomes
+    /// the attempt id and its phase observer.
+    @Test func everyExecIsAttributedToTheLeaseOwner() async throws {
         let engine = RecordingContainerEngine()
         let manager = NucleicWorkspaceHost().containerManager(engine: engine)
         let port = NucleicWorkspaceExec(containerManager: manager, endpoint: nil)
@@ -161,18 +161,88 @@ struct WorkspaceExecAdapterAppTests {
                 executable: "codex", args: ["exec"], cwd: "/",
                 env: [NucleicExecConventions.sessionIDKey: ""]),
             in: workspace, as: nil)
+        _ = try await port.launch(
+            ProcessSpec(executable: "codex", args: ["exec"], cwd: "/", env: [:]),
+            in: workspace, as: nil)
         let execs = await engine.execs.map(\.1)
-        #expect(execs.count == 2)
-        #expect(execs[0].attribution == nil)
+        #expect(execs.count == 3)
+        guard execs.count == 3 else { return }
+        #expect(execs[0].attribution == WorkspaceExecAttribution(sessionID: session, spawnAttemptID: attempt))
         #expect(execs[0].env == ["KEEP": "1"])
         #expect(execs[0].onPhaseReport != nil)
-        #expect(execs[1].attribution == nil)
+        #expect(execs[1].attribution == WorkspaceExecAttribution(sessionID: session))
+        #expect(execs[1].env == [NucleicExecConventions.sessionIDKey: ""])
         #expect(execs[1].onPhaseReport == nil)
+        #expect(execs[2].attribution == WorkspaceExecAttribution(sessionID: session))
+        #expect(execs[2].onPhaseReport == nil)
         await port.release(workspace, attachment: nil)
     }
 
+    /// A run's spawn observer travels through the port (A2 P9 prep): the exec carries the attempt
+    /// on its lease-owner attribution, no env key reaches the child, and the engine's phase reports
+    /// reach the observer. On macOS an attached run's exec also reports `.reserving` with the
+    /// attached generation first, as the backend's own stamp did.
+    @Test func theObservedLaunchCarriesTheSpawnObserver() async throws {
+        let engine = RecordingContainerEngine()
+        let manager = NucleicWorkspaceHost().containerManager(engine: engine)
+        let port = NucleicWorkspaceExec(containerManager: manager, endpoint: nil)
+        let workspace = try await port.prepare(
+            .container(spec(name: "nucleic-adapter-observed")), session: session, endpoint: nil)
+        #if os(macOS)
+        let attachment = await port.attachRun(workspace) { _ in }
+        #expect(attachment != nil)
+        #endif
+        let reports = PhaseReports()
+        let attempt = UUID().uuidString
+        _ = try await port.launch(
+            ProcessSpec(executable: "claude", args: ["-p"], cwd: "/", env: ["KEEP": "1"]),
+            in: workspace, as: nil,
+            observing: WorkspaceSpawnObservation(attemptID: attempt) { reports.append($0) })
+        let (_, exec) = try #require(await engine.execs.first)
+        #expect(exec.env == ["KEEP": "1"])
+        #expect(exec.attribution == WorkspaceExecAttribution(sessionID: session, spawnAttemptID: attempt))
+        #if os(macOS)
+        #expect(reports.all.first?.phase == .reserving)
+        #expect(reports.all.first?.generation != nil)
+        #endif
+        let before = reports.all.count
+        exec.report(.dialing, generation: 7)
+        #expect(reports.all.count == before + 1)
+        #expect(reports.all.last == WorkspaceExecPhaseReport(phase: .dialing, generation: 7))
+        #if os(macOS)
+        if let attachment { await port.release(workspace, attachment: attachment) }
+        #endif
+        await port.release(workspace, attachment: nil)
+    }
+
+    /// The capability query and the post-mortem the backends now read through the port: a port
+    /// serves containers exactly when a manager is wired; the control-plane probe is the engine's,
+    /// by name, after release too; the kill diagnosis rebuilt from the port's DTO equals the
+    /// manager's own, so the backends' kill messages are byte-identical.
+    @Test func capabilityProbeAndPostMortemGoThroughThePort() async throws {
+        #expect(!NucleicWorkspaceExec(containerManager: nil, endpoint: nil).servesContainers)
+        let engine = RecordingContainerEngine()
+        let manager = NucleicWorkspaceHost().containerManager(engine: engine)
+        let port = NucleicWorkspaceExec(containerManager: manager, endpoint: nil)
+        #expect(port.servesContainers)
+        let workspace = try await port.prepare(
+            .container(spec(name: "nucleic-adapter-probe")), session: session, endpoint: nil)
+        #expect(await port.probeControlPlane(workspace) == .responsive)
+        let diagnosis = try #require(await port.diagnoseAbnormalExit(workspace))
+        #expect(
+            ContainerKillDiagnosis(diagnosis)
+                == (await manager.diagnoseContainerKill(name: "nucleic-adapter-probe")))
+        await port.release(workspace, attachment: nil)
+        #expect(await port.probeControlPlane(workspace) == .responsive)
+        let host = try await port.prepare(.host, session: session, endpoint: nil)
+        #expect(await port.probeControlPlane(host) == nil)
+        await port.requestRecovery(host, .controlPlane)
+    }
+
     /// The port's exec is the app-shaped exec the backends made before A2 P6, field for field: for
-    /// the same env, argv and user the engine receives the same `WorkspaceExec` either way.
+    /// the same env, argv and user the engine receives the same `WorkspaceExec` either way, except
+    /// the attribution, which is now always the lease owner's (owner decision 2026-10-16) where the
+    /// app-shaped exec bound only an env carrying a non-empty session key.
     @Test func thePortsExecEqualsTheAppShapedExec() async throws {
         let attempt = UUID().uuidString
         let envs: [[String: String]] = [
@@ -214,7 +284,15 @@ struct WorkspaceExecAdapterAppTests {
                 #expect(viaPort.1.user == viaManager.1.user)
                 #expect(viaPort.1.stdin == viaManager.1.stdin)
                 #expect(viaPort.1.memoryLimitBytes == viaManager.1.memoryLimitBytes)
-                #expect(viaPort.1.attribution == viaManager.1.attribution)
+                #expect(
+                    viaPort.1.attribution
+                        == WorkspaceExecAttribution(
+                            sessionID: session,
+                            spawnAttemptID: env[ContainerSpawnPhaseHooks.environmentKey]))
+                // Where the app-shaped exec was bound, both bind identically.
+                if viaManager.1.attribution != nil {
+                    #expect(viaPort.1.attribution == viaManager.1.attribution)
+                }
                 #expect((viaPort.1.onPhaseReport == nil) == (viaManager.1.onPhaseReport == nil))
                 await port.release(workspace, attachment: nil)
             }
@@ -238,4 +316,12 @@ struct WorkspaceExecAdapterAppTests {
         #expect(await port.attachRun(host) { _ in } == nil)
     }
     #endif
+}
+
+/// Phase reports an observer received, in order.
+final class PhaseReports: @unchecked Sendable {
+    private let lock = NSLock()
+    private var reports: [WorkspaceExecPhaseReport] = []
+    func append(_ report: WorkspaceExecPhaseReport) { lock.withLock { reports.append(report) } }
+    var all: [WorkspaceExecPhaseReport] { lock.withLock { reports } }
 }

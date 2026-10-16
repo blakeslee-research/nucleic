@@ -103,6 +103,42 @@ public final class WorkspaceExecAdapter: HydrangeaWorkspaceExecPort, @unchecked 
     public func launch(_ spec: ProcessSpec, in workspace: PreparedWorkspace, as user: WorkspaceUser?)
         async throws -> any ProcessHandle
     {
+        try await launch(spec, in: workspace, as: user, observation: nil)
+    }
+
+    /// The observed launch (A2 P9 prerequisites): the exec carries the attempt on its lease-owner
+    /// attribution and reports its phases to the observer. A host launch has no phases to report.
+    public func launch(
+        _ spec: ProcessSpec, in workspace: PreparedWorkspace, as user: WorkspaceUser?,
+        observing observation: WorkspaceSpawnObservation
+    ) async throws -> any ProcessHandle {
+        try await launch(spec, in: workspace, as: user, observation: observation)
+    }
+
+    /// A container provider is configured.
+    public var servesContainers: Bool { providers.containers != nil }
+
+    /// The workspace's provider, when it can probe, asked by workspace identity (so it answers
+    /// after release, like ``diagnoseAbnormalExit(_:)``).
+    public func probeControlPlane(_ workspace: PreparedWorkspace) async -> WorkspaceControlPlaneProbe? {
+        guard let id = Self.workspaceID(of: workspace),
+            let provider = provider(for: workspace.placement) as? any WorkspaceRecoveringProvider
+        else { return nil }
+        return await provider.probeControlPlane(of: id)
+    }
+
+    /// Forwarded to the workspace's provider by identity; a provider that cannot recover ignores it.
+    public func requestRecovery(_ workspace: PreparedWorkspace, _ recovery: WorkspaceRecovery) async {
+        guard let id = Self.workspaceID(of: workspace),
+            let provider = provider(for: workspace.placement) as? any WorkspaceRecoveringProvider
+        else { return }
+        await provider.requestRecovery(of: id, recovery)
+    }
+
+    private func launch(
+        _ spec: ProcessSpec, in workspace: PreparedWorkspace, as user: WorkspaceUser?,
+        observation: WorkspaceSpawnObservation?
+    ) async throws -> any ProcessHandle {
         let env = workspace.instrumentationEnv.merging(spec.env) { _, new in new }
         let provider: (any WorkspaceExecProvider)?
         let defaultUser: WorkspaceUser?
@@ -126,7 +162,9 @@ public final class WorkspaceExecAdapter: HydrangeaWorkspaceExecPort, @unchecked 
         let exec = WorkspaceExec(
             argv: [spec.executable] + spec.args, env: env, workdir: workspace.workdir,
             user: user ?? defaultUser, stdin: spec.stdinMode,
-            attribution: WorkspaceExecAttribution(sessionID: lease.owner))
+            attribution: WorkspaceExecAttribution(
+                sessionID: lease.owner, spawnAttemptID: observation?.attemptID),
+            onPhaseReport: observation?.onPhase)
         return try await provider.exec(exec, in: lease)
     }
 
@@ -211,6 +249,18 @@ public final class WorkspaceExecAdapter: HydrangeaWorkspaceExecPort, @unchecked 
     }
 
     // MARK: Internals
+
+    /// The identity `diagnoseAbnormalExit` asks by; nil for a host workspace.
+    private static func workspaceID(of workspace: PreparedWorkspace) -> WorkspaceID? {
+        switch workspace.placement {
+        case .host:
+            return nil
+        case .container(let spec):
+            return WorkspaceID(name: workspace.containerName ?? spec.name, workspaceClass: spec.role)
+        case .vm(let spec):
+            return WorkspaceID(name: spec.name, workspaceClass: spec.workspaceClass)
+        }
+    }
 
     private func acquire(
         _ spec: WorkspaceSpec, from provider: (any WorkspaceExecProvider)?, session: SessionID,

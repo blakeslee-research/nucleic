@@ -290,6 +290,40 @@ import Testing
         let local = try await host.workspaces.prepare(.host, session: session, endpoint: nil)
         #expect(await host.workspaces.attachRun(local) { _ in } == nil)
     }
+
+    /// A2 P9 prerequisites: a port with only the earlier requirements claims no containers (so a
+    /// plugin keeps its run on the host), launches an observed spawn as a plain launch with no
+    /// phase reported, has no control-plane verdict, and ignores a recovery request.
+    @Test func capabilityObservationAndRecoveryDefaults() async throws {
+        let host = FakeRuntimeHost()
+        #expect(!host.workspaces.servesContainers)
+        let spec = ContainerSpec(
+            name: "box", image: "i", mounts: [], workdir: "/w", env: [:], idleTimeout: 60,
+            agentHomeStaging: "/s", agentHomeWritable: "/h")
+        let workspace = try await host.workspaces.prepare(
+            .container(spec), session: session, endpoint: nil)
+        let phases = PhaseBox()
+        let launched = ProcessSpec(executable: "agent", args: ["-x"], cwd: "/w", env: ["K": "v"])
+        let handle = try await host.workspaces.launch(
+            launched, in: workspace, as: nil,
+            observing: WorkspaceSpawnObservation(attemptID: "attempt-1") { report in
+                Task { await phases.append(report) }
+            })
+        #expect(await handle.wait() == 0)
+        #expect(await host.workspaceExec.launched.map(\.executable) == ["agent"])
+        #expect(await host.workspaceExec.launched.first?.env == ["K": "v"])
+        #expect(await phases.all.isEmpty)
+        #expect(await host.workspaces.probeControlPlane(workspace) == nil)
+        await host.workspaces.requestRecovery(workspace, .controlPlane)
+        await host.workspaces.requestRecovery(workspace, .network(hostname: "example.com"))
+        #expect(WorkspaceRecovery.network(hostname: "a") != .network(hostname: "b"))
+        await host.workspaces.release(workspace, attachment: nil)
+    }
+}
+
+private actor PhaseBox {
+    private(set) var all: [WorkspaceExecPhaseReport] = []
+    func append(_ report: WorkspaceExecPhaseReport) { all.append(report) }
 }
 
 private actor LossBox {

@@ -225,6 +225,25 @@ final class RecordingWorkspaces: HydrangeaWorkspaceExecPort, @unchecked Sendable
     func diagnoseAbnormalExit(_ workspace: PreparedWorkspace) async -> WorkspaceExitDiagnosis? {
         await base.diagnoseAbnormalExit(workspace)
     }
+
+    var servesContainers: Bool { base.servesContainers }
+
+    /// Recorded like a plain launch; the observer goes through to the engine.
+    func launch(
+        _ spec: ProcessSpec, in workspace: PreparedWorkspace, as user: WorkspaceUser?,
+        observing observation: WorkspaceSpawnObservation
+    ) async throws -> any ProcessHandle {
+        lock.withLock { _launches.append(Launch(spec: spec, workspace: workspace, user: user)) }
+        return try await base.launch(spec, in: workspace, as: user, observing: observation)
+    }
+
+    func probeControlPlane(_ workspace: PreparedWorkspace) async -> WorkspaceControlPlaneProbe? {
+        await base.probeControlPlane(workspace)
+    }
+
+    func requestRecovery(_ workspace: PreparedWorkspace, _ recovery: WorkspaceRecovery) async {
+        await base.requestRecovery(workspace, recovery)
+    }
 }
 
 /// Nucleic's composed host with its workspace port recorded; every other concern is the base host's,

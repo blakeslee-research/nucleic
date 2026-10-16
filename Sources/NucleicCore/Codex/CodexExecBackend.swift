@@ -296,7 +296,13 @@ public actor CodexExecBackend: AgentBackend {
             // it fails before the command runs ("bwrap: Unexpected capabilities…"). Use Codex's
             // dedicated externally-sandboxed launch mode, rather than merely selecting
             // danger-full-access, so a resume cannot resurrect an inner sandbox from saved state.
-            let runsInControlContainer = containerManager != nil && run.container?.controlSocketHostPath != nil
+            // The workspace port this run would launch through answers whether it can be
+            // containerized (A2 P9 prep), so the decision does not read the container manager.
+            let workspacePort = NucleicWorkspaceExec.resolved(
+                host: host, processHost: processHost, containerManager: containerManager,
+                endpoint: resolveToolEndpoint())
+            let runsInControlContainer = workspacePort.servesContainers
+                && run.container?.controlSocketHostPath != nil
             let isolationArgs = CodexRuntimeEnvironment.execIsolationArgs(
                 containerized: runsInControlContainer, requested: run.sandbox)
             // Nucleic's environment guidance (build tooling, the `linux_container`/VM tool ladder,
@@ -330,7 +336,7 @@ public actor CodexExecBackend: AgentBackend {
             // Host-run (unsandboxed) agent: pin its git (every remote) to the Managed Git key for the
             // run's lifetime (shredded when this `do` block exits — after the agent process ends). A
             // containerized run gets the key via `provision` (cspec.env). No-op when unset.
-            let isHostRun = !(containerManager != nil && run.container?.controlSocketHostPath != nil)
+            let isHostRun = !runsInControlContainer
             var hostManagedGitEnv: [String: String] = [:]
             let hostManagedGitCleanup: @Sendable () -> Void
             if isHostRun {
@@ -344,7 +350,7 @@ public actor CodexExecBackend: AgentBackend {
             defer { hostManagedGitCleanup() }
 
             let handle: any ProcessHandle
-            if let containerManager, let cspec = run.container, cspec.controlSocketHostPath != nil {
+            if runsInControlContainer, let cspec = run.container {
                 // The host's tool endpoint is leased BEFORE the container comes up: the lease picks
                 // the server (the shared Control container's, or one of its own), and
                 // ContainerControlPlane binds it first on Windows (gateway TCP baked into the create
@@ -356,9 +362,7 @@ public actor CodexExecBackend: AgentBackend {
                     blocking: lease.nativeRolesToBlock)
                 // The workspace port brings the container up under a lease and binds its control
                 // socket to the leased server in the platform's order (A2 P6).
-                let workspaces = NucleicWorkspaceExec.resolved(
-                    host: host, processHost: processHost, containerManager: containerManager,
-                    endpoint: endpoint)
+                let workspaces = workspacePort
                 runWorkspaces = workspaces
                 let workspace = try await workspaces.prepare(
                     .container(cspec), session: run.sessionID, endpoint: lease)

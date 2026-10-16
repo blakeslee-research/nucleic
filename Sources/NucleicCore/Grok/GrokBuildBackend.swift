@@ -269,7 +269,12 @@ public actor GrokBuildBackend: AgentBackend {
             leftover?.cleanup()
         }
         do {
-            let isContainerized = containerManager != nil
+            // The workspace port this run would launch through answers whether it can be
+            // containerized (A2 P9 prep), so the decision does not read the container manager.
+            let workspacePort = NucleicWorkspaceExec.resolved(
+                host: host, processHost: processHost, containerManager: containerManager,
+                endpoint: resolveToolEndpoint())
+            let isContainerized = workspacePort.servesContainers
                 && run.container?.controlSocketHostPath != nil
             let hookURL: String
             var launchEnvironment = run.extraEnv
@@ -294,12 +299,10 @@ public actor GrokBuildBackend: AgentBackend {
             let baseURL = lease.url.hasSuffix("/mcp") ? String(lease.url.dropLast(4)) : lease.url
             hookURL = baseURL + MCPApprovalServer.preToolUsePath
 
-            if isContainerized, let containerManager, let container = run.container {
+            if isContainerized, let container = run.container {
                 // The workspace port brings the container up under a lease and binds its control
                 // socket to the leased server in the platform's order (A2 P6).
-                let workspaces = NucleicWorkspaceExec.resolved(
-                    host: host, processHost: processHost, containerManager: containerManager,
-                    endpoint: endpoint)
+                let workspaces = workspacePort
                 runWorkspaces = workspaces
                 let workspace = try await workspaces.prepare(
                     .container(container), session: run.sessionID, endpoint: lease)

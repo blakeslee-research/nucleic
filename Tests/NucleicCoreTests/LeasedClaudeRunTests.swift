@@ -242,6 +242,28 @@ import Testing
         #expect(firstPort != nil)
         #expect(firstPort !== host.workspaceExecAdapter)
         #expect(firstPort !== (second as? NucleicWorkspaceExec))
+        // The placement decision reads the resolved port (A2 P9 prep): no manager, no containers.
+        #expect(!shared.servesContainers)
+        #expect(!first.servesContainers)
+    }
+
+    /// The app alias is the plugin kit's host-neutral resolution: a host's port wins and the
+    /// fallback is never built; without a host the fallback is the port.
+    @Test func theKitResolutionBacksTheAppAlias() {
+        let threaded = NucleicRuntimeHost(
+            containerManager: nil,
+            credentials: NucleicCredentialPort(sources: .init(claude: nil, codexPlan: { nil })),
+            conflictCoordinator: nil)
+        var built = 0
+        let viaHost = RunWorkspaces.resolved(host: threaded) {
+            built += 1
+            return NucleicWorkspaceExec(containerManager: nil, endpoint: nil)
+        }
+        #expect(built == 0)
+        #expect((viaHost as? NucleicWorkspaceExec) === threaded.workspaceExecAdapter)
+        let fallback = NucleicWorkspaceExec(containerManager: nil, endpoint: nil)
+        let hostless = RunWorkspaces.resolved(host: nil) { fallback }
+        #expect((hostless as? NucleicWorkspaceExec) === fallback)
     }
 
     /// A backend holding only the port reaches what it used to reach by the concrete type: the lease's
