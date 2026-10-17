@@ -49,6 +49,14 @@
 > `battery-lies.json` stays as it is and its `evacuationStarted` expectation ("12 % with 30
 > minutes left is Soon") stays pending until B3.
 >
+> *Drills (2026-10-13), B3:* the node runner now declares `evacuation`. A scenario whose
+> expectations name it turns each node's automatic evacuation on; the runner feeds every host's
+> condition (`set`, `ramp` and `announce` steps, through the simulated source) to a real node's
+> trigger table, which starts real runs over the fake mesh, with the bridge's simulated lease and
+> `departing` on the host's card. `sigterm` calls the node's termination path. `battery-drain`,
+> `lid-then-unplug`, `os-shutdown` and `runner-sigterm` are new and pass, and `battery-lies` now
+> starts its evacuation at Soon (`promoted` counts only the sessions the evacuation left behind).
+>
 > **Platform decision (2026-10-08):** mid-turn moves become a **step-boundary handoff** instead of
 > R7's interrupt and continuation prompt. The source pauses at the next tool-call boundary, the
 > transfer carries an `AgentStepCheckpoint`, and the refuge continues the same turn. R7's
@@ -1091,6 +1099,18 @@ below lists the drill work it adds.
 - **E3: Sessions mid-turn.** R7, with native resume or the fresh-context fallback depending on the
   E0 spike. Drills: long-turn fixtures, the `ignore_interrupt` directive and the `windDownHangs`
   fault. `stuck-turn` passes.
+
+  *2026-10-13 (platform plan B2):* the step-boundary handoff mode now exists and replaces R7's
+  interrupt-and-prompt for backends that can stop at a step. An evacuation's moves ask for a step
+  handoff by default (`TransferRequest.stepHandoff`). A mid-turn session whose backend supports
+  step boundaries is paused at its next durable step once the lease holds it, and moves with its
+  `AgentStepCheckpoint` and pending approvals. The refuge continues the same turn with
+  `resume(at:)`, with no continuation prompt and no approval asked again. The planner lifts
+  `notQuiescent` when the candidate's eligibility facts report `supportsStepBoundaries` and
+  `stepHandoffRequested`; the app's evacuation delegate still has to set both. A backend without
+  the capability, or one with the default-off `stepBoundaries` flags, still strands mid-turn
+  sessions as `notQuiescent`. The interrupt path remains for those. Drill: `mid-turn-move`
+  (node runner, fake backend). See [MESH_TRANSFER](MESH_TRANSFER.md), Phase 5.
 - **E4: Automatic triggers.**
   - R4.
   - The R10 bridge.
@@ -1103,6 +1123,44 @@ below lists the drill work it adds.
     `runner-sigterm`, `authority-leaves`, `office-outage` and `sparkle-relaunch`.
 
   All of it sits behind `auto`, which is off by default in the first release.
+
+  *Status (2026-10-13), platform plan B3:* built in the SDK, behind `auto`.
+  - R4: `HydrangeaEvacuationTriggers` is the table as a pure function over the condition, the
+    settings and the number of owned sessions, with the explanation the trigger explainer shows.
+    Imminent: shutdown, restart, logout or termination announced; lid closed on battery in either
+    order; battery at or under 10 % or 10 minutes; UPS. Soon: battery at or under 20 %; thermal
+    critical. Advisory: AC lost, thermal serious, Low Power Mode, costly network, low disk. An
+    announced sleep is a trigger only with `idleSleepTrigger`. A Soon or Imminent row latches when
+    it fires and re-arms only five points above its threshold, when AC returns, or when the lid
+    opens; a cancelled run stays cancelled. A fired row starts the sweep at its urgency, which
+    sets the planner's capacity softness.
+  - R8: the run publishes `departing` on presence at once, naming the stranded sessions, and holds
+    it while the trigger stands. A drill marks it with the drill ID (I3).
+  - R10: the sleep bridge is a power assertion for at most `bridgeSeconds`, ended by thermal
+    `serious`, critical battery or the budget. `HydrangeaSleepBridge` runs on the node's clock, the
+    host supplies the port (`DarwinPowerAssertion` on macOS), a drill takes a simulated lease, and
+    `pmset` is never called. No move starts in the last three seconds of an OS deadline.
+  - R15: lock authority hands over without a new verb. The departing authority refuses new grants,
+    waits briefly for the moved sessions' releases and publishes its final head. The one host the
+    others agree on (the lowest eligible host ID) drops a departed authority from its §17.3 roster
+    and claims `authorityChanged(gen+1)` at once. **Follow-up:** the cooperative handover verb
+    under SHARDING §17.5. It was deferred because it needs a `ClientMsg` case, the connection
+    handler, `PeerClient` and golden fixtures in both ABI corpora, and because the no-verb version
+    already meets R15's acceptance test. The verb would let the departing host name the refuge that
+    received the domain's sessions instead of the lowest ID.
+  - Runner SIGTERM: `nucleicd` calls `AppStore.evacuateForTermination` with the grace period
+    (`NUCLEIC_RUNNER_TERM_GRACE_SECONDS`, default 20) and exits after it.
+    `NUCLEIC_RUNNER_AUTO_EVACUATE=1` turns `auto` on for a runner.
+  - *Inbound refusal and the setting (2026-10-13, wave 7).* A host whose own card says
+    `departing` refuses an inbound transfer offer with the additive reject reason `departing`
+    (R8), before it takes any claim; the reason rides the existing `TransferReject.reason` field,
+    so no wire bytes change, and the sweep tries another refuge. The app has an "Automatic
+    evacuation" toggle in Project Settings (one switch per Mac, default off, `UserDefaults` key
+    `nucleic.evacuation.auto`) that sets `Configuration.evacuation.auto` at node construction.
+  - Not built: the app's settings for the thresholds, the host feeds for shutdown and
+    logout (`pendingTransition` from `willPowerOff`, logind, `WM_QUERYENDSESSION`), the app's
+    adapter from `DarwinPowerAssertion` to the node's port, the R9 budget, `scripts/drills/` and
+    the harness faults. A mid-turn session still follows B2's rules.
 - **E5: Pre-staging and native-transcript adoption.** R9. The importer capability is shared with
   SHARDING phase 4. Drills: the `degrade` fault. `slow-link` passes.
 - **E6: Phone requests and the return hand-off.** R12. Drills: `nucleic-smoke` plays the phone.

@@ -1,0 +1,192 @@
+import Foundation
+import HydrangeaConvergence
+import HydrangeaProtocol
+
+/// A project checkout this host holds, as live convergence follows it
+/// (hydrangea/docs/HYDRANGEA_CONVERGENCE_B5_PLAN.md §2.2).
+public struct HydrangeaConvergenceProject: Sendable, Equatable {
+    /// The host's own identifier for the project: the key convergence remembers applied pins
+    /// under, and what its log lines name.
+    public var projectID: String
+    public var name: String
+    /// The project's own namespace, and the fence the follower takes its writer lease on.
+    public var projectUUID: UUID
+    public var rootPath: String
+    /// The origin namespaces this copy is bound to, beyond its own (a materialized copy).
+    public var sourceNamespaces: [UUID]
+    /// The one writer whose uncommitted root state this checkout follows (phase 1's
+    /// `rootSource`): the device a materialized copy came from. Nil for an origin, which follows
+    /// refs only.
+    public var rootSourceDeviceID: String?
+
+    public init(
+        projectID: String, name: String, projectUUID: UUID, rootPath: String,
+        sourceNamespaces: [UUID] = [], rootSourceDeviceID: String? = nil
+    ) {
+        self.projectID = projectID
+        self.name = name
+        self.projectUUID = projectUUID
+        self.rootPath = rootPath
+        self.sourceNamespaces = sourceNamespaces
+        self.rootSourceDeviceID = rootSourceDeviceID
+    }
+
+    /// Every namespace convergence reads for this checkout: its own first, then each bound
+    /// source once.
+    public var namespaces: [UUID] {
+        var result = [projectUUID]
+        for namespace in sourceNamespaces where !result.contains(namespace) {
+            result.append(namespace)
+        }
+        return result
+    }
+}
+
+/// A peer session this host could rebuild, as the host's resuscitation ledger sees it now
+/// (B5 §5.1). `complete` is the host's own eligibility check: the transcript mirror reaches the
+/// owner's last stamped seq at a matching revert epoch, the project is here, and it is not opted
+/// out.
+public struct HydrangeaStandbyCandidate: Sendable, Equatable {
+    public var sessionID: SessionID
+    public var ownerDeviceID: String
+    public var ownerGeneration: UInt64
+    public var complete: Bool
+    /// The session's project, whose key its lane is sealed under. Nil: the host cannot name it,
+    /// and the standby follows no lane for the session, so it covers nothing.
+    public var projectUUID: UUID?
+    /// The session's branch, as its owner's summary names it: what a promoted lane attaches to.
+    public var branch: String?
+    /// The standby the owner's last summary names (`SessionSummary.standbyDeviceID`, B6's elected
+    /// standby). This host follows the session's lane when it names this host; when it names none,
+    /// when this host's own "Standby Mac" names this host (B5's rule, for a pre-B6 owner).
+    public var standbyDeviceID: String?
+
+    public init(
+        sessionID: SessionID, ownerDeviceID: String, ownerGeneration: UInt64, complete: Bool,
+        projectUUID: UUID? = nil, branch: String? = nil, standbyDeviceID: String? = nil
+    ) {
+        self.sessionID = sessionID
+        self.ownerDeviceID = ownerDeviceID
+        self.ownerGeneration = ownerGeneration
+        self.complete = complete
+        self.projectUUID = projectUUID
+        self.branch = branch
+        self.standbyDeviceID = standbyDeviceID
+    }
+
+    /// Whether this host stands by for the session: the owner named it, or named nobody and this
+    /// host's "Standby Mac" names it.
+    func designates(_ localDeviceID: String?, pin: String?) -> Bool {
+        guard let localDeviceID, ownerDeviceID != localDeviceID else { return false }
+        if let standbyDeviceID { return standbyDeviceID == localDeviceID }
+        return pin == localDeviceID
+    }
+}
+
+/// A live session this host owns that wants a warm standby (B6): what the owner's election scores
+/// peers for. The host leaves out sessions whose project opts out of resuscitation.
+public struct HydrangeaStandbySession: Sendable, Equatable {
+    public var sessionID: SessionID
+    /// The host's project ID, as its presence card and the session's summary name it.
+    public var projectID: String
+    /// The namespace the session's lane is sealed under: a standby must hold its key.
+    public var projectUUID: UUID
+    public var ownerGeneration: UInt64
+
+    public init(
+        sessionID: SessionID, projectID: String, projectUUID: UUID,
+        ownerGeneration: UInt64 = SessionOwnership.baselineGeneration
+    ) {
+        self.sessionID = sessionID
+        self.projectID = projectID
+        self.projectUUID = projectUUID
+        self.ownerGeneration = ownerGeneration
+    }
+}
+
+/// The live worktree of a session this host owns, as its lane server streams it (B5 §2.2, §4.1).
+public struct HydrangeaSessionWorktree: Sendable, Equatable {
+    public var sessionID: SessionID
+    public var path: String
+    public var branch: String?
+    public var projectUUID: UUID
+    /// The session's owner generation here; a follower expecting another is ended `ownerChanged`.
+    public var ownerGeneration: UInt64?
+    /// The owner's own statement of its standby (`SessionSummary.standbyDeviceID`): the node's
+    /// election (`HydrangeaNode.electedStandby(for:)`), the "Standby Mac" pinning it. Nil falls back
+    /// to this host's "Standby Mac" setting.
+    public var standbyDeviceID: String?
+
+    public init(
+        sessionID: SessionID, path: String, branch: String? = nil, projectUUID: UUID,
+        ownerGeneration: UInt64? = nil, standbyDeviceID: String? = nil
+    ) {
+        self.sessionID = sessionID
+        self.path = path
+        self.branch = branch
+        self.projectUUID = projectUUID
+        self.ownerGeneration = ownerGeneration
+        self.standbyDeviceID = standbyDeviceID
+    }
+}
+
+/// What the host supplies to the node's live project convergence (B5 §2.2), in the pattern of
+/// `HydrangeaStepHandoffDelegate`. The node runs the follow loop, watcher-triggered capture and
+/// the standby registry; the host only says what it holds. Git runs in the node, through
+/// `HydrangeaCore.GitRunner`, in the paths this returns.
+///
+/// Every lane method is defaulted, so a host that implements none of them serves no session
+/// lane, follows no root lane, and streams no native file.
+public protocol HydrangeaConvergenceHostDelegate: Sendable {
+    /// Every project this host holds as a checkout.
+    func convergenceProjects() async -> [HydrangeaConvergenceProject]
+    /// The host's file watcher (the FSEvents source on a Mac, inotify on Linux). Nil: the node
+    /// scans each watched tree with `git status` every 2 s instead.
+    func treeChangeSource() async -> (any HydrangeaTreeChangeSource)?
+    /// Peer sessions this host could rebuild, for the standby registry and the lanes it follows:
+    /// each names the standby its owner elected.
+    func standbyCandidates() async -> [HydrangeaStandbyCandidate]
+    /// The live sessions this host owns that want a warm standby (B6), for the owner's election.
+    /// Empty: this host elects no standby, and names only its "Standby Mac".
+    func standbySessions() async -> [HydrangeaStandbySession]
+    /// The owner's election moved: these sessions' standbys changed (`HydrangeaNode.electedStandby`
+    /// reads the new ones). The host republishes their summaries, which is how a newly elected
+    /// standby learns to follow.
+    func standbyAssignmentsChanged(_ sessions: [SessionID]) async
+    /// A convergence log line, emitted on change only.
+    func convergenceDidLog(_ line: String) async
+    /// The live worktree of a session this host owns, or nil (no worktree, archived, moving):
+    /// what its lane serves to the standby.
+    func sessionWorktree(_ id: SessionID) async -> HydrangeaSessionWorktree?
+    /// Where a followed session's lane lives on this host. Nil: the node's own directory under
+    /// its durability root.
+    func laneCheckoutPath(project: UUID, session: SessionID) async -> String?
+    /// Devices holding a workspace lease on `id` (C5), which may follow its lane as `.lease`.
+    func laneLeaseHolders(_ id: SessionID) async -> Set<String>
+    /// Where the backend keeps the native resume file of a session this host owns, which its
+    /// lane streams to the standby as `nativeAppend` (B5 §3.5). Nil: nothing is streamed.
+    func nativeTranscript(_ id: SessionID) async -> HydrangeaNativeTranscriptLocation?
+    /// Whether a materialized checkout follows its root source's root lane (B5 §3.2): ops apply
+    /// to the root checkout as they happen, a local version they replace backed up first. Off
+    /// by default; phase 1's pin follow is the root's only follower then.
+    func followsRootLanes() async -> Bool
+    /// Whether this host's root lane streams a device-user edit only while this device holds the
+    /// path's implicit lock (B5 phase 4, `nucleic.convergence.implicitLocks`). Off by default: an
+    /// edit another holder's lock keeps out is parked, which reads as lost work until the status
+    /// surface exists.
+    func implicitPathLocks() async -> Bool
+}
+
+public extension HydrangeaConvergenceHostDelegate {
+    func treeChangeSource() async -> (any HydrangeaTreeChangeSource)? { nil }
+    func standbyCandidates() async -> [HydrangeaStandbyCandidate] { [] }
+    func standbySessions() async -> [HydrangeaStandbySession] { [] }
+    func standbyAssignmentsChanged(_ sessions: [SessionID]) async {}
+    func convergenceDidLog(_ line: String) async {}
+    func sessionWorktree(_ id: SessionID) async -> HydrangeaSessionWorktree? { nil }
+    func laneCheckoutPath(project: UUID, session: SessionID) async -> String? { nil }
+    func laneLeaseHolders(_ id: SessionID) async -> Set<String> { [] }
+    func nativeTranscript(_ id: SessionID) async -> HydrangeaNativeTranscriptLocation? { nil }
+    func followsRootLanes() async -> Bool { false }
+    func implicitPathLocks() async -> Bool { false }
+}

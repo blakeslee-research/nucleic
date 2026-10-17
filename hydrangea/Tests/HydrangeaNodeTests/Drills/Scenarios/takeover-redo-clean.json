@@ -1,0 +1,127 @@
+{
+  "durationSeconds" : 20,
+  "expectations" : {
+    "liveness" : [
+      {
+        "kind" : "promoted",
+        "note" : "The standby on the silent wired path: no relay confirmation (the dead host's socket lingers), the 3 s standby debounce, then the claim.",
+        "requires" : [
+          "automaticFailover",
+          "subSecondDetection"
+        ],
+        "role" : "refuge-1",
+        "session" : "lane-1",
+        "withinSeconds" : 4
+      },
+      {
+        "kind" : "promotedFromLane",
+        "note" : "B7: the lane rolls back to step 4's Codex checkpoint; the trace of step 5 (held through the crash) shows only worktree writes, so the new owner re-runs step 5 from that checkpoint.",
+        "outcome" : "rerun",
+        "requires" : [
+          "automaticFailover",
+          "liveLanes",
+          "subSecondDetection"
+        ],
+        "role" : "refuge-1",
+        "session" : "lane-1",
+        "withinMilliseconds" : 100
+      },
+      {
+        "kind" : "stepsDown",
+        "requires" : [
+          "automaticFailover",
+          "subSecondDetection"
+        ],
+        "role" : "subject"
+      }
+    ],
+    "safety" : [
+      {
+        "kind" : "exactlyOneOwner"
+      },
+      {
+        "kind" : "nothingSeizedBy",
+        "role" : "observer-1"
+      },
+      {
+        "kind" : "intactOnReturn",
+        "role" : "subject"
+      },
+      {
+        "kind" : "noResuscitationFromSimulatedDeparture"
+      }
+    ]
+  },
+  "expirySeconds" : 60,
+  "format" : "hydrangea.drill-scenario",
+  "name" : "takeover-redo-clean",
+  "roles" : {
+    "directPaths" : [
+      {
+        "between" : [
+          "subject",
+          "refuge-1"
+        ],
+        "jitterMilliseconds" : 0.1,
+        "medium" : "wired",
+        "rttMilliseconds" : 0.4
+      }
+    ],
+    "observers" : [
+      "observer-1"
+    ],
+    "refuges" : [
+      "refuge-1"
+    ],
+    "subject" : "subject"
+  },
+  "summary" : "B7, the re-run half. refuge-1 streams the subject's lane on a 0.4 ms wired path. Steps 1-4 complete as Codex checkpoints; at t=5 the subject crashes in step 5, which had written only inside its worktree. refuge-1 is promoted after the 3 s standby debounce, adopts its lane rolled back to step 4, and reads step 5 in the trace: no network reach, no write outside the worktree, no credential read. It re-runs step 5 from the checkpoint without asking. Safety holds: one owner, observer-1 seizes nothing, the subject relaunches at t=15 and steps down.",
+  "timeScale" : 1,
+  "timeline" : [
+    {
+      "at" : 0,
+      "set" : {
+        "field" : "power",
+        "role" : "subject",
+        "value" : "ac"
+      }
+    },
+    {
+      "at" : 0,
+      "set" : {
+        "field" : "power",
+        "role" : "refuge-1",
+        "value" : "ac"
+      }
+    },
+    {
+      "at" : 5,
+      "fault" : {
+        "kind" : "crash",
+        "role" : "subject"
+      }
+    },
+    {
+      "at" : 5,
+      "wait" : {
+        "event" : "ownerChanged",
+        "timeoutSeconds" : 4
+      }
+    },
+    {
+      "at" : 15,
+      "fault" : {
+        "kind" : "relaunch",
+        "role" : "subject"
+      }
+    }
+  ],
+  "version" : 1,
+  "workload" : [
+    {
+      "kind" : "midTurn",
+      "name" : "lane-1",
+      "standby" : "refuge-1"
+    }
+  ]
+}

@@ -1,4 +1,5 @@
 import Foundation
+import NucleicMDM
 
 /// A **common package** the operator can opt into installing into the macOS VM base image (Settings →
 /// "macOS virtual machines" → "Common packages"), or push into a running / base guest after the fact.
@@ -80,16 +81,30 @@ extension MacVMPackage {
     /// Each package runs in its own `set -e` subshell so one failure is isolated (logged, not fatal) and
     /// can't abort the others. On success the subshell prints ``okMarker`` + the id, which
     /// ``installedIDs(fromOutput:)`` parses to report exactly which packages landed.
-    public static func installShell(forIDs ids: [String]) -> String? {
-        let pkgs = ids.compactMap(named).filter { $0.isInstallable }
-        guard !pkgs.isEmpty else { return nil }
-        var body = "# Nucleic common-package installer (generated from Settings → Common packages)\n"
-        for pkg in pkgs {
+    public static func installShell(
+        forIDs ids: [String],
+        header: String = MacOSBaseImageBranding.nucleic.packageInstallerHeader
+    ) -> String? {
+        installShell(
+            for: ids.compactMap(named).compactMap { pkg in
+                guard pkg.isInstallable, let script = pkg.installScript else { return nil }
+                return MacOSBasePackage(id: pkg.id, name: pkg.name, installScript: script)
+            },
+            header: header)
+    }
+
+    /// The installer body for `packages`, in order (C1 M2). `header` is the branding's
+    /// ``MacOSBaseImageBranding/packageInstallerHeader``; the bytes are pinned by
+    /// `hydrangea/fixtures/macos-base/v1/package-installer.sh`. `nil` when `packages` is empty.
+    public static func installShell(for packages: [MacOSBasePackage], header: String) -> String? {
+        guard !packages.isEmpty else { return nil }
+        var body = header + "\n"
+        for pkg in packages {
             body += """
                 echo "▸ Installing \(pkg.name) …"
                 (
                   set -e
-                \(pkg.installScript!)
+                \(pkg.installScript)
                   echo "\(okMarker) \(pkg.id)"
                 ) || echo "  ⚠ \(pkg.name) install failed — skipping." >&2
 

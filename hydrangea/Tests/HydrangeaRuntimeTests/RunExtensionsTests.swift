@@ -128,8 +128,8 @@ private enum OtherFlagKey: RunExtensionKey {
     private func spec(cpus: Int = ContainerSpec.defaultCPUs) -> ContainerSpec {
         ContainerSpec(
             name: "c", image: "img", mounts: [.init(host: "/a", container: "/a", readOnly: true)],
-            workdir: "/a", env: ["K": "1"], idleTimeout: 60, claudeHomeStaging: "/s",
-            claudeHomeWritable: "/w", cpus: cpus)
+            workdir: "/a", env: ["K": "1"], idleTimeout: 60, agentHomeStaging: "/s",
+            agentHomeWritable: "/w", cpus: cpus)
     }
 
     @Test func sdkResourceDefaults() {

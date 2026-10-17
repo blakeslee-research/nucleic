@@ -315,12 +315,75 @@ public nonisolated struct Com_Apple_Containerization_Sandbox_V3_GateEvent: Senda
   public init() {}
 }
 
+/// [Nucleic vendored patch #22] One resolver answer captured by the guest DNS shim
+/// (HydrangeaResolverShim). Emitted on the GateEvents stream BEFORE the reply is
+/// returned to the client, so any CONNECT that uses the answer follows it.
+public nonisolated struct Com_Apple_Containerization_Sandbox_V3_GateResolverRecord: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// The highest kernel event seq already handed to the stream when this record
+  /// was emitted. A kernel event with a larger seq can have used the answer; one
+  /// with a smaller-or-equal seq cannot.
+  public var afterSeq: UInt64 = 0
+
+  public var qname: String = String()
+
+  /// DNS RR type of the question (1 A, 28 AAAA, ...).
+  public var qtype: UInt32 = 0
+
+  /// CNAME targets in answer order; the last is the canonical name.
+  public var cnameChain: [String] = []
+
+  /// A and AAAA addresses in answer order, in text form.
+  public var addresses: [String] = []
+
+  /// Smallest TTL among the A, AAAA and CNAME answers (0 when there are none).
+  public var ttlSeconds: UInt32 = 0
+
+  public var rcode: UInt32 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// [Nucleic vendored patch #22] An exec's (or whole container's) cgroup was
+/// registered as a gate subject. Emitted before any process joins the cgroup, so
+/// it precedes the subject's first kernel event.
+public nonisolated struct Com_Apple_Containerization_Sandbox_V3_GateBindingRecord: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var containerID: String = String()
+
+  /// Empty = the whole container cgroup.
+  public var execID: String = String()
+
+  public var cgroupID: UInt64 = 0
+
+  public var subjectID: UInt64 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// A response carries kernel events, or (patch #22) resolver / binding records.
+/// The guest writes each kind as its own message so stream order is the order
+/// the records were produced in.
 public nonisolated struct Com_Apple_Containerization_Sandbox_V3_GateEventsResponse: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
   public var events: [Com_Apple_Containerization_Sandbox_V3_GateEvent] = []
+
+  public var resolvers: [Com_Apple_Containerization_Sandbox_V3_GateResolverRecord] = []
+
+  public var bindings: [Com_Apple_Containerization_Sandbox_V3_GateBindingRecord] = []
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -1596,11 +1659,23 @@ public nonisolated struct Com_Apple_Containerization_Sandbox_V3_ConfigureDnsRequ
 
   public var options: [String] = []
 
+  /// [Nucleic vendored patch #22] Run the guest resolver shim on 127.0.0.53 and
+  /// point resolv.conf at it; `nameservers` become the shim's upstreams.
+  public var capture: Bool {
+    get {_capture ?? false}
+    set {_capture = newValue}
+  }
+  /// Returns true if `capture` has been explicitly set.
+  public var hasCapture: Bool {self._capture != nil}
+  /// Clears the value of `capture`. Subsequent reads from it will return its default value.
+  public mutating func clearCapture() {self._capture = nil}
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
 
   fileprivate var _domain: String? = nil
+  fileprivate var _capture: Bool? = nil
 }
 
 public nonisolated struct Com_Apple_Containerization_Sandbox_V3_ConfigureDnsResponse: Sendable {
@@ -2269,9 +2344,114 @@ nonisolated extension Com_Apple_Containerization_Sandbox_V3_GateEvent.Action: Sw
   public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0OBSERVED\0\u{1}WOULD_DENY\0\u{1}DENIED\0\u{1}REPORTED\0")
 }
 
+nonisolated extension Com_Apple_Containerization_Sandbox_V3_GateResolverRecord: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".GateResolverRecord"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}after_seq\0\u{1}qname\0\u{1}qtype\0\u{3}cname_chain\0\u{1}addresses\0\u{3}ttl_seconds\0\u{1}rcode\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt64Field(value: &self.afterSeq) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.qname) }()
+      case 3: try { try decoder.decodeSingularUInt32Field(value: &self.qtype) }()
+      case 4: try { try decoder.decodeRepeatedStringField(value: &self.cnameChain) }()
+      case 5: try { try decoder.decodeRepeatedStringField(value: &self.addresses) }()
+      case 6: try { try decoder.decodeSingularUInt32Field(value: &self.ttlSeconds) }()
+      case 7: try { try decoder.decodeSingularUInt32Field(value: &self.rcode) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.afterSeq != 0 {
+      try visitor.visitSingularUInt64Field(value: self.afterSeq, fieldNumber: 1)
+    }
+    if !self.qname.isEmpty {
+      try visitor.visitSingularStringField(value: self.qname, fieldNumber: 2)
+    }
+    if self.qtype != 0 {
+      try visitor.visitSingularUInt32Field(value: self.qtype, fieldNumber: 3)
+    }
+    if !self.cnameChain.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.cnameChain, fieldNumber: 4)
+    }
+    if !self.addresses.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.addresses, fieldNumber: 5)
+    }
+    if self.ttlSeconds != 0 {
+      try visitor.visitSingularUInt32Field(value: self.ttlSeconds, fieldNumber: 6)
+    }
+    if self.rcode != 0 {
+      try visitor.visitSingularUInt32Field(value: self.rcode, fieldNumber: 7)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Com_Apple_Containerization_Sandbox_V3_GateResolverRecord, rhs: Com_Apple_Containerization_Sandbox_V3_GateResolverRecord) -> Bool {
+    if lhs.afterSeq != rhs.afterSeq {return false}
+    if lhs.qname != rhs.qname {return false}
+    if lhs.qtype != rhs.qtype {return false}
+    if lhs.cnameChain != rhs.cnameChain {return false}
+    if lhs.addresses != rhs.addresses {return false}
+    if lhs.ttlSeconds != rhs.ttlSeconds {return false}
+    if lhs.rcode != rhs.rcode {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Com_Apple_Containerization_Sandbox_V3_GateBindingRecord: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".GateBindingRecord"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}container_id\0\u{3}exec_id\0\u{3}cgroup_id\0\u{3}subject_id\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.containerID) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.execID) }()
+      case 3: try { try decoder.decodeSingularUInt64Field(value: &self.cgroupID) }()
+      case 4: try { try decoder.decodeSingularUInt64Field(value: &self.subjectID) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.containerID.isEmpty {
+      try visitor.visitSingularStringField(value: self.containerID, fieldNumber: 1)
+    }
+    if !self.execID.isEmpty {
+      try visitor.visitSingularStringField(value: self.execID, fieldNumber: 2)
+    }
+    if self.cgroupID != 0 {
+      try visitor.visitSingularUInt64Field(value: self.cgroupID, fieldNumber: 3)
+    }
+    if self.subjectID != 0 {
+      try visitor.visitSingularUInt64Field(value: self.subjectID, fieldNumber: 4)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Com_Apple_Containerization_Sandbox_V3_GateBindingRecord, rhs: Com_Apple_Containerization_Sandbox_V3_GateBindingRecord) -> Bool {
+    if lhs.containerID != rhs.containerID {return false}
+    if lhs.execID != rhs.execID {return false}
+    if lhs.cgroupID != rhs.cgroupID {return false}
+    if lhs.subjectID != rhs.subjectID {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
 nonisolated extension Com_Apple_Containerization_Sandbox_V3_GateEventsResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".GateEventsResponse"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}events\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}events\0\u{1}resolvers\0\u{1}bindings\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -2280,6 +2460,8 @@ nonisolated extension Com_Apple_Containerization_Sandbox_V3_GateEventsResponse: 
       // enabled. https://github.com/apple/swift-protobuf/issues/1034
       switch fieldNumber {
       case 1: try { try decoder.decodeRepeatedMessageField(value: &self.events) }()
+      case 2: try { try decoder.decodeRepeatedMessageField(value: &self.resolvers) }()
+      case 3: try { try decoder.decodeRepeatedMessageField(value: &self.bindings) }()
       default: break
       }
     }
@@ -2289,11 +2471,19 @@ nonisolated extension Com_Apple_Containerization_Sandbox_V3_GateEventsResponse: 
     if !self.events.isEmpty {
       try visitor.visitRepeatedMessageField(value: self.events, fieldNumber: 1)
     }
+    if !self.resolvers.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.resolvers, fieldNumber: 2)
+    }
+    if !self.bindings.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.bindings, fieldNumber: 3)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Com_Apple_Containerization_Sandbox_V3_GateEventsResponse, rhs: Com_Apple_Containerization_Sandbox_V3_GateEventsResponse) -> Bool {
     if lhs.events != rhs.events {return false}
+    if lhs.resolvers != rhs.resolvers {return false}
+    if lhs.bindings != rhs.bindings {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -4392,7 +4582,7 @@ nonisolated extension Com_Apple_Containerization_Sandbox_V3_IpRouteAddDefaultRes
 
 nonisolated extension Com_Apple_Containerization_Sandbox_V3_ConfigureDnsRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ConfigureDnsRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}location\0\u{1}nameservers\0\u{1}domain\0\u{1}searchDomains\0\u{1}options\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}location\0\u{1}nameservers\0\u{1}domain\0\u{1}searchDomains\0\u{1}options\0\u{1}capture\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -4405,6 +4595,7 @@ nonisolated extension Com_Apple_Containerization_Sandbox_V3_ConfigureDnsRequest:
       case 3: try { try decoder.decodeSingularStringField(value: &self._domain) }()
       case 4: try { try decoder.decodeRepeatedStringField(value: &self.searchDomains) }()
       case 5: try { try decoder.decodeRepeatedStringField(value: &self.options) }()
+      case 6: try { try decoder.decodeSingularBoolField(value: &self._capture) }()
       default: break
       }
     }
@@ -4430,6 +4621,9 @@ nonisolated extension Com_Apple_Containerization_Sandbox_V3_ConfigureDnsRequest:
     if !self.options.isEmpty {
       try visitor.visitRepeatedStringField(value: self.options, fieldNumber: 5)
     }
+    try { if let v = self._capture {
+      try visitor.visitSingularBoolField(value: v, fieldNumber: 6)
+    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -4439,6 +4633,7 @@ nonisolated extension Com_Apple_Containerization_Sandbox_V3_ConfigureDnsRequest:
     if lhs._domain != rhs._domain {return false}
     if lhs.searchDomains != rhs.searchDomains {return false}
     if lhs.options != rhs.options {return false}
+    if lhs._capture != rhs._capture {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

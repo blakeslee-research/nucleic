@@ -238,10 +238,69 @@ public actor SyncClient {
 
     public func send(_ msg: ClientMsg) {
         guard let session else { return }
+        if case .ping = msg { notePingSent() }
         if let frame = try? session.seal(msg, wireDialect: wireDialect) { channel.send(frame) }
     }
 
     public func disconnect() { keepaliveTask?.cancel(); keepaliveTask = nil; channel.close() }
+
+    // MARK: - Heartbeat sampling (platform plan B4 low-latency tier)
+
+    // The wire's existing payload-free `.ping`/`.pong` doubles as the sub-second heartbeat, so no
+    // new message kind exists. A reliable ordered channel answers pings in order, so a FIFO of
+    // send instants pairs each `.pong` with its ping; the keepalive's own pings take a slot too
+    // (flagged), which keeps the pairing exact while both run. Only heartbeat pongs reach the
+    // observer.
+    private var pendingPings: [(sentAt: ContinuousClock.Instant, heartbeat: Bool)] = []
+    private var sendingHeartbeat = false
+    private var pongObserver: (@Sendable (Duration) -> Void)?
+
+    /// Called with the round-trip time of each answered heartbeat ping. Pass nil to clear.
+    public func setPongObserver(_ observer: (@Sendable (Duration) -> Void)?) {
+        pongObserver = observer
+    }
+
+    // MARK: - Lane frames (HYDRANGEA_CONVERGENCE_B5_PLAN.md M1)
+
+    // `laneFrame` is not an `Event`: every exhaustive `Event` switch (iOS, the C bridge, the smoke
+    // client) would have to learn it, and only a lane follower reads one. Frames instead go, in
+    // arrival order, through one bounded stream to the sink a follower installs. Without a sink a
+    // frame is dropped; a follower notices the gap in `opSeq` and attaches again.
+    private var laneFrameSink: AsyncStream<LaneFrame>.Continuation?
+
+    /// Delivers every `laneFrame` on this connection to `sink`, in order, until the connection
+    /// ends. Replaces any earlier sink; nil removes it.
+    public func setLaneFrameSink(_ sink: (@Sendable (LaneFrame) async -> Void)?) {
+        laneFrameSink?.finish()
+        laneFrameSink = nil
+        guard let sink else { return }
+        let (stream, continuation) = AsyncStream<LaneFrame>.makeStream(
+            bufferingPolicy: .bufferingOldest(1024))
+        laneFrameSink = continuation
+        Task { for await frame in stream { await sink(frame) } }
+    }
+
+    /// Sends one heartbeat ping and returns its send instant. Before the session is up nothing is
+    /// sealed or queued, so no pong can ever pair with it.
+    @discardableResult
+    public func sendHeartbeatPing() -> ContinuousClock.Instant {
+        let sentAt = ContinuousClock.now
+        sendingHeartbeat = true
+        send(.ping)
+        sendingHeartbeat = false
+        return sentAt
+    }
+
+    private func notePingSent() {
+        pendingPings.append((ContinuousClock.now, sendingHeartbeat))
+        if pendingPings.count > 64 { pendingPings.removeFirst(pendingPings.count - 64) }
+    }
+
+    private func notePong() {
+        guard !pendingPings.isEmpty else { return }
+        let ping = pendingPings.removeFirst()
+        if ping.heartbeat { pongObserver?(ping.sentAt.duration(to: ContinuousClock.now)) }
+    }
 
     // MARK: - Run
 
@@ -263,6 +322,9 @@ public actor SyncClient {
         }
         keepaliveTask?.cancel(); keepaliveTask = nil
         finishLiveViews()
+        // A sink outlives no connection: a later session installs its own.
+        laneFrameSink?.finish()
+        laneFrameSink = nil
         emit?.yield(.closed)
         emit?.finish()
         channel.close()
@@ -451,8 +513,10 @@ public actor SyncClient {
             case .directDecline(let reason): emit?.yield(.directDecline(reason))
             case .viewFrames(let batch): deliverLiveViewFrames(batch)
             case .viewClosed(let closed): liveViewClosed(closed)
+            case .laneFrame(let frame): laneFrameSink?.yield(frame)
             case .error(let e): emit?.yield(.wireError(e))
-            case .pong, .unknown: break
+            case .pong: notePong()
+            case .unknown: break
             }
         }
     }

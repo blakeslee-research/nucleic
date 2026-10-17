@@ -289,6 +289,18 @@ protocol HydrangeaPeerClientRuntime: Sendable {
         from deviceID: String
     ) async -> Bool
     func refreshAfterWake(reconnectStaleTransports: Bool) async
+
+    /// Live lanes (B5 M1): where peers' `laneFrame`s land, and the two follower verbs. Both sends
+    /// answer false when the peer cannot serve lanes now (offline, no `canFollowLanes`, relay).
+    func setLaneFrameHandler(_ handler: (@Sendable (LaneFrame, String) async -> Void)?) async
+    func sendLaneFollow(_ request: LaneFollowRequest, to deviceID: String) async -> Bool
+    func sendLaneAck(_ ack: LaneAck, to deviceID: String) async -> Bool
+}
+
+extension HydrangeaPeerClientRuntime {
+    func setLaneFrameHandler(_ handler: (@Sendable (LaneFrame, String) async -> Void)?) async {}
+    func sendLaneFollow(_ request: LaneFollowRequest, to deviceID: String) async -> Bool { false }
+    func sendLaneAck(_ ack: LaneAck, to deviceID: String) async -> Bool { false }
 }
 
 extension HydrangeaPeerClientRuntime {
@@ -429,6 +441,15 @@ private struct HydrangeaLivePeerClientRuntime: HydrangeaPeerClientRuntime {
     ) async { await client.respondRemoteApproval(id, decision, on: deviceID) }
     func sendCommand(_ message: ClientMsg, to deviceID: String) async -> Bool {
         await client.sendCommand(message, to: deviceID)
+    }
+    func setLaneFrameHandler(_ handler: (@Sendable (LaneFrame, String) async -> Void)?) async {
+        await client.setLaneFrameHandler(handler)
+    }
+    func sendLaneFollow(_ request: LaneFollowRequest, to deviceID: String) async -> Bool {
+        await client.sendLaneFollow(request, to: deviceID)
+    }
+    func sendLaneAck(_ ack: LaneAck, to deviceID: String) async -> Bool {
+        await client.sendLaneAck(ack, to: deviceID)
     }
     func fetchTranscript(
         _ sessionID: SessionID,
@@ -605,7 +626,8 @@ struct HydrangeaPeerRuntimeFactory: Sendable {
         _ store: any PairedDeviceStore,
         _ discovery: (any PeerDiscovery)?,
         _ config: PeerClient.Config,
-        _ storageAdvertisement: @escaping @Sendable () async -> WireHydrangeaStoragePresence?
+        _ storageAdvertisement: @escaping @Sendable () async -> WireHydrangeaStoragePresence?,
+        _ pathHeartbeat: PeerClient.PathHeartbeatConfig?
     ) async throws -> any HydrangeaPeerClientRuntime)?
 
     init(_ makeRuntime: @escaping @Sendable (
@@ -617,10 +639,11 @@ struct HydrangeaPeerRuntimeFactory: Sendable {
 
     private init(live makeLiveRuntime: @escaping @Sendable (
         UInt64, DeviceIdentity, any PairedDeviceStore, (any PeerDiscovery)?, PeerClient.Config,
-        @escaping @Sendable () async -> WireHydrangeaStoragePresence?
+        @escaping @Sendable () async -> WireHydrangeaStoragePresence?,
+        PeerClient.PathHeartbeatConfig?
     ) async throws -> any HydrangeaPeerClientRuntime) {
         self.makeRuntime = { generationID, identity, store, discovery, config in
-            try await makeLiveRuntime(generationID, identity, store, discovery, config, { nil })
+            try await makeLiveRuntime(generationID, identity, store, discovery, config, { nil }, nil)
         }
         self.makeLiveRuntime = makeLiveRuntime
     }
@@ -631,18 +654,19 @@ struct HydrangeaPeerRuntimeFactory: Sendable {
         _ store: any PairedDeviceStore,
         _ discovery: (any PeerDiscovery)?,
         _ config: PeerClient.Config,
-        storageAdvertisement: @escaping @Sendable () async -> WireHydrangeaStoragePresence?
+        storageAdvertisement: @escaping @Sendable () async -> WireHydrangeaStoragePresence?,
+        pathHeartbeat: PeerClient.PathHeartbeatConfig? = nil
     ) async throws -> any HydrangeaPeerClientRuntime {
         guard let makeLiveRuntime else {
             return try await makeRuntime(generationID, identity, store, discovery, config)
         }
         return try await makeLiveRuntime(
-            generationID, identity, store, discovery, config, storageAdvertisement)
+            generationID, identity, store, discovery, config, storageAdvertisement, pathHeartbeat)
     }
 
     static let live = HydrangeaPeerRuntimeFactory(live: {
-        _, identity, store, discovery, config, storageAdvertisement in
-        HydrangeaLivePeerClientRuntime(client: PeerClient(
+        _, identity, store, discovery, config, storageAdvertisement, pathHeartbeat in
+        let client = PeerClient(
             identity: identity,
             store: store,
             dialer: MacPeerDialer(),
@@ -650,7 +674,10 @@ struct HydrangeaPeerRuntimeFactory: Sendable {
             discovery: discovery,
             rendezvousDiscovery:
                 (discovery as? any HydrangeaLANDiscoveryRuntime)?.rendezvousDiscovery,
-            storageAdvertisement: storageAdvertisement))
+            storageAdvertisement: storageAdvertisement)
+        // B4: LAN pong timing for the sub-second tier; relay and tailnet paths are never probed.
+        await client.setPathHeartbeat(pathHeartbeat)
+        return HydrangeaLivePeerClientRuntime(client: client)
     })
 }
 

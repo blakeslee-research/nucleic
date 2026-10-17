@@ -31,6 +31,17 @@ public struct HydrangeaRestore: Sendable {
         /// The snapshot was captured with an unmerged index (spec §6.1 step 2) — everything
         /// restored unstaged; surface the honest note.
         public let indexUnavailable: Bool
+
+        public init(
+            branch: String, branchTipSHA: String, baseSHA: String?, worktreePath: String,
+            indexUnavailable: Bool
+        ) {
+            self.branch = branch
+            self.branchTipSHA = branchTipSHA
+            self.baseSHA = baseSHA
+            self.worktreePath = worktreePath
+            self.indexUnavailable = indexUnavailable
+        }
     }
 
     // MARK: - §9.1 steps 2–6

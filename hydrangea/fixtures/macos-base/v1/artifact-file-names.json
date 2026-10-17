@@ -1,0 +1,6 @@
+{
+  "caCertificate" : "nucleic-mdm-ca.cer",
+  "deviceIdentityPKCS12" : "nucleic-device.p12",
+  "enrollmentProfile" : "nucleic-mdm-enroll.mobileconfig",
+  "enrollScript" : "mdm-enroll.sh"
+}

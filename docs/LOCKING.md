@@ -1312,10 +1312,19 @@ So the task label is the worker's identity:
   label produced that title — which keeps a fan-out that was in flight across the upgrade
   recoverable.
 
-A worker that returns stays available for a direct follow-up on that same task (its patch broke the
-build, its report needs one thing clarified); that is continuing the task, not starting another.
-Everything else — a new request, a follow-on decision, an event arriving mid-run, the obvious next
-step in the same file — gets a newly created worker.
+A worker that returns stays available for a direct follow-up on that same task; that is continuing
+the task, not starting another. Everything else — a new request, a follow-on decision, an event
+arriving mid-run, the obvious next step in the same file — gets a newly created worker.
+
+**Even a same-task re-bind needs a strong reason (2026-10-12).** Each re-bind appends another turn
+to a chat that already holds its entire earlier task, and a worker driven toward its context limit
+is compacted and does noticeably worse work. So the default follow-up — even for a broken patch or
+an unclear report — is a fresh worker whose prompt carries the earlier worker's report, the files
+it touched, and the failure to fix. Re-bind is reserved for resuming a task cut short by a crash or
+chat restart, and for a small correction that depends on context the worker has live and the
+supervisor could not restate; it is not for chaining correction after correction onto one worker.
+This is prompt guidance only (`OrchestrationMode.consentPrompt` and the `nucleic_worker`
+description); the mechanical gate still checks just the task label.
 
 Mechanical enforcement can only key on task identity, so a supervisor could still pass the *same*
 label with a prompt about different work. The prompt wording carries that last mile:

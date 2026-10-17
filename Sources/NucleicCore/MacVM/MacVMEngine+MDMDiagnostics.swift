@@ -9,7 +9,7 @@ import NucleicMDM
 // apart from "the guest reached the server and we answered it wrongly", which are opposite fixes.
 // This recorder collects, under ONE directory per attempt:
 //
-//   • `transcript.log` — every MDM protocol exchange from `NucleicMDMServer`'s log sink, plus the
+//   • `transcript.log` — every MDM protocol exchange from `MDMServer`'s log sink, plus the
 //     orchestration's own step notes, timestamped. This is the file that settles the question above.
 //   • `frame-NNN.jpg` / the recognized text of every approval-loop iteration — so a blank framebuffer
 //     is visually obvious and a changed macOS wording is readable rather than inferred.
@@ -75,7 +75,7 @@ extension MacVMEngine {
 
         // MARK: - Transcript
 
-        /// The `NucleicMDMServer` log sink: mirrors every protocol exchange into the transcript while
+        /// The `MDMServer` log sink: mirrors every protocol exchange into the transcript while
         /// preserving the existing unified-log line. Safe to call from any thread.
         var protocolLogSink: @Sendable (String) -> Void {
             { [weak self] line in

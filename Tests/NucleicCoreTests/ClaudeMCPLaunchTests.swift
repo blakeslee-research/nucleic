@@ -228,7 +228,7 @@ struct ClaudeMCPLaunchTests {
         let launch = MCPLaunchSpec(
             bridged: [Self.bridgedServer("bridge")],
             containerLocal: [MCPContainerServer(id: "local", name: "local", command: "local-mcp")])
-        let backend = ClaudeCodeBackend()
+        let backend = ToolRuntimeHarness()
         let server = MCPApprovalServer()
 
         let noBridge = await backend.registerNucleicTools(
@@ -291,7 +291,7 @@ struct ClaudeMCPLaunchTests {
         let approvalServer = MCPApprovalServer()
         _ = try await approvalServer.start()
         defer { Task { await approvalServer.stop() } }
-        let backend = ClaudeCodeBackend(configuration: .init(executable: "/usr/bin/true"))
+        let backend = ToolRuntimeHarness()
 
         // One global server definition, shared by both runs: nothing about it names a project.
         let server = Self.bridgedServer("linear")

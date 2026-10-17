@@ -196,3 +196,89 @@ extension GateEvent {
             kind: kind, action: action, aux: e.aux, comm: e.comm, path: e.path)
     }
 }
+
+// [Nucleic vendored patch #22] Resolver and binding records on the GateEvents stream.
+
+/// One DNS answer captured by the guest resolver shim (enabled with `DNS.capture`). The guest
+/// emits it before the reply reaches the client, so a connect that uses the answer follows it.
+public struct GateResolverRecord: Sendable, Hashable {
+    /// The highest kernel event `seq` already delivered when the guest emitted this record. A
+    /// kernel event with a larger `seq` may have used the answer; one with a smaller or equal
+    /// `seq` cannot have.
+    public var afterSeq: UInt64
+    public var qname: String
+    /// DNS RR type of the question (1 A, 28 AAAA, ...).
+    public var qtype: UInt32
+    /// CNAME targets in answer order; the last one is the canonical name.
+    public var cnameChain: [String]
+    /// A and AAAA addresses in answer order, in text form.
+    public var addresses: [String]
+    /// The smallest TTL among the A, AAAA and CNAME answers (0 when there are none).
+    public var ttlSeconds: UInt32
+    public var rcode: UInt32
+
+    public init(
+        afterSeq: UInt64, qname: String, qtype: UInt32, cnameChain: [String], addresses: [String],
+        ttlSeconds: UInt32, rcode: UInt32
+    ) {
+        self.afterSeq = afterSeq
+        self.qname = qname
+        self.qtype = qtype
+        self.cnameChain = cnameChain
+        self.addresses = addresses
+        self.ttlSeconds = ttlSeconds
+        self.rcode = rcode
+    }
+}
+
+/// A host-bound cgroup was registered as a gate subject. The guest emits it before any process
+/// joins the cgroup, so it precedes the subject's first kernel event; a stream subscriber is
+/// also told about every subject registered before it subscribed.
+public struct GateBindingRecord: Sendable, Hashable {
+    public var containerID: String
+    /// `nil` = the whole container cgroup (a scratch container).
+    public var execID: String?
+    public var cgroupID: UInt64
+    public var subjectID: UInt64
+
+    public init(containerID: String, execID: String?, cgroupID: UInt64, subjectID: UInt64) {
+        self.containerID = containerID
+        self.execID = execID
+        self.cgroupID = cgroupID
+        self.subjectID = subjectID
+    }
+}
+
+/// One message of the GateEvents stream, in the order the guest produced it.
+public enum GateStreamRecord: Sendable, Hashable {
+    case events([GateEvent])
+    case resolver(GateResolverRecord)
+    case binding(GateBindingRecord)
+}
+
+extension GateResolverRecord {
+    init(proto r: Com_Apple_Containerization_Sandbox_V3_GateResolverRecord) {
+        self.init(
+            afterSeq: r.afterSeq, qname: r.qname, qtype: r.qtype, cnameChain: r.cnameChain,
+            addresses: r.addresses, ttlSeconds: r.ttlSeconds, rcode: r.rcode)
+    }
+}
+
+extension GateBindingRecord {
+    init(proto b: Com_Apple_Containerization_Sandbox_V3_GateBindingRecord) {
+        self.init(
+            containerID: b.containerID, execID: b.execID.isEmpty ? nil : b.execID, cgroupID: b.cgroupID,
+            subjectID: b.subjectID)
+    }
+}
+
+extension GateStreamRecord {
+    /// The records of one stream message (a guest writes one kind per message).
+    static func records(of response: Com_Apple_Containerization_Sandbox_V3_GateEventsResponse) -> [GateStreamRecord] {
+        var out: [GateStreamRecord] = []
+        if !response.events.isEmpty { out.append(.events(response.events.map(GateEvent.init(proto:)))) }
+        out += response.resolvers.map { .resolver(GateResolverRecord(proto: $0)) }
+        out += response.bindings.map { .binding(GateBindingRecord(proto: $0)) }
+        return out
+    }
+}

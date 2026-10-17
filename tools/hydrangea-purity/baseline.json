@@ -2228,6 +2228,32 @@
       "classification": "MIGRATE",
       "reason": "Active nvrsion transfer policy must be renamed to a generic shared-trunk fact; compatibility DTO storage remains pinned.",
       "retirement": null
+    },
+    {
+      "key": "[\"hydrangea/Sources/HydrangeadCore/Node/HydrangeadNodeControl.swift\",\"setSessionAutoShip\",\"identifier\",\"setSessionAutoShip\",\"autoship\",1]",
+      "path": "hydrangea/Sources/HydrangeadCore/Node/HydrangeadNodeControl.swift",
+      "line": 146,
+      "column": 20,
+      "declaration": "setSessionAutoShip",
+      "kind": "identifier",
+      "token": "setSessionAutoShip",
+      "stem": "autoship",
+      "classification": "MIGRATE",
+      "reason": "hydrangead's control delegate must witness the SDK delegate's product verb; it goes when HydrangeaHostControlDelegate renames it under §10.9.",
+      "retirement": null
+    },
+    {
+      "key": "[\"hydrangea/Sources/HydrangeadCore/Node/HydrangeadNodeControl.swift\",\"setSessionShipBranch\",\"identifier\",\"setSessionShipBranch\",\"shipBranch\",1]",
+      "path": "hydrangea/Sources/HydrangeadCore/Node/HydrangeadNodeControl.swift",
+      "line": 149,
+      "column": 20,
+      "declaration": "setSessionShipBranch",
+      "kind": "identifier",
+      "token": "setSessionShipBranch",
+      "stem": "shipBranch",
+      "classification": "MIGRATE",
+      "reason": "hydrangead's control delegate must witness the SDK delegate's product verb; it goes when HydrangeaHostControlDelegate renames it under §10.9.",
+      "retirement": null
     }
   ]
 }

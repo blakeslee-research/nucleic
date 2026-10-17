@@ -1352,8 +1352,9 @@ cd "$WT"
 swift test --package-path hydrangea --scratch-path "$WT/.build-cutover-sdk" 2>&1 \
   | tee /tmp/sdk-linux.log | grep -E "Test run|✘|error:" | tail -40
 # Root package — builds NucleicCore, nucleicd, nucleic-smoke, NucleicProtocolC and the Linux test
-# targets (NucleicMDMTests, NucleicProjectionTests, NucleicLiveViewsTests, NucleicProtocolCTests,
-# NucleicRemoteProjectionTests). The pull-request suites run in the Darwin-only NucleicCoreTests.
+# targets (NucleicProjectionTests, NucleicLiveViewsTests, NucleicProtocolCTests,
+# NucleicRemoteProjectionTests; the MDM tests run in the SDK package above as
+# HydrangeaWorkspacesMDMTests since C1 M1). The pull-request suites run in the Darwin-only NucleicCoreTests.
 swift build --scratch-path "$WT/.build-cutover-root" --build-tests 2>&1 \
   | tee /tmp/root-linux-build.log | grep -E "error:|warning: .*(exclude|unhandled)" | head -40
 swift test  --scratch-path "$WT/.build-cutover-root" 2>&1 \

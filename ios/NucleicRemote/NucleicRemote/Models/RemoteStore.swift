@@ -3132,7 +3132,9 @@ final class RemoteStore: ObservableObject {
              .directOffer, .directSelect,
              // Live views ride the owning connection's `SyncClient` (`openView`), which
              // multiplexes and acks them itself (docs/REMOTE_LIVE_VIEWS.md §4) — never routed here.
-             .viewOpen, .viewUpdate, .viewInput, .viewAck, .viewClose:
+             .viewOpen, .viewUpdate, .viewInput, .viewAck, .viewClose,
+             // Live lanes are Mac-to-Mac (HYDRANGEA_CONVERGENCE_B5_PLAN.md M1); iOS never sends them.
+             .laneFollow, .laneAck:
             break
         }
     }
@@ -3368,7 +3370,9 @@ final class RemoteStore: ObservableObject {
              // Hydrangea direct handshake (SYNC §3.3) — demo has no real relay session to upgrade.
              .directOffer, .directSelect,
              // Live views — demo has no host to serve them; the panel menu items stay hidden.
-             .viewOpen, .viewUpdate, .viewInput, .viewAck, .viewClose:
+             .viewOpen, .viewUpdate, .viewInput, .viewAck, .viewClose,
+             // Live lanes are Mac-to-Mac (HYDRANGEA_CONVERGENCE_B5_PLAN.md M1).
+             .laneFollow, .laneAck:
             break  // passive / already handled by the seeded fixtures (demo has no mesh peers)
         }
     }

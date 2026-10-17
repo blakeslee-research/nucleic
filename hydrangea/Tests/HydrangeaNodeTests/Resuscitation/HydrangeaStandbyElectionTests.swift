@@ -1,0 +1,168 @@
+import Foundation
+import Testing
+import HydrangeaProtocol
+
+@testable import HydrangeaNode
+
+private let epoch = Date(timeIntervalSince1970: 1_800_000_000)
+
+/// B6's per-session standby election: the scorer's filters and order, the elector's incumbency
+/// and grace, the assignments the host reads, and the configuration that switches it.
+@Suite struct HydrangeaStandbyElectionTests {
+    private typealias Election = HydrangeaStandbyElection
+    private static let projectUUID = UUID(uuidString: "B6B6B6B6-0000-4000-8000-000000000001")!
+    private static let project = ProjectDescriptor(
+        projectID: ProjectID(rawValue: "proj"), name: "Project", rootCommitSHA: "root",
+        normalizedRemote: nil, defaultBranch: "main")
+    private let session = HydrangeaStandbySession(
+        sessionID: SessionID(rawValue: "chat-1"), projectID: "proj", projectUUID: projectUUID)
+
+    private static func card(
+        power: HydrangeaPowerSource? = .ac, alwaysOn: Bool = false, domain: String? = nil,
+        project: Bool = true, key: Bool = true, active: Int = 0, kind: PeerKind = .mac,
+        strain: [HydrangeaHostStrain] = [], coverage: [HydrangeaStandbyCoverage] = []
+    ) -> RunnerPresence {
+        RunnerPresence(
+            hostName: "host", kind: kind, canRunAgents: true, acceptsMeshDispatch: true,
+            activeSessionCount: active, maxConcurrent: 8, backends: [.codex],
+            projects: project ? [Self.project] : [], canCreateProjects: true, updatedAt: epoch,
+            decryptableProjectKeyGenerations: key
+                ? [HydrangeaDecryptableProjectKey(projectUUID: projectUUID, generation: 1)] : [],
+            powerSource: power, alwaysOn: alwaysOn, hostStrain: strain, failureDomain: domain,
+            standbyCoverage: coverage)
+    }
+
+    private func peer(
+        _ id: String, _ card: RunnerPresence = card(), direct: Bool = true, rtt: Double? = nil
+    ) -> Election.Peer {
+        .init(deviceID: id, presence: card, directPath: direct, rttMilliseconds: rtt)
+    }
+
+    private func elect(
+        _ peers: [Election.Peer], owner: RunnerPresence? = card(), incumbent: String? = nil,
+        pin: String? = nil, setAside: Set<String> = []
+    ) -> Election.Choice? {
+        Election.elect(
+            session: session, ownerDeviceID: "owner", ownerPresence: owner, peers: peers,
+            incumbent: incumbent, pin: pin, setAside: setAside)
+    }
+
+    @Test func everyHardFilterKeepsAPeerOut() {
+        let misses: [(Election.Peer, Election.Miss)] = [
+            (peer("owner"), .owner),
+            (peer("relay-only", direct: false), .noDirectPath),
+            (peer("phone", Self.card(kind: .iphone)), .cannotOwnSessions),
+            (peer("battery", Self.card(power: .battery)), .notOnSteadyPower),
+            (peer("unknown-power", Self.card(power: nil)), .notOnSteadyPower),
+            (peer("hot", Self.card(strain: [.lowPowerMode])), .strained),
+            (peer("no-project", Self.card(project: false)), .projectNotHeld),
+            (peer("no-key", Self.card(key: false)), .projectKeyNotHeld),
+        ]
+        for (candidate, miss) in misses {
+            #expect(elect([candidate]) == nil, "\(candidate.deviceID)")
+            #expect(Election.misses(
+                candidate, session: session, ownerDeviceID: "owner",
+                ownerProject: Self.project).contains(miss), "\(candidate.deviceID)")
+        }
+        #expect(elect([peer("aside")], setAside: ["aside"]) == nil)
+        // Always on stands in for AC: a runner with no power reading qualifies.
+        #expect(elect([peer("runner", Self.card(power: nil, alwaysOn: true))])?.deviceID == "runner")
+    }
+
+    @Test func thePinWinsWhenItQualifiesAndOnlyThen() {
+        let peers = [peer("a"), peer("pinned", Self.card(domain: "home"))]
+        #expect(elect(peers, owner: Self.card(domain: "home"), pin: "pinned")
+            == .init(deviceID: "pinned", reason: .pinned))
+        let onBattery = [peer("a"), peer("pinned", Self.card(power: .battery))]
+        #expect(elect(onBattery, pin: "pinned") == .init(deviceID: "a", reason: .ranked))
+    }
+
+    @Test func anIncumbentKeepsTheRoleOverABetterPeer() {
+        let peers = [peer("closer", rtt: 0.2), peer("incumbent", rtt: 4)]
+        #expect(elect(peers, incumbent: "incumbent") == .init(deviceID: "incumbent", reason: .incumbent))
+        // A peer already covering the session at this generation is an incumbent too.
+        let coverage = [HydrangeaStandbyCoverage(
+            sessionID: session.sessionID, ownerDeviceID: "owner", ownerGeneration: 1)]
+        let covering = [peer("closer", rtt: 0.2), peer("covers", Self.card(coverage: coverage), rtt: 4)]
+        #expect(elect(covering) == .init(deviceID: "covers", reason: .incumbent))
+        // An incumbent that stopped qualifying loses the role.
+        #expect(elect([peer("closer", rtt: 0.2), peer("incumbent", direct: false)],
+                      incumbent: "incumbent")?.deviceID == "closer")
+    }
+
+    @Test func theRankingPrefersAnotherDomainThenRTTThenAlwaysOnThenLoadThenID() {
+        let owner = Self.card(domain: "home")
+        #expect(elect([peer("a-same", Self.card(domain: "home"), rtt: 0.1),
+                       peer("b-away", Self.card(domain: "office"), rtt: 9)],
+                      owner: owner)?.deviceID == "b-away")
+        #expect(elect([peer("a-far", rtt: 3), peer("b-near", rtt: 0.4)])?.deviceID == "b-near")
+        #expect(elect([peer("a-unmeasured"), peer("b-measured", rtt: 30)])?.deviceID == "b-measured")
+        #expect(elect([peer("a-ac"), peer("b-always", Self.card(alwaysOn: true))])?.deviceID
+            == "b-always")
+        #expect(elect([peer("a-busy", Self.card(active: 6)), peer("b-idle")])?.deviceID == "b-idle")
+        #expect(elect([peer("b"), peer("a")]) == .init(deviceID: "a", reason: .ranked))
+    }
+
+    @Test func theElectorSetsASilentStandbyAsideAfterTheGraceAndTriesTheNext() {
+        var elector = HydrangeaStandbyElector()
+        var inputs = HydrangeaStandbyElectionInputs(
+            policy: .init(coverageGraceSeconds: 120, setAsideSeconds: 600),
+            localDeviceID: "owner", ownerPresence: Self.card(), pin: nil,
+            peers: [peer("a"), peer("b")])
+        #expect(elector.run(sessions: [session], inputs: inputs, now: epoch)[session.sessionID] == "a")
+        // b would rank first now, but a is the incumbent while its grace runs.
+        inputs.peers = [peer("a", rtt: 9), peer("b", rtt: 1)]
+        #expect(elector.run(sessions: [session], inputs: inputs, now: epoch + 119)[session.sessionID] == "a")
+        #expect(elector.run(sessions: [session], inputs: inputs, now: epoch + 120)[session.sessionID] == "b")
+        #expect(elector.setAsideCount == 1)
+        // b covers in time and stays; a comes back after its 600 s aside, but b is the incumbent.
+        let coverage = [HydrangeaStandbyCoverage(
+            sessionID: session.sessionID, ownerDeviceID: "owner", ownerGeneration: 1)]
+        inputs.peers = [peer("a", rtt: 0.1), peer("b", Self.card(coverage: coverage), rtt: 1)]
+        #expect(elector.run(sessions: [session], inputs: inputs, now: epoch + 900)[session.sessionID] == "b")
+        #expect(elector.setAsideCount == 1)
+    }
+
+    @Test func theAssignmentsAnswerTheElectedStandbyOrThePinAndReportChanges() {
+        let box = HydrangeaStandbyAssignments(pin: "pinned")
+        let one = SessionID(rawValue: "one"), two = SessionID(rawValue: "two")
+        #expect(box.standby(for: one) == "pinned")
+        // `one` is elected with no qualifying peer: nil, not the pin.
+        #expect(box.replace([:], elected: [one]) == [one])
+        #expect(box.standby(for: one) == nil)
+        #expect(box.standby(for: two) == "pinned")
+        #expect(box.replace([one: "a", two: "b"], elected: [one, two]) == [one, two])
+        #expect(box.replace([one: "a", two: "b"], elected: [one, two]).isEmpty)
+        #expect(box.replace([one: "a"], elected: [one]) == [two])
+        #expect(box.standby(for: two) == "pinned")
+        #expect(box.all == [one: "a"])
+    }
+
+    @Test func theElectionPolicyAndConfirmationParametersEncodeOnlyWhenNotDefault() throws {
+        #expect(String(decoding: try JSONEncoder().encode(HydrangeaStandbyElectionPolicy()),
+                       as: UTF8.self) == "{}")
+        let off = HydrangeaStandbyElectionPolicy(enabled: false)
+        let data = try JSONEncoder().encode(off)
+        #expect(String(decoding: data, as: UTF8.self) == #"{"enabled":false}"#)
+        #expect(try JSONDecoder().decode(HydrangeaStandbyElectionPolicy.self, from: data) == off)
+
+        var configuration = HydrangeaNode.Configuration(
+            hostName: "Studio", selfKind: .mac,
+            transports: TransportSelection(enabled: [.lan], directPathEnabled: true),
+            inboundPairingPolicy: .requireApproval,
+            durabilityStoreRoot: URL(fileURLWithPath: "/tmp/b6", isDirectory: true))
+        #expect(!String(decoding: try JSONEncoder().encode(configuration), as: UTF8.self)
+            .contains("standbyElection"))
+        configuration.standbyElection = off
+        let encoded = try JSONEncoder().encode(configuration)
+        #expect(String(decoding: encoded, as: UTF8.self).contains(#""standbyElection":{"enabled":false}"#))
+        #expect(try JSONDecoder().decode(HydrangeaNode.Configuration.self, from: encoded) == configuration)
+
+        let tuned = HydrangeaSubSecondParameters(
+            confirmationWindowMilliseconds: 500, relayConfirmationIntervalMilliseconds: 100)
+        let tunedData = try JSONEncoder().encode(tuned)
+        #expect(try JSONDecoder().decode(HydrangeaSubSecondParameters.self, from: tunedData) == tuned)
+        #expect(String(decoding: try JSONEncoder().encode(HydrangeaSubSecondParameters()),
+                       as: UTF8.self) == "{}")
+    }
+}

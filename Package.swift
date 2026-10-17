@@ -215,6 +215,11 @@ let darwinOnlyTargets: [Target] = [
             "NucleicCore", "NucleicProjection", "NucleicLiveViews",
             hydrangea("HydrangeaProtocol"),
             hydrangea("HydrangeaRuntime"),
+            hydrangea("HydrangeaWorkspaceRuntime"),
+            hydrangea("HydrangeaPluginKit"),
+            hydrangea("HydrangeaPluginCodex"),
+            hydrangea("HydrangeaPluginACP"),
+            hydrangea("HydrangeaPluginGrok"),
             hydrangea("HydrangeaTailnet"),
             hydrangea("HydrangeaCore"),
             hydrangea("HydrangeaMesh"),
@@ -222,6 +227,7 @@ let darwinOnlyTargets: [Target] = [
             hydrangea("HydrangeaTransfer"),
             hydrangea("HydrangeaMirror"),
             hydrangea("HydrangeaNode"),
+            hydrangea("HydrangeaHostSensing"),
             hydrangea("HydrangeaProjectionStore"),
             // The SDK's shared test fixtures (in-memory channels, a scriptable host bridge,
             // polling). Test targets only: no production target may depend on it.
@@ -437,6 +443,9 @@ let packageDependencies: [Package.Dependency] = [
         // swift-asn1 (the DER layer we hand-roll CMS EnvelopedData on, which swift-certificates
         // does not provide). Both are already in the graph transitively (swift-certificates →
         // swift-asn1; both reachable via grpc-swift/containerization), so this adds no resolution.
+        // The module itself is the SDK's HydrangeaWorkspacesMDM since C1 M1, which declares the
+        // same two packages; they stay here so the app pins the versions its golden corpus
+        // (hydrangea/fixtures/macos-base/v1) was captured with.
         .package(url: "https://github.com/apple/swift-certificates.git", from: "1.19.0"),
         .package(url: "https://github.com/apple/swift-asn1.git", from: "1.7.0"),
         .package(url: "https://github.com/migueldeicaza/SwiftTerm.git", from: "1.2.0"),
@@ -482,24 +491,17 @@ let nucleicLiveViewsTestsTarget: Target = .testTarget(
     dependencies: ["NucleicLiveViews", hydrangea("HydrangeaProtocol")])
 
 let crossPlatformTargets: [Target] = [
-        // The host-side MDM plane (docs/MACOS_VM_MDM.md), factored out of NucleicCore so it
-        // builds and tests in **isolation** — pure Swift + crypto/ASN.1, no Virtualization or
-        // containerization — which is what makes `swift test --filter NucleicMDMTests` fast. The
-        // one Darwin-only surface (the `NWListener`+TLS HTTPS server, `NucleicMDMServer`) is
-        // guarded with `#if canImport(Network)`, so this target still compiles on Linux (server
-        // omitted) alongside the rest of NucleicCore. NucleicCore depends on it for the
-        // provisioning-time (Mode A) and live-clone (Mode B) glue.
+        // The host-side MDM plane (docs/MACOS_VM_MDM.md) is the SDK's HydrangeaWorkspacesMDM
+        // (C1 plan §2.3, slice M1; its tests and golden corpus run in the SDK package). This is
+        // the app's shim over it: it re-exports the module, holds Nucleic's
+        // MacOSBaseImageBranding, and keeps the pre-move entry points for NucleicCore's
+        // provisioning-time (Mode A) and live-clone (Mode B) glue until M2.
         .target(
             name: "NucleicMDM",
             dependencies: [
-                .product(name: "X509", package: "swift-certificates"),
-                .product(name: "SwiftASN1", package: "swift-asn1"),
-                .product(name: "Crypto", package: "swift-crypto"),
-                .product(name: "_CryptoExtras", package: "swift-crypto"),
+                hydrangea("HydrangeaWorkspacesMDM"),
+                hydrangea("HydrangeaWorkspaces"),
             ]),
-        .testTarget(
-            name: "NucleicMDMTests",
-            dependencies: ["NucleicMDM"]),
         .target(
             name: "NucleicCore",
             dependencies: [
@@ -508,13 +510,22 @@ let crossPlatformTargets: [Target] = [
                 // port the backends implement (re-exported by ProtocolExports.swift).
                 hydrangea("HydrangeaProtocol"),
                 hydrangea("HydrangeaRuntime"),
+                hydrangea("HydrangeaWorkspaceRuntime"),
+                hydrangea("HydrangeaPluginKit"),
+                hydrangea("HydrangeaPluginCodex"),
+                hydrangea("HydrangeaPluginACP"),
+                hydrangea("HydrangeaPluginGrok"),
                 hydrangea("HydrangeaTailnet"),
                 hydrangea("HydrangeaCore"),
                 hydrangea("HydrangeaMesh"),
                 hydrangea("HydrangeaContinuity"),
                 hydrangea("HydrangeaTransfer"),
                 hydrangea("HydrangeaMirror"),
+                hydrangea("HydrangeaConvergence"),
                 hydrangea("HydrangeaNode"),
+                // The platform sources behind the node's host-condition delegate (power, lid,
+                // thermal, disk): IOKit on the Mac, sysfs on a Linux runner.
+                hydrangea("HydrangeaHostSensing"),
                 "NucleicMDM",
                 // Unified projection (SDK design §10): the schema-blind row/content stores and the
                 // product fold the app's viewer surfaces read instead of deriving rows themselves.

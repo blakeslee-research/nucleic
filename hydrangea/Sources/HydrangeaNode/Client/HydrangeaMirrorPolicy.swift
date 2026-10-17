@@ -54,6 +54,15 @@ package actor HydrangeaMirrorPolicy {
     /// Diagnostics/tests: true while this generation's ticker is installed.
     package var isTicking: Bool { ticker != nil }
 
+    /// Sessions whose standby lane stream writes the mirror here (B5 §3.5): both the presence
+    /// pass and the tick skip them, so two writers never append one mirror. The lane service sets
+    /// the whole set whenever it changes, and an empty set once a stream ends.
+    private var streamed: Set<SessionID> = []
+
+    package func excluding(streamed sessions: Set<SessionID>) {
+        streamed = sessions
+    }
+
     /// One reconcile pass driven by the node's own presence. Proactive backfill is restricted to
     /// LAN/Tailnet holders — the relay stays on-demand only (bandwidth/cost).
     package func reconcile(from snapshot: HydrangeaPeerSnapshot) async {
@@ -61,7 +70,7 @@ package actor HydrangeaMirrorPolicy {
         let candidates = Self.directCandidates(snapshot.peers)
         var refs: [TranscriptSyncCoordinator.SessionRef] = []
         for peer in snapshot.peers where peer.connected {
-            for summary in peer.sessions {
+            for summary in peer.sessions where !streamed.contains(summary.sessionID) {
                 refs.append(TranscriptSyncCoordinator.SessionRef(
                     sessionID: summary.sessionID, lastSeq: summary.lastSeq,
                     revertEpoch: summary.revertEpoch,

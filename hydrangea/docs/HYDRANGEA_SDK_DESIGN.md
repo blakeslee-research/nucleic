@@ -4376,3 +4376,18 @@ decisions, tracks, milestones and risks live in
 [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md), which is the tracker; this section only
 records that it exists and what it supersedes here (§1's "not absorbing the app" non-goal for
 agent execution, containers/VMs and tracing, and §5.10's companion-executor resolution).
+
+*2026-10-16 (D1, Linux transport).* The node now serves the mesh on Linux:
+
+- **Transport.** `HydrangeaMesh` adds `NIOLANListener` and `NIOLANChannel` (SwiftNIO). They are
+  used wherever Network.framework is absent and behind the same `SyncListener`, `FrameChannel` and
+  `PeerDialer` seams the Darwin path uses. The wire is unchanged: the same framing, Noise keys and
+  frames (handshake, Welcome, sync, lane and live-view), and no corpus changed.
+- **Discovery.** Bonjour (`LANBrowser`, `WideAreaDiscovery`, the `_nucleic._tcp` advertisement,
+  `.bonjour` dials) and `MeshPathMonitor` stay Darwin-only. A Linux node is reached through the
+  addresses it publishes, and finds peers through their stored addresses and rendezvous.
+- **Configuration.** `TransportSelection.lanListener` (additive) sets the bind address, a strict
+  port, and the hosts to publish.
+- **Durability.** Durability also constructs on Linux now: a self-contained receiver custody may
+  release its own startup latch. See
+  [HYDRANGEA_HYDRANGEAD_D1_PLAN.md](HYDRANGEA_HYDRANGEAD_D1_PLAN.md) §4, findings 8 and 10.

@@ -776,6 +776,41 @@ public enum ContainerServiceSettings {
     public static var hostExecAutoApprove: Bool {
         hostExecEnabled && defaults.bool(forKey: hostExecAutoApproveKey)
     }
+
+    // MARK: - Workspace policy (C1 W4)
+
+    /// These settings as the SDK's `WorkspacePolicy`, the value the container manager and engine
+    /// read instead of this store (hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md §1.7). Built
+    /// fresh on every call from the live store, so a settings change reaches the next decision
+    /// exactly as the direct reads it replaces did. Fields these settings don't own (VM capacity and
+    /// lifecycle, scratch retention) keep the SDK defaults until their slice maps them (D3).
+    public static func workspacePolicy() -> WorkspacePolicy {
+        var policy = WorkspacePolicy()
+        policy.lifecycle.defaultIdleTimeout = TimeInterval(ProjectSandbox.defaultIdleTimeoutSeconds)
+        policy.resources.sizes[.sessionContainer] = WorkspacePolicy.Resources.Size(
+            cpus: sessionContainerCPUs, memoryGiB: sessionContainerMemoryGiB)
+        policy.resources.sizes[.controlContainer] = WorkspacePolicy.Resources.Size(
+            cpus: controlContainerCPUs, memoryGiB: controlContainerMemoryGiB)
+        let perSessionGiB = controlPerSessionMemoryGiB
+        policy.resources.perExecMemoryCapBytes =
+            perSessionGiB > 0 ? UInt64(perSessionGiB) * 1024 * 1024 * 1024 : nil
+        policy.memory = workspaceMemoryReclaim(memoryManagement)
+        policy.images.autoCheckUpdates = autoCheckImageUpdates
+        policy.gate.mode = WorkspaceGateMode(rawValue: kernelGateMode.rawValue) ?? .observe
+        return policy
+    }
+
+    /// A memory-management level's balloon parameters as the policy's `MemoryReclaim`, field for
+    /// field from ``MemoryManagementLevel/policy``, so the engine's target math is unchanged.
+    public static func workspaceMemoryReclaim(_ level: MemoryManagementLevel)
+        -> WorkspacePolicy.MemoryReclaim
+    {
+        let balloon = level.policy
+        return WorkspacePolicy.MemoryReclaim(
+            enabled: balloon.enabled, headroom: balloon.headroom, reserveBytes: balloon.reserveBytes,
+            floorBytes: balloon.floorBytes, cadenceSeconds: TimeInterval(balloon.cadenceSeconds),
+            hysteresisBytes: balloon.hysteresisBytes)
+    }
 }
 
 /// Which guest a *general* (OS-agnostic) computer-use task should default to when both the Linux and
@@ -1335,6 +1370,42 @@ public enum MacVMSettings {
     public static var defaultComputerUseVMType: ComputerUseVMType {
         ComputerUseVMType(rawValue: defaults.string(forKey: defaultComputerUseVMTypeKey) ?? "")
             ?? .linux
+    }
+
+    // MARK: - Workspace policy (C1 D3)
+
+    /// The app's whole `WorkspacePolicy`: ``ContainerServiceSettings/workspacePolicy()`` with the VM
+    /// fields these settings own filled in (hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md §2.3). The
+    /// VM manager and engine read this instead of the store. Built fresh on every call, so a settings
+    /// change reaches the next decision exactly as the direct reads it replaces did.
+    public static func workspacePolicy() -> WorkspacePolicy {
+        applyingVMPolicy(to: ContainerServiceSettings.workspacePolicy())
+    }
+
+    /// `policy` with its VM fields replaced by these settings: the idle timeout of both VM classes,
+    /// the Done reap grace, the concurrent-guest ceilings (the macOS cap per OS, the all-guests cap
+    /// total) and the queue timeout, and one size for both VM classes (macOS and Linux guests read the
+    /// same CPU, memory and disk settings). Container fields are left as they are.
+    public static func applyingVMPolicy(to policy: WorkspacePolicy) -> WorkspacePolicy {
+        var policy = policy
+        let idle = TimeInterval(defaultIdleTimeoutSeconds)
+        policy.lifecycle.idleTimeouts[.macOSVM] = idle
+        policy.lifecycle.idleTimeouts[.linuxVM] = idle
+        policy.lifecycle.doneReapGrace = TimeInterval(doneReapGraceSeconds)
+        policy.capacity = WorkspacePolicy.Capacity(
+            maxConcurrentVMsByOS: [.macOS: maxConcurrentVMs], maxConcurrentVMs: maxConcurrentTotalVMs,
+            queueTimeout: TimeInterval(vmQueueTimeoutSeconds))
+        let size = WorkspacePolicy.Resources.Size(
+            cpus: vmCPUs, memoryGiB: vmMemoryGiB, diskGiB: baseDiskGiB)
+        policy.resources.sizes[.macOSVM] = size
+        policy.resources.sizes[.linuxVM] = size
+        return policy
+    }
+
+    /// The guest account as the SDK's `VMGuestCredentials`: ``sshUser`` and the configured
+    /// ``agentPassword`` (`nil` when unset, in which case the base build generates and keeps one).
+    public static func guestCredentials() -> VMGuestCredentials {
+        VMGuestCredentials(user: sshUser, password: agentPassword)
     }
 }
 

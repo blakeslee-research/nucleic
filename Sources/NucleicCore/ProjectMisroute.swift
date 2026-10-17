@@ -343,4 +343,18 @@ public enum ProjectMisroutePrompt {
         “\(match.targetProjectName)”.
         """
     }
+
+    /// The hidden continuation that resumes a halted chat after "Stay here". It has to retract the
+    /// denial above — which told the agent to stay out of the other project — or the resumed turn
+    /// would just report that it was stopped.
+    public static func stayContinuation(
+        match: ProjectMisrouteMatch, fromProjectName: String
+    ) -> String {
+        """
+        The user confirmed this chat belongs in “\(fromProjectName)” and chose to stay here. The \
+        earlier wrong-project stop is withdrawn: you may use `\(match.evidencePath)` and other \
+        files in “\(match.targetProjectName)” as the task needs. Continue the task from where you \
+        left off, retrying the tool call that was stopped if you still need it.
+        """
+    }
 }

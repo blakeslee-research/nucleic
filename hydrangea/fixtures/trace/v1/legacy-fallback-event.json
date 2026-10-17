@@ -1,0 +1,1 @@
+{"atMs":1790000000007,"attribution":{"coverage":{},"environment":{"id":"ctr-1","kind":"container"},"host":"host-legacy","source":"legacy","step":{"basis":"legacy","phase":"unknown"}},"body":{"activity":"fallback","input":"select x","reason":"unsupported","shellID":"sh-1","type":"shellActivity"},"generation":0,"seq":7,"sessionID":"5E55-0000-4000-8000-00000000C3C3"}

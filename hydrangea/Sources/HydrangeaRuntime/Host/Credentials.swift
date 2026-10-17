@@ -17,4 +17,13 @@ public protocol HydrangeaCredentialPort: Sendable {
         -> [String: String]
     /// A provider plan fact the adapter needs (for example a plan tier that gates an effort level).
     func subscriptionPlan(_ kind: CredentialKind) async -> String?
+    /// A static API key for `kind` (`.openAIAPIKey`, `.xaiAPIKey`, `.anthropicAPIKey`), read when a
+    /// request needs it; nil = none. Short-lived by use, not by nature: callers read per request and
+    /// never persist, log or place the value in a lease. Refresh tokens are never exposed here.
+    /// Defaulted: a host with no stored keys answers nil.
+    func secret(_ kind: CredentialKind) async -> String?
+}
+
+extension HydrangeaCredentialPort {
+    public func secret(_ kind: CredentialKind) async -> String? { nil }
 }

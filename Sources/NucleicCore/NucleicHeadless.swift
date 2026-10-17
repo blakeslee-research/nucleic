@@ -84,26 +84,26 @@ public enum NucleicHeadless {
         let worktrees = GitWorktreeManager()
         let transcriptsDir = locations.sessions
         let approvalServerRegistry = ApprovalServerRegistry()
-        let onSharedContainerRemoved: @Sendable (String) async -> Void = { name in
+        // Both managers come from one workspace host (C1 D5), as in the app.
+        let workspaceHost = NucleicWorkspaceHost(onSharedWorkspaceRemoved: { name in
             await approvalServerRegistry.teardown(containerName: name)
-        }
+        })
         #if os(Windows)
         guard let sandboxEngine else { throw MissingSandboxEngine() }
-        let containerManager = ContainerManager(
-            engine: sandboxEngine, onSharedContainerRemoved: onSharedContainerRemoved)
+        let containerManager = workspaceHost.containerManager(adapting: sandboxEngine)
         #elseif canImport(Containerization)
-        let containerManager = ContainerManager(
-            engine: sandboxEngine ?? ContainerEngine(storageRoot: locations.containers),
-            onSharedContainerRemoved: onSharedContainerRemoved)
+        let containerManager = sandboxEngine.map { workspaceHost.containerManager(adapting: $0) }
+            ?? workspaceHost.containerManager(
+                engine: workspaceHost.containerEngine(storageRoot: locations.containers))
         #else
         _ = sandboxEngine  // Linux: the stub manager has no engine seam (see doc above)
-        let containerManager = ContainerManager(onSharedContainerRemoved: onSharedContainerRemoved)
+        let containerManager = workspaceHost.containerManager()
         #endif
-        #if canImport(Virtualization)
-        let macVMManager = MacVMManager(
-            engine: MacVMEngine(storageRoot: locations.virtualMachines))
+        #if os(macOS)
+        let macVMManager = workspaceHost.macVMManager(
+            engine: workspaceHost.macVMEngine(storageRoot: locations.virtualMachines))
         #else
-        let macVMManager = MacVMManager()  // Linux/Windows stub has no engine seam
+        let macVMManager = workspaceHost.macVMManager()  // Linux/Windows stub has no engine seam
         #endif
         let conflictCoordinator = ConflictCoordinator()
         // One broker owns the rotating Claude refresh-token lineage for the whole host. The same
@@ -120,6 +120,13 @@ public enum NucleicHeadless {
             await claudeCredentialBroker.freshAccessToken()
         }
         #endif
+        // The SDK runtime host over these same services, built once on the shared approval-server
+        // registry and handed to the store and to every backend below (platform plan A2).
+        let runtimeHost = AppStore.makeRuntimeHost(
+            containerManager: containerManager,
+            claudeCredentialBroker: claudeCredentialBroker,
+            conflictCoordinator: conflictCoordinator,
+            approvalServers: approvalServerRegistry)
         let store = AppStore(
             database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
             storageLocations: locations,
@@ -133,21 +140,31 @@ public enum NucleicHeadless {
             codexCredentialBroker: CodexCredentialBroker(),
             grokCredentialBroker: GrokCredentialBroker(),
             macVMManager: macVMManager,
-            conflictCoordinator: conflictCoordinator
+            conflictCoordinator: conflictCoordinator,
+            runtimeHost: runtimeHost
         ) { session in
             switch session.backend {
-            case .codex:
-                return CodexAppServerBackend(
-                    containerManager: containerManager,
-                    macVMManager: macVMManager,
-                    conflictCoordinator: conflictCoordinator,
-                    approvalServerRegistry: approvalServerRegistry)
-            case .codexExec:
-                return CodexExecBackend(
-                    containerManager: containerManager,
-                    macVMManager: macVMManager,
-                    conflictCoordinator: conflictCoordinator,
-                    approvalServerRegistry: approvalServerRegistry)
+            case .codex, .codexExec:
+                // Resolved through the backend registry under the Codex plugin (A2 P9a). The
+                // backends still construct here; a miss falls back to the same constructors.
+                let codex: NucleicBackendRegistry.Factory = { id in
+                    if id == .codexExec {
+                        return CodexExecBackend(
+                            containerManager: containerManager,
+                            macVMManager: macVMManager,
+                            conflictCoordinator: conflictCoordinator,
+                            approvalServerRegistry: approvalServerRegistry,
+                            host: runtimeHost)
+                    }
+                    return CodexAppServerBackend(
+                        containerManager: containerManager,
+                        macVMManager: macVMManager,
+                        conflictCoordinator: conflictCoordinator,
+                        approvalServerRegistry: approvalServerRegistry,
+                        host: runtimeHost)
+                }
+                return NucleicBackendRegistry.linked(codex: codex)
+                    .makeBackend(session.backend, fallback: codex)
             case .claudeCode:
                 return ClaudeCodeBackend(
                     configuration: .init(closeStdinAfterPrompt: true),
@@ -155,20 +172,34 @@ public enum NucleicHeadless {
                     macVMManager: macVMManager,
                     conflictCoordinator: conflictCoordinator,
                     approvalServerRegistry: approvalServerRegistry,
-                    oauthTokenProvider: claudeOAuthTokenProvider)
+                    oauthTokenProvider: claudeOAuthTokenProvider,
+                    host: runtimeHost)
             case .grok:
-                return GrokBuildBackend(
-                    conflictCoordinator: conflictCoordinator,
-                    containerManager: containerManager,
-                    approvalServerRegistry: approvalServerRegistry)
+                // Resolved under the Grok plugin (A2 P9b); a miss falls back to the same constructor.
+                let grok: NucleicBackendRegistry.Factory = { _ in
+                    GrokBuildBackend(
+                        conflictCoordinator: conflictCoordinator,
+                        containerManager: containerManager,
+                        approvalServerRegistry: approvalServerRegistry,
+                        host: runtimeHost)
+                }
+                return NucleicBackendRegistry.linked(grok: grok)
+                    .makeBackend(session.backend, fallback: grok)
             case .opencode, .openclaw, .hermes, .cursorAgent, .acp:
-                let agent = ACPAgent.forBackend(session.backend) ?? .opencode
-                return ACPBackend(
-                    configuration: .init(agent: agent),
-                    conflictCoordinator: conflictCoordinator,
-                    containerManager: containerManager,
-                    macVMManager: macVMManager,
-                    approvalServerRegistry: approvalServerRegistry)
+                // Resolved under the ACP plugin (A2 P9c), which serves all five ids; a miss falls
+                // back to the same constructor.
+                let acp: NucleicBackendRegistry.Factory = { id in
+                    let agent = ACPAgent.forBackend(id) ?? .opencode
+                    return ACPBackend(
+                        configuration: .init(agent: agent),
+                        conflictCoordinator: conflictCoordinator,
+                        containerManager: containerManager,
+                        macVMManager: macVMManager,
+                        approvalServerRegistry: approvalServerRegistry,
+                        host: runtimeHost)
+                }
+                return NucleicBackendRegistry.linked(acp: acp)
+                    .makeBackend(session.backend, fallback: acp)
             }
         }
         // Headless runners accumulate the same per-session build output as the cockpit. Start the

@@ -179,6 +179,8 @@ extension ProtocolJSON {
         case .viewInput: "viewInput"
         case .viewAck: "viewAck"
         case .viewClose: "viewClose"
+        case .laneFollow: "laneFollow"
+        case .laneAck: "laneAck"
         }
     }
 
@@ -252,6 +254,7 @@ extension ProtocolJSON {
         case .appEvent: "appEvent"
         case .viewFrames: "viewFrames"
         case .viewClosed: "viewClosed"
+        case .laneFrame: "laneFrame"
         case .error: "error"
         case .pong: "pong"
         case .unknown: "unknown"

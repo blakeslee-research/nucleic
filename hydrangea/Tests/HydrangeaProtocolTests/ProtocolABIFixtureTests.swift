@@ -141,7 +141,8 @@ import Testing
                 atPath: root.appendingPathComponent(directory).path).count
         }
         #expect(files == 2 * (client.count + host.count))
-        #expect(files == 264)
+        // 264 at the v2 freeze; 270 with B5's three lane kinds (2026-10-14, reviewed exception).
+        #expect(files == 270)
     }
 
     private static func discriminator(of json: Data) throws -> String? {
@@ -383,6 +384,12 @@ import Testing
             viewID: "view-1", inputSeq: 1, body: ["type": "keys"], blob: Data([0x6c, 0x73]))),
         .viewAck(LiveViewAck(acks: [.init(viewID: "view-1", throughSeq: 5)])),
         .viewClose(LiveViewClose(viewID: "view-1")),
+        // Live lanes (B5 §4.1, 2026-10-14): the first discriminators added after the v2 freeze,
+        // a reviewed exception recorded in the corpus README.
+        .laneFollow(LaneFollowRequest(
+            subject: .session(sessionID: sid), role: .standby, ownerGeneration: 2,
+            cursor: LaneCursor(epoch: 1, opSeq: 7))),
+        .laneAck(LaneAck(subject: .session(sessionID: sid), epoch: 1, frameSeq: 3, appliedOpSeq: 7)),
     ] }
 
     private static func hostMessages(protocolVersion: Int) -> [HostMsg] { [
@@ -486,6 +493,9 @@ import Testing
             viewID: "view-1", seq: 5, epoch: "epoch-1", mode: .append, body: ["cols": 80],
             blob: Data([0x68, 0x69]))])),
         .viewClosed(LiveViewClosed(viewID: "view-1", reason: .complete)),
+        .laneFrame(LaneFrame(
+            subject: .session(sessionID: sid), epoch: 1, frameSeq: 3, ownerGeneration: 2,
+            sealedOps: Data([0x01, 0x02, 0x03]), opSeqRange: 5...7)),
         .error(WireError(code: .backpressure, message: "busy", sessionID: sid)),
         .pong,
     ] }
@@ -961,6 +971,63 @@ import Testing
         }
     }
 
+    // MARK: - Standby coverage (B5 §5.1, 2026-10-14)
+
+    @Test func standbyCoverageRunnerPresenceIsSeparatelyPinned() throws {
+        let plain = RunnerPresence(
+            hostName: "Standby", kind: .mac, canRunAgents: true, acceptsMeshDispatch: true,
+            activeSessionCount: 0, backends: [], projects: [], updatedAt: Self.date)
+        // Absent when empty: a card that stands by for nothing is byte-identical to a pre-B5 card.
+        for wireDialect in HydrangeaWireDialect.allCases {
+            let json = String(
+                decoding: try ProtocolJSON.encode(plain.withStandbyCoverage([]),
+                                                  wireDialect: wireDialect),
+                as: UTF8.self)
+            #expect(!json.contains("standbyCoverage"))
+            #expect(try CBOREncoder(wireDialect: wireDialect).encode(plain.withStandbyCoverage([]))
+                == CBOREncoder(wireDialect: wireDialect).encode(plain))
+        }
+        // Present: sorted by session ID and unique, after every older field.
+        let covered = plain.withStandbyCoverage([
+            HydrangeaStandbyCoverage(
+                sessionID: SessionID(rawValue: "s-2"), ownerDeviceID: "owner", ownerGeneration: 3),
+            HydrangeaStandbyCoverage(
+                sessionID: SessionID(rawValue: "s-1"), ownerDeviceID: "owner", ownerGeneration: 1),
+            HydrangeaStandbyCoverage(
+                sessionID: SessionID(rawValue: "s-1"), ownerDeviceID: "other", ownerGeneration: 9),
+        ])
+        // One entry per session: the first after sorting by owner and generation wins.
+        #expect(covered.standbyCoverage.map(\.sessionID.rawValue) == ["s-1", "s-2"])
+        #expect(covered.standbyCoverage.first?.ownerDeviceID == "other")
+        try Self.expectPinned(
+            covered,
+            json: #"{"acceptsMeshDispatch":true,"activeSessionCount":0,"backends":[],"canCreateProjects":false,"canRunAgents":true,"hostName":"Standby","kind":"mac","projects":[],"standbyCoverage":[{"ownerDeviceID":"other","ownerGeneration":9,"sessionID":"s-1"},{"ownerDeviceID":"owner","ownerGeneration":3,"sessionID":"s-2"}],"updatedAt":1234.5}"#,
+            cborHex: "aa646b696e64636d6163686261636b656e64738068686f73744e616d65675374616e64627968"
+                + "70726f6a656374738069757064617465644174fb40934a00000000006c63616e52756e416765"
+                + "6e7473f56f7374616e646279436f76657261676582a36973657373696f6e494463732d316d6f"
+                + "776e65724465766963654944656f746865726f6f776e657247656e65726174696f6e09a36973"
+                + "657373696f6e494463732d326d6f776e65724465766963654944656f776e65726f6f776e6572"
+                + "47656e65726174696f6e037163616e43726561746550726f6a65637473f47261637469766553"
+                + "657373696f6e436f756e740073616363657074734d6573684469737061746368f5")
+    }
+
+    @Test func standbyCoverageDecodesLenientlyPerEntry() throws {
+        let presence = try ProtocolJSON.decode(RunnerPresence.self, from: Data(#"""
+            {"hostName":"Standby","kind":"mac","standbyCoverage":[
+            {"sessionID":"s-1","ownerDeviceID":"owner","ownerGeneration":2},
+            {"sessionID":"s-2","ownerGeneration":"two"},
+            {"sessionID":"s-3","ownerDeviceID":"owner","ownerGeneration":1}]}
+            """#.utf8))
+        // The malformed entry is dropped alone; the card and its other entries survive.
+        #expect(presence.hostName == "Standby")
+        #expect(presence.standbyCoverage.map(\.sessionID.rawValue) == ["s-1", "s-3"])
+        let notAList = try ProtocolJSON.decode(RunnerPresence.self, from: Data(#"""
+            {"hostName":"Standby","kind":"mac","standbyCoverage":"everything"}
+            """#.utf8))
+        #expect(notAList.hostName == "Standby")
+        #expect(notAList.standbyCoverage.isEmpty)
+    }
+
     // MARK: - Environment profile (2026-10-03)
 
     private static let environmentProfile = EnvironmentProfile(
@@ -1036,5 +1103,40 @@ private extension Data {
             bytes.append(value(scalars[index]) << 4 | value(scalars[index + 1]))
         }
         self = Data(bytes)
+    }
+}
+
+/// C3 §3.3: `canServeHydrangeaTrace` is additive on `WireClientCapabilities` and encoded only when
+/// true, so every existing `Hello` (and every `protocol-abi` vector) stays byte-identical. In-test
+/// vectors only; the corpus gains no files.
+@Suite struct ProtocolABIFixtureTraceCapabilityTests {
+    @Test func absentWhenFalsePresentWhenTrue() throws {
+        let off = try ProtocolJSON.encodeToString(WireClientCapabilities(canMirrorHydrangea: true))
+        let on = try ProtocolJSON.encodeToString(
+            WireClientCapabilities(canMirrorHydrangea: true, canServeHydrangeaTrace: true))
+        #expect(!off.contains("canServeHydrangeaTrace"))
+        #expect(on.contains(#""canServeHydrangeaTrace":true"#))
+        // The only difference is the one key.
+        guard case .object(var object) = try JSONValue(parsing: Data(on.utf8)) else {
+            Issue.record("caps did not encode as an object")
+            return
+        }
+        object["canServeHydrangeaTrace"] = nil
+        #expect(try ProtocolJSON.encodeToString(JSONValue.object(object)) == off)
+        // CBOR, the actual wire, likewise.
+        let cborOff = try CBOREncoder().encode(WireClientCapabilities(canMirrorHydrangea: true))
+        let decodedOff = try CBORDecoder().decode(WireClientCapabilities.self, from: cborOff)
+        #expect(!decodedOff.canServeHydrangeaTrace)
+        #expect(try CBOREncoder().encode(decodedOff) == cborOff)
+    }
+
+    @Test func decodesTrueAndDefaultsFalse() throws {
+        let legacy = try ProtocolJSON.decode(WireClientCapabilities.self, fromString: "{}")
+        #expect(!legacy.canServeHydrangeaTrace)
+        let advertised = try ProtocolJSON.decode(
+            WireClientCapabilities.self, fromString: #"{"canServeHydrangeaTrace":true}"#)
+        #expect(advertised.canServeHydrangeaTrace)
+        let cbor = try CBOREncoder().encode(advertised)
+        #expect(try CBORDecoder().decode(WireClientCapabilities.self, from: cbor) == advertised)
     }
 }

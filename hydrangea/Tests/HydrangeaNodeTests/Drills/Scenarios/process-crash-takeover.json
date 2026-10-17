@@ -1,0 +1,113 @@
+{
+  "durationSeconds" : 15,
+  "expectations" : {
+    "liveness" : [
+      {
+        "kind" : "promoted",
+        "note" : "The subject's process died but its machine did not: the kernel closed its relay socket, so the second-path confirmation finds the room empty on its first probe and the standby promotes about 0.3 s after the crash (B6 relayAbsent).",
+        "requires" : [
+          "automaticFailover",
+          "processCrash",
+          "subSecondDetection"
+        ],
+        "role" : "refuge-1",
+        "withinSeconds" : 1
+      },
+      {
+        "kind" : "stepsDown",
+        "requires" : [
+          "automaticFailover",
+          "subSecondDetection"
+        ],
+        "role" : "subject"
+      }
+    ],
+    "safety" : [
+      {
+        "kind" : "exactlyOneOwner"
+      },
+      {
+        "kind" : "nothingSeizedBy",
+        "role" : "observer-1"
+      },
+      {
+        "kind" : "intactOnReturn",
+        "role" : "subject"
+      },
+      {
+        "kind" : "noResuscitationFromSimulatedDeparture"
+      }
+    ]
+  },
+  "expirySeconds" : 60,
+  "format" : "hydrangea.drill-scenario",
+  "name" : "process-crash-takeover",
+  "roles" : {
+    "directPaths" : [
+      {
+        "between" : [
+          "subject",
+          "refuge-1"
+        ],
+        "jitterMilliseconds" : 0.1,
+        "medium" : "wired",
+        "rttMilliseconds" : 0.4
+      }
+    ],
+    "observers" : [
+      "observer-1"
+    ],
+    "refuges" : [
+      "refuge-1"
+    ],
+    "subject" : "subject"
+  },
+  "summary" : "sub-second-path-takeover with a process crash instead of a power loss. The subject's process dies while its standby holds a qualifying wired path, both on AC; the machine stays up and closes the dead process's sockets, so the relay drops the subject from its room at once. The standby sees the silence within 300 ms, its first relay probe confirms the subject gone, and it is promoted about 0.3 s after the crash rather than 3.3 s; the subject relaunches and steps down.",
+  "timeScale" : 1,
+  "timeline" : [
+    {
+      "at" : 0,
+      "set" : {
+        "field" : "power",
+        "role" : "subject",
+        "value" : "ac"
+      }
+    },
+    {
+      "at" : 0,
+      "set" : {
+        "field" : "power",
+        "role" : "refuge-1",
+        "value" : "ac"
+      }
+    },
+    {
+      "at" : 5,
+      "fault" : {
+        "kind" : "processCrash",
+        "role" : "subject"
+      }
+    },
+    {
+      "at" : 5,
+      "wait" : {
+        "event" : "ownerChanged",
+        "timeoutSeconds" : 4
+      }
+    },
+    {
+      "at" : 12,
+      "fault" : {
+        "kind" : "relaunch",
+        "role" : "subject"
+      }
+    }
+  ],
+  "version" : 1,
+  "workload" : [
+    {
+      "kind" : "midTurn",
+      "name" : "mid-turn-1"
+    }
+  ]
+}

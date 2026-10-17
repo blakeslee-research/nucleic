@@ -155,6 +155,8 @@ public extension HydrangeaNode {
     /// One node-owned sweep. Host eligibility is batch-shaped; every scheduling and placement
     /// decision after that boundary is isolated on this actor.
     func sweepRebalance() async {
+        // An evacuation run is the one writer for this host's sessions while it lasts (R5).
+        guard evacuation.runningID == nil else { return }
         guard !rebalanceSweepInProgress, let dispatch = delegates.dispatch else { return }
         rebalanceSweepInProgress = true
         defer { rebalanceSweepInProgress = false }

@@ -14,10 +14,16 @@ public enum TranslatingUpstream {
 
     private static let pingIntervalNanos: UInt64 = 20 * 1_000_000_000
 
-    public static func make(target: TranslationTarget) -> ClaudeTokenProxy.Upstream {
-        make(
+    /// A host translating upstream whose provider credentials come from a host's credential port
+    /// (its Grok access token and stored OpenAI/xAI keys). The host-side `make(target:)` is this over
+    /// the host's own port.
+    public static func make(
+        target: TranslationTarget, credentialPort: any HydrangeaCredentialPort
+    ) -> ClaudeTokenProxy.Upstream {
+        let sources = TranslationCredentials.Sources.port(credentialPort)
+        return make(
             target: target,
-            credentials: { await TranslationCredentials.resolve(provider: $0) },
+            credentials: { await TranslationCredentials.resolve(provider: $0, sources: sources) },
             upstream: liveProviderUpstream)
     }
 
@@ -51,9 +57,7 @@ public enum TranslatingUpstream {
     /// opting into mixed routing, while pure-Anthropic containers retain the original upload path.
     static func makeDispatching(
         activeTranslationTargets: @escaping ActiveTranslationTargets,
-        credentials: @escaping CredentialResolver = {
-            await TranslationCredentials.resolve(provider: $0)
-        },
+        credentials: @escaping CredentialResolver,
         upstream: @escaping ProviderUpstream = liveProviderUpstream,
         anthropicUpstream: @escaping ClaudeTokenProxy.Upstream = ClaudeTokenProxy.liveUpstream
     ) -> ClaudeTokenProxy.Upstream {

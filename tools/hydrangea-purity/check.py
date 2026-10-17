@@ -45,6 +45,45 @@ def _unique_stems() -> tuple[str, ...]:
 
 
 MATCH_STEMS = _unique_stems()
+
+# hydrangea/docs/HYDRANGEA_PLUGINS_A2_PLAN.md §3.3 (owner decision, 2026-10-09). Agent plugins live under
+# hydrangea/Plugins and must work in a host that has no Nucleic process, so beyond the design stems
+# they may not spell the brand word: the MCP server name, the interceptor environment names, the
+# install paths and the user-facing denials all arrive as host-supplied data. The word is gated for
+# this root only; HydrangeaMesh legitimately reads `NUCLEIC_CHANNEL`. Plugins get zero classified rows,
+# so a hit here is never baseline-able in practice (the baseline carries none).
+PLUGIN_ROOT = "hydrangea/Plugins"
+PLUGIN_BRAND_STEMS = ("nucleic",)
+
+# hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md §1.9 (owner decision, 2026-10-14). The workspace
+# engines move into the SDK as targets named HydrangeaWorkspace* (HydrangeaWorkspaces, its
+# Darwin/Linux/Windows/MDM siblings, HydrangeaWorkspaceRuntime) and must serve a host with no Nucleic
+# process, so the brand word is gated there too: names, guest paths, environment keys and image pins
+# arrive as host-supplied values. Matched on the directory name, so targets added by later slices are
+# gated from their first file, in both hydrangea/Sources and hydrangea/Tests.
+WORKSPACE_PARENT_ROOTS = ("hydrangea/Sources", "hydrangea/Tests")
+WORKSPACE_TARGET_PREFIX = "HydrangeaWorkspace"
+
+
+def _is_brand_gated(relative_path: str) -> bool:
+    if relative_path == PLUGIN_ROOT or relative_path.startswith(PLUGIN_ROOT + "/"):
+        return True
+    for parent in WORKSPACE_PARENT_ROOTS:
+        if relative_path.startswith(parent + "/"):
+            target = relative_path[len(parent) + 1 :].split("/", 1)[0]
+            return target.startswith(WORKSPACE_TARGET_PREFIX)
+    return False
+
+
+def _stems_for(relative_path: str) -> tuple[str, ...]:
+    if _is_brand_gated(relative_path):
+        by_folded = {stem.casefold(): stem for stem in MATCH_STEMS}
+        for stem in PLUGIN_BRAND_STEMS:
+            by_folded.setdefault(stem.casefold(), stem)
+        return tuple(sorted(by_folded.values(), key=lambda value: (-len(value), value.casefold())))
+    return MATCH_STEMS
+
+
 CLASSIFICATIONS = ("ABI-PERMANENT", "DUAL-EMIT", "MIGRATE", "UNCLASSIFIED")
 
 
@@ -232,11 +271,11 @@ def declaration_for(masked: str, offset: int, candidates: list[tuple[int, int, s
     return stack[-1] if stack else "<file>"
 
 
-def _stem_matches(text: str) -> Iterable[tuple[int, str]]:
+def _stem_matches(text: str, stems: tuple[str, ...] = MATCH_STEMS) -> Iterable[tuple[int, str]]:
     folded = text.casefold()
     index = 0
     while index < len(folded):
-        matched = next((stem for stem in MATCH_STEMS if folded.startswith(stem.casefold(), index)), None)
+        matched = next((stem for stem in stems if folded.startswith(stem.casefold(), index)), None)
         if matched is None:
             index += 1
             continue
@@ -250,8 +289,9 @@ def scan_file(path: Path) -> list[Hit]:
     candidates = _declaration_candidates(masked)
     relative = path.relative_to(REPO_ROOT).as_posix()
     hits = []
+    stems = _stems_for(relative)
     for lexeme in lexemes:
-        for inner_offset, stem in _stem_matches(lexeme.text):
+        for inner_offset, stem in _stem_matches(lexeme.text, stems):
             offset = lexeme.start + inner_offset
             line = source.count("\n", 0, offset) + 1
             line_start = source.rfind("\n", 0, offset) + 1
@@ -271,7 +311,9 @@ def scan_file(path: Path) -> list[Hit]:
 
 
 def scan(include_tests: bool) -> tuple[list[Hit], int]:
-    roots = [REPO_ROOT / "hydrangea/Sources"]
+    # hydrangea/Plugins (agent plugins and their shared kit) is production code. Its tests live under
+    # hydrangea/Tests (HydrangeaPlugin*Tests) and are scanned with the rest of that root.
+    roots = [REPO_ROOT / "hydrangea/Sources", REPO_ROOT / PLUGIN_ROOT]
     if include_tests:
         roots.append(REPO_ROOT / "hydrangea/Tests")
     # Test-only library targets under hydrangea/Sources (fixtures no production target links) are
@@ -300,7 +342,11 @@ def scan(include_tests: bool) -> tuple[list[Hit], int]:
 def skeleton(hits: list[Hit], include_tests: bool) -> dict[str, object]:
     return {
         "version": 1,
-        "scope": "hydrangea/Sources + hydrangea/Tests" if include_tests else "hydrangea/Sources",
+        "scope": (
+            "hydrangea/Sources + hydrangea/Plugins + hydrangea/Tests"
+            if include_tests
+            else "hydrangea/Sources + hydrangea/Plugins"
+        ),
         "stems": list(DESIGN_STEMS),
         "entries": [
             {

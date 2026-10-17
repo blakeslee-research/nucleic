@@ -1,0 +1,10 @@
+[
+  {
+    "available" : false,
+    "id" : "xcode",
+    "installable" : false,
+    "name" : "Xcode",
+    "summary" : "Full Xcode with the iOS simulators and the Metal toolchain.",
+    "unavailableNote" : "Installed automatically — the base image copies the Mac's own Xcode from /Applications/Xcode.app."
+  }
+]

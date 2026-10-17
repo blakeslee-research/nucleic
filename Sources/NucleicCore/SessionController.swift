@@ -2,6 +2,49 @@ import Foundation
 import HydrangeaCore
 import HydrangeaContinuity
 import HydrangeaTransfer
+import HydrangeaProtocol
+
+/// The agent half of the Hydrangea trace's ingest (hydrangea/docs/HYDRANGEA_TRACE_C3_PLAN.md §3.7):
+/// the step-relevant agent events every session controller records, handed to one process-wide
+/// listener as `HydrangeaTraceAgentSignal`s. The node's trace installs the listener (AppStore) when
+/// it is enabled; with none installed `emit` costs one lock and returns. The handler runs on the
+/// controller's executor and must not block (the trace's ingest is a nonisolated yield).
+public enum SessionTraceTap {
+    public typealias Handler = @Sendable (SessionID, HydrangeaTraceAgentSignal, Date) -> Void
+
+    private final class Box: @unchecked Sendable {
+        private let lock = NSLock()
+        private var handler: Handler?
+        func set(_ handler: Handler?) { lock.withLock { self.handler = handler } }
+        func get() -> Handler? { lock.withLock { handler } }
+    }
+
+    private static let box = Box()
+
+    public static func install(_ handler: Handler?) { box.set(handler) }
+
+    static var isInstalled: Bool { box.get() != nil }
+
+    static func emit(_ sessionID: SessionID, _ signal: HydrangeaTraceAgentSignal, at: Date) {
+        box.get()?(sessionID, signal, at)
+    }
+
+    /// The signal an event contributes to the step clock, if any. `turnCompleted` is not one: the
+    /// run's `runFinished` is the lifecycle boundary and the clock ends the turn on either, so
+    /// forwarding both would record the turn's end twice.
+    static func signal(for kind: AgentEvent.Kind) -> HydrangeaTraceAgentSignal? {
+        switch kind {
+        case .toolCallStarted(let call):
+            .toolCallStarted(toolCallID: call.toolCallID, toolName: call.name)
+        case .toolResult(let result):
+            .toolResult(toolCallID: result.toolCallID, isError: result.isError)
+        case .stepStarted(let started): .stepStarted(started)
+        case .stepCompleted(let completed): .stepCompleted(completed)
+        case .runFinished: .runFinished
+        default: nil
+        }
+    }
+}
 
 /// Reads the project knowledge graph's digest, already rendered as briefing text. `nil` means the
 /// digest could not be read this turn — the caller simply omits the section rather than blocking
@@ -1452,44 +1495,11 @@ public actor SessionController {
         let stagingPath = "/nucleic/host-claude"
         var mounts: [ContainerSpec.Mount] = []
         var env: [String: String] = [:]
-        // Credential policy (mesh consistency): Claude and Codex agents authenticate ONLY with
-        // credentials Nucleic itself mediates — the OAuth login seeded/refreshed above, or an API
-        // key the user configured IN Nucleic (Control settings, applied below via
-        // `ControlAPIKeyStore` / `codexAPIKey`). We deliberately do NOT inherit an ambient
-        // ANTHROPIC_API_KEY / OPENAI_API_KEY / CODEX_API_KEY from the app's launchd environment:
-        // Claude/Codex prefer an API key over OAuth, so a stray host key would silently override the
-        // mediated login — and, never having been captured/sealed, it can't be reproduced on the
-        // machines the mesh transfers credentials to. Managed keys flow through `CredentialProvider`.
-        //
-        // Grok now has the same mediated pair (the seeded `~/.grok/auth.json` above, or
-        // `XAIControlAPIKeyStore` below), but its ambient keys stay forwarded for the OAuth mode:
-        // grok's precedence puts the seeded session token ABOVE `XAI_API_KEY`, so a stray host key
-        // can't shadow the mediated login the way it would for Claude/Codex — it only serves as a
-        // fallback when there is no login at all. The ACP wrapper agents still authenticate only
-        // via their own env keys (no in-Nucleic store yet).
-        for key in [
-            "XAI_API_KEY", "GROK_CODE_XAI_API_KEY",
-            "OPENCODE_API_KEY", "CURSOR_API_KEY", "HERMES_API_KEY", "NOUS_API_KEY",
-        ] {
-            if let value = ProcessInfo.processInfo.environment[key], !Self.isBlankAPIKey(value) {
-                env[key] = value
-            }
-        }
-        // Codex API-key auth mode: the stored key overrides whatever env forwarding found, and is why
-        // the seeding above kept the OAuth login out. `OPENAI_API_KEY` covers the app-server backend;
-        // `CODEX_API_KEY` covers `codex exec`.
-        if let codexAPIKey {
-            env["OPENAI_API_KEY"] = codexAPIKey
-            env["CODEX_API_KEY"] = codexAPIKey
-        }
-        // Grok API-key auth mode: the stored key overrides whatever env forwarding found, and is
-        // why the seeding above withheld `auth.json` (a stored session token outranks
-        // `XAI_API_KEY`). The per-model variable is overridden too — it outranks *both*, so an
-        // ambient one forwarded above would otherwise beat the key the user configured here.
-        if let xaiAPIKey {
-            env["XAI_API_KEY"] = xaiAPIKey
-            env["GROK_CODE_XAI_API_KEY"] = xaiAPIKey
-        }
+        // Credential policy (mesh consistency): agents authenticate ONLY with credentials Nucleic
+        // itself mediates — the login seeded above, or an API key the user configured IN Nucleic.
+        // The credential env (the API-key modes, Control's Anthropic key, the forwarded ambient
+        // keys, Claude's access token) is the credential port's, merged by `preparedContainerSpec`
+        // (`NucleicCredentialPort.containerCredentialEnvironment`).
 
         // Claude plugin payloads are shared read-only at their identical host path rather than
         // copied per session (see `seedClaudeHomeTemplate`): the seeded `installed_plugins.json` /
@@ -1537,14 +1547,8 @@ public actor SessionController {
             if let hostPlugins {
                 mounts.append(.init(host: hostPlugins, container: hostPlugins, readOnly: true))
             }
-            // Control container auth: by default reuse the host OAuth login (the
-            // `.credentials.json` seeded above). If the user chose API-key auth for Control and
-            // saved a key, forward it — claude prefers ANTHROPIC_API_KEY over OAuth, so it takes
-            // over cleanly. (Blank/missing key → fall back to OAuth.)
-            if ContainerServiceSettings.controlAuthMode == .apiKey,
-               let apiKey = ControlAPIKeyStore.load() {
-                env["ANTHROPIC_API_KEY"] = apiKey
-            }
+            // Control container auth (the host OAuth login, or Control's stored Anthropic key in
+            // API-key mode) comes from the credential port's shared-container env.
             // Pick the shared container by backend: with backend-splitting on, each agent family
             // lands in its own sandbox so they can't kill each other's processes. This is the stable
             // *logical* name (Claude → `nucleic-control-claude`, etc.); `ContainerManager` runs it
@@ -1646,9 +1650,10 @@ public actor SessionController {
         // session happens to create it first; sockets cannot be added to an already-running VM, and
         // a later Claude session may reuse that same box. Per-session sandboxes need it only for
         // Claude. API-key Claude sessions retain the relay but never start/use the proxy.
-        let proxySocketHostPath: String? =
-            ((translationTarget != nil || ContainerServiceSettings.claudeTokenProxyEnabled)
-                && (session.backend == .claudeCode || shared))
+        let proxySocketHostPath: String? = NucleicCredentialPort.requiresModelProxyRelay(
+            backend: session.backend, isSharedContainer: shared,
+            translated: translationTarget != nil,
+            proxyEnabled: ContainerServiceSettings.claudeTokenProxyEnabled)
             ? ApprovalServerRegistry.proxySocketPath(for: name) : nil
 
         return ContainerSpec(
@@ -1658,46 +1663,39 @@ public actor SessionController {
             workdir: canon(worktreePath),
             env: env,
             idleTimeout: TimeInterval(sandbox.idleTimeoutSeconds),
-            claudeHomeStaging: stagingPath,
-            claudeHomeWritable: writablePath,
-            installGitInterceptor: installGitInterceptor,
-            installCloudflared: cloudflaredSSHHost != nil,
+            agentHomeStaging: stagingPath,
+            agentHomeWritable: writablePath,
             cpus: cpus,
             memoryGiB: memoryGiB,
             runAsUID: hostUID,
             runAsGID: hostGID,
-            controlSocketHostPath: controlSocketHostPath,
-            proxySocketHostPath: proxySocketHostPath)
+            role: shared ? .controlContainer : .sessionContainer,
+            relayedSockets: [.control(hostPath: controlSocketHostPath)]
+                + (proxySocketHostPath.map { [.proxy(hostPath: $0)] } ?? []),
+            extensions: .nucleic(
+                installGitInterceptor: installGitInterceptor,
+                installCloudflared: cloudflaredSSHHost != nil))
     }
 
-    /// Build the turn's container spec, then let the shared Claude broker refresh and re-export
-    /// subscription OAuth before the backend starts. Host runs and non-Claude backends are unchanged.
+    /// Build the turn's container spec, then merge the credential port's env into it, for every
+    /// backend: the provider keys the user configured (Codex's and Grok's API-key modes, Control's
+    /// Anthropic key in a shared container) and the forwarded ambient keys; for Claude, the shared
+    /// broker also refreshes and re-exports subscription OAuth before the backend starts (the access
+    /// token only; the refresh token stays broker-only so session CLIs cannot fork its lineage), or
+    /// a translated SKU gets the placeholder key. Host runs are unchanged. A signed-out or
+    /// unavailable login merges nothing, so Claude emits its own authentication diagnostic, which
+    /// the transcript turns into Nucleic's native Log in row.
     private func preparedContainerSpec() async -> ContainerSpec? {
         let spec = containerSpec(cloudflaredSSHHost: await cloudflaredSSHHost())
-        if session.backend == .claudeCode,
-           TranslationTarget.forSKU(session.model) != nil,
-           let spec {
-            // Translation never needs Anthropic OAuth. The dummy satisfies Claude Code's startup
-            // precondition and is replaced by the proxy's provider credential on every request.
-            return spec.mergingEnvironment(["ANTHROPIC_API_KEY": "nucleic-translated"])
-        }
-        guard session.backend == .claudeCode, let spec, let claudeCredentialBroker else {
-            return spec
-        }
-        let preparation = await claudeCredentialBroker.prepare(container: spec)
-        switch preparation {
-        case .ready(let token):
-            // Keep the rotating refresh token broker-only. Session CLIs receive the current access
-            // token explicitly, so they cannot independently fork the refresh lineage.
-            guard let token else { return spec }
-            return spec.mergingEnvironment(["CLAUDE_CODE_OAUTH_TOKEN": token])
-        case .refreshed(let token):
-            return spec.mergingEnvironment(["CLAUDE_CODE_OAUTH_TOKEN": token])
-        case .loginRequired, .unavailable:
-            // Let Claude emit its normal authentication diagnostic; the transcript turns it into
-            // Nucleic's native Log in row.
-            return spec
-        }
+        guard let spec else { return nil }
+        let credentials = NucleicCredentialPort(sources: .init(claude: claudeCredentialBroker))
+        guard
+            let environment = try? await credentials.agentEnvironment(
+                for: session.backend, placement: .container(spec), model: session.model,
+                sharedContainer: project?.usesSharedControlContainer ?? false),
+            !environment.isEmpty
+        else { return spec }
+        return spec.mergingEnvironment(environment)
     }
 
     /// Resolve user MCP configuration for this turn and, when the run is sandboxed, verify that
@@ -2294,6 +2292,10 @@ public actor SessionController {
         currentRunFinished = false
         currentRunHistoryStart = history.count
         lockWaitRecoveryActive = false
+        // The trace's turn is the host's own turn index (what a step checkpoint is stamped with).
+        if !privateRun {
+            SessionTraceTap.emit(session.id, .turnStarted(turnIndex: userTurnCount), at: now())
+        }
         runTask = Task {
             if let userChunk {
                 await ingest(synthetic(.userText(userChunk)))
@@ -2919,6 +2921,7 @@ public actor SessionController {
     /// coordinator; the resulting `approvalResolved` flows back through `ingest`. `responder`
     /// is the resolving device's `ResponderLabel`, recorded as `ApprovalResolved.decidedBy`.
     public func respondToApproval(_ id: ApprovalID, _ decision: Decision, by responder: String) async throws {
+        if try await answerCarriedApproval(id, decision, by: responder) { return }
         try await backend.respond(to: id, decision, by: responder)
     }
 
@@ -3440,25 +3443,31 @@ public actor SessionController {
     /// destination** — the footprint autoship checks to decide whether there's anything to
     /// ship (and which empties once the work lands there). Equals `unmergedFiles` when the
     /// ship destination matches the fork base (the default), and diverges only when the user
-    /// points autoship at a different branch. Returns `[]` for a worktree-less session.
+    /// points autoship at a different branch. Files autoship would keep out of the branch
+    /// (`ShipExclusion`) don't count. Returns `[]` for a worktree-less session.
     public func shippableFiles() async throws -> [String] {
         guard let worktreeManager, let worktree, let project else { return [] }
-        return try await worktreeManager.unmergedFiles(of: worktree, into: shipTarget(project))
+        return try await worktreeManager.shippableFiles(of: worktree, into: shipTarget(project))
     }
 
     /// Finalize (commit) then land the session's branch into its ship destination. The hub
     /// the macOS "Integrate" flow and autoship both call (UX_MACOS).
+    ///
+    /// `onKeptOut`, when set, makes the commit autoship's: files the branch would add to its
+    /// destination that aren't source (`ShipExclusion`) stay out of it, and are reported here.
+    /// Left `nil` (a manual Integrate, or an explicit `commit` option) the commit takes everything.
     public func integrate(
         strategy: IntegrationStrategy, commit: CommitOption? = nil,
         onCommit: (@Sendable () async -> Void)? = nil,
+        onKeptOut: (@Sendable ([String]) async -> Void)? = nil,
         onStash: (@Sendable () async -> Void)? = nil,
         onSync: (@Sendable () async -> Void)? = nil,
         onSigned: (@Sendable (String) async -> Void)? = nil
     ) async throws -> IntegrationResult {
         let (manager, worktree) = try gitContext()
         guard let project else { throw BackendError.unsupported("no project configured") }
-        let commitOption = commit ?? .auto(message: "Nucleic: \(session.title)")
-        try await manager.finalize(worktree, commit: commitOption, onCommit: onCommit)
+        try await finalize(manager, worktree, commit: commit, against: shipTarget(project),
+                           onCommit: onCommit, onKeptOut: onKeptOut)
         return try await manager.integrate(
             worktree, in: project, into: shipTarget(project), strategy: strategy, message: nil,
             onStash: onStash, onSync: onSync, onSigned: onSigned)
@@ -3469,12 +3478,32 @@ public actor SessionController {
     /// commit step is deliberately identical so both ship paths capture the turn's work the
     /// same way.
     public func pushUpstream(
-        commit: CommitOption? = nil, onCommit: (@Sendable () async -> Void)? = nil
+        commit: CommitOption? = nil, onCommit: (@Sendable () async -> Void)? = nil,
+        onKeptOut: (@Sendable ([String]) async -> Void)? = nil
     ) async throws -> PushOutcome {
         let (manager, worktree) = try gitContext()
-        let commitOption = commit ?? .auto(message: "Nucleic: \(session.title)")
-        try await manager.finalize(worktree, commit: commitOption, onCommit: onCommit)
+        let target = project.map(shipTarget) ?? GitRef(worktree.baseSHA)
+        try await finalize(manager, worktree, commit: commit, against: target,
+                           onCommit: onCommit, onKeptOut: onKeptOut)
         return try await manager.push(worktree)
+    }
+
+    /// The commit step `integrate` and `pushUpstream` share: autoship's filtered commit when the
+    /// caller asked to hear what was kept out, else `commit` (default `.auto`) as given.
+    private func finalize(
+        _ manager: any WorktreeManaging, _ worktree: Worktree, commit: CommitOption?,
+        against target: GitRef, onCommit: (@Sendable () async -> Void)?,
+        onKeptOut: (@Sendable ([String]) async -> Void)?
+    ) async throws {
+        let message = "Nucleic: \(session.title)"
+        guard commit == nil, let onKeptOut else {
+            try await manager.finalize(
+                worktree, commit: commit ?? .auto(message: message), onCommit: onCommit)
+            return
+        }
+        let keptOut = try await manager.finalizeForShip(
+            worktree, against: target, message: message, onCommit: onCommit)
+        if !keptOut.isEmpty { await onKeptOut(keptOut) }
     }
 
     /// Whether this session holds work its upstream doesn't have yet — the push destination's
@@ -3568,6 +3597,273 @@ public actor SessionController {
         return (worktreeManager, worktree)
     }
 
+    // MARK: - Step-boundary handoff (platform plan B2)
+
+    /// Why this controller would not pause or continue a turn for a step handoff.
+    public enum StepHandoffError: Error, Equatable, Sendable {
+        /// A follow-up is queued behind the running turn; it would start a new turn here as soon
+        /// as the paused one closed, so the move waits instead.
+        case followUpQueued
+        /// A turn is being prepared or the engine is switching, so there is no run to pause yet.
+        case turnStarting
+        /// A run is already going, so there is nothing to continue.
+        case alreadyRunning
+        /// The session has no native session to continue.
+        case noBackendSession
+    }
+
+    /// Set while a turn is paused for a handoff, so `finishRun` keeps its pending approvals:
+    /// they travel in the checkpoint instead of being denied as orphans.
+    private var pausedForHandoff = false
+    /// Approvals carried in from a checkpoint and shown again, by their original IDs, until the
+    /// continued run raises the same call (B2: re-registered, never asked again).
+    private var carriedApprovals: [ApprovalID: ApprovalRequest] = [:]
+    /// Carried approval ID → the live request ID the continued run raised for the same call.
+    private var carriedApprovalAliases: [ApprovalID: ApprovalID] = [:]
+    /// Answers given on a carried card before the continued run raised its call; forwarded once
+    /// when it does.
+    private var heldCarriedDecisions: [ApprovalID: (decision: Decision, responder: String)] = [:]
+
+    /// Whether this session's backend can park a turn at a durable step boundary (A4).
+    public var supportsStepBoundaries: Bool { backend.supportsStepBoundaries }
+
+    /// Pause the running turn at its next durable step boundary for a handoff, and return its
+    /// checkpoint once the run has closed and every event is on disk. Nil when no turn is running,
+    /// or the turn ended before reaching a boundary: the session is quiescent. The checkpoint is
+    /// stamped with the turn index and the approvals still pending, which stay pending here.
+    public func pauseForHandoff() async throws -> AgentStepCheckpoint? {
+        guard !preparingTurn, !switchingEngine else { throw StepHandoffError.turnStarting }
+        guard runTask != nil, !currentRunFinished else {
+            await runTask?.value
+            await snapshotWorktreeForHandoff()
+            return nil
+        }
+        guard pendingQueue.isEmpty else { throw StepHandoffError.followUpQueued }
+        pausedForHandoff = true
+        let paused: AgentStepCheckpoint
+        do {
+            paused = try await backend.pauseAtNextStep()
+        } catch BackendError.notRunning {
+            // The turn ended before a boundary: it settles as an ordinary one.
+            pausedForHandoff = false
+            await runTask?.value
+            await snapshotWorktreeForHandoff()
+            return nil
+        } catch {
+            pausedForHandoff = false
+            throw error
+        }
+        // The stream ended without `runFinished`; let `finishRun` settle so the transcript is
+        // complete before the transfer copies it, then commit what the steps so far wrote (the
+        // lease's quiesce commit ran while the turn was still going).
+        await runTask?.value
+        let head = await snapshotWorktreeForHandoff()
+        let approvals = paused.pendingApprovals.isEmpty
+            ? pendingApprovals.values.sorted { $0.createdAt < $1.createdAt }
+                .map { AgentStepCheckpoint.PendingApproval($0) }
+            : paused.pendingApprovals
+        return AgentStepCheckpoint(
+            version: paused.version, sessionID: paused.sessionID, backend: paused.backend,
+            turn: .init(
+                turnIndex: paused.turn.turnIndex ?? userTurnCount,
+                nativeTurnID: paused.turn.nativeTurnID),
+            stepIndex: paused.stepIndex, native: paused.native,
+            pendingToolCall: paused.pendingToolCall, pendingApprovals: approvals,
+            worktree: .init(
+                path: paused.worktree.path, branch: paused.worktree.branch ?? worktree?.branch,
+                headCommit: paused.worktree.headCommit ?? head,
+                uncommittedDigest: paused.worktree.uncommittedDigest),
+            resume: paused.resume, createdAt: paused.createdAt)
+    }
+
+    /// Commit the worktree as the transfer's quiesce does (best effort, commit only, never
+    /// merged upward), and return `HEAD` afterwards.
+    @discardableResult
+    private func snapshotWorktreeForHandoff() async -> String? {
+        guard let worktreeManager, let worktree else { return nil }
+        try? await worktreeManager.finalize(
+            worktree, commit: .auto(message: "nucleic: step handoff snapshot"), onCommit: nil)
+        return (try? await GitRunner().checked(["rev-parse", "HEAD"], in: worktree.path))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Continue a turn a handoff paused, with no new user message: on the destination after the
+    /// move, or here after a move that failed before its tombstone. Carried approvals are shown
+    /// again under their own IDs rather than asked again. Returns the error the backend refused
+    /// the checkpoint with before running anything (`StepResumeError`, or `unsupported` when step
+    /// boundaries are off here); the session is then left waiting for the user, who re-prompts.
+    /// Nil once the continued run has started.
+    @discardableResult
+    public func resumeAfterHandoff(at checkpoint: AgentStepCheckpoint) async -> (any Error)? {
+        guard runTask == nil, !preparingTurn, !switchingEngine else {
+            return StepHandoffError.alreadyRunning
+        }
+        let nativeID = checkpoint.native.backendSessionID
+        guard let backendSessionID = session.backendSessionID ?? (nativeID.isEmpty ? nil : nativeID)
+        else { return StepHandoffError.noBackendSession }
+        pausedForHandoff = false
+        for carried in checkpoint.pendingApprovals {
+            let request = ApprovalRequest(
+                id: carried.approvalID, sessionID: session.id, toolCallID: carried.toolCallID,
+                toolName: carried.toolName, input: carried.input, title: carried.title,
+                risk: RiskClassifier.classify(toolName: carried.toolName, input: carried.input),
+                createdAt: carried.createdAt)
+            carriedApprovals[request.id] = request
+            pendingApprovals[request.id] = request
+        }
+
+        preparingTurn = true
+        await LockWaitRecoveryMonitor.shared.register(self, sessionID: session.id)
+        session.status = .running
+        session.lastTurnDisposition = nil
+        session.updatedAt = now()
+        let prepared = await prepareTurn(restartingAfterAutoship: false)
+        preparingTurn = false
+        guard runTask == nil, !session.status.isTerminal else {
+            return StepHandoffError.alreadyRunning
+        }
+        let spec = ResumeSpec(
+            sessionID: session.id,
+            backendSessionID: backendSessionID,
+            worktree: worktreePath,
+            model: session.model,
+            effort: resolvedEffort,
+            autoApprove: session.auto,
+            container: prepared.container,
+            allowHostExec: allowsHostExec,
+            allowMacVMExec: allowsMacVMExec,
+            allowMacVMComputer: allowsMacVMComputer,
+            allowLinuxVMExec: allowsLinuxVMExec,
+            allowLinuxVMComputer: allowsLinuxVMComputer,
+            allowAgentContainers: allowsAgentContainers,
+            vmShareRoots: vmShareRoots,
+            orchestraActive: orchestraActive,
+            orchestraWorkerSpawner: activeOrchestraWorkerSpawner,
+            blockingWorkerSpawner: activeBlockingWorkerSpawner,
+            orchestraPlanHandler: activeOrchestraPlanHandler,
+            orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
+            orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
+            orchestraArchiveSubsessionHandler: activeOrchestraArchiveSubsessionHandler,
+            orchestraUpdateWorkerHandler: activeOrchestraUpdateWorkerHandler,
+            orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
+            meshMessaging: meshMessagingHandlers,
+            knowledge: knowledgeHandlers,
+            obsidian: obsidianWiring,
+            obsidianEvents: obsidianEventSink,
+            pullRequestReview: activePullRequestReviewHandlers,
+            monitorEventSink: monitorEventSink,
+            mcp: prepared.mcp,
+            appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: prepared.knowledgeBriefing))
+        let stream = backend.resume(at: checkpoint, spec: spec)
+
+        // `consume`, with two differences: a refusal before the first event leaves the turn
+        // unstarted instead of errored, and carried approvals are matched to the live ones.
+        fanoutFinished = false
+        currentRunFinished = false
+        currentRunHistoryStart = history.count
+        lockWaitRecoveryActive = false
+        // A continued turn keeps the index it was paused in, so the destination's trace carries on
+        // the source's turn rather than starting one.
+        SessionTraceTap.emit(
+            session.id, .turnStarted(turnIndex: checkpoint.turn.turnIndex ?? userTurnCount),
+            at: now())
+        let (gate, opener) = AsyncStream<(any Error)?>.makeStream()
+        runTask = Task {
+            var opened = false
+            do {
+                for try await event in stream {
+                    if !opened { opened = true; opener.yield(nil) }
+                    for forwarded in await carriedApprovalEvents(for: event) {
+                        await ingest(forwarded)
+                    }
+                }
+                if !opened { opened = true; opener.yield(nil) }
+            } catch {
+                if !opened, Self.refusesCheckpoint(error) {
+                    opened = true
+                    opener.yield(error)
+                } else {
+                    if !opened { opened = true; opener.yield(nil) }
+                    await ingest(synthetic(.error(AgentError(recoverable: false, message: "\(error)"))))
+                    await ingest(synthetic(.runFinished(RunFinished(outcome: .errored))))
+                }
+            }
+            opener.finish()
+            carriedApprovals.removeAll()
+            carriedApprovalAliases.removeAll()
+            heldCarriedDecisions.removeAll()
+            await finishRun()
+        }
+        for await refusal in gate { return refusal }
+        return nil
+    }
+
+    /// The backend declined the checkpoint before running anything: the A5 pre-flight, or step
+    /// boundaries switched off on this host.
+    static func refusesCheckpoint(_ error: any Error) -> Bool {
+        if error is StepResumeError { return true }
+        if let backendError = error as? BackendError, case .unsupported = backendError {
+            return true
+        }
+        return false
+    }
+
+    /// One event of a continued run, with carried approvals folded in: the live request for a
+    /// carried call is not shown again (the carried card stands for it, and an answer held for it
+    /// goes to the backend now), and its resolution is recorded under the carried ID.
+    private func carriedApprovalEvents(for event: AgentEvent) async -> [AgentEvent] {
+        switch event.kind {
+        case .approvalRequested(let request):
+            guard let carried = carriedApprovals.values.first(where: {
+                Self.sameCall($0, request)
+            }) else { return [event] }
+            carriedApprovals[carried.id] = nil
+            carriedApprovalAliases[carried.id] = request.id
+            if let held = heldCarriedDecisions.removeValue(forKey: carried.id) {
+                try? await backend.respond(to: request.id, held.decision, by: held.responder)
+            }
+            return []
+        case .approvalResolved(let resolved):
+            guard let carriedID = carriedApprovalAliases.first(where: { $0.value == resolved.id })?.key
+            else { return [event] }
+            carriedApprovalAliases[carriedID] = nil
+            return [AgentEvent(
+                sessionID: event.sessionID, seq: event.seq, at: event.at, backend: event.backend,
+                nativeType: event.nativeType,
+                kind: .approvalResolved(ApprovalResolved(
+                    id: carriedID, decision: resolved.decision, decidedBy: resolved.decidedBy,
+                    decidedAt: resolved.decidedAt)))]
+        default:
+            return [event]
+        }
+    }
+
+    /// A carried approval and a live request are for the same call: the same tool call ID when
+    /// both have one, else the same tool and input.
+    static func sameCall(_ carried: ApprovalRequest, _ live: ApprovalRequest) -> Bool {
+        if let a = carried.toolCallID, let b = live.toolCallID { return a == b }
+        return carried.toolName == live.toolName
+            && carried.input.canonicalString() == live.input.canonicalString()
+    }
+
+    /// `respondToApproval`'s first step: an answer on a carried card. Forwarded to the live
+    /// request once the continued run has raised it, else held (first answer wins) and the card
+    /// dismissed until then. False for any other ID.
+    private func answerCarriedApproval(
+        _ id: ApprovalID, _ decision: Decision, by responder: String
+    ) async throws -> Bool {
+        if let live = carriedApprovalAliases[id] {
+            try await backend.respond(to: live, decision, by: responder)
+            return true
+        }
+        guard carriedApprovals[id] != nil else { return false }
+        if heldCarriedDecisions[id] == nil {
+            heldCarriedDecisions[id] = (decision, responder)
+            pendingApprovals[id] = nil
+        }
+        return true
+    }
+
     // MARK: - The single-writer ingest pipeline (RUNTIME §2)
 
     /// Event kinds that count as user-visible session activity — the ones that restamp
@@ -3611,6 +3907,8 @@ public actor SessionController {
             await ingest(synthetic(.error(AgentError(
                 recoverable: true, message: "The subagent was interrupted before it completed."))))
         }
+        // Read before the terminal event can end a private turn: the trace skips the whole of one.
+        let tracesThisEvent = !privateRun
         let queuedEvent = eventMarkingQueuedInterruption(incoming)
         var event = await eventMarkingLockWait(queuedEvent)
         // A private turn's non-diverted events (lifecycle, usage, errors) are recorded normally,
@@ -3752,6 +4050,10 @@ public actor SessionController {
         for continuation in subscribers.values {
             continuation.yield(canonical)
         }
+        // The trace follows the same canonical stream (a private turn's prose never gets here).
+        if tracesThisEvent, let signal = SessionTraceTap.signal(for: canonical.kind) {
+            SessionTraceTap.emit(session.id, signal, at: canonical.at)
+        }
     }
 
     /// Attach the queue-specific reason to the backend's terminal interrupt before it is made
@@ -3843,6 +4145,17 @@ public actor SessionController {
         }
     }
 
+    /// Retire the approvals a controller was rebuilt with. A request's continuation lives only in
+    /// the process that raised it, so once Nucleic has relaunched (or the controller was dropped and
+    /// re-hydrated) the freshly built backend has no waiter for any of them: the agent process that
+    /// asked is gone, and every backend answers a response for such an id with "No outstanding
+    /// approval". Left pending, the card is a dead Allow/Deny that reappears after each click.
+    /// Goes through the same synthetic-deny `ingest` path as a run ending unanswered, so the
+    /// transcript, `approval.resolved_at`, the UI and any connected phone all converge.
+    public func retireApprovalsOrphanedByRelaunch() async {
+        await resolveOrphanedApprovals(reason: "Nucleic was closed before this request was answered.")
+    }
+
     private func finishRun() async {
         // Before `runTask` clears: a private turn whose stream died without a terminal event must
         // still stop diverting and release its caller, and `beginPrivateTurn` reads the two
@@ -3865,7 +4178,7 @@ public actor SessionController {
         // every run passes through, so a lost/raced `approvalResolved` can never leave a
         // dead Allow/Deny card on screen. Runs before any conversational follow-up turn
         // starts, so a stale approval can't bleed into the next turn.
-        await resolveOrphanedApprovals(reason: "The run ended before this request was answered.")
+        if !pausedForHandoff || currentRunFinished { await resolveOrphanedApprovals(reason: "The run ended before this request was answered.") }
         // Preserve legacy credential write-back for homes created by older builds. Brokered Claude
         // turns have no refresh token and make the Claude half a no-op; Codex still rotates in-run.
         syncClaudeLoginBack()

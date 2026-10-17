@@ -7,8 +7,12 @@ import Testing
 ///
 /// `readOnlyHint` is supplied by the very server being gated, so outside Auto mode it must not buy a
 /// skipped prompt: the only shortcuts are the user's own `.autoAllow` on the server and a remembered
-/// rule they created. These tests drive the backends' real handlers rather than the policy helper,
-/// because the bug being guarded against was a backend short-circuiting *before* the policy ran.
+/// rule they created. These tests drive the real handler rather than the policy helper, because the
+/// bug being guarded against was a backend short-circuiting *before* the policy ran.
+///
+/// Every backend (Claude, Codex, Grok build, ACP) now leases its tools from the host, so there is one
+/// gate: ``NucleicProductTools/handleBridgedToolApproval(_:)``, reached here through
+/// ``ToolRuntimeHarness``. Grok build's private copy of it is gone (platform plan A2).
 @Suite("MCP backend approval", .serialized)
 struct MCPBackendApprovalTests {
     private static func readOnlyCall(
@@ -39,10 +43,10 @@ struct MCPBackendApprovalTests {
         func fire() { fired = true }
     }
 
-    @Test func claudeReadOnlyBridgedToolStillPrompts() async throws {
+    @Test func readOnlyBridgedToolStillPrompts() async throws {
         let approvals = ApprovalCoordinator()
-        let backend = ClaudeCodeBackend(approvals: approvals)
-        let decision = Task { await backend.handleBridgedToolApproval(Self.readOnlyCall()) }
+        let gate = ToolRuntimeHarness(approvals: approvals)
+        let decision = Task { await gate.handleBridgedToolApproval(Self.readOnlyCall()) }
 
         let request = try #require(await Self.pendingRequest(approvals))
         #expect(request.toolName == "mcp__linear__list_issues")
@@ -51,55 +55,65 @@ struct MCPBackendApprovalTests {
         await approvals.resolve(request.id, .deny(reason: "not this time"), by: "test")
 
         #expect(await decision.value == .deny(reason: "not this time"))
-        await backend.shutdown()
+        await gate.shutdown()
     }
 
-    @Test func grokReadOnlyBridgedToolStillPrompts() async throws {
+    /// What Grok build's own gate used to pin, on the shared one: a leased session's card names that
+    /// session, a server-claimed `readOnlyHint` still prompts, and a denial carries the user's reason.
+    @Test func leasedSessionsReadOnlyBridgedToolStillPrompts() async throws {
         let approvals = ApprovalCoordinator()
-        let backend = GrokBuildBackend(approvals: approvals)
+        let gate = ToolRuntimeHarness(approvals: approvals)
+        let session = SessionID(rawValue: "grok-session")
+        await gate.configureProductTools(sessionID: session)
         let decision = Task {
-            await backend.handleBridgedToolApproval(
-                Self.readOnlyCall(server: "docs", tool: "search"))
+            await gate.handleBridgedToolApproval(Self.readOnlyCall(server: "docs", tool: "search"))
         }
 
         let request = try #require(await Self.pendingRequest(approvals))
         #expect(request.toolName == "mcp__docs__search")
         #expect(request.risk == .readOnly)
+        #expect(request.sessionID == session)
         await approvals.resolve(request.id, .deny(reason: "no"), by: "test")
 
         #expect(await decision.value == .deny(reason: "no"))
-        await backend.shutdown()
+        await gate.shutdown()
     }
 
     /// The user's own per-server trust knob is the one thing that does skip the prompt — otherwise
-    /// `.autoAllow` would be a setting with no effect.
-    @Test func autoAllowServerSkipsThePromptOnBothBackends() async {
-        let claudeApprovals = ApprovalCoordinator()
-        let claude = ClaudeCodeBackend(approvals: claudeApprovals)
-        let claudeDecision = await claude.handleBridgedToolApproval(
+    /// `.autoAllow` would be a setting with no effect. Both shapes of the gate honour it: the one a
+    /// lease registers (cancelling through the bound `cancelRun`) and the one with a caller's `onCancel`.
+    @Test func autoAllowServerSkipsThePromptInBothGateShapes() async {
+        let leasedApprovals = ApprovalCoordinator()
+        let leased = ToolRuntimeHarness(approvals: leasedApprovals)
+        await leased.configureProductTools(sessionID: SessionID(rawValue: "leased"))
+        let leasedDecision = await leased.handleBridgedToolApproval(
             Self.readOnlyCall(approvalMode: .autoAllow))
-        #expect(claudeDecision == .allow)
-        #expect(await claudeApprovals.outstandingRequests().isEmpty)
-        await claude.shutdown()
+        #expect(leasedDecision == .allow)
+        #expect(await leasedApprovals.outstandingRequests().isEmpty)
+        await leased.shutdown()
 
-        let grokApprovals = ApprovalCoordinator()
-        let grok = GrokBuildBackend(approvals: grokApprovals)
-        let grokDecision = await grok.handleBridgedToolApproval(
-            Self.readOnlyCall(approvalMode: .autoAllow))
-        #expect(grokDecision == .allow)
-        #expect(await grokApprovals.outstandingRequests().isEmpty)
-        await grok.shutdown()
+        let callerApprovals = ApprovalCoordinator()
+        let caller = ToolRuntimeHarness(approvals: callerApprovals)
+        let recorder = CancelRecorder()
+        let callerDecision = await caller.handleBridgedToolApproval(
+            Self.readOnlyCall(server: "docs", tool: "search", approvalMode: .autoAllow)
+        ) {
+            await recorder.fire()
+        }
+        #expect(callerDecision == .allow)
+        #expect(await callerApprovals.outstandingRequests().isEmpty)
+        #expect(await !recorder.fired)
+        await caller.shutdown()
     }
 
-    /// 2.6 — "cancel the run" has to stop the process that is actually running the agent. Codex and
-    /// ACP nest this runtime for its Nucleic tool surface, so they pass their own `onCancel` and the
-    /// shared prompt must call exactly that rather than interrupting the nested Claude actor.
+    /// 2.6 — "cancel the run" has to stop the process that is actually running the agent. A caller that
+    /// passes its own `onCancel` gets exactly that called.
     @Test func cancelRunInvokesTheCallersOwnCancelClosure() async throws {
         let approvals = ApprovalCoordinator()
-        let backend = ClaudeCodeBackend(approvals: approvals)
+        let gate = ToolRuntimeHarness(approvals: approvals)
         let recorder = CancelRecorder()
         let decision = Task {
-            await backend.handleBridgedToolApproval(Self.readOnlyCall()) {
+            await gate.handleBridgedToolApproval(Self.readOnlyCall()) {
                 await recorder.fire()
             }
         }
@@ -109,6 +123,25 @@ struct MCPBackendApprovalTests {
 
         #expect(await decision.value == .deny(reason: "The user cancelled the run."))
         #expect(await recorder.fired)
-        await backend.shutdown()
+        await gate.shutdown()
+    }
+
+    /// 2.6 on a leased run: the gate a lease registers cancels through the `cancelRun` the lease bound,
+    /// which is the plugin's own "stop my agent" (Grok build's gate used to interrupt its own process
+    /// directly).
+    @Test func cancelRunOnALeasedGateCallsTheBoundCancel() async throws {
+        let approvals = ApprovalCoordinator()
+        let gate = ToolRuntimeHarness(approvals: approvals)
+        let recorder = CancelRecorder()
+        await gate.configureProductTools(
+            sessionID: SessionID(rawValue: "leased"), cancelRun: { await recorder.fire() })
+        let decision = Task { await gate.handleBridgedToolApproval(Self.readOnlyCall()) }
+
+        let request = try #require(await Self.pendingRequest(approvals))
+        await approvals.resolve(request.id, .cancelRun, by: "test")
+
+        #expect(await decision.value == .deny(reason: "The user cancelled the run."))
+        #expect(await recorder.fired)
+        await gate.shutdown()
     }
 }

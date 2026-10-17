@@ -82,7 +82,7 @@ Ground rules, all already in force:
 (`hydrangea/Sources/HydrangeaTransfer/TransferClassifier.swift`) returns a `TransferRejectReason`,
 a raw-string struct (`TransferMessages.swift:57`).
 - A session mid-turn gets `.notQuiescent`, and a shared-trunk session gets `.nvrsion`. The other
-  session-level reasons are `.noWorktree` and `.nestedOrParent`.
+  session-level reasons are `.noWorktree` and `.nestedOrParent`. (Wave 6: mid-turn evacuation now requests a step handoff, so a step-capable backend's session is planned, not stranded as `.notQuiescent`.)
 - The repo-shape reasons come from the git probe.
 
 **Rebalance sweep.** `hydrangea/Sources/HydrangeaNode/Dispatch/HydrangeaNodeRebalance.swift`: a
@@ -902,7 +902,16 @@ power source ranks between AC and battery: missing information is never a penalt
   - the ordering rules hold;
   - every stranding reason that can arise while planning has a test.
 
-**P4. The `HydrangeaHostSensing` target: Linux and the portable parts.**
+**P4. The `HydrangeaHostSensing` target: Linux and the portable parts.** — ✅ *Done 2026-10-13.*
+The target is declared in `hydrangea/Package.swift` (library product, `HydrangeaHostSensingTests`,
+IOKit linked on macOS) and depends on `HydrangeaProtocol` only. Beyond P4's three files it also
+holds the Darwin parsing, the Windows adapter and the polling core (see S1 and A4 below). The
+sysfs reader, the Darwin dictionary parser and the Windows adapter compile on every platform and
+are tested on Linux and macOS alike; only `makeDefaultSource` and the IOKit shell are gated
+(`canImport(IOKit)`). Two small departures from §1.3: the Linux source exposes `refresh()` for
+tests instead of re-reading on `SIGUSR1` (a library must not install a process-wide signal handler
+that collides with the host's), and it reads `USB*` and `Wireless` supplies as external power as
+well as `Mains` (a USB-C laptop charger reports `USB`).
 - Scope:
   - `hydrangea/Package.swift`: only the new target, test target and product entries;
   - new `hydrangea/Sources/HydrangeaHostSensing/HydrangeaHostSensing.swift`,
@@ -933,15 +942,26 @@ every existing scenario file stays byte-identical). Open, for D1: `evacuationOut
 ### Wave 2
 
 **N1. The node consumes the source, overlays presence, and exposes the condition.** — ✅ *Done
-2026-10-09, in part.* Done: `Delegates.hostConditions` and `.evacuation`, the two `Configuration`
+2026-10-13.* Done: `Delegates.hostConditions` and `.evacuation`, the two `Configuration`
 hints (omitted from the encoding when unset, so the pinned configuration bytes hold), the
 subscription in `Evacuation/HydrangeaNodeHostCondition.swift` (started by `start()`, cancelled by
 `stop()`), `HydrangeaNode.hostCondition`, the overlay in `publishPresenceNow`, every new field in
 `samePresenceContent`, and the simulated source's conformance. While anything is simulated the
-source re-reads once a second on the drill clock, which carries ramps and expiry forward. Open:
-the two `HydrangeaNodeSettings` keys (`effectiveFailureDomain` and `preferredRefugeHostIDs` read
-only the hint and nothing, behind `TODO(B1 N1)`), and the `.hostConditionChanged` event, which
-waits for A1 because the app switches over `HydrangeaNode.Event` exhaustively.
+source re-reads once a second on the drill clock, which carries ramps and expiry forward. Landed
+2026-10-13 with the app wiring: the `.hostConditionChanged(HydrangeaHostCondition)` event on
+`HydrangeaNode.Event` (an additive case on a synthesized-Codable enum with no fixture pin of its
+own), yielded for the first reading and for any change in the power source, battery bucket, strain
+set, drill marker, lid or pending transition, and not for a percentage that moves inside its
+bucket or a new minutes estimate. The settings side is **deferred in part**: `HydrangeaNodeSettings`
+gained the key names `failureDomainKey` (`nucleic.mesh.failureDomain`) and
+`preferredRefugeHostIDsKey` (`nucleic.evacuation.preferredRefugeHostIDs`) as constants, but not
+fields of the revisioned snapshot and patch, because those flow through the persistence
+coordinator, the legacy persistence port and the app's GRDB legacy adapter, each owned elsewhere.
+Instead the host persists the value under the key and calls `HydrangeaNode.setFailureDomain(_:)`
+(new, public), which replaces `Configuration.failureDomainHint` and republishes presence after the
+usual debounce; the app does exactly this (A1 below). Still open: `preferredRefugeHostIDs` in
+`HydrangeaNodeEvacuation.swift` (N2's file) does not read its key yet, and the snapshot/patch route
+for both keys.
 - Scope:
   - `hydrangea/Sources/HydrangeaNode/HydrangeaNodeConfiguration.swift`: `Delegates.hostConditions`,
     `Delegates.evacuation`, `Configuration.failureDomainHint` and `Configuration.alwaysOnHint`. The
@@ -961,9 +981,30 @@ waits for A1 because the app switches over `HydrangeaNode.Event` exhaustively.
   - the new settings round-trip and validate;
   - with no drill running, the simulated source passes the real stream through.
 
-**N2. The node's evacuation sweep and ledger.** — *Started 2026-10-09:* `evacuationPlan(_:)` is on
-the node (`Evacuation/HydrangeaNodeEvacuation.swift`); `evacuate`, `cancelEvacuation`,
-`evacuationEvents`, the sweep, the ledger and the rebalance early return are a `TODO(B1 N2)` there.
+**N2. The node's evacuation sweep and ledger.** — ✅ *Done 2026-10-13.* On the node
+(`Evacuation/HydrangeaNodeEvacuation.swift`): `evacuate(_:)`, `cancelEvacuation(_:)`,
+`activeEvacuationID`, `evacuationEvents` (each read is a new subscription) and
+`evacuationLedger()`, plus `setPreferredRefugeHostIDs(_:)`, which closes N1's open
+`preferredRefugeHostIDs` item the same way `setFailureDomain(_:)` did (the host persists the key and
+hands the value in). Every run is also reported as one additive case,
+`HydrangeaNode.Event.evacuation(HydrangeaEvacuationEvent)`, whose cases are `started`, `moving`,
+`moved`, `stranded`, `cancelled` and `finished` (the app's event pump ignores it until A1/A2). The
+sweep (`HydrangeaEvacuationSweep.swift`) gives each refuge a queue and runs at most one move per
+refuge, in parallel across refuges, through the `@TaskLocal evacuationTransferOperation` seam with
+the evacuation context on each `TransferRequest`; a refusal or a refuge that has gone falls through
+to the next ranked refuge (`refused(reason)`, emitted as `refusedEverywhere`, when none is left), a
+source-side rejection strands under its own reason, and the `pipelineBusy` hold waits off-lane, in
+5 s polls on the node's clock, for up to 60 s. The ledger (`HydrangeaEvacuationLedger.swift`) is a
+pure reducer over `HydrangeaEvacuationLedgerDocument`, stored as
+`hydrangea/evacuation/ledger.json` under the durability store root through
+`FileHydrangeaDocumentStore`; each change is one atomic `update`, the last 20 runs are kept, and the
+first use in a process marks a run left `running` as `interrupted`, flagging a row that was
+`moving`. Two departures from §3.4: a session with an active transfer journal row, or a rebalance
+in flight, strands as a new reason, `inFlight`, before planning, which is what keeps a relaunch
+after `movedAckPending` from moving it again (the journal row, not the ledger, is the authority);
+and the run reserves its evacuees in `rebalancingSessions` besides `sweepRebalance` returning
+early. The B3 hooks are named and empty: `willBeginEvacuationRun` (the departure notice) and
+`didMoveEvacuee` (the lock authority handover). Tests: `HydrangeaNodeTests/Evacuation/`.
 - Uses the `Delegates.evacuation` field from N1. Merge N1 first, or N2 adds the field itself if N1
   hasn't landed.
 - Scope:
@@ -979,7 +1020,20 @@ the node (`Evacuation/HydrangeaNodeEvacuation.swift`); `evacuate`, `cancelEvacua
   - a relaunch after `movedAckPending` does not move the session again;
   - each R13 reason has a test that produces it.
 
-**N3. The evacuation context on the wire.**
+**N3. The evacuation context on the wire.** — ✅ *Done 2026-10-12, wire DTOs only.* Done:
+`HydrangeaEvacuationContext` (in `HydrangeaProtocol/Evacuation/`, reason typed as
+`HydrangeaDepartureReason`), `TransferRequest.evacuation`, and `TransferOffer.evacuation` plus B2's
+`TransferOffer.stepCheckpoint`, all encoded only when non-nil. Tests are in
+`TransferOfferEvacuationFieldsTests.swift` and `HydrangeaTransferDTOCodingTests.swift`. ✅ *The
+pass-through, done 2026-10-13:* the source coordinator builds the offer with the request's context
+(`SessionHydrangeaCopy.prepare(lease:repository:evacuation:stepCheckpoint:)`), and asks B2's
+source-side hook, `HydrangeaTransferEngine.transfer(_:stepCheckpoint:)` taking a
+`TransferSourceStepCheckpointProvider` (unused by the node until B2), once the lease is held. The
+importer keeps both fields on `TransferStagedSessionManifest` (encoded only when non-nil, so an
+ordinary manifest's bytes are unchanged), and `TransferDestinationActivation.evacuation` and
+`.stepCheckpoint` read them from it, so the payload delegate's `activateTransferredSession` and the
+durable `activateDestination` both see them, after a relaunch too. Tests:
+`HydrangeaTransferTests/TransferEvacuationPassThroughTests.swift`.
 - Scope:
   - `hydrangea/Sources/HydrangeaTransfer/HydrangeaTransferDTOs.swift`: only `TransferRequest`;
   - `hydrangea/Sources/HydrangeaProtocol/Sync/TransferMessages.swift`: only `TransferOffer`, plus
@@ -994,7 +1048,14 @@ the node (`Evacuation/HydrangeaNodeEvacuation.swift`); `evacuate`, `cancelEvacua
   - an offer with a context is pinned;
   - the destination receives the context.
 
-**S1. The Darwin source** (macOS VM).
+**S1. The Darwin source** (macOS VM). — ✅ *Done 2026-10-13.* `DarwinHostConditionSource` reads
+IOPS (run-loop source on one private thread), `AppleClamshellState` on `IOPMrootDomain`,
+`IORegisterForSystemPower` (will-sleep sets `pendingTransition` with a 30 s deadline and is
+acknowledged at once), `ProcessInfo` thermal state and Low Power Mode, `NWPathMonitor` and a
+60 s disk poll. The parsing (`DarwinPowerParsing`) and the sleep handler
+(`DarwinSystemPowerHandler`, behind the `DarwinPowerChangeAcknowledger` shim) are pure and tested on
+Linux and macOS; `DarwinHostConditionSourceTests` (macOS only) checks the live reading in the VM.
+Sleep is sensed through IOKit rather than `NSWorkspace`, as §1.3 says, so the target stays AppKit-free.
 - Depends on P4's target.
 - Scope:
   - new `hydrangea/Sources/HydrangeaHostSensing/Darwin/DarwinHostConditionSource.swift`;
@@ -1004,11 +1065,26 @@ the node (`Evacuation/HydrangeaNodeEvacuation.swift`); `evacuate`, `cancelEvacua
   - the IOPS parser is unit-tested against captured dictionaries;
   - the will-sleep path acknowledges at once, tested through an injected IOKit shim protocol.
 
-**D1. The drill runner and scenarios.** — *Started 2026-10-09:* the node runner declares
-`hostConditions` (not yet `manualEvacuation`: its `.evacuate` step still records "not run"),
-publishes each host's card through the real simulated source and `overlaying`, judges
-`presenceShows` and `noDispatchTo` (the latter from every peer's side, for dispatch and refuge
-choice), and runs `low-battery-presence` and `strain-repels-dispatch`, which pass.
+**D1. The drill runner and scenarios.** — ✅ *Done 2026-10-13, in part.* The node runner declares
+`hostConditions` and `manualEvacuation`, publishes each host's card through the real simulated
+source and `overlaying`, judges `presenceShows` and `noDispatchTo` (the latter from every peer's
+side, for dispatch and refuge choice), and runs `low-battery-presence` and
+`strain-repels-dispatch`, which pass. Its `.evacuate` step builds a real `HydrangeaNode` for the
+host and runs its planner and sweep over the fake mesh's presence (the `evacuationRefugeSource`
+seam) and a fake 2PC (`DrillEvacuation2PC`, in `HydrangeaNodeTests/Evacuation/`) that walks the
+engine's steps, consults `cutAt`, `refugeRefuses` and `refugeDeparts`, and moves ownership at the
+commit, source first. The mesh holds still while a sweep runs, so no tick sees a move half-applied.
+`evacuationStarted` is judged from the run's events, and the new `evacuationOutcome` kind (optional
+`outcome`, `reason` and `refuge`) and the `pipelineBusy` workload kind are in; every library file
+except the new two is byte-identical, and `Codec/every-kind.json` gained one row of each.
+`explicit-evacuate` and `refuge-vanishes` pass; `refuge-refuses` and a no-second-refuge variant of
+`refuge-vanishes` (everything strands as `refusedEverywhere`) run as in-test variants rather than
+files. In `cut-at-offering` and `cut-at-tombstoned` the evacuate step now runs and every safety
+expectation passes: the cut move stays home intact (`transferFailed`; at `tombstoned` the tombstone
+write is what fails, so the engine rolls back) and the other session moves. Their one liveness
+expectation, `evacuationStarted`, still reads pending because the files require `evacuation`
+(automatic triggers, B3), not `manualEvacuation`. Still open: the other six `cut-at-*` files, and
+replaying a relaunch mid-sweep in a drill.
 - Depends on N1, N2 and P5.
 - Scope:
   - `hydrangea/Tests/HydrangeaNodeTests/Drills/HydrangeaDrillNodeRunner.swift`;
@@ -1020,7 +1096,39 @@ choice), and runs `low-battery-presence` and `strain-repels-dispatch`, which pas
 
 ### Wave 3: the app (macOS VM)
 
-**A1. App wiring.**
+**A1. App wiring.** — *Host-condition slice done 2026-10-13* (the rest of A1 — `AppStore+Evacuation`,
+`transferableSessions`, `moveSessionsToPeer`, the migration — is open). Done: `Delegates.hostConditions`
+from `HydrangeaHostSensing.makeDefaultSource` (none when the node's dependencies are faked, plus a
+`hydrangeaHostConditionSourceOverride` test seam), `alwaysOnHint` for a Mac with no battery and no lid,
+`failureDomainHint` from the `nucleic.mesh.failureDomain` user default with
+`setHydrangeaFailureDomain(_:)` pushing to the running node, the `.hostConditionChanged` switch arm,
+the three scorer gates mirrored in `meshDispatchCandidateIsEligible`, and `PowerSource` /
+`LocalMachine.hasInternalBattery` reading the node-fed `HydrangeaLocalHostCondition` cache. The
+Settings ▸ Mesh "Location group (optional)" field (A2's failure-domain item) is in
+`RemoteAccessView.swift`; A2's sheet, button and `HandoffSheet` deletion are open. Tests:
+`HydrangeaHostConditionWiringTests`.
+
+*Delegate, bulk hand-off and failover port done 2026-10-13* (macOS validation below).
+- [x] `AppStore: HydrangeaEvacuationDelegate` in `AppStore+Evacuation.swift`, passed as
+  `Delegates.evacuation`. The mapping is in the doc comment of `evacuationCandidates(scope:)`: the
+  eligibility facts are the transfer engine's, `repoShapeReject` is `TransferGitProbe.repoShape`
+  (once per project per call), `postTurnPipelineBusy` is "queued or merging in the merge queue",
+  `composerDraftActive` is the composer-typing cast, `startedLocally` is "did not arrive from
+  another Mac", `hasUnshippedWork` is a diff or commits ahead, `shardResidencyByHost` is left empty.
+- [x] `transferableSessions()` and `moveSessionsToPeer(_:to:label:)` rebuilt on `node.evacuationPlan`
+  / `node.evacuate` with the same signatures. `transferableSessions` keeps a row the plan strands for
+  `noRefuge` or `refusedEverywhere` (a fact about the mesh) and drops the source-side strands; before
+  the node starts it applies the planner's own `rejection(of:)` to the same candidates, because the
+  existing `bulkHandoffListsEligibleAndRollsUpFailures` test runs a store with no node.
+  `moveSessionsToPeer` keeps the `lastError` rollup wording.
+- [x] The `.evacuation` event arm writes a mesh-log line per event and a network-activity entry
+  for the start, each landed move and each stranded session; `evacuationDidFinish` writes the one
+  summary per run. The per-move "Moved to" feed rows still come from the transfer's own teardown.
+- [ ] Not done here: the `evacuation_reason` provenance column and the "Evacuated from <Mac>
+  (requested)" header (a migration; v57 is still free), and the mid-turn facts
+  `supportsStepBoundaries` / `stepHandoffRequested` (B2 adds the fields to
+  `TransferSourceEligibilityFacts`; the mapping in `evacuationCandidate(from:…)` is the one place to
+  set them).
 - Scope:
   - new `Sources/NucleicCore/AppStore+Evacuation.swift`;
   - `Sources/NucleicCore/AppStore.swift`: only `transferableSessions`, `moveSessionsToPeer` and
@@ -1033,7 +1141,17 @@ choice), and runs `low-battery-presence` and `strain-repels-dispatch`, which pas
 - Accept when the bulk hand-off test in `AppStoreSyncBridgeTests` passes unchanged and the
   provenance round-trips.
 
-**A2. App UI.**
+**A2. App UI.** — *Sheet, entry points and `HandoffSheet` deletion done 2026-10-13.*
+- [x] `EvacuationSheet` (`Sources/NucleicApp/EvacuationSheet.swift`): plan preview from
+  `node.evacuationPlan` (each chat ticked with its refuge, changeable per row; "Send everything
+  to"; "Staying on this Mac" with each reason), **Evacuate N chats**, live per-row outcome from
+  `evacuationEvents`, **Cancel**, and the summary ("5 moved, 1 stranded").
+- [x] `HandoffSheet` deleted from `RemoteAccessView.swift`.
+- [x] Entry points: **Evacuate this Mac…** in Settings ▸ Hydrangea ▸ Peers (beside Add device… /
+  Join mesh…), and in the Window menu (`EvacuationWindowController`, since a menu has no sheet
+  presenter).
+- [ ] Open: the menu-bar extra's item, the multi-selection "Send to another Mac…" item in
+  `RootView.swift`, the `docs/MESH_TRANSFER.md` line, and the UI test against the fake mesh.
 - Scope:
   - new `Sources/NucleicApp/EvacuationSheet.swift`;
   - `Sources/NucleicApp/RemoteAccessView.swift`: delete `HandoffSheet`; add the Settings → Mesh
@@ -1047,7 +1165,10 @@ choice), and runs `low-battery-presence` and `strain-repels-dispatch`, which pas
 - Scope: `Sources/nucleicd/Nucleicd.swift`, only where the node is built: pass the Linux source,
   `failureDomainHint` from the environment or configuration, and `selfKind .cloud`.
 
-**A4. Windows.** Optional for B1's exit.
+**A4. Windows.** Optional for B1's exit. — *Adapter done 2026-10-13;* the broker window and event, the
+Swift forwarder and the `GetSystemPowerStatus` fallback are open. `WindowsHostConditionSource` (portable,
+tested on Linux) decodes a `host.condition` body (the SDK's `ProtocolJSON` encoding) via `ingest(_:)`,
+stamps it with the clock and ORs in the disk check.
 - Scope:
   - new `hydrangea/Sources/HydrangeaHostSensing/Windows/WindowsHostConditionSource.swift`;
   - `windows/NucleicBroker/*`: the power-notification window, the `host.condition` event, and their

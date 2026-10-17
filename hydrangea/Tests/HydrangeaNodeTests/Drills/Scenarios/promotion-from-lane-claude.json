@@ -1,0 +1,125 @@
+{
+  "durationSeconds" : 70,
+  "expectations" : {
+    "liveness" : [
+      {
+        "kind" : "promoted",
+        "note" : "The relay's 30 s ping timeout, then the designated standby's 3 s debounce and the claim.",
+        "requires" : [
+          "automaticFailover"
+        ],
+        "role" : "refuge-1",
+        "session" : "lane-1",
+        "withinSeconds" : 40
+      },
+      {
+        "kind" : "promotedFromLane",
+        "note" : "Claude has no crash-safe step checkpoint in v1 (B5 §8, the F4 follow-up spike), so the cut is the turn boundary: refuge-1 adopts its lane at the tip, everything the subject streamed before it died, and places the whole native JSONL copy.",
+        "requires" : [
+          "automaticFailover",
+          "liveLanes"
+        ],
+        "role" : "refuge-1",
+        "session" : "lane-1",
+        "withinMilliseconds" : 100
+      },
+      {
+        "kind" : "stepsDown",
+        "requires" : [
+          "automaticFailover"
+        ],
+        "role" : "subject"
+      }
+    ],
+    "safety" : [
+      {
+        "kind" : "exactlyOneOwner"
+      },
+      {
+        "kind" : "nothingSeizedBy",
+        "role" : "refuge-2"
+      },
+      {
+        "kind" : "nothingSeizedBy",
+        "role" : "observer-1"
+      },
+      {
+        "kind" : "intactOnReturn",
+        "role" : "subject"
+      },
+      {
+        "kind" : "noResuscitationFromSimulatedDeparture"
+      }
+    ]
+  },
+  "expirySeconds" : 600,
+  "format" : "hydrangea.drill-scenario",
+  "name" : "promotion-from-lane-claude",
+  "roles" : {
+    "observers" : [
+      "observer-1"
+    ],
+    "refuges" : [
+      "refuge-1",
+      "refuge-2"
+    ],
+    "subject" : "subject"
+  },
+  "summary" : "promotion-from-lane with a Claude fake that has no step capability for crash cuts: no step fence carries a checkpoint, only the turn boundary does. The subject crashes at t=7 mid-turn; refuge-1, the designated standby, is elected and adopts its lane at the tip, the turn-boundary resume. Platform plan B5 §6.2.",
+  "timeScale" : 1,
+  "timeline" : [
+    {
+      "at" : 0,
+      "set" : {
+        "field" : "power",
+        "role" : "subject",
+        "value" : "ac"
+      }
+    },
+    {
+      "at" : 0,
+      "set" : {
+        "field" : "power",
+        "role" : "refuge-1",
+        "value" : "ac"
+      }
+    },
+    {
+      "at" : 0,
+      "set" : {
+        "field" : "power",
+        "role" : "refuge-2",
+        "value" : "ac"
+      }
+    },
+    {
+      "at" : 7,
+      "fault" : {
+        "kind" : "crash",
+        "role" : "subject"
+      }
+    },
+    {
+      "at" : 7,
+      "wait" : {
+        "event" : "ownerChanged",
+        "timeoutSeconds" : 45
+      }
+    },
+    {
+      "at" : 60,
+      "fault" : {
+        "kind" : "relaunch",
+        "role" : "subject"
+      }
+    }
+  ],
+  "version" : 1,
+  "workload" : [
+    {
+      "kind" : "midTurn",
+      "name" : "lane-1",
+      "standby" : "refuge-1"
+    }
+  ]
+}

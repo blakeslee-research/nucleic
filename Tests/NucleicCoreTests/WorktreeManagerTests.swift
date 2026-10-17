@@ -207,6 +207,86 @@ struct WorktreeManagerTests {
         }
     }
 
+    // MARK: finalizeForShip (ShipExclusion)
+
+    @Test func shipExclusionNameRules() {
+        for path in [
+            ".DS_Store", "src/.DS_Store", "debug.log", "x/y/mod.pyc", "main.o", "notes.txt~",
+            ".env", "app/.env.local", "certs/server.pem", "id_ed25519", "web/node_modules/a.js",
+            ".build/debug/app",
+        ] {
+            #expect(ShipExclusion.excludedByName(path), "\(path) should be kept out")
+        }
+        for path in [
+            "README.md", "Sources/App.swift", ".env.example", "config/.env.sample", "bin/tool.sh",
+            "build/index.html", "docs/log.md", ".gitignore",
+        ] {
+            #expect(!ShipExclusion.excludedByName(path), "\(path) should ship")
+        }
+    }
+
+    @Test func finalizeForShipKeepsUnshippableFilesOutButOnDisk() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let wt = try await manager.create(for: .generate(), in: repo.project(), base: "main", slug: "ship")
+
+        try repo.write("feature.swift", "let x = 1\n", in: wt.path)
+        try repo.write(".env", "SECRET=1\n", in: wt.path)
+        try repo.write("run.log", "noise\n", in: wt.path)
+        try repo.write("spm/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n", in: wt.path)
+        try repo.write("spm/out/thing", "bin\n", in: wt.path)
+
+        let keptOut = try await manager.finalizeForShip(wt, against: "main", message: "ship")
+        #expect(Set(keptOut) == [".env", "run.log"])  // spm/ never reaches the index at all
+        let committed = try await repo.git.checked(
+            ["ls-tree", "-r", "--name-only", "HEAD"], in: wt.path)
+        #expect(Set(committed.split(separator: "\n").map(String.init)) == ["README.md", "feature.swift"])
+        // Nothing lost: the kept-out files are still in the checkout.
+        #expect(repo.read(".env", in: wt.path) == "SECRET=1\n")
+        // And they no longer count as work to ship, so autoship doesn't re-fire on them.
+        #expect(try await manager.shippableFiles(of: wt, into: "main") == ["feature.swift"])
+    }
+
+    @Test func finalizeForShipDropsArtifactsTheAgentCommitted() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let project = repo.project()
+        let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "agent-commit")
+
+        // The agent ran `git add -A && git commit` itself, sweeping in its build output.
+        try repo.write("app.py", "print(1)\n", in: wt.path)
+        try repo.write("__pycache__/app.cpython-312.pyc", "bytecode\n", in: wt.path)
+        try repo.write("server.log", "noise\n", in: wt.path)
+        try await repo.run(["add", "-A"], in: wt.path)
+        try await repo.run(["commit", "-m", "agent work"], in: wt.path)
+
+        let keptOut = try await manager.finalizeForShip(wt, against: "main", message: "ship")
+        #expect(Set(keptOut) == ["__pycache__/app.cpython-312.pyc", "server.log"])
+        _ = try await manager.integrate(wt, in: project, into: "main", strategy: .squash, message: "land")
+        let landed = try await repo.git.checked(["ls-tree", "-r", "--name-only", "main"], in: repo.root)
+        #expect(Set(landed.split(separator: "\n").map(String.init)) == ["README.md", "app.py"])
+        #expect(repo.read("server.log", in: wt.path) == "noise\n")
+    }
+
+    @Test func finalizeForShipStillShipsFilesTheTargetAlreadyTracks() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        try repo.write("fixtures/expected.log", "v1\n")
+        try await repo.run(["add", "-A"])
+        try await repo.run(["commit", "-m", "tracked log fixture"])
+        let manager = manager()
+        let wt = try await manager.create(for: .generate(), in: repo.project(), base: "main", slug: "tracked")
+
+        try repo.write("fixtures/expected.log", "v2\n", in: wt.path)
+        let keptOut = try await manager.finalizeForShip(wt, against: "main", message: "ship")
+        #expect(keptOut.isEmpty)
+        #expect(try await manager.shippableFiles(of: wt, into: "main") == ["fixtures/expected.log"])
+        let shown = try await repo.git.checked(["show", "HEAD:fixtures/expected.log"], in: wt.path)
+        #expect(shown == "v2")
+    }
+
     // MARK: integrate
 
     @Test func integrateMergeLandsIntoMain() async throws {
@@ -1209,5 +1289,40 @@ struct WorktreeManagerPinnedBaseTests {
         #expect(
             FileManager.default.fileExists(
                 atPath: (wt.path as NSString).appendingPathComponent("incoming.txt")))
+    }
+}
+
+@Suite("WorktreeManager — standby lanes")
+struct WorktreeManagerLaneTests {
+    /// A standby's lane (B5 §3.4) is a linked worktree under `<worktree base>/.lanes/` that no
+    /// session row names: reconcile must never report it as an orphan, while a real orphan beside
+    /// it is still reported.
+    @Test func reconcileNeverCallsALaneAnOrphan() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let project = repo.project()
+        let lane = ((project.resolvedWorktreeBase as NSString)
+            .appendingPathComponent(".lanes") as NSString).appendingPathComponent("peer-chat")
+        try FileManager.default.createDirectory(
+            atPath: (lane as NSString).deletingLastPathComponent,
+            withIntermediateDirectories: true)
+        try await repo.run(["worktree", "add", "--detach", lane, "HEAD"])
+        let real = try await manager.create(
+            for: .generate(), in: project, base: "main", slug: "real")
+
+        let orphans = try await manager.reconcile(project, expected: [])
+
+        #expect(GitWorktreeManager.isLaneWorktreePath(
+            lane, worktreeBase: project.resolvedWorktreeBase))
+        #expect(!GitWorktreeManager.isLaneWorktreePath(
+            real.path, worktreeBase: project.resolvedWorktreeBase))
+        let paths = orphans.compactMap(\.path).map(GitWorktreeManager.canonical)
+        #expect(!paths.contains(GitWorktreeManager.canonical(lane)))
+        #expect(paths.contains(GitWorktreeManager.canonical(real.path)))
+        // `worktree prune` keeps the lane's registration while its directory exists.
+        let listing = try await GitRunner().checked(
+            ["worktree", "list", "--porcelain"], in: repo.root)
+        #expect(listing.contains(".lanes/peer-chat"))
     }
 }

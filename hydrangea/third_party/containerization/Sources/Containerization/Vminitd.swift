@@ -605,6 +605,8 @@ extension Vminitd {
                 }
                 $0.searchDomains = config.searchDomains
                 $0.options = config.options
+                // [Nucleic vendored patch #22] only sent when set, so an older guest sees no change.
+                if config.capture { $0.capture = true }
             }
         let operation = DeadlinePolicy.Operation.filesystem
         _ = try await rpc(operation: operation, deadline: deadlinePolicy.deadline(for: operation)) { options in
@@ -667,7 +669,24 @@ extension Vminitd {
             options: .defaults,
             onResponse: { stream in
                 for try await response in stream.messages {
+                    // [Nucleic vendored patch #22] resolver/binding-only messages are not kernel batches.
+                    if response.events.isEmpty && (!response.resolvers.isEmpty || !response.bindings.isEmpty) { continue }
                     await onBatch(response.events.map(GateEvent.init(proto:)))
+                }
+            })
+    }
+
+    /// [Nucleic vendored patch #22] Like `gateEvents(onBatch:)`, but delivers the whole ordered
+    /// stream: kernel batches, resolver records and binding records, in the order the guest
+    /// produced them. A subscriber is first told about every subject already registered.
+    public func gateRecords(onRecord: @Sendable @escaping ([GateStreamRecord]) async -> Void) async throws {
+        try await client.gateEvents(
+            .init(),
+            options: .defaults,
+            onResponse: { stream in
+                for try await response in stream.messages {
+                    let records = GateStreamRecord.records(of: response)
+                    if !records.isEmpty { await onRecord(records) }
                 }
             })
     }

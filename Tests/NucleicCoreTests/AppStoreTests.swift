@@ -4471,8 +4471,12 @@ struct AppStoreTests {
         #expect(reloaded.hasControllerForTesting(lockBearingID))
         #expect(!reloaded.hasControllerForTesting(settledID))
         #expect(reloaded.summaries.first { $0.id == interruptedID }?.status == .awaitingInput)
-        #expect(reloaded.summaries.first { $0.id == approvalID }?.pendingApprovalCount == 1)
-        #expect(await reloaded.liveSnapshot(approvalID)?.pendingApprovals.count == 1)
+        // The pending approval's waiter died with the previous process, so the relaunch retires it
+        // (denied by "system") instead of presenting a card whose buttons can only fail with
+        // "No outstanding approval".
+        #expect(reloaded.summaries.first { $0.id == approvalID }?.pendingApprovalCount == 0)
+        #expect(await reloaded.liveSnapshot(approvalID)?.pendingApprovals.isEmpty == true)
+        #expect(try await db.pendingApprovals(sessionID: approvalID).isEmpty)
     }
 
     /// Cold launch publishes rows before controllers exist. If all ordinary decode slots are busy,

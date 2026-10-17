@@ -613,6 +613,15 @@ public final class HydrangeaKeyCustody: @unchecked Sendable {
         return canMint
     }
 
+    /// Whether a read can reach a key source outside custody's own files (escrow recovery or a
+    /// runner vault). Without one, every key this custody can serve is a file under `keys/`, so its
+    /// own durable markers are the complete revocation record.
+    public var hasExternalKeySource: Bool {
+        lockCoordinator()
+        defer { unlockCoordinator() }
+        return recover != nil || generationRecover != nil
+    }
+
     public var quarantineState: HydrangeaKeyQuarantineState {
         lockCoordinator()
         defer { unlockCoordinator() }

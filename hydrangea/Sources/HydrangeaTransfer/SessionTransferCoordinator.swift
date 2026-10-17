@@ -10,6 +10,28 @@ public enum SessionTransferError: Error, Sendable, Equatable {
     case committedButUnconfirmed
 }
 
+/// The source-side hook that attaches a step checkpoint to an outbound offer (platform plan B2).
+/// The engine calls it once per move, after the source lease is acquired and before the offer is
+/// built, so a host that paused the agent at a step boundary (`pauseAtNextStep`) can hand the
+/// destination the point to continue from. Nil, or a nil answer, sends a quiescent offer.
+public typealias TransferSourceStepCheckpointProvider =
+    @Sendable (TransferSourceLease) async -> AgentStepCheckpoint?
+
+/// The step-handoff form of the same hook (B2): it pauses the agent with the session already held
+/// by the lease and answers the checkpoint plus any backend files that position needs (a Codex
+/// rollout cut to `byteLength`). Nil sends a quiescent offer: the turn ended before reaching a
+/// boundary. Throwing ends the move before the offer and restores the session, so a session whose
+/// turn is still running is never offered.
+public typealias TransferSourceStepHandoffProvider =
+    @Sendable (TransferSourceLease) async throws -> TransferStepHandoff?
+
+/// Source-side hook for the session's trace (C3 N6): asked once the lease is held and any step
+/// handoff has paused the agent, it seals the open trace segment and returns the chain's head, which
+/// rides on the offer. It never throws and answers nil when it cannot (no trace, or past its own
+/// bound), so a move never waits on the trace: the destination then starts a new chain.
+public typealias TransferSourceTraceHandoffProvider =
+    @Sendable (TransferSourceLease) async -> HydrangeaHead?
+
 /// The source-side transfer engine. App-owned state crosses this actor only as an acquired DTO
 /// lease; persistence and git operations use DTO-only ports.
 public actor SessionTransferCoordinator {
@@ -53,6 +75,8 @@ public actor SessionTransferCoordinator {
     /// is left (the commit, its confirmation, discarding the source worktree) only waits on the
     /// other Mac, so the engine stops holding the project's transfer lane here.
     private let onTombstoned: (@Sendable () async -> Void)?
+    private let stepHandoff: TransferSourceStepHandoffProvider?
+    private let traceHandoff: TransferSourceTraceHandoffProvider?
     private var package: SessionHydrangeaCopy?
     private var lease: TransferSourceLease?
     private var tombstonedAt: Date?
@@ -70,11 +94,27 @@ public actor SessionTransferCoordinator {
         payloadDelegate: (any HydrangeaTransferPayloadDelegate)?,
         channel: any TransferChannel, persistence: any HydrangeaTransferPersistence,
         repository: any HydrangeaTransferRepository, config: Config = Config(),
-        onTombstoned: (@Sendable () async -> Void)? = nil
+        onTombstoned: (@Sendable () async -> Void)? = nil,
+        stepCheckpoint: TransferSourceStepCheckpointProvider? = nil,
+        stepHandoff: TransferSourceStepHandoffProvider? = nil,
+        traceHandoff: TransferSourceTraceHandoffProvider? = nil
     ) {
         self.request = request; self.transferID = transferID; self.payloadDelegate = payloadDelegate
         self.channel = channel; self.persistence = persistence; self.repository = repository
         self.config = config; self.onTombstoned = onTombstoned
+        self.stepHandoff = Self.handoffProvider(stepHandoff, stepCheckpoint)
+        self.traceHandoff = traceHandoff
+    }
+
+    /// One hook from either form: the step-handoff provider wins, and a checkpoint-only provider
+    /// is a handoff with no extra payloads.
+    static func handoffProvider(
+        _ stepHandoff: TransferSourceStepHandoffProvider?,
+        _ stepCheckpoint: TransferSourceStepCheckpointProvider?
+    ) -> TransferSourceStepHandoffProvider? {
+        if let stepHandoff { return stepHandoff }
+        guard let stepCheckpoint else { return nil }
+        return { lease in (await stepCheckpoint(lease)).map { TransferStepHandoff(checkpoint: $0) } }
     }
 
     @discardableResult
@@ -95,7 +135,10 @@ public actor SessionTransferCoordinator {
 
         let acquisition = await payloadDelegate.acquireTransferSourceLease(TransferSourceLeaseRequest(
             transferID: transferID, sessionID: request.sessionID,
-            destinationDeviceID: request.destinationDeviceID, requestedAt: now))
+            destinationDeviceID: request.destinationDeviceID, requestedAt: now,
+            // Without a hook nothing would pause the turn, so the host must not lift its
+            // quiescence check (B2): a running turn is never offered.
+            stepHandoff: request.stepHandoff && stepHandoff != nil))
         guard acquisition.eligibility == .eligible, let acquired = acquisition.lease,
               acquired.transferID == transferID, acquired.record.sessionID == request.sessionID
         else {
@@ -118,7 +161,17 @@ public actor SessionTransferCoordinator {
         lease = acquired
 
         do {
-            package = try SessionHydrangeaCopy.prepare(lease: acquired, repository: repository)
+            // The request's evacuation context rides on the offer as is; the step checkpoint is
+            // asked for only now, with the session already held by the lease. A step handoff
+            // pauses the agent here (B2), so the copy below reads the transcripts and the branch
+            // the pause left behind, and a hook that throws restores the session unmoved.
+            let handoff = try await stepHandoff?(acquired)
+            // The trace is sealed after the pause, so its head covers everything the move carries.
+            let traceHead = await traceHandoff?(acquired)
+            package = try SessionHydrangeaCopy.prepare(
+                lease: acquired, repository: repository, evacuation: request.evacuation,
+                stepCheckpoint: handoff?.checkpoint,
+                extraPayloads: handoff?.extraPayloads ?? [], traceHead: traceHead)
             let completion = try await drive(now: now)
             await payloadDelegate.releaseTransferSourceLease(TransferSourceLeaseRelease(
                 leaseID: acquired.leaseID, transferID: transferID, sessionID: request.sessionID,

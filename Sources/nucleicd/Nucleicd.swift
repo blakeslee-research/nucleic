@@ -47,6 +47,12 @@ import FoundationNetworking
 ///                                  pool/container mode (the Worker's getTcpPort proxy arrives
 ///                                  on the container's virtual interface — loopback is
 ///                                  unreachable from it), 127.0.0.1 on a self-host
+///   NUCLEIC_RUNNER_TERM_GRACE_SECONDS  how long after SIGTERM the pool lets the process live
+///                                  (default 20). With automatic evacuation on, the runner
+///                                  spends it moving its sessions to other mesh members
+///                                  (AGENT_EVACUATION R4, R18) before it shuts down
+///   NUCLEIC_RUNNER_AUTO_EVACUATE   "1" turns automatic evacuation on for this runner (the node's
+///                                  `auto` setting is off by default until dogfooded)
 ///
 /// Flags: `--print-pairing` mints a one-time join code on stdout after the sync server is up —
 /// the provisioning channel for a self-hosted runner (the container path serves the same
@@ -255,15 +261,36 @@ struct Nucleicd {
 
         // Run until the supervisor says stop. SIGTERM (pool stop / container sleep) gets a
         // clean shutdown so transcripts flush and the relay socket closes politely.
-        let (terminated, termination) = AsyncStream<Void>.makeStream()
+        let (terminated, termination) = AsyncStream<Bool>.makeStream()
         for sig in [SIGTERM, SIGINT] {
             signal(sig, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
-            source.setEventHandler { termination.yield() }
+            // Only SIGTERM is the pool taking the runner away; SIGINT is a person at a terminal.
+            source.setEventHandler { termination.yield(sig == SIGTERM) }
             source.resume()
             signalSources.append(source)
         }
-        for await _ in terminated { break }
+        var pooled = false
+        for await isTerm in terminated {
+            pooled = isTerm
+            break
+        }
+
+        if pooled {
+            // SIGTERM carries a grace period (the pool kills the process when it ends). Spend it
+            // moving the runner's sessions to other mesh members first (AGENT_EVACUATION R4,
+            // R18). The node evacuates only with automatic evacuation on; otherwise this returns
+            // at once and the runner shuts down exactly as it always did.
+            let grace = env["NUCLEIC_RUNNER_TERM_GRACE_SECONDS"].flatMap(Double.init) ?? 20
+            if env["NUCLEIC_RUNNER_AUTO_EVACUATE"] == "1" { await store.setAutomaticEvacuation(true) }
+            log("SIGTERM: evacuating sessions within \(grace)s")
+            let run = await Self.evacuate(store, withinSeconds: grace)
+            if let run {
+                log("evacuation: \(run.moved) moved, \(run.stranded) stayed")
+            } else {
+                log("evacuation: none run (off, nothing to move, or out of time)")
+            }
+        }
 
         log("shutting down")
         heartbeats?.cancel()
@@ -271,6 +298,23 @@ struct Nucleicd {
         controlEndpoint?.stop()
         await store.stopSyncServer()
         exit(0)
+    }
+
+    /// Runs the store's termination evacuation, giving up at `seconds` whatever it is doing: the
+    /// pool kills the process then, and shutdown (transcript flush, relay close) still needs its
+    /// turn. Moves already past their tombstone finish or roll back on their own.
+    private static func evacuate(
+        _ store: AppStore, withinSeconds seconds: Double
+    ) async -> (moved: Int, stranded: Int)? {
+        let race = EvacuationRace()
+        return await withCheckedContinuation { continuation in
+            race.install(continuation)
+            Task { race.finish(await store.evacuateForTermination(graceSeconds: seconds)) }
+            Task {
+                try? await Task.sleep(for: .seconds(seconds))
+                race.finish(nil)
+            }
+        }
     }
 
     /// Clone + register each git URL in `list` (comma/whitespace-separated), skipping any whose
@@ -316,6 +360,28 @@ struct Nucleicd {
 
 /// Signal sources must outlive `main`'s scope while the stream is awaited.
 @MainActor private var signalSources: [DispatchSourceSignal] = []
+
+/// Resumes its continuation once, with whichever of the evacuation and the grace timer finishes
+/// first (`Nucleicd.evacuate`).
+private final class EvacuationRace: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<(moved: Int, stranded: Int)?, Never>?
+    private var done = false
+
+    func install(_ continuation: CheckedContinuation<(moved: Int, stranded: Int)?, Never>) {
+        lock.withLock { self.continuation = continuation }
+    }
+
+    func finish(_ result: (moved: Int, stranded: Int)?) {
+        let pending: CheckedContinuation<(moved: Int, stranded: Int)?, Never>? = lock.withLock {
+            guard !done else { return nil }
+            done = true
+            defer { continuation = nil }
+            return continuation
+        }
+        pending?.resume(returning: result)
+    }
+}
 
 /// The pool-plumbing client (HYDRANGEA_RUNNER §8): heartbeats with epoch fencing. Present only
 /// in container mode — a bare self-hosted `nucleicd` has no pool and skips it entirely.

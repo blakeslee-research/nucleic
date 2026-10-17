@@ -5,10 +5,9 @@ import HydrangeaProtocol
 @testable import HydrangeaNode
 
 /// Every library scenario on the node runner (docs/AGENT_EVACUATION.md R19.4; platform plan F5).
-/// Today the node has the owner-generation fence and manual Resuscitate, but no detection,
-/// election or automatic failover (B4), so the runner has no capabilities: safety must pass, and
-/// every liveness expectation must report pending. The reference policies then prove the same
-/// files pass once failover exists, and that the harness fails an unsafe one.
+/// The real monitor supplies automaticFailover and the condition source supplies hostConditions.
+/// The same monitor's sub-second tier supplies subSecondDetection. Other capabilities remain
+/// pending. A test override proves that the harness rejects an unsafe takeover policy.
 @Suite struct HydrangeaDrillScenarioLibraryTests {
     private typealias Scenario = HydrangeaDrillScenario
     private typealias Library = HydrangeaDrillScenarioLibrary
@@ -29,8 +28,8 @@ import HydrangeaProtocol
         #expect(scenario.name == name)
     }
 
-    /// Since B1 the runner has `hostConditions`: a liveness expectation that needs only that
-    /// passes, and every other one is pending on exactly what is still missing.
+    /// B1 and B4 liveness passes (both detection tiers); other expectations stay pending on the
+    /// capabilities missing.
     @Test(arguments: Library.names)
     func safetyHoldsAndLivenessIsPendingOrPassesToday(name: String) async throws {
         let scenario = try Library.load(name)
@@ -42,7 +41,7 @@ import HydrangeaProtocol
         #expect(report.safetyHolds)
         #expect(!report.results(.liveness).isEmpty)
         for result in report.results(.liveness) {
-            let missing = Set(result.expectation.requires ?? []).subtracting([.hostConditions])
+            let missing = Set(result.expectation.requires ?? []).subtracting([.automaticFailover, .hostConditions, .subSecondDetection, .manualEvacuation, .evacuation, .processCrash])
             if missing.isEmpty {
                 #expect(
                     result.outcome == .pass,
@@ -51,7 +50,7 @@ import HydrangeaProtocol
                 #expect(result.outcome == .pending(missing: missing.sorted()))
             }
         }
-        #expect(report.capabilities == [.hostConditions])
+        #expect(report.capabilities == [.automaticFailover, .hostConditions, .subSecondDetection, .manualEvacuation, .evacuation, .processCrash].sorted())
         #expect(report.endedBy == .completed)
         // I3: every event is marked with the drill.
         #expect(report.events.allSatisfy { $0.drillID == report.drillID })
@@ -63,11 +62,11 @@ import HydrangeaProtocol
     func theGeneralTierPassesTheReactiveScenarios(name: String) async throws {
         let report = try await HydrangeaDrillNodeRunner.run(
             Library.load(name),
-            options: DrillRunOptions(policy: DrillConfirmedGoneElectionPolicy()))
+            options: DrillRunOptions())
         #expect(failures(report, .safety).isEmpty, "\(failures(report, .safety))")
         for result in report.results(.liveness) {
             let requires = Set(result.expectation.requires ?? [])
-            if requires.isSubset(of: [.automaticFailover, .hostConditions]) {
+            if requires.isSubset(of: [.automaticFailover, .hostConditions, .evacuation]) {
                 #expect(result.outcome == .pass, "\(name) \(result.expectation.kind): \(result.outcome)")
             } else {
                 #expect(!result.outcome.isPass && !result.outcome.isFailure)
@@ -75,25 +74,57 @@ import HydrangeaProtocol
         }
     }
 
-    @Test(arguments: ["lan-blip-false-positive", "sub-second-path-takeover"])
+    @Test(arguments: [
+        "lan-blip-false-positive", "sub-second-path-takeover", "wired-cut-needs-confirmation",
+        "process-crash-takeover",
+    ])
     func theSubSecondTierPassesThePathScenarios(name: String) async throws {
         let report = try await HydrangeaDrillNodeRunner.run(
-            Library.load(name), options: DrillRunOptions(policy: DrillSubSecondTierPolicy()))
+            Library.load(name), options: DrillRunOptions())
         #expect(report.passed, "\(failures(report, .safety) + failures(report, .liveness))")
         #expect(report.results.allSatisfy { $0.outcome.isPass })
     }
 
-    @Test func theSubSecondTakeoverLandsWellInsideItsBudget() async throws {
+    @Test func theSubSecondTakeoverWaitsForConfirmationThenLandsInsideItsBudget() async throws {
         let report = try await HydrangeaDrillNodeRunner.run(
-            Library.load("sub-second-path-takeover"),
-            options: DrillRunOptions(policy: DrillSubSecondTierPolicy()))
+            Library.load("sub-second-path-takeover"), options: DrillRunOptions())
         let crash = try #require(report.events.first { $0.kind == "crash" })
         let claim = try #require(report.events.first {
             $0.kind == HydrangeaDrillEventKind.ownerChanged.rawValue
         })
-        // Three missed 100 ms heartbeats.
-        #expect(claim.at - crash.at < 0.5)
+        // Three silent 100 ms heartbeat slots make the subject suspect; the relay keeps the dead
+        // host's socket, so no second path confirms it inside the 1 s window, and the claim lands
+        // when the 3 s standby debounce from the suspicion runs out (B6).
+        #expect(abs((claim.at - crash.at) - 3.3) < 0.01, "\(claim.at - crash.at)")
         #expect(claim.role == "refuge-1")
+    }
+
+    /// B6's requested `processCrash` variant, beside the power-loss case above: the same wired
+    /// path, but the dead process's socket closes at once, so the relay confirms the subject gone
+    /// inside the confirmation window and the standby promotes sub-second.
+    @Test func aProcessCrashPromotesSubSecondWhereAPowerLossTakesTheDebounce() async throws {
+        func handoff(_ name: String, detail: String) async throws -> (Double, HydrangeaDrillReport) {
+            let report = try await HydrangeaDrillNodeRunner.run(
+                Library.load(name), options: DrillRunOptions())
+            // Both faults record a `crash` event; the detail tells them apart.
+            let crash = try #require(report.events.first { $0.kind == "crash" })
+            #expect(crash.detail == detail)
+            let claim = try #require(report.events.first {
+                $0.kind == HydrangeaDrillEventKind.ownerChanged.rawValue
+            })
+            #expect(claim.role == "refuge-1")
+            return (claim.at - crash.at, report)
+        }
+        let (processCrash, report) = try await handoff(
+            "process-crash-takeover", detail: "process gone, sockets closed")
+        let (powerLoss, _) = try await handoff("sub-second-path-takeover", detail: "no goodbye")
+        print("process-crash-takeover: \(processCrash)s; sub-second-path-takeover: \(powerLoss)s")
+        #expect(report.passed, "\(failures(report, .safety) + failures(report, .liveness))")
+        // 300 ms of silent heartbeat slots, then the first relay probe finds the room empty.
+        #expect(processCrash < 1, "\(processCrash)")
+        #expect(abs(processCrash - 0.3) < 0.15, "\(processCrash)")
+        #expect(abs(powerLoss - 3.3) < 0.01, "\(powerLoss)")
+        #expect(report.events.contains { $0.kind == HydrangeaDrillEventKind.ownerConfirmedGone.rawValue })
     }
 
     // MARK: Host conditions (B1)
@@ -171,20 +202,38 @@ import HydrangeaProtocol
         #expect(!report.safetyHolds)
     }
 
-    @Test func aDetectorThatTripsOnTheLANBlipFailsAndTheFenceSettlesIt() async throws {
-        var eager = DrillSubSecondTierPolicy()
-        eager.misses = 1
+    /// Before B6 a detector that trips on one missed slot took the session on this blip (the
+    /// fence then settled the double owner). The second-path confirmation stops it: the relay
+    /// still sees the subject, so the eager suspicion waits out the debounce and the path heals.
+    @Test func anEagerDetectorNoLongerTakesTheLANBlipBecauseNothingConfirmsIt() async throws {
+        var eager = DrillRunOptions()
+        eager.subSecond.missTolerance = 1
         let report = try await HydrangeaDrillNodeRunner.run(
-            Library.load("lan-blip-false-positive"), options: DrillRunOptions(policy: eager))
+            Library.load("lan-blip-false-positive"), options: eager)
+        #expect(report.passed, "\(failures(report, .safety) + failures(report, .liveness))")
+        #expect(!report.events.contains { $0.kind == HydrangeaDrillEventKind.ownerChanged.rawValue })
+    }
+
+    /// A cut longer than the debounce, with the subject alive in its relay room, still fails over
+    /// (owner decision 2026-10-14: a cut on a qualifying path is a failover once confirmation has
+    /// had its chance); the fence then settles the double owner (decision 7).
+    @Test func aCutOutlastingTheDebounceStillFailsOverAndTheFenceSettlesIt() async throws {
+        var scenario = try Library.load("wired-cut-needs-confirmation")
+        scenario.timeline = scenario.timeline.map { step in
+            guard case .fault(let fault) = step.action, fault.kind == .heal else { return step }
+            var healed = step
+            healed.at = 9
+            return healed
+        }
+        let report = try await HydrangeaDrillNodeRunner.run(scenario)
         let noTakeover = try #require(report.results(.liveness).first {
             $0.expectation.kind == .noTakeover
         })
         #expect(noTakeover.outcome.isFailure)
-        // The subject was still running, so two hosts held the session until the path healed;
-        // then the fence made the original step down (decision 7).
-        #expect(report.results(.safety).contains {
-            $0.expectation.kind == .exactlyOneOwner && $0.outcome.isFailure
+        let claim = try #require(report.events.first {
+            $0.kind == HydrangeaDrillEventKind.ownerChanged.rawValue
         })
+        #expect(abs(claim.at - 8.3) < 0.01, "\(claim.at)")
         #expect(report.events.contains { $0.role == "subject" && $0.kind == "steppedDown" })
     }
 
@@ -237,7 +286,7 @@ import HydrangeaProtocol
                 ]))
         let wall = ContinuousClock.now
         let report = try await HydrangeaDrillNodeRunner.run(
-            scenario, options: DrillRunOptions(policy: DrillConfirmedGoneElectionPolicy()))
+            scenario, options: DrillRunOptions())
         let elapsed = ContinuousClock.now - wall
         #expect(report.safetyHolds, "\(failures(report, .safety))")
         // I2: the sleep is recorded, never performed.
@@ -248,5 +297,135 @@ import HydrangeaProtocol
         #expect(report.events.contains { $0.kind == "blackout" })
         #expect(report.events.contains { $0.role == "subject" && $0.kind == "returned" })
         #expect(elapsed < .seconds(10), "two hours of scenario time took \(elapsed)")
+    }
+
+    // MARK: Explicit evacuation (B1)
+
+    /// E2 on the real planner and sweep (R19.8). explicit-evacuate moves the quiescent sessions
+    /// to the refuge on AC, unshipped work first, and strands the rest with their reasons;
+    /// refuge-vanishes re-plans onto the refuge that is left, and strands everything as
+    /// refusedEverywhere when none is; a refusal falls through to the next refuge. In the cut-at
+    /// pair the cut session stays home intact (at tombstoned the tombstone is never written, so
+    /// the engine rolls back) and the other moves; their only liveness expectation (the started
+    /// evacuation) needs host conditions and manual evacuation, both of which the runner has, so
+    /// it runs and passes.
+    @Test func explicitEvacuationLandsOrStrandsEverySessionWithOneOwner() async throws {
+        let explicit = try await HydrangeaDrillNodeRunner.run(Library.load("explicit-evacuate"))
+        #expect(explicit.passed, "\(failures(explicit, .safety) + failures(explicit, .liveness))")
+        let moving = explicit.events.filter { $0.kind == "evacuationMoving" }.map(\.detail)
+        #expect(moving.first == "dirty-1 -> refuge-ac")
+        #expect(moving.count == 3 && moving.allSatisfy { $0.hasSuffix("-> refuge-ac") })
+
+        let vanishes = try await HydrangeaDrillNodeRunner.run(Library.load("refuge-vanishes"))
+        #expect(vanishes.passed, "\(failures(vanishes, .safety) + failures(vanishes, .liveness))")
+        #expect(vanishes.events.contains { $0.role == "refuge-1" && $0.kind == "crash" })
+
+        var alone = try Library.load("refuge-vanishes")
+        alone.roles.refuges = ["refuge-1"]
+        alone.expectations = .init(
+            safety: [.init(.exactlyOneOwner)],
+            liveness: [.init(
+                .evacuationOutcome, role: "subject", requires: [.manualEvacuation],
+                outcome: "stranded", reason: "refusedEverywhere")])
+        let stranded = try await HydrangeaDrillNodeRunner.run(alone)
+        #expect(stranded.passed, "\(failures(stranded, .safety) + failures(stranded, .liveness))")
+
+        var refuses = try Library.load("refuge-vanishes")
+        refuses.timeline[0] = .init(
+            at: 5, .fault(.init(.refugeRefuses, role: "refuge-1", reason: "branchCollision")))
+        refuses.expectations = .init(
+            safety: [.init(.exactlyOneOwner)],
+            liveness: [.init(
+                .evacuationOutcome, role: "subject", session: "dirty-1",
+                requires: [.manualEvacuation], outcome: "moved", refuge: "refuge-2")])
+        let fellThrough = try await HydrangeaDrillNodeRunner.run(refuses)
+        #expect(
+            fellThrough.passed,
+            "\(failures(fellThrough, .safety) + failures(fellThrough, .liveness))")
+
+        for name in ["cut-at-offering", "cut-at-tombstoned"] {
+            let report = try await HydrangeaDrillNodeRunner.run(Library.load(name))
+            #expect(report.safetyHolds, "\(failures(report, .safety))")
+            #expect(report.events.contains {
+                $0.kind == "evacuationStranded" && $0.detail == "dirty-1: transferFailed"
+            })
+            #expect(report.events.contains {
+                $0.kind == "evacuationMoved" && $0.detail == "idle-1 -> refuge-1"
+            })
+            #expect(report.results(.liveness).allSatisfy { $0.outcome.isPass })
+        }
+    }
+
+    // MARK: Automatic triggers (B3)
+
+    /// E4 on the node runner (R19.8): the R4 table runs on the real node, over the fake mesh, on
+    /// virtual time. battery-drain walks Advisory, Soon and Imminent in order, each row once;
+    /// lid-then-unplug fires only when the charger comes out and holds a simulated bridge;
+    /// os-shutdown evacuates under a 20 s deadline and records the shutdown without performing
+    /// it; runner-sigterm evacuates inside the grace period and exits after; battery-lies now
+    /// starts its evacuation at Soon, and Resuscitation takes only what was left.
+    @Test func automaticTriggersEvacuateAndPublishTheDepartureNotice() async throws {
+        func card(_ report: HydrangeaDrillReport, _ role: String = "subject") -> [String] {
+            report.events.filter { $0.role == role && $0.kind == "presenceChanged" }.map(\.detail)
+        }
+
+        let drain = try await HydrangeaDrillNodeRunner.run(Library.load("battery-drain"))
+        #expect(drain.passed, "\(failures(drain, .safety) + failures(drain, .liveness))")
+        // The drill's end restores the real reading: the last report is the table going quiet.
+        let drainTriggers = drain.events.filter {
+            $0.role == "subject" && $0.kind == "trigger" && !$0.detail.hasPrefix("none")
+        }
+        #expect(drainTriggers.map { $0.detail.trimmingCharacters(in: .whitespaces) } == [
+            "advisory", "soon batteryLow", "imminent batteryCritical",
+        ])
+        // 20 % falls at 4114 s of a 7200 s ramp from 40 %, 10 % at 6171 s.
+        #expect(drainTriggers[1].at >= 4114 && drainTriggers[1].at <= 4117, "\(drainTriggers[1].at)")
+        #expect(drainTriggers[2].at >= 6171 && drainTriggers[2].at <= 6174, "\(drainTriggers[2].at)")
+        #expect(drain.events.filter { $0.kind == "evacuationStarted" }.count == 2)
+        // The observer holds the project too, so it is a refuge: the two quiescent sessions land
+        // on the two hosts (spread across refuges), whichever lane starts first.
+        #expect(Set(drain.events.filter { $0.kind == "evacuationMoved" }.map {
+            String($0.detail.prefix { $0 != " " })
+        }) == ["dirty-1", "idle-1"])
+        // The notice reaches the card, marked as the drill's (I3), and nothing is ever dispatched
+        // to the subject after it.
+        #expect(card(drain).contains { $0.contains("departing") && $0.contains("drill") })
+
+        let lid = try await HydrangeaDrillNodeRunner.run(Library.load("lid-then-unplug"))
+        #expect(lid.passed, "\(failures(lid, .safety) + failures(lid, .liveness))")
+        let lidTriggers = lid.events.filter { $0.kind == "trigger" && !$0.detail.hasPrefix("none") }
+        #expect(lidTriggers.map(\.detail) == ["imminent lidClosedOnBattery"])
+        #expect(lidTriggers.first.map { $0.at >= 30 && $0.at <= 31 } == true)
+        #expect(lid.events.first { $0.kind == "bridge" }?.detail.hasPrefix(
+            "completed (simulated lease, pmset never called)") == true)
+
+        let shutdown = try await HydrangeaDrillNodeRunner.run(Library.load("os-shutdown"))
+        #expect(shutdown.passed, "\(failures(shutdown, .safety) + failures(shutdown, .liveness))")
+        #expect(shutdown.events.filter {
+            $0.kind == "trigger" && !$0.detail.hasPrefix("none")
+        }.map(\.detail) == ["imminent shutdownAnnounced"])
+        let due = try #require(shutdown.events.first { $0.kind == "transitionDue" })
+        #expect(due.detail.hasPrefix("shutdown") && due.at >= 30)
+        let moved = shutdown.events.first { $0.kind == "evacuationMoved" }
+        #expect((moved?.at ?? 99) < due.at)
+        #expect(card(shutdown).contains { $0.contains("departing") })
+
+        let sigterm = try await HydrangeaDrillNodeRunner.run(Library.load("runner-sigterm"))
+        #expect(sigterm.passed, "\(failures(sigterm, .safety) + failures(sigterm, .liveness))")
+        let crash = try #require(sigterm.events.first { $0.role == "subject" && $0.kind == "crash" })
+        let moves = sigterm.events.filter { $0.kind == "evacuationMoved" }
+        #expect(moves.count == 3 && moves.allSatisfy { $0.at < crash.at })
+        // Exit after the grace period, not before it.
+        let term = try #require(sigterm.events.first { $0.kind == "sigterm" })
+        #expect(abs((crash.at - term.at) - 30) <= 1)
+
+        let lies = try await HydrangeaDrillNodeRunner.run(Library.load("battery-lies"))
+        #expect(lies.passed, "\(failures(lies, .safety) + failures(lies, .liveness))")
+        #expect(lies.results(.liveness).allSatisfy { $0.outcome.isPass })
+        // 12 % with 30 minutes left is Soon: the quiescent sessions move, the one mid-turn waits.
+        #expect(lies.events.filter { $0.kind == "evacuationMoved" }.count == 2)
+        #expect(lies.events.contains {
+            $0.kind == "evacuationStranded" && $0.detail == "mid-turn-1: notQuiescent"
+        })
     }
 }

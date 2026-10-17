@@ -157,6 +157,36 @@ public enum HydrangeaGateWire {
     }
 }
 
+// [Nucleic vendored patch #22] Records that ride the GateEvents stream beside the kernel's.
+extension HydrangeaGateWire {
+    /// One resolver answer (HydrangeaResolverShim), emitted before its reply is returned.
+    public struct ResolverRecord: Sendable, Equatable {
+        /// The highest kernel event seq already handed to the stream when this was emitted.
+        public var afterSeq: UInt64
+        public var qname: String
+        public var qtype: UInt16
+        public var cnameChain: [String]
+        public var addresses: [String]
+        public var ttlSeconds: UInt32
+        public var rcode: UInt8
+    }
+
+    /// A bound cgroup was registered as a subject; emitted before any process joins it.
+    public struct BindingRecord: Sendable, Equatable {
+        public var containerID: String
+        public var execID: String  // "" = the whole container cgroup
+        public var cgroupID: UInt64
+        public var subjectID: UInt64
+    }
+
+    /// The stream's element: a kernel batch, or one of the records above, in production order.
+    public enum Record: Sendable, Equatable {
+        case events([Event])
+        case resolver(ResolverRecord)
+        case binding(BindingRecord)
+    }
+}
+
 /// Guest-side owner of the gate's control plane. One per vminitd (`shared`).
 public final class HydrangeaGate: @unchecked Sendable {
     public static let shared = HydrangeaGate()
@@ -221,6 +251,16 @@ public final class HydrangeaGate: @unchecked Sendable {
     private var subscribers: [UUID: AsyncStream<[HydrangeaGateWire.Event]>.Continuation] = [:]
     private var pumpStarted = false
 
+    // [Nucleic vendored patch #22] Ordered record stream (kernel batches + resolver + binding
+    // records). `emitLock` serializes production so a resolver record's `afterSeq` is exact;
+    // lock order is `lock` → `emitLock` → `recordSubsLock`, and the pump never holds `lock`
+    // while taking `emitLock`.
+    private let emitLock = NSLock()
+    private let recordSubsLock = NSLock()
+    private var recordSubscribers: [UInt64: AsyncStream<HydrangeaGateWire.Record>.Continuation] = [:]
+    private var nextRecordSubscriber: UInt64 = 0  // a counter, not a UUID: a bare initramfs has no entropy
+    private var lastKernelSeq: UInt64 = 0
+
     public init(
         root: String = "/sys/kernel/security/hydrangeaos_gate",
         securityfsMount: String = "/sys/kernel/security",
@@ -266,6 +306,7 @@ public final class HydrangeaGate: @unchecked Sendable {
     /// Caller holds `lock`.
     private func reconcileLocked() throws {
         var records: [HydrangeaGateWire.SubjectRecord] = []
+        var added: [HydrangeaGateWire.BindingRecord] = []  // patch #22
         var next = registered
         for (key, reg) in registered where bindings[key] != reg.subjectID || cgroups[key] == nil {
             records.append(.init(op: .del, cgroupID: reg.cgroupID, subjectID: reg.subjectID))
@@ -275,10 +316,13 @@ public final class HydrangeaGate: @unchecked Sendable {
             guard let group = cgroups[key], let cid = cgroupID(group: group) else { continue }
             records.append(.init(op: .add, cgroupID: cid, subjectID: sid))
             next[key] = (cid, sid)
+            added.append(.init(containerID: key.containerID, execID: key.execID, cgroupID: cid, subjectID: sid))  // patch #22
         }
         guard !records.isEmpty else { return }
         try writeFile("subjects", HydrangeaGateWire.encodeSubjects(records))
         registered = next
+        // [Nucleic vendored patch #22] Tell stream subscribers, before any process joins the cgroup.
+        added.forEach(emitBinding)
     }
 
     /// Full replace of the policy pushed by the host (SetGatePolicy). Order:
@@ -346,6 +390,74 @@ public final class HydrangeaGate: @unchecked Sendable {
         if let failure { logSink(failure) }
     }
 
+    // [Nucleic vendored patch #22] ---------------------------------------------------------
+
+    private func yieldRecord(_ record: HydrangeaGateWire.Record) {
+        for c in recordSubsLock.withLock({ Array(recordSubscribers.values) }) { c.yield(record) }
+    }
+
+    private func emitBinding(_ binding: HydrangeaGateWire.BindingRecord) {
+        emitLock.withLock { yieldRecord(.binding(binding)) }
+    }
+
+    /// Record a resolver answer. Called by the resolver shim BEFORE it returns the reply, so
+    /// every record a subscriber later sees from a connect that used the answer follows this one.
+    public func emitResolver(
+        qname: String, qtype: UInt16, cnameChain: [String], addresses: [String], ttlSeconds: UInt32, rcode: UInt8
+    ) {
+        emitLock.withLock {
+            yieldRecord(
+                .resolver(
+                    .init(
+                        afterSeq: lastKernelSeq, qname: qname, qtype: qtype, cnameChain: cnameChain,
+                        addresses: addresses, ttlSeconds: ttlSeconds, rcode: rcode)))
+        }
+    }
+
+    /// The ordered stream behind GateEvents: kernel batches, resolver records and binding
+    /// records, in the order they were produced. A new subscriber is first told about every
+    /// subject already registered, so it never misses a binding made before it subscribed.
+    public func records() -> AsyncStream<HydrangeaGateWire.Record> {
+        let (stream, cont) = AsyncStream<HydrangeaGateWire.Record>.makeStream(bufferingPolicy: .bufferingNewest(4096))
+        var subscriberID: UInt64 = 0
+        let start: Bool = lock.withLock {
+            emitLock.withLock {
+                subscriberID = recordsSubscribe(cont)
+                for (key, reg) in registered.sorted(by: { $0.value.cgroupID < $1.value.cgroupID }) {
+                    cont.yield(
+                        .binding(
+                            .init(
+                                containerID: key.containerID, execID: key.execID, cgroupID: reg.cgroupID,
+                                subjectID: reg.subjectID)))
+                }
+            }
+            defer { pumpStarted = true }
+            return !pumpStarted
+        }
+        let id = subscriberID
+        cont.onTermination = { [weak self] _ in self?.recordsUnsubscribe(id) }
+        if start { startPump() }
+        return stream
+    }
+
+    private func recordsSubscribe(_ cont: AsyncStream<HydrangeaGateWire.Record>.Continuation) -> UInt64 {
+        recordSubsLock.withLock {
+            nextRecordSubscriber += 1
+            recordSubscribers[nextRecordSubscriber] = cont
+            return nextRecordSubscriber
+        }
+    }
+
+    private func recordsUnsubscribe(_ id: UInt64) {
+        recordSubsLock.withLock { _ = recordSubscribers.removeValue(forKey: id) }
+    }
+
+    private func startPump() {
+        let t = Thread { [weak self] in self?.pump() }
+        t.name = "hydrangeaos-gate-events"
+        t.start()
+    }
+
     /// Stream of event batches. Reads of the ring are destructive, so a single
     /// reader thread fans out to every subscriber; it starts on first subscribe
     /// and lives for the VM's lifetime (it is parked in a blocking read).
@@ -376,6 +488,7 @@ public final class HydrangeaGate: @unchecked Sendable {
                 subscribers.removeAll()
                 pumpStarted = false
             }
+            for c in recordSubsLock.withLock({ Array(recordSubscribers.values) }) { c.finish() }  // patch #22
             return
         }
         let fd = open(root + "/events", O_RDONLY | O_CLOEXEC)
@@ -397,7 +510,11 @@ public final class HydrangeaGate: @unchecked Sendable {
             let batch = HydrangeaGateWire.decodeEvents(Array(buf[0..<n]))
             guard !batch.isEmpty else { continue }
             let subs = lock.withLock { Array(subscribers.values) }
-            for c in subs { c.yield(batch) }
+            emitLock.withLock {  // patch #22: stamp the high-water seq with the batch it covers
+                lastKernelSeq = max(lastKernelSeq, batch.map(\.seq).max() ?? 0)
+                for c in subs { c.yield(batch) }
+                yieldRecord(.events(batch))
+            }
         }
     }
 }

@@ -43,6 +43,43 @@
           "hostConditions"
         ],
         "role" : "subject"
+      },
+      {
+        "kind" : "evacuationOutcome",
+        "outcome" : "stranded",
+        "reason" : "pipelineBusy",
+        "requires" : [
+          "manualEvacuation"
+        ],
+        "role" : "subject",
+        "session" : "pipeline-1"
+      },
+      {
+        "kind" : "standbyLive",
+        "requires" : [
+          "liveLanes"
+        ],
+        "role" : "refuge-1",
+        "session" : "mid-turn-1",
+        "withinSeconds" : 1
+      },
+      {
+        "kind" : "standbyCoverage",
+        "requires" : [
+          "liveLanes"
+        ],
+        "role" : "refuge-1",
+        "session" : "mid-turn-1"
+      },
+      {
+        "kind" : "promotedFromLane",
+        "requires" : [
+          "automaticFailover",
+          "liveLanes"
+        ],
+        "role" : "refuge-1",
+        "session" : "mid-turn-1",
+        "withinMilliseconds" : 100
       }
     ],
     "safety" : [
@@ -307,6 +344,13 @@
       }
     },
     {
+      "at" : 6500,
+      "fault" : {
+        "kind" : "processCrash",
+        "role" : "observer-1"
+      }
+    },
+    {
       "at" : 7000,
       "fault" : {
         "kind" : "relaunch",
@@ -322,7 +366,8 @@
     },
     {
       "kind" : "midTurn",
-      "name" : "mid-turn-1"
+      "name" : "mid-turn-1",
+      "standby" : "refuge-1"
     },
     {
       "kind" : "autoship",
@@ -347,6 +392,10 @@
     {
       "kind" : "lfsRepo",
       "name" : "lfs-1"
+    },
+    {
+      "kind" : "pipelineBusy",
+      "name" : "pipeline-1"
     }
   ]
 }

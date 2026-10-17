@@ -20,7 +20,9 @@ public enum HydrangeaEvacuationScope: Sendable, Codable, Equatable {
     }
 }
 
-/// Why an evacuation runs. Only `userRequested` exists in B1; B3 adds the automatic reasons.
+/// Why an evacuation runs: `userRequested`, or the departure reason of the R4 row that fired
+/// (`lowBattery`, `thermal`, `sleep`, `shutdown`, `restart`, `logout`, `terminate`, `ups`). The raw
+/// values equal `HydrangeaDepartureReason`'s, so the run's reason is the notice's.
 public struct HydrangeaEvacuationReason: RawRepresentable, Sendable, Codable, Hashable {
     public let rawValue: String
     public init(rawValue: String) { self.rawValue = rawValue }
@@ -74,6 +76,9 @@ public struct HydrangeaStrandReason: RawRepresentable, Sendable, Codable, Hashab
     public static let transferFailed = Self(rawValue: "transferFailed")
     /// The run was cancelled before this session's move started.
     public static let cancelled = Self(rawValue: "cancelled")
+    /// Another move of this session is still in progress, or past its tombstone and owned by
+    /// recovery. A session is never moved twice (R5, R14).
+    public static let inFlight = Self(rawValue: "inFlight")
     // Reserved for B2 and B3.
     public static let budget = Self(rawValue: "budget")
     public static let windDownFailed = Self(rawValue: "windDownFailed")
@@ -104,7 +109,8 @@ public struct HydrangeaEvacuationHold: RawRepresentable, Sendable, Codable, Hash
 /// What a caller asks the node to evacuate (R5, R11).
 public struct HydrangeaEvacuationRequest: Sendable, Codable, Equatable {
     public var scope: HydrangeaEvacuationScope
-    /// Only `explicit` runs in B1. `soon` and `imminent` decode, but a run rejects them.
+    /// `explicit` for a person's request; `soon` and `imminent` for the R4 triggers. Urgency sets
+    /// the planner's capacity softness (R6); it does not change what a quiescent move does.
     public var urgency: HydrangeaEvacuationUrgency
     public var reason: HydrangeaEvacuationReason
     /// The user's per-row refuge picks in the R11 sheet. A pick replaces the ranking for that row.
@@ -189,29 +195,44 @@ public struct HydrangeaEvacuationRun: Sendable, Codable, Equatable {
     public var outcomes: [SessionID: HydrangeaEvacuationOutcome]
     public var startedAt: Date
     public var finishedAt: Date?
+    /// The plan the run executed: its rows in move order, then the stranded ones.
+    public var plan: HydrangeaEvacuationPlan?
+    /// Cancel was requested while the run was in progress.
+    public var cancelled: Bool
 
     public init(
         id: HydrangeaEvacuationID, request: HydrangeaEvacuationRequest,
         outcomes: [SessionID: HydrangeaEvacuationOutcome] = [:], startedAt: Date,
-        finishedAt: Date? = nil
+        finishedAt: Date? = nil, plan: HydrangeaEvacuationPlan? = nil, cancelled: Bool = false
     ) {
         self.id = id
         self.request = request
         self.outcomes = outcomes
         self.startedAt = startedAt
         self.finishedAt = finishedAt
+        self.plan = plan
+        self.cancelled = cancelled
     }
 
     public var movedCount: Int { outcomes.values.filter(\.countsAsMoved).count }
     public var strandedCount: Int { outcomes.count - movedCount }
 }
 
-/// Progress a run reports (R11's sheet reads it).
+/// Progress a run reports, on `HydrangeaNode.evacuationEvents` and as
+/// `HydrangeaNode.Event.evacuation` (R11's sheet reads it). Every run yields exactly one
+/// `started` and one `finished`, and each row of its plan ends in one `moved` or `stranded`.
 public enum HydrangeaEvacuationEvent: Sendable, Codable, Equatable {
-    case planned(HydrangeaEvacuationPlan)
+    /// A run began with this plan.
+    case started(HydrangeaEvacuationPlan)
+    /// A move to `refuge` began.
     case moving(sessionID: SessionID, refuge: String)
+    /// The session landed: `moved`, or `movedAckPending`.
     case moved(sessionID: SessionID, outcome: HydrangeaEvacuationOutcome)
+    /// The session stays here, and why.
     case stranded(sessionID: SessionID, reason: HydrangeaStrandReason)
+    /// Cancel was requested: no new move starts, and moves in flight finish.
+    case cancelled(HydrangeaEvacuationID)
+    /// The run ended, with its totals.
     case finished(HydrangeaEvacuationRun)
 }
 
@@ -220,6 +241,6 @@ public enum HydrangeaEvacuationError: Error, Sendable, Equatable {
     case unavailable
     /// Another run is in progress.
     case alreadyRunning(HydrangeaEvacuationID)
-    /// B1 runs only `explicit` urgency.
+    /// Unused since B3: every urgency runs. Kept so an exhaustive switch in a host still compiles.
     case unsupportedUrgency(HydrangeaEvacuationUrgency)
 }

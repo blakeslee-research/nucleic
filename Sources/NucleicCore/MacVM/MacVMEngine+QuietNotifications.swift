@@ -1,3 +1,6 @@
+// macOS only: this file extends `MacVMEngine`, which Package.swift excludes on Linux and Windows
+// (this file is not on that list), so it must compile to nothing there.
+#if os(macOS)
 import Foundation
 import os
 
@@ -136,3 +139,4 @@ extension MacVMEngine {
     }
 }
 #endif
+#endif  // os(macOS)

@@ -271,6 +271,19 @@ struct ProjectMisrouteTests {
         #expect(denial.lowercased().contains("do not retry"))
     }
 
+    @Test("Stay here's continuation withdraws the stop and names the path")
+    func stayContinuationText() {
+        let text = ProjectMisroutePrompt.stayContinuation(
+            match: ProjectMisrouteMatch(
+                targetProjectID: ProjectID(rawValue: "b"), targetProjectName: "Beta",
+                targetRoot: "/repos/beta", evidencePath: "/repos/beta/App.swift"),
+            fromProjectName: "Alpha")
+        #expect(text.contains("Alpha"))
+        #expect(text.contains("/repos/beta/App.swift"))
+        #expect(text.lowercased().contains("withdrawn"))
+        #expect(text.lowercased().contains("continue"))
+    }
+
     // MARK: - Throttle
 
     @Test("A chat is asked once, and a mute holds")

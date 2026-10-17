@@ -1454,12 +1454,25 @@ extension Initd: Com_Apple_Containerization_Sandbox_V3_SandboxContext.SimpleServ
             let etc = URL(fileURLWithPath: request.location).appendingPathComponent("etc")
             try FileManager.default.createDirectory(atPath: etc.path, withIntermediateDirectories: true)
             let resolvConf = etc.appendingPathComponent("resolv.conf")
-            let config = DNS(
+            var config = DNS(
                 nameservers: request.nameservers,
                 domain: domain,
                 searchDomains: request.searchDomains,
                 options: request.options
             )
+            // [Nucleic vendored patch #22] With `capture`, point the container at the resolver
+            // shim on 127.0.0.53 (the host's nameservers become its upstreams). Needs the gate:
+            // its answers ride the GateEvents stream. Any failure leaves the config untouched.
+            if request.hasCapture, request.capture, HydrangeaGate.shared.isSupported {
+                let shimLog = self.log
+                HydrangeaResolverShim.shared.setLog { shimLog.warning("\($0)") }
+                do {
+                    try HydrangeaResolverShim.shared.start(upstreams: request.nameservers)
+                    config.nameservers = [HydrangeaResolverShim.listenAddress]
+                } catch {
+                    log.warning("resolver capture unavailable, using the host nameservers", metadata: ["error": "\(error)"])
+                }
+            }
             let text = config.resolvConf
             log.debug("writing to path \(resolvConf.path) \(text)")
             try text.write(toFile: resolvConf.path, atomically: true, encoding: .utf8)
@@ -1795,28 +1808,60 @@ extension Initd: Com_Apple_Containerization_Sandbox_V3_SandboxContext.SimpleServ
     ) async throws {
         log.debug("gateEvents")
         guard HydrangeaGate.shared.isSupported else { return }
-        for await batch in HydrangeaGate.shared.events() {
-            try await response.write(
-                .with {
-                    $0.events = batch.map { e in
-                        .with {
-                            $0.seq = e.seq
-                            $0.subjectID = e.subjectID
-                            $0.cgroupID = e.cgroupID
-                            $0.dropped = e.dropped
-                            $0.pid = e.pid
-                            $0.type =
-                                Com_Apple_Containerization_Sandbox_V3_GateEvent.TypeEnum(rawValue: Int(e.type))
-                                ?? .unspecified
-                            $0.action =
-                                Com_Apple_Containerization_Sandbox_V3_GateEvent.Action(rawValue: Int(e.action))
-                                ?? .observed
-                            $0.aux = e.aux
-                            $0.comm = e.comm
-                            $0.path = e.path
+        // [Nucleic vendored patch #22] one ordered stream: kernel batches, resolver and binding
+        // records, each written as its own message.
+        for await record in HydrangeaGate.shared.records() {
+            switch record {
+            case .events(let batch):
+                try await response.write(
+                    .with {
+                        $0.events = batch.map { e in
+                            .with {
+                                $0.seq = e.seq
+                                $0.subjectID = e.subjectID
+                                $0.cgroupID = e.cgroupID
+                                $0.dropped = e.dropped
+                                $0.pid = e.pid
+                                $0.type =
+                                    Com_Apple_Containerization_Sandbox_V3_GateEvent.TypeEnum(rawValue: Int(e.type))
+                                    ?? .unspecified
+                                $0.action =
+                                    Com_Apple_Containerization_Sandbox_V3_GateEvent.Action(rawValue: Int(e.action))
+                                    ?? .observed
+                                $0.aux = e.aux
+                                $0.comm = e.comm
+                                $0.path = e.path
+                            }
                         }
-                    }
-                })
+                    })
+            case .resolver(let r):
+                try await response.write(
+                    .with {
+                        $0.resolvers = [
+                            .with {
+                                $0.afterSeq = r.afterSeq
+                                $0.qname = r.qname
+                                $0.qtype = UInt32(r.qtype)
+                                $0.cnameChain = r.cnameChain
+                                $0.addresses = r.addresses
+                                $0.ttlSeconds = r.ttlSeconds
+                                $0.rcode = UInt32(r.rcode)
+                            }
+                        ]
+                    })
+            case .binding(let b):
+                try await response.write(
+                    .with {
+                        $0.bindings = [
+                            .with {
+                                $0.containerID = b.containerID
+                                $0.execID = b.execID
+                                $0.cgroupID = b.cgroupID
+                                $0.subjectID = b.subjectID
+                            }
+                        ]
+                    })
+            }
         }
     }
 }

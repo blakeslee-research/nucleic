@@ -51,4 +51,5 @@ grep -E "^(PASS|FAIL|gate-log|=== )|Fatal error|Kernel panic" "$log" || { echo "
 fail=$(grep -c '^FAIL' "$log" || true)
 pass=$(grep -c '^PASS' "$log" || true)
 echo "==> $pass passed, $fail failed"
+[ "${RESOLVER:-1}" = 0 ] || KERNEL="$KERNEL" "$HERE/run-resolver-qemu.sh"  # patch #22 suite
 [ "$fail" = "0" ] && [ "$pass" -gt 0 ]

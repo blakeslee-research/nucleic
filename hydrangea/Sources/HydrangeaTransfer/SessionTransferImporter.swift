@@ -441,10 +441,12 @@ public actor SessionTransferImporter {
         let legacyLock = try? await persistence.transfer(transferID: transferID)
         guard let manifest = staging[transferID]?.manifest
                 ?? loadManifest(at: dir, legacyLock: legacyLock) else { return nil }
+        // A hand-activated arrival never continues a paused turn: its source may have restored
+        // the session and resumed it (B2).
         let activation = TransferDestinationActivation(
             manifest: manifest,
             status: manifest.record.lastSeq > 0 ? .awaitingInput : .idle,
-            activatedAt: now())
+            activatedAt: now(), origin: .recovery)
         try await persistence.activateDestination(activation)
         await payloadDelegate.activateTransferredSession(activation)
         staging[transferID] = nil
@@ -537,7 +539,8 @@ public actor SessionTransferImporter {
                 transcriptURL: transcriptURL, payloads: stagedPayloads,
                 effectiveBackendSessionID: effectiveBackendSessionID,
                 nativeTranscriptPath: nativeTranscriptPath,
-                revertEpoch: sourceHeader.revertEpoch ?? 0, stagedAt: now())
+                revertEpoch: sourceHeader.revertEpoch ?? 0, stagedAt: now(),
+                evacuation: entry.offer.evacuation, stepCheckpoint: entry.offer.stepCheckpoint)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
             encoder.dateEncodingStrategy = .iso8601

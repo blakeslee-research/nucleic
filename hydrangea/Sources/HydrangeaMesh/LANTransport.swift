@@ -10,22 +10,9 @@ import Network
 public final class LANListener: SyncListener, @unchecked Sendable {
     public static let serviceType = "_nucleic._tcp"
 
-    /// A fixed port per coexisting release channel. The Package.swift `NUCLEIC_*` define is the
-    /// same build identity used for bundle/container separation, so stable, rc, beta, canary, and
-    /// local builds do not contend with each other. Tailnet uses 43753; keep this range separate.
-    public static var channelPreferredPort: UInt16 {
-        #if NUCLEIC_STABLE
-        43_760
-        #elseif NUCLEIC_RC
-        43_761
-        #elseif NUCLEIC_BETA
-        43_762
-        #elseif NUCLEIC_CANARY
-        43_763
-        #else
-        43_764
-        #endif
-    }
+    /// A fixed port per coexisting release channel (`LANListenerPort`, shared with the NIO
+    /// listener on platforms without Network.framework).
+    public static var channelPreferredPort: UInt16 { LANListenerPort.channelPreferred }
 
     private let preferredPorts: [NWEndpoint.Port]
     private let fingerprint: String

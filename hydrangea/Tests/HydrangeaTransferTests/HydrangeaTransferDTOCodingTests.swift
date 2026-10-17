@@ -20,6 +20,26 @@ import HydrangeaCore
         #expect(try decoder.decode(SessionTransferLock.self, from: Data(json.utf8)) == lock)
     }
 
+    @Test func transferRequestEvacuationIsAdditiveAndOmittedWhenNil() throws {
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+        let plain = TransferRequest(sessionID: SessionID(rawValue: "s"), destinationDeviceID: "peer")
+        let plainJSON = String(decoding: try encoder.encode(plain), as: UTF8.self)
+        #expect(plainJSON == #"{"destinationDeviceID":"peer","sessionID":"s"}"#)
+        #expect(try JSONDecoder().decode(TransferRequest.self, from: Data(plainJSON.utf8)) == plain)
+
+        let context = HydrangeaEvacuationContext(
+            evacuationID: HydrangeaEvacuationID(rawValue: "evac-1"),
+            reason: HydrangeaDepartureReason(rawValue: "userRequested"), sourceHostName: "Laptop")
+        let moving = TransferRequest(
+            sessionID: SessionID(rawValue: "s"), destinationDeviceID: "peer", evacuation: context)
+        let movingJSON = String(decoding: try encoder.encode(moving), as: UTF8.self)
+        #expect(movingJSON == #"{"destinationDeviceID":"peer","evacuation":{"continuation":false,"evacuationID":"evac-1","interruptedTurn":false,"reason":"userRequested","sourceHostName":"Laptop"},"sessionID":"s"}"#)
+        #expect(try JSONDecoder().decode(TransferRequest.self, from: Data(movingJSON.utf8)) == moving)
+
+        let malformed = #"{"destinationDeviceID":"peer","evacuation":{"evacuationID":3},"sessionID":"s"}"#
+        #expect(try JSONDecoder().decode(TransferRequest.self, from: Data(malformed.utf8)) == plain)
+    }
+
     @Test func claimSnapshotCanonicalizesSessionIDsAndPinsKeys() throws {
         let snapshot = HydrangeaTransferClaimSnapshot(
             sessionIDs: [SessionID(rawValue: "z"), SessionID(rawValue: "a")], revision: 7)
@@ -52,5 +72,26 @@ import HydrangeaCore
             #expect(try decoder.decode(
                 TransferSourceReleaseOutcome.self, from: Data(json.utf8)) == outcome)
         }
+    }
+
+    @Test func offerTraceHeadIsAdditiveAndOmittedWhenNil() throws {
+        let offer = TransferOffer(
+            transferID: "t", record: SessionTransferRecord(
+                sessionID: SessionID(rawValue: "s"), backend: .claudeCode, backendSessionID: nil,
+                title: "Old", branch: "nucleic/old", baseSHA: "base", model: nil, effort: nil,
+                lastSeq: 0, createdAt: now),
+            project: ProjectDescriptor(
+                projectID: ProjectID(rawValue: "p"), name: "p", rootCommitSHA: nil,
+                normalizedRemote: nil, defaultBranch: "main"),
+            transcriptHeaderVersion: 1, availableBaseSHAs: [], knownItems: [])
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
+        let bytes = try encoder.encode(offer)
+        #expect(!String(decoding: bytes, as: UTF8.self).contains("traceHead"))
+        // An offer from a build that predates the field decodes, and re-encodes to the same bytes.
+        let decoded = try decoder.decode(TransferOffer.self, from: bytes)
+        #expect(decoded == offer && decoded.traceHead == nil)
+        #expect(try encoder.encode(decoded) == bytes)
     }
 }

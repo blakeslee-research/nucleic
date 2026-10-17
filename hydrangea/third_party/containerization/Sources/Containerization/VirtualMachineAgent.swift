@@ -87,6 +87,8 @@ public protocol VirtualMachineAgent: Sendable {
     // [Nucleic vendored patch #21] hydrangeaos_gate (guest kernel LSM)
     func setGatePolicy(_ policy: GatePolicy) async throws -> GatePolicyResult
     func gateEvents(onBatch: @Sendable @escaping ([GateEvent]) async -> Void) async throws
+    // [Nucleic vendored patch #22] the whole ordered stream (kernel batches + resolver/binding records)
+    func gateRecords(onRecord: @Sendable @escaping ([GateStreamRecord]) async -> Void) async throws
 
 }
 
@@ -117,6 +119,10 @@ extension VirtualMachineAgent {
 
     public func gateEvents(onBatch: @Sendable @escaping ([GateEvent]) async -> Void) async throws {
         throw ContainerizationError(.unsupported, message: "gateEvents")
+    }
+
+    public func gateRecords(onRecord: @Sendable @escaping ([GateStreamRecord]) async -> Void) async throws {
+        throw ContainerizationError(.unsupported, message: "gateRecords")
     }
 
 }

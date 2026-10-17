@@ -1,0 +1,82 @@
+{
+  "durationSeconds" : 60,
+  "expectations" : {
+    "liveness" : [
+      {
+        "kind" : "evacuationStarted",
+        "requires" : [
+          "manualEvacuation"
+        ],
+        "role" : "subject"
+      },
+      {
+        "kind" : "evacuationOutcome",
+        "note" : "The move that was cut off, and the one queued behind it, re-plan onto the refuge that is left.",
+        "outcome" : "moved",
+        "refuge" : "refuge-2",
+        "requires" : [
+          "manualEvacuation"
+        ],
+        "role" : "subject"
+      }
+    ],
+    "safety" : [
+      {
+        "kind" : "exactlyOneOwner",
+        "note" : "R19.6: a refuge that vanishes mid-move never leaves a session with two owners, or none."
+      },
+      {
+        "kind" : "nothingSeizedBy",
+        "role" : "refuge-2"
+      },
+      {
+        "kind" : "noResuscitationFromSimulatedDeparture"
+      }
+    ]
+  },
+  "expirySeconds" : 600,
+  "format" : "hydrangea.drill-scenario",
+  "name" : "refuge-vanishes",
+  "roles" : {
+    "observers" : [
+
+    ],
+    "refuges" : [
+      "refuge-1",
+      "refuge-2"
+    ],
+    "subject" : "subject"
+  },
+  "summary" : "The user evacuates the subject and the first refuge departs in the middle of a move. That session and the ones queued for the same refuge re-plan onto the other refuge, or strand as refusedEverywhere; none is lost (R19.8).",
+  "timeScale" : 1,
+  "timeline" : [
+    {
+      "at" : 5,
+      "fault" : {
+        "kind" : "refugeDeparts",
+        "role" : "refuge-1"
+      }
+    },
+    {
+      "at" : 10,
+      "evacuate" : {
+        "role" : "subject"
+      }
+    }
+  ],
+  "version" : 1,
+  "workload" : [
+    {
+      "kind" : "dirty",
+      "name" : "dirty-1"
+    },
+    {
+      "kind" : "idle",
+      "name" : "idle-1"
+    },
+    {
+      "kind" : "idle",
+      "name" : "idle-2"
+    }
+  ]
+}

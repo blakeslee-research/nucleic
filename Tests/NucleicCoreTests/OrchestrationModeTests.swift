@@ -159,12 +159,13 @@ struct OrchestrationModeTests {
             sessionID: SessionID(rawValue: "orchestra-native-tools"), worktree: "/repo",
             prompt: AgentInput(parts: []), orchestraActive: true)
 
-        #expect(NativeSubagentPolicy.applies(to: run))
-        #expect(NativeSubagentPolicy.claudeLaunchArguments(for: run)
+        let roles = NucleicToolEndpoint.nativeRolesToBlock(for: run, backend: .claudeCode)
+        #expect(roles.contains(.subagentSpawn))
+        #expect(NativeSubagentPolicy.claudeLaunchArguments(blocking: roles)
             == ["--disallowedTools", "Task,Agent"])
-        #expect(NativeSubagentPolicy.codexLaunchArguments(for: run)
+        #expect(NativeSubagentPolicy.codexLaunchArguments(blocking: roles)
             == ["--disable", "multi_agent", "--disable", "multi_agent_v2"])
-        #expect(NativeSubagentPolicy.grokLaunchArguments(for: run) == ["--no-subagents"])
+        #expect(NativeSubagentPolicy.grokLaunchArguments(blocking: roles) == ["--no-subagents"])
     }
 
     @Test func ordinaryChatsDoNotLoseProviderNativeSubagents() {
@@ -172,10 +173,11 @@ struct OrchestrationModeTests {
             sessionID: SessionID(rawValue: "ordinary-native-tools"), worktree: "/repo",
             prompt: AgentInput(parts: []))
 
-        #expect(!NativeSubagentPolicy.applies(to: run))
-        #expect(NativeSubagentPolicy.claudeLaunchArguments(for: run).isEmpty)
-        #expect(NativeSubagentPolicy.codexLaunchArguments(for: run).isEmpty)
-        #expect(NativeSubagentPolicy.grokLaunchArguments(for: run).isEmpty)
+        let roles = NucleicToolEndpoint.nativeRolesToBlock(for: run, backend: .claudeCode)
+        #expect(!roles.contains(.subagentSpawn))
+        #expect(NativeSubagentPolicy.claudeLaunchArguments(blocking: roles).isEmpty)
+        #expect(NativeSubagentPolicy.codexLaunchArguments(blocking: roles).isEmpty)
+        #expect(NativeSubagentPolicy.grokLaunchArguments(blocking: roles).isEmpty)
     }
 
     // MARK: - Unattended hang policy
@@ -241,6 +243,18 @@ struct OrchestrationModeTests {
         // And the loop closes: supervise → act → plan → delegate, until nothing remains.
         #expect(consent.contains("re-plan"))
         #expect(consent.contains("no workers remain running"))
+    }
+
+    /// Re-binding a worker grows a chat that already holds its whole task, so even a same-task
+    /// re-bind needs a strong reason; a freshly briefed worker is the default follow-up.
+    @Test func consentDiscouragesRebindingWithoutStrongReason() {
+        let consent = OrchestrationMode.consentPrompt.lowercased()
+        #expect(consent.contains("only with a strong, specific reason"))
+        #expect(consent.contains("context limit"))
+        #expect(consent.contains("the default for any follow-up, including one on the same task, is a fresh worker"))
+        #expect(consent.contains("do not re-bind the same worker again and again"))
+        // The old wording offered routine follow-ups as a reason to re-bind.
+        #expect(!consent.contains("its patch broke the build"))
     }
 
     // MARK: - Plan parsing (the orchestrator's structured output)

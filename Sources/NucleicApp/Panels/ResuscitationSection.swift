@@ -220,6 +220,10 @@ struct ResuscitationSection: View {
         case .needsDirectLink:
             return "The Copies for that session are on a Mac this one can only reach over a "
                 + "direct link. Connect them, then try again."
+        case .ownershipChanged:
+            return "\(owner) no longer owns that session, so it was left alone."
+        case .invalidCandidate:
+            return "That session can't be resuscitated automatically."
         case nil:
             return "Couldn't resuscitate the session: \(error.localizedDescription)"
         }

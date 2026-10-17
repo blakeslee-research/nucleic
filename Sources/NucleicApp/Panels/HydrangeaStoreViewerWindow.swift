@@ -723,6 +723,7 @@ struct HydrangeaViewerView: View {
             case .history: "Git history"
             case .nativeTranscript: "Agent transcripts"
             case .lock: "Lock ledger"
+            case .trace: "Agent trace"
             }
         }
     }

@@ -39,8 +39,9 @@ func run() async throws {
         workdir: "/tmp",
         env: [:],
         idleTimeout: 300,
-        claudeHomeStaging: "/tmp",
-        claudeHomeWritable: "/tmp")
+        agentHomeStaging: "/tmp",
+        agentHomeWritable: "/tmp",
+        role: .sessionContainer)
 
     log("[1/3] ContainerEngine.ensureRunning — pull vminitd + pull \(image) + boot …")
     let (name, gateway) = try await engine.ensureRunning(spec)

@@ -67,7 +67,6 @@ struct SessionDetailView: View {
     /// while the message field and its controls remain pinned on-screen.
     @State private var composerChromeHeight: CGFloat = 128
     @State private var renaming = false
-    @State private var renameDraft = ""
     /// Orchestra workers are hidden sessions, so their persisted lock lifecycle is polled into the
     /// parent composer. This survives the lock reconciler folding the queue entry onto the
     /// supervisor (the holder of record), which otherwise makes a worker's waiting popup vanish.
@@ -757,10 +756,14 @@ struct SessionDetailView: View {
         .sheet(item: $sessionReport) { attachment in
             SessionReportSheet(diagnostics: attachment.diagnostics)
         }
-        .alert("Rename chat", isPresented: $renaming) {
-            TextField("Name", text: $renameDraft)
-            Button("Cancel", role: .cancel) {}
-            Button("Rename") { Task { await store.renameOpenSession(to: renameDraft) } }
+        .sheet(isPresented: $renaming) {
+            RenameChatSheet(
+                initialTitle: session?.title ?? "",
+                onRename: { title in
+                    Task { await store.renameOpenSession(to: title) }
+                    renaming = false
+                },
+                onCancel: { renaming = false })
         }
         .confirmationDialog(
             "Revert to this message?",
@@ -1836,7 +1839,6 @@ struct SessionDetailView: View {
             Spacer()
             if !isWorkerChat {
                 Button {
-                    renameDraft = session?.title ?? ""
                     renaming = true
                 } label: {
                     Image(systemName: "pencil")
@@ -1872,11 +1874,16 @@ struct SessionDetailView: View {
 
     /// The chat that spawned this one, when the open session is an Orchestra worker
     /// (`spawnedBySessionID`). Nil for a user-started chat — which is what hides the back button
-    /// and the badge everywhere else. Worker lineage isn't carried on the wire, so this only
-    /// ever resolves for a local worker, exactly the one you can navigate to.
+    /// and the badge everywhere else. A worker always runs on its supervisor's Mac, so the parent
+    /// is looked up on the open chat's own host — the same path for a local or a peer's worker.
     private var spawningParent: SessionSummary? {
         guard let parent = session?.spawnedBySessionID else { return nil }
-        return store.summaries.first { $0.id == parent }
+        let local = store.projectionLocalHostID
+        if let row = store.projection.sessionRow(
+            NucleicProjectionSessionKey(hostID: store.openHostID ?? local, sessionID: parent)) {
+            return SessionSummary(row: row, localHostID: local)
+        }
+        return store.openHostID == nil ? store.summaries.first { $0.id == parent } : nil
     }
 
     /// Names what this chat is, since a worker session otherwise looks like any other chat while
@@ -3122,8 +3129,8 @@ struct SessionDetailView: View {
     }
 
     /// The wrong-project card for this chat (docs/PROJECT_MISROUTE.md). Unlike the Context Switch
-    /// offer this isn't yielded to a permission request: the run is already halted, so there is no
-    /// competing blocker to defer to — the only thing that hides it is the host pane.
+    /// offer this isn't yielded to a permission request: the run is parked on this card's answer,
+    /// so there is no competing blocker to defer to — the only thing that hides it is the host pane.
     private var visibleProjectMisroute: NucleicProjectMisrouteFacet? {
         guard !isArchived, canAnswerOpenCards else { return nil }
         guard store.openHostID == nil else { return store.openProjection?.projectMisroute }
@@ -5410,10 +5417,10 @@ struct ProjectMisrouteBar: View {
         switch alert.evidence {
         case "promptKnowledge":
             return "This chat is running in \(from), but the prompt names a file "
-                + "known only to \(targetName). The run was stopped before anything was edited."
+                + "known only to \(targetName). The agent is paused until you choose."
         default:
             return "This chat is running in \(from), but the agent went looking "
-                + "in \(targetName). The run was stopped before anything was edited."
+                + "in \(targetName). The agent is paused until you choose."
         }
     }
 
@@ -5438,7 +5445,8 @@ struct ProjectMisrouteBar: View {
                 .foregroundStyle(.secondary)
             HStack {
                 Spacer()
-                Button("Dismiss", action: onStay)
+                // Same answer as the offered card's: the chat is picked back up where it stopped.
+                Button("Stay here", action: onStay)
                     .buttonStyle(.bordered)
                     .controlSize(.small)
             }

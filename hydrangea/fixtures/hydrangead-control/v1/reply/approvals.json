@@ -1,0 +1,1 @@
+{"body":{"approvals":[{"createdAt":813000000,"id":"approval-1","input":{"command":"make test"},"risk":"execute","sessionID":"6F0D1C2B-0000-4000-8000-0000000000D1","suggested":{"reason":"network","type":"deny"},"title":"Run: make test","toolCallID":"call-1","toolName":"Bash"}]},"id":6,"t":"approvals"}

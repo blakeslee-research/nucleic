@@ -1,5 +1,4 @@
 import Foundation
-import IOKit.ps
 import NucleicCore
 import HydrangeaProtocol
 
@@ -1011,35 +1010,17 @@ enum IntelligenceAvailability {
     }
 }
 
-/// The Mac's power state, read live from IOKit, for the Energy Aware intelligence mode:
-/// it picks the on-device model on AC wall power and Private Cloud Compute on battery.
+/// The Mac's power state, for the Energy Aware intelligence mode: it picks the on-device model on
+/// AC wall power and Private Cloud Compute on battery. Read from the host condition the Hydrangea
+/// node reports (`HydrangeaLocalHostCondition`), so the app has one reader of the battery.
 enum PowerSource {
-    /// Every power-source description in a fresh IOKit snapshot. These are "Get" lookups
-    /// (unowned), so they take the unretained value; the snapshot/list are "Copy" (owned).
-    private static func descriptions() -> [[String: Any]] {
-        guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue() else { return [] }
-        let list = IOPSCopyPowerSourcesList(snapshot).takeRetainedValue() as [CFTypeRef]
-        return list.compactMap {
-            IOPSGetPowerSourceDescription(snapshot, $0)?.takeUnretainedValue() as? [String: Any]
-        }
-    }
-
-    /// The internal battery's description, if this Mac has one.
-    private static var internalBattery: [String: Any]? {
-        descriptions().first { $0[kIOPSTypeKey] as? String == kIOPSInternalBatteryType }
-    }
-
     /// True when this Mac has an internal battery — i.e. it's a laptop. Desktops have none,
     /// which is how the Energy Aware mode is gated off for them.
-    static var hasBattery: Bool { internalBattery != nil }
+    static var hasBattery: Bool { HydrangeaLocalHostCondition.shared.hasBattery }
 
-    /// True when running on AC wall power (charger plugged in). Read from the battery's own
-    /// power-source state (`AC Power` vs `Battery Power`), which flips live as the charger is
+    /// True when running on AC wall power (charger plugged in); flips live as the charger is
     /// plugged/unplugged. Desktops, with no battery, always report AC.
-    static var onACPower: Bool {
-        guard let battery = internalBattery else { return true }
-        return battery[kIOPSPowerSourceStateKey] as? String == kIOPSACPowerValue
-    }
+    static var onACPower: Bool { HydrangeaLocalHostCondition.shared.onACPower }
 }
 
 /// A coarse read of whether this Mac can comfortably run the on-device model on EVERY

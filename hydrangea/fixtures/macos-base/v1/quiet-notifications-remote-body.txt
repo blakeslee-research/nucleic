@@ -1,0 +1,1 @@
+printf %s 'QUJD' | /usr/bin/base64 --decode | /bin/bash

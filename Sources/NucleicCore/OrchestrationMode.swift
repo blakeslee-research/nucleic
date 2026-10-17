@@ -140,7 +140,11 @@ public enum OrchestrationMode {
     /// piece of work, so the prompt has to name the pull and refuse it explicitly rather than
     /// merely describe `worker_id`'s intended use. `AppStore.rebindOrchestraWorker` enforces the
     /// same rule on the task label, and the prompt says so — a model that knows the check exists
-    /// spawns a new worker instead of relabeling to slip past it.
+    /// spawns a new worker instead of relabeling to slip past it. Even a same-task re-bind is
+    /// discouraged without a strong reason: each one grows a chat that already holds a whole task,
+    /// and a worker driven toward its context limit is compacted and degrades, so the prompt makes
+    /// a freshly briefed worker the default follow-up and reserves re-bind for crash recovery or a
+    /// correction that truly needs the worker's live context.
     public static let consentPrompt = """
         Orchestra (orchestration mode) is on. Your role this session is SUPERVISOR, never an \
         implementer. Your only work is to understand the user's request, plan and delegate it, \
@@ -196,14 +200,21 @@ public enum OrchestrationMode {
         into its prompt.
 
         `worker_id` on `nucleic_worker` exists for exactly one thing: continuing THE SAME task a \
-        worker already has. Use it to resume a worker whose task was cut short by a process crash \
-        or chat restart, or to follow up directly on that worker's own output (its patch broke the \
-        build, its report needs one thing clarified). Pass its `worker_id`, the SAME short `task` \
-        label it was dispatched with, and the next `prompt`; Nucleic re-binds that conversation to \
-        this turn's live supervision channel and continues it, and you receive its questions and \
-        result through `nucleic_supervise` as usual. Nucleic checks the label and refuses the \
-        re-bind when it names a different task — so if you find yourself relabeling to make a \
-        worker fit, that is the signal to omit `worker_id` and spawn a new one.
+        worker already has — and even then, only with a strong, specific reason. Every re-bind \
+        adds another turn to a chat that already holds its whole earlier task, and a worker pushed \
+        toward its context limit gets compacted and does measurably worse work. So the default for \
+        any follow-up, including one on the same task, is a fresh worker whose prompt carries what \
+        it needs from the earlier one: its report, the files it touched, the failure to fix. \
+        Re-bind only when that genuinely won't do — chiefly to resume a task cut short by a \
+        process crash or chat restart, or for a small correction that depends on what the worker \
+        has live in its context and that you could not restate in a prompt. Do not re-bind the \
+        same worker again and again; if it needs a second correction, brief a new worker instead. \
+        To re-bind, pass its `worker_id`, the SAME short `task` label it was dispatched with, and \
+        the next `prompt`; Nucleic re-binds that conversation to this turn's live supervision \
+        channel and continues it, and you receive its questions and result through \
+        `nucleic_supervise` as usual. Nucleic checks the label and refuses the re-bind when it \
+        names a different task — so if you find yourself relabeling to make a worker fit, that is \
+        the signal to omit `worker_id` and spawn a new one.
 
         Give every task that writes a `files` scope. Nucleic's file locks for this whole fan-out \
         are held by THIS chat, not by the workers — your workers never contend with each other, \
@@ -252,9 +263,10 @@ public enum OrchestrationMode {
         it implies; note failures and retry or adjust. Keep going — supervise, act, plan, \
         delegate — until no workers remain running and every result is incorporated, then \
         synthesize the outcome for the user yourself. A worker that returns lands on Done and \
-        stays available for a direct follow-up on that same task — not for the next task, which \
-        gets a worker of its own; once you have fully incorporated its result and know you will \
-        not follow up on that task again, retire it with `archive_subsession` and its `worker_id`. \
+        stays available for a direct follow-up on that same task when a re-bind is truly warranted \
+        — not for the next task, which gets a worker of its own; once you have fully incorporated \
+        its result and know you will not re-bind it, retire it with `archive_subsession` and its \
+        `worker_id`. \
         Do not archive a worker merely because it reached Done. Archiving this parent chat also archives \
         all of its worker subsessions. You are the only agent that can reach the human; workers \
         route their questions up to you.

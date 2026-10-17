@@ -1,0 +1,451 @@
+import Foundation
+import HydrangeaConvergence
+import HydrangeaCore
+import HydrangeaMesh
+import HydrangeaProtocol
+
+/// A standby lane adopted as a resuscitated session's worktree (B6's `.lane` code source).
+public struct HydrangeaLaneRestore: Sendable {
+    public var restored: HydrangeaRestore.RestoredSession
+    /// The native resume file placed from the lane's verified copy; nil when it is not, and the
+    /// caller restores it from shards.
+    public var nativeTranscript: URL?
+    /// The step the lane was rolled back to; nil when it kept its tip (a turn boundary).
+    public var rolledBackToStep: Int?
+    /// The backend checkpoint the lane was rolled back to (B7): what a re-run of the interrupted
+    /// step resumes from. Nil when the lane kept its tip or its cut carried no checkpoint.
+    public var checkpoint: AgentStepCheckpoint?
+
+    public init(
+        restored: HydrangeaRestore.RestoredSession, nativeTranscript: URL? = nil,
+        rolledBackToStep: Int? = nil, checkpoint: AgentStepCheckpoint? = nil
+    ) {
+        self.restored = restored
+        self.nativeTranscript = nativeTranscript
+        self.rolledBackToStep = rolledBackToStep
+        self.checkpoint = checkpoint
+    }
+
+    init(_ adopted: HydrangeaLaneAdoption.Adopted) {
+        self.init(
+            restored: HydrangeaRestore.RestoredSession(
+                branch: adopted.branch, branchTipSHA: adopted.base, baseSHA: nil,
+                worktreePath: adopted.worktree.path,
+                // The index is not streamed (B5 §3.2): everything arrives unstaged.
+                indexUnavailable: true),
+            nativeTranscript: adopted.nativeTranscript,
+            rolledBackToStep: adopted.rolledBack ? adopted.cut?.stepIndex : nil,
+            checkpoint: adopted.rolledBack ? adopted.cut?.checkpoint : nil)
+    }
+}
+
+/// The node facade's live lanes (hydrangea/docs/HYDRANGEA_CONVERGENCE_B5_PLAN.md, waves 2–3):
+/// `HydrangeaNodeLanes` wired to the node's key custody, client runtime, transcript source,
+/// mirror store and configuration.
+public extension HydrangeaNode {
+    /// A durable step (or, with no checkpoint and no cut, a turn boundary) on a session this host
+    /// owns: its lane's pending changes go out, then a step fence to every follower (B5 §3.5).
+    func noteStepCheckpoint(
+        _ sessionID: SessionID, stepIndex: Int?, transcriptSeq: UInt64? = nil,
+        checkpoint: AgentStepCheckpoint? = nil, nativeCut: NativeCut? = nil
+    ) async {
+        await laneService?.noteStepCheckpoint(
+            sessionID, stepIndex: stepIndex, transcriptSeq: transcriptSeq,
+            checkpoint: checkpoint, nativeCut: nativeCut)
+    }
+
+    /// The B4/B6 promotion hook (B5 §3.6): adopts this host's standby lane of `sessionID` as the
+    /// session's worktree at `worktree`, in place of a shard restore. Call it from the
+    /// resuscitation's worktree restore, before `rebuildDurabilitySession`; nil means there is no
+    /// usable lane (none held, another generation, a partial path, a base not here, a lane mid
+    /// reset), and the caller restores from shards as before.
+    ///
+    /// The lane is frozen first, so nothing applies to it afterwards. It is rolled back to its
+    /// accepted checkpoint when that cut carries a backend checkpoint (a Codex step) and
+    /// `rollBackToCheckpoint`; otherwise it keeps its tip (the turn boundary). The session's
+    /// branch is attached at the lane's base, a diverged tip parked as phase 1 parks one.
+    func promoteSessionLane(
+        _ sessionID: SessionID, projectRoot: URL, worktree: URL, branch: String? = nil,
+        ownerGeneration: UInt64? = nil, rollBackToCheckpoint: Bool = true,
+        nativePlacement: URL? = nil
+    ) async -> HydrangeaRestoreOutcome? {
+        await promoteSessionLaneRestore(
+            sessionID, projectRoot: projectRoot, worktree: worktree, branch: branch,
+            ownerGeneration: ownerGeneration, rollBackToCheckpoint: rollBackToCheckpoint,
+            nativePlacement: nativePlacement
+        ).map { .restored($0.restored) }
+    }
+
+    /// `promoteSessionLane` with what the resuscitator's `.lane` code source needs besides the
+    /// worktree (B6): the native resume file the adoption placed at `nativePlacement`, cut at the
+    /// cut and verified (nil when the caller must restore it from shards), and the step it rolled
+    /// back to (nil: the tip).
+    func promoteSessionLaneRestore(
+        _ sessionID: SessionID, projectRoot: URL, worktree: URL, branch: String? = nil,
+        ownerGeneration: UInt64? = nil, rollBackToCheckpoint: Bool = true,
+        nativePlacement: URL? = nil
+    ) async -> HydrangeaLaneRestore? {
+        guard let service = ensureLaneService() else { return nil }
+        let result = await service.promote(
+            sessionID, ownerGeneration: ownerGeneration, repoPath: projectRoot.path,
+            destination: worktree, branch: branch, rollBackToCheckpoint: rollBackToCheckpoint,
+            nativePlacement: nativePlacement)
+        guard case .success(let promotion) = result else { return nil }
+        return HydrangeaLaneRestore(promotion.adopted)
+    }
+
+    /// Ends a promotion `promoteSessionLane` started: `committed` once the session activated
+    /// here, or false to put the lane back exactly as it was and follow it again. A promotion
+    /// never finished is committed by the next pass that sees the session owned here, or dropped
+    /// (and the lane rebuilt by a reset) once its adopted worktree is gone.
+    func finishSessionLanePromotion(_ sessionID: SessionID, committed: Bool) async {
+        await laneService?.finishPromotion(sessionID, committed: committed)
+    }
+
+    // MARK: Parked edits (B5 L1 operator surface; B5 plan §10)
+
+    /// Every edit this host is withholding from its root lanes because another holder has the
+    /// path's implicit lock, newest parking first. Empty when implicit locks are off.
+    func parkedEdits() async -> [HydrangeaParkedEdit] {
+        guard let service = laneService else { return [] }
+        var result: [HydrangeaParkedEdit] = []
+        for (namespace, states) in await service.parkedEditStates() {
+            for state in states {
+                result.append(HydrangeaParkedEdit(
+                    namespace: namespace, path: state.path, since: state.since,
+                    lastAsked: state.lastAsked, holder: state.holder,
+                    copies: parkedAsideCopies(namespace: namespace, path: state.path)))
+            }
+        }
+        return result.sorted {
+            $0.since != $1.since ? $0.since > $1.since
+                : ($0.namespace.uuidString, $0.path) < ($1.namespace.uuidString, $1.path)
+        }
+    }
+
+    /// Asks the lock authority for a namespace's parked paths now instead of at the next 2 s
+    /// tick; the ones granted stream at once. False when the node serves no locks for it.
+    @discardableResult
+    func retryParkedEdits(namespace: UUID) async -> Bool {
+        await laneService?.retryParkedEdits(namespace) ?? false
+    }
+
+    /// Drops one parked edit: the local file is put back to the lane's version, the aside copies
+    /// are removed and the path stops being parked. This is the only verb that loses user work
+    /// (the app confirms it). Nothing changes unless the lane's version could be rebuilt.
+    @discardableResult
+    func discardParkedEdit(namespace: UUID, path: String) async -> HydrangeaParkedEditDiscard {
+        switch await laneService?.discardParkedEdit(namespace, path: path) {
+        case .discarded?: return .discarded
+        case .laneVersionUnavailable?: return .laneVersionUnavailable
+        case .notParked?, nil: return .notParked
+        }
+    }
+
+    /// Where `ImplicitPathLocks.park` sets a namespace's edits aside.
+    internal func parkedAsideRoot(namespace: UUID) -> URL {
+        configuration.durabilityStoreRoot
+            .appendingPathComponent("convergence", isDirectory: true)
+            .appendingPathComponent("parked", isDirectory: true)
+            .appendingPathComponent(namespace.uuidString, isDirectory: true)
+    }
+
+    /// How many aside copies of `path` are kept (one per time it was parked).
+    internal func parkedAsideCopies(namespace: UUID, path: String) -> Int {
+        Self.asideCopies(root: parkedAsideRoot(namespace: namespace), path: path).count
+    }
+
+    /// The `<stamp>/<path>` copies under `root`.
+    internal static func asideCopies(root: URL, path: String) -> [URL] {
+        let fm = FileManager.default
+        guard let stamps = try? fm.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: nil)
+        else { return [] }
+        return stamps.map { $0.appendingPathComponent(path) }
+            .filter { fm.fileExists(atPath: $0.path) }
+    }
+
+    /// Removes the aside copies of `paths`, and the stamp directories that held only them.
+    internal static func removeAsideCopies(root: URL, paths: Set<String>) {
+        let fm = FileManager.default
+        for path in paths {
+            for copy in asideCopies(root: root, path: path) {
+                try? fm.removeItem(at: copy)
+                // Empty folders up to (not including) the namespace root.
+                var parent = copy.deletingLastPathComponent()
+                while parent.path.count > root.path.count,
+                    (try? fm.contentsOfDirectory(atPath: parent.path))?.isEmpty == true
+                {
+                    try? fm.removeItem(at: parent)
+                    parent = parent.deletingLastPathComponent()
+                }
+            }
+        }
+    }
+}
+
+/// One edit this host is withholding from its root lane until it holds the path's implicit lock.
+public struct HydrangeaParkedEdit: Sendable, Equatable {
+    /// The project's Hydrangea namespace.
+    public var namespace: UUID
+    /// The path relative to the project root.
+    public var path: String
+    /// When the path was first parked; kept across retries.
+    public var since: Date
+    /// When the lock was last asked for.
+    public var lastAsked: Date
+    /// The device or session that held the lock when it was last denied; nil when not named.
+    public var holder: String?
+    /// How many aside copies are kept.
+    public var copies: Int
+
+    public init(
+        namespace: UUID, path: String, since: Date, lastAsked: Date, holder: String? = nil,
+        copies: Int = 1
+    ) {
+        self.namespace = namespace
+        self.path = path
+        self.since = since
+        self.lastAsked = lastAsked
+        self.holder = holder
+        self.copies = copies
+    }
+}
+
+/// What `HydrangeaNode.discardParkedEdit` did.
+public enum HydrangeaParkedEditDiscard: Sendable, Equatable {
+    /// The checkout has the lane's version again and the aside copies are gone.
+    case discarded
+    /// The path was no longer parked (its lock was granted, or it was discarded already).
+    case notParked
+    /// The lane's version could not be rebuilt, so nothing was changed and the edit stays parked.
+    case laneVersionUnavailable
+}
+
+extension HydrangeaNode {
+    /// Whether this node serves and follows lanes: it does whenever the host supplied a
+    /// convergence delegate. It is the `canFollowLanes` the node's Welcome advertises.
+    var servesLanes: Bool { delegates.convergence != nil }
+
+    func startLanes() async {
+        guard let service = ensureLaneService() else { return }
+        await service.start()
+    }
+
+    @discardableResult
+    func ensureLaneService() -> HydrangeaNodeLanes? {
+        if let laneService { return laneService }
+        guard let delegate = delegates.convergence else { return nil }
+        let service = HydrangeaNodeLanes(environment: makeLanesEnvironment(delegate))
+        laneService = service
+        return service
+    }
+
+    /// Events were appended to `id`'s transcript and fanned out to clients (the server bridge's
+    /// broadcast path). Never awaits: a session no standby streams costs one set lookup.
+    nonisolated func noteLaneTranscriptActivity(_ id: SessionID) {
+        laneTranscriptTap.note(id)
+    }
+
+    /// `ClientMsg.laneFollow`, from the server bridge.
+    func serveLaneFollow(
+        _ request: LaneFollowRequest, from peer: SyncLanePeer,
+        sink: @escaping @Sendable (LaneFrame) async -> Bool
+    ) async {
+        guard let service = ensureLaneService() else {
+            if !request.stop {
+                _ = await sink(LaneFrame(
+                    subject: request.subject, epoch: 0, frameSeq: 0,
+                    end: LaneEnd(reason: .notDesignated)))
+            }
+            return
+        }
+        await service.serve(request, from: peer, sink: sink)
+    }
+
+    /// `ClientMsg.laneAck`, from the server bridge.
+    func receiveLaneAck(_ ack: LaneAck, from peer: SyncLanePeer) async {
+        await laneService?.receiveAck(ack, from: peer)
+    }
+
+    /// Installs the lane frame handler on the committed client runtime once per client
+    /// generation, so a reconnect never stacks a second one. Returns the generation installed.
+    func installLaneFrameHandler(ifNot installed: UInt64?) async -> UInt64? {
+        guard let client = committedClient else { return nil }
+        guard client.generationID != installed else { return installed }
+        await client.runtime.setLaneFrameHandler { [weak self] frame, deviceID in
+            await self?.laneService?.receive(frame, from: deviceID)
+        }
+        return client.generationID
+    }
+
+    func sendLaneFollow(_ request: LaneFollowRequest, to deviceID: String) async -> Bool {
+        guard let client = committedClient else { return false }
+        return await client.runtime.sendLaneFollow(request, to: deviceID)
+    }
+
+    func sendLaneAck(_ ack: LaneAck, to deviceID: String) async -> Bool {
+        guard let client = committedClient else { return false }
+        return await client.runtime.sendLaneAck(ack, to: deviceID)
+    }
+
+    /// Tells this generation's mirror policy which sessions the lane stream writes.
+    func setLaneStreamedSessions(_ sessions: Set<SessionID>) async {
+        await currentCommittedClient()?.mirrorPolicy?.excluding(streamed: sessions)
+    }
+
+    private func makeLanesEnvironment(
+        _ delegate: any HydrangeaConvergenceHostDelegate
+    ) -> HydrangeaNodeLanesEnvironment {
+        let runtimeBox = durabilityRuntimeBox
+        let clock = serverDependencies.clock
+        let owner = serverDependencies.ownerDeviceIDProvider
+        let bridge = serverDependencies.hostBridge
+        let mirrorStore = serverDependencies.clientDependencies.mirrorStore
+        let log = diagnosticsLog
+        var environment = HydrangeaNodeLanesEnvironment(
+            clock: clock,
+            delegate: delegate,
+            localDeviceID: { owner.value() },
+            standbyDeviceID: { [weak self] in await self?.configuration.standbyDeviceID },
+            laneKey: { projectUUID, generation in
+                // The owner seals under its newest held generation; a follower opens each frame
+                // under the generation it names, when it holds that key.
+                await runtimeBox.withRuntime { runtime -> HydrangeaLaneKey? in
+                    guard let custody = await runtime.hydrangeaService?.custody else { return nil }
+                    let wanted = generation ?? ((try? custody.heldKeySlots()) ?? [])
+                        .filter { $0.projectUUID == projectUUID }.map(\.generation).max() ?? 1
+                    guard let key = custody.key(for: projectUUID, generation: wanted) else {
+                        return nil
+                    }
+                    return HydrangeaLaneKey(projectKey: key, generation: wanted)
+                } ?? nil
+            },
+            root: configuration.durabilityStoreRoot.appendingPathComponent(
+                "convergence", isDirectory: true),
+            connectedPeerIDs: { [weak self] in await self?.connectedPeerIDs() ?? [] },
+            sendFollow: { [weak self] request, deviceID in
+                await self?.sendLaneFollow(request, to: deviceID) ?? false
+            },
+            sendAck: { [weak self] ack, deviceID in
+                await self?.sendLaneAck(ack, to: deviceID) ?? false
+            },
+            installFrameHandler: { [weak self] installed in
+                await self?.installLaneFrameHandler(ifNot: installed)
+            },
+            log: { line in
+                log.append(subsystem: .durability, message: line, at: clock.now())
+                await delegate.convergenceDidLog(line)
+            })
+        environment.transcriptTap = laneTranscriptTap
+        environment.transcriptEvents = { id, afterSeq in
+            guard let served = await bridge.transcriptEvents(id, afterSeq: afterSeq) else {
+                return nil
+            }
+            return (served.revertEpoch, served.events)
+        }
+        if let mirrorStore {
+            environment.mirror = HydrangeaLaneMirrorPort(
+                held: { id in
+                    guard await mirrorStore.has(id) else { return nil }
+                    return (await mirrorStore.heldSeq(id), await mirrorStore.heldEpoch(id))
+                },
+                append: { id, events in try? await mirrorStore.append(id, events: events) },
+                truncate: { id, through, epoch in
+                    try? await mirrorStore.truncate(id, throughSeq: through, revertEpoch: epoch)
+                })
+        }
+        environment.setStreamedSessions = { [weak self] sessions in
+            await self?.setLaneStreamedSessions(sessions)
+        }
+        environment.readinessChanged = { [weak self] in
+            await self?.convergenceService?.refreshStandby()
+        }
+        // A root lane's files move phase 1's applied marker (B5 root lanes).
+        environment.rootLaneApplied = { [weak self] writer, repoPath, floor, touched in
+            await self?.ensureConvergenceService()?.recordRootLaneApplied(
+                writer: writer, repoPath: repoPath, floor: floor, touched: touched)
+        }
+        environment.latestRootPin = { [weak self] namespace, writer in
+            await self?.convergenceService?.latestRootPin(namespace, writer: writer)
+        }
+        environment.implicitLocks = { [weak self] namespace in
+            await self?.makeImplicitLocks(namespace)
+        }
+        // B5 lane tail: the owner streams its open trace tail to a session's standby, which joins
+        // it to the sealed segments it holds; recorded events open a tap window like an append.
+        let trace = self.trace
+        environment.traceTail = { id in await trace.laneTail(sessionID: id) }
+        environment.followedTraceTail = { tail, projectUUID in
+            await trace.receiveFollowedTail(tail, projectUUID: projectUUID)
+        }
+        trace.recordedHook.set { [tap = laneTranscriptTap] id in tap.note(id) }
+        return environment
+    }
+
+    /// Phase 4's implicit device-user locks for a project's root (B5 L1), over the project's lock
+    /// domain. Nil, so that every edit streams as before, unless the host switched them on, this
+    /// host has an identity, and the host knows the project. A project whose locks the ledger does
+    /// not replicate holds on this host's engine only.
+    /// Edits are written to the lock domain of the project's default branch: the root checkout
+    /// is the base of every session's worktree, and that branch is the domain of the sessions
+    /// that edit the same files.
+    func makeImplicitLocks(_ namespace: UUID) async -> ImplicitPathLocks? {
+        guard let delegate = delegates.convergence, await delegate.implicitPathLocks(),
+            let device = serverDependencies.ownerDeviceIDProvider.value()
+        else { return nil }
+        guard let project = await delegates.durability.lockContexts().compactMap(\.project)
+            .first(where: { $0.uuid == namespace })
+        else { return nil }
+        let domain = LockDomain(project.defaultBranch)
+        let port = HydrangeaNodeImplicitLockPort(
+            deviceID: device, projectUUID: namespace, domain: domain,
+            engine: serverDependencies.lockEngine,
+            remoteAuthority: { [weak self] in
+                await self?.lockAuthority?.remoteAuthority(projectUUID: namespace)
+            },
+            wireAcquire: { [weak self] holder, path, authority, onQueued in
+                guard let client = await self?.committedClient else { return nil }
+                return await client.runtime.hydrangeaLockAcquire(
+                    projectUUID: namespace, domainRef: domain.ref, sessionID: holder,
+                    paths: [path], from: authority, onQueued: onQueued)
+            },
+            wireRelease: { [weak self] holder, authority in
+                guard let client = await self?.committedClient else { return false }
+                return await client.runtime.hydrangeaLockRelease(
+                    projectUUID: namespace, domainRef: domain.ref, sessionID: holder,
+                    paths: nil, requiredHeads: [], from: authority)
+            })
+        let clock = serverDependencies.clock
+        let parkedRoot = configuration.durabilityStoreRoot
+            .appendingPathComponent("convergence", isDirectory: true)
+            .appendingPathComponent("parked", isDirectory: true)
+            .appendingPathComponent(namespace.uuidString, isDirectory: true)
+        let rootPath = project.rootPath
+        let log = diagnosticsLog
+        return ImplicitPathLocks(
+            port: port, now: { clock.now() },
+            park: { paths in
+                // "Captured and parked": the local version is copied beside the convergence state,
+                // and the path stays out of the lane until its lock is granted.
+                let stamp = Int(clock.now().timeIntervalSince1970 * 1000)
+                for path in paths.sorted() {
+                    let source = URL(fileURLWithPath: rootPath).appendingPathComponent(path)
+                    let target = parkedRoot.appendingPathComponent("\(stamp)", isDirectory: true)
+                        .appendingPathComponent(path)
+                    try? FileManager.default.createDirectory(
+                        at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try? FileManager.default.copyItem(at: source, to: target)
+                }
+                log.append(
+                    subsystem: .durability,
+                    message: "convergence: parked \(paths.count) edit(s) waiting on another holder's lock",
+                    at: clock.now())
+            },
+            unpark: { paths in
+                // Granted (the edit streams) or discarded: the aside copies no longer stand for
+                // a waiting edit.
+                HydrangeaNode.removeAsideCopies(root: parkedRoot, paths: paths)
+            })
+    }
+}

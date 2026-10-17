@@ -464,6 +464,26 @@ archived exclusion, unreachable-peer rollup + restore).
 > source-driven 2PC above unchanged and needs no fence. Not started. Until R11 lands, this
 > section describes the shipping behaviour.
 
+> **Step-boundary handoff (2026-10-13, platform plan B2).** A move can now be a *step handoff*
+> (`TransferRequest.stepHandoff`, the default for every evacuation): a session in the middle of a
+> turn moves at its next durable step instead of being rejected as `notQuiescent`. The 2PC is the
+> one above with three additions. The lease request carries the flag, and `TransferClassifier`
+> lifts `notQuiescent` only when the host also reports that the session's backend supports step
+> boundaries (`TransferSourceEligibilityFacts.supportsStepBoundaries` / `stepHandoffRequested`).
+> With the lease held, the node's step-handoff hook asks the host to pause the agent
+> (`HydrangeaStepHandoffDelegate.pauseForHandoff`, `AgentBackend.pauseAtNextStep`). The host
+> commits the worktree the pause left, stamps the checkpoint with the turn index and the approvals
+> still pending, and for Codex adds the rollout cut to `byteLength` as the opaque
+> `codex-step-rollout` payload. The `AgentStepCheckpoint` rides on `TransferOffer.stepCheckpoint`.
+> After a live commit activates the arrival, the node hands the checkpoint to the destination host
+> (`continueAfterHandoff`), which continues the same turn with `resume(at:spec:)` and shows the
+> carried approvals again instead of asking them afresh. If the backend refuses the checkpoint,
+> the session arrives waiting for the user, and the chat and activity feed say why. A move that
+> fails before the tombstone continues the turn on the source. An arrival the user activates by
+> hand after its source went quiet is never continued. A plain move of a mid-turn session still
+> rejects. The handoff ships behind the backends' default-off `stepBoundaries` flags until the
+> real-CLI end-to-end.
+
 **Arrived-from provenance (done + tested):** the mirror of moved-to, on the destination. GRDB **v24**
 adds `arrived_from_device_id` / `arrived_at` to `session`; the importer stamps them at staging (source
 = the inbound offer's device id); `Session` carries the fields. Wire: additive

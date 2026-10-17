@@ -496,6 +496,20 @@ public final class HydrashellEventLog {
     /// invalidate the local panel.
     @ObservationIgnored private var observers: [SessionID: [UUID: @MainActor (Change) -> Void]] = [:]
 
+    /// Hears every shell batch as recorded — the session (or app-scoped origin), the calls in
+    /// emission order, the batch's environment and time — for the Hydrangea node's trace ingest
+    /// (hydrangea/docs/HYDRANGEA_TRACE_C3_PLAN.md §3.7). Called synchronously after the batch lands;
+    /// it must not block. The ring and the durable feed are unchanged by it: `nash_event` keeps its
+    /// writes through the rollback window (§3.8 dual-write).
+    @ObservationIgnored public var shellBatchObserver:
+        (@MainActor (SessionID, [MCPApprovalServer.ShellReportCall], HydrashellEnvironment?, Date) -> Void)?
+
+    /// Where ``hydrate(sessionID:)`` reads previous runs from, when not the durable store the log
+    /// writes to: the Hydrangea node's trace, falling back to that store for a session whose legacy
+    /// rows are not imported yet (hydrangea/docs/HYDRANGEA_TRACE_C3_PLAN.md §3.8 dual-read). Nil
+    /// reads the store, as before. Writes are unaffected: `nash_event` keeps its dual-writes.
+    @ObservationIgnored public var hydrationSource: (any HydrashellEventPersisting)?
+
     public init(
         capacity: Int = 1000, pipelineCapacity: Int = 256,
         store: (any HydrashellEventPersisting)? = nil, retention: HydrashellRetention = HydrashellRetention(),
@@ -618,6 +632,7 @@ public final class HydrashellEventLog {
         }
         if let trimmedFrom { pruneRunningRows(sessionID: sessionID, below: trimmedFrom) }
         notify(sessionID, .upserted(landed))
+        shellBatchObserver?(sessionID, calls, environment, at)
         return landed
     }
 
@@ -825,11 +840,12 @@ public final class HydrashellEventLog {
         hydrated.insert(sessionID)
         // Totals first, and unconditionally: the header counts restored emissions even when the
         // ring is already full of live ones and no row can be loaded.
+        let source = hydrationSource ?? store
         priorTotalsBySession[sessionID] =
-            (try? await store.hydrashellEventTotals(sessionID: sessionID, excludingLaunch: launchID)) ?? [:]
+            (try? await source.hydrashellEventTotals(sessionID: sessionID, excludingLaunch: launchID)) ?? [:]
         let room = capacity - (eventsBySession[sessionID]?.count ?? 0)
         guard room > 0,
-            let records = try? await store.loadHydrashellEvents(
+            let records = try? await source.loadHydrashellEvents(
                 sessionID: sessionID, excludingLaunch: launchID, limit: room),
             !records.isEmpty
         else {

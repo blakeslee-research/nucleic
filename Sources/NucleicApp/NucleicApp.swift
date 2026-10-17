@@ -32,6 +32,9 @@ struct NucleicApp: App {
         // A login-agent launch that finds Nucleic already running must leave before it opens the
         // store a second time (see `BackgroundService`).
         BackgroundService.exitIfDuplicateBackgroundLaunch()
+        // A write to a pipe or socket whose reader is gone must fail with EPIPE, not deliver a
+        // SIGPIPE that kills the app without a crash report (see `BrokenPipeGuard`).
+        BrokenPipeGuard.install()
         // Startup instrumentation (docs/MAIN_THREAD_PERFORMANCE_PLAN.md item 6/9): open the
         // launch → first-interactive-frame signpost as the first code we own (the dyld +
         // runtime slice before init is Instruments' App Launch template's territory). Closed
@@ -98,11 +101,13 @@ struct NucleicApp: App {
             // lifecycle (idle stop, teardown, reconcile) stays consistent. When a shared control
             // container is permanently removed, drop its approval server + control socket so the next
             // session in a freshly-created container binds a clean one.
-            let containerManager = ContainerManager(
-                engine: ContainerEngine(storageRoot: locations.containers),
-                onSharedContainerRemoved: { name in
-                    await approvalServerRegistry.teardown(containerName: name)
-                })
+            // Both managers are built from one workspace host (C1 D5): one live policy, one
+            // delegate (the store binds the VM eviction ranking on it at hydration).
+            let workspaceHost = NucleicWorkspaceHost(onSharedWorkspaceRemoved: { name in
+                await approvalServerRegistry.teardown(containerName: name)
+            })
+            let containerManager = workspaceHost.containerManager(
+                engine: workspaceHost.containerEngine(storageRoot: locations.containers))
             // macOS-guest VM orchestrator (Apple `Virtualization`): one shared instance backs both the
             // `mac_vm_exec` tool (per-session isolated Macs for Xcode/simulator work) and the Virtual
             // Machines settings panel. Dormant unless the macOS-VM service is enabled (docs/MACOS_VM.md).
@@ -129,8 +134,8 @@ struct NucleicApp: App {
                 openURL: { url in
                     Task { @MainActor in NSWorkspace.shared.open(url) }
                 })
-            let macVMManager = MacVMManager(
-                engine: MacVMEngine(storageRoot: locations.virtualMachines))
+            let macVMManager = workspaceHost.macVMManager(
+                engine: workspaceHost.macVMEngine(storageRoot: locations.virtualMachines))
             // Shared conflict coordinator: every backend consults it from the edit gate.
             // MCP tool; the store registers itself as its arbiter at startup (see `.task`).
             let conflictCoordinator = ConflictCoordinator()
@@ -141,6 +146,14 @@ struct NucleicApp: App {
             let githubService = GitHubService()
             let obsidianProjectOverrides = AppStore.ObsidianProjectOverrides()
             let obsidianManager = ObsidianManager(projectOverrides: obsidianProjectOverrides)
+            // The SDK runtime host over these same services, built once on the shared approval-server
+            // registry and handed to the store and to every backend below (platform plan A2).
+            let runtimeHost = AppStore.makeRuntimeHost(
+                containerManager: containerManager,
+                claudeCredentialBroker: claudeCredentialBroker,
+                conflictCoordinator: conflictCoordinator,
+                approvalServers: approvalServerRegistry,
+                macVMManager: macVMManager)
             let store = AppStore(
                 database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
                 storageLocations: locations,
@@ -150,28 +163,40 @@ struct NucleicApp: App {
                 grokCredentialBroker: grokCredentialBroker,
                 macVMManager: macVMManager, conflictCoordinator: conflictCoordinator,
                 githubService: githubService,
-                obsidianManager: obsidianManager, obsidianProjectOverrides: obsidianProjectOverrides
+                obsidianManager: obsidianManager, obsidianProjectOverrides: obsidianProjectOverrides,
+                runtimeHost: runtimeHost
             ) { session in
                 switch session.backend {
-                case .codex:
-                    // Codex app-server backend: interactive approvals over JSON-RPC (ADAPTERS §2).
-                    // Joins the lock/arbitration system via the conflict coordinator (file-change
-                    // approvals acquire locks; the interceptor releases on merge); execs in its
-                    // control container and receives the same platform MCP tools as Claude.
-                    return CodexAppServerBackend(
-                        containerManager: containerManager,
-                        macVMManager: macVMManager,
-                        conflictCoordinator: conflictCoordinator,
-                        approvalServerRegistry: approvalServerRegistry)
-                case .codexExec:
-                    // Unattended Codex (codex exec --json), fail-closed (ADAPTERS §3). Execs in its
-                    // control container on the vsock control-plane path; `--ask-for-approval never`
-                    // means no acquire seam, so it joins the lock system on observe/release only.
-                    return CodexExecBackend(
-                        containerManager: containerManager,
-                        macVMManager: macVMManager,
-                        conflictCoordinator: conflictCoordinator,
-                        approvalServerRegistry: approvalServerRegistry)
+                case .codex, .codexExec:
+                    // Resolved through the backend registry under the Codex plugin (A2 P9a). The
+                    // backends still construct here; a miss falls back to the same constructors.
+                    let codex: NucleicBackendRegistry.Factory = { id in
+                        if id == .codexExec {
+                            // Unattended Codex (codex exec --json), fail-closed (ADAPTERS §3). Execs
+                            // in its control container on the vsock control-plane path;
+                            // `--ask-for-approval never` means no acquire seam, so it joins the lock
+                            // system on observe/release only.
+                            return CodexExecBackend(
+                                containerManager: containerManager,
+                                macVMManager: macVMManager,
+                                conflictCoordinator: conflictCoordinator,
+                                approvalServerRegistry: approvalServerRegistry,
+                                host: runtimeHost)
+                        }
+                        // Codex app-server backend: interactive approvals over JSON-RPC (ADAPTERS
+                        // §2). Joins the lock/arbitration system via the conflict coordinator
+                        // (file-change approvals acquire locks; the interceptor releases on merge);
+                        // execs in its control container and receives the same platform MCP tools
+                        // as Claude.
+                        return CodexAppServerBackend(
+                            containerManager: containerManager,
+                            macVMManager: macVMManager,
+                            conflictCoordinator: conflictCoordinator,
+                            approvalServerRegistry: approvalServerRegistry,
+                            host: runtimeHost)
+                    }
+                    return NucleicBackendRegistry.linked(codex: codex)
+                        .makeBackend(session.backend, fallback: codex)
                 case .claudeCode:
                     // Each chat turn is a single-shot run (stdin closed), with follow-ups
                     // resumed via --resume. This is the only reliable way to use the
@@ -186,17 +211,25 @@ struct NucleicApp: App {
                         approvalServerRegistry: approvalServerRegistry,
                         // A host-run turn authenticates with the login the user signed into through
                         // Nucleic (refreshed on demand), not `claude`'s own credential store.
-                        oauthTokenProvider: { await claudeCredentialBroker.freshAccessToken() })
+                        oauthTokenProvider: { await claudeCredentialBroker.freshAccessToken() },
+                        host: runtimeHost)
                 case .grok:
                     // Grok is a first-class headless provider: `grok -p` with native NDJSON,
                     // native resume, and explicit `--reasoning-effort`. It receives the same
                     // platform MCP tool surface as Claude, advertised through the project
                     // config file `grok` reads at startup (it has no MCP command-line flag).
-                    return GrokBuildBackend(
-                        conflictCoordinator: conflictCoordinator,
-                        containerManager: containerManager,
-                        macVMManager: macVMManager,
-                        approvalServerRegistry: approvalServerRegistry)
+                    // Resolved under the Grok plugin (A2 P9b); a miss falls back to the same
+                    // constructor.
+                    let grok: NucleicBackendRegistry.Factory = { _ in
+                        GrokBuildBackend(
+                            conflictCoordinator: conflictCoordinator,
+                            containerManager: containerManager,
+                            macVMManager: macVMManager,
+                            approvalServerRegistry: approvalServerRegistry,
+                            host: runtimeHost)
+                    }
+                    return NucleicBackendRegistry.linked(grok: grok)
+                        .makeBackend(session.backend, fallback: grok)
                 case .opencode, .openclaw, .hermes, .cursorAgent, .acp:
                     // ACP agents (`opencode acp`, `openclaw acp`, `hermes acp`,
                     // `cursor-agent acp`): standards JSON-RPC over stdio with a native
@@ -206,13 +239,20 @@ struct NucleicApp: App {
                     // The conflict coordinator joins these sessions to the lock system + autoship;
                     // on the vsock control-plane path they exec in their control container with the
                     // interceptor wired. A non-ACP backend here is unreachable (compiler-checked).
-                    let agent = ACPAgent.forBackend(session.backend) ?? .opencode
-                    return ACPBackend(
-                        configuration: .init(agent: agent),
-                        conflictCoordinator: conflictCoordinator,
-                        containerManager: containerManager,
-                        macVMManager: macVMManager,
-                        approvalServerRegistry: approvalServerRegistry)
+                    // Resolved under the ACP plugin (A2 P9c), which serves all five ids; a miss
+                    // falls back to the same constructor.
+                    let acp: NucleicBackendRegistry.Factory = { id in
+                        let agent = ACPAgent.forBackend(id) ?? .opencode
+                        return ACPBackend(
+                            configuration: .init(agent: agent),
+                            conflictCoordinator: conflictCoordinator,
+                            containerManager: containerManager,
+                            macVMManager: macVMManager,
+                            approvalServerRegistry: approvalServerRegistry,
+                            host: runtimeHost)
+                    }
+                    return NucleicBackendRegistry.linked(acp: acp)
+                        .makeBackend(session.backend, fallback: acp)
                 }
             }
             store.intelligence = AppleIntelligenceProvider()
@@ -424,6 +464,12 @@ struct NucleicApp: App {
                     HydrangeaMeshViewerWindowController.shared.open(store: store)
                 }
                 .keyboardShortcut("m", modifiers: [.command, .option])
+                // Move this Mac's chats to the other Macs in the mesh (AGENT_EVACUATION R11);
+                // the same plan-preview flow as Settings ▸ Hydrangea ▸ Peers.
+                Button("Evacuate this Mac…") {
+                    EvacuationWindowController.shared.open(store: store)
+                }
+                .disabled(!store.canEvacuate)
                 // The current project's knowledge graph (docs/KNOWLEDGE_GRAPH.md). Per-project,
                 // so it needs a current project — disabled on the home screen and for the
                 // ephemeral Scratch project, which has no graph.

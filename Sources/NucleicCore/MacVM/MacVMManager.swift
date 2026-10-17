@@ -2,48 +2,21 @@ import Foundation
 #if canImport(CoreGraphics)
 import CoreGraphics
 #endif
+import HydrangeaCore
 import HydrangeaProtocol
 
-/// One running guest VM, for the VM settings panel and the Control panel's Virtual Machines section.
-/// `os` lets the Control panel show whether the guest is a macOS or Linux VM as its subtext; it
-/// defaults so the settings panel's existing call sites are unaffected.
-public struct MacVMEntry: Sendable, Equatable {
-    public let name: String
-    public let ipAddress: String?
-    /// Which guest OS this VM boots — surfaced as the Control panel VM row's "macOS"/"Linux" subtext.
-    public let os: GuestOS
-    /// True while the guest is suspended — either RAM-paused or suspended-to-disk. The live monitor lays
-    /// a "Suspended" overlay over the frozen still; defaults so the settings panel's existing call sites
-    /// are unaffected.
-    public let paused: Bool
-    /// True for the brief window while a suspended guest is thawing back — the resume call is in flight
-    /// but the guest isn't live yet. Lets the Control panel show "Resuming…" instead of a stale reading;
-    /// defaults so existing call sites are unaffected.
-    public let resuming: Bool
-    /// True when this VM is **suspended to disk** (its runtime state saved, its host RAM and concurrency
-    /// slot released) rather than merely RAM-paused. Both report `paused == true`; this distinguishes the
-    /// two for a UI that wants to say "Suspended (disk)" vs. "Paused". Defaults so existing call sites
-    /// are unaffected.
-    public let suspendedToDisk: Bool
-    /// True while the guest is still coming up — booted but not yet usable (the in-guest agent hasn't
-    /// answered over vsock / host paths aren't mounted). This is the Control panel's "Booting…" signal;
-    /// it is deliberately **independent of `ipAddress`**, since the vsock control plane leaves a
-    /// fully-ready guest with a nil NAT IP. Defaults so existing call sites are unaffected.
-    public let booting: Bool
-    public init(
-        name: String, ipAddress: String?, os: GuestOS = .macOS,
-        paused: Bool = false, resuming: Bool = false, suspendedToDisk: Bool = false,
-        booting: Bool = false
-    ) {
-        self.name = name
-        self.ipAddress = ipAddress
-        self.os = os
-        self.paused = paused
-        self.resuming = resuming
-        self.suspendedToDisk = suspendedToDisk
-        self.booting = booting
-    }
-}
+/// One running guest VM, for the VM settings panel and the Control panel's Virtual Machines section:
+/// its name, NAT address, guest OS (the Control panel row's "macOS"/"Linux" subtext), and the
+/// `paused` (RAM-paused or suspended to disk), `resuming` (a thaw in flight), `suspendedToDisk`
+/// (runtime state saved, RAM and concurrency slot released) and `booting` (the in-guest agent has
+/// not answered yet; deliberately independent of `ipAddress`, which the vsock control plane leaves
+/// nil on a fully ready guest) flags, every one but the name and address defaulted.
+///
+/// The SDK's `VMEntry` since C1 D6: its registry-flag initializer is the one this type had, and its
+/// `state` (booting while booting or resuming, suspended while paused, else running) is what the
+/// engine's `VMWorkspaceEngine` readout reports. The engine does not track the owning session, so
+/// `owner` stays nil.
+public typealias MacVMEntry = VMEntry
 
 /// A **system-managed** base-image VM the app has booted for maintenance right now — currently the
 /// brief boot that injects user apps into the golden base without a full rebuild
@@ -121,26 +94,52 @@ public actor MacVMManager {
     /// action), which can run to tens of seconds.
     private static let computerUseLinger: TimeInterval = 45
 
-    public init(engine: MacVMEngine = MacVMEngine()) {
+    /// How the manager names each session's guests (C1 D3). The app's value is `.nucleic`, so every
+    /// name equals what earlier builds produced (pinned by MacVMNamingGoldenTests).
+    private let naming: WorkspaceNaming
+    /// The workspace policy, read at each decision (the Done reap grace, the fallback idle timeout),
+    /// because the app's settings are read live.
+    private let policy: @Sendable () -> WorkspacePolicy
+    /// The host's decisions, shared with its container manager (C1 D5). Once it says its eviction
+    /// ranking is in force (``WorkspaceHostDelegate/ranksEvictableVMs``), the ranking is installed on
+    /// the engine before the next boot or resume. Internal so the app's host can reach its own
+    /// delegate through the manager (NucleicWorkspaceHost.swift).
+    let delegate: (any WorkspaceHostDelegate)?
+    private var delegateRankerInstalled = false
+
+    /// The manager over `engine`, with every name from `naming`, every policy value from `policy` and
+    /// the host's decisions from `delegate` (C1 D3, hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md
+    /// §2.3). The app builds it through `NucleicWorkspaceHost`; the `init(engine:)` shim lives in
+    /// `MacVMManager+Product.swift`.
+    public init(
+        engine: MacVMEngine, naming: WorkspaceNaming,
+        policy: @escaping @Sendable () -> WorkspacePolicy,
+        delegate: (any WorkspaceHostDelegate)? = nil
+    ) {
         self.engine = engine
+        self.naming = naming
+        self.policy = policy
+        self.delegate = delegate
     }
 
     /// Whether the macOS-guest runtime is usable on this machine (Apple silicon). A `nil`
     /// ``MacVMEngine/unsupportedReason``.
     public nonisolated static var isSupported: Bool { MacVMEngine.isSupported }
 
-    /// Stable macOS-VM name for a session — the `nucleic-mac-<short>` sibling of a container's
-    /// `nucleic-<short>`. Lowercased (matches the container/disk-GC convention) and carrying the same
-    /// per-channel suffix as containers so several installed Nucleic builds don't collide on the shared
-    /// on-disk clone store.
-    public nonisolated static func vmName(for session: SessionID) -> String {
-        "nucleic-mac-\(session.short.lowercased())\(ContainerManager.channelSuffix)"
+    /// Both guest names a session may own, macOS first: a session may have booted either, both or
+    /// neither, so per-session sweeps cover the pair.
+    private func vmNames(for session: SessionID) -> [String] {
+        [naming.vm(for: session, os: .macOS), naming.vm(for: session, os: .linux)]
     }
 
-    /// Stable **Linux**-VM name for a session — the `nucleic-lin-<short>` sibling of ``vmName(for:)``.
-    /// A distinct prefix so a session's Linux and macOS clones never collide on the shared clone store.
-    public nonisolated static func linuxVMName(for session: SessionID) -> String {
-        "nucleic-lin-\(session.short.lowercased())\(ContainerManager.channelSuffix)"
+    /// Hand the delegate's eviction ranking to the engine once it is in force, before anything can
+    /// need a slot. Synchronous (no suspension point) when there is no delegate, its ranking is not
+    /// in force yet (the app binds it at hydration; until then a boot at the ceiling fails at once,
+    /// as it always did before the ranking was wired), or it is already installed.
+    private func installDelegateRankerIfNeeded() async {
+        guard let delegate, !delegateRankerInstalled, delegate.ranksEvictableVMs else { return }
+        delegateRankerInstalled = true
+        await engine.setEvictionRanker { names in await delegate.rankEvictableVMs(names) }
     }
 
     /// Ensure the session's macOS VM is up and return its name plus SSH-reachable IP. Marks a turn as
@@ -152,6 +151,7 @@ public actor MacVMManager {
     /// retry" rather than the OS rejecting a start opaquely. (Enforcing it here would be a TOCTOU: the
     /// check and the boot aren't atomic across actors.)
     public func ensureRunning(_ spec: MacVMSpec) async throws -> (name: String, ipAddress: String) {
+        await installDelegateRankerIfNeeded()
         cancelIdleTimer(spec.name)
         cancelDoneReap(spec.name)  // real work arrived: the chat is no longer Done
         suspendWhenIdle.remove(spec.name)
@@ -171,6 +171,14 @@ public actor MacVMManager {
         name: String, workdir: String?, env: [String: String], argv: [String]
     ) async throws -> any ProcessHandle {
         try await engine.exec(name: name, workdir: workdir, env: env, argv: argv)
+    }
+
+    /// Run a typed exec in the named VM (C1 D6; what ``MacVMWorkspaceExecProvider`` runs a `.vm`
+    /// placement's processes through). An attributed exec is agent-run and gets Managed Git like
+    /// ``exec(name:workdir:env:argv:)``; a maintenance exec gets none. An empty workdir is the guest
+    /// account's home. Forwards to the engine; no lifecycle effect.
+    public func exec(_ name: String, _ exec: WorkspaceExec) async throws -> any ProcessHandle {
+        try await engine.exec(name, exec, longRunning: nil)
     }
 
     /// One-shot: run a shell `command` in the named VM and capture exit code + stdout/stderr (the
@@ -286,7 +294,7 @@ public actor MacVMManager {
     /// ``releaseBackgroundWait(_:)``. Idempotent. Does NOT boot a guest that isn't running — a session
     /// that never used a VM just pins a name no timer will ever target. Pair with the release.
     public func holdForBackgroundWait(_ session: SessionID) {
-        for name in [Self.vmName(for: session), Self.linuxVMName(for: session)] {
+        for name in vmNames(for: session) {
             pinned.insert(name)
             cancelIdleTimer(name)
             // A chat that armed a monitor is *waiting*, not done — its guest must survive the wait, so drop
@@ -299,7 +307,7 @@ public actor MacVMManager {
     /// normal idle timer for any guest that's now idle so auto-kill resumes. A no-op for a session
     /// that wasn't pinned.
     public func releaseBackgroundWait(_ session: SessionID) {
-        for name in [Self.vmName(for: session), Self.linuxVMName(for: session)] {
+        for name in vmNames(for: session) {
             guard pinned.remove(name) != nil else { continue }
             if (active[name] ?? 0) == 0 { armIdleTimer(name) }
         }
@@ -325,7 +333,7 @@ public actor MacVMManager {
     /// bookkeeping, defer the suspend until that operation calls `finished` instead of freezing work
     /// that is technically still active.
     public func suspendIfIdle(_ session: SessionID) async {
-        for name in [Self.vmName(for: session), Self.linuxVMName(for: session)] {
+        for name in vmNames(for: session) {
             if (active[name] ?? 0) > 0 {
                 suspendWhenIdle.insert(name)
                 continue
@@ -351,14 +359,15 @@ public actor MacVMManager {
     /// records the VM as suspended and its own `ensureRunning` path performs the transparent resume
     /// (restoring from disk when it was suspended to disk).
     private func suspendUnlessReactivated(_ name: String) async {
-        let suspended = await engine.suspend(name: name)
+        // Typed: the engine's `VMWorkspaceEngine` witnesses overload both names with a throwing form.
+        let suspended: Bool = await engine.suspend(name: name)
         if suspended, (active[name] ?? 0) > 0 {
-            _ = await engine.resume(name: name)
+            _ = await engine.resume(name: name) as Bool
         }
     }
 
-    /// Arm the **Done reap**: once the chat has been Done for ``MacVMSettings/doneReapGraceSeconds`` (5
-    /// minutes), stop its guests and delete their on-disk clones — the full reclaim that
+    /// Arm the **Done reap**: once the chat has been Done for the policy's `lifecycle.doneReapGrace`
+    /// (the app's ``MacVMSettings/doneReapGraceSeconds``, 5 minutes), stop its guests and delete their on-disk clones — the full reclaim that
     /// ``suspendIfIdle(_:)``'s freeze deliberately stops short of.
     ///
     /// Suspend alone frees RAM and the concurrency slot but leaves tens of GB of clone on disk *forever*:
@@ -376,8 +385,8 @@ public actor MacVMManager {
     public func scheduleDoneReap(
         _ session: SessionID, stillDone: @escaping @Sendable () async -> Bool
     ) {
-        let grace = TimeInterval(MacVMSettings.doneReapGraceSeconds)
-        for name in [Self.vmName(for: session), Self.linuxVMName(for: session)] {
+        let grace = policy().lifecycle.doneReapGrace
+        for name in vmNames(for: session) {
             cancelDoneReap(name)
             doneReapTimers[name] = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(grace * 1_000_000_000))
@@ -415,7 +424,7 @@ public actor MacVMManager {
     public func teardown(_ session: SessionID, waitForActive: Bool = false) async -> String? {
         // A session may have booted a macOS VM, a Linux VM, or neither — tear down both clone names.
         var failed: String?
-        for name in [Self.vmName(for: session), Self.linuxVMName(for: session)] {
+        for name in vmNames(for: session) {
             if waitForActive { await waitUntilIdle(name) }
             cancelIdleTimer(name)
             cancelDoneReap(name)
@@ -431,7 +440,7 @@ public actor MacVMManager {
 
     /// Restart the session's VM in place (reclaims host RAM). Skips if a turn is in flight.
     public func restart(_ session: SessionID) async throws {
-        let name = Self.vmName(for: session)
+        let name = naming.vm(for: session, os: .macOS)
         guard (active[name] ?? 0) == 0 else { return }
         cancelIdleTimer(name)
         suspendWhenIdle.remove(name)
@@ -477,7 +486,8 @@ public actor MacVMManager {
     /// whether it resumed (`false` when it wasn't suspended).
     @discardableResult
     public func resume(name: String) async -> Bool {
-        await engine.resume(name: name)
+        await installDelegateRankerIfNeeded()
+        return await engine.resume(name: name)
     }
 
     /// Take (and clear) the notice that this VM's suspended state could not be restored, so its last
@@ -681,6 +691,11 @@ public actor MacVMManager {
     /// session queues only when every slot is a busy chat. The `AppStore` supplies it (it alone knows
     /// chat state). Without it, the engine keeps the old hard throw-on-full behavior. See
     /// ``MacVMEngine/ensureRunning(_:)``.
+    ///
+    /// Superseded in C1 D5: the ranking is the host delegate's
+    /// (``WorkspaceHostDelegate/rankEvictableVMs(_:)``), which the app binds through
+    /// `NucleicWorkspaceHostDelegate.bindEvictionRanking(_:)`.
+    @available(*, deprecated, message: "Pass a WorkspaceHostDelegate that ranks evictable VMs (C1 D5)")
     public func setEvictionPolicy(_ ranker: @escaping @Sendable ([String]) async -> [String]) async {
         await engine.setEvictionRanker(ranker)
     }
@@ -756,8 +771,7 @@ public actor MacVMManager {
     /// On launch, reconcile on-disk clone bundles — keep only the active sessions' clones (daemonless,
     /// so this is on-disk GC).
     public func reconcile(activeSessions: [SessionID]) async {
-        var keep = Set(activeSessions.map { Self.vmName(for: $0) })
-        keep.formUnion(activeSessions.map { Self.linuxVMName(for: $0) })
+        let keep = Set(activeSessions.flatMap { vmNames(for: $0) })
         await engine.reconcileDisk(keepNames: keep)
     }
 
@@ -772,8 +786,7 @@ public actor MacVMManager {
     /// from). The engine's `reconcileDisk` is a blind directory drop, so that union has to be
     /// complete here rather than trusted to a liveness check further down.
     public func reclaimIdleClones(keepSessions: [SessionID]) async {
-        var keep = Set(keepSessions.map { Self.vmName(for: $0) })
-        keep.formUnion(keepSessions.map { Self.linuxVMName(for: $0) })
+        var keep = Set(keepSessions.flatMap { vmNames(for: $0) })
         keep.formUnion(active.filter { $0.value > 0 }.keys)
         keep.formUnion(pinned)
         keep.formUnion(await engine.retainedInstanceNames())
@@ -781,7 +794,7 @@ public actor MacVMManager {
     }
 
     /// Where the VM engine keeps its clones and caches, for reclamation byte accounting.
-    public nonisolated var storageRoot: URL { engine.localStorageRoot }
+    public nonisolated var storageRoot: URL { engine.storageRoot }
 
     /// Power off every VM this process is running, so the VM storage root can be moved out from
     /// under the engine.
@@ -828,7 +841,7 @@ public actor MacVMManager {
         cancelIdleTimer(name)
         // Pinned for a background wait — suppress the auto-kill timer entirely until released.
         guard !pinned.contains(name) else { return }
-        let timeout = idleTimeouts[name] ?? TimeInterval(MacVMSettings.defaultIdleTimeoutSeconds)
+        let timeout = idleTimeouts[name] ?? policy().lifecycle.idleTimeout(for: .macOSVM)
         idleTimers[name] = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
             guard !Task.isCancelled else { return }
