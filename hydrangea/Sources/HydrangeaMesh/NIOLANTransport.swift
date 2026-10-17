@@ -135,7 +135,7 @@ public final class NIOLANListener: SyncListener, @unchecked Sendable {
                     if let self { self.accepted(channel) } else { channel.close() }
                 }
             }
-            .childChannelOption(ChannelOptions.socketOption(.tcp_nodelay), value: 1)
+            .childChannelOption(ChannelOptions.tcpOption(.tcp_nodelay), value: 1)
             .childChannelOption(ChannelOptions.socketOption(.so_keepalive), value: 1)
             .childChannelOption(NIOLANTransport.keepaliveIdle, value: NIOLANTransport.keepaliveSeconds)
             .childChannelOption(
@@ -178,7 +178,7 @@ public final class NIOLANChannel: FrameChannel, @unchecked Sendable {
         do {
             let channel = try await ClientBootstrap(group: NIOLANTransport.group)
                 .connectTimeout(.milliseconds(milliseconds))
-                .channelOption(ChannelOptions.socketOption(.tcp_nodelay), value: 1)
+                .channelOption(ChannelOptions.tcpOption(.tcp_nodelay), value: 1)
                 .channelOption(ChannelOptions.socketOption(.so_keepalive), value: 1)
                 .channelOption(NIOLANTransport.keepaliveIdle, value: NIOLANTransport.keepaliveSeconds)
                 .channelOption(
