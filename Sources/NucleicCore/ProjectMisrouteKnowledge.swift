@@ -15,7 +15,7 @@ private actor ProjectMisroutePromptCheckCache {
 
 /// AppStore's prompt-side wrong-project check. Kept beside the pure matcher rather than in the
 /// already-large store: it uses only public store views, then delegates a confirmed hit back to the
-/// existing path-side arbiter so the feature toggle, throttle, dirty-work guard, card, and interrupt
+/// existing path-side arbiter so the feature toggle, throttle, dirty-work guard, card, and hold
 /// remain one policy authority.
 extension AppStore {
     @MainActor public func projectMisroutePromptTarget(

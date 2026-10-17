@@ -233,9 +233,10 @@ public enum CodexToolGate {
         let gate = classify(toolName: call.toolName, input: call.input)
 
         // Misrouted-prompt guard (docs/PROJECT_MISROUTE.md), ahead of the locks: a call that reaches
-        // into another Nucleic project means the prompt was typed in the wrong project, so refuse it
-        // and let the store raise the card and halt the run. Codex reads through the shell, so the
-        // shell branch is what catches a misroute before any edit.
+        // into another Nucleic project means the prompt was typed in the wrong project. The store
+        // parks the call on the card until the user answers, and a match back means "restart
+        // elsewhere", so refuse it. Codex reads through the shell, so the shell branch is what
+        // catches a misroute before any edit.
         if let coordinator,
             let match = await misrouteTarget(gate, call: call, sessionID: sessionID,
                 coordinator: coordinator)

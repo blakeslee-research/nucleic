@@ -90,9 +90,10 @@ public actor ConflictCoordinator {
     /// for, or nil when the paths are ordinary work.
     ///
     /// This runs in every backend's tool gate ahead of the always-rules and auto-approve, so a
-    /// standing "allow always" or Auto mode can't route a whole turn into the wrong repo. A match
-    /// also raises the in-composer card and halts the run; the gate's only job is to refuse the
-    /// call. **Fail-open**, as everywhere else here.
+    /// standing "allow always" or Auto mode can't route a whole turn into the wrong repo. A
+    /// suspected misroute raises the in-composer card and *suspends here* until the user answers:
+    /// "Stay here" returns nil and the call proceeds, "Restart" returns the match and the gate's
+    /// only job is to refuse the call. **Fail-open**, as everywhere else here.
     public func checkProjectScope(
         sessionID: SessionID, paths: [String]
     ) async -> ProjectMisrouteMatch? {

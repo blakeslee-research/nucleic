@@ -2610,9 +2610,10 @@ public actor ClaudeCodeBackend: AgentBackend {
 
         // Misrouted-prompt guard (docs/PROJECT_MISROUTE.md): the first touch of a file belonging to
         // a *different* Nucleic project means the prompt was almost certainly typed in the wrong
-        // project. Refuse the call — ahead of the locks, the always-rule cache and auto-approve, so
-        // nothing can wave it through — while the store raises the in-composer card and halts the
-        // run. It fires on reads too, which is what makes the halt land before any edit.
+        // project. The store raises the in-composer card and holds this call until the user
+        // answers — ahead of the locks, the always-rule cache and auto-approve, so nothing can wave
+        // it through. A match back means "restart elsewhere": refuse the call. It fires on reads
+        // too, which is what makes the pause land before any edit.
         if let match = await projectMisrouteMatch(call) {
             return .deny(message: ProjectMisroutePrompt.denial(match: match))
         }
