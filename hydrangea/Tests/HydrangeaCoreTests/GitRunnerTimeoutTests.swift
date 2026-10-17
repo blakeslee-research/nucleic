@@ -145,6 +145,48 @@ struct GitRunnerTimeoutTests {
         #expect(await fixture.eventuallyGone(try fixture.recordedPID()))
     }
 
+    #if os(Linux)
+    /// The zombie case `eventuallyGone` reads `/proc` for, built without depending on the environment's
+    /// PID 1. The test process becomes a child subreaper, so the leader's orphaned `sleep` is re-parented
+    /// to it rather than to init; nothing waits for it, so once killed it stays a zombie in the group.
+    /// The leader is spawned into its own group, as the runner's children are, and exits without waiting.
+    @Test func groupWhoseOnlyRemainingMembersAreZombiesCountsAsGone() async throws {
+        // `prctl` is variadic in C, so Swift cannot import it; its integer arguments pass through a
+        // fixed-arity call of the same shape.
+        typealias Prctl = @convention(c) (Int32, UInt, UInt, UInt, UInt) -> Int32
+        let prctl = unsafeBitCast(dlsym(nil, "prctl"), to: Prctl.self)
+        let prSetChildSubreaper: Int32 = 36  // PR_SET_CHILD_SUBREAPER, not exported by Glibc
+        #expect(prctl(prSetChildSubreaper, 1, 0, 0, 0) == 0)
+        defer { _ = prctl(prSetChildSubreaper, 0, 0, 0, 0) }
+
+        let fixture = try ProcessGroupFixture()
+        defer { fixture.cleanup() }
+        var attributes = posix_spawnattr_t()
+        posix_spawnattr_init(&attributes)
+        defer { posix_spawnattr_destroy(&attributes) }
+        posix_spawnattr_setpgroup(&attributes, 0)
+        posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP))
+        let arguments: [String] = ["/bin/sh", "-c", "sleep 30 & echo $$ > '\(fixture.pidFile)'"]
+        var argv = arguments.map { strdup($0) } + [nil]
+        var envp = ProcessInfo.processInfo.environment
+            .map { strdup("\($0.key)=\($0.value)") } + [nil]
+        defer { for value in argv + envp { free(value) } }
+        var leader: pid_t = 0
+        let spawned = posix_spawn(&leader, "/bin/sh", nil, &attributes, &argv, &envp)
+        guard spawned == 0 else {
+            Issue.record("posix_spawn failed with \(spawned)")
+            return
+        }
+        var status: Int32 = 0
+        waitpid(leader, &status, 0)  // the leader exits as soon as it has recorded the group
+        let group = try fixture.recordedPID()
+        // Reap what is left in the group once the assertion is made; it is ours, as a subreaper.
+        defer { while waitpid(-group, nil, 0) > 0 {} }
+        kill(-group, SIGKILL)
+        #expect(await fixture.eventuallyGone(group))
+    }
+    #endif
+
     // MARK: - Streaming stdin
 
     /// `runStreamingInput`'s teardown must reap the whole tree, not just the process it spawned.
@@ -327,9 +369,34 @@ private struct ProcessGroupFixture: Sendable {
         return pid
     }
 
+    /// A member that has exited but is not yet reaped is a zombie: it is not running, yet it keeps its
+    /// group membership, so `kill(-pid, 0)` still succeeds for it. A container whose PID 1 does not reap
+    /// keeps every killed orphan that way, so on Linux the group is also read from `/proc`. Darwin's
+    /// launchd reaps orphans, so the signal probe is the whole answer there.
     func eventuallyGone(_ pid: pid_t) async -> Bool {
+        func onlyZombiesRemain() -> Bool {
+            #if os(Linux)
+            guard let entries = try? FileManager.default.contentsOfDirectory(atPath: "/proc") else {
+                return false
+            }
+            for entry in entries {
+                guard pid_t(entry) != nil,
+                    let contents = try? String(contentsOfFile: "/proc/\(entry)/stat", encoding: .utf8),
+                    let commEnd = contents.lastIndex(of: ")")
+                else { continue }  // not a process, or it exited between the listing and the read
+                // Fields after `comm` are state, ppid, pgrp; `comm` may hold spaces or parentheses.
+                let fields = contents[contents.index(after: commEnd)...].split(separator: " ")
+                guard fields.count > 2, pid_t(fields[2]) == pid else { continue }
+                if fields[0] != "Z" { return false }
+            }
+            return true
+            #else
+            return false
+            #endif
+        }
         for _ in 0..<200 {
             if kill(-pid, 0) != 0, errno == ESRCH { return true }
+            if onlyZombiesRemain() { return true }
             try? await Task.sleep(for: .milliseconds(25))
         }
         return false
