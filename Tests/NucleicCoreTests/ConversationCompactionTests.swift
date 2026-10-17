@@ -97,6 +97,57 @@ struct ConversationCompactionTests {
         #expect(handover.hasSuffix("Goal: ship it."))
     }
 
+    // MARK: - Summarizer CLI
+
+    @Test func claudeLaneUsesTheMediatedLoginAndStripsABlankAPIKey() {
+        let (env, remove) = ConversationCompactor.claudeEnvironment(
+            token: "tok-123", ambient: ["ANTHROPIC_API_KEY": "  "])
+        #expect(env == ["CLAUDE_CODE_OAUTH_TOKEN": "tok-123"])
+        #expect(remove == ["ANTHROPIC_API_KEY"])
+    }
+
+    @Test func claudeLaneLeavesAnAPIKeyUserAlone() {
+        let (env, remove) = ConversationCompactor.claudeEnvironment(
+            token: "tok-123", ambient: ["ANTHROPIC_API_KEY": "sk-ant-real"])
+        #expect(env.isEmpty)
+        #expect(remove.isEmpty)
+    }
+
+    @Test func claudeLaneWithoutAMediatedLoginKeepsTheCLIsOwnAuth() {
+        for token in [nil, "", "   "] as [String?] {
+            let (env, remove) = ConversationCompactor.claudeEnvironment(token: token, ambient: [:])
+            #expect(env.isEmpty)
+            #expect(remove.isEmpty)
+        }
+    }
+
+    @Test func claudeLaneRunsToolFreeAndLeavesNoSessionFile() {
+        let args = ConversationCompactor.claudeArguments
+        #expect(args.first == "-p")
+        #expect(args.contains("--no-session-persistence"))
+        let tools = args.firstIndex(of: "--tools")
+        #expect(tools.map { args[$0 + 1] } == "")
+        // The prompt rides stdin, never argv.
+        #expect(!args.contains { $0.contains("CONVERSATION") })
+    }
+
+    @Test func failureDiagnosticKeepsTheLastLinesAndClipsThem() {
+        let said = ConversationCompactor.diagnostic(
+            from: ["", "one", "two", "Not logged in · Please run /login", "  "])
+        #expect(said == "one two Not logged in · Please run /login")
+        #expect(ConversationCompactor.diagnostic(from: ["a", "b", "c", "d"]) == "b c d")
+        let clipped = ConversationCompactor.diagnostic(
+            from: [String(repeating: "x", count: 500)], limit: 50)
+        #expect(clipped.count == 51)
+        #expect(clipped.hasSuffix("…"))
+        #expect(ConversationCompactor.diagnostic(from: []).isEmpty)
+    }
+
+    @Test func failureReadsAsItsReason() {
+        let failure = ConversationCompactionFailure("claude exited with status 1: Not logged in")
+        #expect(failure.localizedDescription == "claude exited with status 1: Not logged in")
+    }
+
     // MARK: - Divider seam
 
     @Test func compactionDividerIsASeamLikeAContextSwitch() {

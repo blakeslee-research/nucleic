@@ -20385,10 +20385,21 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let transcript = await Task.detached(priority: .userInitiated) {
             ConversationCompactionPrompt.transcript(from: events)
         }.value
-        let summary = await ConversationCompactor(model: model).summarize(transcript: transcript)
-        guard let summary else {
+        // Host-run `claude` reads its own credential store, so hand it the login the user signed
+        // into through Nucleic, exactly as a chat turn does.
+        var tokenProvider: (@Sendable () async -> String?)?
+        if let broker = claudeCredentialBroker {
+            tokenProvider = { await broker.freshAccessToken() }
+        }
+        let summary: String
+        do {
+            summary = try await ConversationCompactor(
+                model: model, oauthTokenProvider: tokenProvider
+            ).summarize(transcript: transcript)
+        } catch {
             compactionFailures[sessionID] =
-                "\(model.label) could not write a summary. Nothing was changed."
+                "\(model.label) could not write a summary (\(error.localizedDescription)). "
+                + "Nothing was changed."
             return
         }
 
