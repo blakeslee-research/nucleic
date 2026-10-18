@@ -158,6 +158,29 @@ public struct HydrangeaRelayFactory: Sendable {
     }
 }
 
+/// Where the LAN listener remembers the port it last bound, so a restart prefers it. The app keeps
+/// it in the user defaults; a rooted node (a daemon) keeps it in a file below its state directory
+/// (`HydrangeaPersistenceRuntime.lanPortStore(root:)`).
+public struct HydrangeaLANPortStore: Sendable {
+    public var load: @Sendable () -> UInt16?
+    public var save: @Sendable (UInt16) -> Void
+
+    public init(
+        load: @escaping @Sendable () -> UInt16?, save: @escaping @Sendable (UInt16) -> Void
+    ) {
+        self.load = load
+        self.save = save
+    }
+
+    /// `UserDefaults.standard["nucleic.sync.lanPort"]`: the app's store, unchanged.
+    public static let userDefaults = HydrangeaLANPortStore(
+        load: {
+            let raw = UserDefaults.standard.integer(forKey: "nucleic.sync.lanPort")
+            return (raw > 0 && raw <= 65_535) ? UInt16(raw) : nil
+        },
+        save: { UserDefaults.standard.set(Int($0), forKey: "nucleic.sync.lanPort") })
+}
+
 public struct HydrangeaListenerFactory: Sendable {
     var makeLANListener: @Sendable (DeviceIdentity) throws -> HydrangeaLANListenerCandidate
     var makeComposite: @Sendable (
@@ -170,15 +193,24 @@ public struct HydrangeaListenerFactory: Sendable {
     var makeConfiguredLANListener: (@Sendable (
         DeviceIdentity, LANListenerConfiguration
     ) throws -> HydrangeaLANListenerCandidate)? = nil
+    /// Where the bound LAN port is remembered (the user defaults unless a node is rooted).
+    var lanPortStore: HydrangeaLANPortStore = .userDefaults
 
-    public static let live = HydrangeaListenerFactory(
-        makeLANListener: { identity in try liveLANListener(identity, configuration: nil) },
-        makeComposite: { listeners, failure in
-            CompositeSyncListener(listeners, onChildStartFailure: failure)
-        },
-        makeConfiguredLANListener: { identity, configuration in
-            try liveLANListener(identity, configuration: configuration)
-        })
+    public static let live = live(lanPortStore: .userDefaults)
+
+    public static func live(lanPortStore: HydrangeaLANPortStore) -> HydrangeaListenerFactory {
+        HydrangeaListenerFactory(
+            makeLANListener: { identity in
+                try liveLANListener(identity, configuration: nil, portStore: lanPortStore)
+            },
+            makeComposite: { listeners, failure in
+                CompositeSyncListener(listeners, onChildStartFailure: failure)
+            },
+            makeConfiguredLANListener: { identity, configuration in
+                try liveLANListener(identity, configuration: configuration, portStore: lanPortStore)
+            },
+            lanPortStore: lanPortStore)
+    }
 
     func lanListener(
         _ identity: DeviceIdentity, configuration: LANListenerConfiguration?
@@ -192,10 +224,10 @@ public struct HydrangeaListenerFactory: Sendable {
     /// Network.framework's listener on Apple platforms, NIO's elsewhere (2026-10-16, D1): both
     /// serve the same framed wire, so only discovery differs (no Bonjour advertisement off Darwin).
     private static func liveLANListener(
-        _ identity: DeviceIdentity, configuration: LANListenerConfiguration?
+        _ identity: DeviceIdentity, configuration: LANListenerConfiguration?,
+        portStore: HydrangeaLANPortStore
     ) throws -> HydrangeaLANListenerCandidate {
-        let raw = UserDefaults.standard.integer(forKey: "nucleic.sync.lanPort")
-        let persisted = (raw > 0 && raw <= 65_535) ? UInt16(raw) : nil
+        let persisted = portStore.load()
         let ladder = [LANListenerPort.channelPreferred] + (persisted.map { [$0] } ?? [])
         let advertised = (configuration?.advertisedHosts ?? []).filter { !$0.isEmpty }
         let injectedCandidates: (@Sendable (UInt16) -> [WireLANEndpoint])? = advertised.isEmpty
@@ -440,6 +472,7 @@ final class HydrangeaTransportManager: @unchecked Sendable {
     private let tailnetFactory: HydrangeaTailnetFactory
     private let tailnetStatusTask: Task<Void, Never>?
     private let clock: HydrangeaNodeClock
+    private let lanPortStore: HydrangeaLANPortStore
     private let retirementLock = NSLock()
     private var retired = false
     private var rendezvousPublisher: HydrangeaRendezvousPublisher?
@@ -467,9 +500,11 @@ final class HydrangeaTransportManager: @unchecked Sendable {
         tailnetCandidate: HydrangeaTailnetListenerCandidate?,
         tailnetFactory: HydrangeaTailnetFactory,
         tailnetStatusTask: Task<Void, Never>?,
-        clock: HydrangeaNodeClock
+        clock: HydrangeaNodeClock,
+        lanPortStore: HydrangeaLANPortStore
     ) {
         self.clock = clock
+        self.lanPortStore = lanPortStore
         self.listener = listener
         self.hasViableListener = hasViableListener
         self.noViableListenerMessage = noViableListenerMessage
@@ -632,7 +667,8 @@ final class HydrangeaTransportManager: @unchecked Sendable {
             tailnetCandidate: tailnetCandidate,
             tailnetFactory: dependencies.tailnetFactory,
             tailnetStatusTask: tailnetStatusTask,
-            clock: dependencies.clock)
+            clock: dependencies.clock,
+            lanPortStore: dependencies.listenerFactory.lanPortStore)
     }
 
     var allListenersFailed: Bool {
@@ -719,7 +755,7 @@ final class HydrangeaTransportManager: @unchecked Sendable {
                 .prefix(Self.exchangedLANCandidateLimit))
             lanCandidates = candidates.isEmpty ? nil : candidates
             lanHint = candidates.first?.legacyHint
-            UserDefaults.standard.set(Int(port), forKey: "nucleic.sync.lanPort")
+            lanPortStore.save(port)
         } else {
             lanHint = nil
             lanCandidates = nil

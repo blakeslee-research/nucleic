@@ -242,7 +242,9 @@ public struct HydrangeaNodeServerDependencies: Sendable {
             identityLoader: .live(secretStore: persistenceRuntime.identitySecretStore),
             pairedStoreFactory: .live,
             pairedStoreURL: persistenceRuntime.pairedDevicesURL,
-            listenerFactory: .live,
+            listenerFactory: persistenceRoot.map {
+                .live(lanPortStore: HydrangeaPersistenceRuntime.lanPortStore(root: $0))
+            } ?? .live,
             tailnetFactory: .live,
             relayFactory: .live(secretStore: persistenceRuntime.identitySecretStore),
             hostFactory: .live,

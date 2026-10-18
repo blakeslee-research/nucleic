@@ -1203,7 +1203,7 @@ handoff.
 
 | Item | Size | Status |
 |---|---|---|
-| D1 `hydrangead` | L | in progress (plan [HYDRANGEA_HYDRANGEAD_D1_PLAN.md](HYDRANGEA_HYDRANGEAD_D1_PLAN.md); slice 1 committed fb553c68a: the SDK tool server `HydrangeaToolServer` with its lease golden, and a shell-only `hydrangead` with `--check`; slice 2 built 2026-10-16, uncommitted, Linux green: control protocol v1 (`HydrangeadControl`, CBOR envelope, corpus `fixtures/hydrangead-control/v1`), `SO_PEERCRED` auth, node control scope, `hydrangead control`; Darwin not run; slice 3 built 2026-10-16, uncommitted, Linux green: K2's host-kernel rung in the daemon (rung-2 `--check`, a container exec provider and gate coordinator, `workspaces.*` config, the unavailable-session cap, a `posix_spawn` launcher), real crun e2e; slice 7 built 2026-10-17, uncommitted, Linux green: packaging, i.e. the node's persistence rooted at `stateDirectory`, a systemd unit plus a rung-2 drop-in, a launchd plist (not run on Darwin), `hydrangead pair --open/--code`, and `hydrangead_<version>_<arch>.deb` installed and checked) |
+| D1 `hydrangead` | L | in progress (plan [HYDRANGEA_HYDRANGEAD_D1_PLAN.md](HYDRANGEA_HYDRANGEAD_D1_PLAN.md); slice 1 committed fb553c68a: the SDK tool server `HydrangeaToolServer` with its lease golden, and a shell-only `hydrangead` with `--check`; slice 2 built 2026-10-16, uncommitted, Linux green: control protocol v1 (`HydrangeadControl`, CBOR envelope, corpus `fixtures/hydrangead-control/v1`), `SO_PEERCRED` auth, node control scope, `hydrangead control`; Darwin not run; slice 3 built 2026-10-16, uncommitted, Linux green: K2's host-kernel rung in the daemon (rung-2 `--check`, a container exec provider and gate coordinator, `workspaces.*` config, the unavailable-session cap, a `posix_spawn` launcher), real crun e2e; slice 7 built 2026-10-17, uncommitted, Linux green: packaging, i.e. the node's persistence rooted at `stateDirectory`, a systemd unit plus a rung-2 drop-in, a launchd plist (not run on Darwin), `hydrangead pair --open/--code`, and `hydrangead_<version>_<arch>.deb` installed and checked; slice 4a built 2026-10-18, uncommitted, Linux green: the registry on the SDK's `AgentPluginRegistry` linking the four plugin manifests (no backend constructor until A2 P11), `--check` plugin report, rooted LAN-port persistence) |
 | D2 Retire `nucleicd` | M | todo |
 | D3 SDK Phases 10, 12 and 13 | M each | todo |
 
@@ -1345,6 +1345,19 @@ non-root daemon can pair.
   `SOL_SOCKET`, where its value 1 is `SO_DEBUG`. A root process set that silently; any other uid got
   `EACCES`, so a non-root node could neither dial nor accept over NIO LAN. Fixed (two tokens).
 - Purity 180/8, convergence 549/0, corpora byte-identical. Darwin not run.
+
+*2026-10-18 (slice 4a built, uncommitted; D1 plan §3.11).* `hydrangead` links the four agent plugin
+targets and reports their availability; backends still do not run (A2 P11).
+
+- **Registry.** `HydrangeadPluginRegistry` now conforms to the SDK's `AgentPluginRegistry` (A2 P9e).
+  It links the Claude, Codex, Grok and ACP manifests as *pending* (no constructor yet), so every id
+  answers the SDK's `<id> is not installed on this host`. `--check` lists each linked plugin with
+  the ids it serves, then each id's availability; the control session-start path returns that text
+  with the requested id. No verb or fixture changed.
+- **A finding closed:** the NIO/LAN listener's remembered port (`nucleic.sync.lanPort`) is written
+  below the rooted node's directory when `persistenceRoot` is set (a defaulted
+  `HydrangeaLANPortStore`); the app's path still uses the user defaults.
+- Purity 180/8, convergence 549/0. Darwin not run.
 
 **D2 Retire `nucleicd`.** Migrate existing `nucleicd` stores in place (the frozen `carbon/` rules
 apply). The runner image switches to `hydrangead`. The Nucleic app keeps its in-process node;

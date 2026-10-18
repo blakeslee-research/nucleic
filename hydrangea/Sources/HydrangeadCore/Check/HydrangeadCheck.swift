@@ -35,6 +35,8 @@ public struct HydrangeadCheckReport: Sendable {
     public let ladder: HydrangeadLadderReport
     public let profile: WorkspaceHostProfile
     public let plugins: [(BackendID, HydrangeadPluginRegistry.Availability)]
+    /// The plugin targets this build links, with the ids each serves.
+    public let linkedPlugins: [HydrangeadPluginRegistry.Plugin]
 
     /// The ladder's rung 2 is the one in use.
     public var onHostKernelRung: Bool { ladder.chosen == "hostKernel" }
@@ -54,7 +56,7 @@ public struct HydrangeadCheckReport: Sendable {
         let (ladder, profile) = await probeHost(configuration: configuration, hostInUse: hostInUse)
         return HydrangeadCheckReport(
             configurationPath: path, configuration: configuration, ladder: ladder,
-            profile: profile, plugins: plugins.report)
+            profile: profile, plugins: plugins.report, linkedPlugins: plugins.plugins)
     }
 
     #if os(Linux)
@@ -201,9 +203,14 @@ public struct HydrangeadCheckReport: Sendable {
         lines.append("  SDK tools: approve")
         lines.append("")
         lines.append("plugins")
+        for plugin in linkedPlugins {
+            lines.append(
+                "  linked \(plugin.name): serves [\(plugin.backends.map(\.rawValue).joined(separator: ", "))], "
+                    + plugin.availability)
+        }
         for (id, availability) in plugins {
             switch availability {
-            case .installed: lines.append("  \(id.rawValue): installed")
+            case .installed(let plugin): lines.append("  \(id.rawValue): installed (\(plugin))")
             case .notInstalled(let reason): lines.append("  \(id.rawValue): \(reason)")
             }
         }

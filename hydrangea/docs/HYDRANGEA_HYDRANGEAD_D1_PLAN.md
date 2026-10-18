@@ -49,7 +49,8 @@ D2 (retire the old daemon, migrate its stores, switch the runner image) and D3 (
 | **1** | SDK tool server core; `hydrangead` shell-only skeleton (WorkspaceHost, binder, adapter, registry, node, config, `--check`, control v0) | built 2026-10-16, committed fb553c68a, Linux green |
 | **2** | Control endpoint v1: the SDK surface over the CBOR envelope, its own version and corpus, `SO_PEERCRED`/`LOCAL_PEERCRED` auth; node control scope (pairing approvals, input, starts) | built 2026-10-16, uncommitted, Linux green (§3.5) |
 | **3** | The host-kernel rung (K2's engine in the daemon): rung-2 `--check`, the container exec provider over `HostKernelContainerEngine`, a daemon-owned gate coordinator, relayed sockets bound before start, the cap on unavailable sessions, a `posix_spawn` host launcher | built 2026-10-16, uncommitted, Linux green (§3.7) |
-| 4 | Plugins run: link the plugin targets as A2 P9a-d land them, a daemon session controller (start/resume/send/stop through `AgentBackend`), sessions on the node's observation surface, the session's container spec built from the rung | todo, waits for A2 P9 (§5) |
+| **4a** | Plugins linked: `HydrangeadPluginRegistry` on the SDK's `AgentPluginRegistry` with the four plugin manifests (no backend constructors), the `--check` plugin report, the control start path's `notInstalled` text, the LAN port rooted with the node (finding 22) | built 2026-10-18, uncommitted, Linux green; Darwin not run (§3.11) |
+| 4b | Plugins run: backend constructors as A2 P11 moves them, a daemon session controller (start/resume/send/stop through `AgentBackend`), sessions on the node's observation surface, the session's container spec built from the rung | todo, waits for A2 P11 (§5) |
 | 5 | Credentials: A2 P10 provider login and OAuth refresh in the SDK, a daemon credential store, the node's credential delegate on it | todo |
 | 6 | Host tools: the platform tools (`host_exec`, monitors, scratch containers) as SDK host tools registered on the server, once A2 P11 moves the process host | todo, waits for A2 P11 |
 | **7** | Packaging: the node's persistence rooted at `stateDirectory`, a systemd unit and rung-2 drop-in, a launchd plist, `hydrangead pair --open/--code`, the `.deb` | built 2026-10-17, uncommitted, Linux green; Darwin and a running systemd not run (§3.9) |
@@ -700,6 +701,57 @@ this slice's files laid over it. No VM was used; Darwin was not run.
   `KillMode`, and `Delegate=yes` are as written, not observed); rung 2 under the unit on a hydrangeaOS
   kernel; the launchd plist on macOS; an amd64 package; publishing to the apt repository.
 
+### 3.11 Slice 4a as built (2026-10-18): plugins linked, not yet running
+
+The four plugin targets (Claude, Codex, Grok, ACP) hold the pure halves of their backends; the
+backends themselves construct app-side until A2 P11. So `hydrangead` links what exists, the
+manifests, and holds no constructor.
+
+- **`HydrangeadPluginRegistry` is an `AgentPluginRegistry`** (A2 P9e), replacing the daemon-local
+  "not installed for every backend" switch and its `BackendError.unsupported` text. `claims` holds
+  only runnable plugins, so the SDK's shared resolution (`installed`, `availability`,
+  `makeBackend(_:)`, `backend(_:)`) is exact: an id nobody can build throws
+  `AgentPluginRegistryError.notInstalled(id)`, `"<id> is not installed on this host"`. The four
+  manifests (`ClaudePlugin`, `CodexPlugin`, `GrokPlugin`, `ACPPlugin`) are linked as `pending`, a
+  second list of manifests with no factory, because `LinkedAgentPlugin.Factory` cannot throw or
+  return nil and a trapping factory behind a flag would make the SDK's own `makeBackend` crash.
+  `init(linking:log:)` (the protocol's) makes every plugin runnable; `init(linking:pending:log:)`
+  mixes; the default `init(log:)` is today's daemon (four pending, none runnable); `unlinked()` is
+  none at all. An id served twice across both lists is a precondition failure, as in the SDK.
+  When P11 lands, the daemon passes each plugin's `LinkedAgentPlugin` instead of its manifest and
+  nothing else changes. `HydrangeadCore` gained the four plugin targets as dependencies only (the
+  kit was already one); the daemon's new hydrangea-side imports add no brand word.
+- **`--check`** prints a `linked <plugin>: serves [<ids>], <availability>` line per plugin, then
+  each id's availability:
+
+  ```
+  plugins
+    linked claude: serves [claudeCode], not available: backend constructor lands with A2 P11
+    linked codex: serves [codex, codexExec], not available: ...
+    linked grok: serves [grok], not available: ...
+    linked acp: serves [opencode, openclaw, hermes, cursorAgent, acp], not available: ...
+    claudeCode: claudeCode is not installed on this host
+    ...
+  ```
+- **Control path.** No verb changed. `HydrangeadSessionController.start` (and input to a session)
+  builds its `notInstalled` error from the registry's SDK text and the requested id
+  (`HydrangeadPluginRegistry.notInstalledError`), which is byte-for-byte what `ControlError.
+  notInstalled` already produced, so the corpus (`fixtures/hydrangead-control/v1`) is unchanged and
+  the status verb still lists nine plugins `notInstalled`. A test starts every id.
+- **Finding 22's LAN port.** `HydrangeaLANPortStore` (load/save) is a defaulted field of
+  `HydrangeaListenerFactory`; the default reads and writes `UserDefaults.standard
+  ["nucleic.sync.lanPort"]` exactly as before. `HydrangeaPersistenceRuntime.lanPortStore(root:)`
+  keeps the port in `<root>/hydrangea/legacy/lan-port`, and `HydrangeaNodeServerDependencies.live
+  (… persistenceRoot:)` passes it when a root is set.
+
+Validation (Linux, scratch swift:6.3-noble container, `-j 2`): `hydrangead` built; `hydrangead
+--check` prints the report above. HydrangeadCoreTests + HydrangeadControlTests +
+HydrangeaToolServerTests + `HydrangeaLANPortPersistenceTests` (3) + the rooted-persistence suites +
+`NIOLANTransport`/`HydrangeaNodeServerTests`: 128 tests in 26 suites, twice. Whole-package
+`swift test` could not link because a sibling's `*OAuthTests` do not compile on Linux
+(`HTTPURLResponse` without FoundationNetworking), so the run was in a snapshot without those files.
+Purity 180 / 8, convergence 549 / 0, protocol-abi and control corpora unchanged. Darwin not run.
+
 ## 4. Findings
 
 1. **No `UnavailableBackend` stub is possible as A2 §4.1 sketches it**: `AgentBackend.id` is a
@@ -864,7 +916,9 @@ this slice's files laid over it. No VM was used; Darwin was not run.
     admits the daemon's own uid or a member of `control.allowedGroups`. Root is neither, so
     `sudo hydrangead control …` answers `unauthorized` (§3.10). That is deliberate and consistent
     with the kernel-checked model; the packaged README says to `usermod -aG hydrangead <user>`.
-22. **The LAN port is still remembered in user defaults.** `HydrangeaTransportManager` reads and
+22. **The LAN port is still remembered in user defaults.** *Resolved in slice 4a (§3.11): a rooted
+    node keeps it in `<root>/hydrangea/legacy/lan-port`; the app path is unchanged. The other
+    `HydrangeaMesh` defaults readers named below remain.* `HydrangeaTransportManager` reads and
     writes `nucleic.sync.lanPort` in `UserDefaults.standard`, so daemons that share a user share that
     preference: the second falls to an ephemeral port because the remembered one is taken. It is
     harmless (the pairing code carries the real port), but it is the one remaining per-user
@@ -872,8 +926,11 @@ this slice's files laid over it. No VM was used; Darwin was not run.
     the other `UserDefaults.standard` readers in `HydrangeaMesh` (tailnet transport set, relay
     access, wide-area discovery) are not rooted; none of them is on the headless path today.
 
-## 5. What slice 4 needs (from slices 2 and 3)
+## 5. What slice 4b needs (from slices 2, 3 and 4a)
 
+- **From A2 P11:** backend constructors that name no app type (`AgentBackend` over the runtime
+  host), each wrapped in its plugin's `LinkedAgentPlugin` so the daemon moves it from `pending` to
+  `linking`. Until then the registry's `pending` list is the whole of the daemon's backend story.
 - **The `installed` arm of `HydrangeadSessionController`.** `start` should make the backend
   (`HydrangeadPluginRegistry.makeBackend` over the runtime host), lease the tool endpoint, launch
   through `host.workspaces`, and answer `sessionStarted`. `send` should deliver to it, and `stop`

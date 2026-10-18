@@ -525,6 +525,8 @@ let hydrangeadCoreTarget: Target = .target(
         "HydrangeaToolServer", "HydrangeaWorkspaceRuntime", "HydrangeaWorkspacesLinux",
         "HydrangeaWorkspaces", "HydrangeaRuntime", "HydrangeaNode", "HydrangeaCore",
         "HydrangeaContinuity", "HydrangeaPluginKit", "HydrangeaProtocol", "HydrangeadControl",
+        "HydrangeaPluginClaude", "HydrangeaPluginCodex", "HydrangeaPluginGrok",
+        "HydrangeaPluginACP",
     ])
 
 let hydrangeadCoreTestsTarget: Target = .testTarget(

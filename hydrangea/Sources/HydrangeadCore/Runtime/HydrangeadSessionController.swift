@@ -57,7 +57,7 @@ public actor HydrangeadSessionController {
             await sessions.begin(id, backend: request.backend)
             started[id] = request.backend
             await reapUnavailable()
-            throw ControlError.notInstalled(request.backend, session: id)
+            throw HydrangeadPluginRegistry.notInstalledError(request.backend, session: id)
         case .installed:
             throw ControlError(
                 code: .failed,
@@ -80,7 +80,7 @@ public actor HydrangeadSessionController {
                 sessionID: id)
         }
         if case .notInstalled = plugins.availability(record.backend) {
-            throw ControlError.notInstalled(record.backend, session: id)
+            throw HydrangeadPluginRegistry.notInstalledError(record.backend, session: id)
         }
         throw ControlError(
             code: .failed, message: "this build does not run plugin sessions yet (D1 slice 3)",

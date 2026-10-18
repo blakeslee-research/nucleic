@@ -51,6 +51,31 @@ extension HydrangeaPersistenceRuntime {
     }
 }
 
+extension HydrangeaPersistenceRuntime {
+    /// The LAN listener's remembered port for a rooted node: `<root>/hydrangea/legacy/lan-port`
+    /// (decimal text), where the app keeps it in the user defaults. Unreadable or out of range is
+    /// no preference; a failed write only loses the preference.
+    public static func lanPortStore(root: URL) -> HydrangeaLANPortStore {
+        let url = HydrangeaRootedPersistenceLayout(root: root).legacyDirectory
+            .appendingPathComponent("lan-port")
+        return HydrangeaLANPortStore(
+            load: {
+                guard let data = try? Data(contentsOf: url),
+                    let text = String(data: data, encoding: .utf8),
+                    let raw = Int(text.trimmingCharacters(in: .whitespacesAndNewlines)),
+                    raw > 0, raw <= 65_535
+                else { return nil }
+                return UInt16(raw)
+            },
+            save: { port in
+                try? FileManager.default.createDirectory(
+                    at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700])
+                try? Data("\(port)\n".utf8).write(to: url, options: .atomic)
+            })
+    }
+}
+
 /// Every path a rooted node persists to, as a pure function of the root.
 struct HydrangeaRootedPersistenceLayout: Sendable, Equatable {
     let root: URL
